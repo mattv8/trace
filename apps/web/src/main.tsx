@@ -6,6 +6,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { initTheme, setThemePreference, useTheme } from './theme'
 import Viewer from './Viewer'
+import { useLayoutView } from './useLayoutView'
 import { Checks } from './Checks'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
@@ -144,6 +145,8 @@ function App() {
   }, [api, name, comparisonRevision, handleError, refresh])
 
   const load = useCallback((jobId: string, file: string) => api.file(name, jobId, file), [api, name])
+  const preview = project ? viewerProject(project).jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0) : undefined
+  const layout = useLayoutView(name, preview?.files ?? [])
   const components = project?.design.components ?? []
   const filtered = components.filter((part) => matchesComponent(part, search))
   const part = components.find((item) => item.ref === selected)
@@ -155,7 +158,7 @@ function App() {
     }
     return entries
   }, [components])
-  const highlightedRefs = selectedNet ? [...new Set((nets.get(selectedNet) ?? []).map((entry) => entry.ref))] : []
+  const highlightedRefs = useMemo(() => selectedNet ? [...new Set((nets.get(selectedNet) ?? []).map((entry) => entry.ref))] : [], [selectedNet, nets])
   const selectRef = (ref: string) => {
     setSelected(ref)
     if (!nets.get(selectedNet)?.some(pin => pin.ref === ref)) setSelectedNet('')
@@ -183,6 +186,8 @@ function App() {
   }, [menuOpen, addOpen])
   const activateTab = (item: string) => { setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
+  // Drawers and Inspect are both bottom sheets on phones, so opening a drawer replaces Inspect.
+  const clearPhoneSheet = () => { if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false) }
   useEffect(() => { sessionStorage.setItem('trace-project-views', JSON.stringify(views)) }, [views])
   useEffect(() => { if (tab === 'Lab') setLabVisited(true) }, [tab, name])
   useEffect(() => {
@@ -204,6 +209,8 @@ function App() {
       if (event.key === 'Escape') {
         if (addOpen) { setAddOpen(false); document.getElementById('add-view-trigger')?.focus() }
         else if (menuOpen) { setMenuOpen(false); document.getElementById('menu-trigger')?.focus() }
+        else if (tab === 'PCB' && layout.layers.length && layout.measuring) layout.stopMeasure()
+        else if (tab === 'PCB' && layout.layers.length && layout.focus) layout.clearFocus()
         else if (target?.closest('#objects-panel')) { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }
         else if (target?.closest('#view-panel')) { setViewOpen(false); document.getElementById('view-trigger')?.focus() }
         else if (selectedNet) setSelectedNet('')
@@ -213,7 +220,24 @@ function App() {
         else if (inspectorOpen && window.matchMedia('(max-width: 1023px)').matches) { setInspectorOpen(false); document.getElementById('inspector-toggle')?.focus() }
         return
       }
-      if (target?.closest('input, textarea, select, [contenteditable="true"]') || event.ctrlKey || event.metaKey || event.altKey) return
+      if (target?.closest('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]') || event.ctrlKey || event.metaKey || event.altKey) return
+      if (tab === 'PCB' && layout.layers.length) {
+        const key = event.key.toLowerCase()
+        if (key === 'b' && layout.canFlip) { layout.setFlipped(!layout.flipped); return }
+        if (key === 'm') { layout.measuring ? layout.stopMeasure() : layout.startMeasure(); return }
+        if (key === ',' || key === '.') { layout.stepFocus(key === ',' ? -1 : 1); return }
+        if ((key === 'pageup' || key === 'pagedown') && !target?.closest('#drawers, #inspector')) {
+          event.preventDefault()
+          const layer = key === 'pageup' ? 'F.Cu' : 'B.Cu'
+          if (layout.layers.some(item => item.name === layer) && layout.focus !== layer) layout.toggleFocus(layer)
+          return
+        }
+        if (key === '=' || key === '+' || key === '-') {
+          event.preventDefault()
+          document.querySelector<HTMLButtonElement>(`#zoom-controls [aria-label="Zoom ${key === '-' ? 'out' : 'in'}"]`)?.click()
+          return
+        }
+      }
       if (event.key === '[' || event.key === ']') {
         const tabs = orderedTabs(openTabs)
         const offset = event.key === ']' ? 1 : -1
@@ -227,7 +251,7 @@ function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selected, selectedNet, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas])
+  }, [selected, selectedNet, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout])
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const worst = groupedFindings[0]?.finding.severity
@@ -313,8 +337,8 @@ function App() {
     <main id="workspace">
       <section id="main-view" data-canvas={isCanvas} aria-label={`${tab} view`}>
         {isCanvas && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
-          onObjects={() => { setObjectsOpen(!objectsOpen); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}
-          onView={() => { setViewOpen(!viewOpen); if (!viewOpen) requestAnimationFrame(() => document.querySelector<HTMLElement>('#view-options select, #view-options input, #view-options button')?.focus()) }}
+          onObjects={() => { setObjectsOpen(!objectsOpen); clearPhoneSheet(); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}
+          onView={() => { setViewOpen(!viewOpen); clearPhoneSheet(); if (!viewOpen) requestAnimationFrame(() => document.querySelector<HTMLElement>('#view-options select, #view-options input, #view-options button')?.focus()) }}
           onBom={() => activateTab('BOM')} onReview={() => activateTab('Checks')} />}
         {isCanvas && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
@@ -322,7 +346,7 @@ function App() {
         {loading && !project ? <div className="empty-state">Loading project…</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
-          {isCanvas && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
+          {isCanvas && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} selectedNet={selectedNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={name} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
           {tab === 'Checks' && <Checks

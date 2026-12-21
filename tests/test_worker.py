@@ -192,6 +192,14 @@ elif a[:2] == ['pcb', 'drc']:
 elif a[:3] == ['sch', 'export', 'svg']:
     out.mkdir(exist_ok=True)
     (out / 'board.svg').write_text('<svg/>')
+elif a[:3] == ['pcb', 'export', 'svg'] and '--mode-multi' in a:
+    out.mkdir(exist_ok=True)
+    if 'no-fill-board/board.kicad_pcb' in a:
+        assert 'filled_polygon' not in pathlib.Path('no-fill-board/board.kicad_pcb').read_text()
+        assert 'filled_polygon' in pathlib.Path('board.kicad_pcb').read_text()
+    for layer in a[a.index('--layers') + 1].split(','):
+        (out / ('board-' + layer.replace('.', '_') + '.svg')).write_text('<svg/>')
+    (out / 'board-unexpected.svg').write_text('<svg/>')
 elif a[:3] in (['pcb', 'export', 'gerbers'], ['pcb', 'export', 'drill']):
     out.mkdir(exist_ok=True)
     (out / ('board-F_Cu.gtl' if a[2] == 'gerbers' else 'board.drl')).write_text('generated')
@@ -366,21 +374,51 @@ def test_parity_failure_reported_even_with_zero_exit(project, tmp_path, fake_cli
     assert (output / "drc.json").read_bytes() == (output / "parity.json").read_bytes()
 
 
-def test_preview_exports_cropped_individual_layers(project, tmp_path, fake_cli):
-    (project / "design.json").write_text(json.dumps({"layers": 4, "components": []}))
+@pytest.mark.parametrize("layers", [2, 4])
+def test_preview_exports_cropped_individual_layers(project, tmp_path, fake_cli, layers):
+    (project / "design.json").write_text(json.dumps({"layers": layers, "components": []}))
+    log = tmp_path / "commands.jsonl"
     script = fake_cli.read_text().replace(
         "a = sys.argv[1:]",
         "a = sys.argv[1:]\n"
+        f"with open({str(log)!r}, 'a') as log: log.write(json.dumps(a) + '\\n')\n"
         "if a[:3] == ['sch', 'export', 'svg']:\n"
         "    assert '--exclude-drawing-sheet' in a and '--no-background-color' in a\n"
         "if a[:3] == ['pcb', 'export', 'svg']:\n"
         "    assert a[a.index('--page-size-mode') + 1] == '2'\n"
-        "    assert 'Edge.Cuts' in a[a.index('--layers') + 1]\n",
+        "    assert '--exclude-drawing-sheet' in a\n",
     )
     fake_cli.write_text(script)
     output = tmp_path / "out"
     assert run_job(project, output, "preview")["status"] == "ready"
-    assert {f"pcb-{layer}.svg" for layer in ("F_Cu", "B_Cu", "In1_Cu", "In2_Cu", "F_Silkscreen", "B_Silkscreen")} <= {p.name for p in output.iterdir()}
+    expected = ["F_Cu", "B_Cu", *(f"In{i}_Cu" for i in range(1, layers - 1)),
+                *(f"{side}_{layer}" for layer in ("Mask", "Paste", "Silkscreen", "Courtyard", "Fab")
+                  for side in ("F", "B")), "Edge_Cuts"]
+    assert {p.name for p in output.glob("pcb-*.svg")} == {f"pcb-{layer}.svg" for layer in expected}
+    commands = [json.loads(line) for line in log.read_text().splitlines()]
+    pcb_commands = [args for args in commands if args[:3] == ["pcb", "export", "svg"]]
+    assert len(pcb_commands) == 2
+    assert sum("--mode-multi" in args for args in pcb_commands) == 1
+
+
+def test_preview_nofill_only_for_filled_layers_and_preserves_board(project, tmp_path, fake_cli):
+    (project / "design.json").write_text(json.dumps({"layers": 4, "components": []}))
+    (project / "board.kicad_pcb").write_text('(kicad_pcb (zone (net 1) (layer "In1.Cu")))')
+    output = tmp_path / "out"
+    assert run_job(project, output, "preview")["status"] == "ready"
+    assert {p.name for p in output.glob("*-nofill.svg")} == {"pcb-In1_Cu-nofill.svg"}
+    assert "filled_polygon" in (output / "board.kicad_pcb").read_text()
+    assert not any("no-fill" in p.name for p in output.iterdir())
+
+
+def test_preview_reports_missing_layer(project, tmp_path, fake_cli):
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "for layer in a[a.index('--layers') + 1].split(','):",
+        "for layer in [item for item in a[a.index('--layers') + 1].split(',') if item != 'F.Mask']:",
+    ))
+    result = run_job(project, tmp_path / "out", "preview")
+    assert result["status"] == "failed"
+    assert any(f["code"] == "missing_output" and "pcb-F_Mask.svg" in f["message"] for f in result["findings"])
 
 
 def test_schematic_crop_includes_implicit_path_points(tmp_path):
@@ -429,6 +467,10 @@ def test_native_preview_fits_schematic_and_pcb_content(tmp_path, name):
             assert y <= float(py) <= y + height
     pcb = ET.parse(output / "pcb.svg").getroot()
     assert float(pcb.attrib["viewBox"].split()[2]) < 297
+    for path in output.glob("pcb*.svg"):
+        text = path.read_text()
+        assert "<desc>Title:" not in text and "KiCad E.D.A." not in text
+        assert ET.parse(path).getroot().attrib["viewBox"] == pcb.attrib["viewBox"]
 
 
 def test_review_includes_source_findings_and_safe_mpn_bom(project, tmp_path, fake_cli):

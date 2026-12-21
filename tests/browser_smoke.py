@@ -52,6 +52,69 @@ def open_inspector(page: Page) -> None:
         toggle.click()
 
 
+def open_layers(page: Page) -> None:
+    if not page.locator("#layer-list").is_visible():
+        page.get_by_role("button", name="View", exact=True).click()
+    expect(page.locator("#layer-list [data-layer]").first).to_be_visible()
+
+
+def exercise_layers(page: Page) -> None:
+    board = page.get_by_role("group", name="Interactive KiCad PCB render")
+    f_cu = page.get_by_role("checkbox", name="Show F.Cu", exact=True)
+    f_cu_image = page.locator('[data-layer-image="F.Cu"]')
+    f_cu.scroll_into_view_if_needed()
+    f_cu.uncheck()
+    expect(f_cu_image).to_have_count(0)
+    f_cu.check()
+    expect(f_cu_image).to_have_count(1)
+
+    focus = page.get_by_role("button", name="Focus B.Cu", exact=True)
+    focus.scroll_into_view_if_needed()
+    focus.click()
+    expect(focus).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#layout-hint")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#layout-hint")).to_be_hidden()
+
+    flip = page.locator("#flip-board")
+    flip.scroll_into_view_if_needed()
+    flip.click()
+    expect(flip).to_have_attribute("aria-pressed", "true")
+    flip.click()
+    expect(flip).to_have_attribute("aria-pressed", "false")
+
+    measure = page.locator("#measure-distance")
+    measure.scroll_into_view_if_needed()
+    measure.click()
+    if page.viewport_size and page.viewport_size["width"] < 720:
+        page.get_by_role("button", name="Close View", exact=True).click()
+    box = board.bounding_box()
+    assert box, "Board render has no bounding box"
+    board.click(position={"x": box["width"] * 0.35, "y": box["height"] * 0.4})
+    board.click(position={"x": box["width"] * 0.65, "y": box["height"] * 0.6})
+    expect(page.locator("#layout-hint")).to_contain_text(re.compile(r"\d+\.\d+ mm"))
+    page.keyboard.press("Escape")
+    expect(page.locator("#layout-hint")).to_have_count(0)
+
+
+def exercise_saved_layers(page: Page) -> None:
+    show_b = page.get_by_role("checkbox", name="Show B.Cu", exact=True)
+    page.get_by_role("tab", name="Layout", exact=True).click()
+    open_layers(page)
+    show_b.scroll_into_view_if_needed()
+    show_b.uncheck()
+    expect(show_b).not_to_be_checked()
+    page.reload(wait_until="domcontentloaded")
+    expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
+    page.get_by_role("tab", name="Layout", exact=True).click()
+    open_layers(page)
+    expect(show_b).not_to_be_checked()
+    reset = page.get_by_role("button", name="Reset view", exact=True)
+    reset.scroll_into_view_if_needed()
+    reset.click()
+    expect(show_b).to_be_checked()
+
+
 def exercise_workspace(page: Page, label: str) -> None:
     page.goto(URL, wait_until="domcontentloaded")
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
@@ -63,13 +126,14 @@ def exercise_workspace(page: Page, label: str) -> None:
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-schematic.png"))
 
     page.get_by_role("tab", name="Layout", exact=True).click()
-    board = page.get_by_role("img", name="Interactive KiCad PCB render")
+    board = page.get_by_role("group", name="Interactive KiCad PCB render")
     expect(board).to_be_visible()
     board.locator('[data-component-ref="D1"]').click()
     open_inspector(page)
     expect(page.locator("#component-details")).to_contain_text("D1")
     page.get_by_role("button", name="View", exact=True).click()
-    expect(page.get_by_label("PCB layer")).to_be_visible()
+    expect(page.locator("#layer-list [data-layer]").first).to_be_visible()
+    exercise_layers(page)
 
     page.get_by_role("button", name="Objects", exact=True).click()
     page.get_by_placeholder("Search components…").fill("R1")
@@ -82,6 +146,7 @@ def exercise_workspace(page: Page, label: str) -> None:
     expect(page.locator("#net-details")).to_contain_text("LED_A")
     expect(page.locator("#net-details")).to_contain_text("R1")
     expect(board.locator('[data-component-ref="R1"]')).to_have_class(re.compile(r"\bselected\b"))
+    expect(page.locator("[data-net-highlight]")).to_have_count(1)
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-pcb.png"))
     page.get_by_placeholder("Search components…").fill("")
 
@@ -233,7 +298,7 @@ def exercise_appearance_switch(page: Page) -> None:
     page.goto(URL, wait_until="domcontentloaded")
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
     page.get_by_role("tab", name="Layout", exact=True).click()
-    expect(page.get_by_role("img", name="Interactive KiCad PCB render")).to_be_visible()
+    expect(page.get_by_role("group", name="Interactive KiCad PCB render")).to_be_visible()
     source = page.locator(".viewer-canvas-source")
     html = page.locator("html")
     pcb_before = len(pcb_requests)
@@ -286,6 +351,8 @@ def main() -> None:
                             context.route("**/*", partial(block_writes, writes=writes))
                             page = context.new_page()
                             exercise_workspace(page, label)
+                            if viewport_name == "desktop":
+                                exercise_saved_layers(page)
                             exercise_model_fallback(page)
                             exercise_lab(page, label)
                             if viewport_name == "desktop":

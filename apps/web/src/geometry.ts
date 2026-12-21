@@ -11,12 +11,26 @@ export function parseViewBox(value: string): [number, number, number, number] | 
   return numbers as [number, number, number, number]
 }
 
-export function fitView(width: number, height: number, viewportWidth: number, viewportHeight: number) {
-  if (width <= 0 || height <= 0 || viewportWidth <= 0 || viewportHeight <= 0) {
-    return { scale: 1, x: 0, y: 0 }
+export interface Viewport { zoom: number; x: number; y: number }
+export interface Insets { top: number; right: number; bottom: number; left: number }
+
+export function zoomAt(view: Viewport, factor: number, point: { x: number; y: number }, limits: { min: number; max: number }): Viewport {
+  const zoom = Math.min(limits.max, Math.max(limits.min, view.zoom * factor))
+  const ratio = zoom / view.zoom
+  return { zoom, x: point.x - (point.x - view.x) * ratio, y: point.y - (point.y - view.y) * ratio }
+}
+
+export function fitToRegion(canvas: { width: number; height: number }, aspect: number, insets: Insets): Viewport {
+  const { width, height } = canvas
+  const regionWidth = width - insets.left - insets.right
+  const regionHeight = height - insets.top - insets.bottom
+  if (![width, height, aspect, regionWidth, regionHeight].every(value => Number.isFinite(value) && value > 0)) {
+    return { zoom: 1, x: 0, y: 0 }
   }
-  const scale = Math.min(viewportWidth / width, viewportHeight / height) * 0.88
-  return { scale, x: (viewportWidth - width * scale) / 2, y: (viewportHeight - height * scale) / 2 }
+  const baseWidth = Math.min(width, height * aspect)
+  const baseHeight = baseWidth / aspect
+  const zoom = Math.min(regionWidth / baseWidth, regionHeight / baseHeight)
+  return { zoom, x: (insets.left - insets.right) / 2, y: (insets.top - insets.bottom) / 2 }
 }
 
 export function linkedNets<T extends PositionedComponent>(components: T[]) {
