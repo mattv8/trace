@@ -13,6 +13,7 @@ from playwright.sync_api import Error, Page, expect, sync_playwright
 URL = "http://127.0.0.1:18300/#/projects/led-circuit"
 SCREENSHOTS = Path(os.environ.get("TRACE_SMOKE_SCREENSHOTS", Path(__file__).resolve().parents[1] / ".sessions" / "trace"))
 VIEWPORTS = {"desktop": {"width": 1440, "height": 900}, "mobile": {"width": 390, "height": 844}}
+SCHEMES = ("dark", "light")
 
 
 def block_writes(route, writes: list[str]) -> None:
@@ -214,6 +215,44 @@ def exercise_model_fallback(page: Page) -> None:
     expect(page.locator('[data-viewer="3d"] .viewer-canvas-source')).to_have_text("KiCad top image")
 
 
+def choose_appearance(page: Page, choice: str) -> None:
+    button = page.locator("#theme-switch").get_by_role("button", name=choice, exact=True)
+    button.click()
+    expect(page.locator("#app-menu")).to_be_visible()
+    expect(button).to_have_attribute("aria-pressed", "true")
+
+
+def exercise_appearance_switch(page: Page) -> None:
+    pcb_requests: list[str] = []
+
+    def count_pcb(request) -> None:
+        if request.url.endswith("/files/pcb.svg"):
+            pcb_requests.append(request.url)
+
+    page.on("request", count_pcb)
+    page.goto(URL, wait_until="domcontentloaded")
+    expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
+    page.get_by_role("tab", name="Layout", exact=True).click()
+    expect(page.get_by_role("img", name="Interactive KiCad PCB render")).to_be_visible()
+    source = page.locator(".viewer-canvas-source")
+    html = page.locator("html")
+    pcb_before = len(pcb_requests)
+    page.get_by_role("button", name="Open menu").click()
+    expect(page.locator("#app-menu")).to_be_visible()
+    choose_appearance(page, "Light")
+    expect(html).to_have_attribute("data-theme", "light")
+    expect(source).to_contain_text("colours adapted for light mode")
+    choose_appearance(page, "Dark")
+    expect(html).to_have_attribute("data-theme", "dark")
+    expect(source).to_have_text("KiCad render")
+    choose_appearance(page, "Auto")
+    expect(html).not_to_have_attribute("data-theme", re.compile(".*"))
+    assert len(pcb_requests) == pcb_before, f"Unexpected pcb.svg requests: {pcb_requests}"
+    page.keyboard.press("Escape")
+    expect(page.locator("#app-menu")).to_have_count(0)
+    expect(page.locator("#menu-trigger")).to_be_focused()
+
+
 def exercise_mobile_add_view_pointer(page: Page) -> None:
     fresh = page.context.new_page()
     try:
@@ -239,23 +278,26 @@ def main() -> None:
                 continue
             try:
                 for viewport_name, viewport in VIEWPORTS.items():
-                    context = browser.new_context(viewport=viewport)
-                    try:
-                        writes: list[str] = []
-                        context.route("**/*", partial(block_writes, writes=writes))
-                        page = context.new_page()
-                        exercise_workspace(page, f"{browser_name}-{viewport_name}")
-                        exercise_model_fallback(page)
-                        exercise_lab(page, f"{browser_name}-{viewport_name}")
-                        if viewport_name == "desktop":
-                            exercise_late_response(page)
-                        else:
-                            exercise_mobile_add_view_pointer(page)
-                        assert not writes, f"Unexpected write requests: {writes}"
-                        print(f"PASS {browser_name} {viewport_name}")
-                        tested.append(f"{browser_name}/{viewport_name}")
-                    finally:
-                        context.close()
+                    for scheme in SCHEMES:
+                        label = f"{browser_name}-{viewport_name}-{scheme}"
+                        context = browser.new_context(viewport=viewport, color_scheme=scheme)
+                        try:
+                            writes: list[str] = []
+                            context.route("**/*", partial(block_writes, writes=writes))
+                            page = context.new_page()
+                            exercise_workspace(page, label)
+                            exercise_model_fallback(page)
+                            exercise_lab(page, label)
+                            if viewport_name == "desktop":
+                                exercise_late_response(page)
+                                exercise_appearance_switch(page)
+                            else:
+                                exercise_mobile_add_view_pointer(page)
+                            assert not writes, f"Unexpected write requests: {writes}"
+                            print(f"PASS {label}")
+                            tested.append(label)
+                        finally:
+                            context.close()
             finally:
                 browser.close()
     if not tested:

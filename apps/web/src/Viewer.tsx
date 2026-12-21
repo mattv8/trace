@@ -4,6 +4,8 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { linkedNets, parseViewBox } from './geometry'
+import { adaptSvgForLightGround } from './kicadColors'
+import { useTheme } from './theme'
 import type { Project } from './types'
 import './viewer.css'
 
@@ -133,6 +135,7 @@ function Model({ blob, onError, controlsRef }: { blob: Blob; onError: (message: 
 }
 
 export default function Viewer({ tab, project, selected, onSelect, load, highlightedRefs = [], viewPanel }: Props) {
+  const { resolved } = useTheme()
   const job = project.jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0)
   const pcbFiles = job?.files.filter(file => file.toLowerCase().endsWith('.svg') && file.toLowerCase().includes('pcb')) ?? []
   const [layer, setLayer] = useState('')
@@ -143,7 +146,8 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
   const failModel = useCallback((message: string) => setFailedModel({ key: modelKey, message }), [modelKey])
   const modelFailed = failedModel?.key === modelKey
   const file = preferred && job?.files.includes(preferred) && !(tab === '3D' && modelFailed) ? preferred : tab === '3D' && job?.files.includes('top.png') ? 'top.png' : undefined
-  const [asset, setAsset] = useState<{ key: string; blob: Blob; url: string; viewBox?: [number, number, number, number] }>()
+  const [asset, setAsset] = useState<{ key: string; blob: Blob; url: string; text?: string; viewBox?: [number, number, number, number] }>()
+  const [adaptedAsset, setAdaptedAsset] = useState<{ asset: NonNullable<typeof asset>; url: string }>()
   const [error, setError] = useState('')
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
@@ -164,13 +168,15 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
     if (job && file) {
       load(job.id, file).then(async blob => {
         let viewBox: [number, number, number, number] | undefined
+        let text: string | undefined
         if (tab === 'PCB' && file.endsWith('.svg')) {
-          const document = new DOMParser().parseFromString(await blob.text(), 'image/svg+xml')
+          text = await blob.text()
+          const document = new DOMParser().parseFromString(text, 'image/svg+xml')
           viewBox = parseViewBox(document.documentElement.getAttribute('viewBox') ?? '')
         }
         if (!active) return
         url = URL.createObjectURL(blob)
-        setAsset({ key, blob, url, viewBox })
+        setAsset({ key, blob, url, text, viewBox })
       }).catch(reason => {
         if (!active) return
         const message = reason instanceof Error ? reason.message : 'Unable to load artifact'
@@ -180,6 +186,18 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
     }
     return () => { active = false; if (url) URL.revokeObjectURL(url) }
   }, [key, load, failModel])
+
+  useEffect(() => {
+    if (!asset?.text || resolved !== 'light') {
+      setAdaptedAsset(undefined)
+      return
+    }
+    const adapted = adaptSvgForLightGround(asset.text)
+    if (adapted === asset.text) return
+    const url = URL.createObjectURL(new Blob([adapted], { type: 'image/svg+xml' }))
+    setAdaptedAsset({ asset, url })
+    return () => URL.revokeObjectURL(url)
+  }, [asset, resolved])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -195,9 +213,10 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
 
   const showAsset = asset?.key === key && !error
   const fallback = !showAsset && (!file || !!error)
+  const adaptedUrl = resolved === 'light' && adaptedAsset && adaptedAsset.asset === asset ? adaptedAsset.url : undefined
   const width = Math.max(project.design.width || 0, 1)
   const height = Math.max(project.design.height || 0, 1)
-  const source = showAsset ? (file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render') : fallback ? 'Design diagram · not a KiCad render' : 'Loading render…'
+  const source = showAsset ? (adaptedUrl ? 'KiCad render · colours adapted for light mode' : file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render') : fallback ? 'Design diagram · not a KiCad render' : 'Loading render…'
   const componentClass = (ref: string, overlay = false) => [
     'viewer-component',
     overlay && 'viewer-overlay',
@@ -211,7 +230,7 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
   }
 
   return (
-    <section className="trace-viewer" data-viewer={tab.toLowerCase()} aria-label={`${tab} viewer`}>
+    <section className="trace-viewer" data-viewer={tab.toLowerCase()} data-resolved-theme={resolved} aria-label={`${tab} viewer`}>
       {viewPanel && createPortal(<div className="viewer-options" data-viewer-toolbar="controls">
         {tab === 'PCB' && pcbFiles.length > 0 && <label>Layer <select aria-label="PCB layer" value={pcbFile} onChange={event => setLayer(event.target.value)}>{pcbFiles.map(name => <option key={name} value={name}>{name === 'pcb.svg' ? 'Composite' : name.replace(/^pcb-/, '').replace(/\.svg$/i, '').replace(/_/g, '.')}</option>)}</select></label>}
         <label><input type="checkbox" checked={showNets} onChange={event => setShowNets(event.target.checked)} /> Net lines</label>
@@ -227,10 +246,10 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
         <div className="viewer-content" style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
           {showAsset && file === 'board.glb' ? <Model blob={asset.blob} onError={failModel} controlsRef={modelControls} /> : showAsset && tab === 'PCB' && asset.viewBox ? (
             <svg viewBox={asset.viewBox.join(' ')} role="img" aria-label="Interactive KiCad PCB render">
-              <image href={asset.url} x={asset.viewBox[0]} y={asset.viewBox[1]} width={asset.viewBox[2]} height={asset.viewBox[3]} />
+              <image href={adaptedUrl || asset.url} x={asset.viewBox[0]} y={asset.viewBox[1]} width={asset.viewBox[2]} height={asset.viewBox[3]} />
               {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref, true)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} /><title>{component.ref} · {component.value}</title></g>)}
             </svg>
-          ) : showAsset ? <img src={asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? (
+          ) : showAsset ? <img src={adaptedUrl || asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? (
             <svg viewBox={`${-width * 0.12} ${-height * 0.12} ${width * 1.24} ${height * 1.24}`} role="img" aria-label="Interactive design placement and net diagram">
               <rect x="0" y="0" width={width} height={height} className="viewer-board" />
               {showNets && nets.map(({ net, from, to }, index) => <line key={`${net}:${from.ref}:${to.ref}:${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className="viewer-net"><title>{net}</title></line>)}
@@ -238,13 +257,14 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
             </svg>
           ) : null}
         </div>
+        {!showAsset && !fallback && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
         <span className="viewer-canvas-source">{source}</span>
-        {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || (job ? 'No render available for this view.' : 'No preview job for this revision.')}</p>}
+        {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || (job ? 'No render available for this view.' : 'No preview job for this revision. Run preview is available from the top bar on the latest revision.')}</p>}
       </div>
-      <div id="zoom-controls" className="viewer-actions" aria-label="Zoom controls">
-        <button type="button" onClick={fit}>Fit</button>
-        <button type="button" onClick={() => changeZoom(1 / 1.2)} aria-label="Zoom out">−</button>
-        <button type="button" onClick={() => changeZoom(1.2)} aria-label="Zoom in">+</button>
+      <div id="zoom-controls" className="viewer-actions" role="toolbar" aria-label="Zoom controls">
+        <button className="icon-btn" type="button" onClick={fit}>Fit</button>
+        <button className="icon-btn" type="button" onClick={() => changeZoom(1 / 1.2)} aria-label="Zoom out">−</button>
+        <button className="icon-btn" type="button" onClick={() => changeZoom(1.2)} aria-label="Zoom in">+</button>
         {tab !== '3D' && <span>{Math.round(zoom * 100)}%</span>}
       </div>
     </section>

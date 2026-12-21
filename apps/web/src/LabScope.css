@@ -1,25 +1,14 @@
-#lab-scope, #lab-events { min-width: 0; margin-top: 20px; }
-#lab-scope h2, #lab-events h2, #lab-readout h3 { margin: 0 0 10px; font-size: 12px; }
-.lab-scope-cursor[data-pinned="true"] { stroke: #52cbb8; stroke-dasharray: none; stroke-width: 2; }
-.lab-scope-muted { color: #aab3b1; }
-#lab-legend { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
-#lab-legend button, #lab-events button {
-  min-height: 36px; color: #d9dcdb; background: #292d2d; border: 1px solid #454c4a;
-  border-radius: 4px; padding: 6px 9px; font: inherit; cursor: pointer;
-}
-#lab-legend button { display: inline-flex; align-items: center; gap: 6px; }
-#lab-legend button[aria-pressed="false"] { opacity: .55; }
-#lab-legend button:focus-visible, #lab-events button:focus-visible, .lab-scope-chart:focus-visible {
-  outline: 2px solid #51c5b4; outline-offset: 2px;
-}
+#lab-scope, #lab-events { min-width: 0; }
+#lab-legend { margin-bottom: var(--space-3); }
+.lab-legend-button { gap: var(--space-2); }
+.lab-legend-button[aria-pressed="false"] { color: var(--color-text-secondary); }
+.lab-legend-button[aria-pressed="false"] svg { opacity: .55; }
 .lab-scope-chart { display: block; width: 100%; height: auto; touch-action: pan-y; }
-.lab-scope-chart text { fill: #c1c9c7; font-size: 12px; }
-.lab-scope-lane { fill: #202727; stroke: #495451; }
-.lab-scope-cursor { stroke: #e3e8e6; stroke-width: 1; stroke-dasharray: 4 3; pointer-events: none; }
-.lab-scope-event { stroke: #e6bc70; stroke-width: 3; }
-#lab-readout { margin-top: 12px; font-variant-numeric: tabular-nums; }
-#lab-readout table { border-collapse: collapse; }
-#lab-readout th, #lab-readout td { padding: 3px 16px 3px 0; text-align: left; }
-#lab-events ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
-#lab-events button { text-align: left; }
-#lab-events button:disabled { cursor: default; opacity: .7; }
+.lab-scope-chart text { fill: var(--color-text-secondary); font-size: var(--text-sm); }
+.lab-scope-lane { fill: var(--scope-lane); stroke: var(--color-border); }
+.lab-scope-cursor { stroke: var(--color-text); stroke-width: 1; stroke-dasharray: 4 3; pointer-events: none; }
+.lab-scope-cursor[data-pinned="true"] { stroke: var(--color-accent); stroke-dasharray: none; stroke-width: 2; }
+.lab-scope-event { stroke: var(--color-warning); stroke-width: 3; }
+#lab-readout { margin-top: var(--space-3); }
+#lab-cursor-values { margin: var(--space-2) 0; }
+#lab-events ul { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--space-1); }

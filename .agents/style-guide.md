@@ -1,0 +1,240 @@
+# Trace web style guide
+
+Use this guide to review a change to the Trace web UI (`apps/web`). It is a review aid, not a
+replacement for the source. Mark each applicable checklist item **Pass**, **Fail** or **N/A**.
+Report each failure with its user impact and an exact `path:line`. Separate a required contract
+from a known gap, and do not turn a gap into a convention.
+
+## Purpose and authority
+
+Resolve conflicts in this order: the implementation and its tests (`apps/web/src/**/*.test.ts`,
+`tests/browser_smoke.py`), then `styles/tokens.css`, then `styles/base.css` and
+`styles/primitives.css`, then this guide. The shell is Flux-like: two compact bars, a centred icon
+tab strip, a left tool rail, stacked Objects and View drawers, and a right Inspect panel. Copy no
+vendor's assets or branding.
+
+## Source map
+
+- `apps/web/src/styles/` (`fonts.css`, `tokens.css`, `base.css`, `primitives.css`) and
+  `apps/web/public/fonts/` (font files and licence texts).
+- `apps/web/src/theme.ts`, `apps/web/index.html`, `apps/web/src/kicadColors.ts`: appearance
+  preference, first-paint script, `adaptSvgForLightGround()`.
+- `apps/web/src/main.tsx`, `apps/web/src/style.css`: style import order, shortcuts, shell layout.
+
+## Fixed hooks
+
+- Names: "Project views" holds every tab and "Add view". Tabs: "Files", "Schematic", "Layout",
+  "3D View", "Components", "Nets", "BOM", "Lab", "Checks…". Buttons "Inspector", "Objects", "View"
+  and "Run preview" are fixed; no new control may take the exact name "View", "Objects" or
+  "Inspector".
+- Ids: `#app-bar`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
+  `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
+  `#finding-list`, `#lab-panel`, `#error-banner`, and the `#package-*` ids.
+- Data hooks: `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
+  `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, and others
+  the smoke test names.
+- DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
+  switch is last. The first button in `#zoom-controls` is Fit.
+- Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
+- Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
+  `trace-theme`.
+
+Enforced by `tests/browser_smoke.py` (both colour schemes) and the vitest suites in `apps/web/src`.
+Each new boundary gets a stable `id`, or a semantic `data-*` hook if the id is not unique. Never
+use an index, a random value or a class name as the hook.
+
+## Domain copy
+
+Read `.agents/trace-domain.md` before writing status or empty-state text. A preview, partial job,
+export or simulation is not evidence of ERC, DRC, routing or fabrication readiness.
+
+## Tokens
+
+Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for values.
+
+| Token | Role |
+|---|---|
+| `--color-chrome`, `--color-panel` | bars and rail; drawers, Inspect, Lab settings |
+| `--color-editor` | Files, Checks, Lab and table pages |
+| `--color-widget` | menus, zoom bar, inspector peek, overlays |
+| `--color-canvas` | Schematic, Layout and 3D ground |
+| `--color-hover`, `--color-active` | hover fill; pressed or selected fill |
+| `--color-input-bg`, `--color-border`, `--color-border-strong` | field fill; 1px dividers; control outlines |
+| `--color-text`, `--color-text-strong`, `--color-text-secondary`, `--color-text-muted` | body text; titles; captions and icons; muted equals secondary |
+| `--color-accent`, `--color-accent-hover`, `--color-accent-soft` | primary fill and selection; primary hover; selected row |
+| `--color-on-accent` | text on accent, white in both modes |
+| `--color-link`, `--color-focus` | link buttons and tab icon; focus outline |
+| `--color-success`, `--color-warning`, `--color-error`, `--color-info` | pass, warning, fail, info |
+| `--overlay-mark` | canvas overlay ring |
+| `--scope-1` to `--scope-4`, `--scope-lane` | Lab traces in order; Lab plot background |
+| `--scrollbar-thumb`, `--scrollbar-thumb-hover` | secondary text at 70% and 90% |
+| `--shadow-overlay` | menus and overlays; same geometry in both modes, only the alpha differs |
+| `--scrollbar-size` | scrollbar width and height, 10px (not a colour) |
+
+Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(--h-touch)`,
+`--h-zoombar: calc(var(--h-touch) + 8px)`, `--w-rail: 48px`.
+
+Hex, `rgb()` and named colours belong only in `tokens.css`. Approved exceptions: the three.js light
+colours in `Viewer.tsx`, the colour arithmetic in `kicadColors.ts`, and the two `theme-color` metas
+in `index.html`. Elsewhere use tokens, `color-mix()` of tokens, `transparent` or `currentColor`.
+The legacy variables `--surface`, `--panel`, `--ink`, `--muted`, `--accent` and `--canvas` are gone.
+No fallback values inside `var()`.
+
+## Dimensions
+
+- Heights: title bar 35px (`--h-titlebar`), toolbar 32px, control 28px, touch 44px (`--h-touch`).
+- Radii: 4px controls (`--radius-control`); 8px floating groups only (`--radius-pane`). Docked
+  panes are square and flush. Spacing is a 4px grid (`--space-1` to `--space-6`).
+- Widths: rail 40px (`--w-rail`), drawers 274px (`--w-drawer`), Inspect 275px (`--w-inspector`),
+  zoom bar `--h-zoombar` (36px). Z-index: rail 5, drawer 4, overlay 6, menu 15, all as tokens.
+  Views size bars and offsets from tokens, never from literals.
+
+## Type
+
+- Droid Sans (`--font-ui`) ships as 400 and 700 only; 600 and up render as Bold. Fira Code
+  (`--font-mono`) ships as 400 and 500. Both are bundled in `apps/web/public/fonts`.
+- Scale: `--text-xs` 11px, `--text-sm` 12px, `--text-base` 13px, `--text-lg` 16px.
+- One `h2.page-title` per view. Mono (`.mono`, ligatures off) for refs, nets, revisions, file names.
+
+## Accent and state
+
+- Accent marks interaction only; it is never status. Status uses `.badge[data-status]` or
+  `.banner[data-tone]`, each with a word.
+- Depth is a 1px `--color-border` divider. `--shadow-overlay` is for menus, overlay drawers and
+  floating canvas groups only. Planes: chrome (bars, rail), panel (drawers, Inspect), editor (page
+  views), widget (menus, floating overlays), canvas (render ground).
+
+## Shell patterns
+
+- Bars: `#app-bar` and `#view-tabs` are `--h-titlebar` high on `--color-chrome`, with a bottom
+  divider. The brand is text, not a heading.
+- Tab strip: icon tabs, centred in the bar at 720px and wider (`1fr auto 1fr`, with the inspector
+  toggle at the end). It may shrink and scroll. The active tab is `--color-active` with strong text
+  and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
+- Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
+  beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
+  `.icon-btn`. Only the lists scroll.
+- Inspect: `#inspector` on `--color-panel`, a flex column. Only the body under its `.pane-header`
+  scrolls (`scrollbar-gutter: stable`). Sections, in order: component, net, project, each under the
+  same `h2` heading.
+- Inspect placement: 720px to 1023px docks it beside page views (Files, Checks, tables) with no
+  shadow; canvas views still overlay. At 719px and below, opening a page view closes the sheet.
+- Peek (`#inspector-peek`): widget button, bottom right, icon-only at 719px or less.
+- Zoom bar: `#zoom-controls`, bottom left, `max-width: calc(100% - 72px)`.
+- Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
+  `main.tsx`; do not add a second dismissal path in a view. Appearance is the last group of the app
+  menu, and the menu stays open when the mode changes.
+
+## Primitives
+
+`styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
+`.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
+family, `.pane-header`, `.list-row`, `.record-row`, `.kv`, `.toolbar`, `.num` and `.empty-state`.
+
+A page may place one primary `.btn` in its `.page-header`, besides the global "Run preview". Add a
+primitive when two or more views need a pattern; until then use a clearly named local class and
+report the gap. Never style `button`, `input`, `select`, `table`, `th` or `td` by element or
+id in a view.
+
+## Tables, lists and filters
+
+- Tables: `.data-table` on a `<table>` inside a wrapper that scrolls sideways. Sticky headers are
+  opaque (`--color-editor`).
+- Sort: a `summary` in its `th`, labelled `Sort <Column>`, with an arrow on the sorted column.
+- Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row.
+- Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
+- Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
+  The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
+- Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`.
+- Filters: base fields at 220px (full width at 719px or less), or a `.segmented` group.
+
+## Feedback
+
+- Banners: a ghost Dismiss on errors; inline actions are link buttons. Loading and empty states use
+  `.empty-state` (`data-inline` inside a page or drawer). Error with no data: a title, a hint and a
+  secondary Retry that calls the refresh action.
+- Keep existing live regions. Do not announce one change twice. Colour is never the only signal.
+
+## Canvas
+
+- Ground: `--color-canvas` on `.trace-viewer`. Schematic is inverted in dark only
+  (`invert(1) hue-rotate(180deg)`), selected by `[data-resolved-theme='dark']` on `.trace-viewer`.
+- PCB SVG in light: `adaptSvgForLightGround()` swaps exactly three KiCad defaults in `fill:` and
+  `stroke:` declarations:
+
+  | KiCad default | Layer | Light value |
+  |---|---|---|
+  | `#F2EDA1` | F.Silkscreen | `#6B6300` |
+  | `#E8B2A7` | B.Silkscreen | `#8A4B3C` |
+  | `#D0D2CD` | Edge.Cuts | `#4A4C47` |
+
+  Copper, mask, paste, black, white, text and custom palettes pass through unchanged. Only when the
+  output differs does the source label read "KiCad render · colours adapted for light mode".
+- Overlay marks: a reduced-opacity `--overlay-mark` ring; full opacity and thicker when selected.
+
+## Scrollbars
+
+The rule set lives in `styles/base.css`. WebKit width and height come from `--scrollbar-size`
+(10px). The track and corner are transparent. The thumb uses `--scrollbar-thumb` with a 2px
+transparent border and a fully rounded end; hover and active use the stronger tokens.
+
+- The Firefox properties sit in `@supports not selector(::-webkit-scrollbar)`. Chrome 121 and later
+  ignore the WebKit rules once `scrollbar-color` is set, so the guard keeps the two sets apart.
+- `.scroll-quiet` hides a bar and keeps the scroll. Canvas surfaces never show a bar.
+- `scrollbar-gutter: stable` goes on `.page` and on list or table scrollers that refresh on a timer.
+- No other stylesheet sets `scrollbar-width`, `scrollbar-color` or `::-webkit-scrollbar`.
+
+## Cascade layers
+
+`tokens.css` starts with `@layer base, primitives;`. `base.css` is in `base`, `primitives.css` in
+`primitives`. Token declarations and every view stylesheet are unlayered, so an unlayered rule beats
+any layered one. A leftover legacy rule in a view silently overrides a primitive. View stylesheets
+hold layout only; delete a leftover control rule rather than out-specify it.
+
+## Responsive
+
+- 1023px and below: drawers and Inspect become overlays with a border and `--shadow-overlay`.
+- 719px and below: `.page` padding 16px; filters full width; "Run preview" stays in view.
+- Coarse pointers: controls reach 44px through tokens; fields use 16px text.
+
+## Accessibility
+
+- Focus: `:focus-visible` is a 2px `--color-focus` outline, inset 2px so a scroller never clips it.
+- Contrast: text, status words and focus meet WCAG AA (4.5:1 text, 3:1 non-text). This is why the
+  dark focus ring is `#3794ff` and light success and error are darker.
+- Known gaps: the close and add buttons still sit inside `role="tablist"` (deferred, because the
+  move changes behaviour tied to the sticky phone add button); the smoke test does not emulate a
+  touch pointer.
+
+## Themes
+
+One theme, VS Code "Modern", with two modes, dark and light. Never call the modes separate themes.
+
+- The control is "Appearance: Auto / Dark / Light" in the app menu; Auto follows the OS.
+- `light-dark()` in `tokens.css` selects the mode. `data-theme="light"` or `"dark"` on `<html>`
+  forces one; no attribute means Auto.
+- The preference is `localStorage['trace-theme']`; `index.html` applies it before first paint.
+- To add a token: put it in `tokens.css` as `light-dark(light, dark)`, list it in the table, and use
+  `var()`.
+
+## Deliberate deviations from Ragtime Modern
+
+- Light hover is `#ececec` and light active is `#e4e4e4`. Modern's `#f3f3f3` disappears on the
+  `#f8f8f8` panel.
+- Muted text equals secondary, because Modern's muted fails AA on hover surfaces.
+
+## Checklist
+
+Mark each item Pass, Fail or N/A. Cite `path:line` for each failure.
+
+- Colours come from tokens (approved exceptions only). No view styles a control through an
+  element or id selector, and no legacy variable or leftover control rule remains.
+- Each unique boundary has a stable `id` or semantic `data-*` hook; no index-based hook.
+- One `h2.page-title` per view; pane titles are `h2`s; Droid Sans weights 400 or 700 only.
+- Status uses a badge or banner with a word; loading, empty and error states are explicit.
+- Tables use `.data-table` with opaque sticky headers; menus keep the existing dismissal path.
+- Canvas uses `--color-canvas`; Schematic inverts in dark only; PCB recolour is labelled.
+- No scrollbar property outside `base.css`; focus is a visible 2px ring; AA in both modes.
+- The page never scrolls sideways at 390px; touch targets reach 44px.
+- Wording says "light mode" or "dark mode", never "theme", for the two modes.
+- Checked in dark and light, and with Auto through the Appearance control.

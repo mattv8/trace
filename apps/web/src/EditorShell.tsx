@@ -5,7 +5,7 @@ export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Lab'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
-type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Library' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close'
+type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close'
 
 export function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
@@ -18,7 +18,6 @@ export function Icon({ name }: { name: IconName }) {
     BOM: 'M4 3h12v14H4z M7 7h6M7 10h6M7 13h6',
     Checks: 'M3 10l4 4L17 4 M11 14h6',
     Lab: 'M7 2h6 M8 2v6l-5 8c-.5 1 0 2 1 2h12c1 0 1.5-1 1-2l-5-8V2 M6 13h8',
-    Library: 'M3 3h4v14H3z M8 3h4v14H8z M13 4l3-1 2 13-3 1z',
     Objects: 'M3 4h14v4H3z M3 10h14v6H3z M6 6h.1M6 13h.1',
     View: 'M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z M10 7a3 3 0 100 6 3 3 0 000-6z',
     Review: 'M4 3h12v14H4z M7 8l2 2 4-4 M7 13h6',
@@ -32,6 +31,10 @@ export function Icon({ name }: { name: IconName }) {
 
 export function orderedTabs(openTabs: string[]) {
   return [...fixedTabs.slice(0, 2), ...openTabs.filter(item => ['Components', 'Nets', 'BOM'].includes(item)), ...fixedTabs.slice(2), ...openTabs.filter(item => !['Components', 'Nets', 'BOM'].includes(item))]
+}
+
+export function jobBadgeTone(status: string) {
+  return status === 'succeeded' || status === 'complete' ? 'pass' : status === 'failed' ? 'fail' : status === 'partial' ? 'warning' : 'neutral'
 }
 
 interface ViewTabsProps {
@@ -90,7 +93,7 @@ export function ViewTabs(props: ViewTabsProps) {
   }
   return (
     <nav id="view-tabs" aria-label="Project views">
-      <div className="tab-group" role="tablist" aria-label="Project views">
+      <div className="tab-group scroll-quiet" role="tablist" aria-label="Project views">
         {tabs.map(item => (
           <span className="tab-item" key={item}>
             <button id={`tab-${item}`} role="tab" aria-selected={props.tab === item}
@@ -98,65 +101,65 @@ export function ViewTabs(props: ViewTabsProps) {
               title={tabLabel(item)} onClick={() => props.onActivate(item)}
               onKeyDown={event => onTabKey(event, item)}>
               <Icon name={item as IconName} /> <span>{tabLabel(item)}</span>
-              {item === 'Checks' && props.worst && <span className={`count severity ${props.worst}`} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
+              {item === 'Checks' && props.worst && <span className="badge" data-status={props.worst === 'error' ? 'fail' : props.worst === 'warning' ? 'warning' : 'info'} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
             </button>
-            {props.openTabs.includes(item) && <button className="close-tab" aria-label={`Close ${item} view`} onClick={() => props.onClose(item)}><Icon name="Close" /></button>}
+            {props.openTabs.includes(item) && <button className="icon-btn" aria-label={`Close ${item} view`} onClick={() => props.onClose(item)}><Icon name="Close" /></button>}
           </span>
         ))}
         <span className="menu-wrap">
-          <button ref={triggerRef} id="add-view-trigger" aria-label="Add view" aria-expanded={props.addOpen}
+          <button ref={triggerRef} id="add-view-trigger" className="icon-btn" aria-label="Add view" aria-expanded={props.addOpen}
             disabled={props.openTabs.length === extraTabs.length}
             title={props.openTabs.length === extraTabs.length ? 'All views open' : 'Add view'}
             onClick={() => props.onAddOpen(!props.addOpen)}><Icon name="Plus" /></button>
-          {props.addOpen && <div ref={menuRef} id="add-view-menu" style={{ left: menuPosition.left, top: menuPosition.top, right: 'auto' }}>{extraTabs.filter(item => !props.openTabs.includes(item)).map(item => (
-            <button key={item} onClick={() => { props.onActivate(item); props.onAddOpen(false) }}>{item}</button>
+          {props.addOpen && <div ref={menuRef} id="add-view-menu" className="menu" style={{ left: menuPosition.left, top: menuPosition.top, right: 'auto' }}>{extraTabs.filter(item => !props.openTabs.includes(item)).map(item => (
+            <button className="menu-item" key={item} onClick={() => { props.onActivate(item); props.onAddOpen(false) }}>{item}</button>
           ))}</div>}
         </span>
       </div>
-      <button id="inspector-toggle" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} disabled={props.tab === 'Lab'} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
+      <button id="inspector-toggle" className="icon-btn" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} disabled={props.tab === 'Lab'} title={props.tab === 'Lab' ? 'Inspector is not available in Lab' : undefined} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
     </nav>
   )
 }
 
-export function ToolRail({ objectsOpen, viewOpen, onObjects, onView, onLibrary, onReview }: {
-  objectsOpen: boolean; viewOpen: boolean; onObjects: () => void; onView: () => void; onLibrary: () => void; onReview: () => void
+export function ToolRail({ objectsOpen, viewOpen, onObjects, onView, onBom, onReview }: {
+  objectsOpen: boolean; viewOpen: boolean; onObjects: () => void; onView: () => void; onBom: () => void; onReview: () => void
 }) {
   return <div id="tool-rail" role="toolbar" aria-label="Canvas tools">
-    <button id="library-trigger" aria-label="Library" title="Library" onClick={onLibrary}><Icon name="Library" /></button>
-    <button id="objects-trigger" aria-label="Objects" title="Objects" aria-expanded={objectsOpen} aria-controls="objects-panel" onClick={onObjects}><Icon name="Objects" /></button>
-    <button id="view-trigger" aria-label="View" title="View" aria-expanded={viewOpen} aria-controls="view-panel" onClick={onView}><Icon name="View" /></button>
-    <button id="review-trigger" aria-label="Review" title="Review" onClick={onReview}><Icon name="Review" /></button>
+    <button id="bom-trigger" className="icon-btn" data-size="lg" aria-label="BOM" title="BOM" onClick={onBom}><Icon name="BOM" /></button>
+    <button id="objects-trigger" className="icon-btn" data-size="lg" aria-label="Objects" title="Objects" aria-expanded={objectsOpen} aria-controls="objects-panel" onClick={onObjects}><Icon name="Objects" /></button>
+    <button id="view-trigger" className="icon-btn" data-size="lg" aria-label="View" title="View" aria-expanded={viewOpen} aria-controls="view-panel" onClick={onView}><Icon name="View" /></button>
+    <button id="review-trigger" className="icon-btn" data-size="lg" aria-label="Review" title="Review" onClick={onReview}><Icon name="Review" /></button>
   </div>
 }
 
 type NetPins = Map<string, { ref: string; pin: string }[]>
 
-export function Drawers({ objectsOpen, viewOpen, components, filtered, selected, search, nets, onSearch, onSelect, onNet, onViewPanel }: {
+export function Drawers({ objectsOpen, viewOpen, components, filtered, selected, selectedNet, search, nets, onSearch, onSelect, onNet, onViewPanel, onCloseObjects, onCloseView }: {
   objectsOpen: boolean; viewOpen: boolean; components: Component[]; filtered: Component[]; selected: string
-  search: string; nets: NetPins; onSearch: (search: string) => void; onSelect: (ref: string) => void
-  onNet: (net: string) => void; onViewPanel: (node: HTMLElement | null) => void
+  selectedNet: string; search: string; nets: NetPins; onSearch: (search: string) => void; onSelect: (ref: string) => void
+  onNet: (net: string) => void; onViewPanel: (node: HTMLElement | null) => void; onCloseObjects: () => void; onCloseView: () => void
 }) {
   if (!objectsOpen && !viewOpen) return null
   return <div id="drawers">
     {objectsOpen && <section id="objects-panel">
-      <h2>Objects <span>{components.length}</span></h2>
+      <div className="pane-header"><h2>Objects <span>{components.length}</span></h2><button className="icon-btn" aria-label="Close Objects" onClick={onCloseObjects}><Icon name="Close" /></button></div>
       <label className="search">
         <span className="sr-only">Search components</span>
         <input placeholder="Search components…" value={search} onChange={event => onSearch(event.target.value)} />
       </label>
       <div id="component-list">
         {filtered.map(item => <button key={item.ref} data-component-ref={item.ref}
-          className={`component-row ${selected === item.ref ? 'selected' : ''}`} onClick={() => onSelect(item.ref)}>
+          className={`list-row component-row ${selected === item.ref ? 'selected' : ''}`} onClick={() => onSelect(item.ref)}>
           <strong>{item.ref}</strong><span>{item.value}</span><small>{item.footprint}</small>
         </button>)}
         {!filtered.length && <p className="muted list-empty">No matching components.</p>}
       </div>
-      <h2>Nets</h2>
-      <div className="net-list">{[...nets].map(([net, pins]) =>
-        <button key={net} onClick={() => onNet(net)}>{net} <span>{pins.length}</span></button>
+      <div className="pane-header"><h2>Nets</h2></div>
+      <div id="net-list">{[...nets].map(([net, pins]) =>
+        <button className="list-row" key={net} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span className="mono">{net}</span> <span>{pins.length}</span></button>
       )}</div>
     </section>}
-    {viewOpen && <section id="view-panel" ref={onViewPanel}><h2>View</h2></section>}
+    {viewOpen && <section id="view-panel"><div className="pane-header"><h2>View</h2><button className="icon-btn" aria-label="Close View" onClick={onCloseView}><Icon name="Close" /></button></div><div id="view-options" ref={onViewPanel}><p className="muted">View options appear when a canvas is open.</p></div></section>}
   </div>
 }
 
@@ -166,36 +169,41 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles: () => void
 }) {
   return <aside id="inspector">
-    <div className="inspector-heading"><strong>Inspect</strong><button aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
+    <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
+    <div id="inspector-body">
     {part ? <section id="component-details" aria-label={`Component ${part.ref} details`}>
-      <div className="details-heading"><strong>{part.ref}</strong><button onClick={onClear} aria-label="Clear selection"><Icon name="Close" /></button></div>
+      <div className="details-heading"><h2 className="mono">{part.ref}</h2><button className="icon-btn" onClick={onClear} aria-label="Clear selection"><Icon name="Close" /></button></div>
+      <div className="details-body">
       <p>{part.value}</p>
-      <dl>
+      <dl className="kv">
         <dt>Footprint</dt><dd>{part.footprint}</dd>
         {part.mpn && <><dt>MPN</dt><dd>{part.mpn}</dd></>}
         <dt>Position</dt><dd>{part.x}, {part.y} mm</dd><dt>Rotation</dt><dd>{part.rotation}°</dd>
       </dl>
-      <h2>Pins</h2>
+      <h2 className="section-title">Pins</h2>
       {Object.entries(part.pins ?? {}).map(([pin, net]) => net
-        ? <button className="pin-row" key={pin} aria-label={`Trace net ${net}, pin ${pin}`} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span>{pin}</span><span>{net}</span></button>
-        : <div className="pin-row" key={pin}><span>{pin}</span><span>Not connected</span></div>)}
-    </section> : selected ? <section id="component-details">{selected} is not in this revision. <button onClick={onClear}>Clear</button></section> : null}
+        ? <button className="list-row inspector-row mono" key={pin} aria-label={`Trace net ${net}, pin ${pin}`} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span>{pin}</span><span>{net}</span></button>
+        : <div className="list-row inspector-row" key={pin}><span>{pin}</span><span>Not connected</span></div>)}
+      </div>
+    </section> : selected ? <section id="component-details"><div className="details-heading"><h2 className="mono">{selected}</h2><button className="icon-btn" onClick={onClear} aria-label="Clear selection"><Icon name="Close" /></button></div><div className="details-body">Not in this revision.</div></section> : null}
+    {selectedNet && <section id="net-details">
+      <div className="details-heading"><h2>Net <span className="mono">{selectedNet}</span> · {nets.get(selectedNet)?.length ?? 0} pins</h2><button className="icon-btn" aria-label="Clear net" onClick={() => onNet('')}><Icon name="Close" /></button></div>
+      <div className="details-body">{(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}</div>
+    </section>}
     {project && <details open={!selected} id="project-details">
-      <summary>Project details</summary>
-      <h2>Project</h2><strong>{project.name}</strong><p className="muted">{project.revision.slice(0, 12)}</p>
-      <dl><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd></dl>
-      <h2>Compare</h2>
+      <summary className="details-heading"><h2>Project details</h2></summary>
+      <div className="details-body">
+      <strong>{project.name}</strong><p className="muted mono">{project.revision.slice(0, 12)}</p>
+      <dl className="kv"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd></dl>
+      <h2 className="section-title">Compare</h2>
       <label><span className="sr-only">Compare</span><select value={comparisonRevision} onChange={event => onCompare(event.target.value)}>
         <option value="">None</option>
         {project.history.filter(item => item !== project.revision).map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
       </select></label>
-      <h2>Latest job</h2><p>{latest ? `${latest.kind}: ${latest.status}` : 'No jobs'}</p>
-      <button className="notice-link" onClick={onFiles}>Open Files</button>
+      <h2 className="section-title">Latest job</h2><p>{latest ? <>{latest.kind}: <span className="badge" data-status={jobBadgeTone(latest.status)}>{latest.status}</span></> : 'No jobs'}</p>
+      <button className="btn" data-variant="link" onClick={onFiles}>Open Files</button>
+      </div>
     </details>}
-    {selectedNet && <section id="net-details">
-      <h2>Net {selectedNet} · {nets.get(selectedNet)?.length ?? 0} pins</h2>
-      <button onClick={() => onNet('')}>Clear net</button>
-      {(nets.get(selectedNet) ?? []).map(entry => <button key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}>{entry.ref}.{entry.pin}</button>)}
-    </section>}
+    </div>
   </aside>
 }

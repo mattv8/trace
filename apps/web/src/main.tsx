@@ -1,9 +1,14 @@
+import './styles/fonts.css'
+import './styles/tokens.css'
+import './styles/base.css'
+import './styles/primitives.css'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
+import { initTheme, setThemePreference, useTheme } from './theme'
 import Viewer from './Viewer'
 import { Checks } from './Checks'
 import { DesignTable } from './DesignTable'
-import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel } from './EditorShell'
+import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, jobBadgeTone, orderedTabs, tabLabel } from './EditorShell'
 import { Lab } from './Lab.tsx'
 import { Package } from './Package.tsx'
 import { historyFiles, jobTag, packageView } from './package'
@@ -34,6 +39,7 @@ function storedViews(): Record<string, ViewState> {
 }
 
 function App() {
+  const { preference } = useTheme()
   const [token, setToken] = useState('')
   const [tokenDraft, setTokenDraft] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
@@ -168,7 +174,7 @@ function App() {
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
-  const activateTab = (item: string) => { setTab(item); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
+  const activateTab = (item: string) => { setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   useEffect(() => { sessionStorage.setItem('trace-project-views', JSON.stringify(views)) }, [views])
   useEffect(() => { if (tab === 'Lab') setLabVisited(true) }, [tab, name])
@@ -226,6 +232,7 @@ function App() {
   const currentRevision = project?.history[0]
   const historicalRevision = !!currentRevision && (!!revision && revision !== currentRevision || !!project && project.revision !== currentRevision)
   const refreshData = () => setRefresh((value) => value + 1)
+  const dismissAuth = () => { setAuthRequired(false); document.getElementById('menu-trigger')?.focus() }
   async function startJob(kind: string) {
     if (!project || (kind === 'preview' && (!currentRevision || historicalRevision || project.revision !== currentRevision))) return
     setBusy(true); setError('')
@@ -254,47 +261,55 @@ function App() {
   return <div id="trace-app">
     <header id="app-bar">
       <div className="menu-wrap">
-        <button id="menu-trigger" aria-label="Open menu" aria-expanded={menuOpen} aria-controls="app-menu" onClick={() => { setMenuOpen(!menuOpen); if (!menuOpen) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#app-menu button')?.focus()) }}><Icon name="Menu" /></button>
-        {menuOpen && <div id="app-menu">
+        <button id="menu-trigger" className="icon-btn" aria-label="Open menu" aria-expanded={menuOpen} aria-controls="app-menu" onClick={() => { setMenuOpen(!menuOpen); if (!menuOpen) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#app-menu button')?.focus()) }}><Icon name="Menu" /></button>
+        {menuOpen && <div id="app-menu" className="menu">
           {project && <label id="mobile-revision">Revision
             <select value={revision || project.revision} onChange={event => { chooseRevision(event.target.value); setMenuOpen(false) }}>
               {project.history.map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
             </select>
           </label>}
-          <button onClick={() => { refreshData(); setMenuOpen(false) }}>Refresh</button>
-          <button disabled={!project || busy || !currentRevision || historicalRevision} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Run preview</button>
-          <button disabled={!project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
-          <button onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Generate manufacturing files…</button>
-          <button onClick={() => { setAuthRequired(true); setMenuOpen(false) }}>Connection token…</button>
-          <button onClick={() => { setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>
+          <button className="menu-item" onClick={() => { refreshData(); setMenuOpen(false) }}>Refresh</button>
+          <button className="menu-item" disabled={!project || busy || !currentRevision || historicalRevision} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Run preview</button>
+          <button className="menu-item" disabled={!project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
+          <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Generate manufacturing files…</button>
+          <div className="menu-separator" />
+          <button className="menu-item" onClick={() => { setAuthRequired(true); setMenuOpen(false) }}>Connection token…</button>
+          <button className="menu-item" onClick={() => { setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>
+          <div className="menu-separator" />
+          <div className="menu-label">Appearance</div>
+          <div id="theme-switch" className="segmented" role="group" aria-label="Appearance">
+            <button aria-pressed={preference === 'system'} onClick={() => setThemePreference('system')}>Auto</button>
+            <button aria-pressed={preference === 'dark'} onClick={() => setThemePreference('dark')}>Dark</button>
+            <button aria-pressed={preference === 'light'} onClick={() => setThemePreference('light')}>Light</button>
+          </div>
         </div>}
       </div>
-      <h1 className="brand"><strong>Trace</strong><span className="sr-only">{name} {tabLabel(tab)}</span></h1><span className="separator" />
-      <label className="compact-label"><span className="sr-only">Project</span><select value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{projects.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
-      {project && <label className="revision-label">Revision <select value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}
-      <div className="top-actions"><span className="connection-status"><i className={error ? 'status-dot error' : 'status-dot'} />{loading ? 'Loading' : error ? 'Connection issue' : project ? 'Connected' : 'No project'} {latest ? `· ${latest.kind}: ${latest.status}` : ''}</span><button className="primary" disabled={!project || busy || !currentRevision || historicalRevision} title={historicalRevision ? 'Return to the latest revision to run a preview' : undefined} onClick={() => void startJob('preview')}>{busy ? 'Starting…' : 'Run preview'}</button></div>
+      <div className="brand"><strong>Trace</strong><span className="sr-only">{name} {tabLabel(tab)}</span></div><span className="separator" />
+      <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{projects.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
+      {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}
+      <div className="top-actions"><span className="connection-status"><i className={error ? 'status-dot error' : 'status-dot'} /><span className="connection-text">{loading ? 'Loading' : error ? 'Connection issue' : project ? 'Connected' : 'No project'}</span></span>{latest && <span className="badge latest-badge" data-status={jobBadgeTone(latest.status)}>{latest.kind}: {latest.status}</span>}<button className="btn" data-variant="primary" disabled={!project || busy || !currentRevision || historicalRevision} title={historicalRevision ? 'Return to the latest revision to run a preview' : undefined} onClick={() => void startJob('preview')}>{busy ? 'Starting…' : 'Run preview'}</button></div>
     </header>
     <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length}
       addOpen={addOpen} inspectorOpen={inspectorOpen} onActivate={activateTab}
       onClose={item => { setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
       onInspector={() => setInspectorOpen(!inspectorOpen)} />
-    {error && <div id="error-banner" role="alert"><span>{error}</span><button onClick={() => setError('')}>Dismiss</button></div>}
-    {authRequired && <form id="auth-form" onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button type="submit">Connect</button></form>}
+    {error && <div id="error-banner" className="banner" data-tone="error" role="alert"><span>{error}</span><button className="btn" data-variant="ghost" onClick={() => setError('')}>Dismiss</button></div>}
+    {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace">
       <section id="main-view" data-canvas={isCanvas} aria-label={`${tab} view`}>
         {isCanvas && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
           onObjects={() => { setObjectsOpen(!objectsOpen); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}
-          onView={() => { setViewOpen(!viewOpen); if (!viewOpen) requestAnimationFrame(() => document.querySelector<HTMLElement>('#view-panel select, #view-panel input, #view-panel button')?.focus()) }}
-          onLibrary={() => activateTab('BOM')} onReview={() => activateTab('Checks')} />}
+          onView={() => { setViewOpen(!viewOpen); if (!viewOpen) requestAnimationFrame(() => document.querySelector<HTMLElement>('#view-options select, #view-options input, #view-options button')?.focus()) }}
+          onBom={() => activateTab('BOM')} onReview={() => activateTab('Checks')} />}
         {isCanvas && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
-          filtered={filtered} selected={selected} search={search} nets={nets} onSearch={setSearch}
-          onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} />}
-        {loading && !project ? <div className="empty">Loading project…</div> : !project ? <div className="empty">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
-          {stale && <div className="notice">Latest job is from another revision.{!historicalRevision && ' Run a preview to update artifacts.'}</div>}
-          {historicalRevision && <div className="notice">Viewing an older revision. <button className="notice-link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
-          {(preview?.status === 'partial' || preview?.status === 'failed' || latestPreview?.status === 'partial' || latestPreview?.status === 'failed') && <div className="notice" role="status">Preview {latestPreview?.status === 'partial' || latestPreview?.status === 'failed' ? latestPreview.status : preview?.status}; artifacts may have issues. {tab !== 'Checks' && <button className="notice-link" onClick={() => activateTab('Checks')}>View checks</button>}</div>}
-          {comparison && <div id="comparison-summary">Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed {([...added, ...removed, ...changed].length > 0) && <span> · {[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
+          filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
+          onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
+        {loading && !project ? <div className="empty-state">Loading project…</div> : !project ? error ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
+          {stale && <div className="banner" data-tone="warning">Latest job is from another revision.{!historicalRevision && ' Run a preview to update artifacts.'}</div>}
+          {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
+          {(preview?.status === 'partial' || preview?.status === 'failed' || latestPreview?.status === 'partial' || latestPreview?.status === 'failed') && <div className="banner" data-tone="warning" role="status">Preview {latestPreview?.status === 'partial' || latestPreview?.status === 'failed' ? latestPreview.status : preview?.status}; artifacts may have issues. {tab !== 'Checks' && <button className="btn" data-variant="link" onClick={() => activateTab('Checks')}>View checks</button>}</div>}
+          {comparison && <div id="comparison-summary" className="banner" data-tone="info">Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed {([...added, ...removed, ...changed].length > 0) && <span> · {[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
           {isCanvas && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={name} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
@@ -306,30 +321,31 @@ function App() {
             busy={busy}
             running={project.jobs.some(job => job.kind === 'checks' && job.revision === project.revision && (job.status === 'queued' || job.status === 'running'))}
             onRun={() => void startJob('checks')}
-            onPackage={() => setTab('Files')}
+            onPackage={() => activateTab('Files')}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
           />}
-          {tab === 'Files' && <section id="files-panel">
+          {tab === 'Files' && <section id="files-panel" className="page"><div className="page-body">
             {pkg && <Package project={project} view={pkg} requestedRevision={revision || project.revision} busy={busy} onRun={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
-            <div className="section-heading"><div><h2>Job history</h2><p>Generated artifacts by job.</p></div></div>
-            {project.jobs.length === 0 && <div className="empty-inline">No jobs yet. Run a preview to generate files.</div>}
+            <h2 className="section-title">Job history</h2><p className="muted">Generated artifacts by job.</p>
+            {project.jobs.length === 0 && <div className="empty-state" data-inline>No jobs yet. Run a preview to generate files.</div>}
             {project.jobs.map((job) => <JobHistory key={job.id} job={job} tag={pkg ? jobTag(job, pkg) : undefined} onDownload={(file) => void download(job.id, file)} />)}
-          </section>}
+          </div></section>}
           {labVisited && <div id="lab-view" hidden={tab !== 'Lab'}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} /></div>}
         </>}
       </section>
       {inspectorOpen && tab !== 'Lab' && <Inspector project={project} part={part} selected={selected}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision} latest={latest}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
-        onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={() => setTab('Files')} />}
-      {!inspectorOpen && isCanvas && project && <button id="inspector-peek" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <span>{project.name} · {project.design.width} × {project.design.height} mm · {project.design.layers} layers</span></button>}
+        onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={() => activateTab('Files')} />}
+      {!inspectorOpen && isCanvas && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <span>{project.name} · {project.design.width} × {project.design.height} mm · {project.design.layers} layers</span></button>}
     </main>
   </div>
 }
 
 function JobHistory({ job, tag, onDownload }: { job: Job; tag?: string; onDownload: (file: string) => void }) {
   const files = historyFiles(job)
-  return <div className="job" data-job-id={job.id} data-job-kind={job.kind}><div className="job-heading"><strong>{job.kind}</strong>{tag && <span className="muted job-tag">{tag}</span>}<span>{job.status}</span><span className="muted">{job.revision.slice(0, 12)} · {job.id}</span></div>{files.length ? files.map((file) => <button className="file-row" key={file} onClick={() => onDownload(file)}><span>{file}</span><span>Download ↓</span></button>) : <p className="muted">No files available.</p>}</div>
+  return <div className="history-record" data-job-id={job.id} data-job-kind={job.kind}><div className="history-heading"><strong>{job.kind}</strong><span className="badge" data-status={jobBadgeTone(job.status)}>{job.status}</span>{tag && <span className="muted">{tag}</span>}<span className="mono muted">{job.revision.slice(0, 12)}</span><span className="mono muted">{job.id}</span></div>{files.length ? files.map((file) => <button className="list-row" key={file} data-file-name={file} aria-label={`Download ${file}`} onClick={() => onDownload(file)}><span className="mono">{file}</span><span className="download-label">Download</span></button>) : <p className="muted">No files available.</p>}</div>
 }
 
+initTheme()
 createRoot(document.getElementById('root')!).render(<App />)

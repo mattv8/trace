@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Component } from './types'
 import { buildDesignRows, columns, filterAndSortRows, type DesignTableKind, type Sort } from './designRows'
 import './DesignTable.css'
@@ -100,6 +100,8 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
   const [openMenu, setOpenMenu] = useState<OpenMenu | null>(null)
   const openColumn = openMenu?.kind === kind ? openMenu.column : null
   const sectionRef = useRef<HTMLElement>(null)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [menuPosition, setMenuPosition] = useState({ left: 8, top: 8 })
 
   useEffect(() => {
     writeStoredStates(stored.projectName, stored.states)
@@ -108,6 +110,30 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
   useEffect(() => {
     setOpenMenu(null)
   }, [kind])
+
+  useLayoutEffect(() => {
+    if (openColumn === null) return
+    const updatePosition = () => {
+      const details = sectionRef.current?.querySelector<HTMLDetailsElement>('details.design-table-sort[open]')
+      const summary = details?.querySelector('summary')
+      const menu = details?.querySelector<HTMLElement>('.design-table-sort-menu')
+      if (!summary || !menu) return
+      const rect = summary.getBoundingClientRect()
+      const next = {
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8)),
+        top: Math.max(8, Math.min(rect.bottom, window.innerHeight - menu.offsetHeight - 8)),
+      }
+      setMenuPosition(current => current.left === next.left && current.top === next.top ? current : next)
+    }
+    updatePosition()
+    const scroller = scrollRef.current
+    window.addEventListener('resize', updatePosition)
+    scroller?.addEventListener('scroll', updatePosition)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      scroller?.removeEventListener('scroll', updatePosition)
+    }
+  }, [openColumn, kind])
 
   useEffect(() => {
     if (openColumn === null) return
@@ -145,27 +171,27 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
 
   return (
     <section ref={sectionRef} className="design-table" data-design-table={kind.toLowerCase()} aria-label={`${kind} table`}>
-      <div className="design-table-toolbar" data-design-table-toolbar>
-        <h2>{kind}</h2>
+      <div className="toolbar design-table-toolbar" data-design-table-toolbar>
+        <h2 className="page-title">{kind}</h2>
         <label>
-          <span className="design-table-visually-hidden">Filter {kind}</span>
+          <span className="sr-only">Filter {kind}</span>
           <input type="search" placeholder={`Filter ${kind.toLowerCase()}…`} value={state.filter} onChange={event => updateState({ filter: event.target.value.slice(0, maxFilterLength) })} />
         </label>
-        <span className="design-table-count">{rows.length} {rows.length === 1 ? 'row' : 'rows'}</span>
+        <span className="design-table-count muted">{rows.length} {rows.length === 1 ? 'row' : 'rows'}</span>
       </div>
-      <div className="design-table-scroll" data-design-table-scroll tabIndex={0} aria-label={`${kind} table scroll area`}>
-        <table>
+      <div ref={scrollRef} className="design-table-scroll" data-design-table-scroll tabIndex={0} aria-label={`${kind} table scroll area`}>
+        <table className="data-table">
           <thead><tr>{columns[kind].map((column, index) => (
             <th key={column} scope="col" aria-sort={state.sort?.column === index ? (state.sort.direction === 'asc' ? 'ascending' : 'descending') : 'none'}>
               <details className="design-table-sort" open={openColumn === index}>
                 <summary aria-label={`Sort ${column}`} onClick={event => {
                   event.preventDefault()
                   toggleMenu(index)
-                }}>{column}<span aria-hidden="true"> ▾</span></summary>
-                <div className="design-table-sort-menu">
-                  <button type="button" onClick={() => chooseSort({ column: index, direction: 'asc' })}>Ascending</button>
-                  <button type="button" onClick={() => chooseSort({ column: index, direction: 'desc' })}>Descending</button>
-                  <button type="button" onClick={() => chooseSort(null)}>Clear sort</button>
+                }}>{column}<span className={state.sort?.column === index ? 'design-table-sorted' : 'muted'} aria-hidden="true"> {state.sort?.column === index ? (state.sort.direction === 'asc' ? '↑' : '↓') : '▾'}</span></summary>
+                <div className="menu design-table-sort-menu" data-sort-menu style={menuPosition}>
+                  <button className="menu-item" type="button" onClick={() => chooseSort({ column: index, direction: 'asc' })}>Ascending</button>
+                  <button className="menu-item" type="button" onClick={() => chooseSort({ column: index, direction: 'desc' })}>Descending</button>
+                  <button className="menu-item" type="button" onClick={() => chooseSort(null)}>Clear sort</button>
                 </div>
               </details>
             </th>
@@ -175,15 +201,15 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
               {row.cells.map((cell, index) => {
                 const refsCell = (kind === 'Components' && index === 0) || (kind === 'Nets' && index === 2) || (kind === 'BOM' && index === 4)
                 return <td key={index}>
-                  {refsCell ? row.refs.map((ref, refIndex) => <span key={`${ref.ref}-${ref.label}`}>{refIndex > 0 && ', '}<button className="design-table-link" type="button" onClick={() => onSelect(ref.ref)}>{ref.label}</button></span>)
-                    : kind === 'Nets' && index === 0 && row.net ? <button className="design-table-link" type="button" onClick={() => onNet(row.net!)}>{cell}</button>
+                  {refsCell ? row.refs.map((ref, refIndex) => <span key={`${ref.ref}-${ref.label}`}>{refIndex > 0 && ', '}<button className="btn mono" data-variant="link" type="button" onClick={() => onSelect(ref.ref)}>{ref.label}</button></span>)
+                    : kind === 'Nets' && index === 0 && row.net ? <button className="btn mono" data-variant="link" type="button" onClick={() => onNet(row.net!)}>{cell}</button>
                       : cell}
                 </td>
               })}
             </tr>)}
           </tbody>
         </table>
-        {rows.length === 0 && <p className="design-table-empty">{state.filter ? 'No matching rows.' : `No ${kind.toLowerCase()} in this revision.`}</p>}
+        {rows.length === 0 && <p className="empty-state" data-inline>{state.filter ? 'No matching rows.' : `No ${kind.toLowerCase()} in this revision.`}</p>}
       </div>
     </section>
   )

@@ -32,42 +32,42 @@ export function Checks({ groups, notes, submission, busy, running, onRun, onPack
   const occurrences = visible.reduce((total, group) => total + group.count, 0)
 
   return <section id="checks-panel" aria-labelledby="checks-title">
-    <header id="checks-heading">
+    <header id="checks-heading" className="page-header">
       <div>
-        <h2 id="checks-title">Checks</h2>
-        {submission && <p id="checks-package-status">{submission} <button className="notice-link" onClick={onPackage}>View package</button></p>}
+        <h2 id="checks-title" className="page-title">Checks</h2>
+        {submission && <p id="checks-package-status" className="page-subtitle">{submission} <button className="btn" data-variant="link" onClick={onPackage}>View package</button></p>}
       </div>
-      <button className="run-checks" disabled={busy || running} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
+      <button className="btn" data-variant="secondary" disabled={busy || running} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
     </header>
-    {groups.length > 0 && <div id="checks-toolbar">
-      <div id="checks-filters" role="group" aria-label="Filter by severity">
+    {groups.length > 0 && <div id="checks-toolbar" className="toolbar">
+      <div id="checks-filters" className="segmented scroll-quiet" role="group" aria-label="Filter by severity">
         {filters.map(([value, label]) => (value === 'all' || severity === value || groups.some(({ finding }) => finding.severity === value)) &&
           <button key={value} aria-pressed={severity === value} onClick={() => setSeverity(value)}>
             {label} <span>{totals[value]}</span>
           </button>)}
       </div>
       <input type="search" aria-label="Search findings" placeholder="Search findings…" value={query} onChange={event => setQuery(event.target.value)} />
-      <span id="checks-count" role="status">{visible.length === groups.length ? visible.length : `${visible.length} of ${groups.length}`} unique · {occurrences} {occurrences === 1 ? 'report' : 'reports'}</span>
+      <span id="checks-count" className="muted num" role="status">{visible.length === groups.length ? visible.length : `${visible.length} of ${groups.length}`} unique · {occurrences} {occurrences === 1 ? 'report' : 'reports'}</span>
     </div>}
     <div id="checks-scroll" ref={scroll} tabIndex={0} role="region" aria-label="Check results">
       {!!notes?.length && <details id="design-notes">
-        <summary>Design notes · {notes.length}</summary>
+        <summary>Design notes <span className="badge" data-status="neutral">{notes.length}</span></summary>
         <ul>{notes.map((note, index) => <li key={`${index}:${note}`}>{note}</li>)}</ul>
       </details>}
-      {visible.length > 0 ? <table id="finding-table">
+      {visible.length > 0 ? <table id="finding-table" className="data-table">
         <caption className="sr-only">Design and job findings for this revision. Identical findings share a row.</caption>
         <thead><tr>{['Severity', 'Rule', 'Message', 'Reports'].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
         <tbody id="finding-list">
           {visible.map(({ finding: { code, severity, message, ref }, count }) =>
             <tr className="finding" data-finding-code={code} data-severity={severity} key={JSON.stringify([severity, code, message, ref])}>
-              <td><span className={`severity ${severity}`}>{severity}</span></td>
-              <td>{code}</td>
-              <td>{message}{ref && <button onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}</td>
-              <td>{count > 1 && `×${count}`}</td>
+              <td><span className="badge" data-status={severity === 'error' ? 'fail' : severity}>{severity[0].toUpperCase() + severity.slice(1)}</span></td>
+              <td className="mono">{code}</td>
+              <td>{message}{ref && <button className="btn mono" data-variant="link" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}</td>
+              <td className="num">{count > 1 && `×${count}`}</td>
             </tr>)}
         </tbody>
-      </table> : groups.length ? <p className="checks-empty">No findings match these filters. <button className="notice-link" onClick={() => { setSeverity('all'); setQuery('') }}>Clear filters</button></p>
-        : <p className="checks-empty">{running ? 'Checking this revision…' : 'No findings to show. Run checks to validate this revision.'}</p>}
+      </table> : groups.length ? <p className="empty-state" data-inline>No findings match these filters. <button className="btn" data-variant="link" onClick={() => { setSeverity('all'); setQuery('') }}>Clear filters</button></p>
+        : <p className="empty-state" data-inline>{running ? 'Checking this revision…' : 'No findings to show. Run checks to validate this revision.'}</p>}
     </div>
   </section>
 }

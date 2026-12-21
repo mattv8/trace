@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
 import type { LabReport } from './lab'
 import { groupTraces, initialTraceNames, nearestIndex, tracePoints } from './labScope'
 import './LabScope.css'
 
-const COLORS = ['#52cbb8', '#e6bc70', '#9fc3e8', '#d9dcdb']
+const TRACE_COLORS = ['var(--scope-1)', 'var(--scope-2)', 'var(--scope-3)', 'var(--scope-4)']
 const LEFT = 64
 const RIGHT = 40
 const LANE_HEIGHT = 160
@@ -70,27 +70,27 @@ export function LabScope({ report }: { report: LabReport }) {
 
   function traceStyle(name: string) {
     const index = validTraces.findIndex(trace => trace.name === name)
-    return { color: COLORS[index % COLORS.length], dash: index >= COLORS.length ? `${4 + Math.floor(index / COLORS.length) * 2} 4` : undefined }
+    return { color: TRACE_COLORS[index % TRACE_COLORS.length], dash: index >= TRACE_COLORS.length ? `${4 + Math.floor(index / TRACE_COLORS.length) * 2} 4` : undefined }
   }
 
   return <>
     <section id="lab-scope" ref={scope} aria-label="Waveform scope">
-      <h2>Scope</h2>
-      <p className="lab-scope-muted">{visible.length} of {validTraces.length} traces · {pinned ? 'Cursor pinned · click to release' : 'Click to pin the cursor'} · ← → to step</p>
-      {omitted.map((item, index) => <p className="lab-scope-muted" key={`${item.name}-${index}`}>Omitted {item.name}: {item.reason}.</p>)}
-      {!validAxis ? <p className="lab-scope-muted">{x.length ? 'Invalid waveform axis.' : 'No waveform for this run.'}</p> : <>
-        <div id="lab-legend" aria-label="Trace visibility">
+      <h2 className="section-title">Scope</h2>
+      <div className="toolbar muted"><span>{visible.length} of {validTraces.length} traces</span><span>{pinned ? 'Cursor pinned' : 'Click to pin the cursor'}</span>{pinned && <span>click to release</span>}<span>← → to step</span></div>
+      {omitted.map((item, index) => <p className="muted" key={`${item.name}-${index}`}>Omitted {item.name}: {item.reason}.</p>)}
+      {!validAxis ? <p className="empty-state" data-inline>{x.length ? 'Invalid waveform axis.' : 'No waveform for this run.'}</p> : <>
+        <div id="lab-legend" className="toolbar" aria-label="Trace visibility">
           {validTraces.map(trace => {
             const style = traceStyle(trace.name)
             const selected = visible.includes(trace.name)
-            return <button key={trace.name} type="button" aria-pressed={selected}
+            return <button className="btn lab-legend-button" data-variant="secondary" key={trace.name} type="button" aria-pressed={selected}
               onClick={() => setVisible(selected ? visible.filter(name => name !== trace.name) : [...visible, trace.name])}>
-              <svg aria-hidden="true" width="22" height="10"><line x1="0" x2="22" y1="5" y2="5" stroke={style.color} strokeWidth="2" strokeDasharray={style.dash} /></svg>
+              <svg aria-hidden="true" width="22" height="10"><line x1="0" x2="22" y1="5" y2="5" style={{ stroke: style.color }} strokeWidth="2" strokeDasharray={style.dash} /></svg>
               {trace.name}
             </button>
           })}
         </div>
-        {visibleGroups.length === 0 ? <p className="lab-scope-muted">All traces hidden.</p> : <>
+        {visibleGroups.length === 0 ? <p className="empty-state" data-inline>All traces hidden.</p> : <>
           <svg id="lab-waveforms" className="lab-scope-chart" viewBox={`0 0 ${width} ${chartHeight}`}
             role="group" tabIndex={0}
             aria-label={`Scope, ${visible.length} traces, cursor at ${format(x[safeCursor])} ${axis}`}
@@ -110,7 +110,7 @@ export function LabScope({ report }: { report: LabReport }) {
                   {group.traces.map(trace => {
                     const style = traceStyle(trace.name)
                     return <polyline key={trace.name} data-lab-trace={trace.name} points={tracePoints(x, trace.values, [xMin, xMax], [min, max])}
-                      fill="none" stroke={style.color} strokeWidth="2" strokeDasharray={style.dash} vectorEffect="non-scaling-stroke" />
+                      fill="none" style={{ stroke: style.color }} strokeWidth="2" strokeDasharray={style.dash} vectorEffect="non-scaling-stroke" />
                   })}
                 </svg>
               </g>
@@ -124,20 +124,20 @@ export function LabScope({ report }: { report: LabReport }) {
           </svg>
           <div id="lab-readout">
             <h3>Cursor readout</h3>
-            <table id="lab-cursor-values"><tbody>
-              <tr><th scope="row">Position</th><td>{format(x[safeCursor])} {axis}</td></tr>
+            <dl id="lab-cursor-values" className="kv">
+              <dt>Position</dt><dd className="num">{format(x[safeCursor])} {axis}</dd>
               {validTraces.filter(trace => visible.includes(trace.name)).map(trace =>
-                <tr key={trace.name}><th scope="row">{trace.name}</th><td>{format(trace.values[safeCursor])} {trace.unit}</td></tr>)}
-            </tbody></table>
+                <Fragment key={trace.name}><dt>{trace.name}</dt><dd className="num">{format(trace.values[safeCursor])} {trace.unit}</dd></Fragment>)}
+            </dl>
           </div>
         </>}
       </>}
     </section>
     <section id="lab-events" aria-label="Events">
-      <h2>Events</h2>
-      {events.length === 0 ? <p className="lab-scope-muted">No events.</p> : <ul id="lab-event-list">
+      <h2 className="section-title">Events</h2>
+      {events.length === 0 ? <p className="empty-state" data-inline>No events.</p> : <ul id="lab-event-list">
         {events.map((event, index) => <li key={index} data-event-time={event.time_ms}>
-          <button type="button" disabled={!validAxis || axis !== 'ms' || !Number.isFinite(event.time_ms)}
+          <button className="list-row" type="button" disabled={!validAxis || axis !== 'ms' || !Number.isFinite(event.time_ms)}
             onClick={() => {
               setCursor(nearestIndex(x, event.time_ms))
               setPinned(true)

@@ -1,31 +1,27 @@
-.trace-viewer { position: relative; display: flex; flex-direction: column; min-height: 400px; height: 100%; background: #0b0c0c; color: #d3dddd; }
-.viewer-options { display: flex; flex-direction: column; gap: 12px; font-size: 12px; }
-.viewer-source { color: #9aa3a1; }
-.viewer-options label { display: flex; align-items: center; gap: 6px; }
-#view-panel input[type="checkbox"] { width: auto; accent-color: var(--accent); }
-.trace-viewer button, .trace-viewer select { color: #d3dddd; background: #202927; border: 1px solid #344440; border-radius: 4px; padding: 5px 9px; cursor: pointer; }
-.trace-viewer button:hover, .trace-viewer button[aria-pressed="true"] { border-color: #53c9b4; color: #78e1cd; }
-.viewer-actions { position: absolute; bottom: 12px; left: 12px; z-index: 1; display: flex; align-items: center; gap: 4px; padding: 4px; border-radius: 5px; background: #202423; font-size: 12px; }
-.viewer-actions span { padding: 0 5px; color: #b4c0bd; }
-.viewer-canvas { position: relative; flex: 1; min-height: 320px; overflow: hidden; touch-action: none; cursor: grab; }
+.trace-viewer { position: relative; display: flex; flex-direction: column; min-height: 0; height: 100%; background: var(--color-canvas); color: var(--color-text); }
+.viewer-options { display: flex; flex-direction: column; gap: var(--space-3); font-size: var(--text-sm); }
+.viewer-source { color: var(--color-text-secondary); }
+.viewer-options label { display: flex; align-items: center; gap: var(--space-2); }
+.viewer-actions { position: absolute; bottom: var(--space-3); left: var(--space-3); z-index: 1; display: flex; align-items: center; gap: var(--space-1); height: var(--h-zoombar); max-width: calc(100% - 72px); padding: var(--space-1); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); box-shadow: var(--shadow-overlay); font-size: var(--text-sm); }
+.viewer-actions span { padding: 0 var(--space-1); color: var(--color-text-secondary); }
+.viewer-canvas { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; cursor: grab; }
 .viewer-canvas:active { cursor: grabbing; }
 .viewer-content { position: absolute; inset: 5%; display: flex; align-items: center; justify-content: center; transform-origin: center; }
 .viewer-content img, .viewer-content svg, .viewer-model { width: 100%; height: 100%; object-fit: contain; }
-[data-viewer="schematic"] .viewer-content img { filter: invert(1) hue-rotate(180deg); }
+[data-resolved-theme='dark'] [data-viewer-canvas='schematic'] .viewer-content img { filter: invert(1) hue-rotate(180deg); }
 .viewer-model canvas { display: block; }
-.viewer-board { fill: #1c302b; stroke: #66867c; stroke-width: 0.15; }
-.viewer-net { stroke: #558c80; stroke-width: 0.14; opacity: .8; }
+.viewer-board { fill: var(--color-panel); stroke: var(--color-border-strong); stroke-width: 0.15; }
+.viewer-net { stroke: var(--color-text-muted); stroke-width: 0.14; opacity: .8; }
 .viewer-component { cursor: pointer; outline: none; }
 .viewer-component.dimmed { opacity: .4; }
-.viewer-component circle { fill: #293d38; stroke: #83afa4; stroke-width: .18; }
-.viewer-component.selected circle, .viewer-component:focus circle { fill: #45bda6; stroke: #b6fff0; stroke-width: .3; }
-.viewer-overlay circle { fill: #45bda6; fill-opacity: .2; stroke: #83afa4; stroke-width: .18; }
-.viewer-overlay.selected circle, .viewer-overlay:focus circle { fill-opacity: .65; }
-.viewer-component text { fill: #e0efeb; text-anchor: middle; font-size: 1.3px; paint-order: stroke; stroke: #111414; stroke-width: .25px; }
-.viewer-canvas-source { position: absolute; top: 10px; right: 16px; color: #9aa3a1; font-size: 12px; pointer-events: none; }
-.viewer-notice { position: absolute; bottom: 56px; left: 12px; right: 12px; margin: 0; color: #a7bab5; font-size: 12px; pointer-events: none; }
+.viewer-component circle { fill: var(--color-widget); stroke: var(--color-text-secondary); stroke-width: .18; }
+.viewer-component.selected circle, .viewer-component:focus circle { fill: color-mix(in srgb, var(--color-accent) 55%, transparent); stroke: var(--overlay-mark); stroke-width: .3; }
+.viewer-overlay circle { fill: var(--color-accent-soft); stroke: var(--overlay-mark); stroke-opacity: .6; stroke-width: .18; }
+.viewer-overlay.selected circle, .viewer-overlay:focus circle { fill: color-mix(in srgb, var(--color-accent) 55%, transparent); stroke: var(--overlay-mark); stroke-opacity: 1; stroke-width: .3; }
+.viewer-component text { fill: var(--color-text); text-anchor: middle; font-size: 1.3px; paint-order: stroke; stroke: var(--color-canvas); stroke-width: .25px; }
+.viewer-loading { position: absolute; inset: 0; pointer-events: none; }
+.viewer-canvas-source { position: absolute; top: 10px; right: var(--space-4); color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
+.viewer-notice { position: absolute; bottom: calc(var(--h-zoombar) + var(--space-3) * 2); left: var(--space-3); right: var(--space-3); margin: 0; color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
 @media (max-width: 719px) {
-  .trace-viewer { flex: 1; height: auto; min-height: 0; }
-  .viewer-canvas { min-height: 0; }
-  .viewer-actions button { min-width: 40px; min-height: 40px; }
+  .trace-viewer { flex: 1; height: auto; }
 }

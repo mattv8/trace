@@ -1,0 +1,55 @@
+@layer base, primitives;
+
+:root {
+  color-scheme: light dark;
+  --color-chrome: light-dark(#f8f8f8, #181818);
+  --color-panel: light-dark(#f8f8f8, #181818);
+  --color-editor: light-dark(#ffffff, #1f1f1f);
+  --color-widget: light-dark(#ffffff, #202020);
+  --color-canvas: light-dark(#ffffff, #111111);
+  --color-hover: light-dark(#ececec, #2a2d2e);
+  --color-active: light-dark(#e4e4e4, #313131);
+  --color-input-bg: light-dark(#ffffff, #181818);
+  --color-border: light-dark(#e5e5e5, #2b2b2b);
+  --color-border-strong: light-dark(#cecece, #3c3c3c);
+  --color-text: light-dark(#3b3b3b, #cccccc);
+  --color-text-strong: light-dark(#1f1f1f, #ffffff);
+  --color-text-secondary: light-dark(#616161, #9d9d9d);
+  --color-text-muted: light-dark(#616161, #9d9d9d);
+  --color-accent: light-dark(#005fb8, #0078d4);
+  --color-accent-hover: light-dark(#0258a8, #026ec1);
+  --color-accent-soft: light-dark(rgba(0, 95, 184, 0.14), rgba(0, 120, 212, 0.24));
+  --color-on-accent: #ffffff;
+  --color-link: light-dark(#005fb8, #4fc1ff);
+  --color-focus: light-dark(#005fb8, #3794ff);
+  --color-success: light-dark(#1e6b24, #89d185);
+  --color-warning: light-dark(#7a5200, #f2cc60);
+  --color-error: light-dark(#a8270d, #f48771);
+  --color-info: light-dark(#005fb8, #4fc1ff);
+  --overlay-mark: light-dark(#1f1f1f, #ffffff);
+  --scope-1: light-dark(#005fb8, #4fc1ff);
+  --scope-2: light-dark(#7a5200, #f2cc60);
+  --scope-3: light-dark(#af00db, #c586c0);
+  --scope-4: light-dark(#2e7d32, #89d185);
+  --scope-lane: var(--color-panel);
+  --scrollbar-size: 10px;
+  --scrollbar-thumb: color-mix(in srgb, var(--color-text-secondary) 70%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--color-text-secondary) 90%, transparent);
+  --shadow-overlay: 0 12px 28px light-dark(rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.32));
+  --radius-control: 4px;
+  --radius-pane: 8px;
+  --h-titlebar: 35px;
+  --h-toolbar: 32px;
+  --h-control: 28px;
+  --h-touch: 44px;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px; --space-6: 32px;
+  --font-ui: 'Droid Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: 'Fira Code', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-xs: 11px; --text-sm: 12px; --text-base: 13px; --text-lg: 16px;
+  --z-rail: 5; --z-drawer: 4; --z-overlay: 6; --z-menu: 15;
+  --w-rail: 40px; --w-drawer: 274px; --w-inspector: 275px;
+  --h-zoombar: 36px;   /* zoom bar: control height + 2 x 4px padding */
+}
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }
+@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --w-rail: 48px; } }
