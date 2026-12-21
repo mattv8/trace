@@ -32,8 +32,9 @@ OUTPUT_FILES = {
     ("B_Paste", "gbp"), ("Edge_Cuts", "gm1"),
     *((f"In{i}_Cu", f"g{i}") for i in range(1, 31)),
 )} | {f"pcb-{layer}.svg" for layer in (
-    "F_Cu", "B_Cu", "F_Silkscreen", "B_Silkscreen", *(f"In{i}_Cu" for i in range(1, 31)),
-)}
+    "F_Cu", "B_Cu", "F_Silkscreen", "B_Silkscreen", "F_Mask", "B_Mask", "F_Paste", "B_Paste",
+    "F_Courtyard", "B_Courtyard", "F_Fab", "B_Fab", "Edge_Cuts", *(f"In{i}_Cu" for i in range(1, 31)),
+)} | {f"pcb-{layer}-nofill.svg" for layer in ("F_Cu", "B_Cu", *(f"In{i}_Cu" for i in range(1, 31)))}
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 PENDING_LIMIT = 8
 REQUIRED_STEPS = {"checks", "simulation", "pcbway_rules", "review_package", "submission_package"}

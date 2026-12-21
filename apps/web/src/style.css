@@ -46,6 +46,7 @@
 .list-empty { padding: 0 var(--space-3); }
 #net-list { overflow: auto; flex: 2; min-height: 0; }
 #view-panel { flex: none; max-height: 50%; border-top: 1px solid var(--color-border); }
+#view-panel:only-child { flex: 1; max-height: none; border-top: 0; }
 #view-options { min-height: 0; overflow: auto; padding: var(--space-3); }
 #view-options > p:not(:only-child) { display: none; }
 
@@ -91,7 +92,7 @@
   #inspector-toggle span, #inspector-peek span { display: none; }
   #inspector-peek { max-width: 44px; }
   #inspector { top: auto; width: 100%; max-height: 55%; border-radius: var(--radius-pane) var(--radius-pane) 0 0; }
-  #drawers { width: min(var(--w-drawer), calc(100vw - 80px)); }
+  #drawers { left: var(--w-rail); right: 0; top: auto; width: auto; height: 55%; max-height: 55%; border-top: 1px solid var(--color-border); border-right: 0; }
   #auth-form label { align-items: stretch; flex-direction: column; }
 }
 @media (pointer: coarse) {

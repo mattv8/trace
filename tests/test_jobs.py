@@ -211,9 +211,14 @@ def test_layer_files_are_served_and_generation_findings_passed(tmp_path, monkeyp
         assert revision == store.revision
         assert generation_findings == [finding]
         (out / "pcb-In1_Cu.svg").write_text("layer")
+        (out / "pcb-In30_Cu-nofill.svg").write_text("no fill")
+        (out / "pcb-In31_Cu-nofill.svg").write_text("unlisted")
         return {"status": "partial", "findings": generation_findings}
 
     monkeypatch.setattr("tracecad.jobs.run_job", worker)
     job = jobs.submit("project", store.revision, "manufacturing")
     assert jobs.run_once()
     assert jobs.file("project", job["id"], "pcb-In1_Cu.svg").read_text() == "layer"
+    assert jobs.file("project", job["id"], "pcb-In30_Cu-nofill.svg").read_text() == "no fill"
+    with pytest.raises(ValueError):
+        jobs.file("project", job["id"], "pcb-In31_Cu-nofill.svg")

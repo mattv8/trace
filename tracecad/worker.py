@@ -353,6 +353,41 @@ class _Job:
             raise ValueError("invalid sheets list")
         visit(report)
 
+    def _preview_layers(self, board: str, layers: list[str], directory: str, suffix: str = "") -> None:
+        args = ["pcb", "export", "svg", "--mode-multi", "--exclude-drawing-sheet",
+                "--page-size-mode", "2", "--layers", ",".join(layers), board]
+        files = {path.name: path for path in self.export_dir(args, directory, ".svg")}
+        if not files:
+            return  # export_dir already reported the failure
+        for layer in layers:
+            name = layer.replace(".", "_")
+            source = files.get(f"board-{name}.svg")
+            target = f"pcb-{name}{suffix}.svg"
+            if source is None or not 0 < source.stat().st_size <= MAX_FILE_BYTES:
+                self.findings.append(_finding("error", "missing_output", f"{target} was not produced"))
+                self.failed = True
+            else:
+                shutil.copyfile(source, self.artifacts / target)
+
+    def _preview_without_fills(self, copper: list[str]) -> None:
+        root = sexpdata.loads((self.work / "board.kicad_pcb").read_text())
+        filled_layers = set()
+        for zone in root:
+            if not isinstance(zone, list) or not zone or str(zone[0]) != "zone":
+                continue
+            for part in zone:
+                if isinstance(part, list) and part and str(part[0]) == "filled_polygon":
+                    filled_layers.update(str(item[1]) for item in part
+                                         if isinstance(item, list) and len(item) > 1 and str(item[0]) == "layer")
+            zone[:] = [part for part in zone
+                       if not (isinstance(part, list) and part and str(part[0]) == "filled_polygon")]
+        layers = [layer for layer in copper if layer in filled_layers]
+        if layers:
+            directory = self.work / "no-fill-board"
+            directory.mkdir()
+            (directory / "board.kicad_pcb").write_text(sexpdata.dumps(root))
+            self._preview_layers("no-fill-board/board.kicad_pcb", layers, "no-fill-svg", "-nofill")
+
     def preview(self, layers: int) -> None:
         files = self.export_dir(["sch", "export", "svg", "--exclude-drawing-sheet", "--no-background-color", "board.kicad_sch"], "schematic-svg", ".svg")
         if len(files) == 1:
@@ -375,9 +410,12 @@ class _Job:
         elif files:
             self.findings.append(_finding("error", "multiple_sheets", "Schematic preview requires a single sheet"))
             self.failed = True
-        self.export(["pcb", "export", "svg", "--layers", "F.Cu,F.Paste,F.Mask,F.Silkscreen,Edge.Cuts", "--page-size-mode", "2", "--mode-single", "board.kicad_pcb"], "pcb.svg")
-        for layer in ["F.Cu", "B.Cu", *(f"In{i}.Cu" for i in range(1, layers - 1)), "F.Silkscreen", "B.Silkscreen"]:
-            self.export(["pcb", "export", "svg", "--layers", f"{layer},Edge.Cuts", "--page-size-mode", "2", "--mode-single", "board.kicad_pcb"], f"pcb-{layer.replace('.', '_')}.svg")
+        self.export(["pcb", "export", "svg", "--layers", "F.Cu,F.Paste,F.Mask,F.Silkscreen,Edge.Cuts", "--exclude-drawing-sheet", "--page-size-mode", "2", "--mode-single", "board.kicad_pcb"], "pcb.svg")
+        copper = ["F.Cu", *(f"In{i}.Cu" for i in range(1, layers - 1)), "B.Cu"]
+        other = [f"{side}.{layer}" for layer in ("Mask", "Paste", "Silkscreen", "Courtyard", "Fab")
+                 for side in ("F", "B")]
+        self._preview_layers("board.kicad_pcb", [*copper, *other, "Edge.Cuts"], "pcb-svg")
+        self._preview_without_fills(copper)
         self.export(["pcb", "render", "--side", "top", "--width", "1024", "--height", "1024", "board.kicad_pcb"], "top.png")
         self.export(["pcb", "export", "glb", "board.kicad_pcb"], "board.glb")
 

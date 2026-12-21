@@ -16,12 +16,15 @@
 .viewer-component.dimmed { opacity: .4; }
 .viewer-component circle { fill: var(--color-widget); stroke: var(--color-text-secondary); stroke-width: .18; }
 .viewer-component.selected circle, .viewer-component:focus circle { fill: color-mix(in srgb, var(--color-accent) 55%, transparent); stroke: var(--overlay-mark); stroke-width: .3; }
-.viewer-overlay circle { fill: var(--color-accent-soft); stroke: var(--overlay-mark); stroke-opacity: .6; stroke-width: .18; }
-.viewer-overlay.selected circle, .viewer-overlay:focus circle { fill: color-mix(in srgb, var(--color-accent) 55%, transparent); stroke: var(--overlay-mark); stroke-opacity: 1; stroke-width: .3; }
 .viewer-component text { fill: var(--color-text); text-anchor: middle; font-size: 1.3px; paint-order: stroke; stroke: var(--color-canvas); stroke-width: .25px; }
 .viewer-loading { position: absolute; inset: 0; pointer-events: none; }
-.viewer-canvas-source { position: absolute; top: 10px; right: var(--space-4); color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
+.viewer-canvas-source { position: absolute; top: var(--space-2); right: var(--space-3); padding: 0 var(--space-1); border-radius: var(--radius-control); background: color-mix(in srgb, var(--color-canvas) 85%, transparent); color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
 .viewer-notice { position: absolute; bottom: calc(var(--h-zoombar) + var(--space-3) * 2); left: var(--space-3); right: var(--space-3); margin: 0; color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
+.trace-viewer #layout-hint { position: absolute; margin-bottom: var(--space-3); transform: translateX(-50%); z-index: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--space-2); width: max-content; padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); box-shadow: var(--shadow-overlay); font-size: var(--text-sm); }
+.trace-viewer #layout-hint kbd { color: var(--color-text-secondary); }
 @media (max-width: 719px) {
   .trace-viewer { flex: 1; height: auto; }
+  .viewer-actions .viewer-zoom-percent { display: none; }
+  .trace-viewer #layout-hint .meta-row > :not(:first-child) { display: none; }
 }
+@media (pointer: coarse) { .trace-viewer #layout-hint kbd { display: none; } }

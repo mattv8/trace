@@ -30,15 +30,16 @@ vendor's assets or branding.
 - Ids: `#app-bar`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#error-banner`, `#render-status`, `#render-status-banner`,
-  `#update-renders`, and the `#package-*` ids.
+  `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
+  `#flip-board`, `#measure-distance`, and the `#package-*` ids.
 - Data hooks: `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
-  `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, and others
-  the smoke test names.
+  `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
+  (each layer row), `[data-layer-group]` (each group), and others the smoke test names.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
 - Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
-  `trace-theme`.
+  `trace-layout-view:<project>`, `trace-theme`.
 
 Enforced by `tests/browser_smoke.py` (both colour schemes) and the vitest suites in `apps/web/src`.
 Each new boundary gets a stable `id`, or a semantic `data-*` hook if the id is not unique. Never
@@ -76,8 +77,10 @@ Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(
 `--h-zoombar: calc(var(--h-touch) + 8px)`, `--w-rail: 48px`.
 
 Hex, `rgb()` and named colours belong only in `tokens.css`. Approved exceptions: the three.js light
-colours in `Viewer.tsx`, the colour arithmetic in `kicadColors.ts`, and the two `theme-color` metas
-in `index.html`. Elsewhere use tokens, `color-mix()` of tokens, `transparent` or `currentColor`.
+colours in `Viewer.tsx`, the colour arithmetic in `kicadColors.ts`, the two `theme-color` metas
+in `index.html`, and the Layout layer swatches. A swatch takes the colour read from the KiCad render,
+passed as an inline `--layer-color` property, with the light-mode swaps applied. Elsewhere use tokens,
+`color-mix()` of tokens, `transparent` or `currentColor`.
 The legacy variables `--surface`, `--panel`, `--ink`, `--muted`, `--accent` and `--canvas` are gone.
 No fallback values inside `var()`.
 
@@ -124,8 +127,17 @@ No fallback values inside `var()`.
   and the "Update renders" button. The button is primary only when renders are missing, out of date
   or failed. There is no permanent connection indicator; the only connection notice is "Can't reach
   server". At 719px and below the notice moves to `#render-status-banner` under the tabs.
+- Layout shortcuts: `B` flips, `M` measures, `,` and `.` step through visible layers, Page Up and Page
+  Down focus F.Cu and B.Cu outside the panels, `=` and `-` zoom.
 - Peek (`#inspector-peek`): widget button, bottom right, icon-only at 719px or less.
-- Zoom bar: `#zoom-controls`, bottom left, `max-width: calc(100% - 72px)`.
+- Zoom bar: `#zoom-controls`, bottom left, `max-width: calc(100% - 72px)`. The first button is Fit.
+  On Layout the order is Fit, zoom out, zoom in, percent, Bottom, Measure.
+- Layout hint: `#layout-hint` is bottom centre. It exists only while a layer is focused or a
+  measurement is running.
+- Escape closes the topmost thing only, in this order: open menus, measuring, layer focus, the panel
+  holding focus, net, selection, then drawers.
+- View drawer: presets (All, Copper, Top, Bottom), then the grouped layer list `#layer-list`, then
+  `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom, Documentation.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
   `main.tsx`; do not add a second dismissal path in a view. Appearance is the last group of the app
   menu, and the menu stays open when the mode changes.
@@ -182,6 +194,13 @@ id in a view.
   output differs does the source label read "KiCad render", a divider, then
   "colours adapted for light mode".
 - Overlay marks: a reduced-opacity `--overlay-mark` ring; full opacity and thicker when selected.
+- Layout stacks one image per visible KiCad layer (`[data-layer-image]`), bottom to top from the
+  viewed side. Focus dims every other layer to 0.2 and keeps the focused layer and Edge.Cuts at 1.
+  A selected net dims all layers to 0.18 and draws that net's tracks, vias and pads from
+  `board.kicad_pcb` over them (`[data-net-highlight]`).
+- Part marks on Layout are outlines without a fill, and are invisible at rest.
+- Bottom mirrors the board but not its text.
+- Measure points and the distance read-out use `[data-measure]` and `#measure-distance`.
 
 ## Scrollbars
 
@@ -205,8 +224,11 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 ## Responsive
 
 - 1023px and below: drawers and Inspect become overlays with a border and `--shadow-overlay`.
+- 719px and below: drawers become a bottom sheet, at most 55% high, above the zoom bar, so the board
+  stays visible. Both drawer panels scroll inside it.
 - 719px and below: `.page` padding 16px; filters full width; "Update renders" stays in view.
-- Coarse pointers: controls reach 44px through tokens; fields use 16px text.
+- Coarse pointers: controls reach 44px through tokens; fields use 16px text. Layer rows
+  (`[data-layer]`) are 44px.
 
 ## Accessibility
 
