@@ -1,0 +1,210 @@
+"""Same-origin HTTP interface to the project store."""
+
+import hmac
+import json
+import os
+import re
+import tempfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from . import lab
+
+if TYPE_CHECKING:
+    from tracecad.store import Store
+
+MAX_BODY_BYTES = 65536
+MAX_SNAPSHOT_BYTES = 1024 * 1024
+SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+JOB_ID = re.compile(r"^[0-9a-f]{32}$")
+MEDIA_TYPES = {
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".glb": "model/gltf-binary",
+    ".json": "application/json",
+    ".pdf": "application/pdf",
+    ".zip": "application/zip",
+}
+
+
+def create_app(store: "Store", token: str | None) -> FastAPI:
+    from tracecad.hosted_mcp import create_hosted_mcp
+    from tracecad.jobs import Jobs
+
+    jobs = Jobs(store)
+    mcp, mcp_app = create_hosted_mcp(store)
+
+    @asynccontextmanager
+    async def lifespan(app):
+        async with mcp.session_manager.run():
+            yield
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    allowed_hosts = {"localhost", "127.0.0.1", "::1"}
+    configured_host = os.environ.get("TRACE_HOST")
+    if configured_host:
+        allowed_hosts.add(configured_host.strip("[]").lower())
+
+    @app.middleware("http")
+    async def protect(request: Request, call_next):
+        host = request.headers.get("host", "")
+        try:
+            parsed = urlsplit(f"//{host}")
+            valid_host = (
+                parsed.hostname in allowed_hosts
+                and parsed.username is None
+                and parsed.password is None
+                and parsed.path == ""
+                and parsed.query == ""
+                and parsed.fragment == ""
+                and (parsed.port is None or 0 < parsed.port <= 65535)
+            )
+        except ValueError:
+            valid_host = False
+        if not valid_host:
+            return JSONResponse({"detail": "Invalid host"}, status_code=400)
+
+        is_mcp = request.url.path == "/mcp" or request.url.path.startswith("/mcp/")
+        if is_mcp or request.method not in {"GET", "HEAD", "OPTIONS"}:
+            origin = request.headers.get("origin")
+            public_url = os.environ.get("TRACE_PUBLIC_URL")
+            expected = public_url.rstrip("/") if public_url and parsed.hostname == configured_host else f"{request.url.scheme}://{host}"
+            if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
+                return JSONResponse({"detail": "Cross-origin request denied"}, status_code=403)
+
+        is_api = request.url.path == "/api" or request.url.path.startswith("/api/")
+        public_health = request.url.path == "/api/health/ready" and request.method in {"GET", "HEAD"}
+        protected = (is_api and not public_health) or is_mcp
+        if protected and (token is not None or is_mcp):
+            authorization = request.headers.get("authorization", "")
+            supplied = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
+            if not token or not hmac.compare_digest(supplied.encode(), token.encode()):
+                return JSONResponse(
+                    {"detail": "Unauthorized"}, status_code=401, headers={"WWW-Authenticate": "Bearer"}
+                )
+        return await call_next(request)
+
+    @app.exception_handler(FileNotFoundError)
+    async def not_found(request: Request, exc: FileNotFoundError):
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+
+    @app.exception_handler(ValueError)
+    async def invalid_request(request: Request, exc: ValueError):
+        return JSONResponse({"detail": "Invalid request"}, status_code=400)
+
+    @app.exception_handler(RuntimeError)
+    async def conflict(request: Request, exc: RuntimeError):
+        return JSONResponse({"detail": "Request could not be completed"}, status_code=409)
+
+    @app.get("/api/health/ready")
+    def health():
+        try:
+            store.list()
+            if hasattr(store, "root"):
+                with tempfile.TemporaryFile(dir=store.root) as probe:
+                    probe.write(b"ready")
+                    probe.flush()
+        except (OSError, ValueError):
+            return JSONResponse({"status": "not ready"}, status_code=503, headers={"Cache-Control": "no-store"})
+        return JSONResponse(
+            {"status": "ready", "release": os.getenv("TRACE_RELEASE", "")},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/projects")
+    def projects():
+        return store.list()
+
+    @app.post("/api/snapshots")
+    async def snapshot(request: Request):
+        if not token:
+            raise HTTPException(status_code=404, detail="Not found")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_SNAPSHOT_BYTES:
+                raise HTTPException(status_code=413, detail="Request too large")
+            body.extend(chunk)
+        try:
+            data = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="Invalid request") from None
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"design", "expected"}
+            or not isinstance(data["design"], dict)
+            or (data["expected"] is not None and not isinstance(data["expected"], str))
+        ):
+            raise HTTPException(status_code=400, detail="Invalid request")
+        return await run_in_threadpool(store.save, data["design"], data["expected"])
+
+    @app.get("/api/projects/{name}")
+    def project(name: str):
+        return store.inspect(name)
+
+    @app.get("/api/projects/{name}/revisions/{revision}")
+    def revision(name: str, revision: str):
+        return store.inspect(name, revision)
+
+    @app.get("/api/projects/{name}/lab")
+    def lab_profile(name: str, revision: str | None = None):
+        return lab.inspect_lab(store, name, revision)
+
+    @app.post("/api/projects/{name}/lab")
+    async def lab_run(name: str, request: Request):
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Request too large")
+            body.extend(chunk)
+        inputs = lab.Run.model_validate_json(body)
+        return await run_in_threadpool(lab.run_lab, store, name, inputs)
+
+    @app.post("/api/projects/{name}/jobs")
+    async def submit_job(name: str, request: Request):
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Request too large")
+            body.extend(chunk)
+        try:
+            data = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            raise HTTPException(status_code=400, detail="Invalid request") from None
+        if (
+            not isinstance(data, dict)
+            or set(data) != {"revision", "kind"}
+            or not isinstance(data["revision"], str)
+            or not 1 <= len(data["revision"]) <= 128
+            or data["kind"] not in ("preview", "checks", "manufacturing")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid request")
+        return await run_in_threadpool(jobs.submit, name, data["revision"], data["kind"])
+
+    @app.get("/api/projects/{name}/jobs/{job_id}/files/{filename}")
+    def artifact(name: str, job_id: str, filename: str):
+        if not JOB_ID.fullmatch(job_id) or not SAFE_NAME.fullmatch(filename) or ".." in filename:
+            raise HTTPException(status_code=404, detail="Not found")
+        path = jobs.file(name, job_id, filename)
+        return FileResponse(
+            path,
+            media_type=MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream"),
+            filename=filename,
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    app.router.routes.extend(mcp_app.routes)
+    dist = Path(__file__).resolve().parent.parent / "apps" / "web" / "dist"
+    if dist.is_dir():
+        app.mount("/", StaticFiles(directory=dist, html=True), name="web")
+    return app

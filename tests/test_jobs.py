@@ -1,0 +1,150 @@
+import json
+import threading
+
+import pytest
+
+from tracecad.jobs import Jobs
+
+SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
+
+
+class Store:
+    def __init__(self, root):
+        self.root = root
+        self.revision = "a" * 32
+        self.source_dir = root / "revision"
+        self.source_dir.mkdir()
+        for name in SOURCE_FILES:
+            (self.source_dir / name).write_text(name)
+
+    def list(self):
+        return [{"name": "project", "revision": self.revision}]
+
+    def inspect(self, name, revision=None):
+        if name != "project" or (revision is not None and revision != self.revision):
+            raise FileNotFoundError
+        return {"name": name, "revision": self.revision}
+
+    def source(self, name, revision):
+        self.inspect(name, revision)
+        return self.source_dir
+
+    def job_dir(self, name, job_id):
+        self.inspect(name)
+        return self.root / "jobs" / name / job_id
+
+
+def test_queue_runs_and_serves_only_safe_artifacts(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+
+    def worker(source, out, kind):
+        assert source != store.source_dir
+        assert kind == "preview"
+        (out / "schematic.svg").write_text("preview")
+        (out / "secret.txt").write_text("secret")
+        (out / "top.png").symlink_to(out / "secret.txt")
+        return {"status": "ready", "findings": []}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", worker)
+    job = jobs.submit("project", store.revision, "preview")
+    assert job["status"] == "queued"
+    assert jobs.run_once() is True
+    result = jobs.get("project", job["id"])
+    assert result["status"] == "ready"
+    assert set(result["files"]) == set(SOURCE_FILES) | {"schematic.svg"}
+    assert jobs.file("project", job["id"], "schematic.svg").read_text() == "preview"
+    with pytest.raises((ValueError, FileNotFoundError)):
+        jobs.file("project", job["id"], "../secret.txt")
+    assert jobs.run_once() is False
+
+
+def test_pending_limit_validation_and_recovery(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    for _ in range(8):
+        job = jobs.submit("project", store.revision, "checks")
+    with pytest.raises(RuntimeError):
+        jobs.submit("project", store.revision, "checks")
+    with pytest.raises(ValueError):
+        jobs.submit("project", store.revision, "bad")
+    with pytest.raises(ValueError):
+        jobs.get("project", "../bad")
+    with pytest.raises(ValueError):
+        jobs.submit("project", "../bad", "checks")
+    path = store.job_dir("project", job["id"]) / "job.json"
+    data = json.loads(path.read_text())
+    data["status"] = "running"
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {"status": "ready", "findings": []})
+    for _ in range(8):
+        assert jobs.run_once()
+    assert jobs.get("project", job["id"])["status"] == "ready"
+
+
+def test_worker_exception_becomes_failed_job(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "checks")
+
+    def fail(*args):
+        raise RuntimeError("failure")
+
+    monkeypatch.setattr("tracecad.jobs.run_job", fail)
+    assert jobs.run_once()
+    assert jobs.get("project", job["id"])["status"] == "failed"
+
+
+def test_worker_cannot_replace_revision_sources(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "checks")
+
+    def worker(source, out, kind):
+        (out / "design.json").write_text("forged")
+        return {"status": "ready", "findings": []}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", worker)
+    jobs.run_once()
+    assert jobs.file("project", job["id"], "design.json").read_text() == "design.json"
+
+
+def test_running_job_is_not_claimed_twice(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    jobs.submit("project", store.revision, "checks")
+    entered, release = threading.Event(), threading.Event()
+
+    def worker(source, out, kind):
+        entered.set()
+        assert release.wait(5)
+        return {"status": "ready", "findings": []}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", worker)
+    thread = threading.Thread(target=jobs.run_once)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        assert not Jobs(store).run_once()
+    finally:
+        release.set()
+        thread.join(5)
+    assert not thread.is_alive()
+
+
+def test_layer_files_are_served_and_generation_findings_passed(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    original = store.inspect
+    finding = {"severity": "warning", "code": "generation", "message": "assumption"}
+    monkeypatch.setattr(store, "inspect", lambda name, revision=None: {**original(name, revision), "findings": [finding]})
+
+    def worker(source, out, kind, generation_findings):
+        assert generation_findings == [finding]
+        (out / "pcb-In1_Cu.svg").write_text("layer")
+        return {"status": "partial", "findings": generation_findings}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", worker)
+    job = jobs.submit("project", store.revision, "manufacturing")
+    assert jobs.run_once()
+    assert jobs.file("project", job["id"], "pcb-In1_Cu.svg").read_text() == "layer"

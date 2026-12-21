@@ -1,0 +1,200 @@
+"""Persistent, locally locked queue for isolated KiCad jobs."""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .worker import MAX_FILE_BYTES, run_job
+
+KINDS = {"preview", "checks", "manufacturing"}
+SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
+OUTPUT_FILES = {
+    "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg",
+    "top.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
+    "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
+    "board-PTH.drl", "board-NPTH.drl",
+} | {f"board-{layer}.gbr" for layer in (
+    "F_Cu", "B_Cu", "F_Mask", "B_Mask", "F_Silkscreen", "B_Silkscreen",
+    "F_Paste", "B_Paste", "Edge_Cuts", *(f"In{i}_Cu" for i in range(1, 31)),
+)} | {f"board-{layer}.{extension}" for layer, extension in (
+    ("F_Cu", "gtl"), ("B_Cu", "gbl"), ("F_Mask", "gts"), ("B_Mask", "gbs"),
+    ("F_Silkscreen", "gto"), ("B_Silkscreen", "gbo"), ("F_Paste", "gtp"),
+    ("B_Paste", "gbp"), ("Edge_Cuts", "gm1"),
+    *((f"In{i}_Cu", f"g{i}") for i in range(1, 31)),
+)} | {f"pcb-{layer}.svg" for layer in (
+    "F_Cu", "B_Cu", "F_Silkscreen", "B_Silkscreen", *(f"In{i}_Cu" for i in range(1, 31)),
+)}
+JOB_ID = re.compile(r"^[0-9a-f]{32}$")
+PENDING_LIMIT = 8
+
+
+@contextmanager
+def _lock(path: Path, blocking: bool = True):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with path.open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _write_job(path: Path, job: dict) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(job, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _regular_file(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_FILE_BYTES
+
+
+class Jobs:
+    def __init__(self, store):
+        self.store = store
+
+    def _directory(self, name: str, job_id: str) -> Path:
+        if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
+            raise ValueError("invalid job id")
+        return self.store.job_dir(name, job_id)
+
+    def _project_jobs(self, name: str) -> Path:
+        return self._directory(name, "0" * 32).parent
+
+    def _revision(self, name: str, revision: str) -> Path:
+        if not isinstance(revision, str) or not JOB_ID.fullmatch(revision):
+            raise ValueError("invalid revision")
+        if self.store.inspect(name, revision).get("revision") != revision:
+            raise ValueError("revision mismatch")
+        return self.store.source(name, revision)
+
+    def submit(self, name: str, revision: str, kind: str) -> dict:
+        if not isinstance(kind, str) or kind not in KINDS:
+            raise ValueError("invalid job kind")
+        self._revision(name, revision)
+        root = self._project_jobs(name)
+        with _lock(root / ".queue.lock"):
+            pending = sum(job.get("status") in {"queued", "running"} for job in self._jobs(root))
+            if pending >= PENDING_LIMIT:
+                raise RuntimeError("too many pending jobs")
+            job_id = uuid.uuid4().hex
+            directory = self._directory(name, job_id)
+            directory.mkdir(mode=0o700, parents=True)
+            job = {"id": job_id, "revision": revision, "kind": kind,
+                   "status": "queued", "findings": [], "files": [],
+                   "created_at": datetime.now(UTC).isoformat()}
+            _write_job(directory / "job.json", job)
+            return job
+
+    def _jobs(self, root: Path):
+        if not root.exists():
+            return
+        for directory in sorted(root.iterdir()):
+            if not JOB_ID.fullmatch(directory.name) or not directory.is_dir() or directory.is_symlink():
+                continue
+            try:
+                job = json.loads((directory / "job.json").read_text())
+                if isinstance(job, dict) and job.get("id") == directory.name:
+                    yield job
+            except (OSError, ValueError):
+                continue
+
+    def get(self, name: str, job_id: str) -> dict:
+        directory = self._directory(name, job_id)
+        job = json.loads((directory / "job.json").read_text())
+        if not isinstance(job, dict) or job.get("id") != job_id:
+            raise ValueError("invalid job metadata")
+        return job
+
+    def file(self, name: str, job_id: str, filename: str) -> Path:
+        if not isinstance(filename, str) or filename not in OUTPUT_FILES | set(SOURCE_FILES):
+            raise ValueError("invalid filename")
+        job = self.get(name, job_id)
+        if filename not in job.get("files", []):
+            raise FileNotFoundError(filename)
+        path = self._directory(name, job_id) / "files" / filename
+        if not _regular_file(path):
+            raise FileNotFoundError(filename)
+        return path
+
+    def run_once(self) -> bool:
+        for project in self.store.list():
+            name = project["name"]
+            root = self._project_jobs(name)
+            for candidate in self._jobs(root):
+                if candidate.get("status") not in {"queued", "running"}:
+                    continue
+                directory = self._directory(name, candidate["id"])
+                with _lock(directory / ".worker.lock", blocking=False) as acquired:
+                    if not acquired:
+                        continue
+                    job = self.get(name, candidate["id"])
+                    if job.get("status") not in {"queued", "running"}:
+                        continue
+                    self._run(name, directory, job)
+                    return True
+        return False
+
+    def _run(self, name: str, directory: Path, job: dict) -> None:
+        job.update(status="running", findings=[], files=[])
+        _write_job(directory / "job.json", job)
+        try:
+            if job["kind"] not in KINDS:
+                raise ValueError("invalid job kind")
+            source = self._revision(name, job["revision"])
+            with tempfile.TemporaryDirectory(prefix=".work-", dir=directory) as temporary:
+                work = Path(temporary)
+                source_copy, output = work / "source", work / "output"
+                source_copy.mkdir(mode=0o700)
+                output.mkdir(mode=0o700)
+                for filename in SOURCE_FILES:
+                    original = source / filename
+                    if not _regular_file(original):
+                        raise ValueError(f"invalid source file: {filename}")
+                    shutil.copyfile(original, source_copy / filename)
+                self._revision(name, job["revision"])
+                if job["kind"] == "manufacturing":
+                    findings = self.store.inspect(name, job["revision"]).get("findings", [])
+                    result = run_job(source_copy, output, job["kind"], generation_findings=findings)
+                else:
+                    result = run_job(source_copy, output, job["kind"])
+                if result.get("status") not in {"ready", "partial", "failed"} or not isinstance(result.get("findings"), list):
+                    raise ValueError("invalid worker result")
+                files = directory / "files"
+                if files.exists():
+                    shutil.rmtree(files)
+                files.mkdir(mode=0o700)
+                for filename in SOURCE_FILES:
+                    shutil.copyfile(source_copy / filename, files / filename)
+                for path in output.iterdir():
+                    if path.name in OUTPUT_FILES and _regular_file(path):
+                        shutil.copyfile(path, files / path.name)
+                job.update(status=result["status"], findings=result["findings"],
+                           files=sorted(path.name for path in files.iterdir()))
+        except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker
+            job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",
+                                                    "message": str(exc)}], files=[])
+        _write_job(directory / "job.json", job)
+
+    def work(self) -> None:
+        while True:
+            if not self.run_once():
+                time.sleep(1)

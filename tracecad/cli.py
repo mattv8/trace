@@ -1,0 +1,118 @@
+"""Trace workstation and single-host service entry points."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+
+from .jobs import Jobs
+from .store import Store
+
+ROOT = Path(__file__).resolve().parents[1]
+EXAMPLES = ("led-circuit", "garage-controller")
+
+
+def example(name: str) -> dict:
+    if name not in EXAMPLES:
+        raise ValueError("unknown example")
+    bundled = Path(__file__).parent / "examples"
+    directory = (bundled if bundled.is_dir() else ROOT / "examples") / name
+    data = json.loads((directory / "design.json").read_text())
+    if name == "garage-controller":
+        for block in ("power", "usb"):
+            fragment = json.loads((directory / f"{block}.json").read_text())
+            for key in ("components", "notes"):
+                data[key].extend(fragment[key])
+        layout = json.loads((directory / "layout.json").read_text())
+        parts = {part["ref"]: part for part in data["components"]}
+        for ref, part in parts.items():
+            part["x"], part["y"] = layout["positions"][ref]
+            part["rotation"] = layout["rotation"].get(ref, 0)
+        for footprint, refs in layout["packages"].items():
+            for ref in refs:
+                parts[ref]["footprint"] = footprint
+        data["notes"].extend(layout["notes"])
+        data["autoroute"] = True
+    return data
+
+
+def configure_kicad() -> None:
+    contents = Path("/Applications/KiCad/KiCad.app/Contents")
+    cli = Path(os.getenv("KICAD_CLI", contents / "MacOS/kicad-cli"))
+    if cli.is_file():
+        os.environ.setdefault("KICAD_CLI", str(cli.resolve()))
+    for directory in (cli.parent.parent / "SharedSupport", Path("/usr/share/kicad")):
+        if (directory / "footprints").is_dir():
+            os.environ.setdefault("KICAD10_FOOTPRINT_DIR", str(directory / "footprints"))
+            os.environ.setdefault("KICAD10_3DMODEL_DIR", str(directory / "3dmodels"))
+            break
+
+
+def seed(store: Store) -> None:
+    existing = {item["name"] for item in store.list()}
+    for name in EXAMPLES:
+        if name in existing:
+            continue
+        result = store.save(example(name), None)
+        job = Jobs(store).submit(name, result["revision"], "preview")
+        print(name, result["revision"], "preview", job["id"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="tracecad")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("mcp", "demo", "worker"):
+        commands.add_parser(command)
+    serve = commands.add_parser("serve")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8300)
+    load = commands.add_parser("import")
+    load.add_argument("design", type=Path)
+    load.add_argument("--expected", help="Current revision for updating an existing design")
+    bench = commands.add_parser("lab", help="Inspect a circuit or run a revision-bound simulation")
+    bench.add_argument("name")
+    bench.add_argument("--revision", help="Defaults to the current revision")
+    bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
+    args = parser.parse_args()
+    configure_kicad()
+    store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
+    match args.command:
+        case "lab":
+            from .lab import Run, inspect_lab, run_lab
+
+            try:
+                result = inspect_lab(store, args.name, args.revision)
+                if args.settings is not None:
+                    request = Run(revision=result["revision"], settings=json.loads(args.settings))
+                    result = run_lab(store, args.name, request)
+            except (ValueError, RuntimeError, FileNotFoundError) as error:
+                parser.error(str(error))
+            print(json.dumps(result, allow_nan=False))
+        case "demo":
+            seed(store)
+        case "import":
+            result = store.save(json.loads(args.design.read_text()), args.expected)
+            print(result["revision"])
+        case "mcp":
+            from .mcp_server import create_server
+
+            create_server(store).run(transport="stdio")
+        case "worker":
+            Jobs(store).work()
+        case "serve":
+            token = os.getenv("TRACE_TOKEN") or None
+            token_file = os.getenv("TRACE_TOKEN_FILE")
+            if token_file:
+                if token:
+                    parser.error("Set only one of TRACE_TOKEN and TRACE_TOKEN_FILE")
+                try:
+                    token = Path(token_file).read_text().strip() or None
+                except OSError as error:
+                    parser.error(f"Cannot read TRACE_TOKEN_FILE: {error}")
+            if args.host not in {"127.0.0.1", "::1"} and (not token or len(token.strip()) < 32):
+                parser.error("Non-loopback listeners require a TRACE_TOKEN of at least 32 characters")
+            import uvicorn
+
+            from .api import create_app
+
+            uvicorn.run(create_app(store, token), host=args.host, port=args.port, proxy_headers=False)

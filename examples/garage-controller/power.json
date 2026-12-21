@@ -1,0 +1,33 @@
+{
+  "notes": [
+    "INCOMPLETE DRAFT: not safe to fabricate, connect or energize. J1 assumes pin 1 positive and pin 2 ground, 20 V nominal and target 12–30 V DC; actual polarity, supply range, available current and transients are unknown.",
+    "U2 LMR36510ADDAR is specified for 4.2–65 V input and 1 A maximum output; this is not a system current guarantee. Fuse F1, series reverse-protection diode D10, TVS D11 and all passive voltage, current, surge, thermal and interrupt ratings are provisional. Verify source energy and TVS clamping against U2 limits before use.",
+    "D10 is a 100 V 1 A Schottky reverse-blocking candidate, D11 a 33 V standoff TVS candidate, F1 an unselected fuse; exact manufacturer parts, derating and fault coordination are not selected. TVS clamping depends on transient current; a 33 V standoff does not assure safety at unknown surge energy.",
+    "U2 feedback 100k/43.2k and 22uH/three 22uF follow the 3.3 V 400 kHz typical table in TI LMR36510 datasheet https://www.ti.com/lit/ds/symlink/lmr36510.pdf; capacitor DC-bias derating, inductor saturation, loop stability, startup and thermal performance require verification. PG is unused; exposed pad is grounded for heat sinking.",
+    "U3 TPS2116DRLR chooses BUCK_3V3 as priority VIN1 over USB_3V3 VIN2; MODE ties to VIN1 and the 200k/100k PR1 divider nominally selects VIN1 above 3 V, based on 1 V typical reference. Threshold tolerances, supply sequencing, reverse-current blocking and break-before-make brownout need system testing. See https://www.ti.com/lit/ds/symlink/tps2116.pdf.",
+    "USB_3V3 must be supplied by a separately designed regulated 3.3 V USB source, never raw 5 V USB. USB power budget, interaction with other circuits and connection to common GND are assumptions.",
+    "Coordinates are illustrative, not validated placement; footprints are library candidates and require part-specific verification. PCB fit, thermal layout, clearance, connector mounting and routing are not verified. No ERC, power integrity or manufacturing validation claimed."
+  ],
+  "components": [
+    {"ref":"J1","value":"JST GH 2-pin","mpn":"BM02B-GHS-TBT","footprint":"Connector_JST:JST_GH_BM02B-GHS-TBT_1x02-1MP_P1.25mm_Vertical","x":36,"y":27,"rotation":0,"pins":{"1":"ACC_IN","2":"GND"}},
+    {"ref":"F1","value":"Fuse TBD","footprint":"Fuse:Fuse_1206_3216Metric","x":31,"y":27,"rotation":0,"pins":{"1":"ACC_IN","2":"ACC_FUSED"}},
+    {"ref":"D10","value":"SS110 candidate","footprint":"Diode_SMD:D_SMA","x":28,"y":27,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"ACC_FUSED"}},
+    {"ref":"D11","value":"SMAJ33A candidate","footprint":"Diode_SMD:D_SMA","x":25,"y":27,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"GND"}},
+    {"ref":"U2","value":"LMR36510ADDA","mpn":"LMR36510ADDAR","footprint":"Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias","x":19,"y":26,"rotation":0,"pins":{"1":"GND","2":"ACC_PROTECTED","3":"ACC_PROTECTED","4":"BUCK_PG_NC","5":"BUCK_FB","6":"BUCK_VCC","7":"BUCK_BOOT","8":"BUCK_SW","9":"GND"}},
+    {"ref":"U3","value":"TPS2116DRL","mpn":"TPS2116DRLR","footprint":"Package_TO_SOT_SMD:SOT-583-8","x":7,"y":25,"rotation":0,"pins":{"1":"GND","2":"3V3","3":"BUCK_3V3","4":"MUX_PR1","5":"BUCK_3V3","6":"USB_3V3","7":"3V3","8":"MUX_ST_NC"}},
+    {"ref":"L1","value":"22uH candidate","footprint":"Inductor_SMD:L_Sumida_CDMC6D28_7.25x6.5mm","x":13,"y":26,"rotation":0,"pins":{"1":"BUCK_SW","2":"BUCK_3V3"}},
+    {"ref":"R10","value":"100k","footprint":"Resistor_SMD:R_0805_2012Metric","x":16,"y":23,"rotation":0,"pins":{"1":"BUCK_3V3","2":"BUCK_FB"}},
+    {"ref":"R11","value":"43.2k","footprint":"Resistor_SMD:R_0805_2012Metric","x":19,"y":22,"rotation":0,"pins":{"1":"BUCK_FB","2":"GND"}},
+    {"ref":"R12","value":"200k","footprint":"Resistor_SMD:R_0805_2012Metric","x":8,"y":22,"rotation":0,"pins":{"1":"BUCK_3V3","2":"MUX_PR1"}},
+    {"ref":"R13","value":"100k","footprint":"Resistor_SMD:R_0805_2012Metric","x":5,"y":22,"rotation":0,"pins":{"1":"MUX_PR1","2":"GND"}},
+    {"ref":"C10","value":"2.2uF 100V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":23,"y":24,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"GND"}},
+    {"ref":"C11","value":"1uF 10V candidate","footprint":"Capacitor_SMD:C_0805_2012Metric","x":21,"y":22,"rotation":0,"pins":{"1":"BUCK_VCC","2":"GND"}},
+    {"ref":"C12","value":"100nF 10V candidate","footprint":"Capacitor_SMD:C_0805_2012Metric","x":17,"y":21,"rotation":0,"pins":{"1":"BUCK_BOOT","2":"BUCK_SW"}},
+    {"ref":"C13","value":"22uF 10V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":11,"y":22,"rotation":0,"pins":{"1":"BUCK_3V3","2":"GND"}},
+    {"ref":"C14","value":"1uF 10V candidate","footprint":"Capacitor_SMD:C_0805_2012Metric","x":4,"y":25,"rotation":0,"pins":{"1":"USB_3V3","2":"GND"}},
+    {"ref":"C15","value":"1uF 10V candidate","footprint":"Capacitor_SMD:C_0805_2012Metric","x":4,"y":28,"rotation":0,"pins":{"1":"3V3","2":"GND"}},
+    {"ref":"C16","value":"22uF 10V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":11,"y":19,"rotation":0,"pins":{"1":"BUCK_3V3","2":"GND"}},
+    {"ref":"C17","value":"22uF 10V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":14,"y":19,"rotation":0,"pins":{"1":"BUCK_3V3","2":"GND"}},
+    {"ref":"C18","value":"220nF 100V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":23,"y":21,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"GND"}}
+  ]
+}

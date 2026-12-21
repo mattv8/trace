@@ -1,0 +1,221 @@
+"""MCP tools for revisioned local electronics projects."""
+
+import difflib
+import json
+import os
+from urllib.parse import quote
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+
+from . import engineering, remote
+from .store import Store
+
+
+def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
+    from .jobs import Jobs
+
+    security = TransportSecuritySettings(enable_dns_rebinding_protection=False) if hosted else None
+    server = FastMCP("Trace", stateless_http=hosted, json_response=hosted, transport_security=security)
+    jobs = Jobs(store)
+
+    def design_at(name: str, revision: str | None = None) -> dict:
+        return store.inspect(name, revision)["design"]
+
+    def submit(name: str, revision: str | None, kind: str) -> dict:
+        selected = store.inspect(name, revision)["revision"]
+        return jobs.submit(name, selected, kind)
+
+    @server.tool()
+    def project_list() -> list[dict]:
+        return store.list()
+
+    @server.tool()
+    def design_schema() -> dict:
+        """Get the JSON schema for project_create and full component replacements."""
+        from .engine import Design
+
+        return Design.model_json_schema()
+
+    if not hosted and os.environ.get("TRACE_REMOTE_URL"):
+        @server.tool()
+        def remote_inspect(name: str) -> dict:
+            """Read a project on the configured homelab server."""
+            return remote.get_remote(name)
+
+        @server.tool()
+        def remote_push(name: str, expected: str | None = None) -> dict:
+            """Send the current design including notes; expected is the remote head or null for create."""
+            return remote.push(store, name, expected)
+
+    @server.tool()
+    def project_create(design: dict) -> dict:
+        """Create from structured GPIO, footprint and placement data; call design_schema first."""
+        return store.save(design, None)
+
+    @server.tool()
+    def project_evidence(name: str, expected: str, entry: dict) -> dict:
+        """Record or update one engineering task or decision by stable ID. See design_schema."""
+        from .engine import Evidence
+
+        item = Evidence.model_validate(entry).model_dump(exclude_none=True)
+        design = design_at(name, expected)
+        entries = {row["id"]: row for row in design.get("evidence", [])}
+        entries[item["id"]] = item
+        design["evidence"] = list(entries.values())
+        return store.save(design, expected)
+
+    @server.tool()
+    def project_inspect(name: str, revision: str | None = None) -> dict:
+        return store.inspect(name, revision)
+
+    @server.tool()
+    def project_snapshot(name: str) -> str:
+        return store.inspect(name)["revision"]
+
+    @server.tool()
+    def project_diff(name: str, before: str, after: str) -> str:
+        left = (json.dumps(design_at(name, before), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)
+        right = (json.dumps(design_at(name, after), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)
+        return "".join(difflib.unified_diff(left, right, fromfile=before, tofile=after))
+
+    @server.tool()
+    def project_restore(name: str, revision: str, expected: str) -> dict:
+        return store.restore(name, revision, expected)
+
+    @server.tool()
+    def project_record(name: str, expected: str, note: str) -> dict:
+        if not note.strip():
+            raise ValueError("note must not be empty")
+        design = design_at(name, expected)
+        design.setdefault("notes", []).append(note)
+        return store.save(design, expected)
+
+    @server.tool()
+    def schematic_read(name: str, revision: str | None = None) -> dict:
+        return design_at(name, revision)
+
+    @server.tool()
+    def schematic_apply(name: str, expected: str, upsert: list[dict], remove: list[str]) -> dict:
+        design = design_at(name, expected)
+        refs = [component.get("ref") for component in upsert]
+        if any(not isinstance(ref, str) or not ref for ref in refs) or len(set(refs)) != len(refs):
+            raise ValueError("upsert references must be unique nonempty strings")
+        if len(set(remove)) != len(remove) or set(refs) & set(remove):
+            raise ValueError("remove references must be unique and not upserted")
+        components = design.get("components", [])
+        existing = {component["ref"] for component in components}
+        if set(remove) - existing:
+            raise ValueError("cannot remove unknown reference")
+        replacements = {component["ref"]: component for component in upsert}
+        design["components"] = [
+            replacements.pop(component["ref"], component)
+            for component in components if component["ref"] not in remove
+        ] + list(replacements.values())
+        return store.save(design, expected)
+
+    @server.tool()
+    def schematic_trace_net(name: str, net: str, revision: str | None = None) -> list[dict]:
+        return [
+            {"ref": component["ref"], "pin": pin}
+            for component in design_at(name, revision).get("components", [])
+            for pin, connected in component.get("pins", {}).items() if connected == net
+        ]
+
+    @server.tool()
+    def schematic_validate(name: str, revision: str | None = None) -> dict:
+        return submit(name, revision, "checks")
+
+    @server.tool()
+    def pcb_validate(name: str, revision: str | None = None) -> dict:
+        return submit(name, revision, "checks")
+
+    @server.tool()
+    def pcb_read(name: str, revision: str | None = None) -> dict:
+        return design_at(name, revision)
+
+    @server.tool()
+    def pcb_place(name: str, expected: str, ref: str, x: float, y: float, rotation: float) -> dict:
+        design = design_at(name, expected)
+        component = next((item for item in design.get("components", []) if item["ref"] == ref), None)
+        if component is None:
+            raise ValueError("unknown component reference")
+        component.update(x=x, y=y, rotation=rotation)
+        return store.save(design, expected)
+
+    @server.tool()
+    def pcb_route(name: str, expected: str) -> dict:
+        """Try simple front-copper two-terminal routes; inspect findings and DRC afterwards."""
+        design = design_at(name, expected)
+        design["autoroute"] = True
+        return store.save(design, expected)
+
+    @server.tool()
+    def pcb_arrange(name: str, expected: str, locked: list[str]) -> dict:
+        """Generate a new placement revision, preserving fixed references. Check unplaced parts."""
+        from .placement import propose
+
+        proposal = propose(design_at(name, expected), locked)
+        saved = store.save(proposal.pop("design"), expected)
+        return {**proposal, "revision": saved["revision"], "findings": saved["findings"]}
+
+    @server.tool()
+    def component_search(query: str) -> list[dict]:
+        return engineering.search(query)
+
+    @server.tool()
+    def component_inspect(mpn: str) -> dict:
+        component = next((item for item in engineering.search(mpn) if item["mpn"].casefold() == mpn.casefold()), None)
+        if component is None:
+            raise ValueError("component not found in local catalog")
+        return component
+
+    @server.tool()
+    def component_verify(mpn: str) -> dict:
+        component = component_inspect(mpn)
+        return {"component": component, "verified": False, "message": "Local catalog listing is not verification; consult primary documentation."}
+
+    @server.tool()
+    def lab_inspect(name: str, revision: str | None = None) -> dict[str, object]:
+        """Return model coverage, simulator availability, revision and default settings."""
+        from .lab import inspect_lab
+
+        return inspect_lab(store, name, revision)
+
+    @server.tool()
+    def lab_run(name: str, revision: str, settings: dict) -> dict[str, object]:
+        """Run lab_inspect defaults or override scenario (startup/door/light/lock/reset/brownout/crash/usb/both/sweep),
+        voltage, usb_voltage, temperature_c, tolerance_pct, load_ma or fault (none/open_fuse/open_led).
+        RC settings: mode op/dc/tran, voltage, supply, output and duration_s. LED: voltage only.
+        """
+        from .lab import Run, run_lab
+
+        return run_lab(store, name, Run(revision=revision, settings=settings))
+
+    @server.tool()
+    def simulation_run(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
+        """Omit settings for PhotoMOS drive. For R/C networks specify supply, output, voltage and mode op/dc/tran."""
+        from .simulation import analyze
+
+        design = design_at(name, revision)
+        return engineering.simulate(design) if settings is None else analyze(design, settings)
+
+    @server.tool()
+    def preview_generate(name: str, revision: str | None = None) -> dict:
+        return submit(name, revision, "preview")
+
+    @server.tool()
+    def manufacturing_export(name: str, revision: str | None = None) -> dict:
+        return submit(name, revision, "manufacturing")
+
+    @server.tool()
+    def job_status(name: str, id: str) -> dict:
+        return jobs.get(name, id)
+
+    @server.tool()
+    def preview_open(name: str) -> str:
+        store.inspect(name)
+        base = os.environ.get("TRACE_PUBLIC_URL") if hosted else os.environ.get("TRACE_URL")
+        return (base or "http://127.0.0.1:8300/").rstrip("/") + "/#/projects/" + quote(name, safe="")
+
+    return server

@@ -1,0 +1,157 @@
+"""Revision-bound workbench. Only fixed models are reachable from HTTP and MCP."""
+
+import json
+import re
+import threading
+from typing import Literal
+
+from pydantic import Field
+
+from .engine import Net, Record
+from .lab_garage import run_garage
+from .lab_rmt import CAPTURE, validate
+from .lab_spice import run_passive, validate_network
+from .store import Store
+
+_SLOTS = threading.BoundedSemaphore(2)
+
+
+class GarageSettings(Record):
+    scenario: Literal["startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash"] = "startup"
+    voltage: float = Field(default=20, ge=0, le=30)
+    usb_voltage: float = Field(default=5, ge=0, le=5.25)
+    load_ma: float = Field(default=100, ge=0, le=1000)
+    tolerance_pct: float = Field(default=5, ge=0, le=20)
+    temperature_c: float = Field(default=25, ge=-20, le=80)
+    fault: Literal["none", "open_led", "open_fuse"] = "none"
+
+
+class PassiveSettings(Record):
+    mode: Literal["op", "dc", "tran"] = "dc"
+    supply: Net
+    output: Net
+    voltage: float = Field(default=3.3, ge=0.001, le=1000)
+    duration_s: float = Field(default=0.01, ge=1e-9, le=1000)
+
+
+class LedSettings(Record):
+    voltage: float = Field(default=3.3, ge=0, le=12)
+
+
+class Run(Record):
+    revision: str = Field(pattern="^[0-9a-f]{32}$")
+    settings: dict
+
+
+def _circuit(design: dict) -> dict:
+    # A placement-only revision retains its model. Electrical edits require requalification.
+    return {c["ref"]: (c["value"], c.get("mpn"), c["pins"], c["footprint"]) for c in design["components"]}
+
+
+def _profile(design: dict) -> tuple[str, dict, str]:
+    from .cli import example
+
+    circuit = _circuit(design)
+    if circuit == _circuit(example("garage-controller")):
+        return "garage", GarageSettings().model_dump(), ""
+    if circuit == _circuit(example("led-circuit")):
+        return "led", LedSettings().model_dump(), ""
+    nets = {net for part in design["components"] for net in part["pins"].values()}
+    if ("GND" in nets and len(nets) > 1 and len(circuit) <= 64
+            and all(re.fullmatch(r"[RC]\d+", ref) for ref in circuit)):
+        signals = sorted(nets - {"GND"})
+        if len(nets) > len(circuit) * 2:
+            return "unsupported", {}, "Passive components must each have exactly two terminals."
+        reason = ""
+        for supply in sorted(signals, key=lambda net: net not in ("VIN", "VCC", "3V3")):
+            output = next((n for n in signals if n != supply), supply)
+            defaults = PassiveSettings(supply=supply, output=output).model_dump()
+            try:
+                validate_network(design, defaults)
+            except ValueError as error:
+                if not reason:
+                    reason = str(error)
+                continue
+            return "passive", defaults, ""
+        return "unsupported", {}, reason
+    return "unsupported", {}, "No matching electrical model. Inspect part values and connectivity."
+
+
+def _model(profile: str, ref: str) -> dict:
+    model, fidelity = "Not simulated", "unsupported"
+    if profile == "passive":
+        model, fidelity = "Ideal R/C network", "analytical"
+    elif profile == "led":
+        model, fidelity = "Fixed-drop LED circuit", "analytical"
+    elif profile == "garage":
+        if ref == "U1":
+            model, fidelity = "RMT timing replay and reset state machine", "behavioral"
+        elif ref in {"U2", "U3", "U5", "D10", "F1", "J1", "J3"}:
+            model, fidelity = "Supply path approximation", "behavioral"
+        elif ref in {"R1", "R2", "R3", "K1", "K2", "K3"}:
+            model, fidelity = "LED drive and contact threshold", "behavioral"
+    return {"ref": ref, "model": model, "fidelity": fidelity,
+            "source": "Trace Lab v1" if fidelity != "unsupported" else "No model"}
+
+
+def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
+    from .lab_firmware import backends
+
+    project = store.inspect(name, revision)
+    profile, defaults, reason = _profile(project["design"])
+    models = [_model(profile, c["ref"]) for c in project["design"]["components"]]
+    if reason:
+        affected = next((m for m in models if reason.startswith(m["ref"] + ":")), models[0])
+        affected["model"] = reason
+    return {"revision": project["revision"], "profile": profile, "defaults": defaults,
+            "models": models, "backends": backends()}
+
+
+def _led(voltage: float) -> dict:
+    x = [voltage * index / 100 for index in range(101)] if voltage else [0.0]
+    current = [max(0, v - 2) * 1000 / 330 for v in x]
+    return {
+        "status": "partial", "engine": "Fixed-drop LED sweep", "axis": "V", "x": x,
+        "traces": [
+            {"name": "LED_A", "unit": "V", "values": [min(v, 2) for v in x]},
+            {"name": "D1 current", "unit": "mA", "values": current},
+            {"name": "R1 power", "unit": "mW", "values": [i * i * 0.33 for i in current]},
+        ],
+        "events": [], "checks": [{"name": "Part ratings", "status": "unknown",
+                                  "detail": "No exact LED or resistor power rating specified."}],
+        "limitations": ["Assumes an ideal 2 V LED and 330 Ω resistor. No temperature or breakdown model."],
+    }
+
+
+def _analyze(design: dict, settings: dict) -> dict:
+    profile, defaults, reason = _profile(design)
+    if profile == "garage":
+        normalized = GarageSettings.model_validate(settings).model_dump()
+        capture = json.loads(CAPTURE.read_text())
+        result = run_garage(design, normalized, validate(capture))
+        result["capture"] = capture
+        result["limitations"].append("GPIO timing replays the pinned host RMT capture, not live firmware.")
+    elif profile == "passive":
+        normalized = PassiveSettings.model_validate({**defaults, **settings}).model_dump()
+        result = run_passive(design, normalized)
+    elif profile == "led":
+        normalized = LedSettings.model_validate(settings).model_dump()
+        result = _led(normalized["voltage"])
+    else:
+        return {"status": "unavailable", "engine": "none", "settings": {}, "axis": "s",
+                "x": [], "traces": [], "events": [], "checks": [],
+                "limitations": [reason]}
+    result["limitations"].append("Schematic model only. Layout, routing and physical operation are not verified.")
+    return {**result, "settings": normalized}
+
+
+def run_lab(store: Store, name: str, request: Run) -> dict:
+    if not _SLOTS.acquire(blocking=False):
+        raise RuntimeError("Lab busy")
+    try:
+        project = store.inspect(name, request.revision)
+        report = _analyze(project["design"], request.settings)
+        json.dumps(report, allow_nan=False)
+        return {**report, "revision": project["revision"]}
+    finally:
+        _SLOTS.release()

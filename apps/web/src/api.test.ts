@@ -1,0 +1,77 @@
+import { afterEach, expect, test, vi } from 'vitest'
+import { createApi, ApiError, projectFromHash, matchesComponent, currentFindings, groupFindings, viewerProject } from './api'
+import type { Project } from './types'
+
+test('parses project deep links safely', () => {
+  expect(projectFromHash('#/projects/led-circuit')).toBe('led-circuit')
+  expect(projectFromHash('#/projects/a%20b')).toBe('a b')
+  expect(projectFromHash('#/projects/%broken')).toBe('')
+  expect(projectFromHash('#/projects/a/extra')).toBe('')
+})
+
+test('matches component net names', () => {
+  expect(matchesComponent({ ref: 'R1', value: 'resistor', footprint: 'R', x: 0, y: 0, rotation: 0, pins: { '1': 'DOOR_LED' } }, 'door_led')).toBe(true)
+})
+
+test('uses findings only from current revision and preserves completed preview', () => {
+  const project = { revision: 'r2', findings: [], jobs: [
+    { id: 'new', revision: 'r2', kind: 'preview', status: 'running', files: ['pcb.svg'], findings: [] },
+    { id: 'old', revision: 'r1', kind: 'checks', status: 'ready', files: [], findings: [{ code: 'OLD' }] },
+    { id: 'ready', revision: 'r2', kind: 'preview', status: 'ready', files: ['pcb.svg'], findings: [{ code: 'CURRENT' }] },
+  ] } as unknown as Project
+  expect(currentFindings(project).map(item => item.code)).toEqual(['CURRENT'])
+  expect(viewerProject(project).jobs.map(job => job.id)).toEqual(['old', 'ready'])
+})
+
+test('keeps failed previews with artifacts and excludes unfinished previews', () => {
+  const project = { jobs: [
+    { id: 'running', kind: 'preview', status: 'running', files: ['pcb.svg'] },
+    { id: 'failed', kind: 'preview', status: 'failed', files: ['pcb.svg'] },
+  ] } as unknown as Project
+  expect(viewerProject(project).jobs.map(job => job.id)).toEqual(['failed'])
+})
+
+test('groups identical findings and orders errors first', () => {
+  const warning = { severity: 'warning' as const, code: 'W', message: 'Warning' }
+  const error = { severity: 'error' as const, code: 'E', message: 'Error', ref: 'R1' }
+  expect(groupFindings([warning, error, error])).toEqual([{ finding: error, count: 2 }, { finding: warning, count: 1 }])
+})
+
+afterEach(() => vi.unstubAllGlobals())
+test('encodes project and revision and sends bearer authentication', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ name: 'a/b' }), { status: 200 }))
+  vi.stubGlobal('fetch', fetcher)
+  await createApi('secret').project('a/b', 'rev 1')
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/revisions/rev%201', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+})
+test('sends a job request for the selected revision', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }))
+  vi.stubGlobal('fetch', fetcher)
+  await createApi('').startJob('board', 'r1', 'preview')
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/board/jobs', expect.objectContaining({ method: 'POST', body: JSON.stringify({ revision: 'r1', kind: 'preview' }) }))
+})
+test('surfaces unauthorized responses', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 })))
+  await expect(createApi('').projects()).rejects.toMatchObject({ status: 401 } satisfies Partial<ApiError>)
+})
+test('downloads authenticated files as blobs', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('content'))
+  vi.stubGlobal('fetch', fetcher)
+  const blob = await createApi('secret').file('board', 'job/1', 'pcb.svg')
+  expect(await blob.text()).toBe('content')
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/board/jobs/job%2F1/files/pcb.svg', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+})
+test('inspects lab capabilities for the selected revision', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ revision: 'r 1', profile: 'led', models: [], backends: [], defaults: { voltage: 3.3 } }), { status: 200 }))
+  vi.stubGlobal('fetch', fetcher)
+  const info = await createApi('secret').labInspect('board', 'r 1')
+  expect(info.profile).toBe('led')
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/board/lab?revision=r%201', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+})
+test('runs a lab simulation with revision and settings', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ revision: 'r1', settings: { voltage: 3.3 }, status: 'simulated', engine: 'spice', axis: 'V', x: [], traces: [], checks: [], limitations: [], events: [] }), { status: 200 }))
+  vi.stubGlobal('fetch', fetcher)
+  const report = await createApi('secret').labRun('board', 'r1', { voltage: 3.3 })
+  expect(report.status).toBe('simulated')
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/board/lab', expect.objectContaining({ method: 'POST', body: JSON.stringify({ revision: 'r1', settings: { voltage: 3.3 } }), headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+})

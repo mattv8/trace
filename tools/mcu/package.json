@@ -1,0 +1,10 @@
+{
+  "private": true,
+  "scripts": {
+    "test": "node --test *.test.js"
+  },
+  "dependencies": {
+    "avr8js": "0.21.1",
+    "rp2040js": "1.4.4"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "avr-rc-loop",
+  "width": 20,
+  "height": 15,
+  "layers": 2,
+  "components": [
+    {"ref": "R1", "value": "1000", "footprint": "Resistor_SMD:R_0805_2012Metric", "x": 6, "y": 6, "rotation": 0, "pins": {"1": "PB0", "2": "PB1"}},
+    {"ref": "C1", "value": "100n", "footprint": "Capacitor_SMD:C_0805_2012Metric", "x": 12, "y": 6, "rotation": 0, "pins": {"1": "PB1", "2": "GND"}}
+  ]
+}

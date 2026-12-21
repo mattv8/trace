@@ -1,0 +1,13 @@
+{
+  "name": "led-circuit",
+  "width": 20,
+  "height": 15,
+  "layers": 2,
+  "constraints": {"autoroute": true},
+  "notes": ["Illustrative 3.3 V LED fixture; confirm LED forward voltage and resistor power for the selected parts before use."],
+  "components": [
+    {"ref": "J1", "value": "Conn_01x02", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 3, "y": 6, "rotation": 0, "pins": {"1": "VCC", "2": "GND"}},
+    {"ref": "R1", "value": "330", "footprint": "Resistor_SMD:R_0805_2012Metric", "x": 9, "y": 6, "rotation": 0, "pins": {"1": "VCC", "2": "LED_A"}},
+    {"ref": "D1", "value": "LED", "footprint": "LED_SMD:LED_0805_2012Metric", "x": 15, "y": 6, "rotation": 0, "pins": {"1": "GND", "2": "LED_A"}}
+  ]
+}

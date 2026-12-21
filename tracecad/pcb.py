@@ -1,0 +1,292 @@
+"""Generate a conservative KiCad PCB from local footprint libraries."""
+
+import copy
+import itertools
+import math
+import os
+import re
+import uuid
+from pathlib import Path
+
+import sexpdata
+from shapely import affinity
+from shapely.geometry import Polygon, box
+from shapely.ops import unary_union
+
+from .routing import TRACE_WIDTH, route_nets
+
+S = sexpdata.Symbol
+SAFE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
+STOCK_MODEL = re.compile(
+    r"^\$\{KICAD10_3DMODEL_DIR\}/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*"
+    r"\.3dshapes/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.(?:wrl|step|stp)$",
+    re.IGNORECASE,
+)
+
+
+def _item(node, name):
+    return next((part for part in node if isinstance(part, list) and part
+                 and str(part[0]) == name), None)
+
+
+def _uuid(name):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "trace:" + name))
+
+
+def _finding(code, message, ref=None):
+    finding = {"severity": "error", "code": code, "message": message}
+    if ref is not None:
+        finding["ref"] = ref
+    return finding
+
+
+def _footprint(component):
+    identifier = component["footprint"].split(":")
+    root = (str(Path(__file__).parent / "footprints")
+            if component["footprint"] == "Espressif:ESP32-MINI-1"
+            else os.environ.get("KICAD10_FOOTPRINT_DIR"))
+    if len(identifier) != 2 or not root or not all(
+        SAFE_NAME.fullmatch(part) and part not in {".", ".."} for part in identifier
+    ):
+        raise ValueError("Invalid footprint identifier or KICAD10_FOOTPRINT_DIR is unset")
+    path = Path(root) / (identifier[0] + ".pretty") / (identifier[1] + ".kicad_mod")
+    if not path.resolve().is_relative_to(Path(root).resolve()):
+        raise ValueError("Footprint path escapes library root")
+    node = sexpdata.loads(path.read_text())
+    if not isinstance(node, list) or not node or str(node[0]) != "footprint":
+        raise ValueError("Not a KiCad footprint")
+    return node
+
+
+def _approximate(component):
+    node = [S("footprint"), "SCHEMATIC-REVIEW-ONLY:" + component["ref"],
+            [S("layer"), "F.Cu"]]
+    for index, pin in enumerate(sorted(component["pins"])):
+        node.append([S("pad"), pin, S("smd"), S("rect"),
+                     [S("at"), index * 2, 0], [S("size"), 1, 1],
+                     [S("layers"), "F.Cu", "F.Paste", "F.Mask"]])
+    return node
+
+
+def _pad_geometry(pad, component):
+    supported = {"rect", "roundrect", "circle", "oval"}
+    if component["footprint"] == "Espressif:ESP32-MINI-1":
+        supported.add("custom")
+    if len(pad) < 4 or str(pad[2]) not in {"smd", "thru_hole"} or str(pad[3]) not in supported:
+        raise ValueError("Unsupported pad type or shape")
+    at, size, layers = _item(pad, "at"), _item(pad, "size"), _item(pad, "layers")
+    if not at or not size or not layers or len(at) < 3 or len(size) < 3:
+        raise ValueError("Pad has incomplete geometry")
+    x, y, sx, sy = map(float, (at[1], at[2], size[1], size[2]))
+    if str(pad[3]) == "custom":
+        # Conservative envelope of the pinned footprint's single custom pad.
+        sx, sy = 1.0, 1.0
+    if sx <= 0 or sy <= 0 or not all(math.isfinite(v) for v in (x, y, sx, sy)):
+        raise ValueError("Invalid pad geometry")
+    angle = float(at[3]) if len(at) > 3 else 0
+    shape = box(x - sx / 2, y - sy / 2, x + sx / 2, y + sy / 2)
+    shape = affinity.rotate(shape, -angle, origin=(x, y))
+    rotation = float(component.get("rotation", 0))
+    shape = affinity.rotate(shape, rotation, origin=(0, 0))
+    shape = affinity.translate(shape, float(component["x"]), float(component["y"]))
+    point = affinity.rotate(box(x, y, x, y).centroid, rotation, origin=(0, 0))
+    center = (point.x + float(component["x"]), point.y + float(component["y"]))
+    return shape, center, "F.Cu" in layers[1:] or "*.Cu" in layers[1:]
+
+
+def _prepare(component):
+    node = copy.deepcopy(_footprint(component))
+    layer = _item(node, "layer")
+    if not layer or len(layer) < 2 or layer[1] != "F.Cu":
+        raise ValueError("Only front-side footprints are supported")
+    for part in node:
+        if not isinstance(part, list) or not part:
+            continue
+        tag = str(part[0])
+        if tag == "group" or (tag == "zone" and component["footprint"] != "Espressif:ESP32-MINI-1"):
+            raise ValueError("Footprint contains unsupported copper or group geometry")
+        if tag.startswith("fp_"):
+            graphic_layer = _item(part, "layer")
+            if graphic_layer and len(graphic_layer) > 1 and str(graphic_layer[1]).endswith(".Cu"):
+                raise ValueError("Footprint contains unsupported copper graphics")
+    pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
+    numbers = [str(pad[1]) for pad in pads if len(pad) > 1]
+    if not pads or not set(component["pins"]).issubset(numbers):
+        raise ValueError("Footprint does not contain every specified pin")
+    geometry = [_pad_geometry(pad, component) for pad in pads]
+    return node, pads, geometry
+
+
+def _sanitize(node, prefix):
+    result = []
+    for index, part in enumerate(node):
+        if isinstance(part, list) and part:
+            tag = str(part[0])
+            if tag in {"uuid", "tstamp"} or (tag == "net" and str(node[0]) != "zone"):
+                continue
+            if tag == "model" and (
+                len(part) < 2 or not isinstance(part[1], str)
+                or not STOCK_MODEL.fullmatch(part[1])
+            ):
+                continue
+            part = _sanitize(part, f"{prefix}:{index}")
+            # Pad properties (e.g. pad_prop_heatsink) are enums, not graphical objects.
+            if str(node[0]) == "footprint" and tag in {
+                "pad", "fp_line", "fp_arc", "fp_circle", "fp_rect", "fp_poly", "fp_text", "property", "zone"
+            }:
+                part.append([S("uuid"), _uuid(f"{prefix}:{index}")])
+        result.append(part)
+    return result
+
+
+def _courtyard(node, component):
+    points = []
+    for part in node:
+        if not isinstance(part, list) or not part:
+            continue
+        layer = _item(part, "layer")
+        if not layer or len(layer) < 2 or layer[1] not in {"F.CrtYd", "B.CrtYd"}:
+            continue
+        if str(part[0]) not in {"fp_line", "fp_rect", "fp_poly"}:
+            raise ValueError("Unsupported courtyard geometry")
+        coordinates = [item for item in part if isinstance(item, list) and item
+                       and str(item[0]) in {"start", "end"}]
+        pts = _item(part, "pts")
+        if pts:
+            coordinates.extend(item for item in pts[1:] if isinstance(item, list)
+                               and item and str(item[0]) == "xy")
+        if not coordinates or any(len(item) < 3 for item in coordinates):
+            raise ValueError("Incomplete courtyard geometry")
+        points.extend((float(item[1]), float(item[2])) for item in coordinates)
+    if not points:
+        return None
+    xs, ys = zip(*points)
+    shape = box(min(xs), min(ys), max(xs), max(ys))
+    shape = affinity.rotate(shape, float(component.get("rotation", 0)), origin=(0, 0))
+    return affinity.translate(shape, float(component["x"]), float(component["y"]))
+
+
+def generate_pcb(design: dict, dest: Path) -> list[dict]:
+    """Write a board and return placement, footprint and routing findings."""
+    findings, all_pads, shapes = [], [], []
+    width, height = float(design["width"]), float(design["height"])
+    board_area = box(0, 0, width, height)
+    keepouts, embedded_keepouts = [], []
+    for keepout in design.get("constraints", {}).get("keepouts", []):
+        x, y, w, h = (float(keepout[key]) for key in ("x", "y", "width", "height"))
+        if w <= 0 or h <= 0:
+            findings.append(_finding("invalid_keepout", "Keepout dimensions must be positive."))
+            continue
+        keepouts.append(box(x, y, x + w, y + h))
+    net_names = sorted({net for comp in design["components"] for net in comp["pins"].values() if net})
+    nets = {net: index + 1 for index, net in enumerate(net_names)}
+    footprints = []
+    routing_safe = True
+    for component in design["components"]:
+        ref = component["ref"]
+        try:
+            node, pads, geometry = _prepare(component)
+        except (OSError, ValueError, TypeError, IndexError, sexpdata.ExpectClosingBracket) as error:
+            findings.append(_finding("footprint_unavailable", f"{ref}: {error}; approximate pads are schematic-review-only.", ref))
+            node = _approximate(component)
+            pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
+            geometry = [_pad_geometry(pad, component) for pad in pads]
+            routing_safe = False
+        for zone in (part for part in node if isinstance(part, list) and part and str(part[0]) == "zone"):
+            pts = _item(_item(zone, "polygon"), "pts")
+            area = Polygon([(float(point[1]), float(point[2])) for point in pts[1:]])
+            area = affinity.rotate(area, float(component.get("rotation", 0)), origin=(0, 0))
+            area = affinity.translate(area, float(component["x"]), float(component["y"]))
+            embedded_keepouts.append((ref, area))
+        node = _sanitize(node, ref)
+        if not str(node[1]).startswith("SCHEMATIC"):
+            node[1] = component["footprint"]
+        for part in node:
+            if isinstance(part, list) and len(part) >= 3:
+                if str(part[0]) == "property" and part[1] in {"Reference", "Value"}:
+                    part[2] = ref if part[1] == "Reference" else component["value"]
+                elif str(part[0]) == "fp_text" and str(part[1]) in {"reference", "value"}:
+                    part[2] = ref if str(part[1]) == "reference" else component["value"]
+        node = [part for part in node if not (isinstance(part, list) and part and str(part[0]) in {"at", "path"})]
+        # KiCad rotates already-parsed pads when it encounters the footprint transform.
+        node.insert(node.index(_item(node, "layer")) + 1,
+                    [S("at"), component["x"], component["y"], -float(component.get("rotation", 0))])
+        node.extend([[S("uuid"), _uuid("footprint:" + ref)],
+                     [S("path"), "/" + _uuid(ref)]])
+        board_pads = [part for part in node if isinstance(part, list) and part and str(part[0]) == "pad"]
+        for pad, (shape, center, front) in zip(board_pads, geometry):
+            at = _item(pad, "at")
+            angle = float(at[3]) if len(at) > 3 else 0
+            if len(at) > 3:
+                at[3] = angle - float(component.get("rotation", 0))
+            elif component.get("rotation", 0):
+                at.append(-float(component["rotation"]))
+            net = component["pins"].get(str(pad[1]), "")
+            if net:
+                pad.append([S("net"), nets[net], net])
+            all_pads.append({"net": net, "shape": shape, "center": center, "front": front})
+        pad_envelope = unary_union([shape for shape, _, _ in geometry]).convex_hull
+        footprint_shape = pad_envelope
+        try:
+            courtyard = _courtyard(node, component)
+            if courtyard is None:
+                findings.append({"severity": "warning", "code": "courtyard_missing",
+                                 "message": f"{ref}: placement checked using pad envelope only.", "ref": ref})
+            else:
+                footprint_shape = unary_union([footprint_shape, courtyard]).convex_hull
+        except (ValueError, TypeError) as error:
+            findings.append(_finding("courtyard_unsupported", f"{ref}: {error}; placement cannot be verified.", ref))
+        if not board_area.covers(pad_envelope):
+            findings.append(_finding("placement_out_of_bounds", f"{ref}: pads extend outside the board.", ref))
+        elif not board_area.covers(footprint_shape):
+            findings.append({"severity": "warning", "code": "courtyard_overhang", "ref": ref,
+                             "message": f"{ref}: courtyard crosses the board edge. Check mechanical clearance."})
+        if any(footprint_shape.intersects(area) for area in keepouts):
+            findings.append(_finding("placement_keepout", f"{ref}: pads intersect a keepout.", ref))
+        for other_ref, other_shape in shapes:
+            if footprint_shape.intersects(other_shape):
+                findings.append(_finding("placement_overlap", f"{ref} overlaps {other_ref}.", ref))
+        shapes.append((ref, footprint_shape))
+        footprints.append(node)
+    for owner, area in embedded_keepouts:
+        for ref, shape in shapes:
+            if ref != owner and shape.intersects(area):
+                findings.append(_finding("placement_keepout", f"{ref}: footprint intersects {owner} keepout.", ref))
+        keepouts.append(area)
+    layers = int(design.get("layers", 2))
+    if layers < 2 or layers > 32 or layers % 2:
+        findings.append(_finding("invalid_layers", "Copper layer count must be even and between 2 and 32."))
+        layers = 2
+    copper_layers = [[0, "F.Cu", S("signal")]]
+    copper_layers.extend([index, f"In{index}.Cu", S("signal")] for index in range(1, layers - 1))
+    copper_layers.append([31, "B.Cu", S("signal")])
+    board = [S("kicad_pcb"), [S("version"), 20240108], [S("generator"), S("trace")],
+             [S("general"), [S("thickness"), 1.6]], [S("paper"), "A4"],
+             [S("layers"), *copper_layers,
+              [44, "Edge.Cuts", S("user")], [36, "B.SilkS", S("user")],
+              [37, "F.SilkS", S("user")], [38, "B.Mask", S("user")],
+              [39, "F.Mask", S("user")], [34, "B.Paste", S("user")],
+              [35, "F.Paste", S("user")], [46, "B.CrtYd", S("user")],
+              [47, "F.CrtYd", S("user")], [48, "B.Fab", S("user")],
+              [49, "F.Fab", S("user")]],
+             [S("setup")], [S("net"), 0, ""]]
+    board.extend([S("net"), number, name] for name, number in nets.items())
+    board.extend(footprints)
+    corners = [(0, 0), (width, 0), (width, height), (0, height), (0, 0)]
+    for index, (start, end) in enumerate(itertools.pairwise(corners)):
+        board.append([S("gr_line"), [S("start"), *start], [S("end"), *end],
+                      [S("stroke"), [S("width"), 0.05], [S("type"), S("default")]],
+                      [S("layer"), "Edge.Cuts"], [S("uuid"), _uuid(f"edge:{index}")]])
+    if design.get("autoroute"):
+        if routing_safe and not any(f["severity"] == "error" for f in findings):
+            segments, route_findings = route_nets(all_pads, keepouts, width, height)
+            findings.extend(route_findings)
+            for index, (net, start, end) in enumerate(segments):
+                board.append([S("segment"), [S("start"), *start], [S("end"), *end],
+                              [S("width"), TRACE_WIDTH], [S("layer"), "F.Cu"],
+                              [S("net"), nets[net]], [S("uuid"), _uuid(f"segment:{index}")]])
+        else:
+            findings.append({"severity": "warning", "code": "route_unsupported",
+                             "message": "Routing skipped due to footprint or placement errors."})
+    dest.write_text(sexpdata.dumps(board) + "\n")
+    return findings

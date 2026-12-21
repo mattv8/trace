@@ -1,0 +1,173 @@
+import { useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import { ApiError } from './api'
+import type { createApi } from './api'
+import { LabFields } from './LabFields.tsx'
+import { garageNumbers, ledNumbers, passiveNumbers, validSettings } from './labFields'
+import { LabScope } from './LabScope.tsx'
+import type { LabInfo, LabReport, LabSettings } from './lab'
+import type { Project } from './types'
+import './Lab.css'
+
+type LabProps = {
+  project: Project
+  api: ReturnType<typeof createApi>
+  onError: (error: unknown) => void
+  requestedRevision?: string
+}
+
+function numberFields(info: LabInfo) {
+  return info.profile === 'garage' ? garageNumbers : info.profile === 'passive' ? passiveNumbers : info.profile === 'led' ? ledNumbers : []
+}
+
+function retainedSettings(info: LabInfo, previous: LabSettings): LabSettings {
+  return Object.fromEntries(Object.entries(info.defaults).map(([key, fallback]) => {
+    let value = previous[key] ?? fallback
+    const range = numberFields(info).find((field) => field.key === key)
+    if (range && String(value).trim() && Number.isFinite(Number(value))) {
+      value = Math.min(range.max, Math.max(range.min, Number(value)))
+    }
+    return [key, value]
+  }))
+}
+
+function checkCounts(checks: LabReport['checks']) {
+  const counts = { fail: 0, unknown: 0, pass: 0 }
+  checks.forEach((check) => { counts[check.status]++ })
+  return `${counts.fail} fail · ${counts.unknown} not verified · ${counts.pass} pass`
+}
+
+function modelCounts(models: LabInfo['models']) {
+  return (['spice', 'analytical', 'behavioral', 'unsupported'] as const).map((fidelity) => ({
+    fidelity,
+    count: models.filter((model) => model.fidelity === fidelity).length,
+    label: { spice: 'SPICE', analytical: 'analytical', behavioral: 'behavioral', unsupported: 'not modeled' }[fidelity],
+  }))
+}
+
+export function Lab({ project, api, onError, requestedRevision }: LabProps) {
+  const revision = requestedRevision || project.revision
+  const identity = `${project.name}\0${revision}`
+  const current = useRef(identity)
+  const epoch = useRef(0)
+  if (current.current !== identity) {
+    current.current = identity
+    epoch.current++
+  }
+  const previous = useRef<{ profile: LabInfo['profile']; settings: LabSettings } | null>(null)
+  const [infoState, setInfoState] = useState<{ identity: string; info: LabInfo } | null>(null)
+  const [settings, setSettings] = useState<LabSettings>({})
+  const [resultState, setResultState] = useState<{ identity: string; report: LabReport; sent: LabSettings } | null>(null)
+  const [inspectError, setInspectError] = useState('')
+  const [runError, setRunError] = useState('')
+  const [running, setRunning] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const resultsRef = useRef<HTMLDivElement>(null)
+  const focusAfterRun = useRef<HTMLElement | null>(null)
+  const info = infoState?.identity === identity ? infoState.info : null
+  const result = resultState?.identity === identity ? resultState : null
+
+  useEffect(() => {
+    let active = true
+    current.current = identity
+    setInfoState(null)
+    setResultState(null)
+    setInspectError('')
+    setRunError('')
+    setRunning(false)
+    api.labInspect(project.name, revision).then((next) => {
+      if (!active || current.current !== identity) return
+      if (next.revision !== revision) throw new Error('Lab models returned for a different revision.')
+      const nextSettings = previous.current?.profile === next.profile
+        ? retainedSettings(next, previous.current.settings)
+        : { ...next.defaults }
+      previous.current = { profile: next.profile, settings: nextSettings }
+      setSettings(nextSettings)
+      setInfoState({ identity, info: next })
+    }).catch((error: unknown) => {
+      if (!active || current.current !== identity) return
+      if (error instanceof ApiError && error.status === 401) onError(error)
+      else setInspectError(error instanceof Error ? error.message : 'Request failed')
+    })
+    return () => {
+      active = false
+      if (current.current === identity) { current.current = ''; epoch.current++ }
+    }
+  }, [api, project.name, revision, identity, onError, retry])
+
+  useEffect(() => {
+    if (running || !focusAfterRun.current) return
+    const target = focusAfterRun.current
+    focusAfterRun.current = null
+    if (target.isConnected && !target.closest('[hidden]')) target.focus({ preventScroll: true })
+  }, [running])
+
+  const nets = [...new Set(project.design.components.flatMap((component) => Object.values(component.pins ?? {})))].sort()
+  const updateSettings = (next: LabSettings) => {
+    setSettings(next)
+    setResultState(null)
+    setRunError('')
+    if (info) previous.current = { profile: info.profile, settings: next }
+  }
+
+  async function run(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!info || running || revision !== project.revision || !validSettings(info, settings, nets)) return
+    const sent = { ...settings }
+    numberFields(info).forEach(({ key }) => { sent[key] = Number(sent[key]) })
+    const requestIdentity = identity
+    const requestEpoch = ++epoch.current
+    const isCurrent = () => current.current === requestIdentity && epoch.current === requestEpoch
+    focusAfterRun.current = event.currentTarget.contains(document.activeElement) ? document.activeElement as HTMLElement : null
+    setRunning(true)
+    setRunError('')
+    try {
+      const report = await api.labRun(project.name, revision, sent)
+      if (!isCurrent()) return
+      if (report.revision !== revision) throw new Error('Lab result returned for a different revision.')
+      setResultState({ identity: requestIdentity, report, sent })
+      if (window.matchMedia('(max-width: 719px)').matches && !resultsRef.current?.closest('[hidden]')) resultsRef.current?.scrollIntoView({ block: 'start' })
+    } catch (error) {
+      if (!isCurrent()) return
+      if (error instanceof ApiError && error.status === 401) onError(error)
+      else setRunError(error instanceof Error ? error.message : 'Request failed')
+    } finally {
+      if (isCurrent()) setRunning(false)
+    }
+  }
+
+  const report = result?.report
+  const differences = result && Object.entries(report!.settings)
+    .filter(([key, value]) => result.sent[key] !== value)
+    .map(([key, value]) => `${key} ${result.sent[key]} → ${value}`)
+  const statusLabel = report && { partial: 'Partial', simulated: 'Simulated', unavailable: 'Unavailable' }[report.status]
+  const labels = { garage: 'Garage', passive: 'Passive', led: 'LED', unsupported: 'Unsupported' }
+
+  return <section id="lab-panel">
+    <div className="section-heading">
+      <div><h1>Lab</h1><p>Virtual instruments for {revision.slice(0, 12)}{info && ` · ${labels[info.profile]}`}</p></div>
+    </div>
+    <div id="lab-run-summary" aria-live="polite">
+      {running ? 'Running…' : report ? <><div><span className={`lab-status lab-${report.status}`}>{statusLabel}</span> · {report.engine} · {report.revision.slice(0, 12)} · {checkCounts(report.checks)}</div><div className="muted">Models: {modelCounts(info?.models ?? []).map(({ fidelity, count, label }, index) => <span key={fidelity} className={fidelity === 'unsupported' && count ? 'lab-warning' : undefined}>{index > 0 && ' · '}{count} {label}</span>)}</div>{!!differences?.length && <div className="muted">Server adjusted: {differences.join(' · ')}</div>}<span className="sr-only">Run complete: {statusLabel}, {checkCounts(report.checks)}</span></> : null}
+    </div>
+    {inspectError ? <div role="alert" className="lab-error">{inspectError} <button type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-inline">Loading lab models…</div> : <>
+      {info.profile === 'unsupported' && <p>This revision has no supported lab profile.</p>}
+      <div id="lab-layout" className="lab-layout">
+        {info.profile !== 'unsupported' && <form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} /></fieldset><button className="lab-run" type="submit" disabled={running || revision !== project.revision || !validSettings(info, settings, nets)}>{running ? 'Running…' : info.profile === 'garage' ? 'Run scenario' : 'Run analysis'}</button></form>}
+        <div id="lab-results" ref={resultsRef} aria-busy={running}>
+          {runError && <div role="alert" className="lab-error">{runError} <button type="button" onClick={() => setRunError('')}>Dismiss</button></div>}
+          <div id="lab-result-content" className={running ? 'lab-previous' : undefined}>
+            {report ? <>
+              {report.status === 'partial' && <div className="notice">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="notice-link" onClick={() => document.getElementById('lab-models')?.scrollIntoView({ block: 'start' })}>View models</button></div>}
+              {!!report.limitations.length && <section id="lab-limitations"><h2>Limitations</h2><ul>{report.limitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></section>}
+              {report.status !== 'unavailable' && <LabScope report={report} />}
+              <section id="lab-checks"><h2>Checks <span className="muted">· {checkCounts(report.checks)}</span></h2>{[...report.checks].sort((a, b) => ({ fail: 0, unknown: 1, pass: 2 }[a.status] - { fail: 0, unknown: 1, pass: 2 }[b.status])).map((check, index) => <div className="finding" data-check-name={check.name} key={`${check.name}-${index}`}><span className={`severity lab-check-${check.status}`}>{check.status === 'unknown' ? 'Not verified' : check.status === 'fail' ? 'Fail' : 'Pass'}</span><div><strong>{check.name}</strong><p>{check.detail}</p></div></div>)}</section>
+            </> : info.profile !== 'unsupported' && <div className="empty-inline">Set inputs and run. Results apply to revision {revision.slice(0, 12)}.</div>}
+            <section id="lab-models"><h2>Models</h2><div id="lab-models-scroll" className="lab-table"><table id="lab-models-table"><thead><tr><th>Ref</th><th>Model</th><th>Fidelity</th><th>Source</th></tr></thead><tbody>{info.models.map((model, index) => <tr data-model-ref={model.ref} key={`${model.ref}-${index}`}><td>{model.ref}</td><td>{model.model}</td><td className={model.fidelity === 'unsupported' ? 'lab-warning' : undefined}>{{ spice: 'SPICE', analytical: 'Analytical', behavioral: 'Behavioral', unsupported: 'Not modeled' }[model.fidelity]}</td><td>{model.source}</td></tr>)}</tbody></table></div></section>
+            <section id="lab-backends"><h2>Backends</h2>{info.backends.map((backend, index) => <div className="lab-backend" data-backend-name={backend.name} key={`${backend.name}-${index}`}><strong>{backend.name}</strong><span className={backend.available ? 'lab-check-pass' : 'muted'}>{backend.available ? 'Available' : 'Missing'}</span><span className="muted">{backend.detail}{/qemu|renode/i.test(backend.name) && ' Local CLI only.'}{/picsimlab/i.test(backend.name) && ' Discovery only.'}</span></div>)}</section>
+          </div>
+        </div>
+      </div>
+    </>}
+  </section>
+}

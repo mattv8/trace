@@ -1,0 +1,29 @@
+.trace-viewer { display: flex; flex-direction: column; min-height: 400px; height: 100%; background: #111414; color: #d3dddd; }
+.viewer-toolbar { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid #293331; font-size: 12px; flex-wrap: wrap; }
+.viewer-source { color: #91a8a4; margin-right: auto; }
+.viewer-toolbar label { display: flex; align-items: center; gap: 6px; }
+.trace-viewer button, .trace-viewer select { color: #d3dddd; background: #202927; border: 1px solid #344440; border-radius: 4px; padding: 5px 9px; cursor: pointer; }
+.trace-viewer button:hover, .trace-viewer button[aria-pressed="true"] { border-color: #53c9b4; color: #78e1cd; }
+.viewer-actions { display: flex; gap: 4px; }
+.viewer-canvas { position: relative; flex: 1; min-height: 320px; overflow: hidden; touch-action: none; cursor: grab; background-image: radial-gradient(#283532 0.7px, transparent 0.7px); background-size: 20px 20px; }
+.viewer-canvas:active { cursor: grabbing; }
+.viewer-content { position: absolute; inset: 5%; display: flex; align-items: center; justify-content: center; transform-origin: center; }
+.viewer-content img, .viewer-content svg, .viewer-model { width: 100%; height: 100%; object-fit: contain; }
+.viewer-model canvas { display: block; }
+.viewer-board { fill: #1c302b; stroke: #66867c; stroke-width: 0.15; }
+.viewer-net { stroke: #558c80; stroke-width: 0.14; opacity: .8; }
+.viewer-component { cursor: pointer; outline: none; }
+.viewer-component circle { fill: #293d38; stroke: #83afa4; stroke-width: .18; }
+.viewer-component.selected circle, .viewer-component:focus circle { fill: #45bda6; stroke: #b6fff0; stroke-width: .3; }
+.viewer-overlay circle { fill: #45bda6; fill-opacity: .2; stroke: #83afa4; stroke-width: .18; }
+.viewer-overlay.selected circle, .viewer-overlay:focus circle { fill-opacity: .65; }
+.viewer-component text { fill: #e0efeb; text-anchor: middle; font-size: 1.3px; paint-order: stroke; stroke: #111414; stroke-width: .25px; }
+.viewer-notice { position: absolute; bottom: 10px; left: 12px; right: 12px; margin: 0; color: #a7bab5; font-size: 12px; pointer-events: none; }
+.viewer-components { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 12px; border-top: 1px solid #293331; max-height: 80px; overflow-y: auto; }
+.viewer-components button { font-size: 11px; padding: 3px 7px; }
+@media (max-width: 719px) {
+  .trace-viewer { flex: 1; height: auto; min-height: 0; }
+  .viewer-toolbar { flex: none; gap: 6px; padding: 6px 10px; }
+  .viewer-canvas { min-height: 0; }
+  .viewer-components { flex: none; max-height: 54px; padding: 5px 10px; }
+}

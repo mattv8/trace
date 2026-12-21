@@ -1,0 +1,45 @@
+.lab-fields {
+  display: grid;
+  gap: 12px;
+}
+
+.lab-fields label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.lab-fields input,
+.lab-fields select {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  min-height: 36px;
+  max-width: none;
+  background: #303435;
+  border-color: #59615f;
+}
+
+.lab-field-unit {
+  color: #aeb6b4;
+}
+
+.lab-field-error {
+  color: #f09288;
+}
+
+@media (max-width: 719px) {
+  .lab-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .lab-fields [data-lab-field="scenario"],
+  .lab-fields [data-lab-field="fault"] {
+    grid-column: 1 / -1;
+  }
+
+  .lab-fields input,
+  .lab-fields select {
+    font-size: 16px;
+  }
+}

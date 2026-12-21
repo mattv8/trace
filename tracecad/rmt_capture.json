@@ -1,0 +1,25 @@
+{
+  "captured_at": "2026-12-21T17:55:40.147568+00:00",
+  "source_sha256": {
+    "relay_controller.cpp": "df996545b56a33148debe591a787e6ca800d50cefb373c2d66852dd2d6651b01",
+    "relay_controller.h": "32f7c44491eea5a05d7db13a399d8a941081b4dd0c03a868b4299af3ae1ee136",
+    "pulse_state.h": "32e13046138721f14e308670d4b86a4a13c72f4386ad92012ad62df1ecafb41e"
+  },
+  "outputs": {
+    "door": {
+      "pin": 25,
+      "high_ticks": 80000,
+      "ticks_per_ms": 320
+    },
+    "light": {
+      "pin": 27,
+      "high_ticks": 80000,
+      "ticks_per_ms": 320
+    },
+    "lock": {
+      "pin": 32,
+      "high_ticks": 704000,
+      "ticks_per_ms": 320
+    }
+  }
+}

@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'mattv8/trace'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      packages: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/mattv8/trace
+      TAG: ${{ github.ref_name }}
+      DOCKER_CONFIG: /tmp/trace-docker-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify tag, ancestry, and successful development CI
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          sha="$(git rev-parse HEAD)"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/development
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=development&event=push&status=success&per_page=100" \
+            --jq '.workflow_runs[] | .head_sha' > "$RUNNER_TEMP/ci-shas"
+          grep -Fxq "$sha" "$RUNNER_TEMP/ci-shas"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[].tag_name' > "$RUNNER_TEMP/releases"
+          if grep -Fxq "$TAG" "$RUNNER_TEMP/releases"; then
+            echo "::error::Already published: $TAG"
+            exit 1
+          fi
+          echo "SHA=$sha" >> "$GITHUB_ENV"
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h
+      - name: Build the full release image
+        run: |
+          mkdir -p "$DOCKER_CONFIG"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/mattv8/trace" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.version=$TAG" \
+            -t "$IMAGE:$TAG" .
+      - name: Smoke test image
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRACE_TOKEN="$(openssl rand -hex 32)"
+          export TRACE_TOKEN
+          docker run --rm --network none "$IMAGE:$TAG" sh docker/image/smoke.sh
+          docker run -d --name trace-smoke -p 127.0.0.1:18301:8300 \
+            -e TRACE_TOKEN -e TRACE_HOST=localhost \
+            -e TRACE_PUBLIC_URL=https://localhost -e TRACE_RELEASE="$SHA" "$IMAGE:$TAG"
+          for _ in {1..60}; do
+            if curl --fail --silent --show-error -H 'Host: localhost' \
+              http://127.0.0.1:18301/api/health/ready > "$RUNNER_TEMP/ready.json"; then
+              jq -e --arg sha "$SHA" '.status == "ready" and .release == $sha' "$RUNNER_TEMP/ready.json"
+              test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost' http://127.0.0.1:18301/api/projects)" = 401
+              curl -fsS -H 'Host: localhost' -H "Authorization: Bearer $TRACE_TOKEN" \
+                http://127.0.0.1:18301/api/projects | jq -e 'type == "array"'
+              curl -fsS -H 'Host: localhost' http://127.0.0.1:18301/ > /dev/null
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs trace-smoke
+          exit 1
+      - name: Publish image
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG" | tee "$RUNNER_TEMP/push.log"
+          digest="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/push.log" | tail -1)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "IMAGE_DIGEST=$IMAGE@$digest" >> "$GITHUB_ENV"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Sign image and manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$IMAGE_DIGEST"
+          jq -cn --arg sha "$SHA" --arg image "$IMAGE_DIGEST" --arg tag "$TAG" \
+            '{repository:"mattv8/trace",environment:"production",sha:$sha,image:$image,tag:$tag}' > release.json
+          cosign sign-blob --yes --bundle release.sigstore.json release.json
+      - name: Publish GitHub release
+        run: gh release create "$TAG" release.json release.sigstore.json --verify-tag --title "$TAG" --generate-notes
+      - name: Clean up job resources
+        if: always()
+        run: |
+          docker rm -f trace-smoke || true
+          rm -rf "$DOCKER_CONFIG"
