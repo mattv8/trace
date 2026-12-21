@@ -164,7 +164,27 @@ class Jobs:
                     or gate.get("blockers") != [] or gate.get("submission_files") != [filename]
                     or gate.get("submission_sha256") != _digest(path)):
                 raise FileNotFoundError(filename)
+            design = self.store.inspect(name, job["revision"]).get("design", {})
+            if design.get("simulation_spec") is not None:
+                self._verify_general_gate(name, job_id, job, design, gate, filename)
         return path
+
+    def _verify_general_gate(self, name: str, job_id: str, job: dict, design: dict, gate: dict,
+                             filename: str) -> None:
+        """Download-time check of a general design against the current policy and archived report."""
+        from .sim.qualification import reasons as general_reasons
+        from .sim.qualification import recheck
+
+        report_path = self._directory(name, job_id) / "files" / "simulation.json"
+        if not _regular_file(report_path) or gate.get("simulation_sha256") != _digest(report_path):
+            raise FileNotFoundError(filename)
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise FileNotFoundError(filename) from None
+        # Digests, then the full re-derivation (solver version, approval and compiled digests).
+        if recheck(design) or general_reasons(report, design, job["revision"]):
+            raise FileNotFoundError(filename)
 
     def run_once(self) -> bool:
         for project in self.store.list():

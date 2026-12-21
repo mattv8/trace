@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import zipfile
 from pathlib import Path
 
@@ -14,10 +15,26 @@ def _digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+REVIEW_NAMES = frozenset({
+    "design.json", "simulation.json", "pcbway-checklist.md", "erc.json", "drc.json", "parity.json",
+    "schematic.svg", "pcb.svg", "board.kicad_pcb", "top.png", "board.glb", "position.csv",
+    "bom.csv", "assembly.pdf", "board.step", "board.drl", "board-PTH.drl", "board-NPTH.drl",
+})
+REVIEW_PATTERNS = (
+    re.compile(r"board-[A-Za-z0-9_]+\.(?:gbr|gtl|gbl|gts|gbs|gto|gbo|gtp|gbp|gm1|g\d{1,2})"),
+    re.compile(r"pcb-[A-Za-z0-9_-]+\.svg"),
+)
+
+
+def _review_allowed(name: str) -> bool:
+    """Only exported review artifacts enter the review archive; anything else stays out."""
+    return name in REVIEW_NAMES or any(pattern.fullmatch(name) for pattern in REVIEW_PATTERNS)
+
+
 def package_review(directory: Path, findings: list[dict]) -> None:
     files = sorted(
         path for path in directory.iterdir()
-        if path.is_file() and path.name not in {"manifest.json", "pcbway-review.zip", "pcbway-submission.zip"}
+        if path.is_file() and not path.is_symlink() and _review_allowed(path.name)
     )
     manifest = {
         "review_only": True,
@@ -44,9 +61,11 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict]) 
     from .pcbway import prepare
     from .qualification import simulate
 
+    # Only this attempt's fresh report may be archived; a pre-existing report is an orphan.
+    (directory / "simulation.json").unlink(missing_ok=True)
     report = simulate(design, revision)
     (directory / "simulation.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
-    reasons = prepare(directory, design, revision, findings)
+    reasons = prepare(directory, design, revision, findings, report=report)
     finding_reasons = set(reasons)
     checks = [f for f in findings if f["severity"] == "error"
               or f"finding {f['code']}: {f['message']}" in finding_reasons]
@@ -79,6 +98,8 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict]) 
     ]
     return {
         "revision": revision, "status": "eligible" if eligible else "blocked",
+        # Binds this attempt's archived report to the gate; download verifies the file against it.
+        "simulation_sha256": _digest(directory / "simulation.json"),
         "steps": [{"id": key, "label": label, "revision": revision, "status": "pass" if ok else "fail",
                    "detail": next((b["message"] for b in blockers if b["step"] == key), "")}
                   for key, label, ok in steps],
