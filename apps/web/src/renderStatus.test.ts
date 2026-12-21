@@ -1,0 +1,132 @@
+import { createElement, type ReactElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, test, vi } from 'vitest'
+import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
+import type { RenderNoticeProps } from './RenderStatus.tsx'
+import { needsRender, renderState } from './renderStatus'
+import type { RenderState } from './renderStatus'
+import type { Job, Project } from './types'
+
+const job = (overrides: Partial<Job> = {}): Job => ({
+  id: 'job', revision: 'current', kind: 'preview', status: 'ready',
+  files: ['schematic.svg'], findings: [], ...overrides,
+})
+const project = (jobs: Job[] = [], overrides: Partial<Project> = {}): Project => ({
+  name: 'project', revision: 'current', history: ['current'], jobs, findings: [],
+  design: { name: 'design', width: 1, height: 1, layers: 2, components: [] },
+  ...overrides,
+})
+const notice = (props: Partial<RenderNoticeProps> = {}): RenderNoticeProps => ({
+  state: 'ready', findingCount: 0, unreachable: false, ...props,
+})
+const noticeHtml = (props: RenderNoticeProps) => renderToStaticMarkup(createElement(RenderNotice, props))
+const buttonHtml = (state: RenderState, overrides: { starting?: boolean; enabled?: boolean } = {}) =>
+  renderToStaticMarkup(createElement(UpdateRendersButton, { state, starting: false, enabled: true, onRun: () => {}, ...overrides }))
+
+describe('render state', () => {
+  test('handles missing projects, current previews, and revision history', () => {
+    expect(renderState(null)).toBe('idle')
+    expect(renderState(project())).toBe('missing')
+    expect(renderState(project([job()]))).toBe('ready')
+    expect(renderState(project([job({ revision: 'old' })]))).toBe('outdated')
+    expect(renderState(project([job({ revision: 'old' })], { history: ['newest', 'current'] }))).toBe('idle')
+    expect(renderState(project([], { history: ['newest', 'current'] }))).toBe('idle')
+  })
+
+  test.each(['queued', 'running'] as const)('reports %s for the newest current preview', status => {
+    expect(renderState(project([job({ status }), job()]))).toBe(status)
+  })
+
+  test('ignores newer non-preview jobs and older preview revisions', () => {
+    expect(renderState(project([job({ kind: 'checks', status: 'running' }), job({ kind: 'manufacturing', status: 'queued' }), job()]))).toBe('ready')
+    expect(renderState(project([job({ revision: 'old', status: 'running' }), job()]))).toBe('ready')
+  })
+
+  test('requires a render file and treats failed jobs with findings as ready', () => {
+    const finding = { severity: 'error' as const, code: 'x', message: 'problem' }
+    for (const file of ['schematic.svg', 'pcb.svg', 'board.glb', 'top.png']) {
+      expect(renderState(project([job({ files: [file] })]))).toBe('ready')
+    }
+    expect(renderState(project([job({ status: 'partial', files: ['report.json'], findings: [finding] })]))).toBe('failed')
+    expect(renderState(project([job({ status: 'failed', findings: [] })]))).toBe('failed')
+    expect(renderState(project([job({ status: 'failed', findings: [finding] })]))).toBe('ready')
+  })
+
+  test.each([
+    ['idle', false], ['ready', false], ['missing', true], ['outdated', true],
+    ['queued', false], ['running', false], ['failed', true],
+  ] as const)('needsRender(%s) is %s', (state, expected) => {
+    expect(needsRender(state)).toBe(expected)
+  })
+})
+
+describe('render notice', () => {
+  test('reports visible notices and omits invisible ones', () => {
+    for (const state of ['missing', 'outdated', 'failed'] as const) expect(hasRenderNotice(notice({ state }))).toBe(true)
+    for (const state of ['idle', 'ready', 'queued', 'running'] as const) expect(hasRenderNotice(notice({ state }))).toBe(false)
+    expect(noticeHtml(notice())).toBe('')
+    expect(noticeHtml(notice({ state: 'missing' }))).toContain('No renders yet')
+    expect(noticeHtml(notice({ state: 'outdated' }))).toContain('Renders out of date')
+    expect(noticeHtml(notice({ state: 'queued' }))).toContain('<span class="sr-only">Renders queued</span>')
+    expect(noticeHtml(notice({ state: 'running' }))).toContain('<span class="sr-only">Rendering</span>')
+  })
+
+  test('unreachable takes precedence over every state', () => {
+    const props = notice({ state: 'failed', unreachable: true, onChecks: () => {} })
+    expect(hasRenderNotice(props)).toBe(true)
+    expect(noticeHtml(props)).toContain('status-dot error')
+    expect(noticeHtml(props)).toContain('Can’t reach server')
+    expect(noticeHtml(props)).not.toContain('Render failed')
+  })
+
+  test('renders findings links only when checks are available', () => {
+    expect(hasRenderNotice(notice({ findingCount: 1 }))).toBe(false)
+    expect(noticeHtml(notice({ findingCount: 1 }))).toBe('')
+    const onChecks = () => {}
+    expect(hasRenderNotice(notice({ findingCount: 1, onChecks }))).toBe(true)
+    expect(noticeHtml(notice({ findingCount: 1, onChecks }))).toContain('1 finding</button>')
+    expect(noticeHtml(notice({ findingCount: 2, onChecks }))).toContain('2 findings</button>')
+    expect(noticeHtml(notice({ state: 'failed', onChecks }))).toContain('View checks</button>')
+    expect(noticeHtml(notice({ state: 'failed' }))).not.toContain('<button')
+  })
+})
+
+describe('update renders button', () => {
+  test('uses primary only for actionable states and stays focusable when inactive', () => {
+    for (const state of ['missing', 'outdated', 'failed'] as const) {
+      expect(buttonHtml(state)).toContain('data-variant="primary"')
+      expect(buttonHtml(state)).toContain('aria-disabled="false"')
+      expect(buttonHtml(state, { enabled: false })).toContain('data-variant="secondary"')
+      expect(buttonHtml(state, { enabled: false })).toContain('aria-disabled="true"')
+    }
+    expect(buttonHtml('ready')).toContain('data-variant="secondary"')
+    expect(buttonHtml('idle')).toContain('data-variant="secondary"')
+    expect(buttonHtml('missing', { enabled: false })).not.toMatch(/ disabled[=> ]/)
+  })
+
+  test('shows loading labels and spinners', () => {
+    expect(buttonHtml('queued')).toContain('Queued…')
+    expect(buttonHtml('running')).toContain('Rendering…')
+    expect(buttonHtml('failed', { starting: true })).toContain('Queued…')
+    for (const html of [buttonHtml('queued'), buttonHtml('running'), buttonHtml('failed', { starting: true })]) {
+      expect(html).toContain('class="spinner"')
+      expect(html).toContain('aria-disabled="true"')
+    }
+    expect(buttonHtml('ready')).toContain('Update renders')
+  })
+
+  test('guards the click handler while inactive', () => {
+    const onRun = vi.fn()
+    const click = (state: RenderState, starting: boolean, enabled: boolean) => {
+      const element = UpdateRendersButton({ state, starting, enabled, onRun }) as ReactElement<{ onClick: () => void }>
+      element.props.onClick()
+    }
+    click('missing', false, false)
+    click('missing', true, true)
+    click('queued', false, true)
+    click('running', false, true)
+    expect(onRun).not.toHaveBeenCalled()
+    click('missing', false, true)
+    expect(onRun).toHaveBeenCalledOnce()
+  })
+})

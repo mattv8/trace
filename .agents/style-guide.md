@@ -25,11 +25,12 @@ vendor's assets or branding.
 
 - Names: "Project views" holds every tab and "Add view". Tabs: "Files", "Schematic", "Layout",
   "3D View", "Components", "Nets", "BOM", "Lab", "Checks…". Buttons "Inspector", "Objects", "View"
-  and "Run preview" are fixed; no new control may take the exact name "View", "Objects" or
+  and "Update renders" are fixed; no new control may take the exact name "View", "Objects" or
   "Inspector".
 - Ids: `#app-bar`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
-  `#finding-list`, `#lab-panel`, `#error-banner`, and the `#package-*` ids.
+  `#finding-list`, `#lab-panel`, `#error-banner`, `#render-status`, `#render-status-banner`,
+  `#update-renders`, and the `#package-*` ids.
 - Data hooks: `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, and others
   the smoke test names.
@@ -119,6 +120,10 @@ No fallback values inside `var()`.
   same `h2` heading.
 - Inspect placement: 720px to 1023px docks it beside page views (Files, Checks, tables) with no
   shadow; canvas views still overlay. At 719px and below, opening a page view closes the sheet.
+- Header status: the right end of `#app-bar` holds one notice (`RenderNotice`, in `#render-status`)
+  and the "Update renders" button. The button is primary only when renders are missing, out of date
+  or failed. There is no permanent connection indicator; the only connection notice is "Can't reach
+  server". At 719px and below the notice moves to `#render-status-banner` under the tabs.
 - Peek (`#inspector-peek`): widget button, bottom right, icon-only at 719px or less.
 - Zoom bar: `#zoom-controls`, bottom left, `max-width: calc(100% - 72px)`.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
@@ -129,14 +134,14 @@ No fallback values inside `var()`.
 
 `styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
-family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num` and
-`.empty-state`.
+family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
+`.empty-state` and `.spinner`.
 
 Never separate values with a text character such as `·`, `•` or `|`. Use `MetaRow` (`MetaRow.tsx`),
 which draws an element between items. Where HTML cannot go (SVG `<title>`, `aria-label`,
 screen-reader text), use words or normal punctuation.
 
-A page may place one primary `.btn` in its `.page-header`, besides the global "Run preview". Add a
+A page may place one primary `.btn` in its `.page-header`, besides the global "Update renders". Add a
 primitive when two or more views need a pattern; until then use a clearly named local class and
 report the gap. Never style `button`, `input`, `select`, `table`, `th` or `td` by element or
 id in a view.
@@ -200,7 +205,7 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 ## Responsive
 
 - 1023px and below: drawers and Inspect become overlays with a border and `--shadow-overlay`.
-- 719px and below: `.page` padding 16px; filters full width; "Run preview" stays in view.
+- 719px and below: `.page` padding 16px; filters full width; "Update renders" stays in view.
 - Coarse pointers: controls reach 44px through tokens; fields use 16px text.
 
 ## Accessibility

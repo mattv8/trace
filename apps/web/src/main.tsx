@@ -12,8 +12,10 @@ import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, jobBadgeTone, orderedTabs, tabLabel } from './EditorShell'
 import { Lab } from './Lab.tsx'
 import { Package } from './Package.tsx'
+import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
+import { renderState } from './renderStatus'
 import { historyFiles, jobTag, packageView } from './package'
-import { ApiError, createApi, currentFindings, groupFindings, matchesComponent, projectFromHash, viewerProject } from './api'
+import { ApiError, createApi, currentFindings, groupFindings, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary } from './types'
 import './style.css'
 
@@ -71,11 +73,14 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [error, setError] = useState('')
+  const [unreachable, setUnreachable] = useState(false)
   const [loading, setLoading] = useState(true)
-  const [busy, setBusy] = useState(false)
+  const [startingKind, setStartingKind] = useState('')
+  const busy = !!startingKind
   const [refresh, setRefresh] = useState(0)
   const api = useMemo(() => createApi(token), [token])
   const handleError = useCallback((err: unknown) => {
+    if (isUnreachable(err)) { setUnreachable(true); return }
     if (err instanceof ApiError && err.status === 401) setAuthRequired(true)
     setError(err instanceof Error ? err.message : 'Request failed')
   }, [])
@@ -85,6 +90,7 @@ function App() {
     setLoading(true); setError('')
     api.projects().then((items) => {
       if (!active) return
+      setUnreachable(false)
       setProjects(items)
       setName((current) => items.some((item) => item.name === current) ? current : items[0]?.name ?? '')
       setAuthRequired(false)
@@ -102,7 +108,7 @@ function App() {
       inFlight = true
       try {
         const data = await api.project(name, revision || undefined)
-        if (active) setProject(data)
+        if (active) { setUnreachable(false); setProject(data) }
       } catch (err) {
         if (active) { if (initial) setProject(null); handleError(err) }
       } finally {
@@ -225,19 +231,25 @@ function App() {
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const worst = groupedFindings[0]?.finding.severity
-  const preview = project && viewerProject(project).jobs.find(job => job.revision === project.revision && job.kind === 'preview' && job.files.length > 0)
-  const latestPreview = project?.jobs.find(job => job.revision === project.revision && job.kind === 'preview' && job.status !== 'queued' && job.status !== 'running')
   const latest = project?.jobs[0]
-  const stale = latest && latest.revision !== project?.revision
   const pkg = project ? packageView(project) : null
   const currentRevision = project?.history[0]
   const historicalRevision = !!currentRevision && (!!revision && revision !== currentRevision || !!project && project.revision !== currentRevision)
+  const state = renderState(project)
+  const noticeProps = { state, findingCount: groupedFindings.length, unreachable, onChecks: tab === 'Checks' ? undefined : () => activateTab('Checks') }
+  const renderEnabled = !!project && !busy && !unreachable && !!currentRevision && !historicalRevision
+  const renderInactive = !renderEnabled || state === 'queued' || state === 'running'
   const refreshData = () => setRefresh((value) => value + 1)
   const dismissAuth = () => { setAuthRequired(false); document.getElementById('menu-trigger')?.focus() }
   async function startJob(kind: string) {
     if (!project || (kind === 'preview' && (!currentRevision || historicalRevision || project.revision !== currentRevision))) return
-    setBusy(true); setError('')
-    try { await api.startJob(project.name, project.revision, kind); refreshData() } catch (err) { handleError(err) } finally { setBusy(false) }
+    setStartingKind(kind); setError('')
+    try {
+      const job = await api.startJob(project.name, project.revision, kind)
+      setProject(current => current && current.name === project.name && current.revision === project.revision && !current.jobs.some(item => item.id === job.id)
+        ? { ...current, jobs: [job, ...current.jobs] } : current)
+      refreshData()
+    } catch (err) { handleError(err) } finally { setStartingKind('') }
   }
   async function download(jobId: string, file: string) {
     try {
@@ -253,7 +265,7 @@ function App() {
     window.location.hash = `/projects/${encodeURIComponent(value)}`
     setName(value); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setLabVisited(false)
   }
-  function chooseRevision(value: string) { setRevision(value); if (tab !== 'Lab') setProject(null) }
+  function chooseRevision(value: string) { setRevision(value === currentRevision ? '' : value); if (tab !== 'Lab') setProject(null) }
   const compareParts = comparison?.design.components ?? []
   const added = components.filter((item) => !compareParts.some((other) => other.ref === item.ref))
   const removed = compareParts.filter((item) => !components.some((other) => other.ref === item.ref))
@@ -270,7 +282,7 @@ function App() {
             </select>
           </label>}
           <button className="menu-item" onClick={() => { refreshData(); setMenuOpen(false) }}>Refresh</button>
-          <button className="menu-item" disabled={!project || busy || !currentRevision || historicalRevision} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Run preview</button>
+          <button className="menu-item" disabled={renderInactive} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
           <button className="menu-item" disabled={!project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
           <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Generate manufacturing files…</button>
           <div className="menu-separator" />
@@ -288,7 +300,7 @@ function App() {
       <div className="brand"><strong>Trace</strong><span className="sr-only">{name} {tabLabel(tab)}</span></div><span className="separator" />
       <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{projects.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
       {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}
-      <div className="top-actions"><span className="connection-status"><i className={error ? 'status-dot error' : 'status-dot'} /><span className="connection-text">{loading ? 'Loading' : error ? 'Connection issue' : project ? 'Connected' : 'No project'}</span></span>{latest && <span className="badge latest-badge" data-status={jobBadgeTone(latest.status)}>{latest.kind}: {latest.status}</span>}<button className="btn" data-variant="primary" disabled={!project || busy || !currentRevision || historicalRevision} title={historicalRevision ? 'Return to the latest revision to run a preview' : undefined} onClick={() => void startJob('preview')}>{busy ? 'Starting…' : 'Run preview'}</button></div>
+      <div className="top-actions"><span id="render-status" role="status"><RenderNotice {...noticeProps} /></span><UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={historicalRevision ? 'Return to the latest revision to update renders' : undefined} onRun={() => void startJob('preview')} /></div>
     </header>
     <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length}
       addOpen={addOpen} inspectorOpen={inspectorOpen} onActivate={activateTab}
@@ -296,6 +308,7 @@ function App() {
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
       onInspector={() => setInspectorOpen(!inspectorOpen)} />
     {error && <div id="error-banner" className="banner" data-tone="error" role="alert"><span>{error}</span><button className="btn" data-variant="ghost" onClick={() => setError('')}>Dismiss</button></div>}
+    <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace">
       <section id="main-view" data-canvas={isCanvas} aria-label={`${tab} view`}>
@@ -306,10 +319,8 @@ function App() {
         {isCanvas && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
           onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
-        {loading && !project ? <div className="empty-state">Loading project…</div> : !project ? error ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
-          {stale && <div className="banner" data-tone="warning">Latest job is from another revision.{!historicalRevision && ' Run a preview to update artifacts.'}</div>}
+        {loading && !project ? <div className="empty-state">Loading project…</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
-          {(preview?.status === 'partial' || preview?.status === 'failed' || latestPreview?.status === 'partial' || latestPreview?.status === 'failed') && <div className="banner" data-tone="warning" role="status">Preview {latestPreview?.status === 'partial' || latestPreview?.status === 'failed' ? latestPreview.status : preview?.status}; artifacts may have issues. {tab !== 'Checks' && <button className="btn" data-variant="link" onClick={() => activateTab('Checks')}>View checks</button>}</div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
           {isCanvas && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
@@ -328,7 +339,7 @@ function App() {
           {tab === 'Files' && <section id="files-panel" className="page"><div className="page-body">
             {pkg && <Package project={project} view={pkg} requestedRevision={revision || project.revision} busy={busy} onRun={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
             <h2 className="section-title">Job history</h2><p className="muted">Generated artifacts by job.</p>
-            {project.jobs.length === 0 && <div className="empty-state" data-inline>No jobs yet. Run a preview to generate files.</div>}
+            {project.jobs.length === 0 && <div className="empty-state" data-inline>No jobs yet. Update renders to generate files.</div>}
             {project.jobs.map((job) => <JobHistory key={job.id} job={job} tag={pkg ? jobTag(job, pkg) : undefined} onDownload={(file) => void download(job.id, file)} />)}
           </div></section>}
           {labVisited && <div id="lab-view" hidden={tab !== 'Lab'}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} /></div>}

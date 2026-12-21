@@ -38,12 +38,24 @@ export class ApiError extends Error {
   constructor(public status: number, message: string) { super(message) }
 }
 
+export class NetworkError extends Error {}
+
+export function isUnreachable(error: unknown): boolean {
+  if (error instanceof NetworkError) return true
+  return error instanceof ApiError && [502, 503, 504].includes(error.status)
+}
+
 export function createApi(token: string) {
   async function request(path: string, init: RequestInit = {}): Promise<Response> {
     const headers: Record<string, string> = {}
     if (token) headers.Authorization = `Bearer ${token}`
     if (init.body) headers['Content-Type'] = 'application/json'
-    const response = await fetch(path, { ...init, headers })
+    let response: Response
+    try {
+      response = await fetch(path, { ...init, headers })
+    } catch (error) {
+      throw new NetworkError(error instanceof Error ? error.message : String(error), { cause: error })
+    }
     if (!response.ok) throw new ApiError(response.status, (await response.text()) || response.statusText)
     return response
   }

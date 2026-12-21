@@ -5,11 +5,13 @@
 .separator { height: 22px; width: 1px; background: var(--color-border); }
 .compact-label { min-width: 0; }
 .revision-label { display: flex; align-items: center; gap: var(--space-2); color: var(--color-text-secondary); }
-.top-actions, .connection-status { display: flex; align-items: center; gap: var(--space-2); }
-.top-actions { margin-left: auto; min-width: 0; }
-.connection-status { color: var(--color-text-secondary); white-space: nowrap; }
-.status-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--color-success); }
+.top-actions { display: flex; align-items: center; gap: var(--space-2); margin-left: auto; min-width: 0; }
+.status-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; }
 .status-dot.error { background: var(--color-error); }
+.render-notice { display: inline-flex; align-items: center; gap: var(--space-2); white-space: nowrap; color: var(--color-text-secondary); }
+.banner .render-notice { color: inherit; }
+.render-notice-error { color: var(--color-error); }
+#render-status-banner { display: none; }
 .menu-wrap { position: relative; flex: none; }
 #mobile-revision { display: none; }
 #app-menu { position: absolute; top: 100%; left: 0; }
@@ -65,7 +67,6 @@
 #auth-form label { display: flex; align-items: center; gap: var(--space-2); }
 
 @media (max-width: 1023px) {
-  .connection-text { display: none; }
   #inspector { position: absolute; z-index: var(--z-overlay); right: 0; top: 0; bottom: 0; border: 1px solid var(--color-border); box-shadow: var(--shadow-overlay); }
   #main-view[data-canvas='true']:has(#drawers) { padding-left: var(--w-rail); }
   #drawers { bottom: calc(var(--h-zoombar) + var(--space-3) * 2); box-shadow: var(--shadow-overlay); }
@@ -79,7 +80,8 @@
   #app-bar .separator, #app-bar .revision-label { display: none; }
   #app-bar .compact-label { flex: 1; }
   #app-bar .top-actions { margin: 0; }
-  .latest-badge { display: none; }
+  #render-status { display: none; }
+  #render-status-banner { display: flex; }
   #view-tabs { display: flex; justify-content: flex-start; }
   #inspector-toggle { margin-left: auto; }
   .tab-item > [role='tab']:not(.active) span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }

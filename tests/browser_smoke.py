@@ -58,7 +58,7 @@ def exercise_workspace(page: Page, label: str) -> None:
     expect(page.locator("#app-bar")).to_contain_text("Trace")
     assert page.url.endswith("#/projects/led-circuit")
     expect_render(page, "Schematic")
-    expect(page.get_by_role("button", name="Run preview")).to_be_in_viewport()
+    expect(page.get_by_role("button", name="Update renders")).to_be_in_viewport()
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-schematic.png"))
 
