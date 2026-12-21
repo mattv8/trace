@@ -9,6 +9,7 @@ from pydantic import Field
 
 from .engine import Net, Record
 from .lab_garage import run_garage
+from .lab_garage_parts import ASSUMPTIONS, PARTS
 from .lab_rmt import CAPTURE, validate
 from .lab_spice import run_passive, validate_network
 from .store import Store
@@ -17,11 +18,12 @@ _SLOTS = threading.BoundedSemaphore(2)
 
 
 class GarageSettings(Record):
-    scenario: Literal["startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash"] = "startup"
+    scenario: Literal["startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash",
+                      "decay", "handover"] = "startup"
     voltage: float = Field(default=20, ge=0, le=30)
     usb_voltage: float = Field(default=5, ge=0, le=5.25)
     load_ma: float = Field(default=100, ge=0, le=1000)
-    tolerance_pct: float = Field(default=5, ge=0, le=20)
+    tolerance_pct: float = Field(default=1, ge=0, le=20)
     temperature_c: float = Field(default=25, ge=-20, le=80)
     fault: Literal["none", "open_led", "open_fuse"] = "none"
 
@@ -83,19 +85,46 @@ def _profile(design: dict) -> tuple[str, dict, str]:
 
 def _model(profile: str, ref: str) -> dict:
     model, fidelity = "Not simulated", "unsupported"
+    source = "No model"
     if profile == "passive":
         model, fidelity = "Ideal R/C network", "analytical"
     elif profile == "led":
         model, fidelity = "Fixed-drop LED circuit", "analytical"
     elif profile == "garage":
-        if ref == "U1":
-            model, fidelity = "RMT timing replay and reset state machine", "behavioral"
-        elif ref in {"U2", "U3", "U5", "D10", "F1", "J1", "J3"}:
-            model, fidelity = "Supply path approximation", "behavioral"
-        elif ref in {"R1", "R2", "R3", "K1", "K2", "K3"}:
-            model, fidelity = "LED drive and contact threshold", "behavioral"
+        parts = {
+            "U1": ("MCU reset and RMT replay", "behavioral", "ESP32-MINI-1"),
+            "U2": ("Averaged buck regulator", "behavioral", "LMR36510A"),
+            "U3": ("Power mux", "behavioral", "TPS2116"),
+            "U4": ("Supply current only", "behavioral", "CP2102N"),
+            "U5": ("Linear regulator", "behavioral", "AP2112K-3.3"),
+            "U6": ("Reset supervisor", "behavioral", "TLV803EA29"),
+            "D10": ("Schottky diode", "spice", "SS110"),
+            "D11": ("TVS diode", "spice", "SMAJ33A"),
+            "F1": ("Fuse resistance", "spice", "0466.750NR"),
+            "L1": ("Inductor", "spice", "SRP7028A-220M"),
+        }
+        absent = {"R20", "R21", "R24", "R25", "R26", "C11", "C12"}
+        if ref in {"K1", "K2", "K3"}:
+            model, fidelity, part = "PhotoMOS LED and contact", "behavioral", "AQY212S"
+        elif ref in parts:
+            model, fidelity, part = parts[ref]
+        elif ref in absent:
+            part = None
+        elif re.fullmatch(r"R\d+", ref):
+            model, fidelity, part = "Resistor", "spice", "RC0402"
+        elif re.fullmatch(r"C\d+", ref):
+            model, fidelity, part = "Capacitor at its marked value with assumed DC-bias derating", "spice", None
+            source = "Marked value; " + ASSUMPTIONS["ceramic_bias_derating"].rationale
+        elif ref == "SW1":
+            model, fidelity, part, source = "Ideal reset switch", "behavioral", None, "Ideal switch"
+        else:
+            part = None
+        if part:
+            source = next(iter(PARTS[part].values())).source
+    if profile != "garage" and fidelity != "unsupported":
+        source = "Trace Lab v1"
     return {"ref": ref, "model": model, "fidelity": fidelity,
-            "source": "Trace Lab v1" if fidelity != "unsupported" else "No model"}
+            "source": source}
 
 
 def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:

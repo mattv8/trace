@@ -14,7 +14,16 @@ from pydantic import (
 )
 
 from . import engineering
+from .multilayer import (
+    CLEARANCE_MM,
+    EDGE_CLEARANCE_MM,
+    HOLE_CLEARANCE_MM,
+    SIGNAL_WIDTH_MM,
+    VIA_DRILL_MM,
+    VIA_RADIUS_MM,
+)
 from .pcb import generate_pcb
+from .routing import CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH
 from .schematic import generate_schematic
 
 Distance = Annotated[float, Field(ge=0, le=2000)]
@@ -52,6 +61,7 @@ class Keepout(Record):
 class Constraints(Record):
     assembly_references_only: bool = False
     keepouts: list[Keepout] = Field(default_factory=list, max_length=64)
+    plane_cutouts: list[Keepout] = Field(default_factory=list, max_length=16)
     autoroute: bool = Field(default=False, exclude=True, description="Legacy input; top-level autoroute takes precedence.")
 
 
@@ -149,8 +159,27 @@ def review_findings(data: dict) -> list[dict]:
 def generate(design: dict, dest: Path) -> list[dict]:
     data = Design.model_validate(design).model_dump(exclude_none=True)
     (dest / "design.json").write_text(json.dumps(data, indent=2) + "\n")
+    clearance, edge_clearance, track_width = (
+        (CLEARANCE_MM, EDGE_CLEARANCE_MM, SIGNAL_WIDTH_MM)
+        if data["layers"] == 4 else (CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH)
+    )
     (dest / "board.kicad_pro").write_text(json.dumps({
-        "meta": {"filename": "board.kicad_pro", "version": 1}
+        "meta": {"filename": "board.kicad_pro", "version": 1},
+        "board": {"design_settings": {"rules": {
+            "min_clearance": clearance,
+            "min_track_width": track_width,
+            "min_via_diameter": 2 * VIA_RADIUS_MM,
+            "min_through_hole_diameter": VIA_DRILL_MM,
+            "min_via_annular_width": (2 * VIA_RADIUS_MM - VIA_DRILL_MM) / 2,
+            "min_copper_edge_clearance": edge_clearance,
+            "min_hole_clearance": HOLE_CLEARANCE_MM,
+            "min_hole_to_hole": HOLE_CLEARANCE_MM,
+        }}},
+        "net_settings": {"meta": {"version": 4}, "classes": [{
+            "name": "Default", "clearance": clearance, "track_width": track_width,
+            "via_diameter": 2 * VIA_RADIUS_MM, "via_drill": VIA_DRILL_MM,
+            "wire_width": 6, "bus_width": 12,
+        }]},
     }) + "\n")
     generate_schematic(data, dest / "board.kicad_sch")
     findings = generate_pcb(data, dest / "board.kicad_pcb")

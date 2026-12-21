@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from tracecad.engineering import search, simulate, validate
+from tracecad.engineering import _contacts_measurement_issue, search, simulate, validate
 
 
 @pytest.fixture
@@ -40,6 +40,81 @@ def test_valid_design_warns_about_unverified_load(garage):
     findings = validate(garage)
     assert not [f for f in findings if f["severity"] == "error"]
     assert any(f["severity"] == "warning" and "load" in f["message"].lower() for f in findings)
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("Measure wall-panel voltages", "state voltage and current"),
+    ("24 V, 8 mA", None),
+    ("60 V 10 mA", "48 V"),
+    ("24 V", "state voltage and current"),
+    ("24v, 0.008 a", "plain decimal numbers"),
+    ("12 V 24 V 8 mA 600 MA", "plain decimal numbers"),
+    ("23.6V 0.012A", None),
+    ("Measured voltage 24 V and current 8 mA", None),
+    ("24 V, 1,200 mA", "plain decimal numbers"),
+    ("24 V, 8 mA, 5.5e1 V peak", "plain decimal numbers"),
+    ("24 V, +8 mA", "plain decimal numbers"),
+    ("24 V, 8 mA, 55Vpeak", "plain decimal numbers"),
+    ("24 V, 8 mA, 1 200 mA", "plain decimal numbers"),
+    ("24 V; 1, 200 mA", "plain decimal numbers"),
+    ("24 V, 8 mA, NaN V", "plain decimal numbers"),
+    ("24 V, 8 mA, NaNmA", "plain decimal numbers"),
+    ("24 V, 8 mA, ±55V", "plain decimal numbers"),
+])
+def test_contacts_require_measured_values_within_ratings(garage, text, expected):
+    garage["evidence"] = [{"id": "contacts", "category": "measurement", "status": "resolved",
+                           "source": "measurement record", "text": text}]
+    message = next(f["message"] for f in validate(garage) if f["code"] == "unverified_assumptions")
+    if expected is None:
+        assert "(contacts)" not in message
+    else:
+        assert "(contacts)" in message
+        assert expected in message
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("24 V, 8 mA", None), ("23.6V 0.012A", None), ("24 V; 8 mA.", None),
+    ("24 V (8 mA)", None), ("24.0 V/8.0 mA", None),
+    ("Fluke 117 at the panel: 24 V, 8 mA", None),
+    ("Measured 24 V and 8 mA on 2026-12-01 at the wall panel", None),
+    ("24 V at 8 mA across 3 values", None), ("24 V, 8\u00a0mA", None),
+    ("24 kV, 12 V, 8 mA", "plain decimal numbers in V, mA or A"),
+    ("2 kA, 24 V, 8 mA", "plain decimal numbers in V, mA or A"),
+    ("24 V, 1,200 mA", "plain decimal numbers in V, mA or A"),
+    ("5.5e1 V peak and 24 V, 8 mA", "plain decimal numbers in V, mA or A"),
+    ("60 VDC, 24 V, 8 mA", "plain decimal numbers in V, mA or A"),
+    ("60 volts, 24 V, 8 mA", "plain decimal numbers in V, mA or A"),
+    ("24 V, 8 mA (0.6 a peak)", "plain decimal numbers in V, mA or A"),
+    ("24 V, 8 mA, >60 V spikes", "plain decimal numbers in V, mA or A"),
+    ("-24 V, 8 mA", "plain decimal numbers in V, mA or A"),
+    ("24 V, 8 mA, 1 200 mA", "plain decimal numbers in V, mA or A"),
+    ("24 V 8 MA", "plain decimal numbers in V, mA or A"),
+    ("24 v, 8 ma", "plain decimal numbers in V, mA or A"),
+    ("24-28 V, 8 mA", "plain decimal numbers in V, mA or A"),
+    ("0x30 V 8 mA", "plain decimal numbers in V, mA or A"),
+    ("24 V, 8 mA, -infinityA", "plain decimal numbers in V, mA or A"),
+    ("24 V, 8 mA, +INF A", "plain decimal numbers in V, mA or A"),
+    ("24 V, 8 mA, infinityV", "plain decimal numbers in V, mA or A"),
+    ("24 V", "state voltage and current"), ("8 mA", "state voltage and current"),
+    ("no numbers", "state voltage and current"),
+    ("60 V, 8 mA", "48 V"), ("24 V, 600 mA", "0.5 A"),
+    ("24 V 0.6 A", "0.5 A"), ("１２００ mA 24 V", "0.5 A"),
+    ("24 V, 8 mA, 600\u202fmA", "0.5 A"),
+    ("Fluke 87V: 24 V open circuit, 8 mA closed", "48 V"),
+    ("24 V; 1, 200 mA", "plain decimal numbers in V, mA or A"),
+    ("24 V, 8 mA, 1,  200 mA", "plain decimal numbers in V, mA or A"),
+    ("12, 345 V 8 mA", "plain decimal numbers in V, mA or A"),
+    ("24 V 1, 200.5 mA", "plain decimal numbers in V, mA or A"),
+    ("Measured 2026-12-01, 24 V and 8 mA", None),
+    ("channel 1, 24 V; channel 2, 8 mA", None),
+    ("24 V, 250 mA", None),
+])
+def test_contacts_measurement_parsing(text, expected):
+    issue = _contacts_measurement_issue(text)
+    if expected is None:
+        assert issue is None
+    else:
+        assert issue is not None and expected in issue
 
 
 @pytest.mark.parametrize("change", ["short", "wrong_gpio", "gpio26", "wrong_pull", "extra_output"])

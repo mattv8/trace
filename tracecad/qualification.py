@@ -8,7 +8,10 @@ import shutil
 
 from . import lab
 
-_SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash")
+_SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+# Garage qualification also covers the stated accessory input range and the ESP32's required supply current.
+_INPUT_RANGE_V = (12, 30)
+_PEAK_LOAD_MA = 500
 _SETTINGS = {"supply", "output", "voltage", "duration_s", "min_v", "max_v"}
 _LIMITATION = "Simulation is not physical validation or a manufacturing safety certification."
 
@@ -125,6 +128,8 @@ def simulate(design: dict, revision: str) -> dict:
         if profile == "garage":
             requests = [{"scenario": scenario} for scenario in _SCENARIOS]
             requests += [{"scenario": "door", "fault": fault} for fault in ("open_led", "open_fuse")]
+            requests += [{"scenario": "door", "voltage": voltage} for voltage in _INPUT_RANGE_V]
+            requests += [{"scenario": scenario, "load_ma": _PEAK_LOAD_MA} for scenario in ("lock", "usb", "brownout", "sweep")]
         elif profile == "led":
             requests = [{}]
         elif profile == "passive":

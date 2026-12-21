@@ -19,7 +19,7 @@ KINDS = {"preview", "checks", "manufacturing"}
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 OUTPUT_FILES = {
     "simulation.json", "pcbway-checklist.md", SUBMISSION,
-    "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg",
+    "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "board.kicad_pcb",
     "top.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
     "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
     "board-PTH.drl", "board-NPTH.drl",
@@ -217,6 +217,8 @@ class Jobs:
                     shutil.copyfile(source_copy / filename, files / filename)
                 for path in output.iterdir():
                     if path.name in OUTPUT_FILES and _regular_file(path):
+                        # board.kicad_pcb intentionally replaces the job copy with the
+                        # filled export; the immutable revision remains in the store.
                         shutil.copyfile(path, files / path.name)
                 job.update(status=result["status"], findings=result["findings"],
                            files=sorted(path.name for path in files.iterdir()))

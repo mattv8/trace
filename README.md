@@ -48,8 +48,8 @@ the project in KiCad. Work on a copy: Trace regenerates from `design.json` and
 does not import manual KiCad edits. Back up the entire store with writers
 stopped.
 
-The included Garage Controller demonstrates **Lab** scenarios and modeled
-signals. Lab results are approximations, not hardware measurements. Local
+The included Garage Controller runs **Lab** scenarios with an ngspice circuit
+model at three corners. Lab results are approximations, not hardware measurements. Local
 firmware adapters are documented for [AVR and RP2040](docs/mcu.md),
 [STM32/Renode](docs/renode.md), and [ESP32/QEMU](docs/esp32-lab.md).
 Run only trusted firmware and emulator executables.

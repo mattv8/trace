@@ -32,8 +32,8 @@ def test_usb_connector_cc_data_and_ground():
 def test_bridge_power_data_and_uart_mapping():
     parts = components()
     assert parts["U4"]["pins"] == {
-        "2": "GND", "3": "USB_DP", "4": "USB_DM", "5": "USB_3V3",
-        "6": "USB_3V3", "7": "USB_3V3", "8": "USB_VBUS_SENSE",
+        "2": "GND", "3": "USB_DP", "4": "USB_DM", "5": "3V3",
+        "6": "3V3", "7": "3V3", "8": "USB_VBUS_SENSE",
         "9": "USB_RST", "19": "USB_RTS", "20": "UART_TX",
         "21": "UART_RX", "23": "USB_DTR", "25": "GND",
     }
@@ -46,10 +46,10 @@ def test_bridge_power_data_and_uart_mapping():
 
 def test_boot_network_and_buttons():
     parts = components()
-    assert parts["Q1"]["pins"] == {"1": "RESET_BASE", "2": "USB_DTR", "3": "EN"}
-    assert parts["Q2"]["pins"] == {"1": "BOOT_BASE", "2": "USB_RTS", "3": "BOOT"}
-    assert set(parts["R24"]["pins"].values()) == {"USB_RTS", "RESET_BASE"}
-    assert set(parts["R25"]["pins"].values()) == {"USB_DTR", "BOOT_BASE"}
+    assert parts["Q1"]["pins"] == {"1": "RESET_BASE", "2": "USB_RTS", "3": "EN"}
+    assert parts["Q2"]["pins"] == {"1": "BOOT_BASE", "2": "USB_DTR", "3": "BOOT"}
+    assert set(parts["R24"]["pins"].values()) == {"USB_DTR", "RESET_BASE"}
+    assert set(parts["R25"]["pins"].values()) == {"USB_RTS", "BOOT_BASE"}
     assert set(parts["SW1"]["pins"].values()) == {"EN", "GND"}
     assert set(parts["SW2"]["pins"].values()) == {"BOOT", "GND"}
 

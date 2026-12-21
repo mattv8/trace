@@ -14,10 +14,11 @@ from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
 from .kicad_libraries import EDGE_ESP, EDGE_USB, edge_footprint
-from .multilayer import VIA_RADIUS_MM
+from .multilayer import VIA_DRILL_MM, VIA_RADIUS_MM
 from .routing import TRACE_WIDTH, route_nets
 
 S = sexpdata.Symbol
+MIN_PLANE_CUTOUT_MM = 0.5
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.+-]+$")
 STOCK_MODEL = re.compile(
     r"^\$\{KICAD10_3DMODEL_DIR\}/[A-Za-z0-9_+-][A-Za-z0-9_.+-]*"
@@ -275,6 +276,7 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
                 findings.append(_finding("placement_overlap", f"{ref} overlaps {other_ref}.", ref))
         shapes.append((ref, footprint_shape))
         footprints.append(node)
+    design_keepouts = keepouts.copy()
     for owner, area in embedded_keepouts:
         for ref, shape in shapes:
             if ref != owner and shape.intersects(area):
@@ -284,6 +286,13 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
     if layers < 2 or layers > 32 or layers % 2:
         findings.append(_finding("invalid_layers", "Copper layer count must be even and between 2 and 32."))
         layers = 2
+    plane_cutouts = []
+    for index, cutout in enumerate(design.get("constraints", {}).get("plane_cutouts", [])):
+        x, y, w, h = (float(cutout[key]) for key in ("x", "y", "width", "height"))
+        if w < MIN_PLANE_CUTOUT_MM or h < MIN_PLANE_CUTOUT_MM or not board_area.covers(box(x, y, x + w, y + h)) or layers != 4 or "GND" not in nets:
+            findings.append(_finding("invalid_plane_cutout", f"Plane cutout dimensions must be at least {MIN_PLANE_CUTOUT_MM} mm, lie inside the board, and have a four-layer GND plane."))
+            continue
+        plane_cutouts.append((index, box(x, y, x + w, y + h)))
     copper_layers = [[0, "F.Cu", S("signal")]]
     copper_layers.extend([index, f"In{index}.Cu", S("signal")] for index in range(1, layers - 1))
     copper_layers.append([31, "B.Cu", S("signal")])
@@ -304,6 +313,38 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
         board.append([S("gr_line"), [S("start"), *start], [S("end"), *end],
                       [S("stroke"), [S("width"), 0.05], [S("type"), S("default")]],
                       [S("layer"), "Edge.Cuts"], [S("uuid"), _uuid(f"edge:{index}")]])
+    for index, area in enumerate(design_keepouts):
+        x1, y1, x2, y2 = area.bounds
+        board.append([
+            S("zone"), [S("net"), 0], [S("net_name"), ""], [S("layers"), "*.Cu"],
+            [S("uuid"), _uuid(f"zone:keepout:{index}")], [S("hatch"), S("edge"), 0.508],
+            [S("connect_pads"), [S("clearance"), 0]], [S("min_thickness"), 0.254],
+            [S("keepout"), *([S(kind), S("not_allowed")]
+                             for kind in ("tracks", "vias", "pads", "copperpour", "footprints"))],
+            [S("polygon"), [S("pts"), *([S("xy"), *point] for point in
+                                        ((x1, y1), (x2, y1), (x2, y2), (x1, y2)))]],
+        ])
+    for index, area in plane_cutouts:
+        x1, y1, x2, y2 = area.bounds
+        board.append([
+            S("zone"), [S("net"), 0], [S("net_name"), ""], [S("layer"), "In1.Cu"],
+            [S("uuid"), _uuid(f"zone:plane-cutout:{index}")], [S("hatch"), S("edge"), 0.508],
+            [S("connect_pads"), [S("clearance"), 0]], [S("min_thickness"), 0.254],
+            [S("keepout"), *([S(kind), S("not_allowed" if kind == "copperpour" else "allowed")]
+                             for kind in ("tracks", "vias", "pads", "copperpour", "footprints"))],
+            [S("polygon"), [S("pts"), *([S("xy"), *point] for point in
+                                        ((x1, y1), (x2, y1), (x2, y2), (x1, y2)))]],
+        ])
+    if layers == 4 and "GND" in nets:
+        board.append([
+            S("zone"), [S("net"), nets["GND"]], [S("net_name"), "GND"],
+            [S("layer"), "In1.Cu"], [S("uuid"), _uuid("zone:ground-plane")],
+            [S("connect_pads"), S("yes"), [S("clearance"), 0.2]],
+            [S("min_thickness"), 0.2], [S("filled_areas_thickness"), S("no")],
+            [S("fill"), S("yes"), [S("thermal_gap"), 0.5], [S("thermal_bridge_width"), 0.5],
+             [S("island_removal_mode"), 0]],
+            [S("polygon"), [S("pts"), *([S("xy"), *point] for point in corners[:-1])]],
+        ])
     if design.get("autoroute"):
         if routing_safe and not any(f["severity"] == "error" for f in findings):
             explicit = design.get("routing")
@@ -330,7 +371,7 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
                               [S("width"), thickness], [S("layer"), layer],
                               [S("net"), nets[net]], [S("uuid"), _uuid(f"segment:{index}")]])
             for index, (net, x, y) in enumerate(vias):
-                board.append([S("via"), [S("at"), x, y], [S("size"), 2 * VIA_RADIUS_MM], [S("drill"), 0.3],
+                board.append([S("via"), [S("at"), x, y], [S("size"), 2 * VIA_RADIUS_MM], [S("drill"), VIA_DRILL_MM],
                               [S("layers"), "F.Cu", "B.Cu"], [S("net"), nets[net]],
                               [S("uuid"), _uuid(f"via:{index}")]])
         else:

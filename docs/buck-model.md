@@ -1,5 +1,11 @@
 # LMR36510A transient model compatibility spike
 
+## Averaged model used by the lab
+
+The garage lab uses an averaged current-mode buck model to simulate the supply
+and startup across component corners. It does not show switching ripple, EMI,
+or loop stability. TI's switching model did not run in the ngspice probe below.
+
 The garage-controller draft specifies **LMR36510ADDAR**, the A variant. TI
 offers the [LMR36510A PSpice unencrypted transient model, SNVMBX9 Rev. A](https://www.ti.com/lit/zip/SNVMBX9)
 on its [LMR36510 product page](https://www.ti.com/product/LMR36510). This is

@@ -49,7 +49,7 @@ def edge_footprint(identifier: str) -> list:
                     continue
                 if part[1] == _S("reference"):
                     at = next(item for item in part if isinstance(item, list) and item and str(item[0]) == "at")
-                    at[1:3] = [-6.3, 10]
+                    at[1:3] = [0, 4.2]
             if tag == "fp_line":
                 start = next(item for item in part if isinstance(item, list) and item and str(item[0]) == "start")
                 end = next(item for item in part if isinstance(item, list) and item and str(item[0]) == "end")
