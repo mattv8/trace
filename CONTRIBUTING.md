@@ -21,6 +21,14 @@ In another terminal run `uv run tracecad serve`. The default local store is
 `.trace`; set `TRACE_HOME` consistently for all processes to use another
 store. The demo skips projects already present in the store.
 
+To hot-reload the browser UI, serve the API on port 8301 and let Vite take port
+8300. Restart the API to pick up Python changes.
+
+```sh
+uv run tracecad serve --port 8301
+npm --prefix apps/web run dev
+```
+
 `tracecad/` contains the Python backend and CLI, `apps/web/` the browser UI,
 `tools/` the local firmware adapters, and `examples/` the sample designs. MCP
 is available over stdio via `uv run tracecad mcp`; no editor-specific agent
