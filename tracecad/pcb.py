@@ -13,6 +13,8 @@ from shapely import affinity
 from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
+from .kicad_libraries import EDGE_ESP, EDGE_USB, edge_footprint
+from .multilayer import VIA_RADIUS_MM
 from .routing import TRACE_WIDTH, route_nets
 
 S = sexpdata.Symbol
@@ -41,6 +43,8 @@ def _finding(code, message, ref=None):
 
 
 def _footprint(component):
+    if component["footprint"] in {EDGE_ESP, EDGE_USB}:
+        return edge_footprint(component["footprint"])
     identifier = component["footprint"].split(":")
     root = (str(Path(__file__).parent / "footprints")
             if component["footprint"] == "Espressif:ESP32-MINI-1"
@@ -70,10 +74,12 @@ def _approximate(component):
 
 def _pad_geometry(pad, component):
     supported = {"rect", "roundrect", "circle", "oval"}
-    if component["footprint"] == "Espressif:ESP32-MINI-1":
+    if component["footprint"] in {"Espressif:ESP32-MINI-1", EDGE_ESP}:
         supported.add("custom")
-    if len(pad) < 4 or str(pad[2]) not in {"smd", "thru_hole"} or str(pad[3]) not in supported:
+    if len(pad) < 4 or str(pad[2]) not in {"smd", "thru_hole", "np_thru_hole"} or str(pad[3]) not in supported:
         raise ValueError("Unsupported pad type or shape")
+    if str(pad[2]) == "np_thru_hole" and pad[1]:
+        raise ValueError("A mechanical locator cannot have an electrical pin number")
     at, size, layers = _item(pad, "at"), _item(pad, "size"), _item(pad, "layers")
     if not at or not size or not layers or len(at) < 3 or len(size) < 3:
         raise ValueError("Pad has incomplete geometry")
@@ -103,7 +109,7 @@ def _prepare(component):
         if not isinstance(part, list) or not part:
             continue
         tag = str(part[0])
-        if tag == "group" or (tag == "zone" and component["footprint"] != "Espressif:ESP32-MINI-1"):
+        if tag == "group" or (tag == "zone" and component["footprint"] not in {"Espressif:ESP32-MINI-1", EDGE_ESP}):
             raise ValueError("Footprint contains unsupported copper or group geometry")
         if tag.startswith("fp_"):
             graphic_layer = _item(part, "layer")
@@ -166,6 +172,13 @@ def _courtyard(node, component):
     return affinity.translate(shape, float(component["x"]), float(component["y"]))
 
 
+def _pad_net(component, pin):
+    net = component["pins"].get(pin)
+    if net == "":
+        return f"unconnected-({component['ref']}-Pad{pin})"
+    return net or ""
+
+
 def generate_pcb(design: dict, dest: Path) -> list[dict]:
     """Write a board and return placement, footprint and routing findings."""
     findings, all_pads, shapes = [], [], []
@@ -178,7 +191,7 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
             findings.append(_finding("invalid_keepout", "Keepout dimensions must be positive."))
             continue
         keepouts.append(box(x, y, x + w, y + h))
-    net_names = sorted({net for comp in design["components"] for net in comp["pins"].values() if net})
+    net_names = sorted({_pad_net(comp, pin) for comp in design["components"] for pin in comp["pins"]})
     nets = {net: index + 1 for index, net in enumerate(net_names)}
     footprints = []
     routing_safe = True
@@ -197,14 +210,25 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
             area = Polygon([(float(point[1]), float(point[2])) for point in pts[1:]])
             area = affinity.rotate(area, float(component.get("rotation", 0)), origin=(0, 0))
             area = affinity.translate(area, float(component["x"]), float(component["y"]))
+            # KiCad stores footprint zone vertices in board coordinates, unlike pads.
+            for point, (x, y) in zip(pts[1:], area.exterior.coords):
+                point[1:3] = [round(x, 6), round(y, 6)]
             embedded_keepouts.append((ref, area))
         node = _sanitize(node, ref)
         if not str(node[1]).startswith("SCHEMATIC"):
             node[1] = component["footprint"]
+        fab_reference = any(
+            isinstance(text, list) and len(text) >= 3 and str(text[0]) == "fp_text"
+            and text[2] == "${REFERENCE}" and _item(text, "layer") == [S("layer"), "F.Fab"]
+            and not _item(text, "hide") for text in node
+        )
         for part in node:
             if isinstance(part, list) and len(part) >= 3:
                 if str(part[0]) == "property" and part[1] in {"Reference", "Value"}:
                     part[2] = ref if part[1] == "Reference" else component["value"]
+                    if (fab_reference and design.get("constraints", {}).get("assembly_references_only")
+                            and not _item(part, "hide")):
+                        part.append([S("hide"), S("yes")])
                 elif str(part[0]) == "fp_text" and str(part[1]) in {"reference", "value"}:
                     part[2] = ref if str(part[1]) == "reference" else component["value"]
         node = [part for part in node if not (isinstance(part, list) and part and str(part[0]) in {"at", "path"})]
@@ -221,10 +245,13 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
                 at[3] = angle - float(component.get("rotation", 0))
             elif component.get("rotation", 0):
                 at.append(-float(component["rotation"]))
-            net = component["pins"].get(str(pad[1]), "")
+            net = _pad_net(component, str(pad[1]))
             if net:
                 pad.append([S("net"), nets[net], net])
-            all_pads.append({"net": net, "shape": shape, "center": center, "front": front})
+            stencil_only = (not pad[1] and str(pad[2]) == "smd"
+                            and set(_item(pad, "layers")[1:]) <= {"F.Paste", "B.Paste", "F.Mask", "B.Mask"})
+            all_pads.append({"net": net, "shape": shape, "center": center, "front": front,
+                             "through": str(pad[2]) != "smd", "stencil_only": stencil_only})
         pad_envelope = unary_union([shape for shape, _, _ in geometry]).convex_hull
         footprint_shape = pad_envelope
         try:
@@ -279,12 +306,33 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
                       [S("layer"), "Edge.Cuts"], [S("uuid"), _uuid(f"edge:{index}")]])
     if design.get("autoroute"):
         if routing_safe and not any(f["severity"] == "error" for f in findings):
-            segments, route_findings = route_nets(all_pads, keepouts, width, height)
+            explicit = design.get("routing")
+            if explicit:
+                from . import routed
+
+                if explicit["fingerprint"] != routed.fingerprint(all_pads, keepouts, width, height):
+                    findings.append({"severity": "warning", "code": "routing_stale",
+                                     "message": "Explicit routing is stale; using the regular router."})
+                    explicit = None
+            if explicit:
+                traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
+            elif layers == 4:
+                from .multilayer import route_multilayer
+
+                traces, vias, route_findings = route_multilayer(all_pads, keepouts, width, height)
+            else:
+                segments, route_findings = route_nets(all_pads, keepouts, width, height)
+                traces = [(*segment, TRACE_WIDTH, "F.Cu") for segment in segments]
+                vias = []
             findings.extend(route_findings)
-            for index, (net, start, end) in enumerate(segments):
+            for index, (net, start, end, thickness, layer) in enumerate(traces):
                 board.append([S("segment"), [S("start"), *start], [S("end"), *end],
-                              [S("width"), TRACE_WIDTH], [S("layer"), "F.Cu"],
+                              [S("width"), thickness], [S("layer"), layer],
                               [S("net"), nets[net]], [S("uuid"), _uuid(f"segment:{index}")]])
+            for index, (net, x, y) in enumerate(vias):
+                board.append([S("via"), [S("at"), x, y], [S("size"), 2 * VIA_RADIUS_MM], [S("drill"), 0.3],
+                              [S("layers"), "F.Cu", "B.Cu"], [S("net"), nets[net]],
+                              [S("uuid"), _uuid(f"via:{index}")]])
         else:
             findings.append({"severity": "warning", "code": "route_unsupported",
                              "message": "Routing skipped due to footprint or placement errors."})

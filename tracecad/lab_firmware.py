@@ -10,13 +10,77 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 FLASH_SIZE = 4 * 1024 * 1024
+FLASH_PROFILES = {"esp32-default-4m": FLASH_SIZE, "esp32-issi-16m": 16 * 1024 * 1024}
 BOOTLOADER_OFFSET = 0x1000
 ESP_IMAGE_MAGIC = 0xE9
 OUTPUT_LIMIT = 65536
 MAX_SECONDS = 30.0
+
+
+def controller_report(output: bytes, expected_target: str) -> dict[str, object]:
+    """Interpret only the controller fixture protocol, rejecting malformed events."""
+    expected_checks = Counter({name: 1 for name in (
+        "setup", "initialized", "boot_inhibited", "ready", "unknown", "door", "light", "lock",
+        "maintenance", "released", "done",
+    )})
+    expected_checks.update({"busy": 3, "active": 3, "idle": 3})
+    checks: Counter[str] = Counter()
+    waits: dict[str, list[int]] = {}
+    pulses: dict[int, list[int]] = {}
+    targets: list[str] = []
+    valid = True
+    for line in output.splitlines():
+        if b"TRACE_" not in line:
+            continue
+        try:
+            parts = line.decode("ascii").split()
+            if (len(parts) == 2 and parts[0] == "TRACE_TARGET"
+                    and parts[1] in {"native-rmt", "timed-fake-rmt"}):
+                targets.append(parts[1])
+            elif (len(parts) == 3 and parts[0] == "TRACE_CHECK"
+                    and parts[1] in expected_checks and parts[2] in ("0", "1")):
+                checks[parts[1]] += 1
+                valid &= parts[2] == "1"
+            elif (len(parts) == 4 and parts[0] == "TRACE_WAIT"
+                  and parts[1] in {"door", "light", "lock"}
+                  and all(len(value) <= 10 for value in parts[2:])):
+                valid &= parts[1] not in waits
+                waits[parts[1]] = [int(value) for value in parts[2:]]
+            elif (len(parts) == 8 and parts[0] == "TRACE_PULSE"
+                  and parts[1] in {"25", "27", "32"}
+                  and all(len(value) <= 10 for value in parts[2:])):
+                pin = int(parts[1])
+                valid &= pin not in pulses
+                pulses[pin] = [int(value) for value in parts[2:]]
+            else:
+                valid = False
+        except (ValueError, UnicodeDecodeError):
+            valid = False
+    valid &= checks == expected_checks
+    valid &= set(waits) == {"door", "light", "lock"} and all(
+        code == 0 and elapsed >= 0 for code, elapsed in waits.values()
+    )
+    expected = {25: (0, 80000, 1, 250000), 27: (1, 80000, 1, 250000),
+                32: (2, 704000, 0, 2200000)}
+    valid &= set(pulses) == set(expected)
+    for pin, values in pulses.items():
+        if pin not in expected or len(values) != 6:
+            valid = False
+            continue
+        channel, ticks, low, planned = expected[pin]
+        valid &= values[:5] == [channel, 250, ticks, low, planned]
+        valid &= planned <= values[5] <= planned + 40000
+    target = targets[0] if len(targets) == 1 else None
+    valid &= target == expected_target and target == "timed-fake-rmt"
+    model = {"native-rmt": "native-rmt/guest-driver",
+             "timed-fake-rmt": "mock-rmt/guest-clock"}.get(target, "unknown")
+    return {"pass": bool(valid), "checks": dict(checks), "waits": waits, "pulses": pulses,
+            "target": target, "model": model,
+            "measurement": "unsupported" if target == "native-rmt" else "mock" if target else "unknown"}
 
 
 def backends() -> list[dict[str, object]]:
@@ -37,10 +101,15 @@ def backends() -> list[dict[str, object]]:
     ]
 
 
-def make_flash(destination: Path, bootloader: Path, partitions: Path, firmware: Path) -> None:
+def make_flash(
+    destination: Path, bootloader: Path, partitions: Path, firmware: Path,
+    *, flash_profile: str = "esp32-default-4m",
+) -> None:
+    if flash_profile not in FLASH_PROFILES:
+        raise ValueError("Unknown flash profile")
     images = ((BOOTLOADER_OFFSET, 0x8000, bootloader), (0x8000, 0x10000, partitions),
               (0x10000, FLASH_SIZE, firmware))
-    data = bytearray(b"\xff" * FLASH_SIZE)
+    data = bytearray(b"\xff" * FLASH_PROFILES[flash_profile])
     for start, end, path in images:
         with path.open("rb") as source:
             content = source.read(end - start + 1)
@@ -60,8 +129,7 @@ def _bootloader_entry_line(flash: Path) -> bytes | None:
     return f"entry 0x{entry:08x}".encode("ascii")
 
 
-def run_emulator(qemu: Path, flash: Path, seconds: float) -> dict[str, object]:
-    bootloader_entry = _bootloader_entry_line(flash)
+def _collect_output(qemu: Path, flash: Path, seconds: float) -> tuple[bytes, str, int]:
     command = [
         str(qemu.resolve()), "-machine", "esp32", "-drive",
         f"file={flash},if=mtd,format=raw", "-display", "none",
@@ -99,9 +167,15 @@ def run_emulator(qemu: Path, flash: Path, seconds: float) -> dict[str, object]:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+    return bytes(output), reason, process.returncode
+
+
+def run_emulator(qemu: Path, flash: Path, seconds: float) -> dict[str, object]:
+    bootloader_entry = _bootloader_entry_line(flash)
+    output, reason, exit_code = _collect_output(qemu, flash, seconds)
     return {
         "termination": reason,
-        "exit_code": process.returncode,
+        "exit_code": exit_code,
         "output_bytes": min(len(output), OUTPUT_LIMIT),
         "bootloader_marker": bootloader_entry in output.splitlines(),
         "application_marker": b"app_main" in output.lower(),
@@ -120,13 +194,15 @@ def main() -> None:
     parser.add_argument("--partitions", required=True, type=Path)
     parser.add_argument("--firmware", required=True, type=Path)
     parser.add_argument("--seconds", type=float, default=5)
+    parser.add_argument("--flash-profile", choices=FLASH_PROFILES, default="esp32-default-4m")
     args = parser.parse_args()
     if not 0 < args.seconds <= MAX_SECONDS:
         parser.error(f"--seconds must be between 0 and {MAX_SECONDS}")
     try:
         with tempfile.TemporaryDirectory(prefix="trace-firmware-") as directory:
             flash = Path(directory) / "flash.bin"
-            make_flash(flash, args.bootloader, args.partitions, args.firmware)
+            make_flash(flash, args.bootloader, args.partitions, args.firmware,
+                       flash_profile=args.flash_profile)
             result = run_emulator(args.qemu, flash, args.seconds)
     except (OSError, ValueError) as error:
         parser.exit(2, f"Firmware smoke could not start: {error}\n")

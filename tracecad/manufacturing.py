@@ -17,7 +17,7 @@ def _digest(path: Path) -> str:
 def package_review(directory: Path, findings: list[dict]) -> None:
     files = sorted(
         path for path in directory.iterdir()
-        if path.is_file() and path.name not in {"manifest.json", "pcbway-review.zip"}
+        if path.is_file() and path.name not in {"manifest.json", "pcbway-review.zip", "pcbway-submission.zip"}
     )
     manifest = {
         "review_only": True,
@@ -34,3 +34,56 @@ def package_review(directory: Path, findings: list[dict]) -> None:
     with zipfile.ZipFile(directory / "pcbway-review.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for path in [*files, manifest_path]:
             archive.write(path, path.name)
+
+
+SUBMISSION = "pcbway-submission.zip"
+
+
+def qualify(directory: Path, design: dict, revision: str, findings: list[dict]) -> dict:
+    """Produce review evidence even when the simulation or a fabrication check fails."""
+    from .pcbway import prepare
+    from .qualification import simulate
+
+    report = simulate(design, revision)
+    (directory / "simulation.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
+    reasons = prepare(directory, design, revision, findings)
+    finding_reasons = set(reasons)
+    checks = [f for f in findings if f["severity"] == "error"
+              or f"finding {f['code']}: {f['message']}" in finding_reasons]
+    covered = {f"finding {f['code']}: {f['message']}" for f in checks}
+    file_reasons = [reason for reason in reasons if reason not in covered
+                    and not (report["blockers"] and reason.startswith("simulation:"))]
+    blockers = [dict(f, step="checks") for f in checks]
+    blockers.extend({"code": "simulation", "message": reason, "step": "simulation"}
+                    for reason in report["blockers"])
+    blockers.extend({"code": "pcbway_blocked", "message": reason, "step": "pcbway_rules"}
+                    for reason in file_reasons)
+    submission = directory / SUBMISSION
+    eligible = bool(revision and not blockers and not reasons and report["passed"] is True and submission.is_file())
+    if not eligible:
+        submission.unlink(missing_ok=True)
+        if not blockers:
+            blockers.append({"code": "missing_evidence", "message": "Incomplete submission evidence.",
+                             "step": "submission_package"})
+    findings.extend({"severity": "warning", "code": item["code"], "message": item["message"]}
+                    for item in blockers if item["step"] != "checks")
+    findings.append({"severity": "warning", "code": "review_required",
+                     "message": "Independent fabrication and assembly review required. No order placed."})
+    package_review(directory, findings)
+    steps = [
+        ("checks", "Engineering checks", not checks),
+        ("simulation", "Simulation", report["passed"]),
+        ("pcbway_rules", "PCBWay files", not file_reasons),
+        ("review_package", "Review package", True),
+        ("submission_package", "Submission package", eligible),
+    ]
+    return {
+        "revision": revision, "status": "eligible" if eligible else "blocked",
+        "steps": [{"id": key, "label": label, "revision": revision, "status": "pass" if ok else "fail",
+                   "detail": next((b["message"] for b in blockers if b["step"] == key), "")}
+                  for key, label, ok in steps],
+        "blockers": blockers,
+        "review_files": ["pcbway-review.zip", "simulation.json", "pcbway-checklist.md", "manifest.json"],
+        "submission_files": [SUBMISSION] if eligible else [],
+        "submission_sha256": _digest(submission) if eligible else None,
+    }

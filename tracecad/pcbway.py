@@ -1,0 +1,606 @@
+"""PCBWay readiness gate: blocking checks, checklist, and eligible submission archive."""
+
+import csv
+import hashlib
+import io
+import json
+import math
+import re
+import zipfile
+from pathlib import Path
+
+from pypdf import PdfReader
+from pypdf.errors import PdfReadError
+
+from .qualification import design_digest
+
+SIMULATION = "simulation.json"
+CHECKLIST = "pcbway-checklist.md"
+SUBMISSION = "pcbway-submission.zip"
+REQUIRED_EVIDENCE = (
+    "pcbway-stackup",
+    "pcbway-assembly",
+    "pcbway-pinout",
+    "pcbway-footprints",
+    "pcbway-placement-origin",
+)
+PIN_REVIEW = "pin-review"
+GENERIC_SYMBOLS = "generic_symbols"
+WARNING_ONLY_CODE = "review_required"
+SIMULATED_STATUS = "simulated"
+NGSPICE_ENGINE = "ngspice"
+UNSUPPORTED_PROFILE = "unsupported"
+GERBER_END = "M02*"
+DRILL_END = "M30"
+PLACEMENT_TOLERANCE_MM = 0.01
+ROTATION_TOLERANCE_DEG = 0.01
+BOARD_TOLERANCE_MM = 0.01
+BOM_COLUMNS = ("Reference", "Value", "Footprint", "MPN")
+CPL_COLUMNS = ("Ref", "PosX", "PosY", "Rot", "Side")
+BOM_FIELDS = ["Designator", "Quantity", "Value", "Footprint", "MPN"]
+CPL_FIELDS = ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"]
+GERBER_FORMAT = re.compile(r"%FSLAX\d(\d)Y\d\d\*%")
+COORDINATE = re.compile(r"([XY])(-?\d+(?:\.\d+)?)")
+LINKS = (
+    (
+        "PCBWay: files requested for assembly production",
+        "https://www.pcbway.com/helpcenter/pcb_assembly_ordering/What_files_are_requested_for_assembly_production_.html",
+    ),
+    (
+        "PCBWay: export Gerber, BOM and pick-and-place files in KiCad",
+        "https://www.pcbway.com/helpcenter/generate_gerber/How_to_Export_Gerber__BOM__and_Pick_and_Place_Files_in_KiCad_9_0.html",
+    ),
+)
+COORDINATE_NOTES = (
+    "- Origin: the board's top-left corner, shared by the Gerber, drill and placement (CPL) files (design 0,0).",
+    "- Units: mm. X increases to the right; Y increases upward (Y = -design y).",
+    "- Rotation: degrees as KiCad's position export writes it (Rotation = -design rotation, modulo 360).",
+    "- Mid X and Mid Y are KiCad footprint anchor coordinates, not necessarily component centers; off-center anchors can cause misplacement. Resolving the sourced pcbway-placement-origin decision affirms the assembler accepts these anchors, including off-center anchors, as its placement datum for every footprint.",
+)
+FIXED_GERBER_EXTENSIONS = {
+    "F_Mask": "gts",
+    "B_Mask": "gbs",
+    "F_Silkscreen": "gto",
+    "B_Silkscreen": "gbo",
+    "F_Paste": "gtp",
+    "B_Paste": "gbp",
+    "Edge_Cuts": "gm1",
+}
+
+
+def prepare(
+    directory: Path, design: dict, revision: str, findings: list[dict]
+) -> list[str]:
+    """Write the PCBWay checklist; return blocking reasons and archive only when eligible."""
+    resolved = _resolved_evidence(design)
+    reasons = [
+        *_simulation_reasons(directory, design, revision),
+        *_evidence_reasons(resolved),
+        *_finding_reasons(findings, resolved),
+        *_artifact_reasons(directory, design),
+    ]
+    (directory / CHECKLIST).write_text(_checklist(design, revision, reasons))
+    (directory / SUBMISSION).unlink(missing_ok=True)
+    if not reasons:
+        _write_submission(directory, design)
+    return reasons
+
+
+def _nonempty_text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _nonempty_file(path: Path) -> bool:
+    return path.is_file() and not path.is_symlink() and path.stat().st_size > 0
+
+
+def _read_json(path: Path) -> dict | None:
+    if not _nonempty_file(path):
+        return None
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_text(path: Path) -> str | None:
+    if not _nonempty_file(path):
+        return None
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _read_bytes(path: Path) -> bytes:
+    return path.read_bytes() if _nonempty_file(path) else b""
+
+
+def _read_csv(path: Path, columns: tuple[str, ...]) -> list[dict] | None:
+    if not _nonempty_file(path):
+        return None
+    try:
+        with path.open(newline="", encoding="utf-8") as handle:
+            reader = csv.DictReader(handle)
+            if not set(columns) <= set(reader.fieldnames or []):
+                return None
+            return list(reader)
+    except (OSError, ValueError, csv.Error):
+        return None
+
+
+def _cell(row: dict, column: str) -> str:
+    value = str(row.get(column) or "").strip()
+    if len(value) > 1 and value[0] == "'" and value[1] in "=+-@\t\r\n":
+        return value[1:]
+    return value
+
+
+def _gerber_names(layers: int) -> list[str]:
+    copper = {
+        "F_Cu": "gtl",
+        "B_Cu": "gbl",
+        **{f"In{i}_Cu": f"g{i}" for i in range(1, layers - 1)},
+    }
+    return [
+        f"board-{layer}.{extension}"
+        for layer, extension in {**copper, **FIXED_GERBER_EXTENSIONS}.items()
+    ]
+
+
+def _drill_names(directory: Path) -> list[str]:
+    if (directory / "board.drl").is_file():
+        return ["board.drl"]
+    return ["board-PTH.drl", "board-NPTH.drl"]
+
+
+def _angle_delta(first: float, second: float) -> float:
+    difference = (first - second) % 360
+    return min(difference, 360 - difference)
+
+
+def _axis_values(text: str, scale: float) -> dict[str, list[float]]:
+    """Collect every X and Y coordinate on coordinate lines, ignoring headers and format lines."""
+    values: dict[str, list[float]] = {"X": [], "Y": []}
+    for line in text.splitlines():
+        if line.startswith(("X", "Y")):
+            for axis, digits in COORDINATE.findall(line):
+                values[axis].append(float(digits) / scale)
+    return values
+
+
+def _resolved_evidence(design: dict) -> set[str]:
+    return {
+        entry.get("id")
+        for entry in design.get("evidence", [])
+        if entry.get("status") == "resolved"
+        and _nonempty_text(entry.get("source"))
+        and (
+            entry.get("id") != "pcbway-placement-origin"
+            or (
+                entry.get("category") == "decision"
+                and _nonempty_text(entry.get("text"))
+            )
+        )
+    }
+
+
+def _simulation_reasons(directory: Path, design: dict, revision: str) -> list[str]:
+    if not _nonempty_text(revision):
+        return ["revision: missing"]
+    result = _read_json(directory / SIMULATION)
+    if result is None:
+        return ["simulation: simulation.json missing or unreadable"]
+    reasons = []
+    if result.get("revision") != revision:
+        reasons.append("simulation: revision does not match the current revision")
+    if result.get("design_sha256") != design_digest(design):
+        reasons.append("simulation: design digest does not match the current design")
+    if result.get("passed") is not True:
+        reasons.append("simulation: not passed")
+    profile = result.get("profile")
+    if not _nonempty_text(profile) or profile == UNSUPPORTED_PROFILE:
+        reasons.append("simulation: profile missing or unsupported")
+    if not isinstance(result.get("blockers"), list) or result["blockers"]:
+        reasons.append("simulation: blockers present")
+    runs = result.get("runs")
+    if not isinstance(runs, list) or not runs:
+        reasons.append("simulation: no runs")
+    else:
+        reasons.extend(
+            f"simulation: run {index} {problem}"
+            for index, run in enumerate(runs, start=1)
+            for problem in _run_problems(run)
+        )
+    return reasons
+
+
+def _run_problems(run: object) -> list[str]:
+    if not isinstance(run, dict):
+        return ["is malformed"]
+    problems = []
+    if run.get("passed") is not True:
+        problems.append("did not pass")
+    if run.get("status") != SIMULATED_STATUS:
+        problems.append(f"is stale or incomplete (status is not {SIMULATED_STATUS})")
+    if run.get("engine") != NGSPICE_ENGINE:
+        problems.append("is not from the ngspice solver")
+    if not isinstance(run.get("settings"), dict):
+        problems.append("has malformed settings")
+    if run.get("blockers") != []:
+        problems.append("has blockers")
+    checks = run.get("checks")
+    if not isinstance(checks, list) or not checks:
+        problems.append("has no checks")
+    elif any(
+        not isinstance(check, dict) or check.get("status") != "pass" for check in checks
+    ):
+        problems.append("has failed or unknown checks")
+    return problems
+
+
+def _evidence_reasons(resolved: set[str]) -> list[str]:
+    return [
+        f"evidence: {identifier} must be resolved with a source"
+        for identifier in REQUIRED_EVIDENCE
+        if identifier not in resolved
+    ]
+
+
+def _finding_reasons(findings: list[dict], resolved: set[str]) -> list[str]:
+    reasons = []
+    for finding in findings:
+        if not isinstance(finding, dict):
+            reasons.append("finding: malformed entry")
+            continue
+        code = str(finding.get("code", "unknown"))
+        if code == WARNING_ONLY_CODE and finding.get("severity") == "warning":
+            continue
+        if (
+            code == GENERIC_SYMBOLS
+            and finding.get("severity") == "warning"
+            and PIN_REVIEW in resolved
+        ):
+            continue
+        reasons.append(f"finding {code}: {finding.get('message', 'no message')}")
+    return reasons
+
+
+def _artifact_reasons(directory: Path, design: dict) -> list[str]:
+    layers = design.get("layers")
+    if layers not in (2, 4):
+        return ["design: layers must be 2 or 4"]
+    reasons = []
+    for name in _gerber_names(layers):
+        reasons.extend(_gerber_reasons(directory, name, layers))
+    reasons.extend(_drill_reasons(directory, design))
+    reasons.extend(_outline_reasons(directory, design))
+    if not _valid_assembly_pdf(directory / "assembly.pdf"):
+        reasons.append("assembly: assembly.pdf missing or not a PDF")
+    reasons.extend(_bom_reasons(directory, design))
+    reasons.extend(_placement_reasons(directory, design))
+    return reasons
+
+
+def _valid_assembly_pdf(path: Path) -> bool:
+    data = _read_bytes(path)
+    if not data.startswith(b"%PDF-"):
+        return False
+    try:
+        return len(PdfReader(io.BytesIO(data), strict=True).pages) > 0
+    except (
+        PdfReadError,
+        ValueError,
+        OSError,
+        IndexError,
+        KeyError,
+        TypeError,
+        RecursionError,
+    ):
+        return False
+
+
+def _gerber_reasons(directory: Path, name: str, layers: int) -> list[str]:
+    reasons = _end_marker_reasons(directory, name, GERBER_END)
+    text = _read_text(directory / name)
+    if text is None:
+        return reasons
+    layer = name.removeprefix("board-").split(".")[0]
+    roles = {
+        "F_Cu": "Copper,L1,Top",
+        "B_Cu": f"Copper,L{layers},Bot",
+        **{f"In{i}_Cu": f"Copper,L{i + 1},Inr" for i in range(1, layers - 1)},
+        "F_Mask": "Soldermask,Top",
+        "B_Mask": "Soldermask,Bot",
+        "F_Silkscreen": "Legend,Top",
+        "B_Silkscreen": "Legend,Bot",
+        "F_Paste": "Paste,Top",
+        "B_Paste": "Paste,Bot",
+        "Edge_Cuts": "Profile,NP",
+    }
+    if re.findall(r"%TF\.FileFunction,([^*]+)\*%", text) != [roles[layer]]:
+        reasons.append(f"file: {name} has missing or incorrect layer function")
+    if not GERBER_FORMAT.search(text) or "%MOMM*%" not in text:
+        reasons.append(f"file: {name} missing coordinate format or millimeter units")
+    macros = set(re.findall(r"%AM([A-Za-z][A-Za-z0-9_]*)\*", text))
+    apertures = set()
+    for number, shape, parameters in re.findall(
+        r"%ADD(\d+)([A-Za-z][A-Za-z0-9_]*),(-?\d+(?:\.\d+)?(?:X-?\d+(?:\.\d+)?)*)\*%",
+        text,
+    ):
+        dimensions = [float(value) for value in parameters.split("X")]
+        if shape in ("C", "R", "O", "P"):
+            count = {"C": 1, "R": 2, "O": 2, "P": 2}[shape]
+            if len(dimensions) >= count and all(
+                value > 0 for value in dimensions[:count]
+            ):
+                apertures.add(number)
+        elif shape in macros:
+            apertures.add(number)
+    selected = None
+    artwork = False
+    invalid_aperture = False
+    for line in text.splitlines():
+        selection = re.fullmatch(r"D(\d+)\*", line.strip())
+        if selection and int(selection.group(1)) >= 10:
+            selected = selection.group(1)
+        if re.search(r"[XY]-?\d+(?:[XY]-?\d+)*D0[13]\*", line):
+            artwork = True
+            if selected not in apertures:
+                invalid_aperture = True
+    if invalid_aperture or (artwork and not apertures):
+        reasons.append(f"file: {name} artwork uses an undefined aperture")
+    if (layer.endswith("_Cu") or layer == "Edge_Cuts") and not artwork:
+        reasons.append(f"file: {name} has no artwork")
+    return reasons
+
+
+def _end_marker_reasons(directory: Path, name: str, marker: str) -> list[str]:
+    text = _read_text(directory / name)
+    if text is None:
+        return [f"file: {name} missing or empty"]
+    lines = text.strip().splitlines()
+    if not lines or lines[-1].strip() != marker:
+        return [f"file: {name} does not end with {marker}"]
+    return []
+
+
+def _drill_reasons(directory: Path, design: dict) -> list[str]:
+    names = _drill_names(directory)
+    reasons = []
+    for name in names:
+        reasons.extend(_end_marker_reasons(directory, name, DRILL_END))
+    if (
+        names == ["board.drl"]
+        and not reasons
+        and "Plated" not in _read_text(directory / "board.drl")
+    ):
+        reasons.append("drill: board.drl has no plated hole section")
+    for name in names:
+        text = _read_text(directory / name)
+        if text is None:
+            continue
+        values = _axis_values(text, scale=1.0)
+        if not _within_board(values, design):
+            reasons.append(f"drill: {name} has holes outside the board origin frame")
+    return reasons
+
+
+def _outline_reasons(directory: Path, design: dict) -> list[str]:
+    text = _read_text(directory / "board-Edge_Cuts.gm1")
+    match = GERBER_FORMAT.search(text or "")
+    if text is None or match is None:
+        return ["outline: board-Edge_Cuts.gm1 missing or has no coordinate format"]
+    values = _axis_values(text, scale=10 ** int(match.group(1)))
+    if not values["X"] or not values["Y"]:
+        return ["outline: board-Edge_Cuts.gm1 has no coordinates"]
+    expected = (
+        math.isclose(min(values["X"]), 0, abs_tol=BOARD_TOLERANCE_MM)
+        and math.isclose(max(values["X"]), design["width"], abs_tol=BOARD_TOLERANCE_MM)
+        and math.isclose(
+            min(values["Y"]), -design["height"], abs_tol=BOARD_TOLERANCE_MM
+        )
+        and math.isclose(max(values["Y"]), 0, abs_tol=BOARD_TOLERANCE_MM)
+    )
+    if not expected:
+        return [
+            "outline: Edge_Cuts does not span 0..width and -height..0 from the top-left origin"
+        ]
+    return []
+
+
+def _within_board(values: dict[str, list[float]], design: dict) -> bool:
+    if not values["X"] or not values["Y"]:
+        return True
+    return (
+        min(values["X"]) >= -BOARD_TOLERANCE_MM
+        and max(values["X"]) <= design["width"] + BOARD_TOLERANCE_MM
+        and min(values["Y"]) >= -design["height"] - BOARD_TOLERANCE_MM
+        and max(values["Y"]) <= BOARD_TOLERANCE_MM
+    )
+
+
+def _bom_reasons(directory: Path, design: dict) -> list[str]:
+    rows = _read_csv(directory / "bom.csv", BOM_COLUMNS)
+    if rows is None:
+        return ["bom: bom.csv missing or invalid"]
+    by_ref: dict[str, dict] = {}
+    reasons = []
+    for row in rows:
+        reference = _cell(row, "Reference")
+        if reference in by_ref:
+            reasons.append(f"bom: duplicate reference {reference}")
+        by_ref[reference] = row
+    design_refs = {component["ref"] for component in design["components"]}
+    reasons.extend(
+        f"bom: unexpected reference {ref}" for ref in sorted(set(by_ref) - design_refs)
+    )
+    for component in design["components"]:
+        ref = component["ref"]
+        row = by_ref.get(ref)
+        if row is None:
+            reasons.append(f"bom: {ref} missing")
+            continue
+        if not component.get("mpn"):
+            reasons.append(f"bom: {ref} missing MPN")
+        for column, key in (
+            ("Value", "value"),
+            ("Footprint", "footprint"),
+            ("MPN", "mpn"),
+        ):
+            if _cell(row, column) != (component.get(key) or ""):
+                reasons.append(f"bom: {ref} {column} differs from design")
+    return reasons
+
+
+def _placement_reasons(directory: Path, design: dict) -> list[str]:
+    rows = _read_csv(directory / "position.csv", CPL_COLUMNS)
+    if rows is None:
+        return ["placement: position.csv missing or invalid"]
+    by_ref: dict[str, dict] = {}
+    reasons = []
+    for row in rows:
+        reference = _cell(row, "Ref")
+        if reference in by_ref:
+            reasons.append(f"placement: duplicate reference {reference}")
+        by_ref[reference] = row
+    design_refs = {component["ref"] for component in design["components"]}
+    reasons.extend(
+        f"placement: {ref} missing from position.csv"
+        for ref in sorted(design_refs - set(by_ref))
+    )
+    reasons.extend(
+        f"placement: unexpected reference {ref}"
+        for ref in sorted(set(by_ref) - design_refs)
+    )
+    for component in design["components"]:
+        reasons.extend(
+            _component_placement_reasons(
+                component, by_ref.get(component["ref"]), design
+            )
+        )
+    return reasons
+
+
+def _component_placement_reasons(
+    component: dict, row: dict | None, design: dict
+) -> list[str]:
+    ref, x, y = component["ref"], component["x"], component["y"]
+    reasons = []
+    if not (0 <= x <= design["width"] and 0 <= y <= design["height"]):
+        reasons.append(f"placement: {ref} is outside the board")
+    if row is None:
+        return reasons
+    try:
+        pos_x, pos_y, rotation = (
+            float(_cell(row, column)) for column in ("PosX", "PosY", "Rot")
+        )
+    except ValueError:
+        return [*reasons, f"placement: {ref} has invalid coordinates"]
+    if not all(math.isfinite(value) for value in (pos_x, pos_y, rotation)):
+        return [*reasons, f"placement: {ref} has non-finite coordinates"]
+    if (
+        abs(pos_x - x) > PLACEMENT_TOLERANCE_MM
+        or abs(pos_y + y) > PLACEMENT_TOLERANCE_MM
+    ):
+        reasons.append(
+            f"placement: {ref} XY differs from design (expected X={x}, Y={-y})"
+        )
+    if _angle_delta(rotation, -component["rotation"]) > ROTATION_TOLERANCE_DEG:
+        reasons.append(f"placement: {ref} rotation differs from design")
+    if _cell(row, "Side").lower() != "top":
+        reasons.append(f"placement: {ref} must be on the top side")
+    return reasons
+
+
+def _bom_rows(design: dict) -> list[dict]:
+    groups: dict[tuple[str, str, str], list[str]] = {}
+    for component in design["components"]:
+        key = (component["value"], component["footprint"], component.get("mpn") or "")
+        groups.setdefault(key, []).append(component["ref"])
+    return [
+        {
+            "Designator": ", ".join(sorted(refs)),
+            "Quantity": len(refs),
+            "Value": value,
+            "Footprint": footprint,
+            "MPN": mpn,
+        }
+        for (value, footprint, mpn), refs in groups.items()
+    ]
+
+
+def _cpl_rows(design: dict) -> list[dict]:
+    """Native KiCad placement coordinates: X=x, Y=-y, the same frame as the Gerber and drill files."""
+    return [
+        {
+            "Designator": component["ref"],
+            "Mid X": f"{component['x']:.3f}",
+            "Mid Y": f"{-component['y'] + 0.0:.3f}",
+            "Layer": "Top",
+            "Rotation": f"{(-component['rotation']) % 360:g}",
+        }
+        for component in design["components"]
+    ]
+
+
+def _csv_bytes(fieldnames: list[str], rows: list[dict]) -> bytes:
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buffer.getvalue().encode()
+
+
+def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
+    eligible = not reasons
+    lines = [
+        "# PCBWay readiness checklist",
+        "",
+        f"- Revision: `{revision or 'missing'}`",
+        f"- Design digest: `{design_digest(design)}`",
+        f"- Status: **{'eligible for operator review' if eligible else 'blocked'}**",
+        f"- Submission archive: `{SUBMISSION}`"
+        if eligible
+        else "- Submission archive: not created",
+        "",
+        "No order has been placed. Trace never submits. Final independent fabrication and assembly review is required.",
+        "",
+        "## Blockers",
+        "",
+        *([f"- {reason}" for reason in reasons] or ["- None."]),
+        "",
+        "## Coordinates",
+        "",
+        "Gerber, drill and placement (CPL) files share one frame.",
+        "",
+        *COORDINATE_NOTES,
+        "",
+        "## Service choices",
+        "",
+        "- Fabrication only: Gerber and drill files.",
+        "- Fabrication and assembly: adds BOM, placement (CPL) and assembly PDF. Requires no blockers.",
+        "- Choose the service on PCBWay yourself; Trace does not order.",
+        "",
+        "## Links",
+        "",
+        *[f"- [{label}]({url})" for label, url in LINKS],
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _write_submission(directory: Path, design: dict) -> None:
+    sources = [
+        *_gerber_names(design["layers"]),
+        *_drill_names(directory),
+        "assembly.pdf",
+    ]
+    files = {name: (directory / name).read_bytes() for name in sources}
+    files["pcbway-bom.csv"] = _csv_bytes(BOM_FIELDS, _bom_rows(design))
+    files["pcbway-cpl.csv"] = _csv_bytes(CPL_FIELDS, _cpl_rows(design))
+    files[CHECKLIST] = (directory / CHECKLIST).read_bytes()
+    files["SHA256SUMS.txt"] = "".join(
+        f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
+    ).encode()
+    with zipfile.ZipFile(directory / SUBMISSION, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)

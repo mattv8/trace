@@ -8,7 +8,7 @@ import zipfile
 
 import pytest
 
-from tracecad.worker import _crop_schematic, run_job
+from tracecad.worker import _crop_schematic, _Job, run_job
 
 
 @pytest.fixture
@@ -66,8 +66,35 @@ def test_manufacturing_is_review_only_and_packaged(project, tmp_path, fake_cli):
     assert result["status"] == "partial"
     manifest = json.loads((output / "manifest.json").read_text())
     assert manifest["review_only"] is True
+    assert result["gate"]["status"] == "blocked"
+    assert not (output / "pcbway-submission.zip").exists()
+    assert not json.loads((output / "simulation.json").read_text())["passed"]
     with zipfile.ZipFile(output / "pcbway-review.zip") as archive:
         assert {"manifest.json", "board-F_Cu.gtl", "board.drl", "bom.csv", "position.csv", "assembly.pdf", "board.step", "erc.json", "drc.json", "parity.json"} <= set(archive.namelist())
+
+
+def test_manufacturing_runs_simulation_for_exact_revision(tmp_path, fake_cli):
+    from tracecad.cli import example
+    from tracecad.jobs import Jobs
+    from tracecad.store import Store
+
+    store = Store(tmp_path / "store")
+    project = store.save(example("led-circuit"), None)
+    jobs = Jobs(store)
+    args = project["name"], project["revision"]
+    queued = jobs.submit(*args, "manufacturing")
+    assert jobs.run_once()
+    key = project["name"], queued["id"]
+    gate = jobs.get(*key)["gate"]
+    assert gate["job_id"] == queued["id"]
+    assert gate["revision"] == project["revision"]
+    assert gate["status"] == "blocked" and not gate["submission_files"]
+    assert any(b["step"] == "simulation" for b in gate["blockers"])
+    with zipfile.ZipFile(jobs.file(*key, "pcbway-review.zip")) as archive:
+        report = json.loads(archive.read("simulation.json"))
+        assert not report["passed"] and report["revision"] == project["revision"]
+        assert "pcbway-checklist.md" in archive.namelist()
+        assert "pcbway-submission.zip" not in archive.namelist()
 
 
 def test_check_violations_are_reported(project, tmp_path, fake_cli, monkeypatch):
@@ -76,6 +103,51 @@ def test_check_violations_are_reported(project, tmp_path, fake_cli, monkeypatch)
     result = run_job(project, tmp_path / "out", "checks")
     assert result["status"] == "failed"
     assert any(item["message"] == "bad connection" for item in result["findings"])
+
+
+def test_native_findings_include_distinct_item_identity_and_position(tmp_path):
+    job = _Job("kicad-cli", tmp_path, tmp_path)
+    items = [
+        {"description": "Segment of U1 on F.Silkscreen", "pos": {"x": 3.4, "y": 13.8}, "uuid": "first"},
+        {"description": "Pad 1 [3V3] of R28 on F.Cu", "pos": {"x": 11.02, "y": 29.15}, "uuid": "second"},
+    ]
+    report = {"violations": [], "unconnected_items": [
+        {"severity": "error", "type": "unconnected_items", "description": "Missing connection between items", "items": items}
+    ], "schematic_parity": []}
+    job._report_findings(report, "drc.json")
+    message = job.findings[0]["message"]
+    for text in ("Missing connection", "Segment of U1", "3.4", "13.8", "first", "Pad 1", "R28", "second"):
+        assert text in message
+
+
+@pytest.mark.parametrize("sheets", [[], [None], [{}], [{"violations": None}], [{"violations": ["bad"]}]])
+def test_invalid_erc_sheets_fail_closed(project, tmp_path, fake_cli, sheets):
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "{'sheets': [{'violations': []}]}", repr({"sheets": sheets}),
+    ))
+    result = run_job(project, tmp_path / "out", "checks")
+    assert result["status"] == "failed"
+    assert any(f["code"] == "invalid_report" for f in result["findings"])
+
+
+def test_single_combined_drc_outputs_both_reports_and_blocks_parity_error(project, tmp_path, fake_cli):
+    log = tmp_path / "commands.jsonl"
+    script = fake_cli.read_text().replace(
+        "a = sys.argv[1:]",
+        f"a = sys.argv[1:]\nwith open({str(log)!r}, 'a') as log: log.write(json.dumps(a) + '\\n')",
+    ).replace(
+        "'schematic_parity': []",
+        "'schematic_parity': [{'severity': 'error', 'type': 'parity_error', 'description': 'Mismatch'}]",
+    )
+    fake_cli.write_text(script)
+    output = tmp_path / "out"
+    result = run_job(project, output, "manufacturing")
+    commands = [json.loads(line) for line in log.read_text().splitlines()]
+    drc = [args for args in commands if args[:2] == ["pcb", "drc"]]
+    assert len(drc) == 1 and "--schematic-parity" in drc[0]
+    assert (output / "drc.json").read_bytes() == (output / "parity.json").read_bytes()
+    assert result["status"] == "failed"
+    assert any(f["code"] == "parity_error" for f in result["gate"]["blockers"])
 
 
 def test_unknown_job_rejected(project, tmp_path):
@@ -92,13 +164,18 @@ def test_cli_failure_is_not_success(project, tmp_path, fake_cli):
 def test_parity_failure_reported_even_with_zero_exit(project, tmp_path, fake_cli):
     script = fake_cli.read_text().replace(
         "out.write_text(json.dumps({'violations': [], 'unconnected_items': [], 'schematic_parity': []}))",
-        "out.write_text(json.dumps({'violations': [], 'unconnected_items': [], 'schematic_parity': []}))\n"
+        "out.write_text(json.dumps({'violations': [{'severity': 'warning', 'type': 'silk', 'description': 'Silk issue'}], "
+        "'unconnected_items': [{'severity': 'error', 'type': 'open', 'description': 'Physical open'}], 'schematic_parity': []}))\n"
         "    if '--schematic-parity' in a: print('Failed to fetch schematic netlist for parity tests', file=sys.stderr)",
     )
     fake_cli.write_text(script)
-    result = run_job(project, tmp_path / "out", "checks")
+    output = tmp_path / "out"
+    result = run_job(project, output, "manufacturing")
     assert result["status"] == "failed"
     assert any(item["code"] == "parity_unavailable" for item in result["findings"])
+    assert {"silk", "open"} <= {item["code"] for item in result["findings"]}
+    assert any(item["code"] == "parity_unavailable" for item in result["gate"]["blockers"])
+    assert (output / "drc.json").read_bytes() == (output / "parity.json").read_bytes()
 
 
 def test_preview_exports_cropped_individual_layers(project, tmp_path, fake_cli):
@@ -125,6 +202,13 @@ def test_schematic_crop_includes_implicit_path_points(tmp_path):
     assert ET.parse(svg).getroot().get("viewBox") == "3 13 29 29"
 
 
+def test_schematic_crop_includes_wire_junction_radius(tmp_path):
+    svg = tmp_path / "schematic.svg"
+    svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"><circle cx="10" cy="15" r="0.5"/></svg>')
+    _crop_schematic(svg)
+    assert ET.parse(svg).getroot().get("viewBox") == "7.5 12.5 5 5"
+
+
 def test_schematic_crop_rejects_unsupported_geometry(tmp_path):
     svg = tmp_path / "schematic.svg"
     svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"><path d="M 0 0 C 1 1 2 2 3 3"/></svg>')
@@ -144,7 +228,11 @@ def test_native_preview_fits_schematic_and_pcb_content(tmp_path, name):
     run_job(store.source(saved["name"], saved["revision"]), output, "preview")
     svg = ET.parse(output / "schematic.svg").getroot()
     x, y, width, height = map(float, svg.attrib["viewBox"].split())
-    assert width < 250
+    source = store.source(saved["name"], saved["revision"]) / "board.kicad_sch"
+    paper = re.search(r'\(paper "User" ([\d.]+) ([\d.]+)\)', source.read_text())
+    assert paper and width < float(paper[1]) and height < float(paper[2])
+    if name == "garage-controller":
+        assert svg.findall(".//{http://www.w3.org/2000/svg}circle")
     paths = svg.findall(".//{http://www.w3.org/2000/svg}path")
     assert paths
     for path in paths:

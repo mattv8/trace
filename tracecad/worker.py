@@ -10,10 +10,10 @@ import subprocess
 import tempfile
 import threading
 import xml.etree.ElementTree as ET
-from collections import Counter
 from pathlib import Path
 
-from .manufacturing import package_review
+from .kicad_libraries import prepare_libraries
+from .manufacturing import qualify
 
 TIMEOUT_SECONDS = 45
 MAX_FILE_BYTES = 100 * 1024 * 1024
@@ -40,6 +40,12 @@ def _crop_schematic(path: Path) -> None:
                 raise ValueError("invalid schematic SVG path")
             xs.extend(float(value) for value in coordinates[::2])
             ys.extend(float(value) for value in coordinates[1::2])
+        elif kind == "circle":
+            cx, cy, radius = (float(element.get(attr, "nan")) for attr in ("cx", "cy", "r"))
+            if radius < 0 or not all(math.isfinite(value) for value in (cx, cy, radius)):
+                raise ValueError("invalid schematic junction")
+            xs.extend((cx - radius, cx + radius))
+            ys.extend((cy - radius, cy + radius))
         elif kind == "rect":
             x, y = float(element.get("x", "0")), float(element.get("y", "0"))
             xs.extend((x, x + float(element.get("width", "0"))))
@@ -64,6 +70,25 @@ def _finding(severity: str, code: str, message: str) -> dict:
     return {"severity": severity, "code": code, "message": message}
 
 
+def _violation_message(violation: dict) -> str:
+    message = str(violation.get("description", violation.get("message", "KiCad violation")))
+    items = violation.get("items", [])
+    if not isinstance(items, list):
+        return message
+    details = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        detail = str(item.get("description", "KiCad item"))
+        position = item.get("pos")
+        if isinstance(position, dict) and "x" in position and "y" in position:
+            detail += f" at ({position['x']}, {position['y']}) mm"
+        if item.get("uuid"):
+            detail += f" [{item['uuid']}]"
+        details.append(detail)
+    return message + (": " + "; ".join(details) if details else "")
+
+
 class _Job:
     def __init__(self, cli: str, work: Path, artifacts: Path):
         self.cli = cli
@@ -71,7 +96,6 @@ class _Job:
         self.artifacts = artifacts
         self.findings: list[dict] = []
         self.failed = False
-        self.drc_violations: Counter[str] = Counter()
 
     def command(self, args: list[str], label: str) -> bool:
         output = bytearray()
@@ -112,7 +136,6 @@ class _Job:
         if label == "parity.json" and b"failed to fetch schematic netlist" in bytes(output).lower():
             self.findings.append(_finding("error", "parity_unavailable", "KiCad could not run schematic parity checks"))
             self.failed = True
-            return False
         return True
 
     def export(self, args: list[str], name: str) -> None:
@@ -146,7 +169,6 @@ class _Job:
     def checks(self) -> None:
         commands = [
             ("erc.json", ["sch", "erc", "--format", "json", "board.kicad_sch"]),
-            ("drc.json", ["pcb", "drc", "--format", "json", "board.kicad_pcb"]),
             ("parity.json", ["pcb", "drc", "--format", "json", "--schematic-parity", "board.kicad_pcb"]),
         ]
         for name, args in commands:
@@ -161,13 +183,15 @@ class _Job:
                 if not isinstance(report, dict):
                     raise ValueError("report must be an object")  # noqa: TRY004 - malformed JSON report
                 self._report_findings(report, name)
+                if name == "parity.json":
+                    # Parity adds schematic checks to the full DRC. A second run can
+                    # choose different endpoints for the same disconnected islands.
+                    shutil.copyfile(path, self.artifacts / "drc.json")
             except (ValueError, OSError) as exc:
                 self.findings.append(_finding("error", "invalid_report", f"{name}: {exc}"))
                 self.failed = True
 
     def _report_findings(self, report: dict, name: str) -> None:
-        remaining_drc = self.drc_violations.copy()
-
         def visit(value):
             if isinstance(value, dict):
                 for key, child in value.items():
@@ -175,16 +199,10 @@ class _Job:
                         if not isinstance(child, list) or any(not isinstance(item, dict) for item in child):
                             raise ValueError(f"invalid {key} list")
                         for item in child:
-                            identity = json.dumps([key, item], sort_keys=True)
-                            if name == "parity.json" and key != "schematic_parity" and remaining_drc[identity]:
-                                remaining_drc[identity] -= 1
-                                continue
-                            if name == "drc.json" and key != "schematic_parity":
-                                self.drc_violations[identity] += 1
                             severity = item.get("severity", "error")
                             if severity not in {"error", "warning", "info"}:
                                 severity = "info" if severity == "exclusion" else "error"
-                            self.findings.append(_finding(severity, str(item.get("type", "kicad_violation")), str(item.get("description", item.get("message", "KiCad violation")))))
+                            self.findings.append(_finding(severity, str(item.get("type", "kicad_violation")), _violation_message(item)))
                             if severity == "error":
                                 self.failed = True
                     else:
@@ -197,6 +215,13 @@ class _Job:
             self.findings.append(_finding("error", "invalid_report", f"{name}: unrecognized report"))
             self.failed = True
             return
+        if name == "erc.json" and (
+            not report["sheets"] or any(
+                not isinstance(sheet, dict) or not isinstance(sheet.get("violations"), list)
+                for sheet in report["sheets"]
+            )
+        ):
+            raise ValueError("invalid sheets list")
         visit(report)
 
     def preview(self, layers: int) -> None:
@@ -237,11 +262,10 @@ class _Job:
                 writer.writerow(["'" + cell if cell.lstrip(" ").startswith(("=", "+", "-", "@", "\t", "\r", "\n")) else cell for cell in cells])
         self.export(["pcb", "export", "pdf", "--layers", "F.Fab,B.Fab,Edge.Cuts", "--mode-single", "board.kicad_pcb"], "assembly.pdf")
         self.export(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
-        self.findings.append(_finding("warning", "review_required", "Exports require independent fabrication and assembly review; no order has been placed."))
-        package_review(self.artifacts, self.findings)
 
 
-def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] | None = None) -> dict:
+def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] | None = None,
+            *, revision: str = "") -> dict:
     """Execute an isolated, finite set of commands and return truthful status."""
     if kind not in {"checks", "preview", "manufacturing"}:
         return {"status": "failed", "findings": [_finding("error", "unknown_job", f"Unknown job kind: {kind}")]}
@@ -270,20 +294,28 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             layers = design.get("layers", 2)
             if not isinstance(layers, int) or isinstance(layers, bool) or layers < 2 or layers > 32 or layers % 2:
                 raise ValueError("invalid copper layer count")
+            prepare_libraries(work)
             job = _Job(str(Path(executable).resolve()), work, artifacts)
             job.findings.extend(generation_findings or [])
             if any(finding.get("severity") == "error" for finding in job.findings):
                 job.failed = True
             job.checks()
+            gate = None
             if kind == "preview":
                 job.preview(layers)
             elif kind == "manufacturing":
                 job.manufacturing(layers)
+                gate = qualify(artifacts, design, revision, job.findings)
             for path in artifacts.iterdir():
                 if path.is_symlink() or not path.is_file() or not SAFE_NAME.fullmatch(path.name) or path.stat().st_size > MAX_FILE_BYTES:
                     raise ValueError("invalid or oversized job artifact")
                 shutil.copyfile(path, out / path.name)
             status = "failed" if job.failed else "partial" if job.findings else "ready"
-            return {"status": status, "findings": job.findings}
+            result = {"status": status, "findings": job.findings}
+            if gate:
+                result["gate"] = gate
+                if gate["status"] == "eligible" and not job.failed:
+                    result["status"] = "ready"
+            return result
     except (OSError, ValueError, TypeError) as exc:
         return {"status": "failed", "findings": [_finding("error", "job_failed", str(exc))]}

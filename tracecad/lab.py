@@ -45,7 +45,11 @@ class Run(Record):
 
 def _circuit(design: dict) -> dict:
     # A placement-only revision retains its model. Electrical edits require requalification.
-    return {c["ref"]: (c["value"], c.get("mpn"), c["pins"], c["footprint"]) for c in design["components"]}
+    circuit = {}
+    for component in design["components"]:
+        connected = {pad: net for pad, net in component["pins"].items() if net != ""}
+        circuit[component["ref"]] = (component["value"], component.get("mpn"), connected, component["footprint"])
+    return circuit
 
 
 def _profile(design: dict) -> tuple[str, dict, str]:
@@ -56,7 +60,7 @@ def _profile(design: dict) -> tuple[str, dict, str]:
         return "garage", GarageSettings().model_dump(), ""
     if circuit == _circuit(example("led-circuit")):
         return "led", LedSettings().model_dump(), ""
-    nets = {net for part in design["components"] for net in part["pins"].values()}
+    nets = {net for part in design["components"] for net in part["pins"].values() if net}
     if ("GND" in nets and len(nets) > 1 and len(circuit) <= 64
             and all(re.fullmatch(r"[RC]\d+", ref) for ref in circuit)):
         signals = sorted(nets - {"GND"})

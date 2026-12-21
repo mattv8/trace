@@ -83,6 +83,25 @@ def _channel_errors(components: list[dict], ref: str, name: str, gpio: str) -> l
 def validate(design: dict) -> list[dict]:
     """Check the specified example's connectivity without asserting load safety."""
     if design.get("name") != "garage-controller":
+        from .engine import SimulationTarget
+        from .lab import _profile
+        from .lab_spice import validate_network
+
+        try:
+            target = SimulationTarget.model_validate(design.get("simulation")).model_dump()
+            profile, _, _ = _profile(design)
+            validate_network(design, {**target, "mode": "tran"})
+            reviewed = any(
+                entry.get("id") == "engineering-review"
+                and entry.get("category") == "decision"
+                and entry.get("status") == "resolved"
+                and str(entry.get("source") or "").strip()
+                for entry in design.get("evidence", [])
+            )
+            if profile == "passive" and reviewed:
+                return []
+        except (ValueError, TypeError, KeyError):
+            pass
         return [{"severity": "warning", "code": "no_validation_profile", "message": "No engineering validation profile is available for this design."}]
     components = design.get("components", [])
     findings = [

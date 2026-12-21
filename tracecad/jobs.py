@@ -12,11 +12,13 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .manufacturing import SUBMISSION, _digest
 from .worker import MAX_FILE_BYTES, run_job
 
 KINDS = {"preview", "checks", "manufacturing"}
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 OUTPUT_FILES = {
+    "simulation.json", "pcbway-checklist.md", SUBMISSION,
     "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg",
     "top.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
     "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
@@ -34,6 +36,15 @@ OUTPUT_FILES = {
 )}
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 PENDING_LIMIT = 8
+REQUIRED_STEPS = {"checks", "simulation", "pcbway_rules", "review_package", "submission_package"}
+
+
+def _complete_steps(gate: dict, revision: str) -> bool:
+    steps = gate.get("steps")
+    return (isinstance(steps, list) and len(steps) == len(REQUIRED_STEPS)
+            and all(isinstance(step, dict) and step.get("revision") == revision
+                    and step.get("status") == "pass" and isinstance(step.get("id"), str) for step in steps)
+            and {step["id"] for step in steps} == REQUIRED_STEPS)
 
 
 @contextmanager
@@ -122,6 +133,17 @@ class Jobs:
         job = json.loads((directory / "job.json").read_text())
         if not isinstance(job, dict) or job.get("id") != job_id:
             raise ValueError("invalid job metadata")
+        gate = job.get("gate")
+        if isinstance(gate, dict) and gate.get("status") == "eligible":
+            newer = any(other.get("kind") == "manufacturing" and other.get("revision") == job["revision"]
+                        and other["id"] != job_id and other["created_at"] >= job["created_at"]
+                        for other in self._jobs(directory.parent))
+            if newer or self.store.inspect(name)["revision"] != job["revision"]:
+                gate.update(status="blocked", submission_files=[], blockers=[{
+                    "step": "submission_package", "code": "stale",
+                    "message": "A newer revision or manufacturing attempt supersedes this package.",
+                }])
+                job["files"] = [f for f in job["files"] if f != SUBMISSION]
         return job
 
     def file(self, name: str, job_id: str, filename: str) -> Path:
@@ -133,6 +155,14 @@ class Jobs:
         path = self._directory(name, job_id) / "files" / filename
         if not _regular_file(path):
             raise FileNotFoundError(filename)
+        if filename == SUBMISSION:
+            gate = job.get("gate", {})
+            if (job["kind"] != "manufacturing" or job["status"] != "ready"
+                    or gate.get("job_id") != job_id or gate.get("status") != "eligible"
+                    or gate.get("revision") != job["revision"] or not _complete_steps(gate, job["revision"])
+                    or gate.get("blockers") != [] or gate.get("submission_files") != [filename]
+                    or gate.get("submission_sha256") != _digest(path)):
+                raise FileNotFoundError(filename)
         return path
 
     def run_once(self) -> bool:
@@ -173,7 +203,8 @@ class Jobs:
                 self._revision(name, job["revision"])
                 if job["kind"] == "manufacturing":
                     findings = self.store.inspect(name, job["revision"]).get("findings", [])
-                    result = run_job(source_copy, output, job["kind"], generation_findings=findings)
+                    result = run_job(source_copy, output, job["kind"], generation_findings=findings,
+                                     revision=job["revision"])
                 else:
                     result = run_job(source_copy, output, job["kind"])
                 if result.get("status") not in {"ready", "partial", "failed"} or not isinstance(result.get("findings"), list):
@@ -189,6 +220,8 @@ class Jobs:
                         shutil.copyfile(path, files / path.name)
                 job.update(status=result["status"], findings=result["findings"],
                            files=sorted(path.name for path in files.iterdir()))
+                if "gate" in result:
+                    job["gate"] = {**result["gate"], "job_id": job["id"]}
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker
             job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",
                                                     "message": str(exc)}], files=[])

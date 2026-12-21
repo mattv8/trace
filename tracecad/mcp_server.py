@@ -11,12 +11,41 @@ from mcp.server.transport_security import TransportSecuritySettings
 from . import engineering, remote
 from .store import Store
 
+LAYOUT_GUIDANCE = (
+    "For authorized PCB design work, inspect project_inspect and job_status for the same revision. "
+    "A saved route or rendered preview is not completion. Diagnose affected nets and pads, "
+    "fix placement, routing or silkscreen artwork within the approved constraints, then run pcb_validate on the "
+    "new revision and inspect job_status through completion. Compare native DRC, ERC and parity "
+    "against the previous attempt. Resolve open connections, violations and outstanding warnings. "
+    "Do not retry identical deterministic routes, suppress checks, weaken clearances, change "
+    "pin mappings or invent approvals. If progress stalls, report the exact blockers and "
+    "needed decisions. Never edit for a read-only request. Manufacturing requires separate "
+    "passing simulation and package gates."
+)
+
+
+def _job_feedback(job: dict) -> dict:
+    if job["status"] in {"queued", "running"}:
+        return job
+    findings = job.get("findings", [])
+    if any(item["code"] == "unconnected_items"
+           or item["code"].startswith(("route_", "placement_", "silk_")) for item in findings):
+        return {**job, "next_step": LAYOUT_GUIDANCE}
+    if job["status"] in {"failed", "partial"}:
+        return {**job, "next_step": (
+            "Inspect this revision's findings and any gate blockers. Distinguish design defects "
+            "from unavailable tools or missing evidence. Correct authorized issues and recheck; "
+            "report remaining blockers rather than claiming success."
+        )}
+    return job
+
 
 def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
     from .jobs import Jobs
 
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False) if hosted else None
-    server = FastMCP("Trace", stateless_http=hosted, json_response=hosted, transport_security=security)
+    server = FastMCP("Trace", instructions=LAYOUT_GUIDANCE, stateless_http=hosted,
+                     json_response=hosted, transport_security=security)
     jobs = Jobs(store)
 
     def design_at(name: str, revision: str | None = None) -> dict:
@@ -119,7 +148,7 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         return [
             {"ref": component["ref"], "pin": pin}
             for component in design_at(name, revision).get("components", [])
-            for pin, connected in component.get("pins", {}).items() if connected == net
+            for pin, connected in component.get("pins", {}).items() if connected and connected == net
         ]
 
     @server.tool()
@@ -128,6 +157,7 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
 
     @server.tool()
     def pcb_validate(name: str, revision: str | None = None) -> dict:
+        """Queue native checks. Follow job_status to completion; fix authorized defects and recheck."""
         return submit(name, revision, "checks")
 
     @server.tool()
@@ -145,7 +175,8 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
 
     @server.tool()
     def pcb_route(name: str, expected: str) -> dict:
-        """Try simple front-copper two-terminal routes; inspect findings and DRC afterwards."""
+        """Attempt routing. Inspect findings, then pcb_validate and job_status. Change placement or
+        routing inputs before retrying blocked nets; identical inputs yield the same route."""
         design = design_at(name, expected)
         design["autoroute"] = True
         return store.save(design, expected)
@@ -202,15 +233,18 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
 
     @server.tool()
     def preview_generate(name: str, revision: str | None = None) -> dict:
+        """Queue a preview. Check job_status for unresolved layout defects even if images render."""
         return submit(name, revision, "preview")
 
     @server.tool()
     def manufacturing_export(name: str, revision: str | None = None) -> dict:
+        """Run KiCad, simulation and PCBWay checks. Read job_status.gate before using any package."""
         return submit(name, revision, "manufacturing")
 
     @server.tool()
     def job_status(name: str, id: str) -> dict:
-        return jobs.get(name, id)
+        """Inspect revision-specific findings and next steps. Review archives are not submission packages."""
+        return _job_feedback(jobs.get(name, id))
 
     @server.tool()
     def preview_open(name: str) -> str:

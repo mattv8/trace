@@ -13,8 +13,8 @@
     {"ref":"F1","value":"Fuse TBD","footprint":"Fuse:Fuse_1206_3216Metric","x":31,"y":27,"rotation":0,"pins":{"1":"ACC_IN","2":"ACC_FUSED"}},
     {"ref":"D10","value":"SS110 candidate","footprint":"Diode_SMD:D_SMA","x":28,"y":27,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"ACC_FUSED"}},
     {"ref":"D11","value":"SMAJ33A candidate","footprint":"Diode_SMD:D_SMA","x":25,"y":27,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"GND"}},
-    {"ref":"U2","value":"LMR36510ADDA","mpn":"LMR36510ADDAR","footprint":"Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias","x":19,"y":26,"rotation":0,"pins":{"1":"GND","2":"ACC_PROTECTED","3":"ACC_PROTECTED","4":"BUCK_PG_NC","5":"BUCK_FB","6":"BUCK_VCC","7":"BUCK_BOOT","8":"BUCK_SW","9":"GND"}},
-    {"ref":"U3","value":"TPS2116DRL","mpn":"TPS2116DRLR","footprint":"Package_TO_SOT_SMD:SOT-583-8","x":7,"y":25,"rotation":0,"pins":{"1":"GND","2":"3V3","3":"BUCK_3V3","4":"MUX_PR1","5":"BUCK_3V3","6":"USB_3V3","7":"3V3","8":"MUX_ST_NC"}},
+    {"ref":"U2","value":"LMR36510ADDA","mpn":"LMR36510ADDAR","footprint":"Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias","x":19,"y":26,"rotation":0,"pins":{"1":"GND","2":"ACC_PROTECTED","3":"ACC_PROTECTED","4":"","5":"BUCK_FB","6":"BUCK_VCC","7":"BUCK_BOOT","8":"BUCK_SW","9":"GND"}},
+    {"ref":"U3","value":"TPS2116DRL","mpn":"TPS2116DRLR","footprint":"Package_TO_SOT_SMD:SOT-583-8","x":7,"y":25,"rotation":0,"pins":{"1":"GND","2":"3V3","3":"BUCK_3V3","4":"MUX_PR1","5":"BUCK_3V3","6":"USB_3V3","7":"3V3","8":""}},
     {"ref":"L1","value":"22uH candidate","footprint":"Inductor_SMD:L_Sumida_CDMC6D28_7.25x6.5mm","x":13,"y":26,"rotation":0,"pins":{"1":"BUCK_SW","2":"BUCK_3V3"}},
     {"ref":"R10","value":"100k","footprint":"Resistor_SMD:R_0805_2012Metric","x":16,"y":23,"rotation":0,"pins":{"1":"BUCK_3V3","2":"BUCK_FB"}},
     {"ref":"R11","value":"43.2k","footprint":"Resistor_SMD:R_0805_2012Metric","x":19,"y":22,"rotation":0,"pins":{"1":"BUCK_FB","2":"GND"}},
@@ -28,6 +28,8 @@
     {"ref":"C15","value":"1uF 10V candidate","footprint":"Capacitor_SMD:C_0805_2012Metric","x":4,"y":28,"rotation":0,"pins":{"1":"3V3","2":"GND"}},
     {"ref":"C16","value":"22uF 10V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":11,"y":19,"rotation":0,"pins":{"1":"BUCK_3V3","2":"GND"}},
     {"ref":"C17","value":"22uF 10V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":14,"y":19,"rotation":0,"pins":{"1":"BUCK_3V3","2":"GND"}},
-    {"ref":"C18","value":"220nF 100V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":23,"y":21,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"GND"}}
+    {"ref":"C18","value":"220nF 100V candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":23,"y":21,"rotation":0,"pins":{"1":"ACC_PROTECTED","2":"GND"}},
+    {"ref":"C25","value":"22uF 10V ESP32 3V3 bulk candidate","footprint":"Capacitor_SMD:C_1206_3216Metric","x":1.4,"y":11.2,"rotation":0,"pins":{"1":"3V3","2":"GND"}},
+    {"ref":"C26","value":"100nF 10V ESP32 3V3 HF candidate","footprint":"Capacitor_SMD:C_0603_1608Metric","x":1.4,"y":6.9,"rotation":0,"pins":{"1":"3V3","2":"GND"}}
   ]
 }

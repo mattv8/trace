@@ -39,6 +39,53 @@ def test_flash_rejects_overlapping_images(tmp_path):
         lab_firmware.make_flash(tmp_path / "flash", image, image, image)
 
 
+def test_issi_backing_keeps_firmware_bounded_to_four_mib(tmp_path):
+    image = tmp_path / "image"
+    image.write_bytes(b"x")
+    flash = tmp_path / "flash"
+    lab_firmware.make_flash(flash, image, image, image, flash_profile="esp32-issi-16m")
+    assert flash.stat().st_size == 16 * 1024 * 1024
+    image.write_bytes(b"x" * (lab_firmware.FLASH_SIZE - 0x10000 + 1))
+    with pytest.raises(ValueError):
+        lab_firmware.make_flash(flash, image, image, image, flash_profile="esp32-issi-16m")
+
+
+def test_invalid_flash_profile_rejected(tmp_path):
+    with pytest.raises(ValueError):
+        lab_firmware.make_flash(tmp_path / "flash", tmp_path, tmp_path, tmp_path, flash_profile="other")
+
+
+def test_controller_observations_require_unique_complete_events():
+    checks = ["setup", "initialized", "boot_inhibited", "ready", "unknown", "door", "light",
+              "lock", "maintenance", "released", "done"]
+    events = ["TRACE_TARGET timed-fake-rmt"]
+    events += [f"TRACE_CHECK {name} 1" for name in checks]
+    events += [f"TRACE_CHECK {name} 1" for name in ("busy", "active", "idle") for _ in range(3)]
+    events += [f"TRACE_WAIT {name} 0 1" for name in ("door", "light", "lock")]
+    events += ["TRACE_PULSE 25 0 250 80000 1 250000 250001",
+               "TRACE_PULSE 27 1 250 80000 1 250000 250001",
+               "TRACE_PULSE 32 2 250 704000 0 2200000 2200001"]
+    def report(lines, target="timed-fake-rmt"):
+        return lab_firmware.controller_report("\n".join(lines).encode(), target)
+
+    assert report(events)["pass"]
+    assert not report(events + [events[-1]])["pass"]
+    assert not report(events + ["TRACE_PULSE bad"])["pass"]
+    assert not report(events[1:])["pass"]
+    assert not report(events + [events[0]])["pass"]
+    assert not report(events + ["TRACE_TARGET native-rmt"])["pass"]
+    mismatch = report(events, "native-rmt")
+    assert not mismatch["pass"]
+    assert mismatch["model"] == "mock-rmt/guest-clock"
+    native = report(["TRACE_TARGET native-rmt"] + events[1:], "native-rmt")
+    assert not native["pass"]
+    assert native["model"] == "native-rmt/guest-driver"
+    assert native["measurement"] == "unsupported"
+    report = lab_firmware.controller_report(b"TRACE_CHECK secret 1\n", "timed-fake-rmt")
+    assert not report["pass"]
+    assert "secret" not in str(report)
+
+
 def test_bounded_runner_discards_serial_and_credentials(tmp_path):
     emulator = tmp_path / "emulator"
     emulator.write_text(

@@ -59,6 +59,36 @@ def test_queue_runs_and_serves_only_safe_artifacts(tmp_path, monkeypatch):
     assert jobs.run_once() is False
 
 
+def test_submission_download_requires_current_complete_evidence(tmp_path):
+    import hashlib
+
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "manufacturing")
+    folder = store.job_dir("project", job["id"])
+    (folder / "files").mkdir()
+    archive = folder / "files" / "pcbway-submission.zip"
+    archive.write_bytes(b"fixture")
+    steps = ["checks", "simulation", "pcbway_rules", "review_package", "submission_package"]
+    gate = {"job_id": job["id"], "status": "eligible", "revision": store.revision,
+            "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
+            "blockers": [], "submission_files": [archive.name],
+            "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+    job.update(status="ready", files=[archive.name], gate=gate)
+    metadata = folder / "job.json"
+    metadata.write_text(json.dumps(job))
+    assert jobs.file("project", job["id"], archive.name) == archive
+    gate["steps"][1]["status"] = "partial"
+    metadata.write_text(json.dumps(job))
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+    gate["steps"][1]["status"] = "pass"
+    metadata.write_text(json.dumps(job))
+    jobs.submit("project", store.revision, "manufacturing")
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+
+
 def test_pending_limit_validation_and_recovery(tmp_path, monkeypatch):
     store = Store(tmp_path)
     jobs = Jobs(store)
@@ -139,7 +169,8 @@ def test_layer_files_are_served_and_generation_findings_passed(tmp_path, monkeyp
     finding = {"severity": "warning", "code": "generation", "message": "assumption"}
     monkeypatch.setattr(store, "inspect", lambda name, revision=None: {**original(name, revision), "findings": [finding]})
 
-    def worker(source, out, kind, generation_findings):
+    def worker(source, out, kind, generation_findings, *, revision):
+        assert revision == store.revision
         assert generation_findings == [finding]
         (out / "pcb-In1_Cu.svg").write_text("layer")
         return {"status": "partial", "findings": generation_findings}

@@ -24,6 +24,7 @@ def example(name: str) -> dict:
             for key in ("components", "notes"):
                 data[key].extend(fragment[key])
         layout = json.loads((directory / "layout.json").read_text())
+        data["routing"] = json.loads((directory / "routing.json").read_text())
         parts = {part["ref"]: part for part in data["components"]}
         for ref, part in parts.items():
             part["x"], part["y"] = layout["positions"][ref]
@@ -32,6 +33,7 @@ def example(name: str) -> dict:
             for ref in refs:
                 parts[ref]["footprint"] = footprint
         data["notes"].extend(layout["notes"])
+        data["constraints"]["assembly_references_only"] = True
         data["autoroute"] = True
     return data
 

@@ -32,6 +32,18 @@ def _read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
+    from .engine import Design
+
+    current = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
+    prior = _read_json(previous / "design.json")
+    if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys() if key != "evidence"):
+        for entry in current["evidence"]:
+            if entry["id"] in {"engineering-review", "pin-review"} or entry["id"].startswith("pcbway-"):
+                entry["status"] = "open"
+    return current
+
+
 def _write_json(path, value):
     path.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
 
@@ -169,7 +181,28 @@ class Store:
         def generate(destination):
             from tracecad.engine import generate as generate_design
 
-            return generate_design(design, destination)
+            candidate = design
+            if expected is not None and design.get("evidence"):
+                candidate = _reopen_reviews(design, destination.parent / expected)
+            findings = generate_design(candidate, destination)
+            if expected is not None and candidate.get("evidence"):
+                previous, manifest = self._revision(name, expected)
+                source_changed = any(
+                    hashlib.sha256((destination / filename).read_bytes()).hexdigest()
+                    != manifest["digests"][filename]
+                    for filename in SOURCE_FILES if filename != "design.json"
+                )
+                if source_changed:
+                    current = _read_json(destination / "design.json")
+                    reopened = _reopen_reviews(current, previous, source_changed=True)
+                    if reopened != current:
+                        from tracecad.engine import review_findings
+
+                        for finding in review_findings(current):
+                            findings.remove(finding)
+                        findings.extend(review_findings(reopened))
+                        (destination / "design.json").write_text(json.dumps(reopened, indent=2) + "\n")
+            return findings
 
         return self._publish(name, expected, generate)
 

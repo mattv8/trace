@@ -3,6 +3,9 @@ import re
 from pathlib import Path
 
 import pytest
+import sexpdata
+
+from tracecad.kicad_libraries import EDGE_USB, edge_footprint
 
 USB = Path(__file__).resolve().parents[1] / "examples/garage-controller/usb.json"
 
@@ -13,6 +16,8 @@ def components():
 
 def test_usb_connector_cc_data_and_ground():
     parts = components()
+    assert parts["J3"]["mpn"] == "TYPE-C-31-M-12"
+    assert parts["J3"]["footprint"] == "TraceEdge:USB-C-HRO-Edge"
     pins = parts["J3"]["pins"]
     assert {pins[p] for p in ("A4", "A9", "B4", "B9")} == {"USB_5V"}
     assert {pins[p] for p in ("A1", "A12", "B1", "B12")} == {"GND"}
@@ -56,14 +61,44 @@ def test_esd_protection_covers_both_data_lines():
     }
 
 
-def test_part_footprints_exist_and_all_connected_pads_exist():
+def test_part_footprints_exist_and_all_connected_pads_exist(monkeypatch):
     root = Path(__file__).resolve().parents[1]
     library = root / ".sessions/trace/kicad/KiCad/KiCad.app/Contents/SharedSupport/footprints"
     if not library.exists():
         pytest.skip("local KiCad footprint library is unavailable")
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library))
 
     for part in components().values():
         lib, name = part["footprint"].split(":")
-        footprint = (library / f"{lib}.pretty" / f"{name}.kicad_mod").read_text()
+        footprint = (sexpdata.dumps(edge_footprint(EDGE_USB)) if part["footprint"] == EDGE_USB
+                     else (library / f"{lib}.pretty" / f"{name}.kicad_mod").read_text())
         pads = set(re.findall(r'\(pad "([^"]+)"', footprint))
         assert set(part["pins"]) <= pads, part["ref"]
+
+
+def test_usb_edge_variant_preserves_non_silkscreen_geometry(monkeypatch):
+    library = Path(__file__).resolve().parents[1] / (
+        ".sessions/trace/kicad/KiCad/KiCad.app/Contents/SharedSupport/footprints"
+    )
+    source = library / "Connector_USB.pretty/USB_C_Receptacle_HRO_TYPE-C-31-M-12.kicad_mod"
+    if not source.is_file():
+        pytest.skip("local pinned KiCad footprint is unavailable")
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library))
+    original = sexpdata.loads(source.read_text())
+    variant = edge_footprint(EDGE_USB)
+
+    def non_silk(node):
+        return [item for item in node[2:] if not (
+            isinstance(item, list) and any(
+                isinstance(child, list) and child[:2] == [sexpdata.Symbol("layer"), "F.SilkS"]
+                for child in item
+            )
+        )]
+
+    assert non_silk(variant) == non_silk(original)
+    silk_lines = [item for item in variant if isinstance(item, list) and item
+                  and str(item[0]) == "fp_line"
+                  and [sexpdata.Symbol("layer"), "F.SilkS"] in item]
+    assert silk_lines
+    assert all(point[2] <= 3.3 for item in silk_lines for point in item
+               if isinstance(point, list) and point and str(point[0]) in {"start", "end"})

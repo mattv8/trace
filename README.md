@@ -54,11 +54,19 @@ firmware adapters are documented for [AVR and RP2040](docs/mcu.md),
 [STM32/Renode](docs/renode.md), and [ESP32/QEMU](docs/esp32-lab.md).
 Run only trusted firmware and emulator executables.
 
+In **Files → PCBWay package**, select **Run checks and build package**. Agents
+can call `manufacturing_export` and inspect `job_status.gate`. The worker runs
+KiCad and simulation on the selected revision. A blocked result lists the
+reasons in `pcbway-checklist.md`; `pcbway-review.zip` is for inspection only.
+See [PCBWay package requirements](docs/pcbway.md) for the operator review.
+
 ## Engineering limits
 
 Generated schematic pins are passive, so ERC cannot establish correct pin
-types. Routing handles simple two-pad front-layer nets; inspect unrouted nets
-and run DRC after manual layout changes. Verify footprints, pin mappings,
+types. Two-layer routing handles simple two-pad front-layer nets. Four-layer
+routing can connect multiple pads with through vias, but does not design
+reference planes or impedance-controlled pairs. Inspect unrouted nets and
+run DRC after manual layout changes. Verify footprints, pin mappings,
 electrical ratings, layout and manufacturing outputs independently. Previews,
 simulations and exports are not safety certification.
 

@@ -3,6 +3,9 @@
 import json
 import math
 import uuid
+from collections import defaultdict
+from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 
@@ -14,23 +17,63 @@ def _text(value: object) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
-def _pins(component: dict) -> list[tuple[str, str, int, float]]:
-    pins = list(component.get("pins", {}).items())
-    left_count = math.ceil(len(pins) / 2)
-    positions = []
-    for index, (number, net) in enumerate(pins):
-        side = -1 if index < left_count else 1
-        side_index = index if side == -1 else index - left_count
-        count = left_count if side == -1 else len(pins) - left_count
-        y = (side_index - (count - 1) / 2) * 2.54
-        positions.append((str(number), net, side, y))
-    return positions
+@dataclass
+class _Symbol:
+    component: dict
+    pins: list[tuple[str, str, int, float]]
+    half_height: float
 
 
-def _library_symbol(component: dict) -> str:
+def _blocks(design):
+    remaining = {part["ref"]: part for part in design.get("components", [])}
+    for title, refs in (design.get("schematic_groups") or {}).items():
+        parts = [remaining.pop(ref) for ref in refs if ref in remaining]
+        if parts:
+            yield title, parts
+    # Prefer signal neighbours over unrelated components sharing only a supply.
+    while remaining:
+        parts = [remaining.pop(next(iter(remaining)))]
+        nets = set(parts[0].get("pins", {}).values()) - {""}
+        while remaining and len(parts) < 8:
+            def affinity(part, connected=nets):
+                shared = connected.intersection(part.get("pins", {}).values())
+                return len(shared - {"GND", "3V3", "VCC"}), len(shared)
+
+            neighbour = max(remaining.values(), key=affinity)
+            parts.append(remaining.pop(neighbour["ref"]))
+            nets.update(filter(None, neighbour.get("pins", {}).values()))
+        yield "", parts
+
+
+def _symbols(parts):
+    # A net occupies a single side of the stack. Keep two-terminal parts
+    # facing opposite rails whenever the topology permits it.
+    sides = {"GND": 1}
+    for part in parts:
+        nets = list(part.get("pins", {}).values())
+        if len(nets) == 2 and all(nets):
+            first, second = nets
+            sides.setdefault(first, -sides.get(second, 1))
+            sides.setdefault(second, -sides[first])
+    for part in parts:
+        banks = {-1: [], 1: []}
+        for number, net in part.get("pins", {}).items():
+            side = -1 if len(banks[-1]) <= len(banks[1]) else 1
+            if net:
+                side = sides.setdefault(net, side)
+            banks[side].append((str(number), net))
+        pins = []
+        for side, bank in banks.items():
+            for index, (number, net) in enumerate(bank):
+                pins.append((number, net, side, (len(bank) - 1 - 2 * index) * 1.27))
+        yield _Symbol(part, pins, max(2.54, max(map(len, banks.values())) * 1.27 + 1.27))
+
+
+def _library_symbol(symbol: _Symbol) -> str:
+    component = symbol.component
     ref = component["ref"]
-    pins = _pins(component)
-    half_height = max(2.54, math.ceil(len(pins) / 4) * 2.54)
+    pins = symbol.pins
+    half_height = symbol.half_height
     lines = [
         f'    (symbol {_text("Trace:" + ref)}',
         '      (pin_names (offset 1.016)) (exclude_from_sim no) (in_bom yes) (on_board yes)',
@@ -52,18 +95,19 @@ def _library_symbol(component: dict) -> str:
     return "\n".join(lines)
 
 
-def _placed_symbol(component: dict, x: float, y: float, project: str) -> str:
+def _placed_symbol(symbol: _Symbol, x: float, y: float, project: str) -> str:
+    component = symbol.component
     ref = component["ref"]
-    half_height = max(2.54, math.ceil(len(_pins(component)) / 4) * 2.54)
+    half_height = symbol.half_height
     lines = [
-        f'  (symbol (lib_id {_text("Trace:" + ref)}) (at {x:g} {y:g} 0) (unit 1)',
+        f'  (symbol (lib_id {_text("Trace:" + ref)}) (at {x:.3f} {y:.3f} 0) (unit 1)',
         '    (in_bom yes) (on_board yes) (dnp no)',
         f'    (uuid {_text(_id(ref))})',
-        f'    (property "Reference" {_text(ref)} (at {x:g} {y - half_height - 2.54:g} 0) (effects (font (size 1.27 1.27))))',
-        f'    (property "Value" {_text(component.get("value", ""))} (at {x:g} {y + half_height + 2.54:g} 0) (effects (font (size 1.27 1.27))))',
+        f'    (property "Reference" {_text(ref)} (at {x:.3f} {y - half_height - 2.54:.3f} 0) (effects (font (size 1.27 1.27))))',
+        f'    (property "Value" {_text(component.get("value", ""))} (at {x:.3f} {y + half_height + 2.54:.3f} 0) (effects (font (size 1.27 1.27))))',
         f'    (property "Footprint" {_text(component.get("footprint", ""))} (at {x:g} {y:g} 0) (effects (font (size 1.27 1.27)) (hide yes)))',
     ]
-    for number, _net, _side, _offset in _pins(component):
+    for number, _net, _side, _offset in symbol.pins:
         lines.append(f'    (pin {_text(number)} (uuid {_text(_id(f"{ref}:pin:{number}"))}))')
     lines.extend([
         f'    (instances (project {_text(project)} (path {_text("/" + _id("root"))} (reference {_text(ref)}) (unit 1))))',
@@ -72,48 +116,100 @@ def _placed_symbol(component: dict, x: float, y: float, project: str) -> str:
     return "\n".join(lines)
 
 
-def _connections(component: dict, x: float, y: float) -> list[str]:
+def _wire(start, end, key):
+    return (f'  (wire (pts (xy {start[0]:.3f} {start[1]:.3f}) (xy {end[0]:.3f} {end[1]:.3f})) '
+            f'(stroke (width 0) (type default)) (uuid {_text(_id(key))}))')
+
+
+def _rails(taps, x, clearance):
+    for side in (-1, 1):
+        nets = [(net, points) for (bank, net), points in taps.items() if bank == side]
+        # Long rails on the outside minimize crossings. Only a net's own taps
+        # split its rail; perpendicular through-crossings are not junctions.
+        nets.sort(key=lambda pair: pair[1][-1][0] - pair[1][0][0])
+        lane = 0
+        label_x = x + side * (clearance + 2.54 * sum(len(pts) > 1 for _, pts in nets))
+        for net, points in nets:
+            first_y, key = points[0]
+            if len(points) > 1:
+                rail_x = x + side * (clearance + lane * 2.54)
+                lane += 1
+                yield _wire((label_x, first_y), (rail_x, first_y), key + ":lead")
+                for (y, pin), (next_y, _) in pairwise(points):
+                    yield _wire((rail_x, y), (rail_x, next_y), pin + ":rail")
+                    yield (f'  (junction (at {rail_x:.3f} {y:.3f}) (diameter 0) '
+                           f'(color 0 0 0 0) (uuid {_text(_id(pin + ":junction"))}))')
+            else:
+                rail_x = label_x
+            for y, pin in points:
+                yield _wire((x + side * 7.62, y), (rail_x, y), pin + ":wire")
+            yield (f'  (global_label {_text(net)} (shape passive) '
+                   f'(at {label_x:.3f} {first_y:.3f} {180 if side == -1 else 0}) '
+                   f'(effects (font (size 1.016 1.016)) (justify {"right" if side == -1 else "left"})) '
+                   f'(uuid {_text(_id(key + ":label"))}))')
+
+
+def _draw_block(title, symbols, origin, project):
+    x, top = origin
     lines = []
-    ref = component["ref"]
-    for number, net, side, offset in _pins(component):
-        pin_x, pin_y = x + side * 7.62, y - offset
-        key = f"{ref}:{number}"
-        if not net:
-            lines.append(f'  (no_connect (at {pin_x:g} {pin_y:g}) (uuid {_text(_id(key + ":nc"))}))')
-            continue
-        label_x = pin_x + side * 5.08
-        lines.append(
-            f'  (wire (pts (xy {pin_x:g} {pin_y:g}) (xy {label_x:g} {pin_y:g})) '
-            f'(stroke (width 0) (type default)) (uuid {_text(_id(key + ":wire"))}))'
-        )
-        lines.append(
-            f'  (global_label {_text(net)} (shape passive) (at {label_x:g} {pin_y:g} {0 if side == -1 else 180}) '
-            f'(effects (font (size 1.27 1.27)) (justify left bottom)) '
-            f'(uuid {_text(_id(key + ":label"))}))'
-        )
-    return lines
+    if title:
+        lines.append(f'  (text {_text(title)} (exclude_from_sim no) (at {x:.3f} {top:.3f} 0) '
+                     f'(effects (font (size 1.778 1.778) (bold yes))) (uuid {_text(_id("title:" + title))}))')
+    taps = defaultdict(list)
+    y = top + 7.62
+    clearance = 12.7
+    for symbol in symbols:
+        ref = symbol.component["ref"]
+        clearance = max(clearance, 2.54 + len(symbol.component.get("value", "")) * 0.635)
+        y += symbol.half_height
+        lines.append(_placed_symbol(symbol, x, y, project))
+        for number, net, side, offset in symbol.pins:
+            key = f"{ref}:{number}"
+            if net:
+                taps[side, net].append((y - offset, key))
+            else:
+                lines.append(f'  (no_connect (at {x + side * 7.62:.3f} {y - offset:.3f}) '
+                             f'(uuid {_text(_id(key + ":nc"))}))')
+        y += symbol.half_height + 10.16
+    lines.extend(_rails(taps, x, math.ceil(clearance / 1.27) * 1.27))
+    return lines, y + 5.08
+
+
+def _block_width(title, symbols):
+    nets = defaultdict(int)
+    for symbol in symbols:
+        for _, net, _, _ in symbol.pins:
+            if net:
+                nets[net] += 1
+    longest = max(map(len, nets), default=0)
+    value = max(len(symbol.component.get("value", "")) for symbol in symbols)
+    half = max(12.7, 2.54 + value * 0.635) + sum(n > 1 for n in nets.values()) * 2.54
+    half_width = max(half + longest * 1.27, len(title) * 1.27)
+    return 2.54 * math.ceil((half_width + 7.62) / 1.27)
 
 
 def generate_schematic(design: dict, dest: Path) -> None:
     """Write deterministic standalone symbols and named electrical connections."""
-    components = design.get("components", [])
-    max_pins = max((len(component.get("pins", {})) for component in components), default=0)
-    row_spacing = max(30.48, (math.ceil(max_pins / 2) + 5) * 2.54)
-    top = max(30.48, (math.ceil(max_pins / 4) + 6) * 2.54)
-    rows = max(1, math.ceil(len(components) / 3))
-    paper_height = max(210, top + (rows - 1) * row_spacing + max(35, row_spacing / 2))
+    blocks = [(title, list(_symbols(parts))) for title, parts in _blocks(design)]
+    columns = max(1, math.ceil(math.sqrt(2 * len(blocks))))
+    heights = [15.24] * columns
+    width = max((_block_width(title, symbols) for title, symbols in blocks), default=0)
+    drawing = []
+    for title, symbols in blocks:
+        column = heights.index(min(heights))
+        origin = (12.7 + width * (column + 0.5), heights[column])
+        block, heights[column] = _draw_block(title, symbols, origin, dest.stem)
+        drawing.extend(block)
+    paper_width = max(297, 25.4 + columns * width)
+    paper_height = max(210, max(heights) + 35)
     lines = [
         '(kicad_sch (version 20231120) (generator "trace")',
         f'  (uuid {_text(_id("root"))})',
-        f'  (paper "User" 297 {paper_height:g})',
+        f'  (paper "User" {paper_width:.3f} {paper_height:.3f})',
         '  (lib_symbols',
     ]
-    lines.extend(_library_symbol(component) for component in components)
+    lines.extend(_library_symbol(symbol) for _, symbols in blocks for symbol in symbols)
     lines.append('  )')
-    for index, component in enumerate(components):
-        x = 45.72 + (index % 3) * 66.04
-        y = top + (index // 3) * row_spacing
-        lines.extend(_connections(component, x, y))
-        lines.append(_placed_symbol(component, x, y, dest.stem))
+    lines.extend(drawing)
     lines.append(')')
     dest.write_text("\n".join(lines) + "\n", encoding="utf-8")

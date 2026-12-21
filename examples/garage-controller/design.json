@@ -4,6 +4,17 @@
   "height": 30,
   "layers": 4,
   "constraints": {},
+  "schematic_groups": {
+    "Controller": ["U1", "C25", "C26"],
+    "Isolated outputs": ["R1", "R4", "K1", "R2", "R5", "K2", "R3", "R6", "K3", "J2"],
+    "Input protection": ["J1", "F1", "D10", "D11", "C10", "C18"],
+    "Buck converter": ["U2", "R10", "R11", "C11", "C12", "L1", "C13", "C16", "C17"],
+    "Power mux": ["U3", "R12", "R13", "C14", "C15"],
+    "USB connector": ["J3", "D1", "R20", "R21"],
+    "USB regulator": ["U5", "C20", "C21"],
+    "USB UART": ["U4", "R22", "R23", "R26", "C22", "C23"],
+    "Boot and reset": ["Q1", "Q2", "R24", "R25", "R27", "R28", "C24", "SW1", "SW2"]
+  },
   "evidence": [
     {"id":"supply","category":"question","status":"open","text":"Measure continuous accessory current, polarity and transients under motor load."},
     {"id":"contacts","category":"question","status":"open","text":"Measure wall-panel voltages and currents before selecting PhotoMOS outputs."},
@@ -19,7 +30,7 @@
     "Confirm all footprints and pin mappings against selected manufacturer part numbers and layout guidance; AQY212S SOP-4 candidate dimensions are unverified; no manufacturing verification has been performed."
   ],
   "components": [
-    {"ref":"U1","value":"ESP32-MINI-1-N4","mpn":"ESP32-MINI-1-N4","footprint":"Espressif:ESP32-MINI-1","x":12,"y":11,"rotation":0,"pins":{"1":"GND","2":"GND","3":"3V3","8":"EN","11":"GPIO32","13":"GPIO25","15":"GPIO27","21":"BOOT","27":"GND","35":"UART_RX","36":"UART_TX","38":"GND","39":"GND","40":"GND","41":"GND","42":"GND","43":"GND","44":"GND","45":"GND","46":"GND","47":"GND","48":"GND","49":"GND","50":"GND","51":"GND","52":"GND","53":"GND","54":"GND","55":"GND"}},
+    {"ref":"U1","value":"ESP32-MINI-1-N4","mpn":"ESP32-MINI-1-N4","footprint":"TraceEdge:ESP32-MINI-1-Edge","x":12,"y":11,"rotation":0,"pins":{"1":"GND","2":"GND","3":"3V3","8":"EN","11":"GPIO32","13":"GPIO25","15":"GPIO27","21":"BOOT","27":"GND","35":"UART_RX","36":"UART_TX","38":"GND","39":"GND","40":"GND","41":"GND","42":"GND","43":"GND","44":"GND","45":"GND","46":"GND","47":"GND","48":"GND","49":"GND","50":"GND","51":"GND","52":"GND","53":"GND","54":"GND","55":"GND"}},
     {"ref":"K1","value":"AQY212S","mpn":"AQY212S","footprint":"Package_SO:SOP-4_3.8x4.1mm_P2.54mm","x":26,"y":8,"rotation":0,"pins":{"1":"DOOR_LED","2":"GND","3":"DOOR_A","4":"DOOR_B"}},
     {"ref":"K2","value":"AQY212S","mpn":"AQY212S","footprint":"Package_SO:SOP-4_3.8x4.1mm_P2.54mm","x":26,"y":14,"rotation":0,"pins":{"1":"LIGHT_LED","2":"GND","3":"LIGHT_A","4":"LIGHT_B"}},
     {"ref":"K3","value":"AQY212S","mpn":"AQY212S","footprint":"Package_SO:SOP-4_3.8x4.1mm_P2.54mm","x":26,"y":20,"rotation":0,"pins":{"1":"LOCK_LED","2":"GND","3":"LOCK_A","4":"LOCK_B"}},

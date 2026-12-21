@@ -1,0 +1,116 @@
+"""Prepare isolated project libraries from trusted footprints and schematic symbols."""
+
+import hashlib
+import os
+import re
+import shutil
+from pathlib import Path
+
+import sexpdata
+
+_NAME = re.compile(r"^[A-Za-z0-9_+-][A-Za-z0-9_.+-]*$")
+_S = sexpdata.Symbol
+EDGE_ESP = "TraceEdge:ESP32-MINI-1-Edge"
+EDGE_USB = "TraceEdge:USB-C-HRO-Edge"
+_EDGE_SOURCES = {
+    EDGE_ESP: ("Espressif.pretty/ESP32-MINI-1.kicad_mod",
+               "23d304e946fa0d840b5ecaaeee38a87cb4957ecf677bb13b9e8ae83aee30aeda"),
+    EDGE_USB: ("Connector_USB.pretty/USB_C_Receptacle_HRO_TYPE-C-31-M-12.kicad_mod",
+               "c562a7f9713a8b754c4d2305a2ea15453469a1c8c48a9b17973383e8993fc750"),
+}
+
+
+def edge_footprint(identifier: str) -> list:
+    """Derive only the pinned source's board-edge silkscreen variant."""
+    source, digest = _EDGE_SOURCES[identifier]
+    if identifier == EDGE_ESP:
+        root = Path(__file__).parent / "footprints"
+    else:
+        stock = os.environ.get("KICAD10_FOOTPRINT_DIR")
+        if not stock:
+            raise ValueError("KICAD10_FOOTPRINT_DIR is unset")
+        root = Path(stock)
+    content = (root / source).read_bytes()
+    if hashlib.sha256(content).hexdigest() != digest:
+        raise ValueError(f"Unrecognized upstream footprint for {identifier}")
+    node = sexpdata.loads(content.decode())
+    node[1] = identifier.split(":")[1]
+    result = []
+    for part in node:
+        if not isinstance(part, list) or not part:
+            result.append(part)
+            continue
+        tag = str(part[0])
+        layer = next((item for item in part if isinstance(item, list) and item
+                      and str(item[0]) == "layer"), None)
+        if layer and layer[1] == "F.SilkS":
+            if identifier == EDGE_ESP and tag == "fp_text":
+                if part[1] == _S("user"):
+                    continue
+                if part[1] == _S("reference"):
+                    at = next(item for item in part if isinstance(item, list) and item and str(item[0]) == "at")
+                    at[1:3] = [-6.3, 10]
+            if tag == "fp_line":
+                start = next(item for item in part if isinstance(item, list) and item and str(item[0]) == "start")
+                end = next(item for item in part if isinstance(item, list) and item and str(item[0]) == "end")
+                limit = -6.7 if identifier == EDGE_ESP else 3.3
+                start_outside = start[2] < limit if identifier == EDGE_ESP else start[2] > limit
+                end_outside = end[2] < limit if identifier == EDGE_ESP else end[2] > limit
+                if start_outside and end_outside:
+                    continue
+                if start_outside:
+                    start[2] = limit
+                if end_outside:
+                    end[2] = limit
+        result.append(part)
+    return result
+
+
+def _library_entry(name: str, uri: str, kind: str) -> list:
+    return [_S("lib"), [_S("name"), name], [_S("type"), kind],
+            [_S("uri"), uri], [_S("options"), ""], [_S("descr"), ""]]
+
+
+def prepare_libraries(work: Path) -> None:
+    """Write project-local tables without interpreting design data as paths."""
+    entries = []
+    root = os.environ.get("KICAD10_FOOTPRINT_DIR")
+    if root and Path(root).is_dir():
+        stock = Path(root).resolve()
+        for path in sorted(stock.glob("*.pretty")):
+            name = path.name[:-7]
+            if _NAME.fullmatch(name) and path.is_dir() and path.resolve().is_relative_to(stock):
+                entries.append(_library_entry(name, f"${{KICAD10_FOOTPRINT_DIR}}/{name}.pretty", "KiCad"))
+    bundled = Path(__file__).parent / "footprints" / "Espressif.pretty" / "ESP32-MINI-1.kicad_mod"
+    destination = work / "Espressif.pretty"
+    destination.mkdir()
+    shutil.copyfile(bundled, destination / bundled.name)
+    entries = [entry for entry in entries if entry[1][1] != "Espressif"]
+    entries.append(_library_entry("Espressif", "${KIPRJMOD}/Espressif.pretty", "KiCad"))
+    edge = work / "TraceEdge.pretty"
+    edge.mkdir()
+    for identifier in _EDGE_SOURCES:
+        try:
+            footprint = edge_footprint(identifier)
+        except (OSError, ValueError):
+            continue
+        (edge / (identifier.split(":")[1] + ".kicad_mod")).write_text(sexpdata.dumps(footprint) + "\n")
+    entries = [entry for entry in entries if entry[1][1] != "TraceEdge"]
+    entries.append(_library_entry("TraceEdge", "${KIPRJMOD}/TraceEdge.pretty", "KiCad"))
+    (work / "fp-lib-table").write_text(sexpdata.dumps([_S("fp_lib_table"), *entries]) + "\n")
+
+    schematic = sexpdata.loads((work / "board.kicad_sch").read_text())
+    embedded = next((node for node in schematic if isinstance(node, list) and node
+                     and str(node[0]) == "lib_symbols"), [])
+    symbols = []
+    for node in embedded[1:]:
+        if (isinstance(node, list) and len(node) > 1 and str(node[0]) == "symbol"
+                and isinstance(node[1], str) and node[1].startswith("Trace:")
+                and _NAME.fullmatch(node[1][6:])):
+            node[1] = node[1][6:]
+            symbols.append(node)
+    library = [_S("kicad_symbol_lib"), [_S("version"), 20231120],
+               [_S("generator"), "trace"], *symbols]
+    (work / "Trace.kicad_sym").write_text(sexpdata.dumps(library) + "\n")
+    table = [_S("sym_lib_table"), _library_entry("Trace", "${KIPRJMOD}/Trace.kicad_sym", "KiCad")]
+    (work / "sym-lib-table").write_text(sexpdata.dumps(table) + "\n")
