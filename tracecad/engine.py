@@ -25,6 +25,7 @@ from .multilayer import (
 from .pcb import generate_pcb
 from .routing import CLEARANCE, EDGE_CLEARANCE, TRACE_WIDTH
 from .schematic import generate_schematic
+from .sim.contracts import SimulationSpec
 
 Distance = Annotated[float, Field(ge=0, le=2000)]
 Dimension = Annotated[float, Field(gt=0, le=2000)]
@@ -119,6 +120,7 @@ class Design(Record):
     height: Dimension
     layers: Literal[2, 4]
     simulation: SimulationTarget | None = None
+    simulation_spec: SimulationSpec | None = None
     components: list[Component] = Field(min_length=1, max_length=256)
     schematic_groups: dict[Label, Annotated[list[Reference], Field(max_length=256)]] = Field(
         default_factory=dict, max_length=256
