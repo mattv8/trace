@@ -73,6 +73,7 @@ def run(firmware: Path, duration_ms: float, renode_native: Path | None = None) -
             command = [
                 "docker", "run", "--rm", "--name", container, "--pull", "never",
                 "--user", f"{os.getuid()}:{os.getgid()}",
+                "--env", "HOME=/tmp",
                 "--platform", "linux/amd64", "--env", "DOTNET_EnableHWIntrinsic=0",
                 "--env", "DOTNET_EnableAVX=0", "--network", "none", "--memory", "512m",
                 "--cpus", "1", "--pids-limit", "256", "--mount",
