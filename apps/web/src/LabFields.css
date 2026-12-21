@@ -5,5 +5,5 @@
 .lab-field-error { color: var(--color-error); }
 @media (max-width: 719px) {
   .lab-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .lab-fields [data-lab-field="scenario"], .lab-fields [data-lab-field="fault"] { grid-column: 1 / -1; }
+  .lab-fields [data-lab-field="scenario"], .lab-fields [data-lab-field="fault"], .lab-fields [data-lab-field="bench"], .lab-fields [data-lab-field="corner"] { grid-column: 1 / -1; }
 }
