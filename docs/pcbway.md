@@ -51,7 +51,12 @@ measurement. Evidence alone does not establish safety; verify the conclusions.
 
 ## Passive circuit targets
 
-For a supported resistor/capacitor network, set `simulation` in `design.json`.
+For a design with `simulation_spec`, follow the [general simulation review
+contract](simulation.md#qualification). A general design needs independent
+operator evidence; a successful Lab run cannot enable a submission download.
+The worker also compares the generated board's pad assignments to the design.
+
+For a legacy resistor/capacitor network, set `simulation` in `design.json`.
 This example expects 2.4–2.6 V at `OUT` after 10 ms with a 5 V supply:
 
 ```json

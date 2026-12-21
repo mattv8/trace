@@ -48,6 +48,10 @@ the project in KiCad. Work on a copy: Trace regenerates from `design.json` and
 does not import manual KiCad edits. Back up the entire store with writers
 stopped.
 
+For a new active circuit, declare `simulation_spec` in the design. **Lab**
+shows model coverage, testbenches, operating corners, waveforms and checks.
+Try the [amplifier example and simulation workflow](docs/simulation.md).
+
 The included Garage Controller runs **Lab** scenarios with an ngspice circuit
 model at three corners. Lab results are approximations, not hardware measurements. Local
 firmware adapters are documented for [AVR and RP2040](docs/mcu.md),
