@@ -8,6 +8,7 @@ import { initTheme, setThemePreference, useTheme } from './theme'
 import Viewer from './Viewer'
 import { Checks } from './Checks'
 import { DesignTable } from './DesignTable'
+import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, jobBadgeTone, orderedTabs, tabLabel } from './EditorShell'
 import { Lab } from './Lab.tsx'
 import { Package } from './Package.tsx'
@@ -309,7 +310,7 @@ function App() {
           {stale && <div className="banner" data-tone="warning">Latest job is from another revision.{!historicalRevision && ' Run a preview to update artifacts.'}</div>}
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {(preview?.status === 'partial' || preview?.status === 'failed' || latestPreview?.status === 'partial' || latestPreview?.status === 'failed') && <div className="banner" data-tone="warning" role="status">Preview {latestPreview?.status === 'partial' || latestPreview?.status === 'failed' ? latestPreview.status : preview?.status}; artifacts may have issues. {tab !== 'Checks' && <button className="btn" data-variant="link" onClick={() => activateTab('Checks')}>View checks</button>}</div>}
-          {comparison && <div id="comparison-summary" className="banner" data-tone="info">Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed {([...added, ...removed, ...changed].length > 0) && <span> · {[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
+          {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
           {isCanvas && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={name} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
@@ -337,7 +338,7 @@ function App() {
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision} latest={latest}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={() => activateTab('Files')} />}
-      {!inspectorOpen && isCanvas && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <span>{project.name} · {project.design.width} × {project.design.height} mm · {project.design.layers} layers</span></button>}
+      {!inspectorOpen && isCanvas && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>
 }

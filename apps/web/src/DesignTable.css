@@ -5,9 +5,10 @@
 .design-table-scroll { overflow: auto; flex: 1; min-height: 0; scrollbar-gutter: stable; }
 .design-table .data-table { min-width: 680px; }
 .design-table td { overflow-wrap: anywhere; }
-.design-table-sort summary { cursor: pointer; list-style: none; white-space: nowrap; }
+.design-table-sort summary { cursor: pointer; line-height: 1.25; list-style: none; white-space: nowrap; }
 .design-table-sort summary::-webkit-details-marker { display: none; }
 .design-table-sort-menu { position: fixed; }
+.design-table-sort summary svg { margin-block: -2px; vertical-align: middle; stroke-width: 2; }
 .design-table-sorted { color: var(--color-text); }
 @media (max-width: 719px) {
   .design-table { padding: var(--space-4); }

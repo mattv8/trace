@@ -151,7 +151,7 @@ describe('eligibility', () => {
   it('is ready for operator review only when every condition holds', () => {
     const view = packageView(project([job({ gate: gate() })]))
     expect(view.state).toBe('eligible')
-    expect(view.summary).toBe(`Ready for operator review · revision ${shortCurrent}`)
+    expect(view.summary).toBe(`Ready for operator review at revision ${shortCurrent}`)
     expect(view.checksLine).toBe('Submission: Ready for operator review')
     expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
   })
@@ -225,7 +225,7 @@ describe('guards, history and checks line', () => {
 
   it('summarises a failed latest run on the Checks tab', () => {
     const data = project([job({ status: 'failed', files: [] })])
-    expect(packageView(data).checksLine).toBe('Submission: Blocked · 1 issue')
+    expect(packageView(data).checksLine).toBe('Submission: Blocked by 1 issue')
   })
 })
 

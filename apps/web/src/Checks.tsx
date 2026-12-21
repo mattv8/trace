@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { MetaRow } from './MetaRow'
 import type { Finding } from './types'
 import './Checks.css'
 
@@ -47,7 +48,10 @@ export function Checks({ groups, notes, submission, busy, running, onRun, onPack
           </button>)}
       </div>
       <input type="search" aria-label="Search findings" placeholder="Search findings…" value={query} onChange={event => setQuery(event.target.value)} />
-      <span id="checks-count" className="muted num" role="status">{visible.length === groups.length ? visible.length : `${visible.length} of ${groups.length}`} unique · {occurrences} {occurrences === 1 ? 'report' : 'reports'}</span>
+      <span id="checks-count" className="muted num" role="status"><MetaRow items={[
+        `${visible.length === groups.length ? visible.length : `${visible.length} of ${groups.length}`} unique`,
+        `${occurrences} ${occurrences === 1 ? 'report' : 'reports'}`,
+      ]} /></span>
     </div>}
     <div id="checks-scroll" ref={scroll} tabIndex={0} role="region" aria-label="Check results">
       {!!notes?.length && <details id="design-notes">

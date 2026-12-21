@@ -152,7 +152,7 @@ function notRunView(current: string, older: boolean): PackageView {
 function jobWithoutGateView(job: Job, current: string, older: boolean): PackageView {
   if (job.status === 'ready') return notRunView(current, older)
   const blockers = [blocker('job_not_ready', `The manufacturing job finished as ${job.status}, not ready.`, 'manufacturing'), ...errorBlockers(job.findings)]
-  return { ...emptyView('blocked', blockedSummary(blockers.length), `Submission: Blocked · ${issueCount(blockers.length)}`), jobId: job.id, blockers }
+  return { ...emptyView('blocked', blockedSummary(blockers.length), `Submission: ${blockedSummary(blockers.length)}`), jobId: job.id, blockers }
 }
 
 function staleView(gate: Gate, current: string, older: boolean): PackageView {
@@ -197,12 +197,12 @@ export function packageView(project: Project): PackageView {
   const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate) }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
-      ...base, state: 'eligible', summary: `Ready for operator review · revision ${shortRevision(gate.revision)}`, checksLine: 'Submission: Ready for operator review',
+      ...base, state: 'eligible', summary: `Ready for operator review at revision ${shortRevision(gate.revision)}`, checksLine: 'Submission: Ready for operator review',
       blockers: [], submissionFiles: unique(gate.submission_files),
     }
   }
   const blockers = [...gate.blockers, ...issues]
-  return { ...base, state: 'blocked', summary: blockedSummary(blockers.length), checksLine: `Submission: Blocked · ${issueCount(blockers.length)}`, blockers, submissionFiles: [] }
+  return { ...base, state: 'blocked', summary: blockedSummary(blockers.length), checksLine: `Submission: ${blockedSummary(blockers.length)}`, blockers, submissionFiles: [] }
 }
 
 export function packageRunGuard(project: Project, requestedRevision: string, busy: boolean, view: PackageView): RunGuard {

@@ -129,7 +129,12 @@ No fallback values inside `var()`.
 
 `styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
-family, `.pane-header`, `.list-row`, `.record-row`, `.kv`, `.toolbar`, `.num` and `.empty-state`.
+family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num` and
+`.empty-state`.
+
+Never separate values with a text character such as `·`, `•` or `|`. Use `MetaRow` (`MetaRow.tsx`),
+which draws an element between items. Where HTML cannot go (SVG `<title>`, `aria-label`,
+screen-reader text), use words or normal punctuation.
 
 A page may place one primary `.btn` in its `.page-header`, besides the global "Run preview". Add a
 primitive when two or more views need a pattern; until then use a clearly named local class and
@@ -169,7 +174,8 @@ id in a view.
   | `#D0D2CD` | Edge.Cuts | `#4A4C47` |
 
   Copper, mask, paste, black, white, text and custom palettes pass through unchanged. Only when the
-  output differs does the source label read "KiCad render · colours adapted for light mode".
+  output differs does the source label read "KiCad render", a divider, then
+  "colours adapted for light mode".
 - Overlay marks: a reduced-opacity `--overlay-mark` ring; full opacity and thicker when selected.
 
 ## Scrollbars

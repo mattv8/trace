@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { Component } from './types'
+import { Icon } from './EditorShell'
 import { buildDesignRows, columns, filterAndSortRows, type DesignTableKind, type Sort } from './designRows'
 import './DesignTable.css'
 
@@ -187,7 +188,7 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
                 <summary aria-label={`Sort ${column}`} onClick={event => {
                   event.preventDefault()
                   toggleMenu(index)
-                }}>{column}<span className={state.sort?.column === index ? 'design-table-sorted' : 'muted'} aria-hidden="true"> {state.sort?.column === index ? (state.sort.direction === 'asc' ? '↑' : '↓') : '▾'}</span></summary>
+                }}>{column}<span className={state.sort?.column === index ? 'design-table-sorted' : 'muted'} aria-hidden="true"> {state.sort?.column === index ? (state.sort.direction === 'asc' ? '↑' : '↓') : <Icon name="Chevron" />}</span></summary>
                 <div className="menu design-table-sort-menu" data-sort-menu style={menuPosition}>
                   <button className="menu-item" type="button" onClick={() => chooseSort({ column: index, direction: 'asc' })}>Ascending</button>
                   <button className="menu-item" type="button" onClick={() => chooseSort({ column: index, direction: 'desc' })}>Descending</button>

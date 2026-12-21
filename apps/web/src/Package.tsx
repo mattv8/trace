@@ -60,7 +60,7 @@ export function Package({ project, view, requestedRevision, busy, onRun, onDownl
         <span className="muted">{step.detail}</span>
       </li>)}
     </ol>}
-    {!!view.blockers.length && <details id="package-blockers" open={view.blockers.length <= 5}><summary className="section-title">Blockers · {view.blockers.length}</summary>
+    {!!view.blockers.length && <details id="package-blockers" open={view.blockers.length <= 5}><summary className="section-title">Blockers <span className="badge" data-status="neutral">{view.blockers.length}</span></summary>
       <div id="package-blocker-list" role="list">{groupBlockers(view.blockers).map(({ key, blocker, count }) => <div className="record-row" role="listitem" data-blocker-code={blocker.code} data-blocker-key={key} key={key}>
         <span className="badge" data-status="fail">Blocked</span>
         <div><strong className="mono">{blocker.code}</strong>{count > 1 && <span className="muted">{`× ${count}`}</span>}<p>{blocker.message}</p></div>

@@ -5,6 +5,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { linkedNets, parseViewBox } from './geometry'
 import { adaptSvgForLightGround } from './kicadColors'
+import { MetaRow } from './MetaRow'
 import { useTheme } from './theme'
 import type { Project } from './types'
 import './viewer.css'
@@ -216,7 +217,7 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
   const adaptedUrl = resolved === 'light' && adaptedAsset && adaptedAsset.asset === asset ? adaptedAsset.url : undefined
   const width = Math.max(project.design.width || 0, 1)
   const height = Math.max(project.design.height || 0, 1)
-  const source = showAsset ? (adaptedUrl ? 'KiCad render · colours adapted for light mode' : file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render') : fallback ? 'Design diagram · not a KiCad render' : 'Loading render…'
+  const source = showAsset ? (adaptedUrl ? ['KiCad render', 'colours adapted for light mode'] : file === 'board.glb' ? ['KiCad 3D render'] : file === 'top.png' ? ['KiCad top image'] : ['KiCad render']) : fallback ? ['Design diagram', 'not a KiCad render'] : ['Loading render…']
   const componentClass = (ref: string, overlay = false) => [
     'viewer-component',
     overlay && 'viewer-overlay',
@@ -236,7 +237,7 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
         <label><input type="checkbox" checked={showNets} onChange={event => setShowNets(event.target.checked)} /> Net lines</label>
         <label><input type="checkbox" checked={showRefs} onChange={event => setShowRefs(event.target.checked)} /> Ref labels</label>
         <label><input type="checkbox" checked={showSelection} onChange={event => setShowSelection(event.target.checked)} /> Selection highlight</label>
-        <span className="viewer-source">{source}</span>
+        <span className="viewer-source"><MetaRow items={source} /></span>
       </div>, viewPanel)}
       <div ref={canvasRef} className="viewer-canvas" data-viewer-canvas={tab.toLowerCase()} style={{ touchAction: zoom === 1 ? 'pan-y' : 'none' }}
         onPointerDown={event => { if (modelControls.current && tab === '3D' || event.pointerType === 'touch' && zoom === 1 || (event.target as HTMLElement).closest('[data-component-ref]')) return; drag.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }; event.currentTarget.setPointerCapture(event.pointerId) }}
@@ -247,18 +248,18 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
           {showAsset && file === 'board.glb' ? <Model blob={asset.blob} onError={failModel} controlsRef={modelControls} /> : showAsset && tab === 'PCB' && asset.viewBox ? (
             <svg viewBox={asset.viewBox.join(' ')} role="img" aria-label="Interactive KiCad PCB render">
               <image href={adaptedUrl || asset.url} x={asset.viewBox[0]} y={asset.viewBox[1]} width={asset.viewBox[2]} height={asset.viewBox[3]} />
-              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref, true)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} /><title>{component.ref} · {component.value}</title></g>)}
+              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref, true)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} /><title>{`${component.ref}: ${component.value}`}</title></g>)}
             </svg>
           ) : showAsset ? <img src={adaptedUrl || asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? (
             <svg viewBox={`${-width * 0.12} ${-height * 0.12} ${width * 1.24} ${height * 1.24}`} role="img" aria-label="Interactive design placement and net diagram">
               <rect x="0" y="0" width={width} height={height} className="viewer-board" />
               {showNets && nets.map(({ net, from, to }, index) => <line key={`${net}:${from.ref}:${to.ref}:${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className="viewer-net"><title>{net}</title></line>)}
-              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} />{showRefs && <text y={-Math.max(width, height) * 0.026}>{component.ref}</text>}<title>{component.ref} · {component.value}</title></g>)}
+              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} />{showRefs && <text y={-Math.max(width, height) * 0.026}>{component.ref}</text>}<title>{`${component.ref}: ${component.value}`}</title></g>)}
             </svg>
           ) : null}
         </div>
         {!showAsset && !fallback && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
-        <span className="viewer-canvas-source">{source}</span>
+        <span className="viewer-canvas-source"><MetaRow items={source} /></span>
         {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || (job ? 'No render available for this view.' : 'No preview job for this revision. Run preview is available from the top bar on the latest revision.')}</p>}
       </div>
       <div id="zoom-controls" className="viewer-actions" role="toolbar" aria-label="Zoom controls">

@@ -1,11 +1,12 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { MetaRow } from './MetaRow'
 import type { Component, Job, Project } from './types'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Lab'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
-type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close'
+type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron'
 
 export function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
@@ -25,6 +26,7 @@ export function Icon({ name }: { name: IconName }) {
     Inspect: 'M3 3h14v14H3z M12 3v14',
     Menu: 'M3 5h14M3 10h14M3 15h14',
     Close: 'M5 5l10 10M15 5L5 15',
+    Chevron: 'M5 8l5 5 5-5',
   }
   return <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>
 }
@@ -187,11 +189,11 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       </div>
     </section> : selected ? <section id="component-details"><div className="details-heading"><h2 className="mono">{selected}</h2><button className="icon-btn" onClick={onClear} aria-label="Clear selection"><Icon name="Close" /></button></div><div className="details-body">Not in this revision.</div></section> : null}
     {selectedNet && <section id="net-details">
-      <div className="details-heading"><h2>Net <span className="mono">{selectedNet}</span> · {nets.get(selectedNet)?.length ?? 0} pins</h2><button className="icon-btn" aria-label="Clear net" onClick={() => onNet('')}><Icon name="Close" /></button></div>
+      <div className="details-heading"><h2><MetaRow items={[<>Net <span className="mono">{selectedNet}</span></>, `${nets.get(selectedNet)?.length ?? 0} pins`]} /></h2><button className="icon-btn" aria-label="Clear net" onClick={() => onNet('')}><Icon name="Close" /></button></div>
       <div className="details-body">{(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}</div>
     </section>}
     {project && <details open={!selected} id="project-details">
-      <summary className="details-heading"><h2>Project details</h2></summary>
+      <summary className="details-heading"><h2>Project details</h2><Icon name="Chevron" /></summary>
       <div className="details-body">
       <strong>{project.name}</strong><p className="muted mono">{project.revision.slice(0, 12)}</p>
       <dl className="kv"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd></dl>
