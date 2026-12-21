@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -5,8 +6,9 @@ import xml.etree.ElementTree as ET
 
 import pytest
 import sexpdata
-from shapely.geometry import box
+from shapely.geometry import Polygon, box
 
+from tracecad.engine import generate
 from tracecad.pcb import generate_pcb
 from tracecad.routing import route_nets
 
@@ -36,6 +38,165 @@ def library(tmp_path, monkeypatch):
     (root / "Test.pretty").mkdir(parents=True)
     (root / "Test.pretty" / "R.kicad_mod").write_text(FOOTPRINT)
     monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(root))
+
+
+@pytest.mark.parametrize(("layers", "clearance", "width"), [(2, 0.25, 0.25), (4, 0.2, 0.2)])
+def test_generated_project_contains_routing_rules(tmp_path, monkeypatch, layers, clearance, width):
+    library(tmp_path, monkeypatch)
+    generate({**design(), "layers": layers}, tmp_path)
+    project = json.loads((tmp_path / "board.kicad_pro").read_text())
+    assert project["board"]["design_settings"]["rules"] == {
+        "min_clearance": clearance, "min_track_width": width, "min_via_diameter": 0.6,
+        "min_through_hole_diameter": 0.3, "min_via_annular_width": 0.15,
+        "min_copper_edge_clearance": 0.5, "min_hole_clearance": 0.25, "min_hole_to_hole": 0.25,
+    }
+    assert project["net_settings"]["classes"] == [{
+        "name": "Default", "clearance": clearance, "track_width": width,
+        "via_diameter": 0.6, "via_drill": 0.3, "wire_width": 6, "bus_width": 12,
+    }]
+
+
+@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+def test_native_drc_enforces_generated_rules(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    generate({**design(), "layers": 4}, tmp_path)
+    board = tmp_path / "board.kicad_pcb"
+    text = board.read_text()
+    text = re.sub(r'(\(segment\s+\(start [^)]*\)\s+\(end [^)]*\)\s+\(width )[^)]+',
+                  r'\g<1>0.15', text, count=1)
+    assert "(width 0.15)" in text
+    text = text.rstrip()[:-1] + (
+        '\n(via (at 10 8) (size 0.5) (drill 0.3) (layers "F.Cu" "B.Cu") (net 1))\n)\n'
+    )
+    board.write_text(text)
+    report = tmp_path / "drc.json"
+    subprocess.run([os.environ["KICAD_CLI"], "pcb", "drc", "--format", "json",
+                    "-o", str(report), str(board)], check=True, capture_output=True, text=True)
+    violations = json.loads(report.read_text())["violations"]
+    assert any(item["type"] == "track_width" for item in violations), violations
+    assert any(item["type"] == "via_diameter" for item in violations), violations
+    (tmp_path / "board.kicad_pro").write_text('{"meta":{"filename":"board.kicad_pro","version":1}}\n')
+    subprocess.run([os.environ["KICAD_CLI"], "pcb", "drc", "--format", "json",
+                    "-o", str(report), str(board)], check=True, capture_output=True, text=True)
+    violations = json.loads(report.read_text())["violations"]
+    assert not any(item["type"] == "via_diameter" for item in violations), violations
+
+
+@pytest.mark.parametrize(("layers", "net", "expected"), [(4, "GND", True), (2, "GND", False), (4, "A", False)])
+def test_ground_plane_zone(tmp_path, monkeypatch, layers, net, expected):
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["layers"] = layers
+    board["components"][0]["pins"]["1"] = net
+    dest = tmp_path / "board"
+    generate_pcb(board, dest)
+    root = sexpdata.loads(dest.read_text())
+    zones = [part for part in root if isinstance(part, list) and part and str(part[0]) == "zone"]
+    assert bool(zones) is expected
+    if expected:
+        zone = sexpdata.dumps(zones[0])
+        assert '(net_name "GND")' in zone
+        assert '(layer "In1.Cu")' in zone
+        assert '(connect_pads yes (clearance 0.2))' in zone
+        assert '(min_thickness 0.2)' in zone
+        assert '(island_removal_mode 0)' in zone
+        assert '(polygon (pts (xy 0 0) (xy 20.0 0) (xy 20.0 10.0) (xy 0 10.0)))' in zone
+
+
+@pytest.mark.parametrize("layers", [2, 4])
+def test_design_keepout_emits_all_copper_rule_area(tmp_path, monkeypatch, layers):
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["layers"] = layers
+    board["constraints"]["keepouts"] = [{"x": 7, "y": 1, "width": 2, "height": 3}]
+    dest = tmp_path / "board"
+    generate_pcb(board, dest)
+    text = dest.read_text()
+    assert '(layers "*.Cu")' in text
+    assert '(keepout (tracks not_allowed) (vias not_allowed) (pads not_allowed) (copperpour not_allowed) (footprints not_allowed))' in text
+    assert '(xy 7.0 1.0)' in text and '(xy 9.0 4.0)' in text
+    generate_pcb(board, dest)
+    assert dest.read_text() == text
+
+
+def test_plane_cutout_is_pour_only_and_not_a_routing_obstacle(tmp_path, monkeypatch):
+    from tracecad import multilayer, routed
+
+    library(tmp_path, monkeypatch)
+    fingerprints = []
+    route = multilayer.route_multilayer
+
+    def capture(pads, keepouts, width, height):
+        fingerprints.append(routed.fingerprint(pads, keepouts, width, height))
+        return route(pads, keepouts, width, height)
+
+    monkeypatch.setattr(multilayer, "route_multilayer", capture)
+    board = design()
+    board["layers"] = 4
+    board["components"][0]["pins"]["1"] = "GND"
+    dest = tmp_path / "board"
+    generate_pcb(board, dest)
+    original = sexpdata.loads(dest.read_text())
+    board["constraints"]["plane_cutouts"] = [{"x": 2, "y": 0, "width": 8, "height": 10}]
+    findings = generate_pcb(board, dest)
+    assert not [f for f in findings if f["severity"] == "error"]
+    root = sexpdata.loads(dest.read_text())
+    zones = [p for p in root if isinstance(p, list) and p and str(p[0]) == "zone"]
+    rule = next(p for p in zones if "(keepout " in sexpdata.dumps(p))
+    text = sexpdata.dumps(rule)
+    assert '(layer "In1.Cu")' in text
+    assert '(keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed))' in text
+    assert [p for p in root if isinstance(p, list) and p and str(p[0]) in {"segment", "via"}] == [
+        p for p in original if isinstance(p, list) and p and str(p[0]) in {"segment", "via"}
+    ]
+    assert len(fingerprints) == 2 and fingerprints[0] == fingerprints[1]
+
+
+@pytest.mark.parametrize(("cutout", "layers", "ground"), [
+    ({"x": 1, "y": 1, "width": 0.08, "height": 0.08}, 4, True),
+    ({"x": 1, "y": 1, "width": 0.49, "height": 1}, 4, True),
+    ({"x": 1, "y": 1, "width": 1, "height": 0.49}, 4, True),
+    ({"x": 1, "y": 1, "width": 0, "height": 1}, 4, True),
+    ({"x": 1, "y": 1, "width": 1, "height": -1}, 4, True),
+    ({"x": 19, "y": 1, "width": 2, "height": 1}, 4, True),
+    ({"x": -1, "y": 1, "width": 2, "height": 1}, 4, True),
+    ({"x": 1, "y": 1, "width": 1, "height": 1}, 2, True),
+    ({"x": 1, "y": 1, "width": 1, "height": 1}, 4, False),
+])
+def test_invalid_plane_cutout(tmp_path, monkeypatch, cutout, layers, ground):
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["layers"] = layers
+    if ground:
+        board["components"][0]["pins"]["1"] = "GND"
+    board["constraints"]["plane_cutouts"] = [cutout]
+    findings = generate_pcb(board, tmp_path / "board")
+    assert any(f["code"] == "invalid_plane_cutout" and f["severity"] == "error" for f in findings)
+
+
+@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")
+def test_native_refill_excludes_design_keepout(tmp_path, monkeypatch):
+    from tracecad.worker import run_job
+
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["layers"] = 4
+    board["components"][0]["pins"]["1"] = "GND"
+    board["constraints"]["keepouts"] = [{"x": 7, "y": 1, "width": 2, "height": 2}]
+    source = tmp_path / "source"
+    source.mkdir()
+    generate(board, source)
+    output = tmp_path / "output"
+    run_job(source, output, "checks")
+    root = sexpdata.loads((output / "board.kicad_pcb").read_text())
+    zones = [item for item in root if isinstance(item, list) and item and str(item[0]) == "zone"]
+    filled = [item for zone in zones for item in zone
+              if isinstance(item, list) and item and str(item[0]) == "filled_polygon"]
+    assert filled
+    forbidden = box(7.01, 1.01, 8.99, 2.99)
+    for polygon in filled:
+        pts = next(item for item in polygon if isinstance(item, list) and item and str(item[0]) == "pts")
+        assert not Polygon([(float(p[1]), float(p[2])) for p in pts[1:]]).intersects(forbidden)
 
 
 def test_real_footprints_are_routed_and_deterministic(tmp_path, monkeypatch):

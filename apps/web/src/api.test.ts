@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { createApi, ApiError, projectFromHash, matchesComponent, currentFindings, groupFindings, viewerProject } from './api'
+import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, matchesComponent, currentFindings, groupFindings, viewerProject } from './api'
 import type { Project } from './types'
 
 test('parses project deep links safely', () => {
@@ -53,6 +53,24 @@ test('sends a job request for the selected revision', async () => {
 test('surfaces unauthorized responses', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 })))
   await expect(createApi('').projects()).rejects.toMatchObject({ status: 401 } satisfies Partial<ApiError>)
+})
+test('reports a rejected fetch as an unreachable network error', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))
+  const error = await createApi('').projects().catch((caught: unknown) => caught)
+  expect(error).toBeInstanceOf(NetworkError)
+  expect(error).toHaveProperty('message', 'Failed to fetch')
+  expect(isUnreachable(error)).toBe(true)
+})
+test('treats gateway statuses as unreachable and ordinary failures as reachable', async () => {
+  for (const status of [502, 503, 504]) {
+    expect(isUnreachable(new ApiError(status, 'down'))).toBe(true)
+  }
+  for (const status of [401, 404, 409, 500]) {
+    expect(isUnreachable(new ApiError(status, 'failed'))).toBe(false)
+  }
+  expect(isUnreachable(new Error('boom'))).toBe(false)
+  expect(isUnreachable(new TypeError('bug'))).toBe(false)
+  expect(isUnreachable(undefined)).toBe(false)
 })
 test('downloads authenticated files as blobs', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('content'))

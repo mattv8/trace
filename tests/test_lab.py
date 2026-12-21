@@ -20,6 +20,13 @@ def bench(tmp_path):
 URL = "/api/projects/garage-controller/lab"
 
 
+@pytest.mark.parametrize("scenario", ["decay", "handover"])
+def test_power_transition_scenarios_are_valid_settings(scenario):
+    from tracecad.lab import GarageSettings
+
+    assert GarageSettings(scenario=scenario).scenario == scenario
+
+
 def test_lab_replays_revision_and_rejects_rewired_esp(bench):
     client, store, head = bench
     original = head["revision"]
@@ -31,10 +38,10 @@ def test_lab_replays_revision_and_rejects_rewired_esp(bench):
     assert not refused["traces"]
     info = client.get(URL, params={"revision": original}).json()
     assert info["profile"] == "garage"
-    assert len(info["models"]) == 55
+    assert len(info["models"]) == 57
     result = client.post(URL, json={"revision": original, "settings": {"scenario": "lock"}}).json()
     assert result["revision"] == original
-    assert result["status"] == "partial"
+    assert result["status"] == "simulated"
     assert result["settings"]["scenario"] == "lock"
     assert result["limitations"] and result["traces"]
     assert all(len(t["values"]) == len(result["x"]) for t in result["traces"])
@@ -92,7 +99,23 @@ def test_cli_replays_saved_revision(bench, monkeypatch, capsys):
     assert next(c for c in report["checks"] if c["name"] == "Command pulse width")["status"] == "pass"
 
 
-def test_zero_sweep_is_one_point(bench):
+def test_zero_sweep_is_unavailable(bench):
     client, _, head = bench
     body = {"revision": head["revision"], "settings": {"scenario": "sweep", "voltage": 0}}
-    assert client.post(URL, json=body).json()["x"] == [0]
+    report = client.post(URL, json=body).json()
+    assert report["status"] == "unavailable"
+    assert report["x"] == []
+
+
+def test_garage_models_report_fidelity_and_sources():
+    from tracecad.lab import _model
+
+    for ref, fidelity in {"R1": "spice", "C19": "spice", "L1": "spice", "D10": "spice",
+                          "F1": "spice", "U6": "behavioral", "U4": "behavioral",
+                          "K1": "behavioral", "SW1": "behavioral", "R24": "unsupported",
+                          "D1": "unsupported", "Q1": "unsupported", "J1": "unsupported"}.items():
+        result = _model("garage", ref)
+        assert result["fidelity"] == fidelity
+        cites_datasheet = fidelity != "unsupported" and ref not in {"C19", "SW1"}
+        assert ("https://" in result["source"]) == cites_datasheet
+        assert (result["source"] == "No model") == (fidelity == "unsupported")

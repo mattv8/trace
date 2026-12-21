@@ -16,7 +16,7 @@ def test_power_status_pins_are_marked_no_connect(tmp_path):
                   if c["ref"] in {"U2", "U3"}]
     output = tmp_path / "board.kicad_sch"
     generate_schematic({"components": components}, output)
-    assert output.read_text().count("(no_connect ") == 2
+    assert output.read_text().count("(no_connect ") == 1
 
 
 def test_power_paths_and_control_pins():
@@ -27,7 +27,7 @@ def test_power_paths_and_control_pins():
     assert components["D11"]["pins"] == {"1": "ACC_PROTECTED", "2": "GND"}
     assert components["U2"]["pins"] == {
         "1": "GND", "2": "ACC_PROTECTED", "3": "ACC_PROTECTED",
-        "4": "", "5": "BUCK_FB", "6": "BUCK_VCC",
+        "4": "GND", "5": "BUCK_FB", "6": "BUCK_VCC",
         "7": "BUCK_BOOT", "8": "BUCK_SW", "9": "GND",
     }
     assert components["L1"]["pins"] == {"1": "BUCK_SW", "2": "BUCK_3V3"}
@@ -53,7 +53,7 @@ def test_design_is_explicitly_unverified_and_parts_fit_nominal_outline():
         assert {"ref", "value", "footprint", "x", "y", "rotation", "pins"} <= component.keys()
         for pin, net in component["pins"].items():
             assert isinstance(pin, str)
-            assert (net == "") == ((component["ref"], pin) in {("U2", "4"), ("U3", "8")})
+            assert (net == "") == ((component["ref"], pin) == ("U3", "8"))
 
 
 def test_passive_support_connections():

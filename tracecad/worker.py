@@ -12,6 +12,9 @@ import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import sexpdata
+from shapely.geometry import Polygon, box
+
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
 
@@ -22,6 +25,81 @@ MAX_FILES = 100
 SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 SVG_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 SVG_TOKEN = re.compile(rf"[MLZ]|{SVG_NUMBER}")
+WIRE_SEGMENT = re.compile(
+    rf"\(wire\s+\(pts\s+\(xy\s+({SVG_NUMBER})\s+({SVG_NUMBER})\)"
+    rf"\s+\(xy\s+({SVG_NUMBER})\s+({SVG_NUMBER})\)\)"
+)
+SVG_LINE = re.compile(rf"\s*M\s*({SVG_NUMBER})[,\s]+({SVG_NUMBER})\s*L\s*({SVG_NUMBER})[,\s]+({SVG_NUMBER})\s*")
+SVG_STROKE_WIDTH = re.compile(rf"\s*({SVG_NUMBER})(?:mm|px)?\s*", re.IGNORECASE)
+SVG_COLOR = re.compile(r"#[0-9a-f]{3}(?:[0-9a-f]|[0-9a-f]{3}(?:[0-9a-f]{2})?)?\Z", re.IGNORECASE)
+# kicad-cli exports schematics using the default colour theme.
+SCHEMATIC_WIRE_COLOR = "#009600"
+
+
+def _schematic_wire_counts(schematic: Path, svg: Path) -> tuple[int, int]:
+    def segment(values):
+        points = [(round(float(values[i]), 2), round(float(values[i + 1]), 2)) for i in (0, 2)]
+        return tuple(sorted(points))
+
+    text = schematic.read_text()
+    matches = list(WIRE_SEGMENT.finditer(text))
+    wire_count = len(re.findall(r"\(wire\b", text))
+    if wire_count:
+        try:
+            sexpdata.loads(text)
+        except (sexpdata.ExpectClosingBracket, sexpdata.ExpectNothing) as exc:
+            raise ValueError("malformed schematic") from exc
+    if len(matches) != wire_count:
+        raise ValueError("malformed schematic wire")
+    wires = [segment(match.groups()) for match in matches]
+    if not wires:
+        return 0, 0
+    visible = set()
+    allowed_attributes = {
+        "svg": {"version", "width", "height", "viewBox"},
+        "g": {"style", "class", "transform"},
+        "path": {"d", "style", "class"},
+    }
+    colors = {"none", "black", "white", "red", "green", "blue", "yellow", "gray", "grey"}
+    stack = [(ET.parse(svg).getroot(), {}, True)]
+    while stack:
+        element, inherited, valid = stack.pop()
+        tag = element.tag.rsplit("}", 1)[-1]
+        valid &= tag in allowed_attributes and set(element.attrib) <= allowed_attributes.get(tag, set())
+        if "transform" in element.attrib:
+            valid &= element.get("transform") == "translate(0 0) scale(1 1)"
+        properties = {}
+        for declaration in element.get("style", "").split(";"):
+            if not declaration.strip():
+                continue
+            if ":" not in declaration:
+                valid = False
+                continue
+            key, value = (part.strip().lower() for part in declaration.split(":", 1))
+            if key in {"fill", "stroke"}:
+                valid &= bool(SVG_COLOR.fullmatch(value)) or value in colors
+            elif key in {"fill-opacity", "stroke-opacity"}:
+                valid &= bool(re.fullmatch(SVG_NUMBER, value)) and 0 <= float(value) <= 1
+            elif key == "stroke-width":
+                valid &= bool(SVG_STROKE_WIDTH.fullmatch(value))
+            elif key == "stroke-linecap":
+                valid &= value in {"round", "butt", "square"}
+            elif key == "stroke-linejoin":
+                valid &= value in {"round", "miter", "bevel"}
+            else:
+                valid = False
+            properties[key] = value
+        style = dict(inherited)
+        style.update({key: properties[key] for key in ("stroke", "stroke-width", "stroke-opacity") if key in properties})
+        if tag == "path":
+            match = SVG_LINE.fullmatch(element.get("d", ""))
+            if valid and match and segment(match.groups()) in wires:
+                width = SVG_STROKE_WIDTH.fullmatch(style.get("stroke-width", "0"))
+                if (width and float(style.get("stroke-opacity", "1")) > 0 and float(width[1]) > 0
+                        and style.get("stroke", "").lower() == SCHEMATIC_WIRE_COLOR):
+                    visible.add(segment(match.groups()))
+        stack.extend((child, style, valid) for child in element)
+    return len(wires), sum(wire in visible for wire in wires)
 
 
 def _crop_schematic(path: Path) -> None:
@@ -89,6 +167,40 @@ def _violation_message(violation: dict) -> str:
     return message + (": " + "; ".join(details) if details else "")
 
 
+def _ground_plane_findings(board: Path, design: dict) -> list[dict]:
+    if design.get("layers", 2) != 4 or not any(
+        "GND" in component.get("pins", {}).values() for component in design.get("components", [])
+    ):
+        return []
+    root = sexpdata.loads(board.read_text())
+    regions = 0
+    overlaps = False
+    cutouts = [box(c["x"], c["y"], c["x"] + c["width"], c["y"] + c["height"])
+               for c in design.get("constraints", {}).get("plane_cutouts", [])]
+    for zone in root:
+        if not isinstance(zone, list) or not zone or str(zone[0]) != "zone":
+            continue
+        parts = [part for part in zone if isinstance(part, list) and part]
+        if not any(str(p[0]) in {"net", "net_name"} and p[1:] == ["GND"] for p in parts):
+            continue
+        if not any(str(p[0]) == "layer" and p[1:] == ["In1.Cu"] for p in parts):
+            continue
+        for polygon in (p for p in parts if str(p[0]) == "filled_polygon"):
+            regions += 1
+            if cutouts:
+                pts = next(p for p in polygon if isinstance(p, list) and p and str(p[0]) == "pts")
+                shape = Polygon([(float(p[1]), float(p[2])) for p in pts[1:]])
+                overlaps |= any(shape.intersection(cutout).area > 0.01 for cutout in cutouts)
+    findings = []
+    if regions != 1:
+        message = ("In1.Cu GND plane has no filled regions." if not regions
+                   else f"In1.Cu GND plane is split into {regions} regions.")
+        findings.append(_finding("warning", "ground_plane", message))
+    if overlaps:
+        findings.append(_finding("warning", "plane_cutout", "In1.Cu GND copper overlaps a plane cutout."))
+    return findings
+
+
 class _Job:
     def __init__(self, cli: str, work: Path, artifacts: Path):
         self.cli = cli
@@ -96,6 +208,7 @@ class _Job:
         self.artifacts = artifacts
         self.findings: list[dict] = []
         self.failed = False
+        self.board_filled = False
 
     def command(self, args: list[str], label: str) -> bool:
         output = bytearray()
@@ -169,9 +282,16 @@ class _Job:
     def checks(self) -> None:
         commands = [
             ("erc.json", ["sch", "erc", "--format", "json", "board.kicad_sch"]),
-            ("parity.json", ["pcb", "drc", "--format", "json", "--schematic-parity", "board.kicad_pcb"]),
+            ("parity.json", ["pcb", "drc", "--format", "json", "--schematic-parity", "--refill-zones", "--save-board", "board.kicad_pcb"]),
         ]
         for name, args in commands:
+            board = self.work / "board.kicad_pcb"
+            before = board.stat().st_mtime_ns if name == "parity.json" else None
+            original = sexpdata.loads(board.read_text()) if name == "parity.json" else []
+            original_zones = [
+                item for item in original if isinstance(item, list) and item and str(item[0]) == "zone"
+                and not any(isinstance(part, list) and part and str(part[0]) == "keepout" for part in item)
+            ]
             self.export(args, name)
             path = self.artifacts / name
             if not path.is_file():
@@ -184,6 +304,15 @@ class _Job:
                     raise ValueError("report must be an object")  # noqa: TRY004 - malformed JSON report
                 self._report_findings(report, name)
                 if name == "parity.json":
+                    root = sexpdata.loads(board.read_text())
+                    zones = [item for item in root if isinstance(item, list) and item and str(item[0]) == "zone"
+                             and not any(isinstance(part, list) and part and str(part[0]) == "keepout" for part in item)]
+                    if len(zones) != len(original_zones) or (zones and (board.stat().st_mtime_ns == before or any(
+                        not any(isinstance(part, list) and part and str(part[0]) == "filled_polygon" for part in zone)
+                        for zone in zones
+                    ))):
+                        raise ValueError("refill did not save filled polygons")
+                    self.board_filled = True
                     # Parity adds schematic checks to the full DRC. A second run can
                     # choose different endpoints for the same disconnected islands.
                     shutil.copyfile(path, self.artifacts / "drc.json")
@@ -228,11 +357,21 @@ class _Job:
         files = self.export_dir(["sch", "export", "svg", "--exclude-drawing-sheet", "--no-background-color", "board.kicad_sch"], "schematic-svg", ".svg")
         if len(files) == 1:
             try:
-                _crop_schematic(files[0])
-                shutil.copyfile(files[0], self.artifacts / "schematic.svg")
-            except (ET.ParseError, ValueError) as exc:
-                self.findings.append(_finding("error", "invalid_output", f"schematic.svg: {exc}"))
+                total, drawn = _schematic_wire_counts(self.work / "board.kicad_sch", files[0])
+            except (ET.ParseError, ValueError, OSError) as exc:
+                self.findings.append(_finding("error", "schematic_render", f"schematic.svg: {exc}"))
                 self.failed = True
+            else:
+                if drawn != total:
+                    self.findings.append(_finding("error", "schematic_render",
+                                                  f"{total - drawn} of {total} schematic wires are not drawn in the render."))
+                    self.failed = True
+                try:
+                    _crop_schematic(files[0])
+                    shutil.copyfile(files[0], self.artifacts / "schematic.svg")
+                except (ET.ParseError, ValueError) as exc:
+                    self.findings.append(_finding("error", "invalid_output", f"schematic.svg: {exc}"))
+                    self.failed = True
         elif files:
             self.findings.append(_finding("error", "multiple_sheets", "Schematic preview requires a single sheet"))
             self.failed = True
@@ -300,10 +439,13 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             if any(finding.get("severity") == "error" for finding in job.findings):
                 job.failed = True
             job.checks()
+            if job.board_filled:
+                job.findings.extend(_ground_plane_findings(work / "board.kicad_pcb", design))
+                shutil.copyfile(work / "board.kicad_pcb", artifacts / "board.kicad_pcb")
             gate = None
-            if kind == "preview":
+            if kind == "preview" and job.board_filled:
                 job.preview(layers)
-            elif kind == "manufacturing":
+            elif kind == "manufacturing" and job.board_filled:
                 job.manufacturing(layers)
                 gate = qualify(artifacts, design, revision, job.findings)
             for path in artifacts.iterdir():

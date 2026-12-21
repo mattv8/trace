@@ -12,7 +12,8 @@ findings before choosing any files.
 2. Inspect `simulation.json` for the design digest, settings, checks and
    limitations. The worker runs the models itself. Missing, partial, failed
    or unsupported simulations block the submission ZIP. The garage controller
-   and LED examples currently have partial models.
+   has a three-corner ngspice qualification; see [buck-model.md](buck-model.md)
+   for its limits. The LED example currently has a partial model.
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
    against the assembly drawing. Confirm the stackup, copper weights, finish,
    tolerances, slots, assembly sides and sourcing choices with
@@ -33,6 +34,20 @@ findings before choosing any files.
    data in a separate viewer, and overlay placement on the fabrication outline.
    All three use the top-left board origin in millimetres, positive Y upward.
    Confirm rotation and polarity with the assembler. Trace places no order.
+
+## Evidence for intentional overhangs and garage assumptions
+
+A courtyard overhang warning can be accepted with a resolved `decision` named
+`overhang-<ref>` (lowercase ref, such as `overhang-u1`), with nonblank text
+and source. The software checks only those fields; a human reviewer must check
+the source. Errors and findings without a reference still block.
+
+The garage controller also requires sourced, resolved evidence for `contacts`
+(a measurement of external load voltage/current against PhotoMOS ratings),
+`led-drive` (calculation or datasheet), `component-values` (datasheet or
+decision), and `isolation` (decision). Design or generated-source changes
+reopen these decisions and overhang evidence, except the external `contacts`
+measurement. Evidence alone does not establish safety; verify the conclusions.
 
 ## Passive circuit targets
 

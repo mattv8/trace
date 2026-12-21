@@ -3,6 +3,7 @@
 import re
 import shutil
 import subprocess
+import unicodedata
 from collections import Counter
 
 _CATALOG = (
@@ -15,6 +16,58 @@ _CHANNELS = (("K1", "DOOR", "GPIO25"), ("K2", "LIGHT", "GPIO27"), ("K3", "LOCK",
 _SUPPLY_V = 3.3
 _FORWARD_V = 1.2
 _RESISTANCE_OHM = 220
+CONTACTS_EVIDENCE_ID = "contacts"
+# Panasonic catalog ASCTB136E 202306, pp. 1–2: AQY212S load ratings.
+CONTACTS_MAX_VOLTAGE_V = 48
+CONTACTS_MAX_CURRENT_A = 0.5
+ASSUMPTION_EVIDENCE = {
+    CONTACTS_EVIDENCE_ID: ("external load voltage/current versus PhotoMOS output ratings", {"measurement"}),
+    "led-drive": ("LED forward voltage and GPIO drive capability", {"calculation", "datasheet"}),
+    "component-values": ("component values and ratings", {"datasheet", "decision"}),
+    "isolation": ("physical isolation between logic and contact circuits", {"decision"}),
+}
+
+
+_CONTACT_READING = re.compile(
+    r"""(?<!\w)(?P<number>\S*?\d\S*?|[\(\[\{"'“‘/;:,]*[+-]?(?i:nan|infinity|inf))\s*"""
+    r"(?P<unit>(?i:[kmgmunpµμ]?[va](?:dc|ac|rms|pk|pp|peak)?|volts?|amps?|amperes?|"
+    r"(?:milli|kilo|micro|mega)(?:volt|amp)\w*))(?!\w)"
+)
+_CONTACT_DECIMAL = re.compile(r"\d+(?:\.\d+)?")
+_CONTACT_GROUP_PREFIX = re.compile(r"(?<!\S)\d+\s+$")
+_CONTACT_THOUSANDS_COMMA = re.compile(r"\d,\s*$")
+_CONTACT_THREE_DIGIT_INTEGER = re.compile(r"\d{3}(?:\.\d+)?")
+_CONTACT_OPENING = """([{"'“‘/;:,"""
+_CONTACT_FORMAT_ISSUE = "measurement must state voltage and current as plain decimal numbers in V, mA or A"
+
+
+def _is_split_thousands(number: str, before: str) -> bool:
+    """A 3-digit integer part after `digit,` is a thousands group split by a space."""
+    return bool(_CONTACT_THREE_DIGIT_INTEGER.fullmatch(number) and _CONTACT_THOUSANDS_COMMA.search(before))
+
+
+def _contacts_measurement_issue(text: str) -> str | None:
+    text = unicodedata.normalize("NFKC", text)
+    voltages, currents = [], []
+    for match in _CONTACT_READING.finditer(text):
+        number, unit = match["number"].lstrip(_CONTACT_OPENING), match["unit"]
+        before = text[:match.start()]
+        if (unit not in {"V", "mA", "A"} or not _CONTACT_DECIMAL.fullmatch(number)
+                or _CONTACT_GROUP_PREFIX.search(before) or _is_split_thousands(number, before)):
+            return _CONTACT_FORMAT_ISSUE
+        value = float(number)
+        if unit == "V":
+            voltages.append(value)
+        else:
+            currents.append(value / 1000 if unit == "mA" else value)
+    if not voltages or not currents:
+        return "measurement must state voltage and current"
+    exceeded = []
+    if max(voltages) > CONTACTS_MAX_VOLTAGE_V:
+        exceeded.append(f"{CONTACTS_MAX_VOLTAGE_V} V voltage limit exceeded")
+    if max(currents) > CONTACTS_MAX_CURRENT_A:
+        exceeded.append(f"{CONTACTS_MAX_CURRENT_A} A current limit exceeded")
+    return "; ".join(exceeded) or None
 
 
 def search(query: str) -> list[dict]:
@@ -111,10 +164,31 @@ def validate(design: dict) -> list[dict]:
     ]
     if _connections(components, "GPIO26"):
         findings.append({"severity": "error", "code": "gpio26_used", "message": "GPIO26 must remain unused."})
-    findings.append({
-        "severity": "warning", "code": "unverified_assumptions",
-        "message": "Load voltage and current, relay ratings, LED forward voltage, GPIO drive capability, component values and physical isolation are not verified; connectivity alone does not establish safety.",
-    })
+    unverified = [
+        f"{description} ({identifier})"
+        for identifier, (description, categories) in ASSUMPTION_EVIDENCE.items()
+        if not any(
+            entry.get("id") == identifier and entry.get("category") in categories
+            and entry.get("status") == "resolved"
+            and isinstance(entry.get("source"), str) and entry["source"].strip()
+            for entry in design.get("evidence", [])
+        )
+    ]
+    contacts = next((
+        entry for entry in design.get("evidence", [])
+        if entry.get("id") == CONTACTS_EVIDENCE_ID and entry.get("category") == "measurement"
+        and entry.get("status") == "resolved"
+        and isinstance(entry.get("source"), str) and entry["source"].strip()
+    ), None)
+    if contacts is not None:
+        issue = _contacts_measurement_issue(str(contacts.get("text") or ""))
+        if issue:
+            unverified.append(f"{ASSUMPTION_EVIDENCE[CONTACTS_EVIDENCE_ID][0]} (contacts): {issue}")
+    if unverified:
+        findings.append({
+            "severity": "warning", "code": "unverified_assumptions",
+            "message": f"Unverified assumptions: {', '.join(unverified)}; connectivity alone does not establish safety.",
+        })
     return findings
 
 

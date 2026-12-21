@@ -736,6 +736,34 @@ def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
     )
 
 
+@pytest.mark.parametrize(
+    "changes, finding_changes, accepted",
+    [
+        ({}, {}, True),
+        ({"id": "overhang-u2"}, {}, False),
+        ({"category": "datasheet"}, {}, False),
+        ({"status": "open"}, {}, False),
+        ({"source": " "}, {}, False),
+        ({"text": " "}, {}, False),
+        ({}, {"severity": "error"}, False),
+        ({}, {"ref": ""}, False),
+        ({}, {"ref": None}, False),
+    ],
+)
+def test_overhang_requires_matching_sourced_decision(ready, changes, finding_changes, accepted):
+    directory, design = ready
+    evidence = {"id": "overhang-u1", "category": "decision", "text": "Intentional",
+                "status": "resolved", "source": "Manufacturer guidance"}
+    evidence.update(changes)
+    design["evidence"].append(evidence)
+    write_simulation(directory, design)
+    finding = {"severity": "warning", "code": "courtyard_overhang", "ref": "U1",
+               "message": "Courtyard extends beyond board"}
+    finding.update(finding_changes)
+    reasons = pcbway.prepare(directory, design, REVISION, [finding])
+    assert ("finding courtyard_overhang: Courtyard extends beyond board" not in reasons) is accepted
+
+
 def test_checklist_written_when_artifacts_missing(tmp_path):
     directory = tmp_path / "empty"
     directory.mkdir()

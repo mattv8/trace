@@ -8,7 +8,159 @@ import zipfile
 
 import pytest
 
-from tracecad.worker import _crop_schematic, _Job, run_job
+from tracecad.worker import _crop_schematic, _ground_plane_findings, _Job, run_job
+
+
+@pytest.mark.parametrize(("wires", "style", "path", "missing"), [
+    ('(wire (pts (xy 1 2) (xy 3 4)))', 'stroke:#009600;stroke-width:0.1524', 'M 1 2 L 3 4', 0),
+    ('(wire (pts (xy 1 2) (xy 3 4)))', 'stroke:none;stroke-width:0.1524', 'M 1 2 L 3 4', 1),
+    ('(wire (pts (xy 1 2) (xy 3 4)))', 'stroke:#009600;stroke-width:0', 'M 1 2 L 3 4', 1),
+    ('(wire (pts (xy 1 2) (xy 3 4)))', 'stroke:#009600;stroke-width:1', 'M 1 2 L 4 4', 1),
+    ('(wire (pts (xy 1 2) (xy 3 4)))', 'stroke:#009600;stroke-width:1', 'M 3 4 L 1 2', 0),
+    ('', 'stroke:none;stroke-width:0', 'M 1 2 L 3 4', 0),
+])
+def test_schematic_wire_render_check(tmp_path, wires, style, path, missing):
+    from tracecad.worker import _schematic_wire_counts
+
+    schematic, svg = tmp_path / "board.kicad_sch", tmp_path / "schematic.svg"
+    schematic.write_text(f'(kicad_sch {wires})')
+    svg.write_text(f'<svg><g style="{style}"><g><path d="{path}"/></g></g></svg>')
+    total, drawn = _schematic_wire_counts(schematic, svg)
+    assert total == bool(wires)
+    assert total - drawn == missing
+
+
+def test_preview_rejects_invisible_schematic_wires(project, tmp_path, fake_cli):
+    (project / "board.kicad_sch").write_text('(kicad_sch (wire (pts (xy 1 2) (xy 3 4))))')
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "'<svg/>'", "'<svg><g style=\"stroke:none;stroke-width:0\"><path d=\"M 1 2 L 3 4\"/></g></svg>'",
+    ))
+    result = run_job(project, tmp_path / "out", "preview")
+    assert result["status"] == "failed"
+    assert any(f["code"] == "schematic_render" and f["severity"] == "error" for f in result["findings"])
+
+
+@pytest.mark.parametrize(("outer", "path_attrs", "expected"), [
+    ('opacity="0"', '', 0),
+    ('', 'stroke="none"', 0),
+    ('', 'stroke="#ff0000"', 0),
+    ('', 'stroke-width="0.1524mm"', 0),
+    ('', 'style="stroke-width:0.1524mm"', 1),
+    ('', 'style="stroke-width:0.1524px"', 1),
+    ('style="display:none"', '', 0),
+    ('visibility="hidden"', '', 0),
+    ('stroke-opacity="0"', '', 0),
+    ('', 'stroke="none" style="stroke:#009600"', 0),
+])
+def test_schematic_wire_effective_visibility(tmp_path, outer, path_attrs, expected):
+    from tracecad.worker import _schematic_wire_counts
+
+    schematic, svg = tmp_path / "board.kicad_sch", tmp_path / "schematic.svg"
+    schematic.write_text('(kicad_sch (wire (pts (xy 1 2) (xy 3 4))))')
+    svg.write_text(f'<svg {outer}><g style="stroke:#009600;stroke-width:1">'
+                   f'<path {path_attrs} d="M 1 2 L 3 4"/></g></svg>')
+    assert _schematic_wire_counts(schematic, svg) == (1, expected)
+
+
+@pytest.mark.parametrize(("group_attrs", "group_style", "path_attrs", "expected"), [
+    ('', '', 'style="display:none!important"', 0),
+    ('', '', 'style="stroke-dasharray:0 1;stroke-linecap:butt"', 0),
+    ('', 'stroke-opacity:0', 'style="stroke-opacity:1"', 1),
+    ('mask="url(#m)"', '', '', 0),
+    ('filter="url(#f)"', '', '', 0),
+    ('', 'unknown:value', '', 0),
+    ('', 'stroke-width:1;broken', '', 0),
+    ('', 'stroke:url(#x)', '', 0),
+    ('', '', 'style="stroke-width:var(--width)"', 0),
+    ('transform="translate(0 0) scale(1 1)"', '', '', 1),
+    ('transform="translate(1 0)"', '', '', 0),
+])
+def test_schematic_wire_style_allowlist(tmp_path, group_attrs, group_style, path_attrs, expected):
+    from tracecad.worker import _schematic_wire_counts
+
+    schematic, svg = tmp_path / "board.kicad_sch", tmp_path / "schematic.svg"
+    schematic.write_text('(kicad_sch (wire (pts (xy 1 2) (xy 3 4))))')
+    svg.write_text(f'<svg><g {group_attrs} style="stroke:#009600;stroke-width:1;{group_style}">'
+                   f'<path {path_attrs} d="M 1 2 L 3 4"/></g></svg>')
+    assert _schematic_wire_counts(schematic, svg) == (1, expected)
+
+
+def test_schematic_wire_deep_nesting(tmp_path):
+    from tracecad.worker import _schematic_wire_counts
+
+    schematic, svg = tmp_path / "board.kicad_sch", tmp_path / "schematic.svg"
+    schematic.write_text('(kicad_sch (wire (pts (xy 1 2) (xy 3 4))))')
+    svg.write_text('<svg><g style="stroke:#009600;stroke-width:1">' + '<g>' * 2000
+                   + '<path d="M 1 2 L 3 4"/>' + '</g>' * 2001 + '</svg>')
+    assert _schematic_wire_counts(schematic, svg) == (1, 1)
+
+
+@pytest.mark.parametrize(("schematic", "svg", "message"), [
+    ('(kicad_sch (wire (pts (xy 1 2) (xy 3 4))))',
+     '<svg><g style="stroke:#009600;stroke-width:1em"><path d="M 1 2 L 3 4"/></g></svg>', "1 of 1"),
+    ('(kicad_sch (wire (pts (xy bad 2) (xy 3 4))))', '<svg/>', ""),
+    ('(kicad_sch (wire (pts (xy 1 2) (xy 3 4))))', '<svg>', ""),
+])
+def test_preview_reports_unverifiable_schematic(project, tmp_path, fake_cli, schematic, svg, message):
+    (project / "board.kicad_sch").write_text(schematic)
+    fake_cli.write_text(fake_cli.read_text().replace("'<svg/>'", repr(svg)))
+    result = run_job(project, tmp_path / "out", "preview")
+    errors = [f for f in result["findings"] if f["code"] == "schematic_render"]
+    assert result["status"] == "failed" and errors
+    assert message in errors[0]["message"].lower()
+
+
+def test_schematic_wire_counts_rejects_truncated_schematic(tmp_path):
+    from tracecad.worker import _schematic_wire_counts
+
+    schematic, svg = tmp_path / "board.kicad_sch", tmp_path / "schematic.svg"
+    schematic.write_text('(kicad_sch (wire (pts (xy 1 2) (xy 3 4))')
+    svg.write_text('<svg/>')
+    with pytest.raises(ValueError, match="malformed schematic"):
+        _schematic_wire_counts(schematic, svg)
+
+
+def test_minimum_plane_cutout_overlap_is_reported(tmp_path):
+    board = tmp_path / "board"
+    board.write_text('(kicad_pcb (zone (net "GND") (layer "In1.Cu") '
+                     '(filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 2 0) (xy 2 2) (xy 0 2)))))')
+    design = {"layers": 4, "components": [{"pins": {"1": "GND"}}],
+              "constraints": {"plane_cutouts": [{"x": 1, "y": 1, "width": 0.5, "height": 0.5}]}}
+    assert any(f["code"] == "plane_cutout" for f in _ground_plane_findings(board, design))
+
+
+@pytest.mark.parametrize(("count", "expected"), [(0, "no filled regions"), (1, None), (3, "3 regions")])
+def test_ground_plane_regions(tmp_path, count, expected):
+    board = tmp_path / "board"
+    polygons = ''.join(
+        f'(filled_polygon (layer "In1.Cu") (pts (xy {x} 0) (xy {x + 2} 0) '
+        f'(xy {x + 2} 2) (xy {x} 2)))' for x in range(0, count * 10, 10)
+    )
+    vias = ''.join(
+        f'(via (at {x + 1} 1) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))'
+        for x in range(0, count * 10, 10)
+    )
+    board.write_text('(kicad_pcb (zone (net "GND") (layer "In1.Cu") '
+                     + polygons + ')' + vias
+                     + ('(segment (start 1 1) (end 21 1) (width 0.2) (layer "B.Cu") (net "GND"))'
+                        if count == 3 else '') + ')')
+    design = {"layers": 4, "components": [{"pins": {"1": "GND"}}]}
+    findings = _ground_plane_findings(board, design)
+    assert bool(findings) == (expected is not None)
+    if expected:
+        assert findings[0]["code"] == "ground_plane"
+        assert expected in findings[0]["message"]
+
+
+@pytest.mark.parametrize(("x", "expected"), [(1, True), (2, False), (1.999, False)])
+def test_ground_plane_cutout_overlap(tmp_path, x, expected):
+    board = tmp_path / "board"
+    board.write_text('(kicad_pcb (zone (net "GND") (layer "In1.Cu") '
+                     '(filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 2 0) (xy 2 2) (xy 0 2)))))')
+    design = {"layers": 4, "components": [{"pins": {"1": "GND"}}],
+              "constraints": {"plane_cutouts": [{"x": x, "y": 0, "width": 1, "height": 1}]}}
+    findings = _ground_plane_findings(board, design)
+    assert any(f["code"] == "plane_cutout" and f["severity"] == "warning" for f in findings) is expected
 
 
 @pytest.fixture
@@ -17,6 +169,7 @@ def project(tmp_path):
     source.mkdir()
     for suffix in ("kicad_pro", "kicad_sch", "kicad_pcb"):
         (source / f"board.{suffix}").write_text("{}")
+    (source / "board.kicad_pcb").write_text('(kicad_pcb)')
     (source / "design.json").write_text(json.dumps({"layers": 2, "components": []}))
     return source
 
@@ -32,6 +185,10 @@ if a[:2] == ['sch', 'erc']:
     out.write_text(json.dumps({'sheets': [{'violations': []}]}))
 elif a[:2] == ['pcb', 'drc']:
     out.write_text(json.dumps({'violations': [], 'unconnected_items': [], 'schematic_parity': []}))
+    board = pathlib.Path('board.kicad_pcb')
+    text = board.read_text()
+    if '--save-board' in a and '(zone ' in text:
+        board.write_text(text.replace('(zone ', '(zone (filled_polygon (layer "In1.Cu") (pts (xy 0 0) (xy 1 0) (xy 0 1))) ', 1))
 elif a[:3] == ['sch', 'export', 'svg']:
     out.mkdir(exist_ok=True)
     (out / 'board.svg').write_text('<svg/>')
@@ -58,6 +215,35 @@ def test_checks_and_preview_produce_flat_outputs(project, tmp_path, fake_cli):
     result = run_job(project, output, "preview")
     assert result["status"] == "ready"
     assert {"erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "top.png", "board.glb"} <= {p.name for p in output.iterdir()}
+
+
+@pytest.mark.parametrize("kind", ["preview", "manufacturing"])
+def test_board_exports_follow_refill(project, tmp_path, fake_cli, kind):
+    log = tmp_path / "commands.jsonl"
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "a = sys.argv[1:]",
+        f"a = sys.argv[1:]\nwith open({str(log)!r}, 'a') as log: log.write(json.dumps(a) + '\\n')",
+    ))
+    run_job(project, tmp_path / "out", kind)
+    commands = [json.loads(line) for line in log.read_text().splitlines()]
+    drc_index = next(i for i, args in enumerate(commands) if args[:2] == ["pcb", "drc"])
+    assert {"--refill-zones", "--save-board"} <= set(commands[drc_index])
+    assert any(args[:2] in (["pcb", "export"], ["pcb", "render"]) for args in commands)
+    assert all(i > drc_index for i, args in enumerate(commands)
+               if args[:2] in (["pcb", "export"], ["pcb", "render"]))
+
+
+def test_board_exports_stop_when_refill_does_not_save(project, tmp_path, fake_cli):
+    (project / "board.kicad_pcb").write_text('(kicad_pcb (zone (net 1) (layer "In1.Cu")))')
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "if '--save-board' in a and '(zone ' in text:",
+        "if False:",
+    ))
+    output = tmp_path / "out"
+    result = run_job(project, output, "preview")
+    assert result["status"] == "failed"
+    assert not (output / "pcb.svg").exists()
+    assert not (output / "board.kicad_pcb").exists()
 
 
 def test_manufacturing_is_review_only_and_packaged(project, tmp_path, fake_cli):
@@ -145,6 +331,8 @@ def test_single_combined_drc_outputs_both_reports_and_blocks_parity_error(projec
     commands = [json.loads(line) for line in log.read_text().splitlines()]
     drc = [args for args in commands if args[:2] == ["pcb", "drc"]]
     assert len(drc) == 1 and "--schematic-parity" in drc[0]
+    assert {"--refill-zones", "--save-board"} <= set(drc[0])
+    assert commands.index(drc[0]) < next(i for i, args in enumerate(commands) if args[:2] == ["pcb", "export"])
     assert (output / "drc.json").read_bytes() == (output / "parity.json").read_bytes()
     assert result["status"] == "failed"
     assert any(f["code"] == "parity_error" for f in result["gate"]["blockers"])

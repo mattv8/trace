@@ -56,17 +56,21 @@ def test_bad_passive_limits_block(change):
     assert not simulate(design, "revision")["passed"]
 
 
-def test_garage_runs_scenarios_and_faults_but_replay_blocks():
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_garage_runs_scenarios_and_faults():
     from tracecad.qualification import simulate
 
     report = simulate(example("garage-controller"), "revision")
-    assert not report["passed"]
-    assert len(report["runs"]) == 12
+    assert report["passed"], report["blockers"]
+    assert len(report["runs"]) == 20
+    assert all(run["status"] == "simulated" and run["engine"] == "ngspice" for run in report["runs"])
     assert {run["settings"]["scenario"] for run in report["runs"]} == {
         "startup", "door", "light", "lock", "brownout", "reset",
-        "sweep", "usb", "both", "crash",
+        "sweep", "usb", "both", "crash", "decay", "handover",
     }
     assert {run["settings"]["fault"] for run in report["runs"]} == {"none", "open_led", "open_fuse"}
+    assert all(run["settings"]["load_ma"] == 100 for run in report["runs"]
+               if run["settings"]["scenario"] in {"decay", "handover"})
 
 
 def test_led_is_not_qualified():

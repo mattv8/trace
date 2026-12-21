@@ -1,180 +1,664 @@
 import math
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from tracecad.lab_garage import run_garage
+from tracecad.cli import example
+from tracecad.lab import GarageSettings
+from tracecad.lab_garage import _CHANNELS, _INTEGRATION, CORNERS, netlist, run_garage
+from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
+from tracecad.lab_rmt import pulses
 
-PULSES = {"door": 120.0, "light": 80.0, "lock": 60.0}
-DEFAULTS = {
-    "scenario": "startup", "voltage": 20.0, "usb_voltage": 5.0,
-    "load_ma": 100.0, "tolerance_pct": 5.0, "temperature_c": 25.0,
-    "fault": "none",
-}
+pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
 
 
 def run(**changes):
-    return run_garage({}, DEFAULTS | changes, PULSES)
+    return run_garage(example("garage-controller"), GarageSettings(**changes).model_dump(), pulses())
 
 
 def trace(report, name):
     return next(item["values"] for item in report["traces"] if item["name"] == name)
 
 
-@pytest.mark.parametrize("scenario", [
-    "startup", "door", "light", "lock", "brownout", "reset", "sweep",
-    "usb", "both", "crash",
-])
-def test_scenarios_produce_bounded_finite_reports(scenario):
-    report = run(scenario=scenario)
-    assert report["status"] == "partial"
-    assert len(report["x"]) <= 1001
+def check(report, name):
+    return next(item["status"] for item in report["checks"] if item["name"] == name)
+
+
+@pytest.fixture(scope="module")
+def reports():
+    return {scenario: run(scenario=scenario) for scenario in SCENARIOS}
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+def test_scenarios_produce_bounded_finite_reports(reports, scenario):
+    report = reports[scenario]
+    assert (report["status"], report["engine"]) == ("simulated", "ngspice")
+    assert 0 < len(report["x"]) <= 1001
     assert all(math.isfinite(value) for value in report["x"])
+    assert all(a < b for a, b in zip(report["x"], report["x"][1:]))
     assert all(len(t["values"]) == len(report["x"]) for t in report["traces"])
     assert all(math.isfinite(value) for t in report["traces"] for value in t["values"])
-    assert any(check["status"] == "unknown" for check in report["checks"])
+    assert report["checks"] and all(c["status"] == "pass" for c in report["checks"])
+    expected = {"Supply rail", "Inactive outputs", "Component stress"}
+    if scenario != "sweep":
+        expected.add("Reset sequencing")
+    if scenario in {"door", "light", "lock"}:
+        expected.update({"LED drive margin", "Command pulse width"})
+    if scenario in {"brownout", "reset", "crash"}:
+        expected.update({"LED drive margin", "Interrupted command"})
+    if scenario in {"startup", "usb", "both"}:
+        expected.add("Startup")
+    if scenario in {"brownout", "usb", "both"}:
+        expected.add("Source priority")
+    if scenario == "sweep":
+        expected.add("Regulation over input")
+    if scenario == "decay":
+        expected.add("Power-down")
+    if scenario == "handover":
+        expected.add("Source handover")
+    assert {c["name"] for c in report["checks"]} == expected
 
 
-@pytest.mark.parametrize("channel", ["door", "light", "lock"])
-def test_command_only_closes_requested_channel_for_supplied_pulse(channel):
-    report = run(scenario=channel)
-    for other in PULSES:
-        values = trace(report, f"{other.upper()} contact")
-        assert max(values) == (1 if other == channel else 0)
-    on_times = [x for x, v in zip(report["x"], trace(report, f"{channel.upper()} GPIO"), strict=True) if v]
-    assert on_times and max(on_times) - min(on_times) <= PULSES[channel]
+@pytest.mark.parametrize("channel", _CHANNELS)
+def test_command_contact_width(reports, channel):
+    report = reports[channel]
+    for other in _CHANNELS:
+        assert max(trace(report, f"{other.upper()} contact")) == (other == channel)
+    events = [e for e in report["events"] if e["message"].startswith(f"{channel.upper()} contact")]
+    assert [e["message"].split()[-1] for e in events] == ["on", "off"]
+    assert events[1]["time_ms"] - events[0]["time_ms"] == pytest.approx(pulses()[channel], abs=3)
 
 
-def test_faults_open_led_and_fuse_prevent_contact():
-    assert max(trace(run(scenario="door", fault="open_led"), "DOOR contact")) == 0
-    assert max(trace(run(scenario="door", fault="open_fuse"), "3V3")) == 0
-    assert max(trace(run(scenario="door", fault="open_fuse"), "DOOR contact")) == 0
+@pytest.mark.parametrize("fault", ["open_led", "open_fuse"])
+def test_faults_never_close_contact(fault):
+    report = run(scenario="door", fault=fault)
+    assert check(report, "Fault response") == "pass"
+    assert all(not any(trace(report, f"{name.upper()} contact")) for name in _CHANNELS)
 
 
-def test_brownout_and_reset_force_outputs_off_and_reboot():
-    for scenario in ("brownout", "reset"):
-        report = run(scenario=scenario)
-        states = trace(report, "MCU running")
-        assert 1 in states and 0 in states
-        assert states[-1] == 1
-        for index, running in enumerate(states):
-            if not running:
-                assert trace(report, "DOOR GPIO")[index] == 0
+@pytest.mark.parametrize("scenario", ["brownout", "reset", "crash"])
+def test_interrupted_command_does_not_restart(reports, scenario):
+    report = reports[scenario]
+    assert check(report, "Interrupted command") == "pass"
+    assert trace(report, "MCU running")[-1] == 1
+    events = [e["message"] for e in report["events"] if e["message"].startswith("DOOR contact")]
+    assert events == ["DOOR contact on", "DOOR contact off"]
 
 
-def test_usb_priority_load_and_dropout():
-    usb = run(scenario="usb")
-    both = run(scenario="both")
-    assert max(trace(usb, "USB_3V3")) > 3
-    assert max(trace(both, "BUCK selected")) == 1
-    assert max(trace(run(scenario="usb", usb_voltage=0), "3V3")) == 0
-    assert max(trace(run(scenario="usb", load_ma=1000), "3V3")) < max(trace(usb, "3V3"))
+@pytest.mark.parametrize(("scenario", "selected"), [("usb", 0), ("both", 1)])
+def test_source_priority(reports, scenario, selected):
+    assert check(reports[scenario], "Source priority") == "pass"
+    assert trace(reports[scenario], "BUCK selected")[-1] == selected
 
 
-def test_pulse_draw_changes_power_and_crash_ends_output():
-    door = run(scenario="door")
-    assert max(trace(door, "Load current demand")) > 100
-    assert min(trace(door, "3V3")) < max(trace(door, "3V3"))
-    crash = run(scenario="crash")
-    assert max(trace(crash, "DOOR GPIO")) > 0
-    assert trace(crash, "DOOR GPIO")[-1] == 0
-    assert trace(crash, "MCU running")[-1] == 0
+def test_sweep_spans_the_accessory_range(reports):
+    assert reports["sweep"]["axis"] == "V"
+    assert reports["sweep"]["x"][0] < 0.001
+    assert reports["sweep"]["x"][-1] == pytest.approx(20)
 
 
-def test_sweep_and_tolerance_affect_rails():
-    report = run(scenario="sweep", voltage=30)
-    assert report["axis"] == "V"
-    assert report["x"][0] == 0 and report["x"][-1] == 30
-    assert trace(report, "3V3")[0] == 0
-    assert max(trace(run(tolerance_pct=20, temperature_c=80), "3V3")) != max(
-        trace(run(tolerance_pct=0, temperature_c=25), "3V3")
-    )
+@pytest.mark.parametrize(("scenario", "stop", "usb"), [("decay", 0.85, False), ("handover", 1.25, True)])
+def test_power_transition_stimuli(scenario, stop, usb):
+    import tracecad.lab_garage as garage
+
+    settings = GarageSettings(scenario=scenario).model_dump()
+    assert garage._duration(scenario, None, {}) == pytest.approx(stop)
+    stimulus = garage._stimulus(settings, {}, stop)
+    assert (max(value for _, value in stimulus["usb"]) > 0) is usb
+    assert stimulus["accessory"][-2] == pytest.approx((0.75 if scenario == "decay" else 0.600001, 0))
+    assert all(max(value for _, value in stimulus[name]) == 0 for name in garage._CHANNELS)
 
 
-def test_zero_and_subsample_pulses():
-    zero = run_garage({}, DEFAULTS | {"scenario": "door"}, PULSES | {"door": 0})
-    short = run_garage({}, DEFAULTS | {"scenario": "door"}, PULSES | {"door": 0.01})
-    assert max(trace(zero, "DOOR contact")) == 0
-    assert max(trace(short, "DOOR contact")) == 1
+def test_power_down_rejects_restart():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.1, 0.6, 0.7, 0.75, 0.8, 0.85], "v(run)": [0, 1, 1, 0, 1, 0, 0],
+            "v(3V3)": [0, 3.3, 3.3, 0, 3.3, 0, 0], "v(ACC_IN)": [0, 20, 20, 7, 0, 0, 0]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_power_down([run], {"voltage": 20})["status"] == "fail"
 
 
-def test_accessory_dropout_and_usb_fallback_on_open_fuse():
-    assert max(trace(run(voltage=0), "3V3")) == 0
-    report = run(scenario="both", fault="open_fuse")
-    assert max(trace(report, "BUCK selected")) == 0
-    assert max(trace(report, "3V3")) > 3
+def test_power_down_reports_source_voltage_and_interpolated_exposure():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.5, 0.6, 0.601, 0.602, 0.85], "v(run)": [1, 1, 1, 1, 0, 0],
+            "v(3V3)": [3.3, 3.3, 3.1, 2.9, 2.9, 0]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    result = garage._check_power_down([run], {"voltage": 20})
+    assert result["status"] == "pass"
+    assert "19.800 to 19.800 V" in result["detail"] and "1.00 ms" in result["detail"]
 
 
-def test_solver_current_drives_power_and_contact(monkeypatch):
+def test_decay_inactive_outputs_rejects_contact_closure():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.2, 0.6, 0.7, 0.85], "v(run)": [0, 1, 1, 0, 0]}
+    for name in garage._CHANNELS:
+        data[f"i(Vled_{name})"] = [0] * 5
+        data[f"i(Vloop_{name})"] = [0, 0, 0, 1 if name == "door" else 0, 0]
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_inactive([run], {"scenario": "decay", "fault": "none"}, {})["status"] == "fail"
+
+
+@pytest.mark.parametrize("defect", ["multiple_changes", "not_running", "buck_current"])
+def test_handover_rejects_unsafe_transitions(defect):
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.5, 0.6, 0.7, 0.8, 1.2, 1.25], "v(sel)": [1, 1, 1, 0, 0, 0, 0],
+            "v(run)": [0, 1, 1, 1, 1, 1, 1], "v(3V3)": [0, 3.3, 3.3, 3.3, 3.3, 3.3, 3.3],
+            "i(Vmux1)": [0.1, 0.1, 0.1, 0, 0, 0, 0], "i(Vmux2)": [0, 0, 0, 0.1, 0.1, 0.1, 0.1],
+            "i(Vload)": [0.1] * 7}
+    if defect == "multiple_changes":
+        data["v(sel)"] = [1, 1, 1, 0, 1, 0, 0]
+    elif defect == "not_running":
+        data["v(run)"][-1] = 0
+    else:
+        data["i(Vmux1)"][-1] = 0.002
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_handover([run])["status"] == "fail"
+
+
+def test_handover_accepts_ride_through():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.5, 0.6, 0.7, 1.2, 1.25], "v(sel)": [1, 1, 1, 0, 0, 0],
+            "v(run)": [1] * 6, "v(3V3)": [3.3] * 6, "i(Vmux1)": [0.1, 0.1, 0.1, 0, 0, 0],
+            "i(Vmux2)": [0, 0, 0, 0.1, 0.1, 0.1], "i(Vload)": [0.1] * 6}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    result = garage._check_handover([run])
+    assert result["status"] == "pass" and "rode through" in result["detail"]
+
+
+def test_handover_checks_current_at_settling_window_boundary():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.5, 0.6, 0.7, 1.19, 1.25], "v(sel)": [1, 1, 1, 0, 0, 0],
+            "v(run)": [1] * 6, "v(3V3)": [3.3] * 6, "i(Vmux1)": [0.1, 0.1, 0.1, 0, 0.01, 0],
+            "i(Vmux2)": [0, 0, 0, 0.1, 0.1, 0.1], "i(Vload)": [0.1] * 6}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_handover([run])["status"] == "fail"
+
+
+@pytest.mark.parametrize(("scenario", "check_name"), [("decay", "Power-down"), ("handover", "Source handover")])
+def test_power_transitions_pass_real_solver(scenario, check_name):
+    report = run(scenario=scenario)
+    assert report["status"] == "simulated"
+    assert check(report, check_name) == "pass"
+    assert all(item["status"] == "pass" for item in report["checks"])
+
+
+@pytest.mark.parametrize("coverage", ["short_range", "late_start", "early_end"])
+def test_sweep_rejects_uncovered_regulation_window(coverage):
+    import tracecad.lab_garage as garage
+
+    required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
+    voltage = required + (0.5 if coverage == "short_range" else 2.0)
+    start = required / voltage * garage._SWEEP_S
+    times = {
+        "short_range": [0, start - 0.01],
+        "late_start": [start + 0.01, garage._SWEEP_S],
+        "early_end": [start, garage._SWEEP_S - 0.01],
+    }[coverage]
+    data = {"time": times, "v(3V3)": [3.3, 3.3], "v(run)": [1, 1]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_sweep([run], {"voltage": voltage})["status"] == "fail"
+
+
+def test_sweep_first_window_sample_must_be_within_one_step():
+    import tracecad.lab_garage as garage
+
+    required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
+    voltage = required + 2
+    start = required / voltage * garage._SWEEP_S
+    data = {"time": [start + 0.001005, garage._SWEEP_S], "v(3V3)": [3.3, 3.3], "v(run)": [1, 1]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_sweep([run], {"voltage": voltage})["status"] == "fail"
+
+
+@pytest.mark.parametrize(("rail", "state"), [(2.975, 1.0), (3.3, 0.0)])
+def test_sweep_checks_interpolated_window_start(rail, state):
+    import tracecad.lab_garage as garage
+
+    required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
+    voltage = required + 2
+    start = required / voltage * garage._SWEEP_S
+    data = {"time": [start - 0.0005, start + 0.0005, garage._SWEEP_S],
+            "v(3V3)": [2 * rail - 3.3, 3.3, 3.3], "v(run)": [2 * state - 1, 1, 1]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_sweep([run], {"voltage": voltage})["status"] == "fail"
+
+
+def test_sweep_rejects_unbracketed_window_start():
+    import tracecad.lab_garage as garage
+
+    required = garage.PARTS["LMR36510A"]["uvlo_rising"].max + 1.0
+    voltage = required + 2
+    start = required / voltage * garage._SWEEP_S
+    data = {"time": [start + 0.0005, garage._SWEEP_S], "v(3V3)": [3.3, 3.3], "v(run)": [1, 1]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_sweep([run], {"voltage": voltage})["status"] == "fail"
+
+
+@pytest.mark.parametrize("width", [0, 300])
+def test_bad_capture_fails_width(width):
+    report = run_garage(example("garage-controller"), GarageSettings(scenario="door").model_dump(),
+                        pulses() | {"door": width})
+    assert check(report, "Command pulse width") == "fail"
+
+
+def test_low_voltage_fails_supply():
+    assert check(run(voltage=4), "Supply rail") == "fail"
+
+
+def test_wide_tolerance_fails():
+    report = run(tolerance_pct=5)
+    assert any(c["name"] in {"Supply rail", "Startup"} and c["status"] == "fail" for c in report["checks"])
+
+
+def test_high_led_resistance_fails_drive_margin():
+    design = example("garage-controller")
+    next(part for part in design["components"] if part["ref"] == "R1")["value"] = "2.2k"
+    report = run_garage(design, GarageSettings(scenario="door").model_dump(), pulses())
+    assert check(report, "LED drive margin") == "fail"
+
+
+@pytest.mark.parametrize("failure", ["missing", "timeout", "timestep", "aborted", "error", "truncated", "nonfinite",
+                                     "wrong_header", "late_start", "negative_start", "oversized_gap"])
+def test_solver_failures_are_unavailable(monkeypatch, failure):
+    import tracecad.lab_garage as garage
+
+    if failure == "missing":
+        monkeypatch.setattr(garage.shutil, "which", lambda _: None)
+    else:
+        monkeypatch.setattr(garage.shutil, "which", lambda _: "/ngspice")
+
+        def fake_run(*args, **kwargs):
+            if failure == "timeout":
+                raise subprocess.TimeoutExpired("ngspice", 1)
+            if failure in {"wrong_header", "late_start", "negative_start", "oversized_gap"}:
+                names = ["time", *garage._VECTORS]
+                if failure == "wrong_header":
+                    names[1], names[2] = names[2], names[1]
+                tran = re.search(r"(?m)^tran\s+\S+\s+(\S+)\s+\S+\s+(\S+)", kwargs["input"])
+                stop, step = map(float, tran.groups())
+                intervals = math.ceil(stop / step)
+                times = [stop * i / intervals for i in range(intervals + 1)]
+                if failure == "late_start":
+                    times = [t for t in times if t > stop * 0.001]
+                elif failure == "negative_start":
+                    times.insert(0, -step / 2)
+                elif failure == "oversized_gap":
+                    del times[len(times) // 2]
+                rows = [" ".join(names)] + [f"{t} " + "0 " * len(garage._VECTORS) for t in times]
+                Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
+            if failure in {"truncated", "nonfinite"}:
+                rows = [" ".join(["time", *garage._VECTORS])]
+                if failure == "nonfinite":
+                    tran = re.search(r"(?m)^tran\s+\S+\s+(\S+)\s+\S+\s+(\S+)", kwargs["input"])
+                    stop, step = map(float, tran.groups())
+                    intervals = math.ceil(stop / step)
+                    rows += [f"{stop * i / intervals} " + ("nan " if i == 0 else "0 ")
+                             + "0 " * (len(garage._VECTORS) - 1) for i in range(intervals + 1)]
+                else:
+                    tran = re.search(r"(?m)^tran\s+\S+\s+(\S+)\s+\S+\s+(\S+)", kwargs["input"])
+                    step = float(tran.group(2))
+                    rows += [f"{i * step} " + "0 " * len(garage._VECTORS) for i in range(9)]
+                Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
+            stdout = {"timestep": "Timestep too small", "aborted": "aborted", "error": "Error: solver failed"}
+            return SimpleNamespace(stdout=stdout.get(failure, ""), stderr="")
+
+        monkeypatch.setattr(garage.subprocess, "run", fake_run)
+    report = run()
+    assert (report["status"], report["engine"], report["checks"]) == ("unavailable", "none", [])
+
+
+def test_solver_rejects_first_row_later_than_maximum_step(monkeypatch):
     import tracecad.lab_garage as garage
 
     monkeypatch.setattr(garage.shutil, "which", lambda _: "/ngspice")
-    monkeypatch.setattr(garage.lab_bridge, "solve_led",
-                        lambda x, volts, resistance: [4.0 if v else 0.0 for v in volts])
-    report = run(scenario="door")
-    assert max(trace(report, "DOOR LED current")) == 4.0
-    assert max(trace(report, "Load current demand")) == 104.0
-    assert max(trace(report, "DOOR contact")) == 1
+
+    def fake_run(*args, **kwargs):
+        times = [i * 0.0005 for i in range(4, 5601)]
+        rows = [" ".join(["time", *garage._VECTORS])]
+        rows += [f"{t} " + "0 " * len(garage._VECTORS) for t in times]
+        Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr(garage.subprocess, "run", fake_run)
+    with pytest.raises(garage.LabUnavailable, match="whole run"):
+        garage.solve("tran 0.00005 2.8 0 0.0005 uic", 2.8)
 
 
-def test_solver_failure_never_reports_contact_pass(monkeypatch):
+@pytest.mark.parametrize("defect", ["truncated", "nonfinite", "too_few_rows"])
+def test_solver_rejects_incomplete_vectors(monkeypatch, defect):
     import tracecad.lab_garage as garage
 
     monkeypatch.setattr(garage.shutil, "which", lambda _: "/ngspice")
-    monkeypatch.setattr(garage.lab_bridge, "solve_led", lambda *args: None)
-    report = run(scenario="door")
-    check = next(c for c in report["checks"] if c["name"] == "Modeled commanded contact")
-    assert check["status"] == "unknown"
+
+    def fake_run(*args, **kwargs):
+        rows = [" ".join(["time", *garage._VECTORS])]
+        for i in range(9 if defect == "too_few_rows" else 11):
+            values = ["0"] * len(garage._VECTORS)
+            if i == 0 and defect == "truncated":
+                values.pop()
+            if i == 0 and defect == "nonfinite":
+                values[0] = "nan"
+            rows.append(" ".join([str(i / 10), *values]))
+        Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
+        return SimpleNamespace(stdout="", stderr="")
+
+    monkeypatch.setattr(garage.subprocess, "run", fake_run)
+    with pytest.raises(garage.LabUnavailable, match="incomplete data"):
+        garage.solve("tran 0.01 1 0 0.1 uic", 1)
 
 
-def test_independent_pulse_spec_and_interrupted_command():
-    report = run(scenario="door")
-    check = next(c for c in report["checks"] if c["name"] == "Command pulse width")
-    assert check["status"] == "fail"
-    report = run_garage({}, DEFAULTS | {"scenario": "reset"}, {"door": 500.0})
-    gpio = trace(report, "DOOR GPIO")
-    assert any(v for t, v in zip(report["x"], gpio, strict=True) if t < 200)
-    assert not any(v for t, v in zip(report["x"], gpio, strict=True) if t >= 200)
-
-
-@pytest.mark.parametrize(("channel", "width"), [("door", 250), ("light", 250), ("lock", 2200)])
-def test_spec_pulse_width_and_other_outputs(channel, width):
-    report = run_garage({}, DEFAULTS | {"scenario": channel}, PULSES | {channel: width})
-    assert next(c for c in report["checks"] if c["name"] == "Command pulse width")["status"] == "pass"
-    for other in set(PULSES) - {channel}:
-        assert not any(trace(report, f"{other.upper()} GPIO"))
-        assert not any(trace(report, f"{other.upper()} contact"))
-
-
-@pytest.mark.parametrize("scenario", ["reset", "brownout"])
-def test_interruption_during_command_cannot_reactivate(scenario):
-    report = run_garage({}, DEFAULTS | {"scenario": scenario}, {"door": 500})
-    for name in ("DOOR GPIO", "DOOR contact"):
-        values = trace(report, name)
-        assert any(v for t, v in zip(report["x"], values, strict=True) if t < 200)
-        assert not any(v for t, v in zip(report["x"], values, strict=True) if t >= 200)
-
-
-def test_sweep_never_calls_solver(monkeypatch):
+def test_retry_uses_backward_euler(monkeypatch):
     import tracecad.lab_garage as garage
 
-    def unexpected(*args):
-        pytest.fail("sweep called solver")
+    attempts = []
 
-    monkeypatch.setattr(garage.lab_bridge, "solve_led", unexpected)
-    run(scenario="sweep")
+    def fake_solve(deck, stop, timeout):
+        attempts.append(deck)
+        if len(attempts) == 1:
+            raise garage.LabUnavailable("failed")
+        return {}
+
+    monkeypatch.setattr(garage, "solve", fake_solve)
+    assert garage._solve_robustly(_INTEGRATION[0], 1, garage.time.monotonic() + 30) == {}
+    assert attempts == list(_INTEGRATION)
 
 
-def test_unconverged_solver_is_unknown(monkeypatch):
+def test_singular_matrix_warning_is_nonfatal(monkeypatch):
     import tracecad.lab_garage as garage
 
     monkeypatch.setattr(garage.shutil, "which", lambda _: "/ngspice")
-    calls = iter([4.0, 8.0, 4.0, 8.0])
 
-    def oscillating_solver(x, volts, resistance):
-        current = next(calls)
-        return [current if v else 0.0 for v in volts]
+    def fake_run(*args, **kwargs):
+        rows = [" ".join(["time", *garage._VECTORS])] + [f"{i / 10} " + "0 " * len(garage._VECTORS) for i in range(11)]
+        Path(kwargs["cwd"], "out.txt").write_text("\n".join(rows))
+        return SimpleNamespace(stdout="Warning: singular matrix", stderr="")
 
-    monkeypatch.setattr(garage.lab_bridge, "solve_led", oscillating_solver)
-    report = run(scenario="door")
-    assert "not converged" in report["engine"]
-    assert next(c for c in report["checks"] if c["name"] == "Modeled commanded contact")["status"] == "unknown"
+    monkeypatch.setattr(garage.subprocess, "run", fake_run)
+    assert garage.solve("tran 0.01 1 0 0.1 uic", 1)["time"][-1] == 1
+
+
+def test_sources_assumptions_and_decks(reports):
+    assert all(limit.source and "https://" in limit.source for part in PARTS.values() for limit in part.values())
+    limitations = " ".join(reports["startup"]["limitations"])
+    for name, assumption in ASSUMPTIONS.items():
+        assert assumption.rationale
+        assert name.replace("_", " ") in limitations
+    for corner in CORNERS:
+        deck, _ = netlist(example("garage-controller"), GarageSettings().model_dump(), pulses(), corner)
+        assert not any(line.startswith("S") for line in deck.splitlines())
+        assert "limit(" not in deck.lower()
+        assert " u(" not in deck.lower()
+
+
+def test_exhausted_time_budget_is_unavailable(monkeypatch):
+    import tracecad.lab_garage as garage
+
+    monkeypatch.setattr(garage, "_BUDGET_S", 0)
+    report = run()
+    assert (report["status"], report["checks"]) == ("unavailable", [])
+
+
+@pytest.fixture(scope="module")
+def brownout():
+    import tracecad.lab_garage as garage
+
+    design, settings = example("garage-controller"), GarageSettings(scenario="brownout").model_dump()
+    deck, stop = netlist(design, settings, pulses(), "nominal")
+    return settings, garage._Run("nominal", garage.solve(deck, stop), garage._parameters(design, settings, "nominal"))
+
+
+def altered(run, vector, change):
+    import tracecad.lab_garage as garage
+
+    data = {name: list(values) for name, values in run.data.items()}
+    data[vector] = [change(moment, value) for moment, value in zip(run.time, data[vector], strict=True)]
+    return garage._Run(run.corner, data, run.p)
+
+
+@pytest.fixture(scope="module", params=["decay", "handover"])
+def power_transition(request):
+    import tracecad.lab_garage as garage
+
+    design, settings = example("garage-controller"), GarageSettings(scenario=request.param).model_dump()
+    deck, stop = netlist(design, settings, pulses(), "nominal")
+    return settings, garage._Run("nominal", garage.solve(deck, stop), garage._parameters(design, settings, "nominal"))
+
+
+def test_power_transition_rejects_mcu_first_boot_after_disturbance(power_transition):
+    import tracecad.lab_garage as garage
+
+    settings, run = power_transition
+    check_transition = (lambda item: garage._check_power_down([item], settings)) if settings["scenario"] == "decay" else (
+        lambda item: garage._check_handover([item]))
+    assert check_transition(run)["status"] == "pass"
+    late_boot = 0.65 if settings["scenario"] == "decay" else 0.95
+    changed = altered(run, "v(run)", lambda moment, value: 0.0 if moment < late_boot else value)
+    result = check_transition(changed)
+    assert result["status"] == "fail"
+    assert "not running before" in result["detail"]
+
+
+@pytest.mark.parametrize(("vector", "window", "value"), [
+    ("i(Vmux1)", "before", 0.0),
+    ("i(Vmux1)", "before", -0.1),
+    ("i(Vmux2)", "before", 0.002),
+    ("i(Vmux2)", "after", 0.0),
+])
+@pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
+def test_handover_requires_actual_path_currents(power_transition, vector, window, value):
+    import tracecad.lab_garage as garage
+
+    _, run = power_transition
+    assert garage._check_handover([run])["status"] == "pass"
+    changed = altered(run, vector, lambda moment, old: value if (
+        0.55 <= moment <= 0.6 if window == "before" else moment >= run.time[-1] - 0.05) else old)
+    assert garage._check_handover([changed])["status"] == "fail"
+
+
+@pytest.mark.parametrize(("window", "factor"), [
+    ("before", 0.0), ("before", 0.5), ("after", 0.0), ("after", 0.5),
+])
+@pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
+def test_handover_rejects_selected_path_below_measured_load(power_transition, window, factor):
+    import tracecad.lab_garage as garage
+
+    _, run = power_transition
+    assert garage._check_handover([run])["status"] == "pass"
+    vector = "i(Vmux1)" if window == "before" else "i(Vmux2)"
+    data = {name: list(values) for name, values in run.data.items()}
+    data[vector] = [
+        (0.0011 if factor == 0 else load * factor)
+        if (0.55 <= moment <= 0.6 if window == "before" else moment >= run.time[-1] - 0.05) else value
+        for moment, value, load in zip(run.time, data[vector], data["i(Vload)"], strict=True)
+    ]
+    changed = garage._Run(run.corner, data, run.p)
+    assert garage._check_handover([changed])["status"] == "fail"
+
+
+@pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
+def test_handover_rejects_both_paths_capped_at_1_1ma(power_transition):
+    import tracecad.lab_garage as garage
+
+    _, run = power_transition
+    capped = altered(run, "i(Vmux1)", lambda _, value: min(value, 0.0011))
+    capped = altered(capped, "i(Vmux2)", lambda _, value: min(value, 0.0011))
+    assert garage._check_handover([capped])["status"] == "fail"
+
+
+@pytest.mark.parametrize("window", ["before", "after"])
+@pytest.mark.parametrize("power_transition", ["handover"], indirect=True)
+def test_handover_rejects_insufficient_measured_load(power_transition, window):
+    import tracecad.lab_garage as garage
+
+    _, run = power_transition
+    changed = altered(run, "i(Vload)", lambda moment, value: garage._MUX_LEAK_A if (
+        0.55 <= moment <= 0.6 if window == "before" else moment >= run.time[-1] - 0.05) else value)
+    vector = "i(Vmux1)" if window == "before" else "i(Vmux2)"
+    changed = altered(changed, vector, lambda moment, value: 0.0011 if (
+        0.55 <= moment <= 0.6 if window == "before" else moment >= run.time[-1] - 0.05) else value)
+    result = garage._check_handover([changed])
+    assert result["status"] == "fail"
+    assert "load current too small to verify the supply path" in result["detail"]
+
+
+@pytest.mark.parametrize("load_ma", [0, 100, 500])
+def test_handover_real_solver_passes_with_load(load_ma):
+    report = run(scenario="handover", load_ma=load_ma)
+    assert report["status"] == "simulated"
+    if load_ma == 0:
+        assert check(report, "Source handover") == "pass"
+    else:
+        assert all(item["status"] == "pass" for item in report["checks"]), report["checks"]
+
+
+def test_brief_enable_pulse_after_rail_rise_fails_sequencing(brownout):
+    import tracecad.lab_garage as garage
+
+    settings, run = brownout
+    assert garage._check_sequencing([run], settings)["status"] == "pass"
+    rise = next(moment for moment, rising in garage._crossings(run.time, run.data["v(3V3)"], 3.0) if rising)
+    pulsed = altered(run, "v(EN)", lambda moment, value: 3.3 if rise + 5e-6 <= moment <= rise + 2e-5 else value)
+    assert any(rise + 5e-6 <= moment <= rise + 2e-5 for moment in run.time)
+    assert garage._check_sequencing([pulsed], settings)["status"] == "fail"
+
+
+def test_contact_that_opens_before_the_disturbance_fails_interruption(brownout):
+    import tracecad.lab_garage as garage
+
+    _, run = brownout
+    assert garage._check_interrupted([run], "door")["status"] == "pass"
+    early = altered(run, "i(Vloop_door)", lambda moment, value: 0.0 if moment > 0.55 else value)
+    assert garage._check_interrupted([early], "door")["status"] == "fail"
+
+
+def test_running_below_the_supply_minimum_fails_the_rail(brownout):
+    import tracecad.lab_garage as garage
+
+    settings, run = brownout
+    assert garage._check_rail([run], settings)["status"] == "pass"
+    sagging = altered(run, "v(3V3)", lambda moment, value: 2.9 if 0.52 <= moment <= 0.53 else value)
+    assert garage._check_rail([sagging], settings)["status"] == "fail"
+
+
+@pytest.mark.parametrize(("rail", "running", "fault"), [
+    ([3.1, 2.9, 2.9], [1.0, 1.0, 0.001], "open_fuse"),
+    ([2.8, 2.8, 2.8], [0.0, 0.0, 1.0], "none"),
+])
+def test_rail_rejects_long_collapse_and_startup_on_invalid_supply(rail, running, fault):
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.001, 0.002], "v(3V3)": rail, "v(run)": running}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    settings = {"scenario": "startup", "fault": fault}
+    result = garage._check_rail([run], settings)
+    assert result["status"] == "fail"
+    assert "lowest" in result["detail"] and "longest" in result["detail"]
+
+
+def test_rail_at_minimum_is_valid():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.001], "v(3V3)": [3.0, 3.0], "v(run)": [1.0, 1.0]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_rail([run], {"scenario": "startup", "fault": "none"})["status"] == "pass"
+
+
+def test_run_at_threshold_is_not_running():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.001], "v(3V3)": [2.8, 2.8], "v(run)": [0.5, 0.5]}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_rail([run], {"scenario": "startup", "fault": "open_fuse"})["status"] == "pass"
+
+
+@pytest.mark.parametrize(("time", "rail", "enable"), [
+    ([0, 30e-6, 60e-6, 90e-6, 120e-6, 180e-6],
+     [0, 0, 0, 3, 3.3, 3.3], [0, 1, 0, 0, 0, 0]),
+    ([0, 100e-6, 115e-6], [0, 3, 3.3], [0, 0, 0]),
+    ([0, 20e-6, 80e-6, 160e-6], [0, 3, 3.3, 3.3], [0, 0, 0, 0]),
+])
+def test_sequencing_requires_observed_reset_window(time, rail, enable):
+    import tracecad.lab_garage as garage
+
+    data = {"time": time, "v(3V3)": rail, "v(EN)": enable}
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_sequencing([run], {"fault": "none", "scenario": "startup"})["status"] == "fail"
+
+
+def test_sequencing_rejects_rail_sag_during_hold():
+    import tracecad.lab_garage as garage
+
+    data = {
+        "time": [0, 100e-6, 120e-6, 140e-6, 200e-6, 260e-6],
+        "v(3V3)": [0, 3, 3.3, 2.9, 3.3, 3.3],
+        "v(EN)": [0] * 6,
+    }
+    run = garage._Run("synthetic", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_sequencing([run], {"fault": "none", "scenario": "startup"})["status"] == "fail"
+
+
+@pytest.mark.parametrize(("time", "rail", "enable"), [
+    ([0, 100e-6, 200e-6, 260e-6, 400e-6], [3.3, 0, 3, 3.3, 3.3], [0, 0, 0, 0, 0]),
+    ([0, 100e-6, 160e-6, 200e-6, 260e-6, 400e-6], [0, 0, 0, 3, 3.3, 3.3], [0, 1, 0, 0, 0, 0]),
+    ([0, 100e-6, 200e-6, 240e-6, 260e-6, 400e-6], [0, 0, 3, 3.2, 3.3, 3.3], [0, 0, 0, 0, 1, 0]),
+    ([0, 100e-6, 200e-6, 240e-6, 260e-6, 400e-6], [0, 0, 3, 3.2, 2.95, 2.95], [0, 0, 0, 0, 0, 0]),
+])
+def test_sequencing_checks_initial_rail_and_window_brackets(time, rail, enable):
+    import tracecad.lab_garage as garage
+
+    run = garage._Run("synthetic", {"time": time, "v(3V3)": rail, "v(EN)": enable},
+                      {"fixture_v": 1, "fixture_r": 1, "contact_r": 1})
+    assert garage._check_sequencing([run], {"fault": "none", "scenario": "startup"})["status"] == "fail"
+
+
+def test_missing_limit_reports_unknown(monkeypatch, brownout):
+    import tracecad.lab_garage as garage
+
+    settings, run = brownout
+    supply = garage.PARTS["ESP32-MINI-1"]["supply_voltage"]
+    monkeypatch.setitem(garage.PARTS["ESP32-MINI-1"], "supply_voltage", supply._replace(max=None))
+    result = garage._evaluate("Supply rail", garage._check_rail, [run], settings)
+    assert result["status"] == "unknown"
+
+
+def test_evaluate_does_not_hide_programming_type_errors():
+    import tracecad.lab_garage as garage
+
+    def broken_check():
+        raise TypeError("programming error")
+
+    with pytest.raises(TypeError, match="programming error"):
+        garage._evaluate("broken", broken_check)
+
+
+def test_missing_model_parameter_reports_unavailable(monkeypatch):
+    import tracecad.lab_garage as garage
+
+    limit = garage.PARTS["ESP32-MINI-1"]["enable_low"]
+    monkeypatch.setitem(garage.PARTS["ESP32-MINI-1"], "enable_low", limit._replace(max=None))
+    assert run()["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("text", ["4k7", "1e-6 F", "22UF", "", "k"])
+def test_component_values_are_parsed_in_full(text):
+    import tracecad.lab_garage as garage
+
+    with pytest.raises(garage.LabUnavailable):
+        garage._value(text)
+
+
+@pytest.mark.parametrize(("text", "value"), [("220", 220), ("43.2k", 43200), ("22uH", 22e-6), ("4.7uF 100V", 4.7e-6)])
+def test_component_values(text, value):
+    import tracecad.lab_garage as garage
+
+    assert garage._value(text) == pytest.approx(value)

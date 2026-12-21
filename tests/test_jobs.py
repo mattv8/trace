@@ -2,6 +2,7 @@ import json
 import threading
 
 import pytest
+import sexpdata
 
 from tracecad.jobs import Jobs
 
@@ -137,6 +138,43 @@ def test_worker_cannot_replace_revision_sources(tmp_path, monkeypatch):
     monkeypatch.setattr("tracecad.jobs.run_job", worker)
     jobs.run_once()
     assert jobs.file("project", job["id"], "design.json").read_text() == "design.json"
+
+
+def test_filled_board_artifact_preserves_immutable_revision(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    (store.source_dir / "design.json").write_text('{"layers": 2, "components": []}')
+    (store.source_dir / "board.kicad_pcb").write_text('(kicad_pcb (zone (net 1) (layer "F.Cu")))')
+    before = {name: (store.source_dir / name).read_bytes() for name in SOURCE_FILES}
+    cli = tmp_path / "kicad-cli"
+    cli.write_text("""#!/usr/bin/env python3
+import json, pathlib, sys
+a = sys.argv[1:]
+out = pathlib.Path(a[a.index('-o') + 1])
+if a[:2] == ['sch', 'erc']:
+    out.write_text(json.dumps({'sheets': [{'violations': []}]}))
+else:
+    out.write_text(json.dumps({'violations': [], 'unconnected_items': [], 'schematic_parity': []}))
+    board = pathlib.Path('board.kicad_pcb')
+    board.write_text(board.read_text().replace('(zone ', '(zone (filled_polygon (layer "F.Cu") (pts (xy 0 0) (xy 1 0) (xy 0 1))) '))
+""")
+    cli.chmod(0o755)
+    monkeypatch.setenv("KICAD_CLI", str(cli))
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "checks")
+    jobs.run_once()
+    result = jobs.get("project", job["id"])
+    assert result["status"] == "ready", result
+    assert {name: (store.source_dir / name).read_bytes() for name in SOURCE_FILES} == before
+    for name in SOURCE_FILES:
+        artifact = jobs.file("project", job["id"], name).read_bytes()
+        if name != "board.kicad_pcb":
+            assert artifact == before[name]
+        else:
+            root = sexpdata.loads(artifact.decode())
+            zone = root[1]
+            assert str(zone[1][0]) == "filled_polygon"
+            del zone[1]
+            assert root == sexpdata.loads(before[name].decode())
 
 
 def test_running_job_is_not_claimed_twice(tmp_path, monkeypatch):

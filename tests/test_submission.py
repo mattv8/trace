@@ -168,6 +168,67 @@ def test_garage_assumptions_remain_blocking():
     assert any(finding["code"] == "unverified_assumptions" for finding in engineering.validate(design))
 
 
+def test_garage_assumptions_require_sourced_evidence():
+    design = {"name": "garage-controller", "components": [], "evidence": []}
+
+    def message():
+        return next((f["message"] for f in engineering.validate(design)
+                     if f["code"] == "unverified_assumptions"), "")
+
+    for identifier in ("contacts", "led-drive", "component-values", "isolation"):
+        assert identifier in message()
+    assert message().endswith("connectivity alone does not establish safety.")
+    design["evidence"] = [
+        {"id": identifier, "category": category, "status": "resolved", "source": "source"}
+        for identifier, category in (
+            ("contacts", "calculation"), ("led-drive", "calculation"),
+            ("component-values", "datasheet"), ("isolation", "decision"),
+        )
+    ]
+    assert "contacts" in message()
+    assert all(identifier not in message() for identifier in ("led-drive", "component-values", "isolation"))
+    design["evidence"][0]["category"] = "question"
+    assert "contacts" in message()
+    design["evidence"][0]["category"] = "measurement"
+    design["evidence"][0]["source"] = " "
+    assert "contacts" in message()
+    design["evidence"][0]["source"] = "Panel measurement"
+    design["evidence"][0]["text"] = "24 V, 8 mA"
+    assert not message()
+    design["evidence"][1]["category"] = "datasheet"
+    design["evidence"][2]["category"] = "decision"
+    assert not message()
+    design["evidence"][3]["status"] = "open"
+    assert "isolation" in message()
+
+
+@pytest.mark.parametrize("source_changed", [False, True])
+def test_assumption_reviews_reopen_on_design_or_generated_source_change(tmp_path, source_changed):
+    from tracecad.store import _reopen_reviews
+
+    design = passive_design()
+    design["evidence"].extend(
+        {"id": identifier, "category": category, "text": "Reviewed",
+         "source": "Source", "status": "resolved"}
+        for identifier, category in (
+            ("overhang-u1", "decision"), ("led-drive", "calculation"),
+            ("component-values", "datasheet"), ("isolation", "decision"),
+            ("contacts", "measurement"),
+        )
+    )
+    store = Store(tmp_path)
+    original = store.save(design, None)
+    design = original["design"]
+    previous = store.source(original["name"], original["revision"])
+    design["evidence"][-1]["text"] = "Measured panel"
+    assert all(e["status"] == "resolved" for e in _reopen_reviews(design, previous)["evidence"])
+    if not source_changed:
+        design["width"] += 1
+    entries = {e["id"]: e for e in _reopen_reviews(design, previous, source_changed=source_changed)["evidence"]}
+    assert all(entries[i]["status"] == "open" for i in ("overhang-u1", "led-drive", "component-values", "isolation"))
+    assert entries["contacts"]["status"] == "resolved"
+
+
 @pytest.mark.skipif(
     not shutil.which(os.getenv("KICAD_CLI", "kicad-cli")) or not shutil.which("ngspice")
     or not os.getenv("KICAD10_FOOTPRINT_DIR"),

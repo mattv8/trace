@@ -3,18 +3,35 @@ import os
 import re
 
 import pytest
+import sexpdata
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import unary_union
 
 from tracecad.cli import example
 from tracecad.jobs import Jobs
+from tracecad.pcb import _prepare
 from tracecad.store import Store
+from tracecad.worker import _schematic_wire_counts, run_job
 
 pytestmark = pytest.mark.skipif(
     not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
     reason="requires native KiCad and footprint libraries",
 )
 
-GARAGE_FOOTPRINTS = 55
+GARAGE_FOOTPRINTS = 57
 CONTACT_NETS = ["DOOR_A", "DOOR_B", "LIGHT_A", "LIGHT_B", "LOCK_A", "LOCK_B"]
+
+
+@pytest.mark.parametrize("name", ["garage-controller", "led-circuit"])
+def test_native_schematic_renders_all_wires(tmp_path, name):
+    store = Store(tmp_path / "store")
+    project = store.save(example(name), None)
+    source = store.source(project["name"], project["revision"])
+    out = tmp_path / "preview"
+    result = run_job(source, out, "preview")
+    assert not [f for f in result["findings"] if f["code"] == "schematic_render"], result["findings"]
+    total, drawn = _schematic_wire_counts(source / "board.kicad_sch", out / "schematic.svg")
+    assert total > 0 and drawn == total, (total, drawn)
 
 
 def test_native_garage_generates_fully_routed_board_without_violations(tmp_path):
@@ -36,6 +53,39 @@ def test_native_garage_generates_fully_routed_board_without_violations(tmp_path)
     assert jobs.run_once()
     key = project["name"], queued["id"]
     result = jobs.get(*key)
+    assert not any(f["code"] == "schematic_render" for f in result["findings"])
+    saved = sexpdata.loads(jobs.file(*key, "board.kicad_pcb").read_text())
+    zones = [part for part in saved if isinstance(part, list) and part and str(part[0]) == "zone"]
+    ground = [zone for zone in zones if [sexpdata.Symbol("net"), "GND"] in zone
+              and [sexpdata.Symbol("layer"), "In1.Cu"] in zone]
+    assert len(ground) == 1
+    fill = next(part for part in ground[0] if isinstance(part, list) and part and str(part[0]) == "fill")
+    assert [sexpdata.Symbol("island_removal_mode"), 0] in fill
+    regions = [part for part in ground[0] if isinstance(part, list) and part and str(part[0]) == "filled_polygon"]
+    assert len(regions) == 1
+    assert [sexpdata.Symbol("layer"), "In1.Cu"] in regions[0]
+    design = example("garage-controller")
+    cutouts = design["constraints"]["plane_cutouts"]
+    areas = [box(c["x"], c["y"], c["x"] + c["width"], c["y"] + c["height"]) for c in cutouts]
+    area = unary_union(areas)
+    pts = next(p for p in regions[0] if isinstance(p, list) and p and str(p[0]) == "pts")
+    copper = Polygon([(float(p[1]), float(p[2])) for p in pts[1:]])
+    assert all(copper.intersection(cutout).area < 1e-8 for cutout in areas)
+    plane_boundary = area.boundary.difference(box(0, 0, design["width"], design["height"]).boundary)
+    segments = [LineString([(s[1], s[2]), (s[3], s[4])]) for s in design["routing"]["segments"]
+                if s[0] in CONTACT_NETS]
+    assert segments
+    for segment in segments:
+        assert area.covers(segment) and segment.distance(plane_boundary) >= 0.5
+    contacts = [c for c in design["components"] if c["ref"] in {"K1", "K2", "K3", "J2"}]
+    centers = []
+    for component in contacts:
+        _, pads, geometry = _prepare(component)
+        centers.extend(Point(center) for pad, (_, center, _) in zip(pads, geometry)
+                       if str(pad[1]) in ({"3", "4"} if component["ref"].startswith("K") else set(component["pins"])))
+    assert len(centers) == 12
+    for center in centers:
+        assert area.covers(center) and center.distance(plane_boundary) >= 0.5
     assert result["status"] == "ready", [
         f for f in result["findings"] if f.get("severity") == "error"
     ][:20]

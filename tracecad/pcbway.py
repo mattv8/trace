@@ -180,6 +180,10 @@ def _resolved_evidence(design: dict) -> set[str]:
                 and _nonempty_text(entry.get("text"))
             )
         )
+        and (
+            not str(entry.get("id", "")).startswith("overhang-")
+            or (entry.get("category") == "decision" and _nonempty_text(entry.get("text")))
+        )
     }
 
 
@@ -258,6 +262,14 @@ def _finding_reasons(findings: list[dict], resolved: set[str]) -> list[str]:
             code == GENERIC_SYMBOLS
             and finding.get("severity") == "warning"
             and PIN_REVIEW in resolved
+        ):
+            continue
+        ref = finding.get("ref")
+        if (
+            code == "courtyard_overhang"
+            and finding.get("severity") == "warning"
+            and _nonempty_text(ref)
+            and f"overhang-{ref.strip().lower()}" in resolved
         ):
             continue
         reasons.append(f"finding {code}: {finding.get('message', 'no message')}")

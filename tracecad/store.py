@@ -34,12 +34,17 @@ def _read_json(path):
 
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
+    from .engineering import ASSUMPTION_EVIDENCE, CONTACTS_EVIDENCE_ID
 
     current = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
     prior = _read_json(previous / "design.json")
     if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys() if key != "evidence"):
         for entry in current["evidence"]:
-            if entry["id"] in {"engineering-review", "pin-review"} or entry["id"].startswith("pcbway-"):
+            if (
+                entry["id"] in {"engineering-review", "pin-review"}
+                or (entry["id"] in ASSUMPTION_EVIDENCE and entry["id"] != CONTACTS_EVIDENCE_ID)
+                or entry["id"].startswith(("pcbway-", "overhang-"))
+            ):
                 entry["status"] = "open"
     return current
 

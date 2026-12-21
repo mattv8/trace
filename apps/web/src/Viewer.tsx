@@ -260,7 +260,7 @@ export default function Viewer({ tab, project, selected, onSelect, load, highlig
         </div>
         {!showAsset && !fallback && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
         <span className="viewer-canvas-source"><MetaRow items={source} /></span>
-        {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || (job ? 'No render available for this view.' : 'No preview job for this revision. Run preview is available from the top bar on the latest revision.')}</p>}
+        {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || (job ? 'No render available for this view.' : 'No renders for this revision. Update renders is available from the top bar on the latest revision.')}</p>}
       </div>
       <div id="zoom-controls" className="viewer-actions" role="toolbar" aria-label="Zoom controls">
         <button className="icon-btn" type="button" onClick={fit}>Fit</button>

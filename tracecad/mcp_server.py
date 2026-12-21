@@ -215,7 +215,7 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
 
     @server.tool()
     def lab_run(name: str, revision: str, settings: dict) -> dict[str, object]:
-        """Run lab_inspect defaults or override scenario (startup/door/light/lock/reset/brownout/crash/usb/both/sweep),
+        """Run lab_inspect defaults or override scenario (startup/door/light/lock/reset/brownout/crash/usb/both/sweep/decay/handover),
         voltage, usb_voltage, temperature_c, tolerance_pct, load_ma or fault (none/open_fuse/open_led).
         RC settings: mode op/dc/tran, voltage, supply, output and duration_s. LED: voltage only.
         """
