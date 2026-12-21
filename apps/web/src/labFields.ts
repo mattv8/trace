@@ -20,8 +20,8 @@ export const ledNumbers: NumberField[] = [
 ]
 export const scenario: SelectField = { key: 'scenario', label: 'Scenario', options: [
   ['startup', 'Startup'], ['door', 'Door pulse'], ['light', 'Light pulse'], ['lock', 'Lock pulse'],
-  ['brownout', 'Brownout'], ['reset', 'Reset'], ['sweep', 'Supply sweep'], ['usb', 'USB only'],
-  ['both', 'USB + supply'], ['crash', 'Crash/recovery'],
+  ['brownout', 'Brownout'], ['decay', 'Slow power-down'], ['reset', 'Reset'], ['sweep', 'Supply sweep'], ['usb', 'USB only'],
+  ['both', 'USB + supply'], ['handover', 'Accessory loss with USB'], ['crash', 'Crash/recovery'],
 ] }
 export const fault: SelectField = { key: 'fault', label: 'Fault', options: [
   ['none', 'None'], ['open_led', 'Open LED'], ['open_fuse', 'Open fuse'],
