@@ -10,10 +10,12 @@ from .store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ("led-circuit", "garage-controller")
+EXAMPLE_FIXTURES = (*EXAMPLES, "amplifier")
+MODEL_PAYLOAD_BYTES = 64 * 1024
 
 
 def example(name: str) -> dict:
-    if name not in EXAMPLES:
+    if name not in EXAMPLE_FIXTURES:
         raise ValueError("unknown example")
     bundled = Path(__file__).parent / "examples"
     directory = (bundled if bundled.is_dir() else ROOT / "examples") / name
@@ -75,6 +77,8 @@ def main() -> None:
     bench.add_argument("name")
     bench.add_argument("--revision", help="Defaults to the current revision")
     bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
+    model = commands.add_parser("model-import", help="Import a local model from an explicit JSON payload file")
+    model.add_argument("payload", type=Path)
     args = parser.parse_args()
     configure_kicad()
     store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
@@ -90,6 +94,17 @@ def main() -> None:
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))
+        case "model-import":
+            from .sim import models
+
+            try:
+                if args.payload.stat().st_size > MODEL_PAYLOAD_BYTES:
+                    parser.error("model payload is too large")
+                manifest = models.import_model(json.loads(args.payload.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            summary = {key: manifest[key] for key in ("id", "digest", "kind", "verified", "private") if key in manifest}
+            print(json.dumps(summary, allow_nan=False))
         case "demo":
             seed(store)
         case "import":
