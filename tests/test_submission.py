@@ -1,0 +1,206 @@
+import os
+import shutil
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tracecad import engineering
+from tracecad.api import create_app
+from tracecad.jobs import Jobs
+from tracecad.store import Store
+
+
+def passive_design():
+    decisions = [
+        "engineering-review", "pin-review", "pcbway-stackup", "pcbway-assembly",
+        "pcbway-pinout", "pcbway-footprints", "pcbway-placement-origin",
+    ]
+    return {
+        "name": "passive-divider", "width": 40, "height": 30, "layers": 2,
+        "autoroute": True,
+        "simulation": {
+            "supply": "VIN", "output": "OUT", "voltage": 5.0,
+            "duration_s": 0.01, "min_v": 2.4, "max_v": 2.6,
+        },
+        "components": [
+            {"ref": "R1", "value": "1k", "mpn": "CFR-25JB-52-1K",
+             "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal",
+             "x": 10, "y": 9, "rotation": 0, "pins": {"1": "VIN", "2": "OUT"}},
+            {"ref": "R2", "value": "1k", "mpn": "CFR-25JB-52-1K",
+             "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal",
+             "x": 10, "y": 20, "rotation": 0, "pins": {"1": "GND", "2": "OUT"}},
+            {"ref": "R3", "value": "1k", "mpn": "CFR-25JB-52-1K",
+             "footprint": "Resistor_THT:R_Axial_DIN0207_L6.3mm_D2.5mm_P7.62mm_Horizontal",
+             "x": 4, "y": 9, "rotation": 90, "pins": {"1": "VIN", "2": "GND"}},
+        ],
+        "evidence": [
+            {"id": item, "category": "decision", "text": "Synthetic fixture review only",
+             "status": "resolved", "source": "Synthetic test fixture"}
+            for item in decisions
+        ],
+    }
+
+
+def test_passive_engineering_review_requires_valid_target_and_sourced_decision():
+    design = passive_design()
+    assert not engineering.validate(design)
+    design["evidence"][0]["source"] = " "
+    assert engineering.validate(design)
+    design["evidence"][0]["source"] = "Synthetic test fixture"
+    design["evidence"][0]["category"] = "task"
+    assert engineering.validate(design)
+    design["evidence"][0]["category"] = "decision"
+    design["simulation"]["output"] = "MISSING"
+    assert engineering.validate(design)
+    del design["simulation"]
+    assert engineering.validate(design)
+
+
+def test_design_changes_reopen_approvals_but_evidence_edits_preserve_them(tmp_path):
+    store = Store(tmp_path)
+    original = store.save(passive_design(), None)
+    design = original["design"]
+    design["evidence"].append({"id": "source", "category": "datasheet", "text": "Rating",
+                               "source": "Manufacturer", "status": "resolved"})
+    recorded = store.save(design, original["revision"])
+    assert recorded["design"]["evidence"] == design["evidence"]
+    design["simulation"]["max_v"] = 2.7
+    changed = store.save(design, recorded["revision"])
+    entries = changed["design"]["evidence"]
+    assert all(entry["status"] == "open" for entry in entries[:-1])
+    assert entries[-1] == design["evidence"][-1]
+    assert all(entry["status"] == "resolved" for entry in design["evidence"])
+
+
+@pytest.mark.parametrize("route_field", ["segments", "vias"])
+def test_routed_evidence_edits_preserve_approvals_but_route_edits_reopen_them(tmp_path, route_field):
+    design = passive_design()
+    design["layers"] = 4
+    design["routing"] = {
+        "fingerprint": "0" * 64,
+        "segments": [["VIN", 1, 1, 2, 1, "F.Cu"]],
+        "vias": [["VIN", 2, 1]],
+    }
+    store = Store(tmp_path)
+    original = store.save(design, None)
+    design = original["design"]
+    design["evidence"].append({"id": "source", "category": "datasheet", "text": "Rating",
+                               "source": "Manufacturer", "status": "resolved"})
+
+    recorded = store.save(design, original["revision"])
+    assert all(entry["status"] == "resolved" for entry in recorded["design"]["evidence"])
+
+    design = recorded["design"]
+    design["routing"][route_field][0][1] += 0.1
+    changed = store.save(design, recorded["revision"])
+    assert all(entry["status"] == "open" for entry in changed["design"]["evidence"][:-1])
+    assert changed["design"]["evidence"][-1]["status"] == "resolved"
+
+
+def test_changed_library_pad_reopens_reviews_and_refreshes_findings(tmp_path, monkeypatch):
+    library = tmp_path / "library" / "Test.pretty"
+    library.mkdir(parents=True)
+    footprint = library / "Resistor.kicad_mod"
+    footprint.write_text(
+        '(footprint "Resistor" (layer "F.Cu") '
+        '(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste" "F.Mask")) '
+        '(pad "2" smd rect (at 2 0) (size 1 1) (layers "F.Cu" "F.Paste" "F.Mask")))'
+    )
+    monkeypatch.setenv("KICAD10_FOOTPRINT_DIR", str(library.parent))
+    design = passive_design()
+    design["autoroute"] = False
+    for component in design["components"]:
+        component["footprint"] = "Test:Resistor"
+    store = Store(tmp_path / "store")
+    original = store.save(design, None)
+    old_board = (store.source(original["name"], original["revision"]) / "board.kicad_pcb").read_bytes()
+    footprint.write_text(footprint.read_text().replace("(size 1 1)", "(size 1.5 1)", 1))
+
+    changed = store.save(original["design"], original["revision"])
+
+    new_board = (store.source(changed["name"], changed["revision"]) / "board.kicad_pcb").read_bytes()
+    assert new_board != old_board
+    assert all(entry["status"] == "open" for entry in changed["design"]["evidence"])
+    assert any(finding["code"] == "open_decision" for finding in changed["findings"])
+    assert engineering.validate(changed["design"])
+    assert all(finding in changed["findings"] for finding in engineering.validate(changed["design"]))
+
+
+def test_changed_schematic_reopens_reviews(tmp_path, monkeypatch):
+    from tracecad import engine
+
+    store = Store(tmp_path)
+    design = passive_design()
+    design["autoroute"] = False
+    original = store.save(design, None)
+    generate_schematic = engine.generate_schematic
+
+    def changed_schematic(data, destination):
+        generate_schematic(data, destination)
+        with destination.open("a") as stream:
+            stream.write("\n")
+
+    monkeypatch.setattr(engine, "generate_schematic", changed_schematic)
+    changed = store.save(original["design"], original["revision"])
+    assert all(entry["status"] == "open" for entry in changed["design"]["evidence"])
+    assert any(finding["code"] == "open_decision" for finding in changed["findings"])
+
+
+@pytest.mark.parametrize("net, invalid", [("", False), ("3V3", True)])
+def test_garage_unused_module_pad(tmp_path, net, invalid):
+    from tracecad.cli import example
+    from tracecad.lab import _profile
+
+    design = example("garage-controller")
+    design.pop("routing", None)
+    design["autoroute"] = False
+    next(c for c in design["components"] if c["ref"] == "U1")["pins"]["14"] = net
+    project = Store(tmp_path).save(design, None)
+    assert any(f["code"] == "firmware_pin" for f in project["findings"]) is invalid
+    assert _profile(project["design"])[0] == ("unsupported" if invalid else "garage")
+
+
+def test_garage_assumptions_remain_blocking():
+    from tracecad.cli import example
+
+    design = example("garage-controller")
+    design["evidence"] = passive_design()["evidence"]
+    assert any(finding["code"] == "unverified_assumptions" for finding in engineering.validate(design))
+
+
+@pytest.mark.skipif(
+    not shutil.which(os.getenv("KICAD_CLI", "kicad-cli")) or not shutil.which("ngspice")
+    or not os.getenv("KICAD10_FOOTPRINT_DIR"),
+    reason="requires KiCad and ngspice",
+)
+def test_real_passive_submission_http_and_staleness(tmp_path):
+    store = Store(tmp_path / "store")
+    project = store.save(passive_design(), None)
+    jobs = Jobs(store)
+    client = TestClient(create_app(store, None), base_url="http://localhost")
+    base = f"/api/projects/{project['name']}/jobs"
+    response = client.post(base, json={"revision": project["revision"], "kind": "manufacturing"})
+    assert response.status_code == 200
+    job_id = response.json()["id"]
+    assert jobs.run_once()
+    result = jobs.get(project["name"], job_id)
+    assert result["gate"]["status"] == "eligible", result["gate"]["blockers"][:5]
+    url = f"{base}/{job_id}/files/pcbway-submission.zip"
+    response = client.get(url)
+    assert response.status_code == 200
+    archive = store.job_dir(project["name"], job_id) / "files" / "pcbway-submission.zip"
+    original = archive.read_bytes()
+    archive.write_bytes(original + b"tampered")
+    assert client.get(url).status_code == 404
+    archive.write_bytes(original)
+    assert client.get(url).status_code == 200
+    design = project["design"]
+    design["components"][0].update(x=11, mpn="CHANGED")
+    changed = store.save(design, project["revision"])
+    assert client.get(url).status_code == 404
+    attempt = jobs.submit(project["name"], changed["revision"], "manufacturing")
+    assert jobs.run_once()
+    result = jobs.get(project["name"], attempt["id"])
+    assert result["gate"]["status"] == "blocked"
+    assert "pcbway-submission.zip" not in result["files"]
+    assert any("pcbway-footprints" in str(reason) for reason in result["gate"]["blockers"])

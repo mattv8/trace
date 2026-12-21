@@ -1,0 +1,315 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { Package } from './Package.tsx'
+import { copyLabel, groupBlockers, historyFiles, jobTag, packageRunGuard, packageView } from './package'
+import type { PackageView } from './package'
+import type { Gate, GateStep, GateStepId, Job, Project } from './types'
+
+// Realistic API shape: history is newest-first, history[0] is current, project.revision is the selected one.
+const current = 'a'.repeat(40)
+const older = 'b'.repeat(40)
+const stepIds: GateStepId[] = ['checks', 'simulation', 'pcbway_rules', 'review_package', 'submission_package']
+const shortCurrent = current.slice(0, 12)
+
+function step(id: GateStepId, overrides: Partial<GateStep> = {}): GateStep {
+  return { id, label: `${id} label`, status: 'pass', detail: '', revision: current, job_id: 'job-1', ...overrides }
+}
+
+function gate(overrides: Partial<Gate> = {}): Gate {
+  return {
+    revision: current,
+    status: 'eligible',
+    steps: stepIds.map((id) => step(id)),
+    blockers: [],
+    review_files: ['pcbway-review.zip', 'manifest.json'],
+    submission_files: ['pcbway-submission.zip'],
+    job_id: 'job-1',
+    ...overrides,
+  }
+}
+
+function job(overrides: Partial<Job> = {}): Job {
+  return {
+    id: 'job-1',
+    revision: current,
+    kind: 'manufacturing',
+    status: 'ready',
+    findings: [],
+    files: ['pcbway-review.zip', 'pcbway-submission.zip', 'simulation.json', 'pcbway-checklist.md'],
+    ...overrides,
+  }
+}
+
+function project(jobs: Job[], selected = current): Project {
+  return {
+    name: 'garage', revision: selected, history: [current, older],
+    design: { name: 'garage', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs,
+  }
+}
+
+function render(data: Project, view: PackageView = packageView(data), requestedRevision = data.revision) {
+  return renderToStaticMarkup(createElement(Package, {
+    project: data, view, requestedRevision, busy: false, onRun: () => {}, onDownload: () => {}, onSelectRef: () => {},
+  }))
+}
+
+function blockedGate(overrides: Partial<Gate> = {}): Gate {
+  return gate({
+    status: 'blocked',
+    steps: stepIds.map((id) => step(id, id === 'pcbway_rules' ? { status: 'partial' } : {})),
+    blockers: [{ code: 'pcbway_gap', message: 'Missing stackup note', step: 'pcbway_rules', ref: 'U1' }],
+    ...overrides,
+  })
+}
+
+afterEach(() => { vi.restoreAllMocks() })
+
+describe('revision selection', () => {
+  it('treats history[0] as current when an older revision is selected', () => {
+    const data = project([job({ revision: older, gate: gate({ revision: older, steps: stepIds.map((id) => step(id, { revision: older })) }) })], older)
+    const view = packageView(data)
+    expect(view.state).toBe('stale')
+    expect(view.submissionFiles).toEqual([])
+    expect(view.checksLine).toBe('Submission: Viewing an older revision')
+    expect(view.summary).toContain(shortCurrent)
+    const guard = packageRunGuard(data, older, false, view)
+    expect(guard.enabled).toBe(false)
+    expect(guard.reason).toContain('older revision')
+  })
+
+  it('does not link blocker refs when the result is stale', () => {
+    const data = project([job({ gate: blockedGate({ revision: older, steps: stepIds.map((id) => step(id, { revision: older })) }) })])
+    const html = render(data)
+    expect(data.revision).toBe(current)
+    expect(html).toContain('U1')
+    expect(html).not.toContain('Show U1 on PCB')
+  })
+})
+
+describe('latest manufacturing job', () => {
+  it('shows a newer failed job with its blockers instead of an older eligible gate', () => {
+    const failed = job({ id: 'job-2', status: 'failed', files: [], findings: [{ severity: 'error', code: 'drc_short', message: 'Pad short to GND', ref: 'U1' }] })
+    const data = project([failed, job({ gate: gate() })])
+    const view = packageView(data)
+    expect(view.state).toBe('blocked')
+    expect(view.blockers.map((blocker) => blocker.code)).toEqual(['job_not_ready', 'drc_short'])
+    expect(view.submissionFiles).toEqual([])
+    expect(view.steps).toEqual([])
+  })
+
+  it('never falls back to an older gate when the newest manufacturing job has no gate', () => {
+    const data = project([job({ id: 'job-2', status: 'partial', files: [] }), job({ gate: gate() })])
+    expect(packageView(data).state).toBe('blocked')
+  })
+
+  it('ignores a newer historical running job while the current eligible job stays eligible', () => {
+    const data = project([job({ id: 'job-old', revision: older, status: 'running' }), job({ gate: gate() })])
+    const view = packageView(data)
+    expect(view.state).toBe('eligible')
+    expect(view.jobId).toBe('job-1')
+    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+    expect(render(data)).toContain('data-package-state="eligible"')
+  })
+
+  it('ignores a newer historical finished job and keeps the current eligible result', () => {
+    const olderGate = gate({ revision: older, job_id: 'job-old', steps: stepIds.map((id) => step(id, { revision: older, job_id: 'job-old' })) })
+    const data = project([job({ id: 'job-old', revision: older, gate: olderGate }), job({ gate: gate() })])
+    const view = packageView(data)
+    expect(view.state).toBe('eligible')
+    expect(view.jobId).toBe('job-1')
+    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+  })
+
+  it('shows the latest attempt for the displayed revision when it is running', () => {
+    const data = project([job({ id: 'job-2', status: 'running' }), job({ gate: gate() })])
+    expect(packageView(data).state).toBe('running')
+  })
+
+  it('never shows running for an unrelated historical job when the current revision has no job', () => {
+    const view = packageView(project([job({ id: 'job-old', revision: older, status: 'running' })]))
+    expect(view.state).toBe('idle')
+    expect(view.summary).toBe('Not run for this revision')
+  })
+
+  it('falls back to a historical finished result as stale without submission files', () => {
+    const olderGate = gate({ revision: older, job_id: 'job-old', steps: stepIds.map((id) => step(id, { revision: older, job_id: 'job-old' })) })
+    const view = packageView(project([job({ id: 'job-old', revision: older, gate: olderGate })]))
+    expect(view.state).toBe('stale')
+    expect(view.submissionFiles).toEqual([])
+    expect(view.reviewFiles).toEqual(['pcbway-review.zip', 'manifest.json'])
+  })
+
+  it('shows the idle explanation when the newest ready job has no gate', () => {
+    const view = packageView(project([job({ gate: undefined })]))
+    expect(view.state).toBe('idle')
+    expect(view.summary).toBe('Not run for this revision')
+  })
+})
+
+describe('eligibility', () => {
+  it('is ready for operator review only when every condition holds', () => {
+    const view = packageView(project([job({ gate: gate() })]))
+    expect(view.state).toBe('eligible')
+    expect(view.summary).toBe(`Ready for operator review · revision ${shortCurrent}`)
+    expect(view.checksLine).toBe('Submission: Ready for operator review')
+    expect(view.submissionFiles).toEqual(['pcbway-submission.zip'])
+  })
+
+  it('requires a ready job', () => {
+    const view = packageView(project([job({ status: 'partial', gate: gate() })]))
+    expect(view.state).toBe('blocked')
+    expect(view.blockers.map((blocker) => blocker.code)).toContain('job_not_ready')
+    expect(view.submissionFiles).toEqual([])
+  })
+
+  it('requires the submission ZIP in the job output', () => {
+    const view = packageView(project([job({ files: ['pcbway-review.zip'], gate: gate() })]))
+    expect(view.state).toBe('blocked')
+    expect(view.blockers.map((blocker) => blocker.code)).toContain('submission_missing')
+  })
+
+  it.each(['partial', 'unsupported', 'unverified', 'skipped'] as const)('blocks when the evidence step is %s', (status) => {
+    const steps = stepIds.map((id) => step(id, id === 'pcbway_rules' ? { status } : {}))
+    const view = packageView(project([job({ gate: gate({ steps }) })]))
+    expect(view.state).toBe('blocked')
+    expect(view.blockers.map((blocker) => blocker.code)).toEqual(expect.arrayContaining(['step_pcbway_rules', 'ui_inconsistent_gate']))
+    expect(view.submissionFiles).toEqual([])
+  })
+
+  it('treats a step bound to another revision as stale', () => {
+    const steps = stepIds.map((id) => step(id, id === 'simulation' ? { revision: older } : {}))
+    const view = packageView(project([job({ gate: gate({ steps }) })]))
+    expect(view.state).toBe('stale')
+    expect(view.submissionFiles).toEqual([])
+  })
+
+  it('withholds submission when the step job does not match the gate job', () => {
+    const steps = stepIds.map((id) => step(id, id === 'checks' ? { job_id: 'other-job' } : {}))
+    const view = packageView(project([job({ gate: gate({ steps }) })]))
+    expect(view.state).toBe('blocked')
+    expect(view.submissionFiles).toEqual([])
+  })
+
+  it('keeps the review ZIP alone and withholds submission on a blocked gate', () => {
+    const view = packageView(project([job({ gate: blockedGate({ review_files: ['pcbway-review.zip', 'pcbway-submission.zip'] }) })]))
+    expect(view.state).toBe('blocked')
+    expect(view.summary).toBe('Blocked by 1 issue')
+    expect(view.submissionFiles).toEqual([])
+    expect(view.reviewFiles).toEqual(['pcbway-review.zip'])
+  })
+})
+
+describe('guards, history and checks line', () => {
+  it('disables running while a job is busy or running', () => {
+    const running = project([job({ status: 'running' })])
+    expect(packageRunGuard(running, current, false, packageView(running)).enabled).toBe(false)
+    const idle = project([job({ gate: undefined })])
+    expect(packageRunGuard(idle, current, true, packageView(idle)).enabled).toBe(false)
+    expect(packageRunGuard(idle, current, false, packageView(idle)).enabled).toBe(true)
+  })
+
+  it('never lists the submission ZIP in job history and dedupes files', () => {
+    const eligibleJob = job({ files: ['pcbway-review.zip', 'pcbway-submission.zip', 'pcbway-review.zip'], gate: gate() })
+    expect(historyFiles(eligibleJob)).toEqual(['pcbway-review.zip'])
+    expect(historyFiles(job({ files: ['pcbway-submission.zip'] }))).toEqual([])
+  })
+
+  it('tags manufacturing jobs as submission only when eligible and current', () => {
+    const data = project([job({ gate: gate() })])
+    expect(jobTag(data.jobs[0], packageView(data))).toBe('submission')
+    const blocked = project([job({ gate: blockedGate() })])
+    expect(jobTag(blocked.jobs[0], packageView(blocked))).toBe('review only')
+    expect(jobTag(job({ kind: 'preview' }), packageView(data))).toBeUndefined()
+  })
+
+  it('summarises a failed latest run on the Checks tab', () => {
+    const data = project([job({ status: 'failed', files: [] })])
+    expect(packageView(data).checksLine).toBe('Submission: Blocked · 1 issue')
+  })
+})
+
+describe('blockers and copy', () => {
+  it('groups repeated blockers with a count and unique keys', () => {
+    const repeated = { code: 'drc', message: 'Clearance', step: 'checks', ref: 'C1' }
+    const groups = groupBlockers([repeated, repeated, repeated, { ...repeated, ref: 'C2' }])
+    expect(groups.map((group) => [group.blocker.ref, group.count])).toEqual([['C1', 3], ['C2', 1]])
+    expect(new Set(groups.map((group) => group.key)).size).toBe(groups.length)
+  })
+
+  it('labels copy feedback', () => {
+    expect(copyLabel('idle')).toBe('Copy')
+    expect(copyLabel('copied')).toBe('Copied')
+    expect(copyLabel('failed')).toBe('Copy failed')
+  })
+})
+
+describe('panel render', () => {
+  it('renders the hooks, list roles and no submit or order wording when eligible', () => {
+    const data = project([job({ gate: gate() })])
+    const html = render(data)
+    for (const hook of ['id="package-panel"', 'id="package-summary"', 'id="package-run"', 'id="package-revision"', 'id="package-steps"', 'id="package-submission"', 'id="package-review"', 'data-gate-step="submission_package"', 'data-file-name="pcbway-submission.zip"', 'data-file-name="pcbway-review.zip"', 'role="list"']) {
+      expect(html).toContain(hook)
+    }
+    expect(html).toContain('Ready for operator review')
+    expect(html).not.toContain('Submit<')
+    expect(html).not.toContain('Order')
+  })
+
+  it('shows the disclaimer before the submission download', () => {
+    const html = render(project([job({ gate: gate() })]))
+    expect(html.indexOf('No order is placed')).toBeLessThan(html.indexOf('data-file-name="pcbway-submission.zip"'))
+  })
+
+  it('exposes semantic hooks on the submission and review file lists', () => {
+    const html = render(project([job({ gate: gate() })]))
+    expect(html).toContain('id="package-submission-files"')
+    expect(html).toContain('id="package-review-files"')
+  })
+
+  it('distinguishes blocker rows that share a code by their content', () => {
+    const first = { code: 'drc_short', message: 'Pad short to GND', step: 'checks', ref: 'U1' }
+    const second = { code: 'drc_short', message: 'Pad short to GND', step: 'checks', ref: 'U2' }
+    const html = render(project([job({ gate: blockedGate({ blockers: [first, second] }) })]))
+    const rows = html.match(/data-blocker-code="drc_short"[^>]*data-blocker-key="[^"]*"/g) ?? []
+    expect(rows).toHaveLength(2)
+    expect(new Set(rows.map((row) => row.match(/data-blocker-key="([^"]*)"/)?.[1])).size).toBe(2)
+  })
+
+  it('renders no submission section and no submission file when blocked', () => {
+    const html = render(project([job({ gate: blockedGate({ review_files: ['pcbway-review.zip', 'pcbway-submission.zip'] }) })]))
+    expect(html).toContain('data-blocker-code="pcbway_gap"')
+    expect(html).not.toContain('id="package-submission"')
+    expect(html).not.toContain('pcbway-submission.zip')
+  })
+
+  it('running shows no invented progress counts or dimming', () => {
+    const html = render(project([job({ status: 'running' })]))
+    expect(html).toContain('Running…')
+    expect(html).not.toMatch(/of 5|step \d/)
+    expect(html).not.toContain('package-dimmed')
+  })
+
+  it('idle explains what Run does', () => {
+    const html = render(project([job({ gate: undefined })]))
+    expect(html).toContain('Runs engineering checks')
+  })
+
+  it('renders repeated blockers once and no duplicate keys', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const repeated = { code: 'drc', message: 'Clearance', step: 'checks', ref: 'C1' }
+    const data = project([job({ gate: blockedGate({ blockers: [repeated, repeated, repeated], review_files: ['pcbway-review.zip', 'pcbway-review.zip'] }) })])
+    const html = render(data)
+    expect(html.match(/data-blocker-code="drc"/g)).toHaveLength(1)
+    expect(html).toContain('× 3')
+    expect(html.match(/data-file-name="pcbway-review.zip"/g)).toHaveLength(1)
+    expect(spy.mock.calls.filter((args) => String(args[0]).includes('same key'))).toHaveLength(0)
+  })
+
+  it('does not link blocker refs when stale and uses the step label', () => {
+    const data = project([job({ gate: blockedGate({ revision: older, steps: stepIds.map((id) => step(id, { revision: older })) }) })], older)
+    const html = render(data)
+    expect(html).not.toContain('Show U1 on PCB')
+    expect(html).toContain('pcbway_rules label')
+  })
+})

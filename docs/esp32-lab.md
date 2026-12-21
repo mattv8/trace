@@ -34,6 +34,14 @@ output contained `app_main`; it can be false when firmware does not log it,
 and true is not proof of correct execution. A timeout is not necessarily a
 failure, nor is an exit code of zero proof of firmware success.
 
+For the garage firmware, `--flash-profile esp32-issi-16m` selects QEMU's
+ISSI flash model while preserving the 4 MiB input layout. The default
+GigaDevice model failed the ESP-IDF Quad Enable readback. With ISSI, the
+unmodified firmware reached relay initialization and then faulted during
+Wi-Fi PHY startup. The [controller fixture](../firmware/esp32_guest/README.md)
+exercises the pulse commands separately. Its timer mock passed; the native
+RMT driver timed out on all three channels. Neither run qualifies the board.
+
 The emulator does not validate physical ESP32 hardware, attached peripherals,
 Wi-Fi behavior, electrical characteristics, or real-time timing. Backend
 discovery reports executable presence on PATH only, not whether a generic QEMU

@@ -1,0 +1,49 @@
+# Review a PCBWay package
+
+Open **Files → PCBWay package** on the current revision. Select **Run checks
+and build package**. With MCP, call `manufacturing_export(name, revision)`,
+then `job_status(name, id)` using the returned job ID. Read the gate and the
+findings before choosing any files.
+
+1. Check the revision and the results of ERC, DRC and schematic parity.
+   Correct missing connections, mismatched footprints and unresolved findings
+   in the source design. Record intentional no-connects with an empty net
+   string on the relevant pad.
+2. Inspect `simulation.json` for the design digest, settings, checks and
+   limitations. The worker runs the models itself. Missing, partial, failed
+   or unsupported simulations block the submission ZIP. The garage controller
+   and LED examples currently have partial models.
+3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
+   against the assembly drawing. Confirm the stackup, copper weights, finish,
+   tolerances, slots, assembly sides and sourcing choices with
+   [PCBWay](https://www.pcbway.com/capabilities.html). Record the decisions
+   and sources in project evidence. The required IDs are `pcbway-stackup`,
+   `pcbway-assembly`, `pcbway-pinout`, `pcbway-footprints` and
+   `pcbway-placement-origin`. For the last decision, confirm the assembler
+   accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial resistor's
+   origin, for example, can be pad 1 rather than the body center. Generated
+   passive schematic pins require a separate `pin-review` against datasheets.
+4. Run the package job again after editing evidence. Each edit creates a new
+   revision. Changes outside the evidence list reopen the engineering, pin
+   and PCBWay reviews. Recheck the edited design before resolving them.
+   If a job fails before it can export files, inspect the job error.
+   Otherwise, read `pcbway-checklist.md` and inspect `pcbway-review.zip`.
+5. Only a current, eligible job provides `pcbway-submission.zip` for independent
+   operator review. Verify `SHA256SUMS.txt`, inspect the Gerbers and drill
+   data in a separate viewer, and overlay placement on the fabrication outline.
+   All three use the top-left board origin in millimetres, positive Y upward.
+   Confirm rotation and polarity with the assembler. Trace places no order.
+
+## Passive circuit targets
+
+For a supported resistor/capacitor network, set `simulation` in `design.json`.
+This example expects 2.4–2.6 V at `OUT` after 10 ms with a 5 V supply:
+
+```json
+{"supply":"VIN","output":"OUT","voltage":5,"duration_s":0.01,"min_v":2.4,"max_v":2.6}
+```
+
+The worker checks ngspice operating point, DC sweep and transient results.
+The target applies to the final transient sample. Record a sourced, resolved
+`engineering-review` decision for the network and its limits. The gate checks
+the presence of evidence; the reviewer must verify the sources and conclusions.

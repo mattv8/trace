@@ -1,0 +1,761 @@
+import copy
+import csv
+import hashlib
+import json
+import zipfile
+
+import pytest
+from pypdf import PdfWriter
+
+from tracecad import pcbway
+
+REVISION = "a" * 32
+EXPECTED_ARCHIVE = {
+    "board-F_Cu.gtl",
+    "board-B_Cu.gbl",
+    "board-In1_Cu.g1",
+    "board-In2_Cu.g2",
+    "board-F_Mask.gts",
+    "board-B_Mask.gbs",
+    "board-F_Silkscreen.gto",
+    "board-B_Silkscreen.gbo",
+    "board-F_Paste.gtp",
+    "board-B_Paste.gbp",
+    "board-Edge_Cuts.gm1",
+    "board.drl",
+    "assembly.pdf",
+    "pcbway-bom.csv",
+    "pcbway-cpl.csv",
+    "pcbway-checklist.md",
+    "SHA256SUMS.txt",
+}
+RESOLVED_EVIDENCE = [
+    {
+        "id": identifier,
+        "category": "decision",
+        "text": "checked",
+        "status": "resolved",
+        "source": "datasheet p.1",
+    }
+    for identifier in pcbway.REQUIRED_EVIDENCE
+] + [
+    {
+        "id": "pin-review",
+        "category": "decision",
+        "text": "pins",
+        "status": "resolved",
+        "source": "datasheet",
+    }
+]
+# Verbatim from a real KiCad 10 export of the garage controller (board-Edge_Cuts.gm1).
+REAL_EDGE_CUTS = """%TF.GenerationSoftware,KiCad,Pcbnew,10.0.9*%
+%TF.CreationDate,2026-12-21T11:25:55-07:00*%
+%TF.ProjectId,board,626f6172-642e-46b6-9963-61645f706362,rev?*%
+%TF.SameCoordinates,Original*%
+%TF.FileFunction,Profile,NP*%
+%FSLAX46Y46*%
+G04 Gerber Fmt 4.6, Leading zero omitted, Abs format (unit mm)*
+G04 Created by KiCad (PCBNEW 10.0.9) date 2026-12-21 11:25:55*
+%MOMM*%
+%LPD*%
+G01*
+G04 APERTURE LIST*
+%TA.AperFunction,Profile*%
+%ADD10C,0.050000*%
+%TD*%
+G04 APERTURE END LIST*
+D10*
+X0Y0D02*
+X40000000Y0D01*
+X40000000Y0D02*
+X40000000Y-30000000D01*
+X40000000Y-30000000D02*
+X0Y-30000000D01*
+X0Y-30000000D02*
+X0Y0D01*
+M02*
+"""
+# Verbatim excerpt of the real KiCad 10 drill export (plated section, J3 and J2 holes).
+REAL_DRILL = """M48
+; #@! TA.AperFunction,Plated,PTH,ComponentDrill
+METRIC
+%
+G90
+G05
+T2
+X2.45Y-23.9
+X2.45Y-25.25
+X9.75Y-27.86G85X9.75Y-28.66
+G05
+M30
+"""
+# Verbatim rows from the real KiCad 10 position export.
+REAL_POSITION = """Ref,Val,Package,PosX,PosY,Rot,Side
+"U1","ESP32-MINI-1-N4","ESP32-MINI-1",7.000000,-12.600000,-0.000000,top
+"J2","Conn_01x06","JST_GH_BM06B-GHS-TBT_1x06-1MP_P1.25mm_Vertical",36.540000,-6.980000,-90.000000,top
+"J3","USB4085","USB_C_Receptacle_GCT_USB4085",2.450000,-23.900000,-0.000000,top
+"""
+
+
+def make_design(**overrides):
+    design = {
+        "name": "garage-test",
+        "width": 40.0,
+        "height": 30.0,
+        "layers": 4,
+        "components": [
+            {
+                "ref": "U1",
+                "value": "ESP32-MINI-1-N4",
+                "footprint": "Espressif:ESP32-MINI-1",
+                "mpn": "ESP32-MINI-1-N4",
+                "x": 7.0,
+                "y": 12.6,
+                "rotation": 0,
+            },
+            {
+                "ref": "R1",
+                "value": "220",
+                "footprint": "Resistor_SMD:R_0402_1005Metric",
+                "mpn": "RC0402FR-07220RL",
+                "x": 16.81,
+                "y": 0.85,
+                "rotation": 0,
+            },
+            {
+                "ref": "J2",
+                "value": "Conn_01x06",
+                "footprint": "Connector_JST:JST_GH",
+                "mpn": "BM06B-GHS-TBT",
+                "x": 36.54,
+                "y": 6.98,
+                "rotation": 90,
+            },
+        ],
+        "evidence": copy.deepcopy(RESOLVED_EVIDENCE),
+    }
+    design.update(overrides)
+    return design
+
+
+def digest(design):
+    return hashlib.sha256(
+        json.dumps(design, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def make_run(**overrides):
+    """Shape of a passing qualification run as tracecad.qualification.simulate reports it."""
+    run = {
+        "settings": {"scenario": "startup"},
+        "status": "simulated",
+        "engine": "ngspice",
+        "checks": [{"name": "Analysis endpoint", "status": "pass"}],
+        "limitations": [],
+        "blockers": [],
+        "passed": True,
+    }
+    run.update(overrides)
+    return run
+
+
+def write_simulation(directory, design, revision=REVISION, **overrides):
+    report = {
+        "revision": revision,
+        "design_sha256": digest(design),
+        "profile": "garage",
+        "passed": True,
+        "blockers": [],
+        "runs": [make_run(), make_run(settings={"scenario": "door"})],
+        "limitations": [
+            "Simulation is not physical validation or a manufacturing safety certification."
+        ],
+    }
+    report.update(overrides)
+    (directory / "simulation.json").write_text(json.dumps(report))
+
+
+def write_artifacts(directory, design):
+    directory.mkdir(parents=True, exist_ok=True)
+    roles = {
+        "F_Cu": "Copper,L1,Top",
+        "B_Cu": f"Copper,L{design['layers']},Bot",
+        "In1_Cu": "Copper,L2,Inr",
+        "In2_Cu": "Copper,L3,Inr",
+        "F_Mask": "Soldermask,Top",
+        "B_Mask": "Soldermask,Bot",
+        "F_Silkscreen": "Legend,Top",
+        "B_Silkscreen": "Legend,Bot",
+        "F_Paste": "Paste,Top",
+        "B_Paste": "Paste,Bot",
+        "Edge_Cuts": "Profile,NP",
+    }
+    for name in pcbway._gerber_names(design["layers"]):
+        layer = name.removeprefix("board-").split(".")[0]
+        (directory / name).write_text(
+            f"%TF.FileFunction,{roles[layer]}*%\n%FSLAX46Y46*%\n%MOMM*%\n"
+            "%ADD10C,0.100000*%\nD10*\nX1000000Y-1000000D03*\nM02*\n"
+        )
+    (directory / "board-Edge_Cuts.gm1").write_text(REAL_EDGE_CUTS)
+    (directory / "board.drl").write_text(REAL_DRILL)
+    pdf = PdfWriter()
+    pdf.add_blank_page(width=100, height=100)
+    with (directory / "assembly.pdf").open("wb") as handle:
+        pdf.write(handle)
+    with (directory / "bom.csv").open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["Reference", "Value", "Footprint", "MPN"])
+        for component in design["components"]:
+            writer.writerow(
+                [
+                    component["ref"],
+                    component["value"],
+                    component["footprint"],
+                    component["mpn"],
+                ]
+            )
+    with (directory / "position.csv").open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(["Ref", "Val", "Package", "PosX", "PosY", "Rot", "Side"])
+        for component in design["components"]:
+            writer.writerow(
+                [
+                    component["ref"],
+                    component["value"],
+                    component["footprint"],
+                    f"{component['x']:.6f}",
+                    f"{-component['y']:.6f}",
+                    f"{-component['rotation']:.6f}",
+                    "top",
+                ]
+            )
+    write_simulation(directory, design)
+
+
+def archive_text(directory, name):
+    with zipfile.ZipFile(directory / "pcbway-submission.zip") as archive:
+        return archive.read(name).decode()
+
+
+@pytest.fixture
+def ready(tmp_path):
+    design = make_design()
+    directory = tmp_path / "artifacts"
+    write_artifacts(directory, design)
+    return directory, design
+
+
+def test_eligible_design_writes_allowlisted_submission(ready):
+    directory, design = ready
+    assert pcbway.prepare(directory, design, REVISION, []) == []
+    with zipfile.ZipFile(directory / "pcbway-submission.zip") as archive:
+        assert set(archive.namelist()) == EXPECTED_ARCHIVE
+    cpl = archive_text(directory, "pcbway-cpl.csv")
+    assert "U1,7.000,-12.600,Top,0" in cpl
+    assert "J2,36.540,-6.980,Top,270" in cpl
+    assert "Designator,Quantity,Value,Footprint,MPN" in archive_text(
+        directory, "pcbway-bom.csv"
+    )
+    assert REVISION in archive_text(directory, "pcbway-checklist.md")
+
+
+def test_real_exported_placement_matches_native_frame(tmp_path):
+    design = make_design(
+        components=[
+            {
+                "ref": "U1",
+                "value": "ESP32-MINI-1-N4",
+                "footprint": "Espressif:ESP32-MINI-1",
+                "mpn": "ESP32-MINI-1-N4",
+                "x": 7.0,
+                "y": 12.6,
+                "rotation": 0,
+            },
+            {
+                "ref": "J2",
+                "value": "Conn_01x06",
+                "footprint": "Connector_JST:JST_GH",
+                "mpn": "BM06B-GHS-TBT",
+                "x": 36.54,
+                "y": 6.98,
+                "rotation": 90,
+            },
+            {
+                "ref": "J3",
+                "value": "USB4085",
+                "footprint": "Connector_USB:USB_C_Receptacle_GCT_USB4085",
+                "mpn": "USB4085-GF-A",
+                "x": 2.45,
+                "y": 23.9,
+                "rotation": 0,
+            },
+        ]
+    )
+    directory = tmp_path / "real"
+    write_artifacts(directory, design)
+    (directory / "position.csv").write_text(REAL_POSITION)
+    assert pcbway.prepare(directory, design, REVISION, []) == []
+    cpl = archive_text(directory, "pcbway-cpl.csv")
+    assert "J2,36.540,-6.980,Top,270" in cpl
+    assert "J3,2.450,-23.900,Top,0" in cpl
+
+
+def test_cpl_is_unshifted_native_frame_not_lower_left(ready):
+    directory, design = ready
+    pcbway.prepare(directory, design, REVISION, [])
+    cpl = archive_text(directory, "pcbway-cpl.csv")
+    assert "17.400" not in cpl
+    assert "U1,7.000,-12.600" in cpl
+
+
+def test_checklist_documents_origin_units_axis_and_rotation(ready):
+    directory, design = ready
+    pcbway.prepare(directory, design, REVISION, [])
+    checklist = (directory / "pcbway-checklist.md").read_text()
+    assert "top-left corner" in checklist
+    assert "Units: mm" in checklist
+    assert "Y increases upward (Y = -design y)" in checklist
+    assert "Rotation = -design rotation, modulo 360" in checklist
+    assert "blocked" not in checklist.split("## Blockers")[0]
+
+
+def test_shifted_outline_blocks(ready):
+    directory, design = ready
+    # Same rectangle shifted to Y 0..30, as a lower-left origin export would produce.
+    shifted = "%FSLAX46Y46*%\n%MOMM*%\nX0Y0D02*\nX40000000Y0D01*\nX40000000Y30000000D01*\nX0Y30000000D01*\nM02*\n"
+    (directory / "board-Edge_Cuts.gm1").write_text(shifted)
+    reasons = pcbway.prepare(directory, design, REVISION, [])
+    assert any(item.startswith("outline: Edge_Cuts does not span") for item in reasons)
+
+
+def test_drill_outside_board_blocks(ready):
+    directory, design = ready
+    (directory / "board.drl").write_text(REAL_DRILL.replace("X2.45Y-23.9", "X2.45Y5.0"))
+    assert (
+        "drill: board.drl has holes outside the board origin frame"
+        in pcbway.prepare(directory, design, REVISION, [])
+    )
+
+
+def test_checklist_written_when_archive_blocked(ready):
+    directory, design = ready
+    (directory / "pcbway-submission.zip").write_bytes(b"stale")
+    assert pcbway.prepare(directory, design, "b" * 32, [])
+    assert not (directory / "pcbway-submission.zip").exists()
+    checklist = (directory / "pcbway-checklist.md").read_text()
+    assert "blocked" in checklist and "simulation: revision does not match" in checklist
+
+
+def test_placement_tolerances_are_separate(ready):
+    _, design = ready
+    j2 = design["components"][2]
+    close = {"PosX": "36.545", "PosY": "-6.985", "Rot": "-90.005", "Side": "top"}
+    assert pcbway._component_placement_reasons(j2, close, design) == []
+    rotated = {**close, "Rot": "-90.5"}
+    assert pcbway._component_placement_reasons(j2, rotated, design) == [
+        "placement: J2 rotation differs from design"
+    ]
+    moved = {**close, "PosX": "36.6"}
+    assert any(
+        "J2 XY differs" in item
+        for item in pcbway._component_placement_reasons(j2, moved, design)
+    )
+
+
+@pytest.mark.parametrize("revision", ["", "   "])
+def test_empty_revision_blocks(ready, revision):
+    directory, design = ready
+    assert pcbway.prepare(directory, design, revision, []) == ["revision: missing"]
+    assert not (directory / "pcbway-submission.zip").exists()
+
+
+def test_empty_simulation_revision_blocks(ready):
+    directory, design = ready
+    write_simulation(directory, design, revision="")
+    assert "simulation: revision does not match the current revision" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+@pytest.mark.parametrize(
+    "overrides, reason",
+    [
+        ({"revision": "b" * 32}, "revision does not match"),
+        ({"design_sha256": "0" * 64}, "design digest does not match"),
+        ({"passed": False}, "not passed"),
+        ({"blockers": ["supply failed"]}, "blockers present"),
+        ({"runs": []}, "no runs"),
+        ({"profile": ""}, "profile missing or unsupported"),
+        ({"profile": "unsupported"}, "profile missing or unsupported"),
+    ],
+)
+def test_mismatched_or_partial_report_blocks(ready, overrides, reason):
+    directory, design = ready
+    write_simulation(directory, design, **overrides)
+    reasons = pcbway.prepare(directory, design, REVISION, [])
+    assert any(reason in item for item in reasons)
+    assert not (directory / "pcbway-submission.zip").exists()
+
+
+@pytest.mark.parametrize(
+    "run, problem",
+    [
+        (make_run(passed=False), "did not pass"),
+        (make_run(status="error"), "is stale or incomplete"),
+        (make_run(engine="spice-lite"), "is not from the ngspice solver"),
+        (make_run(blockers=["Analysis endpoint failed."]), "has blockers"),
+        (
+            make_run(checks=[{"name": "Analysis endpoint", "status": "fail"}]),
+            "has failed or unknown checks",
+        ),
+        (
+            make_run(checks=[{"name": "Analysis endpoint", "status": "unknown"}]),
+            "has failed or unknown checks",
+        ),
+        (make_run(checks=[]), "has no checks"),
+        (make_run(checks="pass"), "has no checks"),
+        (make_run(settings=None), "has malformed settings"),
+        ("not a run", "is malformed"),
+    ],
+)
+def test_malformed_failed_or_stale_run_blocks(ready, run, problem):
+    directory, design = ready
+    write_simulation(directory, design, runs=[make_run(), run])
+    reasons = pcbway.prepare(directory, design, REVISION, [])
+    assert any(item.startswith(f"simulation: run 2 {problem}") for item in reasons)
+
+
+def test_missing_simulation_blocks(ready):
+    directory, design = ready
+    (directory / "simulation.json").unlink()
+    assert pcbway.prepare(directory, design, REVISION, []) == [
+        "simulation: simulation.json missing or unreadable"
+    ]
+
+
+def test_missing_gerber_layer_blocks(ready):
+    directory, design = ready
+    (directory / "board-B_Cu.gbl").unlink()
+    assert "file: board-B_Cu.gbl missing or empty" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+def test_gerber_without_m02_blocks(ready):
+    directory, design = ready
+    (directory / "board-In1_Cu.g1").write_text("X0Y0D02*\n")
+    assert "file: board-In1_Cu.g1 does not end with M02*" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+def test_two_layer_board_needs_no_inner_layers(ready):
+    directory, design = ready
+    design = make_design(layers=2)
+    write_artifacts(directory, design)
+    for inner in ("board-In1_Cu.g1", "board-In2_Cu.g2"):
+        (directory / inner).unlink()
+    assert pcbway.prepare(directory, design, REVISION, []) == []
+
+
+def test_drill_without_plated_section_blocks(ready):
+    directory, design = ready
+    (directory / "board.drl").write_text("M48\nT1C0.3\nX1Y-1\nM30\n")
+    assert "drill: board.drl has no plated hole section" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+def test_non_pdf_assembly_blocks(ready):
+    directory, design = ready
+    (directory / "assembly.pdf").write_text("not a pdf")
+    assert "assembly: assembly.pdf missing or not a PDF" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+@pytest.mark.parametrize("content", [b"%PDF-1.5\n%%EOF\n", b"%PDF-1.4 garbage"])
+def test_fake_pdf_blocks(ready, content):
+    directory, design = ready
+    (directory / "assembly.pdf").write_bytes(content)
+    assert any(
+        "assembly:" in reason
+        for reason in pcbway.prepare(directory, design, REVISION, [])
+    )
+
+
+def test_pdf_without_pages_blocks(ready):
+    directory, design = ready
+    with (directory / "assembly.pdf").open("wb") as handle:
+        PdfWriter().write(handle)
+    assert any(
+        "assembly:" in reason
+        for reason in pcbway.prepare(directory, design, REVISION, [])
+    )
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "M02*\n",
+        "%TF.FileFunction,Copper,L4,Bot*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\nX1Y-1D03*\nM02*\n",
+        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\nX1Y-1D03*\nM02*\n",
+        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD10*\nX1Y-1D02*\nM02*\n",
+        "%TF.FileFunction,Copper,L1,Top*%\n%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.1*%\nD11*\nX1Y-1D03*\nM02*\n",
+    ],
+)
+def test_invalid_copper_gerber_blocks(ready, replacement):
+    directory, design = ready
+    (directory / "board-F_Cu.gtl").write_text(replacement)
+    assert any(
+        "board-F_Cu.gtl" in reason
+        for reason in pcbway.prepare(directory, design, REVISION, [])
+    )
+    assert not (directory / "pcbway-submission.zip").exists()
+
+
+def test_blank_paste_layer_is_allowed(ready):
+    directory, design = ready
+    (directory / "board-B_Paste.gbp").write_text(
+        "%TF.FileFunction,Paste,Bot*%\n%FSLAX46Y46*%\n%MOMM*%\nM02*\n"
+    )
+    assert pcbway.prepare(directory, design, REVISION, []) == []
+
+
+def test_placement_origin_requires_sourced_decision(ready):
+    directory, design = ready
+    design["evidence"] = [
+        entry
+        for entry in design["evidence"]
+        if entry["id"] != "pcbway-placement-origin"
+    ]
+    write_simulation(directory, design)
+    assert any(
+        "pcbway-placement-origin" in reason
+        for reason in pcbway.prepare(directory, design, REVISION, [])
+    )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("source", ""), ("status", "open"), ("category", "fact"), ("text", "")],
+)
+def test_placement_origin_must_be_a_sourced_resolved_decision(ready, field, value):
+    directory, design = ready
+    entry = next(
+        item for item in design["evidence"] if item["id"] == "pcbway-placement-origin"
+    )
+    entry[field] = value
+    write_simulation(directory, design)
+    assert any(
+        "pcbway-placement-origin" in reason
+        for reason in pcbway.prepare(directory, design, REVISION, [])
+    )
+
+
+def test_checklist_explains_footprint_anchor_datum(ready):
+    directory, design = ready
+    pcbway.prepare(directory, design, REVISION, [])
+    checklist = (directory / "pcbway-checklist.md").read_text()
+    assert "Mid X" in checklist and "Mid Y" in checklist
+    assert "footprint anchor" in checklist and "off-center" in checklist
+
+
+def test_bom_missing_mpn_blocks(ready):
+    directory, design = ready
+    (directory / "bom.csv").write_text(
+        "Reference,Value,Footprint,MPN\n"
+        "U1,ESP32-MINI-1-N4,Espressif:ESP32-MINI-1,ESP32-MINI-1-N4\n"
+        "R1,220,Resistor_SMD:R_0402_1005Metric,\n"
+        "J2,Conn_01x06,Connector_JST:JST_GH,BM06B-GHS-TBT\n"
+    )
+    assert "bom: R1 MPN differs from design" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+def test_bom_missing_component_blocks(ready):
+    directory, design = ready
+    lines = (directory / "bom.csv").read_text().splitlines()
+    (directory / "bom.csv").write_text(
+        "\n".join(line for line in lines if not line.startswith("R1,")) + "\n"
+    )
+    assert "bom: R1 missing" in pcbway.prepare(directory, design, REVISION, [])
+
+
+def test_missing_position_reference_blocks(ready):
+    directory, design = ready
+    lines = (directory / "position.csv").read_text().splitlines()
+    (directory / "position.csv").write_text(
+        "\n".join(line for line in lines if not line.startswith("R1,")) + "\n"
+    )
+    assert "placement: R1 missing from position.csv" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+def test_duplicate_position_reference_blocks(ready):
+    directory, design = ready
+    lines = (directory / "position.csv").read_text().splitlines()
+    (directory / "position.csv").write_text("\n".join([*lines, lines[1]]) + "\n")
+    assert "placement: duplicate reference U1" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+@pytest.mark.parametrize(
+    "row, reason",
+    [
+        (
+            "U1,ESP32,ESP32-MINI-1,9.000,-12.600,0,top",
+            "placement: U1 XY differs from design",
+        ),
+        (
+            "U1,ESP32,ESP32-MINI-1,7.000,12.600,0,top",
+            "placement: U1 XY differs from design",
+        ),
+        (
+            "U1,ESP32,ESP32-MINI-1,7.000,-12.600,90,top",
+            "placement: U1 rotation differs from design",
+        ),
+        (
+            "U1,ESP32,ESP32-MINI-1,7.000,-12.600,0,bottom",
+            "placement: U1 must be on the top side",
+        ),
+        (
+            "U1,ESP32,ESP32-MINI-1,nan,-12.600,0,top",
+            "placement: U1 has non-finite coordinates",
+        ),
+        (
+            "U1,ESP32,ESP32-MINI-1,x,-12.600,0,top",
+            "placement: U1 has invalid coordinates",
+        ),
+    ],
+)
+def test_invalid_placement_blocks(ready, row, reason):
+    directory, design = ready
+    lines = (directory / "position.csv").read_text().splitlines()
+    lines[1] = row
+    (directory / "position.csv").write_text("\n".join(lines) + "\n")
+    assert any(
+        item.startswith(reason)
+        for item in pcbway.prepare(directory, design, REVISION, [])
+    )
+
+
+def test_component_outside_board_blocks(ready):
+    directory, design = ready
+    design["components"][0]["x"] = 41.0
+    write_simulation(directory, design)
+    assert "placement: U1 is outside the board" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+def test_missing_or_unsourced_evidence_blocks(ready):
+    directory, design = ready
+    design["evidence"] = [
+        entry for entry in design["evidence"] if entry["id"] != "pcbway-pinout"
+    ]
+    assert "evidence: pcbway-pinout must be resolved with a source" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+    design = make_design()
+    design["evidence"][0]["source"] = " "
+    write_simulation(directory, design)
+    assert "evidence: pcbway-stackup must be resolved with a source" in pcbway.prepare(
+        directory, design, REVISION, []
+    )
+
+
+def test_review_required_warning_does_not_block(ready):
+    directory, design = ready
+    findings = [{"severity": "warning", "code": "review_required", "message": "review"}]
+    assert pcbway.prepare(directory, design, REVISION, findings) == []
+
+
+def test_review_required_that_is_not_a_warning_blocks(ready):
+    directory, design = ready
+    findings = [{"severity": "error", "code": "review_required", "message": "review"}]
+    assert pcbway.prepare(directory, design, REVISION, findings) == [
+        "finding review_required: review"
+    ]
+
+
+def test_pcbway_blocked_is_never_ignored(ready):
+    directory, design = ready
+    findings = [
+        {"severity": "warning", "code": "pcbway_blocked", "message": "earlier blocker"}
+    ]
+    assert pcbway.prepare(directory, design, REVISION, findings) == [
+        "finding pcbway_blocked: earlier blocker"
+    ]
+
+
+def test_engineering_and_job_findings_block(ready):
+    directory, design = ready
+    findings = [
+        {
+            "severity": "warning",
+            "code": "route_blocked",
+            "message": "Net ACC_IN: no route",
+        }
+    ]
+    assert pcbway.prepare(directory, design, REVISION, findings) == [
+        "finding route_blocked: Net ACC_IN: no route"
+    ]
+
+
+def test_generic_symbols_requires_resolved_pin_review(ready):
+    directory, design = ready
+    finding = [
+        {"severity": "warning", "code": "generic_symbols", "message": "passive pins"}
+    ]
+    assert pcbway.prepare(directory, design, REVISION, finding) == []
+    design = make_design(
+        evidence=[entry for entry in RESOLVED_EVIDENCE if entry["id"] != "pin-review"]
+    )
+    write_simulation(directory, design)
+    assert pcbway.prepare(directory, design, REVISION, finding) == [
+        "finding generic_symbols: passive pins"
+    ]
+
+
+def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
+    directory, design = ready
+    for entry in design["evidence"]:
+        if entry["id"] == "pin-review":
+            entry["source"] = None
+            entry["status"] = "open"
+    write_simulation(directory, design)
+    finding = [
+        {"severity": "warning", "code": "generic_symbols", "message": "passive pins"}
+    ]
+    assert "finding generic_symbols: passive pins" in pcbway.prepare(
+        directory, design, REVISION, finding
+    )
+
+
+def test_checklist_written_when_artifacts_missing(tmp_path):
+    directory = tmp_path / "empty"
+    directory.mkdir()
+    design = make_design()
+    write_simulation(directory, design)
+    reasons = pcbway.prepare(directory, design, REVISION, [])
+    assert "file: board-F_Cu.gtl missing or empty" in reasons
+    assert (
+        "- file: board-F_Cu.gtl missing or empty"
+        in (directory / "pcbway-checklist.md").read_text()
+    )
+    assert not (directory / "pcbway-submission.zip").exists()
+
+
+def test_archive_excludes_private_sources(ready):
+    directory, design = ready
+    (directory / "design.json").write_text(json.dumps(design))
+    (directory / "board.kicad_pcb").write_text("(kicad_pcb)")
+    assert pcbway.prepare(directory, design, REVISION, []) == []
+    with zipfile.ZipFile(directory / "pcbway-submission.zip") as archive:
+        names = set(archive.namelist())
+    assert "design.json" not in names and "board.kicad_pcb" not in names
+    assert names == EXPECTED_ARCHIVE

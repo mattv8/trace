@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
@@ -12,6 +13,8 @@ interface Props {
   selected: string
   onSelect: (ref: string) => void
   load: (jobId: string, file: string) => Promise<Blob>
+  highlightedRefs?: string[]
+  viewPanel?: HTMLElement | null
 }
 
 function assertEmbeddedGlb(buffer: ArrayBuffer) {
@@ -129,7 +132,7 @@ function Model({ blob, onError, controlsRef }: { blob: Blob; onError: (message: 
   return <div ref={container} className="viewer-model" data-viewer-model="3d" aria-label="KiCad 3D model" />
 }
 
-export default function Viewer({ tab, project, selected, onSelect, load }: Props) {
+export default function Viewer({ tab, project, selected, onSelect, load, highlightedRefs = [], viewPanel }: Props) {
   const job = project.jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0)
   const pcbFiles = job?.files.filter(file => file.toLowerCase().endsWith('.svg') && file.toLowerCase().includes('pcb')) ?? []
   const [layer, setLayer] = useState('')
@@ -144,6 +147,9 @@ export default function Viewer({ tab, project, selected, onSelect, load }: Props
   const [error, setError] = useState('')
   const [zoom, setZoom] = useState(1)
   const [pan, setPan] = useState({ x: 0, y: 0 })
+  const [showNets, setShowNets] = useState(true)
+  const [showRefs, setShowRefs] = useState(true)
+  const [showSelection, setShowSelection] = useState(true)
   const drag = useRef<{ x: number; y: number; panX: number; panY: number } | null>(null)
   const canvasRef = useRef<HTMLDivElement>(null)
   const modelControls = useRef<{ fit: () => void; zoom: (factor: number) => void } | null>(null)
@@ -191,6 +197,13 @@ export default function Viewer({ tab, project, selected, onSelect, load }: Props
   const fallback = !showAsset && (!file || !!error)
   const width = Math.max(project.design.width || 0, 1)
   const height = Math.max(project.design.height || 0, 1)
+  const source = showAsset ? (file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render') : fallback ? 'Design diagram · not a KiCad render' : 'Loading render…'
+  const componentClass = (ref: string, overlay = false) => [
+    'viewer-component',
+    overlay && 'viewer-overlay',
+    showSelection && (selected === ref || highlightedRefs.includes(ref)) && 'selected',
+    showSelection && (selected || highlightedRefs.length > 0) && selected !== ref && !highlightedRefs.includes(ref) && 'dimmed',
+  ].filter(Boolean).join(' ')
   const fit = () => { setZoom(1); setPan({ x: 0, y: 0 }); modelControls.current?.fit() }
   const changeZoom = (factor: number) => {
     if (tab === '3D' && modelControls.current) modelControls.current.zoom(factor)
@@ -199,15 +212,13 @@ export default function Viewer({ tab, project, selected, onSelect, load }: Props
 
   return (
     <section className="trace-viewer" data-viewer={tab.toLowerCase()} aria-label={`${tab} viewer`}>
-      <div className="viewer-toolbar" data-viewer-toolbar="controls">
-        <span className="viewer-source">{showAsset ? (file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render') : fallback ? 'Design diagram · not a KiCad render' : 'Loading render…'}</span>
+      {viewPanel && createPortal(<div className="viewer-options" data-viewer-toolbar="controls">
         {tab === 'PCB' && pcbFiles.length > 0 && <label>Layer <select aria-label="PCB layer" value={pcbFile} onChange={event => setLayer(event.target.value)}>{pcbFiles.map(name => <option key={name} value={name}>{name === 'pcb.svg' ? 'Composite' : name.replace(/^pcb-/, '').replace(/\.svg$/i, '').replace(/_/g, '.')}</option>)}</select></label>}
-        <div className="viewer-actions">
-          <button type="button" onClick={() => changeZoom(1 / 1.2)} aria-label="Zoom out">−</button>
-          <button type="button" onClick={fit}>Fit</button>
-          <button type="button" onClick={() => changeZoom(1.2)} aria-label="Zoom in">+</button>
-        </div>
-      </div>
+        <label><input type="checkbox" checked={showNets} onChange={event => setShowNets(event.target.checked)} /> Net lines</label>
+        <label><input type="checkbox" checked={showRefs} onChange={event => setShowRefs(event.target.checked)} /> Ref labels</label>
+        <label><input type="checkbox" checked={showSelection} onChange={event => setShowSelection(event.target.checked)} /> Selection highlight</label>
+        <span className="viewer-source">{source}</span>
+      </div>, viewPanel)}
       <div ref={canvasRef} className="viewer-canvas" data-viewer-canvas={tab.toLowerCase()} style={{ touchAction: zoom === 1 ? 'pan-y' : 'none' }}
         onPointerDown={event => { if (modelControls.current && tab === '3D' || event.pointerType === 'touch' && zoom === 1 || (event.target as HTMLElement).closest('[data-component-ref]')) return; drag.current = { x: event.clientX, y: event.clientY, panX: pan.x, panY: pan.y }; event.currentTarget.setPointerCapture(event.pointerId) }}
         onPointerMove={event => { if (drag.current) setPan({ x: drag.current.panX + event.clientX - drag.current.x, y: drag.current.panY + event.clientY - drag.current.y }) }}
@@ -217,19 +228,25 @@ export default function Viewer({ tab, project, selected, onSelect, load }: Props
           {showAsset && file === 'board.glb' ? <Model blob={asset.blob} onError={failModel} controlsRef={modelControls} /> : showAsset && tab === 'PCB' && asset.viewBox ? (
             <svg viewBox={asset.viewBox.join(' ')} role="img" aria-label="Interactive KiCad PCB render">
               <image href={asset.url} x={asset.viewBox[0]} y={asset.viewBox[1]} width={asset.viewBox[2]} height={asset.viewBox[3]} />
-              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={selected === component.ref ? 'viewer-component viewer-overlay selected' : 'viewer-component viewer-overlay'} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} /><title>{component.ref} · {component.value}</title></g>)}
+              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref, true)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} /><title>{component.ref} · {component.value}</title></g>)}
             </svg>
           ) : showAsset ? <img src={asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? (
             <svg viewBox={`${-width * 0.12} ${-height * 0.12} ${width * 1.24} ${height * 1.24}`} role="img" aria-label="Interactive design placement and net diagram">
               <rect x="0" y="0" width={width} height={height} className="viewer-board" />
-              {nets.map(({ net, from, to }, index) => <line key={`${net}:${from.ref}:${to.ref}:${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className="viewer-net"><title>{net}</title></line>)}
-              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={selected === component.ref ? 'viewer-component selected' : 'viewer-component'} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} /><text y={-Math.max(width, height) * 0.026}>{component.ref}</text><title>{component.ref} · {component.value}</title></g>)}
+              {showNets && nets.map(({ net, from, to }, index) => <line key={`${net}:${from.ref}:${to.ref}:${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className="viewer-net"><title>{net}</title></line>)}
+              {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} />{showRefs && <text y={-Math.max(width, height) * 0.026}>{component.ref}</text>}<title>{component.ref} · {component.value}</title></g>)}
             </svg>
           ) : null}
         </div>
+        <span className="viewer-canvas-source">{source}</span>
         {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || (job ? 'No render available for this view.' : 'No preview job for this revision.')}</p>}
       </div>
-      {showAsset && project.design.components.length > 0 && <div className="viewer-components" data-viewer-components="selection" aria-label="Select component">{project.design.components.map(component => <button type="button" key={component.ref} aria-pressed={selected === component.ref} onClick={() => onSelect(component.ref)}>{component.ref}</button>)}</div>}
+      <div id="zoom-controls" className="viewer-actions" aria-label="Zoom controls">
+        <button type="button" onClick={fit}>Fit</button>
+        <button type="button" onClick={() => changeZoom(1 / 1.2)} aria-label="Zoom out">−</button>
+        <button type="button" onClick={() => changeZoom(1.2)} aria-label="Zoom in">+</button>
+        {tab !== '3D' && <span>{Math.round(zoom * 100)}%</span>}
+      </div>
     </section>
   )
 }

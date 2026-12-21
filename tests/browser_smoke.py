@@ -3,6 +3,7 @@
 Run: uv run --with playwright==1.66.0 python tests/browser_smoke.py
 """
 
+import os
 import re
 from functools import partial
 from pathlib import Path
@@ -10,7 +11,7 @@ from pathlib import Path
 from playwright.sync_api import Error, Page, expect, sync_playwright
 
 URL = "http://127.0.0.1:18300/#/projects/led-circuit"
-SCREENSHOTS = Path(__file__).resolve().parents[1] / ".sessions" / "trace"
+SCREENSHOTS = Path(os.environ.get("TRACE_SMOKE_SCREENSHOTS", Path(__file__).resolve().parents[1] / ".sessions" / "trace"))
 VIEWPORTS = {"desktop": {"width": 1440, "height": 900}, "mobile": {"width": 390, "height": 844}}
 
 
@@ -34,33 +35,56 @@ def expect_render(page: Page, tab: str) -> None:
     )
 
 
+def open_view(page: Page, name: str) -> None:
+    tabs = page.get_by_role("navigation", name="Project views")
+    button = tabs.get_by_role("tab", name=re.compile(rf"^{re.escape(name)}"))
+    if not button.count():
+        tabs.get_by_role("button", name="Add view").click()
+        page.locator("#add-view-menu").get_by_role("button", name=name, exact=True).click()
+    else:
+        button.click()
+
+
+def open_inspector(page: Page) -> None:
+    toggle = page.get_by_role("button", name="Inspector", exact=True)
+    if toggle.get_attribute("aria-expanded") != "true":
+        toggle.click()
+
+
 def exercise_workspace(page: Page, label: str) -> None:
     page.goto(URL, wait_until="domcontentloaded")
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
-    expect(page.locator("#view-toolbar")).to_contain_text("led-circuit")
+    expect(page.locator("#app-bar")).to_contain_text("Trace")
     assert page.url.endswith("#/projects/led-circuit")
     expect_render(page, "Schematic")
     expect(page.get_by_role("button", name="Run preview")).to_be_in_viewport()
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-schematic.png"))
 
-    page.get_by_role("button", name="PCB", exact=True).click()
+    page.get_by_role("tab", name="Layout", exact=True).click()
     board = page.get_by_role("img", name="Interactive KiCad PCB render")
     expect(board).to_be_visible()
     board.locator('[data-component-ref="D1"]').click()
+    open_inspector(page)
     expect(page.locator("#component-details")).to_contain_text("D1")
+    page.get_by_role("button", name="View", exact=True).click()
     expect(page.get_by_label("PCB layer")).to_be_visible()
 
+    page.get_by_role("button", name="Objects", exact=True).click()
     page.get_by_placeholder("Search components…").fill("R1")
     expect(page.locator("#component-list [data-component-ref]")).to_have_count(1)
     page.locator('#component-list [data-component-ref="R1"]').click()
     expect(page.locator("#component-details")).to_contain_text("330")
     expect(page.locator("#component-details")).to_contain_text("LED_A")
     expect(board.locator('[data-component-ref="R1"]')).to_have_class(re.compile(r"\bselected\b"))
+    page.get_by_role("button", name="Trace net LED_A").click()
+    expect(page.locator("#net-details")).to_contain_text("LED_A")
+    expect(page.locator("#net-details")).to_contain_text("R1")
+    expect(board.locator('[data-component-ref="R1"]')).to_have_class(re.compile(r"\bselected\b"))
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-pcb.png"))
     page.get_by_placeholder("Search components…").fill("")
 
-    page.get_by_role("button", name="3D", exact=True).click()
+    page.get_by_role("tab", name="3D View", exact=True).click()
     page.wait_for_function(
         """() => {
           const viewer = document.querySelector('[data-viewer="3d"]');
@@ -71,18 +95,42 @@ def exercise_workspace(page: Page, label: str) -> None:
     )
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-3d.png"))
 
-    page.get_by_role("button", name=re.compile(r"^Checks")).click()
+    open_view(page, "Checks")
     expect(page.locator("#checks-panel")).to_contain_text("Design and job findings")
     expect(page.locator("#finding-list .finding").first).to_be_visible()
-    page.get_by_role("button", name="Files", exact=True).click()
+    page.get_by_role("tab", name="Files", exact=True).click()
     expect(page.locator("#files-panel")).to_contain_text("schematic.svg")
     expect(page.locator("#files-panel")).to_contain_text("pcb.svg")
+    exercise_tables(page)
+
+
+def exercise_tables(page: Page) -> None:
+    open_view(page, "Components")
+    table = page.locator('[data-design-table="components"]')
+    rows = table.locator("tbody tr td:first-child")
+    original = rows.all_text_contents()
+    assert len(original) > 1
+    header = table.locator("th").first
+    for direction, expected in (("Ascending", sorted(original)), ("Descending", sorted(original, reverse=True))):
+        header.locator('summary[aria-label="Sort Reference"]').click()
+        header.get_by_role("button", name=direction).click()
+        expect(header).to_have_attribute("aria-sort", direction.lower())
+        assert rows.all_text_contents() == expected
+    header.locator('summary[aria-label="Sort Reference"]').click()
+    header.get_by_role("button", name="Clear sort").click()
+    expect(header).to_have_attribute("aria-sort", "none")
+    assert rows.all_text_contents() == original
+    open_view(page, "Nets")
+    nets = page.locator('[data-design-table="nets"]')
+    nets.get_by_role("button", name="LED_A", exact=True).click()
+    expect(page.locator("#net-details")).to_contain_text("LED_A")
+    expect(page.locator("#net-details")).to_contain_text("R1")
 
 
 def exercise_lab(page: Page, label: str) -> None:
     page.goto(URL.replace("led-circuit", "garage-controller"))
-    expect(page.locator("#view-toolbar")).to_contain_text("garage-controller")
-    page.get_by_role("button", name="Lab", exact=True).click()
+    expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("garage-controller")
+    open_view(page, "Lab")
     expect(page.locator("#inspector")).to_have_count(0)
     page.locator('[data-lab-field="scenario"] select').select_option("lock")
     supply = page.locator('[data-lab-field="voltage"] input')
@@ -101,9 +149,9 @@ def exercise_lab(page: Page, label: str) -> None:
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-lab.png"))
-    page.get_by_role("button", name=re.compile(r"^Checks")).click()
+    open_view(page, "Checks")
     expect(page.locator("#lab-scope")).to_be_hidden()
-    page.get_by_role("button", name="Lab", exact=True).click()
+    open_view(page, "Lab")
     expect(page.locator("#lab-readout")).to_contain_text("2400 ms")
     supply.fill("18")
     expect(page.locator("#lab-scope")).to_have_count(0)
@@ -135,7 +183,7 @@ def exercise_late_response(page: Page) -> None:
 
     page.route(f"{base}**", intercept)
     page.reload()
-    page.get_by_role("button", name="Lab", exact=True).click()
+    open_view(page, "Lab")
     scenario = page.locator('[data-lab-field="scenario"] select')
     scenario.select_option("door")
     run = page.get_by_role("button", name="Run scenario")
@@ -161,9 +209,21 @@ def exercise_model_fallback(page: Page) -> None:
     page.route("**/files/board.glb", lambda route: route.fulfill(status=503, body="unavailable"))
     page.goto(URL, wait_until="domcontentloaded")
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
-    page.get_by_role("button", name="3D", exact=True).click()
+    page.get_by_role("tab", name="3D View", exact=True).click()
     expect_render(page, "3D")
-    expect(page.locator('[data-viewer="3d"] .viewer-source')).to_have_text("KiCad top image")
+    expect(page.locator('[data-viewer="3d"] .viewer-canvas-source')).to_have_text("KiCad top image")
+
+
+def exercise_mobile_add_view_pointer(page: Page) -> None:
+    fresh = page.context.new_page()
+    try:
+        fresh.goto(URL, wait_until="domcontentloaded")
+        fresh.get_by_role("tab", name="Files", exact=True).click()
+        fresh.get_by_role("button", name="Add view").click()
+        fresh.locator("#add-view-menu").get_by_role("button", name="Components", exact=True).click(timeout=5000)
+        expect(fresh.get_by_role("tab", name="Components", exact=True)).to_be_visible()
+    finally:
+        fresh.close()
 
 
 def main() -> None:
@@ -172,7 +232,8 @@ def main() -> None:
     with sync_playwright() as playwright:
         for browser_name in ("chromium", "webkit"):
             try:
-                browser = getattr(playwright, browser_name).launch()
+                executable = os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH") if browser_name == "chromium" else None
+                browser = getattr(playwright, browser_name).launch(executable_path=executable)
             except Error as error:
                 print(f"SKIP {browser_name}: browser could not launch: {error}")
                 continue
@@ -188,6 +249,8 @@ def main() -> None:
                         exercise_lab(page, f"{browser_name}-{viewport_name}")
                         if viewport_name == "desktop":
                             exercise_late_response(page)
+                        else:
+                            exercise_mobile_add_view_pointer(page)
                         assert not writes, f"Unexpected write requests: {writes}"
                         print(f"PASS {browser_name} {viewport_name}")
                         tested.append(f"{browser_name}/{viewport_name}")

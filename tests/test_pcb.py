@@ -52,6 +52,18 @@ def test_real_footprints_are_routed_and_deterministic(tmp_path, monkeypatch):
     sexpdata.loads(text)
 
 
+def test_thermal_stencil_does_not_isolate_underlying_copper(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    path = tmp_path / "footprints/Test.pretty/R.kicad_mod"
+    stencil = '(pad "" smd rect (at 1 0) (size 0.8 0.8) (layers "F.Paste" "F.Mask"))'
+    path.write_text(FOOTPRINT.replace("(model", stencil + "\n  (model"))
+    dest = tmp_path / "board"
+    findings = generate_pcb({**design(), "layers": 4}, dest)
+    assert not [f for f in findings if f["severity"] == "error"]
+    assert '(segment ' in dest.read_text()
+    assert '(layers "F.Paste" "F.Mask")' in dest.read_text()
+
+
 def test_blocked_route_reports_finding(tmp_path, monkeypatch):
     library(tmp_path, monkeypatch)
     board = design()
@@ -110,6 +122,33 @@ def test_four_layer_board_lists_inner_copper(tmp_path, monkeypatch):
     generate_pcb(board, dest)
     assert '"In1.Cu"' in dest.read_text()
     assert '"In2.Cu"' in dest.read_text()
+
+
+def test_locator_hole_is_preserved_as_an_unconnected_obstacle(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    path = tmp_path / "footprints" / "Test.pretty" / "R.kicad_mod"
+    path.write_text(FOOTPRINT.replace('(model "/unsafe/model.wrl")',
+                    '(pad "" np_thru_hole circle (at 0 2) (size 1 1) (drill 1) (layers "*.Cu" "*.Mask"))'))
+    dest = tmp_path / "board"
+    findings = generate_pcb(design(), dest)
+    assert not [f for f in findings if f["severity"] == "error"]
+    assert dest.read_text().count("np_thru_hole") == 2
+
+
+def test_assembly_reference_mode_preserves_fab_labels_and_polarity(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    path = tmp_path / "footprints" / "Test.pretty" / "R.kicad_mod"
+    path.write_text(FOOTPRINT.replace('(model "/unsafe/model.wrl")', '''
+        (property "Reference" "REF**" (at 0 -1) (layer "F.SilkS"))
+        (fp_text user "${REFERENCE}" (at 0 0) (layer "F.Fab"))
+        (fp_text user "+" (at 1 1) (layer "F.SilkS"))'''))
+    board = design()
+    board["constraints"]["assembly_references_only"] = True
+    dest = tmp_path / "board"
+    generate_pcb(board, dest)
+    assert dest.read_text().count("(hide yes)") == 2
+    assert dest.read_text().count('"${REFERENCE}"') == 2
+    assert dest.read_text().count('fp_text user "+"') == 2
 
 
 def test_courtyard_overlap_is_reported(tmp_path, monkeypatch):
@@ -175,6 +214,27 @@ def test_official_mini_keepout_is_preserved_and_blocks_routing(tmp_path, monkeyp
     for segment in segments:
         points = [part[1:3] for part in segment if isinstance(part, list) and part and str(part[0]) in {"start", "end"}]
         assert not LineString(points).intersects(keepout)
+
+
+@pytest.mark.parametrize("angle, bounds", [
+    (0, (13.4, 7.8, 26.6, 13.2)),
+    (90, (26.8, 13.4, 32.2, 26.6)),
+])
+def test_native_antenna_zone_follows_module_placement(tmp_path, angle, bounds):
+    from shapely.geometry import Polygon
+
+    board = design()
+    board.update(width=40, height=40, components=[{
+        "ref": "U1", "value": "ESP32", "footprint": "Espressif:ESP32-MINI-1",
+        "x": 20, "y": 20, "rotation": angle, "pins": {"1": "GND"},
+    }])
+    dest = tmp_path / "board.kicad_pcb"
+    generate_pcb(board, dest)
+    node = sexpdata.loads(dest.read_text())
+    for tag in ("footprint", "zone", "polygon", "pts"):
+        node = next(p for p in node if isinstance(p, list) and str(p[0]) == tag)
+    polygon = Polygon([p[1:3] for p in node[1:]])
+    assert polygon.symmetric_difference(box(*bounds)).area < 1e-8
 
 
 def test_unrelated_footprint_zone_is_rejected(tmp_path, monkeypatch):

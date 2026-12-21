@@ -58,11 +58,27 @@ def test_tools_jobs_and_catalog(server):
     assert call(server, "preview_open", name="demo") == "http://127.0.0.1:8300/#/projects/demo"
 
 
+def test_failed_layout_job_guides_agent_without_modifying_evidence(server, monkeypatch):
+    from tracecad.jobs import Jobs
+
+    report = {"kind": "checks", "revision": "original", "status": "failed",
+              "findings": [{"severity": "error", "code": "unconnected_items",
+                            "message": "Missing connection between items"}]}
+    monkeypatch.setattr(Jobs, "get", lambda *_: report)
+    result = call(server, "job_status", name="demo", id="job")
+    assert "pcb_validate" in result["next_step"]
+    assert "job_status" in result["next_step"]
+    assert "next_step" not in report
+    assert result["findings"] == report["findings"]
+    report.update(status="ready", findings=[])
+    assert call(server, "job_status", name="demo", id="job") == report
+
+
 def test_edit_trace_and_notes(server, monkeypatch):
     initial = call(server, "project_create", design={
         "name": "demo", "components": [
             {"ref": "R1", "pins": {"1": "GND", "2": "VCC"}},
-            {"ref": "R2", "pins": {"1": "GND"}},
+            {"ref": "R2", "pins": {"1": "GND", "2": ""}},
         ],
     })
     revision = initial["revision"]
@@ -70,6 +86,7 @@ def test_edit_trace_and_notes(server, monkeypatch):
     assert call(server, "project_inspect", name="demo")["revision"] == revision
     assert call(server, "schematic_read", name="demo")["name"] == "demo"
     assert call(server, "pcb_read", name="demo")["name"] == "demo"
+    assert call(server, "schematic_trace_net", name="demo", net="") == []
     assert call(server, "schematic_trace_net", name="demo", net="GND") == [
         {"ref": "R1", "pin": "1"}, {"ref": "R2", "pin": "1"},
     ]
