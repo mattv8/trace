@@ -1,14 +1,15 @@
 # Running firmware in the emulator
 
-This guide covers the ESP32 firmware path: running a firmware build in an offline, patched QEMU emulator, recording what its pins did, and reading that record in the Lab. An emulator result is not hardware proof. The record says so, the Lab says so, and the design gates count it as emulation only. Read [what firmware evidence is worth](firmware-evidence.md) before you use a result for a design decision.
+This guide covers the ESP32 firmware path: running a firmware build in an offline, patched QEMU emulator, recording what its pins did, running a production image on a simulated network, and reading the records in the Lab. An emulator result is not hardware proof. The record says so, the Lab says so, and the design gates count it as emulation only. Read [what firmware evidence is worth](firmware-evidence.md) before you use a result for a design decision.
 
 ## What you need
 
-- Docker, with the `docker` command on your `PATH`. The emulator and the firmware builds run in containers.
+- Docker, with the `docker` command on your `PATH`. The emulator and the firmware builds run in containers. Networked runs also use `docker compose`.
 - Python tooling for the project, run with `uv` from the repository root.
 - The emulator image, built from the emulator's source. See [the emulator image](#the-emulator-image).
 - A fixture build of the garage controller, made by the build tool. See [the fixture build](#the-fixture-build).
 - A garage project in the store. [Getting a first result](#getting-a-first-result) shows how to make one.
+- For a networked run: a production build of the firmware, a network suite, and the simulator images. See [networked runs](#networked-runs).
 
 Firmware runs only from the local command line. The HTTP interface and the MCP interface never run firmware.
 
@@ -23,7 +24,7 @@ Follow these steps in order, from the repository root.
 5. Run the pulse acceptance on `garage-controller`, with the fixture build, its sources and the commit. See [pulse acceptance](#pulse-acceptance).
 6. Run the fault acceptance on the same project and fixture. See [fault acceptance](#fault-acceptance).
 7. Start the server with `uv run tracecad serve`. It listens on `127.0.0.1:8300` by default.
-8. In the web app, open the `garage-controller` project and select the Lab tab. The firmware evidence part of the page lists the stored records. It appears only for garage projects.
+8. In the web app, open the `garage-controller` project and select the Lab tab. The firmware evidence part of the page lists the stored records. For a garage project it lists the pulse, fault and network records.
 
 Building the emulator image, the fixture and the production firmware image needs network access for their fetch stages. The acceptance runs with no network.
 
@@ -303,7 +304,7 @@ The runs of one case do not always share a shape. It has been seen in `A7-mwdt1-
 
 A record is a statement about one firmware build, one emulator and one set of runs. Read it in this order.
 
-**The method label.** The record's `method` says what produced it. For the pulse and fault acceptances it is `emulated-peripheral`. The Lab shows the sentence "Fixture firmware with the real IDF driver on Trace's patched emulator, no network." Read that sentence as the scope of the evidence.
+**The method label.** The record's `method` says what produced it. For the pulse and fault acceptances it is `emulated-peripheral`. The Lab shows the sentence "Fixture firmware with the real IDF driver on Trace's patched emulator, no network." Read that sentence as the scope of the evidence. A network record has the method `emulated-system`, and the Lab shows the sentence "Firmware image on Trace's patched emulator with a simulated network."
 
 **The interventions.** The record lists every change made to the emulator or to the system under test that a real board would not have. The pulse acceptance lists six environment interventions: `synthetic-efuse`, `rng-seed`, `icount`, `rtc-base`, `flash-image` and `emulator-image`. The last one names the image identifier that ran. The fixture build's record is listed as a `build-record` intervention. The fault acceptance adds one intervention for each case, and a poke case's intervention is `guest-state`. Each intervention has a kind, which [firmware evidence](firmware-evidence.md#interventions) describes.
 
@@ -335,10 +336,10 @@ The cause is the PRO CPU's cause when the PRO CPU bit is set, and the APP CPU's 
 
 ## The Lab view
 
-The Lab page shows firmware evidence in a section of the page. The section appears only for garage projects. The view is read-only. The browser cannot run firmware; it reads what the command stored. The server answers two requests:
+The Lab page shows firmware evidence in a section of the page. For a garage project the section lists pulse, fault and network records, with their pin traces. For any other project it lists the network records only. The view is read-only. The browser cannot run firmware; it reads what the command stored. The server answers two requests:
 
 - `GET /api/projects/{name}/lab/firmware` lists the records, newest first, with their gates, scenarios, interventions and the reasons some files are hidden;
-- `GET /api/projects/{name}/lab/pin-traces/{sha256}` returns one pin trace for the chart.
+- `GET /api/projects/{name}/lab/pin-traces/{sha256}` returns one pin trace for the chart. It is answered for garage projects only.
 
 For each record, the view shows:
 
@@ -394,17 +395,413 @@ The path is one direction: the trace drives the circuit, and the circuit does no
 
 The fault device takes one event, `<trigger>:<action>`, and it has no access point action.
 
+## Networked runs
+
+A networked run starts a production firmware image in the emulator, on a simulated network. The command is `tracecad esp32 accept-network`. It takes a network suite: a directory with a manifest, the scripts that act on the network, and a judge that names the checks.
+
+### What a networked run is
+
+The network is a Compose project of the simulator's services. It has an MQTT broker, a time server, an emulated Wi-Fi access point, and a driver container. The driver runs the suite's scripts. It reads the firmware's UART output, talks to the broker, and writes what it observed to an observation file. The runner then reads the emulator's pin tap and the observation file. The suite's judge names the checks and gives each one a result. The command stores the result as a network record.
+
+The network has no route to the outside. The keys, certificates and passwords are made when the simulator starts. They are synthetic, and they are not the release keys.
+
+A networked run is good for checking what the firmware does on the network and on its UART, when a suite states those checks. The garage example checks provisioning, reconnection after a broker restart, the firmware's behaviour when the time server is silent, and its answers to three uploads it must refuse. A networked run is not a test of a real Wi-Fi network, of radio range, of the WPA2 handshake, of a real Home Assistant, of GitHub updates, or of any physical device. The record and the Lab say so.
+
+The suite decides what is tested. The command checks only what the suite declares. A suite with fewer checks gives a result about fewer things.
+
+### Run the garage example
+
+The garage example is a network suite in `examples/garage-controller/network`. It has four scenarios: `provisioning`, `broker-restart`, `silent-time-server` and `update-refusals`. Its [README](../examples/garage-controller/network/README.md) describes each scenario and its files.
+
+The command needs a project in the store. Use `garage-controller`. [Getting a first result](#getting-a-first-result) shows how to create it with `uv run tracecad demo`.
+
+#### Build the images
+
+Build the emulator image from the repository root, as in [the emulator image](#the-emulator-image):
+
+```sh
+docker build -t trace-esp32-qemu:local tools/esp32/qemu
+```
+
+Get the emulator image's ID. Then build the simulator images with Compose. The `firmware` profile needs `TRACE_ESP32_IMAGE` set to the emulator's image ID, even for a build. The build does not use that image:
+
+```sh
+docker image inspect --format '{{.Id}}' trace-esp32-qemu:local
+TRACE_ESP32_IMAGE=<emulator image ID> docker compose -f tools/esp32/netsim/compose.yml --profile firmware build init driver
+```
+
+This builds the simulator image `trace-netsim:local`. The command checks for that image before it starts a launch. The simulator's services, and how the simulator runs, are described in [the simulator's README](../tools/esp32/netsim/README.md).
+
+#### Build the production firmware
+
+Build the production image with the build tool:
+
+```sh
+uv run --project . python tools/esp32/firmware/build.py build <firmware-source-dir> <profile> <out-dir>
+```
+
+- `<firmware-source-dir>` is the firmware repository's work tree. The tool copies it, and refuses a tree with uncommitted changes unless you pass `--allow-uncommitted`. A build from such a tree is not verified.
+- `<profile>` is the profile of the board whose firmware you test. The tool ships `tinypico` and `mini`. The fixture profile, `fixture-native-rmt`, is refused here: the fixture is built with `build-fixture`.
+- `<out-dir>` must be empty, and it must lie outside every git repository.
+
+The build writes `build.json` into `<out-dir>`. Its `source_commit` is the value for `--source-commit`. The command refuses the build when the record names another commit.
+
+Two of the garage example's scenarios need the build record to name the firmware version: `broker-restart` and `update-refusals`. `update-refusals` also needs the record's manifest target. A build that names neither is refused before any launch, with a message that names the scenario. Whenever the record names them, the command passes the firmware version and the manifest target to every scenario, whether or not the scenario needs them; a scenario's `needs` only makes one of them required.
+
+The build record may state a toolchain, as name and version pairs. The stored subject lists it. A record that states none gives an empty toolchain.
+
+#### Run the command
+
+```sh
+uv run tracecad esp32 accept-network \
+  --project garage-controller \
+  --suite examples/garage-controller/network \
+  --build <out-dir> \
+  --source-commit <40-character-lower-case-commit> \
+  --image trace-esp32-qemu:local
+```
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `--project` | yes | The project in the store. The command checks that it exists. |
+| `--suite` | yes | The network suite's directory. See [the suite directory](#the-suite-directory). |
+| `--build` | yes | The production build directory, with its `build.json`. |
+| `--source-commit` | yes | The 40-character lower-case commit the firmware was built from. It must be the commit in `build.json`. |
+| `--image` | yes | The emulator image, for example `trace-esp32-qemu:local`. |
+| `--scenario ID` | no | Run only this scenario of the suite. Repeat the option for more scenarios. Without it, every scenario runs. The gate is then blocked for each scenario that does not run. See [run a selection](#run-a-selection). |
+| `--runs` | no | The number of runs of each scenario. Default `3`. The command accepts 3 to 5. |
+| `--qemu` | no | The emulator source directory. Default `tools/esp32/qemu`. |
+| `--compose-file` | no | A changed copy of the simulator's Compose file, or the default `tools/esp32/netsim/compose.yml`. The file is trusted like the suite: the command runs the services it describes. |
+
+`uv run tracecad esp32 accept-network --help` lists the option names. Each scenario runs `--runs` times. Each run is a launch of its own, with a wall-clock limit. The limit is the scenario's virtual length divided by 0.6, plus 120 seconds, at most 1800 seconds. The suite sets the virtual length of each scenario in `end_ns`.
+
+The command refuses its input before it launches anything. It refuses a test-key build, a build without its record, a scenario whose needs the build does not meet, and a selection with an id the suite does not have. It also refuses when the container engine cannot see the launch directory: each launch makes a private directory under `~/.cache/trace-esp32`, or under the directory named by `TRACE_ESP32_RUNS`, and the engine must be able to see it. The engine must also see the checkout directory that holds the Compose file, not only the launch directory: the services mount files from it, such as `emqx.conf`, and without that the engine reports a mount error. A refusal prints a message on standard error and exits with status 2.
+
+#### What the command prints
+
+The command prints one JSON object on standard output. Its keys are:
+
+- `record_sha256`: the digest of the record;
+- `stored`: whether the record was written to the store;
+- `gate`: the gate `firmware-network`, with `gate`, `passed`, `label`, `blockers` and `steered`;
+- `scenarios`: each scenario's `id` and `passed`;
+- `outcomes`: one entry for each run, in order. An entry is the scenario id and the launch status, as `provisioning:ended`. An entry also carries a reason when the run's observation file was missing or rejected: `observations-none` or `observations-rejected`;
+- `not_evidence_for`: the list of things the record is not evidence for, including the limitations of the suite;
+- `source_commit_verified`: whether the build record verifies the commit;
+- `subject_kind`: the subject's kind, `production-image` or `profile-image`;
+- `observations`: one digest for each run's observation file, in order.
+
+On standard error the command prints three kinds of message. A driver that exits with a non-zero status has its last 20 lines printed under a header that says they are not evidence and are not stored. Those lines go to the terminal of the person who runs the command only. The command does not check them for credentials. The container engine also keeps the containers' last output, up to 1 MiB each, until the containers are removed. A teardown that cannot be confirmed prints the commands in [teardown not confirmed](#teardown-not-confirmed). A launch that cannot start prints its reason, and when its teardown is also not confirmed, the same commands follow that reason. An interrupted launch whose teardown is not confirmed prints the same commands.
+
+#### Exit codes and stored files
+
+The command exits with:
+
+- `0` when the gate `firmware-network` passed;
+- `1` when the gate is blocked. The record may still be stored; the `stored` key says whether it was;
+- `2` when the command refuses its input or cannot run. No record is stored in that case. If writing to the store fails partway, observation files without a record can remain.
+
+The record is stored when every launched scenario's first run has a pin trace, and at least one run's observation file was accepted. When it is stored, the command writes three kinds of file under the store directory, which is `$TRACE_HOME` or `.trace`:
+
+- the record, at `projects/<project>/firmware-evidence/<sha256>.json`;
+- the first run's pin trace of each scenario, at `projects/<project>/pin-traces/<sha256>.json`;
+- each accepted run's observation file, at `projects/<project>/firmware-observations/<sha256>.jsonl`.
+
+The record's fields are described in [the network record](firmware-evidence.md#the-network-record).
+
+#### Run a selection
+
+A selection runs only the scenarios you name, each the number of times `--runs` gives:
+
+```sh
+uv run tracecad esp32 accept-network \
+  --project garage-controller \
+  --suite examples/garage-controller/network \
+  --build <out-dir> \
+  --source-commit <40-character-lower-case-commit> \
+  --image trace-esp32-qemu:local \
+  --scenario provisioning --scenario silent-time-server
+```
+
+The gate stays blocked after a selection. The record names every scenario of the suite, not only the ones you ran. The gate requires each named scenario exactly once. So for each scenario you did not run it reports `Scenario <id> must appear exactly once.`. The command exits with `1`, and the record is stored when the storage rules above hold.
+
+A selection is a way to repeat part of a suite while you work on it. It is not evidence for the whole suite. A gate passes only when a record holds every scenario of the suite, each with every check passing.
+
+### Write a suite for your own board
+
+A network suite is a directory. The command loads it, runs its driver in the simulator's containers, and judges the runs with its `judge.py`.
+
+#### Trust
+
+A suite is code. Its `judge.py` runs in the `tracecad` process on your machine, when the command loads it. Its `driver/` files and `acl.conf` run inside the simulator's containers. Use only suites you trust, in the same way that you use firmware and images.
+
+#### The suite directory
+
+The command reads these files from the directory. All five are required:
+
+- `suite.json`: the manifest;
+- `acl.conf`: the broker's access rules;
+- `judge.py`: the judge, with a function `judge`;
+- `driver/__init__.py`: the driver package, which may be empty;
+- `driver/script.py`: the scripts, and the names the driver needs.
+
+Other files in the directory, such as more driver modules, are allowed. The directory may hold at most 64 regular files, with at most 1 MiB in all. Links and other special files are refused. A `__pycache__` directory is ignored. The command copies the suite before it launches anything, and the copy is what runs. A change to the suite after the copy does not affect a run in progress.
+
+The suite's digest is the SHA-256 of its files, their relative paths and their contents, sorted. The digest of `driver/` is computed the same way over those files alone. The record names both.
+
+#### suite.json
+
+`suite.json` is a JSON object. It has no other keys than the ones below. Each key has the type given, and a value of another type refuses the suite.
+
+| Key | Type and limits | Meaning |
+|---|---|---|
+| `schema` | the text `trace.network-suite/1` | The format. |
+| `id` | lower-case letters, digits and hyphens, starting with a letter or digit, at most 64 characters | The suite's name. The record stores it. |
+| `title` | printable text, 1 to 128 characters | The suite's title. |
+| `device_host` | letters, digits, dots and hyphens, at most 253 characters, not starting or ending with a dot or hyphen | The name the device uses on the network. The device's certificate has this name. |
+| `pins` | a list of 1 to 40 different GPIO numbers, each from 0 to 39 | The pins the emulator's pin tap records. |
+| `scenarios` | a list of 1 to 16 scenarios, with different ids | The scenarios. |
+
+Each scenario is an object with these keys:
+
+| Key | Type and limits | Meaning |
+|---|---|---|
+| `id` | as for the suite's `id` | The scenario's name. The driver's `SCENARIOS` must have a function with this name. |
+| `title` | printable text, 1 to 128 characters | The scenario's title. |
+| `end_ns` | an integer above 0 and at most 900000000000 (900 seconds) | The emulator's virtual run length, in nanoseconds. |
+| `ntp_silent` | `true` or `false` | `true` makes the time server accept requests without answering, for the whole run. |
+| `controls` | a list of `stop-broker` and `start-broker`, in the order they run | The control actions the driver asks for, in order. A run may perform at most 8 control actions. |
+| `boots` | an integer of at least 1 | The number of boot episodes the pin tap must show. The first boot is one. Each more boot needs a group of restart resets. |
+| `checks` | a list of 1 to 32 check names, each as an `id`, with different names, none of them one of the seven common check names (`runs`, `complete`, `tap`, `controls`, `resets`, `driver-identity`, `ap-handshake`) | The checks the judge returns, in this order. |
+| `limitation` | printable text, 1 to 1024 characters | The sentence that the record carries as a limitation of this scenario. |
+| `needs` | optional: a list of `firmware_version` and `manifest_target`, with no repeats | What the build record must name. Without the build's value, the command refuses the scenario before it launches. |
+
+The loader rejects a key that is not in the list, and a value of another type. `end_ns` must be an integer. A boolean does not count as an integer here.
+
+#### The driver script
+
+`driver/script.py` is the module the driver container imports. It must provide these names. The names may be imported from other modules, as the garage example does.
+
+- `SCENARIOS`: a dictionary from each scenario id to a function that takes one argument, the context.
+- `SUBSCRIPTIONS`: a tuple of MQTT topic filters. The observer subscribes to them when it connects, as the account `observer`.
+- `classify_uart(raw)`: takes one UART line as bytes, and returns a pair: a class name and a dictionary of fields. The class name is text of printable ASCII. A line the suite does not count returns the class `other`.
+- `view_message(message)`: takes one message that the observer received. It returns a pair: a topic label and a payload value. Return `("other", None)` for any message the suite does not count. The label is printable ASCII of at most 128 characters. The value is `null`, a boolean, an integer, a printable ASCII string of at most 128 characters, or a list or object of those, nested at most three levels.
+
+The core treats the reset banner and the boot lines of the ESP32 ROM on its own. They reach the observation file as the class `boot`, and the suite does not need to classify them.
+
+The context, `ctx`, has these parts:
+
+- `ctx.scenario`: the scenario's `id`, `end_ns`, `suite_sha256`, `firmware_version` and `manifest_target`. The last two are `None` unless the scenario lists them in `needs`.
+- `ctx.device_host`: the suite's `device_host`.
+- `ctx.deadline`: the time, on the monotonic clock, when the run stops. `ctx.clock()` returns the monotonic clock, and `ctx.sleep(seconds)` sleeps.
+- `ctx.wait_until(predicate, timeout_s, what)`: calls `predicate(limit)` until it returns a true value. It raises `StepTimeout` at the timeout or at the run's stop time, whichever comes first.
+- `ctx.step(name)`: writes a `step` row. A name is at most 40 characters: lower-case letters, digits and hyphens.
+- `ctx.expect(mark, classes, timeout_s, what)`: waits for a UART line whose class is one of `classes`, among the lines after index `mark` of `ctx.lines`. It returns that line.
+- `ctx.send(data, cls)`: sends bytes on the UART. It writes a `uart-sent` row after the send succeeds.
+- `ctx.ask(data, sent_cls=..., answer_cls=..., window_s=..., what=...)`: sends a line and returns the answer that arrives within `window_s` of the send. An answer that arrives later is written as a row, and it satisfies nothing.
+- `ctx.wait_reset_banner(mark, timeout_s, what)`: waits for a reset banner after index `mark`.
+- `ctx.publish(topic, payload, qos=0, retain=False)`: publishes as the observer, and writes an `mqtt-sent` row.
+- `ctx.follow(topic)`: subscribes the observer to one more topic, on its live connection.
+- `ctx.request_control(action)` and `ctx.wait_control(n, action)`: ask the runner to stop or start the broker, and wait for its reply.
+- `ctx.await_end()`: waits until the emulator's UART closes, then writes the step `emulator-ended`.
+- `ctx.observer.record(kind, at=..., **fields)`: writes a row of a kind the suite defines. The kind and the fields follow the rules of the observation file. The kinds `start`, `step`, `control`, `end` and the core's own kinds are reserved.
+- `ctx.lines`, `ctx.seen` and `ctx.events`: the UART lines, the messages and the session events received so far. `ctx.pump()` writes what has arrived, and returns the time of that cut.
+- `ctx.secrets`: the run's credentials and file paths. Each run stops if an observation row would contain one of the four credential values.
+
+The time rules for the driver are these:
+
+- A wait never goes past the run's stop time. The stop time is the scenario's virtual length divided by 0.6, plus 60 seconds of wall time.
+- `ctx.ask` sends its request only when the whole answer window fits before the run's stop time. If it does not fit, the request is not sent, and the run stops.
+- An answer counts only when its line arrives within the window.
+- The durations a suite uses are its own. The runner's own waits are in `netsim/timing.py`, and the [simulator's README](../tools/esp32/netsim/README.md#time-rules) lists them.
+
+The observation file records host time. Its times are not the emulated device's clock.
+
+#### acl.conf
+
+`acl.conf` is the broker's access file, in the broker's rule format. Each rule is a term that ends with a full stop, and a rule may run over several lines, as the garage example's does. `init` writes the file into the broker's secrets directory. Two accounts are used:
+
+- `device`: the account the firmware connects with. Its rules must allow what the firmware publishes and subscribes to.
+- `observer`: the account the driver connects with. Its rules must allow the driver's subscriptions and the topics the driver publishes.
+
+End the file with a rule that denies everything else. The garage example's `acl.conf` shows the form.
+
+#### judge.py
+
+`judge.py` defines `judge(scenario_id, run)`. It returns a list with one `Check` for each name in the scenario's `checks`, in the same order. `Check` is imported from `tracecad.esp32.suite`:
+
+```python
+from tracecad.esp32.suite import Check
+```
+
+A `Check` has a `name`, a `status` and a `detail`. The status is `pass`, `fail` or `unknown`. A judge that cannot tell says `unknown`, not `pass`. The detail is printable text. It is cut to 300 characters.
+
+If the judge raises an error, or returns a list that does not match the scenario's checks in name and order, every check of that scenario becomes `unknown`, with the detail "The suite's judge did not return its declared checks."
+
+The `run` argument has these parts:
+
+- `run.scenario`: the scenario's id.
+- `run.rows`: the observation rows of the run, in order, as read-only mappings. The first row is the `start` row and the last is the `end` row, when the file has one. Each row has `kind` and `t_ns`, and the other keys the observation file lists.
+- `run.trace`: the decoded pin tap, or `None` when the tap could not be decoded. Its `trace` attribute is the pin trace. The pin trace has `events`, with `t_ns`, `gpio`, `drive`, `pull`, `source` and `timed_by`; `resets`, with `t_ns`, `scope`, `cause` and `injected_by`; `initial`; `audits`; and `duration_ns`.
+- `run.end_ns`: the scenario's virtual length.
+- `run.ntp_silent`: the scenario's `ntp_silent`.
+- `run.actions`: the control actions the run performed, as pairs of the action and its exit code.
+- `run.firmware_version`: the build record's firmware version, or `None`.
+
+A judge sees only these values. It does not see the files, the credentials or the build record.
+
+The judge runs after every run. The runner counts a `pass` only for a run it accepts. A run that is not accepted cannot make a check pass. The runner changes such a `pass` into `unknown`. An accepted run is one whose launch is `ended`, whose observation file was accepted, whose tap is complete, whose control actions are the ones the scenario lists, and whose start line names the suite and the driver. It is also one that has no fault in its tap and that did not repeat a launch identity. A `fail` is kept even for a run that is not accepted.
+
+#### A minimal suite
+
+This is the smallest suite the loader accepts for one scenario. The device prints `READY` on its UART, then publishes a message on `sensor/state`. The suite has one check, `state-published`. The layout follows the simulator's test fixture in `tools/esp32/netsim/tests/suite`.
+
+Example `suite.json`:
+
+```json
+{
+  "schema": "trace.network-suite/1",
+  "id": "sensor-board",
+  "title": "Sensor board network suite",
+  "device_host": "sensor-board.local",
+  "pins": [4],
+  "scenarios": [
+    {
+      "id": "hello",
+      "title": "Hello",
+      "end_ns": 5000000000,
+      "ntp_silent": false,
+      "controls": [],
+      "boots": 1,
+      "checks": ["state-published"],
+      "limitation": "The state message is the device's own publication, as the emulated firmware sends it."
+    }
+  ]
+}
+```
+
+Example `acl.conf`:
+
+```text
+{allow, {username, "device"}, publish, ["sensor/state"]}.
+{allow, {username, "observer"}, subscribe, ["sensor/#"]}.
+{deny, all}.
+```
+
+Example `driver/__init__.py`:
+
+```python
+"""The sensor board's driver: the scripts the simulator runs."""
+```
+
+Example `driver/script.py`:
+
+```python
+"""Scripts of the sensor board suite. Each script acts, observes and records; it does not judge."""
+
+from netsim.context import Context
+
+SUBSCRIPTIONS = ("sensor/#",)
+STATE_TOPIC = "sensor/state"
+
+
+def classify_uart(raw: bytes) -> tuple[str, dict]:
+    if raw.strip() == b"READY":
+        return "ready", {}
+    return "other", {}
+
+
+def view_message(message) -> tuple[str, object]:
+    if message.topic == STATE_TOPIC:
+        return STATE_TOPIC, message.payload.decode("ascii", errors="replace")
+    return "other", None
+
+
+def _hello(ctx: Context) -> None:
+    ctx.expect(0, {"ready"}, ctx.deadline - ctx.clock(), "ready")
+    ctx.step("ready")
+    ctx.wait_until(lambda limit: any(item.topic == STATE_TOPIC and item.received_at <= limit
+                                     for item in ctx.seen),
+                   ctx.deadline - ctx.clock(), "state")
+    ctx.step("state-seen")
+    ctx.await_end()
+
+
+SCENARIOS = {"hello": _hello}
+```
+
+Example `judge.py`:
+
+```python
+"""Judge the sensor board's observations. Runs on the host, after the runs."""
+
+from tracecad.esp32.suite import Check
+
+
+def judge(scenario_id, run):
+    seen = any(row["kind"] == "mqtt" and row.get("topic") == "sensor/state" for row in run.rows)
+    if seen:
+        return [Check("state-published", "pass", "The state message was observed.")]
+    return [Check("state-published", "fail", "No state message was observed.")]
+```
+
+The driver's waits in this example stop at the run's stop time, so the example sets no durations of its own.
+
+#### The common checks
+
+The runner adds seven checks to every network scenario. They come before the suite's own checks in the record, and the gate requires them in this order. The runner decides each common check from the launch, the observation file and the pin tap. The suite's judge does not decide them.
+
+| Check | Passes when | Fails when | Unknown when |
+|---|---|---|---|
+| `runs` | There are at least three runs, each with its own launch identity. | There are fewer than three runs, or a launch identity repeats or is malformed. | Not used. |
+| `complete` | Each run ended by itself, its observation file was accepted with its `end` row, and its teardown was confirmed. | A run's status is not `ended`, its observation file was missing or rejected, the file has no `end` row, or its teardown failed. | Not used in practice. |
+| `tap` | The pin tap was read in full, decodes at the scenario's `end_ns`, is not truncated, and has no unmodelled write. | The tap was not read in full, could not be decoded, decodes at another bound, is truncated, or has an unmodelled write. | Not used in practice. |
+| `controls` | The control actions performed are the scenario's `controls`, in order. Each was requested, performed and done, and each exited with 0. | The actions differ from the list, the control lines differ from the actions, an action exits non-zero, or more than 8 actions ran. | The observation file is missing. |
+| `resets` | The tap shows the first boot as the APP CPU reset with cause `SW_CPU`. For each later boot it shows one or more PRO CPU resets with cause `SW_CPU`, then the APP CPU reset. Every reset is injected by the firmware. | A reset was injected by the circuit or the test, the first reset is not the boot, a restart group has another cause, or there are other resets. | The observation file or the tap is missing. A run that did not complete, and shows too few resets, is also `unknown` rather than `fail`. |
+| `driver-identity` | Every run's start line names the driver digest that the record names, and the suite's digest. | A start line names another suite or another driver. | No driver digest is known, which happens when no run was accepted. |
+| `ap-handshake` | The emulator announced its handshake report, and a completion lies after the last reset and before the run's bound. | The report announced no completion, or none lies after the last reset and before the bound. | The image did not announce its report, or the tap has no reset. |
+
+The scenario's check is `pass` only when every run passes it. A `fail` in any run makes it `fail`. An `unknown` in any run makes it `unknown` when no run fails it. The check's detail names the first run that gave that result.
+
+#### Teardown not confirmed
+
+Each launch removes its containers and its volumes when it ends. Compose can fail to do so. The runner then kills the project and tries the removal again. If the removal still cannot be confirmed, the command prints a message on standard error that begins with `Compose project <name> may still be running: its teardown was not confirmed`. The message names the project, which starts with `trace-esp32-net-`, and it lists these commands:
+
+```sh
+docker ps -a --filter label=com.docker.compose.project=<project>
+docker volume ls --filter label=com.docker.compose.project=<project>
+docker rm -f <container>
+docker volume rm <volume>
+```
+
+Run the two listing commands with the project name from the message. Then remove each container and each volume they show.
+
+The launch's observations and tap are not used when its teardown is not confirmed. The scenario's `complete` check fails, and the gate is blocked. The other runs still run, and the record is still stored when the storage rules allow it.
+
+If the teardown is confirmed but the launch's directory cannot be removed, the command prints the directory and what remains in it. Remove that directory by hand.
+
+The size of a launch's directory is bounded for each file, not in total. A container that is itself hostile can fill the disk. Use only trusted suites and images.
+
+### Limits of networked results
+
+- **Not hardware.** A networked run does not say anything about a physical board, its radio, its supply or its contacts. The record lists the broker, the time server and the update client as simulated.
+- **The suite decides what is tested.** The gate checks the record against the suite the record names. A passing gate shows that the suite's checks passed in every run. It does not show that the checks cover what the device must do.
+- **Host time.** The times in the observation file are the host's clock. They are not the emulated device's clock. The pin tap's times are the emulator's virtual time.
+- **One trust domain.** The simulator's services share secrets, and the synthetic keys and passwords are not the release keys. The [simulator's README](../tools/esp32/netsim/README.md#what-the-bench-does-not-protect-against) lists what the bench does not protect against.
+- **Control actions.** The only control actions are stopping and starting the broker.
+- **No pulse-timing check.** The common checks do not judge pulse width or edge timing. A suite that needs them must judge them in its own checks, from `run.trace`.
+- **No fault is scheduled.** A networked launch schedules no fault. The command has no option for one.
+
 ## Limits
 
 These limits are the ones the code and the tool READMEs state. Check them before you rely on a result.
 
-- **Networked scenarios.** Networked scenarios are not part of this version.
 - **Not hardware.** No result says anything about a physical board, its pins, its drive strength, its power-up glitches, its supply or its contacts. The design items for those are listed in [firmware evidence](firmware-evidence.md#what-only-a-measurement-can-close).
 - **One model of one chip.** The emulator runs only the classic `esp32` machine. The base has no RMT or IO_MUX model; the local patches add them. In this series every model rule is `documented` or `assumed`. Read the text of an `assumed` rule in `models.json` before you rely on it.
 - **Unknown levels.** A pad whose state the model cannot state reads `X`. A check does not pass on it. Look at the pin trace where a check fails on an unknown level.
 - **Unmodelled writes.** A write the model does not implement fails the run's `modelled` check. The run does not pass by silence. The cases that write one by design are `A8` and `A9-end-marker`, described in [what to expect from a real run](#what-to-expect-from-a-real-run).
 - **Emulator timing.** The emulator runs for a short time past its virtual-time bound. In the emulator's own measurement, with a different firmware, a 400 ms bound and five runs, the clock read 444824 ns past the bound at exit. The pin tap writes nothing with a time above a run's bound, so the overrun adds no events to a trace.
 - **Shape, not every timing.** Three runs with the same pin-trace shape show that the pulses repeat. CPU-timed edges can differ between runs, and three runs do not cover every timing.
-- **The source.** The acceptances read the fixture build's `build.json` and refuse the run without it. They check each output file and each controller source against the hashes the record states, and they store those hashes in the subject. The record's claim about the commit comes from the build tool. The acceptances do not rebuild the firmware or check its source themselves.
-- **Length.** The pulse command runs 12 seconds of virtual time, and the fault command 20 seconds, with no option to change either. The co-simulation accepts at most 60 seconds of trace.
-- **Fault results.** A fault record reports closure durations and answers no safety question. A fault run that is not complete is not evidence for its scenario.
+- **The source.** The acceptances read the fixture build's `build.json` and refuse the run without it. They check each output file and each controller source against the hashes the record states, and they store those hashes in the subject. The record's claim about the commit comes from the build tool. The acceptances do not rebuild the firmware or check its source themselves. The network command reads the production build's `build.json` in the same way, and it does not rebuild the firmware.
+- **Length.** The pulse command runs 12 seconds of virtual time, and the fault command 20 seconds, with no option to change either. A networked run's length is the suite's `end_ns`, at most 900 seconds. The co-simulation accepts at most 60 seconds of trace.
+- **Fault results.** A fault record reports closure durations and answers no safety question. A fault run that is not complete is not evidence for its scenario. The networked results have their own limits, in [networked runs](#networked-runs).
