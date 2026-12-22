@@ -50,7 +50,10 @@ def _write(root: Path, name: str, data: bytes) -> None:
         stream.write(data)
 
 
-def generate(root: Path, wifi_ssid: str) -> None:
+def generate(root: Path, wifi_ssid: str, emulator_root: Path | None = None, *,
+             acl_path: Path, device_host: str) -> None:
+    """Write the generated material into root (the shared secrets volume), and the Wi-Fi
+    passphrase file into emulator_root (the emulator's own volume, when given)."""
     root.mkdir(parents=True, exist_ok=True)
     (root / "ready").unlink(missing_ok=True)
     if not 0 < len(wifi_ssid.encode()) <= 32 or "\0" in wifi_ssid:
@@ -60,19 +63,20 @@ def generate(root: Path, wifi_ssid: str) -> None:
     broker_key = _key()
     broker = _certificate("broker.netsim.test", broker_key, ca.subject, ca_key)
     device_key = _key()
-    device = _certificate("garage-controller.local", device_key, None, None)
+    device = _certificate(device_host, device_key, None, None)
     signing_key = _key()
     ca_pem = ca.public_bytes(serialization.Encoding.PEM)
     device_pem = device.public_bytes(serialization.Encoding.PEM)
     device_private = _private(device_key)
     accounts = {
-        "board": {"user": "garage_board", "password": secrets.token_hex(24)},
-        "ha": {"user": "garage_ha", "password": secrets.token_hex(24)},
+        "board": {"user": "device", "password": secrets.token_hex(24)},
+        "ha": {"user": "observer", "password": secrets.token_hex(24)},
     }
     token = secrets.token_hex(32)
+    wifi_password = secrets.token_hex(16)
     provision = {
         "command": "configure",
-        "wifi": {"ssid": wifi_ssid, "password": secrets.token_hex(16)},
+        "wifi": {"ssid": wifi_ssid, "password": wifi_password},
         "mqtt": {
             "host": "broker.netsim.test",
             "port": 8883,
@@ -89,15 +93,18 @@ def generate(root: Path, wifi_ssid: str) -> None:
         "device.crt": device_pem,
         "device.key": device_private,
         "ota.token": token.encode(),
-        "signing.pem": _private(signing_key),
-        "signing.pub.pem": signing_key.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
-        ),
         "accounts.json": json.dumps(accounts).encode(),
         "provision.json": (json.dumps(provision) + "\n").encode(),
     }
+    files["signing.pem"] = _private(signing_key)
+    files["signing.pub.pem"] = signing_key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
     for name, data in files.items():
         _write(root, name, data)
+    if emulator_root is not None:
+        _write(emulator_root, "wifi.pass", f"{wifi_password}\n".encode("ascii"))
+        os.chmod(emulator_root / "wifi.pass", 0o440)
     emqx = root / "emqx"
     emqx.mkdir(exist_ok=True, mode=0o750)
     emqx.chmod(0o750)
@@ -105,6 +112,6 @@ def generate(root: Path, wifi_ssid: str) -> None:
         f"{account['user']},{account['password']},false\n" for account in accounts.values()
     )
     _write(emqx, "users.csv", users.encode())
-    _write(emqx, "acl.conf", (Path(__file__).parent.parent / "emqx" / "acl.conf").read_bytes())
+    _write(emqx, "acl.conf", acl_path.read_bytes())
     _write(root, ".ready", b"")
     os.replace(root / ".ready", root / "ready")

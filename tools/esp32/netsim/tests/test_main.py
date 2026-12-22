@@ -6,10 +6,7 @@ from pathlib import Path
 
 import pytest
 
-
-@pytest.mark.parametrize(("command", "exit_code"), [("selftest", 143), ("ntp", 0), ("standin", 0)])
-def test_sigterm_exit_status(command, exit_code):
-    program = """
+PROGRAM = """
 import runpy
 import signal
 import sys
@@ -19,18 +16,26 @@ def wait(*args, **kwargs):
     print("ready", flush=True)
     signal.pause()
 
-for name in ("ntp", "pki", "selftest", "standin"):
+for name in ("ntp", "pki", "run"):
     module = types.ModuleType("netsim." + name)
     module.run = wait
     module.serve = wait
     sys.modules[module.__name__] = module
+suite = types.ModuleType("netsim.suite")
+suite.SUITE = "/nonexistent"
+suite.load_driver = lambda root, name: types.SimpleNamespace(serve=wait, run=wait)
+sys.modules[suite.__name__] = suite
 sys.argv = ["netsim", sys.argv[1]]
 runpy.run_module("netsim", run_name="__main__")
 """
+
+
+@pytest.mark.parametrize(("command", "exit_code"), [("ntp", 0), ("network", 143), ("standin", 0), ("selftest", 143)])
+def test_sigterm_exit_status(command, exit_code):
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
     process = subprocess.Popen(
-        [sys.executable, "-c", program, command],
+        [sys.executable, "-c", PROGRAM, command],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

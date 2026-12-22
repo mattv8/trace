@@ -9,6 +9,16 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from netsim import pki, secrets
 
 
+def test_suite_acl_and_device_hostname_are_used(tmp_path):
+    acl = tmp_path / "suite-acl.conf"
+    acl.write_text("suite policy\n")
+    output = tmp_path / "output"
+    pki.generate(output, "TraceNet", acl_path=acl, device_host="sensor.example")
+    assert (output / "emqx" / "acl.conf").read_text() == "suite policy\n"
+    device = x509.load_pem_x509_certificate((output / "device.crt").read_bytes())
+    assert device.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == ["sensor.example"]
+
+
 def test_generated_identities_and_provision(tmp_path):
     pki.generate(tmp_path, "TraceNet")
     ca = x509.load_pem_x509_certificate((tmp_path / "ca.pem").read_bytes())
@@ -21,7 +31,7 @@ def test_generated_identities_and_provision(tmp_path):
     key = serialization.load_pem_private_key((tmp_path / "device.key").read_bytes(), None)
     assert isinstance(key.curve, ec.SECP256R1)
     assert device.public_key().public_numbers() == key.public_key().public_numbers()
-    assert device.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == ["garage-controller.local"]
+    assert device.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.DNSName) == ["widget.netsim.test"]
     if not re.fullmatch(r"[0-9a-f]{64}", (tmp_path / "ota.token").read_text()):
         pytest.fail("invalid OTA token format", pytrace=False)
     raw = (tmp_path / "provision.json").read_bytes()

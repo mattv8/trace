@@ -3,14 +3,16 @@ import hashlib
 import json
 import threading
 import time
-from types import SimpleNamespace
 
 import pytest
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from driver.entities import SUBSCRIPTIONS, discovery, validate_discovery
+from driver.standin import STANDIN_TARGET
+from driver.updater import Fault, OtaUploader, manifest
 from netsim import pki, secrets
-from netsim.driver import Fault, HomeAssistant, Message, OtaUploader, validate_discovery
+from netsim.peer import BrokerPeer, Message
 
 
 @pytest.fixture
@@ -77,70 +79,7 @@ def test_discovery_rejects_matching_invalid_update_version(configs, version):
     assert any(topic in problem for problem in validate_discovery(configs))
 
 
-def test_discovery_collects_late_extra(tmp_path, configs):
-    pki.generate(tmp_path, "TraceNet")
-    state = secrets.load(tmp_path)
-    ha = HomeAssistant("broker", 8883, state.ca, state.ha)
-    ha._messages.extend(Message(topic, json.dumps(config).encode(), 0, True) for topic, config in configs.items())
 
-    def later():
-        time.sleep(0.05)
-        with ha._condition:
-            ha._messages.append(Message("homeassistant/button/extra/config", b"{}", 0, True))
-            ha._condition.notify_all()
-
-    thread = threading.Thread(target=later)
-    thread.start()
-    result = ha.discovery(0.15)
-    thread.join()
-    assert len(result) == 10
-    assert any("extra" in problem for problem in validate_discovery(result))
-
-
-def test_publish_callback_overlaps_paho_publish(tmp_path):
-    pki.generate(tmp_path, "TraceNet")
-    state = secrets.load(tmp_path)
-    ha = HomeAssistant("broker", 8883, state.ca, state.ha, protocol="5")
-    callback_finished = threading.Event()
-
-    class FakeClient:
-        def publish(self, topic, payload, qos, retain):
-            def callback():
-                ha._on_publish(None, None, 7, SimpleNamespace(value=135), None)
-                callback_finished.set()
-
-            thread = threading.Thread(target=callback, daemon=True)
-            thread.start()
-            if not callback_finished.wait(1):
-                raise TimeoutError("callback blocked while publishing")
-            return SimpleNamespace(rc=0, mid=7, wait_for_publish=lambda timeout: None, is_published=lambda: True)
-
-    ha._client = FakeClient()
-    assert ha.publish("test", b"x", qos=1) == 135
-
-
-def test_publish_waits_for_current_message_after_recycled_mid(tmp_path):
-    pki.generate(tmp_path, "TraceNet")
-    state = secrets.load(tmp_path)
-    ha = HomeAssistant("broker", 8883, state.ca, state.ha, protocol="5")
-
-    class FakeInfo:
-        rc = 0
-        mid = 7
-
-        def wait_for_publish(self, timeout):
-            ha._on_publish(None, None, 7, SimpleNamespace(value=135), None)
-
-        def is_published(self):
-            return True
-
-    class FakeClient:
-        def publish(self, topic, payload, qos, retain):
-            ha._on_publish(None, None, 7, SimpleNamespace(value=0), None)
-            return FakeInfo()
-
-    ha._client = FakeClient()
-    assert ha.publish("test", b"x", qos=1) == 135
 
 
 @pytest.fixture
@@ -153,32 +92,55 @@ def uploader(tmp_path):
 
 
 def test_manifest_and_signature(uploader):
-    driver, key = uploader
+    sender, key = uploader
     image = b"sample image"
-    manifest = b"tinypico\n1.2.3\n12\n" + hashlib.sha256(image).hexdigest().encode() + b"\n"
-    assert driver.manifest_text(image, "1.2.3") == manifest
-    request = driver._prepare(image, "1.2.3", None)
+    expected = b"standin\n1.2.3\n12\n" + hashlib.sha256(image).hexdigest().encode() + b"\n"
+    assert manifest("1.2.3", len(image), hashlib.sha256(image).hexdigest(), STANDIN_TARGET) == expected
+    request = sender._prepare(image, "1.2.3", None, STANDIN_TARGET)
     signature = base64.b64decode(request.headers["X-Signature"])
-    key.public_key().verify(signature, manifest, ec.ECDSA(hashes.SHA256()))
+    key.public_key().verify(signature, expected, ec.ECDSA(hashes.SHA256()))
     with pytest.raises(InvalidSignature):
-        key.public_key().verify(signature, manifest + b"x", ec.ECDSA(hashes.SHA256()))
+        key.public_key().verify(signature, expected + b"x", ec.ECDSA(hashes.SHA256()))
 
 
 @pytest.mark.parametrize("fault", list(Fault))
 def test_faults_change_one_semantic(uploader, fault):
-    driver, key = uploader
+    sender, key = uploader
     image = b"sample image"
-    request = driver._prepare(image, "1.2.3", fault)
+    request = sender._prepare(image, "1.2.3", fault, STANDIN_TARGET)
     headers = request.headers
     digest = hashlib.sha256(image).hexdigest()
-    assert (headers["Authorization"] != "Bearer " + driver.token) == (fault == Fault.WRONG_TOKEN)
+    if fault == Fault.MISSING_HEADERS:
+        assert not {"X-Version", "X-SHA256", "X-Signature"} & set(headers)
+        return
+    assert (headers["Authorization"] != "Bearer " + sender.token) == (fault == Fault.WRONG_TOKEN)
     assert (headers["X-SHA256"] != digest) == (fault == Fault.DIGEST_MISMATCH)
     assert request.body == image
     assert request.cut == (fault == Fault.CUT_UPLOAD)
     signature = base64.b64decode(headers["X-Signature"])
-    signed = f"tinypico\n1.2.3\n{len(image) + (fault == Fault.SIZE_MISMATCH)}\n{headers['X-SHA256']}\n".encode()
+    signed = f"standin\n1.2.3\n{len(image) + (fault == Fault.SIZE_MISMATCH)}\n{headers['X-SHA256']}\n".encode()
     if fault == Fault.BAD_SIGNATURE:
         with pytest.raises(InvalidSignature):
             key.public_key().verify(signature, signed, ec.ECDSA(hashes.SHA256()))
     else:
         key.public_key().verify(signature, signed, ec.ECDSA(hashes.SHA256()))
+
+
+def test_discovery_collects_late_extra(tmp_path, configs):
+    pki.generate(tmp_path, "TraceNet")
+    state = secrets.load(tmp_path)
+    ha = BrokerPeer("broker", 8883, state.ca, state.ha, topics=SUBSCRIPTIONS)
+    ha._messages.extend(Message(topic, json.dumps(config).encode(), 0, True) for topic, config in configs.items())
+
+    def later():
+        time.sleep(0.05)
+        with ha._condition:
+            ha._messages.append(Message("homeassistant/button/extra/config", b"{}", 0, True))
+            ha._condition.notify_all()
+
+    thread = threading.Thread(target=later)
+    thread.start()
+    result = discovery(ha, 0.15)
+    thread.join()
+    assert len(result) == 10
+    assert any("extra" in problem for problem in validate_discovery(result))

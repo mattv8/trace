@@ -8,26 +8,35 @@ import threading
 import time
 
 import paho.mqtt.client as mqtt
+from netsim import secrets
+from netsim.peer import BrokerPeer
+from netsim.ports import broker_ports
 
-from netsim import secrets, standin
-from netsim.driver import (
+from driver import standin
+from driver.entities import (
     DISCOVERY,
-    OTA_SLOT_BYTES,
-    Fault,
-    HomeAssistant,
-    OtaUploader,
+    SUBSCRIPTIONS,
+    birth,
+    discovery,
+    press,
     validate_discovery,
 )
-from netsim.ports import broker_ports
+from driver.updater import OTA_SLOT_BYTES, Fault, OtaUploader
+
+BROKER = "broker.netsim.test"
+BROKER_PORT = 8883
+
+
+def _session(state, *, protocol: str = "3.1.1") -> BrokerPeer:
+    return BrokerPeer(BROKER, BROKER_PORT, state.ca, state.ha, topics=SUBSCRIPTIONS, protocol=protocol)
 
 
 def _tls(state):
     context = ssl.create_default_context(cafile=str(state.ca))
-    with context.wrap_socket(socket.create_connection(("broker.netsim.test", 8883), 5),
-                             server_hostname="broker.netsim.test"):
+    with context.wrap_socket(socket.create_connection((BROKER, BROKER_PORT), 5), server_hostname=BROKER):
         pass
     try:
-        with context.wrap_socket(socket.create_connection(("broker.netsim.test", 8883), 5),
+        with context.wrap_socket(socket.create_connection((BROKER, BROKER_PORT), 5),
                                  server_hostname="wrong.netsim.test"):
             pass
     except ssl.SSLCertVerificationError:
@@ -51,33 +60,33 @@ def _permissions(state):
         acknowledged.set()
 
     board.on_connect, board.on_publish = on_connect, on_publish
-    board.connect("broker.netsim.test", 8883)
+    board.connect(BROKER, BROKER_PORT)
     board.loop_start()
     try:
         assert connected.wait(10)
-        with HomeAssistant("broker.netsim.test", 8883, state.ca, state.ha, protocol="5") as ha:
+        with _session(state, protocol="5") as peer:
             for name in ("door", "light", "lock", "update"):
                 topic = f"garage/controller/command/{name}"
                 for retain in (False, True):
-                    code = ha.publish(topic, b"INERT_POLICY_CHECK", qos=1, retain=retain)
+                    code = peer.publish(topic, b"INERT_POLICY_CHECK", qos=1, retain=retain)
                     assert code == 135 if retain else code in (0, 16)
                     acknowledged.clear()
                     sent = board.publish(topic, b"INERT_POLICY_CHECK", qos=1, retain=retain)
                     assert acknowledged.wait(10) and results[sent.mid] == 135
-            assert ha.publish("garage/controller/availability", b"invalid", qos=1) == 135
+            assert peer.publish("garage/controller/availability", b"invalid", qos=1) == 135
     finally:
         board.disconnect()
         board.loop_stop()
 
 
 def _discovery(state):
-    with HomeAssistant("broker.netsim.test", 8883, state.ca, state.ha) as ha:
-        configs = ha.discovery(2)
+    with _session(state) as peer:
+        configs = discovery(peer, 2)
         _check_discovery(configs)
-        before = len(ha.messages(DISCOVERY))
-        ha.birth()
+        before = len(peer.messages(DISCOVERY))
+        birth(peer)
         time.sleep(2)
-        fresh = ha.messages(DISCOVERY)[before:]
+        fresh = peer.messages(DISCOVERY)[before:]
         assert len({message.topic for message in fresh}) == 9
         assert all(not message.retain for message in fresh)
         assert any("/update/" in message.topic and message.qos == 1 for message in fresh)
@@ -89,13 +98,13 @@ def _check_discovery(configs):
 
 
 def _press(state):
-    with HomeAssistant("broker.netsim.test", 8883, state.ca, state.ha, protocol="5") as ha:
-        ha.press("door")
-        ha.wait_for("garage/controller/event/press", lambda message: message.payload == b"door", 10)
-        previous = len(ha.messages("garage/controller/event/press"))
-        assert ha.press("door", qos=1, retain=True) == 135
+    with _session(state, protocol="5") as peer:
+        press(peer, "door")
+        peer.wait_for("garage/controller/event/press", lambda message: message.payload == b"door", 10)
+        previous = len(peer.messages("garage/controller/event/press"))
+        assert press(peer, "door", qos=1, retain=True) == 135
         time.sleep(0.5)
-        assert len(ha.messages("garage/controller/event/press")) == previous
+        assert len(peer.messages("garage/controller/event/press")) == previous
 
 
 def _ntp():
@@ -114,19 +123,21 @@ def _ota(state):
     uploader = OtaUploader("garage-controller.local", "garage-controller.local",
                            state.device_cert, state.ota_token, state.signing_key)
     image = b"netsim stand-in synthetic firmware image"
+
     def expect(result, status):
         assert result.status == status and result.error is None
 
-    expect(uploader.upload(image, "2.0.0"), 200)
+    expect(uploader.upload(image, "2.0.0", target=standin.STANDIN_TARGET), 200)
     for fault in (Fault.WRONG_TOKEN, Fault.BAD_SIGNATURE, Fault.DIGEST_MISMATCH, Fault.SIZE_MISMATCH):
-        expect(uploader.upload(image, "2.0.0", fault=fault), 401 if fault == Fault.WRONG_TOKEN else 400)
-    expect(uploader.upload(_oversized_image(), "2.0.0", fault=Fault.OVERSIZE), 400)
-    expect(uploader.upload(image, "0.0.1"), 400)
-    request = uploader._prepare(image, "2.0.0", None)
+        expect(uploader.upload(image, "2.0.0", fault=fault, target=standin.STANDIN_TARGET), 401 if fault == Fault.WRONG_TOKEN else 400)
+    expect(uploader.upload(_oversized_image(), "2.0.0", fault=Fault.OVERSIZE, target=standin.STANDIN_TARGET), 400)
+    expect(uploader.upload(image, "0.0.1", target=standin.STANDIN_TARGET), 400)
+    request = uploader._prepare(image, "2.0.0", None, standin.STANDIN_TARGET)
     assert standin._check_upload(request.headers, image[:-1], state) == 400
-    cut = uploader.upload(image, "2.0.0", fault=Fault.CUT_UPLOAD)
-    assert cut.status is None and cut.body == "" and cut.error == "upload deliberately interrupted"
-    expect(uploader.upload(image, "2.0.0"), 200)
+    cut = uploader.upload(image, "2.0.0", fault=Fault.CUT_UPLOAD, target=standin.STANDIN_TARGET)
+    # The stand-in answers a cut upload with 400 when its own 3 s wait for the body ends; the client waits for that answer.
+    expect(cut, 400)
+    expect(uploader.upload(image, "2.0.0", target=standin.STANDIN_TARGET), 200)
 
 
 def _oversized_image() -> bytes:

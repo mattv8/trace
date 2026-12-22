@@ -1,4 +1,4 @@
-"""Driver-test scaffolding only: not firmware and not evidence about firmware."""
+"""A stand-in for this firmware's network behaviour: a test double, not firmware and not evidence about firmware."""
 
 import base64
 import hashlib
@@ -13,9 +13,10 @@ import paho.mqtt.client as mqtt
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-
 from netsim import secrets
-from netsim.driver import AVAILABILITY, COMMAND, OTA_SLOT_BYTES
+
+from driver.entities import AVAILABILITY, COMMAND, VERSION_PATTERN
+from driver.updater import OTA_SLOT_BYTES
 
 INSTALLED = (1, 0, 0)
 VERSION = "2.0.0"
@@ -46,6 +47,11 @@ def _discovery_configs(version: str) -> dict[str, dict]:
     return configs
 
 
+# The name this stand-in's update check expects in a manifest's first line. The stand-in is a test double; this
+# is its name, and it is test data, not a name of any board.
+STANDIN_TARGET = "standin"
+
+
 def _check_headers(headers, state: secrets.Secrets) -> int:
     if not hmac.compare_digest(headers.get("Authorization", ""), f"Bearer {state.ota_token}"):
         return 401
@@ -54,11 +60,11 @@ def _check_headers(headers, state: secrets.Secrets) -> int:
     signature = headers.get("X-Signature", "")
     try:
         size = int(headers.get("Content-Length", "0"))
-        if (size <= 0 or not re.fullmatch(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", version)
+        if (size <= 0 or not VERSION_PATTERN.fullmatch(version)
                 or tuple(map(int, version.split("."))) <= INSTALLED
                 or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             return 400
-        manifest = f"tinypico\n{version}\n{size}\n{digest}\n".encode("ascii")
+        manifest = f"{STANDIN_TARGET}\n{version}\n{size}\n{digest}\n".encode("ascii")
         key = serialization.load_pem_public_key(state.signing_public_key.read_bytes())
         key.verify(base64.b64decode(signature, validate=True), manifest, ec.ECDSA(hashes.SHA256()))
     except (ValueError, TypeError, InvalidSignature):
