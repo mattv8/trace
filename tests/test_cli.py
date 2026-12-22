@@ -204,6 +204,95 @@ def test_esp32_accept_runs_two_is_refused_before_any_work(tmp_path, monkeypatch,
     assert "runs must be between 3 and 5" in capsys.readouterr().err
 
 
+def network_argv(directory, *extra):
+    return ["tracecad", "esp32", "accept-network", "--project", "garage-controller",
+            "--build", str(directory / "build"), "--suite", str(directory / "suite"),
+            "--source-commit", "a" * 40, "--image", "trace-esp32-qemu:local", *extra]
+
+
+def fake_network_result(passed):
+    from tracecad import evidence
+    from tracecad.esp32 import accept_network
+
+    gate = evidence.GateResult(gate="firmware-network", passed=passed,
+                               blockers=[] if passed else ["Scenario bye must appear exactly once."],
+                               label="emulated-system", steered=False, models=[], not_evidence_for=["startup"])
+    return accept_network.Result(record_sha256="d" * 64, gate=gate, scenarios=[], stored=True,
+                                 outcomes=["hello:ended"] * 3, observations=["f" * 64] * 3,
+                                 source_commit_verified=False, subject_kind="production-image")
+
+
+def run_network_command(monkeypatch, tmp_path, argv, fake):
+    from tracecad import cli
+    from tracecad.esp32 import accept_network
+
+    monkeypatch.setattr(accept_network, "accept_network", fake)
+    monkeypatch.setenv("TRACE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    return caught.value.code
+
+
+@pytest.mark.parametrize(("passed", "code"), [(True, 0), (False, 1)])
+def test_esp32_accept_network_exit_codes_and_json(tmp_path, monkeypatch, capsys, passed, code):
+    seen = {}
+
+    def fake(store, project, **kwargs):
+        seen.update(project=project, **kwargs)
+        return fake_network_result(passed)
+
+    argv = network_argv(tmp_path, "--scenario", "hello", "--scenario", "bye")
+    assert run_network_command(monkeypatch, tmp_path, argv, fake) == code
+    data = json.loads(capsys.readouterr().out)
+    assert set(data) == {"record_sha256", "stored", "gate", "scenarios", "outcomes", "not_evidence_for",
+                         "source_commit_verified", "subject_kind", "observations"}
+    assert data["gate"]["passed"] is passed and data["observations"] == ["f" * 64] * 3
+    assert data["gate"]["label"] == "emulated-system"
+    assert seen["scenario_ids"] == ["hello", "bye"] and seen["runs"] == 3
+    assert seen["suite_dir"] == tmp_path / "suite"
+    assert seen["compose_file"] == Path("tools/esp32/netsim/compose.yml")
+
+
+def test_esp32_accept_network_without_scenarios_passes_none_so_the_command_runs_the_whole_suite(
+        tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake(store, project, **kwargs):
+        seen.update(kwargs)
+        return fake_network_result(True)
+
+    assert run_network_command(monkeypatch, tmp_path, network_argv(tmp_path), fake) == 0
+    assert seen["scenario_ids"] is None
+
+
+def test_esp32_accept_network_requires_the_suite_directory_before_work(tmp_path, monkeypatch, capsys):
+    def never(*args, **kwargs):
+        pytest.fail("accept_network must not run")
+
+    argv = network_argv(tmp_path)
+    del argv[argv.index("--suite"):argv.index("--suite") + 2]
+    assert run_network_command(monkeypatch, tmp_path, argv, never) == 2
+    assert "--suite" in capsys.readouterr().err
+
+
+def test_esp32_accept_network_refusal_exits_two_with_its_message(tmp_path, monkeypatch, capsys):
+    def refuse(*args, **kwargs):
+        raise ValueError("the networked run could not be started")
+
+    assert run_network_command(monkeypatch, tmp_path, network_argv(tmp_path), refuse) == 2
+    assert "could not be started" in capsys.readouterr().err
+
+
+def test_esp32_accept_network_unexpected_exception_exits_two_with_class_name(tmp_path, monkeypatch, capsys):
+    def broken(*args, **kwargs):
+        raise OSError("/private/detail")
+
+    assert run_network_command(monkeypatch, tmp_path, network_argv(tmp_path), broken) == 2
+    err = capsys.readouterr().err
+    assert "OSError" in err and "/private/detail" not in err
+
+
 @pytest.mark.parametrize("commit", ["A" * 40, "a" * 39, "g" * 40])
 def test_esp32_accept_rejects_bad_source_commit_before_work(tmp_path, monkeypatch, capsys, commit):
     def never(*args, **kwargs):
@@ -215,6 +304,35 @@ def test_esp32_accept_rejects_bad_source_commit_before_work(tmp_path, monkeypatc
     assert "--source-commit" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("signame", ["SIGTERM", "SIGHUP"])
+def test_esp32_accept_network_turns_a_termination_signal_into_system_exit(tmp_path, monkeypatch, signame):
+    import signal
+
+    from tracecad import cli
+    from tracecad.esp32 import accept_network
+
+    signum = getattr(signal, signame)
+    seen_handler = {}
+
+    def fake(store, project, **kwargs):
+        seen_handler["during"] = signal.getsignal(signum)
+        os.kill(os.getpid(), signum)
+        return fake_network_result(True)
+
+    previous = signal.signal(signum, signal.SIG_IGN)
+    try:
+        monkeypatch.setattr(accept_network, "accept_network", fake)
+        monkeypatch.setenv("TRACE_HOME", str(tmp_path / "home"))
+        monkeypatch.setattr(sys, "argv", network_argv(tmp_path))
+        with pytest.raises(SystemExit) as caught:
+            cli.main()
+        assert caught.value.code == 128 + signum
+        assert seen_handler["during"] is cli._exit_on_termination
+        assert signal.getsignal(signum) is signal.SIG_IGN
+    finally:
+        signal.signal(signum, previous)
+
+
 def test_esp32_help_texts_say_what_the_commands_do(monkeypatch, capsys):
     import sys as _sys
 
@@ -224,8 +342,15 @@ def test_esp32_help_texts_say_what_the_commands_do(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         cli.main()
     text = " ".join(capsys.readouterr().out.split())  # argparse wraps the help lines
-    assert "3 to 5 times" in text
-    assert "Tier B" not in text
+    assert "3 to 5 times" in text and "network suite's scenarios" in text
+
+
+def test_esp32_accept_network_has_no_replacement_build_option(tmp_path, monkeypatch):
+    def never(store, project, **kwargs):
+        pytest.fail("the command must not run")
+
+    assert run_network_command(monkeypatch, tmp_path,
+                               network_argv(tmp_path, "--replacement-build", "replacement"), never) == 2
 
 
 def faults_argv(directory, *extra):

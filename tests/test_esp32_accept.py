@@ -25,7 +25,8 @@ BINARY = "/usr/local/bin/qemu-system-xtensa"
 HASH_SCRIPT = 'sha256sum "$(command -v qemu-system-xtensa)"'
 SOURCE = "c" * 40
 # Modules that run or evaluate firmware; the HTTP and MCP servers may import none of them.
-FIRMWARE_MODULES = frozenset({"tracecad.esp32.accept", "tracecad.esp32.emulator"})
+FIRMWARE_MODULES = frozenset({"tracecad.esp32.accept", "tracecad.esp32.emulator", "tracecad.esp32.netrun",
+                              "tracecad.esp32.accept_network"})
 END_NS = 9_000_000_000
 HASH = "a" * 64
 NOW = datetime(2026, 12, 21, tzinfo=UTC)

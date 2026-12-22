@@ -206,6 +206,10 @@ class Store:
         self._head(name)
         return self._project(name) / "pin-traces"
 
+    def observation_dir(self, name: str) -> Path:
+        self._head(name)
+        return self._project(name) / "firmware-observations"
+
     def _publish(self, name, expected, populate, *, validate_current=True, attribution=None):
         with self._lock(name):
             try:

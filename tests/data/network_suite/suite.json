@@ -1,0 +1,1 @@
+{"schema":"trace.network-suite/1","id":"demo-sensor","title":"Demo sensor","device_host":"demo-sensor.local","pins":[4],"scenarios":[{"id":"hello","title":"Hello","end_ns":1000000000,"ntp_silent":false,"controls":[],"boots":1,"checks":["greeted"],"limitation":"This suite checks a greeting."}]}
