@@ -1,0 +1,90 @@
+"""Default-deny capability map for hosted MCP tools.
+
+A tool absent from HOSTED_TOOLS is not exposed to hosted accounts. A capability of None
+means the tool touches no project and only needs an authenticated request principal.
+Every other value is checked against the named project for the current request.
+"""
+
+import functools
+import inspect
+
+from .context import require
+from .policy import authorize
+
+HOSTED_TOOLS: dict[str, str | None] = {
+    "project_list": None,
+    "workspace_status": None,
+    "design_schema": None,
+    "project_create": None,
+    "project_evidence": "write",
+    "project_inspect": "read",
+    "project_snapshot": "read",
+    "project_diff": "read",
+    "project_restore": "write",
+    "project_record": "write",
+    "schematic_read": "read",
+    "schematic_apply": "write",
+    "schematic_trace_net": "read",
+    "schematic_validate": "run",
+    "pcb_validate": "run",
+    "pcb_read": "read",
+    "pcb_place": "write",
+    "pcb_route": "write",
+    "pcb_arrange": "write",
+    "component_search": None,
+    "component_inspect": None,
+    "component_verify": None,
+    "lab_inspect": "read",
+    "lab_run": "run",
+    "simulation_run": "run",
+    "simulation_capabilities": None,
+    "simulation_inspect": "read",
+    "model_search": None,
+    "model_inspect": None,
+    "model_bind": "write",
+    "testbench_apply": "write",
+    "simulation_compile": "run",
+    "simulation_submit": "run",
+    "simulation_result": "read",
+    "simulation_compare": "read",
+    "simulation_qualify": "run",
+    "preview_generate": "run",
+    "manufacturing_export": "run",
+    "job_status": "read",
+    "preview_open": "read",
+}
+
+
+def authorize_call(tool_name: str, arguments: dict) -> None:
+    """Decide one tool call for the request-bound principal; raises when refused."""
+    if tool_name not in HOSTED_TOOLS:
+        raise PermissionError("tool is not available to hosted accounts")
+    capability = HOSTED_TOOLS[tool_name]
+    if capability is None:
+        require()
+        return
+    name = arguments.get("name")
+    if not isinstance(name, str):
+        raise TypeError("project name is required")
+    authorize(name, capability)
+
+
+def guard(tool_name: str, function):
+    """Wrap a tool so each call is authorized before its body runs, keeping the signature."""
+    signature = inspect.signature(function)
+
+    if inspect.iscoroutinefunction(function):
+
+        @functools.wraps(function)
+        async def guarded_async(*args, **kwargs):
+            authorize_call(tool_name, dict(signature.bind(*args, **kwargs).arguments))
+            return await function(*args, **kwargs)
+
+        return guarded_async
+
+    @functools.wraps(function)
+    def guarded(*args, **kwargs):
+        authorize_call(tool_name, dict(signature.bind(*args, **kwargs).arguments))
+        return function(*args, **kwargs)
+
+    return guarded
