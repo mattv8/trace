@@ -23,9 +23,30 @@ address. These files hold placeholders only; the client expands the variable.
 
 ### Hosted HTTP (`/mcp`)
 
-For clients that support OAuth, add just the `/mcp` URL, follow the browser
-sign-in prompt and review the client and destination before approving access.
-The client acts as you, with your current project permissions.
+#### Sign in in a browser
+
+An invited Trace account and HTTP MCP are required. Review the client and
+destination before choosing **Allow**. The client acts as you, with your
+current project permissions.
+
+- **Claude Desktop:** Make Trace publicly reachable over HTTPS on port 443. Open
+  **Customize → Connectors → Add custom connector**, paste the MCP URL,
+  continue, select OAuth and Automatic registration (DCR), add it, and connect.
+- **Claude Code:** Run `claude mcp add --scope user --transport http trace "https://your-host/mcp"`,
+  then open Claude Code, run `/mcp`, and select `trace` to authenticate.
+- **Cursor:** Use **Install in Cursor** in Trace's setup guide, then select
+  `trace` in Cursor's MCP settings to authenticate.
+- **ChatGPT:** Make Trace publicly reachable over HTTPS. Open **Plugins**,
+  choose **Add custom MCP server**, name it, paste the MCP URL, select OAuth,
+  and create the plugin. Workspace policies can restrict custom servers.
+- **OpenCode:** Run `opencode mcp add trace --global --url "https://your-host/mcp"`,
+  then run `/mcps` in OpenCode and select `trace` to authenticate.
+- **Codex:** Run `codex mcp add trace --url "https://your-host/mcp"`, then
+  `codex mcp login trace`.
+
+For each client, sign in to Trace when asked, then choose **Allow**.
+
+#### Personal token configuration
 
 For clients that require a fixed header, create a personal token under
 **Account**. The examples below show this alternative.

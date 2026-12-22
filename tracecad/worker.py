@@ -418,6 +418,13 @@ class _Job:
         self._preview_layers("board.kicad_pcb", [*copper, *other, "Edge.Cuts"], "pcb-svg")
         self._preview_without_fills(copper)
         self.export(["pcb", "render", "--side", "top", "--width", "1024", "--height", "1024", "board.kicad_pcb"], "top.png")
+        failed_before = self.failed
+        findings_before = len(self.findings)
+        self.export(["pcb", "render", "--width", "960", "--height", "640", "--background", "transparent",
+                     "--quality", "high", "--rotate", "-45,0,45", "--zoom", "0.8", "board.kicad_pcb"], "iso.png")
+        self.failed = failed_before
+        for finding in self.findings[findings_before:]:
+            finding["severity"] = "warning"
         self.export(["pcb", "export", "glb", "board.kicad_pcb"], "board.glb")
 
     def manufacturing(self, layers: int) -> None:

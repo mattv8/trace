@@ -38,6 +38,7 @@ def expect_render(page: Page, tab: str) -> None:
 
 def open_view(page: Page, name: str) -> None:
     tabs = page.get_by_role("navigation", name="Project views")
+    expect(tabs).to_be_visible()
     button = tabs.get_by_role("tab", name=re.compile(rf"^{re.escape(name)}"))
     if not button.count():
         tabs.get_by_role("button", name="Add view").click()
@@ -56,6 +57,72 @@ def open_layers(page: Page) -> None:
     if not page.locator("#layer-list").is_visible():
         page.get_by_role("button", name="View", exact=True).click()
     expect(page.locator("#layer-list [data-layer]").first).to_be_visible()
+
+
+def exercise_home(page: Page, label: str) -> None:
+    projects = page.request.get("http://127.0.0.1:18300/api/projects").json()
+    page.goto("http://127.0.0.1:18300/", wait_until="domcontentloaded")
+    home = page.locator("#project-home")
+    expect(home).to_be_visible()
+    assert not home.evaluate("home => home.contains(document.activeElement)")
+    expect(page.locator("#brand-home")).to_have_attribute("aria-current", "page")
+    expected = page.evaluate("""projects => [...projects].sort((a, b) =>
+        (Date.parse(b.modified_at) || 0) - (Date.parse(a.modified_at) || 0) ||
+        a.name.localeCompare(b.name)).map(p => p.name)""", projects)
+    cards = page.locator("[data-project-card]")
+    expect(cards).to_have_count(len(expected))
+    assert cards.evaluate_all("cards => cards.map(card => card.dataset.projectCard)") == expected
+    for project in projects:
+        if project.get("preview", {}).get("file"):
+            card = cards.filter(has=page.get_by_role("link", name=project["name"], exact=True))
+            image = card.locator("img")
+            image.scroll_into_view_if_needed()
+            page.wait_for_function("image => image.complete && image.naturalWidth > 0", arg=image.element_handle())
+    file_requests: list[str] = []
+    def count_files(request) -> None:
+        if "/files/" in request.url:
+            file_requests.append(request.url)
+
+    page.on("request", count_files)
+    images = home.locator("img").count()
+    for close in ("button", "escape"):
+        page.locator("#menu-trigger").click()
+        page.get_by_role("button", name="Connect AI harness…").click()
+        expect(home).to_be_hidden()
+        if close == "button":
+            page.locator("#onboarding-close").click()
+        else:
+            page.keyboard.press("Escape")
+        expect(home).to_be_visible()
+        expect(page.locator("#menu-trigger")).to_be_focused()
+        assert home.locator("img").count() == images
+        assert not file_requests
+    page.remove_listener("request", count_files)
+    for selector in ("#view-tabs", "#inspector", "#inspector-peek", "#update-renders"):
+        expect(page.locator(selector)).to_have_count(0)
+    for key in ("[", "]", "/", "i", "f", "b", "m", ".", "=", "-"):
+        page.keyboard.press(key)
+    expect(home).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-home.png"))
+    link = page.get_by_role("link", name="led-circuit", exact=True)
+    link.click()
+    expect_render(page, "Schematic")
+    page.go_back()
+    expect(home).to_be_visible()
+    expect(link).to_be_focused()
+    link.click()
+    expect_render(page, "Schematic")
+    page.locator("#brand-home").click()
+    expect(home).to_be_visible()
+    link.click()
+    expect_render(page, "Schematic")
+    page.locator("#menu-trigger").click()
+    page.get_by_role("button", name="All projects").click()
+    expect(home).to_be_visible()
+    page.goto("http://127.0.0.1:18300/#/projects/not-a-project")
+    expect(home).to_contain_text("That project doesn't exist or you no longer have access.")
+    assert page.url.endswith("#/projects")
 
 
 def exercise_layers(page: Page) -> None:
@@ -261,7 +328,10 @@ def exercise_late_response(page: Page) -> None:
     for selected in (other, revision):
         selector.select_option(selected)
         expect(page.locator("#lab-panel")).to_contain_text(selected[:12])
-        expect(run).to_be_enabled()
+        if selected == revision:
+            expect(run).to_be_enabled()
+        else:
+            expect(run).to_be_disabled()
     scenario.select_option("lock")
     run.click()
     check = page.locator('[data-check-name="Command pulse width"]')
@@ -343,6 +413,19 @@ def exercise_onboarding(page: Page, label: str) -> None:
     for selector in ("#tool-rail", "#drawers", "#inspector"):
         expect(page.locator(selector)).to_have_count(0)
     expect(page.locator("#onboarding-close")).to_be_visible()
+    for selector in ("#onboarding-welcome", "#onboarding-first-board", "#onboarding-listening", "#onboarding-guide"):
+        expect(page.locator(selector)).to_have_count(0)
+    expect(page.locator('[data-client="chatgpt"]')).to_have_count(0)
+    guide = page.locator("#onboarding-guide")
+    strip_label = page.get_by_role("button", name="Connect your agent to build", exact=True)
+    strip_label.click()
+    expect(guide).to_have_attribute("data-agent", "opencode")
+    strip_label.click()
+    expect(guide).to_have_count(0)
+    page.locator('[data-client="opencode"]').click()
+    page.locator('[data-client="opencode"]').click()
+    expect(guide).to_have_count(0)
+    page.locator('[data-client="opencode"]').click()
     expect(page.locator('[data-transport="stdio"]')).to_have_attribute("aria-pressed", "true")
     page.locator('[data-transport="http"]').click()
     warning = page.locator("#onboarding-local-http-warning")
@@ -350,7 +433,8 @@ def exercise_onboarding(page: Page, label: str) -> None:
     expect(warning).to_contain_text("TRACE_TOKEN_FILE")
     for client in ("opencode", "claude-code", "codex", "cursor", "claude-desktop", "continue", "cline"):
         button = page.locator(f'#onboarding-clients [data-client="{client}"]')
-        button.click()
+        if button.get_attribute("aria-pressed") != "true":
+            button.click()
         expect(button).to_have_attribute("aria-pressed", "true")
         expect(page.locator("#onboarding-config-snippet")).to_contain_text(
             re.compile(r"TRACE_MCP_TOKEN|--header-file|<YOUR_TRACE_TOKEN>")
@@ -367,7 +451,7 @@ def exercise_onboarding(page: Page, label: str) -> None:
     expect(page.locator("#menu-trigger")).to_be_focused()
 
 
-def exercise_empty_onboarding(page: Page) -> None:
+def exercise_empty_onboarding(page: Page, label: str) -> None:
     projects_url = "http://127.0.0.1:18300/api/projects"
     seeded_projects = [item for item in page.request.get(projects_url).json() if item["name"] == "led-circuit"]
     state = {"empty": True}
@@ -379,10 +463,21 @@ def exercise_empty_onboarding(page: Page) -> None:
         expect(fresh.locator("#onboarding-listening")).to_be_visible()
         expect(fresh.locator("#onboarding-close")).to_have_count(0)
         expect(fresh.locator("#tool-rail")).to_have_count(0)
+        expect(fresh.locator("#onboarding-hint")).to_be_visible()
+        image = fresh.locator("#onboarding-first-board img")
+        fresh.wait_for_function("(image) => image.complete && image.naturalWidth > 0", arg=image.element_handle())
+        fresh.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-first-login.png"))
+        fresh.locator('[data-client="claude-code"]').click()
+        expect(fresh.locator("#onboarding-guide")).to_have_attribute("data-agent", "claude-code")
+        assert fresh.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        assert fresh.locator("#onboarding-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
         state["empty"] = False
         fresh.locator("#onboarding-refresh-projects").click()
         expect(fresh.locator("#onboarding-panel")).to_have_count(0)
-        expect(fresh.get_by_role("combobox", name="Project", exact=True)).to_have_value(seeded_projects[0]["name"])
+        expect(fresh.locator("#project-home")).to_be_visible()
+        card = fresh.get_by_role("link", name=seeded_projects[0]["name"], exact=True)
+        expect(card).to_be_focused()
+        card.click()
         expect_render(fresh, "Schematic")
     finally:
         fresh.close()
@@ -408,9 +503,9 @@ def main() -> None:
                             writes: list[str] = []
                             context.route("**/*", partial(block_writes, writes=writes))
                             page = context.new_page()
+                            exercise_home(page, label)
                             exercise_onboarding(page, label)
-                            if viewport_name == "desktop":
-                                exercise_empty_onboarding(page)
+                            exercise_empty_onboarding(page, label)
                             exercise_workspace(page, label)
                             if viewport_name == "desktop":
                                 exercise_saved_layers(page)

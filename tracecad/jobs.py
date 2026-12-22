@@ -23,7 +23,7 @@ SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kica
 OUTPUT_FILES = {
     "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", SUBMISSION,
     "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "board.kicad_pcb",
-    "top.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
+    "top.png", "iso.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
     "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
     "board-PTH.drl", "board-NPTH.drl",
 } | {f"board-{layer}.gbr" for layer in (
@@ -79,7 +79,10 @@ def _write_job(path: Path, job: dict) -> None:
 
 
 def _regular_file(path: Path) -> bool:
-    return not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_FILE_BYTES
+    try:
+        return not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_FILE_BYTES
+    except OSError:
+        return False
 
 
 def _hash_handle(handle) -> str:
@@ -107,6 +110,47 @@ class Jobs:
 
     def _project_jobs(self, name: str) -> Path:
         return self._directory(name, "0" * 32).parent
+
+    def preview_summary(self, name: str, revision: str) -> dict:
+        root = self._project_jobs(name)
+        pending, finished = ("queued", "running"), ("ready", "partial", "failed")
+        try:
+            previews = [job for job in self._jobs(root)
+                        if job.get("kind") == "preview" and job.get("status") in pending + finished]
+        except OSError:
+            previews = []
+        self._project_jobs(name)  # Raises if the project disappeared during the scan.
+        previews.sort(key=lambda job: job.get("created_at") if isinstance(job.get("created_at"), str) else "",
+                      reverse=True)
+        head, older = [], []
+        for job in previews:
+            (head if job.get("revision") == revision else older).append(job)
+        latest = head[0] if head else None
+        if latest and latest["status"] in pending:
+            state = "rendering"
+        elif latest:
+            files = latest.get("files")
+            usable = isinstance(files, list) and any(
+                filename in files and _regular_file(root / latest["id"] / "files" / filename)
+                for filename in ("schematic.svg", "pcb.svg", "board.glb", "top.png")
+            )
+            findings = latest.get("findings")
+            state = ("failed" if not usable or (latest.get("status") == "failed"
+                     and (not isinstance(findings, list) or not findings)) else "current")
+        else:
+            state = "outdated" if previews else "missing"
+        result = {"job_id": None, "revision": None, "file": None, "state": state}
+        candidates = [latest] if state == "current" else head + older
+        for job in candidates:
+            if job["status"] not in finished or not isinstance(job.get("revision"), str):
+                continue
+            files = job.get("files")
+            if not isinstance(files, list):
+                continue
+            for filename in ("iso.png", "schematic.svg"):
+                if filename in files and _regular_file(root / job["id"] / "files" / filename):
+                    return {**result, "job_id": job["id"], "revision": job["revision"], "file": filename}
+        return result
 
     def _revision(self, name: str, revision: str) -> Path:
         if not isinstance(revision, str) or not JOB_ID.fullmatch(revision):
@@ -149,11 +193,14 @@ class Jobs:
         for directory in sorted(root.iterdir()):
             if not JOB_ID.fullmatch(directory.name) or not directory.is_dir() or directory.is_symlink():
                 continue
+            path = directory / "job.json"
+            if path.is_symlink():
+                continue
             try:
-                job = json.loads((directory / "job.json").read_text())
+                job = json.loads(path.read_text())
                 if isinstance(job, dict) and job.get("id") == directory.name:
                     yield job
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 continue
 
     def get(self, name: str, job_id: str) -> dict:

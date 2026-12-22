@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import uuid
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
@@ -30,6 +31,37 @@ def _identifier(value):
 
 def _read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _modified_at(directory):
+    manifest_path = directory / "manifest.json"
+    if manifest_path.is_symlink():
+        return None
+    try:
+        manifest = _read_json(manifest_path)
+        if (not isinstance(manifest, dict) or not isinstance(manifest.get("digests"), dict)
+                or not isinstance(manifest.get("findings"), list)):
+            return None
+        created = manifest.get("created_at")
+        if isinstance(created, str):
+            try:
+                timestamp = datetime.fromisoformat(created)
+                if timestamp.tzinfo is not None:
+                    return timestamp.astimezone(UTC).isoformat()
+            except ValueError:
+                pass
+        attribution = directory / "attribution.json"
+        if not attribution.is_symlink():
+            try:
+                receipt = _read_json(attribution)
+                seconds = receipt.get("created_at") if isinstance(receipt, dict) else None
+                if isinstance(seconds, int) and not isinstance(seconds, bool):
+                    return datetime.fromtimestamp(seconds, UTC).isoformat()
+            except (OSError, ValueError, OverflowError, RecursionError):
+                pass
+        return datetime.fromtimestamp(manifest_path.stat().st_mtime, UTC).isoformat()
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
 
 
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
@@ -102,7 +134,12 @@ class Store:
         result = []
         for path in sorted(projects.iterdir(), key=lambda item: item.name):
             if path.is_dir() and SLUG.fullmatch(path.name) and (path / "head.json").is_file():
-                result.append({"name": path.name, "revision": self._head(path.name)["revision"]})
+                revision = self._head(path.name)["revision"]
+                try:
+                    modified = _modified_at(path / "revisions" / _identifier(revision))
+                except ValueError:
+                    modified = None
+                result.append({"name": path.name, "revision": revision, "modified_at": modified})
         return result
 
     def inspect(self, name: str, revision: str | None = None) -> dict:
@@ -195,7 +232,9 @@ class Store:
                     filename: hashlib.sha256((temporary / filename).read_bytes()).hexdigest()
                     for filename in SOURCE_FILES
                 }
-                _write_json(temporary / "manifest.json", {"digests": digests, "findings": findings})
+                _write_json(temporary / "manifest.json", {
+                    "digests": digests, "findings": findings, "created_at": datetime.now(UTC).isoformat(),
+                })
                 if attribution is not None:
                     with (temporary / "attribution.json").open("w", encoding="utf-8") as receipt:
                         json.dump(attribution, receipt, sort_keys=True)

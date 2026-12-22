@@ -51,7 +51,7 @@ button { font: inherit; border: 0; cursor: pointer; }
 /* apps/web/src/accounts/AccountGate.css */
 .account-gate { display: grid; place-items: center; min-height: 100dvh; padding: var(--space-4); background: var(--color-editor); }
 .account-card { width: min(100%, 400px); display: grid; gap: var(--space-3); padding: var(--space-5); background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-pane); }
-.account-brand { color: var(--color-text-strong); font-weight: 700; }
+.account-brand { display: flex; align-items: center; gap: var(--space-2); color: var(--color-text-strong); font-weight: 700; }
 .account-hint { color: var(--color-text-secondary); font-size: var(--text-sm); }
 /* apps/web/src/styles/primitives.css */
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); height: var(--h-control); border-radius: var(--radius-control); padding: 0 var(--space-3); white-space: nowrap; color: inherit; text-decoration: none; }
@@ -70,6 +70,32 @@ button { font: inherit; border: 0; cursor: pointer; }
 .banner { background: color-mix(in srgb, var(--color-error) 14%, var(--color-editor)); border-radius: var(--radius-control); padding: var(--space-2) var(--space-3); color: var(--color-text); overflow-wrap: anywhere; }
 @media (pointer: coarse) { .btn { min-height: var(--h-touch); } }
 """
+
+# Same geometry as apps/web/src/LogoMark.tsx (shaded finish); colours are currentColor or mask luminance.
+_LOGO_MARK_SVG = (
+    '<svg class="logo-mark" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"'
+    ' aria-hidden="true" focusable="false">'
+    "<defs>"
+    '<mask id="logo-mark-top" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">'
+    '<path fill="white" d="M0 0H24V24H0Z"/>'
+    '<path d="M3.5 7H20.5M12 7V26" transform="matrix(.39583 .22917 -.39583 .22917 12 1.2)"'
+    ' fill="none" stroke="black" stroke-width="4.4"/>'
+    "</mask>"
+    '<mask id="logo-mark-left" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="24">'
+    '<path fill="white" d="M0 0H24V24H0Z"/>'
+    '<g transform="matrix(.375 .21667 0 .375 2.5 8.3)">'
+    '<path d="M11.6 -3V9" stroke="black" stroke-width="4.4"/>'
+    '<circle cx="11.6" cy="13" r="5.4" fill="black"/>'
+    '<circle cx="11.6" cy="13" r="2.1" fill="white"/>'
+    "</g>"
+    "</mask>"
+    "</defs>"
+    '<path mask="url(#logo-mark-top)" d="M12 1.2L21.5 6.7L12 12.2L2.5 6.7Z"/>'
+    '<path mask="url(#logo-mark-left)" fill-opacity=".72" d="M2.5 8.1L11.4 13.25V22.8L2.5 17.65Z"/>'
+    '<path fill-opacity=".45" d="M21.5 8.1L12.6 13.25V22.8L21.5 17.65Z"/>'
+    "</svg>"
+)
+_BRAND_HTML = f'<p class="account-brand">{_LOGO_MARK_SVG}Trace</p>'
 
 
 def _document(title: str, body_html: str) -> str:
@@ -91,7 +117,7 @@ def consent_page(client_name: str, host: str, loopback: bool, signed_in_as: str 
     location = " on this computer" if loopback else ""
     content = (
         '<section id="oauth-consent" class="account-card" aria-labelledby="oauth-title">'
-        '<p class="account-brand">Trace</p>'
+        f"{_BRAND_HTML}"
         f'<h2 id="oauth-title" class="page-title">Allow {client} to use your Trace account?</h2>'
         f"{signed_in}"
         '<dl id="oauth-details" class="kv">'
@@ -116,7 +142,7 @@ def error_page(message: str, detail: str | None = None) -> str:
     )
     content = (
         '<section id="oauth-error" class="account-card" aria-labelledby="oauth-error-title">'
-        '<p class="account-brand">Trace</p>'
+        f"{_BRAND_HTML}"
         '<h2 id="oauth-error-title" class="page-title">Couldn\'t connect the application</h2>'
         '<div id="oauth-error-message" class="banner" data-tone="error" role="alert">'
         f'<strong>Error</strong> <span>{escape(message, quote=True)}</span></div>'

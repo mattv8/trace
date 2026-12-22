@@ -222,7 +222,17 @@ def test_checks_and_preview_produce_flat_outputs(project, tmp_path, fake_cli):
     output = tmp_path / "out"
     result = run_job(project, output, "preview")
     assert result["status"] == "ready"
-    assert {"erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "top.png", "board.glb"} <= {p.name for p in output.iterdir()}
+    assert {"erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "top.png", "iso.png", "board.glb"} <= {p.name for p in output.iterdir()}
+
+
+def test_failed_isometric_render_is_only_a_warning(project, tmp_path, fake_cli):
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "if a[:2] == ['sch', 'erc']:",
+        "if out.name == 'iso.png':\n    sys.exit(1)\nelif a[:2] == ['sch', 'erc']:",
+    ))
+    result = run_job(project, tmp_path / "out", "preview")
+    assert result["status"] == "partial"
+    assert any(f["severity"] == "warning" and "iso.png" in f["message"] for f in result["findings"])
 
 
 @pytest.mark.parametrize("kind", ["preview", "manufacturing"])

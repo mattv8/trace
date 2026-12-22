@@ -1,0 +1,29 @@
+#onboarding-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding: var(--space-2);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pane);
+  background: var(--color-panel);
+}
+
+.agent-strip-label {
+  font-weight: 700;
+  color: var(--color-text-strong);
+}
+
+#onboarding-clients {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  flex: 1 1 0;
+  min-width: min(100%, 160px);
+  gap: var(--space-1);
+}
+
+@media (max-width: 480px) {
+  .agent-strip-label { width: 100%; }
+}
