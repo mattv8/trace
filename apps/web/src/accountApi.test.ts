@@ -43,3 +43,19 @@ test('does not broadcast unauthorized for password recovery', async () => {
   await expect(request('/api/auth/forgot-password', 'POST', { email: 'a@example.com' })).rejects.toThrow('Unavailable')
   expect(listener).not.toHaveBeenCalled()
 })
+
+test('exposes reset rejection classification without changing its message', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"detail":"Link unavailable"}', {
+    status: 400, headers: { 'X-Trace-Reset-Status': 'expired' },
+  })))
+  await expect(request('/api/auth/reset', 'POST', {})).rejects.toMatchObject({
+    message: 'Link unavailable', resetStatus: 'expired',
+  })
+})
+
+test('ignores reset classification on non-reset errors and non-400 responses', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(new Response('{}', {
+    status: 500, headers: { 'X-Trace-Reset-Status': 'invalid' },
+  }))))
+  await expect(request('/api/auth/reset', 'POST', {})).rejects.toMatchObject({ resetStatus: null })
+})
