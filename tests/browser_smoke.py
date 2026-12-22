@@ -413,6 +413,19 @@ def exercise_onboarding(page: Page, label: str) -> None:
     for selector in ("#tool-rail", "#drawers", "#inspector"):
         expect(page.locator(selector)).to_have_count(0)
     expect(page.locator("#onboarding-close")).to_be_visible()
+    for selector in ("#onboarding-welcome", "#onboarding-first-board", "#onboarding-listening", "#onboarding-guide"):
+        expect(page.locator(selector)).to_have_count(0)
+    expect(page.locator('[data-client="chatgpt"]')).to_have_count(0)
+    guide = page.locator("#onboarding-guide")
+    strip_label = page.get_by_role("button", name="Connect your agent to build", exact=True)
+    strip_label.click()
+    expect(guide).to_have_attribute("data-agent", "opencode")
+    strip_label.click()
+    expect(guide).to_have_count(0)
+    page.locator('[data-client="opencode"]').click()
+    page.locator('[data-client="opencode"]').click()
+    expect(guide).to_have_count(0)
+    page.locator('[data-client="opencode"]').click()
     expect(page.locator('[data-transport="stdio"]')).to_have_attribute("aria-pressed", "true")
     page.locator('[data-transport="http"]').click()
     warning = page.locator("#onboarding-local-http-warning")
@@ -420,7 +433,8 @@ def exercise_onboarding(page: Page, label: str) -> None:
     expect(warning).to_contain_text("TRACE_TOKEN_FILE")
     for client in ("opencode", "claude-code", "codex", "cursor", "claude-desktop", "continue", "cline"):
         button = page.locator(f'#onboarding-clients [data-client="{client}"]')
-        button.click()
+        if button.get_attribute("aria-pressed") != "true":
+            button.click()
         expect(button).to_have_attribute("aria-pressed", "true")
         expect(page.locator("#onboarding-config-snippet")).to_contain_text(
             re.compile(r"TRACE_MCP_TOKEN|--header-file|<YOUR_TRACE_TOKEN>")
@@ -437,7 +451,7 @@ def exercise_onboarding(page: Page, label: str) -> None:
     expect(page.locator("#menu-trigger")).to_be_focused()
 
 
-def exercise_empty_onboarding(page: Page) -> None:
+def exercise_empty_onboarding(page: Page, label: str) -> None:
     projects_url = "http://127.0.0.1:18300/api/projects"
     seeded_projects = [item for item in page.request.get(projects_url).json() if item["name"] == "led-circuit"]
     state = {"empty": True}
@@ -449,11 +463,21 @@ def exercise_empty_onboarding(page: Page) -> None:
         expect(fresh.locator("#onboarding-listening")).to_be_visible()
         expect(fresh.locator("#onboarding-close")).to_have_count(0)
         expect(fresh.locator("#tool-rail")).to_have_count(0)
+        expect(fresh.locator("#onboarding-hint")).to_be_visible()
+        image = fresh.locator("#onboarding-first-board img")
+        fresh.wait_for_function("(image) => image.complete && image.naturalWidth > 0", arg=image.element_handle())
+        fresh.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-first-login.png"))
+        fresh.locator('[data-client="claude-code"]').click()
+        expect(fresh.locator("#onboarding-guide")).to_have_attribute("data-agent", "claude-code")
+        assert fresh.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        assert fresh.locator("#onboarding-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
         state["empty"] = False
         fresh.locator("#onboarding-refresh-projects").click()
         expect(fresh.locator("#onboarding-panel")).to_have_count(0)
         expect(fresh.locator("#project-home")).to_be_visible()
-        fresh.get_by_role("link", name=seeded_projects[0]["name"], exact=True).click()
+        card = fresh.get_by_role("link", name=seeded_projects[0]["name"], exact=True)
+        expect(card).to_be_focused()
+        card.click()
         expect_render(fresh, "Schematic")
     finally:
         fresh.close()
@@ -481,8 +505,7 @@ def main() -> None:
                             page = context.new_page()
                             exercise_home(page, label)
                             exercise_onboarding(page, label)
-                            if viewport_name == "desktop":
-                                exercise_empty_onboarding(page)
+                            exercise_empty_onboarding(page, label)
                             exercise_workspace(page, label)
                             if viewport_name == "desktop":
                                 exercise_saved_layers(page)

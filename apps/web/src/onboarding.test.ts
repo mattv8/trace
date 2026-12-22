@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { buildCursorInstallLink, buildHarnessGuide, buildStarterPrompt, buildVerifyPrompt, defaultTransport, HARNESS_CLIENTS, resolveMcpUrl } from './onboarding'
+import { buildCursorInstallLink, buildHarnessGuide, buildStarterPrompt, buildVerifyPrompt, defaultTransport, HARNESS_CLIENTS, harnessClients, resolveMcpUrl } from './onboarding'
 import type { OnboardingInfo } from './onboarding'
 
 const info: OnboardingInfo = {
@@ -29,14 +29,15 @@ test('generates transport-specific configurations for all clients', () => {
     continue: '${{ secrets.TRACE_MCP_TOKEN }}',
     cline: '<YOUR_TRACE_TOKEN>',
   }
-  for (const { id, label } of HARNESS_CLIENTS) {
+  for (const { id, label } of harnessClients(false)) {
+    if (id === 'chatgpt') continue
     for (const transport of ['http', 'stdio'] as const) {
       const guide = buildHarnessGuide({ clientId: id, transport, mcpUrl: 'https://example.test/mcp', browserOrigin: 'http://localhost:8300/' })
       expect(guide.clientLabel).toBe(label)
       expect(guide.locations.length).toBeGreaterThan(0)
       expect(guide.locations.every(location => !/[·•|]/.test(location))).toBe(true)
       if (['opencode', 'claude-code', 'cursor', 'claude-desktop', 'cline'].includes(id)) {
-        expect(() => JSON.parse(guide.primarySnippet)).not.toThrow()
+        expect(() => JSON.parse(guide.primarySnippet!)).not.toThrow()
       }
       if (transport === 'http') {
         expect(guide.primarySnippet).toContain(syntax[id])
@@ -48,6 +49,40 @@ test('generates transport-specific configurations for all clients', () => {
       }
     }
   }
+})
+
+test('sign-in guides exist only for supported HTTP clients and contain no credentials', () => {
+  expect(HARNESS_CLIENTS.map(client => client.id)).toEqual(['claude-desktop', 'claude-code', 'cursor', 'chatgpt', 'cline', 'continue', 'opencode', 'codex'])
+  expect(harnessClients(false).some(client => client.id === 'chatgpt')).toBe(false)
+  expect(harnessClients(true)).toEqual(HARNESS_CLIENTS)
+  for (const { id } of HARNESS_CLIENTS) {
+    const guide = buildHarnessGuide({ clientId: id, transport: 'http', mcpUrl: 'https://example.test/mcp' })
+    const supported = !['cline', 'continue'].includes(id)
+    expect(guide.signInSteps !== null).toBe(supported)
+    expect(JSON.stringify(guide.signInSteps)).not.toMatch(/authorization|bearer|token/i)
+    if (supported) expect(guide.signInSteps!.at(-1)!.text).toMatch(/sign in.*allow/i)
+    expect(buildHarnessGuide({ clientId: id, transport: 'stdio', mcpUrl: 'https://example.test/mcp' }).signInSteps).toBeNull()
+  }
+  expect(buildHarnessGuide({ clientId: 'chatgpt', transport: 'http', mcpUrl: 'https://example.test/mcp' }).primarySnippet).toBeUndefined()
+})
+
+test('sign-in commands leave plain addresses unquoted so they work in any shell', () => {
+  for (const clientId of ['claude-code', 'opencode', 'codex'] as const) {
+    const [first] = buildHarnessGuide({ clientId, transport: 'http', mcpUrl: 'https://example.test:8443/mcp' }).signInSteps!
+    expect(first.snippet).toMatch(/ https:\/\/example\.test:8443\/mcp$/)
+  }
+})
+
+test('sign-in commands quote shell metacharacters and Cursor link contains only the URL', () => {
+  const url = "https://example.test/mcp?x=$(touch bad)&name=it's"
+  for (const id of ['claude-code', 'opencode', 'codex'] as const) {
+    const steps = buildHarnessGuide({ clientId: id, transport: 'http', mcpUrl: url }).signInSteps!
+    expect(steps[0].snippet).toContain("'https://example.test/mcp?x=$(touch bad)&name=it'\\''s'")
+  }
+  const steps = buildHarnessGuide({ clientId: 'cursor', transport: 'http', mcpUrl: url }).signInSteps!
+  const link = new URL(steps.find(step => step.link)!.link!.href)
+  const bytes = Uint8Array.from(atob(link.searchParams.get('config')!), char => char.charCodeAt(0))
+  expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual({ url })
 })
 
 test('encodes a UTF-8 Cursor HTTP installation payload', () => {

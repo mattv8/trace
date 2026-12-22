@@ -13,17 +13,22 @@ export interface OnboardingInfo {
 }
 
 export type OnboardingTransport = 'http' | 'stdio'
-export type HarnessClientId = 'opencode' | 'claude-code' | 'codex' | 'cursor' | 'claude-desktop' | 'continue' | 'cline'
+export type HarnessClientId = 'opencode' | 'claude-code' | 'codex' | 'cursor' | 'claude-desktop' | 'continue' | 'cline' | 'chatgpt'
 
 export const HARNESS_CLIENTS: readonly { id: HarnessClientId; label: string }[] = [
-  { id: 'opencode', label: 'OpenCode' },
-  { id: 'claude-code', label: 'Claude Code' },
-  { id: 'codex', label: 'Codex' },
-  { id: 'cursor', label: 'Cursor' },
   { id: 'claude-desktop', label: 'Claude Desktop' },
-  { id: 'continue', label: 'Continue' },
+  { id: 'claude-code', label: 'Claude Code' },
+  { id: 'cursor', label: 'Cursor' },
+  { id: 'chatgpt', label: 'ChatGPT' },
   { id: 'cline', label: 'Cline' },
+  { id: 'continue', label: 'Continue' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'codex', label: 'Codex' },
 ]
+
+export function harnessClients(signInAvailable: boolean): typeof HARNESS_CLIENTS {
+  return signInAvailable ? HARNESS_CLIENTS : HARNESS_CLIENTS.filter(client => client.id !== 'chatgpt')
+}
 
 export const TRACE_SERVER_NAME = 'trace'
 export const TRACE_TOKEN_ENV = 'TRACE_MCP_TOKEN'
@@ -49,12 +54,19 @@ export interface HarnessGuideOptions {
   browserOrigin?: string
 }
 
+export interface SignInStep {
+  text: string
+  snippet?: string
+  link?: { href: string; label: string }
+}
+
 export interface HarnessGuide {
   clientId: HarnessClientId
   clientLabel: string
   transport: OnboardingTransport
   primaryLabel: string
-  primarySnippet: string
+  primarySnippet?: string
+  signInSteps: readonly SignInStep[] | null
   secondaryLabel?: string
   secondarySnippet?: string
   cursorInstallUrl?: string
@@ -70,6 +82,7 @@ const clientDetails: Record<HarnessClientId, { locations: string[]; verifyHint: 
   codex: { locations: ['~/.codex/config.toml', '.codex/config.toml'], verifyHint: 'Run codex mcp list or check /mcp in Codex.' },
   cursor: { locations: ['~/.cursor/mcp.json', '.cursor/mcp.json'], verifyHint: 'Open Cursor Settings → MCP and confirm trace shows green.' },
   'claude-desktop': { locations: ['~/Library/Application Support/Claude/claude_desktop_config.json', '%APPDATA%\\Claude\\claude_desktop_config.json'], verifyHint: 'Restart Claude Desktop and check Settings → Developer → trace.' },
+  chatgpt: { locations: ['ChatGPT → Plugins'], verifyHint: 'Open the plugin in ChatGPT and check its tools.' },
   continue: { locations: ['~/.continue/config.yaml', '~/.continue/.env'], verifyHint: 'Reload Continue config and check the MCP tools list.' },
   cline: { locations: ['Cline → MCP Servers → Configure MCP Servers'], verifyHint: 'Confirm trace connects in Cline MCP Servers using streamableHttp.' },
 }
@@ -78,10 +91,54 @@ const json = (value: unknown): string => JSON.stringify(value, null, 2)
 const server = (value: object): string => json({ mcpServers: { trace: value } })
 
 export function buildCursorInstallLink(mcpUrl: string): string {
-  const config = JSON.stringify({ url: mcpUrl, headers: { Authorization: 'Bearer ${env:TRACE_MCP_TOKEN}' } })
+  return cursorLink({ url: mcpUrl, headers: { Authorization: 'Bearer ${env:TRACE_MCP_TOKEN}' } })
+}
+
+function cursorLink(value: object): string {
+  const config = JSON.stringify(value)
   const bytes = new TextEncoder().encode(config)
   const encoded = btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join(''))
   return `cursor://anysphere.cursor-deeplink/mcp/install?${new URLSearchParams({ name: TRACE_SERVER_NAME, config: encoded })}`
+}
+
+const SHELL_SAFE = /^[A-Za-z0-9._~:/%+-]+$/
+
+// Plain URLs stay unquoted because Windows cmd.exe passes single quotes through literally.
+function shellQuote(value: string): string {
+  return SHELL_SAFE.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`
+}
+
+function signInSteps(clientId: HarnessClientId, mcpUrl: string): readonly SignInStep[] | null {
+  const quotedUrl = shellQuote(mcpUrl)
+  let steps: SignInStep[]
+  switch (clientId) {
+    case 'claude-desktop':
+      steps = [
+        { text: 'Make sure Trace is reachable from the public internet over HTTPS on port 443. In Claude, open Customize → Connectors → Add custom connector.' },
+        { text: 'Paste the MCP URL, continue, select OAuth and Automatic registration (DCR), and add the connector.', snippet: mcpUrl },
+        { text: 'Connect the connector.' },
+      ]
+      break
+    case 'claude-code':
+      steps = [{ text: 'Add Trace in a terminal.', snippet: `claude mcp add --scope user --transport http trace ${quotedUrl}` }, { text: 'In Claude Code, run /mcp and select trace to authenticate.' }]
+      break
+    case 'cursor':
+      steps = [{ text: 'Install Trace in Cursor.', link: { href: cursorLink({ url: mcpUrl }), label: 'Install in Cursor' } }, { text: 'Open MCP settings and select trace to authenticate.' }]
+      break
+    case 'chatgpt':
+      steps = [{ text: 'Make sure Trace is reachable from the public internet over HTTPS. In ChatGPT, open Plugins and choose Add custom MCP server.' }, { text: 'Enter a name and paste the MCP URL, choose OAuth for authentication, and create the plugin.', snippet: mcpUrl }]
+      break
+    case 'opencode':
+      steps = [{ text: 'Add Trace in a terminal.', snippet: `opencode mcp add trace --global --url ${quotedUrl}` }, { text: 'In OpenCode, run /mcps and select trace to authenticate.' }]
+      break
+    case 'codex':
+      steps = [{ text: 'Add Trace in a terminal.', snippet: `codex mcp add trace --url ${quotedUrl}` }, { text: 'Start authentication.', snippet: 'codex mcp login trace' }]
+      break
+    case 'cline':
+    case 'continue':
+      return null
+  }
+  return [...steps, { text: 'Sign in to Trace when asked, then choose Allow.' }]
 }
 
 function httpGuide(clientId: HarnessClientId, mcpUrl: string): Partial<HarnessGuide> {
@@ -125,6 +182,8 @@ function httpGuide(clientId: HarnessClientId, mcpUrl: string): Partial<HarnessGu
         primarySnippet: server({ type: 'streamableHttp', url: mcpUrl, headers: { Authorization: 'Bearer <YOUR_TRACE_TOKEN>' }, disabled: false, autoApprove: [] }),
         prerequisite: 'Cline does not expand environment variables in headers; keep cline_mcp_settings.json in local user storage outside Git.',
       }
+    case 'chatgpt':
+      return {}
   }
 }
 
@@ -159,6 +218,8 @@ function stdioGuide(clientId: HarnessClientId, previewUrl: string): Partial<Harn
     case 'cursor':
     case 'claude-desktop':
       return { primarySnippet: server({ command: 'uv', args, env }) }
+    case 'chatgpt':
+      return {}
   }
 }
 
@@ -171,7 +232,7 @@ export function buildHarnessGuide(options: HarnessGuideOptions): HarnessGuide {
     clientLabel: HARNESS_CLIENTS.find(client => client.id === clientId)!.label,
     transport,
     primaryLabel: 'JSON configuration',
-    primarySnippet: '',
+    signInSteps: transport === 'http' ? signInSteps(clientId, mcpUrl) : null,
     ...clientDetails[clientId],
     prerequisite: transport === 'http'
       ? 'For token-based configuration, export TRACE_MCP_TOKEN in the environment that launches your client. Never commit a token to repository config files.'

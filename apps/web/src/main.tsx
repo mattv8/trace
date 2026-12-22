@@ -16,8 +16,9 @@ import { Package } from './Package.tsx'
 import { useFirmwareQualification } from './FirmwareExceptions'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
+import { sortProjects } from './projectHome'
 import { LogoMark } from './LogoMark'
-import type { HarnessClientId, OnboardingInfo, OnboardingTransport } from './onboarding'
+import type { OnboardingInfo } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import { renderState } from './renderStatus'
 import { historyFiles, jobTag, packageView, revalidatePackageView } from './package'
@@ -69,8 +70,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [onboardingInfo, setOnboardingInfo] = useState<OnboardingInfo | null>(null)
   const [onboardingInfoStatus, setOnboardingInfoStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [onboardingRetry, setOnboardingRetry] = useState(0)
-  const [clientId, setClientId] = useState<HarnessClientId>('opencode')
-  const [transportOverride, setTransportOverride] = useState<OnboardingTransport | null>(null)
   const [name, setName] = useState(() => projectFromHash(window.location.hash))
   const [homeNotice, setHomeNotice] = useState('')
   const [focusName, setFocusName] = useState('')
@@ -176,6 +175,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       if (seq !== projectsReqSeq.current) return
       const items = accessibleProjects(response)
       if (autoOnboarding && items.length) {
+        setFocusName(sortProjects(items)[0].name)
         setFocusHome(document.activeElement === document.body || !!document.activeElement?.closest('#onboarding-panel'))
         setOnboardingOpen(false)
       }
@@ -555,7 +555,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     {!!name && <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>}
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace">
-      <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? 'Account settings' : showOnboarding ? 'Connect your AI harness' : !name ? 'Projects' : `${tab} view`}>
+      <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? 'Account settings' : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
         {!name && projects.length > 0 && <ProjectHome projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} />}
         {accountPanel === 'account' && <AccountPanel onClose={closeAccountPanel} />}
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
@@ -568,7 +568,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {canvasActive && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
           onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
-        {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone="warning" role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} clientId={clientId} transportOverride={transportOverride} hasProjects={projects.length > 0} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onClientChange={setClientId} onTransportChange={setTransportOverride} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
+        {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone="warning" role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} signInAvailable={!!user} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}

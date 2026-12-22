@@ -11,7 +11,8 @@ Resolve conflicts in this order: the implementation and its tests (`apps/web/src
 `tests/browser_smoke.py`), then `styles/tokens.css`, then `styles/base.css` and
 `styles/primitives.css`, then this guide. The shell is Flux-like: two compact bars, a centred icon
 tab strip, a left tool rail, stacked Objects and View drawers, and a right Inspect panel. Copy no
-vendor's assets or branding.
+vendor's assets or branding, except the monochrome agent icons with their notice in
+`apps/web/public/licenses/agent-icons.txt`.
 
 ## Source map
 
@@ -120,6 +121,13 @@ No fallback values inside `var()`.
   and `#/projects/<name>` opens a project. Cards are flat, with status pills overlaid in the corner.
   Schematic previews use an editor-coloured sheet with a strong border and a small flat offset sheet
   edge, not elevation.
+- Onboarding: `#onboarding-strip` groups the agent buttons in `#onboarding-clients`; selecting one
+  opens `#onboarding-guide`. First login uses a centred welcome column, a flat
+  `#onboarding-first-board` card and `#onboarding-listening`. The menu variant uses a page header
+  with `#onboarding-close` and omits those first-login elements. Account users get
+  `#onboarding-sign-in-steps` first, with `#onboarding-token-config` collapsed, and never the
+  transport switch; other servers show `#onboarding-transport` and the configuration directly.
+  "Copy prompt" is the first-login page's one primary button.
 - Tab strip: icon tabs, centred in the bar at 720px and wider (`1fr auto 1fr`, with the inspector
   toggle at the end). It may shrink and scroll. The active tab is `--color-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
