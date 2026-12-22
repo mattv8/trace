@@ -3,6 +3,7 @@
 import difflib
 import json
 import os
+from functools import partial, wraps
 from urllib.parse import quote
 
 import anyio
@@ -66,12 +67,25 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
     jobs = Jobs(store)
     enforced = isinstance(store, ScopedStore)
 
-    def expose(function):
+    def expose(function, *, threaded: bool = False):
         """Register a hosted tool; hosted mode exposes only tools named in HOSTED_TOOLS."""
         if hosted and function.__name__ not in HOSTED_TOOLS:
             return function
-        server.tool()(guard(function.__name__, function) if enforced else function)
+        registered = guard(function.__name__, function) if enforced else function
+        if threaded:
+            @wraps(registered)
+            async def run_in_thread(*args, **kwargs):
+                return await anyio.to_thread.run_sync(partial(registered, *args, **kwargs))
+
+            registered_tool = run_in_thread
+        else:
+            registered_tool = registered
+        server.tool()(registered_tool)
         return function
+
+    from .firmware.tools import register_tools
+
+    register_tools(expose, store, hosted=hosted)
 
     def design_at(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)["design"]

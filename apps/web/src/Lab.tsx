@@ -11,6 +11,8 @@ import { MetaRow } from './MetaRow'
 import type { LabInfo, LabReport, LabSettings } from './lab'
 import { shortHash, type FirmwareLoad, type OpenTrace } from './labFirmware'
 import { classifyStimulus } from './labFirmwareGuard'
+import { FirmwareLive } from './FirmwareLivePanel'
+import { isCurrentLabRevision } from './firmwareLive'
 import type { Project } from './types'
 import './Lab.css'
 
@@ -159,7 +161,7 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true 
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!canWrite || !info || running || revision !== project.revision || !validSettings(info, settings, nets)) return
+    if (!canWrite || !info || running || !isCurrentLabRevision(revision, project.revision, project.history) || !validSettings(info, settings, nets)) return
     const sent = { ...settings }
     numberFields(info).forEach(({ key }) => { sent[key] = Number(sent[key]) })
     const requestIdentity = identity
@@ -209,7 +211,7 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true 
   const labels = { garage: 'Garage', passive: 'Passive', led: 'LED', general: 'General', unsupported: 'Unsupported' }
   const general = info?.profile === 'general'
   const noBenches = general && !info.benches?.length
-  const staleRevision = revision !== project.revision
+  const staleRevision = !isCurrentLabRevision(revision, project.revision, project.history)
   const notice = noticeState?.identity === identity ? noticeState.text : ''
   const coverage = report?.coverage ?? info?.coverage
   const unverifiedCount = Array.isArray(coverage?.unverified) ? coverage.unverified.length : 0
@@ -229,6 +231,7 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true 
     <div id="lab-run-summary" aria-live="polite">
       {running ? 'Running…' : report ? <><div className="toolbar"><span className="badge" data-status={statusTone}>{statusLabel}</span><span>{report.engine}{report.version ? ` ${report.version}` : ''}</span>{general && <><span>bench <span className="mono">{shown('bench')}</span></span><span data-lab-meta="corner" className="lab-meta-corner">corner <span className="mono">{shown('corner')}</span></span></>}<span className="mono">{report.revision.slice(0, 12)}</span>{report.waveform_sha256 && <span>wave <span className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, 12)}</span></span>}{checkCounts(report.checks).map(count => <span key={count}>{count}</span>)}</div><div className="toolbar muted"><span>Models:</span>{modelCounts(info?.models ?? []).map(({ fidelity, count, label }) => <span key={fidelity} className={fidelity === 'unsupported' && count ? 'lab-warning' : undefined}>{count} {label}</span>)}</div>{!!differences?.length && <div className="toolbar muted"><span>Server adjusted:</span>{differences.map(difference => <span key={difference}>{difference}</span>)}</div>}<span className="sr-only">{`Run complete: ${statusLabel}, ${checkCounts(report.checks).join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span></> : null}
     </div>
+    <FirmwareLive key={identity} api={api} name={project.name} revision={revision} current={!staleRevision} canWrite={canWrite} />
     {inspectError ? <div role="alert" className="banner lab-error" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
       {info.profile === 'unsupported' && <p>This revision has no supported lab profile.</p>}
       <div id="lab-layout" className="lab-layout">

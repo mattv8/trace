@@ -39,11 +39,20 @@ class Record(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
+class MCU(Record):
+    target: str = Field(min_length=1, max_length=64)
+    pads: dict[Pin, Pin] = Field(default_factory=dict, max_length=64)
+    required: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]{1,64}$")]] = Field(
+        default_factory=list, max_length=64
+    )
+
+
 class Component(Record):
     ref: Reference
     value: Label
     footprint: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}:[A-Za-z0-9_][A-Za-z0-9_.+()-]{0,127}$")
     mpn: Label | None = None
+    mcu: MCU | None = None
     x: Distance
     y: Distance
     rotation: Literal[0, 90, 180, 270] = 0

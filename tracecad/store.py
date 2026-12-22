@@ -142,6 +142,17 @@ class Store:
         self._head(name)
         return self._project(name) / "jobs" / id
 
+    @contextmanager
+    def firmware_write(self, name: str, expected: str, capability: str):
+        """Serialize a firmware mutation with changes to the project head."""
+        if capability not in {"write", "run", "share"}:
+            raise ValueError("invalid firmware capability")
+        with self._lock(name):
+            if self._head(name)["revision"] != expected:
+                raise RuntimeError("revision conflict")
+            directory, _ = self._revision(name, expected)
+            yield _read_json(directory / "design.json")
+
     def evidence_dir(self, name: str) -> Path:
         self._head(name)
         return self._project(name) / "firmware-evidence"

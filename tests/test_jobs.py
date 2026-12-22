@@ -60,31 +60,53 @@ def test_queue_runs_and_serves_only_safe_artifacts(tmp_path, monkeypatch):
     assert jobs.run_once() is False
 
 
-def test_submission_download_requires_current_complete_evidence(tmp_path):
+def test_submission_download_requires_current_complete_evidence(tmp_path, monkeypatch):
     import hashlib
 
     store = Store(tmp_path)
     jobs = Jobs(store)
+    from tracecad.firmware.qualification import digest, evaluate
+
+    design = {"components": []}
+    original_inspect = store.inspect
+    monkeypatch.setattr(store, "inspect", lambda name, revision=None: {
+        **original_inspect(name, revision), "design": design,
+    })
+    firmware = {"revision": store.revision, "design_sha256": digest(design),
+                "evaluation": evaluate(design, store.revision, {})}
+    monkeypatch.setattr(jobs, "_firmware", lambda name, revision: firmware)
     job = jobs.submit("project", store.revision, "manufacturing")
     folder = store.job_dir("project", job["id"])
     (folder / "files").mkdir()
     archive = folder / "files" / "pcbway-submission.zip"
     archive.write_bytes(b"fixture")
-    steps = ["checks", "simulation", "pcbway_rules", "review_package", "submission_package"]
+    steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
     gate = {"job_id": job["id"], "status": "eligible", "revision": store.revision,
             "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
             "blockers": [], "submission_files": [archive.name],
-            "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest()}
+            "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "firmware": firmware["evaluation"], "firmware_binding": firmware}
     job.update(status="ready", files=[archive.name], gate=gate)
     metadata = folder / "job.json"
     metadata.write_text(json.dumps(job))
     assert jobs.file("project", job["id"], archive.name) == archive
+    del gate["firmware_binding"]
+    metadata.write_text(json.dumps(job))
+    assert jobs.get("project", job["id"])["gate"]["status"] == "blocked"
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+    gate["firmware_binding"] = firmware
     gate["steps"][1]["status"] = "partial"
     metadata.write_text(json.dumps(job))
     with pytest.raises(FileNotFoundError):
         jobs.file("project", job["id"], archive.name)
     gate["steps"][1]["status"] = "pass"
     metadata.write_text(json.dumps(job))
+    monkeypatch.setattr(jobs, "_firmware", lambda name, revision: {"evaluation": {"fingerprint": "b" * 64}})
+    assert jobs.get("project", job["id"])["gate"]["status"] == "blocked"
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", job["id"], archive.name)
+    monkeypatch.setattr(jobs, "_firmware", lambda name, revision: firmware)
     jobs.submit("project", store.revision, "manufacturing")
     with pytest.raises(FileNotFoundError):
         jobs.file("project", job["id"], archive.name)
@@ -207,7 +229,9 @@ def test_layer_files_are_served_and_generation_findings_passed(tmp_path, monkeyp
     finding = {"severity": "warning", "code": "generation", "message": "assumption"}
     monkeypatch.setattr(store, "inspect", lambda name, revision=None: {**original(name, revision), "findings": [finding]})
 
-    def worker(source, out, kind, generation_findings, *, revision):
+    monkeypatch.setattr(jobs, "_firmware", lambda name, revision: {})
+
+    def worker(source, out, kind, generation_findings, *, revision, firmware):
         assert revision == store.revision
         assert generation_findings == [finding]
         (out / "pcb-In1_Cu.svg").write_text("layer")

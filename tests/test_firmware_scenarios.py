@@ -1,0 +1,302 @@
+import pytest
+from pydantic import ValidationError
+
+from tracecad.firmware.models import Scenario, evaluate, validate_scenario
+
+
+def scenario(**changes):
+    return Scenario.model_validate({"id": "functional", "end_ns": 100, **changes})
+
+
+def test_strict_bounds_and_extra_fields():
+    for changes in (
+        {"end_ns": 60_000_000_001},
+        {"end_ns": True},
+        {"inputs": [{"at_ns": 100, "gpio": 1, "level": 1}]},
+        {"inputs": [{"at_ns": 0, "gpio": 1, "level": 1}] * 129},
+        {"feedback": [{"output": 1, "input": 2, "delay_ns": 1, "inverted": False}] * 17},
+        {"unexpected": 1},
+    ):
+        with pytest.raises(ValidationError):
+            scenario(**changes)
+
+
+def test_validate_requires_bound_pins_and_no_competing_drivers():
+    mcu = {"pins": {"1": "A", "2": "B", "3": "B"}}
+    validate_scenario(scenario(inputs=[{"at_ns": 0, "gpio": 1, "level": 1}]), mcu)
+    with pytest.raises(ValueError):
+        validate_scenario(scenario(checks=[{"kind": "level", "gpio": 4}]), mcu)
+    with pytest.raises(ValueError):
+        validate_scenario(
+            scenario(
+                inputs=[{"at_ns": 0, "gpio": 2, "level": 1}],
+                feedback=[{"output": 1, "input": 3, "delay_ns": 1, "inverted": False}],
+            ),
+            mcu,
+        )
+
+
+def test_rejects_simultaneous_conflicting_inputs():
+    conflicting = scenario(inputs=[
+        {"at_ns": 0, "gpio": 1, "level": 0},
+        {"at_ns": 0, "gpio": 1, "level": 1},
+    ])
+    with pytest.raises(ValueError):
+        validate_scenario(conflicting, {"pins": {"1": "A"}})
+
+
+def test_checks_cannot_assert_on_external_driver_net():
+    test_scenario = scenario(
+        inputs=[{"at_ns": 0, "gpio": 1, "level": 1}],
+        checks=[{"kind": "level", "gpio": 2}],
+    )
+    with pytest.raises(ValueError):
+        validate_scenario(test_scenario, {"pins": {"1": "A", "2": "A"}})
+
+
+def test_feedback_requires_output_capable_gpio():
+    test_scenario = scenario(feedback=[
+        {"output": 34, "input": 1, "delay_ns": 0, "inverted": False},
+    ])
+    with pytest.raises(ValueError):
+        validate_scenario(test_scenario, {"pins": {"34": "A", "1": "B"}})
+
+
+def test_empty_and_unmodeled_observations_are_unknown():
+    check = {"kind": "quiet", "gpio": 1}
+    assert evaluate(scenario(checks=[check]), [])["status"] == "unknown"
+    assert evaluate(scenario(checks=[check]), [{"at_ns": 0, "kind": "unknown"}])["status"] == "unknown"
+    assert evaluate(scenario(), [])["status"] == "unknown"
+
+
+def test_failure_dominates_missing_observations():
+    checks = [{"kind": "level", "gpio": 1}, {"kind": "level", "gpio": 2}]
+    result = evaluate(scenario(checks=checks), [{"at_ns": 99, "kind": "gpio", "gpio": 1, "level": 0}])
+    assert result["status"] == "fail"
+    assert [check["status"] for check in result["checks"]] == ["fail", "unknown"]
+
+
+def test_pulse_width_and_quiet_observations():
+    pulse = {"kind": "pulse", "gpio": 1, "min_ns": 10, "max_ns": 20}
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 25, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 99, "kind": "gpio", "gpio": 2, "level": 0},
+    ]
+    assert evaluate(scenario(checks=[pulse]), events)["status"] == "pass"
+    assert evaluate(scenario(checks=[{**pulse, "max_ns": 14}]), events)["status"] == "fail"
+    assert evaluate(scenario(checks=[{"kind": "quiet", "gpio": 1}]), events)["status"] == "fail"
+
+
+def test_open_pulse_after_valid_pulse_does_not_pass():
+    pulse = {"kind": "pulse", "gpio": 1, "min_ns": 1, "max_ns": 20}
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 20, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 99, "kind": "gpio", "gpio": 1, "level": 1},
+    ]
+    assert evaluate(scenario(checks=[pulse]), events)["status"] == "unknown"
+
+
+def test_level_uses_last_output_and_not_input_or_feedback():
+    check = scenario(checks=[{"kind": "level", "gpio": 1}])
+    assert evaluate(check, [{"at_ns": 1, "kind": "gpio", "gpio": 1, "level": 1}])["status"] == "pass"
+    for kind in ("input", "feedback"):
+        assert evaluate(check, [{"at_ns": 1, "kind": kind, "gpio": 1, "level": 1}])["status"] == "unknown"
+    events = [
+        {"at_ns": 1, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 2, "kind": "gpio", "gpio": 1, "level": "Z"},
+    ]
+    assert evaluate(check, events)["status"] == "unknown"
+
+
+def test_quiet_uses_initial_output_without_end_event():
+    check = scenario(checks=[{"kind": "quiet", "gpio": 1}])
+    events = [
+        {"at_ns": 0, "kind": "reset"},
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 1, "kind": "input", "gpio": 2, "level": "Z"},
+    ]
+    assert evaluate(check, events)["status"] == "pass"
+
+
+def test_pulse_absent_or_stuck_longer_than_max_fails():
+    check = scenario(checks=[{"kind": "pulse", "gpio": 1, "max_ns": 20}])
+    inactive = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0}]
+    assert evaluate(check, inactive)["status"] == "fail"
+    assert evaluate(check, [*inactive, {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1}])["status"] == "fail"
+
+
+def test_floating_state_does_not_create_pulse_edges():
+    check = scenario(checks=[{"kind": "pulse", "gpio": 1, "max_ns": 20}])
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": "Z"},
+        {"at_ns": 1, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 2, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 0},
+    ]
+    assert evaluate(check, events)["status"] == "pass"
+    events[2]["level"] = "X"
+    assert evaluate(check, events)["status"] == "unknown"
+
+
+def test_pulse_active_at_start_has_unknown_rising_edge():
+    check = scenario(checks=[{"kind": "pulse", "gpio": 1, "min_ns": 20, "max_ns": 90}])
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 0},
+    ]
+    assert evaluate(check, events)["status"] == "unknown"
+
+
+def test_pulse_timeout_remains_failure_if_pin_later_becomes_unknown():
+    check = scenario(checks=[{"kind": "pulse", "gpio": 1, "max_ns": 20}])
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 1, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 30, "kind": "gpio", "gpio": 1, "level": "X"},
+    ]
+    assert evaluate(check, events)["status"] == "fail"
+
+
+def test_explicit_observation_window_matches_diagnostic_pulse():
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 25, "level": "X"},
+        {"at_ns": 363_429_296, "kind": "reset", "detail": "SW_CPU_RESET"},
+        {"at_ns": 701_635_592, "kind": "gpio", "gpio": 25, "level": "X"},
+        {"at_ns": 701_637_816, "kind": "gpio", "gpio": 25, "level": 0},
+        {"at_ns": 5_000_507_659, "kind": "gpio", "gpio": 25, "level": 1},
+        {"at_ns": 5_201_510_557, "kind": "gpio", "gpio": 25, "level": 0},
+    ]
+    data = {"id": "pulse", "end_ns": 6_000_000_000, "checks": [
+        {"kind": "pulse", "gpio": 25, "min_ns": 200_000_000, "max_ns": 210_000_000},
+    ]}
+    assert evaluate(Scenario.model_validate(data), events)["status"] == "unknown"
+    window = Scenario.model_validate({**data, "observe_from_ns": 1_000_000_000})
+    assert evaluate(window, events)["status"] == "pass"
+    assert events[0]["at_ns"] == 0
+    assert window.model_dump(mode="json")["observe_from_ns"] == 1_000_000_000
+
+
+@pytest.mark.parametrize("start", [-1, 100, 101, True, 1.5])
+def test_observation_window_is_strictly_bounded(start):
+    with pytest.raises(ValidationError):
+        scenario(observe_from_ns=start)
+
+
+def test_window_carries_pin_state_without_inventing_an_edge():
+    window = scenario(observe_from_ns=50, checks=[{"kind": "pulse", "gpio": 1, "max_ns": 60}])
+    events = [
+        {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 70, "kind": "gpio", "gpio": 1, "level": 0},
+    ]
+    assert evaluate(window, events)["status"] == "unknown"
+    assert evaluate(scenario(observe_from_ns=50, checks=[{"kind": "quiet", "gpio": 1}]),
+                    events[:1])["status"] == "pass"
+    assert evaluate(scenario(observe_from_ns=50, checks=[{"kind": "pulse", "gpio": 1, "max_ns": 20}]),
+                    events[:1])["status"] == "fail"
+
+
+def test_window_retains_unresolved_limitations_and_later_resets():
+    window = scenario(observe_from_ns=50, checks=[{"kind": "level", "gpio": 1}])
+    high = {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1}
+    limitation = {"at_ns": 20, "kind": "unknown", "detail": "unmodeled peripheral write"}
+    assert evaluate(window, [high, limitation])["status"] == "unknown"
+    assert evaluate(window, [high, {"at_ns": 60, "kind": "reset"}])["status"] == "unknown"
+    assert evaluate(window, [high, {"at_ns": 30, "kind": "reset"}])["status"] == "unknown"
+    assert evaluate(window, [high, {"at_ns": 30, "kind": "gpio", "gpio": 1, "level": "X"}])["status"] == "unknown"
+
+
+def test_later_reset_breaks_pulse_and_final_state_continuity():
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 60, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 65, "kind": "reset"},
+        {"at_ns": 90, "kind": "gpio", "gpio": 1, "level": 0},
+    ]
+    pulse = scenario(observe_from_ns=50, checks=[{"kind": "pulse", "gpio": 1, "max_ns": 20}])
+    assert evaluate(pulse, events)["status"] == "unknown"
+    level = scenario(observe_from_ns=50, checks=[{"kind": "level", "gpio": 1}])
+    assert evaluate(level, events[:3])["status"] == "unknown"
+
+
+def test_uncertain_feedback_in_or_carried_into_window_blocks_pass():
+    check = scenario(observe_from_ns=50, checks=[{"kind": "level", "gpio": 1}])
+    output = {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}
+    feedback = {"at_ns": 20, "kind": "feedback", "gpio": 2, "level": "X"}
+    resolved = {"at_ns": 70, "kind": "feedback", "gpio": 2, "level": 0}
+    assert evaluate(check, [output, feedback, resolved])["status"] == "unknown"
+    assert evaluate(check, [output, {**feedback, "at_ns": 60, "level": "Z"}])["status"] == "unknown"
+    assert evaluate(check, [output, feedback, {**resolved, "at_ns": 40}])["status"] == "pass"
+
+
+def test_unknown_event_breaks_pulse_continuity_but_retains_prior_failure():
+    check = scenario(observe_from_ns=50, checks=[{"kind": "pulse", "gpio": 1, "max_ns": 20}])
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 60, "kind": "gpio", "gpio": 1, "level": 1},
+        {"at_ns": 65, "kind": "unknown", "gpio": 1},
+        {"at_ns": 90, "kind": "gpio", "gpio": 1, "level": 0},
+    ]
+    assert evaluate(check, events)["status"] == "unknown"
+    events[2]["at_ns"] = 85
+    events[3]["at_ns"] = 95
+    assert evaluate(check, events)["status"] == "fail"
+
+
+def test_window_does_not_change_prior_evaluation_or_raw_events():
+    checks = [{"kind": "quiet", "gpio": 1}]
+    events = [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1},
+    ]
+    full = scenario(checks=checks)
+    narrowed = scenario(observe_from_ns=50, checks=checks)
+    prior_result = evaluate(full, events)
+    assert prior_result["status"] == "fail"
+    assert evaluate(narrowed, events)["status"] == "pass"
+    assert prior_result["status"] == "fail"
+    assert full.model_dump(mode="json") != narrowed.model_dump(mode="json")
+    assert events == [
+        {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
+        {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1},
+    ]
+
+
+def test_feedback_is_unresolved_until_initial_application_or_pull():
+    feedback = [{"output": 1, "input": 2, "delay_ns": 100, "inverted": False}]
+    check = {"kind": "level", "gpio": 1}
+    events = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}]
+    no_pull = scenario(feedback=feedback, checks=[check])
+    assert evaluate(no_pull, events)["status"] == "unknown"
+    assert evaluate(scenario(feedback=feedback, pulls={"2": 0}, checks=[check]), events)["status"] == "pass"
+    assert evaluate(no_pull, [*events, {"at_ns": 10, "kind": "feedback", "gpio": 2, "level": 0}])["status"] == "unknown"
+    with_pull = scenario(feedback=feedback, pulls={"2": 0}, checks=[check])
+    assert evaluate(with_pull, [*events, {"at_ns": 10, "kind": "feedback", "gpio": 2, "level": 0}])["status"] == "pass"
+
+
+def test_feedback_application_at_or_before_window_start_resolves_initial_state():
+    check = scenario(
+        observe_from_ns=50,
+        feedback=[{"output": 1, "input": 2, "delay_ns": 10, "inverted": False}],
+        checks=[{"kind": "level", "gpio": 1}],
+    )
+    output = {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}
+    for at_ns in (10, 50):
+        feedback = {"at_ns": at_ns, "kind": "feedback", "gpio": 2, "level": 0}
+        assert evaluate(check, [output, feedback])["status"] == "pass"
+    floating = {"at_ns": 10, "kind": "feedback", "gpio": 2, "level": "Z"}
+    boundary = {"at_ns": 50, "kind": "feedback", "gpio": 2, "level": 0}
+    assert evaluate(check, [output, floating, boundary])["status"] == "pass"
+    feedback = {"at_ns": 51, "kind": "feedback", "gpio": 2, "level": 0}
+    assert evaluate(check, [output, feedback])["status"] == "unknown"
+
+
+def test_inconclusive_feedback_downgrades_only_passes():
+    check = scenario(checks=[{"kind": "level", "gpio": 1}])
+    high = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}]
+    low = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0}]
+    assert evaluate(check, high, inconclusive_feedback=True)["status"] == "unknown"
+    assert evaluate(check, low, inconclusive_feedback=True)["status"] == "fail"

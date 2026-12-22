@@ -1,17 +1,19 @@
 import type { Finding, Gate, GateBlocker, GateStep, GateStepId, GateStepStatus, Job, Project } from './types'
+import type { FirmwareQualification } from './firmwareLive'
 
 const submissionFileName = 'pcbway-submission.zip'
 const reviewFileName = 'pcbway-review.zip'
-const packageStepIds: readonly GateStepId[] = ['checks', 'simulation', 'pcbway_rules', 'review_package', 'submission_package']
+const packageStepIds: readonly GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
 
 const stepLabels: Record<GateStepId, string> = {
   checks: 'Engineering checks (ERC, DRC, parity)',
   simulation: 'Simulation',
+  firmware: 'Firmware qualification',
   pcbway_rules: 'PCBWay rules',
   review_package: 'Review package',
   submission_package: 'Submission package',
 }
-const statusWords: Record<GateStepStatus | 'missing', string> = {
+const statusWords: Record<GateStepStatus | 'missing' | 'exception', string> = {
   pass: 'Pass',
   fail: 'Fail',
   partial: 'Partial',
@@ -22,10 +24,11 @@ const statusWords: Record<GateStepStatus | 'missing', string> = {
   queued: 'Queued',
   running: 'Running…',
   missing: 'Not reported',
+  exception: 'Exception',
 }
 
 export type PackageState = 'idle' | 'running' | 'blocked' | 'eligible' | 'stale'
-export type DisplayStepStatus = GateStepStatus | 'missing'
+export type DisplayStepStatus = GateStepStatus | 'missing' | 'exception'
 export type CopyState = 'idle' | 'copied' | 'failed'
 
 export interface DisplayStep { id: GateStepId; label: string; status: DisplayStepStatus; detail: string }
@@ -96,7 +99,8 @@ function stepFor(gate: Gate, id: GateStepId): GateStep | undefined {
 function displaySteps(gate: Gate): DisplayStep[] {
   return packageStepIds.map((id) => {
     const step = stepFor(gate, id)
-    return { id, label: step?.label || stepLabels[id], status: step?.status ?? 'missing', detail: step?.detail ?? '' }
+    const status = id === 'firmware' && step?.status === 'pass' && gate.firmware?.status === 'exception' ? 'exception' : step?.status ?? 'missing'
+    return { id, label: step?.label || stepLabels[id], status, detail: step?.detail ?? '' }
   })
 }
 
@@ -197,12 +201,31 @@ export function packageView(project: Project): PackageView {
   const base = { jobId: gate.job_id, evidenceRevision: gate.revision, steps: displaySteps(gate), reviewFiles: reviewFilesOf(gate) }
   if (gate.status === 'eligible' && gate.blockers.length === 0 && issues.length === 0) {
     return {
-      ...base, state: 'eligible', summary: `Ready for operator review at revision ${shortRevision(gate.revision)}`, checksLine: 'Submission: Ready for operator review',
+      ...base, state: 'eligible', summary: `Ready for operator review${gate.firmware?.status === 'exception' ? ' with firmware exceptions' : ''} at revision ${shortRevision(gate.revision)}`, checksLine: gate.firmware?.status === 'exception' ? 'Submission: Ready for operator review with firmware exceptions' : 'Submission: Ready for operator review',
       blockers: [], submissionFiles: unique(gate.submission_files),
     }
   }
   const blockers = [...gate.blockers, ...issues]
   return { ...base, state: 'blocked', summary: blockedSummary(blockers.length), checksLine: `Submission: ${blockedSummary(blockers.length)}`, blockers, submissionFiles: [] }
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
+  if (value && typeof value === 'object') {
+    return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => `${JSON.stringify(key)}:${canonical(item)}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+export function revalidatePackageView(project: Project, view: PackageView, qualification: FirmwareQualification | null): PackageView {
+  if (view.state !== 'eligible') return view
+  const gate = attemptFor(project)?.gate
+  const { can_review: _canReview, ...evaluation } = qualification ?? { can_review: false }
+  if (qualification && gate?.firmware && canonical(gate.firmware) === canonical(evaluation)) return view
+  const message = qualification ? 'Firmware qualification changed. Run the package again.' : 'Checking current firmware qualification.'
+  return { ...view, state: 'blocked', summary: message, checksLine: `Submission: ${message}`, submissionFiles: [],
+    steps: view.steps.map(step => step.id === 'firmware' ? { ...step, status: 'stale', detail: message } : step),
+    blockers: [...view.blockers, blocker('firmware_changed', message, 'firmware')] }
 }
 
 export function packageRunGuard(project: Project, requestedRevision: string, busy: boolean, view: PackageView): RunGuard {

@@ -10,6 +10,10 @@ digest-pinned and packages come from the 2026-12-01 Debian snapshot.
 Only the classic `esp32` machine is supported by this image, even if other
 machines appear in QEMU's machine list.
 
+For the revision-bound Firmware Lab worker, digital feedback and its limits,
+see [Firmware Lab](../../../docs/firmware-lab.md). Its direct GPIO input model
+does not implement GPIO input matrix routing to peripherals.
+
 The S1a scratch investigation booted unmodified firmware with 4, 8 and 16 MiB
 flash, both cores and watchdogs enabled, through `net::begin()` and eight
 `loop()` entries. It did not establish determinism, networking, peripheral

@@ -1,0 +1,236 @@
+"""Bounded digital scenarios and conservative observation evaluation."""
+
+from itertools import pairwise
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+MAX_DURATION_NS = 60_000_000_000
+GPIO = Annotated[int, Field(strict=True, ge=0, le=39)]
+Level = Annotated[int, Field(strict=True, ge=0, le=1)]
+Time = Annotated[int, Field(strict=True, ge=0, le=MAX_DURATION_NS)]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class Input(StrictModel):
+    at_ns: Time
+    gpio: GPIO
+    level: Level
+
+
+class Feedback(StrictModel):
+    output: GPIO
+    input: GPIO
+    delay_ns: Time
+    inverted: bool
+
+
+class Check(StrictModel):
+    kind: Literal["pulse", "quiet", "level"]
+    gpio: GPIO
+    level: Level = 1
+    min_ns: Time | None = None
+    max_ns: Time | None = None
+
+    @model_validator(mode="after")
+    def validate_bounds(self):
+        if self.kind != "pulse" and (self.min_ns is not None or self.max_ns is not None):
+            raise ValueError("width bounds apply only to pulse checks")
+        if self.min_ns is not None and self.max_ns is not None and self.min_ns > self.max_ns:
+            raise ValueError("minimum pulse width exceeds maximum")
+        return self
+
+
+class Scenario(StrictModel):
+    id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
+    end_ns: Annotated[int, Field(strict=True, ge=1, le=MAX_DURATION_NS)]
+    observe_from_ns: Time = 0
+    inputs: Annotated[list[Input], Field(max_length=128)] = Field(default_factory=list)
+    feedback: Annotated[list[Feedback], Field(max_length=16)] = Field(default_factory=list)
+    pulls: dict[str, Level] = Field(default_factory=dict)
+    checks: Annotated[list[Check], Field(max_length=128)] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_times(self):
+        if self.observe_from_ns >= self.end_ns:
+            raise ValueError("observation window must start before scenario end")
+        if any(item.at_ns >= self.end_ns for item in self.inputs):
+            raise ValueError("input occurs at or after scenario end")
+        if any(item.delay_ns > self.end_ns for item in self.feedback):
+            raise ValueError("feedback delay exceeds scenario duration")
+        if any(not key.isascii() or not key.isdecimal() or str(int(key)) != key for key in self.pulls):
+            raise ValueError("pull keys must be canonical GPIO numbers")
+        return self
+
+
+def validate_scenario(scenario: Scenario, mcu: dict) -> None:
+    pins = mcu.get("pins", {})
+    used = {item.gpio for item in scenario.inputs} | {item.gpio for item in scenario.checks}
+    used |= {int(key) for key in scenario.pulls}
+    used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
+    if any(str(pin) not in pins or not pins[str(pin)] for pin in used):
+        raise ValueError("scenario refers to an unbound GPIO")
+
+    drivers = [pins[str(item.gpio)] for item in scenario.inputs]
+    drivers = set(drivers)
+    for link in scenario.feedback:
+        if link.output >= 34:
+            raise ValueError("feedback output GPIO is input-only")
+        source, target = pins[str(link.output)], pins[str(link.input)]
+        if source == target or target in drivers:
+            raise ValueError("conflicting feedback driver")
+        drivers.add(target)
+
+    input_pins_by_net: dict[str, set[int]] = {}
+    input_levels: dict[tuple[int, int], int] = {}
+    for item in scenario.inputs:
+        input_pins_by_net.setdefault(pins[str(item.gpio)], set()).add(item.gpio)
+        key = (item.gpio, item.at_ns)
+        if key in input_levels:
+            raise ValueError("duplicate simultaneous inputs")
+        input_levels[key] = item.level
+    if any(len(gpios) > 1 for gpios in input_pins_by_net.values()):
+        raise ValueError("multiple scripted drivers on one net")
+    if any(pins[str(check.gpio)] in drivers for check in scenario.checks):
+        raise ValueError("cannot assert firmware output on an externally driven net")
+    pull_values: dict[str, int] = {}
+    for gpio, value in scenario.pulls.items():
+        net = pins[gpio]
+        if net in pull_values and pull_values[net] != value:
+            raise ValueError("conflicting pulls on one net")
+        pull_values[net] = value
+
+
+def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) -> dict:
+    observations = []
+    for event in events:
+        kind = event.get("kind")
+        if kind == "gpio" and event.get("gpio") == check.gpio:
+            observations.append(event)
+        elif (kind == "reset" and event["at_ns"] != 0) or (
+            kind == "unknown" and event.get("gpio") in (None, check.gpio)
+        ):
+            observations.append({"at_ns": event["at_ns"], "level": "X"})
+    status, detail = "unknown", "insufficient observations"
+    if check.kind == "level" and observations:
+        last = observations[-1]
+        if type(last.get("level")) is int and last["level"] in (0, 1):
+            status = "pass" if last["level"] == check.level else "fail"
+            detail = "observed final level"
+    elif check.kind == "quiet" and observations:
+        known = [item["level"] for item in observations if type(item.get("level")) is int and item["level"] in (0, 1)]
+        if len(set(known)) > 1:
+            status, detail = "fail", "observed transition"
+        elif observations[0]["at_ns"] == start_ns and len(known) == len(observations):
+            status, detail = "pass", "no observed transition"
+    elif check.kind == "pulse":
+        start = None
+        start_known = False
+        uncertain = not observations or observations[0]["at_ns"] != start_ns
+        saw_known = False
+        inactive = False
+        if observations and observations[0].get("level") == check.level:
+            start = observations[0]["at_ns"]
+            uncertain = True
+        for item in observations:
+            level = item.get("level")
+            if type(level) is int and level in (0, 1):
+                saw_known = True
+                inactive |= level != check.level
+            elif level != "Z" or saw_known:
+                uncertain = True
+        for previous, current in pairwise(observations):
+            if start is not None and check.max_ns is not None and current["at_ns"] - start > check.max_ns:
+                return {"kind": check.kind, "gpio": check.gpio, "status": "fail", "detail": "pulse exceeds maximum width"}
+            if any(type(item.get("level")) is not int or item["level"] not in (0, 1) for item in (previous, current)):
+                start = None
+                continue
+            if previous["level"] != check.level and current["level"] == check.level:
+                start = current["at_ns"]
+                start_known = True
+            elif start is not None and previous["level"] == check.level and current["level"] != check.level:
+                width = current["at_ns"] - start
+                too_long = check.max_ns is not None and width > check.max_ns
+                too_short = start_known and check.min_ns is not None and width < check.min_ns
+                if too_long or too_short:
+                    return {"kind": check.kind, "gpio": check.gpio, "status": "fail", "detail": "pulse width outside bounds"}
+                if start_known:
+                    status, detail = "pass", "observed pulse within bounds"
+                start = None
+        if start is not None:
+            if check.max_ns is not None and end_ns - start > check.max_ns:
+                status, detail = "fail", "pulse exceeds maximum width"
+            else:
+                status, detail = "unknown", "pulse has not completed"
+        elif uncertain:
+            status, detail = "unknown", "pulse observation contains unknown state"
+        elif status != "pass" and inactive:
+            status, detail = "fail", "no pulse observed"
+    return {"kind": check.kind, "gpio": check.gpio, "status": status, "detail": detail}
+
+
+def evaluate(scenario: Scenario, events: list[dict], *, inconclusive_feedback: bool = False) -> dict:
+    valid_events = [
+        event for event in events
+        if type(event.get("at_ns")) is int and 0 <= event["at_ns"] < scenario.end_ns
+    ]
+    valid_events.sort(key=lambda event: event["at_ns"])
+    start_ns = scenario.observe_from_ns
+    preceding = [event for event in valid_events if event["at_ns"] < start_ns]
+    window = [event for event in valid_events if event["at_ns"] >= start_ns]
+    states: dict[int, dict] = {}
+    feedback_states: dict[int, dict] = {}
+    for event in preceding:
+        if event.get("kind") == "reset":
+            states.clear()
+        elif event.get("kind") == "gpio" and type(event.get("gpio")) is int:
+            states[event["gpio"]] = event
+        elif event.get("kind") == "unknown" and type(event.get("gpio")) is int:
+            states[event["gpio"]] = {**event, "kind": "gpio", "level": "X"}
+        elif event.get("kind") == "feedback":
+            feedback_states[event.get("gpio")] = event
+    boundary_feedback = {
+        event.get("gpio") for event in window
+        if event.get("kind") == "feedback" and event["at_ns"] == start_ns
+    }
+    missing_feedback = any(
+        str(link.input) not in scenario.pulls
+        and link.input not in feedback_states
+        and link.input not in boundary_feedback
+        for link in scenario.feedback
+    )
+    initial = [{**event, "at_ns": start_ns} for event in states.values()]
+    initial.extend(
+        {**event, "at_ns": start_ns} for gpio, event in feedback_states.items()
+        if gpio not in boundary_feedback
+    )
+    window = initial + window
+    uncertain = inconclusive_feedback or missing_feedback or len(valid_events) != len(events) or any(
+        (event.get("kind") == "unknown" and event.get("gpio") is None)
+        or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown")
+        for event in valid_events
+    ) or any(
+        event.get("kind") == "reset" and event["at_ns"] != 0
+        for event in window
+    ) or any(
+        event.get("kind") == "feedback"
+        and (type(event.get("level")) is not int or event["level"] not in (0, 1))
+        for event in window
+    )
+    checks = [_check_result(check, window, start_ns, scenario.end_ns) for check in scenario.checks]
+    for check in checks:
+        if check["status"] == "pass" and any(
+            event.get("kind") == "unknown" and event.get("gpio") == check["gpio"]
+            for event in window
+        ):
+            check.update(status="unknown", detail="unmodeled GPIO observation")
+    if uncertain:
+        for check in checks:
+            if check["status"] == "pass":
+                check.update(status="unknown", detail="unmodeled or incomplete observations")
+    statuses = {check["status"] for check in checks}
+    status = "fail" if "fail" in statuses else "unknown" if not checks or "unknown" in statuses else "pass"
+    return {"status": status, "checks": checks}

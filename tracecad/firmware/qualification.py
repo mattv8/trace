@@ -1,0 +1,182 @@
+"""Fail-closed qualification of revision-bound firmware evidence."""
+
+import hashlib
+import json
+from datetime import UTC, datetime
+
+from tracecad.firmware.inventory import GARAGE_REQUIREMENTS, _garage_circuit, inventory
+from tracecad.firmware.ledger import Ledger
+
+
+def digest(data: dict) -> str:
+    """Hash the canonical JSON representation of a design or scenario."""
+    encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def circuit_digest(design: dict) -> str:
+    """Hash the design while excluding only MCU coverage requirements."""
+    circuit = dict(design)
+    circuit["components"] = []
+    for component in design.get("components", []):
+        part = dict(component)
+        if isinstance(part.get("mcu"), dict):
+            part["mcu"] = {key: value for key, value in part["mcu"].items() if key != "required"}
+        circuit["components"].append(part)
+    return digest(circuit)
+
+
+def _identity(run: dict) -> tuple:
+    return (run.get("ref"), run.get("target"), run.get("digest"), run.get("image"))
+
+
+def _complete_pass(run: dict) -> bool:
+    checks = run.get("checks", [])
+    expected = run.get("scenario", {}).get("checks", [])
+    return (run.get("status") == "pass" and bool(expected)
+            and len(checks) == len(expected)
+            and all(check.get("status") == "pass" for check in checks))
+
+
+def _unresolved_failures(runs: list[dict], garage: bool, assignments: dict) -> list[dict]:
+    failures = [run for run in runs if run.get("status") == "fail" or any(
+        check.get("status") == "fail" for check in run.get("checks", [])
+    )]
+    latest_pass = {}
+    for run in runs:
+        if (_complete_pass(run) and run.get("started_order") is not None
+                and not (garage and run.get("scenario", {}).get("id") in GARAGE_REQUIREMENTS)):
+            key = _identity(run)
+            latest_pass[key] = max(latest_pass.get(key, 0), run["started_order"])
+    unresolved = []
+    for failure in failures:
+        key = _identity(failure)
+        assigned = assignments.get(failure.get("ref"), {})
+        current_key = (*key[:3], assigned.get("image"))
+        if max(latest_pass.get(key, 0), latest_pass.get(current_key, 0)) <= (
+            failure.get("finished_order") or 0
+        ):
+            unresolved.append(failure)
+    return unresolved
+
+
+def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
+    """Evaluate all required coverage, retaining unresolved failed tuples."""
+    mcus = inventory(design)
+    design_hash = digest(design)
+    circuit_hash = circuit_digest(design)
+    assignments = snapshot.get("assignments", {})
+    scenarios = snapshot.get("scenarios", {})
+    history = [run for run in snapshot.get("history", snapshot.get("runs", []))
+               if run.get("kind") == "qualification" and (
+                   run.get("design_sha256") == design_hash or run.get("circuit_sha256") == circuit_hash)]
+    runs = [run for run in history if run.get("revision") == revision
+            and run.get("design_sha256") == design_hash]
+    fingerprint = digest({"revision": revision, "design": design_hash, "inventory": mcus,
+                          "assignments": assignments, "scenarios": scenarios, "runs": history})
+    rows = []
+    garage = _garage_circuit(design)
+    failures = _unresolved_failures(history, garage, assignments)
+    for mcu in mcus:
+        ref = mcu["ref"]
+        assignment = assignments.get(ref, {})
+        image = assignment.get("image", "")
+        for scenario_id in mcu["required"]:
+            entry = scenarios.get(ref, {}).get(scenario_id)
+            matching = [run for run in runs if run.get("ref") == ref
+                        and run.get("target") == mcu["target"] and run.get("image") == image
+                        and entry and run.get("digest") == entry.get("digest")
+                        and run.get("scenario", {}).get("id") == scenario_id]
+            latest = None
+            pending_matching = any(
+                run.get("status") in ("queued", "running") and run.get("ref") == ref
+                and run.get("target") == mcu["target"] and run.get("image") == image
+                and entry and run.get("digest") == entry.get("digest")
+                for run in history
+            )
+            failed = [run for run in failures if run.get("ref") == ref
+                      and run.get("target") == mcu["target"] and run.get("image") == image
+                      and run.get("scenario", {}).get("id") == scenario_id]
+            status, detail = "missing", "Coverage is missing"
+            if failed:
+                status, detail = "fail", "Unresolved failed test"
+            elif mcu["target"] not in ("esp32-mini-1-n4", "tinypico"):
+                status, detail = "unsupported", "Target is not supported"
+            elif mcu["issues"]:
+                status, detail = "unknown", "; ".join(mcu["issues"])
+            elif not image or assignment.get("target") != mcu["target"]:
+                status, detail = "missing", "Matching firmware assignment is missing"
+            elif pending_matching:
+                status, detail = "unknown", "Run is pending"
+            elif matching:
+                latest = max(matching, key=lambda run: (
+                    run.get("finished_order") or run.get("started_order") or 0,
+                    run.get("seq", 0),
+                ))
+                status = latest.get("status", "unknown")
+                if status in ("queued", "running"):
+                    status = "unknown"
+                    detail = "Run is pending"
+                elif status == "pass" and not _complete_pass(latest):
+                    status, detail = "unknown", "Checks are incomplete"
+                else:
+                    detail = "Run result: " + status
+            if garage and scenario_id in GARAGE_REQUIREMENTS and status == "pass":
+                status, detail = "missing", "Legacy suite evidence is not available"
+            pending = any(run.get("ref") == ref
+                          and run.get("scenario", {}).get("id") == scenario_id
+                          and run.get("status") in ("queued", "running") for run in history)
+            can_except = (status in ("missing", "unsupported", "unknown") and not pending
+                          and bool(image) and assignment.get("target") == mcu["target"]
+                          and not mcu["issues"])
+            exception = next((item for item in reversed(snapshot.get("exceptions", []))
+                              if item.get("fingerprint") == fingerprint
+                              and item.get("revision") == revision and item.get("ref") == ref
+                              and item.get("scenario") == scenario_id), None)
+            if exception and can_except:
+                status, detail = "exception", "Coverage excepted by reviewer"
+            else:
+                exception = None
+            row = {"ref": ref, "scenario": scenario_id, "image": image, "status": status,
+                   "detail": detail, "exception": exception, "can_except": can_except}
+            if status == "pass" and latest:
+                row.update({"run_id": latest["id"], "engine": latest["engine"],
+                            "origin": latest["origin"], "scenario_digest": latest["digest"]})
+            rows.append(row)
+
+    # A removed requirement or replaced image must not erase a recorded failure.
+    for failure in failures:
+        ref = failure.get("ref")
+        scenario_id = failure.get("scenario", {}).get("id", "")
+        if not any(row["ref"] == ref and row["scenario"] == scenario_id
+                   and row["image"] == failure.get("image") and row["status"] == "fail"
+                   for row in rows):
+            rows.append({"ref": ref, "scenario": scenario_id, "image": failure.get("image", ""),
+                         "status": "fail", "detail": "Unresolved historical failed test",
+                         "exception": None, "can_except": False})
+    blockers = [f'{row["ref"]}: {row["scenario"]}: {row["detail"]}'
+                for row in rows if row["status"] not in ("pass", "exception")]
+    status = ("blocked" if blockers else "not-applicable" if not rows else
+              "exception" if any(row["status"] == "exception" for row in rows) else "pass")
+    return {"status": status, "rows": rows, "blockers": blockers, "fingerprint": fingerprint}
+
+
+def record_exception(ledger: Ledger, design: dict, revision: str, ref: str, scenario: str,
+                     kind: str, reason: str, actor: str, expected: str) -> dict:
+    """Record a reviewer decision only against the current eligible evaluation."""
+    if kind not in ("hardware", "risk") or not isinstance(reason, str) or not reason.strip() \
+            or not isinstance(actor, str) or not actor.strip():
+        raise ValueError("A valid exception kind, reason and actor are required")
+    def decision(snapshot):
+        current = evaluate(design, revision, snapshot)
+        if expected != current["fingerprint"]:
+            raise ValueError("Qualification fingerprint changed")
+        eligible = [row for row in current["rows"] if row["ref"] == ref
+                    and row["scenario"] == scenario]
+        if not eligible or any(not row["can_except"] for row in eligible):
+            raise ValueError("Coverage cannot be excepted")
+        return {"revision": revision, "ref": ref, "scenario": scenario, "kind": kind,
+                "reason": reason.strip(), "actor": actor.strip(), "fingerprint": expected,
+                "image": eligible[0]["image"], "timestamp": datetime.now(UTC).isoformat()}
+
+    return evaluate(design, revision, ledger.decide_exception(revision, decision))

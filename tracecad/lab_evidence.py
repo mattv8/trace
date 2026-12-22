@@ -285,9 +285,10 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
     candidates.sort(key=lambda item: item[0], reverse=True)
     total = 0
     exhausted = False
+    traces = store.pin_trace_dir(name)
     for _, sha, snapshot, filename in candidates:
         try:
-            projected, size = _project_snapshot(snapshot, sha, store.pin_trace_dir(name))
+            projected, size = _project_snapshot(snapshot, sha, traces)
             if exhausted or total + size > TOTAL_VIEW_LIMIT:
                 exhausted = True
                 raise ValueError("too large")
@@ -335,10 +336,10 @@ def _trace_at(fd: int, sha256: str) -> pintrace.PinTrace:
         raise UnreadablePinTrace("invalid record") from None
 
 
-def pin_trace_view(store: Store, name: str, sha256: str) -> dict:
+def pin_trace_view(store: Store, name: str, sha256: str, revision: str | None = None) -> dict:
     if not is_digest(sha256):
         raise ValueError("invalid sha256")
-    if lab._profile(store.inspect(name)["design"])[0] != "garage":
+    if lab._profile(store.inspect(name, revision)["design"])[0] != "garage":
         raise FileNotFoundError
     trace = read_pin_trace(store, name, sha256)
     value = trace.model_dump(mode="json", by_alias=True)

@@ -270,6 +270,44 @@ def test_routes_pin_trace_and_statuses(project):
     assert response.status_code == 422 and response.json() == {"detail": "Unreadable pin trace"}
 
 
+def test_pin_trace_uses_selected_revision_profile(project):
+    store, garage = project
+    trace = pintrace.PinTrace.model_validate(trace_data())
+    sha = pintrace.digest(trace)
+    directory = store.pin_trace_dir("garage-controller")
+    directory.mkdir()
+    (directory / f"{sha}.json").write_text(trace.model_dump_json(by_alias=True))
+    led = example("led-circuit")
+    led["name"] = "garage-controller"
+    current = store.save(led, garage["revision"])
+    client = TestClient(create_app(store, None), base_url="http://localhost")
+    url = f"/api/projects/garage-controller/lab/pin-traces/{sha}"
+    assert client.get(url).status_code == 404
+    assert client.get(url, params={"revision": current["revision"]}).status_code == 404
+    assert client.get(url, params={"revision": garage["revision"]}).json()["sha256"] == sha
+    assert client.get(url, params={"revision": "0" * 32}).status_code == 404
+
+
+def test_firmware_view_resolves_trace_directory_once(project, monkeypatch):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record(*GATE_CASES[0][1:])
+    save_record(store, data)
+    data["emulator"]["seed"] = 2
+    save_record(store, data)
+    original = store.pin_trace_dir
+    calls = []
+
+    def resolve(name):
+        calls.append(name)
+        return original(name)
+
+    monkeypatch.setattr(store, "pin_trace_dir", resolve)
+    assert len(firmware_view(store, "garage-controller")["records"]) == 2
+    assert calls == ["garage-controller"]
+
+
 def test_non_garage_has_no_firmware_view(tmp_path):
     from tracecad.lab_evidence import firmware_view
 

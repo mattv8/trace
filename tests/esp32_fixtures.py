@@ -34,3 +34,8 @@ def good_run(shift=0):
             "interventions": [], "circuit": None, "limitations": []}
     return Run(decoded=tap.Decoded(trace=pintrace.PinTrace.model_validate(data), unmodelled=[],
                                    truncated=False, dropped_tail=""), uart=UART, status="ended")
+
+
+def initial_pads(**states):
+    """The tap's block for all 40 pads at time zero; a state is given as g4="L N" and the others float."""
+    return "".join(f"P 0 {gpio} {states.get(f'g{gpio}', 'Z N')} gpio p\n" for gpio in range(40))

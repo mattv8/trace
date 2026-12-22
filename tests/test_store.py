@@ -21,6 +21,31 @@ def store(tmp_path, monkeypatch):
     return Store(tmp_path)
 
 
+def test_firmware_write_rejects_superseded_or_damaged_design(store):
+    previous = store.save({"name": "board", "width": 1}, None)["revision"]
+    current = store.save({"name": "board", "width": 2}, previous)["revision"]
+    with pytest.raises(RuntimeError, match="revision conflict"), store.firmware_write("board", previous, "run"):
+        pytest.fail("accepted a stale simulation")
+    with store.firmware_write("board", current, "write") as design:
+        assert design["width"] == 2
+    (store.source("board", current) / "design.json").write_text("{}")
+    with pytest.raises(ValueError), store.firmware_write("board", current, "run"):
+        pytest.fail("accepted a modified design")
+
+
+def test_agent_cannot_approve_firmware_exceptions_even_as_owner(store):
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.scoped_store import ScopedStore
+
+    revision = store.save({"name": "board"}, None)["revision"]
+    with (
+        bind(Principal("unused", "owner", "admin", "mcp")),
+        pytest.raises(PermissionError),
+        ScopedStore(store).firmware_write("board", revision, "share"),
+    ):
+        pytest.fail("agent opened the approval boundary")
+
+
 def test_save_history_and_restore(store):
     first = store.save({"name": "example", "width": 1}, None)
     second = store.save({"name": "example", "width": 2}, first["revision"])

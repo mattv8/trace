@@ -202,11 +202,19 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.get("/api/projects/{name}")
     def project(name: str):
-        return store.inspect(name)
+        return inspected_project(name)
 
     @app.get("/api/projects/{name}/revisions/{revision}")
     def revision(name: str, revision: str):
-        return store.inspect(name, revision)
+        return inspected_project(name, revision)
+
+    def inspected_project(name: str, revision: str | None = None) -> dict:
+        project_data = store.inspect(name, revision)
+        project_data["jobs"] = [
+            jobs.get(name, job["id"]) if job.get("kind") == "manufacturing" else job
+            for job in project_data.get("jobs", [])
+        ]
+        return project_data
 
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
@@ -234,11 +242,11 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         return lab_evidence.firmware_view(store, name, revision)
 
     @app.get("/api/projects/{name}/lab/pin-traces/{sha256:path}")
-    def firmware_pin_trace(name: str, sha256: str):
+    def firmware_pin_trace(name: str, sha256: str, revision: str | None = None):
         if re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
             raise HTTPException(status_code=400, detail="Invalid request")
         try:
-            return lab_evidence.pin_trace_view(store, name, sha256)
+            return lab_evidence.pin_trace_view(store, name, sha256, revision)
         except lab_evidence.UnreadablePinTrace:
             raise HTTPException(status_code=422, detail="Unreadable pin trace") from None
 
@@ -290,6 +298,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         )
 
     routes.install(app, identity_db)
+    from tracecad.firmware.routes import install as install_firmware
+
+    install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
+                     identity_db is not None)
     if identity_db is not None:
         project_identity.install(app)
         accounting.install(app, raw_store)

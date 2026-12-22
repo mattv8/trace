@@ -71,7 +71,7 @@ FIXED_GERBER_EXTENSIONS = {
 
 def prepare(
     directory: Path, design: dict, revision: str, findings: list[dict],
-    report: dict | None = None,
+    report: dict | None = None, firmware: dict | None = None,
 ) -> list[str]:
     """Write the PCBWay checklist; return blocking reasons and archive only when eligible.
 
@@ -81,15 +81,45 @@ def prepare(
     resolved = _resolved_evidence(design)
     reasons = [
         *_simulation_reasons(directory, design, revision, report),
+        *_firmware_reasons(design, revision, firmware),
         *_evidence_reasons(resolved),
         *_finding_reasons(findings, resolved),
         *_artifact_reasons(directory, design),
     ]
     (directory / CHECKLIST).write_text(_checklist(design, revision, reasons))
+    if firmware is not None:
+        (directory / "firmware-qualification.json").write_text(json.dumps(firmware, indent=2) + "\n")
+    else:
+        (directory / "firmware-qualification.json").unlink(missing_ok=True)
     (directory / SUBMISSION).unlink(missing_ok=True)
     if not reasons:
         _write_submission(directory, design)
     return reasons
+
+
+def _firmware_reasons(design: dict, revision: str, firmware: dict | None) -> list[str]:
+    from .firmware.inventory import inventory
+    from .firmware.qualification import digest
+
+    if firmware is None and not inventory(design):
+        return []
+    if (not isinstance(firmware, dict) or firmware.get("revision") != revision
+            or firmware.get("design_sha256") != digest(design)
+            or not isinstance(firmware.get("evaluation"), dict)):
+        return ["firmware: trusted current qualification required"]
+    evaluation = firmware["evaluation"]
+    applicable = bool(inventory(design))
+    allowed = {"pass", "exception"} if applicable else {"not-applicable"}
+    if (evaluation.get("status") not in allowed
+            or evaluation.get("blockers") != []
+            or not re.fullmatch(r"[0-9a-f]{64}", str(evaluation.get("fingerprint", "")))
+            or not isinstance(evaluation.get("rows"), list)
+            or (applicable and not evaluation["rows"])
+            or any(not isinstance(row, dict) or row.get("status") not in {"pass", "exception"}
+                   or (row["status"] == "exception" and not isinstance(row.get("exception"), dict))
+                   for row in evaluation["rows"])):
+        return ["firmware: qualification blocked or incomplete"]
+    return []
 
 
 def _nonempty_text(value: object) -> bool:
@@ -659,6 +689,9 @@ def _write_submission(directory: Path, design: dict) -> None:
     files["pcbway-bom.csv"] = _csv_bytes(BOM_FIELDS, _bom_rows(design))
     files["pcbway-cpl.csv"] = _csv_bytes(CPL_FIELDS, _cpl_rows(design))
     files[CHECKLIST] = (directory / CHECKLIST).read_bytes()
+    firmware = directory / "firmware-qualification.json"
+    if firmware.is_file():
+        files[firmware.name] = firmware.read_bytes()
     files["SHA256SUMS.txt"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in files.items()
     ).encode()

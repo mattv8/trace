@@ -2,14 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Package } from './Package.tsx'
-import { copyLabel, groupBlockers, historyFiles, jobTag, packageRunGuard, packageView } from './package'
+import { copyLabel, groupBlockers, historyFiles, jobTag, packageRunGuard, packageView, revalidatePackageView } from './package'
 import type { PackageView } from './package'
 import type { Gate, GateStep, GateStepId, Job, Project } from './types'
+import { createApi } from './api'
 
 // Realistic API shape: history is newest-first, history[0] is current, project.revision is the selected one.
 const current = 'a'.repeat(40)
 const older = 'b'.repeat(40)
-const stepIds: GateStepId[] = ['checks', 'simulation', 'pcbway_rules', 'review_package', 'submission_package']
+const stepIds: GateStepId[] = ['checks', 'simulation', 'firmware', 'pcbway_rules', 'review_package', 'submission_package']
 const shortCurrent = current.slice(0, 12)
 
 function step(id: GateStepId, overrides: Partial<GateStep> = {}): GateStep {
@@ -50,7 +51,7 @@ function project(jobs: Job[], selected = current): Project {
 
 function render(data: Project, view: PackageView = packageView(data), requestedRevision = data.revision) {
   return renderToStaticMarkup(createElement(Package, {
-    project: data, view, requestedRevision, busy: false, onRun: () => {}, onDownload: () => {}, onSelectRef: () => {},
+    project: data, api: createApi(''), firmware: { qualification: null, error: '', reload: () => {} }, view, requestedRevision, busy: false, onRun: () => {}, onDownload: () => {}, onSelectRef: () => {},
   }))
 }
 
@@ -148,6 +149,30 @@ describe('latest manufacturing job', () => {
 })
 
 describe('eligibility', () => {
+  it('withholds saved submission until current firmware exactly matches its evidence', () => {
+    const evidence = { status: 'pass', rows: [], blockers: [], fingerprint: 'first' } as const
+    const data = project([job({ gate: gate({ firmware: evidence }) })])
+    const view = packageView(data)
+    expect(revalidatePackageView(data, view, null).submissionFiles).toEqual([])
+    expect(revalidatePackageView(data, view, { ...evidence, rows: [], blockers: [], fingerprint: 'changed', can_review: false }).submissionFiles).toEqual([])
+    expect(revalidatePackageView(data, view, { ...evidence, rows: [], blockers: [], fingerprint: 'changed', can_review: false }).steps.find(item => item.id === 'firmware')?.status).toBe('stale')
+    expect(revalidatePackageView(data, view, { ...evidence, status: 'exception', rows: [], blockers: [], can_review: false }).submissionFiles).toEqual([])
+    expect(revalidatePackageView(data, view, { ...evidence, rows: [], blockers: [], can_review: true }).submissionFiles).toEqual(['pcbway-submission.zip'])
+  })
+  it('withholds submission when firmware qualification is missing', () => {
+    const steps = stepIds.filter(id => id !== 'firmware').map(id => step(id))
+    const view = packageView(project([job({ gate: gate({ steps }) })]))
+    expect(view.state).toBe('blocked')
+    expect(view.submissionFiles).toEqual([])
+  })
+
+  it('distinguishes eligible firmware exceptions from passing firmware', () => {
+    const data = project([job({ gate: gate({ firmware: { status: 'exception' } }) })])
+    const view = packageView(data)
+    expect(view.state).toBe('eligible')
+    expect(view.summary).toContain('with firmware exceptions')
+    expect(view.steps.find(item => item.id === 'firmware')?.status).toBe('exception')
+  })
   it('is ready for operator review only when every condition holds', () => {
     const view = packageView(project([job({ gate: gate() })]))
     expect(view.state).toBe('eligible')

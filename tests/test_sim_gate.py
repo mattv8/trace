@@ -581,6 +581,9 @@ class JobStore:
     def job_dir(self, name, job_id):
         return self.root / "jobs" / name / job_id
 
+    def evidence_dir(self, name):
+        return self.root / "evidence" / name
+
 
 def general_download(tmp_path, design):
     """A ready manufacturing job whose archived report and gate were produced together."""
@@ -595,16 +598,20 @@ def general_download(tmp_path, design):
     archive.write_bytes(b"fixture")
     report = folder / "files" / "simulation.json"
     report.write_text(json.dumps(gate.qualify(design, REVISION), allow_nan=False, indent=2))
-    steps = ["checks", "simulation", "pcbway_rules", "review_package", "submission_package"]
+    firmware = jobs._firmware("project", store.revision)
+    assert firmware["evaluation"]["status"] == "not-applicable"
+    steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
     gate_record = {
         "job_id": job["id"], "status": "eligible", "revision": store.revision,
         "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
         "blockers": [], "submission_files": [archive.name],
         "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "simulation_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+        "firmware": firmware["evaluation"], "firmware_binding": firmware,
     }
     job.update(status="ready", files=[archive.name, report.name], gate=gate_record)
     (folder / "job.json").write_text(json.dumps(job))
+    assert jobs.file("project", job["id"], archive.name) == archive
     return jobs, job, archive, report, gate_record
 
 

@@ -16,7 +16,7 @@ def _digest(path: Path) -> str:
 
 
 REVIEW_NAMES = frozenset({
-    "design.json", "simulation.json", "pcbway-checklist.md", "erc.json", "drc.json", "parity.json",
+    "design.json", "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", "erc.json", "drc.json", "parity.json",
     "schematic.svg", "pcb.svg", "board.kicad_pcb", "top.png", "board.glb", "position.csv",
     "bom.csv", "assembly.pdf", "board.step", "board.drl", "board-PTH.drl", "board-NPTH.drl",
 })
@@ -56,25 +56,30 @@ def package_review(directory: Path, findings: list[dict]) -> None:
 SUBMISSION = "pcbway-submission.zip"
 
 
-def qualify(directory: Path, design: dict, revision: str, findings: list[dict]) -> dict:
+def qualify(directory: Path, design: dict, revision: str, findings: list[dict],
+            firmware: dict | None = None) -> dict:
     """Produce review evidence even when the simulation or a fabrication check fails."""
-    from .pcbway import prepare
+    from .pcbway import _firmware_reasons, prepare
     from .qualification import simulate
 
     # Only this attempt's fresh report may be archived; a pre-existing report is an orphan.
     (directory / "simulation.json").unlink(missing_ok=True)
     report = simulate(design, revision)
     (directory / "simulation.json").write_text(json.dumps(report, allow_nan=False, indent=2) + "\n")
-    reasons = prepare(directory, design, revision, findings, report=report)
+    reasons = prepare(directory, design, revision, findings, report=report, firmware=firmware)
+    firmware_reasons = _firmware_reasons(design, revision, firmware)
     finding_reasons = set(reasons)
     checks = [f for f in findings if f["severity"] == "error"
               or f"finding {f['code']}: {f['message']}" in finding_reasons]
     covered = {f"finding {f['code']}: {f['message']}" for f in checks}
     file_reasons = [reason for reason in reasons if reason not in covered
-                    and not (report["blockers"] and reason.startswith("simulation:"))]
+                     and not reason.startswith("firmware:")
+                     and not (report["blockers"] and reason.startswith("simulation:"))]
     blockers = [dict(f, step="checks") for f in checks]
     blockers.extend({"code": "simulation", "message": reason, "step": "simulation"}
                     for reason in report["blockers"])
+    blockers.extend({"code": "firmware", "message": reason, "step": "firmware"}
+                    for reason in firmware_reasons)
     blockers.extend({"code": "pcbway_blocked", "message": reason, "step": "pcbway_rules"}
                     for reason in file_reasons)
     submission = directory / SUBMISSION
@@ -92,6 +97,7 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict]) 
     steps = [
         ("checks", "Engineering checks", not checks),
         ("simulation", "Simulation", report["passed"]),
+        ("firmware", "Firmware qualification", not firmware_reasons),
         ("pcbway_rules", "PCBWay files", not file_reasons),
         ("review_package", "Review package", True),
         ("submission_package", "Submission package", eligible),
@@ -100,11 +106,14 @@ def qualify(directory: Path, design: dict, revision: str, findings: list[dict]) 
         "revision": revision, "status": "eligible" if eligible else "blocked",
         # Binds this attempt's archived report to the gate; download verifies the file against it.
         "simulation_sha256": _digest(directory / "simulation.json"),
+        "firmware": firmware.get("evaluation") if isinstance(firmware, dict) else None,
+        "firmware_binding": firmware,
         "steps": [{"id": key, "label": label, "revision": revision, "status": "pass" if ok else "fail",
                    "detail": next((b["message"] for b in blockers if b["step"] == key), "")}
                   for key, label, ok in steps],
         "blockers": blockers,
-        "review_files": ["pcbway-review.zip", "simulation.json", "pcbway-checklist.md", "manifest.json"],
+        "review_files": ["pcbway-review.zip", "simulation.json", "pcbway-checklist.md", "manifest.json"]
+                        + (["firmware-qualification.json"] if firmware is not None else []),
         "submission_files": [SUBMISSION] if eligible else [],
         "submission_sha256": _digest(submission) if eligible else None,
     }

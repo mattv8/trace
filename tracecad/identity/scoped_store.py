@@ -1,6 +1,7 @@
 """Fail-closed project store for authenticated hosted requests."""
 
 import json
+from contextlib import contextmanager
 from pathlib import Path
 
 from tracecad.store import _identifier, _slug
@@ -48,6 +49,16 @@ class ScopedStore:
 
         authorize(name, "read")
         return self._store.job_dir(name, id)
+
+    @contextmanager
+    def firmware_write(self, name: str, expected: str, capability: str):
+        principal = require()
+        if capability == "share" and (principal.source != "web" or not principal.session_id):
+            raise PermissionError("Firmware exceptions require an interactive session")
+        with connect(principal.db, write=True) as conn:
+            project_access(conn, name, principal.user_id, capability, lock=True)
+            with self._store.firmware_write(name, expected, capability) as design:
+                yield design
 
     def evidence_dir(self, name: str) -> Path:
         from .policy import authorize

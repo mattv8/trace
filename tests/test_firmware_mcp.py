@@ -1,0 +1,156 @@
+import base64
+import contextvars
+import json
+import struct
+import threading
+from contextlib import contextmanager
+
+import anyio
+import pytest
+
+from tracecad.cli import example
+from tracecad.identity.scoped_store import ScopedStore
+from tracecad.identity.tool_policy import HOSTED_TOOLS
+from tracecad.mcp_server import create_server
+from tracecad.store import Store
+
+TOOLS = {
+    "firmware_capabilities", "firmware_register", "firmware_build", "firmware_scenario",
+    "firmware_run", "firmware_status", "firmware_trace", "firmware_results",
+    "firmware_qualification",
+}
+
+
+def call(server, tool_name, **arguments):
+    result = anyio.run(server.call_tool, tool_name, arguments)
+    if isinstance(result, tuple):
+        return result[1].get("result", result[1])
+    return result if isinstance(result, dict) else json.loads(result[0].text)
+
+
+def test_firmware_registry_and_local_calls(tmp_path):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    for hosted in (False, True):
+        server = create_server(store, hosted=hosted)
+        names = {tool.name for tool in anyio.run(server.list_tools)}
+        assert TOOLS <= names
+        assert "firmware_exception" not in names
+        assert call(server, "firmware_capabilities", name="led-circuit")["origin"] == (
+            "hosted" if hosted else "local"
+        )
+    server = create_server(store)
+    assert call(server, "firmware_qualification", name="led-circuit")["status"] == "not-applicable"
+    with pytest.raises(Exception, match="conflict"):
+        call(server, "firmware_register", name="led-circuit", expected="0" * 32, ref="U1", flash_b64="!")
+    assert revision
+
+
+def test_firmware_capabilities_have_project_permissions():
+    assert {name: HOSTED_TOOLS[name] for name in TOOLS} == {
+        "firmware_capabilities": "read", "firmware_register": "write", "firmware_build": "write",
+        "firmware_scenario": "write", "firmware_run": "run", "firmware_status": "read",
+        "firmware_trace": "read", "firmware_results": "read", "firmware_qualification": "read",
+    }
+
+
+def test_hosted_scoped_server_requires_principal(tmp_path):
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    with pytest.raises(Exception, match="Sign in required"):
+        call(server, "firmware_status", name="demo", run_id="a" * 32)
+    with pytest.raises(Exception, match="Sign in required"):
+        call(server, "firmware_register", name="demo", expected="a" * 32, ref="U1", flash_b64="!")
+
+
+def test_hosted_firmware_guard_and_service_run_off_event_loop_with_context(tmp_path, monkeypatch):
+    from tracecad.firmware.service import Lab
+    from tracecad.identity import tool_policy
+
+    context = contextvars.ContextVar("test_principal")
+    release = threading.Event()
+    entered = threading.Event()
+    observed = []
+
+    def authorize(tool, arguments):
+        observed.append(("guard", threading.get_ident(), context.get()))
+
+    def capabilities(self, name, revision=None):
+        observed.append(("service", threading.get_ident(), context.get()))
+        entered.set()
+        return {"released": release.wait(2)}
+
+    monkeypatch.setattr(tool_policy, "authorize_call", authorize)
+    monkeypatch.setattr(Lab, "capabilities", capabilities)
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+
+    async def run():
+        context.set("principal")
+        loop_thread = threading.get_ident()
+        result = {}
+
+        async def invoke():
+            result["value"] = await server.call_tool("firmware_capabilities", {"name": "demo"})
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(invoke)
+            with anyio.fail_after(3):
+                while not entered.is_set():
+                    await anyio.sleep(0.01)
+            release.set()
+        value = result["value"]
+        structured = value[1] if isinstance(value, tuple) else json.loads(value[0].text)
+        assert structured["released"] is True
+        assert [item[0] for item in observed] == ["guard", "service"]
+        assert all(thread != loop_thread and principal == "principal" for _, thread, principal in observed)
+
+    anyio.run(run)
+
+
+def test_hosted_firmware_schemas_match_local(tmp_path):
+    local = create_server(Store(tmp_path))
+    hosted = create_server(Store(tmp_path), hosted=True)
+    local_tools = {tool.name: tool for tool in anyio.run(local.list_tools)}
+    hosted_tools = {tool.name: tool for tool in anyio.run(hosted.list_tools)}
+    for name in TOOLS:
+        assert hosted_tools[name].inputSchema == local_tools[name].inputSchema
+        assert hosted_tools[name].outputSchema == local_tools[name].outputSchema
+
+
+def test_real_firmware_workflow_over_mcp(tmp_path):
+    class ProjectStore:
+        revision = "a" * 32
+
+        def __init__(self):
+            self.design = {"name": "test", "components": [
+                {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+            ]}
+
+        def inspect(self, name, revision=None):
+            return {"revision": revision or self.revision, "design": self.design}
+
+        def evidence_dir(self, name):
+            return tmp_path / "firmware-evidence"
+
+        @contextmanager
+        def firmware_write(self, name, expected, capability):
+            if expected != self.revision:
+                raise ValueError("revision conflict")
+            yield self.design
+
+    store = ProjectStore()
+    server = create_server(store)
+    args = {"name": "test", "expected": store.revision, "ref": "U1"}
+    def encoded(value):
+        return base64.b64encode(value).decode()
+    partition = struct.pack("<2sBBII16sI", b"\xaa\x50", 0, 0, 0x10000, 0x10000, b"factory", 0)
+    built = call(server, "firmware_build", **args, bootloader_b64=encoded(b"boot"),
+                 partitions_b64=encoded(partition), firmware_b64=encoded(b"\xe9app"))
+    registered = call(server, "firmware_register", **args, flash_b64=encoded(b"x" * (4 * 1024 * 1024)))
+    assert built["image"] != registered["image"]
+    scenario = {"id": "functional", "end_ns": 100}
+    assert call(server, "firmware_scenario", **args, scenario=scenario)["scenario"]["id"] == "functional"
+    run = call(server, "firmware_run", **args, scenario_id="functional")
+    assert run["image"] == registered["image"]
+    assert call(server, "firmware_status", name="test", run_id=run["id"])["id"] == run["id"]
+    assert call(server, "firmware_results", name="test", run_id=run["id"])["status"] == "queued"
+    assert call(server, "firmware_trace", name="test", run_id=run["id"])["events"] == []

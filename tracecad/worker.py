@@ -443,7 +443,7 @@ class _Job:
 
 
 def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] | None = None,
-            *, revision: str = "") -> dict:
+            *, revision: str = "", firmware: dict | None = None) -> dict:
     """Execute an isolated, finite set of commands and return truthful status."""
     if kind not in {"checks", "preview", "manufacturing"}:
         return {"status": "failed", "findings": [_finding("error", "unknown_job", f"Unknown job kind: {kind}")]}
@@ -496,7 +496,7 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 job.preview(layers)
             elif kind == "manufacturing" and job.board_filled:
                 job.manufacturing(layers)
-                gate = qualify(artifacts, design, revision, job.findings)
+                gate = qualify(artifacts, design, revision, job.findings, firmware=firmware)
             for path in artifacts.iterdir():
                 if path.is_symlink() or not path.is_file() or not SAFE_NAME.fullmatch(path.name) or path.stat().st_size > MAX_FILE_BYTES:
                     raise ValueError("invalid or oversized job artifact")
