@@ -104,8 +104,9 @@ The command checks the release signature with `verify.py`, refuses an older
 version, pulls the image, stops web and worker, saves both volumes to
 `backups/` in the stack directory, migrates and starts the stack. If it fails
 before the migration, it starts the previous release again. After that point it
-leaves the stack as it is; restore the saved pair as described
-[below](#back-up-and-restore-both-volumes). It changes only the image and release
+leaves the stack as it is and refuses further updates. Restore the backup named
+in `.update-pending` as described [below](#back-up-and-restore-both-volumes),
+then remove that file. It changes only the image and release
 in `.env`: apply changes to the Compose file, `identity.sql`, `verify.py` or the
 gateway by hand first. Details are in `/var/log/trace-update.log`. Old backups
 are not deleted.

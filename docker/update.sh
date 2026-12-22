@@ -15,7 +15,7 @@ if [[ $# -ne 2 || ! $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || ! $sha =~ ^[0-9a-f]{40}
   exit 2
 fi
 
-exec 3>&1 >>"$log" 2>&1
+exec 3>&1 >>"$log" 2>&1 </dev/null
 say() { printf '%s\n' "$*" | tee /dev/fd/3; }
 fail() { say "Update failed: $*"; exit 1; }
 
@@ -23,6 +23,8 @@ cd "$stack"
 exec 9>.update.lock
 flock -n 9 || fail "another update is running"
 printf '=== %s %s\n' "$(date -Is)" "$tag"
+# Left behind when an update stopped after it began to change the database; an operator removes it after recovery.
+[[ ! -e .update-pending ]] || fail "an earlier update did not finish; recover from $(cat .update-pending) and remove .update-pending"
 
 phase=checking
 work=$(mktemp -d)
@@ -30,11 +32,11 @@ backup=
 finish() {
   status=$?
   trap - EXIT
-  rm -rf "$work"
+  rm -rf "$work" || true
   if [[ $status -ne 0 ]]; then
     case $phase in
       stopped)
-        cp -p "$backup/env" .env
+        rm -f .update-pending || true
         if docker compose up -d --no-build --wait --wait-timeout 180; then
           say "Update failed before the migration. The previous release is running again."
         else
@@ -69,26 +71,30 @@ if [[ $(setting TRACE_IMAGE) == "$image" ]] && ready; then
   exit 0
 fi
 
+[[ -n $(setting TRACE_HOST) && -n $(setting TRACE_PORT) ]] || fail ".env needs TRACE_HOST and TRACE_PORT"
 sed -e "s|^TRACE_IMAGE=.*|TRACE_IMAGE=$image|" -e "s|^TRACE_RELEASE=.*|TRACE_RELEASE=$sha|" .env > "$work/env"
 grep -qx "TRACE_IMAGE=$image" "$work/env" || fail ".env has no TRACE_IMAGE"
 grep -qx "TRACE_RELEASE=$sha" "$work/env" || fail ".env has no TRACE_RELEASE"
 docker pull "$image" || fail "could not pull the image"
 
-backup=backups/$current-$(date +%Y%m%dT%H%M%S)
-mkdir -p "$backup"
+mkdir -p backups
+backup=$(mktemp -d "backups/$current-$(date +%Y%m%dT%H%M%S)-XXXXXX")
 cp -p .env "$backup/env"
-cp -p release.json "$backup/release.json"
+cp -p release.json release.sigstore.json "$backup/"
 
 phase=stopped
 docker compose stop web worker
 docker compose exec -T identity-db pg_dump -U trace -Fc trace > "$backup/identity.dump"
 docker compose run --rm -T --no-deps web tar -C /data -cf - . > "$backup/projects.tar"
 
+echo "$backup" > .update-pending
+cp "$work/env" .env.new
 phase=migrating
-cp "$work/env" .env
+mv .env.new .env
 docker compose run --rm -T web tracecad accounts migrate
 docker compose up -d --no-build --wait --wait-timeout 180
 ready
 cp "$work/release.json" "$work/release.sigstore.json" .
+rm .update-pending
 phase=complete
 say "Updated $current to $tag."

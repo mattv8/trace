@@ -36,6 +36,7 @@ def stack(tmp_path):
         f"TRACE_RELEASE={OLD_SHA}\nPOSTGRES_PASSWORD=feed\n")
     (root / ".env").chmod(0o600)
     (root / "release.json").write_text(json.dumps({"tag": "v1.2.2"}))
+    (root / "release.sigstore.json").write_text("old bundle")
     (root / "verify.py").write_text(
         "import os, sys\n"
         "if os.environ.get('FAIL') == 'verify': sys.exit(1)\n"
@@ -83,6 +84,8 @@ def test_update_backs_up_before_it_migrates_and_starts(stack):
     (backup,) = (stack / "backups").iterdir()
     assert (backup / "env").read_text() == before
     assert backup.stat().st_mode & 0o077 == 0
+    assert (backup / "release.sigstore.json").read_text() == "old bundle"
+    assert not (stack / ".update-pending").exists()
     assert json.loads((stack / "release.json").read_text())["tag"] == "v1.2.3"
 
 
@@ -114,6 +117,25 @@ def test_failed_backup_restarts_the_previous_release(stack, fail):
     assert "previous release is running again" in result.stdout
     assert calls[-1].startswith("compose up") and not any("migrate" in call for call in calls)
     assert (stack / ".env").read_text() == before
+    retry, _ = update(stack)
+    assert retry.returncode == 0
+    assert len(list((stack / "backups").iterdir())) == 2
+
+
+@needs_flock
+def test_failed_backup_and_cleanup_still_restart_the_previous_release(stack):
+    executable(stack.parent / "bin" / "rm", "#!/bin/sh\nexit 1\n")
+    result, calls = update(stack, fail="pg_dump")
+    assert result.returncode != 0
+    assert "previous release is running again" in result.stdout
+    assert calls[-1].startswith("compose up")
+
+
+@needs_flock
+def test_failed_restart_is_reported(stack):
+    result, _ = update(stack, fail="compose")
+    assert result.returncode != 0
+    assert "previous release did not start" in result.stdout
 
 
 @needs_flock
@@ -122,6 +144,12 @@ def test_failed_migration_does_not_start_the_old_release_on_a_changed_database(s
     assert result.returncode != 0
     assert "Restore the backup" in result.stdout
     assert "migrate" in calls[-1]
+    (backup,) = (stack / "backups").iterdir()
+    assert (stack / ".update-pending").read_text().strip() == f"backups/{backup.name}"
+    retry, calls = update(stack)
+    assert retry.returncode != 0
+    assert "did not finish" in retry.stdout and calls == []
+    assert list((stack / "backups").iterdir()) == [backup]
 
 
 @pytest.mark.parametrize("arguments", [[], ["v1.2.3"], ["latest", SHA], ["v1.2.3", "abc"], ["v1.2.3;id", SHA]])
