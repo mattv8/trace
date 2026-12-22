@@ -110,7 +110,7 @@ def authorize_client(page: Page, url: str) -> None:
     }
     page.goto(f"{url}/authorize?{urlencode(parameters)}")
     sign_in(page, ADMIN)
-    expect(page.get_by_role("heading", name="Allow Trace smoke to use Trace?")).to_be_visible()
+    expect(page.get_by_role("heading", name="Allow Trace smoke to use your Trace account?")).to_be_visible()
     with page.expect_response(lambda r: r.url == f"{url}/authorize" and r.request.method == "POST") as decision:
         page.get_by_role("button", name="Allow", exact=True).click()
     assert decision.value.status == 303, (decision.value.status, decision.value.request.headers.get("origin"))
