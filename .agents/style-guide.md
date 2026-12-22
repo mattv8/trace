@@ -27,12 +27,13 @@ vendor's assets or branding.
   "3D View", "Components", "Nets", "BOM", "Lab", "Checks…". Buttons "Inspector", "Objects", "View"
   and "Update renders" are fixed; no new control may take the exact name "View", "Objects" or
   "Inspector".
-- Ids: `#app-bar`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
+- Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#error-banner`, `#render-status`, `#render-status-banner`,
   `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
   `#flip-board`, `#measure-distance`, and the `#package-*` ids.
-- Data hooks: `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
+- Data hooks: `[data-project-card]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
+  `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
   (each layer row), `[data-layer-group]` (each group), and others the smoke test names.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
@@ -78,7 +79,7 @@ Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(
 
 Hex, `rgb()` and named colours belong only in `tokens.css`. Approved exceptions: the three.js light
 colours in `Viewer.tsx`, the colour arithmetic in `kicadColors.ts`, the two `theme-color` metas
-in `index.html`, the Layout layer swatches, and the `PAGE_TOKENS` block in
+in `index.html`, favicon and apple-touch-icon assets, the Layout layer swatches, and the `PAGE_TOKENS` block in
 `tracecad/identity/oauth_pages.py`, which mirrors `tokens.css` for the server-rendered OAuth pages
 (their CSP blocks external stylesheets; `tests/test_oauth_pages.py` checks that the values match).
 A swatch takes the colour read from the KiCad render, passed as an inline `--layer-color` property,
@@ -90,7 +91,7 @@ No fallback values inside `var()`.
 ## Dimensions
 
 - Heights: title bar 35px (`--h-titlebar`), toolbar 32px, control 28px, touch 44px (`--h-touch`).
-- Radii: 4px controls (`--radius-control`); 8px floating groups only (`--radius-pane`). Docked
+- Radii: 4px controls (`--radius-control`); 8px floating groups and flat project cards (`--radius-pane`). Docked
   panes are square and flush. Spacing is a 4px grid (`--space-1` to `--space-6`).
 - Widths: rail 40px (`--w-rail`), drawers 274px (`--w-drawer`), Inspect 275px (`--w-inspector`),
   zoom bar `--h-zoombar` (36px). Z-index: rail 5, drawer 4, overlay 6, menu 15, all as tokens.
@@ -113,21 +114,25 @@ No fallback values inside `var()`.
 
 ## Shell patterns
 
-- Bars: `#app-bar` and `#view-tabs` are `--h-titlebar` high on `--color-chrome`, with a bottom
-  divider. The brand is text, not a heading.
+- Bars: `#app-bar` and project-view `#view-tabs` are `--h-titlebar` high on `--color-chrome`, with a bottom
+  divider. The brand is a link with a mark and text, not a heading.
+- Project home: empty hash is replaced by `#/projects`; `#/projects` and `#/projects/` show home,
+  and `#/projects/<name>` opens a project. Cards are flat, with status pills overlaid in the corner.
+  Schematic previews use an editor-coloured sheet with a strong border and a small flat offset sheet
+  edge, not elevation.
 - Tab strip: icon tabs, centred in the bar at 720px and wider (`1fr auto 1fr`, with the inspector
   toggle at the end). It may shrink and scroll. The active tab is `--color-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
 - Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
   beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
   `.icon-btn`. Only the lists scroll.
-- Inspect: `#inspector` on `--color-panel`, a flex column. Only the body under its `.pane-header`
+- Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its `.pane-header`
   scrolls (`scrollbar-gutter: stable`). Sections, in order: component, net, project, each under the
   same `h2` heading.
 - Inspect placement: 720px to 1023px docks it beside page views (Files, Checks, tables) with no
   shadow; canvas views still overlay. At 719px and below, opening a page view closes the sheet.
-- Header status: the right end of `#app-bar` holds one notice (`RenderNotice`, in `#render-status`)
-  and the "Update renders" button. The button is primary only when renders are missing, out of date
+- Header status: the right end of `#app-bar` holds one notice (`RenderNotice`, in `#render-status`);
+  project views also show the project select and "Update renders" button. The button is primary only when renders are missing, out of date
   or failed. There is no permanent connection indicator; the only connection notice is "Can't reach
   server". At 719px and below the notice moves to `#render-status-banner` under the tabs.
 - Layout shortcuts: `B` flips, `M` measures, `,` and `.` step through visible layers, Page Up and Page
@@ -229,7 +234,7 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 - 1023px and below: drawers and Inspect become overlays with a border and `--shadow-overlay`.
 - 719px and below: drawers become a bottom sheet, at most 55% high, above the zoom bar, so the board
   stays visible. Both drawer panels scroll inside it.
-- 719px and below: `.page` padding 16px; filters full width; "Update renders" stays in view.
+- 719px and below: `.page` padding 16px; filters full width; in project views "Update renders" stays in view.
 - Coarse pointers: controls reach 44px through tokens; fields use 16px text. Layer rows
   (`[data-layer]`) are 44px.
 

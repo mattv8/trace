@@ -1,7 +1,7 @@
 #trace-app { height: 100dvh; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 #app-bar, #view-tabs { height: var(--h-titlebar); flex: none; background: var(--color-chrome); border-bottom: 1px solid var(--color-border); min-width: 0; }
 #app-bar { display: flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-2); }
-.brand { display: flex; align-items: center; }
+.brand { display: flex; align-items: center; gap: var(--space-2); color: var(--color-text-strong); text-decoration: none; }
 .separator { height: 22px; width: 1px; background: var(--color-border); }
 .compact-label { min-width: 0; }
 .revision-label { display: flex; align-items: center; gap: var(--space-2); color: var(--color-text-secondary); }
@@ -82,6 +82,7 @@
   #app-bar .compact-label { flex: 1; }
   #app-bar .top-actions { margin: 0; }
   #render-status { display: none; }
+  .top-actions[data-home='true'] #render-status { display: inline; }
   #render-status-banner { display: flex; }
   #view-tabs { display: flex; justify-content: flex-start; }
   #inspector-toggle { margin-left: auto; }

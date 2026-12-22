@@ -15,11 +15,13 @@ import { Lab } from './Lab.tsx'
 import { Package } from './Package.tsx'
 import { useFirmwareQualification } from './FirmwareExceptions'
 import { Onboarding } from './Onboarding.tsx'
+import { ProjectHome } from './ProjectHome.tsx'
+import { LogoMark } from './LogoMark'
 import type { HarnessClientId, OnboardingInfo, OnboardingTransport } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import { renderState } from './renderStatus'
 import { historyFiles, jobTag, packageView, revalidatePackageView } from './package'
-import { ApiError, createApi, currentFindings, groupFindings, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
+import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary } from './types'
 import type { User } from './accountApi'
 import { AccountGate } from './accounts/AccountGate'
@@ -60,6 +62,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [projectsStatus, setProjectsStatus] = useState<'loading' | 'ready' | 'unauthorized' | 'failed'>('loading')
   const projectsReqSeq = useRef(0)
   const projectsInFlight = useRef(false)
+  const hashLookup = useRef(0)
   const inaccessibleProject = useRef('')
   const [checkingProjects, setCheckingProjects] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
@@ -69,6 +72,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [clientId, setClientId] = useState<HarnessClientId>('opencode')
   const [transportOverride, setTransportOverride] = useState<OnboardingTransport | null>(null)
   const [name, setName] = useState(() => projectFromHash(window.location.hash))
+  const [homeNotice, setHomeNotice] = useState('')
+  const [focusName, setFocusName] = useState('')
+  const [focusHome, setFocusHome] = useState(false)
   const nameRef = useRef(name)
   nameRef.current = name
   const [revision, setRevision] = useState('')
@@ -132,8 +138,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     setError(err instanceof Error ? err.message : 'Request failed')
   }, [user])
   const autoOnboarding = projectsStatus === 'ready' && projects.length === 0
-  const autoOnboardingRef = useRef(autoOnboarding)
-  autoOnboardingRef.current = autoOnboarding
   const showOnboarding = onboardingOpen || autoOnboarding
   const accessibleProjects = (items: ProjectSummary[]) => {
     const inaccessible = inaccessibleProject.current
@@ -143,15 +147,27 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }
   const applyProjectName = useCallback((nextName: string, updateHash = false) => {
     if (nextName !== nameRef.current) {
+      if (!nextName) { setFocusName(nameRef.current); setFocusHome(true) }
       setAccountPanel(null)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setLabVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setLabVisited(false); setName(nextName)
     }
-    if (updateHash && nextName) window.location.hash = `/projects/${encodeURIComponent(nextName)}`
+    if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
+  const missingProject = useCallback(() => {
+    applyProjectName('')
+    setOnboardingOpen(false)
+    setHomeNotice("That project doesn't exist or you no longer have access.")
+    history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`)
+  }, [applyProjectName])
+
+  useEffect(() => {
+    if (!window.location.hash) history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`)
+  }, [])
+  useEffect(() => { document.title = `${name || 'Projects'} – Trace` }, [name])
 
   const checkProjectsSilently = useCallback(async (manual = false) => {
-    if (projectsInFlight.current) return
+    if (projectsInFlight.current || hashLookup.current) return
     projectsInFlight.current = true
     if (manual) setCheckingProjects(true)
     const seq = ++projectsReqSeq.current
@@ -159,30 +175,30 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       const response = await api.projects()
       if (seq !== projectsReqSeq.current) return
       const items = accessibleProjects(response)
-      const wasAutoOnboarding = autoOnboardingRef.current
-      const focusInPanel = document.activeElement === document.body || !!document.activeElement?.closest('#onboarding-panel')
-      setUnreachable(false); projectsRef.current = items; setProjects(items)
+      if (autoOnboarding && items.length) {
+        setFocusHome(document.activeElement === document.body || !!document.activeElement?.closest('#onboarding-panel'))
+        setOnboardingOpen(false)
+      }
+      setUnreachable(false); projectsRef.current = items; setProjects(current => JSON.stringify(current) === JSON.stringify(items) ? current : items)
       if (items.length > 0) {
         const requested = projectFromHash(window.location.hash)
         if (requested && items.some(item => item.name === requested) && nameRef.current !== requested) {
           applyProjectName(requested); setOnboardingOpen(false)
-        } else if (!nameRef.current) {
-          applyProjectName(items[0].name, true); setOnboardingOpen(false)
         }
-        if (wasAutoOnboarding && focusInPanel) requestAnimationFrame(() => document.querySelector<HTMLSelectElement>('.compact-label select')?.focus())
       }
     } catch (err) {
       if (seq === projectsReqSeq.current && err instanceof ApiError && err.status === 401) { setProjectsStatus('unauthorized'); handleError(err) }
+      else if (seq === projectsReqSeq.current && isUnreachable(err)) setUnreachable(true)
     } finally {
       projectsInFlight.current = false
       if (manual) setCheckingProjects(false)
     }
-  }, [api, applyProjectName, handleError])
+  }, [api, applyProjectName, handleError, autoOnboarding])
 
   useEffect(() => {
     let active = true
     const seq = ++projectsReqSeq.current
-    setLoading(true); setError(''); setProjectsStatus('loading')
+    setLoading(true); setError(''); setProjectsStatus(current => current === 'ready' && projectsRef.current.length ? current : 'loading')
     api.projects().then((response) => {
       if (!active || seq !== projectsReqSeq.current) return
       const items = accessibleProjects(response)
@@ -191,19 +207,20 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       setProjects(items)
       setProjectsStatus('ready')
       const requested = projectFromHash(window.location.hash)
-      const target = items.some(item => item.name === requested) ? requested : items.some(item => item.name === nameRef.current) ? nameRef.current : items[0]?.name ?? ''
-      applyProjectName(target)
+      if (isProjectHomeHash(window.location.hash)) applyProjectName('')
+      else if (requested && items.some(item => item.name === requested)) applyProjectName(requested)
+      else missingProject()
       if (!items.length) setError('')
       setAuthRequired(false)
-    }).catch((err) => { if (active && seq === projectsReqSeq.current) { setProjectsStatus(err instanceof ApiError && err.status === 401 ? 'unauthorized' : 'failed'); handleError(err) } }).finally(() => { if (active && seq === projectsReqSeq.current) setLoading(false) })
+    }).catch((err) => { if (active && seq === projectsReqSeq.current) { setProjectsStatus(err instanceof ApiError && err.status === 401 ? 'unauthorized' : projectsRef.current.length ? 'ready' : 'failed'); handleError(err) } }).finally(() => { if (active && seq === projectsReqSeq.current) setLoading(false) })
     return () => { active = false }
-  }, [api, applyProjectName, handleError, refresh])
+  }, [api, applyProjectName, handleError, missingProject, refresh])
 
   useEffect(() => {
-    if (projectsStatus !== 'ready' || (!user && projects.length > 0)) return
+    if (projectsStatus !== 'ready' || (name && !user && projects.length > 0)) return
     const timer = window.setInterval(() => { if (document.visibilityState === 'visible') void checkProjectsSilently() }, REFRESH_INTERVAL_MS)
     return () => window.clearInterval(timer)
-  }, [projectsStatus, projects.length, checkProjectsSilently, user])
+  }, [projectsStatus, projects.length, checkProjectsSilently, user, name])
 
   useEffect(() => {
     if (!showOnboarding || projectsStatus !== 'ready') return
@@ -229,19 +246,25 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         const data = await api.project(name, revision || undefined)
         if (active && nameRef.current === name) { setUnreachable(false); setProject(data) }
       } catch (err) {
+        let headMissing = !revision
+        if (revision && err instanceof ApiError && err.status === 404) {
+          try {
+            await api.project(name)
+          } catch (headError) {
+            err = headError
+            headMissing = headError instanceof ApiError && headError.status === 404
+          }
+        }
         if (active && nameRef.current === name) {
-          if (user && err instanceof ApiError && err.status === 404) {
+          if (err instanceof ApiError && err.status === 404 && headMissing) {
             active = false
             inaccessibleProject.current = name
-            projectsReqSeq.current++
             projectsRef.current = projectsRef.current.filter(item => item.name !== name)
             setProjects(projectsRef.current)
             setComparison(null)
             setViews(current => { const next = { ...current }; delete next[name]; return next })
-            applyProjectName('')
-            if (projectFromHash(window.location.hash) === name) history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
-            setProjectsStatus('loading')
-            setRefresh(value => value + 1)
+            setLoading(false)
+            missingProject()
           } else {
             if (initial) setProject(null)
             handleError(err)
@@ -257,19 +280,44 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     const onVisibility = () => { if (document.visibilityState === 'visible') void update() }
     document.addEventListener('visibilitychange', onVisibility)
     return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisibility) }
-  }, [api, name, revision, refresh, handleError, user, applyProjectName])
+  }, [api, name, revision, refresh, handleError, missingProject])
 
   useEffect(() => {
-    const onHashChange = () => {
+    const onHashChange = async () => {
+      setHomeNotice('')
       const requested = projectFromHash(window.location.hash)
+      hashLookup.current = 0
       if (requested) {
-        if (projects.some(item => item.name === requested)) { setOnboardingOpen(false); applyProjectName(requested) }
-        else if (projectsStatus !== 'loading') void checkProjectsSilently()
-      } else if (projects[0]?.name && projects[0].name !== name) chooseProject(projects[0].name)
+        if (inaccessibleProject.current === requested) inaccessibleProject.current = ''
+        if (projectsRef.current.some(item => item.name === requested)) { if (projectsStatus !== 'loading') projectsReqSeq.current++; setOnboardingOpen(false); applyProjectName(requested); return }
+        if (projectsStatus === 'loading') return
+        const seq = ++projectsReqSeq.current
+        hashLookup.current = seq
+        try {
+          const response = await api.projects()
+          if (seq !== projectsReqSeq.current || projectFromHash(window.location.hash) !== requested) return
+          const items = accessibleProjects(response)
+          setUnreachable(false); projectsRef.current = items; setProjects(items)
+          if (items.some(item => item.name === requested)) { setOnboardingOpen(false); applyProjectName(requested) }
+          else missingProject()
+        } catch (err) {
+          if (seq !== projectsReqSeq.current || projectFromHash(window.location.hash) !== requested) return
+          if (isUnreachable(err)) {
+            applyProjectName(''); setOnboardingOpen(false)
+            history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`)
+          }
+          handleError(err)
+        } finally {
+          if (hashLookup.current === seq) hashLookup.current = 0
+        }
+      } else if (isProjectHomeHash(window.location.hash)) {
+        if (projectsStatus !== 'loading') projectsReqSeq.current++
+        setFocusHome(true); setOnboardingOpen(false); setAccountPanel(null); applyProjectName('')
+      } else missingProject()
     }
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
-  }, [name, projects, projectsStatus, applyProjectName, checkProjectsSilently])
+  }, [api, projectsStatus, applyProjectName, handleError, missingProject])
 
   useEffect(() => {
     setComparison(null)
@@ -280,6 +328,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }, [api, name, comparisonRevision, handleError, refresh])
 
   const load = useCallback((jobId: string, file: string) => api.file(name, jobId, file), [api, name])
+  const loadPreview = useCallback((projectName: string, jobId: string, file: string) => api.file(projectName, jobId, file), [api])
   const preview = project ? viewerProject(project).jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0) : undefined
   const layout = useLayoutView(name ? `${name}${suffix}` : '', preview?.files ?? [])
   const components = project?.design.components ?? []
@@ -321,7 +370,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }, [menuOpen, addOpen])
   const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
-  const canvasActive = isCanvas && !showOnboarding && !accountPanel
+  const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
   const closeAccountPanel = () => { setAccountPanel(null); document.getElementById('menu-trigger')?.focus() }
   const openAccountPanel = (panel: 'account' | 'admin' | 'share') => {
     setAccountPanel(panel); setMenuOpen(false)
@@ -366,6 +415,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         return
       }
       if (target?.closest('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]') || event.ctrlKey || event.metaKey || event.altKey) return
+      if (!name) return
       if (accountPanel && event.key !== '[' && event.key !== ']') return
       if (showOnboarding) {
         if (projects.length > 0 && (event.key === '[' || event.key === ']')) {
@@ -440,6 +490,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   }
   function chooseProject(value: string) {
     setOnboardingOpen(false)
+    setHomeNotice('')
     if (value === name) return
     applyProjectName(value, true)
   }
@@ -457,19 +508,21 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       <div className="menu-wrap">
         <button id="menu-trigger" className="icon-btn" aria-label="Open menu" aria-expanded={menuOpen} aria-controls="app-menu" onClick={() => { setMenuOpen(!menuOpen); if (!menuOpen) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#app-menu button')?.focus()) }}><Icon name="Menu" /></button>
         {menuOpen && <div id="app-menu" className="menu">
+          {name && <button className="menu-item" onClick={() => { chooseProject(''); setMenuOpen(false) }}>All projects</button>}
           {project && <label id="mobile-revision">Revision
             <select value={revision || project.revision} onChange={event => { chooseRevision(event.target.value); setMenuOpen(false) }}>
               {project.history.map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
             </select>
           </label>}
           <button className="menu-item" onClick={() => { refreshData(); setMenuOpen(false) }}>Refresh</button>
-          <button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
+          {name && <><button className="menu-item" disabled={renderInactive} title={renderTitle} onClick={() => { void startJob('preview'); setMenuOpen(false) }}>Update renders</button>
           <button className="menu-item" disabled={!canWrite || !project || busy} onClick={() => { void startJob('checks'); setMenuOpen(false) }}>Run checks</button>
           <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Generate manufacturing files…</button>
+          </>}
           <div className="menu-separator" />
           {!user && <button className="menu-item" onClick={() => { setAuthRequired(true); setMenuOpen(false) }}>Connection token…</button>}
           <button className="menu-item" onClick={() => { setAccountPanel(null); setOnboardingOpen(true); setMenuOpen(false); requestAnimationFrame(() => document.getElementById('onboarding-title')?.focus()) }}>Connect AI harness…</button>
-          <button className="menu-item" onClick={() => { setAccountPanel(null); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>
+          {name && <button className="menu-item" onClick={() => { setAccountPanel(null); setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>}
           {user && <>
             <div className="menu-separator" />
             <div className="menu-label">Account</div>
@@ -487,22 +540,23 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           </div>
         </div>}
       </div>
-      <div className="brand"><strong>Trace</strong><span className="sr-only">{name} {tabLabel(tab)}</span></div><span className="separator" />
+      <a id="brand-home" className="brand" href="#/projects" aria-label="Trace, all projects" aria-current={!name ? 'page' : undefined} onClick={() => { setOnboardingOpen(false); setAccountPanel(null); setMenuOpen(false); setHomeNotice('') }}><LogoMark size={18} /><strong>Trace</strong></a>{name && <><span className="sr-only">{name} {tabLabel(tab)}</span><span className="separator" />
       <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{user ? <>{ownedProjects.length > 0 && <optgroup label="My projects">{ownedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{sharedProjects.length > 0 && <optgroup label="Shared with me">{sharedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}</> : projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
       {user && (role === 'viewer' || role === 'editor') && <span className="badge" data-status="neutral">{role === 'viewer' ? 'Viewer' : 'Editor'}</span>}
-      {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}
-      <div className="top-actions"><span id="render-status" role="status"><RenderNotice {...noticeProps} /></span><UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={renderTitle} onRun={() => void startJob('preview')} /></div>
+      {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}</>}
+      <div className="top-actions" data-home={!name}><span id="render-status" role="status">{(name || unreachable) && <RenderNotice {...noticeProps} />}</span>{name && <UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={renderTitle} onRun={() => void startJob('preview')} />}</div>
     </header>
-    <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length}
+    {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length}
       addOpen={addOpen} inspectorOpen={inspectorOpen} onActivate={activateTab}
       onClose={item => { setAccountPanel(null); setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
-      onInspector={() => setInspectorOpen(!inspectorOpen)} />
+      onInspector={() => setInspectorOpen(!inspectorOpen)} />}
     {error && <div id="error-banner" className="banner" data-tone="error" role="alert"><span>{error}</span><button className="btn" data-variant="ghost" onClick={() => setError('')}>Dismiss</button></div>}
-    <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>
+    {!!name && <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>}
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace">
-      <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? 'Account settings' : showOnboarding ? 'Connect your AI harness' : `${tab} view`}>
+      <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? 'Account settings' : showOnboarding ? 'Connect your AI harness' : !name ? 'Projects' : `${tab} view`}>
+        {!name && projects.length > 0 && <ProjectHome projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} />}
         {accountPanel === 'account' && <AccountPanel onClose={closeAccountPanel} />}
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
         {accountPanel === 'share' && name && <SharePanel name={name} onClose={closeAccountPanel} onChanged={refreshData} />}
@@ -514,8 +568,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {canvasActive && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
           onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
-        {showOnboarding && <Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} clientId={clientId} transportOverride={transportOverride} hasProjects={projects.length > 0} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onClientChange={setClientId} onTransportChange={setTransportOverride} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} />}
-        {!showOnboarding && (loading && !project ? <div className="empty-state">Loading project…</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
+        {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone="warning" role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} clientId={clientId} transportOverride={transportOverride} hasProjects={projects.length > 0} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onClientChange={setClientId} onTransportChange={setTransportOverride} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
+        {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
           {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} selectedNet={selectedNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
@@ -543,7 +597,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} /></div>}
       </section>
-      {inspectorOpen && !accountPanel && tab !== 'Lab' && !showOnboarding && <Inspector project={project} part={part} selected={selected}
+      {!!name && inspectorOpen && !accountPanel && tab !== 'Lab' && !showOnboarding && <Inspector project={project} part={part} selected={selected}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision} latest={latest}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={() => activateTab('Files')} />}

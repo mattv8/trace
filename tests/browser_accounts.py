@@ -125,7 +125,7 @@ def authorize_client(page: Page, url: str) -> None:
     })
     assert response.ok and response.json()["access_token"]
     page.goto(url)
-    expect(page.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
+    expect(page.locator("#project-home")).to_be_visible()
     menu(page, "Account…")
     grant = page.locator("#account-grants").get_by_text("Trace smoke", exact=True)
     expect(grant).to_be_visible()
@@ -257,7 +257,7 @@ def redeem_email(member: Page, url: str, html: str, reset_link: str) -> None:
 def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
-    expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
+    expect(admin.locator("#project-home")).to_be_visible()
     menu(admin, "Administration…")
     admin.locator("#admin-invite-form").get_by_label("Email").fill(MEMBER)
     admin.get_by_role("button", name="Create invitation").click()
@@ -279,6 +279,8 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     assert member.request.get(f"{url}/api/projects").json() == []
 
     admin.locator("#admin-panel").get_by_role("button", name="Close").click()
+    admin.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
+    expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     menu(admin, "Share project…")
     admin.locator("#share-form").get_by_label("Email").fill(MEMBER)
     admin.locator("#share-form").get_by_label("Role").select_option("viewer")
@@ -286,6 +288,7 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     row = admin.locator("#share-members tr").filter(has_text=MEMBER)
     expect(row).to_contain_text("Viewer")
     member.reload()
+    member.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
     expect(member.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     expect(member.locator("#update-renders")).to_be_disabled()
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
@@ -296,6 +299,7 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     expect(row).to_have_count(0)
     assert member.request.get(f"{url}/api/projects/{PROJECT}").status == 404
     expect(member.locator("#onboarding-panel")).to_be_visible(timeout=15000)
+    expect(member.locator("#main-view")).to_contain_text("That project doesn't exist or you no longer have access.")
 
     menu(member, "Account…")
     member.get_by_label("Token name").fill("smoke token")

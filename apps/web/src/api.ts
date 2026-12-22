@@ -11,6 +11,10 @@ export function projectFromHash(hash: string): string {
   try { return decodeURIComponent(match[1]) } catch { return '' }
 }
 
+export function isProjectHomeHash(hash: string): boolean {
+  return hash === '' || hash === '#/projects' || hash === '#/projects/'
+}
+
 export function matchesComponent(part: Component, search: string): boolean {
   return [part.ref, part.value, part.footprint, part.mpn ?? '', ...Object.values(part.pins ?? {})]
     .join(' ').toLowerCase().includes(search.toLowerCase())

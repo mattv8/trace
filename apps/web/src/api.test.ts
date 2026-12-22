@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, matchesComponent, currentFindings, groupFindings, viewerProject } from './api'
+import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, isProjectHomeHash, matchesComponent, currentFindings, groupFindings, viewerProject } from './api'
 import type { Project } from './types'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
@@ -36,6 +36,11 @@ test('parses project deep links safely', () => {
   expect(projectFromHash('#/projects/a%20b')).toBe('a b')
   expect(projectFromHash('#/projects/%broken')).toBe('')
   expect(projectFromHash('#/projects/a/extra')).toBe('')
+})
+
+test('recognizes only project home hashes', () => {
+  for (const hash of ['', '#/projects', '#/projects/']) expect(isProjectHomeHash(hash)).toBe(true)
+  for (const hash of ['#/projects/a', '#/projects/%broken', '#/reset/token']) expect(isProjectHomeHash(hash)).toBe(false)
 })
 
 test('matches component net names', () => {
