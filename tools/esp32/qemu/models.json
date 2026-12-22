@@ -431,7 +431,7 @@
         "id": "fault-marks",
         "basis": "assumed",
         "reference": "none: project assumption",
-        "text": "The tap writes F begin and F end records with the same time around a scheduled fault action, and every record between them is caused by that action. No caller in this series schedules a fault. If this assumption is wrong, a pad change is attributed to the wrong fault, silently."
+        "text": "The tap writes F begin and F end records with the same time around a scheduled fault action, and every record between them is caused by that action. The scheduled-fault device of patch 0012 is the caller. If this assumption is wrong, a pad change is attributed to the wrong fault, silently."
       },
       {
         "id": "fail-closed",
@@ -443,7 +443,7 @@
         "id": "model-failure-call",
         "basis": "assumed",
         "reference": "none: project assumption",
-        "text": "A model calls esp32_trace_fail when it cannot go on in a way the trace can vouch for, and the call latches the same failure, with no effect at or after the bound or on a sealed tap. No caller in this series makes the call yet. If this assumption is wrong, a model that cannot go on continues and its later records are certified, silently."
+        "text": "A model calls esp32_trace_fail when it cannot go on in a way the trace can vouch for, and the call latches the same failure, with no effect at or after the bound or on a sealed tap. The clock checks of patch 0012 (esp32_reset_check_clock in hw/xtensa/esp32.c, and the scheduled-fault device) make the call. If this assumption is wrong, a model that cannot go on continues and its later records are certified, silently."
       },
       {
         "id": "guest-u-not-tap-failure",
@@ -1115,6 +1115,272 @@
         "basis": "assumed",
         "reference": "none: project assumption",
         "text": "The bound timer is armed once when the machine starts, and no reset path touches it, so a guest reset neither cancels nor re-arms it. If this assumption is wrong, a run with a guest reset ends early, silently and showing a shorter window, or never ends, which the wall limit reports as a failure."
+      }
+    ]
+  },
+  {
+    "name": "trace-brownout",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "rtc-brownout-registers",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7 soc/esp32/include/soc/rtc_cntl_reg.h, as cited in the comment above RTC_INT_ENA_OFF in hw/misc/esp32_rtc_cntl.c",
+        "text": "INT_ENA is at offset 0x3c, INT_RAW at 0x40, INT_ST at 0x44 and INT_CLR at 0x48. BROWN_OUT is at 0xd4. The brown-out source is bit 7 of the interrupt registers."
+      },
+      {
+        "id": "brownout-register-bits",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7 soc/esp32/include/soc/rtc_cntl_reg.h, as cited in the comment above RTC_INT_ENA_OFF in hw/misc/esp32_rtc_cntl.c",
+        "text": "BROWN_OUT holds the detector's enable at bit 30, its own reset enable at bit 26, the close-flash enable at bit 14, the radio power-down enable at bit 15, and the detect bit at bit 31, which is read-only."
+      },
+      {
+        "id": "brownout-reset-value",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7 soc/esp32/include/soc/rtc_cntl_reg.h, as cited in the comment above RTC_INT_ENA_OFF in hw/misc/esp32_rtc_cntl.c; RTC_BROWN_OUT_RESET_VALUE in hw/misc/esp32_rtc_cntl.c",
+        "text": "The BROWN_OUT reset value is 0x13ff0000: threshold 2 in bits 29 to 27 and reset wait 0x3ff in bits 25 to 16."
+      },
+      {
+        "id": "int-clear-write-one",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7 soc/esp32/include/soc/rtc_cntl_reg.h, as cited in the comment above RTC_INT_ENA_OFF in hw/misc/esp32_rtc_cntl.c; the RTC_INT_CLR_OFF case of esp32_rtc_cntl_write",
+        "text": "A write to INT_CLR clears each raw bit that it sets to 1."
+      },
+      {
+        "id": "int-st-masked",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7 soc/esp32/include/soc/rtc_cntl_reg.h, as cited in the comment above RTC_INT_ENA_OFF in hw/misc/esp32_rtc_cntl.c; the RTC_INT_ST_OFF case of esp32_rtc_cntl_read",
+        "text": "INT_ST is the raw status ANDed with the enable, so a bit reads as set only when its raw bit and its enable bit are both set."
+      },
+      {
+        "id": "rtc-core-line-source",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7 interrupt source table (ETS_RTC_CORE_INTR_SOURCE, source 46), as the comment at the top of hw/misc/esp32_rtc_cntl.c cites it; connected in esp32_machine_init in hw/xtensa/esp32.c",
+        "text": "The RTC core interrupt goes to interrupt matrix source 46."
+      },
+      {
+        "id": "line-follows-raw-and-enable",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_update_brownout_irq in hw/misc/esp32_rtc_cntl.c; esp32_rtc_cntl_redrive_irq, called from esp32_soc_reset in hw/xtensa/esp32.c)",
+        "text": "The RTC core line is raised when any raw bit and its enable bit are both set, and it is driven again after the matrix's own reset, so a pending level reaches the matrix. If this assumption is wrong, a pending brown-out reaches the matrix at a different time, or not at all, and the run shows no interrupt, silently."
+      },
+      {
+        "id": "other-sources-stored",
+        "basis": "assumed",
+        "reference": "none: project assumption (the RTC_INT_ENA_OFF case of esp32_rtc_cntl_write, hw/misc/esp32_rtc_cntl.c)",
+        "text": "Other interrupt sources are not modelled: their enable bits are stored and read back, and a write that enables one of them is reported as an unmodelled record. If this assumption is wrong, an interrupt from another RTC source reaches the matrix in the chip and not in the model; the unmodelled record fails that run's modelled check, so the difference is not silent for that run."
+      },
+      {
+        "id": "narrow-store-reported",
+        "basis": "assumed",
+        "reference": "none: project assumption (the first branch of esp32_rtc_cntl_write, a narrow store to a modelled register, and the narrow read branch of esp32_rtc_cntl_read in hw/misc/esp32_rtc_cntl.c)",
+        "text": "A narrow store to a modelled register is reported as a guest write and has no effect. A narrow read returns the addressed bytes of the register's word. If this assumption is wrong, a narrow store would change the register in the chip and not in the model; the report fails the run's modelled check, so the difference is not silent."
+      },
+      {
+        "id": "brownout-detector-off",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_brownout in hw/misc/esp32_rtc_cntl.c)",
+        "text": "With the detector disabled (enable bit clear) the brown-out event is a stimulus with no response: nothing is set. If this assumption is wrong, the chip raises the brown-out interrupt with the detector disabled, and the model shows no interrupt, silently."
+      },
+      {
+        "id": "brownout-reset-enabled-refused",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_brownout, the reset-enable branch, and the brownout case of fault_fire in hw/xtensa/esp32_fault.c)",
+        "text": "With the detector's own reset enabled, the event is not applied: the register is reported as unmodelled, the event is refused, and the entry fails with no end record. If this assumption is wrong, the chip resets at the event, and the model refuses it; the run fails visibly, so the difference is not silent."
+      },
+      {
+        "id": "brownout-sets-raw-and-detect",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_brownout in hw/misc/esp32_rtc_cntl.c)",
+        "text": "Otherwise the event sets the detect bit and the brown-out raw bit, and the interrupt path goes on. If this assumption is wrong, the chip's detect bit or raw bit differs from the model's, and an interrupt or a read of BROWN_OUT differs, silently."
+      },
+      {
+        "id": "detect-cleared-by-rtc-reset",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_reset_hold in hw/misc/esp32_rtc_cntl.c; the write case of BROWN_OUT in esp32_rtc_cntl_write)",
+        "text": "The detect bit is cleared only by an RTC-domain reset, and a write to BROWN_OUT keeps it. An RTC-domain reset also clears INT_ENA and INT_RAW. If this assumption is wrong, a detect bit that the chip clears by another route stays set in the model, silently."
+      },
+      {
+        "id": "flash-radio-unmodelled",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_brownout, the close-flash and radio branch, in hw/misc/esp32_rtc_cntl.c)",
+        "text": "With the close-flash or radio power-down bit set, the register is reported as unmodelled and the interrupt path is still taken: the flash and the radio are not modelled. If this assumption is wrong, the chip closes the flash or powers the radio down and the model does not, silently; the report fails the run's modelled check."
+      },
+      {
+        "id": "threshold-reset-wait-stored",
+        "basis": "assumed",
+        "reference": "none: project assumption (the BROWN_OUT write case of esp32_rtc_cntl_write, which stores the threshold and reset-wait fields)",
+        "text": "The threshold and reset-wait fields are stored and have no effect on the model. If this assumption is wrong, the trip point of the detector in the chip differs from the model's, and no brown-out is shown at the right level, silently."
+      }
+    ]
+  },
+  {
+    "name": "trace-faults",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "schedule-one-entry",
+        "basis": "assumed",
+        "reference": "project assumption (esp32_faults_arm, parse_entry, parse_trigger, parse_action and parse_poke in hw/xtensa/esp32_fault.c; the header comment of that file)",
+        "text": "The property holds one entry, a trigger, a colon and an action, with no commas, spaces or quotes; an empty value means no schedule. A ';' anywhere in the value, a value that does not parse, and a kind, target or action the build does not know each stop the start. If this assumption is wrong, the runner's schedule is refused, or read differently from its intent; either way the start stops or the run differs, and the start stop is visible."
+      },
+      {
+        "id": "time-trigger-window",
+        "basis": "assumed",
+        "reference": "none: project assumption (parse_entry and esp32_faults_arm in hw/xtensa/esp32_fault.c; fault_fire, which refuses time zero and the bound)",
+        "text": "A time trigger fires at an absolute virtual time from 1 ns up to the bound. It never fires at time zero or at or after the bound. If this assumption is wrong, an entry writes a pair outside the window, and the runner's duration check is the only check on it."
+      },
+      {
+        "id": "fire-clock-lateness",
+        "basis": "assumed",
+        "reference": "project assumption (the header comment of hw/xtensa/esp32_fault.c, paragraph on lateness; the fixed shift of 3 is set by the runner)",
+        "text": "An entry fires at its due time or up to 7 ns after it while a CPU runs under the fixed icount shift of 3: the instruction budget rounds the timer to the next instruction boundary. With every CPU idle and sleep=off, the clock reaches the next eligible deadline exactly; with sleep=on the host paces the clock and there is no bound. If this assumption is wrong, a pair is stamped at a time the chip would not show, by more than the stated lateness, silently."
+      },
+      {
+        "id": "pad-trigger-two-step-arm",
+        "basis": "assumed",
+        "reference": "project assumption (fault_pad_high and fault_timer in hw/xtensa/esp32_fault.c; the header comment of that file gives the reason for the two steps)",
+        "text": "A pad trigger's k-th rise arms the entry's timer at the rise's own time. The timer's first callback then inserts the real deadline, the rise plus the offset, and fires at once if that deadline is not ahead. Later rises do not arm it again, and counting stops at the occurrence. A deadline at or after the bound is not armed. If this assumption is wrong, an entry fires at a time the chip does not produce, silently."
+      },
+      {
+        "id": "pad-rises-counted",
+        "basis": "assumed",
+        "reference": "project assumption (esp32_gpio_resolve_all, esp32_gpio_reset_hold and the callers that pass notify in hw/gpio/esp32_gpio.c)",
+        "text": "The rises counted are those the GPIO model reports after a pass that is not its reset pass: a GPIO, IO_MUX or RTC IO register write, an output-select poke, and a change of a matrix input. The GPIO block's reset pass reports no rise. If this assumption is wrong, a rise the chip makes is not counted, or a rise is counted that the chip does not make, and the entry fires at the wrong occurrence, silently."
+      },
+      {
+        "id": "pad-trigger-range",
+        "basis": "assumed",
+        "reference": "none: project assumption (parse_trigger in hw/xtensa/esp32_fault.c: pad 0 to 39, occurrence 2 to 16 with the first occurrence unwritten)",
+        "text": "A pad trigger names a pad from 0 to 39, and an occurrence from 2 to 16, or none for the first. If this assumption is wrong, an occurrence the chip would count is refused at start-up, visibly."
+      },
+      {
+        "id": "reset-synchronous",
+        "basis": "assumed",
+        "reference": "none: project assumption (fault_fire and esp32_soc_reset_with in hw/xtensa/esp32_fault.c and hw/xtensa/esp32.c)",
+        "text": "A reset is applied in the entry's own callback, so its R record and its pad records lie between the pair's begin and end lines. If this assumption is wrong, a reset's records fall outside its pair, and the runner rejects the pair or reads a reset the entry did not make, silently."
+      },
+      {
+        "id": "reset-kind-causes",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 7, table 7.1-1 (reset reasons), as the comment above esp32_reset_specs in hw/xtensa/esp32.c cites it; the enum Esp32ResetCause in include/hw/misc/esp32_rtc_cntl.h",
+        "text": "The causes the reset kinds record are the reset reasons of table 7.1-1: 3 for the digital reset, 7 and 8 for the timer group system resets, 9 for the RTC watchdog system reset, 11 for the timer group CPU reset, 16 for the RTC reset, and 1 for power-on."
+      },
+      {
+        "id": "watchdog-kinds-scope",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_reset_specs in hw/xtensa/esp32.c: each watchdog kind names a mask and cause and runs no countdown)",
+        "text": "A watchdog kind selects the scope and the cause of the reset it names: the system kinds reset the digital domain, the CPU kinds reset their CPU, and the RTC kind resets the RTC domain too. No timer counts down. If this assumption is wrong, the scope or the cause of the reset differs from the one the watchdog would produce, and the record shows the wrong cause, silently."
+      },
+      {
+        "id": "cpu-reset-other-cause-kept",
+        "basis": "assumed",
+        "reference": "none: project assumption (the -1 entries of esp32_reset_specs in hw/xtensa/esp32.c: the other CPU keeps its stored cause)",
+        "text": "A CPU reset kind leaves the other CPU's cause as stored, which after power-on is 1. If this assumption is wrong, the record names a stored cause for a CPU the reset did not reset, silently."
+      },
+      {
+        "id": "reset-already-requested",
+        "basis": "assumed",
+        "reference": "project assumption (the reset check in fault_fire in hw/xtensa/esp32_fault.c, made before the begin record)",
+        "text": "A reset entry that fires while a reset is already requested is refused before its begin record, with the reason 'a reset is already requested'. If this assumption is wrong, the chip would take both resets, and the model shows only the refusal; the run fails at the refusal, so the difference is not silent."
+      },
+      {
+        "id": "clock-halted-cleared",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_soc_reset_with in hw/xtensa/esp32.c clears halted for the CPUs in the reset scope before qemu_system_reset)",
+        "text": "Before a synchronous reset, the dispatch clears halted on the CPUs in the reset's scope, so an idle warp cannot start inside the reset. The CPU reset sets halted again from the run stall. The dispatch does not clear the run stall and does not restart a CPU outside the scope. If this assumption is wrong, a warp starts inside the reset and the reset's records are stamped at different times, silently; the reset check below covers part of that."
+      },
+      {
+        "id": "reset-pads-clock-check",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_reset_check_clock, called from esp32_soc_reset in hw/xtensa/esp32.c after the GPIO reset)",
+        "text": "The SoC fails the run when the clock after the GPIO reset is not the clock of the reset's record. A clock move in the rest of the reset is not checked. If this assumption is wrong, a pad written after an unchecked move is stamped later than the reset's record, silently."
+      },
+      {
+        "id": "action-clock-check",
+        "basis": "assumed",
+        "reference": "none: project assumption (fault_fire in hw/xtensa/esp32_fault.c reads the clock before the begin record and after the action)",
+        "text": "The device fails an entry when the clock differs after its action from the clock before its begin record. A move between a pad pass and the begin record is not checked. If this assumption is wrong, the records of one pad change can carry different times, silently, when the move happens before the begin record."
+      },
+      {
+        "id": "stall-lines",
+        "basis": "assumed",
+        "reference": "none: project assumption (fault_stall_cpus and the stall lowering in esp32_soc_reset, hw/xtensa/esp32_fault.c and hw/xtensa/esp32.c)",
+        "text": "stall=<cpu> holds the fault stall line of the named CPUs, and a reset whose scope includes the CPU lowers that line. Virtual time and the peripherals continue. If this assumption is wrong, a stalled CPU resumes at a reset that should not release it, or stays stalled through one that should, and the run shows the wrong CPU behaviour, silently."
+      },
+      {
+        "id": "poke-targets",
+        "basis": "assumed",
+        "reference": "project assumption (parse_poke in hw/xtensa/esp32_fault.c)",
+        "text": "A poke target is one of: gpio.out.<P> and gpio.enable.<P> (value 0 or 1), gpio.out_sel.<P> (value 0 to 511), rmt.idle_level.<C> and rmt.idle_enable.<C> (value 0 or 1), and rmt.end_marker.<C> (value 0 only), with pad P from 0 to 39 and channel C from 0 to 7. A GPIO target needs a pad that has an output register. If this assumption is wrong, a value the chip would write is refused at start-up, visibly."
+      },
+      {
+        "id": "gpio-poke-writes",
+        "basis": "assumed",
+        "reference": "project assumption (fault_poke and esp32_gpio_poke_out_sel in hw/xtensa/esp32_fault.c and hw/gpio/esp32_gpio.c)",
+        "text": "A GPIO output or enable poke is a set or clear write to the GPIO register, through the GPIO model's register write path, the path a guest write takes; the tap writes a W record for it. A gpio.out_sel poke changes only the selector field and keeps the known state of the other fields. If this assumption is wrong, a poke changes a field the chip does not change, silently."
+      },
+      {
+        "id": "rmt-idle-poke-path",
+        "basis": "assumed",
+        "reference": "project assumption (fault_poke_rmt and esp32_rmt_poke_conf1 in hw/xtensa/esp32_fault.c and hw/misc/esp32_rmt.c)",
+        "text": "An RMT idle level or idle enable poke is written through the channel's CONF1 path, with the strobe bits cleared in the value written, so that path's reports apply. If this assumption is wrong, the idle level or enable changes in the chip by another path, and the pad's level differs from the model's, silently."
+      },
+      {
+        "id": "rmt-end-marker-poke",
+        "basis": "assumed",
+        "reference": "project assumption (esp32_rmt_poke_end_marker in hw/misc/esp32_rmt.c)",
+        "text": "An end-marker poke finds the first zero-period entry from the transmitter's read position, sets its period to 1 and keeps its level, with a RAM write that reports a U rmt record for the word; the transmission goes on. If this assumption is wrong, the transmission ends at a different entry, or continues in the chip, and the run fails its modelled check, visibly."
+      },
+      {
+        "id": "poke-refusals",
+        "basis": "assumed",
+        "reference": "project assumption (esp32_rmt_poke_refusal and esp32_rmt_poke_end_marker in hw/misc/esp32_rmt.c; the poke case of fault_fire in hw/xtensa/esp32_fault.c)",
+        "text": "A poke is refused, and its entry fails, when the RMT clock is gated or its reset is held (every RMT poke), when the channel is not transmitting (an end-marker poke), and when no end marker lies ahead of the read position (an end-marker poke). If this assumption is wrong, the chip applies the poke where the model refuses it, and the run fails visibly."
+      },
+      {
+        "id": "brownout-action",
+        "basis": "assumed",
+        "reference": "none: project assumption (the brownout case of fault_fire, which calls esp32_rtc_cntl_brownout in hw/misc/esp32_rtc_cntl.c)",
+        "text": "The brownout action calls the brown-out event of the RTC model. If this assumption is wrong, the pair records an action the chip does not take, silently; the rules of the trace-brownout entry say what the event does."
+      },
+      {
+        "id": "failure-latch-tap-first",
+        "basis": "assumed",
+        "reference": "project assumption (fault_fail in hw/xtensa/esp32_fault.c, which passes the reason to esp32_trace_fail in hw/misc/esp32_trace.c and requests status 1)",
+        "text": "The first failure ends the device's callbacks, gives its reason to the tap's failure function, and requests exit status 1. The device prints a line naming the entry only when the tap could not report the reason. A failed entry writes no F end record. If this assumption is wrong, the entry fires after a failure, and its pair is certified with the run, silently."
+      },
+      {
+        "id": "bound-consults-device-failure",
+        "basis": "assumed",
+        "reference": "project assumption (esp32_trace_end_timer_cb in hw/xtensa/esp32.c, which seals the tap and then checks the device's failure flag)",
+        "text": "When the device has failed, the bound gives no line and requests status 1, whatever the tap says. When only the tap has failed, the tap gives no line and its own status 1 stands. Without a failure, the bound prints its line and requests status 0. So a schedule without a tap that fails an entry ends with status 1 and no bound line. If this assumption is wrong, a run that failed is reported as complete, silently."
+      },
+      {
+        "id": "records-inside-pair",
+        "basis": "assumed",
+        "reference": "none: project assumption (fault_fire writes the begin and end lines around the action, hw/xtensa/esp32_fault.c)",
+        "text": "Every record between an entry's begin and end lines carries the pair's time. Records after the pair are not the entry's effect. A pair with no record shows that the action wrote nothing; it does not show that the action had no effect on the firmware. If this assumption is wrong, a record that the entry did not cause is read as its effect, silently."
+      },
+      {
+        "id": "poweron-hold-not-modelled",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_reset_specs in hw/xtensa/esp32.c: poweron is the whole chip with cause 1 on both CPUs)",
+        "text": "reset=poweron stands for a reset through the enable pin: the whole chip, RTC domain included, with cause POWERON on both CPUs. The time the pin is held low is not modelled, and from the reset on the pads are in their reset state until the firmware configures them. If this assumption is wrong, a run that depends on the hold time sees a reset the chip delays, silently."
+      },
+      {
+        "id": "icount-precise-required",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_faults_arm in hw/xtensa/esp32_fault.c)",
+        "text": "Outside the test accelerator, a non-empty schedule needs instruction counting in its precise fixed-shift mode, and auto shift or no icount is refused at start-up. The stated lateness assumes shift 3, which the device cannot check. If this assumption is wrong, a schedule runs under a shift whose lateness differs from 0 to 7 ns, silently."
+      },
+      {
+        "id": "run-completeness",
+        "basis": "assumed",
+        "reference": "project assumption (_complete_check and _modelled_check in tracecad/esp32/faults.py)",
+        "text": "A run is complete when every run ended and its tap was read in full (_complete_check). An observed unmodelled write fails the run's modelled check in any case (_modelled_check). A completed run is an observation of the model and the fixture; it is not a safety result. If this assumption is wrong, a run is read as a safety result, or as passing while its tap holds an unmodelled write, silently."
       }
     ]
   }

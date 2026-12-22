@@ -345,7 +345,8 @@ reset, 4 overall watchdog, 5 deep sleep, 6 SDIO, 7 and 8 timer group system rese
 9 RTC watchdog system reset, 11 timer group CPU reset, 12 software CPU reset, 13 RTC
 watchdog CPU reset, 14 external CPU reset, 15 brown-out, and 16 RTC reset. A digital
 reset has mask `7`, a CPU reset mask `1` or `2`, and a reset with no request, such as
-power-on or a host reset, has mask `f` (the case where no request is pending in `esp32_soc_reset`). The
+power-on or a host reset, has mask `f` (the case where no request is pending in `esp32_soc_reset`).
+A scheduled `reset=poweron` or `reset=rtcwdt-rtc` also has mask `f` (patch 0012). The
 power-on reset that follows the header is `R 0 f 1 1`. A software system reset,
 written to OPTIONS0 bit 31 as an aligned word, is a digital reset with mask `7` and
 causes `3` and `3`.
@@ -358,9 +359,8 @@ later is an ordinary power-on reset.
 
 `F` records bracket a scheduled fault action: an `F` line with `begin`, the records
 the action causes, then an `F` line with `end`, both at the same time. The index
-identifies the action. The tap writes these records when a caller asks it to. No
-caller in this series schedules a fault; the fault device that makes the calls is
-not in this series yet.
+identifies the action. The tap writes these records when a caller asks it to. The
+scheduled-fault device of patch 0012 is the caller.
 
 `W` is written for every guest write that configures a pad, including a write of
 the same value, and it is written before the write's `U` check. The writes that give
@@ -467,9 +467,8 @@ attached, the marker and status 0 show nothing about pin evidence.
 
 A device model calls `esp32_trace_fail(reason)` when it cannot go on in a way the
 trace can vouch for. The call latches the same failure, with the fixed reason text
-the caller supplies. It has no effect at or after the bound or on a sealed tap. No
-caller in this series makes this call yet: the fault device that will make it is
-not in this series.
+the caller supplies. It has no effect at or after the bound or on a sealed tap. The
+clock checks of the reset and of the scheduled-fault device (patch 0012) make this call.
 
 The `trace-test` property is for the qtests only. Outside the qtest accelerator it
 is refused at start-up with `trace-test is only for qtest`, and the emulator does
@@ -646,6 +645,185 @@ start-up. The test
 `/esp32/trace-end/limit-accepted` accepts 900 s, and the test
 `/esp32/trace-end/limit-refused-with-figure` checks the refusal of the next value. Neither
 shows that a timer fires at that bound (patch 0010 message).
+
+## Patch 0011: brown-out interrupt and RTC register model
+
+This patch models the brown-out part of the RTC controller
+(`hw/misc/esp32_rtc_cntl.c`) and connects its interrupt line to the interrupt matrix
+(`hw/xtensa/esp32.c`). The registers are INT_ENA at `0x3c`, INT_RAW at `0x40`, INT_ST
+at `0x44` and INT_CLR at `0x48`, and BROWN_OUT is at `0xd4`. INT_ST is INT_RAW and
+INT_ENA ANDed together. A write to INT_CLR clears each raw bit that it sets to 1. The
+brown-out source is bit 7 of the interrupt registers. The RTC core interrupt goes to
+interrupt matrix source 46 (ETS_RTC_CORE_INTR_SOURCE). The line is raised when any raw
+bit and its enable bit are both set. The brown-out event sets the raw bit, so the line
+follows raw and enable. After the matrix's own reset the line is driven again, so a
+pending level reaches the matrix (`esp32_rtc_cntl_redrive_irq`, called from
+`esp32_soc_reset`).
+
+BROWN_OUT holds the detector's enable at bit 30, the detector's own reset enable at
+bit 26, the close-flash enable at bit 14 and the radio power-down enable at bit 15.
+The detect bit is bit 31: it is read-only, and a write keeps its value. The
+threshold and reset-wait fields are stored and have no effect. The reset value is
+`0x13ff0000`, the SDK's value, and an RTC-domain reset writes it back
+(`esp32_rtc_cntl_reset_hold`).
+
+Other interrupt sources are not modelled. Their enable bits are stored and read back,
+and a write that enables one of them is reported as an unmodelled record.
+
+A narrow store to one of these registers is reported as a guest write and has no
+effect. A narrow read returns the addressed bytes of the register's word.
+
+The brown-out event is the fault action `brownout` of patch 0012. With the detector
+disabled it changes nothing. With the detector's own reset enabled the event is not
+applied: the register is reported as unmodelled, and the event is refused. Otherwise
+it sets the detect bit and the brown-out raw bit. With the close-flash or radio
+power-down bit set, the register is reported as unmodelled and the interrupt path is
+still taken. The flash and the radio are not modelled.
+
+What is assumed: the detect bit is cleared only by an RTC-domain reset. The
+threshold and reset-wait fields have no effect. The flash and the radio are not
+modelled. The consequence of each assumption is stated in `models.json`, entry
+`trace-brownout`.
+
+The tests of this behaviour are in `tests/qtest/esp32-faults-test.c`, under `/xtensa/trace/esp32/faults/`: `brownout-detector-off`, `brownout-raises-and-clears`, `rtc-other-source-unmodelled`, `brownout-reset-value`, `brownout-sets-detect-bit`, `brownout-close-flash-reported`, `rtc-narrow-store-reported`, `rtc-level-redriven-after-digital-reset`, `brownout-reset-enabled-aborts`, `brownout-detect-survives-int-clear`, `brownout-detect-survives-rewrite`, `brownout-detect-survives-digital-reset`, `brownout-detect-cleared-by-system-reset` and `rtc-narrow-reads-return-bytes`. The detect bit is cleared by a whole-machine reset requested through the monitor (`system_reset`), which `brownout-detect-cleared-by-system-reset` asserts; a digital reset leaves it set, as `brownout-detect-survives-digital-reset` asserts.
+
+## Patch 0012: scheduled faults (`trace-faults`)
+
+The machine property `trace-faults` takes one entry: a trigger, a colon and an action, with no commas,
+spaces or quotes. An empty value is no schedule. A value that contains `;` stops the start, as do an entry
+that does not parse, a property given without `trace-end-ns`, and, outside the test accelerator, instruction
+counting that is not in its fixed-shift mode (`esp32_faults_arm`, `parse_entry`).
+
+Triggers. `t=<ns>` fires at an absolute virtual time from 1 ns, and never at or after the bound
+(`parse_entry`, `fault_fire`). `gpio<P>=H[#<k>]+<ns>` fires `<ns>` after the pad `P` (0 to 39) is driven high
+for the `k`-th time. `k` is 2 to 16, and the first occurrence has no suffix (`parse_trigger`).
+
+Actions. `reset=<kind>`, with kind `dig`, `mwdt0-sys`, `mwdt1-sys`, `mwdt0-cpu`, `mwdt1-cpu`, `rtcwdt-sys`,
+`rtcwdt-rtc` or `poweron` (`reset_names`). `stall=<cpu>`, with cpu `pro`, `app` or `both`. `poke=<target>=<value>`,
+with the targets of `parse_poke`: `gpio.out.<P>` and `gpio.enable.<P>` (value 0 or 1); `gpio.out_sel.<P>`
+(value 0 to 511); `rmt.idle_level.<C>` and `rmt.idle_enable.<C>` (value 0 or 1); and `rmt.end_marker.<C>`
+(value 0 only); with `<C>` from 0 to 7. A GPIO target needs a pad that has an output register. `brownout` is
+the brown-out action of Patch 0011.
+
+Firing. An entry fires in its own timer callback, `fault_timer`, which calls `fault_fire`. The begin record
+`F <t> <index> begin` and the end record `F <t> <index> end` bracket the action, and both carry the time the
+callback runs. The device never inserts a future deadline from inside another model's callback; the header
+comment of `esp32_fault.c` gives the reason. So a pad trigger's first callback comes from the rise itself, at
+the rise's own time, and only then is the real deadline, the rise plus the offset, inserted. A deadline that is
+not ahead when the callback is serviced, a zero offset among them, fires at once (`fault_timer`).
+
+Lateness. The header names two sources, and they are not the same. Under icount with a CPU running, the
+instruction budget rounds a timer to the first instruction boundary at or after its due time: 0 to 7 ns at the
+fixed shift of 3. With every CPU idle and `sleep=off` the clock reaches the next eligible deadline exactly; with
+`sleep=on` the host paces the clock and there is no bound. The device claims nothing about when a callback is
+dispatched.
+
+Pad triggers. The GPIO model reports a pad's rise to `fault_pad_high` after its pass has written its records,
+each with the time the pass read once before it (`esp32_gpio_resolve_all`). The GPIO block's reset pass
+(`esp32_gpio_reset_hold`) reports no rise. A rise from a GPIO, IO_MUX or RTC IO register write, an
+output-select poke, or a change of a matrix input counts. The header says that a peripheral reset which drives a
+routed pad high also counts; no test asserts that. The `k`-th rise arms the timer at the rise's time, later rises
+do not arm it again, and counting stops at the occurrence. A deadline at or after the bound is not armed
+(`fault_pad_high`). Test `rise-after-select-no-refire` asserts that three rises of pad 5 under `gpio5=H+1`
+produce one pair, beginning at 1001.
+
+Resets. A reset is applied in the entry's callback (`esp32_soc_reset_kind`, `esp32_soc_reset_with`), so its
+`R` record lies between the pair's begin and end lines. Test `reset-pad-inside-pair` asserts that a digital
+reset's pad record also lies inside the pair. Each kind has an entry in `esp32_reset_specs`: a mask, the causes
+of the CPUs it resets, and a shutdown cause. A cause of -1 keeps the stored value.
+
+- `dig`: mask 7 (both CPUs and the peripherals), causes 3 and 3: `R <t> 7 3 3`.
+- `mwdt0-sys`: mask 7, causes 7 and 7: `R <t> 7 7 7`. `mwdt1-sys`: mask 7, causes 8 and 8: `R <t> 7 8 8`.
+  `rtcwdt-sys`: mask 7, causes 9 and 9: `R <t> 7 9 9`.
+- `mwdt0-cpu`: mask 1 (the PRO CPU), cause 11 for it, and the APP CPU keeps its stored cause: `R <t> 1 11 1`
+  after power-on. `mwdt1-cpu`: mask 2 (the APP CPU), cause 11 for it: `R <t> 2 1 11`.
+- `rtcwdt-rtc`: mask f (the RTC domain included), causes 16 and 16: `R <t> f 16 16`.
+- `poweron`: mask f, causes 1 and 1 on both CPUs: `R <t> f 1 1`.
+
+Test `reset-kinds` asserts the record of each kind except `poweron`, inside a pair, with one reset. Test
+`reset-poweron-whole-chip` asserts the `poweron` record and that the brown-out register reads its reset value
+(`0x13ff0000`) afterwards. A digital reset that comes from the `dig-reset` input, outside any entry, writes
+`R 0 7 3 3`; test `dig-input-records-sw-reset-cause` asserts that. Test `watchdog-request-after-entry-taken`
+asserts that a watchdog system reset expiring after a scheduled `mwdt0-cpu` entry writes its own `R <t> 7 7 7`
+record after the pair's end line. The causes are the reset reasons of table 7.1-1 (`reset-kind-causes`).
+
+Stalls. `stall=<cpu>` sets the device's fault stall level for the named CPUs (`fault_stall_cpus`), which holds
+the CPU's run stall. A reset whose scope includes a CPU lowers that CPU's line (`esp32_soc_reset`). Test
+`stall-survives-other-cpu-reset` asserts that a reset of the PRO CPU alone, by its watchdog, leaves the APP
+stall in place. Test `stall-both-dig-reset-releases-pro` asserts that a digital reset releases the PRO stall;
+it reads the PRO line only.
+
+Pokes. A GPIO output or enable poke is a W1TS or W1TC register write through the GPIO register path
+(`fault_poke`), the path a guest write takes, so the tap records it the same way; test `poke-gpio-out` asserts
+`W 1000 5 out`. A `gpio.out_sel` poke goes through `esp32_gpio_poke_out_sel`: it sets the selector field and
+keeps the known state of the other fields (tests `poke-out-sel-keeps-other-fields` and
+`poke-out-sel-keeps-unknown-neighbours`). An RMT idle level or idle enable poke goes through the channel's CONF1
+path (`esp32_rmt_poke_conf1`), which clears the strobe bits in the value it writes, so the RMT's own reports
+apply. An end-marker poke (`esp32_rmt_poke_end_marker`) finds the first zero-period entry from the transmitter's
+read position, sets its period to 1 and keeps its level, with a RAM write. That write reports
+`U rmt <offset> <word>` in the tap. Test `poke-rmt-end-marker-continues` asserts `U 5000 rmt 804 80060001`
+inside the pair, and that the transmit-end interrupt is raised at 14000 and not before.
+
+A poke is refused, and its entry fails, when the RMT clock is gated or its reset is held (`esp32_rmt_poke_refusal`,
+for every RMT poke; tests `poke-rmt-gated-refused` and `poke-rmt-reset-held-refused`). An end-marker poke is also
+refused when the channel is not transmitting, and when no end marker lies ahead of the read position (test
+`rmt-end-marker-no-marker-ahead-refused`).
+
+Brown-out. `brownout` calls `esp32_rtc_cntl_brownout` (Patch 0011). With the detector disabled nothing is set.
+With the detector's own reset enabled the event is refused and the entry fails: test
+`brownout-reset-enabled-aborts` asserts a begin record, no end record, the `U <t> rtc_cntl d4` record, and the
+refusal text. With the close-flash or radio bit set, the tap records `U <t> rtc_cntl d4` and the interrupt path
+is still taken (test `brownout-close-flash-reported`).
+
+Failure. An entry fails, and writes no `F end` record, in these cases:
+
+- a reset is already requested. This is checked before the begin record, with the reason
+  `a reset is already requested` (test `reset-refused-when-watchdog-requested` asserts that text);
+- the tap failed on the begin record;
+- the detector's own reset is enabled, for a brown-out entry;
+- a poke is refused;
+- the clock moved between the begin record and the end of the action, with the reason
+  `the clock moved while the fault was applied`.
+
+The reason goes to the tap's failure function, `esp32_trace_fail`, which has three outcomes
+(`include/hw/misc/esp32_trace.h`). REPORTED: the tap printed the reason and requested exit status 1. EARLIER:
+the tap had already failed. UNREPORTED: the tap cannot report, because it is not attached, is sealed, is at or
+after the bound, or has no initial block yet. The device prints its own line, `trace-faults entry <n>: <reason>`,
+only for UNREPORTED. Every case requests exit status 1. `fault_fail` makes the first failure end the device's
+callbacks: `fault_timer` and `fault_pad_high` check its flag. Test `poke-rmt-gated-refused` asserts that the tap
+prints `esp32 pin tap: the pulse generator's clock is gated` and that the device prints no line of its own;
+test `bound-without-tap-after-refused-poke` asserts that without a tap the device prints `trace-faults entry 0:`
+with the same reason.
+
+Bound. The bound's callback, `esp32_trace_end_timer_cb`, seals the tap first, then checks the device's failure flag.
+After a device failure it prints no bound line and requests status 1, with or without a tap. When only the tap has failed,
+it prints no bound line, and the status 1 the tap requested stands. Otherwise it prints `trace-end-ns reached`
+with the bound and requests status 0. Test `failed-entry-then-bound-no-certificate` asserts status 1 and no bound
+line with no tap; test `failure-and-bound-one-drain` asserts no bound line after a refused poke with a tap.
+
+Clock. Three measures keep one time on an entry's records.
+
+1. Before a synchronous reset, `esp32_soc_reset_with` clears `halted` on the CPUs in the reset's scope, so an
+   idle warp cannot start inside the reset. It does not clear the run stall and does not restart a CPU outside
+   the scope.
+2. `esp32_reset_check_clock` runs after the GPIO model's reset, in a reset that includes the peripherals. If the
+   clock has moved since the reset's record, it calls the tap's failure function with
+   `the clock moved between a reset's record and its pads`. A move after the pads is not checked.
+3. `fault_fire` reads the clock before the begin record and again after the action, and fails the entry if the
+   two differ.
+
+The comments in the code say that under the test accelerator an idle step does not move the clock, so the failing
+branches of measures 2 and 3 are reached only by fixture runs. No test in the file asserts either branch.
+
+Limits. `poweron` stands for a reset through the enable pin. The time the pin is held low is not modelled. The
+watchdog kinds select a scope and a cause; no countdown runs. A stalled CPU executes nothing until a reset of that
+CPU lowers its line. A completed run is an observation of the model and the fixture, not a safety result; the
+rules of `trace-faults` in `models.json` say what each assumption is.
+
+Tests. The names below are registered in `tests/qtest/esp32-faults-test.c`, under `/xtensa/trace/esp32/faults/`. They are the
+registered names of this patch; the brown-out and RTC names are listed under Patch 0011.
+
+`refusals`, `refused-comma`, `icount-required`, `dig-input-records-sw-reset-cause`, `reset-kinds`, `reset-pad-inside-pair`, `pad-trigger-first`, `pad-trigger-occurrence`, `pad-trigger-never`, `poke-gpio-out`, `poke-gpio-enable`, `poke-gpio-out-sel`, `poke-gpio26-only`, `rise-after-select-no-refire`, `pad-deadline-at-bound-not-armed`, `schedule-limit-accepted`, `property-after-start-refused`, `poke-rmt-idle-level`, `poke-rmt-idle-enable`, `poke-rmt-end-marker-aborts-idle`, `poke-rmt-end-marker-continues`, `stall-lines-app-only`, `stall-lines-pro-only`, `stall-survives-other-cpu-reset`, `stall-released-by-own-cpu-reset`, `stall-both-dig-reset-releases-pro`, `stall-both-pro-reset-releases-pro-only`, `pad-rise-at-zero-does-not-fire`, `poke-out-sel-keeps-other-fields`, `poke-out-sel-input-only-refused`, `failure-and-bound-one-drain`, `rmt-idle-poke-keeps-cursor`, `failed-entry-then-bound-no-certificate`, `reset-dig-keeps-rtc-clears-gpio`, `rmt-idle-poke-sets-no-strobe`, `poke-rmt-end-marker-upper-half`, `rmt-end-marker-no-marker-ahead-refused`, `poke-rmt-gated-refused`, `poke-rmt-reset-held-refused`, `entry-due-at-bound-does-not-fire`, `rmt-end-marker-after-wrap`, `reset-poweron-whole-chip`, `nothing-fires-after-tap-failed`, `refused-second-entry`, `reset-refused-when-watchdog-requested`, `watchdog-request-after-entry-taken`, `bound-without-tap-after-refused-poke`, `bound-with-tap-refusal-at-edge`, `icount-auto-refused` and `poke-out-sel-keeps-unknown-neighbours`
 
 ## Model rules
 

@@ -6,3 +6,4 @@ esp32-trace-end-test
 trace-esp32-tap-test
 trace-esp32-rmt-test
 trace-esp32-clock-test
+esp32-faults-test
