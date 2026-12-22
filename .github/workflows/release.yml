@@ -14,6 +14,8 @@ jobs:
   release:
     if: github.repository == 'mattv8/trace'
     runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
     permissions:
       actions: read
       contents: write
@@ -30,6 +32,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify tag, ancestry, and successful development CI
+        id: source
         shell: bash
         run: |
           set -euo pipefail
@@ -47,6 +50,7 @@ jobs:
             exit 1
           fi
           echo "SHA=$sha" >> "$GITHUB_ENV"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Free build space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
@@ -116,3 +120,15 @@ jobs:
           docker rm -fv trace-smoke trace-smoke-db || true
           docker network rm trace-smoke-net || true
           rm -rf "$DOCKER_CONFIG"
+
+  deploy:
+    needs: release
+    runs-on: [self-hosted, trace-production]
+    timeout-minutes: 30
+    permissions: {}
+    env:
+      TAG: ${{ github.ref_name }}
+      SHA: ${{ needs.release.outputs.sha }}
+    steps:
+      - name: Update the production stack
+        run: sudo /usr/local/sbin/trace-update "$TAG" "$SHA"

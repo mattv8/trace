@@ -90,6 +90,43 @@ commit and confirm `/mcp` rejects requests without a token. If the administrator
 loses access, run `docker compose run --rm web tracecad accounts recover owner@example.org`
 in a private terminal. Open the printed single-use reset link within 30 minutes.
 
+## Automatic updates from a release
+
+The release workflow can update the host after it publishes an image. Its
+`deploy` job runs on a self-hosted runner with the label `trace-production` and
+calls one root-owned command:
+
+```sh
+sudo /usr/local/sbin/trace-update vX.Y.Z FULL_COMMIT_SHA
+```
+
+The command checks the release signature with `verify.py`, refuses an older
+version, pulls the image, stops web and worker, saves both volumes to
+`backups/` in the stack directory, migrates and starts the stack. If it fails
+before the migration, it starts the previous release again. After that point it
+leaves the stack as it is; restore the saved pair as described
+[below](#back-up-and-restore-both-volumes). It changes only the image and release
+in `.env`: apply changes to the Compose file, `identity.sql`, `verify.py` or the
+gateway by hand first. Details are in `/var/log/trace-update.log`. Old backups
+are not deleted.
+
+This repository is public, so treat the runner as reachable by anyone who can
+open a pull request. On the host:
+
+1. Install `docker/update.sh` as `/usr/local/sbin/trace-update` and
+   `docker/runner/job-started.sh` as `/usr/local/libexec/trace-runner-job-started`,
+   both owned by root with mode `0755`. The command needs `cosign`, `jq` and
+   `python3`.
+2. Create a user for the runner without a password and outside the `docker`
+   group. Give it one sudo rule:
+   `trace-runner ALL=(root) NOPASSWD: /usr/local/sbin/trace-update`
+3. [Register the runner](https://docs.github.com/actions/hosting-your-own-runners)
+   for this repository with only the label `trace-production`, and run it as a
+   service under that user.
+4. Set `ACTIONS_RUNNER_HOOK_JOB_STARTED=/usr/local/libexec/trace-runner-job-started`
+   in a root-owned drop-in for the service. The hook refuses every job except
+   this workflow on a release tag.
+
 ## Enable password reset emails
 
 Set `TRACE_SMTP_HOST` and `TRACE_SMTP_FROM` in the stack's protected `.env`.
