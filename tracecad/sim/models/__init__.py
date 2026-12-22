@@ -8,6 +8,8 @@ import re
 import stat
 from pathlib import Path
 
+from ..devices import DEVICES, describe
+
 _BUILTINS = {
     "resistor": (["p", "n"], {"value": 1000.0}),
     "capacitor": (["p", "n"], {"value": 1e-6}),
@@ -60,14 +62,25 @@ def _design_value(value, kind):
     if not isinstance(value, str):
         raise ValueError("invalid component value")  # noqa: TRY004
     match = re.fullmatch(
-        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(meg|[TGMkKmunpfµμ])?\s*(Ω|ohm|F|H)?",
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(meg|[TGMkKmunpfµμ])?\s*(Ω|ohm|F|H)?((?:\s+\S+)*)",
         value.strip(),
     )
     if not match:
         raise ValueError("invalid component value")
-    number, prefix, unit = match.groups()
+    number, prefix, unit, ratings = match.groups()
     if unit and unit not in {"resistor": {"Ω", "ohm"}, "capacitor": {"F"}, "inductor": {"H"}}[kind]:
         raise ValueError("component unit does not match model")
+    seen = set()
+    for rating in ratings.split():
+        parsed = re.fullmatch(r"(±)?((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(%|V|A|W)", rating)
+        if not parsed:
+            raise ValueError("invalid component rating")
+        sign, amount, rating_unit = parsed.groups()
+        rating_value = float(amount)
+        if (rating_unit in seen or (sign and rating_unit != "%") or not math.isfinite(rating_value)
+                or rating_value <= 0 or rating_value > (100 if rating_unit == "%" else 1e100)):
+            raise ValueError("invalid component rating")
+        seen.add(rating_unit)
     multiplier = {"M": 1e6, "K": 1e3, "µ": 1e-6, "μ": 1e-6}.get(prefix)
     if multiplier is None:
         multiplier = _SCALE[prefix.lower()] if prefix else 1
@@ -78,6 +91,9 @@ def _design_value(value, kind):
 
 
 def _builtin(name):
+    if name in DEVICES:
+        data = describe(name)
+        return {**data, "digest": _digest(data)}
     terminals, parameters = _BUILTINS[name]
     effects = ["digital"] if name == "digital" else ["op", "dc", "tran"]
     if name not in {"digital", "regulator", "comparator", "switch"}:
@@ -258,7 +274,7 @@ def import_model(payload: dict) -> dict:
 def inspect(model: str) -> dict:
     if not isinstance(model, str):
         raise ValueError("invalid model")  # noqa: TRY004
-    if model in _BUILTINS:
+    if model in _BUILTINS or model in DEVICES:
         return _builtin(model)
     payload, digest = _load(model)
     return _manifest(payload, digest)
@@ -268,6 +284,10 @@ def search(query: str) -> list[dict]:
     if not isinstance(query, str) or len(query) > 256:
         raise ValueError("invalid query")
     result = [_builtin(name) for name in _BUILTINS if query.lower() in name]
+    for name in DEVICES:
+        item = _builtin(name)
+        if any(query.lower() in item[key].lower() for key in ("id", "mpn", "manufacturer", "footprint")):
+            result.append(item)
     if os.environ.get("TRACE_MODEL_DIR"):
         for path in sorted(_registry().glob("*.json")):
             if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
@@ -287,7 +307,7 @@ def resolve(component: dict, binding: dict) -> dict:
     name = binding.get("model")
     if not isinstance(name, str):
         raise ValueError("model is required")  # noqa: TRY004
-    if name in _BUILTINS:
+    if name in _BUILTINS or name in DEVICES:
         manifest = _builtin(name)
     else:
         payload, digest = _load(name)
@@ -310,9 +330,16 @@ def resolve(component: dict, binding: dict) -> dict:
             raise ValueError("unsupported digital terminal")
         manifest["terminals"] = list(mapping)
     elif name == "port":
-        manifest["terminals"] = list(mapping)
+        manifest["terminals"] = sorted(mapping)
     elif set(mapping) != set(manifest["terminals"]):
         raise ValueError("pin mapping must cover model terminals exactly")
+    if name in DEVICES:
+        if component.get("mpn") != manifest["mpn"]:
+            raise ValueError("device MPN does not match model")
+        if component.get("footprint") != manifest["footprint"]:
+            raise ValueError("device footprint does not match model")
+        if mapping != manifest["pin_map"]:
+            raise ValueError("pin mapping does not match device package")
     parameters = binding.get("parameters", {})
     if not isinstance(parameters, dict) or not set(parameters).issubset(manifest["parameters"]):
         raise ValueError("unsupported model parameters")
@@ -333,4 +360,6 @@ def resolve(component: dict, binding: dict) -> dict:
         raise ValueError("pmos threshold must be negative")
     if name == "nmos" and manifest["parameters"]["vto"] <= 0:
         raise ValueError("nmos threshold must be positive")
+    if name in DEVICES:
+        DEVICES[name].validate(manifest["parameters"])
     return manifest

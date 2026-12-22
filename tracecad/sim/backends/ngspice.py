@@ -309,7 +309,7 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
             values = [float(value) for value in values]
         if not all(math.isfinite(value) for value in values):
             raise ValueError("Non-finite simulation output")
-        unit = {"voltage": "V", "current": "A", "phase": "deg", "power": "W", "logic": ""}.get(kind, "")
+        unit = {"voltage": "V", "current": "A", "device_current": "A", "phase": "deg", "power": "W", "logic": ""}.get(kind, "")
         traces.append({"name": probe["id"], "unit": unit, "values": values})
     axis = {"op": "V", "dc": "V", "tran": "s", "ac": "Hz"}[analysis]
     if analysis == "dc":

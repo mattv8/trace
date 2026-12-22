@@ -67,7 +67,8 @@ def inspect_design(design: dict) -> dict:
         terminals += count
         if not model["verified"]:
             unverified.append(ref)
-        fidelity = "behavioral" if model["kind"] in {"port", "digital", "regulator", "opamp", "comparator"} else "spice"
+        behavioral = model["kind"] in models.DEVICES or model["kind"] in {"port", "digital", "regulator", "opamp", "comparator"}
+        fidelity = "behavioral" if behavioral else "spice"
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
                       **{key: model[key] for key in ("digest", "source", "verified", "private", "effects", "limitations")}})
     for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):

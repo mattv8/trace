@@ -125,9 +125,10 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
         return node
 
     overrides = corner.get("sources", {})
+    resistances = corner.get("source_resistance_ohm", {})
     sources = bench.get("sources", [])
     ids = [source["id"] for source in sources]
-    if len(set(ids)) != len(ids) or not set(overrides) <= set(ids):
+    if len(set(ids)) != len(ids) or not (set(overrides) | set(resistances)) <= set(ids):
         raise ValueError("invalid source identifiers")
     for source in sources:
         positive, negative = _terminals(source, nodes)
@@ -136,7 +137,7 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
         counts[prefix] += 1
         name = f"{prefix}{counts[prefix]}"
         names[source["id"]] = name
-        resistance = source.get("resistance_ohm")
+        resistance = resistances.get(source["id"], source.get("resistance_ohm"))
         if resistance is not None and prefix == "i":
             raise ValueError("series resistance on current source is unsupported")
         expression = _source_expression(source, overrides.get(source["id"], source["value"]))
