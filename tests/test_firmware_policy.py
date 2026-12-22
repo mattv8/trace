@@ -1,0 +1,293 @@
+import pytest
+
+from tracecad.cli import example
+from tracecad.firmware.inventory import inventory
+from tracecad.firmware.ledger import Ledger
+from tracecad.firmware.qualification import (
+    circuit_digest,
+    digest,
+    evaluate,
+    record_exception,
+)
+from tracecad.store import Store
+
+REV = "a" * 32
+IMAGE = "b" * 64
+DESIGN = {"name": "board", "components": [
+    {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+]}
+SCENARIO = {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]}
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    return Ledger(tmp_path / "lab")
+
+
+def setup(ledger):
+    ledger.assign(REV, "U1", "esp32-mini-1-n4", IMAGE)
+    ledger.save_scenario(REV, "U1", SCENARIO)
+
+
+def run(ledger, status, scenario=SCENARIO, kind="qualification"):
+    ledger.save_scenario(REV, "U1", scenario)
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", scenario["id"], kind, "local")
+    assert ledger.claim("local")["id"] == item["id"]
+    ledger.finish(item["id"], status, [{"status": status}], "engine")
+
+
+def result(ledger):
+    return evaluate(DESIGN, REV, ledger.snapshot(REV))
+
+
+def test_missing_coverage_requires_scoped_exception(ledger):
+    setup(ledger)
+    before = result(ledger)
+    assert before["status"] == "blocked"
+    assert before["rows"][0]["status"] == "missing"
+    assert before["rows"][0]["can_except"]
+    after = record_exception(ledger, DESIGN, REV, "U1", "functional", "hardware",
+                             "bench verified", "owner", before["fingerprint"])
+    assert after["status"] == "exception"
+    assert after["rows"][0]["exception"]["actor"] == "owner"
+
+
+def test_failure_survives_changed_scenario_and_error(ledger):
+    setup(ledger)
+    run(ledger, "fail")
+    changed = {**SCENARIO, "end_ns": 200}
+    run(ledger, "error", changed)
+    outcome = result(ledger)
+    assert outcome["status"] == "blocked"
+    assert any(row["status"] == "fail" for row in outcome["rows"])
+    with pytest.raises(ValueError):
+        record_exception(ledger, DESIGN, REV, "U1", "functional", "risk",
+                         "accepted", "owner", outcome["fingerprint"])
+
+
+def test_only_identical_pass_clears_failure(ledger):
+    setup(ledger)
+    run(ledger, "fail")
+    run(ledger, "pass", {**SCENARIO, "end_ns": 200})
+    assert result(ledger)["status"] == "blocked"
+    run(ledger, "pass")
+    assert result(ledger)["status"] == "pass"
+
+
+@pytest.mark.parametrize("status", ["fail", "error", "queued"])
+def test_failed_errored_or_pending_runs_cannot_be_excepted(ledger, status):
+    setup(ledger)
+    if status == "queued":
+        ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    else:
+        run(ledger, status)
+    before = result(ledger)
+    assert not before["rows"][0]["can_except"]
+    with pytest.raises(ValueError):
+        record_exception(ledger, DESIGN, REV, "U1", "functional", "risk",
+                         "accepted", "owner", before["fingerprint"])
+
+
+def test_stale_and_invalid_exceptions_are_rejected(ledger):
+    setup(ledger)
+    before = result(ledger)
+    for kind, reason, actor, expected in [
+        ("risk", "reason", "owner", "0" * 64),
+        ("other", "reason", "owner", before["fingerprint"]),
+        ("risk", " ", "owner", before["fingerprint"]),
+        ("risk", "reason", "", before["fingerprint"]),
+    ]:
+        with pytest.raises(ValueError):
+            record_exception(ledger, DESIGN, REV, "U1", "functional", kind, reason, actor, expected)
+    assert not ledger.snapshot(REV)["exceptions"]
+
+
+def test_experiments_cannot_qualify(ledger):
+    setup(ledger)
+    run(ledger, "pass", kind="experiment")
+    assert result(ledger)["status"] == "blocked"
+
+
+def test_no_mcu_is_not_applicable(ledger):
+    assert evaluate({"components": []}, REV, ledger.snapshot(REV))["status"] == "not-applicable"
+
+
+def test_missing_image_and_inventory_issues_cannot_be_excepted(ledger):
+    assert not result(ledger)["rows"][0]["can_except"]
+    ledger.assign(REV, "U1", "unsupported", IMAGE)
+    assert not result(ledger)["rows"][0]["can_except"]
+    unknown = {"components": [{"ref": "U2", "mpn": "unreviewed"}]}
+    ledger.assign(REV, "U2", "unsupported", IMAGE)
+    assert not evaluate(unknown, REV, ledger.snapshot(REV))["rows"][0]["can_except"]
+
+
+def test_unknown_exception_is_invalidated_by_new_failure(ledger):
+    setup(ledger)
+    run(ledger, "unknown")
+    before = result(ledger)
+    assert before["rows"][0]["can_except"]
+    record_exception(ledger, DESIGN, REV, "U1", "functional", "risk",
+                     "documented risk", "owner", before["fingerprint"])
+    run(ledger, "fail")
+    assert result(ledger)["rows"][0]["status"] == "fail"
+
+
+def test_failure_cleared_only_by_passing_retest_of_corrected_firmware(ledger):
+    setup(ledger)
+    run(ledger, "fail")
+    ledger.assign(REV, "U1", "esp32-mini-1-n4", "c" * 64)
+    assert result(ledger)["status"] == "blocked"
+    run(ledger, "pass")
+    outcome = result(ledger)
+    assert outcome["status"] == "pass"
+
+
+def test_empty_passing_checks_cannot_clear_failure(ledger):
+    setup(ledger)
+    run(ledger, "fail")
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(item["id"], "pass", [], "engine")
+    assert result(ledger)["rows"][0]["status"] == "fail"
+
+
+def test_generic_passing_test_does_not_cover_garage_suite(ledger):
+    garage = {**DESIGN, "name": "garage-controller"}
+    ledger.assign(REV, "U1", "esp32-mini-1-n4", IMAGE)
+    scenario = {**SCENARIO, "id": "pulses"}
+    ledger.save_scenario(REV, "U1", scenario)
+    item = ledger.enqueue(REV, digest(garage), "U1", "pulses", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine")
+    outcome = evaluate(garage, REV, ledger.snapshot(REV))
+    assert outcome["status"] == "blocked"
+    assert next(row for row in outcome["rows"] if row["scenario"] == "pulses")["status"] != "pass"
+
+
+def test_renamed_garage_generic_test_is_not_suite_evidence(ledger):
+    garage = {**DESIGN, "components": DESIGN["components"] + [
+        {"ref": "J1", "pins": dict(enumerate(
+            ["DOOR_A", "DOOR_B", "LIGHT_A", "LIGHT_B", "LOCK_A", "LOCK_B"]))}
+    ]}
+    ledger.assign(REV, "U1", "esp32-mini-1-n4", IMAGE)
+    scenario = {**SCENARIO, "id": "pulses"}
+    ledger.save_scenario(REV, "U1", scenario)
+    item = ledger.enqueue(REV, digest(garage), "U1", "pulses", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine")
+    outcome = evaluate(garage, REV, ledger.snapshot(REV))
+    assert next(row for row in outcome["rows"] if row["scenario"] == "pulses")["status"] != "pass"
+
+
+def test_pending_older_run_prevents_exception_after_later_run_finishes(ledger):
+    setup(ledger)
+    ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "hosted")
+    run(ledger, "unknown")
+    outcome = result(ledger)
+    assert not outcome["rows"][0]["can_except"]
+    with pytest.raises(ValueError):
+        record_exception(ledger, DESIGN, REV, "U1", "functional", "risk",
+                         "reason", "owner", outcome["fingerprint"])
+
+
+def test_earlier_queued_attempt_started_after_failure_is_a_retest(ledger):
+    setup(ledger)
+    retest = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "hosted")
+    failed = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(failed["id"], "fail", [{"status": "fail"}], "engine")
+    ledger.claim("hosted")
+    ledger.finish(retest["id"], "pass", [{"status": "pass"}], "engine")
+    assert result(ledger)["status"] == "pass"
+
+
+def test_exception_receipt_records_image_and_timestamp(ledger):
+    setup(ledger)
+    before = result(ledger)
+    after = record_exception(ledger, DESIGN, REV, "U1", "functional", "risk",
+                             "reason", "owner", before["fingerprint"])
+    receipt = after["rows"][0]["exception"]
+    assert receipt["image"] == IMAGE
+    assert receipt["actor"] == "owner"
+    assert receipt["reason"] == "reason"
+    assert receipt["timestamp"]
+
+
+def test_restored_identical_store_design_retains_failure(tmp_path):
+    store = Store(tmp_path / "store")
+    created = store.save(example("garage-controller"), None)
+    original = created["revision"]
+    design = created["design"]
+    mcu = next(item for item in inventory(design) if item["target"] == "esp32-mini-1-n4")
+    ledger = Ledger(tmp_path / "ledger")
+    ledger.assign(original, mcu["ref"], mcu["target"], IMAGE)
+    scenario = {**SCENARIO, "id": "pulses"}
+    ledger.save_scenario(original, mcu["ref"], scenario)
+    item = ledger.enqueue(original, digest(design), mcu["ref"], "pulses", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(item["id"], "fail", [{"status": "fail"}], "engine")
+    restored = store.restore("garage-controller", original, original)
+    revision = restored["revision"]
+    assert restored["design"] == design
+    ledger.assign(revision, mcu["ref"], mcu["target"], IMAGE)
+    outcome = evaluate(design, revision, ledger.snapshot(revision))
+    assert any(row["status"] == "fail" for row in outcome["rows"])
+    with pytest.raises(ValueError):
+        record_exception(ledger, design, revision, mcu["ref"], "pulses", "risk",
+                         "reason", "owner", outcome["fingerprint"])
+
+
+def test_requirement_only_edit_preserves_failures(ledger):
+    first = {"name": "board", "components": [{
+        **DESIGN["components"][0],
+        "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "required": ["functional"]},
+    }]}
+    edited = {"name": "board", "components": [{
+        **first["components"][0],
+        "mcu": {**first["components"][0]["mcu"], "required": ["new"]},
+    }]}
+    assert circuit_digest(first) == circuit_digest(edited)
+    changed = {"name": "board", "components": [{**first["components"][0], "pins": {"11": "other"}}]}
+    assert circuit_digest(first) != circuit_digest(changed)
+    ledger.assign(REV, "U1", "esp32-mini-1-n4", IMAGE)
+    ledger.save_scenario(REV, "U1", SCENARIO)
+    item = ledger.enqueue(REV, digest(first), "U1", "functional", "qualification", "local",
+                          circuit_sha256=circuit_digest(first))
+    ledger.claim("local")
+    ledger.finish(item["id"], "fail", [{"status": "fail"}], "engine")
+    revision = "d" * 32
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", IMAGE)
+    assert any(row["status"] == "fail" for row in evaluate(edited, revision, ledger.snapshot(revision))["rows"])
+
+
+def test_corrected_pass_does_not_erase_old_image_failure(ledger):
+    setup(ledger)
+    run(ledger, "fail")
+    ledger.assign(REV, "U1", "esp32-mini-1-n4", "c" * 64)
+    run(ledger, "pass")
+    assert result(ledger)["status"] == "pass"
+    ledger.assign(REV, "U1", "esp32-mini-1-n4", IMAGE)
+    assert result(ledger)["status"] == "blocked"
+    assert result(ledger)["rows"][0]["status"] == "fail"
+    revision = "d" * 32
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", IMAGE)
+    assert any(row["status"] == "fail" for row in evaluate(DESIGN, revision, ledger.snapshot(revision))["rows"])
+
+
+def test_pending_retest_blocks_old_pass(ledger):
+    setup(ledger)
+    run(ledger, "pass")
+    ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    outcome = result(ledger)
+    assert outcome["status"] == "blocked"
+    assert not outcome["rows"][0]["can_except"]
+
+
+def test_passing_row_includes_exact_run_provenance(ledger):
+    setup(ledger)
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "hosted")
+    ledger.claim("hosted")
+    ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine-tag")
+    row = result(ledger)["rows"][0]
+    assert (row["run_id"], row["engine"], row["origin"], row["scenario_digest"]) == (
+        item["id"], "engine-tag", "hosted", item["digest"])

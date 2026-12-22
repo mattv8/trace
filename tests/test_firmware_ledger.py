@@ -1,0 +1,235 @@
+import hashlib
+import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import pytest
+
+from tracecad.firmware.ledger import Ledger
+
+REVISION = "a" * 32
+DESIGN = "b" * 64
+IMAGE = "c" * 64
+
+
+def prepared(tmp_path):
+    ledger = Ledger(tmp_path)
+    ledger.assign(REVISION, "U1", "esp32-mini-1-n4", IMAGE)
+    scenario = {"id": "é", "end_ns": 10}
+    digest = ledger.save_scenario(REVISION, "U1", scenario)
+    assert digest == hashlib.sha256(
+        json.dumps(scenario, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return ledger
+
+
+def test_run_captures_immutable_inputs_and_complete_history(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "hosted")
+    ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 20})
+    ledger.assign(REVISION, "U1", "tinypico", "d" * 64)
+    assert ledger.get(run["id"])["scenario"]["end_ns"] == 10
+    assert ledger.get(run["id"])["image"] == IMAGE
+    assert ledger.claim("hosted")["id"] == run["id"]
+    ledger.append(run["id"], [{"at_ns": 0}, {"at_ns": 1}])
+    assert ledger.trace(run["id"], limit=1) == {
+        "events": [{"at_ns": 0}], "next": 1, "more": True
+    }
+    ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+    with pytest.raises(ValueError):
+        ledger.finish(run["id"], "fail", [], "engine")
+    assert ledger.snapshot(REVISION)["runs"][0]["status"] == "pass"
+
+
+def test_claim_is_atomic_and_experiments_are_separate(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        claims = list(pool.map(lambda _: Ledger(tmp_path).claim("local"), range(8)))
+    assert [claim["id"] for claim in claims if claim] == [run["id"]]
+    ledger.inject(run["id"], 2, 1)
+    assert ledger.commands(run["id"]) == [{"gpio": 2, "level": 1}]
+    assert ledger.commands(run["id"]) == []
+    assert ledger.snapshot(REVISION)["runs"] == []
+
+
+def test_exceptions_and_invalid_states(tmp_path):
+    ledger = prepared(tmp_path)
+    ledger.exception({"revision": REVISION, "ref": "U1"})
+    assert ledger.snapshot(REVISION)["exceptions"] == [{"revision": REVISION, "ref": "U1"}]
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "hosted")
+    with pytest.raises(ValueError):
+        ledger.inject(run["id"], 2, 1)
+    with pytest.raises(ValueError):
+        ledger.finish(run["id"], "pass", [], "engine")
+
+
+def test_experiment_pins_source_configuration(tmp_path):
+    ledger = prepared(tmp_path)
+    assert ledger.root == tmp_path
+    source = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "hosted")
+    ledger.assign(REVISION, "U1", source["target"], "d" * 64)
+    ledger.save_scenario(REVISION, "U1", {"id": "é", "end_ns": 20})
+    experiment = ledger.enqueue(
+        REVISION, DESIGN, "U1", "é", "experiment", "local", source_run=source["id"]
+    )
+    assert (experiment["image"], experiment["scenario"], experiment["digest"]) == (
+        source["image"], source["scenario"], source["digest"]
+    )
+    ledger.assign("f" * 32, "U1", source["target"], IMAGE)
+    ledger.assign(REVISION, "U2", source["target"], IMAGE)
+    for revision, design, ref, scenario, kind in [
+        (REVISION, DESIGN, "U1", "é", "qualification"),
+        ("f" * 32, DESIGN, "U1", "é", "experiment"),
+        (REVISION, "e" * 64, "U1", "é", "experiment"),
+        (REVISION, DESIGN, "U2", "é", "experiment"),
+        (REVISION, DESIGN, "U1", "other", "experiment"),
+    ]:
+        with pytest.raises((ValueError, KeyError)):
+            ledger.enqueue(revision, design, ref, scenario, kind, "local", source_run=source["id"])
+    ledger.assign(REVISION, "U1", "tinypico", "d" * 64)
+    with pytest.raises(ValueError):
+        ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local", source_run=source["id"])
+    with pytest.raises(KeyError):
+        ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local", source_run="missing")
+
+
+def test_pending_capacity_is_atomic_and_released_on_finish(tmp_path):
+    ledger = prepared(tmp_path)
+
+    def enqueue(_):
+        try:
+            return Ledger(tmp_path).enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+        except ValueError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(enqueue, range(12)))
+    assert sum(result is not None for result in results) == 8
+    run = ledger.claim("local")
+    with pytest.raises(ValueError):
+        ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    ledger.finish(run["id"], "unknown", [], "engine")
+    assert ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+
+
+def test_scenario_and_exception_capacities(tmp_path):
+    ledger = prepared(tmp_path)
+    for number in range(63):
+        ledger.save_scenario(REVISION, "U1", {"id": str(number)})
+    ledger.save_scenario(REVISION, "U1", {"id": "0", "updated": True})
+    with pytest.raises(ValueError):
+        ledger.save_scenario(REVISION, "U1", {"id": "overflow"})
+    ledger.save_scenario(REVISION, "U2", {"id": "separate"})
+    for number in range(1024):
+        ledger.exception({"revision": REVISION, "number": number})
+    with pytest.raises(ValueError):
+        ledger.exception({"revision": REVISION})
+    ledger.exception({"revision": "f" * 32})
+    assert len(ledger.snapshot(REVISION)["exceptions"]) == 1024
+
+
+def test_stale_claim_is_preserved_as_error_and_late_finish_rejected(tmp_path, monkeypatch):
+    ledger = prepared(tmp_path)
+    monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 1000)
+    old = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    ledger.claim("local")
+    new = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 1899)
+    assert ledger.claim("hosted") is None
+    assert ledger.get(old["id"])["status"] == "running"
+    monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 1901)
+    assert ledger.claim("local")["id"] == new["id"]
+    assert ledger.get(old["id"])["status"] == "error"
+    with pytest.raises(ValueError):
+        ledger.finish(old["id"], "pass", [], "old engine")
+    assert len(ledger.snapshot(REVISION)["runs"]) == 2
+
+
+def test_qualifying_attempts_for_same_test_do_not_run_concurrently(tmp_path):
+    ledger = prepared(tmp_path)
+    first = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    second = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "hosted")
+    assert ledger.claim("local")["id"] == first["id"]
+    assert ledger.claim("hosted") is None
+    ledger.finish(first["id"], "fail", [{"status": "fail"}], "engine")
+    assert ledger.claim("hosted")["id"] == second["id"]
+
+
+def test_exception_decision_holds_write_lock_through_insertion(tmp_path):
+    ledger = prepared(tmp_path)
+    entered, release, attempted, written = (Event() for _ in range(4))
+
+    def decide(snapshot):
+        assert snapshot["assignments"]["U1"]["image"] == IMAGE
+        entered.set()
+        assert release.wait(5)
+        return {"revision": REVISION, "image": IMAGE}
+
+    def assign():
+        attempted.set()
+        ledger.assign(REVISION, "U1", "esp32-mini-1-n4", "d" * 64)
+        written.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        decision = pool.submit(ledger.decide_exception, REVISION, decide)
+        assert entered.wait(5)
+        mutation = pool.submit(assign)
+        assert attempted.wait(5)
+        assert not written.wait(0.1)
+        release.set()
+        assert decision.result(timeout=5)["exceptions"][0]["image"] == IMAGE
+        mutation.result(timeout=5)
+    assert ledger.snapshot(REVISION)["assignments"]["U1"]["image"] == "d" * 64
+
+
+@pytest.mark.parametrize("dispatched", [False, True])
+def test_unobserved_accepted_command_fails_experiment(tmp_path, dispatched):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    ledger.inject(run["id"], 2, 1)
+    if dispatched:
+        assert ledger.commands(run["id"]) == [{"gpio": 2, "level": 1}]
+        assert ledger.commands(run["id"]) == []
+    ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+    assert ledger.get(run["id"])["status"] == "error"
+
+
+def test_unmatched_live_observation_permanently_fails_experiment(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    ledger.inject(run["id"], 2, 1)
+    ledger.inject(run["id"], 2, 0)
+    ledger.commands(run["id"])
+    with pytest.raises(ValueError):
+        ledger.acknowledge(run["id"], 2, 0)
+    ledger.acknowledge(run["id"], 2, 1)
+    ledger.acknowledge(run["id"], 2, 0)
+    ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+    assert ledger.get(run["id"])["status"] == "error"
+
+
+def test_ordered_live_observations_acknowledge_commands(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    ledger.inject(run["id"], 2, 1)
+    ledger.inject(run["id"], 2, 0)
+    ledger.commands(run["id"])
+    ledger.acknowledge(run["id"], 2, 1)
+    ledger.acknowledge(run["id"], 2, 0)
+    ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+    assert ledger.get(run["id"])["status"] == "pass"
+
+
+def test_generic_scripted_or_pull_events_do_not_acknowledge_commands(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    ledger.inject(run["id"], 2, 1)
+    ledger.commands(run["id"])
+    ledger.append(run["id"], [{"kind": "input", "gpio": 2, "level": 1, "at_ns": 0}])
+    ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+    assert ledger.get(run["id"])["status"] == "error"
