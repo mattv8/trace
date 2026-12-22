@@ -35,23 +35,12 @@ SCENARIO_TITLES = {
     "A9-gpio-out-sel": "Register corruption: GPIO output selection",
     "A9-idle-level": "Register corruption: RMT idle level",
     "A9-end-marker": "Register corruption: RMT end marker",
-    "B1": "UART provisioning",
-    "B2": "Admission guard",
-    "B3": "Home Assistant discovery",
-    "B4": "Commands and rejections",
-    "B5": "Wi-Fi drop and backoff",
-    "B6": "Broker restart",
-    "B7": "No NTP",
-    "B8": "Signed manual OTA",
-    "B9": "GitHub-initiated update (not covered)",
 }
 
 RECORD_LIMIT = 1024 * 1024
 NOT_EVIDENCE_FOR_LIMIT = 64
 TOOLCHAIN_LIMIT = 16
 CONTROLLER_SOURCES_LIMIT = 16
-# The longest scenario id this module's reader accepts: a longer id is `too large`.
-SCENARIO_ID_LIMIT = 16
 TRACE_LIMIT = 8 * 1024 * 1024
 RECORD_VIEW_LIMIT = 2 * 1024 * 1024
 TOTAL_VIEW_LIMIT = 16 * 1024 * 1024
@@ -98,19 +87,21 @@ def _read_record(directory: int, name: str):
 
 
 def check_record_bounds(record: evidence.FirmwareEvidence) -> None:
-    if (len(record.not_evidence_for) > NOT_EVIDENCE_FOR_LIMIT
+    limitations_limit = NOT_EVIDENCE_FOR_LIMIT + (
+        len(record.network_suite.scenarios) if record.network_suite else 0)
+    if (len(record.not_evidence_for) > limitations_limit
             or len(record.subject.toolchain) > TOOLCHAIN_LIMIT
             or len(record.subject.controller_sources_sha256 or {}) > CONTROLLER_SOURCES_LIMIT
-            or len(record.scenarios) > 32
-            or any(len(item.id) > SCENARIO_ID_LIMIT or len(item.checks) > 64
+            or len(record.scenarios) > (evidence.NETWORK_SCENARIOS_LIMIT if record.network_suite else 32)
+            or any(len(item.id) > evidence.SCENARIO_ID_LIMIT or len(item.checks) > evidence.SCENARIO_CHECKS_LIMIT
                    or len(item.closures) > evidence.CLOSURE_ROWS_LIMIT
                    or len(item.observations_sha256 or ()) > 16 for item in record.scenarios)
-            or len(record.interventions) > 64
-            or any(len(item.id) > 64 for item in record.interventions)
+            or len(record.interventions) > evidence.INTERVENTIONS_LIMIT
+            or any(len(item.id) > evidence.INTERVENTION_ID_LIMIT for item in record.interventions)
             or len(record.models) > 16
             or any(len(item.rules) > 64 for item in record.models)):
         raise ValueError("too large")
-    if len(evidence.merged_exclusions(record.not_evidence_for)) > NOT_EVIDENCE_FOR_LIMIT:
+    if len(evidence.merged_exclusions(record.not_evidence_for)) > limitations_limit:
         raise ValueError("too large")
 
 
@@ -142,12 +133,14 @@ def _record_view(record, sha: str, traces: Path) -> dict:
     scenarios = []
     faults = []
     fault_size = 2
+    suite_titles = {item.id: item.title for item in record.network_suite.scenarios} if record.network_suite else {}
     for item in data["scenarios"]:
         scenarios.append({
             **{key: item[key] for key in ("id", "passed", "checks", "runs", "reproducibility", "pin_trace_sha256")},
             # Absent from the serialized record of a method other than emulated-system; the view always states it.
             "observations_sha256": item.get("observations_sha256"),
-            "title": SCENARIO_TITLES.get(item["id"], item["id"]),
+            "title": suite_titles.get(item["id"], item["id"]) if record.network_suite
+                     else SCENARIO_TITLES.get(item["id"], item["id"]),
             "pin_trace_available": _available(traces, item["pin_trace_sha256"]),
         })
         for closure in item["closures"]:
@@ -161,15 +154,19 @@ def _record_view(record, sha: str, traces: Path) -> dict:
     ids = {item["id"] for item in data["scenarios"]}
     for gate_id in evidence.GATES:
         gate = evidence.GATES[gate_id]
-        if gate_id.startswith("firmware-") and ids.intersection(gate.scenarios):
+        selected = (gate_id == "firmware-network" if record.network_suite
+                    else gate_id != "firmware-network" and bool(ids.intersection(gate.scenarios)))
+        if gate_id.startswith("firmware-") and selected:
             result = evidence.evaluate(gate_id, record)
             # The smallest run count among the record's scenarios the gate requires: named only when the gate passed.
-            required_runs = [item["runs"] for item in data["scenarios"] if item["id"] in gate.scenarios]
+            required_ids = ({item.id for item in record.network_suite.scenarios}
+                            if gate_id == "firmware-network" and record.network_suite else set(gate.scenarios))
+            required_runs = [item["runs"] for item in data["scenarios"] if item["id"] in required_ids]
             gates.append({"gate": gate_id, "claim": gate.claim, "passed": result.passed,
                           "blockers": result.blockers, "steered": result.steered,
                           "reproducibility": gate.reproducibility,
                           "runs": min(required_runs) if result.passed and required_runs else None})
-    return {
+    result = {
         "sha256": sha, "method": data["method"],
         "subject": {key: data["subject"][key] for key in (
             "kind", "target", "firmware_sha256", "source_commit", "source_commit_verified",
@@ -180,6 +177,9 @@ def _record_view(record, sha: str, traces: Path) -> dict:
         "created_at": data["created_at"],
         "gates": gates, "faults": faults,
     }
+    if record.network_suite:
+        result["network_suite"] = data["network_suite"]
+    return result
 
 
 def _project_snapshot(data: bytes, sha: str, traces: Path) -> tuple[dict, int]:
@@ -254,8 +254,13 @@ def stored_records(store: Store, name: str) -> list[evidence.FirmwareEvidence]:
 def firmware_view(store: Store, name: str, revision: str | None = None) -> dict | None:
     project = store.inspect(name, revision)
     design = project["design"]
-    if lab._profile(design)[0] != "garage":
-        return None
+    is_garage = lab._profile(design)[0] == "garage"
+    candidates, unreadable = _scan_records(store, name)
+    if not is_garage:
+        candidates = [item for item in candidates
+                      if evidence.parse(item[2].decode("utf-8")).method == "emulated-system"]
+        if not candidates and not unreadable:
+            return None
     physical = []
     seen_physical = set()
     items = design.get("evidence", [])
@@ -279,7 +284,6 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
     view = {"revision": project["revision"], "current_firmware": None,
             "record_command": f'tracecad esp32 accept --project {project["name"]}',
             "physical_items": physical, "records": [], "unreadable": []}
-    candidates, unreadable = _scan_records(store, name)
     view["unreadable"].extend(unreadable)
     candidates.sort(key=lambda item: item[1])
     candidates.sort(key=lambda item: item[0], reverse=True)

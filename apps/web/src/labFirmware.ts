@@ -4,7 +4,7 @@ import type { LabCheck } from './lab'
 
 export type EvidenceMethod = 'calculation' | 'mock' | 'emulated-peripheral' | 'emulated-system'
 export type InterventionKind = 'environment' | 'guest-state' | 'guest-image'
-export type FirmwareGateId = 'firmware-pulses' | 'firmware-faults' | 'firmware-network' | 'firmware-ota'
+export type FirmwareGateId = 'firmware-pulses' | 'firmware-faults' | 'firmware-network'
 export type EvidenceReproducibility = 'shape' | 'outcome'
 export type PinDrive = 'high' | 'low' | 'hiz' | 'unknown'
 export type PinPull = 'none' | 'up' | 'down' | 'unknown'
@@ -71,6 +71,7 @@ export const TARGET_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/
 export type FirmwareEvidenceRecordView = {
   sha256: string
   method: EvidenceMethod
+  network_suite?: { id: string; title: string; sha256: string; driver_sha256: string; scenarios: { id: string; title: string; checks: string[] }[] }
   subject: {
     kind: EvidenceSubjectKind
     target: EvidenceTarget
@@ -138,7 +139,6 @@ export const GATE_NAMES: Record<FirmwareGateId, string> = {
   'firmware-pulses': 'Output pulses',
   'firmware-faults': 'Fault runs',
   'firmware-network': 'Network behavior',
-  'firmware-ota': 'Manual OTA',
 }
 
 export const METHOD_COPY: Record<EvidenceMethod, { heading: string; sentence: string }> = {

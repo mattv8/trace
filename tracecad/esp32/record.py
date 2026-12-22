@@ -107,6 +107,8 @@ class BuildRecord(NamedTuple):
     firmware_image_sha256: str | None = None
     outputs: dict[str, str] | None = None
     validated_sources: dict[str, str] | None = None
+    # The toolchain the build record states, as name and version pairs; None when the record states none.
+    toolchain: dict[str, str] | None = None
 
 
 def build_record_intervention(record: BuildRecord) -> evidence.Intervention:
@@ -204,6 +206,10 @@ def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | N
         raise ValueError("build record names a malformed target")
     if test_key is not None and not (type(test_key) is str and re.fullmatch(r"[0-9a-f]{64}", test_key)):
         raise ValueError("build record names a malformed test key identification")
+    toolchain = data.get("toolchain")
+    if toolchain is not None and not (type(toolchain) is dict and all(
+            type(name) is str and type(value) is str for name, value in toolchain.items())):
+        raise ValueError("build record names a malformed toolchain")
     for name in BUILD_OUTPUTS:
         if outputs[name]["sha256"] != _hash_file(
                 build / name, limit=ELF_LIMIT if name == "firmware.elf" else FLASH_PART_LIMIT):
@@ -213,7 +219,7 @@ def read_build_record(build: Path, source_commit: str | None) -> BuildRecord | N
                        verified=claim, kind=kind, controller_sources=controllers, firmware_version=version,
                        fixture_commit=fixture_commit, profile=profile, manifest_target=target,
                        test_key_public_sha256=test_key, firmware_image_sha256=outputs["firmware.bin"]["sha256"],
-                       outputs={name: outputs[name]["sha256"] for name in BUILD_OUTPUTS})
+                       outputs={name: outputs[name]["sha256"] for name in BUILD_OUTPUTS}, toolchain=toolchain)
 
 
 def check_fixture_sources(record: BuildRecord, sources: Path) -> BuildRecord:
@@ -396,7 +402,7 @@ def assemble(
     *, method: Method, subject: evidence.Subject, emulator: evidence.Emulator,
     models: Sequence[evidence.Model], scenarios: Sequence[evidence.Scenario],
     interventions: Sequence[evidence.Intervention], limitations: Sequence[str] = (), created_at: str,
-    tierb_contract: str | None = None,
+    network_suite: evidence.NetworkSuite | None = None,
 ) -> evidence.FirmwareEvidence:
     try:
         timestamp = datetime.fromisoformat(created_at)
@@ -417,8 +423,8 @@ def assemble(
             "interventions": [item.model_dump(mode="json", warnings="error") for item in interventions],
             "not_evidence_for": exclusions, "created_at": created_at,
         }
-        if tierb_contract is not None:
-            data["tierb_contract"] = tierb_contract
+        if network_suite is not None:
+            data["network_suite"] = network_suite.model_dump(mode="json", warnings="error")
         return evidence.FirmwareEvidence.model_validate(data)
     except (ValueError, TypeError):
         pass
@@ -535,11 +541,8 @@ def write_blob(content: bytes, *, directory: Path) -> str:
     return digest
 
 
-def write(
-    record: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace], *,
-    evidence_dir: Path, pin_trace_dir: Path,
-) -> str:
-    record_hash, record_bytes, parsed = _serialize(record, evidence.parse, evidence.digest,
+def validate(item: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace]) -> None:
+    _, _, parsed = _serialize(item, evidence.parse, evidence.digest,
                                                    lab_evidence.RECORD_LIMIT)
     trace_files = [_serialize(trace, pintrace.parse, pintrace.digest, lab_evidence.TRACE_LIMIT) for trace in traces]
     try:
@@ -555,6 +558,15 @@ def write(
     referenced = {scenario.pin_trace_sha256 for scenario in parsed.scenarios if scenario.pin_trace_sha256 is not None}
     if referenced != {name for name, _, _ in trace_files}:
         raise ValueError("trace references do not match supplied traces")
+
+
+def write(
+    record: evidence.FirmwareEvidence, traces: Sequence[pintrace.PinTrace], *,
+    evidence_dir: Path, pin_trace_dir: Path,
+) -> str:
+    validate(record, traces)
+    record_hash, record_bytes, _ = _serialize(record, evidence.parse, evidence.digest, lab_evidence.RECORD_LIMIT)
+    trace_files = [_serialize(trace, pintrace.parse, pintrace.digest, lab_evidence.TRACE_LIMIT) for trace in traces]
     _require_dir_fd()
     with _Store(evidence_dir) as evidence_store, _Store(pin_trace_dir) as trace_store:
         files = [(trace_store, f"{name}.json", content) for name, content, _ in trace_files]

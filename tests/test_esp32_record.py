@@ -67,6 +67,39 @@ def assembled(inputs, trace):
                            created_at="2026-12-21T00:00:00+00:00")
 
 
+def test_assemble_copies_network_suite(assembled):
+    suite = evidence.NetworkSuite.model_validate({
+        "id": "demo-suite", "title": "Demo suite", "sha256": "a" * 64, "driver_sha256": "b" * 64,
+        "scenarios": [{"id": "hello", "title": "Hello", "checks": ["observed"]}],
+    })
+    scenario = evidence.Scenario(id="hello", passed=True, checks=[], runs=1, reproducibility="outcome",
+                                 observations_sha256=["c" * 64], launch_ids=["0" * 12 + "4000" + "8" + "0" * 15])
+    result = record.assemble(method="emulated-system", subject=assembled.subject, emulator=assembled.emulator,
+                             models=[], scenarios=[scenario], interventions=[], created_at=assembled.created_at,
+                             network_suite=suite)
+    assert result.network_suite == suite
+    with pytest.raises(ValueError, match="Invalid evidence"):
+        record.assemble(method="emulated-peripheral", subject=assembled.subject, emulator=assembled.emulator,
+                        models=[], scenarios=assembled.scenarios, interventions=[], created_at=assembled.created_at,
+                        network_suite=suite)
+
+
+def test_validate_checks_without_writing_and_write_uses_it(assembled, trace, tmp_path, monkeypatch):
+    record.validate(assembled, [trace])
+    with pytest.raises(ValueError, match="trace references"):
+        record.validate(assembled, [])
+    calls = []
+    original = record.validate
+
+    def spy(item, traces):
+        calls.append((item, traces))
+        return original(item, traces)
+
+    monkeypatch.setattr(record, "validate", spy)
+    record.write(assembled, [trace], evidence_dir=tmp_path / "evidence", pin_trace_dir=tmp_path / "traces")
+    assert len(calls) == 1
+
+
 def test_subject_hashes_and_validates(inputs, tmp_path):
     result = make_subject(inputs)
     for name in ("firmware", "elf", "bootloader", "partitions"):
@@ -283,19 +316,21 @@ def test_reader_limits_refused_before_directories(tmp_path, assembled, trace, de
     elif defect == "scenarios":
         item.scenarios = [scenario] * 33
     elif defect == "scenario_id":
-        scenario.id = "x" * 17
+        scenario.id = "x" * 65
     elif defect == "checks":
         scenario.checks = [check] * 65
     elif defect == "closures":
         scenario.closures = [closure] * 257
     elif defect == "interventions":
-        item.interventions = [intervention] * 65
+        item.interventions = [intervention] * 161
     elif defect == "intervention_id":
-        item.interventions = [intervention.model_copy(update={"id": "x" * 65})]
+        item.interventions = [intervention.model_copy(update={"id": "x" * 101})]
     elif defect == "models":
         item.models = [model] * 17
     else:
         item.models = [model.model_copy(update={"rules": [rule] * 65})]
+    with pytest.raises(ValueError):
+        record.validate(item, [trace])
     with pytest.raises(ValueError):
         record.write(item, [trace], evidence_dir=tmp_path / "e", pin_trace_dir=tmp_path / "p")
     assert not (tmp_path / "e").exists() and not (tmp_path / "p").exists()
@@ -303,6 +338,8 @@ def test_reader_limits_refused_before_directories(tmp_path, assembled, trace, de
 
 def test_exclusions_required_before_creating_directories(tmp_path, assembled, trace):
     assembled.not_evidence_for = []
+    with pytest.raises(ValueError):
+        record.validate(assembled, [trace])
     with pytest.raises(ValueError):
         record.write(assembled, [trace], evidence_dir=tmp_path / "e", pin_trace_dir=tmp_path / "p")
     assert not (tmp_path / "e").exists() and not (tmp_path / "p").exists()

@@ -199,7 +199,7 @@ def test_the_titles_name_every_case_and_the_retired_ids_are_gone():
 
 
 def test_every_case_id_is_within_the_readers_scenario_id_bound():
-    assert all(len(case.id) <= lab_evidence.SCENARIO_ID_LIMIT for case in accept_faults.CASES)
+    assert all(len(case.id) <= evidence.SCENARIO_ID_LIMIT for case in accept_faults.CASES)
 
 
 def test_the_run_bound_is_twenty_seconds():

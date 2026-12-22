@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { SUBJECT_KIND_WORDS, TARGET_NAME, type FirmwareEvidenceRecordView } from './labFirmware'
-import { UnexpectedResponse, classifyStimulus, parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
+import { UnexpectedResponse, classifyStimulus, parseFirmwareEvidence, parsePinTrace,
+  NETWORK_SCENARIOS_LIMIT, SCENARIO_ID_LIMIT, SCENARIO_TITLE_LIMIT, SCENARIO_CHECKS_LIMIT,
+  NETWORK_SUITE_CHECKS_LIMIT, INTERVENTIONS_LIMIT, INTERVENTION_ID_LIMIT } from './labFirmwareGuard'
 import { DIGEST_RECORD, DIGEST_TRACE, pinTrace, record, scenario, view } from './labFirmware.fixtures.test-utils'
 
 describe('firmware evidence boundary', () => {
@@ -101,10 +103,15 @@ describe('firmware evidence boundary', () => {
 
 describe('observation digests on a scenario', () => {
   const digest = 'c'.repeat(64)
+  const network_suite = {
+    id: 'sensor-suite', title: 'Sensor suite', sha256: digest, driver_sha256: digest,
+    scenarios: [{ id: 'connect', title: 'Connect sensor', checks: ['connected'] }],
+  }
 
   // A record the version cannot read in full is hidden whole, so the scenario decides whether the record is shown.
   const shown = (item: unknown, method: FirmwareEvidenceRecordView['method'] = 'emulated-system') =>
-    parseFirmwareEvidence(view({ records: [record({ method, scenarios: [item as never] })] }))
+    parseFirmwareEvidence(view({ records: [record({ method, scenarios: [item as never],
+      ...(method === 'emulated-system' ? { network_suite } : {}) })] }))
   const hidden = (item: unknown, method?: FirmwareEvidenceRecordView['method']) => {
     const parsed = shown(item, method)
     return parsed !== null && parsed.records.length === 0 && parsed.unrecognized.length === 1
@@ -129,6 +136,40 @@ describe('observation digests on a scenario', () => {
       expect(parsed?.records).toHaveLength(1)
     }
     expect(hidden(scenario({ observations_sha256: null }))).toBe(true)
+  })
+
+  it('rejects absent or malformed network suites', () => {
+    const badSuites = [
+      undefined, { ...network_suite, id: 'Bad' }, { ...network_suite, id: 'hello\n' }, { ...network_suite, title: '' },
+      { ...network_suite, title: 'x'.repeat(129) }, { ...network_suite, sha256: 'z'.repeat(64) },
+      { ...network_suite, scenarios: [] }, { ...network_suite, scenarios: Array(33).fill(network_suite.scenarios[0]) },
+      { ...network_suite, scenarios: [network_suite.scenarios[0], network_suite.scenarios[0]] },
+      { ...network_suite, scenarios: [{ ...network_suite.scenarios[0], checks: ['same', 'same'] }] },
+      { ...network_suite, scenarios: [{ ...network_suite.scenarios[0], checks: ['runs'] }] },
+      { ...network_suite, scenarios: Array.from({ length: 17 }, (_, index) => ({ ...network_suite.scenarios[0], id: `case-${index}` })) },
+    ]
+    for (const suite of badSuites) {
+      const input = record({ method: 'emulated-system', network_suite: suite as never,
+        scenarios: [scenario({ observations_sha256: [digest] })] })
+      expect(parseFirmwareEvidence(view({ records: [input] }))?.unrecognized).toHaveLength(1)
+    }
+  })
+
+  it('enforces network projection bounds', () => {
+    const validScenario = scenario({ id: 'silent-time-server', observations_sha256: [digest] })
+    expect(shown(validScenario)?.records).toHaveLength(1)
+    expect(hidden({ ...validScenario, id: 'x'.repeat(65) })).toBe(true)
+    expect(hidden({ ...validScenario, checks: Array(65).fill({ name: 'x', status: 'pass', detail: 'ok' }) })).toBe(true)
+    const base = record({ method: 'emulated-system', network_suite, scenarios: [validScenario] })
+    expect(parseFirmwareEvidence(view({ records: [{ ...base, not_evidence_for: Array(65).fill('x') }] }))?.records).toHaveLength(1)
+    const oversized = [
+      { ...base, interventions: Array(161).fill({ id: 'x', kind: 'environment', description: 'x', image_sha256: null, count: null, confirmed_by: null }) },
+      { ...base, interventions: [{ id: 'x'.repeat(101), kind: 'environment', description: 'x', image_sha256: null, count: null, confirmed_by: null }] },
+      { ...base, not_evidence_for: Array(66).fill('x') },
+    ]
+    for (const entry of oversized) {
+      expect(parseFirmwareEvidence(view({ records: [entry as never] }))?.unrecognized).toHaveLength(1)
+    }
   })
 
   it('refuses digests on a record whose method keeps no observation file', () => {
@@ -375,9 +416,16 @@ describe('server copy of the bounds', () => {
     expect(serverNumber('lab_evidence.py', 'NOT_EVIDENCE_FOR_LIMIT')).toBe(64)
     expect(serverNumber('lab_evidence.py', 'TOOLCHAIN_LIMIT')).toBe(16)
     expect(serverNumber('lab_evidence.py', 'CONTROLLER_SOURCES_LIMIT')).toBe(16)
-    for (const name of ['NOT_EVIDENCE_FOR_LIMIT', 'TOOLCHAIN_LIMIT', 'CONTROLLER_SOURCES_LIMIT']) {
+    serverLine('lab_evidence.py', 'limitations bound', /limitations_limit = NOT_EVIDENCE_FOR_LIMIT/)
+    for (const name of ['TOOLCHAIN_LIMIT', 'CONTROLLER_SOURCES_LIMIT']) {
       serverLine('lab_evidence.py', `${name} in check_record_bounds`, new RegExp(`> ${name}\\b`))
     }
+  })
+
+  it('matches the shared record limits in evidence.py', () => {
+    const limits = { NETWORK_SCENARIOS_LIMIT, SCENARIO_ID_LIMIT, SCENARIO_TITLE_LIMIT, SCENARIO_CHECKS_LIMIT,
+      NETWORK_SUITE_CHECKS_LIMIT, INTERVENTIONS_LIMIT, INTERVENTION_ID_LIMIT }
+    for (const [name, value] of Object.entries(limits)) expect(serverNumber('evidence.py', name)).toBe(value)
   })
 
   it('reads the pin trace bounds from tracecad/pintrace.py, and the trace uses each of them', () => {
