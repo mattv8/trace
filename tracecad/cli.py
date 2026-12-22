@@ -5,9 +5,11 @@ import getpass
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 from .jobs import Jobs
+from .logs import RequestIdMiddleware, configure_logging
 from .store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -161,6 +163,8 @@ def main() -> None:
     model = commands.add_parser("model-import", help="Import a local model from an explicit JSON payload file")
     model.add_argument("payload", type=Path)
     args = parser.parse_args()
+    if args.command in {"serve", "worker", "mcp"}:
+        configure_logging(sys.stderr if args.command == "mcp" else None)
     configure_kicad()
     store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
     match args.command:
@@ -247,7 +251,8 @@ def main() -> None:
             from .api import create_app
 
             app = create_app(store, token, identity_db=db) if db else create_app(store, token)
-            uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)
+            # Outside the app's own error handling, so that crashed requests keep their ID.
+            uvicorn.run(RequestIdMiddleware(app), host=args.host, port=args.port, proxy_headers=False, log_config=None)
 
 
 def identity_database(parser: argparse.ArgumentParser) -> str | None:
