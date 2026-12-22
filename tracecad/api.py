@@ -290,6 +290,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         )
 
     routes.install(app, identity_db)
+    from tracecad.firmware.routes import install as install_firmware
+
+    install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
+                     identity_db is not None)
     if identity_db is not None:
         project_identity.install(app)
         accounting.install(app, raw_store)
