@@ -63,19 +63,24 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          TRACE_TOKEN="$(openssl rand -hex 32)"
-          export TRACE_TOKEN
+          export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          export TRACE_IDENTITY_DB="postgresql://postgres:${POSTGRES_PASSWORD}@trace-smoke-db/postgres"
+          docker network create trace-smoke-net
+          docker run -d --name trace-smoke-db --network trace-smoke-net -e POSTGRES_PASSWORD \
+            --health-cmd="pg_isready -U postgres" --health-interval=2s postgres:16
+          timeout 60 bash -c 'until docker exec trace-smoke-db pg_isready -h 127.0.0.1 -U postgres; do sleep 1; done'
+          docker run --rm --network trace-smoke-net -e TRACE_IDENTITY_DB "$IMAGE:$TAG" tracecad accounts migrate
           docker run --rm --network none "$IMAGE:$TAG" sh docker/image/smoke.sh
           docker run -d --name trace-smoke -p 127.0.0.1:18301:8300 \
-            -e TRACE_TOKEN -e TRACE_HOST=localhost \
+            --network trace-smoke-net -e TRACE_IDENTITY_DB -e TRACE_HOST=localhost \
             -e TRACE_PUBLIC_URL=https://localhost -e TRACE_RELEASE="$SHA" "$IMAGE:$TAG"
           for _ in {1..60}; do
             if curl --fail --silent --show-error -H 'Host: localhost' \
               http://127.0.0.1:18301/api/health/ready > "$RUNNER_TEMP/ready.json"; then
               jq -e --arg sha "$SHA" '.status == "ready" and .release == $sha' "$RUNNER_TEMP/ready.json"
               test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost' http://127.0.0.1:18301/api/projects)" = 401
-              curl -fsS -H 'Host: localhost' -H "Authorization: Bearer $TRACE_TOKEN" \
-                http://127.0.0.1:18301/api/projects | jq -e 'type == "array"'
+              curl -fsS -H 'Host: localhost' http://127.0.0.1:18301/api/auth/me \
+                | jq -e '.mode == "accounts" and .user == null'
               curl -fsS -H 'Host: localhost' http://127.0.0.1:18301/ > /dev/null
               exit 0
             fi
@@ -108,5 +113,6 @@ jobs:
       - name: Clean up job resources
         if: always()
         run: |
-          docker rm -f trace-smoke || true
+          docker rm -fv trace-smoke trace-smoke-db || true
+          docker network rm trace-smoke-net || true
           rm -rf "$DOCKER_CONFIG"

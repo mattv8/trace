@@ -36,8 +36,9 @@ revision. `demo` skips existing projects.
 ## Work with a design
 
 Use `tracecad mcp` for a local stdio MCP server, or connect a compatible client
-to `https://your-host/mcp` using Streamable HTTP and an `Authorization: Bearer <token>`
-header from your client's secret store. Use `design_schema` before `project_create`.
+to `https://your-host/mcp` using Streamable HTTP and OAuth or a personal bearer
+token. [Hosted accounts](docs/accounts.md) are invitation-only. New projects
+are private until the owner shares them. Use `design_schema` before `project_create`.
 Edits require the current revision ID as `expected`; on conflict, inspect the
 new head and reapply the intended change. `project_restore` creates a new head
 from an earlier revision, and `project_evidence` records decisions, sources

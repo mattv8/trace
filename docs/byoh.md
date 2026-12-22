@@ -1,8 +1,8 @@
 # Connect an AI harness
 
 External MCP clients connect to Trace in one of two ways. Hosted clients use
-Streamable HTTP at `/mcp`, which needs a workspace token configured on the
-server. Local clients start `tracecad mcp` over `stdio`. When a store has no
+Streamable HTTP at `/mcp` with a personal login. Local clients start
+`tracecad mcp` over `stdio`. When a store has no
 projects, the browser workspace opens **Connect your AI harness** automatically.
 You can reopen it from **Open menu → Connect AI harness…**.
 
@@ -10,11 +10,11 @@ You can reopen it from **Open menu → Connect AI harness…**.
 
 | Transport | Use when | Requirements |
 |---|---|---|
-| Hosted HTTP (`/mcp`) | Docker or a remote server | `TRACE_TOKEN_FILE` or `TRACE_TOKEN` on the server; `TRACE_MCP_TOKEN` in the client environment; shared `trace-data` volume |
+| Hosted HTTP (`/mcp`) | Docker or a remote server | An invited account and either interactive OAuth or a personal token |
 | Local stdio (`tracecad mcp`) | A local source checkout | No token; the `0700` store boundary of your OS user; an identical absolute `TRACE_HOME` in the MCP client, `tracecad worker`, and `tracecad serve` |
 | Hybrid local-to-remote (`remote_push`) | Local `stdio` that also pushes to a hosted Trace | `TRACE_REMOTE_URL` and `TRACE_REMOTE_TOKEN` |
 
-`/mcp` over HTTP always requires a server token, even on localhost.
+`/mcp` over HTTP always requires authentication, even on localhost.
 
 ## Configure your client
 
@@ -23,6 +23,12 @@ address. These files hold placeholders only; the client expands the variable.
 
 ### Hosted HTTP (`/mcp`)
 
+For clients that support OAuth, add just the `/mcp` URL, follow the browser
+sign-in prompt and review the client and destination before approving access.
+The client acts as you, with your current project permissions.
+
+For clients that require a fixed header, create a personal token under
+**Account**. The examples below show this alternative.
 Export `TRACE_MCP_TOKEN` in the environment that launches your client. Never
 commit a token to repository config files.
 
@@ -142,9 +148,8 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
 ## Check the connection and create a first revision
 
 1. Start Trace.
-   - Docker: create `.trace/token` and build `web` as described in
-     [Docker setup](hosting.md), skip `seed` for an empty workspace, and run
-     `docker compose up -d --no-build --wait`.
+   - Docker: follow [Docker setup](hosting.md) to initialize accounts
+     and start the services.
    - Local checkout: in the repository root, export `TRACE_HOME` in each
      terminal, then keep two processes running.
 
@@ -193,7 +198,7 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
 
 | Symptom | Cause and fix |
 |---|---|
-| `401 Unauthorized` on `http://127.0.0.1:8300/mcp`, while the web UI loads without a token | `/mcp` over HTTP always requires a server token. Use local stdio, or set `TRACE_TOKEN_FILE` on the server. |
+| `401 Unauthorized` on `http://127.0.0.1:8300/mcp`, while the web UI loads without a token | Use local stdio, or configure authentication on the loopback server. |
 | `401 Unauthorized` on hosted `/mcp` | `TRACE_MCP_TOKEN` is missing from the client's process environment, or the config uses the wrong interpolation syntax for that client. |
 | `400 {"detail": "Invalid host"}` | The `Host` header does not match `TRACE_HOST`. Check `TRACE_HOST`, and confirm the reverse proxy preserves `Host`. |
 | `403 {"detail": "Cross-origin request denied"}` | `TRACE_PUBLIC_URL` does not match the address you open, or the request sends an unexpected `Origin` header. |
