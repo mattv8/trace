@@ -2,23 +2,31 @@
 
 Run: uv run --with playwright==1.66.0 python tests/browser_accounts.py
 Requires TRACE_TEST_DATABASE_URL and a built apps/web/dist.
+For SMTP recovery, set TRACE_TEST_SMTP=1 and add --with aiosmtpd==1.4.6.
 """
 
 import base64
 import hashlib
 import os
+import queue
+import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 import psycopg
-from playwright.sync_api import Page, expect, sync_playwright
+from playwright.sync_api import Page, Route, expect, sync_playwright
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
@@ -32,7 +40,49 @@ ROOT = Path(__file__).resolve().parents[1]
 ADMIN = "admin@example.test"
 MEMBER = "viewer@example.test"
 PASSWORD = "synthetic smoke password"
+NEW_PASSWORD = "another synthetic smoke password"
 PROJECT = "led-circuit"
+
+
+@contextmanager
+def smtp_relay(home: str) -> Iterator[tuple[dict[str, str], queue.Queue[bytes]]]:
+    from aiosmtpd.controller import Controller
+
+    messages: queue.Queue[bytes] = queue.Queue()
+
+    class Handler:
+        async def handle_DATA(self, server, session, envelope):
+            assert envelope.rcpt_tos == [MEMBER]
+            messages.put(envelope.content)
+            return "250 OK"
+
+    cert = Path(home) / "smtp-cert.pem"
+    key = Path(home) / "smtp-key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-keyout", str(key), "-out", str(cert), "-subj", "/CN=localhost",
+         "-addext", "subjectAltName=IP:127.0.0.1"],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    controller = Controller(
+        Handler(), hostname="127.0.0.1", port=port, tls_context=context, require_starttls=True,
+    )
+    controller.start()
+    try:
+        yield {
+            "TRACE_SMTP_HOST": "127.0.0.1",
+            "TRACE_SMTP_PORT": str(port),
+            "TRACE_SMTP_SECURITY": "starttls",
+            "TRACE_SMTP_FROM": "smoke@example.test",
+            "SSL_CERT_FILE": str(cert),
+        }, messages
+    finally:
+        controller.stop()
 
 
 def menu(page: Page, item: str) -> None:
@@ -40,9 +90,9 @@ def menu(page: Page, item: str) -> None:
     page.locator("#app-menu").get_by_role("button", name=item, exact=True).click()
 
 
-def sign_in(page: Page, email: str) -> None:
+def sign_in(page: Page, email: str, password: str = PASSWORD) -> None:
     page.get_by_label("Email", exact=True).fill(email)
-    page.get_by_label("Password", exact=True).fill(PASSWORD)
+    page.get_by_label("Password", exact=True).fill(password)
     page.locator("#account-form").get_by_role("button", name="Sign in").click()
 
 
@@ -75,6 +125,7 @@ def authorize_client(page: Page, url: str) -> None:
     })
     assert response.ok and response.json()["access_token"]
     page.goto(url)
+    expect(page.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     menu(page, "Account…")
     grant = page.locator("#account-grants").get_by_text("Trace smoke", exact=True)
     expect(grant).to_be_visible()
@@ -83,9 +134,61 @@ def authorize_client(page: Page, url: str) -> None:
     expect(grant).to_have_count(0)
 
 
-def exercise(admin: Page, member: Page, url: str) -> None:
+def redeem_email(member: Page, url: str, html: str, reset_link: str) -> None:
+    browser = member.context.browser
+    assert browser is not None
+    context = browser.new_context(service_workers="block")
+    blocked_requests: list[str] = []
+    navigating = False
+    trace_origin = urlsplit(url)
+
+    def route_request(route: Route) -> None:
+        request = route.request
+        target = urlsplit(request.url)
+        if navigating and (target.scheme, target.netloc) == (trace_origin.scheme, trace_origin.netloc):
+            route.continue_()
+        else:
+            blocked_requests.append("blocked")
+            route.abort()
+
+    context.route("**/*", route_request)
+    try:
+        page = context.new_page()
+        page.set_content(html, wait_until="networkidle")
+        cta = page.get_by_role("link", name="Reset password", exact=True)
+        expect(cta).to_be_visible()
+        assert cta.get_attribute("href") == reset_link
+        fallback = page.locator('[data-email="link-fallback"] a')
+        expect(fallback).to_have_count(1)
+        expect(fallback).to_be_visible()
+        assert fallback.get_attribute("href") == reset_link
+        assert fallback.inner_text() == reset_link
+        assert all(href == reset_link for href in page.locator("a[href]").evaluate_all(
+            "links => links.map(link => link.getAttribute('href'))"
+        ))
+        for width in (360, 1280):
+            page.set_viewport_size({"width": width, "height": 800})
+            page.wait_for_load_state("networkidle")
+            expect(cta).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            assert not blocked_requests
+        navigating = True
+        cta.click()
+        expect(page.get_by_role("heading", name="Reset password")).to_be_visible()
+        page.get_by_label("New password").fill(NEW_PASSWORD)
+        page.get_by_role("button", name="Reset password").click()
+        expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+        sign_in(page, MEMBER, NEW_PASSWORD)
+        expect(page.locator("#app-bar")).to_be_visible()
+        assert not blocked_requests
+    finally:
+        context.close()
+
+
+def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
+    expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     menu(admin, "Administration…")
     admin.locator("#admin-invite-form").get_by_label("Email").fill(MEMBER)
     admin.get_by_role("button", name="Create invitation").click()
@@ -133,6 +236,55 @@ def exercise(admin: Page, member: Page, url: str) -> None:
     member.locator("#account-tokens .account-secret").get_by_role("button", name="Dismiss").click()
     menu(member, "Sign out")
     expect(member.get_by_role("heading", name="Sign in")).to_be_visible()
+    email = member.get_by_label("Email", exact=True)
+    expect(email).to_have_value("")
+    forgot = member.get_by_role("button", name="Forgot password?")
+    if messages is None:
+        expect(forgot).to_have_count(0)
+        return
+    email.fill(MEMBER)
+    original_viewport = member.viewport_size
+    assert original_viewport is not None
+    try:
+        member.set_viewport_size({"width": 360, "height": original_viewport["height"]})
+        forgot.click()
+        expect(member.locator("#account-title")).to_be_focused()
+        expect(email).to_have_value(MEMBER)
+        assert member.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        member.get_by_role("button", name="Back to sign in").click()
+        expect(member.locator("#account-title")).to_be_focused()
+        expect(email).to_have_value(MEMBER)
+        forgot.click()
+        expect(member.locator("#account-title")).to_be_focused()
+        expect(email).to_have_value(MEMBER)
+        recovery_url = f"{url}/api/auth/forgot-password"
+        member.route(recovery_url, lambda route: route.fulfill(
+            status=503, content_type="application/json", body='{"detail":"Recovery unavailable"}',
+        ))
+        try:
+            email.press("Enter")
+            expect(member.get_by_role("alert")).to_contain_text("Recovery unavailable")
+            expect(email).to_have_value(MEMBER)
+        finally:
+            member.unroute(recovery_url)
+        email.press("Enter")
+        status = member.locator("#account-recovery-sent")
+        expect(status).to_be_visible()
+        expect(status).to_have_attribute("role", "status")
+        expect(status).to_contain_text(MEMBER)
+        expect(member.locator("#account-title")).to_be_focused()
+        assert member.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+    finally:
+        member.set_viewport_size(original_viewport)
+    message = BytesParser(policy=policy.default).parsebytes(messages.get(timeout=10))
+    body = message.get_body(preferencelist=("plain",))
+    assert body is not None
+    links = re.findall(re.escape(url) + r"/#/reset/[^\s<>]+", body.get_content())
+    assert len(links) == 1
+    html = message.get_body(preferencelist=("html",))
+    assert html is not None
+    redeem_email(member, url, html.get_content(), links[0])
+    assert messages.empty()
 
 
 def main() -> None:
@@ -149,7 +301,10 @@ def main() -> None:
             isolated = make_conninfo(dsn, options=f"-csearch_path={schema}")
             migrate(isolated)
             bootstrap(isolated, ADMIN, PASSWORD, "Smoke Admin")
-            with tempfile.TemporaryDirectory(prefix="trace-accounts-smoke-") as home:
+            with tempfile.TemporaryDirectory(prefix="trace-accounts-smoke-") as home, ExitStack() as stack:
+                smtp_env, messages = ({}, None)
+                if os.environ.get("TRACE_TEST_SMTP") == "1":
+                    smtp_env, messages = stack.enter_context(smtp_relay(home))
                 store = Store(Path(home))
                 store.save(example(PROJECT), None)
                 adopt(isolated, store, PROJECT, ADMIN)
@@ -161,6 +316,10 @@ def main() -> None:
                 env.pop("TRACE_TOKEN", None)
                 env.pop("TRACE_TOKEN_FILE", None)
                 env.pop("TRACE_IDENTITY_DB_FILE", None)
+                for name in tuple(env):
+                    if name.startswith("TRACE_SMTP_"):
+                        env.pop(name)
+                env.update(smtp_env)
                 with subprocess.Popen(
                     [sys.executable, "-c", "from tracecad.cli import main; main()", "serve", "--host", "127.0.0.1", "--port", str(port)],
                     cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -184,7 +343,7 @@ def main() -> None:
                                 admin = browser.new_context()
                                 member = browser.new_context()
                                 try:
-                                    exercise(admin.new_page(), member.new_page(), url)
+                                    exercise(admin.new_page(), member.new_page(), url, messages)
                                 finally:
                                     admin.close()
                                     member.close()

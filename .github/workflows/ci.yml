@@ -74,6 +74,7 @@ jobs:
         run: |
           uv run --frozen --with playwright==1.66.0 playwright install --with-deps chromium
           uv run --frozen --with playwright==1.66.0 python tests/browser_accounts.py
+          TRACE_TEST_SMTP=1 uv run --frozen --with playwright==1.66.0 --with aiosmtpd==1.4.6 python tests/browser_accounts.py
 
   mcu:
     runs-on: ubuntu-latest

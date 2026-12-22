@@ -1,0 +1,5 @@
+{% from "components/styles.html" import font_stack %}
+{% macro paragraph(text, tone="body") %}
+{% set styles = {"body": "font-size:16px; line-height:24px; color:#3b3b3b;", "secondary": "font-size:14px; line-height:20px; color:#616161;"} %}
+<p style="margin:0 0 16px; font-family:{{ font_stack }}; mso-line-height-rule:exactly; {{ styles[tone] }}">{{ text }}</p>
+{% endmacro %}

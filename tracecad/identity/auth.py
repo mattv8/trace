@@ -15,7 +15,7 @@ from .context import Principal
 _password_slots = BoundedSemaphore(4)
 _password_hasher = PasswordHasher()
 _idle_seconds = 7 * 24 * 60 * 60
-_reset_seconds = 30 * 60
+RESET_LIFETIME = 30 * 60
 
 
 def digest(token: str) -> str:
@@ -89,7 +89,7 @@ def issue_reset(conn, user_id: str, issued_by: str | None) -> str:
     conn.execute(
         """INSERT INTO password_resets (id,user_id,token_hash,issued_by,created_at,expires_at)
            VALUES (%s,%s,%s,%s,%s,%s)""",
-        (db.uid(), user_id, digest(token), issued_by, timestamp, timestamp + _reset_seconds),
+        (db.uid(), user_id, digest(token), issued_by, timestamp, timestamp + RESET_LIFETIME),
     )
     return token
 

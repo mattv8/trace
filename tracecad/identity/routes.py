@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, Response
 
+from . import recovery
 from .context import current
 from .db import audit, connect, now, uid
 from .payload import fields
@@ -42,7 +43,10 @@ def install(app, db: str | None) -> None:
                        FROM users WHERE id=%s AND status='active'""",
                     (principal.user_id,),
                 ).fetchone()
-        return {"mode": "accounts", "user": user}
+        result = {"mode": "accounts", "user": user}
+        if recovery.configuration():
+            result["password_recovery"] = True
+        return result
 
     if db is None:
         return
@@ -58,6 +62,11 @@ def install(app, db: str | None) -> None:
     )
 
     admin.install(app, db)
+
+    @app.post("/api/auth/forgot-password", status_code=202)
+    def forgot_password(payload: Annotated[dict, Depends(fields("email"))]):
+        recovery.request_reset(db, payload["email"])
+        return {}
 
     @app.post("/api/auth/login")
     def login(response: Response, payload: Annotated[dict, Depends(fields("email", "password"))]):

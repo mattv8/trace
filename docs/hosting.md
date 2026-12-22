@@ -75,6 +75,38 @@ requests without a token. If the administrator loses access, run
 `docker compose run --rm admin recover owner@example.org` in a private terminal.
 Open the printed single-use reset link within 30 minutes.
 
+## Enable password reset emails
+
+Set `TRACE_SMTP_HOST` and `TRACE_SMTP_FROM` in the stack's protected `.env`.
+Use a bare sender address approved by the relay. Trace uses STARTTLS on port
+587 by default. For implicit TLS set `TRACE_SMTP_SECURITY=tls` (port 465).
+Set `TRACE_SMTP_PORT` only to override the default. The relay certificate must
+match the host and chain to a trusted authority.
+If your relay specifies an EHLO domain, set `TRACE_SMTP_DOMAIN` to that DNS
+name. Otherwise Trace uses the local host identity.
+
+If the relay requires authentication, set `TRACE_SMTP_USERNAME` and point
+`TRACE_SMTP_PASSWORD_FILE` to a file outside the checkout containing only the
+password. Make it readable by the web container's group (Linux: `root:10001`,
+mode `0440`). For a relay that authenticates by network, omit both settings.
+By default, Trace negotiates the authentication method after TLS. Set
+`TRACE_SMTP_AUTHENTICATION=plain` to require the relay to offer PLAIN over
+the verified connection. Only web needs outbound SMTP. Keep `TRACE_PUBLIC_URL` set to the public HTTPS
+origin; Trace uses it to build the email link.
+
+Recreate web with `docker compose up -d --no-build --no-deps --force-recreate --wait web`.
+Use **Forgot password?** with a test account and check delivery, the link's
+hostname and sign-in with the new password. The confirmation screen alone
+does not establish delivery. Leave the host unset to use administrator-issued
+reset links exclusively. Invitation links are still shared manually.
+
+Trace schedules up to three emails per address and 100 site-wide in 15
+minutes. Each web process handles up to 300 anonymous requests per 15-minute
+window and up to four recovery tasks at once. Requests
+over those limits return the same confirmation. Delivery runs in memory;
+if web restarts during delivery, request a new link. Check the web logs for
+`Password recovery email delivery failed` if messages do not arrive.
+
 ## Back up and restore both volumes
 
 Stop writes from all clients, operators and workers. From a protected backup

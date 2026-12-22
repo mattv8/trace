@@ -56,3 +56,33 @@ Chromium and WebKit installations.
 Report which checks ran and distinguish simulated results from native tool and
 physical hardware evidence. See the [hosting reference](docs/hosting.md) for
 storage and deployment considerations.
+
+## Transactional email
+
+Keep rendering in `tracecad/emails/` and SMTP delivery in
+`tracecad/identity/mail.py`. For a new message, add matching HTML and plain-text
+templates under `tracecad/emails/templates/` and a typed rendering function
+alongside `password_reset`. Have that function call
+`render_message("notice", subject, url=url)` for `notice.html` and `notice.txt`.
+Pass the resulting `Message` to `send_message(settings, recipient, rendered)`.
+Choose template names in application code, never from a request.
+Extend the shared HTML layout and import reusable
+macros from `components/`. Keep dynamic values escaped and essential styling inline.
+Use the same destination and expiry in both alternatives.
+
+For example, a message can reuse the same action button as password recovery:
+
+```jinja
+{% extends "base.html" %}
+{% from "components/button.html" import button %}
+{% block content %}
+  {{ button(url, "Open Trace") }}
+{% endblock %}
+```
+
+With the web app built, Chromium installed and `TRACE_TEST_DATABASE_URL` set
+as above, exercise recovery against an isolated STARTTLS relay:
+
+```sh
+TRACE_TEST_SMTP=1 uv run --frozen --with playwright==1.66.0 --with aiosmtpd==1.4.6 python tests/browser_accounts.py
+```

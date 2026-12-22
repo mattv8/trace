@@ -33,3 +33,13 @@ test('does not broadcast a failed public authentication request', async () => {
   await expect(request('/api/auth/login', 'POST', {})).rejects.toThrow('Invalid credentials')
   expect(listener).not.toHaveBeenCalled()
 })
+
+test('does not broadcast unauthorized for password recovery', async () => {
+  const target = new EventTarget()
+  const listener = vi.fn()
+  target.addEventListener('trace:unauthorized', listener)
+  vi.stubGlobal('window', target)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"detail":"Unavailable"}', { status: 401 })))
+  await expect(request('/api/auth/forgot-password', 'POST', { email: 'a@example.com' })).rejects.toThrow('Unavailable')
+  expect(listener).not.toHaveBeenCalled()
+})

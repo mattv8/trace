@@ -1,0 +1,37 @@
+{% from "components/header.html" import header %}
+{% from "components/footer.html" import footer %}
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="x-apple-disable-message-reformatting">
+  <meta name="color-scheme" content="light only">
+  <meta name="supported-color-schemes" content="light">
+  <title>{{ subject }}</title>
+  <style>
+    @media (max-width: 480px) {
+      .outer-padding { padding: 16px !important; }
+      .card-padding { padding: 24px !important; }
+      .action-button { display: block !important; text-align: center !important; }
+      .button-table { width: 100% !important; }
+    }
+  </style>
+</head>
+<body style="margin:0; padding:0; background:#f8f8f8; -webkit-text-size-adjust:100%;">
+  <span style="display:none; visibility:hidden; opacity:0; color:transparent; font-size:1px; line-height:1px; max-width:0; max-height:0; overflow:hidden; mso-hide:all;">{% block preheader %}{% endblock %}</span>
+  <table id="email-layout" role="presentation" width="100%" bgcolor="#f8f8f8" cellpadding="0" cellspacing="0" border="0">
+    <tr><td class="outer-padding" align="center" bgcolor="#f8f8f8" style="padding:0 24px; color:#3b3b3b;">
+      <!--[if mso]><table role="presentation" width="600" align="center" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
+      <table id="email-content" role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;">
+        {{ header() }}
+        <tr><td id="email-card" class="card-padding" bgcolor="#ffffff" style="padding:32px; border:1px solid #e5e5e5; border-radius:8px; color:#3b3b3b; font-family:-apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; mso-line-height-rule:exactly; line-height:24px;">
+          {% block content %}{% endblock %}
+        </td></tr>
+        {% block email_footer %}{{ footer("") }}{% endblock %}
+      </table>
+      <!--[if mso]></td></tr></table><![endif]-->
+    </td></tr>
+  </table>
+</body>
+</html>

@@ -9,6 +9,16 @@ choose a display name and password (12–256 characters), then sign in.
 Administrators can revoke pending invitations, disable accounts and issue
 one-use password reset links.
 
+## Recover a forgotten password
+
+If **Forgot password?** appears on the sign-in screen, enter your account email
+and select **Send reset link**. Open the link within 30 minutes, choose a new
+password and sign in again. Each link works once. The confirmation does not
+say whether an address is registered.
+
+If email recovery is unavailable or the message doesn't arrive, check your
+spam folder and ask an administrator for a reset link.
+
 ## Share a project
 
 Projects start private. Select a project, open **Share project**, enter the

@@ -17,7 +17,7 @@ export async function request<T>(path: string, method = 'GET', body?: unknown): 
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
   if (!response.ok) {
-    const publicAuth = ['/api/auth/me', '/api/auth/login', '/api/auth/accept', '/api/auth/reset']
+    const publicAuth = ['/api/auth/me', '/api/auth/login', '/api/auth/accept', '/api/auth/reset', '/api/auth/forgot-password']
     if (response.status === 401 && !publicAuth.includes(path) && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('trace:unauthorized'))
     }
