@@ -7,6 +7,12 @@ export interface User {
   last_login_at: number | null
 }
 
+export class RequestError extends Error {
+  constructor(message: string, public resetStatus: 'expired' | 'invalid' | null = null) {
+    super(message)
+  }
+}
+
 export async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
   const mutation = !['GET', 'HEAD'].includes(method.toUpperCase())
   const headers: Record<string, string> = {}
@@ -17,12 +23,16 @@ export async function request<T>(path: string, method = 'GET', body?: unknown): 
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
   if (!response.ok) {
-    const publicAuth = ['/api/auth/me', '/api/auth/login', '/api/auth/accept', '/api/auth/reset', '/api/auth/forgot-password']
+    const publicAuth = ['/api/auth/me', '/api/auth/login', '/api/auth/accept', '/api/auth/reset', '/api/auth/reset-status', '/api/auth/forgot-password']
     if (response.status === 401 && !publicAuth.includes(path) && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('trace:unauthorized'))
     }
     const error = await response.json().catch(() => null) as { detail?: unknown } | null
-    throw new Error(typeof error?.detail === 'string' ? error.detail : response.statusText || 'Request failed')
+    const resetStatus = path === '/api/auth/reset' && response.status === 400 ? response.headers.get('X-Trace-Reset-Status') : null
+    throw new RequestError(
+      typeof error?.detail === 'string' ? error.detail : response.statusText || 'Request failed',
+      resetStatus === 'expired' || resetStatus === 'invalid' ? resetStatus : null,
+    )
   }
   return response.json() as Promise<T>
 }

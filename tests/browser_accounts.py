@@ -134,6 +134,72 @@ def authorize_client(page: Page, url: str) -> None:
     expect(grant).to_have_count(0)
 
 
+def exercise_reset_expiration(member: Page, url: str) -> None:
+    browser = member.context.browser
+    assert browser is not None
+    context = browser.new_context(service_workers="block")
+    try:
+        page = context.new_page()
+        page.set_viewport_size({"width": 390, "height": 800})
+        now = int(time.time())
+        page.route(f"{url}/api/auth/reset-status", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            json={"status": "active", "server_time": now, "expires_at": now + 8},
+        ))
+        page.route(f"{url}/api/auth/reset", lambda route: route.fulfill(
+            status=400, content_type="application/json", json={"detail": "Synthetic reset error"},
+        ))
+        page.goto(f"{url}/#/reset/synthetic-expiration")
+        timer = page.get_by_role("timer")
+        expect(timer).to_be_visible()
+        expect(timer).to_contain_text(re.compile(r"\b\d{2,}:[0-5]\d\b"))
+        page.evaluate("""() => new Promise(resolve => {
+            window.addEventListener('hashchange', () => requestAnimationFrame(() => requestAnimationFrame(resolve)), { once: true })
+            window.location.hash = '/reset/synthetic-expiration/'
+        })""")
+        expect(timer).to_be_visible()
+        expect(timer).to_contain_text(re.compile(r"\b\d{2,}:[0-5]\d\b"))
+        password = page.get_by_label("New password")
+        expect(password).to_be_visible()
+        password.fill(NEW_PASSWORD)
+        page.get_by_role("button", name="Reset password").click()
+        error = page.get_by_role("alert").filter(has_text="Synthetic reset error")
+        expect(error).to_be_visible()
+        new_link = page.get_by_role("button", name="Request a new link")
+        expect(new_link).to_be_visible(timeout=15000)
+        expect(error).to_have_count(0)
+        expect(page.get_by_label("New password")).to_have_count(0)
+        expect(page.get_by_role("button", name="Reset password")).to_have_count(0)
+        heading = page.get_by_role("heading", name="Reset link expired")
+        expect(heading).to_be_focused()
+        expect(heading).to_have_attribute("aria-describedby", "account-reset-expired")
+        expect(page.locator("#account-reset-expired")).to_be_visible()
+        for color_scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=color_scheme)
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        new_link.click()
+        expect(page.locator("#account-forgot-form")).to_be_visible()
+        assert page.evaluate("window.location.hash") == ""
+    finally:
+        context.close()
+
+
+def exercise_signed_in_reset_request(admin: Page, url: str) -> None:
+    page = admin.context.new_page()
+    try:
+        now = int(time.time())
+        page.route(f"{url}/api/auth/reset-status", lambda route: route.fulfill(
+            status=200, content_type="application/json",
+            json={"status": "invalid", "server_time": now, "expires_at": None},
+        ))
+        page.goto(f"{url}/#/reset/synthetic-invalid")
+        page.get_by_role("button", name="Request a new link").click()
+        expect(page.locator("#account-forgot-form")).to_be_visible()
+        assert page.evaluate("window.location.hash") == ""
+    finally:
+        page.close()
+
+
 def redeem_email(member: Page, url: str, html: str, reset_link: str) -> None:
     browser = member.context.browser
     assert browser is not None
@@ -175,6 +241,9 @@ def redeem_email(member: Page, url: str, html: str, reset_link: str) -> None:
         navigating = True
         cta.click()
         expect(page.get_by_role("heading", name="Reset password")).to_be_visible()
+        timer = page.get_by_role("timer")
+        expect(timer).to_be_visible()
+        expect(timer).to_contain_text(re.compile(r"\b\d{2,}:[0-5]\d\b"))
         page.get_by_label("New password").fill(NEW_PASSWORD)
         page.get_by_role("button", name="Reset password").click()
         expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
@@ -242,6 +311,8 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     if messages is None:
         expect(forgot).to_have_count(0)
         return
+    exercise_reset_expiration(member, url)
+    exercise_signed_in_reset_request(admin, url)
     email.fill(MEMBER)
     original_viewport = member.viewport_size
     assert original_viewport is not None

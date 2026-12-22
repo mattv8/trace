@@ -11,10 +11,17 @@ one-use password reset links.
 
 ## Recover a forgotten password
 
-If **Forgot password?** appears on the sign-in screen, enter your account email
-and select **Send reset link**. Open the link within 30 minutes, choose a new
-password and sign in again. Each link works once. The confirmation does not
-say whether an address is registered.
+Select **Forgot password?** on the sign-in screen, enter your account email
+and select **Send reset link**. The confirmation does not say whether an
+address is registered.
+
+Open the email link and **submit your new password before the countdown
+ends**. Each link works once and expires 30 minutes after Trace creates it.
+Opening the link doesn't restart the timer. The email shows the deadline in
+UTC, and the reset page shows it in your local time.
+
+If the link expires, select **Request a new link**. After a successful reset,
+sign in with your new password.
 
 If email recovery is unavailable or the message doesn't arrive, check your
 spam folder and ask an administrator for a reset link.
