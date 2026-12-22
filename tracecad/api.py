@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from . import lab
+from .onboarding import api_onboarding_payload
 
 if TYPE_CHECKING:
     from tracecad.store import Store
@@ -121,6 +122,10 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
     @app.get("/api/projects")
     def projects():
         return store.list()
+
+    @app.get("/api/onboarding")
+    def onboarding():
+        return JSONResponse(api_onboarding_payload(store, token), headers={"Cache-Control": "no-store"})
 
     @app.post("/api/snapshots")
     async def snapshot(request: Request):
