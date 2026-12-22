@@ -3,7 +3,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { LabFields } from './LabFields.tsx'
 import type { LabInfo, LabSettings } from './lab'
-import { validSettings } from './labFields'
+import { generalError, retainGeneralSettings, validSettings } from './labFields'
 
 const info = (profile: LabInfo['profile']): LabInfo => ({ revision: 'r', profile, models: [], backends: [], defaults: {} })
 const garage: LabSettings = { scenario: 'startup', voltage: 20, usb_voltage: 5, load_ma: 100, tolerance_pct: 5, temperature_c: 25, fault: 'none' }
@@ -62,5 +62,59 @@ describe('lab settings validation', () => {
     expect(invalid).toContain('data-lab-field="voltage"')
     expect(invalid).toContain('aria-invalid="true"')
     expect(invalid).toContain('0–30 V')
+  })
+})
+
+describe('general profile', () => {
+  const benches = [{ id: 'door', corners: ['nominal', 'hot'] }, { id: 'lock', corners: ['nominal'] }]
+  const generalInfo: LabInfo = { ...info('general'), benches, defaults: { bench: 'door', corner: 'nominal' } }
+  const pair: LabSettings = { bench: 'door', corner: 'hot' }
+
+  test('accepts a listed bench and one of its corners only', () => {
+    expect(validSettings(generalInfo, pair, [])).toBe(true)
+    expect(validSettings(generalInfo, { bench: 'nope', corner: 'nominal' }, [])).toBe(false)
+    expect(validSettings(generalInfo, { bench: 'lock', corner: 'hot' }, [])).toBe(false)
+    expect(validSettings(generalInfo, { bench: 'door' }, [])).toBe(false)
+  })
+
+  test('rejects every selection when the design has no benches', () => {
+    const empty = { ...info('general'), benches: [] }
+    expect(validSettings(empty, pair, [])).toBe(false)
+    expect(validSettings({ ...info('general') }, pair, [])).toBe(false)
+  })
+
+  test('reports the bench and corner errors with the chosen wording', () => {
+    expect(generalError(generalInfo, { bench: 'nope' })).toEqual({ bench: 'Choose a testbench.' })
+    expect(generalError(generalInfo, { bench: 'lock', corner: 'hot' })).toEqual({ corner: 'Choose a corner for this bench.' })
+    expect(generalError(generalInfo, pair)).toEqual({})
+  })
+
+  test('keeps a still-valid bench and corner on revision change', () => {
+    expect(retainGeneralSettings(generalInfo, { bench: 'door', corner: 'hot' })).toEqual({ settings: pair })
+  })
+
+  test('falls back and explains a dropped bench', () => {
+    const result = retainGeneralSettings(generalInfo, { bench: 'gone', corner: 'hot' })
+    expect(result.settings).toEqual({ bench: 'door', corner: 'hot' })
+    expect(result.notice).toBe('Testbench "gone" no longer exists; using "door".')
+  })
+
+  test('falls back and explains a dropped corner on the same bench', () => {
+    const result = retainGeneralSettings(generalInfo, { bench: 'door', corner: 'cold' })
+    expect(result.settings).toEqual({ bench: 'door', corner: 'nominal' })
+    expect(result.notice).toBe('Corner "cold" is not in testbench "door"; using "nominal".')
+  })
+
+  test('does not announce a fallback on first load', () => {
+    expect(retainGeneralSettings(generalInfo, {})).toEqual({ settings: { bench: 'door', corner: 'nominal' } })
+  })
+
+  test('renders bench and corner selects and an empty-benches note', () => {
+    const render = (benchList: LabInfo['benches'], settings: LabSettings) => renderToStaticMarkup(createElement(LabFields, { info: { ...info('general'), benches: benchList }, settings, nets: [], onChange: () => {} }))
+    const html = render(benches, pair)
+    expect(html).toContain('data-lab-field="bench"')
+    expect(html).toContain('data-lab-field="corner"')
+    expect(html).toContain('Testbench')
+    expect(render([], {})).not.toContain('data-lab-field="bench"')
   })
 })

@@ -9,6 +9,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import engineering, remote
+from .sim import tools as simulation
 from .store import Store
 
 LAYOUT_GUIDANCE = (
@@ -20,7 +21,10 @@ LAYOUT_GUIDANCE = (
     "Do not retry identical deterministic routes, suppress checks, weaken clearances, change "
     "pin mappings or invent approvals. If progress stalls, report the exact blockers and "
     "needed decisions. Never edit for a read-only request. Manufacturing requires separate "
-    "passing simulation and package gates."
+    "passing simulation and package gates. For new circuits inspect simulation_capabilities "
+    "and simulation_inspect, verify model pin maps, then testbench_apply, simulation_compile "
+    "and simulation_submit for each bench and corner. Compare results across revisions. "
+    "Do not treat a completed run, unknown checks or unverified models as qualification."
 )
 
 
@@ -211,7 +215,9 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         """Return model coverage, simulator availability, revision and default settings."""
         from .lab import inspect_lab
 
-        return inspect_lab(store, name, revision)
+        project = store.inspect(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return inspect_lab(store, name, project["revision"])
 
     @server.tool()
     def lab_run(name: str, revision: str, settings: dict) -> dict[str, object]:
@@ -221,15 +227,78 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         """
         from .lab import Run, run_lab
 
-        return run_lab(store, name, Run(revision=revision, settings=settings))
+        project = store.inspect(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return run_lab(store, name, Run(revision=project["revision"], settings=settings))
 
     @server.tool()
     def simulation_run(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
-        """Omit settings for PhotoMOS drive. For R/C networks specify supply, output, voltage and mode op/dc/tran."""
+        """Run a declared bench, or its defaults. Legacy designs retain PhotoMOS and R/C analysis."""
         from .simulation import analyze
 
-        design = design_at(name, revision)
+        if isinstance(settings, dict) and "bench" in settings:
+            return simulation.submit(store, name, revision, settings, hosted=hosted)
+        project = store.inspect(name, revision)
+        design = project["design"]
+        if design.get("simulation_spec") is not None:
+            return lab_run(name, project["revision"], settings or {})
         return engineering.simulate(design) if settings is None else analyze(design, settings)
+
+    @server.tool()
+    def simulation_capabilities() -> dict:
+        """List general simulation analyses, limits and backends. Returns summaries only."""
+        return simulation.capabilities()
+
+    @server.tool()
+    def simulation_inspect(name: str, revision: str | None = None) -> dict:
+        """Show benches, corners and model coverage for a revision's simulation_spec."""
+        return simulation.inspect_design(store, name, revision, hosted=hosted)
+
+    @server.tool()
+    def model_search(query: str) -> list[dict]:
+        """Search built-in models and, when configured, local private models. Hosted omits private models."""
+        return simulation.model_search(query, hosted=hosted)
+
+    @server.tool()
+    def model_inspect(model: str) -> dict:
+        """Inspect one model manifest by ID. Returns no SPICE text; hosted refuses private models."""
+        return simulation.model_inspect(model, hosted=hosted)
+
+    @server.tool()
+    def model_bind(name: str, expected: str, ref: str, binding: dict) -> dict:
+        """Bind a component reference to a model with pin_map and parameters. Pins the resolved digest."""
+        return simulation.model_bind(store, name, expected, ref, binding, hosted=hosted)
+
+    @server.tool()
+    def testbench_apply(name: str, expected: str, spec: dict) -> dict:
+        """Replace the revision's simulation_spec. Follow with simulation_inspect."""
+        return simulation.testbench_apply(store, name, expected, spec, hosted=hosted)
+
+    @server.tool()
+    def simulation_compile(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
+        """Compile one bench and corner from settings {bench, corner?}. Returns a summary, never the deck."""
+        return simulation.compile_design(store, name, revision, settings, hosted=hosted)
+
+    @server.tool()
+    def simulation_submit(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
+        """Run settings {bench, corner?} synchronously and store a bounded result. Returns its id and summary."""
+        return simulation.submit(store, name, revision, settings, hosted=hosted)
+
+    @server.tool()
+    def simulation_result(name: str, id: str, revision: str | None = None) -> dict:
+        """Read a stored simulation result summary by its digest id."""
+        return simulation.read_result(store, name, id, revision, hosted=hosted)
+
+    @server.tool()
+    def simulation_compare(name: str, before: str, after: str, before_revision: str | None = None,
+                           after_revision: str | None = None) -> dict:
+        """Compare two stored simulation results by id: check status changes and waveform identity."""
+        return simulation.compare(store, name, before, after, before_revision, after_revision, hosted=hosted)
+
+    @server.tool()
+    def simulation_qualify(name: str, revision: str | None = None) -> dict:
+        """Queue the existing manufacturing job, whose simulation gate decides. Follow job_status."""
+        return simulation.qualify(store, name, revision, hosted=hosted)
 
     @server.tool()
     def preview_generate(name: str, revision: str | None = None) -> dict:
