@@ -27,7 +27,8 @@ class Run(Record):
     status: Literal["ended", "exited", "timed-out"]
 
 
-def _check(name: str, observations, predicate) -> Check:
+def check(name: str, observations, predicate) -> Check:
+    """Build a fail-closed check over observations."""
     if not observations:
         return Check(name=name, status="unknown", detail="No runs were available.")
     for index, run in enumerate(observations, 1):
@@ -215,6 +216,28 @@ def _shape(observations):
         return None, spread, None
 
 
+def common_observation_checks(observations):
+    """Evaluate the completeness and reproducibility checks shared by fault runs."""
+    shape, spread, divergent = _shape(observations)
+    try:
+        digest = pintrace.digest(observations[0].decoded.trace) if observations and observations[0] else None
+    except Exception:  # noqa: BLE001
+        digest = None
+    common = [
+        Check(name="runs", status="pass" if len(observations) >= 3 else "fail",
+              detail="At least three runs are required."),
+        check("complete", observations, lambda r: r.status == "ended" and not r.decoded.truncated
+               and not r.decoded.dropped_tail),
+        check("modelled", observations, lambda r: not r.decoded.unmodelled),
+        check("pins", observations, lambda r: tuple(r.decoded.trace.pins) == PINS),
+        Check(name="trace-digest", status="pass" if digest else "fail",
+              detail="The first run's trace digest must be available."),
+        Check(name="shape", status="pass" if shape else "fail",
+              detail=f"Run {divergent} differs from run 1." if divergent else "At least three matching shapes are required."),
+    ]
+    return common, digest, shape, spread
+
+
 def tier_a(runs: Sequence[Run]) -> list[Scenario]:
     """Return A1–A5; malformed or missing observations never qualify."""
     try:
@@ -228,53 +251,37 @@ def tier_a(runs: Sequence[Run]) -> list[Scenario]:
                                 if type(run) is Run else None)
         except Exception:  # noqa: BLE001 - models may have been mutated after creation
             observations.append(None)
-    shape, spread, divergent = _shape(observations)
+    common, digest, shape, spread = common_observation_checks(observations)
+    common[4:4] = [check("target", observations, _target),
+                   check("no-resets", observations, lambda r: not r.decoded.trace.resets)]
     cache = _pulses(observations)
-    try:
-        digest = pintrace.digest(observations[0].decoded.trace) if observations and observations[0] else None
-    except Exception:  # noqa: BLE001
-        digest = None
-    common = [
-        Check(name="runs", status="pass" if len(raw) >= 3 else "fail",
-              detail="At least three runs are required."),
-        _check("complete", observations, lambda r: r.status == "ended" and not r.decoded.truncated
-               and not r.decoded.dropped_tail),
-        _check("modelled", observations, lambda r: not r.decoded.unmodelled),
-        _check("pins", observations, lambda r: tuple(r.decoded.trace.pins) == PINS),
-        _check("target", observations, _target),
-        _check("no-resets", observations, lambda r: not r.decoded.trace.resets),
-        Check(name="trace-digest", status="pass" if digest else "fail",
-              detail="The first run's trace digest must be available."),
-        Check(name="shape", status="pass" if shape else "fail",
-              detail=f"Run {divergent} differs from run 1." if divergent else "At least three matching shapes are required."),
-    ]
     a1 = [
-        _check("gpio26-untouched", observations, lambda r: pintrace.untouched(r.decoded.trace, 26)),
-        _check("never-high-outside-pulses", observations, lambda r: all(
+        check("gpio26-untouched", observations, lambda r: pintrace.untouched(r.decoded.trace, 26)),
+        check("never-high-outside-pulses", observations, lambda r: all(
             len(cache[id(r)][gpio].intervals) == (0 if gpio == 26 else 1)
             and cache[id(r)][gpio].high_count == (0 if gpio == 26 else 1) for gpio in PINS)),
-        _check("idle-driven-low", observations, _idle_low),
-        _check("configured-before-pulse", observations, lambda r: _configured(r, cache)),
+        check("idle-driven-low", observations, _idle_low),
+        check("configured-before-pulse", observations, lambda r: _configured(r, cache)),
     ]
     groups = [a1]
     for gpio, signal, width in _PULSES:
         groups.append([
-            _check("one-pulse", observations, lambda r, p=gpio: len(cache[id(r)][p].intervals) == 1
+            check("one-pulse", observations, lambda r, p=gpio: len(cache[id(r)][p].intervals) == 1
                    and cache[id(r)][p].high_count == 1
                    and cache[id(r)][p].single()[1] < r.decoded.trace.duration_ns),
             _width_check(observations, cache, gpio, width),
-            _check("peripheral-timed", observations, lambda r, p=gpio:
+            check("peripheral-timed", observations, lambda r, p=gpio:
                    all(edge.timed_by == "peripheral" for edge in cache[id(r)][p].observed_edges())),
-            _check("source", observations, lambda r, p=gpio, s=signal:
+            check("source", observations, lambda r, p=gpio, s=signal:
                    all(edge.source == f"sig{s}" for edge in cache[id(r)][p].observed_edges())),
-            _check("returns-low", observations, lambda r, p=gpio:
+            check("returns-low", observations, lambda r, p=gpio:
                    cache[id(r)][p].single()[1] < r.decoded.trace.duration_ns
                    and pintrace.state_at(r.decoded.trace, p, cache[id(r)][p].single()[1]).drive == "low"),
         ])
     groups.append([
-        _check("markers", observations, _markers),
-        _check("waits", observations, _waits),
-        _check("order", observations, lambda r: _pulse_order(r, cache, 0)),
+        check("markers", observations, _markers),
+        check("waits", observations, _waits),
+        check("order", observations, lambda r: _pulse_order(r, cache, 0)),
         _spacing_check(observations, cache),
     ])
     return [Scenario(id=f"A{index}", passed=all(c.status == "pass" for c in (common + checks)),
