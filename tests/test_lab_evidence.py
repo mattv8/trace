@@ -158,7 +158,7 @@ def test_tied_records_and_long_hostile_filename(project):
     first = save_record(store, data)
     data["emulator"]["seed"] = 2
     second = save_record(store, data)
-    (store.evidence_dir("garage-controller") / (("ü " * 100) + ".json")).write_text("{}")
+    (store.evidence_dir("garage-controller") / (("ü " * 64) + ".json")).write_text("{}")
     view = firmware_view(store, "garage-controller")
     assert [item["sha256"] for item in view["records"]] == sorted([first, second])
     assert view["unreadable"] == [{"file": "_" * 80, "reason": "invalid record"}]
