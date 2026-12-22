@@ -16,7 +16,6 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from html import escape
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from fastapi import FastAPI
@@ -24,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from tracecad.identity import auth
+from tracecad.identity import auth, oauth_pages
 from tracecad.identity.context import Principal
 from tracecad.identity.db import audit, connect, now, uid
 
@@ -48,7 +47,7 @@ CHALLENGE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 PAGE_HEADERS = {
     **NO_STORE,
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     "X-Frame-Options": "DENY",
     # Preserve Origin on the same-origin consent POST without leaking its query to clients.
     "Referrer-Policy": "same-origin",
@@ -165,12 +164,8 @@ def _json(status: int, payload: dict) -> JSONResponse:
     return JSONResponse(payload, status_code=status, headers=NO_STORE)
 
 
-def _error_page(status: int, message: str) -> HTMLResponse:
-    body = (
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Authorization failed</title></head>"
-        f'<body><main><section id="oauth-error"><h1>Authorization failed</h1><p>{escape(message)}</p></section></main></body></html>'
-    )
-    return HTMLResponse(body, status_code=status, headers=PAGE_HEADERS)
+def _error_page(status: int, message: str, detail: str | None = None) -> HTMLResponse:
+    return HTMLResponse(oauth_pages.error_page(message, detail), status_code=status, headers=PAGE_HEADERS)
 
 
 @dataclass(frozen=True)
@@ -247,7 +242,7 @@ class _AuthorizeError(Exception):
 
     def response(self) -> Response:
         if self.redirect_uri is None:
-            return _error_page(400, self.description)
+            return _error_page(400, "This request isn't valid.", self.description)
         params = {"error": self.error, "error_description": self.description, "state": self.state}
         return RedirectResponse(_redirect_uri(self.redirect_uri, params), status_code=302)
 
@@ -310,23 +305,15 @@ def _consent_page(db: str, user_id: str, auth_request: _AuthRequest) -> HTMLResp
                 now() + CONSENT_TTL,
             ),
         )
-    host = urlsplit(auth_request.redirect_uri).netloc
-    body = (
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Authorize access</title>"
-        "<style>body{font-family:system-ui,sans-serif;margin:0;padding:2rem}"
-        "main{max-width:32rem;margin:auto}button{font:inherit;padding:.5rem 1rem;margin-right:.5rem}</style>"
-        "</head><body><main>"
-        '<section id="oauth-consent">'
-        f"<h1>Allow {escape(auth_request.client_name)} to use Trace?</h1>"
-        "<p>The application can read and change the Trace projects you can access, as you.</p>"
-        f"<p>After approval it returns you to <code>{escape(host)}</code>.</p>"
-        '<form id="oauth-consent-form" method="post" action="/authorize">'
-        f'<input id="oauth-consent-token" type="hidden" name="consent" value="{escape(token)}">'
-        '<button id="oauth-deny" type="submit" name="decision" value="deny">Deny</button>'
-        '<button id="oauth-allow" type="submit" name="decision" value="allow">Allow</button>'
-        "</form></section></main></body></html>"
+        user = conn.execute("SELECT email, display_name FROM users WHERE id = %s", (user_id,)).fetchone()
+    signed_in_as = (user["email"] or user["display_name"] or None) if user else None
+    redirect = urlsplit(auth_request.redirect_uri)
+    return HTMLResponse(
+        oauth_pages.consent_page(
+            auth_request.client_name, redirect.netloc, redirect.hostname in LOOPBACK_HOSTS, signed_in_as, token
+        ),
+        headers=PAGE_HEADERS,
     )
-    return HTMLResponse(body, headers=PAGE_HEADERS)
 
 
 def _decide(db: str, principal: Principal, token: str, allow: bool) -> Response:
@@ -338,7 +325,7 @@ def _decide(db: str, principal: Principal, token: str, allow: bool) -> Response:
             (_sha(token),),
         ).fetchone()
         if row is None or row["user_id"] != principal.user_id or row["consumed_at"] is not None or row["expires_at"] <= current:
-            return _error_page(400, "This authorization request expired or was already used. Start again from the application.")
+            return _error_page(400, "This authorization request expired or was already used.")
         conn.execute("UPDATE oauth_consent_requests SET consumed_at = %s WHERE id = %s", (current, row["id"]))
         audit(
             conn,
@@ -666,10 +653,10 @@ def install(app: FastAPI, db: str) -> None:
     async def decide(request: Request) -> Response:
         form = _form(await _body(request))
         if form is None or not form.get("consent"):
-            return _error_page(400, "This authorization request is incomplete. Start again from the application.")
+            return _error_page(400, "This authorization request is incomplete.")
         principal = await run_in_threadpool(_session_principal, db, request)
         if principal is None:
-            return _error_page(401, "Sign in, then start the authorization request again.")
+            return _error_page(401, "You're signed out.")
         return await run_in_threadpool(_decide, db, principal, form["consent"], form.get("decision") == "allow")
 
     async def token(request: Request) -> JSONResponse:

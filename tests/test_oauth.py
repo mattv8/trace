@@ -225,7 +225,9 @@ def test_invalid_requests_never_reach_sign_in(client):
     _, challenge = _pkce()
     bad_redirect = client.get("/authorize", params=_authorize_query(client_id, challenge, redirect="https://evil.example/cb"))
     assert bad_redirect.status_code == 400
-    assert client.get("/authorize", params=_authorize_query("missing", challenge)).status_code == 400
+    unknown = client.get("/authorize", params=_authorize_query("missing", challenge))
+    assert unknown.status_code == 400
+    assert re.search(r'id="oauth-error-detail"[^>]*>.*?Unknown client_id', unknown.text, re.DOTALL)
     no_pkce = dict(_authorize_query(client_id, challenge), code_challenge_method="plain")
     response = client.get("/authorize", params=no_pkce)
     assert response.status_code == 302
@@ -242,10 +244,31 @@ def test_consent_page_has_stable_ids_and_safe_headers(client, identity_db):
     _, challenge = _pkce()
     page = client.get("/authorize", params=_authorize_query(client_id, challenge), headers=_sign_in(identity_db, user_id))
     assert page.status_code == 200
-    for element_id in ("oauth-consent", "oauth-consent-form", "oauth-consent-token", "oauth-allow", "oauth-deny"):
+    for element_id in (
+        "oauth-gate", "oauth-consent", "oauth-title", "oauth-signed-in", "oauth-details", "oauth-caution",
+        "oauth-consent-form", "oauth-consent-token", "oauth-allow", "oauth-deny",
+    ):
         assert f'id="{element_id}"' in page.text
+    assert f"Signed in as {user_id}@example.com" in page.text
     assert page.headers["referrer-policy"] == "same-origin"
-    assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
+    assert page.headers["cache-control"] == "no-store"
+    assert page.headers["content-security-policy"] == (
+        "default-src 'none'; style-src 'unsafe-inline'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    )
+
+
+def test_reused_consent_shows_expired_message(client, identity_db):
+    client_id = _register(client)
+    user_id = _create_user(identity_db)
+    session = _sign_in(identity_db, user_id)
+    _, challenge = _pkce()
+    page = client.get("/authorize", params=_authorize_query(client_id, challenge), headers=session)
+    data = {"consent": _consent_token(page.text), "decision": "deny"}
+    assert client.post("/authorize", data=data, headers=session).status_code == 303
+    reused = client.post("/authorize", data=data, headers=session)
+    assert reused.status_code == 400
+    assert "This authorization request expired or was already used." in reused.text
+    assert "Start again" not in reused.text
 
 
 def test_authorization_code_round_trip_issues_mcp_bound_bearer(client, identity_db):
