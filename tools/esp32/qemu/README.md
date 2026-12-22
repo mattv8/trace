@@ -108,55 +108,139 @@ is printed and the process does not exit. The launcher passes neither.
 ## Patch 0005: WPA2-PSK access point
 
 This patch adds a WPA2-PSK authenticator to the emulated access point
-(`hw/net/esp_wifi_ap.c`, `hw/net/esp_wifi_wpa.c`). The passphrase is read from a
-file named by the `passphrase-file` property of `esp32_wifi`: 8 to 63 printable
-ASCII characters, with one trailing newline allowed. The property is the only
-switch. Unset, the access point is open and the beacon and probe response bytes
-are unchanged. A malformed file is a start-up error (exit status 1). Pass the
-passphrase as a file, never on the command line.
+(`hw/net/esp_wifi_ap.c`, `hw/net/esp_wifi_wpa.c`) and a reader for the transmit
+descriptor chain (`hw/net/esp_wifi_dma.c`). The passphrase is read from the file
+named by the `passphrase-file` property of `esp32_wifi`: 8 to 63 printable ASCII
+characters, with one trailing newline allowed. Errors from the loader name the
+property, never the content, and the passphrase is never logged. Pass the
+passphrase as a file, never on the command line. A malformed file is a start-up
+error: the machine treats a realise error as fatal, and no interface is registered.
+With the property unset, the access point is open, and its beacon and probe response
+bytes are unchanged.
 
-What is real on both sides: the four-way handshake, with the checks the model
-makes. The PMK is PBKDF2-HMAC-SHA1 of the passphrase and SSID (4096 iterations,
-256 bits); the PTK is PRF-384; the EAPOL-Key MIC is HMAC-SHA1 truncated to 16
-bytes; the group key is wrapped with RFC 3394. Message 2 must match the replay
-counter of message 1, carry a valid MIC and carry an RSN element whose version,
-group cipher, pairwise suite and AKM suite match the advertised one; capabilities
-are not compared. Message 4 must match the replay counter of message 3 and carry
-a valid MIC. The Error, Request and Encrypted key-info bits must be clear in both.
-Message 4 is accepted only after message 3 was sent, and only with keys derived
-for that session. The ANonce and group key are drawn fresh at each association
-from the emulator's guest random source. Every received frame is bounds-checked
-before it is read.
+Report lines. A WPA2-PSK access point writes `wpa2-handshake-report 1` to standard
+error once per process, when it is realised and before its network interface is
+registered. A failed write fails the realise, and nothing is registered. Each
+completed handshake then writes `wpa2-handshake-complete` with the virtual time. A
+run that has the report line and no completion line shows that no handshake
+completed. A run without the report line cannot show that handshakes were reported.
+If the completion line cannot be written, the machine shuts down with status 1.
 
-What is substituted: frame protection. The MAC hardware would encrypt and decrypt
-data frames with CCMP; this model does not run CCMP. Access-point-to-station data
-carries a CCMP header with an incrementing packet number and an all-zero MIC.
-Station-to-access-point data is decapsulated without a MIC check. The model's
-two ends are both this model, so the join does not exercise a real cipher. Each
-substitution is marked SUBSTITUTED in the code.
+Evidence. The unmodified firmware completed a WPA2-PSK association and
+MIC-verified four-way handshake with the emulated AP under its documented profile.
+That run's log begins with the report line and has one completion line. No other
+handshake, frame type or frame size has been run.
 
-It is based on the base's crypto library, which supplies every primitive, and on
-the firmware's observed handshake. The firmware sends message 2 with Key Length
-0, where CCMP's length is 16. The parser does not check that field, and the
-EAPOL-Key MIC covers it.
+Handshake. The PMK is PBKDF2-HMAC-SHA1 of the passphrase and SSID (4096 iterations,
+256 bits). The PTK is PRF-384. The EAPOL-Key MIC is HMAC-SHA1 truncated to 16 bytes,
+computed over the EAPOL header and the declared body with the MIC field treated as
+zero. The Key Length bytes are covered by the MIC, but their decoded value is not
+validated. The group key is wrapped with RFC 3394. All of these use the base's
+crypto library.
 
-Not reproducible by seed: the ANonce and group key come from the emulator's guest
-random source. They were observed to differ between runs with the same `-seed`,
-so a same-seed repeat is not an acceptance check.
+Message 2 must match the replay counter of message 1, carry a valid MIC and carry
+key info exactly 0x010a. Its key data must be exactly the RSN element the station
+sent in its association request: the element ID, the length and the body, with
+nothing before or after it. Message 4 must match the replay counter of message 3,
+carry a valid MIC and carry key info exactly 0x030a with empty key data. Message 4
+is accepted only after message 3 was queued, and only with keys derived for that
+session. The state that follows message 3 records that it was queued, not that it
+was delivered.
 
-Simplifications: a single station (a second station that authenticates takes over
-the association); no rekeying and no group-key handshake; no PMF, TKIP or WPA3;
-no fragmentation, A-MSDU or power save. Unprotected null-function frames from the
-station are dropped. There is no message 3 retransmit timer, so a lost message 4 is
-recovered only when the station repeats message 2. Re-association and
-deauthentication reset the session and remove the old session's EAPOL frames from
-the transmit queue. Key material is wiped at device reset and when the device
-object is finalised.
+Association. The association request's RSN element is read to its end. After the AKM
+list it may carry capabilities (2 bytes), then a PMKID count that must be 0 (2
+bytes), then one group management cipher suite (4 bytes). Each is present only if
+the ones before it are, and nothing may follow. The suite must be one of the
+management frame protection selectors of the 00-0f-ac suite (types 6, 11, 12 and 13).
+Other lengths or content are refused with status 40. Capabilities that require
+management frame protection are refused with status 31, because the access point
+does not protect management frames. Capable without required is accepted. A failed
+random draw also refuses the association, with status 40.
 
-Two unit tests run in the test stage through `meson test`: `test-esp32-wifi-wpa`
-(known-answer and malformed-input tests of the primitives) and
-`test-esp32-wifi-ap-wpa` (device-level tests of the handlers, including the
-open-default and WPA2 beacon and probe response bytes).
+Nonces. The access point draws a fresh ANonce and group key from the host's random
+source (`qcrypto_random_bytes`) at each accepted association. Host draws do not go
+through the guest random source, so `-seed` does not reproduce them, and a same-seed
+repeat is not an acceptance check.
+
+Substituted: frame protection. The MAC hardware would encrypt and decrypt data
+frames with CCMP. This model does not run CCMP, and no data is encrypted at any point.
+Data to the station carries a CCMP header with an incrementing packet number and an
+all-zero MIC. The packet number advances only for a frame that was queued.
+Station data is decapsulated without a MIC check. The model requires the Extended
+IV bit, removes the eight-byte CCMP header and the eight bytes in the MIC's place
+without checking them, and bridges the payload. The packet number is not checked: a
+protected frame from the station's address is accepted whatever its packet number,
+including a repeated one, and including one from an earlier session once a new
+handshake has completed. The eight trailing bytes rest on observation: the
+production firmware's protected ARP and IPv4 frames carried eight bytes after the
+payload, and no other payload type was observed. Both ends are this model, so the
+join does not exercise a real cipher.
+
+Dropped frames. Frames the model does not bridge are dropped, each with a traced
+reason: fragments (More Fragments set, or a nonzero fragment number; in WPA2 mode
+only, since open mode forwards them), QoS data, a frame with no payload byte after
+the header, a frame not addressed to the distribution system, a frame without the
+Extended IV bit, every unprotected data frame after completion, an address 1 other
+than the BSSID, and an LLC/SNAP prefix that does not match. Unprotected null-function
+frames from the station are dropped with the other unprotected data; they carry no
+payload. A frame from the station with a zero-byte payload is dropped. A bridged
+frame is traced with its direction and Ethernet length. A frame to the station is
+traced when it is queued, with the length of the frame it is given. Queued is not
+delivered: a queued frame can still be purged before delivery by a new
+authentication, association or deauthentication.
+
+Transmit chains. The transmit path reads each frame's descriptor chain in
+`esp_wifi_tx_gather`. A chain is dropped with a trace when a descriptor or buffer
+cannot be read, when a chunk would be cut at the frame buffer, or when the chain ends
+without an end mark within 16 descriptors. A frame that reaches the model was read
+completely: every read returned OK, the chain ended with its end mark within the
+limit, and no chunk was cut. "Read" here means that the region accepted the access.
+The unimplemented device regions accept reads and return zeros, so a chain over one
+counts as read completely. The largest whole frame the transmit path delivers is 1596
+bytes. The largest frame bridged to the station is 1598 of the 1600 bytes of the frame
+buffer.
+
+Handshake limits. There is no message 3 retransmit timer. Message 3 is resent only
+when the station repeats message 2, up to three sends. When the first message 3
+cannot be built or queued, the attempt is abandoned: the session keys, nonces and
+counters are wiped, and the station returns to the authenticated state, so no
+message 1 is sent until the station associates again. Nothing tells the station that
+the attempt was abandoned. A new handshake happens only if the station starts a new
+association; the model does not force one. A retry of message 3 that cannot be queued
+leaves the message 3 already in flight in place. A retry that queues behind a blocked
+frame makes the earlier message 3 stale before the retry is delivered; that answer is
+refused, and the handshake goes on only if the station answers the newer message 3.
+A lost message 4 is recovered only when the station repeats message 2.
+
+Keys and secrets. Device reset wipes the session keys and the derived PMK. The
+passphrase is kept until the device is finalised, which wipes it. A failed report
+write fails the realise after the passphrase is loaded and the PMK is derived, and
+both stay in memory until the device is finalised.
+
+Scope. The model serves one station. A second station that authenticates takes over
+the association. No rekeying, no group-key handshake, no PMF, no TKIP or WPA3, and
+no fragmentation, reassembly, A-MSDU or power save. Reassociation requests are not
+handled: they change no state and get no answer. A repeated association request
+starts a new session. Association and deauthentication reset the session and remove
+its frames from the transmit queue.
+
+Open mode. With the passphrase file unset, the access point is open. Its beacon and
+probe response bytes are unchanged from the base, and fragments are forwarded and QoS
+data is dropped, as in the base.
+
+Receive. Every received frame is bounds-checked before it is read. A packet that is
+too short or too large is dropped with a traced reason. A management response is
+queued only when the queue has room; the room is checked before any state changes,
+and a full queue leaves the state unchanged and is traced.
+
+Tests. Three unit binaries run under the system build. `test-esp32-wifi-wpa` runs
+known-answer tests of the primitives and malformed EAPOL-Key frames.
+`test-esp32-wifi-ap-wpa` runs device-level tests of the handlers, including the
+report line, the passphrase loader, the open-default and WPA2 beacon and probe
+response fields, the message 2 and message 4 field checks and the association RSN
+element. `test-esp32-wifi-dma` runs the gathering of a transmit descriptor chain: each
+refusal, a failed read of a descriptor or a buffer, and the chain limit at 16
+descriptors.
 
 ## Patch 0006: IO_MUX and RTC IO pads
 

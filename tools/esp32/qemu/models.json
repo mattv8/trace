@@ -885,13 +885,31 @@
         "id": "wpa2-handshake",
         "basis": "documented",
         "reference": "IEEE Std 802.11-2020, section 12.7.6 (four-way handshake)",
-        "text": "The access point runs the four-way handshake of IEEE 802.11. Message 2 must match the replay counter of message 1 and carry a valid MIC. Message 4 must match the replay counter of message 3 and carry a valid MIC. Message 4 is accepted only after message 3 was sent, and only with keys derived for that session."
+        "text": "The access point runs the four-way handshake of IEEE 802.11. Message 2 must match the replay counter of message 1 and carry a valid MIC. Message 4 must match the replay counter of message 3 and carry a valid MIC. Message 4 is accepted only after message 3 was queued, and only with keys derived for that session. The state records that message 3 was queued, not that it was delivered."
       },
       {
-        "id": "wpa2-rsn-and-capabilities",
+        "id": "wpa2-field-checks",
         "basis": "assumed",
-        "reference": "IEEE Std 802.11-2020, section 12.7.6 (the RSN element is compared with the station's association request)",
-        "text": "The model compares the RSN element in message 2 with the one it advertised, and it does not compare capabilities. The standard compares the RSN element with the station's association request. If this assumption is wrong, a station whose message 2 RSN element differs from its association request is accepted by the model and rejected by the chip, silently: the record shows a join the chip would not make."
+        "reference": "none: project assumption (the exact key info values of the model's profile, esp_wifi_ap_wpa_eapol_rx; WPA_MSG2_KEY_INFO and WPA_MSG4_KEY_INFO in hw/net/esp_wifi_ap.c)",
+        "text": "Message 2 must carry key info exactly 0x010a, and message 4 exactly 0x030a with empty key data. Any other key info, or key data on message 4, is dropped with a trace. If this assumption is wrong, a message the chip accepts with other bits is refused, and the model shows no join, visibly."
+      },
+      {
+        "id": "wpa2-rsn-match",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_wpa_rsn_matches in hw/net/esp_wifi_wpa.c, called from esp_wifi_ap_wpa_msg2)",
+        "text": "Message 2's key data must be exactly the RSN element the station sent in its association request: the element ID, the length and the body, with nothing before or after it. A message 2 that differs is dropped with the reason 'message 2 rsn element mismatch; no message 3'. If this assumption is wrong, a station whose message 2 carries an equivalent but different element is refused by the model and accepted by the chip; the model shows no join, visibly."
+      },
+      {
+        "id": "assoc-rsn-validation",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_rsn_valid, esp_wifi_ap_assoc_rsn and esp_wifi_ap_mgmt_cipher in hw/net/esp_wifi_ap.c)",
+        "text": "The association request's RSN element is read to its end: after the AKM list, optional capabilities (2 bytes), a PMKID count that must be 0 (2 bytes), and one group management suite (4 bytes), each present only if the ones before it are, with nothing after. The management suite must be one of the 00-0f-ac selectors 6, 11, 12 and 13. Other lengths or content are refused with status 40. Capabilities that require management frame protection are refused with status 31; capable without required is accepted. If this assumption is wrong, a station the chip associates is refused, visibly, or a station the chip refuses is associated, silently."
+      },
+      {
+        "id": "random-draws",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_wpa_associated in hw/net/esp_wifi_ap.c, with its comment on host randomness)",
+        "text": "The ANonce and group key are drawn from the host's random source (qcrypto_random_bytes) at each accepted association, and a failed draw refuses the association with status 40. Host draws do not pass through the guest random source, so -seed does not reproduce them, and a same-seed repeat is not an acceptance check. If this assumption is wrong, a same-seed repeat would match byte for byte; no pass or fail changes, and the stated reproducibility understates it."
       },
       {
         "id": "wpa2-pmk-mapping",
@@ -906,52 +924,142 @@
         "text": "The PTK is derived with PRF-384. The EAPOL-Key MIC is HMAC-SHA1 truncated to 16 bytes. The group key is wrapped with the RFC 3394 algorithm."
       },
       {
-        "id": "frame-protection-substituted",
-        "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "Frame protection is substituted. Data frames carry a CCMP header with an all-zero MIC and are not encrypted, and station data is decapsulated without a MIC check. A join therefore shows the handshake against this model only, not encryption and not interoperability. If this assumption is wrong, the data frames of a run differ from the chip's frames, silently, and the record's data exchange describes the model's frames."
-      },
-      {
-        "id": "nonces-not-repeatable-by-seed",
-        "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "The access point draws the ANonce and group key for each association from the emulator's random source. That source does not repeat for a given seed, so a same-seed repeat does not match byte for byte, and runs are compared by outcome. If this assumption is wrong, a same-seed repeat would match byte for byte, and the stated reproducibility understates it; no pass or fail changes."
-      },
-      {
-        "id": "single-station",
-        "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "The model serves one station. A second station that authenticates takes over the association. If this assumption is wrong, a second station's association is shown as the first station's, silently."
-      },
-      {
-        "id": "null-frames-dropped",
-        "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "Unprotected null-function frames from the station are dropped; they carry no payload. If this assumption is wrong, the station's power-save signalling is missing from the run, silently."
+        "id": "mic-input",
+        "basis": "documented",
+        "reference": "IEEE Std 802.11-2020, section 12.7.6 (EAPOL-Key MIC)",
+        "text": "The EAPOL-Key MIC is computed over the EAPOL-Key frame with the MIC field treated as zero, and the model follows that input (esp_wifi_wpa_mic in hw/net/esp_wifi_wpa.c)."
       },
       {
         "id": "key-length-unchecked",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "The model does not check the Key Length field of message 2, which the firmware sends as 0 where CCMP's length is 16. The EAPOL-Key MIC covers that field, so an altered field fails the MIC. If this assumption is wrong, the chip rejects a message 2 that the model accepts, and the record shows a join the chip would not make, silently."
+        "reference": "none: project assumption (esp_wifi_wpa_mic covers the Key Length bytes; the decoded value is not read)",
+        "text": "The model does not validate the decoded Key Length of message 2, which the firmware sends as 0 where CCMP's length is 16. The MIC covers the field, so an altered field fails the MIC. If this assumption is wrong, the chip rejects a message 2 that the model accepts, and the record shows a join the chip would not make, silently."
       },
       {
-        "id": "no-message3-retransmit",
+        "id": "frame-protection-substituted",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "The access point has no retransmit timer for message 3. A lost message 4 is recovered only when the station repeats message 2. If this assumption is wrong, a join that loses one frame fails in the model where a real access point would retry; the failure is reported in the run, so it is visible."
+        "reference": "none: project assumption (esp_wifi_ap_wpa_station_data and esp_wifi_ap_wpa_data, each marked SUBSTITUTED in hw/net/esp_wifi_ap.c)",
+        "text": "Frame protection is substituted. Data to the station carries a CCMP header with an incrementing packet number and an all-zero MIC, and is not encrypted. Station data is decapsulated without a MIC check, and the packet number is not checked: a protected frame from the station's address is accepted whatever its packet number, including a repeated one, and one from an earlier session once a new handshake has completed. The model requires the Extended IV bit. A join therefore shows the handshake against this model only, not encryption and not interoperability. If this assumption is wrong, the data frames of a run differ from the chip's frames, silently, and the record's data exchange describes the model's frames."
       },
       {
-        "id": "open-default-unchanged",
+        "id": "eight-trailing-bytes",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "With the passphrase file unset, the access point is open, and its beacon and probe response bytes are unchanged from the base. If this assumption is wrong, open-network runs differ from the base, silently, and the record describes a different open network than the base's."
+        "reference": "none: project assumption (the comment on esp_wifi_ap_wpa_station_data; observation of the production firmware's ARP and IPv4 frames)",
+        "text": "The eight bytes after the payload of a station frame rest on observation: the production firmware's protected ARP and IPv4 frames carried eight bytes after the payload, and no other payload type was observed. The model removes them without checking. If this assumption is wrong, a frame of another payload type is decapsulated with the wrong length, and the bridged frame carries bytes of the MIC field or misses payload, silently."
+      },
+      {
+        "id": "dropped-frames-traced",
+        "basis": "assumed",
+        "reference": "none: project assumption (the drop reasons traced in esp_wifi_ap_wpa_data, esp_wifi_ap_data and esp_wifi_ap_receive in hw/net/esp_wifi_ap.c)",
+        "text": "Frames the model does not bridge are dropped with a trace naming the reason, and a bridged frame is traced with its direction and Ethernet length. If this assumption is wrong, a frame the chip delivers is missing from the run without a trace, silently."
+      },
+      {
+        "id": "null-frames-dropped",
+        "basis": "assumed",
+        "reference": "none: project assumption (the unprotected-data check after completion in esp_wifi_ap_wpa_data)",
+        "text": "Unprotected null-function frames from the station are dropped with the other unprotected data after completion; they carry no payload. A frame from the station with a zero-byte payload is dropped. If this assumption is wrong, the station's power-save signalling is missing from the run, silently."
+      },
+      {
+        "id": "single-station",
+        "basis": "assumed",
+        "reference": "none: project assumption (the association handler in esp_wifi_ap_handle_mgmt in hw/net/esp_wifi_ap.c)",
+        "text": "The model serves one station. A second station that authenticates takes over the association: the session is wiped and the new station's address is taken. If this assumption is wrong, a second station's association is shown as the first station's, silently."
+      },
+      {
+        "id": "reassociation-unhandled",
+        "basis": "assumed",
+        "reference": "none: project assumption (the comment on FC_MGMT_ASSOC_REQ in hw/net/esp_wifi_ap.c)",
+        "text": "Reassociation requests (subtype 0x20) change no state and get no answer, and a repeated association request starts a new session. If this assumption is wrong, a station that reassociates is not answered, and the run shows no join for it, silently."
       },
       {
         "id": "wpa2-scope",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "The model has no rekeying or group-key handshake, no PMF, TKIP or WPA3, and no fragmentation, A-MSDU or power save. Re-association and deauthentication reset the session and remove its queued EAPOL frames. If this assumption is wrong, a run that depends on rekeying, power save or fragmentation shows a join or a rekey that the chip would handle differently, silently."
+        "reference": "none: project assumption (the scope list in the patch message; reassociation in FC_MGMT_ASSOC_REQ, hw/net/esp_wifi_ap.c)",
+        "text": "The model has no rekeying and no group-key handshake, no PMF, TKIP or WPA3, and no fragmentation, reassembly, A-MSDU or power save. If this assumption is wrong, a run that depends on rekeying, power save or fragmentation shows a join or a rekey that the chip would handle differently, silently."
+      },
+      {
+        "id": "message-3-resend",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_wpa_msg2, the resend branch, and WPA_MSG3_MAX_SENDS in hw/net/esp_wifi_ap.c)",
+        "text": "Message 3 has no retransmit timer. It is resent only when the station repeats message 2, up to three sends. A lost message 4 is recovered only when the station repeats message 2. If this assumption is wrong, a join that loses one frame fails in the model where a real access point would retry; the failure is visible, because the run has no completion line."
+      },
+      {
+        "id": "message-3-abandon",
+        "basis": "assumed",
+        "reference": "none: project assumption (the branch that writes \"message 3 not sent; session wiped\" in esp_wifi_ap_wpa_msg2)",
+        "text": "When the first message 3 cannot be built or queued, the attempt is abandoned: the session keys, nonces and counters are wiped, and the station returns to the authenticated state. No message 1 is sent until the station associates again, and nothing tells the station. A new handshake happens only if the station starts a new association; the model does not force one. If this assumption is wrong, a real access point would keep the session and retry; the model ends the join, visibly, as the missing completion line."
+      },
+      {
+        "id": "queued-not-delivered",
+        "basis": "assumed",
+        "reference": "none: project assumption (the state names and esp_wifi_ap_wpa_purge_session in hw/net/esp_wifi_ap.c)",
+        "text": "The states record that a message was queued for transmission, not that it was delivered. A queued frame can be purged before delivery by a new authentication, association or deauthentication. If this assumption is wrong, a state reports a message as sent when the station never received it; a message 4 that follows is accepted, silently, for keys the station may not hold."
+      },
+      {
+        "id": "report-lines",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_report_wpa2, esp_wifi_ap_realize, and the completion write in esp_wifi_ap_wpa_msg4 in hw/net/esp_wifi_ap.c)",
+        "text": "The access point writes 'wpa2-handshake-report 1' to standard error once per process, when it is realised and before its network interface is registered, and writes 'wpa2-handshake-complete' with the virtual time at each completed handshake. A failed report write fails the realise and registers nothing; a failed completion write shuts the machine down with status 1. A run with the report line and no completion line shows that no handshake completed. A run without the report line cannot show that handshakes were reported. If this assumption is wrong, a run counts completions that are not there or misses ones that are, silently."
+      },
+      {
+        "id": "passphrase-file",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_wpa_passphrase_load in hw/net/esp_wifi_ap.c)",
+        "text": "The passphrase is read from the file named by passphrase-file: 8 to 63 printable ASCII characters, with at most one trailing newline. Errors name the property and never the content, and the passphrase is never logged. If this assumption is wrong, a passphrase the chip accepts is refused at start-up, visibly; or a file the chip refuses is accepted, and the join fails the MIC check, visibly."
+      },
+      {
+        "id": "realise-retained-secrets",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_realize in hw/net/esp_wifi_ap.c, and the machine's treatment of a realise error as fatal in hw/xtensa/esp32.c)",
+        "text": "A failed report write fails the realise after the passphrase is loaded and the PMK is derived, and both stay in the device until finalisation. The machine treats a realise error as fatal, so no retry on the same object happens. If this assumption is wrong, and a retry with a changed configuration is added, the retry would reuse the old passphrase and PMK, silently."
+      },
+      {
+        "id": "wipe-at-reset",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_wpa_reset and esp_wifi_ap_wpa_wipe_all in hw/net/esp_wifi_ap.c; the comment on the WPA2-PSK state in include/hw/net/esp_wifi_ap.h)",
+        "text": "Device reset wipes the session keys, nonces and counters and the derived PMK. The passphrase is kept, so that the access point can work again after the reset, until the device is finalised, which wipes everything. If this assumption is wrong, the passphrase stays in memory for longer than a reader expects; no trace or log carries it, so no record changes."
+      },
+      {
+        "id": "open-default-unchanged",
+        "basis": "assumed",
+        "reference": "none: project assumption (the capability and beacon code in hw/net/esp_wifi_ap.c, which adds the privacy bit only in WPA2 mode)",
+        "text": "With the passphrase file unset, the access point is open, and its beacon and probe response bytes are unchanged from the base. Fragments are forwarded and QoS data is dropped, as in the base. If this assumption is wrong, open-network runs differ from the base, silently, and the record describes a different open network than the base's."
+      },
+      {
+        "id": "receive-bounds",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_ap_receive in hw/net/esp_wifi_ap.c, with its size checks)",
+        "text": "Every received frame is bounds-checked before its first byte is read; a packet too short or too large is dropped with a traced reason ('packet too short', 'packet too large'). If this assumption is wrong, the model reads past the packet, and a run takes guest data beyond the frame as frame content, silently."
+      },
+      {
+        "id": "management-queue-room",
+        "basis": "assumed",
+        "reference": "none: project assumption (the queue check in esp_wifi_ap_handle_mgmt before any state change, and the trace esp32_wifi_mgmt_queue_full)",
+        "text": "A management response is queued only when the queue has room, checked before any state changes. When the queue is full the request changes nothing and esp32_wifi_mgmt_queue_full is traced. If this assumption is wrong, a station whose request was dropped stays in its old state, and the run shows no answer; the trace shows the drop when it happens."
+      },
+      {
+        "id": "frame-size-bounds",
+        "basis": "assumed",
+        "reference": "none: project assumption (FRAME_MAX and the bound on frames to the station in hw/net/esp_wifi_ap.c, with its comment)",
+        "text": "The largest frame bridged to the station is 1598 bytes of the 1600-byte frame buffer; the bound leaves a margin of two bytes. The largest whole frame the transmit path delivers is 1596 bytes. A frame over the bound is dropped with the trace 'frame too large'. If this assumption is wrong, a frame of 1599 or 1600 bytes that the chip delivers is dropped, visibly, with that trace."
+      },
+      {
+        "id": "dma-chain-limits",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp_wifi_tx_gather and DESC_CHAIN_MAX in hw/net/esp_wifi_dma.c; the esp32_wifi_tx_cut trace in esp32_wifi_transmit in hw/net/esp32_wifi.c)",
+        "text": "A transmit chain is refused with a trace when a descriptor or buffer cannot be read, when a chunk would be cut at the frame buffer, or when the chain ends without an end mark within 16 descriptors. A frame that reaches the model was read completely (every read returned OK), ended with its end mark within the limit, and was not cut. If this assumption is wrong, a legitimate chain of more than 16 descriptors is dropped with a trace, visibly; a chain the chip sends without an end mark is dropped the same way, and every frame of the run fails the same way."
+      },
+      {
+        "id": "chain-regions-accept-reads",
+        "basis": "assumed",
+        "reference": "none: project assumption (the READ_FAILED results of esp_wifi_tx_gather in hw/net/esp_wifi_dma.c; the unimplemented device regions of hw/xtensa/esp32.c)",
+        "text": "A read counts as OK in any region that accepts the access, including the unimplemented device regions, which return zeros. So 'read completely' means every read returned OK, not that the bytes came from guest RAM. If this assumption is wrong, a chain that reads from an unmodelled region is bridged as a guest frame, silently."
+      },
+      {
+        "id": "open-mode-bridge",
+        "basis": "assumed",
+        "reference": "none: project assumption (the fragment check in esp_wifi_ap_wpa_data, which open mode does not run)",
+        "text": "In open mode, fragments are forwarded and QoS data is dropped, as in the base. If this assumption is wrong, open-mode runs bridge or drop frames differently from the base, silently."
       }
     ]
   },
