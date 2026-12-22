@@ -3,6 +3,8 @@
 import re
 from collections.abc import Mapping, Sequence
 
+from pydantic import Field
+
 from tracecad.engine import Record
 from tracecad.evidence import Intervention, Method
 from tracecad.pintrace import (
@@ -25,8 +27,8 @@ RESET_CAUSES: Mapping[int, str] = {
 _DRIVES = {"H": "high", "L": "low", "Z": "hiz", "X": "unknown"}
 _PULLS = {"N": "none", "U": "up", "D": "down"}
 _TIMING = {"p": "peripheral", "c": "cpu"}
-_REGISTERS = {"out", "enable", "out_sel", "pin", "iomux", "rtcio"}
-_FIELD_COUNTS = {"P": 7, "W": 4, "R": 5, "U": 5}
+_REGISTERS = {"out", "enable", "out_sel", "pin", "iomux", "rtcio", "rmt"}
+_FIELD_COUNTS = {"P": 7, "W": 4, "R": 5, "U": 5, "F": 4}
 _MAX_EVENTS = 10000
 _MAX_TIME = 60_000_000_000
 
@@ -38,6 +40,32 @@ class Unmodelled(Record):
     value: int
 
 
+class FaultWrite(Record):
+    gpio: int = Field(ge=0, le=39)
+    field: str
+
+
+class FaultReset(Record):
+    """A reset record inside a fault pair, with the causes both CPUs reported."""
+
+    mask: int = Field(ge=0, le=0xFFFFFFFF)
+    pro_cause: str
+    app_cause: str
+
+
+class FaultMark(Record):
+    index: int = Field(ge=0, le=7)
+    t_ns: int = Field(ge=0, le=_MAX_TIME)
+    events_before: int = Field(ge=0)
+    events_inside: int = Field(ge=0)
+    resets: list[FaultReset] = Field(default_factory=list)
+    writes: list[FaultWrite] = Field(default_factory=list, max_length=64)
+
+    @property
+    def resets_inside(self) -> int:
+        return len(self.resets)
+
+
 class Decoded(Record):
     """A truncated tap cannot prove no unmodelled writes or zero configuration writes."""
 
@@ -45,6 +73,11 @@ class Decoded(Record):
     unmodelled: list[Unmodelled]
     truncated: bool
     dropped_tail: str
+    faults: list[FaultMark] = Field(default_factory=list)
+
+
+def _cause(code: int) -> str:
+    return RESET_CAUSES.get(code, f"UNKNOWN_{code}")
 
 
 def _error(line: int, reason: str) -> ValueError:
@@ -112,6 +145,10 @@ def decode(
     audits = {str(pin): PinAudit(register_writes=0) for pin in pins}
     resets: list[ResetEvent] = []
     unmodelled: list[Unmodelled] = []
+    faults: list[FaultMark] = []
+    active: FaultMark | None = None
+    fault_line = 0
+    seen_faults: set[int] = set()
     injections = dict(injected)
     matched: set[int] = set()
     previous = 0
@@ -129,10 +166,37 @@ def decode(
             raise _error(line_no, "timestamp lower than previous record")
         if timestamp > duration_ns:
             raise _error(line_no, "timestamp above duration")
+        if active is not None:
+            if kind not in ("P", "W", "R", "U", "F"):
+                raise _error(line_no, "record not allowed inside fault pair")
+            if timestamp != active.t_ns:
+                raise _error(line_no, "fault pair timestamp differs")
         previous = timestamp
         if kind != "P" or timestamp != 0:
             initial_block = False
-        if kind == "P":
+        if kind == "F":
+            if re.fullmatch(r"[0-7]", fields[2], flags=re.ASCII) is None:
+                raise _error(line_no, "invalid fault index")
+            index = int(fields[2])
+            if fields[3] == "begin":
+                if active is not None:
+                    raise _error(line_no, "fault pairs cannot nest")
+                if index in seen_faults:
+                    raise _error(line_no, "fault index already used")
+                seen_faults.add(index)
+                fault_line = line_no
+                active = FaultMark(index=index, t_ns=timestamp, events_before=len(events), events_inside=0)
+            elif fields[3] == "end":
+                if active is None:
+                    raise _error(line_no, "fault end without begin")
+                if index != active.index:
+                    raise _error(line_no, "fault pair index differs")
+                active.events_inside = len(events) - active.events_before
+                faults.append(active)
+                active = None
+            else:
+                raise _error(line_no, "invalid fault phase")
+        elif kind == "P":
             gpio = _gpio(fields[2], line_no)
             drive = _choice(fields[3], _DRIVES, line_no, "drive")
             pull = _choice(fields[4], _PULLS, line_no, "pull")
@@ -156,22 +220,33 @@ def decode(
             gpio = _gpio(fields[2], line_no)
             if fields[3] not in _REGISTERS:
                 raise _error(line_no, "invalid register")
+            if active is not None:
+                if len(active.writes) >= 64:
+                    raise _error(line_no, "more than 64 fault writes")
+                active.writes.append(FaultWrite(gpio=gpio, field=fields[3]))
             if gpio in pins:
                 audits[str(gpio)].register_writes += 1
         elif kind == "R":
-            _number(fields[2], line_no, base=16)
+            mask = _number(fields[2], line_no, base=16)
             cause = _number(fields[3], line_no)
-            _number(fields[4], line_no)
+            app_cause = _number(fields[4], line_no)
             origin = injections.get(timestamp, "firmware")
+            if active is not None:
+                if timestamp in injections and origin != "test":
+                    raise _error(line_no, "fault reset injection must be test")
+                origin = "test"
+                active.resets.append(FaultReset(mask=mask, pro_cause=_cause(cause),
+                                                app_cause=_cause(app_cause)))
             if timestamp in injections:
                 matched.add(timestamp)
-            resets.append(ResetEvent(t_ns=timestamp, cause=RESET_CAUSES.get(cause, f"UNKNOWN_{cause}"),
-                                     injected_by=origin))
+            resets.append(ResetEvent(t_ns=timestamp, cause=_cause(cause), injected_by=origin))
         else:
             block = _token(fields[2], line_no)
             offset = _number(fields[3], line_no, base=16)
             value = _number(fields[4], line_no, base=16)
             unmodelled.append(Unmodelled(t_ns=timestamp, block=block, offset=offset, value=value))
+    if active is not None and not truncated:
+        raise _error(fault_line, "fault pair is not closed")
     if len(initial) != len(pins):
         raise _error(len(lines), "missing initial state")
     if set(injections) != matched:
@@ -183,4 +258,4 @@ def decode(
         interventions=list(interventions), circuit=circuit,
         limitations=["tap truncated at end of run"] if truncated else [],
     )
-    return Decoded(trace=trace, unmodelled=unmodelled, truncated=truncated, dropped_tail=dropped_tail)
+    return Decoded(trace=trace, unmodelled=unmodelled, truncated=truncated, dropped_tail=dropped_tail, faults=faults)

@@ -154,3 +154,143 @@ def test_unterminated_record_is_preserved_as_tail(tail):
 
 def test_complete_tap_has_empty_dropped_tail():
     assert run(BASE).dropped_tail == ""
+
+
+def test_existing_tap_has_no_fault_marks():
+    assert run(BASE + "P 1 25 H N gpio c\n").faults == []
+
+
+def test_fault_pair_tracks_ordered_observed_events_resets_and_writes():
+    result = run(
+        BASE + "P 1 25 H N gpio c\nP 1 30 H N gpio c\n"
+        "F 2 3 begin\nW 2 30 rmt\nW 2 25 out\nP 2 30 L N gpio c\n"
+        "P 2 25 L N gpio c\nR 2 a 3 3\nU 2 rmt 0 1\nF 2 3 end\n"
+        "P 2 26 H N gpio c\n"
+    )
+    assert [mark.model_dump() for mark in result.faults] == [{
+        "index": 3, "t_ns": 2, "events_before": 1, "events_inside": 1,
+        "resets": [{"mask": 10, "pro_cause": "SW", "app_cause": "SW"}],
+        "writes": [{"gpio": 30, "field": "rmt"}, {"gpio": 25, "field": "out"}],
+    }]
+    assert result.trace.resets[0].injected_by == "test"
+    assert len(result.trace.events) == 3
+    assert result.trace.audits["25"].register_writes == 1
+
+
+def test_empty_and_multiple_fault_pairs_in_tap_order():
+    result = run(BASE + "F 1 7 begin\nF 1 7 end\nF 2 0 begin\nF 2 0 end\n")
+    assert [(mark.index, mark.t_ns, mark.events_before, mark.events_inside, mark.resets_inside, mark.writes)
+            for mark in result.faults] == [(7, 1, 0, 0, 0, []), (0, 2, 0, 0, 0, [])]
+
+
+@pytest.mark.parametrize(("records", "line"), [
+    ("F 1 0 end\n", 4),
+    ("F 1 0 begin\nF 1 1 begin\n", 5),
+    ("F 1 0 begin\nF 1 1 end\n", 5),
+    ("F 1 0 begin\nF 2 0 end\n", 5),
+    ("F 1 0 begin\nW 2 25 out\n", 5),
+    ("F 1 0 begin\nF 1 0 end\nF 2 0 begin\n", 6),
+    ("F 1 0 begin\n", 4),
+    ("F 1 8 begin\n", 4),
+    ("F 1 00 begin\n", 4),
+    ("F 1 0 START\n", 4),
+    ("F 1 0 begin\nQ 1\n", 5),
+])
+def test_fault_pair_violations_report_line(records, line):
+    with pytest.raises(ValueError, match=rf"line {line}(?:\D|$)"):
+        run(BASE + records)
+
+
+def test_truncated_fault_pair_is_not_reported():
+    result = run(BASE + "F 1 0 begin\nW 1 25 rmt\nP 1 25 H N gpio")
+    assert result.truncated and result.faults == []
+    assert result.trace.audits["25"].register_writes == 1
+
+
+def test_truncated_fault_pair_keeps_earlier_completed_pair():
+    result = run(BASE + "F 1 0 begin\nF 1 0 end\nF 2 1 begin\nP 2 25 H N gpio")
+    assert result.truncated
+    assert [mark.index for mark in result.faults] == [0]
+
+
+def test_rmt_write_counts_like_other_configuring_writes():
+    result = run(BASE + "W 1 25 rmt\n")
+    assert result.trace.audits["25"].register_writes == 1
+    assert result.faults == []
+
+
+def test_unknown_register_inside_fault_is_rejected():
+    with pytest.raises(ValueError, match="line 5.*register"):
+        run(BASE + "F 1 0 begin\nW 1 25 unknown\nF 1 0 end\n")
+
+
+@pytest.mark.parametrize(("count", "valid"), [(64, True), (65, False)])
+def test_fault_write_limit(count, valid):
+    text = BASE + "F 1 0 begin\n" + "W 1 30 rmt\n" * count + "F 1 0 end\n"
+    if valid:
+        assert len(run(text).faults[0].writes) == count
+    else:
+        with pytest.raises(ValueError, match="line 69"):
+            run(text)
+
+
+def test_fault_reset_accepts_test_injection_and_rejects_circuit_origin(circuit):
+    text = BASE + "F 1 0 begin\nR 1 1 3 3\nF 1 0 end\n"
+    assert run(text, injected=[(1, "test")]).trace.resets[0].injected_by == "test"
+    with pytest.raises(ValueError, match="line 5"):
+        run(text, injected=[(1, "circuit")], circuit=circuit)
+
+
+def test_fault_record_at_zero_ends_initial_block():
+    text = "trace-tap 1\nP 0 25 Z N gpio c\nF 0 0 begin\nF 0 0 end\nP 0 26 L N gpio c\n"
+    with pytest.raises(ValueError, match="missing initial"):
+        run(text)
+
+
+def test_same_timestamp_pad_events_are_sliced_by_position():
+    result = run(BASE + "P 2 25 H N gpio p\nF 2 0 begin\nP 2 25 L N gpio c\nF 2 0 end\nP 2 26 H N gpio c\n")
+    mark = result.faults[0]
+    assert (mark.events_before, mark.events_inside) == (1, 1)
+    assert [(event.t_ns, event.gpio, event.drive) for event in result.trace.events] == [
+        (2, 25, "high"), (2, 25, "low"), (2, 26, "high")]
+
+
+def test_timing_tag_of_pad_event_inside_pair_is_kept():
+    result = run(BASE + "F 1 0 begin\nP 1 25 H U sig1 p\nP 1 26 L D gpio c\nF 1 0 end\n")
+    assert [(event.gpio, event.timed_by) for event in result.trace.events] == [(25, "peripheral"), (26, "cpu")]
+    assert result.faults[0].events_inside == 2
+
+
+def test_unmodelled_write_inside_pair_stays_in_global_list():
+    result = run(BASE + "F 1 0 begin\nU 1 rmt 10 ff\nF 1 0 end\n")
+    assert [(item.t_ns, item.block, item.offset, item.value) for item in result.unmodelled] == [
+        (1, "rmt", 16, 255)]
+    assert result.faults[0].events_inside == 0 and result.faults[0].writes == []
+
+
+def test_reset_inside_and_outside_pair_at_same_timestamp_are_distinct():
+    result = run(BASE + "F 1 0 begin\nR 1 1 3 3\nF 1 0 end\nR 1 1 3 3\n")
+    assert [reset.injected_by for reset in result.trace.resets] == ["test", "firmware"]
+    assert len(result.faults[0].resets) == 1
+    assert result.faults[0].resets_inside == 1
+
+
+def test_fault_reset_record_decodes_both_cpu_causes():
+    result = run(BASE + "F 1 0 begin\nR 1 1f 1 15\nR 1 0 1 99\nF 1 0 end\n", injected=[(1, "test")])
+    assert [(reset.mask, reset.pro_cause, reset.app_cause) for reset in result.faults[0].resets] == [
+        (31, "POWERON", "BROWNOUT"), (0, "POWERON", "UNKNOWN_99")]
+
+
+def test_eight_completed_marks_are_accepted_in_order():
+    text = BASE + "".join(f"F 1 {index} begin\nF 1 {index} end\n" for index in range(8))
+    assert [mark.index for mark in run(text).faults] == list(range(8))
+
+
+@pytest.mark.parametrize("count", [10000, 10001])
+def test_event_limit_inside_fault_pair(count):
+    text = BASE + "F 1 0 begin\n" + "P 1 25 H N gpio p\n" * count + "F 1 0 end\n"
+    if count == 10000:
+        assert run(text).faults[0].events_inside == 10000
+    else:
+        with pytest.raises(ValueError, match="line 10005.*10000"):
+            run(text)
