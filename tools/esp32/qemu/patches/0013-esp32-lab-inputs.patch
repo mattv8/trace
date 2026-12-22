@@ -1,0 +1,421 @@
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -850,6 +850,8 @@
+  * work is not ordered by it. A reset passes notify false: the GPIO block's reset pass
+  * notifies no rise.
+  */
++static void lab_sample(Esp32GpioState *s, int64_t now);
++
+ static void esp32_gpio_resolve_all(Esp32GpioState *s, bool notify)
+ {
+     uint64_t rose = 0;
+@@ -864,6 +866,9 @@
+         if (!was_high && s->pad_state[pad][0] == 'H') {
+             rose |= BIT_ULL(pad);
+         }
++    }
++    if (s->lab) {
++        lab_sample(s, now);
+     }
+     if (!notify || !s->pad_high_fn) {
+         return;
+@@ -1149,6 +1154,22 @@
+     case A_GPIO_ENABLE1:
+         *value = s->gpio_enable1 >> shift;
+         return true;
++    case 0x3c: { /* GPIO_IN: preserve the legacy result for unowned pins */
++        uint32_t legacy = s->in_off == word
++            ? (s->gpio_out & s->gpio_enable) |
++              (s->gpio_pullup & ~s->gpio_enable)
++            : 0;
++        uint32_t mask = s->lab_input_mask;
++
++        *value = ((legacy & ~mask) | (s->lab_input_value & mask)) >> shift;
++        return true;
++    }
++    case 0x40: { /* GPIO_IN1: GPIO32 through GPIO39 */
++        uint32_t mask = s->lab_input_mask >> 32;
++
++        *value = ((s->lab_input_value >> 32) & mask) >> shift;
++        return true;
++    }
+     default:
+         return esp32_gpio_matrix_read(s, word, shift, value);
+     }
+@@ -1867,13 +1888,275 @@
+         /* Resolves the pads once, at the end of the reset: no notification */
+         esp32_gpio_resolve_all(s, false);
+         /* Matrix inputs are external and keep their last values */
++    }
++}
++
++/* Digital contact harness. External levels never modify the output tap. */
++typedef struct {
++    int64_t deadline;
++    int source;
++    unsigned pin;
++    char level;
++} LabEdge;
++
++typedef struct {
++    int source;
++    int64_t delay;
++    bool inverted;
++    char previous;
++    char pull;
++    bool scripted;
++} LabInput;
++
++typedef struct Esp32Lab {
++    LabInput inputs[ESP_GPIO_MAX_PINS];
++    GQueue pending;
++    QEMUTimer *timer;
++    char command[32];
++    unsigned used;
++    unsigned emitted;
++} Esp32Lab;
++
++static void lab_invalid(void)
++{
++    error_report("invalid or over-budget ESP32 lab stream");
++    exit(EXIT_FAILURE);
++}
++
++static void lab_emit(Esp32GpioState *s, const char *text)
++{
++    int len = strlen(text);
++
++    if (++s->lab->emitted > 10001 ||
++        qemu_chr_fe_write_all(&s->lab_events, (const uint8_t *)text, len) != len) {
++        lab_invalid();
++    }
++}
++
++static void lab_apply(Esp32GpioState *s, LabEdge edge, int64_t now)
++{
++    uint64_t bit = BIT_ULL(edge.pin);
++    char level = edge.level;
++    char line[80];
++
++    if (level == 'Z' && s->lab->inputs[edge.pin].pull) {
++        level = s->lab->inputs[edge.pin].pull;
++    }
++    s->lab_input_mask |= bit;
++    s->lab_input_value &= ~bit;
++    if (level == '1') {
++        s->lab_input_value |= bit;
++    }
++    if (edge.source < 0) {
++        snprintf(line, sizeof(line), "I %" PRId64 " %u %c\n",
++                 now, edge.pin, level);
++    } else {
++        snprintf(line, sizeof(line), "F %" PRId64 " %d %u %c\n",
++                 now, edge.source, edge.pin, level);
++    }
++    lab_emit(s, line);
++}
++
++static void lab_dispatch(void *opaque)
++{
++    Esp32GpioState *s = opaque;
++    Esp32Lab *lab = s->lab;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    LabEdge *head;
++
++    if (!esp32_trace_in_window(now)) {
++        return;
++    }
++    while ((head = g_queue_peek_head(&lab->pending))) {
++        if (head->deadline > now) {
++            timer_mod_ns(lab->timer, head->deadline);
++            break;
++        }
++        lab_apply(s, *head, now);
++        g_free(g_queue_pop_head(&lab->pending));
++    }
++}
++
++static void lab_schedule(Esp32GpioState *s, LabEdge edge)
++{
++    GQueue *queue = &s->lab->pending;
++    LabEdge *item = g_new(LabEdge, 1);
++    GList *pos = queue->tail;
++
++    if (queue->length >= 10000) {
++        lab_invalid();
++    }
++    *item = edge;
++    /* Stable order for simultaneous edges, including back-to-back pulses. */
++    while (pos && ((LabEdge *)pos->data)->deadline > edge.deadline) {
++        pos = pos->prev;
++    }
++    if (pos) {
++        g_queue_insert_after(queue, pos, item);
++    } else {
++        g_queue_push_head(queue, item);
++    }
++}
++
++static void lab_sample(Esp32GpioState *s, int64_t now)
++{
++    for (unsigned i = 0; i < ESP_GPIO_MAX_PINS; i++) {
++        LabInput *input = &s->lab->inputs[i];
++        char drive, level;
++
++        if (input->source < 0) {
++            continue;
++        }
++        drive = s->pad_state[input->source][0];
++        if (drive == input->previous) {
++            continue;
++        }
++        input->previous = drive;
++        level = (drive == 'H' || drive == 'L')
++                ? '0' + ((drive == 'H') != input->inverted)
++                : (drive == 'Z' ? 'Z' : 'X');
++        lab_schedule(s, (LabEdge){ now + input->delay, input->source,
++                                   i, level });
+     }
++    lab_dispatch(s);
+ }
+ 
++static uint64_t lab_number(const char *field, uint64_t max)
++{
++    uint64_t n;
++
++    if (!field[0] || (field[0] == '0' && field[1]) ||
++        strspn(field, "0123456789") != strlen(field) ||
++        qemu_strtou64(field, NULL, 10, &n) || n > max) {
++        lab_invalid();
++    }
++    return n;
++}
++
++static unsigned lab_pin(const char *field)
++{
++    unsigned pin = lab_number(field, ESP_GPIO_MAX_PINS - 1);
++
++    if (!(ESP32_GPIO_PIN_PADS & BIT_ULL(pin))) {
++        lab_invalid();
++    }
++    return pin;
++}
++
++static void lab_line(Esp32GpioState *s, const char *line, bool live)
++{
++    g_auto(GStrv) fields = g_strsplit(line, " ", 6);
++    unsigned count = g_strv_length(fields);
++    unsigned pin;
++    LabInput *input;
++
++    if (!live && count == 3 && !strcmp(fields[0], "P")) {
++        pin = lab_pin(fields[1]);
++        input = &s->lab->inputs[pin];
++        if (input->pull) {
++            lab_invalid();
++        }
++        input->pull = '0' + lab_number(fields[2], 1);
++        lab_apply(s, (LabEdge){ 0, -1, pin, input->pull }, 0);
++    } else if (!live && count == 5 && !strcmp(fields[0], "F")) {
++        unsigned source = lab_pin(fields[1]);
++
++        pin = lab_pin(fields[2]);
++        input = &s->lab->inputs[pin];
++        if (source >= 34 || source == pin || input->source >= 0 ||
++            input->scripted) {
++            lab_invalid();
++        }
++        input->source = source;
++        input->delay = lab_number(fields[3], 60000000000ULL);
++        input->inverted = lab_number(fields[4], 1);
++    } else if (count == (live ? 3 : 4) && !strcmp(fields[0], "I")) {
++        int64_t when = live ? qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
++                            : lab_number(fields[1], 60000000000ULL);
++        char level = '0' + lab_number(fields[count - 1], 1);
++
++        pin = lab_pin(fields[count - 2]);
++        input = &s->lab->inputs[pin];
++        if (input->source >= 0 || (live && input->scripted)) {
++            lab_invalid();
++        }
++        input->scripted = !live;
++        lab_schedule(s, (LabEdge){ when, -1, pin, level });
++    } else {
++        lab_invalid();
++    }
++}
++
++static int lab_can_read(void *opaque)
++{
++    return 32;
++}
++
++static void lab_read(void *opaque, const uint8_t *buf, int size)
++{
++    Esp32GpioState *s = opaque;
++    Esp32Lab *lab = s->lab;
++
++    for (int i = 0; i < size; i++) {
++        if (buf[i] == '\n') {
++            lab->command[lab->used] = 0;
++            lab_line(s, lab->command, true);
++            lab->used = 0;
++            lab_dispatch(s);
++        } else if (!buf[i] || lab->used >= sizeof(lab->command) - 1) {
++            lab_invalid();
++        } else {
++            lab->command[lab->used++] = buf[i];
++        }
++    }
++}
++
++static void lab_init(Esp32GpioState *s)
++{
++    char line[96];
++    FILE *file;
++
++    if (!s->lab_script && !qemu_chr_fe_backend_connected(&s->lab_events) &&
++        !qemu_chr_fe_backend_connected(&s->lab_control)) {
++        return;
++    }
++    if (!s->lab_script || !esp32_gpio_is_classic(s) ||
++        !qemu_chr_fe_backend_connected(&s->lab_events) ||
++        !qemu_chr_fe_backend_connected(&s->lab_control)) {
++        lab_invalid();
++    }
++    s->lab = g_new0(Esp32Lab, 1);
++    for (unsigned i = 0; i < ESP_GPIO_MAX_PINS; i++) {
++        s->lab->inputs[i].source = -1;
++    }
++    s->lab->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lab_dispatch, s);
++    lab_emit(s, "trace-lab 1\n");
++    file = fopen(s->lab_script, "r");
++    if (!file) {
++        lab_invalid();
++    }
++    while (fgets(line, sizeof(line), file)) {
++        char *end = strchr(line, '\n');
++
++        if (!end) {
++            lab_invalid();
++        }
++        *end = 0;
++        lab_line(s, line, false);
++    }
++    if (ferror(file) || fclose(file)) {
++        lab_invalid();
++    }
++    lab_sample(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    qemu_chr_fe_set_handlers(&s->lab_control, lab_can_read, lab_read, NULL,
++                             NULL, s, NULL, true);
++}
++
+ static void esp32_gpio_realize(DeviceState *dev, Error **errp)
+ {
+     Esp32GpioState *s = ESP32_GPIO(dev);
+ 
++    lab_init(s);
+     if (esp32_gpio_is_classic(s) && qemu_chr_fe_backend_connected(&s->tap)) {
+         esp32_trace_attach(&s->tap, s, esp32_gpio_pad_selects_matrix_signal);
+         esp32_trace_initial(s->pad_state, ESP_GPIO_MAX_PINS);
+@@ -1935,6 +2218,9 @@
+      * the default value to 0. */
+     DEFINE_PROP_UINT32("strap_mode", Esp32GpioState, strap_mode, 0),
+     DEFINE_PROP_CHR("tap", Esp32GpioState, tap),
++    DEFINE_PROP_STRING("lab-script", Esp32GpioState, lab_script),
++    DEFINE_PROP_CHR("lab-events", Esp32GpioState, lab_events),
++    DEFINE_PROP_CHR("lab-control", Esp32GpioState, lab_control),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -91,6 +91,13 @@
+     uint32_t gpio_enable_known;
+     uint32_t gpio_enable1_known;
+     uint32_t gpio_pullup;   /* bitmask: pins with pull-up enabled */
++    /* Lab-owned input bits and their binary readback; Z/X read as zero. */
++    uint64_t lab_input_mask;
++    uint64_t lab_input_value;
++    char *lab_script;
++    CharBackend lab_events;
++    CharBackend lab_control;
++    struct Esp32Lab *lab;
+     uint32_t out_off;       /* GPIO_OUT_REG offset */
+     uint32_t out_w1ts_off;  /* GPIO_OUT_W1TS_REG offset */
+     uint32_t out_w1tc_off;  /* GPIO_OUT_W1TC_REG offset */
+--- a/tests/qtest/trace-esp32-gpio-test.c
++++ b/tests/qtest/trace-esp32-gpio-test.c
+@@ -1481,12 +1481,44 @@
+     expect_state(qts, 5, "X U gpio");
+     qtest_writeb(qts, GPIO_BASE + PIN_REG(5), 0x00);
+     expect_state(qts, 5, "H U gpio");
++    qtest_quit(qts);
++}
++
++static void test_lab_feedback(void)
++{
++    g_autofree char *path = NULL;
++    int fd = g_file_open_tmp("lab-XXXXXX", &path, NULL);
++    QTestState *qts;
++
++    g_assert_cmpint(fd, >=, 0);
++    close(fd);
++    g_assert_true(g_file_set_contents(path,
++        "P 32 0\nF 25 32 100 0\nI 50 27 1\nI 75 27 0\n", -1, NULL));
++    qts = qtest_initf("-machine esp32 -smp 2 "
++                      "-global driver=esp32.gpio,property=lab-script,value=%s "
++                      "-chardev null,id=events -global driver=esp32.gpio,property=lab-events,value=events "
++                      "-chardev null,id=control -global driver=esp32.gpio,property=lab-control,value=control",
++                      path);
++    unlink(path);
++    select_gpio(qts, 25);
++    drive_pad25_high(qts);
++    qtest_clock_step(qts, 50);
++    g_assert_true(qtest_readl(qts, GPIO_BASE + 0x3c) & BIT(27));
++    qtest_clock_step(qts, 49);
++    g_assert_false(qtest_readl(qts, GPIO_BASE + 0x3c) & BIT(27));
++    g_assert_false(qtest_readl(qts, GPIO_BASE + 0x40) & 1);
++    qtest_clock_step(qts, 1);
++    g_assert_true(qtest_readl(qts, GPIO_BASE + 0x40) & 1);
++    write_reg(qts, OUT_REG, 0);
++    qtest_clock_step(qts, 100);
++    g_assert_false(qtest_readl(qts, GPIO_BASE + 0x40) & 1);
+     qtest_quit(qts);
+ }
+ 
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/trace/esp32/gpio/lab-feedback", test_lab_feedback);
+     qtest_add_func("/trace/esp32/gpio/reset-values", test_initial);
+     qtest_add_func("/trace/esp32/gpio/output", test_output);
+     qtest_add_func("/trace/esp32/gpio/enable", test_enable);
+--- a/hw/misc/esp32_trace.c
++++ b/hw/misc/esp32_trace.c
+@@ -86,9 +86,14 @@
+         return false;
+     }
+     *now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    return trace.end_ns <= 0 || *now < (uint64_t)trace.end_ns;
++    return esp32_trace_in_window(*now);
+ }
+ 
++bool esp32_trace_in_window(uint64_t now)
++{
++    return !trace.sealed && (trace.end_ns <= 0 || now < (uint64_t)trace.end_ns);
++}
++
+ /*
+  * Latches the first failure. Once the initial block is written the failure is
+  * reported and the run is asked to exit with status 1; the request is deferred
+--- a/include/hw/misc/esp32_trace_internal.h
++++ b/include/hw/misc/esp32_trace_internal.h
+@@ -27,6 +27,7 @@
+  * after the bound has no effect.
+  */
+ void esp32_trace_set_end_ns(int64_t end_ns);
++bool esp32_trace_in_window(uint64_t now);
+ 
+ /*
+  * The reason of the first failure (NULL if none). A failed tap writes nothing
