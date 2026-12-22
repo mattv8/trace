@@ -16,4 +16,4 @@ export interface Gate {
 }
 export interface Job { id: string; revision: string; kind: string; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; findings: Finding[]; files: string[]; gate?: Gate }
 export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; jobs: Job[] }
-export interface ProjectSummary { name: string; revision: string }
+export interface ProjectSummary { name: string; revision: string; role?: 'owner' | 'editor' | 'viewer' }

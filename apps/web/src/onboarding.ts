@@ -174,7 +174,7 @@ export function buildHarnessGuide(options: HarnessGuideOptions): HarnessGuide {
     primarySnippet: '',
     ...clientDetails[clientId],
     prerequisite: transport === 'http'
-      ? 'Export TRACE_MCP_TOKEN in the environment that launches your client. Never commit a token to repository config files.'
+      ? 'For token-based configuration, export TRACE_MCP_TOKEN in the environment that launches your client. Never commit a token to repository config files.'
       : 'Pin an identical absolute TRACE_HOME path across your MCP client, tracecad worker, and tracecad serve. No bearer token is needed over local stdio.',
     ...details,
   }
