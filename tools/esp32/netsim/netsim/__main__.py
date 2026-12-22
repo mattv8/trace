@@ -17,7 +17,7 @@ def main() -> None:
     subcommands.add_parser("selftest")
     args = parser.parse_args()
     if args.command != "init":
-        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(143 if args.command == "selftest" else 0))
     if args.command == "ntp":
         ntp.serve(silent=args.silent)
         return
