@@ -54,6 +54,7 @@ SUMMARY_KEYS = (
     "coverage",
     "limitations",
     "waveform_sha256",
+    "compiled_sha256",
 )
 
 
@@ -309,6 +310,10 @@ def _baselines(store, name: str, record: dict) -> dict:
                 "requirement", "metric", "probe", "minimum", "maximum", "threshold",
                 "start", "stop", "at", "reference", "effect",
             )},
+            "reference_threshold": item.get("reference_threshold", item.get("threshold")) if item["metric"] == "delay"
+                                   else item.get("reference_threshold"),
+            "direction": item.get("direction", "rising"),
+            "reference_direction": item.get("reference_direction", "rising"),
             "requirement_text": requirements.get(item.get("requirement")),
         }
         for item in bench.get("assertions", [])

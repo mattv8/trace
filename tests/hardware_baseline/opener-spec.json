@@ -1,0 +1,1831 @@
+{
+ "version": 1,
+ "ground": "GND",
+ "bindings": {
+  "U1": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad11": "11",
+    "pad13": "13",
+    "pad15": "15",
+    "pad2": "2",
+    "pad21": "21",
+    "pad27": "27",
+    "pad3": "3",
+    "pad35": "35",
+    "pad36": "36",
+    "pad38": "38",
+    "pad39": "39",
+    "pad40": "40",
+    "pad41": "41",
+    "pad42": "42",
+    "pad43": "43",
+    "pad44": "44",
+    "pad45": "45",
+    "pad46": "46",
+    "pad47": "47",
+    "pad48": "48",
+    "pad49": "49",
+    "pad50": "50",
+    "pad51": "51",
+    "pad52": "52",
+    "pad53": "53",
+    "pad54": "54",
+    "pad55": "55",
+    "pad8": "8"
+   }
+  },
+  "K1": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad4": "4"
+   }
+  },
+  "K2": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad4": "4"
+   }
+  },
+  "K3": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad4": "4"
+   }
+  },
+  "R1": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R2": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R3": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R4": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R5": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R6": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "J2": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad4": "4",
+    "pad5": "5",
+    "pad6": "6"
+   }
+  },
+  "J1": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2"
+   }
+  },
+  "F1": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 0.106
+   }
+  },
+  "D10": {
+   "model": "diode",
+   "pin_map": {
+    "a": "2",
+    "k": "1"
+   },
+   "parameters": {
+    "is": 1.7007e-05,
+    "n": 2.0865
+   }
+  },
+  "D11": {
+   "model": "diode",
+   "pin_map": {
+    "a": "2",
+    "k": "1"
+   }
+  },
+  "U2": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad4": "4",
+    "pad5": "5",
+    "pad6": "6",
+    "pad7": "7",
+    "pad8": "8",
+    "pad9": "9"
+   }
+  },
+  "U3": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad4": "4",
+    "pad5": "5",
+    "pad6": "6",
+    "pad7": "7"
+   }
+  },
+  "L1": {
+   "model": "inductor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R10": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R11": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R12": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R13": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "C10": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 4.7e-06
+   }
+  },
+  "C11": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-06
+   }
+  },
+  "C12": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-07
+   }
+  },
+  "C13": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 2.2e-05
+   }
+  },
+  "C14": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-06
+   }
+  },
+  "C15": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-06
+   }
+  },
+  "C16": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 2.2e-05
+   }
+  },
+  "C17": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 2.2e-05
+   }
+  },
+  "C18": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 2.2e-07
+   }
+  },
+  "C19": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-07
+   }
+  },
+  "U6": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3"
+   }
+  },
+  "C25": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 2.2e-05
+   }
+  },
+  "C26": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-07
+   }
+  },
+  "J3": {
+   "model": "port",
+   "pin_map": {
+    "padA1": "A1",
+    "padA12": "A12",
+    "padA4": "A4",
+    "padA5": "A5",
+    "padA6": "A6",
+    "padA7": "A7",
+    "padA9": "A9",
+    "padB1": "B1",
+    "padB12": "B12",
+    "padB4": "B4",
+    "padB5": "B5",
+    "padB6": "B6",
+    "padB7": "B7",
+    "padB9": "B9",
+    "padSH": "SH"
+   }
+  },
+  "U4": {
+   "model": "port",
+   "pin_map": {
+    "pad19": "19",
+    "pad2": "2",
+    "pad20": "20",
+    "pad21": "21",
+    "pad23": "23",
+    "pad25": "25",
+    "pad3": "3",
+    "pad4": "4",
+    "pad5": "5",
+    "pad6": "6",
+    "pad7": "7",
+    "pad8": "8",
+    "pad9": "9"
+   }
+  },
+  "U5": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad5": "5"
+   }
+  },
+  "D1": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2",
+    "pad3": "3",
+    "pad4": "4",
+    "pad5": "5",
+    "pad6": "6"
+   }
+  },
+  "Q1": {
+   "model": "npn",
+   "pin_map": {
+    "c": "3",
+    "b": "1",
+    "e": "2"
+   }
+  },
+  "Q2": {
+   "model": "npn",
+   "pin_map": {
+    "c": "3",
+    "b": "1",
+    "e": "2"
+   }
+  },
+  "R20": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R21": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R22": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R23": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R24": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R25": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R26": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R27": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "R28": {
+   "model": "resistor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   }
+  },
+  "C20": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-06
+   }
+  },
+  "C21": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-06
+   }
+  },
+  "C22": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 4.7e-06
+   }
+  },
+  "C23": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-07
+   }
+  },
+  "C24": {
+   "model": "capacitor",
+   "pin_map": {
+    "p": "1",
+    "n": "2"
+   },
+   "parameters": {
+    "value": 1e-06
+   }
+  },
+  "SW1": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2"
+   }
+  },
+  "SW2": {
+   "model": "port",
+   "pin_map": {
+    "pad1": "1",
+    "pad2": "2"
+   }
+  }
+ },
+ "requirements": {
+  "relay-drive-min": "Each PhotoMOS LED receives at least the 5 mA recommended minimum. Source: Panasonic AQY21*S catalog ASCTB136E 202306, https://industry.panasonic.com/ac/cdn/e/control/relay/photomos/catalog/semi_eng_gu1a_aqy21_s.pdf p.2. The LED is a boundary load linearised at that current from the catalogue forward voltages (Panasonic AQY21*S catalog ASCTB136E 202306, https://industry.panasonic.com/ac/cdn/e/control/relay/photomos/catalog/semi_eng_gu1a_aqy21_s.pdf p.2); the low corner adds the maximum forward-voltage excess, +1 % series resistance and the 3 V minimum module supply (Espressif ESP32-MINI-1 datasheet v1.8, https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf tables 13 and 14). GPIO output resistance 33 ohm is an assumption: Derived from VOH >= 0.8 VDD at 40 mA; default drive strength is undocumented, so the low corner doubles it.",
+  "relay-drive-max": "Each PhotoMOS LED stays at or below the 30 mA recommended maximum. Source: Panasonic AQY21*S catalog ASCTB136E 202306, https://industry.panasonic.com/ac/cdn/e/control/relay/photomos/catalog/semi_eng_gu1a_aqy21_s.pdf p.2.",
+  "buck-input-range": "ACC_PROTECTED stays within the LMR36510 input range of 4.2 to 65 V over the 12-30 V accessory target. Source: TI LMR36510 datasheet SNVSBD7B, https://www.ti.com/lit/ds/symlink/lmr36510.pdf section 6.3. The converter is a 34.9 ohm stand-in load: 1 A rated output at 0.8 assumed efficiency and 12 V. Source resistance 1 ohm is an assumption.",
+  "reverse-blocking": "With the accessory supply reversed at 30 V, D10 blocks no more than its 100 V rating. Source: Taiwan Semiconductor SS110 SPICE model 2023-05-04, https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/6458/SS110.txt.",
+  "buck-setpoint": "The R10/R11 divider places the regulated output inside the 3-3.6 V module supply range (Espressif ESP32-MINI-1 datasheet v1.8, https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf tables 13 and 14) for the whole 0.985-1.015 V feedback reference (TI LMR36510 datasheet SNVSBD7B, https://www.ti.com/lit/ds/symlink/lmr36510.pdf section 6.5) and 1 % resistors: BUCK_FB is below the minimum reference at 3 V and above the maximum reference at 3.6 V.",
+  "buck-priority": "At the lowest regulated buck output (3.172 V, from the minimum feedback reference, 1 % resistors and -1.5% regulation; TI LMR36510 datasheet SNVSBD7B, https://www.ti.com/lit/ds/symlink/lmr36510.pdf section 6.8) MUX_PR1 stays above the 1.08 V maximum priority reference, so the buck keeps priority. Source: TI TPS2116 datasheet SLVSFG1A, https://www.ti.com/lit/ds/symlink/tps2116.pdf section 6.5.",
+  "enable-levels": "The auto-reset transistors leave EN above 0.75 x VDD when idle and pull it below 0.6 V when reset is requested. Source: Espressif ESP32-MINI-1 datasheet v1.8, https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf table 15. CP2102N outputs are ideal 0 V and 3.3 V levels; the supervisor output is not modelled.",
+  "enable-delay": "EN rises at least 50 us after the 3.3 V rail. Source: Espressif ESP32-MINI-1 datasheet v1.8, https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf table 9. The rail ramps over the TPS2116 1.3 ms typical soft start (TI TPS2116 datasheet SLVSFG1A, https://www.ti.com/lit/ds/symlink/tps2116.pdf section 6.6); the low corner halves C24 for DC-bias derating, an assumption. The supervisor, which only lengthens the delay, is not modelled."
+ },
+ "testbenches": [
+  {
+   "id": "relay-drive",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "gpio-door",
+     "net": "GPIO25",
+     "kind": "dc",
+     "value": 3.3,
+     "resistance_ohm": 33
+    },
+    {
+     "id": "led-door",
+     "net": "DOOR_LED",
+     "kind": "dc",
+     "value": 1.0922276069906423,
+     "resistance_ohm": 9.554478601871548
+    },
+    {
+     "id": "gpio-light",
+     "net": "GPIO27",
+     "kind": "dc",
+     "value": 3.3,
+     "resistance_ohm": 33
+    },
+    {
+     "id": "led-light",
+     "net": "LIGHT_LED",
+     "kind": "dc",
+     "value": 1.0922276069906423,
+     "resistance_ohm": 9.554478601871548
+    },
+    {
+     "id": "gpio-lock",
+     "net": "GPIO32",
+     "kind": "dc",
+     "value": 3.3,
+     "resistance_ohm": 33
+    },
+    {
+     "id": "led-lock",
+     "net": "LOCK_LED",
+     "kind": "dc",
+     "value": 1.0922276069906423,
+     "resistance_ohm": 9.554478601871548
+    }
+   ],
+   "probes": [
+    {
+     "id": "door-led-current",
+     "kind": "current",
+     "source": "led-door"
+    },
+    {
+     "id": "light-led-current",
+     "kind": "current",
+     "source": "led-light"
+    },
+    {
+     "id": "lock-led-current",
+     "kind": "current",
+     "source": "led-lock"
+    }
+   ],
+   "corners": [
+    {
+     "id": "nominal",
+     "sources": {
+      "gpio-door": 3.3,
+      "led-door": 1.0922276069906423,
+      "gpio-light": 3.3,
+      "led-light": 1.0922276069906423,
+      "gpio-lock": 3.3,
+      "led-lock": 1.0922276069906423
+     },
+     "parameters": {
+      "R1": {
+       "value": 220
+      },
+      "R2": {
+       "value": 220
+      },
+      "R3": {
+       "value": 220
+      }
+     }
+    },
+    {
+     "id": "low",
+     "sources": {
+      "gpio-door": 3,
+      "led-door": 1.342227606990642,
+      "gpio-light": 3,
+      "led-light": 1.342227606990642,
+      "gpio-lock": 3,
+      "led-lock": 1.342227606990642
+     },
+     "parameters": {
+      "R1": {
+       "value": 222.2
+      },
+      "R2": {
+       "value": 222.2
+      },
+      "R3": {
+       "value": 222.2
+      }
+     }
+    },
+    {
+     "id": "high",
+     "sources": {
+      "gpio-door": 3.6,
+      "led-door": 1.0922276069906423,
+      "gpio-light": 3.6,
+      "led-light": 1.0922276069906423,
+      "gpio-lock": 3.6,
+      "led-lock": 1.0922276069906423
+     },
+     "parameters": {
+      "R1": {
+       "value": 217.8
+      },
+      "R2": {
+       "value": 217.8
+      },
+      "R3": {
+       "value": 217.8
+      }
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "door-minimum",
+     "requirement": "relay-drive-min",
+     "probe": "door-led-current",
+     "metric": "last",
+     "minimum": 0.005,
+     "effect": "op"
+    },
+    {
+     "id": "door-maximum",
+     "requirement": "relay-drive-max",
+     "probe": "door-led-current",
+     "metric": "last",
+     "maximum": 0.03,
+     "effect": "op"
+    },
+    {
+     "id": "light-minimum",
+     "requirement": "relay-drive-min",
+     "probe": "light-led-current",
+     "metric": "last",
+     "minimum": 0.005,
+     "effect": "op"
+    },
+    {
+     "id": "light-maximum",
+     "requirement": "relay-drive-max",
+     "probe": "light-led-current",
+     "metric": "last",
+     "maximum": 0.03,
+     "effect": "op"
+    },
+    {
+     "id": "lock-minimum",
+     "requirement": "relay-drive-min",
+     "probe": "lock-led-current",
+     "metric": "last",
+     "minimum": 0.005,
+     "effect": "op"
+    },
+    {
+     "id": "lock-maximum",
+     "requirement": "relay-drive-max",
+     "probe": "lock-led-current",
+     "metric": "last",
+     "maximum": 0.03,
+     "effect": "op"
+    }
+   ],
+   "loads": [
+    {
+     "net": "3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "EN",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "RESET_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DTR",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RST",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RTS",
+     "resistance_ohm": 1000000000
+    }
+   ]
+  },
+  {
+   "id": "accessory-input",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "accessory",
+     "net": "ACC_IN",
+     "kind": "dc",
+     "value": 20,
+     "resistance_ohm": 1
+    }
+   ],
+   "loads": [
+    {
+     "net": "ACC_PROTECTED",
+     "resistance_ohm": 34.91
+    },
+    {
+     "net": "3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "EN",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "RESET_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DTR",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RST",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RTS",
+     "resistance_ohm": 1000000000
+    }
+   ],
+   "probes": [
+    {
+     "id": "buck-input",
+     "kind": "voltage",
+     "net": "ACC_PROTECTED"
+    }
+   ],
+   "corners": [
+    {
+     "id": "minimum-12v",
+     "sources": {
+      "accessory": 12
+     }
+    },
+    {
+     "id": "nominal-20v"
+    },
+    {
+     "id": "maximum-30v",
+     "sources": {
+      "accessory": 30
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "input-range",
+     "requirement": "buck-input-range",
+     "probe": "buck-input",
+     "metric": "last",
+     "minimum": 4.2,
+     "maximum": 65,
+     "effect": "op"
+    }
+   ]
+  },
+  {
+   "id": "accessory-reverse",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "accessory",
+     "net": "ACC_IN",
+     "kind": "dc",
+     "value": -30,
+     "resistance_ohm": 1
+    }
+   ],
+   "loads": [
+    {
+     "net": "ACC_PROTECTED",
+     "resistance_ohm": 34.91
+    },
+    {
+     "net": "3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "EN",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "RESET_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DTR",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RST",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RTS",
+     "resistance_ohm": 1000000000
+    }
+   ],
+   "probes": [
+    {
+     "id": "diode-reverse",
+     "kind": "voltage",
+     "net": "ACC_PROTECTED",
+     "return_net": "ACC_FUSED"
+    },
+    {
+     "id": "buck-input",
+     "kind": "voltage",
+     "net": "ACC_PROTECTED"
+    }
+   ],
+   "assertions": [
+    {
+     "id": "reverse-rating",
+     "requirement": "reverse-blocking",
+     "probe": "diode-reverse",
+     "metric": "last",
+     "maximum": 100,
+     "effect": "op"
+    }
+   ]
+  },
+  {
+   "id": "buck-setpoint-low",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "buck-output",
+     "net": "BUCK_3V3",
+     "kind": "dc",
+     "value": 3
+    }
+   ],
+   "probes": [
+    {
+     "id": "node",
+     "kind": "voltage",
+     "net": "BUCK_FB"
+    }
+   ],
+   "corners": [
+    {
+     "id": "worst-case",
+     "parameters": {
+      "R10": {
+       "value": 99000
+      },
+      "R11": {
+       "value": 43632
+      }
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "below-reference",
+     "requirement": "buck-setpoint",
+     "maximum": 0.985,
+     "probe": "node",
+     "metric": "last",
+     "effect": "op"
+    }
+   ],
+   "loads": [
+    {
+     "net": "3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "EN",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "RESET_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DTR",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RST",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RTS",
+     "resistance_ohm": 1000000000
+    }
+   ]
+  },
+  {
+   "id": "buck-setpoint-high",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "buck-output",
+     "net": "BUCK_3V3",
+     "kind": "dc",
+     "value": 3.6
+    }
+   ],
+   "probes": [
+    {
+     "id": "node",
+     "kind": "voltage",
+     "net": "BUCK_FB"
+    }
+   ],
+   "corners": [
+    {
+     "id": "worst-case",
+     "parameters": {
+      "R10": {
+       "value": 101000
+      },
+      "R11": {
+       "value": 42768
+      }
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "above-reference",
+     "requirement": "buck-setpoint",
+     "minimum": 1.015,
+     "probe": "node",
+     "metric": "last",
+     "effect": "op"
+    }
+   ],
+   "loads": [
+    {
+     "net": "3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "EN",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "RESET_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DTR",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RST",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RTS",
+     "resistance_ohm": 1000000000
+    }
+   ]
+  },
+  {
+   "id": "mux-priority",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "buck-output",
+     "net": "BUCK_3V3",
+     "kind": "dc",
+     "value": 3.172
+    }
+   ],
+   "probes": [
+    {
+     "id": "node",
+     "kind": "voltage",
+     "net": "MUX_PR1"
+    }
+   ],
+   "corners": [
+    {
+     "id": "worst-case",
+     "parameters": {
+      "R12": {
+       "value": 181800
+      },
+      "R13": {
+       "value": 99000
+      }
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "buck-priority",
+     "requirement": "buck-priority",
+     "minimum": 1.08,
+     "probe": "node",
+     "metric": "last",
+     "effect": "op"
+    }
+   ],
+   "loads": [
+    {
+     "net": "3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BOOT_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "EN",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "RESET_BASE",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DTR",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RST",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_RTS",
+     "resistance_ohm": 1000000000
+    }
+   ]
+  },
+  {
+   "id": "auto-reset-idle",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "rail",
+     "net": "3V3",
+     "kind": "dc",
+     "value": 3.3
+    },
+    {
+     "id": "dtr",
+     "net": "USB_DTR",
+     "kind": "dc",
+     "value": 3.3
+    },
+    {
+     "id": "rts",
+     "net": "USB_RTS",
+     "kind": "dc",
+     "value": 3.3
+    }
+   ],
+   "probes": [
+    {
+     "id": "en",
+     "kind": "voltage",
+     "net": "EN"
+    },
+    {
+     "id": "boot",
+     "kind": "voltage",
+     "net": "BOOT"
+    }
+   ],
+   "corners": [
+    {
+     "id": "both-high"
+    },
+    {
+     "id": "both-low",
+     "sources": {
+      "dtr": 0,
+      "rts": 0
+     }
+    },
+    {
+     "id": "boot-select",
+     "sources": {
+      "dtr": 0
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "enable-high",
+     "requirement": "enable-levels",
+     "probe": "en",
+     "metric": "last",
+     "minimum": 2.475,
+     "effect": "op"
+    }
+   ],
+   "loads": [
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    }
+   ]
+  },
+  {
+   "id": "auto-reset-assert",
+   "analysis": "op",
+   "sources": [
+    {
+     "id": "rail",
+     "net": "3V3",
+     "kind": "dc",
+     "value": 3.3
+    },
+    {
+     "id": "dtr",
+     "net": "USB_DTR",
+     "kind": "dc",
+     "value": 3.3
+    },
+    {
+     "id": "rts",
+     "net": "USB_RTS",
+     "kind": "dc",
+     "value": 3.3
+    }
+   ],
+   "probes": [
+    {
+     "id": "en",
+     "kind": "voltage",
+     "net": "EN"
+    },
+    {
+     "id": "boot",
+     "kind": "voltage",
+     "net": "BOOT"
+    }
+   ],
+   "corners": [
+    {
+     "id": "reset-request",
+     "sources": {
+      "rts": 0
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "enable-low",
+     "requirement": "enable-levels",
+     "probe": "en",
+     "metric": "last",
+     "maximum": 0.6,
+     "effect": "op"
+    }
+   ],
+   "loads": [
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    }
+   ]
+  },
+  {
+   "id": "power-on-enable",
+   "analysis": "tran",
+   "duration_s": 0.04,
+   "step_s": 2e-05,
+   "sources": [
+    {
+     "id": "rail",
+     "net": "3V3",
+     "kind": "pwl",
+     "value": 0,
+     "points": [
+      [
+       0,
+       0
+      ],
+      [
+       0.001,
+       0
+      ],
+      [
+       0.0023,
+       3.3
+      ]
+     ]
+    },
+    {
+     "id": "dtr",
+     "net": "USB_DTR",
+     "kind": "dc",
+     "value": 0
+    },
+    {
+     "id": "rts",
+     "net": "USB_RTS",
+     "kind": "dc",
+     "value": 0
+    }
+   ],
+   "probes": [
+    {
+     "id": "rail",
+     "kind": "voltage",
+     "net": "3V3"
+    },
+    {
+     "id": "en",
+     "kind": "voltage",
+     "net": "EN"
+    }
+   ],
+   "corners": [
+    {
+     "id": "nominal"
+    },
+    {
+     "id": "derated-c24",
+     "parameters": {
+      "C24": {
+       "value": 5e-07
+      }
+     }
+    }
+   ],
+   "assertions": [
+    {
+     "id": "enable-after-rail",
+     "requirement": "enable-delay",
+     "probe": "en",
+     "reference": "rail",
+     "metric": "delay",
+     "threshold": 2.475,
+     "minimum": 5e-05,
+     "effect": "tran"
+    }
+   ],
+   "loads": [
+    {
+     "net": "BUCK_BOOT",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "BUCK_VCC",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "DOOR_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LIGHT_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_A",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "LOCK_B",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_RX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "UART_TX",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_3V3",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DM",
+     "resistance_ohm": 1000000000
+    },
+    {
+     "net": "USB_DP",
+     "resistance_ohm": 1000000000
+    }
+   ]
+  }
+ ]
+}
