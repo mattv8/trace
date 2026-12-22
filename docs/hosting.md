@@ -82,12 +82,16 @@ Use a bare sender address approved by the relay. Trace uses STARTTLS on port
 587 by default. For implicit TLS set `TRACE_SMTP_SECURITY=tls` (port 465).
 Set `TRACE_SMTP_PORT` only to override the default. The relay certificate must
 match the host and chain to a trusted authority.
+If your relay specifies an EHLO domain, set `TRACE_SMTP_DOMAIN` to that DNS
+name. Otherwise Trace uses the local host identity.
 
 If the relay requires authentication, set `TRACE_SMTP_USERNAME` and point
 `TRACE_SMTP_PASSWORD_FILE` to a file outside the checkout containing only the
 password. Make it readable by the web container's group (Linux: `root:10001`,
 mode `0440`). For a relay that authenticates by network, omit both settings.
-Only web needs outbound SMTP. Keep `TRACE_PUBLIC_URL` set to the public HTTPS
+By default, Trace negotiates the authentication method after TLS. Set
+`TRACE_SMTP_AUTHENTICATION=plain` to require the relay to offer PLAIN over
+the verified connection. Only web needs outbound SMTP. Keep `TRACE_PUBLIC_URL` set to the public HTTPS
 origin; Trace uses it to build the email link.
 
 Recreate web with `docker compose up -d --no-build --no-deps --force-recreate --wait web`.

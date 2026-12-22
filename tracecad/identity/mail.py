@@ -1,6 +1,7 @@
 """SMTP delivery for password recovery."""
 
 import os
+import re
 import smtplib
 import ssl
 from contextlib import suppress
@@ -19,6 +20,8 @@ class Settings:
     sender: str
     username: str | None = field(default=None, repr=False)
     password_file: str | None = field(default=None, repr=False)
+    domain: str | None = None
+    authentication: str = "auto"
 
 
 def _address(value: str) -> str:
@@ -66,7 +69,23 @@ def settings() -> Settings | None:
         raise ValueError("SMTP username and password file must both be set")
     if password_file:
         _password(password_file)
-    return Settings(host, port, security, sender, username, password_file)
+    domain = os.environ.get("TRACE_SMTP_DOMAIN") or None
+    if domain:
+        domain = domain.removesuffix(".")
+        labels = domain.split(".")
+        if len(domain) > 253 or any(
+            not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in labels
+        ):
+            raise ValueError("Invalid SMTP domain")
+    authentication = os.environ.get("TRACE_SMTP_AUTHENTICATION") or "auto"
+    if authentication not in ("auto", "plain"):
+        raise ValueError("Invalid SMTP authentication mode")
+    if authentication == "plain" and not username:
+        raise ValueError("SMTP PLAIN authentication requires credentials")
+    return Settings(
+        host, port, security, sender, username, password_file, domain, authentication
+    )
 
 
 def send_reset(settings: Settings, recipient: str, url: str) -> None:
@@ -86,10 +105,16 @@ def send_reset(settings: Settings, recipient: str, url: str) -> None:
     context = ssl.create_default_context()
     if settings.security == "tls":
         connection = smtplib.SMTP_SSL(
-            settings.host, settings.port, timeout=10, context=context
+            settings.host,
+            settings.port,
+            timeout=10,
+            context=context,
+            local_hostname=settings.domain,
         )
     elif settings.security == "starttls":
-        connection = smtplib.SMTP(settings.host, settings.port, timeout=10)
+        connection = smtplib.SMTP(
+            settings.host, settings.port, timeout=10, local_hostname=settings.domain
+        )
     else:
         raise ValueError("Invalid SMTP security mode")
     sent = False
@@ -98,7 +123,18 @@ def send_reset(settings: Settings, recipient: str, url: str) -> None:
             if settings.security == "starttls":
                 client.starttls(context=context)
             if settings.username and settings.password_file:
-                client.login(settings.username, _password(settings.password_file))
+                if settings.authentication == "plain":
+                    code, _ = client.ehlo()
+                    mechanisms = client.esmtp_features.get("auth", "").upper().split()
+                    if code != 250 or "PLAIN" not in mechanisms:
+                        raise smtplib.SMTPNotSupportedError(
+                            "SMTP AUTH PLAIN unavailable"
+                        )
+                    client.user = settings.username
+                    client.password = _password(settings.password_file)
+                    client.auth("PLAIN", client.auth_plain)
+                else:
+                    client.login(settings.username, _password(settings.password_file))
             client.send_message(message)
             sent = True
     except (smtplib.SMTPException, OSError):

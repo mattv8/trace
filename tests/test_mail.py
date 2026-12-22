@@ -10,7 +10,16 @@ from tracecad.identity import mail
 
 @pytest.fixture(autouse=True)
 def clear_smtp_env(monkeypatch):
-    for name in ("HOST", "PORT", "SECURITY", "FROM", "USERNAME", "PASSWORD_FILE"):
+    for name in (
+        "HOST",
+        "PORT",
+        "SECURITY",
+        "FROM",
+        "USERNAME",
+        "PASSWORD_FILE",
+        "DOMAIN",
+        "AUTHENTICATION",
+    ):
         monkeypatch.delenv(f"TRACE_SMTP_{name}", raising=False)
 
 
@@ -40,6 +49,139 @@ def test_empty_port_uses_security_default(monkeypatch, security, port):
 def test_explicit_port(monkeypatch):
     configure(monkeypatch, SECURITY="tls", PORT="2465")
     assert mail.settings().port == 2465
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "bad\nname",
+        "-bad.example",
+        "bad-.example",
+        "bad..example",
+        "a" * 64 + ".example",
+        "bad_name",
+        ".",
+        "mail.example.com..",
+    ],
+)
+def test_invalid_smtp_domain_is_rejected(monkeypatch, domain):
+    configure(monkeypatch, DOMAIN=domain)
+    with pytest.raises(ValueError):
+        mail.settings()
+
+
+@pytest.mark.parametrize("security", ["starttls", "tls"])
+@pytest.mark.parametrize("domain", ["mail.example.com", "mail.example.com."])
+def test_smtp_domain_passed_to_connection(monkeypatch, security, domain):
+    configure(monkeypatch, SECURITY=security, DOMAIN=domain)
+    connection = MagicMock()
+    factory = MagicMock(return_value=connection)
+    monkeypatch.setattr(
+        mail.smtplib, "SMTP" if security == "starttls" else "SMTP_SSL", factory
+    )
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    assert factory.call_args.kwargs["local_hostname"] == "mail.example.com"
+
+
+@pytest.mark.parametrize("mode", ["login", "PLAIN", "invalid"])
+def test_invalid_authentication_mode_rejected(monkeypatch, mode):
+    configure(monkeypatch, AUTHENTICATION=mode)
+    with pytest.raises(ValueError):
+        mail.settings()
+
+
+def test_plain_authentication_requires_credentials(monkeypatch):
+    configure(monkeypatch, AUTHENTICATION="plain")
+    with pytest.raises(ValueError):
+        mail.settings()
+
+
+@pytest.mark.parametrize("security", ["starttls", "tls"])
+def test_plain_authentication_requires_tls_and_advertised_mechanism(
+    monkeypatch, tmp_path, security
+):
+    password = tmp_path / "password"
+    password.write_text("secret\n")
+    configure(
+        monkeypatch,
+        SECURITY=security,
+        USERNAME="user",
+        PASSWORD_FILE=str(password),
+        AUTHENTICATION="plain",
+    )
+    client = MagicMock()
+    client.ehlo.return_value = (250, b"ok")
+    client.esmtp_features = {"auth": "LOGIN PLAIN"}
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    monkeypatch.setattr(
+        mail.smtplib,
+        "SMTP" if security == "starttls" else "SMTP_SSL",
+        MagicMock(return_value=connection),
+    )
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    assert client.user == "user"
+    assert client.password == "secret"
+    client.auth.assert_called_once_with("PLAIN", client.auth_plain)
+    client.login.assert_not_called()
+    methods = [call[0] for call in client.method_calls]
+    assert methods.index("ehlo") < methods.index("auth") < methods.index("send_message")
+    if security == "starttls":
+        assert methods.index("starttls") < methods.index("ehlo")
+
+
+@pytest.mark.parametrize("ehlo_code,mechanisms", [(250, "LOGIN"), (500, "PLAIN")])
+def test_plain_authentication_fails_closed(
+    monkeypatch, tmp_path, ehlo_code, mechanisms
+):
+    password = tmp_path / "password"
+    password.write_text("secret")
+    configure(
+        monkeypatch,
+        USERNAME="user",
+        PASSWORD_FILE=str(password),
+        AUTHENTICATION="plain",
+    )
+    client = MagicMock()
+    client.ehlo.return_value = (ehlo_code, b"response")
+    client.esmtp_features = {"auth": mechanisms}
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
+    with pytest.raises(smtplib.SMTPException):
+        mail.send_reset(
+            mail.settings(), "user@example.com", "https://example.com/reset"
+        )
+    client.auth.assert_not_called()
+    client.login.assert_not_called()
+    client.send_message.assert_not_called()
+
+
+def test_plain_authentication_does_not_expose_credentials_when_tls_fails(
+    monkeypatch, tmp_path
+):
+    password = tmp_path / "password"
+    password.write_text("secret")
+    configure(
+        monkeypatch,
+        USERNAME="user",
+        PASSWORD_FILE=str(password),
+        AUTHENTICATION="plain",
+    )
+    client = MagicMock()
+    client.starttls.side_effect = ssl.SSLError("TLS failed")
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
+    with pytest.raises(ssl.SSLError):
+        mail.send_reset(
+            mail.settings(), "user@example.com", "https://example.com/reset"
+        )
+    assert "user" not in vars(client)
+    assert "password" not in vars(client)
+    client.ehlo.assert_not_called()
+    client.auth.assert_not_called()
+    client.send_message.assert_not_called()
 
 
 @pytest.mark.parametrize(
