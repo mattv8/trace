@@ -9,13 +9,26 @@ that physical hardware works. Run only trusted firmware and trusted QEMU images.
 Use `design_schema` and the normal revision-guarded design editing tools to
 declare an MCU on its component. Its `mcu` object contains `target`, `pads`
 (canonical decimal GPIO strings mapped to component pad names), and `required`
-(scenario IDs). The exact MPN and connected pads must match a reviewed mapping.
-ESP32-MINI-1-N4 has a reviewed default mapping; TinyPICO needs explicit
-GPIO-labelled pads, such as `"25": "GPIO25"`. Unknown ICs require explicit
-classification; inventory issues block execution. The default required scenario
-is `functional`. Garage designs additionally require `pulses`, `faults`,
-`network`, and `ota`; generic GPIO scenarios do not establish that the legacy
-suites ran.
+(scenario IDs). An unsupported part also needs an HTTPS datasheet or catalog
+`source`. For emulator-supported parts, an absent `mcu` declaration uses the
+reviewed target and connected pads; an explicit mapping must match the reviewed
+pads. Classification is required for references starting with `U` or `IC`,
+footprints in a library containing `Module`, and footprints in a library
+starting with `Package_`, except references consisting of `Q` or `D` followed
+by digits. Emulator-supported parts are also inventoried. A chip with another
+reference in a private footprint library is not recognised automatically; the
+designer must declare it. Inventory issues block execution. Look up each unknown
+part in its manufacturer's datasheet or a supplier or KiCad catalog; never guess
+from its name.
+The default required scenario is `functional`. Name each behaviour the
+board must show in `required`; a scenario's name says nothing about its checks,
+so the reviewer must read the scenario.
+
+For an ordinary IC, declare `non_programmable` with the exact `mpn`, a `reason`
+and an HTTPS datasheet or catalog `source` that shows it. The MPN must match
+the component, and emulator-supported parts cannot be declared non-programmable.
+The design states this; Trace does not check the source. Accepted statements
+appear in capabilities, qualification and the manufacturing checklist.
 
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
 supported targets (`esp32-mini-1-n4` and `tinypico`), assignments, scenarios,
@@ -143,9 +156,11 @@ actor. Exceptions are not exposed through MCP; local or token-only access
 cannot record them. A failure, pending run, execution error, missing image, or
 inventory issue cannot be excepted. Changing or removing a scenario or image
 does not erase a known failure. A later passing identical test is needed to
-resolve it; garage legacy-suite coverage is not supplied by generic tests.
+resolve it.
 
 Firmware qualification is independent of the PCB package's other checks:
 passing or excepting firmware coverage does not waive KiCad, simulation, or
 other manufacturing gates. Inspect the package gate and checklist separately.
 Neither emulation nor an exception is physical hardware proof.
+Packages made before this version must be made again because the stored firmware
+qualification has a new shape.

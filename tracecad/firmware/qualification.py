@@ -4,7 +4,11 @@ import hashlib
 import json
 from datetime import UTC, datetime
 
-from tracecad.firmware.inventory import GARAGE_REQUIREMENTS, _garage_circuit, inventory
+from tracecad.firmware.inventory import (
+    SUPPORTED_TARGETS,
+    inventory,
+    non_programmable,
+)
 from tracecad.firmware.ledger import Ledger
 
 
@@ -15,13 +19,13 @@ def digest(data: dict) -> str:
 
 
 def circuit_digest(design: dict) -> str:
-    """Hash the design while excluding only MCU coverage requirements."""
+    """Hash the circuit without firmware classification metadata."""
     circuit = dict(design)
     circuit["components"] = []
     for component in design.get("components", []):
         part = dict(component)
-        if isinstance(part.get("mcu"), dict):
-            part["mcu"] = {key: value for key, value in part["mcu"].items() if key != "required"}
+        part.pop("non_programmable", None)
+        part.pop("mcu", None)
         circuit["components"].append(part)
     return digest(circuit)
 
@@ -38,14 +42,13 @@ def _complete_pass(run: dict) -> bool:
             and all(check.get("status") == "pass" for check in checks))
 
 
-def _unresolved_failures(runs: list[dict], garage: bool, assignments: dict) -> list[dict]:
+def _unresolved_failures(runs: list[dict], assignments: dict) -> list[dict]:
     failures = [run for run in runs if run.get("status") == "fail" or any(
         check.get("status") == "fail" for check in run.get("checks", [])
     )]
     latest_pass = {}
     for run in runs:
-        if (_complete_pass(run) and run.get("started_order") is not None
-                and not (garage and run.get("scenario", {}).get("id") in GARAGE_REQUIREMENTS)):
+        if _complete_pass(run) and run.get("started_order") is not None:
             key = _identity(run)
             latest_pass[key] = max(latest_pass.get(key, 0), run["started_order"])
     unresolved = []
@@ -75,8 +78,7 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
     fingerprint = digest({"revision": revision, "design": design_hash, "inventory": mcus,
                           "assignments": assignments, "scenarios": scenarios, "runs": history})
     rows = []
-    garage = _garage_circuit(design)
-    failures = _unresolved_failures(history, garage, assignments)
+    failures = _unresolved_failures(history, assignments)
     for mcu in mcus:
         ref = mcu["ref"]
         assignment = assignments.get(ref, {})
@@ -100,7 +102,7 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
             status, detail = "missing", "Coverage is missing"
             if failed:
                 status, detail = "fail", "Unresolved failed test"
-            elif mcu["target"] not in ("esp32-mini-1-n4", "tinypico"):
+            elif mcu["target"] not in SUPPORTED_TARGETS:
                 status, detail = "unsupported", "Target is not supported"
             elif mcu["issues"]:
                 status, detail = "unknown", "; ".join(mcu["issues"])
@@ -121,8 +123,6 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
                     status, detail = "unknown", "Checks are incomplete"
                 else:
                     detail = "Run result: " + status
-            if garage and scenario_id in GARAGE_REQUIREMENTS and status == "pass":
-                status, detail = "missing", "Legacy suite evidence is not available"
             pending = any(run.get("ref") == ref
                           and run.get("scenario", {}).get("id") == scenario_id
                           and run.get("status") in ("queued", "running") for run in history)
@@ -137,6 +137,8 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
                 status, detail = "exception", "Coverage excepted by reviewer"
             else:
                 exception = None
+            if mcu["issues"] and status in ("fail", "unsupported"):
+                detail += "; " + "; ".join(mcu["issues"])
             row = {"ref": ref, "scenario": scenario_id, "image": image, "status": status,
                    "detail": detail, "exception": exception, "can_except": can_except}
             if status == "pass" and latest:
@@ -151,14 +153,19 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
         if not any(row["ref"] == ref and row["scenario"] == scenario_id
                    and row["image"] == failure.get("image") and row["status"] == "fail"
                    for row in rows):
+            issues = next((mcu["issues"] for mcu in mcus if mcu["ref"] == ref), [])
+            detail = "Unresolved historical failed test"
+            if issues:
+                detail += "; " + "; ".join(issues)
             rows.append({"ref": ref, "scenario": scenario_id, "image": failure.get("image", ""),
-                         "status": "fail", "detail": "Unresolved historical failed test",
+                         "status": "fail", "detail": detail,
                          "exception": None, "can_except": False})
     blockers = [f'{row["ref"]}: {row["scenario"]}: {row["detail"]}'
                 for row in rows if row["status"] not in ("pass", "exception")]
     status = ("blocked" if blockers else "not-applicable" if not rows else
               "exception" if any(row["status"] == "exception" for row in rows) else "pass")
-    return {"status": status, "rows": rows, "blockers": blockers, "fingerprint": fingerprint}
+    return {"status": status, "rows": rows, "blockers": blockers, "fingerprint": fingerprint,
+            "non_programmable": non_programmable(design)}
 
 
 def record_exception(ledger: Ledger, design: dict, revision: str, ref: str, scenario: str,

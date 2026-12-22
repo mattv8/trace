@@ -8,6 +8,16 @@ from tracecad.cli import example
 from tracecad.store import Store
 
 
+def firmware_design():
+    design = example("garage-controller")
+    component = next(item for item in design["components"] if item["ref"] == "U1")
+    component["mcu"] = {
+        "target": "esp32-mini-1-n4", "pads": {"32": "11"},
+        "source": "https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf",
+    }
+    return design
+
+
 def test_local_firmware_access_and_exception_refusal(tmp_path):
     store = Store(tmp_path)
     revision = store.save(example("garage-controller"), None)["revision"]
@@ -23,7 +33,7 @@ def test_local_firmware_access_and_exception_refusal(tmp_path):
 
 def test_missing_run_returns_not_found_for_all_run_operations(tmp_path):
     store = Store(tmp_path)
-    revision = store.save(example("garage-controller"), None)["revision"]
+    revision = store.save(firmware_design(), None)["revision"]
     client = TestClient(create_app(store, None), base_url="http://localhost")
     base = "/api/projects/garage-controller/firmware"
     missing = "0" * 32
@@ -41,7 +51,7 @@ def test_missing_run_returns_not_found_for_all_run_operations(tmp_path):
 
 def test_real_project_firmware_workflow(tmp_path):
     store = Store(tmp_path)
-    revision = store.save(example("garage-controller"), None)["revision"]
+    revision = store.save(firmware_design(), None)["revision"]
     client = TestClient(create_app(store, "secret"), base_url="http://localhost",
                         headers={"Authorization": "Bearer secret"})
     base = "/api/projects/garage-controller/firmware"
@@ -79,7 +89,8 @@ def test_declared_unsupported_mcu_has_exception_eligible_coverage(tmp_path):
     design = example("garage-controller")
     component = next(item for item in design["components"] if item["ref"] == "U1")
     component["mpn"] = "STM32F103C8T6"
-    component["mcu"] = {"target": "other-mcu", "pads": {"32": "11"}, "required": ["functional"]}
+    component["mcu"] = {"target": "other-mcu", "pads": {"32": "11"}, "required": ["functional"],
+                        "source": "https://example.com/mcu"}
     revision = store.save(design, None)["revision"]
     client = TestClient(create_app(store, None), base_url="http://localhost")
     base = "/api/projects/garage-controller/firmware"
@@ -114,7 +125,8 @@ def test_owner_exception_requires_session_and_owner_access(identity_db, tmp_path
     design = example("garage-controller")
     component = next(item for item in design["components"] if item["ref"] == "U1")
     component["mpn"] = "STM32F103C8T6"
-    component["mcu"] = {"target": "other-mcu", "pads": {"32": "11"}, "required": ["functional"]}
+    component["mcu"] = {"target": "other-mcu", "pads": {"32": "11"}, "required": ["functional"],
+                        "source": "https://example.com/mcu"}
     saved = owner.post("/api/snapshots", json={"design": design, "expected": None})
     assert saved.status_code == 200, saved.text
     revision = saved.json()["revision"]

@@ -46,6 +46,29 @@ def test_firmware_registry_and_local_calls(tmp_path):
     assert revision
 
 
+def test_non_programmable_schema_edit_restore_and_capabilities(tmp_path):
+    store = Store(tmp_path)
+    server = create_server(store)
+    schema = call(server, "design_schema")
+    assert "datasheet" in schema["$defs"]["Component"]["properties"]["non_programmable"]["description"]
+    design = example("led-circuit")
+    statement = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/a.pdf"}
+    part = design["components"][0]
+    part.update(mpn="LM358", non_programmable=statement)
+    saved = call(server, "project_create", design=design)
+    assert saved["design"]["components"][0]["non_programmable"] == statement
+    replacement = {**saved["design"]["components"][0], "value": "LM358"}
+    changed = call(server, "schematic_apply", name=design["name"], expected=saved["revision"],
+                   upsert=[replacement], remove=[])
+    assert changed["design"]["components"][0]["non_programmable"] == statement
+    restored = call(server, "project_restore", name=design["name"], revision=saved["revision"],
+                    expected=changed["revision"])
+    assert restored["design"]["components"][0]["non_programmable"] == statement
+    expected = [{"ref": part["ref"], **statement}]
+    assert call(server, "firmware_capabilities", name=design["name"])["non_programmable"] == expected
+    assert call(server, "firmware_qualification", name=design["name"])["non_programmable"] == expected
+
+
 def test_firmware_capabilities_have_project_permissions():
     assert {name: HOSTED_TOOLS[name] for name in TOOLS} == {
         "firmware_capabilities": "read", "firmware_register": "write", "firmware_build": "write",
@@ -122,7 +145,8 @@ def test_real_firmware_workflow_over_mcp(tmp_path):
 
         def __init__(self):
             self.design = {"name": "test", "components": [
-                {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+                {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"},
+                 "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "source": "https://example.com/mcu"}}
             ]}
 
         def inspect(self, name, revision=None):

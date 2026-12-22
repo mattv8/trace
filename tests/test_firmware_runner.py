@@ -50,6 +50,8 @@ class RunnerStore:
         self.design = {"name": "test", "components": [{
             "ref": "U1", "mpn": "ESP32-MINI-1-N4",
             "pins": {"11": "pull", "13": "script", "15": "output"},
+            "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11", "25": "13", "27": "15"},
+                    "source": "https://example.com/mcu"},
         }]}
 
     def inspect(self, name, revision=None):

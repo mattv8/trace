@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from tracecad.esp32.flash import FLASH_BYTES, assemble
-from tracecad.firmware.inventory import inventory
+from tracecad.firmware.inventory import SUPPORTED_TARGETS, inventory, non_programmable
 from tracecad.firmware.ledger import MAX_JSON_BYTES, Ledger
 from tracecad.firmware.models import Scenario, validate_scenario
 from tracecad.firmware.qualification import (
@@ -20,7 +20,7 @@ from tracecad.firmware.qualification import (
     record_exception,
 )
 
-TARGETS = ("esp32-mini-1-n4", "tinypico")
+TARGETS = SUPPORTED_TARGETS
 MAX_IMAGES = 64
 
 
@@ -101,6 +101,7 @@ class Lab:
         snapshot = ledger.snapshot(project["revision"])
         return {"revision": project["revision"], "origin": self.origin,
                 "mcus": inventory(project["design"]), "targets": list(TARGETS),
+                "non_programmable": non_programmable(project["design"]),
                 "runs": ledger.recent(project["revision"]),
                 "assignments": snapshot["assignments"], "scenarios": snapshot["scenarios"]}
 

@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -10,6 +11,7 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
@@ -39,12 +41,45 @@ class Record(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
+def source_url(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        _ = url.port
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.password is not None or not value.isprintable()
+                or any(c.isspace() or c in '<>"`\\' for c in value)):
+            raise ValueError("invalid URL")
+    except ValueError as exc:
+        raise ValueError("source must be an HTTPS datasheet or catalog URL with a host") from exc
+    return value
+
+
 class MCU(Record):
     target: str = Field(min_length=1, max_length=64)
     pads: dict[Pin, Pin] = Field(default_factory=dict, max_length=64)
     required: list[Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]{1,64}$")]] = Field(
         default_factory=list, max_length=64
     )
+    source: str | None = Field(default=None, max_length=1024,
+                               description="HTTPS URL of the datasheet or catalog entry; look it up, never guess.")
+
+    @field_validator("source")
+    @classmethod
+    def validate_source(cls, value):
+        return source_url(value) if value is not None else None
+
+
+class NonProgrammable(Record):
+    mpn: Label
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+    source: str = Field(max_length=1024, description="HTTPS URL of the datasheet or catalog entry that shows it.")
+
+    @model_validator(mode="after")
+    def validate_reason_and_source(self):
+        if not self.reason.isprintable():
+            raise ValueError("reason must be one line of printable text")
+        source_url(self.source)
+        return self
 
 
 class Component(Record):
@@ -53,12 +88,21 @@ class Component(Record):
     footprint: str = Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}:[A-Za-z0-9_][A-Za-z0-9_.+()-]{0,127}$")
     mpn: Label | None = None
     mcu: MCU | None = None
+    non_programmable: NonProgrammable | None = Field(
+        default=None, description="Look up the part, never guess from its name. Declare a non-programmable part with its exact MPN, reason and HTTPS datasheet or catalog source."
+    )
     x: Distance
     y: Distance
     rotation: Literal[0, 90, 180, 270] = 0
     pins: dict[Pin, Net | Literal[""]] = Field(
         min_length=1, max_length=256, description="Pad number to net. An empty string marks an intentional no-connect."
     )
+
+    @model_validator(mode="after")
+    def validate_programmability(self):
+        if self.mcu is not None and self.non_programmable is not None:
+            raise ValueError("mcu and non_programmable cannot both be set")
+        return self
 
 
 class Keepout(Record):

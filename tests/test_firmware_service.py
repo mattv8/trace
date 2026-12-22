@@ -13,7 +13,8 @@ class Store:
         self.root = root
         self.revision = "a" * 32
         self.design = {"name": "test", "components": [
-            {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+            {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"},
+             "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "source": "https://example.com/mcu"}}
         ]}
 
     def inspect(self, name, revision=None):
@@ -124,6 +125,9 @@ def test_experiment_injectable_excludes_owned_nets_and_active_outputs(tmp_path):
     store.design["components"][0]["pins"] = {
         "11": "script", "13": "contact-source", "15": "contact-target",
         "21": "asserted", "35": "free", "36": "free",
+    }
+    store.design["components"][0]["mcu"]["pads"] = {
+        "32": "11", "25": "13", "27": "15", "0": "21", "3": "35", "1": "36",
     }
     lab = Lab(store, "local")
     encoded = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()

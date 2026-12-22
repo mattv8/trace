@@ -28,6 +28,21 @@ def test_revision_roundtrip_and_rollback(tmp_path):
     assert (old / "board.kicad_pcb").read_text().startswith("(kicad_pcb")
 
 
+def test_non_programmable_survives_save_edit_and_restore(tmp_path):
+    store = Store(tmp_path)
+    design = circuit()
+    statement = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/a.pdf"}
+    design["components"][0].update(mpn="LM358", non_programmable=statement)
+    saved = store.save(design, None)
+    assert saved["design"]["components"][0]["non_programmable"] == statement
+    edited = saved["design"]
+    edited["components"][0]["value"] = "220"
+    changed = store.save(edited, saved["revision"])
+    assert changed["design"]["components"][0]["non_programmable"] == statement
+    restored = store.restore("resistor", saved["revision"], changed["revision"])
+    assert restored["design"]["components"][0]["non_programmable"] == statement
+
+
 @pytest.mark.parametrize("bad", [
     {"footprint": "../etc:file"}, {"x": float("nan")}, {"ref": "R1\n"},
     {"pins": {"1": '${HOME}'}}, {"rotation": 45}, {"value": '=SUM(1)'},
