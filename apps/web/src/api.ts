@@ -1,5 +1,7 @@
 import type { Component, Finding, Job, Project, ProjectSummary } from './types'
 import type { LabInfo, LabReport, LabSettings } from './lab'
+import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
+import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 
 export function projectFromHash(hash: string): string {
   const match = /^#\/projects\/([^/]+)\/?$/.exec(hash)
@@ -67,5 +69,7 @@ export function createApi(token: string) {
     file: async (name: string, jobId: string, file: string): Promise<Blob> => (await request(`${projectPath(name)}/jobs/${encodeURIComponent(jobId)}/files/${encodeURIComponent(file)}`)).blob(),
     labInspect: async (name: string, revision: string): Promise<LabInfo> => (await request(`${projectPath(name)}/lab?revision=${encodeURIComponent(revision)}`)).json(),
     labRun: async (name: string, revision: string, settings: LabSettings): Promise<LabReport> => (await request(`${projectPath(name)}/lab`, { method: 'POST', body: JSON.stringify({ revision, settings }) })).json(),
+    labFirmware: async (name: string, revision: string): Promise<FirmwareEvidenceView | null> => parseFirmwareEvidence(await (await request(`${projectPath(name)}/lab/firmware?revision=${encodeURIComponent(revision)}`)).json()),
+    labPinTrace: async (name: string, sha256: string): Promise<PinTraceView> => parsePinTrace(await (await request(`${projectPath(name)}/lab/pin-traces/${encodeURIComponent(sha256)}`)).json()),
   }
 }
