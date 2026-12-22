@@ -34,6 +34,7 @@ SCENARIO_TITLES = {
 }
 
 RECORD_LIMIT = 1024 * 1024
+RECORD_WRITE_LIMIT = 256 * 1024
 TRACE_LIMIT = 8 * 1024 * 1024
 RECORD_VIEW_LIMIT = 2 * 1024 * 1024
 TOTAL_VIEW_LIMIT = 16 * 1024 * 1024
@@ -75,11 +76,11 @@ def _read_record(directory: int, name: str):
         raise ValueError("invalid record") from None
     if name != f"{sha}.json":
         raise ValueError("name does not match content")
-    _check_record_bounds(record)
+    check_record_bounds(record)
     return _date_key(record.created_at), sha, data
 
 
-def _check_record_bounds(record: evidence.FirmwareEvidence) -> None:
+def check_record_bounds(record: evidence.FirmwareEvidence) -> None:
     if (len(record.scenarios) > 32
             or any(len(item.id) > 16 or len(item.checks) > 64 or len(item.closures) > 256
                    for item in record.scenarios)
