@@ -4,6 +4,7 @@ import { RequestError, request } from '../accountApi'
 import type { User } from '../accountApi'
 import { formatCountdown, isStatusTimingUncertain, remainingSeconds } from './resetClock'
 import type { ResetClock } from './resetClock'
+import { LogoMark } from '../LogoMark.tsx'
 import './AccountGate.css'
 
 type AuthState = { mode: 'local' } | { mode: 'accounts'; user: User | null; password_recovery?: boolean }
@@ -277,7 +278,7 @@ export function AccountGate({ children }: { children: (user: User | null, logout
   const subtitle = page === 'reset' && resetStatus !== 'active' ? null : copy.subtitle
   return <main id="account-gate" className="account-gate">
     <section id="account-sign-in" className="account-card" aria-labelledby="account-title">
-      <p className="account-brand">Trace</p>
+      <p className="account-brand"><LogoMark size={24} />Trace</p>
       <h2 id="account-title" className="page-title" tabIndex={-1} ref={titleRef} aria-describedby={page === 'reset' && (resetStatus === 'expired' || resetStatus === 'invalid') ? `account-reset-${resetStatus}` : undefined}>{title}</h2>
       {subtitle && <p className="page-subtitle">{subtitle}</p>}
       {error && !(page === 'reset' && (resetStatus === 'expired' || resetStatus === 'invalid')) && <div className="banner" data-tone="error" role="alert">{error}</div>}
