@@ -224,6 +224,17 @@ FAULT_CHECKS = (
     "runs", "complete", "modelled", "pins", "trace-digest", "shape", "fault", "fired", "trigger",
     "trigger-pad-high", "action-observed", "closures-agree", "closure-rows", "sequence",
 )
+_PULSE_COMMON_CHECKS = ("runs", "complete", "modelled", "pins", "target", "boot-resets-only",
+                        "trace-digest", "shape")
+_ONE_PULSE_CHECKS = ("one-pulse", "width", "peripheral-timed", "source", "uninterrupted", "returns-low")
+PULSE_CHECKS = MappingProxyType({
+    "A1": (*_PULSE_COMMON_CHECKS, "gpio26-untouched", "never-high-outside-pulses", "idle-driven-low",
+           "configured-before-pulse"),
+    "A2": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
+    "A3": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
+    "A4": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
+    "A5": (*_PULSE_COMMON_CHECKS, "markers", "waits", "order", "spacing"),
+})
 FAULT_ACTIONS = MappingProxyType({
     "A6-pro": "stall", "A6-app": "stall", "A6-both": "stall",
     "A7-dig": "reset", "A7-mwdt0-sys": "reset", "A7-mwdt1-sys": "reset",
@@ -395,6 +406,8 @@ def _scenario_blockers(gate: Gate, scenarios: list[Scenario], subject_kind: str)
             blockers.append(f"Scenario {scenario_id} has no checks.")
         if gate.id in CONTRACT_GATES:
             blockers.extend(_contract_blockers(scenario, subject_kind))
+        if gate.id == "firmware-pulses" and tuple(check.name for check in scenario.checks) != PULSE_CHECKS[scenario_id]:
+            blockers.append(f"Scenario {scenario_id} checks are not the pulse policy checks.")
         if gate.id == "firmware-faults":
             if tuple(check.name for check in scenario.checks) != FAULT_CHECKS:
                 blockers.append(f"Scenario {scenario_id} checks are not the fault policy checks.")

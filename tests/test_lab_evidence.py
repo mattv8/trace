@@ -371,7 +371,7 @@ def test_record_view_total_budget_uses_display_order(project, monkeypatch):
     from tracecad import lab_evidence
 
     store, _ = project
-    data = record(*GATE_CASES[0][1:])
+    data = record(*GATE_CASES[0][1:], policy_checks=False)
     data["created_at"] = "2025-01-01"
     older = save_record(store, data)
     data["created_at"] = "2026-01-01"
