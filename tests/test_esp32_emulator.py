@@ -292,6 +292,13 @@ def test_invalid_launch_never_starts(workdir, monkeypatch, bad):
         start(launch, Runtime(image="trace:local"))
 
 
+@pytest.mark.parametrize("faults", ["t=1:brownout;t=2:brownout", "t=1:ap=off", "t=1:ap=on"])
+def test_a_schedule_the_emulator_cannot_run_is_refused_before_anything_starts(workdir, monkeypatch, faults):
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: pytest.fail("started"))
+    with pytest.raises(ValueError):
+        Launch(workdir=workdir, end_ns=42, faults=faults)
+
+
 @pytest.mark.parametrize("image", ["", "UPPER", "registry:123/name", "x@sha256:abc", "-evil"])
 def test_invalid_images(image):
     with pytest.raises(ValueError):
@@ -978,3 +985,8 @@ def test_published_outcome_value_unchanged_by_delivery_retry_and_exit(workdir, m
         assert session.cleanup() is None
         assert result == before
     assert result == before
+
+
+def test_a_fault_schedule_without_a_bound_is_refused_at_validation(workdir):
+    with pytest.raises(ValueError):
+        Launch(workdir=workdir, end_ns=None, uart="socket", faults="t=1:brownout")

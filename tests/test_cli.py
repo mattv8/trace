@@ -120,7 +120,7 @@ def fake_result(passed):
         label="emulated-peripheral", steered=False, models=[], not_evidence_for=["startup"],
     )
     return accept.Result(record_sha256="b" * 64, gate=gate, scenarios=[], stored=True,
-                         outcomes=["ended"] * 3, source_commit_verified=False)
+                         outcomes=["ended"] * 3, source_commit_verified=False, subject_kind="fixture")
 
 
 def run_accept_command(monkeypatch, tmp_path, argv, fake):
@@ -146,10 +146,10 @@ def test_esp32_accept_exit_codes_and_json(tmp_path, monkeypatch, capsys, passed,
     assert run_accept_command(monkeypatch, tmp_path, accept_argv(tmp_path), fake) == code
     data = json.loads(capsys.readouterr().out)
     assert set(data) == {"record_sha256", "stored", "gate", "scenarios", "outcomes", "not_evidence_for",
-                         "source_commit_verified"}
+                         "source_commit_verified", "subject_kind"}
     assert set(data["gate"]) == {"gate", "passed", "blockers", "steered"}
     assert data["gate"]["passed"] is passed and data["stored"] is True
-    assert data["source_commit_verified"] is False
+    assert data["source_commit_verified"] is False and data["subject_kind"] == "fixture"
     assert data["outcomes"] == ["ended"] * 3 and data["not_evidence_for"] == ["startup"]
     assert seen["project"] == "garage-controller" and seen["runs"] == 3
     assert seen["qemu"] == Path("tools/esp32/qemu") and seen["image"] == "trace-esp32-qemu:local"
@@ -213,3 +213,85 @@ def test_esp32_accept_rejects_bad_source_commit_before_work(tmp_path, monkeypatc
     argv[argv.index("a" * 40)] = commit
     assert run_accept_command(monkeypatch, tmp_path, argv, never) == 2
     assert "--source-commit" in capsys.readouterr().err
+
+
+def test_esp32_help_texts_say_what_the_commands_do(monkeypatch, capsys):
+    import sys as _sys
+
+    from tracecad import cli
+
+    monkeypatch.setattr(_sys, "argv", ["tracecad", "esp32", "--help"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    text = " ".join(capsys.readouterr().out.split())  # argparse wraps the help lines
+    assert "3 to 5 times" in text
+    assert "Tier B" not in text
+
+
+def faults_argv(directory, *extra):
+    return ["tracecad", "esp32", "accept-faults", "--project", "garage-controller",
+            "--fixture-build", str(directory / "build"), "--fixture-sources", str(directory / "sources"),
+            "--source-commit", "a" * 40, "--image", "trace-esp32-qemu:local", *extra]
+
+
+def fake_faults_result(passed):
+    from tracecad import evidence
+    from tracecad.esp32 import accept
+
+    gate = evidence.GateResult(
+        gate="firmware-faults", passed=passed, blockers=[] if passed else ["Scenario A8 check modelled is fail."],
+        label="emulated-peripheral", steered=False, models=[], not_evidence_for=["startup"],
+        closures=[{"scenario": "A8", "fault": "A8", "gpio": 25, "closure_ns": 5, "window_ns": 10}])
+    return accept.Result(record_sha256="a" * 64, gate=gate, scenarios=[], stored=True, outcomes=["A8:ended"],
+                         source_commit_verified=True, subject_kind="fixture")
+
+
+def run_faults_command(monkeypatch, tmp_path, argv, fake):
+    from tracecad import cli
+    from tracecad.esp32 import accept_faults
+
+    monkeypatch.setattr(accept_faults, "accept_faults", fake)
+    monkeypatch.setenv("TRACE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "argv", argv)
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    return caught.value.code
+
+
+def test_accept_faults_forwards_its_cases_and_runs_and_exits_by_the_gate(tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake(store, project, fixture, **kwargs):
+        seen.update(kwargs)
+        return fake_faults_result(True)
+
+    code = run_faults_command(monkeypatch, tmp_path,
+                              faults_argv(tmp_path, "--case", "A8", "--case", "A6-pro", "--runs", "4"), fake)
+    assert code == 0
+    assert seen["cases"] == ["A8", "A6-pro"] and seen["runs"] == 4
+
+
+def test_accept_faults_without_cases_runs_them_all_and_prints_the_gate_closures(tmp_path, monkeypatch, capsys):
+    seen = {}
+
+    def fake(store, project, fixture, **kwargs):
+        seen.update(kwargs)
+        return fake_faults_result(False)
+
+    code = run_faults_command(monkeypatch, tmp_path, faults_argv(tmp_path), fake)
+    assert code == 1
+    assert seen["cases"] is None and seen["runs"] == 3
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["gate"]["closures"][0]["scenario"] == "A8"
+    assert summary["gate"]["blockers"] == ["Scenario A8 check modelled is fail."]
+
+
+def test_accept_faults_refuses_an_unknown_case_with_status_two(tmp_path, monkeypatch):
+    reached = []
+
+    def fake(store, project, fixture, **kwargs):
+        reached.append(kwargs["cases"])
+        raise ValueError("unknown fault case")
+
+    assert run_faults_command(monkeypatch, tmp_path, faults_argv(tmp_path, "--case", "A6-nope"), fake) == 2
+    assert reached == [["A6-nope"]]

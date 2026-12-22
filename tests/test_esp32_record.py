@@ -28,11 +28,16 @@ def inputs(tmp_path):
 
 
 def make_subject(inputs, **changes):
+    outputs = {name: sha(inputs[key].read_bytes()) for name, key in (
+        ("firmware.bin", "firmware"), ("firmware.elf", "elf"),
+        ("bootloader.bin", "bootloader"), ("partitions.bin", "partitions"))}
+    build_record = record.BuildRecord(sha256="a" * 64, tool_content_sha256=None, source_commit_verified=True,
+                                      fixture_commit_verified=True, verified=True, kind="fixture",
+                                      outputs=outputs, validated_sources={"controller.cpp": sha(b"controller")})
     fields = {
         "kind": "fixture", "target": "tinypico",
-        "firmware": inputs["firmware"], "elf": inputs["elf"], "bootloader": inputs["bootloader"],
-        "partitions": inputs["partitions"], "source_commit": "a" * 40, "source_commit_verified": True,
-        "controller_sources": {"controller.cpp": inputs["controller"]}, "toolchain": {"idf": "4.4"},
+        "build_record": build_record, "source_commit": "a" * 40, "source_commit_verified": True,
+        "toolchain": {"idf": "4.4"},
     }
     fields.update(changes)
     return record.subject(**fields)
@@ -69,17 +74,17 @@ def test_subject_hashes_and_validates(inputs, tmp_path):
     assert result.controller_sources_sha256 == {"controller.cpp": sha(b"controller")}
     assert result.silicon_variant == "emulated-esp32-dual-core"
     with pytest.raises(ValueError):
-        make_subject(inputs, controller_sources=None)
+        make_subject(inputs, build_record=record.BuildRecord("a" * 64, None, True, True, True, "fixture"))
     for bad in (tmp_path / "missing", tmp_path):
         with pytest.raises((ValueError, OSError)):
-            make_subject(inputs, firmware=bad)
+            record._hash_file(bad, limit=record.FLASH_PART_LIMIT)
     empty = tmp_path / "empty"
     empty.touch()
     link = tmp_path / "link"
     link.symlink_to(inputs["firmware"])
     for bad in (empty, link):
         with pytest.raises(ValueError):
-            make_subject(inputs, firmware=bad)
+            record._hash_file(bad, limit=record.FLASH_PART_LIMIT)
 
 
 def test_patch_hash_covers_order_content_and_series(tmp_path):
@@ -99,6 +104,19 @@ def test_patch_hash_covers_order_content_and_series(tmp_path):
     assert record.patch_series_sha256(tmp_path) != initial
     series.write_bytes(b"")
     assert record.patch_series_sha256(tmp_path) == sha(b"")
+
+
+@pytest.mark.parametrize("bound", ["count", "patch", "total"])
+def test_patch_series_limits(tmp_path, monkeypatch, bound):
+    monkeypatch.setattr(record, "PATCH_LIMIT", 4, raising=False)
+    monkeypatch.setattr(record, "SERIES_TOTAL_LIMIT", 6 if bound == "total" else 2048, raising=False)
+    (tmp_path / "a.patch").write_bytes(b"1234" if bound != "patch" else b"12345")
+    (tmp_path / "b.patch").write_bytes(b"123")
+    lines = {"count": b"a.patch\n" * 257, "patch": b"a.patch\n",
+             "total": b"a.patch\nb.patch\n"}
+    (tmp_path / "series").write_bytes(lines[bound])
+    with pytest.raises(ValueError, match="Invalid patch series"):
+        record.patch_series_sha256(tmp_path)
 
 
 @pytest.mark.parametrize("line", ["x/y", "x\\y", "..", ".hidden", "missing", "a.patch\r"])
@@ -145,6 +163,20 @@ def test_assemble_exclusions_and_roundtrip(assembled):
         with pytest.raises(ValueError):
             record.assemble(method=assembled.method, subject=assembled.subject, emulator=assembled.emulator,
                             models=[], scenarios=assembled.scenarios, interventions=[], created_at=value)
+
+
+def test_blob_check_reads_at_most_the_expected_length_plus_one(tmp_path, monkeypatch):
+    content = b"observations"
+    directory = tmp_path / "firmware-observations"
+    digest = record.write_blob(content, directory=directory)
+    limits = []
+    original = record._read_child
+    monkeypatch.setattr(record, "_read_child", lambda fd, name, limit: (limits.append(limit), original(fd, name, limit))[1])
+    assert record.write_blob(content, directory=directory) == digest
+    assert limits == [len(content)]
+    (directory / f"{digest}.jsonl").write_bytes(content + b"!" * 100_000)
+    with pytest.raises(ValueError):
+        record.write_blob(content, directory=directory)
 
 
 def test_write_canonical_idempotent_and_collision(tmp_path, assembled, trace):
@@ -195,6 +227,25 @@ def test_write_rejects_mutated_records_before_creating_directories(tmp_path, ass
     assert not (tmp_path / "e").exists() and not (tmp_path / "p").exists()
 
 
+def test_serialize_checks_size_before_parser(assembled):
+    def parser(_):
+        pytest.fail("parser was called for oversized content")
+
+    with pytest.raises(ValueError, match="Invalid serialized content"):
+        record._serialize(assembled, parser, evidence.digest, 1)
+
+
+def test_store_does_not_interpret_other_value_errors_as_size(tmp_path, monkeypatch):
+    directory = tmp_path / "firmware-observations"
+    content = b"observations"
+    record.write_blob(content, directory=directory)
+    def fail(*args):
+        raise ValueError("input is too large")
+    monkeypatch.setattr(record, "_read_child", fail)
+    with pytest.raises(ValueError, match="input is too large"):
+        record.write_blob(content, directory=directory)
+
+
 def test_record_collision_is_checked_before_trace_publication(tmp_path, assembled, trace):
     e, p = tmp_path / "e", tmp_path / "p"
     e.mkdir()
@@ -220,7 +271,7 @@ def test_reader_limits_refused_before_directories(tmp_path, assembled, trace, de
     rule = evidence.ModelRule(id="x", basis="documented")
     model = evidence.Model(name="x", version="1", validation="self-authored", rules=[rule])
     if defect == "record_size":
-        item.subject.toolchain["oversize"] = "x" * (256 * 1024)
+        item.subject.toolchain["oversize"] = "x" * (1024 * 1024)
     elif defect == "trace_size":
         trace.limitations.append("x" * (8 * 1024 * 1024))
         scenario.pin_trace_sha256 = pintrace.digest(trace)

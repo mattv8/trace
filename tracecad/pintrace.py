@@ -13,7 +13,14 @@ from .evidence import digest as evidence_digest
 Drive = Literal["high", "low", "hiz", "unknown"]
 Pull = Literal["none", "up", "down", "unknown"]
 Gpio = Annotated[int, Field(ge=0, le=39)]
-Time = Annotated[int, Field(ge=0, le=60_000_000_000)]
+# The virtual-time bound of a pin trace and of a Tier B launch. Tier A's launch and
+# co-simulation keep their own 60 s limits.
+MAX_DURATION_NS = 900_000_000_000
+MAX_EVENTS = 10000
+MAX_RESETS = 1024
+MAX_INTERVENTIONS = 64
+MAX_LIMITATIONS = 64
+Time = Annotated[int, Field(ge=0, le=MAX_DURATION_NS)]
 ResetScope = Literal["power-on", "digital", "pro-cpu", "app-cpu", "cpus"] | Annotated[str, Field(pattern=r"^mask-[0-9a-f]+$")]
 
 
@@ -76,12 +83,12 @@ class PinTrace(Record):
     duration_ns: Time
     pins: list[Gpio]
     initial: dict[str, PinState]
-    events: list[PinEvent] = Field(max_length=10000)
-    resets: list[ResetEvent]
+    events: list[PinEvent] = Field(max_length=MAX_EVENTS)
+    resets: list[ResetEvent] = Field(max_length=MAX_RESETS)
     audits: dict[str, PinAudit]
-    interventions: list[Intervention]
+    interventions: list[Intervention] = Field(max_length=MAX_INTERVENTIONS)
     circuit: Circuit | None
-    limitations: list[str]
+    limitations: list[str] = Field(max_length=MAX_LIMITATIONS)
 
     @model_validator(mode="after")
     def _validate_trace(self):

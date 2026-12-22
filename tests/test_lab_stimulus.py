@@ -390,10 +390,10 @@ def record_with_digest_prefix(trace_sha, prefix):
 def test_record_beyond_the_view_cap_is_not_used(project):
     store, _ = project
     sha = store_trace(store, recorded_trace()[0])
-    # Junk names starting with 0 sort before this digest, so the record is the 66th file in name order.
+    # Invalid record-form names sort before this digest, placing it beyond the record budget.
     write_record(store, record_with_digest_prefix(sha, "f"))
     for number in range(65):
-        write_record(store, "not a record", name=f"0-junk-{number:03d}.json")
+        write_record(store, "not a record", name=f"{number:064x}.json")
 
     with pytest.raises(ValueError, match="No stored firmware evidence record names pin trace"):
         stimulus_for(store, PROJECT, sha)

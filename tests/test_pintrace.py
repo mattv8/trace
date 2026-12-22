@@ -21,6 +21,24 @@ def trace_data():
     }
 
 
+def test_parse_rejects_too_many_resets():
+    data = trace_data()
+    data["resets"] *= 1025
+    with pytest.raises(ValueError):
+        pintrace.parse(json.dumps(data))
+
+
+@pytest.mark.parametrize(("field", "item"), [
+    ("interventions", {"id": "test", "kind": "environment", "description": "test"}),
+    ("limitations", "test"),
+])
+def test_parse_rejects_excess_metadata(field, item):
+    data = trace_data()
+    data[field] = [item] * 65
+    with pytest.raises(ValueError):
+        pintrace.parse(json.dumps(data))
+
+
 def test_state_and_open_pulse_ignore_reset_without_explicit_event():
     trace = PinTrace.model_validate(trace_data())
     assert state_at(trace, 25, 19).drive == "low"
@@ -42,7 +60,7 @@ def test_audit_prevents_untouched():
     lambda d: d["events"].append({**d["events"][0], "t_ns": 10}),
     lambda d: d["events"][0].update(gpio=27),
     lambda d: d["initial"].pop("26"),
-    lambda d: d.update(duration_ns=60_000_000_001),
+    lambda d: d.update(duration_ns=900_000_000_001),
     lambda d: d["events"][0].update(t_ns=101),
     lambda d: d["pins"].append(40),
     lambda d: d["resets"][0].update(injected_by="circuit"),

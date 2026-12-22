@@ -8,6 +8,10 @@ from pydantic import Field
 from tracecad.engine import Record
 from tracecad.evidence import Intervention, Method
 from tracecad.pintrace import (
+    MAX_DURATION_NS,
+    MAX_EVENTS,
+    MAX_INTERVENTIONS,
+    MAX_RESETS,
     Circuit,
     PinAudit,
     PinEvent,
@@ -32,8 +36,11 @@ _PULLS = {"N": "none", "U": "up", "D": "down", "X": "unknown"}
 _TIMING = {"p": "peripheral", "c": "cpu"}
 _REGISTERS = {"out", "enable", "out_sel", "pin", "iomux", "rtcio", "rmt"}
 _FIELD_COUNTS = {"P": 7, "W": 4, "R": 5, "U": 5, "F": 4}
-_MAX_EVENTS = 10000
-_MAX_TIME = 60_000_000_000
+MAX_UNMODELLED = 1024
+# The emulator's initial block gives every pad at time zero (tools/esp32/qemu/README.md, "Patch 0007: pin tap
+# (`trace-tap 1`)"), and a tap without them is refused.
+ALL_PADS = 40
+_MAX_TIME = MAX_DURATION_NS  # the pin trace bound, one name in tracecad.pintrace
 
 
 class Unmodelled(Record):
@@ -46,6 +53,8 @@ class Unmodelled(Record):
 class FaultWrite(Record):
     gpio: int = Field(ge=0, le=39)
     field: str
+    # The matrix signal the pad's selector named when the write was made (its `sig<n>` source), or None when unknown.
+    source: str | None = None
 
 
 class FaultReset(Record):
@@ -79,6 +88,14 @@ class Decoded(Record):
     faults: list[FaultMark] = Field(default_factory=list)
     # Time of the first configuring write (a W record) per requested pin, keyed by GPIO number.
     first_writes: dict[str, int] = Field(default_factory=dict)
+    # The fault-relevant records in the tap's own order, without times (the `sequence` field): each fault
+    # boundary (`F<index> begin|end`), each reset with its scope and both causes (`R <mask> <PRO> <APP>`), and each
+    # change of GPIO 25, 27 or 32 (`P<gpio> <drive>`). Initial states are not in it.
+    sequence: list[str] = Field(default_factory=list)
+
+
+# The pads whose changes belong to the fault sequence (the fault scenario's relay pads).
+_SEQUENCE_PADS = (25, 27, 32)
 
 
 def _cause(code: int) -> str:
@@ -131,9 +148,13 @@ def decode(
     interventions: Sequence[Intervention] = (), circuit: Circuit | None = None,
 ) -> Decoded:
     """Decode complete lines; truncation prevents claims of no unmodelled or configuring writes."""
+    if len(injected) > MAX_RESETS:
+        raise _error(1, f"more than {MAX_RESETS} injected resets")
+    if len(interventions) > MAX_INTERVENTIONS:
+        raise _error(1, f"more than {MAX_INTERVENTIONS} interventions")
     if any(origin == "circuit" for _, origin in injected) and circuit is None:
         raise ValueError("circuit metadata is required for circuit injection")
-    if type(duration_ns) is not int or not 0 <= duration_ns <= _MAX_TIME:
+    if type(duration_ns) is not int or not 1 <= duration_ns <= _MAX_TIME:
         raise ValueError("line 1: duration out of range")
     if any(type(pin) is not int or not 0 <= pin <= 39 for pin in pins):
         raise ValueError("line 1: GPIO outside 0 to 39")
@@ -162,9 +183,11 @@ def decode(
     matched: set[int] = set()
     previous = 0
     initial_block = True
+    current_source: dict[int, str] = {}
     initial_gpios: set[int] = set()
     power_on_seen = False
     first_writes: dict[str, int] = {}
+    sequence: list[str] = []
     for line_no, line in enumerate(lines[1:], 2):
         fields = line.split(" ")
         kind = fields[0]
@@ -175,8 +198,8 @@ def decode(
         timestamp = _number(fields[1], line_no, limit=_MAX_TIME)
         if timestamp < previous:
             raise _error(line_no, "timestamp lower than previous record")
-        if timestamp > duration_ns:
-            raise _error(line_no, "timestamp above duration")
+        if timestamp >= duration_ns:
+            raise _error(line_no, "timestamp at or above duration")
         if active is not None:
             if kind not in ("P", "W", "R", "U", "F"):
                 raise _error(line_no, "record not allowed inside fault pair")
@@ -200,6 +223,7 @@ def decode(
                     raise _error(line_no, "fault index already used")
                 seen_faults.add(index)
                 fault_line = line_no
+                sequence.append(f"F{index} begin")
                 active = FaultMark(index=index, t_ns=timestamp, events_before=len(events), events_inside=0)
             elif fields[3] == "end":
                 if active is None:
@@ -207,6 +231,7 @@ def decode(
                 if index != active.index:
                     raise _error(line_no, "fault pair index differs")
                 active.events_inside = len(events) - active.events_before
+                sequence.append(f"F{index} end")
                 faults.append(active)
                 active = None
             else:
@@ -223,14 +248,17 @@ def decode(
                 raise _error(line_no, "repeated pad in the initial block")
             if initial_block:
                 initial_gpios.add(gpio)
+            current_source[gpio] = source
             if gpio in pins:
                 if initial_block:
                     initial[str(gpio)] = PinState(drive=drive, pull=pull)
                 else:
-                    if len(events) == _MAX_EVENTS:
+                    if len(events) == MAX_EVENTS:
                         raise _error(line_no, "more than 10000 events")
                     events.append(PinEvent(t_ns=timestamp, gpio=gpio, drive=drive, pull=pull,
                                            source=source, timed_by=timed_by))
+                    if gpio in _SEQUENCE_PADS:
+                        sequence.append(f"P{gpio} {drive}")
         elif kind == "W":
             gpio = _gpio(fields[2], line_no)
             if fields[3] not in _REGISTERS:
@@ -238,7 +266,7 @@ def decode(
             if active is not None:
                 if len(active.writes) >= 64:
                     raise _error(line_no, "more than 64 fault writes")
-                active.writes.append(FaultWrite(gpio=gpio, field=fields[3]))
+                active.writes.append(FaultWrite(gpio=gpio, field=fields[3], source=current_source.get(gpio)))
             if gpio in pins:
                 audits[str(gpio)].register_writes += 1
                 first_writes.setdefault(str(gpio), timestamp)
@@ -252,6 +280,9 @@ def decode(
                 continue
             if mask == _POWER_ON_MASK and timestamp == 0:
                 raise _error(line_no, "power-on reset outside the start of the run")
+            if len(resets) == MAX_RESETS:
+                raise _error(line_no, f"more than {MAX_RESETS} resets")
+            sequence.append(f"R {mask:x} {_cause(cause)} {_cause(app_cause)}")
             origin = injections.get(timestamp, "firmware")
             if active is not None:
                 if timestamp in injections and origin != "test":
@@ -269,11 +300,15 @@ def decode(
             block = _token(fields[2], line_no)
             offset = _number(fields[3], line_no, base=16)
             value = _number(fields[4], line_no, base=16)
+            if len(unmodelled) == MAX_UNMODELLED:
+                raise _error(line_no, f"more than {MAX_UNMODELLED} unmodelled records")
             unmodelled.append(Unmodelled(t_ns=timestamp, block=block, offset=offset, value=value))
     if active is not None and not truncated:
         raise _error(fault_line, "fault pair is not closed")
     if len(initial) != len(pins):
         raise _error(len(lines), "missing initial state")
+    if initial_gpios != set(range(ALL_PADS)):
+        raise _error(len(lines), f"the initial block must give all {ALL_PADS} pads")
     if not power_on_seen and not truncated:
         raise _error(len(lines), "missing power-on reset")
     if set(injections) != matched:
@@ -286,4 +321,4 @@ def decode(
         limitations=["tap truncated at end of run"] if truncated else [],
     )
     return Decoded(trace=trace, unmodelled=unmodelled, truncated=truncated, dropped_tail=dropped_tail,
-                   faults=faults, first_writes=first_writes)
+                   faults=faults, first_writes=first_writes, sequence=sequence)

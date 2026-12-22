@@ -50,10 +50,16 @@ def inputs(tmp_path, boot=b"boot", partitions=None, firmware=b"\xe9app"):
     return paths, contents
 
 
+def assemble(destination, *paths, **kwargs):
+    hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in paths]
+    return flash.assemble(destination, *paths, bootloader_sha256=hashes[0], partitions_sha256=hashes[1],
+                          firmware_sha256=hashes[2], **kwargs)
+
+
 def test_assemble_contents_hashes_and_immutable_inputs(tmp_path):
     paths, contents = inputs(tmp_path)
     output = tmp_path / "flash"
-    result = flash.assemble(output, *paths)
+    result = assemble(output, *paths)
     expected = bytearray(b"\xff" * flash.FLASH_BYTES)
     for offset, content in zip((0x1000, 0x8000, 0x10000), contents, strict=True):
         expected[offset:offset + len(content)] = content
@@ -69,9 +75,9 @@ def test_assemble_prefers_ota_then_factory(tmp_path):
     entries = [("factory", 0, 0, 0x10000, 0x1000),
                ("ota", 0, 0x10, 0x20000, 0x1000)]
     paths, _ = inputs(tmp_path, partitions=table(entries))
-    assert flash.assemble(tmp_path / "out", *paths).app_offset == 0x20000
+    assert assemble(tmp_path / "out", *paths).app_offset == 0x20000
     paths[1].write_bytes(table(entries[:1]))
-    assert flash.assemble(tmp_path / "out", *paths).app_offset == 0x10000
+    assert assemble(tmp_path / "out", *paths).app_offset == 0x10000
 
 
 @pytest.mark.parametrize(("boot", "partitions", "firmware", "size"), [
@@ -88,7 +94,57 @@ def test_assemble_prefers_ota_then_factory(tmp_path):
 def test_assemble_rejects_invalid_inputs(tmp_path, boot, partitions, firmware, size):
     paths, _ = inputs(tmp_path, boot, partitions, firmware)
     with pytest.raises(ValueError):
-        flash.assemble(tmp_path / "out", *paths, size=size)
+        assemble(tmp_path / "out", *paths, size=size)
+
+
+def test_assemble_does_not_read_past_application_slot(tmp_path, monkeypatch):
+    paths, contents = inputs(tmp_path)
+    hashes = [hashlib.sha256(content).hexdigest() for content in contents]
+    with paths[2].open("r+b") as stream:
+        stream.truncate(0x1E0001)
+    read_limits = []
+    original = flash.record._read_file
+
+    def read(path, *, limit):
+        read_limits.append((path, limit))
+        return original(path, limit=limit)
+
+    monkeypatch.setattr(flash.record, "_read_file", read)
+    with pytest.raises(ValueError, match="input is too large"):
+        flash.assemble(tmp_path / "out", *paths, bootloader_sha256=hashes[0], partitions_sha256=hashes[1],
+                       firmware_sha256=hashes[2])
+    assert read_limits[-1] == (paths[2], 0x1E0000)
+
+
+def test_partition_table_format_size_bound_is_checked_before_entries():
+    oversized = b"invalid!" + bytes(0xC00 + 32 - 8)
+    with pytest.raises(ValueError, match="partition table.*large"):
+        flash.parse_partitions(oversized)
+    assert flash.parse_partitions(table().ljust(0xC00, b"\xff"))
+
+
+def test_assembly_bounds_partition_table_before_parsing(tmp_path):
+    oversized = b"invalid!" + bytes(0xC00 + 32 - 8)
+    paths, _ = inputs(tmp_path, partitions=oversized)
+    with pytest.raises(ValueError, match="input is too large"):
+        assemble(tmp_path / "out", *paths)
+
+
+def test_assembly_hashes_each_input_once(tmp_path, monkeypatch):
+    paths, contents = inputs(tmp_path)
+    hashes = [hashlib.sha256(content).hexdigest() for content in contents]
+    original = hashlib.sha256
+    seen = []
+
+    def hashed(data=b""):
+        seen.append(data)
+        return original(data)
+
+    monkeypatch.setattr(flash.hashlib, "sha256", hashed)
+    flash.assemble(tmp_path / "out", *paths, bootloader_sha256=hashes[0], partitions_sha256=hashes[1],
+                   firmware_sha256=hashes[2])
+    assert [seen.count(content) for content in contents] == [1, 1, 1]
+    assert len(seen) == 4
 
 
 @pytest.mark.parametrize(("package", "digest"), [
