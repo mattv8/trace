@@ -10,7 +10,7 @@ import pytest
 from jinja2 import DictLoader, UndefinedError
 
 from tracecad import emails
-from tracecad.identity import auth, mail
+from tracecad.identity import mail
 
 
 @pytest.fixture(autouse=True)
@@ -84,7 +84,7 @@ def test_smtp_domain_passed_to_connection(monkeypatch, security, domain):
     monkeypatch.setattr(
         mail.smtplib, "SMTP" if security == "starttls" else "SMTP_SSL", factory
     )
-    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset", 1735689605)
     assert factory.call_args.kwargs["local_hostname"] == "mail.example.com"
 
 
@@ -124,7 +124,7 @@ def test_plain_authentication_requires_tls_and_advertised_mechanism(
         "SMTP" if security == "starttls" else "SMTP_SSL",
         MagicMock(return_value=connection),
     )
-    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset", 1735689605)
     assert client.user == "user"
     assert client.password == "secret"
     client.auth.assert_called_once_with("PLAIN", client.auth_plain)
@@ -155,7 +155,7 @@ def test_plain_authentication_fails_closed(
     monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
     with pytest.raises(smtplib.SMTPException):
         mail.send_reset(
-            mail.settings(), "user@example.com", "https://example.com/reset"
+            mail.settings(), "user@example.com", "https://example.com/reset", 1735689605
         )
     client.auth.assert_not_called()
     client.login.assert_not_called()
@@ -180,7 +180,7 @@ def test_plain_authentication_does_not_expose_credentials_when_tls_fails(
     monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
     with pytest.raises(ssl.SSLError):
         mail.send_reset(
-            mail.settings(), "user@example.com", "https://example.com/reset"
+            mail.settings(), "user@example.com", "https://example.com/reset", 1735689605
         )
     assert "user" not in vars(client)
     assert "password" not in vars(client)
@@ -298,14 +298,22 @@ def test_send_message_delivers_rendered_message(monkeypatch):
 
 def test_password_reset_renderer_escapes_html_and_preserves_text():
     url = 'https://example.com/reset?x=1&y="quoted"'
-    result = emails.password_reset(url, 17)
+    result = emails.password_reset(url, 1735689605, 30)
     assert url in result.text
-    assert "17" in result.text and "17" in result.html
+    assert "01 Jan 2025, 00:00:05 UTC" in result.text and "01 Jan 2025, 00:00:05 UTC" in result.html
     assert "&amp;" in result.html
     links = LinkCollector()
     links.feed(result.html)
     assert url in links.links
     assert url not in result.html
+
+
+def test_password_reset_renders_exact_utc_deadline_before_link():
+    result = emails.password_reset("https://example.com/reset", 1735689605, 30)
+    for body in (result.text, result.html):
+        assert body.index("01 Jan 2025, 00:00:05 UTC") < body.index("https://example.com/reset")
+    assert result.text.count("01 Jan 2025, 00:00:05 UTC") == 1
+    assert result.html.count("01 Jan 2025, 00:00:05 UTC") == 2
 
 
 def test_html_macros_escape_and_missing_variables_fail(monkeypatch):
@@ -323,7 +331,7 @@ def test_html_macros_escape_and_missing_variables_fail(monkeypatch):
         emails, "_environment", emails._environment.overlay(loader=loader)
     )
     with pytest.raises(UndefinedError):
-        emails.password_reset('https://example.com/?a=1&b="x"', 30)
+        emails.password_reset('https://example.com/?a=1&b="x"', 1735689605, 30)
     html = emails._environment.get_template("password_reset.html").render(
         url='https://example.com/?a=1&b="x"'
     )
@@ -333,6 +341,7 @@ def test_html_macros_escape_and_missing_variables_fail(monkeypatch):
 @pytest.mark.parametrize("security", ["starttls", "tls"])
 def test_send_uses_verified_tls_and_delivers_message(monkeypatch, security):
     configure(monkeypatch, SECURITY=security)
+    monkeypatch.setattr(mail, "RESET_LIFETIME", 17 * 60)
     client = MagicMock()
     connection = MagicMock()
     connection.__enter__.return_value = client
@@ -341,7 +350,7 @@ def test_send_uses_verified_tls_and_delivers_message(monkeypatch, security):
         mail.smtplib, "SMTP" if security == "starttls" else "SMTP_SSL", factory
     )
     mail.send_reset(
-        mail.settings(), "user@example.com", "https://example.com/#/reset/token"
+        mail.settings(), "user@example.com", "https://example.com/#/reset/token", 1735689605
     )
     context = (
         client.starttls.call_args.kwargs["context"]
@@ -359,9 +368,11 @@ def test_send_uses_verified_tls_and_delivers_message(monkeypatch, security):
     assert message.get_content_type() == "multipart/alternative"
     parts = list(message.iter_parts())
     assert [part.get_content_type() for part in parts] == ["text/plain", "text/html"]
+    assert "17 minutes" in parts[1].get_content()
     body = parts[0].get_content()
     assert "Trace" in body
-    assert f"{auth.RESET_LIFETIME // 60} minutes" in body
+    assert "01 Jan 2025, 00:00:05 UTC" in body
+    assert "17 minutes" in body
     assert "once" in body
     assert "ignore" in body.lower()
     assert "https://example.com/#/reset/token" in body.splitlines()
@@ -379,7 +390,7 @@ def test_authentication_reads_password_file(monkeypatch, tmp_path):
     connection = MagicMock()
     connection.__enter__.return_value = client
     monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
-    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset", 1735689605)
     client.login.assert_called_once_with("user", "secret")
     methods = [call[0] for call in client.method_calls]
     assert (
@@ -400,7 +411,7 @@ def test_failed_starttls_never_authenticates_or_sends(monkeypatch, tmp_path):
     monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
     with pytest.raises(ssl.SSLError):
         mail.send_reset(
-            mail.settings(), "user@example.com", "https://example.com/reset"
+            mail.settings(), "user@example.com", "https://example.com/reset", 1735689605
         )
     client.login.assert_not_called()
     client.send_message.assert_not_called()
@@ -414,7 +425,7 @@ def test_quit_failure_after_delivery_does_not_raise_and_closes(monkeypatch):
     connection.__enter__.return_value = client
     connection.__exit__.side_effect = smtplib.SMTPServerDisconnected("quit failed")
     monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
-    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset", 1735689605)
     client.send_message.assert_called_once()
     connection.close.assert_called_once()
 
@@ -427,5 +438,5 @@ def test_invalid_recipient_rejected_before_connecting(monkeypatch, recipient):
     factory = MagicMock()
     monkeypatch.setattr(mail.smtplib, "SMTP", factory)
     with pytest.raises(ValueError):
-        mail.send_reset(mail.settings(), recipient, "https://example.com/reset")
+        mail.send_reset(mail.settings(), recipient, "https://example.com/reset", 1735689605)
     factory.assert_not_called()

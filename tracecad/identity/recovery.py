@@ -41,9 +41,9 @@ def configuration():
         return None
 
 
-def _deliver(db, settings, recipient, url, token_hash):
+def _deliver(db, settings, recipient, url, token_hash, expires_at):
     try:
-        mail.send_reset(settings, recipient, url)
+        mail.send_reset(settings, recipient, url, expires_at)
     except Exception:  # noqa: BLE001 - SMTP errors must never expose credentials in logs
         _logger.warning("Password recovery email delivery failed")
         with suppress(psycopg.Error), connect(db, write=True) as conn:
@@ -85,15 +85,16 @@ def _request_reset(db, email, configured):
         if counts["total"] < GLOBAL_LIMIT and counts["recipient"] < RECIPIENT_LIMIT:
             token = secrets.token_urlsafe(32)
             token_hash = digest(token)
+            expires_at = timestamp + RESET_LIFETIME
             conn.execute(
                 """INSERT INTO password_resets (id,user_id,token_hash,issued_by,created_at,expires_at)
                    VALUES (%s,%s,%s,NULL,%s,%s)""",
-                (uid(), user["id"], token_hash, timestamp, timestamp + RESET_LIFETIME),
+                (uid(), user["id"], token_hash, timestamp, expires_at),
             )
             audit(conn, None, "recovery.request", target_type="email", target_id=target)
     if token:
         settings, origin = configured
-        _deliver(db, settings, user["email"], f"{origin}/#/reset/{token}", token_hash)
+        _deliver(db, settings, user["email"], f"{origin}/#/reset/{token}", token_hash, expires_at)
 
 
 def _worker(db, email, configured):

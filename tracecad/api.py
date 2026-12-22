@@ -104,7 +104,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                 return JSONResponse({"detail": "Request verification required"}, status_code=403)
             anonymous = (
                 (request.url.path == "/api/auth/me" and request.method == "GET")
-                or (request.url.path in {"/api/auth/login", "/api/auth/accept", "/api/auth/reset",
+                or (request.url.path in {"/api/auth/login", "/api/auth/accept", "/api/auth/reset", "/api/auth/reset-status",
                                          "/api/auth/forgot-password"}
                     and request.method == "POST")
             )

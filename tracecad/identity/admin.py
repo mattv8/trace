@@ -36,6 +36,12 @@ def _password(value: str) -> str:
         raise HTTPException(400, "Invalid password") from None
 
 
+def _reset_status(reset_row, user, timestamp: int) -> str:
+    if not reset_row or not user or user["status"] != "active" or reset_row["used_at"] is not None or reset_row["revoked_at"] is not None:
+        return "invalid"
+    return "expired" if reset_row["expires_at"] <= timestamp else "active"
+
+
 def install(app, db: str) -> None:
     @app.get("/api/admin/users")
     def users():
@@ -152,20 +158,30 @@ def install(app, db: str) -> None:
             audit(conn, user_id, "invitation.accept", target_type="invitation", target_id=invitation["id"])
         return {}
 
+    @app.post("/api/auth/reset-status")
+    def reset_status(data: Annotated[dict, Depends(fields("token"))]):
+        with connect(db) as conn:
+            reset_row = conn.execute("SELECT * FROM password_resets WHERE token_hash=%s", (digest(data["token"]),)).fetchone()
+            user = conn.execute("SELECT status FROM users WHERE id=%s", (reset_row["user_id"],)).fetchone() if reset_row else None
+            timestamp = now()
+            status = _reset_status(reset_row, user, timestamp)
+            return {"status": status, "server_time": timestamp, "expires_at": reset_row["expires_at"] if status != "invalid" else None}
+
     @app.post("/api/auth/reset")
     def reset(data: Annotated[dict, Depends(fields("token", "password"))]):
         password = _password(data["password"])
         token_hash = digest(data["token"])
-        timestamp = now()
         with connect(db, write=True) as conn:
             reset_row = conn.execute("SELECT user_id FROM password_resets WHERE token_hash=%s", (token_hash,)).fetchone()
             if not reset_row:
-                raise HTTPException(400, "Invalid reset link")
+                raise HTTPException(400, "Invalid reset link", headers={"X-Trace-Reset-Status": "invalid"})
             user_id = reset_row["user_id"]
             user = conn.execute("SELECT status FROM users WHERE id=%s FOR UPDATE", (user_id,)).fetchone()
             reset_row = conn.execute("SELECT * FROM password_resets WHERE token_hash=%s FOR UPDATE", (token_hash,)).fetchone()
-            if not user or user["status"] != "active" or not reset_row or reset_row["used_at"] is not None or reset_row["revoked_at"] is not None or reset_row["expires_at"] <= timestamp:
-                raise HTTPException(400, "Invalid reset link")
+            timestamp = now()
+            status = _reset_status(reset_row, user, timestamp)
+            if status != "active":
+                raise HTTPException(400, "Invalid reset link", headers={"X-Trace-Reset-Status": status})
             conn.execute("UPDATE users SET password_hash=%s,updated_at=%s WHERE id=%s", (password, timestamp, user_id))
             revoke_all(conn, user_id)
             conn.execute("UPDATE password_resets SET used_at=%s WHERE id=%s", (timestamp, reset_row["id"]))
