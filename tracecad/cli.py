@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 
 from .jobs import Jobs
@@ -50,6 +51,12 @@ def configure_kicad() -> None:
             break
 
 
+def _source_commit(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("must be 40 lower-case hex digits")
+    return value
+
+
 def seed(store: Store) -> None:
     existing = {item["name"] for item in store.list()}
     for name in EXAMPLES:
@@ -75,6 +82,16 @@ def main() -> None:
     bench.add_argument("name")
     bench.add_argument("--revision", help="Defaults to the current revision")
     bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
+    esp32 = commands.add_parser("esp32", help="Firmware emulation evidence")
+    esp32_commands = esp32.add_subparsers(dest="esp32_command", required=True)
+    accept_parser = esp32_commands.add_parser("accept", help="Run the emulator three times and store pulse evidence")
+    accept_parser.add_argument("--project", required=True)
+    accept_parser.add_argument("--fixture-build", type=Path, required=True)
+    accept_parser.add_argument("--fixture-sources", type=Path, required=True)
+    accept_parser.add_argument("--source-commit", type=_source_commit, required=True)
+    accept_parser.add_argument("--image", required=True)
+    accept_parser.add_argument("--qemu", type=Path, default=Path("tools/esp32/qemu"))
+    accept_parser.add_argument("--runs", type=int, default=3)
     args = parser.parse_args()
     configure_kicad()
     store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
@@ -90,6 +107,29 @@ def main() -> None:
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))
+        case "esp32":
+            from .esp32 import accept as firmware
+
+            fixture = firmware.Fixture(build=args.fixture_build, sources=args.fixture_sources,
+                                       source_commit=args.source_commit)
+            try:
+                result = firmware.accept_pulses(store, args.project, fixture, image=args.image,
+                                                qemu=args.qemu, runs=args.runs)
+            except ValueError as error:
+                parser.error(str(error))
+            except Exception as error:  # noqa: BLE001 - unexpected failures exit 2, never as a blocked gate
+                parser.error(type(error).__name__)
+            print(json.dumps({
+                "record_sha256": result.record_sha256,
+                "stored": result.stored,
+                "gate": {"gate": result.gate.gate, "passed": result.gate.passed,
+                         "blockers": result.gate.blockers, "steered": result.gate.steered},
+                "scenarios": [{"id": item.id, "passed": item.passed} for item in result.scenarios],
+                "outcomes": result.outcomes,
+                "not_evidence_for": result.gate.not_evidence_for,
+                "source_commit_verified": result.source_commit_verified,
+            }, allow_nan=False))
+            raise SystemExit(0 if result.gate.passed else 1)
         case "demo":
             seed(store)
         case "import":

@@ -27,7 +27,7 @@ from tracecad.engine import Record
 _ICOUNT = "shift=3,align=off,sleep=off"
 _RTC = "base=2026-01-01T00:00:00,clock=vm"
 _OUTPUTS = ("tap.txt", "uart.log", "uart.sock", "gdb.sock")
-_ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT")
+ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT")
 _REMOVE_TIMEOUT_S = 10.0
 
 
@@ -389,7 +389,7 @@ def start(launch: Launch, runtime: Runtime) -> Session:
         "flash_bytes": (root / "flash.bin").stat().st_size,
         "efuse_sha256": hashlib.sha256((root / "efuse.bin").read_bytes()).hexdigest(),
     }
-    child_env = {name: os.environ[name] for name in _ENVIRONMENT if name in os.environ}
+    child_env = {name: os.environ[name] for name in ENVIRONMENT if name in os.environ}
     fallback = Outcome(status="exited", exit_code=None, wall_s=0.0, stderr_tail="",
                        environment=facts, cleanup_error="supervisor failure")
     stderr = tempfile.TemporaryFile()  # noqa: SIM115 - owned by supervisor
