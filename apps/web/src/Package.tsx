@@ -2,10 +2,14 @@ import { useState } from 'react'
 import { copyLabel, groupBlockers, packageRunGuard, statusWord } from './package'
 import type { CopyState, PackageView } from './package'
 import type { Project } from './types'
+import type { createApi } from './api'
+import { FirmwareExceptions, useFirmwareQualification } from './FirmwareExceptions'
 import './Package.css'
 
 type PackageProps = {
   project: Project
+  api: ReturnType<typeof createApi>
+  firmware: ReturnType<typeof useFirmwareQualification>
   view: PackageView
   requestedRevision: string
   busy: boolean
@@ -32,7 +36,7 @@ function stepBadge(status: PackageView['steps'][number]['status']) {
   return 'warning'
 }
 
-export function Package({ project, view, requestedRevision, busy, readOnly = false, onRun, onDownload, onSelectRef }: PackageProps) {
+export function Package({ project, api, firmware, view, requestedRevision, busy, readOnly = false, onRun, onDownload, onSelectRef }: PackageProps) {
   const [copy, setCopy] = useState<CopyState>('idle')
   const guard = packageRunGuard(project, requestedRevision, busy, view)
   const refsLinkable = view.state !== 'stale'
@@ -49,7 +53,7 @@ export function Package({ project, view, requestedRevision, busy, readOnly = fal
     </div>
     {guard.reason && <p id="package-disabled-reason" className="muted">{guard.reason}</p>}
     {readOnly && <p id="package-read-only" className="muted">Viewers cannot build packages.</p>}
-    {view.state === 'idle' && <p id="package-idle-note" className="muted">Runs engineering checks, simulation, PCBWay rules and the review package for this revision. Submission files are built only when every step passes.</p>}
+    {view.state === 'idle' && <p id="package-idle-note" className="muted">Runs engineering checks, simulation, firmware qualification, PCBWay rules and the review package for this revision. Submission files require all gates to be eligible, including any recorded exceptions.</p>}
     <dl id="package-revision" className="kv">
       <dt>Revision</dt><dd><span className="mono">{project.revision}</span> <button type="button" className="btn" data-variant="link" onClick={copyRevision}>{copyLabel(copy)}</button></dd>
       {view.evidenceRevision && view.evidenceRevision !== project.revision && <><dt>Evidence</dt><dd className="mono">{view.evidenceRevision}</dd></>}
@@ -62,6 +66,7 @@ export function Package({ project, view, requestedRevision, busy, readOnly = fal
         <span className="muted">{step.detail}</span>
       </li>)}
     </ol>}
+    <FirmwareExceptions project={project} api={api} requestedRevision={requestedRevision} state={firmware} />
     {!!view.blockers.length && <details id="package-blockers" open={view.blockers.length <= 5}><summary className="section-title">Blockers <span className="badge" data-status="neutral">{view.blockers.length}</span></summary>
       <div id="package-blocker-list" role="list">{groupBlockers(view.blockers).map(({ key, blocker, count }) => <div className="record-row" role="listitem" data-blocker-code={blocker.code} data-blocker-key={key} key={key}>
         <span className="badge" data-status="fail">Blocked</span>

@@ -13,11 +13,12 @@ import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, jobBadgeTone, orderedTabs, tabLabel } from './EditorShell'
 import { Lab } from './Lab.tsx'
 import { Package } from './Package.tsx'
+import { useFirmwareQualification } from './FirmwareExceptions'
 import { Onboarding } from './Onboarding.tsx'
 import type { HarnessClientId, OnboardingInfo, OnboardingTransport } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import { renderState } from './renderStatus'
-import { historyFiles, jobTag, packageView } from './package'
+import { historyFiles, jobTag, packageView, revalidatePackageView } from './package'
 import { ApiError, createApi, currentFindings, groupFindings, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary } from './types'
 import type { User } from './accountApi'
@@ -409,7 +410,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const groupedFindings = groupFindings(findings)
   const worst = groupedFindings[0]?.finding.severity
   const latest = project?.jobs[0]
-  const pkg = project ? packageView(project) : null
+  const firmware = useFirmwareQualification(project, api)
+  const pkg = project ? revalidatePackageView(project, packageView(project), firmware.qualification) : null
   const currentRevision = project?.history[0]
   const historicalRevision = !!currentRevision && (!!revision && revision !== currentRevision || !!project && project.revision !== currentRevision)
   const state = renderState(project)
@@ -532,7 +534,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
           />}
           {tab === 'Files' && <section id="files-panel" className="page"><div className="page-body">
-            {pkg && <Package project={project} view={pkg} requestedRevision={revision || project.revision} busy={busy} readOnly={!canWrite} onRun={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
+            {pkg && <Package project={project} api={api} firmware={firmware} view={pkg} requestedRevision={revision || project.revision} busy={busy} readOnly={!canWrite} onRun={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
             <h2 className="section-title">Job history</h2><p className="muted">Generated artifacts by job.</p>
             {project.jobs.length === 0 && <div className="empty-state" data-inline>No jobs yet. Update renders to generate files.</div>}
             {project.jobs.map((job) => <JobHistory key={job.id} job={job} tag={pkg ? jobTag(job, pkg) : undefined} onDownload={(file) => void download(job.id, file)} />)}
