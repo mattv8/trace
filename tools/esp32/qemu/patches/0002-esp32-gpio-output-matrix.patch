@@ -1,0 +1,1534 @@
+From 200a7519c7ce2a7ce416837474c2c473c941cedb Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Mon, 21 Dec 2026 17:53:45 -0700
+Subject: [PATCH] hw/gpio: add classic ESP32 GPIO output matrix resolution
+
+---
+ hw/gpio/esp32_gpio.c                | 750 ++++++++++++++++++++++++++--
+ include/hw/gpio/esp32_gpio.h        |  40 ++
+ tests/qtest/trace-esp32-gpio-test.c | 616 +++++++++++++++++++++++
+ 3 files changed, 1357 insertions(+), 49 deletions(-)
+
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index a81af36..8967d44 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -9,9 +9,11 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/bitops.h"
+ #include "qemu/log.h"
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "hw/hw.h"
+ #include "hw/sysbus.h"
+ #include "hw/registerfields.h"
+@@ -19,20 +21,673 @@
+ #include "hw/qdev-properties.h"
+ #include "hw/gpio/esp32_gpio.h"
+ 
++#define ESP32_GPIO_MATRIX_LEVEL_IN "matrix-level"
++#define ESP32_GPIO_MATRIX_OE_IN "matrix-oe"
++#define ESP32_GPIO_STATE_LEN 16
++/* Pads that can drive: 0-19, 21-23, 25-27, 32-33 (TRM 6.3.1) */
++#define ESP32_GPIO_OUTPUT_PADS \
++    (0x3ULL << 32 | 0x0e000000ULL | 0x00e00000ULL | 0x000fffffULL)
++/* Pads with a GPIO_PINn_REG; 34 to 39 are input only */
++#define ESP32_GPIO_PIN_PADS (ESP32_GPIO_OUTPUT_PADS | (0x3fULL << 34))
++#define ESP32_GPIO_FUNC_OUT_SEL_CFG_MASK 0xfff
+ 
++/*
++ * Reserved bits of GPIO_PINn_REG and GPIO_FUNCm_IN_SEL_CFG_REG are not stored:
++ * they are not guest-writable and read as zero. PIN fields are from the SDK
++ * gpio_reg.h (CONFIG 12:11 is in the SDK, not in the TRM text extract).
++ */
++#define ESP32_GPIO_PIN_MASK 0x0003ff84
++#define ESP32_GPIO_FUNC_IN_SEL_MASK 0xff
++
++/* Resolved level: a pad output is driven high, low, or unknown */
++typedef enum ResolvedLevel {
++    LEVEL_LOW,
++    LEVEL_HIGH,
++    LEVEL_UNKNOWN,
++} ResolvedLevel;
++
++/*
++ * Table 6.9-1, per matrix signal: a named output (gpio_sig_map.h and Table
++ * 6.9-1), and where its output enable comes from. Entries not listed are
++ * not named outputs and are always x.
++ *   CONSTANT: the table gives the enable as 1'd1, so OEN_SEL clear is enabled.
++ *   SUPPLIED: the enable is a peripheral signal, which a device supplies.
++ * Rows 92, 93 and 128 to 139 cannot be read from the TRM text extract, or
++ * conflict with gpio_sig_map.h (92): their enable is taken as SUPPLIED.
++ */
++typedef enum Esp32SignalKind {
++    ESP32_SIG_NOT_OUTPUT,
++    ESP32_SIG_OE_SUPPLIED,
++    ESP32_SIG_OE_CONSTANT,
++} Esp32SignalKind;
++
++static const uint8_t esp32_gpio_signal_kind[ESP32_GPIO_MATRIX_SIGNALS] = {
++    [0] = ESP32_SIG_OE_SUPPLIED,
++    [1] = ESP32_SIG_OE_SUPPLIED,
++    [2] = ESP32_SIG_OE_SUPPLIED,
++    [3] = ESP32_SIG_OE_SUPPLIED,
++    [4] = ESP32_SIG_OE_SUPPLIED,
++    [5] = ESP32_SIG_OE_SUPPLIED,
++    [6] = ESP32_SIG_OE_SUPPLIED,
++    [7] = ESP32_SIG_OE_SUPPLIED,
++    [8] = ESP32_SIG_OE_SUPPLIED,
++    [9] = ESP32_SIG_OE_SUPPLIED,
++    [10] = ESP32_SIG_OE_SUPPLIED,
++    [11] = ESP32_SIG_OE_SUPPLIED,
++    [12] = ESP32_SIG_OE_SUPPLIED,
++    [13] = ESP32_SIG_OE_SUPPLIED,
++    [14] = ESP32_SIG_OE_CONSTANT,
++    [15] = ESP32_SIG_OE_CONSTANT,
++    [16] = ESP32_SIG_OE_CONSTANT,
++    [17] = ESP32_SIG_OE_CONSTANT,
++    [18] = ESP32_SIG_OE_CONSTANT,
++    [23] = ESP32_SIG_OE_CONSTANT,
++    [24] = ESP32_SIG_OE_CONSTANT,
++    [25] = ESP32_SIG_OE_CONSTANT,
++    [26] = ESP32_SIG_OE_CONSTANT,
++    [27] = ESP32_SIG_OE_CONSTANT,
++    [28] = ESP32_SIG_OE_CONSTANT,
++    [29] = ESP32_SIG_OE_CONSTANT,
++    [30] = ESP32_SIG_OE_CONSTANT,
++    [31] = ESP32_SIG_OE_CONSTANT,
++    [32] = ESP32_SIG_OE_CONSTANT,
++    [33] = ESP32_SIG_OE_CONSTANT,
++    [34] = ESP32_SIG_OE_CONSTANT,
++    [35] = ESP32_SIG_OE_CONSTANT,
++    [36] = ESP32_SIG_OE_CONSTANT,
++    [37] = ESP32_SIG_OE_CONSTANT,
++    [61] = ESP32_SIG_OE_SUPPLIED,
++    [62] = ESP32_SIG_OE_SUPPLIED,
++    [63] = ESP32_SIG_OE_SUPPLIED,
++    [64] = ESP32_SIG_OE_SUPPLIED,
++    [65] = ESP32_SIG_OE_SUPPLIED,
++    [66] = ESP32_SIG_OE_SUPPLIED,
++    [67] = ESP32_SIG_OE_SUPPLIED,
++    [68] = ESP32_SIG_OE_SUPPLIED,
++    [69] = ESP32_SIG_OE_SUPPLIED,
++    [70] = ESP32_SIG_OE_SUPPLIED,
++    [71] = ESP32_SIG_OE_CONSTANT,
++    [72] = ESP32_SIG_OE_CONSTANT,
++    [73] = ESP32_SIG_OE_CONSTANT,
++    [74] = ESP32_SIG_OE_CONSTANT,
++    [75] = ESP32_SIG_OE_CONSTANT,
++    [76] = ESP32_SIG_OE_CONSTANT,
++    [77] = ESP32_SIG_OE_CONSTANT,
++    [78] = ESP32_SIG_OE_CONSTANT,
++    [79] = ESP32_SIG_OE_CONSTANT,
++    [80] = ESP32_SIG_OE_CONSTANT,
++    [81] = ESP32_SIG_OE_CONSTANT,
++    [82] = ESP32_SIG_OE_CONSTANT,
++    [83] = ESP32_SIG_OE_CONSTANT,
++    [84] = ESP32_SIG_OE_CONSTANT,
++    [85] = ESP32_SIG_OE_CONSTANT,
++    [86] = ESP32_SIG_OE_CONSTANT,
++    [87] = ESP32_SIG_OE_CONSTANT,
++    [88] = ESP32_SIG_OE_CONSTANT,
++    [89] = ESP32_SIG_OE_CONSTANT,
++    [90] = ESP32_SIG_OE_CONSTANT,
++    [91] = ESP32_SIG_OE_CONSTANT,
++    [92] = ESP32_SIG_OE_SUPPLIED,
++    [93] = ESP32_SIG_OE_SUPPLIED,
++    [94] = ESP32_SIG_OE_CONSTANT,
++    [95] = ESP32_SIG_OE_CONSTANT,
++    [96] = ESP32_SIG_OE_CONSTANT,
++    [97] = ESP32_SIG_OE_CONSTANT,
++    [98] = ESP32_SIG_OE_CONSTANT,
++    [99] = ESP32_SIG_OE_CONSTANT,
++    [100] = ESP32_SIG_OE_CONSTANT,
++    [101] = ESP32_SIG_OE_CONSTANT,
++    [102] = ESP32_SIG_OE_CONSTANT,
++    [103] = ESP32_SIG_OE_CONSTANT,
++    [104] = ESP32_SIG_OE_CONSTANT,
++    [105] = ESP32_SIG_OE_CONSTANT,
++    [106] = ESP32_SIG_OE_CONSTANT,
++    [107] = ESP32_SIG_OE_CONSTANT,
++    [108] = ESP32_SIG_OE_CONSTANT,
++    [109] = ESP32_SIG_OE_CONSTANT,
++    [110] = ESP32_SIG_OE_CONSTANT,
++    [111] = ESP32_SIG_OE_CONSTANT,
++    [112] = ESP32_SIG_OE_CONSTANT,
++    [113] = ESP32_SIG_OE_CONSTANT,
++    [114] = ESP32_SIG_OE_CONSTANT,
++    [115] = ESP32_SIG_OE_CONSTANT,
++    [116] = ESP32_SIG_OE_CONSTANT,
++    [117] = ESP32_SIG_OE_CONSTANT,
++    [118] = ESP32_SIG_OE_CONSTANT,
++    [119] = ESP32_SIG_OE_CONSTANT,
++    [120] = ESP32_SIG_OE_CONSTANT,
++    [121] = ESP32_SIG_OE_CONSTANT,
++    [123] = ESP32_SIG_OE_CONSTANT,
++    [124] = ESP32_SIG_OE_CONSTANT,
++    [125] = ESP32_SIG_OE_CONSTANT,
++    [128] = ESP32_SIG_OE_SUPPLIED,
++    [129] = ESP32_SIG_OE_SUPPLIED,
++    [130] = ESP32_SIG_OE_SUPPLIED,
++    [131] = ESP32_SIG_OE_SUPPLIED,
++    [132] = ESP32_SIG_OE_SUPPLIED,
++    [133] = ESP32_SIG_OE_SUPPLIED,
++    [134] = ESP32_SIG_OE_SUPPLIED,
++    [135] = ESP32_SIG_OE_SUPPLIED,
++    [136] = ESP32_SIG_OE_SUPPLIED,
++    [137] = ESP32_SIG_OE_SUPPLIED,
++    [138] = ESP32_SIG_OE_SUPPLIED,
++    [139] = ESP32_SIG_OE_SUPPLIED,
++    [140] = ESP32_SIG_OE_CONSTANT,
++    [141] = ESP32_SIG_OE_CONSTANT,
++    [142] = ESP32_SIG_OE_CONSTANT,
++    [143] = ESP32_SIG_OE_CONSTANT,
++    [144] = ESP32_SIG_OE_CONSTANT,
++    [145] = ESP32_SIG_OE_CONSTANT,
++    [146] = ESP32_SIG_OE_CONSTANT,
++    [147] = ESP32_SIG_OE_CONSTANT,
++    [148] = ESP32_SIG_OE_CONSTANT,
++    [149] = ESP32_SIG_OE_CONSTANT,
++    [150] = ESP32_SIG_OE_CONSTANT,
++    [151] = ESP32_SIG_OE_CONSTANT,
++    [152] = ESP32_SIG_OE_CONSTANT,
++    [153] = ESP32_SIG_OE_CONSTANT,
++    [154] = ESP32_SIG_OE_CONSTANT,
++    [155] = ESP32_SIG_OE_CONSTANT,
++    [156] = ESP32_SIG_OE_CONSTANT,
++    [157] = ESP32_SIG_OE_CONSTANT,
++    [158] = ESP32_SIG_OE_CONSTANT,
++    [159] = ESP32_SIG_OE_CONSTANT,
++    [160] = ESP32_SIG_OE_CONSTANT,
++    [161] = ESP32_SIG_OE_CONSTANT,
++    [162] = ESP32_SIG_OE_CONSTANT,
++    [163] = ESP32_SIG_OE_CONSTANT,
++    [164] = ESP32_SIG_OE_CONSTANT,
++    [165] = ESP32_SIG_OE_CONSTANT,
++    [166] = ESP32_SIG_OE_CONSTANT,
++    [167] = ESP32_SIG_OE_CONSTANT,
++    [168] = ESP32_SIG_OE_CONSTANT,
++    [169] = ESP32_SIG_OE_CONSTANT,
++    [170] = ESP32_SIG_OE_CONSTANT,
++    [171] = ESP32_SIG_OE_CONSTANT,
++    [172] = ESP32_SIG_OE_CONSTANT,
++    [173] = ESP32_SIG_OE_CONSTANT,
++    [174] = ESP32_SIG_OE_CONSTANT,
++    [175] = ESP32_SIG_OE_CONSTANT,
++    [176] = ESP32_SIG_OE_CONSTANT,
++    [177] = ESP32_SIG_OE_CONSTANT,
++    [178] = ESP32_SIG_OE_CONSTANT,
++    [179] = ESP32_SIG_OE_CONSTANT,
++    [180] = ESP32_SIG_OE_CONSTANT,
++    [181] = ESP32_SIG_OE_CONSTANT,
++    [182] = ESP32_SIG_OE_CONSTANT,
++    [183] = ESP32_SIG_OE_CONSTANT,
++    [184] = ESP32_SIG_OE_CONSTANT,
++    [185] = ESP32_SIG_OE_CONSTANT,
++    [186] = ESP32_SIG_OE_CONSTANT,
++    [187] = ESP32_SIG_OE_CONSTANT,
++    [188] = ESP32_SIG_OE_CONSTANT,
++    [189] = ESP32_SIG_OE_CONSTANT,
++    [190] = ESP32_SIG_OE_CONSTANT,
++    [191] = ESP32_SIG_OE_CONSTANT,
++    [192] = ESP32_SIG_OE_CONSTANT,
++    [193] = ESP32_SIG_OE_CONSTANT,
++    [194] = ESP32_SIG_OE_CONSTANT,
++    [195] = ESP32_SIG_OE_CONSTANT,
++    [196] = ESP32_SIG_OE_CONSTANT,
++    [197] = ESP32_SIG_OE_CONSTANT,
++    [198] = ESP32_SIG_OE_CONSTANT,
++    [199] = ESP32_SIG_OE_CONSTANT,
++    [200] = ESP32_SIG_OE_SUPPLIED,
++    [201] = ESP32_SIG_OE_SUPPLIED,
++    [202] = ESP32_SIG_OE_SUPPLIED,
++    [203] = ESP32_SIG_OE_SUPPLIED,
++    [204] = ESP32_SIG_OE_CONSTANT,
++    [205] = ESP32_SIG_OE_CONSTANT,
++    [206] = ESP32_SIG_OE_CONSTANT,
++    [207] = ESP32_SIG_OE_CONSTANT,
++    [208] = ESP32_SIG_OE_CONSTANT,
++    [209] = ESP32_SIG_OE_CONSTANT,
++    [210] = ESP32_SIG_OE_SUPPLIED,
++    [211] = ESP32_SIG_OE_SUPPLIED,
++    [212] = ESP32_SIG_OE_SUPPLIED,
++    [213] = ESP32_SIG_OE_CONSTANT,
++    [214] = ESP32_SIG_OE_CONSTANT,
++    [215] = ESP32_SIG_OE_CONSTANT,
++    [224] = ESP32_SIG_OE_CONSTANT,
++    [225] = ESP32_SIG_OE_CONSTANT,
++    [226] = ESP32_SIG_OE_CONSTANT,
++    [227] = ESP32_SIG_OE_CONSTANT,
++    [228] = ESP32_SIG_OE_CONSTANT,
++};
++
++static bool esp32_gpio_is_classic(Esp32GpioState *s)
++{
++    return object_get_class(OBJECT(s)) == object_class_by_name(TYPE_ESP32_GPIO);
++}
++
++static bool esp32_gpio_reg_index(hwaddr addr, hwaddr base, unsigned count,
++                                 unsigned *index)
++{
++    if (addr < base || (addr - base) % 4 != 0 || (addr - base) / 4 >= count) {
++        return false;
++    }
++    *index = (addr - base) / 4;
++    return true;
++}
++
++static bool esp32_gpio_pad_has_output(unsigned pad)
++{
++    return BIT_ULL(pad) & ESP32_GPIO_OUTPUT_PADS;
++}
++
++static const char *esp32_gpio_no_output_state(unsigned pad)
++{
++    /* GPIO 20 exists only on ESP32-PICO-V3; the package is not settled */
++    if (pad == 20) {
++        return "X pkg";
++    }
++    if (pad >= 34) {
++        return "Z inonly";
++    }
++    return "Z none";
++}
++
++static ResolvedLevel esp32_gpio_matrix_level(Esp32MatrixLevel level)
++{
++    switch (level) {
++    case ESP32_MATRIX_LOW:
++        return LEVEL_LOW;
++    case ESP32_MATRIX_HIGH:
++        return LEVEL_HIGH;
++    default:
++        return LEVEL_UNKNOWN;
++    }
++}
++
++static ResolvedLevel esp32_gpio_invert(ResolvedLevel level)
++{
++    switch (level) {
++    case LEVEL_LOW:
++        return LEVEL_HIGH;
++    case LEVEL_HIGH:
++        return LEVEL_LOW;
++    default:
++        return LEVEL_UNKNOWN;
++    }
++}
++
++/*
++ * The GPIO_OUT or GPIO_ENABLE bit of a pad (pads 32 to 39 use bank 1). A bit
++ * is x until a write establishes it (see esp32_gpio_classic_write).
++ */
++static ResolvedLevel esp32_gpio_bank_level(Esp32GpioState *s, unsigned pad,
++                                           bool enable)
++{
++    bool bank1 = pad >= 32;
++    uint32_t value = enable ? (bank1 ? s->gpio_enable1 : s->gpio_enable)
++                            : (bank1 ? s->gpio_out1 : s->gpio_out);
++    uint32_t known = enable ? (bank1 ? s->gpio_enable1_known
++                                     : s->gpio_enable_known)
++                            : (bank1 ? s->gpio_out1_known : s->gpio_out_known);
++    unsigned bit = bank1 ? pad - 32 : pad;
++
++    if (!((known >> bit) & 1)) {
++        return LEVEL_UNKNOWN;
++    }
++    return ((value >> bit) & 1) ? LEVEL_HIGH : LEVEL_LOW;
++}
++
++/*
++ * Resolves one pad's output from its GPIO_FUNCn_OUT_SEL_CFG, GPIO_PINn_REG,
++ * GPIO_OUT, GPIO_ENABLE and the matrix inputs. This assumes the pad's IO_MUX
++ * function selects the GPIO matrix; IO_MUX is not modelled yet.
++ *
++ * A known-disabled driver of a named signal is Z even when its level is
++ * unknown. An unnamed signal or a selector above 255 is x whatever is enabled.
++ */
++static void esp32_gpio_resolve_pad(Esp32GpioState *s, unsigned pad)
++{
++    char *state = s->pad_state[pad];
++    uint32_t cfg = s->func_out_sel[pad];
++    uint32_t known;
++    unsigned sel;
++    bool oen_sel;
++    char source[12];
++    ResolvedLevel level = LEVEL_UNKNOWN;
++    ResolvedLevel enable = LEVEL_UNKNOWN;
++    char drive;
++
++    if (!esp32_gpio_pad_has_output(pad)) {
++        snprintf(state, ESP32_GPIO_STATE_LEN, "%s",
++                 esp32_gpio_no_output_state(pad));
++        return;
++    }
++    known = s->func_known[pad];
++    if ((known & 0x1ff) != 0x1ff) {
++        /* The TRM gives x at reset for the output select: unknown bits */
++        snprintf(state, ESP32_GPIO_STATE_LEN, "X unset");
++        return;
++    }
++
++    sel = FIELD_EX32(cfg, GPIO_FUNC0_OUT_SEL_CFG, OUT_SEL);
++    oen_sel = FIELD_EX32(cfg, GPIO_FUNC0_OUT_SEL_CFG, OEN_SEL);
++    if (sel == ESP32_GPIO_SIG_GPIO) {
++        /*
++         * Register 6.32, OUT_SEL: "A value of 256 selects bit n of
++         * GPIO_OUT_REG/GPIO_OUT1_REG and GPIO_ENABLE_REG/GPIO_ENABLE1_REG as
++         * the output value and output enable." Register 6.32, OEN_SEL, says 0
++         * uses the peripheral's enable, which signal 256 does not have. The
++         * selector-specific text is followed for both OEN_SEL values; the
++         * general text is not applied to 256.
++         */
++        snprintf(source, sizeof(source), "gpio");
++        level = esp32_gpio_bank_level(s, pad, false);
++        enable = esp32_gpio_bank_level(s, pad, true);
++    } else if (sel < ESP32_GPIO_MATRIX_SIGNALS &&
++               esp32_gpio_signal_kind[sel] != ESP32_SIG_NOT_OUTPUT) {
++        snprintf(source, sizeof(source), "sig%u", sel);
++        level = esp32_gpio_matrix_level(s->matrix_level[sel]);
++        if (oen_sel) {
++            /* Register 6.32: OEN_SEL 1 forces the enable from GPIO_ENABLE */
++            enable = esp32_gpio_bank_level(s, pad, true);
++        } else if (esp32_gpio_signal_kind[sel] == ESP32_SIG_OE_CONSTANT) {
++            enable = LEVEL_HIGH;
++        } else {
++            enable = esp32_gpio_matrix_level(s->matrix_oe[sel]);
++        }
++    } else {
++        /* Not a named output, or a selector above 255: never driven */
++        snprintf(state, ESP32_GPIO_STATE_LEN, "X sig%u", sel);
++        return;
++    }
++
++    /* An enable taken from a named signal depends on OEN_SEL; 256 does not */
++    if (sel != ESP32_GPIO_SIG_GPIO && !(known & BIT(10))) {
++        enable = LEVEL_UNKNOWN;
++    }
++    if (!(known & BIT(9))) {
++        level = LEVEL_UNKNOWN;
++    }
++    if (!(known & BIT(11))) {
++        enable = LEVEL_UNKNOWN;
++    }
++    if (FIELD_EX32(cfg, GPIO_FUNC0_OUT_SEL_CFG, OUT_INV_SEL)) {
++        level = esp32_gpio_invert(level);
++    }
++    if (FIELD_EX32(cfg, GPIO_FUNC0_OUT_SEL_CFG, OEN_INV_SEL)) {
++        enable = esp32_gpio_invert(enable);
++    }
++
++    /* Inversion is applied above, before open drain acts on the level */
++    if (enable == LEVEL_LOW) {
++        drive = 'Z';
++    } else if (enable == LEVEL_UNKNOWN) {
++        drive = 'X';
++    } else if (level == LEVEL_LOW) {
++        drive = 'L';
++    } else if (level == LEVEL_UNKNOWN) {
++        drive = 'X';
++    } else if (!(s->pin_known[pad] & BIT(2))) {
++        /* A high level is open drain (Z) or push-pull (H): PAD_DRIVER is x */
++        drive = 'X';
++    } else if (FIELD_EX32(s->pin_reg[pad], GPIO_PIN0, PAD_DRIVER)) {
++        drive = 'Z';
++    } else {
++        drive = 'H';
++    }
++    snprintf(state, ESP32_GPIO_STATE_LEN, "%c %s", drive, source);
++}
++
++/* Re-resolves every pad after a register write, reset or matrix input */
++static void esp32_gpio_resolve_all(Esp32GpioState *s)
++{
++    for (unsigned pad = 0; pad < ESP_GPIO_MAX_PINS; pad++) {
++        esp32_gpio_resolve_pad(s, pad);
++    }
++}
++
++static void esp32_gpio_matrix_level_in(void *opaque, int sig, int level)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++
++    s->matrix_level[sig] = level ? ESP32_MATRIX_HIGH : ESP32_MATRIX_LOW;
++    esp32_gpio_resolve_all(s);
++}
++
++static void esp32_gpio_matrix_oe_in(void *opaque, int sig, int level)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++
++    s->matrix_oe[sig] = level ? ESP32_MATRIX_HIGH : ESP32_MATRIX_LOW;
++    esp32_gpio_resolve_all(s);
++}
++
++static void esp32_gpio_get_pad_state(Object *obj, Visitor *v, const char *name,
++                                     void *opaque, Error **errp)
++{
++    Esp32GpioState *s = ESP32_GPIO(obj);
++    unsigned pad = (uintptr_t)opaque;
++    char *state = g_strdup(s->pad_state[pad]);
++
++    visit_type_str(v, name, &state, errp);
++    g_free(state);
++}
++
++/*
++ * Applies an access of size bytes at byte lane shift to a register. Only the
++ * lanes the access addresses change, and only their bits the register has
++ * (valid). A write makes every addressed bit known; a set or clear makes known
++ * only the bits written as 1. known may be NULL for a register not resolved.
++ */
++typedef enum GpioRegOp {
++    REG_WRITE,
++    REG_SET,
++    REG_CLEAR,
++} GpioRegOp;
++
++static void esp32_gpio_reg_apply(uint32_t *reg, uint32_t *known, uint32_t valid,
++                                 GpioRegOp op, uint64_t data, unsigned shift,
++                                 unsigned size)
++{
++    uint32_t lanes = (uint32_t)MAKE_64BIT_MASK(0, size * 8) << shift;
++    uint32_t addressed = lanes & valid;
++    uint32_t bits = (uint32_t)(data << shift) & addressed;
++
++    switch (op) {
++    case REG_WRITE:
++        *reg = (*reg & ~addressed) | bits;
++        if (known) {
++            *known |= addressed;
++        }
++        break;
++    case REG_SET:
++        *reg |= bits;
++        if (known) {
++            *known |= bits;
++        }
++        break;
++    case REG_CLEAR:
++        *reg &= ~bits;
++        if (known) {
++            *known |= bits;
++        }
++        break;
++    }
++}
++
++/*
++ * Maps an access to the 32-bit register containing it and the byte lane shift.
++ * An access that crosses a word boundary is not modelled.
++ */
++static bool esp32_gpio_lane(hwaddr addr, unsigned size, hwaddr *word,
++                            unsigned *shift)
++{
++    unsigned lane = addr & 3;
++
++    if (lane + size > 4) {
++        return false;
++    }
++    *word = addr & ~(hwaddr)3;
++    *shift = lane * 8;
++    return true;
++}
++
++static bool esp32_gpio_matrix_read(Esp32GpioState *s, hwaddr word,
++                                   unsigned shift, uint64_t *value)
++{
++    unsigned index;
++
++    if (esp32_gpio_reg_index(word, A_GPIO_PIN0, ESP_GPIO_MAX_PINS, &index)) {
++        *value = s->pin_reg[index] >> shift;
++        return true;
++    }
++    if (esp32_gpio_reg_index(word, A_GPIO_FUNC0_IN_SEL_CFG,
++                             ESP32_GPIO_MATRIX_SIGNALS, &index)) {
++        *value = s->func_in_sel[index] >> shift;
++        return true;
++    }
++    if (esp32_gpio_reg_index(word, A_GPIO_FUNC0_OUT_SEL_CFG,
++                             ESP_GPIO_MAX_PINS, &index)) {
++        *value = s->func_out_sel[index] >> shift;
++        return true;
++    }
++    return false;
++}
++
++static bool esp32_gpio_matrix_write(Esp32GpioState *s, hwaddr word,
++                                    unsigned shift, uint64_t value,
++                                    unsigned size)
++{
++    unsigned index;
++
++    if (esp32_gpio_reg_index(word, A_GPIO_PIN0, ESP_GPIO_MAX_PINS, &index)) {
++        if (BIT_ULL(index) & ESP32_GPIO_PIN_PADS) {
++            esp32_gpio_reg_apply(&s->pin_reg[index], &s->pin_known[index],
++                                 ESP32_GPIO_PIN_MASK, REG_WRITE, value, shift,
++                                 size);
++        }
++        return true;
++    }
++    if (esp32_gpio_reg_index(word, A_GPIO_FUNC0_IN_SEL_CFG,
++                             ESP32_GPIO_MATRIX_SIGNALS, &index)) {
++        esp32_gpio_reg_apply(&s->func_in_sel[index], NULL,
++                             ESP32_GPIO_FUNC_IN_SEL_MASK, REG_WRITE, value,
++                             shift, size);
++        return true;
++    }
++    if (esp32_gpio_reg_index(word, A_GPIO_FUNC0_OUT_SEL_CFG,
++                             ESP_GPIO_MAX_PINS, &index)) {
++        /* Pads with no output have no register; writes to them are ignored */
++        if (esp32_gpio_pad_has_output(index)) {
++            esp32_gpio_reg_apply(&s->func_out_sel[index],
++                                 &s->func_known[index],
++                                 ESP32_GPIO_FUNC_OUT_SEL_CFG_MASK, REG_WRITE,
++                                 value, shift, size);
++        }
++        return true;
++    }
++    return false;
++}
++
++static bool esp32_gpio_classic_read(Esp32GpioState *s, hwaddr addr,
++                                    unsigned size, uint64_t *value)
++{
++    hwaddr word;
++    unsigned shift;
++
++    if (!esp32_gpio_lane(addr, size, &word, &shift)) {
++        *value = 0;
++        return true;
++    }
++    switch (word) {
++    case A_GPIO_OUT:
++        *value = s->gpio_out >> shift;
++        return true;
++    case A_GPIO_OUT1:
++        *value = s->gpio_out1 >> shift;
++        return true;
++    case A_GPIO_ENABLE:
++        *value = s->gpio_enable >> shift;
++        return true;
++    case A_GPIO_ENABLE1:
++        *value = s->gpio_enable1 >> shift;
++        return true;
++    default:
++        return esp32_gpio_matrix_read(s, word, shift, value);
++    }
++}
++
++/*
++ * A write addresses only its byte lanes. A write that crosses a register
++ * changes nothing and establishes nothing.
++ */
++static bool esp32_gpio_classic_write(Esp32GpioState *s, hwaddr addr,
++                                     uint64_t value, unsigned size)
++{
++    hwaddr word;
++    unsigned shift;
++
++    if (!esp32_gpio_lane(addr, size, &word, &shift)) {
++        return true;
++    }
++    switch (word) {
++    case A_GPIO_OUT:
++        esp32_gpio_reg_apply(&s->gpio_out, &s->gpio_out_known, UINT32_MAX,
++                             REG_WRITE, value, shift, size);
++        break;
++    case A_GPIO_OUT_W1TS:
++        esp32_gpio_reg_apply(&s->gpio_out, &s->gpio_out_known, UINT32_MAX,
++                             REG_SET, value, shift, size);
++        break;
++    case A_GPIO_OUT_W1TC:
++        esp32_gpio_reg_apply(&s->gpio_out, &s->gpio_out_known, UINT32_MAX,
++                             REG_CLEAR, value, shift, size);
++        break;
++    case A_GPIO_OUT1:
++        esp32_gpio_reg_apply(&s->gpio_out1, &s->gpio_out1_known, 0xff,
++                             REG_WRITE, value, shift, size);
++        break;
++    case A_GPIO_OUT1_W1TS:
++        esp32_gpio_reg_apply(&s->gpio_out1, &s->gpio_out1_known, 0xff,
++                             REG_SET, value, shift, size);
++        break;
++    case A_GPIO_OUT1_W1TC:
++        esp32_gpio_reg_apply(&s->gpio_out1, &s->gpio_out1_known, 0xff,
++                             REG_CLEAR, value, shift, size);
++        break;
++    case A_GPIO_ENABLE:
++        esp32_gpio_reg_apply(&s->gpio_enable, &s->gpio_enable_known,
++                             UINT32_MAX, REG_WRITE, value, shift, size);
++        break;
++    case A_GPIO_ENABLE_W1TS:
++        esp32_gpio_reg_apply(&s->gpio_enable, &s->gpio_enable_known,
++                             UINT32_MAX, REG_SET, value, shift, size);
++        break;
++    case A_GPIO_ENABLE_W1TC:
++        esp32_gpio_reg_apply(&s->gpio_enable, &s->gpio_enable_known,
++                             UINT32_MAX, REG_CLEAR, value, shift, size);
++        break;
++    case A_GPIO_ENABLE1:
++        esp32_gpio_reg_apply(&s->gpio_enable1, &s->gpio_enable1_known, 0xff,
++                             REG_WRITE, value, shift, size);
++        break;
++    case A_GPIO_ENABLE1_W1TS:
++        esp32_gpio_reg_apply(&s->gpio_enable1, &s->gpio_enable1_known, 0xff,
++                             REG_SET, value, shift, size);
++        break;
++    case A_GPIO_ENABLE1_W1TC:
++        esp32_gpio_reg_apply(&s->gpio_enable1, &s->gpio_enable1_known, 0xff,
++                             REG_CLEAR, value, shift, size);
++        break;
++    default:
++        return esp32_gpio_matrix_write(s, word, shift, value, size);
++    }
++    return true;
++}
+ 
+ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+     uint64_t r = 0;
+ 
+-    if (object_get_class(OBJECT(s)) == object_class_by_name(TYPE_ESP32_GPIO)) {
+-        switch (addr) {
+-        case A_GPIO_OUT: return s->gpio_out;
+-        case A_GPIO_OUT1: return s->gpio_out1;
+-        case A_GPIO_ENABLE: return s->gpio_enable;
+-        case A_GPIO_ENABLE1: return s->gpio_enable1;
+-        }
++    if (esp32_gpio_is_classic(s) &&
++        esp32_gpio_classic_read(s, addr, size, &r)) {
++        return r;
+     }
+     /*
+      * The set and clear aliases are write-only in the TRM, which does not
+@@ -59,45 +714,10 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+ 
+-    if (object_get_class(OBJECT(s)) == object_class_by_name(TYPE_ESP32_GPIO)) {
+-        switch (addr) {
+-        case A_GPIO_OUT:
+-            s->gpio_out = value;
+-            return;
+-        case A_GPIO_OUT_W1TS:
+-            s->gpio_out |= value;
+-            return;
+-        case A_GPIO_OUT_W1TC:
+-            s->gpio_out &= ~value;
+-            return;
+-        case A_GPIO_OUT1:
+-            s->gpio_out1 = value & 0xff;
+-            return;
+-        case A_GPIO_OUT1_W1TS:
+-            s->gpio_out1 |= value & 0xff;
+-            return;
+-        case A_GPIO_OUT1_W1TC:
+-            s->gpio_out1 &= ~(value & 0xff);
+-            return;
+-        case A_GPIO_ENABLE:
+-            s->gpio_enable = value;
+-            return;
+-        case A_GPIO_ENABLE_W1TS:
+-            s->gpio_enable |= value;
+-            return;
+-        case A_GPIO_ENABLE_W1TC:
+-            s->gpio_enable &= ~value;
+-            return;
+-        case A_GPIO_ENABLE1:
+-            s->gpio_enable1 = value & 0xff;
+-            return;
+-        case A_GPIO_ENABLE1_W1TS:
+-            s->gpio_enable1 |= value & 0xff;
+-            return;
+-        case A_GPIO_ENABLE1_W1TC:
+-            s->gpio_enable1 &= ~(value & 0xff);
+-            return;
+-        }
++    if (esp32_gpio_is_classic(s) &&
++        esp32_gpio_classic_write(s, addr, value, size)) {
++        esp32_gpio_resolve_all(s);
++        return;
+     }
+     if (s->out_off && addr == s->out_off) {
+         s->gpio_out = (uint32_t)value;
+@@ -153,16 +773,30 @@ static const MemoryRegionOps iomux_ops = {
+ 
+ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ {
+-    if (object_get_class(obj) == object_class_by_name(TYPE_ESP32_GPIO)) {
+-        Esp32GpioState *s = ESP32_GPIO(obj);
++    Esp32GpioState *s = ESP32_GPIO(obj);
++
++    if (esp32_gpio_is_classic(s)) {
+         /*
+          * The TRM marks the reset bits of OUT and ENABLE as x. Zero is a model
+-         * choice for deterministic reset, not a silicon reset value.
++         * choice for readback, and no bit is known until it is written.
+          */
+         s->gpio_out = 0;
+         s->gpio_out1 = 0;
+         s->gpio_enable = 0;
+         s->gpio_enable1 = 0;
++        s->gpio_out_known = 0;
++        s->gpio_out1_known = 0;
++        s->gpio_enable_known = 0;
++        s->gpio_enable1_known = 0;
++        /* PAD_DRIVER and the output select are x at reset: unknown */
++        memset(s->pin_reg, 0, sizeof(s->pin_reg));
++        memset(s->pin_known, 0, sizeof(s->pin_known));
++        memset(s->func_out_sel, 0, sizeof(s->func_out_sel));
++        memset(s->func_known, 0, sizeof(s->func_known));
++        /* The input select reset is x and no pad depends on it here: zero */
++        memset(s->func_in_sel, 0, sizeof(s->func_in_sel));
++        /* Matrix inputs are external and keep their last values */
++        esp32_gpio_resolve_all(s);
+     }
+ }
+ 
+@@ -188,6 +822,24 @@ static void esp32_gpio_init(Object *obj)
+     sysbus_init_mmio(sbd, &s->iomux);
+ 
+     sysbus_init_irq(sbd, &s->irq);
++
++    if (esp32_gpio_is_classic(s)) {
++        /* A device model supplies a matrix signal's level and output enable */
++        qdev_init_gpio_in_named(DEVICE(obj), esp32_gpio_matrix_level_in,
++                                ESP32_GPIO_MATRIX_LEVEL_IN,
++                                ESP32_GPIO_MATRIX_SIGNALS);
++        qdev_init_gpio_in_named(DEVICE(obj), esp32_gpio_matrix_oe_in,
++                                ESP32_GPIO_MATRIX_OE_IN,
++                                ESP32_GPIO_MATRIX_SIGNALS);
++        for (unsigned pad = 0; pad < ESP_GPIO_MAX_PINS; pad++) {
++            char *name = g_strdup_printf("pad%u", pad);
++
++            object_property_add(obj, name, "string", esp32_gpio_get_pad_state,
++                                NULL, NULL, (void *)(uintptr_t)pad);
++            g_free(name);
++        }
++        esp32_gpio_resolve_all(s);
++    }
+ }
+ 
+ static Property esp32_gpio_properties[] = {
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 5f6299f..3f6714f 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -25,6 +25,22 @@ REG32(GPIO_ENABLE1, 0x002c)
+ REG32(GPIO_ENABLE1_W1TS, 0x0030)
+ REG32(GPIO_ENABLE1_W1TC, 0x0034)
+ 
++/* Base of GPIO_PINn_REG, n = 0..39, stride 4 */
++REG32(GPIO_PIN0, 0x0088)
++FIELD(GPIO_PIN0, PAD_DRIVER, 2, 1)
++/* Base of GPIO_FUNCm_IN_SEL_CFG_REG, m = 0..255, stride 4 */
++REG32(GPIO_FUNC0_IN_SEL_CFG, 0x0130)
++/* Base of GPIO_FUNCn_OUT_SEL_CFG_REG, n = 0..39 (where it exists), stride 4 */
++REG32(GPIO_FUNC0_OUT_SEL_CFG, 0x0530)
++FIELD(GPIO_FUNC0_OUT_SEL_CFG, OUT_SEL, 0, 9)
++FIELD(GPIO_FUNC0_OUT_SEL_CFG, OUT_INV_SEL, 9, 1)
++FIELD(GPIO_FUNC0_OUT_SEL_CFG, OEN_SEL, 10, 1)
++FIELD(GPIO_FUNC0_OUT_SEL_CFG, OEN_INV_SEL, 11, 1)
++
++/* Matrix signal 256 is GPIO_OUT_REG/GPIO_ENABLE_REG, from gpio_sig_map.h */
++#define ESP32_GPIO_SIG_GPIO 256
++#define ESP32_GPIO_MATRIX_SIGNALS 256
++
+ #define ESP32_STRAP_MODE_FLASH_BOOT 0x12
+ #define ESP32_STRAP_MODE_UART_BOOT  0x0f
+ 
+@@ -34,6 +50,13 @@ REG32(GPIO_ENABLE1_W1TC, 0x0034)
+ #define ESP_IOMUX_FUN_PD_BIT    7
+ #define ESP_IOMUX_FUN_PU_BIT    8
+ 
++/* Level of a matrix signal as supplied by a device model */
++typedef enum Esp32MatrixLevel {
++    ESP32_MATRIX_UNSUPPLIED,
++    ESP32_MATRIX_LOW,
++    ESP32_MATRIX_HIGH,
++} Esp32MatrixLevel;
++
+ typedef struct Esp32GpioState {
+     SysBusDevice parent_obj;
+ 
+@@ -48,6 +71,11 @@ typedef struct Esp32GpioState {
+     uint32_t gpio_enable;
+     uint32_t gpio_out1;
+     uint32_t gpio_enable1;
++    /* Bits whose value is known: x until written (direct or W1TS/W1TC) */
++    uint32_t gpio_out_known;
++    uint32_t gpio_out1_known;
++    uint32_t gpio_enable_known;
++    uint32_t gpio_enable1_known;
+     uint32_t gpio_pullup;   /* bitmask: pins with pull-up enabled */
+     uint32_t out_off;       /* GPIO_OUT_REG offset */
+     uint32_t out_w1ts_off;  /* GPIO_OUT_W1TS_REG offset */
+@@ -57,6 +85,18 @@ typedef struct Esp32GpioState {
+     uint32_t enable_w1tc_off;
+     uint32_t in_off;        /* GPIO_IN_REG offset */
+ 
++    /* Classic ESP32 output matrix; the pad index is the GPIO number */
++    uint32_t pin_reg[ESP_GPIO_MAX_PINS];
++    uint32_t pin_known[ESP_GPIO_MAX_PINS];   /* PINn bits written since reset */
++    uint32_t func_out_sel[ESP_GPIO_MAX_PINS];
++    uint32_t func_known[ESP_GPIO_MAX_PINS];  /* FUNCn_OUT_SEL bits written */
++    uint32_t func_in_sel[ESP32_GPIO_MATRIX_SIGNALS];
++    /* Levels of matrix signals, supplied by device models */
++    Esp32MatrixLevel matrix_level[ESP32_GPIO_MATRIX_SIGNALS];
++    Esp32MatrixLevel matrix_oe[ESP32_GPIO_MATRIX_SIGNALS];
++    /* Resolved state of each pad, as "<H|L|Z|X> <source>" */
++    char pad_state[ESP_GPIO_MAX_PINS][16];
++
+     /* IO_MUX state */
+     uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
+     uint32_t num_gpios;
+diff --git a/tests/qtest/trace-esp32-gpio-test.c b/tests/qtest/trace-esp32-gpio-test.c
+index 45360c0..83f04aa 100644
+--- a/tests/qtest/trace-esp32-gpio-test.c
++++ b/tests/qtest/trace-esp32-gpio-test.c
+@@ -5,8 +5,29 @@
+ #include "qemu/osdep.h"
+ #include "qemu/bitops.h"
+ #include "libqtest.h"
++#include "qapi/qmp/qdict.h"
+ 
+ #define GPIO_BASE 0x3ff44000
++#define OUT_REG 0x04
++#define OUT1_REG 0x10
++#define ENABLE_REG 0x20
++#define ENABLE1_REG 0x2c
++#define OUT_W1TS_REG 0x08
++#define OUT_W1TC_REG 0x0c
++#define OUT1_W1TS_REG 0x14
++#define ENABLE_W1TS_REG 0x24
++#define ENABLE_W1TC_REG 0x28
++/* GPIO_FUNCm_IN_SEL_CFG_REG, m = 0 to 255 */
++#define FUNC_IN_SEL_REG(sig) (0x130 + 4 * (sig))
++/* GPIO_PINn_REG and GPIO_FUNCn_OUT_SEL_CFG_REG, per pad n */
++#define PIN_REG(pad) (0x88 + 4 * (pad))
++#define FUNC_OUT_SEL_REG(pad) (0x530 + 4 * (pad))
++/* Matrix signal 256 selects GPIO_OUT, FUNCn_OUT_SEL_CFG bits as in the SDK */
++#define SIG_GPIO 256
++#define FUNC_OUT_INV BIT(9)
++#define FUNC_OEN_SEL BIT(10)
++#define FUNC_OEN_INV BIT(11)
++#define PIN_PAD_DRIVER BIT(2)
+ #define RTC_CNTL_RESET_STATE 0x3ff48034
+ /* PROCPU_STAT_VECTOR_SEL (bit 13) set; APPCPU_STAT_VECTOR_SEL (bit 12) clear */
+ #define RTC_RESET_STATE_PROCPU_SEL BIT(13)
+@@ -159,6 +180,569 @@ static void test_strap(void)
+     qtest_quit(qts);
+ }
+ 
++/* Output-capable pads, TRM 6.3.1: 0-19, 21-23, 25-27, 32-33 */
++static const unsigned output_pads[] = {
++    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
++    21, 22, 23, 25, 26, 27, 32, 33,
++};
++
++/* Pads with a GPIO_PINn_REG register in the TRM register list */
++static const unsigned pin_pads[] = {
++    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
++    21, 22, 23, 25, 26, 27, 32, 33, 34, 35, 36, 37, 38, 39,
++};
++
++/* A pad's resolved state, from its read-only QOM property */
++static char *pad_state(QTestState *qts, unsigned pad)
++{
++    char *property = g_strdup_printf("pad%u", pad);
++    QDict *rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': "
++                           "{'path': '/machine/soc/gpio', 'property': %s}}",
++                           property);
++    char *state;
++
++    g_free(property);
++    g_assert_true(qdict_haskey(rsp, "return"));
++    state = g_strdup(qdict_get_str(rsp, "return"));
++    qobject_unref(rsp);
++    return state;
++}
++
++static void expect_state(QTestState *qts, unsigned pad, const char *expected)
++{
++    char *state = pad_state(qts, pad);
++
++    g_assert_cmpstr(state, ==, expected);
++    g_free(state);
++}
++
++/* Supply a matrix signal's level or output enable from a device model */
++static void supply(QTestState *qts, const char *input, unsigned sig, int level)
++{
++    qtest_set_irq_in(qts, "/machine/soc/gpio", input, sig, level);
++}
++
++static void write_reg(QTestState *qts, unsigned offset, uint32_t value)
++{
++    qtest_writel(qts, GPIO_BASE + offset, value);
++}
++
++/* Case 1: the TRM gives x for these reset bits; the model reads zero */
++static void test_matrix_reset(void)
++{
++    QTestState *qts = start();
++
++    for (size_t i = 0; i < G_N_ELEMENTS(pin_pads); i++) {
++        g_assert_cmphex(qtest_readl(qts, GPIO_BASE + PIN_REG(pin_pads[i])),
++                        ==, 0);
++    }
++    for (size_t i = 0; i < G_N_ELEMENTS(output_pads); i++) {
++        unsigned pad = output_pads[i];
++
++        g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(pad)),
++                        ==, 0);
++        expect_state(qts, pad, "X unset");
++    }
++    qtest_quit(qts);
++}
++
++/* Case 2: pad 25 driven by GPIO_OUT and GPIO_ENABLE */
++static void test_matrix_gpio_levels(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    /* PAD_DRIVER is x at reset, so a high level is unresolved until written */
++    expect_state(qts, 25, "X gpio");
++
++    write_reg(qts, PIN_REG(25), 0);
++    expect_state(qts, 25, "H gpio");
++    write_reg(qts, ENABLE_REG, 0);
++    expect_state(qts, 25, "Z gpio");
++    write_reg(qts, ENABLE_REG, BIT(25));
++    write_reg(qts, OUT_REG, 0);
++    expect_state(qts, 25, "L gpio");
++    qtest_quit(qts);
++}
++
++/* Case 3: OUT_INV_SEL inverts the level, OEN_INV_SEL the enable */
++static void test_matrix_invert(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(25),
++              SIG_GPIO | FUNC_OEN_SEL | FUNC_OUT_INV);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "L gpio");
++    write_reg(qts, OUT_REG, 0);
++    expect_state(qts, 25, "H gpio");
++
++    write_reg(qts, FUNC_OUT_SEL_REG(25),
++              SIG_GPIO | FUNC_OEN_SEL | FUNC_OEN_INV);
++    write_reg(qts, OUT_REG, 0);
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "Z gpio");
++    write_reg(qts, ENABLE_REG, 0);
++    write_reg(qts, OUT_REG, BIT(25));
++    expect_state(qts, 25, "H gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * Case 4. Table 6.9-1 gives signal 256's enable as GPIO_ENABLE, and Register
++ * 6.32 says selector 256 selects GPIO_ENABLE as the output enable, so the
++ * enable is GPIO_ENABLE for both OEN_SEL values.
++ */
++static void test_matrix_oen(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO);
++    expect_state(qts, 25, "H gpio");
++    write_reg(qts, ENABLE_REG, 0);
++    expect_state(qts, 25, "Z gpio");
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    expect_state(qts, 25, "Z gpio");
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "H gpio");
++
++    /*
++     * Table 6.9-1 gives signal 87 (rmt_sig_out0) the output enable 1'd1, a
++     * constant: with OEN_SEL clear it is always enabled, so a supplied enable
++     * of 0 is ignored.
++     */
++    supply(qts, "matrix-level", 87, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 87);
++    expect_state(qts, 25, "H sig87");
++    supply(qts, "matrix-oe", 87, 0);
++    expect_state(qts, 25, "H sig87");
++    supply(qts, "matrix-level", 87, 0);
++    expect_state(qts, 25, "L sig87");
++
++    /*
++     * Signal 1 (SPIQ_oe) has a named enable, so with OEN_SEL clear the
++     * supplied enable decides.
++     */
++    supply(qts, "matrix-level", 1, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 1);
++    expect_state(qts, 25, "X sig1");
++    supply(qts, "matrix-oe", 1, 1);
++    expect_state(qts, 25, "H sig1");
++    supply(qts, "matrix-oe", 1, 0);
++    expect_state(qts, 25, "Z sig1");
++
++    /* With OEN_SEL set, GPIO_ENABLE decides; the supplied enable is ignored */
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 1 | FUNC_OEN_SEL);
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "H sig1");
++    write_reg(qts, ENABLE_REG, 0);
++    expect_state(qts, 25, "Z sig1");
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 1 | FUNC_OEN_SEL | FUNC_OEN_INV);
++    expect_state(qts, 25, "H sig1");
++
++    /* A known-disabled driver is Z even when its level is unsupplied */
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 2 | FUNC_OEN_SEL);
++    write_reg(qts, ENABLE_REG, 0);
++    expect_state(qts, 25, "Z sig2");
++
++    /* A supplied level with a dynamic signal and no supplied enable is x */
++    supply(qts, "matrix-level", 2, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 2);
++    expect_state(qts, 25, "X sig2");
++    qtest_quit(qts);
++}
++
++/* Case 5: open drain releases a high level and pulls a low level down */
++static void test_matrix_open_drain(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), PIN_PAD_DRIVER);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "Z gpio");
++    write_reg(qts, OUT_REG, 0);
++    expect_state(qts, 25, "L gpio");
++    write_reg(qts, ENABLE_REG, 0);
++    expect_state(qts, 25, "Z gpio");
++    qtest_quit(qts);
++}
++
++/* Case 6: a signal nobody supplies resolves x, with its number as source */
++static void test_matrix_unsupplied(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 87 | FUNC_OEN_SEL);
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "X sig87");
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 87);
++    expect_state(qts, 25, "X sig87");
++    qtest_quit(qts);
++}
++
++/* Case 7: pads 32 and 33 use GPIO_OUT1 and GPIO_ENABLE1, not bank 0 */
++static void test_matrix_bank1(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(32), 0);
++    write_reg(qts, PIN_REG(33), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(32), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(33), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, 0);
++    write_reg(qts, OUT1_REG, BIT(0));
++    write_reg(qts, ENABLE1_REG, BIT(0));
++    expect_state(qts, 32, "H gpio");
++    expect_state(qts, 33, "Z gpio");
++
++    write_reg(qts, OUT1_REG, BIT(1));
++    write_reg(qts, ENABLE1_REG, BIT(1));
++    expect_state(qts, 32, "Z gpio");
++    expect_state(qts, 33, "H gpio");
++    write_reg(qts, OUT1_REG, 0);
++    expect_state(qts, 33, "L gpio");
++    qtest_quit(qts);
++}
++
++/* Case 8: pads 34 to 39 are input only, whatever is written */
++static void test_matrix_input_only(void)
++{
++    QTestState *qts = start();
++
++    for (unsigned pad = 34; pad <= 39; pad++) {
++        write_reg(qts, PIN_REG(pad), 0);
++        write_reg(qts, FUNC_OUT_SEL_REG(pad), SIG_GPIO | FUNC_OEN_SEL);
++    }
++    write_reg(qts, OUT1_REG, 0xff);
++    write_reg(qts, ENABLE1_REG, 0xff);
++    for (unsigned pad = 34; pad <= 39; pad++) {
++        expect_state(qts, pad, "Z inonly");
++    }
++    qtest_quit(qts);
++}
++
++/*
++ * Case 9: GPIO 24 and 28 to 31 have no pad on this chip, so they never drive.
++ * GPIO 20 is on ESP32-PICO-V3 only, and the package is not settled: x.
++ */
++static void test_matrix_absent(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, OUT_REG, 0xffffffff);
++    write_reg(qts, ENABLE_REG, 0xffffffff);
++    expect_state(qts, 20, "X pkg");
++    expect_state(qts, 24, "Z none");
++    for (unsigned pad = 28; pad <= 31; pad++) {
++        expect_state(qts, pad, "Z none");
++    }
++    qtest_quit(qts);
++}
++
++static void drive_pad25_high(QTestState *qts)
++{
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "H gpio");
++}
++
++/* Case 10: digital reset restores reset states; APP CPU reset keeps them */
++static void test_matrix_resets(void)
++{
++    QTestState *qts = start();
++
++    /* Non-reset state: a PIN field, an input select, a supplied level */
++    write_reg(qts, PIN_REG(25), 0x380);
++    write_reg(qts, FUNC_IN_SEL_REG(5), 0x42);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "H gpio");
++    supply(qts, "matrix-level", 87, 1);
++    write_reg(qts, PIN_REG(26), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(26), 87);
++    expect_state(qts, 26, "H sig87");
++
++    pulse(qts, "dig-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + PIN_REG(25)), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_IN_SEL_REG(5)), ==, 0);
++    expect_state(qts, 25, "X unset");
++    expect_state(qts, 26, "X unset");
++
++    /* PAD_DRIVER was cleared by reset: a high output is x until rewritten */
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    expect_state(qts, 25, "X gpio");
++    write_reg(qts, PIN_REG(25), 0);
++    expect_state(qts, 25, "H gpio");
++
++    /* The supplier's level survived the reset: visible only once routed */
++    write_reg(qts, PIN_REG(26), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(26), 87);
++    expect_state(qts, 26, "H sig87");
++
++    /* APP CPU reset: the GPIO state, including the supplier's, is unchanged */
++    drive_pad25_high(qts);
++    qtest_writel(qts, RTC_CNTL_RESET_STATE, RTC_RESET_STATE_PROCPU_SEL);
++    g_assert_cmphex(appcpu_pc(qts), !=, APPCPU_VECTOR_SEL0);
++    pulse(qts, "cpu-reset", 1);
++    await_appcpu_reset(qts);
++    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 26, "H sig87");
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==,
++                    SIG_GPIO | FUNC_OEN_SEL);
++    qtest_quit(qts);
++}
++
++/*
++ * M3: a bit of GPIO_OUT or GPIO_ENABLE is known only after a direct write of
++ * its bank, or a W1TS/W1TC write of that bit. Reset leaves all bits x.
++ */
++static void test_matrix_unknown_bits(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, PIN_REG(26), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(26), SIG_GPIO | FUNC_OEN_SEL);
++    /* Nothing written to OUT or ENABLE since reset: the readback is zero, x */
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + OUT_REG), ==, 0);
++    expect_state(qts, 25, "X gpio");
++    expect_state(qts, 26, "X gpio");
++
++    /* ENABLE_W1TS sets bit 25 only, so bit 25 is known enabled, level x */
++    write_reg(qts, ENABLE_W1TS_REG, BIT(25));
++    expect_state(qts, 25, "X gpio");
++    expect_state(qts, 26, "X gpio");
++    write_reg(qts, OUT_W1TS_REG, BIT(24));
++    expect_state(qts, 25, "X gpio");
++    write_reg(qts, OUT_W1TS_REG, BIT(25));
++    expect_state(qts, 25, "H gpio");
++    write_reg(qts, OUT_W1TC_REG, BIT(25));
++    expect_state(qts, 25, "L gpio");
++    write_reg(qts, ENABLE_W1TC_REG, BIT(25));
++    expect_state(qts, 25, "Z gpio");
++
++    /* A direct write to OUT establishes all of bank 0, zeros included */
++    write_reg(qts, OUT_REG, 0);
++    write_reg(qts, ENABLE_REG, BIT(26));
++    expect_state(qts, 26, "L gpio");
++
++    /* Bank 1: only bits written are known */
++    write_reg(qts, PIN_REG(33), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(33), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT1_W1TS_REG, BIT(0));
++    write_reg(qts, ENABLE1_REG, BIT(1));
++    expect_state(qts, 33, "X gpio");
++    write_reg(qts, OUT1_W1TS_REG, BIT(1));
++    expect_state(qts, 33, "H gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * M4: only named outputs of Table 6.9-1 drive. Index 19 and 39 name none, and
++ * selectors 257 to 511 are not signals, so these always resolve x, even when
++ * their enable is known off.
++ */
++static void test_matrix_invalid_signal(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    supply(qts, "matrix-level", 19, 1);
++    supply(qts, "matrix-oe", 19, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 19);
++    expect_state(qts, 25, "X sig19");
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 19 | FUNC_OEN_SEL);
++    expect_state(qts, 25, "X sig19");
++    write_reg(qts, ENABLE_REG, 0);
++    expect_state(qts, 25, "X sig19");
++
++    supply(qts, "matrix-level", 39, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 39);
++    expect_state(qts, 25, "X sig39");
++
++    write_reg(qts, ENABLE_REG, BIT(25));
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 300 | FUNC_OEN_SEL);
++    expect_state(qts, 25, "X sig300");
++    write_reg(qts, ENABLE_REG, 0);
++    expect_state(qts, 25, "X sig300");
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 511);
++    expect_state(qts, 25, "X sig511");
++    qtest_quit(qts);
++}
++
++/*
++ * Signals 92, 93 and 128 to 139 are named by gpio_sig_map.h, but their
++ * Table 6.9-1 rows cannot be read from the extract, so their enable is
++ * taken as supplied.
++ */
++static void test_matrix_damaged_rows(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    supply(qts, "matrix-level", 93, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 93);
++    expect_state(qts, 25, "X sig93");
++    supply(qts, "matrix-oe", 93, 1);
++    expect_state(qts, 25, "H sig93");
++
++    supply(qts, "matrix-level", 128, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 128);
++    expect_state(qts, 25, "X sig128");
++    supply(qts, "matrix-oe", 128, 1);
++    expect_state(qts, 25, "H sig128");
++    qtest_quit(qts);
++}
++
++/* M5: reserved bits of PINn and FUNCm_IN_SEL are not stored */
++static void test_matrix_reserved_bits(void)
++{
++    QTestState *qts = start();
++
++    /*
++     * Defined fields: CONFIG 12:11, INT_ENA 17:13, WAKEUP 10, INT_TYPE 9:7,
++     * PAD_DRIVER 2
++     */
++    write_reg(qts, PIN_REG(25), UINT32_MAX);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + PIN_REG(25)), ==, 0x3ff84);
++
++    write_reg(qts, FUNC_IN_SEL_REG(0), UINT32_MAX);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_IN_SEL_REG(0)), ==, 0xff);
++    write_reg(qts, FUNC_IN_SEL_REG(255), UINT32_MAX);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_IN_SEL_REG(255)), ==,
++                    0xff);
++
++    write_reg(qts, FUNC_OUT_SEL_REG(25), UINT32_MAX);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==,
++                    0xfff);
++    qtest_quit(qts);
++}
++
++/* M7: inversion happens before open drain: raw low is released, raw high low */
++static void test_matrix_open_drain_invert(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), PIN_PAD_DRIVER);
++    write_reg(qts, FUNC_OUT_SEL_REG(25),
++              SIG_GPIO | FUNC_OEN_SEL | FUNC_OUT_INV);
++    write_reg(qts, ENABLE_REG, BIT(25));
++    write_reg(qts, OUT_REG, 0);
++    expect_state(qts, 25, "Z gpio");
++    write_reg(qts, OUT_REG, BIT(25));
++    expect_state(qts, 25, "L gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * M3, round 2: qtest can issue byte and halfword accesses, and QEMU passes
++ * them to the callback with their size and address. A narrow write addresses
++ * only its byte lanes, so it must not establish the other bits of the word.
++ */
++static void test_matrix_narrow_byte0(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, ENABLE_REG, BIT(25));
++    /* Byte 0 of GPIO_OUT addresses bits 0 to 7 only */
++    qtest_writeb(qts, GPIO_BASE + OUT_REG, 0);
++    expect_state(qts, 25, "X gpio");
++    qtest_quit(qts);
++}
++
++static void test_matrix_narrow_byte3(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, ENABLE_REG, BIT(23) | BIT(25) | BIT(26));
++    write_reg(qts, PIN_REG(23), 0);
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, PIN_REG(26), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(23), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(26), SIG_GPIO | FUNC_OEN_SEL);
++    /* Byte 3 addresses bits 24 to 31: bits 24 and 31 set, the rest zero */
++    qtest_writeb(qts, GPIO_BASE + OUT_REG + 3, 0x81);
++    g_assert_cmphex(qtest_readb(qts, GPIO_BASE + OUT_REG + 3), ==, 0x81);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + OUT_REG), ==, 0x81000000);
++    expect_state(qts, 25, "L gpio");
++    expect_state(qts, 26, "L gpio");
++    /* Bit 23 is below byte 3: still unknown */
++    expect_state(qts, 23, "X gpio");
++    qtest_quit(qts);
++}
++
++/* A W1TS byte write sets only the bits it writes with 1 */
++static void test_matrix_narrow_w1ts(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, ENABLE_REG, BIT(25) | BIT(26));
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, PIN_REG(26), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(26), SIG_GPIO | FUNC_OEN_SEL);
++    qtest_writeb(qts, GPIO_BASE + OUT_W1TS_REG + 3, 0x02);
++    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 26, "X gpio");
++    /* Writing zeros establishes nothing */
++    qtest_writeb(qts, GPIO_BASE + OUT_W1TS_REG + 3, 0x00);
++    expect_state(qts, 26, "X gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * A halfword write covers two lanes. QEMU splits a halfword at an odd address
++ * into two byte accesses before the callback: a byte at 0x07 writes lane 3 of
++ * GPIO_OUT, and the byte at 0x08 writes lane 0 of GPIO_OUT_W1TS.
++ */
++static void test_matrix_narrow_halfword(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, ENABLE_REG, BIT(15) | BIT(23) | BIT(25));
++    write_reg(qts, PIN_REG(15), 0);
++    write_reg(qts, PIN_REG(23), 0);
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(15), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(23), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    /* Bytes 2 and 3: bits 16 to 31 */
++    qtest_writew(qts, GPIO_BASE + OUT_REG + 2, 0x8000);
++    expect_state(qts, 25, "L gpio");
++    expect_state(qts, 23, "L gpio");
++    expect_state(qts, 15, "X gpio");
++    qtest_writew(qts, GPIO_BASE + OUT_REG + 3, 0xffff);
++    /* Lane 3 of GPIO_OUT is 0xff; W1TS lane 0 sets bits 0 to 7 */
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + OUT_REG), ==, 0xff0000ff);
++    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 23, "L gpio");
++    expect_state(qts, 15, "X gpio");
++    qtest_quit(qts);
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -169,5 +753,37 @@ int main(int argc, char **argv)
+     qtest_add_func("/trace/esp32/gpio/digital-reset", test_digital_reset);
+     qtest_add_func("/trace/esp32/gpio/cpu-reset", test_cpu_reset);
+     qtest_add_func("/trace/esp32/gpio/strap", test_strap);
++    qtest_add_func("/trace/esp32/gpio/matrix/reset", test_matrix_reset);
++    qtest_add_func("/trace/esp32/gpio/matrix/gpio-levels",
++                   test_matrix_gpio_levels);
++    qtest_add_func("/trace/esp32/gpio/matrix/invert", test_matrix_invert);
++    qtest_add_func("/trace/esp32/gpio/matrix/oen", test_matrix_oen);
++    qtest_add_func("/trace/esp32/gpio/matrix/open-drain",
++                   test_matrix_open_drain);
++    qtest_add_func("/trace/esp32/gpio/matrix/unsupplied",
++                   test_matrix_unsupplied);
++    qtest_add_func("/trace/esp32/gpio/matrix/bank1", test_matrix_bank1);
++    qtest_add_func("/trace/esp32/gpio/matrix/input-only",
++                   test_matrix_input_only);
++    qtest_add_func("/trace/esp32/gpio/matrix/absent", test_matrix_absent);
++    qtest_add_func("/trace/esp32/gpio/matrix/resets", test_matrix_resets);
++    qtest_add_func("/trace/esp32/gpio/matrix/unknown-bits",
++                   test_matrix_unknown_bits);
++    qtest_add_func("/trace/esp32/gpio/matrix/invalid-signal",
++                   test_matrix_invalid_signal);
++    qtest_add_func("/trace/esp32/gpio/matrix/damaged-rows",
++                   test_matrix_damaged_rows);
++    qtest_add_func("/trace/esp32/gpio/matrix/reserved-bits",
++                   test_matrix_reserved_bits);
++    qtest_add_func("/trace/esp32/gpio/matrix/open-drain-invert",
++                   test_matrix_open_drain_invert);
++    qtest_add_func("/trace/esp32/gpio/matrix/narrow-byte0",
++                   test_matrix_narrow_byte0);
++    qtest_add_func("/trace/esp32/gpio/matrix/narrow-byte3",
++                   test_matrix_narrow_byte3);
++    qtest_add_func("/trace/esp32/gpio/matrix/narrow-w1ts",
++                   test_matrix_narrow_w1ts);
++    qtest_add_func("/trace/esp32/gpio/matrix/narrow-halfword",
++                   test_matrix_narrow_halfword);
+     return g_test_run();
+ }
+-- 
+2.54.0 (Apple Git-157)
+

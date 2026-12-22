@@ -1,60 +1,82 @@
-# Offline ESP32 controller regression fixture
+# Pulse acceptance fixture
 
-This is a **trusted local-only** test, not a hosted firmware execution service or
-security sandbox. It links the adjacent garage controller unchanged into a
-separate Arduino application. Do not provide credentials, access hardware, or
-attach a network. Use an OS-level network-denied environment for the build and
-run: PlatformIO may otherwise download packages. Prime its local cache before
-disconnecting; a missing package is a failure, not permission to download it.
-The pinned fixture uses PlatformIO espressif32 6.12.0, Arduino 2.0.17 and
-ESP-IDF 4.4.7. Install these and QEMU locally through trusted means.
+This directory is the application that the firmware pulse acceptance runs. It is a
+**trusted, local-only** test input. It is not a hosted firmware service, not a security
+sandbox, and not the garage controller. Do not give it credentials or attach hardware. The
+build's only network use is the tool's pinned fetch stage; the run has no network.
 
-The upstream `garage-door-opener` controller is MIT licensed, copyright
-2026-present mattv8; its `LICENSE` accompanies its source in that repository.
-No upstream source or binary is distributed here. Do not change it for this
-test; the copies below are disposable build inputs.
+## What the fixture is
 
-From the Trace root, with networking disabled, choose a scratch directory and
-the pre-existing PlatformIO core and executable (never a production device):
+`platformio.ini`, `src/main.cpp` and `src/rmt_timer.cpp` are the fixture's own files. Only
+`src/main.cpp` includes the controller header; `src/rmt_timer.cpp` includes none. The three
+controller files, `relay_controller.cpp`, `relay_controller.h` and `pulse_state.h`, are
+**not** kept here. The build takes them unchanged from the firmware source (`src/control/`
+in the firmware repository) and links them into a small Arduino application.
+The application prints `TRACE_TARGET native-rmt`, then drives three relay pulses (door
+250 ms, light 250 ms, lock 2200 ms) and prints a `TRACE_WAIT` line for each.
+
+The upstream `garage-door-opener` controller is MIT licensed, copyright 2026-present
+mattv8; its `LICENSE` accompanies its source in that repository. No upstream source or binary
+is distributed here. The controller files are disposable build inputs copied into the build
+and never edited.
+
+## What a result cannot show
+
+- The pulses are the controller's logic running on the emulator's model of the ESP32 RMT
+  peripheral. The pin trace is the model's output. It is not a measurement of GPIO, RMT, ISR,
+  electrical or physical timing.
+- The fixture calls `relay::resume` as isolated controller-level stimulus. It includes no
+  network boot policy, no authentication and no production boot path.
+- `TRACE_TARGET native-rmt` is part of the acceptance's gate: its `target` check requires
+  exactly one such serial line. The bootloader line and `app_main` are hints. A pass is the
+  acceptance's own gate on the pulse protocol and timing.
+- Real-device and electrical validation are still needed. A result from this fixture cannot
+  qualify a board for release.
+
+## The two environments
+
+- `native-rmt` (the default, and the one the acceptance uses). It links the controller
+  sources and the real ESP-IDF RMT driver. `rmt_timer.cpp` is excluded from its build.
+- `timed-fake-rmt` is the older mock build. It replaces five RMT calls with a timer model in
+  `rmt_timer.cpp`, which is compiled into this build only. Its results carry the model label
+  `mock-rmt/guest-clock` and the measurement `mock` in the lab's evidence: the firmware report
+  (`tracecad/lab_firmware.py`, `controller_report`) accepts only that target, and its tests
+  exercise it. Nothing in the build or acceptance pipeline uses it.
+
+`run.py` in this directory runs the lab's controller report on a built image for a target
+you name. It is a standalone entry point. Nothing else runs it: the acceptance does not, the
+test suite does not, and CI does not. Because the report accepts only `timed-fake-rmt`, it
+always reports `native-rmt` as failed.
+
+## Build the fixture
+
+The one command, from the Trace repository root, with Docker running:
 
 ```sh
-S="$PWD/.sessions/package/esp"
-APP="$PWD/../garage-door-opener"
-G="$S/guest-build"
-mkdir -p "$G/src"
-cp firmware/esp32_guest/platformio.ini "$G/"
-cp firmware/esp32_guest/src/*.cpp "$G/src/"
-for f in relay_controller.cpp relay_controller.h pulse_state.h; do
-  cp "$APP/src/control/$f" "$G/src/$f"
-  cmp "$APP/src/control/$f" "$G/src/$f" || exit 1
-done
-shasum -a 256 "$G/src/"{relay_controller.cpp,relay_controller.h,pulse_state.h}
-HOME="$S" PLATFORMIO_CORE_DIR="$S/pio-core" PLATFORMIO_SETTING_ENABLE_TELEMETRY=no \
-  PLATFORMIO_SETTING_CHECK_PLATFORMIO_INTERVAL=0 PLATFORMIO_SETTING_CHECK_PLATFORMS_INTERVAL=0 \
-  "$APP/.sessions/production/venv/bin/pio" run -d "$G" -e native-rmt -e timed-fake-rmt
-Q="$PWD/.sessions/lab/qemu/bin/qemu-system-xtensa"
-PYTHONPATH="$PWD" .venv/bin/python firmware/esp32_guest/run.py --qemu "$Q" --target timed-fake-rmt --build "$G/.pio/build/timed-fake-rmt"
-PYTHONPATH="$PWD" .venv/bin/python firmware/esp32_guest/run.py --qemu "$Q" --target native-rmt --build "$G/.pio/build/native-rmt"
+uv run --project . python tools/esp32/firmware/build.py build-fixture <firmware-source-dir> <out-dir>
 ```
 
-Paths are examples; use your own pre-populated local cache. Record the hashes,
-controller revision and tool versions with results. The timed target should
-pass; native measurement is unsupported and the native target always fails.
-The compiled guest target marker must occur exactly once and match `--target`;
-the command-line target alone cannot identify the evidence.
+`<firmware-source-dir>` is a clean git work tree of the firmware repository. This
+repository's three input files, `platformio.ini`, `src/main.cpp` and `src/rmt_timer.cpp`, must
+also be committed and unchanged; the other files here, such as this README and `run.py`, are
+not read by the build. Otherwise add `--allow-uncommitted`, and the build is recorded as not
+verified. The build uses the same pinned fetch and build stages as the production image, with
+PlatformIO environment `native-rmt` only.
 
-The explicit ISSI 16 MiB backing selects QEMU's flash model; the input firmware
-remains limited to the original 4 MiB layout. It does **not** change the board
-flash size. A 4 MiB QEMU model can fail before application entry due to its
-GigaDevice status-register implementation. The full, unmodified application
-may instead reach `app_main` at 16 MiB and then fail in Wi-Fi PHY initialization;
-that PHY failure is separate from this controller-only fixture.
+`<out-dir>` receives `firmware.bin`, `firmware.elf`, `bootloader.bin`, `partitions.bin`, a
+directory `sources/` holding the three controller files exactly as they were built, and
+`build.json`. The build fails unless the text `TRACE_TARGET native-rmt` occurs exactly once in
+`firmware.bin`, preceded by a non-printable byte or by the start of the image. `build.json` records the firmware commit, this repository's commit for the
+fixture files, and the SHA-256 of every controller file and fixture file.
 
-The fixture deliberately replaces five RMT calls with a guest-timer model. Its
-logical transitions and clock timestamps are not GPIO, RMT peripheral, ISR,
-electrical, or physical timing measurements. It intentionally calls `resume`
-as isolated stimulus, not as production authentication or boot policy.
-Bootloader and `app_main` markers are hints, not healthy completion. `pass`
-requires the fixture's own complete unique protocol and timing checks, not
-merely boot markers. Serial output is discarded. Real-device and electrical
-validation remain necessary; this result cannot qualify a board for release.
+The acceptance takes the outputs directly:
+
+```sh
+uv run --project . tracecad esp32 accept --project <garage-project> \
+  --fixture-build <out-dir> --fixture-sources <out-dir>/sources \
+  --source-commit <source_commit from build.json> --image <emulator-image>
+```
+
+The acceptance assembles the fixture's flash itself in the production 4 MiB layout. It passes or
+fails on the pin trace the emulator image produces, so the image must carry the pulse generator
+model. Build that image from this repository's `tools/esp32/qemu`.

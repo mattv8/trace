@@ -212,6 +212,8 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(page.locator("#lab-readout")).to_contain_text("2800 ms")
     expect(page.locator('[data-lab-trace="LOCK LED current"]')).to_have_count(1)
     expect(page.locator('[data-lab-trace="LOCK contact"]')).to_have_count(1)
+    expect(page.locator("#lab-firmware")).to_be_visible()
+    expect(page.locator("#lab-firmware-empty")).to_contain_text("No firmware evidence yet")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-lab.png"))

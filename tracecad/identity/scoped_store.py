@@ -49,6 +49,18 @@ class ScopedStore:
         authorize(name, "read")
         return self._store.job_dir(name, id)
 
+    def evidence_dir(self, name: str) -> Path:
+        from .policy import authorize
+
+        authorize(name, "read")
+        return self._store.evidence_dir(name)
+
+    def pin_trace_dir(self, name: str) -> Path:
+        from .policy import authorize
+
+        authorize(name, "read")
+        return self._store.pin_trace_dir(name)
+
     def save(self, design: dict, expected: str | None) -> dict:
         principal = require()
         if not isinstance(design, dict):

@@ -1,5 +1,9 @@
 export type ScopeTrace = { name: string; unit: string; values: number[] }
 
+export function format(value: number): string {
+  return Number(value.toPrecision(5)).toString()
+}
+
 export function groupTraces(x: number[], traces: ScopeTrace[]) {
   const groups: { unit: string; traces: ScopeTrace[] }[] = []
   const omitted: { name: string; reason: string }[] = []

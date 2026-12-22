@@ -1,6 +1,6 @@
 import pytest
 
-from tracecad import lab, lab_garage, qualification
+from tracecad import cosim, lab, lab_garage, qualification
 from tracecad.cli import example
 
 
@@ -20,6 +20,7 @@ def test_garage_qualification_request_inventory(monkeypatch):
         requests.append(settings.copy())
         return {
             "status": "simulated", "engine": "ngspice",
+            "stimulus": cosim.capture_identity(),
             "settings": lab.GarageSettings.model_validate(settings).model_dump(),
             "x": [0.0], "traces": [{"values": [0.0]}],
             "checks": [{"name": "test", "status": "pass"}], "limitations": [],
@@ -54,7 +55,7 @@ def test_garage_qualification_request_inventory(monkeypatch):
 def test_garage_run_evaluates_each_corner(monkeypatch):
     generated, evaluated = [], []
 
-    def netlist(_design, _settings, _pulses, corner):
+    def netlist(_design, _settings, _pulses, corner, *, drive=None):
         generated.append(corner)
         return corner, 1.0
 

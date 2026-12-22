@@ -1,0 +1,4 @@
+test-esp32-wifi-wpa
+test-esp32-wifi-ap-wpa
+test-esp32-wifi-dma
+test-esp32-trace

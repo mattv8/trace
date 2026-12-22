@@ -1,0 +1,17 @@
+{
+  "name": "mini",
+  "description": "The repository's tinypico environment flags on the generic ESP32 board definition esp32dev, for an ESP32-MINI-1-N4 (4 MB in-package flash, no PSRAM). The environment is named trace-derived-mini. A source from before the per-target change signs the target string tinypico; a source after it gives this image the target trace-derived-mini, which no firmware release carries. The record's manifest_target is the fact.",
+  "pio_env": "trace-derived-mini",
+  "source_config": "derived",
+  "base_env": "tinypico",
+  "board": "esp32dev",
+  "flash_mode": "dio",
+  "flash_frequency_hz": 40000000,
+  "psram": false,
+  "verification": {
+    "board": "not verified: esp32dev is the generic ESP32 Dev Module definition in PlatformIO espressif32 6.12.0 (cached boards/esp32dev.json). That platform has no MINI-1 or ESP32-DevKitM-1 classic-ESP32 board, so this is not a board for the module; it is not verified against the module.",
+    "flash_mode": "not verified: DIO is kept from esp32dev. The MINI-1 datasheet v1.8 gives the flash's maximum clock and voltage, not the mode the module is wired for. Conservative choice.",
+    "flash_frequency_hz": "not verified: 40 MHz is within the 80 MHz maximum the MINI-1 datasheet v1.8 lists for the in-package flash (Table 17). The module's own clock setting is not stated in the excerpts read.",
+    "psram": "not verified: per the datasheet excerpt read through a search index (the ESP32-MINI-1 datasheet v1.8; the document itself was not read): 4 MB in-package flash and no PSRAM listed for the -N4 variant; esp32dev carries no PSRAM flags."
+  }
+}

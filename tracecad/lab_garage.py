@@ -16,6 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from .cosim import Drive
 from .lab_garage_parts import ASSUMPTIONS, PARTS, Limit
 
 CORNERS = ("nominal", "low", "high")
@@ -24,7 +25,8 @@ _SERIES = {"door": "R1", "light": "R2", "lock": "R3"}
 _PULLDOWN = {"door": "R4", "light": "R5", "lock": "R6"}
 _PULSE_SPEC_S = {"door": 0.25, "light": 0.25, "lock": 2.2}
 _INTERRUPTED = ("brownout", "reset", "crash")
-_COMMAND_S = 0.5
+DRIVE_COMMAND_S = 0.5
+_COMMAND_S = DRIVE_COMMAND_S
 _DISTURBANCE_S = (0.6, 0.75)
 _RESET_END_S = 0.65
 _RESTART_S = 0.55
@@ -36,6 +38,7 @@ _MUX_LEAK_A = 1e-3
 _HANDOVER_LOAD_RELATIVE_TOLERANCE = 0.1
 _MAX_DURATION_S = 60.0
 _EDGE_S = 1e-6
+DRIVE_LEAD_OUT_S = 0.1
 _STATE_TAU_S = 5e-6
 _MAX_POINTS = 1001
 _TIMEOUT_S = 12
@@ -347,7 +350,14 @@ def _output_lines(p: dict, stimulus: dict, name: str, open_led: bool) -> list[st
     ]
 
 
-def _stimulus(settings: dict, pulses: dict[str, float], stop: float) -> dict:
+def _drive_points(intervals: list[tuple[float, float]], stop: float) -> list[tuple[float, float]]:
+    points = [(0.0, 0.0)]
+    for start, end in intervals:
+        points.extend(_step(start, end, 1.0, stop)[1:-1])
+    return [*points, (stop + 1, points[-1][1])]
+
+
+def _stimulus(settings: dict, pulses: dict[str, float], stop: float, *, drive: Drive | None = None) -> dict:
     scenario, channel = settings["scenario"], _channel(settings["scenario"])
     idle = [(0.0, 0.0), (stop + 1, 0.0)]
     accessory = _step(0.0, math.inf, settings["voltage"], stop)
@@ -371,17 +381,66 @@ def _stimulus(settings: dict, pulses: dict[str, float], stop: float) -> dict:
         "armed": _step(_COMMAND_S, math.inf, 1.0, stop),
     }
     for name in _CHANNELS:
-        width = pulses.get(name, 0.0) / 1000 if name == channel else 0.0
-        stimulus[name] = _step(_COMMAND_S, _COMMAND_S + width, 1.0, stop) if width > 2 * _EDGE_S else idle
+        if drive is None:
+            width = pulses.get(name, 0.0) / 1000 if name == channel else 0.0
+            stimulus[name] = _step(_COMMAND_S, _COMMAND_S + width, 1.0, stop) if width > 2 * _EDGE_S else idle
+        elif drive.intervals.get(name):
+            stimulus[name] = _drive_points(drive.intervals[name], stop)
+        else:
+            stimulus[name] = idle
     return stimulus
 
 
-def netlist(design: dict, settings: dict, pulses: dict[str, float], corner: str) -> tuple[str, float]:
+def _validate_drive(settings: dict, drive: Drive | None) -> None:
+    if drive is None:
+        return
+    scenario = settings["scenario"]
+    if scenario not in _CHANNELS or settings["fault"] != "none":
+        raise ValueError("A drive requires a door, light or lock scenario and fault none.")
+    if set(drive.intervals) != set(_CHANNELS):
+        raise ValueError("Drive intervals must list all three channels.")
+    scenario_intervals = drive.intervals[scenario]
+    if len(scenario_intervals) != 1:
+        raise ValueError("The scenario channel requires exactly one interval.")
+    width = drive.pulse_ms.get(scenario)
+    start, end = scenario_intervals[0]
+    if width is None or not math.isclose(width, (end - start) * 1000, rel_tol=1e-12, abs_tol=1e-9):
+        raise ValueError("The scenario pulse width does not match its interval.")
+    for channel, intervals in drive.intervals.items():
+        previous_end = None
+        for start, end in intervals:
+            if not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
+                raise ValueError(f"{channel} intervals must have finite, ordered non-negative times.")
+            if previous_end is not None and start <= previous_end:
+                raise ValueError(f"{channel} intervals must be strictly ordered and disjoint.")
+            if end - start <= _EDGE_S:
+                raise ValueError(f"{channel} pulse is too short for the fixed edge.")
+            if previous_end is not None and start - previous_end <= _EDGE_S:
+                raise ValueError(f"{channel} gap is too short for the fixed edge.")
+            if end + DRIVE_LEAD_OUT_S > _MAX_DURATION_S:
+                raise ValueError(f"{channel} interval exceeds the observation budget.")
+            previous_end = end
+    stop = _drive_stop(scenario, drive)
+    for channel, intervals in drive.intervals.items():
+        serialized = _pwl(_drive_points(intervals, stop))[4:-1].split()
+        times = [float(value) for value in serialized[::2]]
+        if any(first >= second for first, second in itertools.pairwise(times)):
+            raise ValueError(f"{channel} PWL times must be strictly increasing after formatting.")
+
+
+def _drive_stop(scenario: str, drive: Drive) -> float:
+    last_edge = max((end for intervals in drive.intervals.values() for _, end in intervals), default=0.0)
+    return min(max(_duration(scenario, scenario, drive.pulse_ms), last_edge + DRIVE_LEAD_OUT_S), _MAX_DURATION_S)
+
+
+def netlist(design: dict, settings: dict, pulses: dict[str, float], corner: str, *,
+            drive: Drive | None = None) -> tuple[str, float]:
     """Return the ngspice deck and its stop time in seconds for one corner."""
+    _validate_drive(settings, drive)
     channel = _channel(settings["scenario"])
-    stop = _duration(settings["scenario"], channel, pulses)
+    stop = _duration(settings["scenario"], channel, pulses) if drive is None else _drive_stop(settings["scenario"], drive)
     p = _parameters(design, settings, corner)
-    stimulus = _stimulus(settings, pulses, stop)
+    stimulus = _stimulus(settings, pulses, stop, drive=drive)
     lines = ["Trace garage controller", *_supply_lines(p, stimulus), *_mux_lines(p, stimulus),
              *_controller_lines(p, stimulus)]
     for name in _CHANNELS:
@@ -994,8 +1053,17 @@ def _unavailable(settings: dict, reason: str) -> dict:
             "x": [], "traces": [], "checks": [], "events": [], "limitations": [reason]}
 
 
-def run_garage(design: dict, settings: dict, pulses: dict[str, float]) -> dict:
+def run_garage(design: dict, settings: dict, pulses: dict[str, float], *, drive: Drive | None = None) -> dict:
     """Solve a caller-validated garage design and settings at three corners."""
+    try:
+        _validate_drive(settings, drive)
+    except ValueError as error:
+        result = _unavailable(settings, str(error))
+        if drive is not None:
+            result["limitations"].extend(drive.limitations)
+        return result
+    if drive is not None:
+        pulses = drive.pulse_ms
     sweep = settings["scenario"] == "sweep"
     if sweep and settings["voltage"] <= 0:
         return _unavailable(settings, "A sweep needs an accessory voltage above 0 V.")
@@ -1003,10 +1071,13 @@ def run_garage(design: dict, settings: dict, pulses: dict[str, float]) -> dict:
     try:
         runs = []
         for corner in CORNERS:
-            deck, stop = netlist(design, settings, pulses, corner)
+            deck, stop = netlist(design, settings, pulses, corner, drive=drive)
             runs.append(_Run(corner, _solve_robustly(deck, stop, deadline), _parameters(design, settings, corner)))
     except (LabUnavailable, KeyError, TypeError) as error:
-        return _unavailable(settings, f"Simulation unavailable: {error}")
+        result = _unavailable(settings, f"Simulation unavailable: {error}")
+        if drive is not None:
+            result["limitations"].extend(drive.limitations)
+        return result
     nominal = runs[0]
     indexes = _sample_indexes(nominal)
     scale = settings["voltage"] / _SWEEP_S if sweep else 1e3
@@ -1016,5 +1087,5 @@ def run_garage(design: dict, settings: dict, pulses: dict[str, float]) -> dict:
         "traces": _traces(nominal, indexes),
         "checks": _checks(runs, settings, pulses),
         "events": [] if sweep else _events(nominal),
-        "limitations": _limitations(settings),
+        "limitations": _limitations(settings) + (drive.limitations if drive is not None else []),
     }

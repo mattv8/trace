@@ -4,6 +4,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 from pathlib import Path
 
 from .jobs import Jobs
@@ -53,6 +54,50 @@ def configure_kicad() -> None:
             break
 
 
+def _source_commit(value: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{40}", value):
+        raise argparse.ArgumentTypeError("must be 40 lower-case hex digits")
+    return value
+
+
+def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
+    """Run a local firmware acceptance command; exit 0 when the gate passed, 1 when blocked, 2 for a refusal."""
+    from .esp32 import accept as firmware
+    from .esp32 import accept_faults as fault_cases
+
+    try:
+        if args.esp32_command == "accept-faults":
+            fixture = firmware.Fixture(build=args.fixture_build, sources=args.fixture_sources,
+                                       source_commit=args.source_commit)
+            result = fault_cases.accept_faults(store, args.project, fixture, image=args.image, qemu=args.qemu,
+                                               runs=args.runs, cases=args.cases)
+        else:
+            fixture = firmware.Fixture(build=args.fixture_build, sources=args.fixture_sources,
+                                       source_commit=args.source_commit)
+            result = firmware.accept_pulses(store, args.project, fixture, image=args.image,
+                                            qemu=args.qemu, runs=args.runs)
+    except ValueError as error:
+        parser.error(str(error))
+    except Exception as error:  # noqa: BLE001 - unexpected failures exit 2, never as a blocked gate
+        parser.error(type(error).__name__)
+    summary = {
+        "record_sha256": result.record_sha256,
+        "stored": result.stored,
+        "gate": {"gate": result.gate.gate, "passed": result.gate.passed,
+                 "blockers": result.gate.blockers, "steered": result.gate.steered},
+        "scenarios": [{"id": item.id, "passed": item.passed} for item in result.scenarios],
+        "outcomes": result.outcomes,
+        "not_evidence_for": result.gate.not_evidence_for,
+        "source_commit_verified": result.source_commit_verified,
+        # Beside the claim: a verified fixture is never read as the production image at its commit.
+        "subject_kind": result.subject_kind,
+    }
+    if args.esp32_command == "accept-faults":
+        summary["gate"]["closures"] = result.gate.closures
+    print(json.dumps(summary, allow_nan=False))
+    raise SystemExit(0 if result.gate.passed else 1)
+
+
 def seed(store: Store) -> None:
     existing = {item["name"] for item in store.list()}
     for name in EXAMPLES:
@@ -89,6 +134,30 @@ def main() -> None:
     bench.add_argument("name")
     bench.add_argument("--revision", help="Defaults to the current revision")
     bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
+    bench.add_argument("--pin-trace", metavar="SHA256", help="Drive the run from a stored pin trace; needs --settings")
+    esp32 = commands.add_parser("esp32", help="Firmware emulation evidence")
+    esp32_commands = esp32.add_subparsers(dest="esp32_command", required=True)
+    accept_parser = esp32_commands.add_parser("accept", help="Run the emulator 3 to 5 times (default 3) and store pulse evidence")
+    accept_parser.add_argument("--project", required=True)
+    accept_parser.add_argument("--fixture-build", type=Path, required=True)
+    accept_parser.add_argument("--fixture-sources", type=Path, required=True)
+    accept_parser.add_argument("--source-commit", type=_source_commit, required=True)
+    accept_parser.add_argument("--image", required=True)
+    accept_parser.add_argument("--qemu", type=Path, default=Path("tools/esp32/qemu"))
+    accept_parser.add_argument("--runs", type=int, default=3)
+    faults_parser = esp32_commands.add_parser(
+        "accept-faults", help="Run the fault cases on the fixture: one scenario per case, three runs each by default")
+    faults_parser.add_argument("--project", required=True)
+    faults_parser.add_argument("--fixture-build", type=Path, required=True)
+    faults_parser.add_argument("--fixture-sources", type=Path, required=True)
+    faults_parser.add_argument("--source-commit", type=_source_commit, required=True)
+    faults_parser.add_argument("--image", required=True)
+    faults_parser.add_argument("--qemu", type=Path, default=Path("tools/esp32/qemu"))
+    faults_parser.add_argument("--runs", type=int, default=3)
+    faults_parser.add_argument(
+        "--case", dest="cases", action="append", metavar="ID",
+        help="Run only this fault case; repeatable. The record then lacks the other cases, and the gate is blocked "
+             "for each missing id.")
     model = commands.add_parser("model-import", help="Import a local model from an explicit JSON payload file")
     model.add_argument("payload", type=Path)
     args = parser.parse_args()
@@ -121,15 +190,21 @@ def main() -> None:
                 adopt(db, store, args.project, args.email)
         case "lab":
             from .lab import Run, inspect_lab, run_lab
+            from .lab_stimulus import stimulus_for
 
+            if args.pin_trace is not None and args.settings is None:
+                parser.error("--pin-trace requires --settings")
             try:
                 result = inspect_lab(store, args.name, args.revision)
                 if args.settings is not None:
                     request = Run(revision=result["revision"], settings=json.loads(args.settings))
-                    result = run_lab(store, args.name, request)
+                    stimulus = None if args.pin_trace is None else stimulus_for(store, args.name, args.pin_trace)
+                    result = run_lab(store, args.name, request, stimulus)
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))
+        case "esp32":
+            _esp32(parser, store, args)
         case "model-import":
             from .sim import models
 

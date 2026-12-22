@@ -1,0 +1,37 @@
+{
+  "arch": "arm64",
+  "note": "Added to the firmware repository's lock for linux/arm64 builds only; the repository's own lock is used unchanged on amd64. Toolchain: registry API (api.registry.platformio.org/v3/packages/espressif/tool/toolchain-xtensa-esp32), version 8.4.0+2021r2-patch5, file toolchain-xtensa-esp32-linux_aarch64-8.4.0+2021r2-patch5.tar.gz, SHA-256 as listed there; the same GCC release as the repository's lock line 12549 (linux_x86_64). Wheels: sha256 of the files pip downloaded for linux/aarch64 on 2026-12-21; the repository's CI pins only x86_64 digests for these four. Each was recorded from the download, not from a second source.",
+  "toolchain": {
+    "id": 12549,
+    "name": "toolchain-xtensa-esp32",
+    "version": "8.4.0+2021r2-patch5",
+    "url": "https://dl.registry.platformio.org/download/espressif/tool/toolchain-xtensa-esp32/8.4.0+2021r2-patch5/toolchain-xtensa-esp32-linux_aarch64-8.4.0+2021r2-patch5.tar.gz",
+    "sha256": "52c3b9583f0654dfc13c75437034b0cff5883e67241630a4145738fa8652aff6"
+  },
+  "wheels": [
+    {
+      "name": "bitarray",
+      "version": "3.13.0",
+      "file": "bitarray-3.13.0-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+      "sha256": "33cbfb4b7e7aa49f79089294f34ea51a91453f9b241d9cc3e6c2b7d734c9b497"
+    },
+    {
+      "name": "cffi",
+      "version": "2.1.1",
+      "file": "cffi-2.1.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+      "sha256": "68e62fe11f30d5ca8289242866f0a5291402d8529ca2178ab8afc5c9694ae890"
+    },
+    {
+      "name": "charset-normalizer",
+      "version": "3.5.3",
+      "file": "charset_normalizer-3.5.3-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl",
+      "sha256": "70f65dd0c2ed79ea2d9776096e9c7d25e398c2c03eb31877753598d201d91784"
+    },
+    {
+      "name": "cryptography",
+      "version": "45.0.7",
+      "file": "cryptography-45.0.7-cp311-abi3-manylinux_2_34_aarch64.whl",
+      "sha256": "8978132287a9d3ad6b54fcd1e08548033cc09dc6aacacb6c004c73c3eb5d3ac3"
+    }
+  ]
+}

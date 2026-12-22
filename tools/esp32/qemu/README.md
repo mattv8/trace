@@ -1,0 +1,859 @@
+# ESP32 QEMU
+
+This image builds the Espressif QEMU fork at commit
+`fe9e6cc460eef0358d409614ceeebf67bf96846c`, the head of unmerged
+[Espressif PR 214](https://github.com/espressif/qemu/pull/214). The archive is
+addressed by commit, not a moving branch or PR ref, but the fork and its
+unmerged commit could still disappear. `source.lock` records the source and
+Meson subproject URLs, commits and SHA-256 hashes. The Debian base image is
+digest-pinned and packages come from the 2026-12-01 Debian snapshot.
+Only the classic `esp32` machine is supported by this image, even if other
+machines appear in QEMU's machine list.
+
+The S1a scratch investigation booted unmodified firmware with 4, 8 and 16 MiB
+flash, both cores and watchdogs enabled, through `net::begin()` and eight
+`loop()` entries. It did not establish determinism, networking, peripheral
+behaviour, relay pulses or physical hardware behaviour. The pinned base has no RMT
+or IO_MUX model. An emulation result is not hardware evidence.
+
+## Build and run
+
+```sh
+docker build -t trace-esp32-qemu:local tools/esp32/qemu
+docker build --target test -t trace-esp32-qemu:test tools/esp32/qemu
+docker run --rm --network none trace-esp32-qemu:local qemu-system-xtensa --version
+docker run --rm --network none trace-esp32-qemu:local timeout 2 qemu-system-xtensa -machine esp32 -display none -serial none -monitor none
+```
+
+The startup smoke check exits with status 124 when the machine remains running
+until the timeout.
+
+The runtime base installs packages from the snapshot, and the source stage
+downloads and verifies inputs. All subsequent build and test commands use
+BuildKit `RUN --network=none`; the runtime can be run
+with `--network none`. `qtests.txt` lists the qtests that the test stage builds
+and runs, one name per line; a failing qtest fails the build. `unittests.txt`
+lists the QEMU unit tests the test stage builds with `ninja` and runs with the
+build's own `meson test`, one name per line, in the same format. The file is
+optional: a missing or empty `unittests.txt` runs no unit tests.
+A qtest binary that runs longer than ten minutes fails the stage.
+On the arm64 build, the configure, compilation and both qtests completed in
+those network-disabled steps. A whole-build `docker build --network none`
+is different: BuildKit may invalidate the network-enabled source-stage cache,
+and then package retrieval cannot succeed.
+
+If the QEMU archive disappears upstream, serve the exact archive from a
+temporary local HTTP server reachable by the Docker builder, and set
+`QEMU_ARCHIVE` to its HTTP URL with `--build-arg`. The same `source.lock`
+SHA-256 check applies. Keep the archive outside the repository.
+The other pinned source archives must also be available for a fresh build.
+
+## Adding patches
+
+In a scratch clone of the fork, check out the pinned commit, make and commit
+the change, then use `git format-patch` to produce a patch in `patches/`.
+Append its filename to `patches/series` in application order; the series file has one patch file name per line, no blank lines, no trailing whitespace, and LF line endings. Patches must
+apply exactly, without fuzz, offsets or rejects. Every file a patch adds needs an
+`SPDX-License-Identifier:` line in its first 15 lines. Run the input checks and the container test stage.
+
+## Patch 0003: SPI1 dummy cycles on the main flash
+
+This patch changes the ESP32 SPI controller model (`hw/ssi/esp32_spi.c`). The
+flash device is unchanged. On the main flash controller (SPI1, chip select 0),
+the latency cycles that ESP-IDF adds to a dummy phase at 80 and 40 MHz are no
+longer sent to the device. The cycle count comes from the clock register. The
+correction applies only to a transaction with a dummy phase and a data-in phase.
+Every other transaction, including other SPI ports, chip selects 1 and 2, and
+dummy phases without data-in, is forwarded literally.
+
+It is based on the register values the firmware programs for a Quad I/O (0xEB)
+NVS read, on ESP-IDF v4.4.7 (the flash HAL's compensation and the ROM constants
+`ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_*`), and on the GigaDevice GD25Q32C command
+format. The application's flash HAL computes its own extra dummy count; that
+computation was not read.
+
+It assumes that the emulated SPI1 receive path has the input latency that
+ESP-IDF's main-flash timing compensation assumes for IOMUX pins. A guest that
+reads the main flash at 80 MHz without that compensation would mis-sample on the
+real chip. In this model it receives data shifted by one byte.
+
+## Patch 0004: virtual-time bound (`trace-end-ns`)
+
+This patch adds the `trace-end-ns=N` property to the classic `esp32` machine.
+`N` is a decimal integer from 1 to 60000000000 with no sign, space, suffix or
+leading zero. Any other value is a start-up error with exit status 1.
+
+When the virtual clock (`QEMU_CLOCK_VIRTUAL`) reaches `N` nanoseconds since
+power-on, the machine asks the pin tap, if one is attached, whether its window
+closes cleanly. If the tap has not failed and no peripheral section is open, the
+machine writes `trace-end-ns reached N` and a newline to standard error, then
+requests an orderly shutdown with exit status 0. If the line cannot be written, the
+status is 1, so status 0 implies the line was written. If the tap has failed, or a
+section is open at `N`, the machine writes no line, and the tap's failure sets the
+exit status (patch 0007). Without the property there is no timer and no output.
+
+The line and status 0 show that the machine reached its bound. They do not show
+that pin evidence exists: a run with no tap attached also prints the line. A pin
+claim needs a complete tap from the same launch (patch 0007).
+
+The guest may run for a short time after `N`. Measured with the firmware at
+`N = 400000000` in five runs with and without a stop before the shutdown request,
+the virtual clock read 444824 ns past `N` at exit in every run, and no UART bytes
+arrived after `N`. Nothing stops the vCPUs at `N`, so a consumer that needs
+nothing after `N` must enforce that itself.
+
+Do not pass `-no-shutdown` or `-action shutdown=pause`. With either option the line
+is printed and the process does not exit. The launcher passes neither.
+
+## Patch 0005: WPA2-PSK access point
+
+This patch adds a WPA2-PSK authenticator to the emulated access point
+(`hw/net/esp_wifi_ap.c`, `hw/net/esp_wifi_wpa.c`) and a reader for the transmit
+descriptor chain (`hw/net/esp_wifi_dma.c`). The passphrase is read from the file
+named by the `passphrase-file` property of `esp32_wifi`: 8 to 63 printable ASCII
+characters, with one trailing newline allowed. Errors from the loader name the
+property, never the content, and the passphrase is never logged. Pass the
+passphrase as a file, never on the command line. A malformed file is a start-up
+error: the machine treats a realise error as fatal, and no interface is registered.
+With the property unset, the access point is open, and its beacon and probe response
+bytes are unchanged.
+
+Report lines. A WPA2-PSK access point writes `wpa2-handshake-report 1` to standard
+error once per process, when it is realised and before its network interface is
+registered. A failed write fails the realise, and nothing is registered. Each
+completed handshake then writes `wpa2-handshake-complete` with the virtual time. A
+run that has the report line and no completion line shows that no handshake
+completed. A run without the report line cannot show that handshakes were reported.
+If the completion line cannot be written, the machine shuts down with status 1.
+
+Evidence. The unmodified firmware completed a WPA2-PSK association and
+MIC-verified four-way handshake with the emulated AP under its documented profile.
+That run's log begins with the report line and has one completion line. No other
+handshake, frame type or frame size has been run.
+
+Handshake. The PMK is PBKDF2-HMAC-SHA1 of the passphrase and SSID (4096 iterations,
+256 bits). The PTK is PRF-384. The EAPOL-Key MIC is HMAC-SHA1 truncated to 16 bytes,
+computed over the EAPOL header and the declared body with the MIC field treated as
+zero. The Key Length bytes are covered by the MIC, but their decoded value is not
+validated. The group key is wrapped with RFC 3394. All of these use the base's
+crypto library.
+
+Message 2 must match the replay counter of message 1, carry a valid MIC and carry
+key info exactly 0x010a. Its key data must be exactly the RSN element the station
+sent in its association request: the element ID, the length and the body, with
+nothing before or after it. Message 4 must match the replay counter of message 3,
+carry a valid MIC and carry key info exactly 0x030a with empty key data. Message 4
+is accepted only after message 3 was queued, and only with keys derived for that
+session. The state that follows message 3 records that it was queued, not that it
+was delivered.
+
+Association. The association request's RSN element is read to its end. After the AKM
+list it may carry capabilities (2 bytes), then a PMKID count that must be 0 (2
+bytes), then one group management cipher suite (4 bytes). Each is present only if
+the ones before it are, and nothing may follow. The suite must be one of the
+management frame protection selectors of the 00-0f-ac suite (types 6, 11, 12 and 13).
+Other lengths or content are refused with status 40. Capabilities that require
+management frame protection are refused with status 31, because the access point
+does not protect management frames. Capable without required is accepted. A failed
+random draw also refuses the association, with status 40.
+
+Nonces. The access point draws a fresh ANonce and group key from the host's random
+source (`qcrypto_random_bytes`) at each accepted association. Host draws do not go
+through the guest random source, so `-seed` does not reproduce them, and a same-seed
+repeat is not an acceptance check.
+
+Substituted: frame protection. The MAC hardware would encrypt and decrypt data
+frames with CCMP. This model does not run CCMP, and no data is encrypted at any point.
+Data to the station carries a CCMP header with an incrementing packet number and an
+all-zero MIC. The packet number advances only for a frame that was queued.
+Station data is decapsulated without a MIC check. The model requires the Extended
+IV bit, removes the eight-byte CCMP header and the eight bytes in the MIC's place
+without checking them, and bridges the payload. The packet number is not checked: a
+protected frame from the station's address is accepted whatever its packet number,
+including a repeated one, and including one from an earlier session once a new
+handshake has completed. The eight trailing bytes rest on observation: the
+production firmware's protected ARP and IPv4 frames carried eight bytes after the
+payload, and no other payload type was observed. Both ends are this model, so the
+join does not exercise a real cipher.
+
+Dropped frames. Frames the model does not bridge are dropped, each with a traced
+reason: fragments (More Fragments set, or a nonzero fragment number; in WPA2 mode
+only, since open mode forwards them), QoS data, a frame with no payload byte after
+the header, a frame not addressed to the distribution system, a frame without the
+Extended IV bit, every unprotected data frame after completion, an address 1 other
+than the BSSID, and an LLC/SNAP prefix that does not match. Unprotected null-function
+frames from the station are dropped with the other unprotected data; they carry no
+payload. A frame from the station with a zero-byte payload is dropped. A bridged
+frame is traced with its direction and Ethernet length. A frame to the station is
+traced when it is queued, with the length of the frame it is given. Queued is not
+delivered: a queued frame can still be purged before delivery by a new
+authentication, association or deauthentication.
+
+Transmit chains. The transmit path reads each frame's descriptor chain in
+`esp_wifi_tx_gather`. A chain is dropped with a trace when a descriptor or buffer
+cannot be read, when a chunk would be cut at the frame buffer, or when the chain ends
+without an end mark within 16 descriptors. A frame that reaches the model was read
+completely: every read returned OK, the chain ended with its end mark within the
+limit, and no chunk was cut. "Read" here means that the region accepted the access.
+The unimplemented device regions accept reads and return zeros, so a chain over one
+counts as read completely. The largest whole frame the transmit path delivers is 1596
+bytes. The largest frame bridged to the station is 1598 of the 1600 bytes of the frame
+buffer.
+
+Handshake limits. There is no message 3 retransmit timer. Message 3 is resent only
+when the station repeats message 2, up to three sends. When the first message 3
+cannot be built or queued, the attempt is abandoned: the session keys, nonces and
+counters are wiped, and the station returns to the authenticated state, so no
+message 1 is sent until the station associates again. Nothing tells the station that
+the attempt was abandoned. A new handshake happens only if the station starts a new
+association; the model does not force one. A retry of message 3 that cannot be queued
+leaves the message 3 already in flight in place. A retry that queues behind a blocked
+frame makes the earlier message 3 stale before the retry is delivered; that answer is
+refused, and the handshake goes on only if the station answers the newer message 3.
+A lost message 4 is recovered only when the station repeats message 2.
+
+Keys and secrets. Device reset wipes the session keys and the derived PMK. The
+passphrase is kept until the device is finalised, which wipes it. A failed report
+write fails the realise after the passphrase is loaded and the PMK is derived, and
+both stay in memory until the device is finalised.
+
+Scope. The model serves one station. A second station that authenticates takes over
+the association. No rekeying, no group-key handshake, no PMF, no TKIP or WPA3, and
+no fragmentation, reassembly, A-MSDU or power save. Reassociation requests are not
+handled: they change no state and get no answer. A repeated association request
+starts a new session. Association and deauthentication reset the session and remove
+its frames from the transmit queue.
+
+Open mode. With the passphrase file unset, the access point is open. Its beacon and
+probe response bytes are unchanged from the base, and fragments are forwarded and QoS
+data is dropped, as in the base.
+
+Receive. Every received frame is bounds-checked before it is read. A packet that is
+too short or too large is dropped with a traced reason. A management response is
+queued only when the queue has room; the room is checked before any state changes,
+and a full queue leaves the state unchanged and is traced.
+
+Tests. Three unit binaries run under the system build. `test-esp32-wifi-wpa` runs
+known-answer tests of the primitives and malformed EAPOL-Key frames.
+`test-esp32-wifi-ap-wpa` runs device-level tests of the handlers, including the
+report line, the passphrase loader, the open-default and WPA2 beacon and probe
+response fields, the message 2 and message 4 field checks and the association RSN
+element. `test-esp32-wifi-dma` runs the gathering of a transmit descriptor chain: each
+refusal, a failed read of a descriptor or a buffer, and the chain limit at 16
+descriptors.
+
+## Patch 0006: IO_MUX and RTC IO pads
+
+This patch adds the classic ESP32 IO_MUX pad registers and the RTC IO pad
+registers, including the RTC hold fields, to the GPIO model
+(`hw/gpio/esp32_gpio.c`). Both are regions of the same device, so one place
+resolves each pad from the GPIO matrix, IO_MUX and RTC IO. Each pad reports
+`<drive> <pull> <source>`. Drive is `H`, `L`, `Z` or `X`. Pull is `N`, `U`, `D`
+or `X`. The source names where the level comes from: `gpio`; `sig<N>` for matrix signal
+N; `iomux<F>` for IO_MUX function F; `rtc`; `hold`; `unset`; `input-only` and
+`none` for pads without an output; and `pkg` for GPIO 20, whose state depends on
+the package. A held pad reports `hold` first, then a pad whose RTC route applies
+reports `rtc`, and only a pad with neither reports its IO_MUX function. The state is
+read through the read-only `padN` property of the GPIO device (added in patch
+0002) and through the pin tap (patch 0007).
+
+What is documented: function 2 is the GPIO function on every output pad. After
+reset, IO_MUX selects function 0 and keeps FUN_DRV at 2 (FUN_DRV reads 0 on GPIO 34
+to 39). Pads 34 to 39 are input
+only. A touch pad's MUX_SEL bit chooses whether IO_MUX or the RTC block controls
+its pull. The PAD_DAC MUX bits route pads 25 and 26 to the RTC block, and the
+X32P and X32N MUX bits route pads 32 and 33. The ADC1 and ADC2 MUX bits route
+GPIO 34 and GPIO 35 only, according to ESP-IDF v4.4.7. A digital reset resets
+the GPIO device: IO_MUX, the output, enable and pin registers, the function
+output-select registers and the input select. It keeps RTC IO and the levels on the
+matrix inputs. A system reset resets RTC IO and the RTC hold bits as well. A CPU
+reset resets neither.
+
+On a SoC reset the RTC IO registers are reset first and do not resolve the pads.
+The GPIO device reset that follows in the same dispatch resolves every pad once,
+after IO_MUX is reset, so a pad changes state at most once per reset.
+
+What is assumed. The pull of an RTC-capable pad is reported only when two
+readings agree: the IO_MUX pull bits for a digital pad or the RTC bits for an
+RTC-routed pad, and the RTC bits alone. The TRM gives the IO_MUX bits for a
+digital pad, but the ESP-IDF driver writes the RTC bits for these pads. So after
+the driver sets a pull on a digital-routed RTC pad, the pull reads `X`. GPIO 27's
+RDE reset bit is unknown, because the TRM and the SDK header disagree, so its pull
+stays `X` until the firmware sets its pull-down. Function 0 reads `X` with source `iomux0`,
+even where the table names a GPIO, because neither source says function 0 reaches
+the matrix. The DAC power bits (XPD_DAC and DAC_XPD_FORCE on GPIO 25 and 26), the crystal
+power bit (XPD_XTAL_32K on GPIO 32 and 33), and the XPD and START bits of each
+touch pad (on the GPIO of that pad, and on GPIO 33 and 32 through TOUCH_PAD8 and
+TOUCH_PAD9) are assumed routes. The TRM does not name them as routes. A pad on an
+assumed route reads its drive as `X` and its source as `rtc`, and its pull follows
+the agreement rule above. All of these bits are clear at reset in the SDK defaults.
+The basis for treating them as routes is an assumption, and the code states it.
+
+A pad is held when its DIG_PAD_HOLD bit is set (a digital pad) or its own RTC hold
+bit is set (an RTC pad). A held pad reports an unknown drive and pull, with source
+`hold`, whatever its configuration. The model does not latch the level the pad
+held. The report does not show whether the hold is in effect: that depends on
+DIG_ISO override bits the model does not track. The SDK clears the unhold override
+at start-up, so in a running firmware a set hold bit normally holds the pad.
+In RTC IO a plain write makes a bit known only when it writes 1. The GPIO matrix
+registers keep the write-makes-known rule from patch 0002. Light sleep is not
+modelled, so the sleep fields are stored and never used.
+
+Limits: patch 0006 writes no records. The pin tap, patch 0007, reports the writes
+listed in its section. RTC IO registers this patch does not model read zero and
+ignore writes. GPIO
+20 reads `X X pkg`, because the emulated package is not fixed. The pull costs of
+GPIO 0, 14, 15, 27 and the RTC-capable digital pads are listed in `models.json`
+under `pull-costs-by-pad`.
+
+## Patch 0007: pin tap (`trace-tap 1`)
+
+This patch adds a pin tap to the GPIO model, a hook in the RTC control device, and
+three SoC changes: the reset record, the setter that gives the tap its bound, and
+the bound's timer. The bound is set with the `trace-end-ns` machine property, for
+example `-machine esp32,trace-end-ns=<ns>`; its accepted values are those of patch
+0004, with the maximum raised to 900 s by patch 0010 (`ESP32_TRACE_END_NS_MAX` in `hw/xtensa/esp32.c`).
+The tap writes one line per record, in the format below, with times in virtual
+nanoseconds. Attach it with:
+
+```
+-chardev file,id=tap,path=<tap-file> -global driver=esp32.gpio,property=tap,value=tap
+```
+
+Without the chardev, nothing is written and the machine behaves as before. The
+first line is `trace-tap 1`. The records are:
+
+```
+P <t_ns> <gpio> <H|L|Z|X> <N|U|D|X> <source> <p|c>
+W <t_ns> <gpio> <out|enable|out_sel|pin|iomux|rtcio|rmt>
+R <t_ns> <reset-mask-hex> <pro-cause> <app-cause>
+U <t_ns> <block> <offset-hex> <value-hex>
+F <t_ns> <index> <begin|end>
+```
+
+The header is followed by the state of all 40 pads at time 0, a literal zero, before
+the guest runs. `P` is written only when a pad's drive, pull or source changes. Its
+last field is `p` when a peripheral model's timed section caused the change, and
+`c` when the change happened outside a section, which includes a reset.
+
+`R` is written once for each SoC reset, when the reset is dispatched. Its time is
+the dispatch time, which can be later than the guest's request. Its fields are the
+mask (1 for the PRO CPU, 2 for the APP CPU, 4 for the peripherals, 8 for RTC) and
+the reset cause of each CPU. The causes are the values of the `Esp32ResetCause`
+enumeration in `include/hw/misc/esp32_rtc_cntl.h`: 1 power-on, 3 software system
+reset, 4 overall watchdog, 5 deep sleep, 6 SDIO, 7 and 8 timer group system reset,
+9 RTC watchdog system reset, 11 timer group CPU reset, 12 software CPU reset, 13 RTC
+watchdog CPU reset, 14 external CPU reset, 15 brown-out, and 16 RTC reset. A digital
+reset has mask `7`, a CPU reset mask `1` or `2`, and a reset with no request, such as
+power-on or a host reset, has mask `f` (the case where no request is pending in `esp32_soc_reset`).
+A scheduled `reset=poweron` or `reset=rtcwdt-rtc` also has mask `f` (patch 0012). The
+power-on reset that follows the header is `R 0 f 1 1`. A software system reset,
+written to OPTIONS0 bit 31 as an aligned word, is a digital reset with mask `7` and
+causes `3` and `3`.
+
+The decoder gives the scope: power-on for mask `f`, digital for `7`, pro-cpu for
+`1`, app-cpu for `2`, cpus for `3`, and mask-hex for any other mask. It treats the
+power-on record at time 0, after the header, as the start of the run and not as a
+reset. A mask-`f` record at time 0 anywhere else is an error. A mask-`f` record
+later is an ordinary power-on reset.
+
+`F` records bracket a scheduled fault action: an `F` line with `begin`, the records
+the action causes, then an `F` line with `end`, both at the same time. The index
+identifies the action. The tap writes these records when a caller asks it to. The
+scheduled-fault device of patch 0012 is the caller.
+
+`W` is written for every guest write that configures a pad, including a write of
+the same value, and it is written before the write's `U` check. The writes that give
+`W` are: a write to the GPIO output or enable registers (a whole-register write
+addresses every pad of the bank; a set or clear register addresses the bits written
+as 1; a narrow write addresses only the pads of its byte lanes); a write to PIN or
+FUNCn_OUT_SEL (`pin`, `out_sel`); a write to an IO_MUX pad register (`iomux`); a
+write to an RTC IO pad register (`rtcio`, for the pad that register serves); a
+write to an RTC GPIO pin register (`rtcio`, for the GPIO of its RTC channel), or to
+TOUCH_PAD8 or TOUCH_PAD9 (`rtcio`, for GPIO 33 or 32); and a write to DIG_PAD_HOLD
+(`rtcio`, for each pad whose hold bit the write addresses). No `W` is written for
+IO_MUX_PIN_CTRL, the matrix input select registers, or the sleep fields.
+
+`rmt` records come from a call to the signal-configuration function, for each pad
+whose matrix selector names the signal and whose selector bits are all known. The
+RMT model makes that call (patch 0008) when a channel's CONF0 is written
+(`esp32_rmt_write_conf0`), when a channel's CONF1 is written (`esp32_rmt_write_conf1`), and
+when a RAM word inside a channel's region is written (`esp32_rmt_write_ram`). The test-only
+property makes it too. The record is a conservative audit: it does not show that the
+signal reached the pad.
+
+`U` is written for a guest write to a field the model does not implement, at most
+one per write. The scenario check `modelled` fails a run that has any `U` record,
+so the reader fails the run on it. A `U` record alone does not fail the tap. A guest
+`U` inside a peripheral section does fail the tap. The guest writes that give `U`
+are:
+
+- IO_MUX: a write that addresses the function field of a pad, when the function
+  after the write is neither 0 nor 2. GPIO 6 to 11 are exempt: the bootloader selects
+  their flash functions on every boot, and the pad reads `iomux<F>`. Function 0 is
+  the reset value, and a write that selects it gives `W` only.
+- DIG_PAD_HOLD: a write that sets bit 13 or any of bits 17 to 31, which no pad maps
+  to.
+- The RTC GPIO output and enable registers, with their set and clear aliases: after
+  a write to either register, a `U` if either retained word is non-zero. This
+  includes a write whose bits are all reserved.
+- DAC1 and DAC2: after the write, XPD_DAC or DAC_XPD_FORCE is set.
+- RTC_CNTL HOLD_FORCE (offset 0xc8): a write that sets one of bits 0 to 17 in a byte
+  it addresses.
+- DIG_ISO (offset 0x88): a write that sets DG_PAD_FORCE_ISO (bit 13),
+  DG_PAD_FORCE_HOLD (bit 15) or DG_PAD_AUTOHOLD_EN (bit 11), in a byte it
+  addresses.
+- RTC_CNTL_STATE0 (offset 0x18): a write that sets SLEEP_EN (bit 31), in a byte
+  it addresses.
+- RTC_CNTL OPTIONS0 (offset 0x00): any narrow access. The access has no effect: it
+  neither resets nor changes the register or the reset cause.
+- SAR_I2C_IO (RTC IO offset 0xc4): a write that changes bits 31 to 23 from the value
+  the previous write left.
+
+A `U` record gives the word's offset and the written value shifted into its byte
+lanes. The block names are `iomux`, `rtcio` and `rtc_cntl`. A peripheral model may
+report its own unimplemented behaviour with a `U` from its own call; that call is
+not an integrity failure when it is made inside its section. Other writes to RTC IO
+registers that the model does not implement read zero and are ignored without a
+record.
+
+Timing. A record carries the virtual clock read once at the entry of the producer,
+after the check that the tap is attached and open. The initial block is stamped
+with a literal zero. With a CPU executing under the fixed instruction-count shift,
+the instruction budget rounds up by 0 to 7 ns. That is not a bound on when every
+future timer is dispatched. With `sleep=off`, when every CPU is idle the clock
+advances exactly to the next eligible deadline, and an overdue callback runs at the
+next opportunity without its clock being moved back. With `sleep=on` there is no
+bound on a callback's time, and the networked tier does not claim pulse width.
+
+Window. The tap writes only inside `[0, N)`, where `N` is the bound. An operation
+whose clock reads `N` or more has no effect, and so does any operation after the
+bound's callback has sealed the tap. The last instant recorded is `N` minus 1. The
+reader rejects a record at or above the run's duration.
+
+Seal. At the bound the tap is sealed. If it has not failed and no section is open,
+the machine prints its marker and requests status 0 (patch 0004). Otherwise the
+tap fails, and the machine prints no marker.
+
+What is assumed. The record is the model's state of each pad. It does not hold
+electrical behaviour such as drive strength, glitches or power-up levels. The
+audit for an untouched pad is only as good as the write records. A pad gets a write
+record only when a configuring write addresses it. A firmware that writes a whole
+output register addresses every pad of that bank, so it gets a write record on each. An IO_MUX
+write that selects function 0 or 2 gives a `W` record and no `U` record, and the
+boot path's writes to GPIO 6 to 11 give no `U` as described above. The consequence of each assumption, and whether
+a run fails loudly or passes silently, is stated in `models.json`.
+
+Failure. The tap latches its first failure. A failed or short write to the tap file,
+a guest write or guest `U` inside a peripheral section, a reset inside a section, a
+section opened while one is open, a section closed while none is open, a section
+still open at the bound, and a model's call to `esp32_trace_fail` each latch one.
+The first failure is reported once on standard error as `esp32 pin tap: <reason>`,
+nothing more is written to the tap, and QEMU is asked to exit with status 1. A
+failure while the initial block is written stops QEMU at start-up with the same
+message. After a failure the bound prints no line.
+
+Three things are kept apart. The tap's integrity is its failure latch and the seal
+at the bound. A `U` record is a guest write that a model does not implement: the tap
+writes it, and the reader fails the run on it. The process ending at its bound is
+the marker and status 0 of patch 0004, which show only that the machine reached its
+bound.
+
+A run that completes with a certified tap, no `U` record and a complete file shows
+that no audited write and no modelled transition happened on the pads inside
+`[0, N)`. It does not show that the pads were inactive at or after `N`, that no
+register access took place, or anything about the physical relay. With no tap
+attached, the marker and status 0 show nothing about pin evidence.
+
+A device model calls `esp32_trace_fail(reason)` when it cannot go on in a way the
+trace can vouch for. The call latches the same failure, with the fixed reason text
+the caller supplies. It has no effect at or after the bound or on a sealed tap. The
+clock checks of the reset and of the scheduled-fault device (patch 0012) make this call.
+
+The `trace-test` property is for the qtests only. Outside the qtest accelerator it
+is refused at start-up with `trace-test is only for qtest`, and the emulator does
+not start. Its arguments are parsed exactly: a signal is 0 to 255, and a fault
+index is 0 to 255.
+
+## Patch 0008: RMT transmit model
+
+This patch replaces the unimplemented RMT block at `0x3ff56000` with a model of
+the classic transmitter (`hw/misc/esp32_rmt.c`). Channels 0 to 7 drive matrix
+signals 87 to 94. A transmission is timed from the RMT registers. The divider and
+clock source are read when it starts (in `esp32_rmt_start`). The APB frequency is
+40 MHz at reset, and the SoC sets 80 MHz while the PLL is the clock source
+(`APB_FREQ_RESET` in `esp32_rmt_init`; `esp32_clk_update` in `hw/xtensa/esp32.c`).
+
+Timing. Each edge is scheduled at its deadline. Deadlines are counted from the
+start of the transmission and are not accumulated (`esp32_rmt_edge_ns`, the comment above `esp32_rmt_tx_step`, and `esp32_rmt_tx_step`). Each edge is recorded at the virtual clock its callback reads,
+never at the deadline. The tap's header describes that clock: under fixed
+`-icount shift=3` the instruction budget adds 0 to 7 ns, which is not a bound on
+callback dispatch; with `sleep=off` and every CPU idle, the clock reaches the next
+eligible deadline exactly; with `sleep=on` there is no bound (the header comment of `hw/misc/esp32_trace.c`).
+The width error due to dispatch is the closing edge's lateness minus the opening
+edge's. A networked run gives no width verdict. The first entry is applied by the
+start write, so its start latency is zero (the comment above `esp32_rmt_tx_step`; `esp32_rmt_start`). Later
+levels and the end are applied by a timer callback inside a peripheral section, so
+the tap records them with cause `p` (`esp32_rmt_timer_cb`).
+
+Threshold. The first fetch that reaches TX_LIM is reported once per transmission,
+with tag `1003` and the limit masked to nine bits (`esp32_rmt_threshold_use`). Every
+fetch counts, including an end marker (in `esp32_rmt_tx_step`), and a limit of 0 is reached by
+the first fetch. A write that changes the stored TX_LIM word while the channel
+transmits is reported at the write, under the same once-per-transmission report.
+Reserved high bits alone also report, with the same nine-bit value (the `RMT_TX_LIM_BASE` case of `esp32_rmt_write`).
+Neither report ends the transmission, and no threshold interrupt is raised.
+Enabling the threshold interrupt is quiet (the `RMT_INT_ENA` case of `esp32_rmt_write`).
+
+Gate and reset. A write while the clock is gated or the reset is held is reported
+and has no effect (the clock and reset check at the start of `esp32_rmt_write`). Gating the clock off during a transmission is
+reported with tag `1001` and value 0, and the transmission continues (`esp32_rmt_periph_in`, clock input).
+Asserting the peripheral reset during a transmission is reported with tag `1002`
+and value 1, and it ends the transmission (`esp32_rmt_periph_in`, reset input). The test
+`/trace/esp32/rmt/report-tag/write-reset-distinct` checks that the `1002` report
+and a guest write at offset `ffd` are told apart.
+
+Report offsets. A report with an offset below `0x1000` names a guest address of the
+block. Such a report includes applied or ignored writes, refused starts and region
+exhaustion, so it is not always a write that was not applied (the comment above `RMT_TAG_APB_FREQ`).
+Offsets `0x1000` and above are synthetic tags: `1000` for an APB frequency change
+during a transmission (`esp32_rmt_set_apb_freq`), `1001`, `1002` and `1003` as described above,
+and `1004` for a read, below.
+
+Reads. A read of a location the model holds no value for is reported with tag
+`1004`, and its value is the aligned word offset read. Those locations are the FIFO
+data ports at offsets `0x00` to `0x1f`, and every offset that falls to the read's
+default (the FIFO branch and the default of `esp32_rmt_read_word`). Such a read is reported at every width,
+once per delivered access, and it returns zero. Reads of modelled registers and of
+RAM are not reported (the RAM branch of `esp32_rmt_read_word`). RAM reads return the stored word; this does not claim that FIFO-mode
+reads are implemented. Reads of APB_MEM_ADDR return zero, because no write stores that
+field and reset clears it (`esp32_rmt_read_word`; `esp32_rmt_reset_hold`). STATUS reports only the transmit state and
+the read pointer (`esp32_rmt_read_status`). The tests
+`/trace/esp32/rmt/read-report/fifo-word` and
+`/trace/esp32/rmt/read-report/default-word` check the report and the zero; the
+`conf-quiet`, `status-quiet` and `ram-quiet` cases check that modelled reads are
+not reported.
+
+Writes to other offsets. A write to an offset with no register in the write switch,
+and a write to APB_MEM_ADDR, has no effect and gives no record (the APB_MEM_ADDR case of `esp32_rmt_write`,
+the default of its switch).
+
+Reset. A digital reset (mask 7) or a reset with mask f writes its `R` record, then
+cancels an active transmission before the RTC and peripheral resets. The cancellation
+makes no report (`esp32_soc_reset`). A CPU-only reset leaves
+transmissions running. The test `/trace/esp32/rmt/cpu-reset-keeps-tx` checks
+this, and `/trace/esp32/rmt/digital-reset-mid-tx` checks the digital case.
+
+Narrow accesses. A delivered write narrower than a word is reported with its own
+address and value, and it has no effect in any state (the narrow check at the start of `esp32_rmt_write`). An outer
+transfer may split into several accesses, and each is handled this way. A narrow read
+returns the addressed bytes of the aligned word read (`esp32_rmt_read`). The tests are
+`/trace/esp32/rmt/narrow-read/*` and `/trace/esp32/rmt/narrow/*`.
+
+Output. The model's pulses reach a pad only through the GPIO matrix, as for every
+peripheral signal (patch 0006). The output enable of channels 5 and 6 is an
+assumption (`models.json`, rule `output-enable-channels-5-6`).
+
+What is assumed: REF_TICK is 1 MHz (`REF_TICK_HZ`). The divider, clock
+source and region size are latched at the start write, and the divider's phase starts
+there (the comment above `esp32_rmt_start`). TX_START reads back 0 after a start (`esp32_rmt_write_conf1`). A start while a
+transmission is active is ignored and reported, and the transmission continues
+(the start step of `esp32_rmt_write_conf1`). Reading past a region without an end marker stops the transmission,
+with no end interrupt (the region check in `esp32_rmt_tx_step`). MEM_RD_RST cancels a transmission and drives the
+idle level (the MEM_RD_RST step of `esp32_rmt_write_conf1`). Carrier modulation is not modelled: a start with the carrier
+enabled is refused, and that includes the carrier's reset value 1 (the carrier check in `esp32_rmt_start`). The
+consequence of each assumption is stated in `models.json`.
+
+Reported and not refused: a change of divider, clock source, carrier enable, MEM_SIZE
+or APB frequency during a transmission (the transmission keeps the settings it
+started with, and the run fails on the report) (`esp32_rmt_write_conf0`, `esp32_rmt_write_conf1`, `esp32_rmt_set_apb_freq`),
+and writes to the FIFO data path, or to RAM while the FIFO mask is clear
+(`esp32_rmt_write_ram`, and the FIFO path of `esp32_rmt_write`). Refused and reported: receive mode, continuous transmission,
+memory power-down, carrier modulation, and a MEM_SIZE of 0 or above 8 (the refusal checks of `esp32_rmt_start`).
+A refused start leaves the pad unchanged, and the run fails. Reads are reported only
+as described under Reads above.
+
+No configuration is needed. The model runs whenever the firmware starts a
+transmission.
+
+## Patch 0009: clock configuration report
+
+This patch does not model the clocks. It reports clock register writes that the RMT
+timing and the APB clock depend on, when the value is one the model does not carry,
+so that a run that uses such a value fails. It also fixes which scoped reset requests
+the SoC accepts, and the causes it records.
+
+- APB_CTRL (`hw/misc/esp32_apb_ctrl.c`): every access to that device is logged under
+  `LOG_UNIMP`, and its reads return 0 (`esp32_apb_ctrl_read` and `esp32_apb_ctrl_write`). A `U syscon` record is written for
+  a write that touches a pre-divider byte of SYSCLK_CONF and leaves the merged count
+  nonzero (the pre-divider check in `esp32_apb_ctrl_write`); for a write that touches the TICK_NUM byte of
+  XTAL_TICK_CONF or PLL_TICK_CONF with a value other than 39 or 79 (the tick check in `esp32_apb_ctrl_write`); and
+  for any write that touches the TICK_NUM byte of CK8M_TICK_CONF or APLL_TICK_CONF
+  (the same check, for CK8M and APLL). The byte shadows start at zero, so they audit the bytes written since
+  reset, not the hardware's reset values (the byte merge in `esp32_apb_ctrl_write`; `esp32_apb_ctrl_reset_hold`). The RAM overlays at
+  offsets `0x78` and `0x7c` are not accesses to this device (patch 0009 message).
+- RTC_CNTL (`hw/misc/esp32_rtc_cntl.c`): a narrow write to CLK_CONF is reported at its
+  own offset and ignored (the narrow check at the start of `esp32_rtc_cntl_write`, CLK_CONF). Selecting the 8 MHz clock (value 2) or APLL
+  (value 3) as the CPU clock is reported at each write that selects one, at CLK_CONF
+  offset `0x70` (the CLK_CONF case of `esp32_rtc_cntl_write`). ANA_CLK_RTC_SEL value 3 is reserved: the write is
+  reported at offset `0x70`, and the select keeps its previous value (the same case).
+  Entering the PLL state with BBPLL_FORCE_PD set is reported at the write that causes
+  it, whether an OPTIONS0 or a CLK_CONF write (the OPTIONS0 and CLK_CONF cases of `esp32_rtc_cntl_write`; `esp32_rtc_pll_forced_down`).
+  The tests `/trace/esp32/clock/rtc-select-narrow`, `/trace/esp32/clock/ana-sel-reserved`
+  and `/trace/esp32/clock/bbpll-pd-after-pll` check these.
+- An RTC-domain reset clears BBPLL_FORCE_PD and returns the clock selects to their
+  power-on values; a digital reset keeps them (`esp32_rtc_clock_power_on`; `esp32_rtc_cntl_reset_hold`). The model keeps
+  the base emulator's 8 MHz fast clock, and nothing reads it (`esp32_rtc_update_clk`). The tests
+  `/trace/esp32/clock/bbpll-full-reset-clears` and
+  `/trace/esp32/clock/bbpll-digital-reset-keeps` check the reset behaviour.
+- DPORT (`hw/misc/esp32_dport.c`): a write of the reserved CPUPERIOD_SEL value 3 is
+  reported at offset `0x3c` and keeps the previous selection (the `A_DPORT_CPU_PER_CONF` case of `esp32_dport_write`). The test
+  `/trace/esp32/clock/cpuperiod-reserved` checks it.
+
+Reset requests. The RTC's OPTIONS0 write stores no reset cause. Its system, PRO CPU
+and APP CPU strobes pulse the system, PRO CPU and APP CPU requests in that order
+(the OPTIONS0 case of `esp32_rtc_cntl_write`, `hw/misc/esp32_rtc_cntl.c`). The SoC decides each request
+(`esp32_request_core_reset`, `esp32_request_cpu_reset`, and the handlers below them, in `hw/xtensa/esp32.c`). A pending peripheral reset wins: a later
+CPU request is not taken, and its cause is not recorded. CPU requests join one
+another, and each keeps its own cause. A peripheral (digital) request replaces the
+pending CPU requests, and records its cause for both CPUs. So a write that has the
+system strobe and a CPU strobe records the software system cause, 3, for both CPUs.
+A write with no strobe queues nothing. Written alone, the PRO strobe gives mask 1 with
+causes 12 and 1; the APP strobe gives mask 2 with causes 1 and 12; PRO and APP together
+give mask 3 with causes 12 and 12; and any write with the system strobe gives mask 7
+with causes 3 and 3, whether or not a CPU strobe is in the same write. A CPU that is
+not requested keeps its earlier cause, which is 1 after power-on. The digital reset
+line, `esp32_dig_reset`, records cause 3 for both CPUs without any RTC write
+(`esp32_dig_reset`). Host-requested resets without a scope are outside this rule. The tests
+`/trace/esp32/rmt/reset/causes/system-pro`, `/trace/esp32/rmt/reset/causes/system-app`,
+`/trace/esp32/rmt/reset/causes/system-both`, `/trace/esp32/rmt/reset/causes/pro-only`,
+`/trace/esp32/rmt/reset/causes/app-only`, `/trace/esp32/rmt/reset/causes/pro-app` and
+`/trace/esp32/rmt/reset/causes/system-only` check the records. The watchdog cases
+`/trace/esp32/rmt/reset/watchdog/system-system`,
+`/trace/esp32/rmt/reset/watchdog/system-cpu` and
+`/trace/esp32/rmt/reset/watchdog/cpu-system` check the watchdog requests, with the
+cause of the request that wins. `/trace/esp32/tap/options0-sw-reset-word` checks that
+a word write of the system strobe records `R 0 7 3 3`.
+
+## Patch 0010: trace-end-ns limit
+
+This patch raises the largest accepted `trace-end-ns` from 60 seconds to 900 seconds
+(`ESP32_TRACE_END_NS_MAX`). The range check is in `esp32_machine_set_trace_end_ns`,
+and the property description is in `esp32_machine_class_init`. The range check, the start-up error and the property description share
+the same maximum; the canonical decimal form is unchanged. The maximum is checked at
+start-up. The test
+`/esp32/trace-end/limit-accepted` accepts 900 s, and the test
+`/esp32/trace-end/limit-refused-with-figure` checks the refusal of the next value. Neither
+shows that a timer fires at that bound (patch 0010 message).
+
+## Patch 0011: brown-out interrupt and RTC register model
+
+This patch models the brown-out part of the RTC controller
+(`hw/misc/esp32_rtc_cntl.c`) and connects its interrupt line to the interrupt matrix
+(`hw/xtensa/esp32.c`). The registers are INT_ENA at `0x3c`, INT_RAW at `0x40`, INT_ST
+at `0x44` and INT_CLR at `0x48`, and BROWN_OUT is at `0xd4`. INT_ST is INT_RAW and
+INT_ENA ANDed together. A write to INT_CLR clears each raw bit that it sets to 1. The
+brown-out source is bit 7 of the interrupt registers. The RTC core interrupt goes to
+interrupt matrix source 46 (ETS_RTC_CORE_INTR_SOURCE). The line is raised when any raw
+bit and its enable bit are both set. The brown-out event sets the raw bit, so the line
+follows raw and enable. After the matrix's own reset the line is driven again, so a
+pending level reaches the matrix (`esp32_rtc_cntl_redrive_irq`, called from
+`esp32_soc_reset`).
+
+BROWN_OUT holds the detector's enable at bit 30, the detector's own reset enable at
+bit 26, the close-flash enable at bit 14 and the radio power-down enable at bit 15.
+The detect bit is bit 31: it is read-only, and a write keeps its value. The
+threshold and reset-wait fields are stored and have no effect. The reset value is
+`0x13ff0000`, the SDK's value, and an RTC-domain reset writes it back
+(`esp32_rtc_cntl_reset_hold`).
+
+Other interrupt sources are not modelled. Their enable bits are stored and read back,
+and a write that enables one of them is reported as an unmodelled record.
+
+A narrow store to one of these registers is reported as a guest write and has no
+effect. A narrow read returns the addressed bytes of the register's word.
+
+The brown-out event is the fault action `brownout` of patch 0012. With the detector
+disabled it changes nothing. With the detector's own reset enabled the event is not
+applied: the register is reported as unmodelled, and the event is refused. Otherwise
+it sets the detect bit and the brown-out raw bit. With the close-flash or radio
+power-down bit set, the register is reported as unmodelled and the interrupt path is
+still taken. The flash and the radio are not modelled.
+
+What is assumed: the detect bit is cleared only by an RTC-domain reset. The
+threshold and reset-wait fields have no effect. The flash and the radio are not
+modelled. The consequence of each assumption is stated in `models.json`, entry
+`trace-brownout`.
+
+The tests of this behaviour are in `tests/qtest/esp32-faults-test.c`, under `/xtensa/trace/esp32/faults/`: `brownout-detector-off`, `brownout-raises-and-clears`, `rtc-other-source-unmodelled`, `brownout-reset-value`, `brownout-sets-detect-bit`, `brownout-close-flash-reported`, `rtc-narrow-store-reported`, `rtc-level-redriven-after-digital-reset`, `brownout-reset-enabled-aborts`, `brownout-detect-survives-int-clear`, `brownout-detect-survives-rewrite`, `brownout-detect-survives-digital-reset`, `brownout-detect-cleared-by-system-reset` and `rtc-narrow-reads-return-bytes`. The detect bit is cleared by a whole-machine reset requested through the monitor (`system_reset`), which `brownout-detect-cleared-by-system-reset` asserts; a digital reset leaves it set, as `brownout-detect-survives-digital-reset` asserts.
+
+## Patch 0012: scheduled faults (`trace-faults`)
+
+The machine property `trace-faults` takes one entry: a trigger, a colon and an action, with no commas,
+spaces or quotes. An empty value is no schedule. A value that contains `;` stops the start, as do an entry
+that does not parse, a property given without `trace-end-ns`, and, outside the test accelerator, instruction
+counting that is not in its fixed-shift mode (`esp32_faults_arm`, `parse_entry`).
+
+Triggers. `t=<ns>` fires at an absolute virtual time from 1 ns, and never at or after the bound
+(`parse_entry`, `fault_fire`). `gpio<P>=H[#<k>]+<ns>` fires `<ns>` after the pad `P` (0 to 39) is driven high
+for the `k`-th time. `k` is 2 to 16, and the first occurrence has no suffix (`parse_trigger`).
+
+Actions. `reset=<kind>`, with kind `dig`, `mwdt0-sys`, `mwdt1-sys`, `mwdt0-cpu`, `mwdt1-cpu`, `rtcwdt-sys`,
+`rtcwdt-rtc` or `poweron` (`reset_names`). `stall=<cpu>`, with cpu `pro`, `app` or `both`. `poke=<target>=<value>`,
+with the targets of `parse_poke`: `gpio.out.<P>` and `gpio.enable.<P>` (value 0 or 1); `gpio.out_sel.<P>`
+(value 0 to 511); `rmt.idle_level.<C>` and `rmt.idle_enable.<C>` (value 0 or 1); and `rmt.end_marker.<C>`
+(value 0 only); with `<C>` from 0 to 7. A GPIO target needs a pad that has an output register. `brownout` is
+the brown-out action of Patch 0011.
+
+Firing. An entry fires in its own timer callback, `fault_timer`, which calls `fault_fire`. The begin record
+`F <t> <index> begin` and the end record `F <t> <index> end` bracket the action, and both carry the time the
+callback runs. The device never inserts a future deadline from inside another model's callback; the header
+comment of `esp32_fault.c` gives the reason. So a pad trigger's first callback comes from the rise itself, at
+the rise's own time, and only then is the real deadline, the rise plus the offset, inserted. A deadline that is
+not ahead when the callback is serviced, a zero offset among them, fires at once (`fault_timer`).
+
+Lateness. The header names two sources, and they are not the same. Under icount with a CPU running, the
+instruction budget rounds a timer to the first instruction boundary at or after its due time: 0 to 7 ns at the
+fixed shift of 3. With every CPU idle and `sleep=off` the clock reaches the next eligible deadline exactly; with
+`sleep=on` the host paces the clock and there is no bound. The device claims nothing about when a callback is
+dispatched.
+
+Pad triggers. The GPIO model reports a pad's rise to `fault_pad_high` after its pass has written its records,
+each with the time the pass read once before it (`esp32_gpio_resolve_all`). The GPIO block's reset pass
+(`esp32_gpio_reset_hold`) reports no rise. A rise from a GPIO, IO_MUX or RTC IO register write, an
+output-select poke, or a change of a matrix input counts. The header says that a peripheral reset which drives a
+routed pad high also counts; no test asserts that. The `k`-th rise arms the timer at the rise's time, later rises
+do not arm it again, and counting stops at the occurrence. A deadline at or after the bound is not armed
+(`fault_pad_high`). Test `rise-after-select-no-refire` asserts that three rises of pad 5 under `gpio5=H+1`
+produce one pair, beginning at 1001.
+
+Resets. A reset is applied in the entry's callback (`esp32_soc_reset_kind`, `esp32_soc_reset_with`), so its
+`R` record lies between the pair's begin and end lines. Test `reset-pad-inside-pair` asserts that a digital
+reset's pad record also lies inside the pair. Each kind has an entry in `esp32_reset_specs`: a mask, the causes
+of the CPUs it resets, and a shutdown cause. A cause of -1 keeps the stored value.
+
+- `dig`: mask 7 (both CPUs and the peripherals), causes 3 and 3: `R <t> 7 3 3`.
+- `mwdt0-sys`: mask 7, causes 7 and 7: `R <t> 7 7 7`. `mwdt1-sys`: mask 7, causes 8 and 8: `R <t> 7 8 8`.
+  `rtcwdt-sys`: mask 7, causes 9 and 9: `R <t> 7 9 9`.
+- `mwdt0-cpu`: mask 1 (the PRO CPU), cause 11 for it, and the APP CPU keeps its stored cause: `R <t> 1 11 1`
+  after power-on. `mwdt1-cpu`: mask 2 (the APP CPU), cause 11 for it: `R <t> 2 1 11`.
+- `rtcwdt-rtc`: mask f (the RTC domain included), causes 16 and 16: `R <t> f 16 16`.
+- `poweron`: mask f, causes 1 and 1 on both CPUs: `R <t> f 1 1`.
+
+Test `reset-kinds` asserts the record of each kind except `poweron`, inside a pair, with one reset. Test
+`reset-poweron-whole-chip` asserts the `poweron` record and that the brown-out register reads its reset value
+(`0x13ff0000`) afterwards. A digital reset that comes from the `dig-reset` input, outside any entry, writes
+`R 0 7 3 3`; test `dig-input-records-sw-reset-cause` asserts that. Test `watchdog-request-after-entry-taken`
+asserts that a watchdog system reset expiring after a scheduled `mwdt0-cpu` entry writes its own `R <t> 7 7 7`
+record after the pair's end line. The causes are the reset reasons of table 7.1-1 (`reset-kind-causes`).
+
+Stalls. `stall=<cpu>` sets the device's fault stall level for the named CPUs (`fault_stall_cpus`), which holds
+the CPU's run stall. A reset whose scope includes a CPU lowers that CPU's line (`esp32_soc_reset`). Test
+`stall-survives-other-cpu-reset` asserts that a reset of the PRO CPU alone, by its watchdog, leaves the APP
+stall in place. Test `stall-both-dig-reset-releases-pro` asserts that a digital reset releases the PRO stall;
+it reads the PRO line only.
+
+Pokes. A GPIO output or enable poke is a W1TS or W1TC register write through the GPIO register path
+(`fault_poke`), the path a guest write takes, so the tap records it the same way; test `poke-gpio-out` asserts
+`W 1000 5 out`. A `gpio.out_sel` poke goes through `esp32_gpio_poke_out_sel`: it sets the selector field and
+keeps the known state of the other fields (tests `poke-out-sel-keeps-other-fields` and
+`poke-out-sel-keeps-unknown-neighbours`). An RMT idle level or idle enable poke goes through the channel's CONF1
+path (`esp32_rmt_poke_conf1`), which clears the strobe bits in the value it writes, so the RMT's own reports
+apply. An end-marker poke (`esp32_rmt_poke_end_marker`) finds the first zero-period entry from the transmitter's
+read position, sets its period to 1 and keeps its level, with a RAM write. That write reports
+`U rmt <offset> <word>` in the tap. Test `poke-rmt-end-marker-continues` asserts `U 5000 rmt 804 80060001`
+inside the pair, and that the transmit-end interrupt is raised at 14000 and not before.
+
+A poke is refused, and its entry fails, when the RMT clock is gated or its reset is held (`esp32_rmt_poke_refusal`,
+for every RMT poke; tests `poke-rmt-gated-refused` and `poke-rmt-reset-held-refused`). An end-marker poke is also
+refused when the channel is not transmitting, and when no end marker lies ahead of the read position (test
+`rmt-end-marker-no-marker-ahead-refused`).
+
+Brown-out. `brownout` calls `esp32_rtc_cntl_brownout` (Patch 0011). With the detector disabled nothing is set.
+With the detector's own reset enabled the event is refused and the entry fails: test
+`brownout-reset-enabled-aborts` asserts a begin record, no end record, the `U <t> rtc_cntl d4` record, and the
+refusal text. With the close-flash or radio bit set, the tap records `U <t> rtc_cntl d4` and the interrupt path
+is still taken (test `brownout-close-flash-reported`).
+
+Failure. An entry fails, and writes no `F end` record, in these cases:
+
+- a reset is already requested. This is checked before the begin record, with the reason
+  `a reset is already requested` (test `reset-refused-when-watchdog-requested` asserts that text);
+- the tap failed on the begin record;
+- the detector's own reset is enabled, for a brown-out entry;
+- a poke is refused;
+- the clock moved between the begin record and the end of the action, with the reason
+  `the clock moved while the fault was applied`.
+
+The reason goes to the tap's failure function, `esp32_trace_fail`, which has three outcomes
+(`include/hw/misc/esp32_trace.h`). REPORTED: the tap printed the reason and requested exit status 1. EARLIER:
+the tap had already failed. UNREPORTED: the tap cannot report, because it is not attached, is sealed, is at or
+after the bound, or has no initial block yet. The device prints its own line, `trace-faults entry <n>: <reason>`,
+only for UNREPORTED. Every case requests exit status 1. `fault_fail` makes the first failure end the device's
+callbacks: `fault_timer` and `fault_pad_high` check its flag. Test `poke-rmt-gated-refused` asserts that the tap
+prints `esp32 pin tap: the pulse generator's clock is gated` and that the device prints no line of its own;
+test `bound-without-tap-after-refused-poke` asserts that without a tap the device prints `trace-faults entry 0:`
+with the same reason.
+
+Bound. The bound's callback, `esp32_trace_end_timer_cb`, seals the tap first, then checks the device's failure flag.
+After a device failure it prints no bound line and requests status 1, with or without a tap. When only the tap has failed,
+it prints no bound line, and the status 1 the tap requested stands. Otherwise it prints `trace-end-ns reached`
+with the bound and requests status 0. Test `failed-entry-then-bound-no-certificate` asserts status 1 and no bound
+line with no tap; test `failure-and-bound-one-drain` asserts no bound line after a refused poke with a tap.
+
+Clock. Three measures keep one time on an entry's records.
+
+1. Before a synchronous reset, `esp32_soc_reset_with` clears `halted` on the CPUs in the reset's scope, so an
+   idle warp cannot start inside the reset. It does not clear the run stall and does not restart a CPU outside
+   the scope.
+2. `esp32_reset_check_clock` runs after the GPIO model's reset, in a reset that includes the peripherals. If the
+   clock has moved since the reset's record, it calls the tap's failure function with
+   `the clock moved between a reset's record and its pads`. A move after the pads is not checked.
+3. `fault_fire` reads the clock before the begin record and again after the action, and fails the entry if the
+   two differ.
+
+The comments in the code say that under the test accelerator an idle step does not move the clock, so the failing
+branches of measures 2 and 3 are reached only by fixture runs. No test in the file asserts either branch.
+
+Limits. `poweron` stands for a reset through the enable pin. The time the pin is held low is not modelled. The
+watchdog kinds select a scope and a cause; no countdown runs. A stalled CPU executes nothing until a reset of that
+CPU lowers its line. A completed run is an observation of the model and the fixture, not a safety result; the
+rules of `trace-faults` in `models.json` say what each assumption is.
+
+Tests. The names below are registered in `tests/qtest/esp32-faults-test.c`, under `/xtensa/trace/esp32/faults/`. They are the
+registered names of this patch; the brown-out and RTC names are listed under Patch 0011.
+
+`refusals`, `refused-comma`, `icount-required`, `dig-input-records-sw-reset-cause`, `reset-kinds`, `reset-pad-inside-pair`, `pad-trigger-first`, `pad-trigger-occurrence`, `pad-trigger-never`, `poke-gpio-out`, `poke-gpio-enable`, `poke-gpio-out-sel`, `poke-gpio26-only`, `rise-after-select-no-refire`, `pad-deadline-at-bound-not-armed`, `schedule-limit-accepted`, `property-after-start-refused`, `poke-rmt-idle-level`, `poke-rmt-idle-enable`, `poke-rmt-end-marker-aborts-idle`, `poke-rmt-end-marker-continues`, `stall-lines-app-only`, `stall-lines-pro-only`, `stall-survives-other-cpu-reset`, `stall-released-by-own-cpu-reset`, `stall-both-dig-reset-releases-pro`, `stall-both-pro-reset-releases-pro-only`, `pad-rise-at-zero-does-not-fire`, `poke-out-sel-keeps-other-fields`, `poke-out-sel-input-only-refused`, `failure-and-bound-one-drain`, `rmt-idle-poke-keeps-cursor`, `failed-entry-then-bound-no-certificate`, `reset-dig-keeps-rtc-clears-gpio`, `rmt-idle-poke-sets-no-strobe`, `poke-rmt-end-marker-upper-half`, `rmt-end-marker-no-marker-ahead-refused`, `poke-rmt-gated-refused`, `poke-rmt-reset-held-refused`, `entry-due-at-bound-does-not-fire`, `rmt-end-marker-after-wrap`, `reset-poweron-whole-chip`, `nothing-fires-after-tap-failed`, `refused-second-entry`, `reset-refused-when-watchdog-requested`, `watchdog-request-after-entry-taken`, `bound-without-tap-after-refused-poke`, `bound-with-tap-refusal-at-edge`, `icount-auto-refused` and `poke-out-sel-keeps-unknown-neighbours`
+
+## Model rules
+
+`tools/esp32/qemu/models.json` lists each model with its rules, and each rule
+has an identifier, a basis, a reference and a text. An evidence record carries each
+model's name and version, and each rule's identifier and basis. The reference and
+text are read from the file.
+
+In this series the basis is one of two values. `documented` means the vendor manual, or an
+ESP-IDF file at tag v4.4.7, states the rule. `assumed` means the project chose it;
+its text says what follows if the choice is wrong. The schema's third value,
+`observed-on-silicon`, is used by no rule, because nothing in this project has
+been measured on silicon. Rules about the
+emulator's own timing, such as the virtual-time bound, are `assumed`, because their
+basis is the emulator and not the chip.
+
+## Licensing and source
+
+QEMU is distributed under GPL-2.0 (and contains components under other
+licences); its source archive contains the authoritative licence notices and
+the image contains QEMU's `COPYING` texts under
+`/usr/local/share/licenses/qemu`. Patches in this directory are
+GPL-2.0-or-later, not covered by this repository's MIT
+licence. Debian runtime libraries have their own licences; their source and
+licence information is available from the pinned Debian snapshot.
+
+This image is built locally and is not cleared for redistribution. The
+redistribution terms of the ESP32 ROM files are not established. A publisher
+would need to provide the corresponding source bundle, including these build
+files and the fetched archives, and the Debian source packages for bundled
+libraries; they would also need established ROM redistribution terms or a
+user-supplied ROM path. Installed package versions are recorded in
+`/usr/local/share/qemu-packages.txt`.

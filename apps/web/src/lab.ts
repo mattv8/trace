@@ -1,3 +1,5 @@
+import type { EvidenceMethod } from './labFirmware'
+
 export type LabSettings = Record<string, string | number>
 
 export type LabProfile = 'garage' | 'passive' | 'led' | 'general' | 'unsupported'
@@ -61,6 +63,13 @@ export type LabEvent = {
   message: string
 }
 
+// The input a run used, as lab._analyze sends it. An accepted pin trace names its method. A refused
+// trace carries its digest (or null) and no method, in a run whose status is unavailable.
+export type LabStimulus =
+  | { kind: 'capture'; method: 'calculation'; sha256: string }
+  | { kind: 'pin-trace'; method: EvidenceMethod; sha256: string; steered: boolean }
+  | { kind: 'pin-trace'; sha256: string | null }
+
 export type LabReport = {
   revision: string
   settings: LabSettings
@@ -74,6 +83,7 @@ export type LabReport = {
   checks: LabCheck[]
   limitations: string[]
   events: LabEvent[]
+  stimulus?: LabStimulus
   diagnostics?: LabDiagnostic[]
   coverage?: LabCoverage
 }

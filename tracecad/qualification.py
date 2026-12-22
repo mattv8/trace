@@ -6,7 +6,7 @@ import json
 import math
 import shutil
 
-from . import lab
+from . import cosim, evidence, lab
 
 _SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
 # Garage qualification also covers the stated accessory input range and the ESP32's required supply current.
@@ -73,6 +73,55 @@ def _run(design: dict, settings: dict, passive: bool) -> tuple[dict, dict | None
                 "limitations": [], "blockers": [f"Simulation error: {type(error).__name__}: {error!s}"[:500]]}, None
 
 
+def _qualify_stimulus(run: dict, result: dict | None, capture_sha256: str) -> None:
+    stimulus = result.get("stimulus") if isinstance(result, dict) else None
+    run["stimulus"] = {"status": "rejected"}
+    if type(stimulus) is not dict:
+        run["blockers"].append("Stimulus is missing or malformed.")
+        return
+    required = {"kind", "method", "sha256"}
+    keys, fields, invalid_names = [], {}, False
+    diagnostic = {"status": "rejected"}
+    for key, value in itertools.islice(stimulus.items(), 20):
+        if type(key) is not str:
+            keys.append("<non-string>")
+            invalid_names = True
+            continue
+        key = key[:80]
+        keys.append(key)
+        if key in required and type(value) is str and len(value) <= 80:
+            fields[key] = value
+            diagnostic[key] = value
+    diagnostic["keys"] = sorted(key[:80] for key in keys)
+    run["stimulus"] = diagnostic
+    if invalid_names:
+        run["blockers"].append("Stimulus has non-string field names.")
+        return
+    extra = sorted(key[:80] for key in keys if key not in required)
+    if extra or len(stimulus) > 20:
+        suffix = " (additional keys omitted)" if len(stimulus) > 20 else ""
+        run["blockers"].append(f"Stimulus has unexpected keys: {', '.join(extra)}{suffix}."[:500])
+        return
+    missing = sorted(required - set(keys))
+    if missing:
+        run["blockers"].append(f"Stimulus is missing required keys: {', '.join(missing)}.")
+        return
+    invalid = sorted(required - set(fields))
+    if invalid:
+        run["blockers"].append(f"Stimulus is not the pinned calculation. Invalid fields: {', '.join(invalid)}.")
+        return
+    gate = evidence.evaluate_stimulus(
+        "export-stimulus",
+        [{"method": fields["method"], "sha256": fields["sha256"], "interventions": []}],
+        capture_sha256=capture_sha256,
+    )
+    if fields["kind"] != "capture" or not gate.passed:
+        details = " ".join(gate.blockers)
+        run["blockers"].append(f"Stimulus is not the pinned calculation. {details}".strip()[:500])
+        return
+    run["stimulus"] = fields
+
+
 def _check_passive(runs: list[dict], results: list[dict | None], settings: dict) -> None:
     finals = []
     for run, result in zip(runs, results, strict=True):
@@ -131,6 +180,7 @@ def simulate(design: dict, revision: str) -> dict:
         if not shutil.which("ngspice"):
             report["blockers"].append("ngspice is unavailable.")
         if profile == "garage":
+            capture_sha256 = cosim.capture_identity()["sha256"]
             requests = [{"scenario": scenario} for scenario in _SCENARIOS]
             requests += [{"scenario": "door", "fault": fault} for fault in ("open_led", "open_fuse")]
             requests += [{"scenario": "door", "voltage": voltage} for voltage in _INPUT_RANGE_V]
@@ -154,6 +204,12 @@ def simulate(design: dict, revision: str) -> dict:
             # The validated settings record identifies each run, including default fault.
             if result and isinstance(result.get("settings"), dict):
                 run["settings"] = result["settings"]
+            if profile == "garage":
+                try:
+                    _qualify_stimulus(run, result, capture_sha256)
+                except Exception:  # noqa: BLE001 - every stimulus failure blocks this run
+                    run["stimulus"] = {"status": "rejected"}
+                    run["blockers"].append("Stimulus examination failed.")
             report["runs"].append(run)
             results.append(result)
         if profile == "passive":
@@ -163,5 +219,9 @@ def simulate(design: dict, revision: str) -> dict:
             report["blockers"].extend(f"Run {index}: {reason}" for reason in run["blockers"])
         report["passed"] = not report["blockers"]
     except Exception as error:  # noqa: BLE001 - qualification must fail closed
-        report["blockers"].append(f"Qualification error: {type(error).__name__}: {error!s}"[:500])
+        try:
+            detail = f"Qualification error: {type(error).__name__}: {error!s}"[:500]
+        except Exception:  # noqa: BLE001 - even exception formatting can fail
+            detail = "Qualification error."
+        report["blockers"].append(detail)
     return report

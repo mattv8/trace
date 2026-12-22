@@ -1,0 +1,2346 @@
+From 57f802919d925ce1c012b5b6925d4562be9d9231 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Tue, 22 Dec 2026 03:53:26 -0700
+Subject: [PATCH] hw/gpio: model classic ESP32 IO_MUX and RTC IO pads
+
+Models the classic ESP32 IO_MUX pad registers and the RTC IO pad registers
+(including RTC_IO_DIG_PAD_HOLD) as two MMIO regions of the classic GPIO device.
+Each pad's state is reported as "<drive> <pull> <source>". Resets: an RTC reset
+resets RTC IO and IO_MUX, a digital reset resets IO_MUX only, and a CPU reset
+resets neither (manual 7.1.1).
+
+Route: a pad's own MUX_SEL routes it to the RTC block (documented). The DAC
+power bits XPD_DAC and DAC_XPD_FORCE are an assumed route: such a pad reports
+drive x with the agreement pull. ADC1_MUX_SEL and ADC2_MUX_SEL route GPIO34 and
+GPIO35 only (ESP-IDF v4.4.7 rtc_io_periph.c); both are input-only.
+
+Pull (basis: assumed). Candidate A is IO_MUX FUN_WPU/FUN_WPD for a digital pad
+and the RTC RUE/RDE bits for an RTC-routed pad; candidate B is the RTC RUE/RDE
+bits whatever the route. A pull is reported only where the candidates agree;
+both bits set in a candidate, or an unknown bit, gives x. Sources: the ESP32
+Technical Reference Manual, Register 6.53 (RTCIO_TOUCH_PADn_REG), field
+RTCIO_TOUCH_PADn_MUX_SEL; ESP-IDF v4.4.7 soc_caps.h line 126, driver/gpio.c
+gpio_pullup_en and gpio_config, and rtc_io_periph.c. A reported pull is one both
+readings give; x means they differ or a bit is unknown, not that the pad floats.
+
+Unknown reset bits: a plain write to an RTC IO register makes a bit known only
+when it writes 1, so a read-modify-write that echoes an unknown bit's read value
+as 0 leaves it unknown (derived from the read-back value). An RTC reset makes
+the bits of its registers unknown again. The GPIO matrix registers keep the
+write-makes-known rule of the earlier patches.
+
+Hold: a pad whose visible hold bit is set reports drive x with source hold, and
+pull x. The model does not latch the level the pad held: the unknown is
+reported whatever is configured afterwards. The digital bits come from
+GPIO_HOLD_MASK (ESP-IDF v4.4.7 gpio_periph.c), the RTC
+bits from the PAD hold fields (the same masks appear in rtc_io_periph.c).
+Hold forced from RTC_CNTL is in another device and is not visible here.
+
+IO_MUX reset: MCU_SEL 0 and FUN_DRV 2 (the register row); FUN_WPU, FUN_WPD and
+FUN_DRV read 0 on GPIO34 to 39 (manual). Function 2 is the GPIO function, on
+every output pad, and the model treats no other function as GPIO: function 0
+reports x with source iomux0 on every pad. Function 0 may be the same
+connection on the pads Table 6.10-1 names GPIOn; the model does not assume it.
+
+Stored and ignored: SLP_SEL and the sleep fields (light sleep is not modelled).
+---
+ hw/gpio/esp32_gpio.c                | 752 ++++++++++++++++++++--
+ hw/xtensa/esp32.c                   |   5 +
+ include/hw/gpio/esp32_gpio.h        |  27 +-
+ tests/qtest/trace-esp32-gpio-test.c | 937 +++++++++++++++++++++++++---
+ 4 files changed, 1584 insertions(+), 137 deletions(-)
+
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 8967d44..510a4ba 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -23,7 +23,6 @@
+ 
+ #define ESP32_GPIO_MATRIX_LEVEL_IN "matrix-level"
+ #define ESP32_GPIO_MATRIX_OE_IN "matrix-oe"
+-#define ESP32_GPIO_STATE_LEN 16
+ /* Pads that can drive: 0-19, 21-23, 25-27, 32-33 (TRM 6.3.1) */
+ #define ESP32_GPIO_OUTPUT_PADS \
+     (0x3ULL << 32 | 0x0e000000ULL | 0x00e00000ULL | 0x000fffffULL)
+@@ -279,12 +278,12 @@ static const char *esp32_gpio_no_output_state(unsigned pad)
+ {
+     /* GPIO 20 exists only on ESP32-PICO-V3; the package is not settled */
+     if (pad == 20) {
+-        return "X pkg";
++        return "X X pkg";
+     }
+     if (pad >= 34) {
+-        return "Z inonly";
++        return "Z N input-only";
+     }
+-    return "Z none";
++    return "Z N none";
+ }
+ 
+ static ResolvedLevel esp32_gpio_matrix_level(Esp32MatrixLevel level)
+@@ -332,36 +331,21 @@ static ResolvedLevel esp32_gpio_bank_level(Esp32GpioState *s, unsigned pad,
+     return ((value >> bit) & 1) ? LEVEL_HIGH : LEVEL_LOW;
+ }
+ 
+-/*
+- * Resolves one pad's output from its GPIO_FUNCn_OUT_SEL_CFG, GPIO_PINn_REG,
+- * GPIO_OUT, GPIO_ENABLE and the matrix inputs. This assumes the pad's IO_MUX
+- * function selects the GPIO matrix; IO_MUX is not modelled yet.
+- *
+- * A known-disabled driver of a named signal is Z even when its level is
+- * unknown. An unnamed signal or a selector above 255 is x whatever is enabled.
+- */
+-static void esp32_gpio_resolve_pad(Esp32GpioState *s, unsigned pad)
++/* Matrix output for a pad with a GPIO matrix function: drive and source */
++static char esp32_gpio_matrix_drive(Esp32GpioState *s, unsigned pad,
++                                    char *source, size_t len)
+ {
+-    char *state = s->pad_state[pad];
+     uint32_t cfg = s->func_out_sel[pad];
+-    uint32_t known;
++    uint32_t known = s->func_known[pad];
+     unsigned sel;
+     bool oen_sel;
+-    char source[12];
+     ResolvedLevel level = LEVEL_UNKNOWN;
+     ResolvedLevel enable = LEVEL_UNKNOWN;
+-    char drive;
+ 
+-    if (!esp32_gpio_pad_has_output(pad)) {
+-        snprintf(state, ESP32_GPIO_STATE_LEN, "%s",
+-                 esp32_gpio_no_output_state(pad));
+-        return;
+-    }
+-    known = s->func_known[pad];
+     if ((known & 0x1ff) != 0x1ff) {
+         /* The TRM gives x at reset for the output select: unknown bits */
+-        snprintf(state, ESP32_GPIO_STATE_LEN, "X unset");
+-        return;
++        snprintf(source, len, "unset");
++        return 'X';
+     }
+ 
+     sel = FIELD_EX32(cfg, GPIO_FUNC0_OUT_SEL_CFG, OUT_SEL);
+@@ -375,12 +359,12 @@ static void esp32_gpio_resolve_pad(Esp32GpioState *s, unsigned pad)
+          * selector-specific text is followed for both OEN_SEL values; the
+          * general text is not applied to 256.
+          */
+-        snprintf(source, sizeof(source), "gpio");
++        snprintf(source, len, "gpio");
+         level = esp32_gpio_bank_level(s, pad, false);
+         enable = esp32_gpio_bank_level(s, pad, true);
+     } else if (sel < ESP32_GPIO_MATRIX_SIGNALS &&
+                esp32_gpio_signal_kind[sel] != ESP32_SIG_NOT_OUTPUT) {
+-        snprintf(source, sizeof(source), "sig%u", sel);
++        snprintf(source, len, "sig%u", sel);
+         level = esp32_gpio_matrix_level(s->matrix_level[sel]);
+         if (oen_sel) {
+             /* Register 6.32: OEN_SEL 1 forces the enable from GPIO_ENABLE */
+@@ -392,8 +376,8 @@ static void esp32_gpio_resolve_pad(Esp32GpioState *s, unsigned pad)
+         }
+     } else {
+         /* Not a named output, or a selector above 255: never driven */
+-        snprintf(state, ESP32_GPIO_STATE_LEN, "X sig%u", sel);
+-        return;
++        snprintf(source, len, "sig%u", sel);
++        return 'X';
+     }
+ 
+     /* An enable taken from a named signal depends on OEN_SEL; 256 does not */
+@@ -415,22 +399,388 @@ static void esp32_gpio_resolve_pad(Esp32GpioState *s, unsigned pad)
+ 
+     /* Inversion is applied above, before open drain acts on the level */
+     if (enable == LEVEL_LOW) {
+-        drive = 'Z';
+-    } else if (enable == LEVEL_UNKNOWN) {
++        return 'Z';
++    }
++    if (enable == LEVEL_UNKNOWN) {
++        return 'X';
++    }
++    if (level == LEVEL_LOW) {
++        return 'L';
++    }
++    if (level == LEVEL_UNKNOWN) {
++        return 'X';
++    }
++    if (!(s->pin_known[pad] & BIT(2))) {
++        /* A high level is open drain (Z) or push-pull (H): PAD_DRIVER is x */
++        return 'X';
++    }
++    if (FIELD_EX32(s->pin_reg[pad], GPIO_PIN0, PAD_DRIVER)) {
++        return 'Z';
++    }
++    return 'H';
++}
++
++/*
++ * RTC routing. A route bit that is 1 sends the pad to the RTC block. A
++ * documented route bit is the pad's own MUX_SEL (TOUCH_PADn_MUX_SEL, PDAC1/2
++ * and X32P/X32N MUX_SEL), which the TRM says selects the RTC block. An assumed
++ * route bit is a power bit that the TRM does not name as a route: the DAC's
++ * XPD_DAC and DAC_XPD_FORCE, the crystal's XPD_XTAL_32K (bit 19 of
++ * XTAL_32K_PAD), and each touch pad's XPD (bit 20) and START (bit 22). This is
++ * an assumption, the basis of the assumed routes; all of these bits are clear
++ * at reset (the SDK reset values; TOUCH_PAD8 and 9 have no reset row in the
++ * TRM). A pad whose route is only assumed is not reported from its RTC pull
++ * alone. ADC1_MUX_SEL and ADC2_MUX_SEL route GPIO34 and GPIO35 only (ESP-IDF
++ * v4.4.7 components/soc/esp32/rtc_io_periph.c), and both are input-only, so no
++ * output pad has an ADC route. Every route bit is known at reset and no write
++ * can make one unknown, so a route is never unknown.
++ */
++#define RTCIO_SENSOR_PADS 0
++#define RTCIO_ADC_PAD 1
++#define RTCIO_PAD_DAC1 2
++#define RTCIO_PAD_DAC2 3
++#define RTCIO_XTAL_32K_PAD 4
++#define RTCIO_TOUCH_PAD0 5
++#define RTCIO_RTC_GPIO0 15
++
++#define RTCIO_TOUCH_MUX BIT(19)
++/* Assumed route bits (not named as routes in the TRM): see the route comment */
++#define RTCIO_XTAL_XPD BIT(19)
++#define RTCIO_TOUCH_XPD BIT(20)
++#define RTCIO_TOUCH_START BIT(22)
++#define RTCIO_TOUCH_RUE BIT(27)
++#define RTCIO_TOUCH_RDE BIT(28)
++#define RTCIO_PDAC_MUX BIT(17)
++#define RTCIO_PDAC_XPD BIT(18)
++#define RTCIO_PDAC_FORCE BIT(10)
++#define RTCIO_PDAC_RUE BIT(27)
++#define RTCIO_PDAC_RDE BIT(28)
++#define RTCIO_X32P_MUX BIT(17)
++#define RTCIO_X32N_MUX BIT(18)
++#define RTCIO_X32P_RUE BIT(22)
++#define RTCIO_X32P_RDE BIT(23)
++#define RTCIO_X32N_RUE BIT(27)
++#define RTCIO_X32N_RDE BIT(28)
++
++#define ESP32_GPIO_MAX_ROUTE 4
++
++typedef enum RouteState {
++    ROUTE_DIGITAL,
++    ROUTE_RTC,
++    ROUTE_ASSUMED,
++} RouteState;
++
++typedef struct RouteCand {
++    unsigned reg;
++    uint32_t mask;
++    bool assumed;
++} RouteCand;
++
++/* The touch pad of each pad with a touch function (Table 6.11-1) */
++static int esp32_gpio_touch_of_pad(unsigned pad)
++{
++    switch (pad) {
++    case 4:
++        return 0;
++    case 0:
++        return 1;
++    case 2:
++        return 2;
++    case 15:
++        return 3;
++    case 13:
++        return 4;
++    case 12:
++        return 5;
++    case 14:
++        return 6;
++    case 27:
++        return 7;
++    default:
++        return -1;
++    }
++}
++
++static unsigned esp32_gpio_route_cands(unsigned pad, RouteCand *c)
++{
++    unsigned n = 0;
++    int touch = esp32_gpio_touch_of_pad(pad);
++
++    if (touch >= 0) {
++        c[n++] = (RouteCand){ RTCIO_TOUCH_PAD0 + touch, RTCIO_TOUCH_MUX,
++                              false };
++        c[n++] = (RouteCand){ RTCIO_TOUCH_PAD0 + touch, RTCIO_TOUCH_XPD,
++                              true };
++        c[n++] = (RouteCand){ RTCIO_TOUCH_PAD0 + touch, RTCIO_TOUCH_START,
++                              true };
++    }
++    if (pad == 25 || pad == 26) {
++        unsigned dac = pad == 25 ? RTCIO_PAD_DAC1 : RTCIO_PAD_DAC2;
++
++        c[n++] = (RouteCand){ dac, RTCIO_PDAC_MUX, false };
++        c[n++] = (RouteCand){ dac, RTCIO_PDAC_XPD, true };
++        c[n++] = (RouteCand){ dac, RTCIO_PDAC_FORCE, true };
++    }
++    if (pad == 32) {
++        c[n++] = (RouteCand){ RTCIO_XTAL_32K_PAD, RTCIO_X32P_MUX, false };
++        c[n++] = (RouteCand){ RTCIO_XTAL_32K_PAD, RTCIO_XTAL_XPD, true };
++        c[n++] = (RouteCand){ RTCIO_TOUCH_PAD0 + 9, RTCIO_TOUCH_XPD, true };
++        c[n++] = (RouteCand){ RTCIO_TOUCH_PAD0 + 9, RTCIO_TOUCH_START, true };
++    }
++    if (pad == 33) {
++        c[n++] = (RouteCand){ RTCIO_XTAL_32K_PAD, RTCIO_X32N_MUX, false };
++        c[n++] = (RouteCand){ RTCIO_XTAL_32K_PAD, RTCIO_XTAL_XPD, true };
++        c[n++] = (RouteCand){ RTCIO_TOUCH_PAD0 + 8, RTCIO_TOUCH_XPD, true };
++        c[n++] = (RouteCand){ RTCIO_TOUCH_PAD0 + 8, RTCIO_TOUCH_START, true };
++    }
++    assert(n <= ESP32_GPIO_MAX_ROUTE);
++    return n;
++}
++
++static RouteState esp32_gpio_route(Esp32GpioState *s, const RouteCand *c,
++                                   unsigned n)
++{
++    RouteState route = ROUTE_DIGITAL;
++
++    for (unsigned i = 0; i < n; i++) {
++        assert(s->rtc_io_known[c[i].reg] & c[i].mask);
++        if (!(s->rtc_io[c[i].reg] & c[i].mask)) {
++            continue;
++        }
++        if (!c[i].assumed) {
++            return ROUTE_RTC;
++        }
++        route = ROUTE_ASSUMED;
++    }
++    return route;
++}
++
++static char esp32_gpio_pull_of(bool up, bool down)
++{
++    if (up && down) {
++        return 'X';
++    }
++    if (up) {
++        return 'U';
++    }
++    if (down) {
++        return 'D';
++    }
++    return 'N';
++}
++
++/*
++ * The RTC pull circuit of a pad: the register that holds its RUE and RDE bits.
++ * Only the touch pads, PAD_DAC1 and PAD_DAC2, and the 32 kHz pads have one.
++ */
++typedef struct RtcPull {
++    unsigned reg;
++    uint32_t rue;
++    uint32_t rde;
++} RtcPull;
++
++static bool esp32_gpio_rtc_pull_of(unsigned pad, RtcPull *p)
++{
++    int touch = esp32_gpio_touch_of_pad(pad);
++
++    if (touch >= 0) {
++        *p = (RtcPull){ RTCIO_TOUCH_PAD0 + touch, RTCIO_TOUCH_RUE,
++                        RTCIO_TOUCH_RDE };
++        return true;
++    }
++    switch (pad) {
++    case 25:
++        *p = (RtcPull){ RTCIO_PAD_DAC1, RTCIO_PDAC_RUE, RTCIO_PDAC_RDE };
++        return true;
++    case 26:
++        *p = (RtcPull){ RTCIO_PAD_DAC2, RTCIO_PDAC_RUE, RTCIO_PDAC_RDE };
++        return true;
++    case 32:
++        *p = (RtcPull){ RTCIO_XTAL_32K_PAD, RTCIO_X32P_RUE, RTCIO_X32P_RDE };
++        return true;
++    case 33:
++        *p = (RtcPull){ RTCIO_XTAL_32K_PAD, RTCIO_X32N_RUE, RTCIO_X32N_RDE };
++        return true;
++    default:
++        return false;
++    }
++}
++
++/* The RTC pull, or x when a bit is unknown */
++static char esp32_gpio_rtc_pull(Esp32GpioState *s, const RtcPull *p)
++{
++    uint32_t value = s->rtc_io[p->reg];
++    uint32_t known = s->rtc_io_known[p->reg];
++    uint32_t bits = p->rue | p->rde;
++
++    if ((known & bits) != bits) {
++        return 'X';
++    }
++    return esp32_gpio_pull_of(value & p->rue, value & p->rde);
++}
++
++/*
++ * The pull of a pad, from two candidates. A is IO_MUX's FUN_WPU and FUN_WPD
++ * when the pad is digital, and the RTC RUE and RDE bits when its own MUX_SEL
++ * routes it to RTC. B is the RTC RUE and RDE bits whatever the route. A pad
++ * with no RTC pull circuit uses IO_MUX alone. A pull is reported only where the
++ * candidates agree; a candidate with both bits set gives x.
++ *
++ * Basis: assumed. ESP32 Technical Reference Manual, chapter 6 (IO MUX and GPIO
++ * Matrix), Register 6.53 (RTCIO_TOUCH_PADn_REG), field
++ * RTCIO_TOUCH_PADn_MUX_SEL: RUE and RDE belong to the RTC block only when
++ * MUX_SEL is 1. ESP-IDF
++ * v4.4.7 says the opposite for digital routes: soc/esp32/include/soc/soc_caps.h
++ * line 126 (SOC_GPIO_SUPPORT_RTC_INDEPENDENT is not defined, so RTC pads set
++ * pulls through the RTC register); driver/gpio.c gpio_pullup_en (lines 74-80)
++ * and gpio_config (lines 336-363), which write the RTC bits for digital pads;
++ * and soc/esp32/rtc_io_periph.c, whose pull columns are PDAC1/2, X32P/X32N and
++ * the touch pads.
++ *
++ * A reported pull is one both readings give. An x means they differ or a bit is
++ * unknown; it does not mean the pad floats.
++ */
++static char esp32_gpio_pull(Esp32GpioState *s, unsigned pad, RouteState route)
++{
++    RtcPull p;
++    uint32_t io = s->io_mux_pad[pad];
++    char iomux = esp32_gpio_pull_of(io & BIT(ESP_IOMUX_FUN_PU_BIT),
++                                    io & BIT(ESP_IOMUX_FUN_PD_BIT));
++    char rtc;
++
++    if (!esp32_gpio_rtc_pull_of(pad, &p)) {
++        return iomux;
++    }
++    rtc = esp32_gpio_rtc_pull(s, &p);
++    if (route == ROUTE_RTC) {
++        return rtc;
++    }
++    return iomux == rtc && iomux != 'X' ? iomux : 'X';
++}
++
++/* RTC PAD hold bit of a pad with an RTC pull circuit (rtc_io_periph.c) */
++static bool esp32_gpio_rtc_hold_of(unsigned pad, unsigned *reg, uint32_t *bit)
++{
++    int touch = esp32_gpio_touch_of_pad(pad);
++
++    if (touch >= 0) {
++        *reg = RTCIO_TOUCH_PAD0 + touch;
++        *bit = BIT(31);
++        return true;
++    }
++    switch (pad) {
++    case 25:
++        *reg = RTCIO_PAD_DAC1;
++        *bit = BIT(29);
++        return true;
++    case 26:
++        *reg = RTCIO_PAD_DAC2;
++        *bit = BIT(29);
++        return true;
++    case 32:
++        *reg = RTCIO_XTAL_32K_PAD;
++        *bit = BIT(24);
++        return true;
++    case 33:
++        *reg = RTCIO_XTAL_32K_PAD;
++        *bit = BIT(29);
++        return true;
++    default:
++        return false;
++    }
++}
++
++/*
++ * DIG_PAD_HOLD bit of each digital pad: GPIO_HOLD_MASK, ESP-IDF v4.4.7
++ * components/soc/esp32/gpio_periph.c. Pads with no digital bit hold through
++ * their RTC PAD hold bit, if they have one.
++ */
++static const uint32_t esp32_gpio_dig_hold_mask[ESP_GPIO_MAX_PINS] = {
++    [1] = BIT(1), [3] = BIT(0), [5] = BIT(8), [6] = BIT(2), [7] = BIT(3),
++    [8] = BIT(4), [9] = BIT(5), [10] = BIT(6), [11] = BIT(7), [16] = BIT(9),
++    [17] = BIT(10), [18] = BIT(11), [19] = BIT(12), [21] = BIT(14),
++    [22] = BIT(15), [23] = BIT(16),
++};
++
++/*
++ * A pad with its hold bit set is reported with an unknown drive (X X hold),
++ * whether or not the hold is in effect. Whether it is in effect depends on the
++ * DIG_ISO override bits, which the model does not track: the SDK clears the
++ * unhold override at start-up, so in a running firmware a set hold bit normally
++ * holds the pad. The visible hold bits are DIG_PAD_HOLD and the RTC PAD hold
++ * bit; forced hold from RTC_CNTL is in another device and is not visible here,
++ * and the model does not latch the state the pad held.
++ */
++static bool esp32_gpio_hold(Esp32GpioState *s, unsigned pad)
++{
++    unsigned reg;
++    uint32_t bit;
++
++    if (s->dig_pad_hold & esp32_gpio_dig_hold_mask[pad]) {
++        return true;
++    }
++    if (!esp32_gpio_rtc_hold_of(pad, &reg, &bit)) {
++        return false;
++    }
++    assert(s->rtc_io_known[reg] & bit);
++    return (s->rtc_io[reg] & bit) != 0;
++}
++
++/*
++ * Function 2 is the GPIO function, on every output pad: the drivers select it.
++ * Function 0 may be the same connection on some pads (Table 6.10-1 names them
++ * GPIOn), but the model does not assume it: every other function, function 0
++ * included, reports x with source iomux<F>.
++ */
++static bool esp32_gpio_is_gpio_func(unsigned mcu_sel)
++{
++    return mcu_sel == ESP_IOMUX_FUNC_GPIO;
++}
++
++/*
++ * Resolves one pad's output: a visible hold, then its RTC routing, then its
++ * IO_MUX function, then the GPIO matrix. The pull is reported with the drive
++ * and the source.
++ */
++static void esp32_gpio_resolve_pad(Esp32GpioState *s, unsigned pad)
++{
++    char *state = s->pad_state[pad];
++    char source[12];
++    char drive;
++    char pull;
++    RouteCand cands[ESP32_GPIO_MAX_ROUTE];
++    unsigned n;
++    RouteState route;
++    unsigned mcu_sel;
++    bool hold;
++
++    if (!esp32_gpio_pad_has_output(pad)) {
++        snprintf(state, ESP32_GPIO_STATE_LEN, "%s",
++                 esp32_gpio_no_output_state(pad));
++        return;
++    }
++
++    n = esp32_gpio_route_cands(pad, cands);
++    route = esp32_gpio_route(s, cands, n);
++    /* A held pad reports an unknown drive and pull, not the level it held */
++    hold = esp32_gpio_hold(s, pad);
++    pull = hold ? 'X' : esp32_gpio_pull(s, pad, route);
++    mcu_sel = (s->io_mux_pad[pad] >> ESP_IOMUX_MCU_SEL_SHIFT) &
++              ESP_IOMUX_MCU_SEL_MASK;
++
++    if (hold) {
+         drive = 'X';
+-    } else if (level == LEVEL_LOW) {
+-        drive = 'L';
+-    } else if (level == LEVEL_UNKNOWN) {
++        snprintf(source, sizeof(source), "hold");
++    } else if (route != ROUTE_DIGITAL) {
+         drive = 'X';
+-    } else if (!(s->pin_known[pad] & BIT(2))) {
+-        /* A high level is open drain (Z) or push-pull (H): PAD_DRIVER is x */
++        snprintf(source, sizeof(source), "rtc");
++    } else if (!esp32_gpio_is_gpio_func(mcu_sel)) {
+         drive = 'X';
+-    } else if (FIELD_EX32(s->pin_reg[pad], GPIO_PIN0, PAD_DRIVER)) {
+-        drive = 'Z';
++        snprintf(source, sizeof(source), "iomux%u", mcu_sel);
+     } else {
+-        drive = 'H';
++        drive = esp32_gpio_matrix_drive(s, pad, source, sizeof(source));
+     }
+-    snprintf(state, ESP32_GPIO_STATE_LEN, "%c %s", drive, source);
++    snprintf(state, ESP32_GPIO_STATE_LEN, "%c %c %s", drive, pull, source);
+ }
+ 
+ /* Re-resolves every pad after a register write, reset or matrix input */
+@@ -480,6 +830,26 @@ typedef enum GpioRegOp {
+     REG_CLEAR,
+ } GpioRegOp;
+ 
++/*
++ * A write to an RTC IO register. A bit whose reset value is unknown becomes
++ * known only when written 1: a driver read-modify-write (SET_PERI_REG_MASK and
++ * friends) reads an unknown bit as 0 and echoes that 0, which says nothing
++ * about the bit. A written 0 on a known bit clears it, as usual. This is not
++ * applied to the GPIO matrix registers, whose zeros are configuration the
++ * driver writes.
++ */
++static void esp32_gpio_rtc_reg_write(uint32_t *reg, uint32_t *known,
++                                     uint32_t valid, uint64_t data,
++                                     unsigned shift, unsigned size)
++{
++    uint32_t lanes = (uint32_t)MAKE_64BIT_MASK(0, size * 8) << shift;
++    uint32_t addressed = lanes & valid;
++    uint32_t bits = (uint32_t)(data << shift) & addressed;
++
++    *reg = (*reg & ~addressed) | bits;
++    *known |= bits;
++}
++
+ static void esp32_gpio_reg_apply(uint32_t *reg, uint32_t *known, uint32_t valid,
+                                  GpioRegOp op, uint64_t data, unsigned shift,
+                                  unsigned size)
+@@ -512,7 +882,8 @@ static void esp32_gpio_reg_apply(uint32_t *reg, uint32_t *known, uint32_t valid,
+ 
+ /*
+  * Maps an access to the 32-bit register containing it and the byte lane shift.
+- * An access that crosses a word boundary is not modelled.
++ * An access that crosses a word boundary is not modelled: it changes nothing
++ * and establishes nothing.
+  */
+ static bool esp32_gpio_lane(hwaddr addr, unsigned size, hwaddr *word,
+                             unsigned *shift)
+@@ -612,10 +983,6 @@ static bool esp32_gpio_classic_read(Esp32GpioState *s, hwaddr addr,
+     }
+ }
+ 
+-/*
+- * A write addresses only its byte lanes. A write that crosses a register
+- * changes nothing and establishes nothing.
+- */
+ static bool esp32_gpio_classic_write(Esp32GpioState *s, hwaddr addr,
+                                      uint64_t value, unsigned size)
+ {
+@@ -771,6 +1138,286 @@ static const MemoryRegionOps iomux_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/* IO_MUX: the register offset of each pad (0 where the pad has none) */
++static const hwaddr esp32_gpio_iomux_offset[ESP_GPIO_MAX_PINS] = {
++    0x44, 0x88, 0x40, 0x84, 0x48, 0x6c, 0x60, 0x64, 0x68, 0x54,
++    0x58, 0x5c, 0x34, 0x38, 0x30, 0x3c, 0x4c, 0x50, 0x70, 0x74,
++    0x78, 0x7c, 0x80, 0x8c, 0, 0x24, 0x28, 0x2c, 0, 0, 0, 0,
++    0x1c, 0x20, 0x14, 0x18, 0x04, 0x08, 0x0c, 0x10,
++};
++
++/*
++ * IO_MUX reset pulls, Table 6.10-1 "Reset" column: 0 none, 1 IE, 2 IE and
++ * pull-down, 3 IE and pull-up. Pads 20 and 24 are not in the reset column.
++ */
++static const uint8_t esp32_gpio_iomux_reset_pull[ESP_GPIO_MAX_PINS] = {
++    3, 3, 2, 3, 2, 3, 3, 3, 3, 3, 3, 3, 2, 2, 3, 3, 1, 1, 1, 1,
++    0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++};
++
++static bool esp32_gpio_iomux_pad(hwaddr word, unsigned *pad)
++{
++    for (unsigned i = 0; i < ESP_GPIO_MAX_PINS; i++) {
++        if (esp32_gpio_iomux_offset[i] && esp32_gpio_iomux_offset[i] == word) {
++            *pad = i;
++            return true;
++        }
++    }
++    return false;
++}
++
++/*
++ * Reset: MCU_SEL is 0 and FUN_DRV is 2 (the register row); the pulls and input
++ * enable are as the TRM table gives. FUN_DRV is 0 on GPIO34 to 39 (TRM). Every
++ * IO_MUX bit reset is settled by the table and the register row, so nothing
++ * here is unknown.
++ */
++static void esp32_gpio_reset_io_mux(Esp32GpioState *s)
++{
++    s->io_mux_pin_ctrl = 0;
++    for (unsigned pad = 0; pad < ESP_GPIO_MAX_PINS; pad++) {
++        uint32_t value = pad < 34 ? 2u << ESP_IOMUX_FUN_DRV_SHIFT : 0;
++
++        if (!esp32_gpio_iomux_offset[pad]) {
++            continue;
++        }
++        switch (esp32_gpio_iomux_reset_pull[pad]) {
++        case 3:
++            value |= BIT(9) | BIT(ESP_IOMUX_FUN_PU_BIT);
++            break;
++        case 2:
++            value |= BIT(9) | BIT(ESP_IOMUX_FUN_PD_BIT);
++            break;
++        case 1:
++            value |= BIT(9);
++            break;
++        default:
++            break;
++        }
++        s->io_mux_pad[pad] = value;
++    }
++}
++
++static uint64_t esp32_gpio_iomux_read_classic(void *opaque, hwaddr addr,
++                                              unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    hwaddr word;
++    unsigned shift;
++    unsigned pad;
++
++    if (!esp32_gpio_lane(addr, size, &word, &shift)) {
++        return 0;
++    }
++    if (word == ESP32_IOMUX_PIN_CTRL) {
++        return s->io_mux_pin_ctrl >> shift;
++    }
++    if (esp32_gpio_iomux_pad(word, &pad)) {
++        return s->io_mux_pad[pad] >> shift;
++    }
++    return 0;
++}
++
++/* FUN_WPU, FUN_WPD and FUN_DRV of an IO_MUX pad read 0 on GPIO34 to GPIO39 */
++static uint32_t esp32_gpio_iomux_valid(unsigned pad)
++{
++    uint32_t pulls_and_drive = BIT(ESP_IOMUX_FUN_PU_BIT) |
++                               BIT(ESP_IOMUX_FUN_PD_BIT) |
++                               (3u << ESP_IOMUX_FUN_DRV_SHIFT);
++
++    return pad >= 34 ? 0x7fff & ~pulls_and_drive : 0x7fff;
++}
++
++static void esp32_gpio_iomux_write_classic(void *opaque, hwaddr addr,
++                                           uint64_t value, unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    hwaddr word;
++    unsigned shift;
++    unsigned pad;
++
++    if (!esp32_gpio_lane(addr, size, &word, &shift)) {
++        return;
++    }
++    if (word == ESP32_IOMUX_PIN_CTRL) {
++        esp32_gpio_reg_apply(&s->io_mux_pin_ctrl, NULL, 0xfff, REG_WRITE,
++                             value, shift, size);
++    } else if (esp32_gpio_iomux_pad(word, &pad)) {
++        esp32_gpio_reg_apply(&s->io_mux_pad[pad], NULL,
++                             esp32_gpio_iomux_valid(pad), REG_WRITE,
++                             value, shift, size);
++    }
++    esp32_gpio_resolve_all(s);
++}
++
++static const MemoryRegionOps iomux_classic_ops = {
++    .read = esp32_gpio_iomux_read_classic,
++    .write = esp32_gpio_iomux_write_classic,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++/*
++ * RTC IO pad registers, by index. The valid bits are the SDK field bits; the
++ * reset value and the reset-known bits are from the TRM reset rows, where they
++ * agree with the SDK defaults. A bit that is unknown at reset is stored as zero
++ * and stays unknown until written.
++ */
++static int esp32_gpio_rtcio_index(hwaddr word)
++{
++    switch (word) {
++    case 0x7c:
++        return RTCIO_SENSOR_PADS;
++    case 0x80:
++        return RTCIO_ADC_PAD;
++    case 0x84:
++        return RTCIO_PAD_DAC1;
++    case 0x88:
++        return RTCIO_PAD_DAC2;
++    case 0x8c:
++        return RTCIO_XTAL_32K_PAD;
++    default:
++        break;
++    }
++    if (word >= 0x94 && word <= 0xb8 && (word & 3) == 0) {
++        return RTCIO_TOUCH_PAD0 + (word - 0x94) / 4;
++    }
++    if (word >= 0x28 && word <= 0x6c && (word & 3) == 0) {
++        return RTCIO_RTC_GPIO0 + (word - 0x28) / 4;
++    }
++    return -1;
++}
++
++/*
++ * The sleep fields (SLP_SEL, SLP_IE) are stored with their registers and
++ * ignored: light sleep is not modelled.
++ */
++static void esp32_gpio_rtcio_info(unsigned idx, uint32_t *valid,
++                                  uint32_t *reset, uint32_t *known)
++{
++    *valid = 0;
++    *reset = 0;
++    *known = 0;
++    if (idx == RTCIO_SENSOR_PADS) {
++        *valid = 0xfffffff0;
++        *known = *valid;
++    } else if (idx == RTCIO_ADC_PAD) {
++        *valid = 0xfffc0000;
++        *known = *valid;
++    } else if (idx == RTCIO_PAD_DAC1 || idx == RTCIO_PAD_DAC2) {
++        *valid = 0xfffffc00;
++        *reset = 0x80000000;
++        *known = *valid;
++    } else if (idx == RTCIO_XTAL_32K_PAD) {
++        /*
++         * The TRM reset row and the SDK default (rtc_io_reg.h,
++         * RTC_IO_XTAL_32K_PAD_REG) agree: 0x84100010.
++         */
++        *valid = 0xfffffffe;
++        *reset = 0x84100010;
++        *known = *valid;
++    } else if (idx >= RTCIO_TOUCH_PAD0 && idx < RTCIO_TOUCH_PAD0 + 8) {
++        /* Touch pads 0 to 7: the TRM row agrees with the SDK except as noted */
++        unsigned touch = idx - RTCIO_TOUCH_PAD0;
++        uint32_t conflict = 0;
++
++        *valid = 0xfbfff000;
++        *reset = 0x52000000;
++        if (touch == 1 || touch == 3 || touch == 6) {
++            conflict = RTCIO_TOUCH_RUE | RTCIO_TOUCH_RDE;
++        } else if (touch == 7) {
++            conflict = RTCIO_TOUCH_RDE;
++        }
++        *reset &= ~conflict;
++        *known = *valid & ~conflict;
++    } else if (idx == RTCIO_TOUCH_PAD0 + 8 || idx == RTCIO_TOUCH_PAD0 + 9) {
++        /*
++         * Touch pads 8 and 9: no reset row in the TRM text. XPD and START reset
++         * to 0 in the SDK defaults (rtc_io_reg.h); that basis is assumed, and
++         * these two bits are the only ones known, for the assumed routes.
++         */
++        *valid = 0x03f80000;
++        *known = RTCIO_TOUCH_XPD | RTCIO_TOUCH_START;
++    } else if (idx >= RTCIO_RTC_GPIO0) {
++        /* RTC GPIO pin registers: PAD_DRIVER reset is x in the TRM */
++        *valid = 0x784;
++    }
++}
++
++#define ESP32_RTCIO_DIG_PAD_HOLD 0x74
++
++/*
++ * Clears the RTC IO registers and the DIG_PAD_HOLD bits. It does not resolve
++ * the pads: the GPIO device reset in the same SoC reset dispatch resolves them
++ * once, after the IO_MUX reset (esp32.c, esp32_soc_reset).
++ */
++void esp32_gpio_reset_rtc_io(Esp32GpioState *s)
++{
++    for (unsigned idx = 0; idx < ESP32_GPIO_RTCIO_COUNT; idx++) {
++        uint32_t valid;
++        uint32_t reset;
++        uint32_t known;
++
++        esp32_gpio_rtcio_info(idx, &valid, &reset, &known);
++        s->rtc_io[idx] = reset;
++        s->rtc_io_known[idx] = known;
++    }
++    s->dig_pad_hold = 0;
++}
++
++static uint64_t esp32_gpio_rtcio_read(void *opaque, hwaddr addr,
++                                      unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    hwaddr word;
++    unsigned shift;
++    int idx;
++
++    if (!esp32_gpio_lane(addr, size, &word, &shift)) {
++        return 0;
++    }
++    if (word == ESP32_RTCIO_DIG_PAD_HOLD) {
++        return s->dig_pad_hold >> shift;
++    }
++    idx = esp32_gpio_rtcio_index(word);
++    return idx < 0 ? 0 : s->rtc_io[idx] >> shift;
++}
++
++static void esp32_gpio_rtcio_write(void *opaque, hwaddr addr, uint64_t value,
++                                   unsigned int size)
++{
++    Esp32GpioState *s = ESP32_GPIO(opaque);
++    hwaddr word;
++    unsigned shift;
++    int idx;
++    uint32_t valid;
++    uint32_t reset;
++    uint32_t known;
++
++    if (!esp32_gpio_lane(addr, size, &word, &shift)) {
++        return;
++    }
++    if (word == ESP32_RTCIO_DIG_PAD_HOLD) {
++        esp32_gpio_reg_apply(&s->dig_pad_hold, NULL, UINT32_MAX, REG_WRITE,
++                             value, shift, size);
++        esp32_gpio_resolve_all(s);
++        return;
++    }
++    idx = esp32_gpio_rtcio_index(word);
++    if (idx < 0) {
++        return;
++    }
++    esp32_gpio_rtcio_info(idx, &valid, &reset, &known);
++    esp32_gpio_rtc_reg_write(&s->rtc_io[idx], &s->rtc_io_known[idx], valid,
++                             value, shift, size);
++    esp32_gpio_resolve_all(s);
++}
++
++static const MemoryRegionOps rtcio_ops = {
++    .read = esp32_gpio_rtcio_read,
++    .write = esp32_gpio_rtcio_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32GpioState *s = ESP32_GPIO(obj);
+@@ -795,8 +1442,10 @@ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+         memset(s->func_known, 0, sizeof(s->func_known));
+         /* The input select reset is x and no pad depends on it here: zero */
+         memset(s->func_in_sel, 0, sizeof(s->func_in_sel));
+-        /* Matrix inputs are external and keep their last values */
++        esp32_gpio_reset_io_mux(s);
++        /* Resolves the pads once, at the end of the reset */
+         esp32_gpio_resolve_all(s);
++        /* Matrix inputs are external and keep their last values */
+     }
+ }
+ 
+@@ -817,13 +1466,20 @@ static void esp32_gpio_init(Object *obj)
+                           TYPE_ESP32_GPIO, 0x1000);
+     sysbus_init_mmio(sbd, &s->iomem);
+ 
+-    memory_region_init_io(&s->iomux, obj, &iomux_ops, s,
+-                          TYPE_ESP32_GPIO ".iomux", 0x200);
++    memory_region_init_io(&s->iomux, obj,
++                          esp32_gpio_is_classic(s) ? &iomux_classic_ops
++                                                   : &iomux_ops,
++                          s, TYPE_ESP32_GPIO ".iomux", 0x200);
+     sysbus_init_mmio(sbd, &s->iomux);
+ 
+     sysbus_init_irq(sbd, &s->irq);
+ 
+     if (esp32_gpio_is_classic(s)) {
++        memory_region_init_io(&s->rtcio, obj, &rtcio_ops, s,
++                              TYPE_ESP32_GPIO ".rtcio", 0x400);
++        sysbus_init_mmio(sbd, &s->rtcio);
++        esp32_gpio_reset_rtc_io(s);
++        esp32_gpio_reset_io_mux(s);
+         /* A device model supplies a matrix signal's level and output enable */
+         qdev_init_gpio_in_named(DEVICE(obj), esp32_gpio_matrix_level_in,
+                                 ESP32_GPIO_MATRIX_LEVEL_IN,
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index d2aa25c..3edaf10 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -164,6 +164,8 @@ static void esp32_soc_reset(DeviceState *dev)
+     }
+     if (s->requested_reset & ESP32_SOC_RESET_RTC) {
+         device_cold_reset(DEVICE(&s->rtc_cntl));
++        /* RTC IO is in the RTC domain: core reset does not reset it */
++        esp32_gpio_reset_rtc_io(&s->gpio);
+     }
+     if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
+         device_cold_reset(DEVICE(&s->dport));
+@@ -443,6 +445,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+ 
+     qdev_realize(DEVICE(&s->gpio), &s->periph_bus, &error_fatal);
+     esp32_soc_add_periph_device(sys_mem, &s->gpio, DR_REG_GPIO_BASE);
++    /* IO_MUX and RTC IO: GPIO regions overlaying the stubs */
++    esp32_soc_add_periph_region(sys_mem, &s->gpio, 1, DR_REG_IO_MUX_BASE, 1);
++    esp32_soc_add_periph_region(sys_mem, &s->gpio, 2, DR_REG_RTCIO_BASE, 1);
+ 
+     for (int i = 0; i < ESP32_UART_COUNT; ++i) {
+         const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 3f6714f..d669c62 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -39,7 +39,10 @@ FIELD(GPIO_FUNC0_OUT_SEL_CFG, OEN_INV_SEL, 11, 1)
+ 
+ /* Matrix signal 256 is GPIO_OUT_REG/GPIO_ENABLE_REG, from gpio_sig_map.h */
+ #define ESP32_GPIO_SIG_GPIO 256
++#define ESP32_GPIO_RTCIO_COUNT 33
+ #define ESP32_GPIO_MATRIX_SIGNALS 256
++/* The pad state text: "<drive> <pull> <source>", 16 bytes with the NUL */
++#define ESP32_GPIO_STATE_LEN 16
+ 
+ #define ESP32_STRAP_MODE_FLASH_BOOT 0x12
+ #define ESP32_STRAP_MODE_UART_BOOT  0x0f
+@@ -49,6 +52,12 @@ FIELD(GPIO_FUNC0_OUT_SEL_CFG, OEN_INV_SEL, 11, 1)
+ /* IO_MUX register bit definitions */
+ #define ESP_IOMUX_FUN_PD_BIT    7
+ #define ESP_IOMUX_FUN_PU_BIT    8
++#define ESP_IOMUX_MCU_SEL_SHIFT 12
++#define ESP_IOMUX_MCU_SEL_MASK  0x7
++#define ESP_IOMUX_FUN_DRV_SHIFT 10
++/* Function 2 is GPIO for every pad (TRM 6.3.2 step 3, Table 6.10-1) */
++#define ESP_IOMUX_FUNC_GPIO     2
++#define ESP32_IOMUX_PIN_CTRL    0x00
+ 
+ /* Level of a matrix signal as supplied by a device model */
+ typedef enum Esp32MatrixLevel {
+@@ -62,6 +71,7 @@ typedef struct Esp32GpioState {
+ 
+     MemoryRegion iomem;
+     MemoryRegion iomux;
++    MemoryRegion rtcio;
+     qemu_irq irq;
+     uint32_t strap_mode;
+     uint32_t strap_offset;
+@@ -94,14 +104,27 @@ typedef struct Esp32GpioState {
+     /* Levels of matrix signals, supplied by device models */
+     Esp32MatrixLevel matrix_level[ESP32_GPIO_MATRIX_SIGNALS];
+     Esp32MatrixLevel matrix_oe[ESP32_GPIO_MATRIX_SIGNALS];
+-    /* Resolved state of each pad, as "<H|L|Z|X> <source>" */
+-    char pad_state[ESP_GPIO_MAX_PINS][16];
++    /* Resolved state of each pad, as "<drive> <pull> <source>" */
++    char pad_state[ESP_GPIO_MAX_PINS][ESP32_GPIO_STATE_LEN];
++
++    /* IO_MUX (classic type): clock output selects, and per-pad registers */
++    uint32_t io_mux_pin_ctrl;
++    uint32_t io_mux_pad[ESP_GPIO_MAX_PINS];
++
++    /* RTC IO pad registers (classic type), per index in esp32_gpio.c */
++    uint32_t rtc_io[ESP32_GPIO_RTCIO_COUNT];
++    uint32_t rtc_io_known[ESP32_GPIO_RTCIO_COUNT];
++    /* RTC_IO_DIG_PAD_HOLD: the digital pads' hold bits (always known) */
++    uint32_t dig_pad_hold;
+ 
+     /* IO_MUX state */
+     uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
+     uint32_t num_gpios;
+ } Esp32GpioState;
+ 
++/* RTC IO is in the RTC domain: the SoC resets it on RTC resets only */
++void esp32_gpio_reset_rtc_io(Esp32GpioState *s);
++
+ typedef struct Esp32GpioClass {
+     SysBusDeviceClass parent_class;
+ } Esp32GpioClass;
+diff --git a/tests/qtest/trace-esp32-gpio-test.c b/tests/qtest/trace-esp32-gpio-test.c
+index 83f04aa..f4e4b88 100644
+--- a/tests/qtest/trace-esp32-gpio-test.c
++++ b/tests/qtest/trace-esp32-gpio-test.c
+@@ -28,6 +28,18 @@
+ #define FUNC_OEN_SEL BIT(10)
+ #define FUNC_OEN_INV BIT(11)
+ #define PIN_PAD_DRIVER BIT(2)
++
++/* IO_MUX (DR_REG_IO_MUX_BASE) and RTC IO (DR_REG_RTCIO_BASE), SDK offsets */
++#define IO_MUX_BASE 0x3ff49000
++#define IO_MUX_PIN_CTRL 0x00
++#define RTCIO_BASE 0x3ff48400
++#define RTCIO_SENSOR_PADS 0x7c
++#define RTCIO_ADC_PAD 0x80
++#define RTCIO_PAD_DAC1 0x84
++#define RTCIO_PAD_DAC2 0x88
++#define RTCIO_XTAL_32K_PAD 0x8c
++#define RTCIO_DIG_PAD_HOLD 0x74
++#define RTCIO_TOUCH_PAD(n) (0x94 + 4 * (n))
+ #define RTC_CNTL_RESET_STATE 0x3ff48034
+ /* PROCPU_STAT_VECTOR_SEL (bit 13) set; APPCPU_STAT_VECTOR_SEL (bit 12) clear */
+ #define RTC_RESET_STATE_PROCPU_SEL BIT(13)
+@@ -186,6 +198,24 @@ static const unsigned output_pads[] = {
+     21, 22, 23, 25, 26, 27, 32, 33,
+ };
+ 
++/*
++ * State of each output pad at reset with no matrix configuration. Every pad's
++ * route is known at reset. Every pad reads iomux0 at reset: function 2 is the
++ * only function the model treats as GPIO, so a pad reads iomux0 until the
++ * driver selects function 2. A pad with an RTC pull circuit
++ * reports the pull only where IO_MUX and the RTC RUE/RDE bits agree. Pads 0, 14
++ * and 15 (TOUCH_PAD1, 6 and 3) and 27 (TOUCH_PAD7) have a reset bit the TRM and
++ * SDK disagree on, so they are x. The others agree.
++ */
++static const char *reset_state[] = {
++    "X X iomux0", "X U iomux0", "X D iomux0", "X U iomux0", "X D iomux0",
++    "X U iomux0", "X U iomux0", "X U iomux0", "X U iomux0", "X U iomux0",
++    "X U iomux0", "X U iomux0", "X D iomux0", "X D iomux0", "X X iomux0",
++    "X X iomux0", "X N iomux0", "X N iomux0", "X N iomux0", "X N iomux0",
++    "X N iomux0", "X N iomux0", "X N iomux0", "X N iomux0", "X N iomux0",
++    "X X iomux0", "X N iomux0", "X N iomux0",
++};
++
+ /* Pads with a GPIO_PINn_REG register in the TRM register list */
+ static const unsigned pin_pads[] = {
+     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+@@ -227,6 +257,9 @@ static void write_reg(QTestState *qts, unsigned offset, uint32_t value)
+     qtest_writel(qts, GPIO_BASE + offset, value);
+ }
+ 
++static void select_gpio(QTestState *qts, unsigned pad);
++static void select_gpio_all(QTestState *qts);
++
+ /* Case 1: the TRM gives x for these reset bits; the model reads zero */
+ static void test_matrix_reset(void)
+ {
+@@ -241,7 +274,7 @@ static void test_matrix_reset(void)
+ 
+         g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(pad)),
+                         ==, 0);
+-        expect_state(qts, pad, "X unset");
++        expect_state(qts, pad, reset_state[i]);
+     }
+     qtest_quit(qts);
+ }
+@@ -250,20 +283,21 @@ static void test_matrix_reset(void)
+ static void test_matrix_gpio_levels(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+     /* PAD_DRIVER is x at reset, so a high level is unresolved until written */
+-    expect_state(qts, 25, "X gpio");
++    expect_state(qts, 25, "X N gpio");
+ 
+     write_reg(qts, PIN_REG(25), 0);
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+     write_reg(qts, ENABLE_REG, 0);
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+     write_reg(qts, ENABLE_REG, BIT(25));
+     write_reg(qts, OUT_REG, 0);
+-    expect_state(qts, 25, "L gpio");
++    expect_state(qts, 25, "L N gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -271,24 +305,25 @@ static void test_matrix_gpio_levels(void)
+ static void test_matrix_invert(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+     write_reg(qts, FUNC_OUT_SEL_REG(25),
+               SIG_GPIO | FUNC_OEN_SEL | FUNC_OUT_INV);
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "L gpio");
++    expect_state(qts, 25, "L N gpio");
+     write_reg(qts, OUT_REG, 0);
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+ 
+     write_reg(qts, FUNC_OUT_SEL_REG(25),
+               SIG_GPIO | FUNC_OEN_SEL | FUNC_OEN_INV);
+     write_reg(qts, OUT_REG, 0);
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+     write_reg(qts, ENABLE_REG, 0);
+     write_reg(qts, OUT_REG, BIT(25));
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -300,18 +335,19 @@ static void test_matrix_invert(void)
+ static void test_matrix_oen(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO);
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+     write_reg(qts, ENABLE_REG, 0);
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+ 
+     /*
+      * Table 6.9-1 gives signal 87 (rmt_sig_out0) the output enable 1'd1, a
+@@ -320,11 +356,11 @@ static void test_matrix_oen(void)
+      */
+     supply(qts, "matrix-level", 87, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 87);
+-    expect_state(qts, 25, "H sig87");
++    expect_state(qts, 25, "H N sig87");
+     supply(qts, "matrix-oe", 87, 0);
+-    expect_state(qts, 25, "H sig87");
++    expect_state(qts, 25, "H N sig87");
+     supply(qts, "matrix-level", 87, 0);
+-    expect_state(qts, 25, "L sig87");
++    expect_state(qts, 25, "L N sig87");
+ 
+     /*
+      * Signal 1 (SPIQ_oe) has a named enable, so with OEN_SEL clear the
+@@ -332,30 +368,30 @@ static void test_matrix_oen(void)
+      */
+     supply(qts, "matrix-level", 1, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 1);
+-    expect_state(qts, 25, "X sig1");
++    expect_state(qts, 25, "X N sig1");
+     supply(qts, "matrix-oe", 1, 1);
+-    expect_state(qts, 25, "H sig1");
++    expect_state(qts, 25, "H N sig1");
+     supply(qts, "matrix-oe", 1, 0);
+-    expect_state(qts, 25, "Z sig1");
++    expect_state(qts, 25, "Z N sig1");
+ 
+     /* With OEN_SEL set, GPIO_ENABLE decides; the supplied enable is ignored */
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 1 | FUNC_OEN_SEL);
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "H sig1");
++    expect_state(qts, 25, "H N sig1");
+     write_reg(qts, ENABLE_REG, 0);
+-    expect_state(qts, 25, "Z sig1");
++    expect_state(qts, 25, "Z N sig1");
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 1 | FUNC_OEN_SEL | FUNC_OEN_INV);
+-    expect_state(qts, 25, "H sig1");
++    expect_state(qts, 25, "H N sig1");
+ 
+     /* A known-disabled driver is Z even when its level is unsupplied */
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 2 | FUNC_OEN_SEL);
+     write_reg(qts, ENABLE_REG, 0);
+-    expect_state(qts, 25, "Z sig2");
++    expect_state(qts, 25, "Z N sig2");
+ 
+     /* A supplied level with a dynamic signal and no supplied enable is x */
+     supply(qts, "matrix-level", 2, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 2);
+-    expect_state(qts, 25, "X sig2");
++    expect_state(qts, 25, "X N sig2");
+     qtest_quit(qts);
+ }
+ 
+@@ -363,16 +399,17 @@ static void test_matrix_oen(void)
+ static void test_matrix_open_drain(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), PIN_PAD_DRIVER);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+     write_reg(qts, OUT_REG, 0);
+-    expect_state(qts, 25, "L gpio");
++    expect_state(qts, 25, "L N gpio");
+     write_reg(qts, ENABLE_REG, 0);
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -380,13 +417,14 @@ static void test_matrix_open_drain(void)
+ static void test_matrix_unsupplied(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 87 | FUNC_OEN_SEL);
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "X sig87");
++    expect_state(qts, 25, "X N sig87");
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 87);
+-    expect_state(qts, 25, "X sig87");
++    expect_state(qts, 25, "X N sig87");
+     qtest_quit(qts);
+ }
+ 
+@@ -394,6 +432,10 @@ static void test_matrix_unsupplied(void)
+ static void test_matrix_bank1(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
++
++    /* Pads 32 and 33 take their RTC route from XTAL_32K_PAD: write it zero */
++    qtest_writel(qts, RTCIO_BASE + RTCIO_XTAL_32K_PAD, 0);
+ 
+     write_reg(qts, PIN_REG(32), 0);
+     write_reg(qts, PIN_REG(33), 0);
+@@ -402,15 +444,15 @@ static void test_matrix_bank1(void)
+     write_reg(qts, OUT_REG, 0);
+     write_reg(qts, OUT1_REG, BIT(0));
+     write_reg(qts, ENABLE1_REG, BIT(0));
+-    expect_state(qts, 32, "H gpio");
+-    expect_state(qts, 33, "Z gpio");
++    expect_state(qts, 32, "H N gpio");
++    expect_state(qts, 33, "Z N gpio");
+ 
+     write_reg(qts, OUT1_REG, BIT(1));
+     write_reg(qts, ENABLE1_REG, BIT(1));
+-    expect_state(qts, 32, "Z gpio");
+-    expect_state(qts, 33, "H gpio");
++    expect_state(qts, 32, "Z N gpio");
++    expect_state(qts, 33, "H N gpio");
+     write_reg(qts, OUT1_REG, 0);
+-    expect_state(qts, 33, "L gpio");
++    expect_state(qts, 33, "L N gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -418,6 +460,7 @@ static void test_matrix_bank1(void)
+ static void test_matrix_input_only(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     for (unsigned pad = 34; pad <= 39; pad++) {
+         write_reg(qts, PIN_REG(pad), 0);
+@@ -426,7 +469,7 @@ static void test_matrix_input_only(void)
+     write_reg(qts, OUT1_REG, 0xff);
+     write_reg(qts, ENABLE1_REG, 0xff);
+     for (unsigned pad = 34; pad <= 39; pad++) {
+-        expect_state(qts, pad, "Z inonly");
++        expect_state(qts, pad, "Z N input-only");
+     }
+     qtest_quit(qts);
+ }
+@@ -438,13 +481,14 @@ static void test_matrix_input_only(void)
+ static void test_matrix_absent(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, OUT_REG, 0xffffffff);
+     write_reg(qts, ENABLE_REG, 0xffffffff);
+-    expect_state(qts, 20, "X pkg");
+-    expect_state(qts, 24, "Z none");
++    expect_state(qts, 20, "X X pkg");
++    expect_state(qts, 24, "Z N none");
+     for (unsigned pad = 28; pad <= 31; pad++) {
+-        expect_state(qts, pad, "Z none");
++        expect_state(qts, pad, "Z N none");
+     }
+     qtest_quit(qts);
+ }
+@@ -455,13 +499,14 @@ static void drive_pad25_high(QTestState *qts)
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+ }
+ 
+ /* Case 10: digital reset restores reset states; APP CPU reset keeps them */
+ static void test_matrix_resets(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     /* Non-reset state: a PIN field, an input select, a supplied level */
+     write_reg(qts, PIN_REG(25), 0x380);
+@@ -469,32 +514,35 @@ static void test_matrix_resets(void)
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+     supply(qts, "matrix-level", 87, 1);
+     write_reg(qts, PIN_REG(26), 0);
+     write_reg(qts, FUNC_OUT_SEL_REG(26), 87);
+-    expect_state(qts, 26, "H sig87");
++    expect_state(qts, 26, "H N sig87");
+ 
+     pulse(qts, "dig-reset", 0);
+     qtest_qmp_eventwait(qts, "RESET");
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==, 0);
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + PIN_REG(25)), ==, 0);
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_IN_SEL_REG(5)), ==, 0);
+-    expect_state(qts, 25, "X unset");
+-    expect_state(qts, 26, "X unset");
++    /* Reset returns IO_MUX to function 0, which is not the matrix function */
++    expect_state(qts, 25, "X N iomux0");
++    expect_state(qts, 26, "X N iomux0");
+ 
+     /* PAD_DRIVER was cleared by reset: a high output is x until rewritten */
++    select_gpio(qts, 25);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "X gpio");
++    expect_state(qts, 25, "X N gpio");
+     write_reg(qts, PIN_REG(25), 0);
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+ 
+     /* The supplier's level survived the reset: visible only once routed */
++    select_gpio(qts, 26);
+     write_reg(qts, PIN_REG(26), 0);
+     write_reg(qts, FUNC_OUT_SEL_REG(26), 87);
+-    expect_state(qts, 26, "H sig87");
++    expect_state(qts, 26, "H N sig87");
+ 
+     /* APP CPU reset: the GPIO state, including the supplier's, is unchanged */
+     drive_pad25_high(qts);
+@@ -502,56 +550,58 @@ static void test_matrix_resets(void)
+     g_assert_cmphex(appcpu_pc(qts), !=, APPCPU_VECTOR_SEL0);
+     pulse(qts, "cpu-reset", 1);
+     await_appcpu_reset(qts);
+-    expect_state(qts, 25, "H gpio");
+-    expect_state(qts, 26, "H sig87");
++    expect_state(qts, 25, "H N gpio");
++    expect_state(qts, 26, "H N sig87");
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==,
+                     SIG_GPIO | FUNC_OEN_SEL);
+     qtest_quit(qts);
+ }
+ 
+ /*
+- * M3: a bit of GPIO_OUT or GPIO_ENABLE is known only after a direct write of
++ * A bit of GPIO_OUT or GPIO_ENABLE is known only after a direct write of
+  * its bank, or a W1TS/W1TC write of that bit. Reset leaves all bits x.
+  */
+ static void test_matrix_unknown_bits(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
++    qtest_writel(qts, RTCIO_BASE + RTCIO_XTAL_32K_PAD, 0);
+     write_reg(qts, PIN_REG(25), 0);
+     write_reg(qts, PIN_REG(26), 0);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, FUNC_OUT_SEL_REG(26), SIG_GPIO | FUNC_OEN_SEL);
+     /* Nothing written to OUT or ENABLE since reset: the readback is zero, x */
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + OUT_REG), ==, 0);
+-    expect_state(qts, 25, "X gpio");
+-    expect_state(qts, 26, "X gpio");
++    expect_state(qts, 25, "X N gpio");
++    expect_state(qts, 26, "X N gpio");
+ 
+     /* ENABLE_W1TS sets bit 25 only, so bit 25 is known enabled, level x */
+     write_reg(qts, ENABLE_W1TS_REG, BIT(25));
+-    expect_state(qts, 25, "X gpio");
+-    expect_state(qts, 26, "X gpio");
++    expect_state(qts, 25, "X N gpio");
++    expect_state(qts, 26, "X N gpio");
+     write_reg(qts, OUT_W1TS_REG, BIT(24));
+-    expect_state(qts, 25, "X gpio");
++    expect_state(qts, 25, "X N gpio");
+     write_reg(qts, OUT_W1TS_REG, BIT(25));
+-    expect_state(qts, 25, "H gpio");
++    expect_state(qts, 25, "H N gpio");
+     write_reg(qts, OUT_W1TC_REG, BIT(25));
+-    expect_state(qts, 25, "L gpio");
++    expect_state(qts, 25, "L N gpio");
+     write_reg(qts, ENABLE_W1TC_REG, BIT(25));
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+ 
+     /* A direct write to OUT establishes all of bank 0, zeros included */
+     write_reg(qts, OUT_REG, 0);
+     write_reg(qts, ENABLE_REG, BIT(26));
+-    expect_state(qts, 26, "L gpio");
++    expect_state(qts, 26, "L N gpio");
+ 
+     /* Bank 1: only bits written are known */
+     write_reg(qts, PIN_REG(33), 0);
+     write_reg(qts, FUNC_OUT_SEL_REG(33), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, OUT1_W1TS_REG, BIT(0));
+     write_reg(qts, ENABLE1_REG, BIT(1));
+-    expect_state(qts, 33, "X gpio");
++    expect_state(qts, 33, "X N gpio");
+     write_reg(qts, OUT1_W1TS_REG, BIT(1));
+-    expect_state(qts, 33, "H gpio");
++    expect_state(qts, 33, "H N gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -563,6 +613,7 @@ static void test_matrix_unknown_bits(void)
+ static void test_matrix_invalid_signal(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+     write_reg(qts, OUT_REG, BIT(25));
+@@ -570,23 +621,23 @@ static void test_matrix_invalid_signal(void)
+     supply(qts, "matrix-level", 19, 1);
+     supply(qts, "matrix-oe", 19, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 19);
+-    expect_state(qts, 25, "X sig19");
++    expect_state(qts, 25, "X N sig19");
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 19 | FUNC_OEN_SEL);
+-    expect_state(qts, 25, "X sig19");
++    expect_state(qts, 25, "X N sig19");
+     write_reg(qts, ENABLE_REG, 0);
+-    expect_state(qts, 25, "X sig19");
++    expect_state(qts, 25, "X N sig19");
+ 
+     supply(qts, "matrix-level", 39, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 39);
+-    expect_state(qts, 25, "X sig39");
++    expect_state(qts, 25, "X N sig39");
+ 
+     write_reg(qts, ENABLE_REG, BIT(25));
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 300 | FUNC_OEN_SEL);
+-    expect_state(qts, 25, "X sig300");
++    expect_state(qts, 25, "X N sig300");
+     write_reg(qts, ENABLE_REG, 0);
+-    expect_state(qts, 25, "X sig300");
++    expect_state(qts, 25, "X N sig300");
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 511);
+-    expect_state(qts, 25, "X sig511");
++    expect_state(qts, 25, "X N sig511");
+     qtest_quit(qts);
+ }
+ 
+@@ -598,19 +649,20 @@ static void test_matrix_invalid_signal(void)
+ static void test_matrix_damaged_rows(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+     supply(qts, "matrix-level", 93, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 93);
+-    expect_state(qts, 25, "X sig93");
++    expect_state(qts, 25, "X N sig93");
+     supply(qts, "matrix-oe", 93, 1);
+-    expect_state(qts, 25, "H sig93");
++    expect_state(qts, 25, "H N sig93");
+ 
+     supply(qts, "matrix-level", 128, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 128);
+-    expect_state(qts, 25, "X sig128");
++    expect_state(qts, 25, "X N sig128");
+     supply(qts, "matrix-oe", 128, 1);
+-    expect_state(qts, 25, "H sig128");
++    expect_state(qts, 25, "H N sig128");
+     qtest_quit(qts);
+ }
+ 
+@@ -618,6 +670,7 @@ static void test_matrix_damaged_rows(void)
+ static void test_matrix_reserved_bits(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     /*
+      * Defined fields: CONFIG 12:11, INT_ENA 17:13, WAKEUP 10, INT_TYPE 9:7,
+@@ -642,39 +695,42 @@ static void test_matrix_reserved_bits(void)
+ static void test_matrix_open_drain_invert(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), PIN_PAD_DRIVER);
+     write_reg(qts, FUNC_OUT_SEL_REG(25),
+               SIG_GPIO | FUNC_OEN_SEL | FUNC_OUT_INV);
+     write_reg(qts, ENABLE_REG, BIT(25));
+     write_reg(qts, OUT_REG, 0);
+-    expect_state(qts, 25, "Z gpio");
++    expect_state(qts, 25, "Z N gpio");
+     write_reg(qts, OUT_REG, BIT(25));
+-    expect_state(qts, 25, "L gpio");
++    expect_state(qts, 25, "L N gpio");
+     qtest_quit(qts);
+ }
+ 
+ /*
+- * M3, round 2: qtest can issue byte and halfword accesses, and QEMU passes
++ * qtest can issue byte and halfword accesses, and QEMU passes
+  * them to the callback with their size and address. A narrow write addresses
+  * only its byte lanes, so it must not establish the other bits of the word.
+  */
+ static void test_matrix_narrow_byte0(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, ENABLE_REG, BIT(25));
+     /* Byte 0 of GPIO_OUT addresses bits 0 to 7 only */
+     qtest_writeb(qts, GPIO_BASE + OUT_REG, 0);
+-    expect_state(qts, 25, "X gpio");
++    expect_state(qts, 25, "X N gpio");
+     qtest_quit(qts);
+ }
+ 
+ static void test_matrix_narrow_byte3(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, ENABLE_REG, BIT(23) | BIT(25) | BIT(26));
+     write_reg(qts, PIN_REG(23), 0);
+@@ -687,10 +743,10 @@ static void test_matrix_narrow_byte3(void)
+     qtest_writeb(qts, GPIO_BASE + OUT_REG + 3, 0x81);
+     g_assert_cmphex(qtest_readb(qts, GPIO_BASE + OUT_REG + 3), ==, 0x81);
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + OUT_REG), ==, 0x81000000);
+-    expect_state(qts, 25, "L gpio");
+-    expect_state(qts, 26, "L gpio");
++    expect_state(qts, 25, "L N gpio");
++    expect_state(qts, 26, "L N gpio");
+     /* Bit 23 is below byte 3: still unknown */
+-    expect_state(qts, 23, "X gpio");
++    expect_state(qts, 23, "X N gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -698,6 +754,7 @@ static void test_matrix_narrow_byte3(void)
+ static void test_matrix_narrow_w1ts(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
+ 
+     write_reg(qts, ENABLE_REG, BIT(25) | BIT(26));
+     write_reg(qts, PIN_REG(25), 0);
+@@ -705,11 +762,11 @@ static void test_matrix_narrow_w1ts(void)
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     write_reg(qts, FUNC_OUT_SEL_REG(26), SIG_GPIO | FUNC_OEN_SEL);
+     qtest_writeb(qts, GPIO_BASE + OUT_W1TS_REG + 3, 0x02);
+-    expect_state(qts, 25, "H gpio");
+-    expect_state(qts, 26, "X gpio");
++    expect_state(qts, 25, "H N gpio");
++    expect_state(qts, 26, "X N gpio");
+     /* Writing zeros establishes nothing */
+     qtest_writeb(qts, GPIO_BASE + OUT_W1TS_REG + 3, 0x00);
+-    expect_state(qts, 26, "X gpio");
++    expect_state(qts, 26, "X N gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -721,6 +778,9 @@ static void test_matrix_narrow_w1ts(void)
+ static void test_matrix_narrow_halfword(void)
+ {
+     QTestState *qts = start();
++    select_gpio_all(qts);
++
++    select_gpio(qts, 15);
+ 
+     write_reg(qts, ENABLE_REG, BIT(15) | BIT(23) | BIT(25));
+     write_reg(qts, PIN_REG(15), 0);
+@@ -731,15 +791,690 @@ static void test_matrix_narrow_halfword(void)
+     write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
+     /* Bytes 2 and 3: bits 16 to 31 */
+     qtest_writew(qts, GPIO_BASE + OUT_REG + 2, 0x8000);
+-    expect_state(qts, 25, "L gpio");
+-    expect_state(qts, 23, "L gpio");
+-    expect_state(qts, 15, "X gpio");
++    expect_state(qts, 25, "L N gpio");
++    expect_state(qts, 23, "L N gpio");
++    expect_state(qts, 15, "X X gpio");
+     qtest_writew(qts, GPIO_BASE + OUT_REG + 3, 0xffff);
+     /* Lane 3 of GPIO_OUT is 0xff; W1TS lane 0 sets bits 0 to 7 */
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + OUT_REG), ==, 0xff0000ff);
+-    expect_state(qts, 25, "H gpio");
+-    expect_state(qts, 23, "L gpio");
+-    expect_state(qts, 15, "X gpio");
++    expect_state(qts, 25, "H N gpio");
++    expect_state(qts, 23, "L N gpio");
++    expect_state(qts, 15, "X X gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * IO_MUX (DR_REG_IO_MUX_BASE) and RTC IO (DR_REG_RTCIO_BASE)
++ * registers, from the SDK io_mux_reg.h and rtc_io_reg.h offsets.
++ */
++
++/* IO_MUX_GPIOn_REG offset per pad; 0 where the pad has no register */
++static const unsigned iomux_offsets[40] = {
++    0x44, 0x88, 0x40, 0x84, 0x48, 0x6c, 0x60, 0x64, 0x68, 0x54,
++    0x58, 0x5c, 0x34, 0x38, 0x30, 0x3c, 0x4c, 0x50, 0x70, 0x74,
++    0x78, 0x7c, 0x80, 0x8c, 0, 0x24, 0x28, 0x2c, 0, 0, 0, 0,
++    0x1c, 0x20, 0x14, 0x18, 0x04, 0x08, 0x0c, 0x10,
++};
++
++static uint32_t iomux_read(QTestState *qts, unsigned pad)
++{
++    return qtest_readl(qts, IO_MUX_BASE + iomux_offsets[pad]);
++}
++
++static void iomux_write(QTestState *qts, unsigned pad, uint32_t value)
++{
++    qtest_writel(qts, IO_MUX_BASE + iomux_offsets[pad], value);
++}
++
++/* Selects function 2 (GPIO), keeping the pulls, input enable and drive */
++static void select_gpio(QTestState *qts, unsigned pad)
++{
++    uint32_t value = iomux_read(qts, pad);
++
++    iomux_write(qts, pad, (value & 0x0fff) | (2u << 12));
++}
++
++/* Selects function 2 on every output pad, as the driver does for the matrix */
++static void select_gpio_all(QTestState *qts)
++{
++    for (size_t i = 0; i < G_N_ELEMENTS(output_pads); i++) {
++        select_gpio(qts, output_pads[i]);
++    }
++}
++
++/*
++ * Table 6.10-1 "Reset" column: IE and pulls. The register row gives MCU_SEL 0
++ * and FUN_DRV 2 at reset (0x0800 before any pull or IE bit). Every pad reads
++ * iomux0 at reset: only function 2 is the GPIO function in the model.
++ */
++static void test_iomux_reset(void)
++{
++    QTestState *qts = start();
++
++    g_assert_cmphex(qtest_readl(qts, IO_MUX_BASE + IO_MUX_PIN_CTRL), ==, 0);
++    g_assert_cmphex(iomux_read(qts, 25), ==, 0x0800);
++    g_assert_cmphex(iomux_read(qts, 26), ==, 0x0800);
++    g_assert_cmphex(iomux_read(qts, 27), ==, 0x0800);
++    g_assert_cmphex(iomux_read(qts, 32), ==, 0x0800);
++    /* GPIO1 and GPIO5 reset with IE and pull-up; MTCK (13): IE, pull-down */
++    g_assert_cmphex(iomux_read(qts, 1), ==, 0x0b00);
++    g_assert_cmphex(iomux_read(qts, 5), ==, 0x0b00);
++    g_assert_cmphex(iomux_read(qts, 13), ==, 0x0a80);
++    expect_state(qts, 1, "X U iomux0");
++    expect_state(qts, 5, "X U iomux0");
++    expect_state(qts, 13, "X D iomux0");
++    expect_state(qts, 25, "X N iomux0");
++    /* TOUCH_PAD7's RDE is unknown at reset, so the pull is x */
++    expect_state(qts, 27, "X X iomux0");
++    expect_state(qts, 32, "X N iomux0");
++    qtest_quit(qts);
++}
++
++/* MCU_SEL selects the pad function; only function 2 is GPIO for every pad */
++static void test_iomux_function(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(5), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(5), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(5));
++    write_reg(qts, ENABLE_REG, BIT(5));
++    select_gpio(qts, 5);
++    expect_state(qts, 5, "H U gpio");
++    iomux_write(qts, 5, 0x2000);
++    expect_state(qts, 5, "H N gpio");
++    /* Function 1 of GPIO5 is VSPICS0 (Table 6.10-1): not the GPIO matrix */
++    iomux_write(qts, 5, 0x1000);
++    expect_state(qts, 5, "X N iomux1");
++    iomux_write(qts, 5, 0x2000);
++    expect_state(qts, 5, "H N gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * FUN_WPU and FUN_WPD give the pull. Both set is not a pull the model can
++ * justify, so it is x. FUN_IE is not a pull.
++ */
++static void test_iomux_pulls(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(5), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(5), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(5));
++    write_reg(qts, ENABLE_REG, BIT(5));
++    iomux_write(qts, 5, 0x2000 | BIT(8));
++    expect_state(qts, 5, "H U gpio");
++    iomux_write(qts, 5, 0x2000 | BIT(7));
++    expect_state(qts, 5, "H D gpio");
++    iomux_write(qts, 5, 0x2000 | BIT(8) | BIT(7));
++    expect_state(qts, 5, "H X gpio");
++    iomux_write(qts, 5, 0x2000 | BIT(9));
++    expect_state(qts, 5, "H N gpio");
++    qtest_quit(qts);
++}
++
++/* Pad 27 has TOUCH_PAD7: with MUX_SEL set, RUE and RDE of the RTC block pull */
++static void test_rtc_pulls(void)
++{
++    QTestState *qts = start();
++    const uint32_t touch7 = RTCIO_TOUCH_PAD(7);
++
++    write_reg(qts, PIN_REG(27), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(27), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(27));
++    write_reg(qts, ENABLE_REG, BIT(27));
++    select_gpio(qts, 27);
++    /* RDE of TOUCH_PAD7 resets unknown (TRM and SDK disagree): the pull is x */
++    expect_state(qts, 27, "H X gpio");
++
++    /* RDE is still unknown: a written 1 on RUE alone leaves the pull x */
++    qtest_writel(qts, RTCIO_BASE + touch7, 0x42000000 | BIT(19) | BIT(27));
++    expect_state(qts, 27, "X X rtc");
++    qtest_writel(qts, RTCIO_BASE + touch7, 0x42000000 | BIT(19) | BIT(28));
++    expect_state(qts, 27, "X D rtc");
++    qtest_writel(qts, RTCIO_BASE + touch7,
++                 0x42000000 | BIT(19) | BIT(27) | BIT(28));
++    expect_state(qts, 27, "X X rtc");
++    qtest_writel(qts, RTCIO_BASE + touch7, 0x42000000 | BIT(19));
++    expect_state(qts, 27, "X N rtc");
++    /* MUX_SEL clear: the digital route and IO_MUX pulls again */
++    qtest_writel(qts, RTCIO_BASE + touch7, 0x42000000);
++    expect_state(qts, 27, "H N gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * TOUCH_PAD7's RDE resets to a value the TRM and the SDK disagree on, so it
++ * is unknown until written. With MUX_SEL set and RDE unknown, the pull is x.
++ */
++static void test_rtc_pull_unknown(void)
++{
++    QTestState *qts = start();
++    const uint32_t touch7 = RTCIO_TOUCH_PAD(7);
++
++    write_reg(qts, PIN_REG(27), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(27), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(27));
++    write_reg(qts, ENABLE_REG, BIT(27));
++    /* Byte 2 holds MUX_SEL (bit 19) only; RUE and RDE stay as they were */
++    qtest_writeb(qts, RTCIO_BASE + touch7 + 2, 0x08);
++    expect_state(qts, 27, "X X rtc");
++    /* RUE and RDE written 0 while unknown stay unknown: the pull is x */
++    qtest_writel(qts, RTCIO_BASE + touch7, 0x42080000);
++    expect_state(qts, 27, "X X rtc");
++    qtest_quit(qts);
++}
++
++/*
++ * A route bit set in the RTC block takes the pad out of the GPIO matrix and
++ * the state is X rtc. PAD_DAC1 and PAD_DAC2 also take their DAC when XPD_DAC
++ * is set. ADC_PAD's MUX bits route GPIO34 and GPIO35 only, never pad 15.
++ */
++/*
++ * Pull rule for an RTC-capable pad: candidate A is IO_MUX's FUN_WPU and
++ * FUN_WPD when the pad is digital, and the RTC RUE and RDE bits when it is RTC
++ * routed; candidate B is the RTC RUE and RDE bits whatever the route. A pull is
++ * reported only where both candidates give the same pull, and a candidate with
++ * both bits set, or an unknown bit, gives x. Each kind below is one
++ * RTC-capable pad: the DAC pad 25, the crystal pad 32 and the touch pad 2.
++ */
++typedef struct PullKind {
++    const char *name;
++    unsigned pad;
++    uint32_t rtc_reg;
++    uint32_t base;
++    uint32_t rue;
++    uint32_t rde;
++    uint32_t route;
++} PullKind;
++
++static const PullKind pull_kinds[] = {
++    { "dac", 25, RTCIO_PAD_DAC1, 0x80000000, BIT(27), BIT(28), BIT(17) },
++    { "crystal", 32, RTCIO_XTAL_32K_PAD, 0, BIT(22), BIT(23), BIT(17) },
++    { "touch", 2, RTCIO_TOUCH_PAD(2), 0, BIT(27), BIT(28), BIT(19) },
++};
++
++#define IOMUX_WPU BIT(8)
++#define IOMUX_WPD BIT(7)
++
++static void pull_pad_high(QTestState *qts, unsigned pad)
++{
++    select_gpio(qts, pad);
++    write_reg(qts, PIN_REG(pad), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(pad), SIG_GPIO | FUNC_OEN_SEL);
++    if (pad < 32) {
++        write_reg(qts, OUT_REG, BIT(pad));
++        write_reg(qts, ENABLE_REG, BIT(pad));
++    } else {
++        write_reg(qts, OUT1_REG, BIT(pad - 32));
++        write_reg(qts, ENABLE1_REG, BIT(pad - 32));
++    }
++}
++
++/* Digital route: candidate A from IO_MUX, candidate B from the RTC pull bits */
++static void pull_digital_case(const PullKind *k, uint32_t iomux_pull,
++                              uint32_t rtc_pull, const char *expected)
++{
++    QTestState *qts = start();
++
++    pull_pad_high(qts, k->pad);
++    iomux_write(qts, k->pad, 0x2000 | iomux_pull);
++    qtest_writel(qts, RTCIO_BASE + k->rtc_reg, k->base | rtc_pull);
++    expect_state(qts, k->pad, expected);
++    qtest_quit(qts);
++}
++
++/* RTC route: the RTC RUE and RDE bits alone give the pull, IO_MUX ignored */
++static void pull_rtc_case(const PullKind *k, uint32_t rtc_pull,
++                          const char *expected)
++{
++    QTestState *qts = start();
++
++    pull_pad_high(qts, k->pad);
++    iomux_write(qts, k->pad, 0x2000 | IOMUX_WPD);
++    qtest_writel(qts, RTCIO_BASE + k->rtc_reg, k->base | k->route | rtc_pull);
++    expect_state(qts, k->pad, expected);
++    qtest_quit(qts);
++}
++
++static void test_pull_rule(void)
++{
++    for (size_t i = 0; i < G_N_ELEMENTS(pull_kinds); i++) {
++        const PullKind *k = &pull_kinds[i];
++
++        /* Both candidates none, both up, both down */
++        pull_digital_case(k, 0, 0, "H N gpio");
++        pull_digital_case(k, IOMUX_WPU, k->rue, "H U gpio");
++        pull_digital_case(k, IOMUX_WPD, k->rde, "H D gpio");
++        /* The candidates differ: x */
++        pull_digital_case(k, IOMUX_WPU, 0, "H X gpio");
++        pull_digital_case(k, 0, k->rue, "H X gpio");
++        pull_digital_case(k, IOMUX_WPD, 0, "H X gpio");
++        pull_digital_case(k, 0, k->rde, "H X gpio");
++        pull_digital_case(k, IOMUX_WPU, k->rde, "H X gpio");
++        /* RTC route: the RTC bits alone */
++        pull_rtc_case(k, k->rue, "X U rtc");
++        pull_rtc_case(k, k->rde, "X D rtc");
++    }
++    /* Control: an IO_MUX pad with no RTC pull circuit uses IO_MUX alone */
++    {
++        QTestState *qts = start();
++
++        pull_pad_high(qts, 22);
++        iomux_write(qts, 22, 0x2000 | IOMUX_WPU);
++        expect_state(qts, 22, "H U gpio");
++        qtest_quit(qts);
++    }
++}
++
++static void test_rtc_route(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(25), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(25));
++    write_reg(qts, ENABLE_REG, BIT(25));
++    select_gpio(qts, 25);
++    select_gpio(qts, 26);
++    /* Pad 25's IO_MUX and RTC pulls both reset to none */
++    expect_state(qts, 25, "H N gpio");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC1, 0x80000000 | BIT(17));
++    expect_state(qts, 25, "X N rtc");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC1, 0x80000000);
++    expect_state(qts, 25, "H N gpio");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC1, 0x80000000 | BIT(18));
++    expect_state(qts, 25, "X N rtc");
++
++    write_reg(qts, PIN_REG(26), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(26), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(26));
++    write_reg(qts, ENABLE_REG, BIT(26));
++    select_gpio(qts, 26);
++    expect_state(qts, 26, "H N gpio");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC2, 0x80040000);
++    expect_state(qts, 26, "X N rtc");
++
++    write_reg(qts, PIN_REG(15), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(15), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(15));
++    write_reg(qts, ENABLE_REG, BIT(15));
++    select_gpio(qts, 15);
++    /* Pad 15 is TOUCH_PAD3: its RUE and RDE reset unknown, so the pull is x */
++    expect_state(qts, 15, "H X gpio");
++    /* ADC2_MUX_SEL is GPIO35's route only: pad 15 stays digital */
++    qtest_writel(qts, RTCIO_BASE + RTCIO_ADC_PAD, 0x10000000);
++    expect_state(qts, 15, "H X gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * Pad 32's route is known at reset (X32P_MUX_SEL is clear in the SDK reset
++ * value), so the GPIO matrix drives it. X32P_MUX_SEL routes it to the RTC
++ * block.
++ */
++static void test_xtal_route(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(32), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(32), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT1_REG, BIT(0));
++    write_reg(qts, ENABLE1_REG, BIT(0));
++    select_gpio(qts, 32);
++    expect_state(qts, 32, "H N gpio");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_XTAL_32K_PAD, BIT(17));
++    expect_state(qts, 32, "X N rtc");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_XTAL_32K_PAD, 0);
++    expect_state(qts, 32, "H N gpio");
++    qtest_quit(qts);
++}
++
++/* Input-only pads report pull N and never drive, whatever the RTC routing */
++static void test_inonly_rtc(void)
++{
++    QTestState *qts = start();
++    unsigned pad;
++
++    qtest_writel(qts, RTCIO_BASE + RTCIO_ADC_PAD, 0x20000000);
++    for (pad = 34; pad <= 39; pad++) {
++        iomux_write(qts, pad, 0x7fff);
++        expect_state(qts, pad, "Z N input-only");
++    }
++    qtest_quit(qts);
++}
++
++/* the ADC route bits serve GPIO34 and GPIO35 only: no output pad routes */
++static void test_adc_routes(void)
++{
++    QTestState *qts = start();
++
++    pull_pad_high(qts, 15);
++    qtest_writel(qts, RTCIO_BASE + RTCIO_ADC_PAD, 0x30000000);
++    expect_state(qts, 15, "H X gpio");
++    pull_pad_high(qts, 32);
++    qtest_writel(qts, RTCIO_BASE + RTCIO_ADC_PAD, 0x20000000);
++    /* X32P and X32N are clear at reset and IO_MUX resets none: N */
++    expect_state(qts, 32, "H N gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * DAC_XPD_FORCE alone is an assumed route, not a documented one. The drive
++ * is x and the pull follows the agreement rule (IO_MUX against the RTC bits).
++ */
++static void test_dac_assumed_route(void)
++{
++    QTestState *qts = start();
++
++    pull_pad_high(qts, 25);
++    expect_state(qts, 25, "H N gpio");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC1, 0x80000000 | BIT(10));
++    /* IO_MUX none and RTC none agree at N */
++    expect_state(qts, 25, "X N rtc");
++    /* IO_MUX up and RTC none disagree: x */
++    iomux_write(qts, 25, 0x2000 | IOMUX_WPU);
++    expect_state(qts, 25, "X X rtc");
++    qtest_quit(qts);
++}
++
++/*
++ * A pad whose visible hold bit is set reports drive x with source hold, and
++ * pull x: the held state does not follow later configuration. A digital pad's
++ * bit is in DIG_PAD_HOLD (GPIO_HOLD_MASK); an RTC pad's is its own PAD hold.
++ */
++static void test_hold(void)
++{
++    QTestState *qts = start();
++
++    pull_pad_high(qts, 25);
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC1, 0x80000000 | BIT(29));
++    expect_state(qts, 25, "X X hold");
++    /* The pull written by IO_MUX after the hold does not change the state */
++    iomux_write(qts, 25, 0x2000 | IOMUX_WPU);
++    expect_state(qts, 25, "X X hold");
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC1, 0x80000000);
++    /* IO_MUX up and no RTC pull now disagree: x */
++    expect_state(qts, 25, "H X gpio");
++    qtest_quit(qts);
++
++    qts = start();
++    pull_pad_high(qts, 26);
++    qtest_writel(qts, RTCIO_BASE + RTCIO_PAD_DAC2, 0x80000000 | BIT(29));
++    expect_state(qts, 26, "X X hold");
++    qtest_quit(qts);
++
++    qts = start();
++    pull_pad_high(qts, 27);
++    qtest_writel(qts, RTCIO_BASE + RTCIO_TOUCH_PAD(7), 0x80000000);
++    expect_state(qts, 27, "X X hold");
++    qtest_quit(qts);
++
++    qts = start();
++    pull_pad_high(qts, 32);
++    qtest_writel(qts, RTCIO_BASE + RTCIO_XTAL_32K_PAD, BIT(24));
++    expect_state(qts, 32, "X X hold");
++    qtest_quit(qts);
++
++    qts = start();
++    pull_pad_high(qts, 33);
++    qtest_writel(qts, RTCIO_BASE + RTCIO_XTAL_32K_PAD, BIT(29));
++    expect_state(qts, 33, "X X hold");
++    qtest_quit(qts);
++
++    qts = start();
++    pull_pad_high(qts, 2);
++    /* Touch 2: PAD hold (bit 31) and RDE set; the held state is x */
++    qtest_writel(qts, RTCIO_BASE + RTCIO_TOUCH_PAD(2), 0x80000000 | BIT(28));
++    expect_state(qts, 2, "X X hold");
++    qtest_quit(qts);
++
++    qts = start();
++    pull_pad_high(qts, 5);
++    /* GPIO5's digital hold bit is BIT(8) of DIG_PAD_HOLD (GPIO_HOLD_MASK) */
++    qtest_writel(qts, RTCIO_BASE + RTCIO_DIG_PAD_HOLD, BIT(8));
++    g_assert_cmphex(qtest_readl(qts, RTCIO_BASE + RTCIO_DIG_PAD_HOLD), ==,
++                    BIT(8));
++    expect_state(qts, 5, "X X hold");
++    /* BIT(0) is GPIO3's hold bit: GPIO5 is not held */
++    qtest_writel(qts, RTCIO_BASE + RTCIO_DIG_PAD_HOLD, BIT(0));
++    expect_state(qts, 5, "H U gpio");
++    qtest_quit(qts);
++}
++
++/* GPIO13's function 0 is MTCK: x iomux0 until function 2 is selected */
++static void test_iomux_function0(void)
++{
++    QTestState *qts = start();
++
++    write_reg(qts, PIN_REG(13), 0);
++    write_reg(qts, FUNC_OUT_SEL_REG(13), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(13));
++    write_reg(qts, ENABLE_REG, BIT(13));
++    /* The reset row: MCU_SEL 0 (MTCK), IE and pull-down; the pull is D */
++    expect_state(qts, 13, "X D iomux0");
++    g_assert_cmphex(iomux_read(qts, 13), ==, 0x0a80);
++    select_gpio(qts, 13);
++    /* Function 2 is GPIO; TOUCH_PAD4 agrees on pull-down */
++    expect_state(qts, 13, "H D gpio");
++    qtest_quit(qts);
++}
++
++/*
++ * a read-modify-write that writes back the read value of an unknown bit
++ * (its 0) leaves the bit unknown. TOUCH_PAD7's RDE is unknown at reset.
++ */
++static void test_rtc_unknown_rmw(void)
++{
++    QTestState *qts = start();
++    const uint32_t touch7 = RTCIO_TOUCH_PAD(7);
++    uint32_t value;
++
++    pull_pad_high(qts, 27);
++    expect_state(qts, 27, "H X gpio");
++    value = qtest_readl(qts, RTCIO_BASE + touch7);
++    /* The unknown RDE reads as 0 */
++    g_assert_cmphex(value & BIT(28), ==, 0);
++    /* RUE and MUX set; RDE echoed as its read value, 0: still unknown */
++    qtest_writel(qts, RTCIO_BASE + touch7, value | BIT(27) | BIT(19));
++    expect_state(qts, 27, "X X rtc");
++    /* RDE written 1 is deliberate: known. RUE was echoed as 0: known 0 */
++    qtest_writel(qts, RTCIO_BASE + touch7, value | BIT(28) | BIT(19));
++    expect_state(qts, 27, "X D rtc");
++    qtest_quit(qts);
++}
++
++/*
++ * An unknown bit changes only when written 1. A halfword write of zero leaves
++ * TOUCH_PAD7's RDE unknown; a byte write with RDE set makes it known, and then
++ * IO_MUX's pull-down agrees with it.
++ */
++static void test_rtc_unknown_halfword(void)
++{
++    QTestState *qts = start();
++    const uint32_t touch7 = RTCIO_TOUCH_PAD(7);
++
++    pull_pad_high(qts, 27);
++    iomux_write(qts, 27, 0x2000 | IOMUX_WPD);
++    expect_state(qts, 27, "H X gpio");
++    qtest_writew(qts, RTCIO_BASE + touch7 + 2, 0x0000);
++    expect_state(qts, 27, "H X gpio");
++    qtest_writeb(qts, RTCIO_BASE + touch7 + 3, 0x10);
++    expect_state(qts, 27, "H D gpio");
++    qtest_quit(qts);
++}
++
++/* After an RTC reset (system reset) RDE is unknown again, and the pull is x */
++static void test_rtc_unknown_after_reset(void)
++{
++    QTestState *qts = start();
++    const uint32_t touch7 = RTCIO_TOUCH_PAD(7);
++
++    pull_pad_high(qts, 27);
++    qtest_writeb(qts, RTCIO_BASE + touch7 + 3, 0x10);
++    qtest_qmp_assert_success(qts, "{'execute': 'system_reset'}");
++    qtest_qmp_eventwait(qts, "RESET");
++    select_gpio(qts, 27);
++    expect_state(qts, 27, "X X unset");
++    qtest_quit(qts);
++}
++
++/*
++ * a pull is not one candidate alone. IO_MUX up with the RTC bits at reset
++ * (DAC: none; crystal: none; touch 2: down) disagrees, so x.
++ */
++static void test_pull_untouched_rtc(void)
++{
++    static const unsigned pads[] = { 25, 32, 2 };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(pads); i++) {
++        QTestState *qts = start();
++
++        pull_pad_high(qts, pads[i]);
++        iomux_write(qts, pads[i], 0x2000 | IOMUX_WPU);
++        expect_state(qts, pads[i], "H X gpio");
++        qtest_quit(qts);
++    }
++}
++
++/*
++ * the twelve RTC-capable output pads, each with its own MUX_SEL, RUE and
++ * RDE. Each bit is first written 1 (so it becomes known), then written as the
++ * case needs. After the zero write, the digital pull is IO_MUX's reset pull
++ * against none: N only where IO_MUX resets none.
++ */
++typedef struct RtcPad {
++    unsigned pad;
++    uint32_t reg;
++    uint32_t mux;
++    uint32_t rue;
++    uint32_t rde;
++    char iomux_reset_pull;
++} RtcPad;
++
++static const RtcPad rtc_pads[] = {
++    { 0, RTCIO_TOUCH_PAD(1), BIT(19), BIT(27), BIT(28), 'U' },
++    { 2, RTCIO_TOUCH_PAD(2), BIT(19), BIT(27), BIT(28), 'D' },
++    { 4, RTCIO_TOUCH_PAD(0), BIT(19), BIT(27), BIT(28), 'D' },
++    { 12, RTCIO_TOUCH_PAD(5), BIT(19), BIT(27), BIT(28), 'D' },
++    { 13, RTCIO_TOUCH_PAD(4), BIT(19), BIT(27), BIT(28), 'D' },
++    { 14, RTCIO_TOUCH_PAD(6), BIT(19), BIT(27), BIT(28), 'U' },
++    { 15, RTCIO_TOUCH_PAD(3), BIT(19), BIT(27), BIT(28), 'U' },
++    { 25, RTCIO_PAD_DAC1, BIT(17), BIT(27), BIT(28), 'N' },
++    { 26, RTCIO_PAD_DAC2, BIT(17), BIT(27), BIT(28), 'N' },
++    { 27, RTCIO_TOUCH_PAD(7), BIT(19), BIT(27), BIT(28), 'N' },
++    { 32, RTCIO_XTAL_32K_PAD, BIT(17), BIT(22), BIT(23), 'N' },
++    { 33, RTCIO_XTAL_32K_PAD, BIT(18), BIT(27), BIT(28), 'N' },
++};
++
++static void test_pull_loop(void)
++{
++    for (size_t i = 0; i < G_N_ELEMENTS(rtc_pads); i++) {
++        const RtcPad *p = &rtc_pads[i];
++        QTestState *qts = start();
++        char *expected;
++
++        pull_pad_high(qts, p->pad);
++        qtest_writel(qts, RTCIO_BASE + p->reg, p->mux | p->rue | p->rde);
++        expect_state(qts, p->pad, "X X rtc");
++        qtest_writel(qts, RTCIO_BASE + p->reg, p->mux | p->rue);
++        expect_state(qts, p->pad, "X U rtc");
++        qtest_writel(qts, RTCIO_BASE + p->reg, p->mux | p->rde);
++        expect_state(qts, p->pad, "X D rtc");
++        qtest_writel(qts, RTCIO_BASE + p->reg, p->mux);
++        expect_state(qts, p->pad, "X N rtc");
++        qtest_writel(qts, RTCIO_BASE + p->reg, 0);
++        expected = g_strdup_printf("H %s gpio",
++                                   p->iomux_reset_pull == 'N' ? "N" : "X");
++        expect_state(qts, p->pad, expected);
++        g_free(expected);
++        qtest_quit(qts);
++    }
++}
++
++/* FUN_WPU, FUN_WPD and FUN_DRV read 0 on pads 34 to 39 (manual) */
++static void test_iomux_inonly_readback(void)
++{
++    QTestState *qts = start();
++
++    for (unsigned pad = 34; pad <= 39; pad++) {
++        iomux_write(qts, pad, 0x7fff);
++        g_assert_cmphex(iomux_read(qts, pad), ==, 0x727f);
++    }
++    qtest_quit(qts);
++}
++
++/*
++ * The core reset resets IO_MUX and not RTC IO; the system reset resets both.
++ * An APP CPU reset resets neither.
++ */
++static void test_rtc_reset(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, RTCIO_BASE + RTCIO_TOUCH_PAD(0), 0);
++    iomux_write(qts, 5, 0);
++    pulse(qts, "dig-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    g_assert_cmphex(qtest_readl(qts, RTCIO_BASE + RTCIO_TOUCH_PAD(0)), ==, 0);
++    g_assert_cmphex(iomux_read(qts, 5), ==, 0x0b00);
++
++    qtest_qmp_assert_success(qts, "{'execute': 'system_reset'}");
++    qtest_qmp_eventwait(qts, "RESET");
++    g_assert_cmphex(qtest_readl(qts, RTCIO_BASE + RTCIO_TOUCH_PAD(0)), ==,
++                    0x52000000);
++    g_assert_cmphex(iomux_read(qts, 5), ==, 0x0b00);
++
++    /* Reserved bits of TOUCH_PAD0 (bits 26 and 0 to 11) do not store */
++    qtest_writel(qts, RTCIO_BASE + RTCIO_TOUCH_PAD(0), 0x12345678);
++    qtest_writel(qts, RTC_CNTL_RESET_STATE, RTC_RESET_STATE_PROCPU_SEL);
++    g_assert_cmphex(appcpu_pc(qts), !=, APPCPU_VECTOR_SEL0);
++    pulse(qts, "cpu-reset", 1);
++    await_appcpu_reset(qts);
++    g_assert_cmphex(qtest_readl(qts, RTCIO_BASE + RTCIO_TOUCH_PAD(0)), ==,
++                    0x12345000);
++    qtest_quit(qts);
++}
++
++/*
++ * A partial FUNC_OUT_SEL write leaves the bits it does not address unknown
++ * (here, the selector bit 8 is the one the test addresses).
++ */
++static void test_partial_func(void)
++{
++    QTestState *qts = start();
++    select_gpio(qts, 5);
++
++    write_reg(qts, PIN_REG(5), 0);
++    write_reg(qts, OUT_REG, BIT(5));
++    write_reg(qts, ENABLE_REG, BIT(5));
++    /* Byte 0 gives selector bits 0 to 7 only: bit 8 is unknown */
++    qtest_writeb(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 0x00);
++    expect_state(qts, 5, "X U unset");
++    /*
++     * Byte 1 covers selector bit 8 and the flags 9 to 11. Its addressed lanes
++     * become known, so the pad is fully resolved: 256 with the flags 0.
++     */
++    qtest_writeb(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5) + 1, 0x01);
++    expect_state(qts, 5, "H U gpio");
++    qtest_quit(qts);
++}
++
++/* A PINn write that misses PAD_DRIVER (bit 2) */
++static void test_partial_pin(void)
++{
++    QTestState *qts = start();
++    select_gpio(qts, 5);
++
++    write_reg(qts, FUNC_OUT_SEL_REG(5), SIG_GPIO | FUNC_OEN_SEL);
++    write_reg(qts, OUT_REG, BIT(5));
++    write_reg(qts, ENABLE_REG, BIT(5));
++    /* Byte 1 of PIN5 holds no PAD_DRIVER bit */
++    qtest_writeb(qts, GPIO_BASE + PIN_REG(5) + 1, 0x01);
++    expect_state(qts, 5, "X U gpio");
++    qtest_writeb(qts, GPIO_BASE + PIN_REG(5), 0x00);
++    expect_state(qts, 5, "H U gpio");
+     qtest_quit(qts);
+ }
+ 
+@@ -785,5 +1520,33 @@ int main(int argc, char **argv)
+                    test_matrix_narrow_w1ts);
+     qtest_add_func("/trace/esp32/gpio/matrix/narrow-halfword",
+                    test_matrix_narrow_halfword);
++    qtest_add_func("/trace/esp32/gpio/iomux/reset", test_iomux_reset);
++    qtest_add_func("/trace/esp32/gpio/iomux/function", test_iomux_function);
++    qtest_add_func("/trace/esp32/gpio/iomux/pulls", test_iomux_pulls);
++    qtest_add_func("/trace/esp32/gpio/rtcio/pulls", test_rtc_pulls);
++    qtest_add_func("/trace/esp32/gpio/rtcio/pull-unknown",
++                   test_rtc_pull_unknown);
++    qtest_add_func("/trace/esp32/gpio/rtcio/route", test_rtc_route);
++    qtest_add_func("/trace/esp32/gpio/rtcio/xtal-route", test_xtal_route);
++    qtest_add_func("/trace/esp32/gpio/rtcio/adc-routes", test_adc_routes);
++    qtest_add_func("/trace/esp32/gpio/rtcio/unknown-halfword",
++                   test_rtc_unknown_halfword);
++    qtest_add_func("/trace/esp32/gpio/rtcio/unknown-after-reset",
++                   test_rtc_unknown_after_reset);
++    qtest_add_func("/trace/esp32/gpio/rtcio/assumed-route",
++                   test_dac_assumed_route);
++    qtest_add_func("/trace/esp32/gpio/rtcio/hold", test_hold);
++    qtest_add_func("/trace/esp32/gpio/rtcio/unknown-rmw", test_rtc_unknown_rmw);
++    qtest_add_func("/trace/esp32/gpio/rtcio/pull-loop", test_pull_loop);
++    qtest_add_func("/trace/esp32/gpio/iomux/function0", test_iomux_function0);
++    qtest_add_func("/trace/esp32/gpio/iomux/untouched-rtc",
++                   test_pull_untouched_rtc);
++    qtest_add_func("/trace/esp32/gpio/iomux/inonly-readback",
++                   test_iomux_inonly_readback);
++    qtest_add_func("/trace/esp32/gpio/rtcio/pull-rule", test_pull_rule);
++    qtest_add_func("/trace/esp32/gpio/rtcio/input-only", test_inonly_rtc);
++    qtest_add_func("/trace/esp32/gpio/rtcio/reset", test_rtc_reset);
++    qtest_add_func("/trace/esp32/gpio/matrix/partial-func", test_partial_func);
++    qtest_add_func("/trace/esp32/gpio/matrix/partial-pin", test_partial_pin);
+     return g_test_run();
+ }
+-- 
+2.54.0 (Apple Git-157)
+

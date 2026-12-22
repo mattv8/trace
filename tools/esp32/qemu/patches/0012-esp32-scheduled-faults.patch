@@ -1,0 +1,3648 @@
+From 350ebb2c224192beeac6246b517061f302fa1d6a Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Tue, 22 Dec 2026 06:57:19 -0700
+Subject: [PATCH] esp32: scheduled faults (trace-faults): timers, resets,
+ stalls, pad and register overwrites
+
+A trace-faults machine property holds one entry, <trigger>:<action>; a second entry stops
+the start. The trigger is an absolute virtual time, or the k-th rise of a GPIO pad plus
+an offset. The action is applied in the entry's own timer callback, between an F begin and an
+F end record of the pin tap. A refused or unapplicable action writes no F end record and ends
+the run with status 1. Nothing fires once the device or the tap has failed, and a failure on the begin record
+stops the action.
+
+Actions: reset=<kind> applies a reset of the given scope now (dig, mwdt0-sys, mwdt1-sys,
+mwdt0-cpu, mwdt1-cpu, rtcwdt-sys, rtcwdt-rtc, poweron). poweron is a whole-chip reset, RTC
+domain included, with cause POWERON on both CPUs. stall=<cpu> holds the named CPU's run stall
+until a reset whose scope includes that CPU. poke=<target>=<value> overwrites a GPIO output,
+enable or selector field (OUT_SEL only; the other fields keep their values), or an RMT
+channel's idle level, idle enable or end marker. The pulse generator refuses a poke while its
+clock is gated, while its reset is held, or, for the end marker, when no transmission has an
+end marker ahead of the transmitter; the refusal names which. brownout raises the brown-out
+event of the RTC controller.
+
+Pad triggers and the GPIO model. The model reports the rises of one pad pass after the pass
+has written all its records, each with the time the pass read once before it. A pad
+trigger stores its rise and arms its timer due at that time; the timer's next callback,
+after the producer has returned and queued its own next timer, inserts the real deadline
+(rise plus offset) as its last statement, or fires if that is not ahead. So this device
+never inserts a future deadline from inside another model's callback and cannot step the clock over
+a continuation the producer has already queued. The GPIO block's own reset pass notifies no rise: no pad
+reads high after it. A peripheral reset that drives a routed pad high does count, as the
+firmware's doing.
+
+Resets. A reset is applied in the entry's own callback, so its records lie between the entry's
+F begin and F end. Before the reset the dispatch clears halted on the CPUs in the reset's scope,
+because the RTC part of a reset can change the CPU clock, which re-arms a CCOMPARE timer; with
+every CPU idle, icount would then move the clock to that timer's deadline inside the reset,
+between its records. A CPU that is not halted keeps that warp from starting, and the CPU reset
+sets halted again from the run stall. The SoC fails the run if the clock differs between a
+reset's record and its pads. The device fails an entry if the clock moves while its action is
+applied. Under qtest an idle step does not move the clock, so neither check's failing branch is
+reached by the test stage; they are shown by fixture runs only.
+
+Failures. The pin tap makes one attempt and reports its outcome. The reset's clock check only asks the tap. If it can report (attached,
+its initial block written, inside the window), it prints the reason. If it has already printed
+a reason, nothing more is printed. If it cannot report (not attached, sealed, at or after the
+bound, or before its initial block), the device names the entry in its own line. Every failure
+requests exit status 1, and a repeated request changes nothing. The bound's callback gives no
+line and status 1 when the device has failed, with or without a tap.
+
+Timing. Two sources of lateness are not the same. Under icount with a CPU running, the
+instruction budget rounds a timer to the first instruction boundary at or after its due time:
+0 to 7 ns for the runner's fixed shift of 3. With every CPU idle and sleep=off the clock reaches
+the next eligible deadline. Nothing here claims more about when a timer's callback is dispatched.
+The clock may step inside a callback of the pulse generator's transmit timer when every CPU is
+idle; no record of its payload follows that step in its callback.
+
+Assumed model rules: a stall ends at a reset of its CPU; a reset already pending when an entry
+fires refuses the entry before its begin record. Not modelled: closing the flash and powering
+down the radio on a brown-out (reported as unmodelled records when enabled).
+
+Requires icount in its precise (fixed shift) mode outside qtest.
+---
+ hw/gpio/esp32_gpio.c            |   82 +-
+ hw/misc/esp32_rmt.c             |   87 ++
+ hw/misc/esp32_trace.c           |   16 +-
+ hw/xtensa/esp32.c               |  151 ++-
+ hw/xtensa/esp32_fault.c         |  597 +++++++++
+ hw/xtensa/meson.build           |    2 +-
+ include/hw/gpio/esp32_gpio.h    |   23 +
+ include/hw/misc/esp32_rmt.h     |   11 +
+ include/hw/misc/esp32_trace.h   |   17 +-
+ include/hw/xtensa/esp32.h       |   36 +
+ include/hw/xtensa/esp32_fault.h |   22 +
+ tests/qtest/esp32-faults-test.c | 2159 +++++++++++++++++++++++++++++++
+ tests/qtest/meson.build         |    3 +-
+ 13 files changed, 3187 insertions(+), 19 deletions(-)
+ create mode 100644 hw/xtensa/esp32_fault.c
+ create mode 100644 include/hw/xtensa/esp32_fault.h
+ create mode 100644 tests/qtest/esp32-faults-test.c
+
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 4bba78e..739f95b 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -274,7 +274,7 @@ static bool esp32_gpio_reg_index(hwaddr addr, hwaddr base, unsigned count,
+     return true;
+ }
+ 
+-static bool esp32_gpio_pad_has_output(unsigned pad)
++bool esp32_gpio_pad_has_output(unsigned pad)
+ {
+     return BIT_ULL(pad) & ESP32_GPIO_OUTPUT_PADS;
+ }
+@@ -742,6 +742,13 @@ static bool esp32_gpio_is_gpio_func(unsigned mcu_sel)
+     return mcu_sel == ESP_IOMUX_FUNC_GPIO;
+ }
+ 
++static const uint8_t esp32_gpio_iomux_reset_pull[ESP_GPIO_MAX_PINS];
++
++/*
++ * The pull a pad has at reset, from the reset table of the IO_MUX registers:
++ * up for 3, down for 2, none otherwise. Every reset that resets the GPIO model
++ * gives the pads this pull.
++ */
+ /*
+  * Resolves one pad's output: a visible hold, then its RTC routing, then its
+  * IO_MUX function, then the GPIO matrix. The pull is reported with the drive
+@@ -835,15 +842,46 @@ static bool esp32_gpio_pad_selects_matrix_signal(void *owner, unsigned pad,
+                       OUT_SEL) == sig;
+ }
+ 
+-/* Re-resolves every pad after a register write, reset or matrix input */
+-static void esp32_gpio_resolve_all(Esp32GpioState *s)
++/*
++ * Re-resolves every pad after a register write, reset or matrix input. The pads that
++ * turned high are notified after the pass has written all its records, each with the
++ * time the pass read once before it (the pass does not step the clock), so the
++ * notifier's timing and the records agree. This orders one pad pass; the caller's
++ * work is not ordered by it. A reset passes notify false: the GPIO block's reset pass
++ * notifies no rise.
++ */
++static void esp32_gpio_resolve_all(Esp32GpioState *s, bool notify)
+ {
++    uint64_t rose = 0;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    QEMU_BUILD_BUG_ON(ESP_GPIO_MAX_PINS > 64);
+     for (unsigned pad = 0; pad < ESP_GPIO_MAX_PINS; pad++) {
++        bool was_high = s->pad_state[pad][0] == 'H';
++
+         esp32_gpio_resolve_pad(s, pad);
+         esp32_trace_pad_state(pad, s->pad_state[pad]);
++        if (!was_high && s->pad_state[pad][0] == 'H') {
++            rose |= BIT_ULL(pad);
++        }
++    }
++    if (!notify || !s->pad_high_fn) {
++        return;
++    }
++    for (unsigned pad = 0; pad < ESP_GPIO_MAX_PINS; pad++) {
++        if (rose & BIT_ULL(pad)) {
++            s->pad_high_fn(s->pad_high_opaque, pad, now);
++        }
+     }
+ }
+ 
++void esp32_gpio_set_pad_high_notify(Esp32GpioState *s, Esp32GpioPadHighFn fn,
++                                    void *opaque)
++{
++    s->pad_high_fn = fn;
++    s->pad_high_opaque = opaque;
++}
++
+ /*
+  * The W record of an IO_MUX write, and the U record for a function the model
+  * does not implement. Function 0 is the reset value, and a pad reads iomux0
+@@ -929,7 +967,7 @@ static void esp32_gpio_matrix_level_in(void *opaque, int sig, int level)
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+ 
+     s->matrix_level[sig] = level ? ESP32_MATRIX_HIGH : ESP32_MATRIX_LOW;
+-    esp32_gpio_resolve_all(s);
++    esp32_gpio_resolve_all(s, true);
+ }
+ 
+ static void esp32_gpio_matrix_oe_in(void *opaque, int sig, int level)
+@@ -937,7 +975,7 @@ static void esp32_gpio_matrix_oe_in(void *opaque, int sig, int level)
+     Esp32GpioState *s = ESP32_GPIO(opaque);
+ 
+     s->matrix_oe[sig] = level ? ESP32_MATRIX_HIGH : ESP32_MATRIX_LOW;
+-    esp32_gpio_resolve_all(s);
++    esp32_gpio_resolve_all(s, true);
+ }
+ 
+ static void esp32_gpio_get_pad_state(Object *obj, Visitor *v, const char *name,
+@@ -1282,6 +1320,26 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+     return r;
+ }
+ 
++/*
++ * The selector overwrite of a trace-faults poke: OUT_SEL (bits 0 to 8) only. The
++ * inversion and output-enable fields keep their values and their knownness. The
++ * write goes through the same register apply, pad record and resolution as a
++ * guest write.
++ */
++#define ESP32_GPIO_OUT_SEL_MASK 0x1ffu
++
++bool esp32_gpio_poke_out_sel(Esp32GpioState *s, unsigned pad, unsigned value)
++{
++    if (!esp32_gpio_is_classic(s) || !esp32_gpio_pad_has_output(pad)) {
++        return false;
++    }
++    esp32_gpio_reg_apply(&s->func_out_sel[pad], &s->func_known[pad],
++                         ESP32_GPIO_OUT_SEL_MASK, REG_WRITE, value, 0, 4);
++    esp32_trace_pad_write(pad, "out_sel");
++    esp32_gpio_resolve_all(s, true);
++    return true;
++}
++
+ static void esp32_gpio_write(void *opaque, hwaddr addr,
+                        uint64_t value, unsigned int size)
+ {
+@@ -1292,7 +1350,7 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+     }
+     if (esp32_gpio_is_classic(s) &&
+         esp32_gpio_classic_write(s, addr, value, size)) {
+-        esp32_gpio_resolve_all(s);
++        esp32_gpio_resolve_all(s, true);
+         return;
+     }
+     if (s->out_off && addr == s->out_off) {
+@@ -1457,7 +1515,7 @@ static void esp32_gpio_iomux_write_classic(void *opaque, hwaddr addr,
+                              value, shift, size);
+         esp32_gpio_trace_iomux(s, pad, word, shift, size, value);
+     }
+-    esp32_gpio_resolve_all(s);
++    esp32_gpio_resolve_all(s, true);
+ }
+ 
+ static const MemoryRegionOps iomux_classic_ops = {
+@@ -1740,7 +1798,7 @@ static void esp32_gpio_rtcio_write(void *opaque, hwaddr addr, uint64_t value,
+         if ((value << shift) & lanes & ~esp32_gpio_dig_hold_mapped()) {
+             esp32_trace_guest_unmodelled("rtcio", word, value << shift);
+         }
+-        esp32_gpio_resolve_all(s);
++        esp32_gpio_resolve_all(s, true);
+         return;
+     }
+     if (word <= 0x14) {
+@@ -1772,7 +1830,7 @@ static void esp32_gpio_rtcio_write(void *opaque, hwaddr addr, uint64_t value,
+         /* A DAC enabled on GPIO25 or GPIO26 is not modelled */
+         esp32_trace_guest_unmodelled("rtcio", word, value << shift);
+     }
+-    esp32_gpio_resolve_all(s);
++    esp32_gpio_resolve_all(s, true);
+ }
+ 
+ static const MemoryRegionOps rtcio_ops = {
+@@ -1806,8 +1864,8 @@ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+         /* The input select reset is x and no pad depends on it here: zero */
+         memset(s->func_in_sel, 0, sizeof(s->func_in_sel));
+         esp32_gpio_reset_io_mux(s);
+-        /* Resolves the pads once, at the end of the reset */
+-        esp32_gpio_resolve_all(s);
++        /* Resolves the pads once, at the end of the reset: no notification */
++        esp32_gpio_resolve_all(s, false);
+         /* Matrix inputs are external and keep their last values */
+     }
+ }
+@@ -1868,7 +1926,7 @@ static void esp32_gpio_init(Object *obj)
+         }
+         object_property_add_str(obj, "trace-test", NULL,
+                                 esp32_gpio_set_trace_test);
+-        esp32_gpio_resolve_all(s);
++        esp32_gpio_resolve_all(s, false);
+     }
+ }
+ 
+diff --git a/hw/misc/esp32_rmt.c b/hw/misc/esp32_rmt.c
+index 4d9b2de..03d9dbb 100644
+--- a/hw/misc/esp32_rmt.c
++++ b/hw/misc/esp32_rmt.c
+@@ -678,6 +678,93 @@ static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
+     esp32_rmt_update_irq(s);
+ }
+ 
++#define RMT_CONF1_STROBES (R_RMT_CONF1_TX_START_MASK | \
++                           R_RMT_CONF1_MEM_WR_RST_MASK | \
++                           R_RMT_CONF1_MEM_RD_RST_MASK | \
++                           R_RMT_CONF1_APB_MEM_RST_MASK | \
++                           R_RMT_CONF1_REF_CNT_RST_MASK)
++
++/*
++ * Writes CONF1 with the stored value and one field changed; the strobes are
++ * never set by an overwrite.
++ */
++/*
++ * The reason a poke is refused while the module's clock is gated or its reset is
++ * held: the write would have no effect there, so nothing is written. NULL when
++ * the module accepts the poke.
++ */
++static const char *esp32_rmt_poke_refusal(const Esp32RmtState *s)
++{
++    if (!s->clk_en) {
++        return "the pulse generator's clock is gated";
++    }
++    if (s->rst_in) {
++        return "the pulse generator's reset is held";
++    }
++    return NULL;
++}
++
++static const char *esp32_rmt_poke_conf1(Esp32RmtState *s, unsigned ch,
++                                        uint32_t field_mask, bool set)
++{
++    const char *refusal = esp32_rmt_poke_refusal(s);
++    uint32_t value;
++
++    if (refusal) {
++        return refusal;
++    }
++    value = s->chan[ch].conf1 & ~RMT_CONF1_STROBES;
++    value = set ? (value | field_mask) : (value & ~field_mask);
++    esp32_rmt_write(s, RMT_CONF1(ch), value, 4);
++    return NULL;
++}
++
++const char *esp32_rmt_poke_idle_level(Esp32RmtState *s, unsigned ch, bool level)
++{
++    return esp32_rmt_poke_conf1(s, ch, R_RMT_CONF1_IDLE_OUT_LV_MASK, level);
++}
++
++const char *esp32_rmt_poke_idle_enable(Esp32RmtState *s, unsigned ch, bool enable)
++{
++    return esp32_rmt_poke_conf1(s, ch, R_RMT_CONF1_IDLE_OUT_EN_MASK, enable);
++}
++
++/*
++ * Finds the first zero-period entry the transmitter has not read in ch's
++ * latched region (the end marker that would end the transmission) and sets
++ * its period to 1, keeping its level and the other half of its word.
++ */
++const char *esp32_rmt_poke_end_marker(Esp32RmtState *s, unsigned ch)
++{
++    const Esp32RmtChannel *c = &s->chan[ch];
++    uint32_t entries = 2 * ESP32_RMT_BLOCK_WORDS * c->latched_mem;
++    const char *refusal = esp32_rmt_poke_refusal(s);
++
++    if (refusal) {
++        return refusal;
++    }
++    if (!c->active) {
++        return "no transmission to overwrite an end marker in";
++    }
++    for (uint32_t k = c->entry; k < entries; k++) {
++        uint32_t period;
++        unsigned level;
++
++        esp32_rmt_fetch(s, ch, k, &period, &level);
++        if (period == 0) {
++            uint32_t word = (ch * ESP32_RMT_BLOCK_WORDS + k / 2) %
++                            ESP32_RMT_RAM_WORDS;
++            unsigned shift = (k & 1) ? 16 : 0;
++            uint32_t value = s->ram[word] & ~(RMT_ENTRY_PERIOD_MASK << shift);
++
++            value |= 1u << shift;
++            esp32_rmt_write(s, RMT_RAM_BASE + 4 * word, value, 4);
++            return NULL;
++        }
++    }
++    return "the transmission has no end marker ahead";
++}
++
+ static const MemoryRegionOps esp32_rmt_ops = {
+     .read = esp32_rmt_read,
+     .write = esp32_rmt_write,
+diff --git a/hw/misc/esp32_trace.c b/hw/misc/esp32_trace.c
+index 3acc4ad..e89a75d 100644
+--- a/hw/misc/esp32_trace.c
++++ b/hw/misc/esp32_trace.c
+@@ -62,6 +62,7 @@ typedef struct Esp32Trace {
+     bool sealed;
+     int64_t end_ns;
+     bool failed;
++    bool reported;
+     const char *failure;
+     char last[TRACE_PADS][ESP32_TRACE_STATE_LEN];
+     bool have_last[TRACE_PADS];
+@@ -102,6 +103,7 @@ static void trace_fail(const char *reason)
+     trace.failure = reason;
+     if (trace.initial_done) {
+         error_report("esp32 pin tap: %s", reason);
++        trace.reported = true;
+         qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, 1);
+     }
+ }
+@@ -173,6 +175,7 @@ void esp32_trace_attach(CharBackend *be, void *owner, Esp32TraceRouteFn route)
+     trace.in_section = false;
+     trace.sealed = false;
+     trace.failed = false;
++    trace.reported = false;
+     trace.failure = NULL;
+     memset(trace.have_last, 0, sizeof(trace.have_last));
+ }
+@@ -339,14 +342,23 @@ void esp32_trace_signal_config(unsigned sig)
+     }
+ }
+ 
+-void esp32_trace_fail(const char *reason)
++Esp32TraceFail esp32_trace_fail(const char *reason)
+ {
+     uint64_t now;
+ 
++    if (trace.failed) {
++        return trace.reported ? ESP32_TRACE_FAIL_EARLIER : ESP32_TRACE_FAIL_UNREPORTED;
++    }
+     if (!trace_enter(&now)) {
+-        return;
++        return ESP32_TRACE_FAIL_UNREPORTED;
+     }
+     trace_fail(reason);
++    return trace.reported ? ESP32_TRACE_FAIL_REPORTED : ESP32_TRACE_FAIL_UNREPORTED;
++}
++
++bool esp32_trace_failed(void)
++{
++    return trace.failed;
+ }
+ 
+ void esp32_trace_fault_begin(unsigned index)
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index d8f8770..874556f 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -26,12 +26,14 @@
+ #include "hw/i2c/i2c.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/xtensa/esp32.h"
++#include "hw/xtensa/esp32_fault.h"
+ #include "hw/misc/ssi_psram.h"
+ #include "hw/sd/dwc_sdmmc.h"
+ #include "core-esp32/core-isa.h"
+ #include "qemu/datadir.h"
+ #include "qemu/cutils.h"
+ #include "qemu/timer.h"
++#include "hw/misc/esp32_trace.h"
+ #include "hw/misc/esp32_trace_internal.h"
+ #include "sysemu/sysemu.h"
+ #include "sysemu/reset.h"
+@@ -139,6 +141,81 @@ static void esp32_request_cpu_reset(Esp32SocState *s, int n,
+     }
+ }
+ 
++/*
++ * The mask, the causes and the shutdown cause of each reset. A cause of -1
++ * keeps the stored one. The table holds the reset kinds of scheduled faults;
++ * their causes are the reset reason values of table 7.1-1 in the ESP32
++ * Technical Reference Manual, chapter 7. The digital reset line records the
++ * software system reset's cause, as the dig row does: both are written by the
++ * request function that takes the request. The watchdog inputs write their own
++ * causes the same way. The RTC watchdog kinds take the causes the pinned QEMU
++ * names for them (ESP32_RTCWDT_SYS_RESET, 9, for rtcwdt-sys;
++ * ESP32_RTCWDT_RTC_RESET, 16, for rtcwdt-rtc). Table 7.1-1 gives cause 9 the
++ * core reset (mask 7) and cause 16 the system reset (mask f); each kind's mask
++ * follows its cause's row there.
++ */
++typedef struct Esp32ResetSpec {
++    uint32_t mask;
++    int causes[ESP32_CPU_COUNT];
++    ShutdownCause shutdown;
++} Esp32ResetSpec;
++
++static const Esp32ResetSpec esp32_reset_specs[] = {
++    [ESP32_RESET_DIG] = { ESP32_SOC_RESET_DIG,
++                          { ESP32_SW_SYS_RESET, ESP32_SW_SYS_RESET },
++                          SHUTDOWN_CAUSE_GUEST_RESET },
++    [ESP32_RESET_MWDT0_SYS] = { ESP32_SOC_RESET_DIG, { ESP32_TG0WDT_SYS_RESET, ESP32_TG0WDT_SYS_RESET },
++                                SHUTDOWN_CAUSE_GUEST_RESET },
++    [ESP32_RESET_MWDT1_SYS] = { ESP32_SOC_RESET_DIG, { ESP32_TG1WDT_SYS_RESET, ESP32_TG1WDT_SYS_RESET },
++                                SHUTDOWN_CAUSE_GUEST_RESET },
++    [ESP32_RESET_MWDT0_CPU] = { ESP32_SOC_RESET_PROCPU, { ESP32_TGWDT_CPU_RESET, -1 },
++                                SHUTDOWN_CAUSE_GUEST_RESET },
++    /* As the input path: an APP CPU reset does not make -no-reboot exit */
++    [ESP32_RESET_MWDT1_CPU] = { ESP32_SOC_RESET_APPCPU, { -1, ESP32_TGWDT_CPU_RESET },
++                                SHUTDOWN_CAUSE_SUBSYSTEM_RESET },
++    [ESP32_RESET_RTCWDT_SYS] = { ESP32_SOC_RESET_DIG, { ESP32_RTCWDT_SYS_RESET, ESP32_RTCWDT_SYS_RESET },
++                                 SHUTDOWN_CAUSE_GUEST_RESET },
++    [ESP32_RESET_RTCWDT_RTC] = { ESP32_SOC_RESET_ALL, { ESP32_RTCWDT_RTC_RESET, ESP32_RTCWDT_RTC_RESET },
++                                 SHUTDOWN_CAUSE_GUEST_RESET },
++    [ESP32_RESET_POWERON] = { ESP32_SOC_RESET_ALL, { ESP32_POWERON_RESET, ESP32_POWERON_RESET },
++                              SHUTDOWN_CAUSE_GUEST_RESET },
++};
++
++/*
++ * The one reset dispatch of a scheduled fault: the reset is applied now, so its
++ * records lie inside the entry's pair.
++ */
++static void esp32_soc_reset_with(Esp32SocState *s, const Esp32ResetSpec *spec)
++{
++    if (spec->mask & ESP32_SOC_RESET_PERIPH) {
++        esp32_dport_clear_ill_trap_state(&s->dport);
++    }
++    for (int i = 0; i < ESP32_CPU_COUNT; i++) {
++        if (spec->causes[i] >= 0) {
++            s->rtc_cntl.reset_cause[i] = spec->causes[i];
++        }
++    }
++    s->requested_reset = spec->mask;
++    /*
++     * A CPU in the reset's scope is not waiting while the reset runs. The RTC
++     * part re-arms a CCOMPARE timer when the CPU clock changes; with every CPU
++     * idle, icount_start_warp_timer would move the clock to that timer's
++     * deadline inside the reset, between its records. The CPU reset sets
++     * halted again from the run stall.
++     */
++    for (int i = 0; i < ESP32_CPU_COUNT; i++) {
++        if (spec->mask & (i == 0 ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU)) {
++            CPU(&s->cpu[i])->halted = 0;
++        }
++    }
++    qemu_system_reset(spec->shutdown);
++}
++
++void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
++{
++    esp32_soc_reset_with(soc, &esp32_reset_specs[kind]);
++}
++
+ static void esp32_dig_reset(void *opaque, int n, int level)
+ {
+     if (level) {
+@@ -167,6 +244,21 @@ static void esp32_timg_sys_reset(void *opaque, int n, int level)
+     }
+ }
+ 
++/*
++ * The pads' reset records take the clock of the reset's own record. A clock that
++ * has moved since then (a CPU clock change in the RTC part can warp the clock
++ * while every CPU is idle, see esp32_soc_reset_with) would stamp the pads later
++ * than the reset, so the run fails. A move after the pads is not checked: it
++ * falsifies no record. Only the fixture runs reach this check: under qtest an
++ * idle warp does not move the clock.
++ */
++static void esp32_reset_check_clock(int64_t record_ns)
++{
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) != record_ns) {
++        esp32_trace_fail("the clock moved between a reset's record and its pads");
++    }
++}
++
+ static void esp32_soc_reset(DeviceState *dev)
+ {
+     Esp32SocState *s = ESP32_SOC(dev);
+@@ -179,6 +271,7 @@ static void esp32_soc_reset(DeviceState *dev)
+     if (s->requested_reset == 0) {
+         s->requested_reset = ESP32_SOC_RESET_ALL;
+     }
++    int64_t record_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     esp32_trace_reset(s->requested_reset, s->rtc_cntl.reset_cause[0],
+                       s->rtc_cntl.reset_cause[1]);
+     /*
+@@ -203,6 +296,7 @@ static void esp32_soc_reset(DeviceState *dev)
+         device_cold_reset(DEVICE(&s->aes));
+         device_cold_reset(DEVICE(&s->rsa));
+         device_cold_reset(DEVICE(&s->gpio));
++        esp32_reset_check_clock(record_ns);
+         device_cold_reset(DEVICE(&s->rmt));
+         device_cold_reset(DEVICE(&s->apbctrl));
+         for (int i = 0; i < ESP32_UART_COUNT; ++i) {
+@@ -237,12 +331,16 @@ static void esp32_soc_reset(DeviceState *dev)
+         cpu_reset(CPU(&s->cpu[0]));
+         /* Silicon resets CPENABLE to 0xff; the Xtensa CPU reset leaves it at 0. */
+         s->cpu[0].env.sregs[CPENABLE] = 0xff;
++        /* A scheduled fault's stall ends at a reset of its CPU (model rule) */
++        qemu_set_irq(qdev_get_gpio_in_named(DEVICE(s), ESP32_FAULT_STALL_GPIO, 0), 0);
+     }
+     if (s->requested_reset & ESP32_SOC_RESET_APPCPU) {
+         xtensa_select_static_vectors(&s->cpu[1].env, s->rtc_cntl.stat_vector_sel[1]);
+         remove_cpu_watchpoints(&s->cpu[1]);
+         cpu_reset(CPU(&s->cpu[1]));
+         s->cpu[1].env.sregs[CPENABLE] = 0xff;
++        /* A scheduled fault's stall ends at a reset of its CPU (model rule) */
++        qemu_set_irq(qdev_get_gpio_in_named(DEVICE(s), ESP32_FAULT_STALL_GPIO, 1), 0);
+     }
+     s->requested_reset = 0;
+ }
+@@ -257,6 +355,7 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+     } else {
+         stall = s->rtc_cntl.cpu_stall_state[1] || s->dport.appcpu_stall_state || (!s->dport.appcpu_clkgate_state);
+     }
++    stall = stall || s->fault_stall[n];
+ 
+     if (stall != s->cpu[n].env.runstall) {
+         if (!stall) {
+@@ -267,6 +366,19 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+     }
+ }
+ 
++/*
++ * A scheduled fault's stall (ESP32_FAULT_STALL_GPIO): the level is kept apart
++ * from the RTC and DPORT sources, which drive cpu-stall, so that the stall is
++ * not cleared by a deassert from another source.
++ */
++static void esp32_fault_stall(void *opaque, int n, int level)
++{
++    Esp32SocState *s = ESP32_SOC(opaque);
++
++    s->fault_stall[n] = level;
++    esp32_cpu_stall(opaque, n, level);
++}
++
+ static void esp32_clk_update(void* opaque, int n, int level)
+ {
+     Esp32SocState *s = ESP32_SOC(opaque);
+@@ -781,6 +893,7 @@ static void esp32_soc_init(Object *obj)
+     qdev_init_gpio_in_named(DEVICE(s), esp32_dig_reset, ESP32_RTC_DIG_RESET_GPIO, 1);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
++    qdev_init_gpio_in_named(DEVICE(s), esp32_fault_stall, ESP32_FAULT_STALL_GPIO, ESP32_CPU_COUNT);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
+@@ -826,7 +939,6 @@ static uint64_t translate_phys_addr(void *opaque, uint64_t addr)
+  * Largest accepted trace-end-ns: 900 seconds of virtual time. The check, the
+  * start-up message and the property description are all built from it.
+  */
+-#define ESP32_TRACE_END_NS_MAX 900000000000ULL
+ 
+ struct Esp32MachineState {
+     MachineState parent;
+@@ -838,6 +950,8 @@ struct Esp32MachineState {
+     /* The bound the timer was armed with; the line prints this value */
+     uint64_t trace_end_armed_ns;
+     QEMUTimer trace_end_timer;
++    /* Scheduled faults (trace-faults), armed once the SoC exists */
++    char *trace_faults;
+ };
+ #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
+ 
+@@ -947,7 +1061,14 @@ static void esp32_trace_end_timer_cb(void *opaque)
+     Esp32MachineState *ms = opaque;
+     int exit_code = 0;
+ 
+-    if (!esp32_trace_seal_at_bound()) {
++    bool certify = esp32_trace_seal_at_bound();
++
++    if (ms->esp32.fault_failed) {
++        /* The events device failed in this run: no line and status 1, whatever the tap says */
++        qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, 1);
++        return;
++    }
++    if (!certify) {
+         return;
+     }
+     if (fprintf(stderr, "trace-end-ns reached %llu\n",
+@@ -979,6 +1100,21 @@ static void esp32_machine_set_trace_end_ns(Object *obj, const char *value,
+     ms->trace_end_ns = ns;
+ }
+ 
++static void esp32_machine_set_trace_faults(Object *obj, const char *value,
++                                           Error **errp)
++{
++    Esp32MachineState *ms = ESP32_MACHINE(obj);
++
++    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
++        error_setg(errp, "trace-faults cannot be changed after the machine starts");
++        return;
++    }
++
++    /* Parsed when the machine is initialised: the grammar is checked there */
++    g_free(ms->trace_faults);
++    ms->trace_faults = g_strdup(value);
++}
++
+ static void esp32_machine_init(MachineState *machine)
+ {
+     BlockBackend* blk = NULL;
+@@ -1101,6 +1237,13 @@ static void esp32_machine_init(MachineState *machine)
+                       esp32_trace_end_timer_cb, ms);
+         timer_mod_ns(&ms->trace_end_timer, ms->trace_end_armed_ns);
+     }
++
++    Error *fault_err = NULL;
++    if (!esp32_faults_arm(ss, ms->trace_faults ? ms->trace_faults : "",
++                          ms->trace_end_ns, &fault_err)) {
++        error_reportf_err(fault_err, "esp32: ");
++        exit(1);
++    }
+ }
+ 
+ static ram_addr_t esp32_fixup_ram_size(ram_addr_t requested_size)
+@@ -1136,6 +1279,10 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+                            "%" PRIu64 ")", (uint64_t)ESP32_TRACE_END_NS_MAX);
+     object_class_property_set_description(oc, "trace-end-ns", desc);
+     g_free(desc);
++    object_class_property_add_str(oc, "trace-faults", NULL,
++                                  esp32_machine_set_trace_faults);
++    object_class_property_set_description(oc, "trace-faults",
++        "scheduled faults: one <trigger>:<action> entry; empty for none");
+ }
+ 
+ static const TypeInfo esp32_info = {
+diff --git a/hw/xtensa/esp32_fault.c b/hw/xtensa/esp32_fault.c
+new file mode 100644
+index 0000000..85925b6
+--- /dev/null
++++ b/hw/xtensa/esp32_fault.c
+@@ -0,0 +1,597 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Scheduled faults of the classic ESP32 machine: the trace-faults machine
++ * property. Its value is exactly one entry, <trigger>:<action>, with no commas,
++ * spaces or quotes; a second entry, or a trailing ';', stops the start:
++ *
++ *   trigger = t=<ns>                  absolute virtual time since power-on
++ *           | gpio<P>=H[#<k>]+<ns>    <ns> after pad P is driven high for the
++ *                                     k-th time; k is 2 or more, the first
++ *                                     occurrence has no suffix
++ *   action  = reset=<kind>            kind: dig, mwdt0-sys, mwdt1-sys,
++ *                                     mwdt0-cpu, mwdt1-cpu, rtcwdt-sys,
++ *                                     rtcwdt-rtc, poweron
++ *           | stall=<cpu>             cpu: pro, app, both; the stall lasts
++ *                                     until a reset whose scope includes the CPU
++ *           | poke=<target>=<value>   gpio.out.<P>, gpio.enable.<P>,
++ *                                     gpio.out_sel.<P> (pads with an output),
++ *                                     rmt.idle_level.<C>, rmt.idle_enable.<C>,
++ *                                     rmt.end_marker.<C> (channels 0 to 7)
++ *           | brownout
++ *
++ * poweron is a reset of the whole chip, RTC domain included, with cause POWERON
++ * for both CPUs, through the same path, pending-reset rule and F pair as the
++ * other kinds.
++ *
++ * Numbers are canonical decimals. Every entry is checked when the machine
++ * starts. A value that does not parse stops the start.
++ *
++ * A time trigger is a timer on the virtual clock. A pad trigger counts the rises
++ * of its pad that the GPIO model reports, and arms its timer at the k-th rise's
++ * recorded time plus the offset. The GPIO model reports the rises of one pad pass
++ * after the pass has written its records, each with the time the pass read once
++ * before it, so a rise's records and its trigger share one time. That orders one
++ * pad pass; it does not order the caller's work. The GPIO block's own reset pass
++ * notifies no rise. A peripheral reset that drives a routed pad high does count:
++ * it is the firmware's doing.
++ *
++ * The entry fires in its own timer callback: the F begin and F end records of the
++ * pin tap (trace-tap 1 format) bracket its action, and a reset is applied
++ * synchronously there, so its records lie between F begin and F end, stamped with
++ * the time the timer fires. Once the tap or this device has failed, an entry neither arms
++ * nor fires. If the clock
++ * moves inside the entry the run fails instead (see fault_fire).
++ *
++ * Lateness has two sources, and they are not the same. Under icount with a CPU
++ * running, the instruction budget rounds a timer to the first instruction boundary
++ * at or after its due time: 0 to 7 ns for the runner's fixed shift of 3. With
++ * every CPU idle and sleep=off the clock reaches the next eligible deadline; with
++ * sleep=on the host paces the clock and there is no bound. Nothing here claims
++ * more about when a timer's callback is dispatched.
++ *
++ * This device never inserts a future deadline from inside another model's callback. A
++ * pad rise stores its time and arms the timer due at that time, which cannot move the
++ * clock; the timer's next callback, after the producer has returned and queued its own
++ * next timer, inserts the real deadline. So this device's insertion cannot step the clock over
++ * a continuation the producer has already queued. The clock may still step inside a callback of the pulse generator's transmit
++ * timer when every CPU is idle (its own re-arm); no payload record of that timer follows
++ * the step in its callback. A guest's register write runs while a CPU executes, so the clock
++ * does not step there. Where the clock moves, the two clock checks fail the run for what
++ * the tap records in its window.
++ *
++ * The record format is described in tools/esp32/qemu/README.md, which is in the
++ * Trace repository, not in the emulator tree. The reasoning for running the entry
++ * from the callback is on fault_fire.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/bitops.h"
++#include "sysemu/runstate.h"
++#include "exec/memory.h"
++#include "sysemu/cpu-timers.h"
++#include "sysemu/qtest.h"
++#include "hw/gpio/esp32_gpio.h"
++#include "hw/misc/esp32_trace.h"
++#include "hw/xtensa/esp32_fault.h"
++
++#define FAULT_MAX_NS ESP32_TRACE_END_NS_MAX
++#define FAULT_MAX_PAD 39
++#define FAULT_MAX_OCCURRENCE 16
++
++typedef enum FaultAction {
++    ACTION_RESET,
++    ACTION_STALL,
++    ACTION_POKE,
++    ACTION_BROWNOUT,
++} FaultAction;
++
++typedef enum PokeField {
++    POKE_OUT,
++    POKE_ENABLE,
++    POKE_OUT_SEL,
++    POKE_RMT_IDLE_LEVEL,
++    POKE_RMT_IDLE_ENABLE,
++    POKE_RMT_END_MARKER,
++} PokeField;
++
++typedef struct FaultPoke {
++    PokeField field;
++    unsigned index;         /* a pad (gpio targets) or a channel (rmt targets) */
++    unsigned value;
++} FaultPoke;
++
++typedef struct FaultEntry {
++    Esp32SocState *soc;
++    unsigned index;
++    bool pad_trigger;
++    uint64_t ns;            /* time trigger: absolute; pad trigger: offset */
++    unsigned gpio;
++    unsigned occurrence;
++    unsigned rises;         /* pad trigger: rises of gpio seen so far */
++    uint64_t end_ns;        /* the run's bound: nothing fires at or after it */
++    FaultAction action;
++    Esp32ResetKind reset;
++    unsigned cpus;          /* stall: bit n stalls CPU n */
++    FaultPoke poke;
++    /* The only state that outlives a callback: a pad trigger between its rise and its deadline */
++    bool pending;
++    int64_t rise_ns;
++    QEMUTimer timer;
++} FaultEntry;
++
++typedef struct FaultSchedule {
++    uint64_t end_ns;
++    FaultEntry entry;
++} FaultSchedule;
++
++static const struct {
++    const char *name;
++    Esp32ResetKind kind;
++} reset_names[] = {
++    { "dig", ESP32_RESET_DIG },
++    { "mwdt0-sys", ESP32_RESET_MWDT0_SYS },
++    { "mwdt1-sys", ESP32_RESET_MWDT1_SYS },
++    { "mwdt0-cpu", ESP32_RESET_MWDT0_CPU },
++    { "mwdt1-cpu", ESP32_RESET_MWDT1_CPU },
++    { "rtcwdt-sys", ESP32_RESET_RTCWDT_SYS },
++    { "rtcwdt-rtc", ESP32_RESET_RTCWDT_RTC },
++    { "poweron", ESP32_RESET_POWERON },
++};
++
++/* Consumes lit at *p when it is there */
++static bool take(const char **p, const char *lit)
++{
++    size_t len = strlen(lit);
++
++    if (strncmp(*p, lit, len) != 0) {
++        return false;
++    }
++    *p += len;
++    return true;
++}
++
++/* A decimal number in canonical form (no sign, no leading zero), at most max */
++static bool take_number(const char **p, uint64_t max, uint64_t *value)
++{
++    const char *s = *p;
++    uint64_t v = 0;
++
++    if (!g_ascii_isdigit(*s) || (*s == '0' && g_ascii_isdigit(s[1]))) {
++        return false;
++    }
++    for (; g_ascii_isdigit(*s); s++) {
++        unsigned digit = *s - '0';
++
++        if (digit > max || v > (max - digit) / 10) {
++            return false;
++        }
++        v = v * 10 + digit;
++    }
++    *p = s;
++    *value = v;
++    return true;
++}
++
++static bool parse_trigger(const char **p, FaultEntry *e, const char **reason)
++{
++    uint64_t pad = 0;
++    uint64_t occurrence = 1;
++
++    if (take(p, "t=")) {
++        e->pad_trigger = false;
++        if (!take_number(p, FAULT_MAX_NS, &e->ns)) {
++            *reason = "invalid time trigger";
++            return false;
++        }
++        return true;
++    }
++    e->pad_trigger = true;
++    if (!take(p, "gpio") || !take_number(p, FAULT_MAX_PAD, &pad) ||
++        !take(p, "=H")) {
++        *reason = "invalid trigger";
++        return false;
++    }
++    /* #1 is not written: the default occurrence has no suffix */
++    if (take(p, "#")) {
++        if (!take_number(p, FAULT_MAX_OCCURRENCE, &occurrence) ||
++            occurrence < 2) {
++            *reason = "invalid occurrence";
++            return false;
++        }
++    }
++    if (!take(p, "+") || !take_number(p, FAULT_MAX_NS, &e->ns)) {
++        *reason = "invalid trigger offset";
++        return false;
++    }
++    e->gpio = pad;
++    e->occurrence = occurrence;
++    return true;
++}
++
++/*
++ * Classic ESP32 GPIO register offsets of the write each poke makes (the same
++ * registers a guest writes; W1TS and W1TC set and clear without a whole-register
++ * write).
++ */
++#define GPIO_OUT_W1TS 0x08
++#define GPIO_OUT_W1TC 0x0c
++#define GPIO_OUT1_W1TS 0x14
++#define GPIO_OUT1_W1TC 0x18
++#define GPIO_ENABLE_W1TS 0x24
++#define GPIO_ENABLE_W1TC 0x28
++#define GPIO_ENABLE1_W1TS 0x30
++#define GPIO_ENABLE1_W1TC 0x34
++
++static bool parse_poke(const char *text, FaultEntry *e, const char **reason)
++{
++    static const struct {
++        const char *prefix;
++        PokeField field;
++        uint64_t max_index;
++        uint64_t max_value;
++    } targets[] = {
++        { "gpio.out.", POKE_OUT, FAULT_MAX_PAD, 1 },
++        { "gpio.enable.", POKE_ENABLE, FAULT_MAX_PAD, 1 },
++        { "gpio.out_sel.", POKE_OUT_SEL, FAULT_MAX_PAD, 511 },
++        { "rmt.idle_level.", POKE_RMT_IDLE_LEVEL, ESP32_RMT_CHANNELS - 1, 1 },
++        { "rmt.idle_enable.", POKE_RMT_IDLE_ENABLE, ESP32_RMT_CHANNELS - 1, 1 },
++        { "rmt.end_marker.", POKE_RMT_END_MARKER, ESP32_RMT_CHANNELS - 1, 0 },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(targets); i++) {
++        const char *p = text;
++        uint64_t pad = 0;
++        uint64_t value = 0;
++
++        if (!take(&p, targets[i].prefix)) {
++            continue;
++        }
++        if (!take_number(&p, targets[i].max_index, &pad) || !take(&p, "=") ||
++            !take_number(&p, targets[i].max_value, &value) || *p != '\0') {
++            *reason = "invalid poke";
++            return false;
++        }
++        /* GPIO targets need the pad's output register: OUT, ENABLE and OUT_SEL */
++        if (targets[i].field <= POKE_OUT_SEL && !esp32_gpio_pad_has_output(pad)) {
++            *reason = "pad has no output register";
++            return false;
++        }
++        e->action = ACTION_POKE;
++        e->poke = (FaultPoke){ targets[i].field, pad, value };
++        return true;
++    }
++    *reason = "invalid poke target";
++    return false;
++}
++
++static bool parse_action(const char *text, FaultEntry *e, const char **reason)
++{
++    if (strncmp(text, "reset=", strlen("reset=")) == 0) {
++        for (size_t i = 0; i < G_N_ELEMENTS(reset_names); i++) {
++            if (strcmp(text + strlen("reset="), reset_names[i].name) == 0) {
++                e->action = ACTION_RESET;
++                e->reset = reset_names[i].kind;
++                return true;
++            }
++        }
++        *reason = "unknown reset kind";
++        return false;
++    }
++    if (strncmp(text, "stall=", strlen("stall=")) == 0) {
++        const char *cpu = text + strlen("stall=");
++
++        if (strcmp(cpu, "pro") == 0) {
++            e->cpus = 1;
++        } else if (strcmp(cpu, "app") == 0) {
++            e->cpus = 2;
++        } else if (strcmp(cpu, "both") == 0) {
++            e->cpus = 3;
++        } else {
++            *reason = "unknown CPU";
++            return false;
++        }
++        e->action = ACTION_STALL;
++        return true;
++    }
++    if (strncmp(text, "poke=", strlen("poke=")) == 0) {
++        return parse_poke(text + strlen("poke="), e, reason);
++    }
++    if (strcmp(text, "brownout") == 0) {
++        e->action = ACTION_BROWNOUT;
++        return true;
++    }
++    *reason = "invalid action";
++    return false;
++}
++
++static bool parse_entry(const char *text, uint64_t end_ns, FaultEntry *e,
++                        const char **reason)
++{
++    const char *p = text;
++
++    if (!parse_trigger(&p, e, reason)) {
++        return false;
++    }
++    if (!take(&p, ":")) {
++        *reason = "invalid entry";
++        return false;
++    }
++    if (!parse_action(p, e, reason)) {
++        return false;
++    }
++    if (!e->pad_trigger && (e->ns < 1 || e->ns >= end_ns)) {
++        *reason = "time trigger is not before trace-end-ns (and at least 1)";
++        return false;
++    }
++    return true;
++}
++
++/* Stalls (level 1) or releases (level 0) the CPUs named by the bit mask */
++static void fault_stall_cpus(Esp32SocState *soc, unsigned cpus, int level)
++{
++    for (unsigned cpu = 0; cpu < ESP32_CPU_COUNT; cpu++) {
++        if (cpus & BIT(cpu)) {
++            qemu_set_irq(qdev_get_gpio_in_named(DEVICE(soc), ESP32_FAULT_STALL_GPIO, cpu),
++                         level);
++        }
++    }
++}
++
++/* The RMT overwrites: through the pulse generator's write function; the refusal reason, or NULL */
++static const char *fault_poke_rmt(FaultEntry *e)
++{
++    const FaultPoke *poke = &e->poke;
++
++    switch (poke->field) {
++    case POKE_RMT_IDLE_LEVEL:
++        return esp32_rmt_poke_idle_level(&e->soc->rmt, poke->index, poke->value);
++    case POKE_RMT_IDLE_ENABLE:
++        return esp32_rmt_poke_idle_enable(&e->soc->rmt, poke->index, poke->value);
++    case POKE_RMT_END_MARKER:
++        return esp32_rmt_poke_end_marker(&e->soc->rmt, poke->index);
++    default:
++        return "the poke has no known target";
++    }
++}
++
++/* Writes the poke through the GPIO model's register path: the refusal reason, or NULL */
++static const char *fault_poke(FaultEntry *e)
++{
++    const FaultPoke *poke = &e->poke;
++    unsigned bank = poke->index / 32;
++
++    if (poke->field >= POKE_RMT_IDLE_LEVEL) {
++        return fault_poke_rmt(e);
++    }
++    uint64_t bit = BIT_ULL(poke->index % 32);
++    hwaddr offset;
++    uint64_t data = bit;
++
++    switch (poke->field) {
++    case POKE_OUT:
++        offset = bank ? (poke->value ? GPIO_OUT1_W1TS : GPIO_OUT1_W1TC)
++                      : (poke->value ? GPIO_OUT_W1TS : GPIO_OUT_W1TC);
++        break;
++    case POKE_ENABLE:
++        offset = bank ? (poke->value ? GPIO_ENABLE1_W1TS : GPIO_ENABLE1_W1TC)
++                      : (poke->value ? GPIO_ENABLE_W1TS : GPIO_ENABLE_W1TC);
++        break;
++    case POKE_OUT_SEL:
++        /* OUT_SEL only, through the GPIO model: unknown neighbours stay unknown */
++        return esp32_gpio_poke_out_sel(&e->soc->gpio, poke->index, poke->value)
++               ? NULL : "the GPIO selector write was not accepted";
++    default:
++        return "the poke has no known target";
++    }
++    return memory_region_dispatch_write(&e->soc->gpio.iomem, offset, data, MO_32,
++                                        MEMTXATTRS_UNSPECIFIED) == MEMTX_OK
++           ? NULL : "the GPIO write was not accepted";
++}
++
++/*
++ * The one failure path of the scheduled faults. The first error ends the device's own
++ * callbacks (the flag). The pin tap makes the attempt: it prints the reason
++ * (REPORTED), finds that it had already printed one (EARLIER), or cannot report
++ * (UNREPORTED: not attached, sealed, at or after the bound, or no initial block). The
++ * device names the entry only in the last case. Every case requests exit status 1; a
++ * repeated request changes nothing, so the run exits once.
++ */
++static void fault_fail(Esp32SocState *soc, unsigned index, const char *reason)
++{
++    if (soc->fault_failed) {
++        return;
++    }
++    soc->fault_failed = true;
++    if (esp32_trace_fail(reason) == ESP32_TRACE_FAIL_UNREPORTED) {
++        error_report("trace-faults entry %u: %s", index, reason);
++    }
++    qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_HOST_ERROR, 1);
++}
++
++/*
++ * Fires the entry: F begin, the action, F end, all stamped with the time the
++ * timer fires (see the header for the two sources of lateness). If the clock moves inside the entry, the run fails instead of
++ * stamping later records. The callback runs with the big lock held and no CPU inside
++ * translated code: under icount from the CPU scheduler thread between
++ * translation blocks, or from the CPU scheduler thread woken for idle CPUs (the
++ * main loop does not run virtual timers under icount); under qtest no guest
++ * code runs. A reset therefore runs now, and a CPU reset clears only the icount
++ * fields of a timeslice that has not started (cpu_common_reset_hold). An
++ * action that cannot be applied ends the run with status 1 and no F end record.
++ * Nothing fires at or after the bound.
++ */
++static void fault_fire(void *opaque);
++
++/*
++ * The entry's timer callback. For a pad trigger, the first callback comes from the rise, due
++ * at the rise's own time: the producer has returned and queued its next timer, so inserting
++ * the real deadline (rise plus offset) as the last statement cannot step past that timer.
++ * The entry fires now when the deadline is not ahead: a zero offset, or a deadline already
++ * due when the callback is serviced.
++ */
++static void fault_timer(void *opaque)
++{
++    FaultEntry *e = opaque;
++    int64_t due;
++
++    /* After the first error, or once the tap has failed, the entry neither arms nor fires */
++    if (e->soc->fault_failed || esp32_trace_failed()) {
++        return;
++    }
++    if (e->pending) {
++        e->pending = false;
++        due = e->rise_ns + (int64_t)e->ns;
++        if (due > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
++            timer_mod_ns(&e->timer, due);
++            return;
++        }
++    }
++    fault_fire(e);
++}
++
++static void fault_fire(void *opaque)
++{
++    FaultEntry *e = opaque;
++    const char *refusal = NULL;
++    int64_t clock_before;
++
++    /* Nothing fires at or after the bound: no action, nothing written */
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= (int64_t)e->end_ns) {
++        return;
++    }
++    /* An action applies only if it fits the window: a fire at time zero does not fire */
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) == 0) {
++        return;
++    }
++    /*
++     * A reset that is already pending when the entry fires (the global request,
++     * or the SoC's pending scope) refuses the entry before its begin record. The
++     * check reads the pending state at this callback; it says nothing about when
++     * a request can exist.
++     */
++    if (e->action == ACTION_RESET &&
++        (qemu_reset_requested_get() != SHUTDOWN_CAUSE_NONE || e->soc->requested_reset)) {
++        fault_fail(e->soc, e->index, "a reset is already requested");
++        return;
++    }
++    /*
++     * The clock is read once, before the entry's begin record. An action that
++     * moves the clock would stamp the entry's records at different times, so
++     * the entry fails. The test stage reaches this check, but under qtest an idle
++     * step does not move the clock, so the failing branch is shown only by
++     * fixture runs.
++     */
++    clock_before = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    esp32_trace_fault_begin(e->index);
++    if (esp32_trace_failed()) {
++        /* A failure on the begin record latched: the action is not applied */
++        fault_fail(e->soc, e->index, "the pin tap failed on the begin record");
++        return;
++    }
++    switch (e->action) {
++    case ACTION_RESET:
++        esp32_soc_reset_kind(e->soc, e->reset);
++        break;
++    case ACTION_STALL:
++        /*
++         * The stall lasts until a reset whose scope includes its CPU (the
++         * reset lowers the line, in esp32.c). A stalled CPU's execution is
++         * checked on the fixture run, not in the test stage: the test stage
++         * checks the lines, which the device drives.
++         */
++        fault_stall_cpus(e->soc, e->cpus, 1);
++        break;
++    case ACTION_BROWNOUT:
++        /* Not applied when the detector's own reset is enabled: the run aborts, no end record */
++        if (!esp32_rtc_cntl_brownout(&e->soc->rtc_cntl)) {
++            refusal = "the detector's reset is enabled: the brown-out is not applied";
++        }
++        break;
++    case ACTION_POKE:
++        refusal = fault_poke(e);
++        break;
++    }
++    if (refusal) {
++        fault_fail(e->soc, e->index, refusal);
++        return;
++    }
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) != clock_before) {
++        fault_fail(e->soc, e->index, "the clock moved while the fault was applied");
++        return;
++    }
++    esp32_trace_fault_end(e->index);
++}
++
++/*
++ * A pad went high at rise_ns (the time the GPIO pass recorded for it). The entry counts its
++ * rises; at the occurrence it stores the rise and arms its timer due at that same time. A
++ * timer already due cannot move the clock, and its callback runs after the producer has
++ * returned. Counting stops at the occurrence, so the entry's own action cannot arm it again.
++ */
++static void fault_pad_high(void *opaque, unsigned pad, int64_t rise_ns)
++{
++    FaultSchedule *sched = opaque;
++    FaultEntry *e = &sched->entry;
++
++    if (e->soc->fault_failed || esp32_trace_failed() || !e->pad_trigger ||
++        e->gpio != pad || e->rises >= e->occurrence) {
++        return;
++    }
++    if (++e->rises == e->occurrence && (uint64_t)rise_ns + e->ns < sched->end_ns) {
++        e->pending = true;
++        e->rise_ns = rise_ns;
++        timer_mod_ns(&e->timer, rise_ns);
++    }
++}
++
++bool esp32_faults_arm(Esp32SocState *soc, const char *text, uint64_t end_ns,
++                      Error **errp)
++{
++    g_auto(GStrv) parts = NULL;
++    FaultSchedule *sched;
++    FaultEntry *e;
++    const char *reason = NULL;
++
++    if (text[0] == '\0') {
++        return true;
++    }
++    parts = g_strsplit(text, ";", -1);
++    if (g_strv_length(parts) > 1) {
++        error_setg(errp, "trace-faults holds one entry");
++        return false;
++    }
++    if (end_ns == 0) {
++        error_setg(errp, "trace-faults needs trace-end-ns");
++        return false;
++    }
++    /*
++     * The lateness figure (0 to 7 ns) assumes icount shift=3, the shift the
++     * runner passes. The build does not expose the shift to this device, so
++     * other shifts are not checked here.
++     */
++    if (!qtest_enabled() && icount_enabled() != ICOUNT_PRECISE) {
++        error_setg(errp, icount_enabled() == ICOUNT_DISABLED ?
++                   "trace-faults needs -icount" :
++                   "trace-faults needs a fixed icount shift, not shift=auto");
++        return false;
++    }
++    sched = g_new0(FaultSchedule, 1);
++    sched->end_ns = end_ns;
++    e = &sched->entry;
++    if (!parse_entry(parts[0], end_ns, e, &reason)) {
++        error_setg(errp, "trace-faults entry 0: %s", reason);
++        g_free(sched);
++        return false;
++    }
++    e->soc = soc;
++    e->end_ns = end_ns;
++    e->index = 0;
++    timer_init_ns(&e->timer, QEMU_CLOCK_VIRTUAL, fault_timer, e);
++    if (!e->pad_trigger) {
++        timer_mod_ns(&e->timer, (int64_t)e->ns);
++    }
++    esp32_gpio_set_pad_high_notify(&soc->gpio, fault_pad_high, sched);
++    return true;
++}
+diff --git a/hw/xtensa/meson.build b/hw/xtensa/meson.build
+index c4a594a..210778d 100644
+--- a/hw/xtensa/meson.build
++++ b/hw/xtensa/meson.build
+@@ -7,7 +7,7 @@ xtensa_ss.add(files(
+ xtensa_ss.add(when: 'CONFIG_XTENSA_SIM', if_true: files('sim.c'))
+ xtensa_ss.add(when: 'CONFIG_XTENSA_VIRT', if_true: files('virt.c'))
+ xtensa_ss.add(when: 'CONFIG_XTENSA_XTFPGA', if_true: files('xtfpga.c'))
+-xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32.c', 'esp32_intc.c'))
++xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32.c', 'esp32_fault.c', 'esp32_intc.c'))
+ xtensa_ss.add(when: 'CONFIG_XTENSA_ESP8266', if_true: files('esp8266.c'))
+ xtensa_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files(
+   'esp32s3_clk.c',
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index b2adab2..24ffb94 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -67,6 +67,9 @@ typedef enum Esp32MatrixLevel {
+     ESP32_MATRIX_HIGH,
+ } Esp32MatrixLevel;
+ 
++/* rise_ns: the time the pass read once, before its records; the pass does not step the clock */
++typedef void (*Esp32GpioPadHighFn)(void *opaque, unsigned pad, int64_t rise_ns);
++
+ typedef struct Esp32GpioState {
+     SysBusDevice parent_obj;
+ 
+@@ -125,6 +128,11 @@ typedef struct Esp32GpioState {
+     /* The pin tap (trace-tap 1 records), attached by the tap property */
+     CharBackend tap;
+ 
++    /* Called when a pad's resolved drive becomes high (scheduled faults) */
++    Esp32GpioPadHighFn pad_high_fn;
++    void *pad_high_opaque;
++
++
+     /* IO_MUX state */
+     uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
+     uint32_t num_gpios;
+@@ -133,6 +141,21 @@ typedef struct Esp32GpioState {
+ /* RTC IO is in the RTC domain: the SoC resets it on RTC resets only */
+ void esp32_gpio_reset_rtc_io(Esp32GpioState *s);
+ 
++/*
++ * Registers fn to run each time a pad's resolved drive changes to high. It runs
++ * inside a register write or a reset, so it must only schedule work.
++ */
++void esp32_gpio_set_pad_high_notify(Esp32GpioState *s, Esp32GpioPadHighFn fn,
++                                    void *opaque);
++
++/* Releases (or restores) every pad, as EN low does; a model rule, see the .c file */
++
+ typedef struct Esp32GpioClass {
+     SysBusDeviceClass parent_class;
+ } Esp32GpioClass;
++
++/* True for a pad with an output register (GPIO34 to GPIO39 are input only) */
++bool esp32_gpio_pad_has_output(unsigned pad);
++
++/* The selector overwrite of a trace-faults poke: OUT_SEL only, unknown fields stay unknown */
++bool esp32_gpio_poke_out_sel(Esp32GpioState *s, unsigned pad, unsigned value);
+diff --git a/include/hw/misc/esp32_rmt.h b/include/hw/misc/esp32_rmt.h
+index 8c7507c..b366b4c 100644
+--- a/include/hw/misc/esp32_rmt.h
++++ b/include/hw/misc/esp32_rmt.h
+@@ -79,3 +79,14 @@ struct Esp32RmtState {
+ 
+ /* Reset of the peripherals in a machine reset: cancels transmissions silently */
+ void esp32_rmt_cancel_for_reset(Esp32RmtState *s);
++/*
++ * Fault-action overwrites (trace-faults poke=rmt.*). Each goes through the
++ * model's ordinary write function, so the tap and the report conditions apply
++ * to it as to a guest write. Each returns NULL when it is applied, or the static
++ * reason it was refused, with nothing written: while the module's clock is gated
++ * or its reset is held; the end marker overwrite also while the channel is not
++ * transmitting or no end marker lies ahead of the transmitter in its region.
++ */
++const char *esp32_rmt_poke_idle_level(Esp32RmtState *s, unsigned ch, bool level);
++const char *esp32_rmt_poke_idle_enable(Esp32RmtState *s, unsigned ch, bool enable);
++const char *esp32_rmt_poke_end_marker(Esp32RmtState *s, unsigned ch);
+diff --git a/include/hw/misc/esp32_trace.h b/include/hw/misc/esp32_trace.h
+index 704926e..41b79e7 100644
+--- a/include/hw/misc/esp32_trace.h
++++ b/include/hw/misc/esp32_trace.h
+@@ -49,7 +49,22 @@ void esp32_trace_signal_config(unsigned sig);
+  * it requests exit status 1. The reason is borrowed, non-null, and must have
+  * static lifetime; the tap does not format guest data into it.
+  */
+-void esp32_trace_fail(const char *reason);
++/*
++ * What esp32_trace_fail did: REPORTED, the tap printed the reason and requested exit
++ * status 1; EARLIER, the tap had already failed and printed a reason; UNREPORTED, the
++ * tap cannot report (not attached, sealed, at or after the bound, or no initial block
++ * yet), so the caller must name its failure itself.
++ */
++typedef enum Esp32TraceFail {
++    ESP32_TRACE_FAIL_REPORTED,
++    ESP32_TRACE_FAIL_EARLIER,
++    ESP32_TRACE_FAIL_UNREPORTED,
++} Esp32TraceFail;
++
++Esp32TraceFail esp32_trace_fail(const char *reason);
++
++/* Whether the tap has failed (an earlier failure, reported or not) */
++bool esp32_trace_failed(void);
+ 
+ /* A scheduled fault entry is about to be applied / has been applied: F pair */
+ void esp32_trace_fault_begin(unsigned index);
+diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
+index 7a2791c..43fcdcb 100644
+--- a/include/hw/xtensa/esp32.h
++++ b/include/hw/xtensa/esp32.h
+@@ -68,4 +68,40 @@ typedef struct Esp32SocState {
+     MemoryRegion cpu_specific_mem[ESP32_CPU_COUNT];
+ 
+     uint32_t requested_reset;
++
++    /* Stall levels of scheduled faults (ESP32_FAULT_STALL_GPIO), per CPU */
++    bool fault_stall[ESP32_CPU_COUNT];
++    /* The first error of the scheduled faults: the device's own callbacks stop */
++    bool fault_failed;
+ } Esp32SocState;
++
++/* The largest virtual time the machine accepts for its bound and a schedule (900 s) */
++#define ESP32_TRACE_END_NS_MAX 900000000000ULL
++
++/* Input: a scheduled fault stalls CPU n while its level is high */
++#define ESP32_FAULT_STALL_GPIO "cpu-stall-fault"
++
++/*
++ * Reset kinds a scheduled fault can apply (the trace-faults machine property).
++ * The scheduled faults dispatch through esp32_soc_reset_kind.
++ */
++typedef enum Esp32ResetKind {
++    ESP32_RESET_DIG,
++    ESP32_RESET_MWDT0_SYS,
++    ESP32_RESET_MWDT1_SYS,
++    ESP32_RESET_MWDT0_CPU,
++    ESP32_RESET_MWDT1_CPU,
++    ESP32_RESET_RTCWDT_SYS,
++    ESP32_RESET_RTCWDT_RTC,
++    ESP32_RESET_POWERON,
++} Esp32ResetKind;
++
++/*
++ * Applies a reset of the given kind now: the VM reset runs before the call
++ * returns, so that the reset's records lie between a fault's F begin and F end
++ * records. The input handlers request a reset instead (the main loop performs
++ * it), as they always did. Note that -no-reboot concerns requested resets (the
++ * request path decides its shutdown cause); this synchronous reset does not
++ * consult it, so a scheduled PRO or digital reset resets with -no-reboot too.
++ */
++void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind);
+diff --git a/include/hw/xtensa/esp32_fault.h b/include/hw/xtensa/esp32_fault.h
+new file mode 100644
+index 0000000..7731fa8
+--- /dev/null
++++ b/include/hw/xtensa/esp32_fault.h
+@@ -0,0 +1,22 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Scheduled faults of the classic ESP32 machine (the trace-faults property).
++ */
++
++#ifndef HW_XTENSA_ESP32_FAULT_H
++#define HW_XTENSA_ESP32_FAULT_H
++
++#include "qapi/error.h"
++#include "hw/xtensa/esp32.h"
++
++/*
++ * Parses the schedule text (empty means none) and arms its entries on the
++ * virtual clock of the SoC. Returns false with errp set for anything the
++ * grammar refuses, for a schedule that needs a bound or icount this run does
++ * not have.
++ */
++bool esp32_faults_arm(Esp32SocState *soc, const char *text, uint64_t end_ns,
++                      Error **errp);
++
++#endif
+diff --git a/tests/qtest/esp32-faults-test.c b/tests/qtest/esp32-faults-test.c
+new file mode 100644
+index 0000000..529c9c1
+--- /dev/null
++++ b/tests/qtest/esp32-faults-test.c
+@@ -0,0 +1,2159 @@
++/*
++ * Scheduled faults of the classic ESP32 machine (the trace-faults machine
++ * property): the grammar and its refusals at start-up, the time and pad
++ * triggers at their virtual times (QTest steps the clock to the due time), the F begin and F end records around
++ * each action, and the reset kinds. QTest runs no guest code here: the faults
++ * are applied on the virtual clock and their records are read from the pin tap.
++ * Not shown here: a digital reset's release of the APP stall (see the digital reset
++ * test with both stalls).
++ * Not reached here: a tap failure between a pad's rise and the entry's timer callback. The
++ * deadline that follows such a failure does not fire in the stage's clock steps.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include <sys/wait.h>
++#include "libqtest.h"
++#include "esp32-tap.h"
++
++#define GPIO_BASE 0x3ff44000
++#define IO_MUX_BASE 0x3ff49000
++#define OUT_W1TS_REG 0x08
++#define OUT_W1TC_REG 0x0c
++#define ENABLE_W1TS_REG 0x24
++#define FUNC_OUT_SEL_REG(pad) (0x530 + 4 * (pad))
++#define PIN_REG(pad) (0x88 + 4 * (pad))
++#define IO_MUX_GPIO5 0x6c
++#define SIG_GPIO 256
++#define FUNC_OEN_SEL BIT(10)
++#define GPIO_FUNCTION 0x2000
++#define BIT(n) (1U << (n))
++#define RTCCNTL_BASE 0x3ff48000
++#define GPIO_OUT_W1TC 0x0c
++#define GPIO_ENABLE_W1TS 0x24
++#define RTC_INT_ENA 0x3c
++#define RTC_INT_RAW 0x40
++#define RTC_INT_ST 0x44
++#define RTC_INT_CLR 0x48
++#define RTC_BROWN_OUT 0xd4
++#define BROWN_OUT_ENA_BIT BIT(30)
++#define BROWNOUT_INT BIT(7)
++#define RMT_BASE 0x3ff56000
++#define RMT_CONF0(ch) (0x20 + 8 * (ch))
++#define RMT_CONF1(ch) (0x24 + 8 * (ch))
++#define RMT_RAM 0x800
++#define RMT_INT_RAW 0xa0
++#define DPORT_PERIP_CLK_EN 0x3ff000c0
++#define DPORT_PERIP_RST_EN 0x3ff000c4
++#define DPORT_PERIP_RMT BIT(9)
++#define CONF1_TX_START BIT(0)
++#define CONF0_CARRIER_EN BIT(28)
++#define RMT_APB_CONF 0xf0
++#define APB_CONF_FIFO_MASK BIT(0)
++#define CONF1_MEM_RD_RST BIT(3)
++#define CONF1_IDLE_OUT_EN BIT(19)
++#define CONF1_IDLE_OUT_LV BIT(18)
++#define INT_TX_END0 BIT(0)
++#define DPORT_PRO_INTR_STATUS_1 0x3ff000f0
++#define RTC_CORE_MATRIX_BIT BIT(46 - 32)
++
++#define TIMG0_BASE 0x3ff5f000
++#define TIMG_WDTCONFIG0 0x48
++#define TIMG_WDTCONFIG1 0x4c
++#define TIMG_WDTCONFIG2 0x50
++#define TIMG_WDTPROTECT 0x64
++#define TIMG_WDT_PROTECT_WORD 0x50D83AA1
++#define TIMG1_BASE 0x3ff60000
++#define TIMG_MODE_CPURESET 2
++#define GPIO_OUT_REG 0x04
++#define TIMG_MODE_SYSRESET 3
++#define END_NS "2000000000"
++#define WALL_LIMIT 30
++
++static const char *qemu_binary(void)
++{
++    return getenv("QTEST_QEMU_BINARY");
++}
++
++/*
++ * Runs the emulator to its start-up with the machine property text in
++ * machine (after "esp32") and returns its exit status; its standard error is
++ * in *err. Without icount, the machine starts only if qtest is the accelerator.
++ */
++static int run_emulator_args(const char *machine, const char *icount_arg,
++                             const char *tap_path, GString *err)
++{
++    GPid pid = 0;
++    GError *error = NULL;
++    int fd = -1;
++    int status = 0;
++    char *argv[24];
++    char *machine_arg = g_strdup_printf("esp32%s", machine);
++    char *tap_chardev = NULL;
++    int n = 0;
++
++    argv[n++] = (char *)"timeout";
++    argv[n++] = (char *)"30";
++    argv[n++] = (char *)qemu_binary();
++    argv[n++] = (char *)"-machine";
++    argv[n++] = machine_arg;
++    argv[n++] = (char *)"-smp";
++    argv[n++] = (char *)"2";
++    argv[n++] = (char *)"-display";
++    argv[n++] = (char *)"none";
++    argv[n++] = (char *)"-monitor";
++    argv[n++] = (char *)"none";
++    argv[n++] = (char *)"-serial";
++    argv[n++] = (char *)"null";
++    argv[n++] = (char *)"-nic";
++    argv[n++] = (char *)"none";
++    if (icount_arg) {
++        argv[n++] = (char *)"-icount";
++        argv[n++] = (char *)icount_arg;
++    }
++    if (tap_path) {
++        tap_chardev = g_strdup_printf("file,id=tap,path=%s", tap_path);
++        argv[n++] = (char *)"-chardev";
++        argv[n++] = tap_chardev;
++        argv[n++] = (char *)"-global";
++        argv[n++] = (char *)"driver=esp32.gpio,property=tap,value=tap";
++    }
++    argv[n] = NULL;
++    g_assert_true(g_spawn_async_with_pipes(NULL, argv, NULL,
++                                           G_SPAWN_SEARCH_PATH |
++                                           G_SPAWN_DO_NOT_REAP_CHILD |
++                                           G_SPAWN_STDOUT_TO_DEV_NULL,
++                                           NULL, NULL, &pid, NULL, NULL, &fd,
++                                           &error));
++    g_assert_no_error(error);
++    /* Reads the standard error to its end, then reaps the child */
++    if (fd >= 0) {
++        char buf[512];
++        ssize_t got;
++        while ((got = read(fd, buf, sizeof(buf))) > 0) {
++            g_string_append_len(err, buf, got);
++        }
++        close(fd);
++    }
++    g_assert_cmpint(waitpid(pid, &status, 0), ==, pid);
++    g_spawn_close_pid(pid);
++    g_free(machine_arg);
++    g_free(tap_chardev);
++    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++}
++
++static int run_emulator(const char *machine, bool icount, GString *err)
++{
++    return run_emulator_args(machine, icount ? "shift=3,align=off,sleep=off" : NULL, NULL, err);
++}
++
++static void expect_refused(const char *machine, bool icount, const char *why)
++{
++    GString *err = g_string_new(NULL);
++    int code = run_emulator(machine, icount, err);
++
++    g_assert_cmpint(code, ==, 1);
++    g_assert_nonnull(strstr(err->str, why));
++    g_string_free(err, TRUE);
++}
++
++/* Start-up refusals: each is a clear error with exit status 1 */
++static void test_refusals(void)
++{
++    static const char *const bad[] = {
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:reset=nope",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:stall=cpu",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1000000:en-low=0",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1000000:en-low=2000000000",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:ap=on",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:poke=gpio.out.25=2",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:poke=gpio.out_sel.5=512",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:poke=rmt.idle_level.8=1",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:poke=rmt.idle_enable.0=2",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:poke=rmt.end_marker.0=1",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:poke=rmt.end_marker.8=0",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:poke=gpio.out.40=1",
++        ",trace-end-ns=" END_NS ",trace-faults=t=01:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=gpio40=H+1:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=gpio5=H#1+1:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=gpio5=H#0+1:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:reset=dig;",
++        ",trace-end-ns=" END_NS ",trace-faults=;t=1:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=t=2000000001:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=t=0:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=t=2000000000:reset=dig",
++        ",trace-end-ns=900000000000,trace-faults=t=900000000000:reset=dig",
++        ",trace-end-ns=900000000000,trace-faults=gpio5=H+900000000001:reset=dig",
++        ",trace-end-ns=" END_NS ",trace-faults=t=1:reset=dig;t=1:reset=dig;"
++            "t=1:reset=dig;t=1:reset=dig;t=1:reset=dig;t=1:reset=dig;"
++            "t=1:reset=dig;t=1:reset=dig;t=1:reset=dig",
++        ",trace-faults=t=1:reset=dig",
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(bad); i++) {
++        expect_refused(bad[i], true, "trace-faults ");
++    }
++}
++
++/* A schedule holds one entry: a second one stops the start */
++static void test_refused_second_entry(void)
++{
++    expect_refused(",trace-end-ns=" END_NS ",trace-faults=t=1:reset=dig;t=2:reset=dig",
++                   true, "trace-faults holds one entry");
++}
++
++/* A comma ends the machine property: QEMU refuses the property it names */
++static void test_refused_comma(void)
++{
++    expect_refused(",trace-end-ns=" END_NS ",trace-faults=t=1,reset=dig",
++                   true, "Property 'esp32-machine.reset' not found");
++}
++
++/* The property needs the icount clock or qtest: plain TCG is refused */
++static void test_refused_without_icount(void)
++{
++    expect_refused(",trace-end-ns=" END_NS ",trace-faults=t=1:reset=dig",
++                   false, "icount");
++}
++
++/* Starts a machine with the schedule text in machine, and extra arguments */
++static QTestState *start_faults_args(Esp32TapFile *tap, const char *machine,
++                                     const char *extra)
++{
++    QTestState *qts = esp32_tap_start_args(tap, machine, extra);
++    GPtrArray *records = esp32_tap_records(tap);
++
++    g_ptr_array_unref(records);
++    return qts;
++}
++
++/* Starts a machine with the given schedule; the initial block is consumed */
++static QTestState *start_faults(Esp32TapFile *tap, const char *faults)
++{
++    /* libqtest runs its arguments through /bin/sh, so ';' is quoted */
++    char *machine = g_strdup_printf("esp32,trace-end-ns=" END_NS
++                                    ",trace-faults='%s'", faults);
++    QTestState *qts = esp32_tap_start(tap, machine);
++    GPtrArray *records;
++
++    g_free(machine);
++    records = esp32_tap_records(tap);
++    g_ptr_array_unref(records);
++    return qts;
++}
++
++/*
++ * Arms a timer group's watchdog so that its stage 0 acts (mode: TIMG_MODE_SYSRESET or
++ * TIMG_MODE_CPURESET) after ticks. The watchdog is disabled first, so its count starts at
++ * zero when it is enabled; prescale 1 at the 40 MHz APB clock is 25 ns per tick. Call it
++ * at time zero.
++ */
++static void timg_wdt_stage0(QTestState *qts, uint32_t base, uint32_t mode, uint32_t ticks)
++{
++    qtest_writel(qts, base + TIMG_WDTPROTECT, TIMG_WDT_PROTECT_WORD);
++    qtest_writel(qts, base + TIMG_WDTCONFIG0, 0);
++    qtest_writel(qts, base + TIMG_WDTCONFIG1, 1u << 16);
++    qtest_writel(qts, base + TIMG_WDTCONFIG2, ticks);
++    qtest_writel(qts, base + TIMG_WDTCONFIG0, BIT(31) | (mode << 29));
++}
++
++/* The index of the first record from `from` that ends with suffix, or -1 */
++static int find_suffix(GPtrArray *records, unsigned from, const char *suffix)
++{
++    for (unsigned i = from; i < records->len; i++) {
++        if (g_str_has_suffix(g_ptr_array_index(records, i), suffix)) {
++            return (int)i;
++        }
++    }
++    return -1;
++}
++
++/* The index of the first record from `from` that starts with prefix, or -1 */
++static int find_prefix(GPtrArray *records, unsigned from, const char *prefix)
++{
++    for (unsigned i = from; i < records->len; i++) {
++        if (g_str_has_prefix(g_ptr_array_index(records, i), prefix)) {
++            return (int)i;
++        }
++    }
++    return -1;
++}
++
++/* Records of entry index (the third field of an F record) */
++static unsigned count_fault_index(GPtrArray *records, unsigned index)
++{
++    unsigned n = 0;
++
++    for (unsigned i = 0; i < records->len; i++) {
++        const char *l = g_ptr_array_index(records, i);
++        unsigned idx;
++
++        if (g_str_has_prefix(l, "F ") && sscanf(l, "F %*lld %u", &idx) == 1 && idx == index) {
++            n++;
++        }
++    }
++    return n;
++}
++
++/*
++ * Starts the machine with a schedule and the emulator's standard error going to
++ * a file, so that a test can wait for the emulator's own exit and read it.
++ */
++static QTestState *start_faults_captured_args(Esp32TapFile *tap, const char *end,
++                                              const char *faults, const char *extra,
++                                              char **script, char **errfile)
++{
++    const char *qemu = g_getenv("QTEST_QEMU_BINARY");
++    g_autofree char *body = NULL;
++    g_autofree char *args = NULL;
++    QTestState *qts;
++
++    g_assert_nonnull(qemu);
++    *script = g_build_filename(tap->dir, "qemu.sh", NULL);
++    *errfile = g_build_filename(tap->dir, "stderr.txt", NULL);
++    body = g_strdup_printf("#!/bin/sh\nexec '%s' \"$@\" 2>'%s'\n", qemu, *errfile);
++    g_assert_true(g_file_set_contents(*script, body, -1, NULL));
++    g_assert_cmpint(g_chmod(*script, 0755), ==, 0);
++    g_setenv("ESP32_TAP_TEST_QEMU", *script, TRUE);
++    args = g_strdup_printf("-machine esp32,trace-end-ns=%s,trace-faults='%s' "
++                           "-smp 2 -chardev file,id=tap,path=%s "
++                           "-global driver=esp32.gpio,property=tap,value=tap %s",
++                           end, faults, tap->path, extra);
++    qts = qtest_init_with_env("ESP32_TAP_TEST_QEMU", args);
++    g_unsetenv("ESP32_TAP_TEST_QEMU");
++    return qts;
++}
++
++static QTestState *start_faults_captured(Esp32TapFile *tap, const char *end,
++                                         const char *faults, char **script,
++                                         char **errfile)
++{
++    return start_faults_captured_args(tap, end, faults, "", script, errfile);
++}
++
++/* As start_faults_captured, with no pin tap attached */
++static QTestState *start_faults_no_tap_captured(Esp32TapFile *tap, const char *end,
++                                                const char *faults, char **script,
++                                                char **errfile)
++{
++    const char *qemu = g_getenv("QTEST_QEMU_BINARY");
++    g_autofree char *body = NULL;
++    g_autofree char *args = NULL;
++    QTestState *qts;
++
++    g_assert_nonnull(qemu);
++    *script = g_build_filename(tap->dir, "qemu.sh", NULL);
++    *errfile = g_build_filename(tap->dir, "stderr.txt", NULL);
++    body = g_strdup_printf("#!/bin/sh\nexec '%s' \"$@\" 2>'%s'\n", qemu, *errfile);
++    g_assert_true(g_file_set_contents(*script, body, -1, NULL));
++    g_assert_cmpint(g_chmod(*script, 0755), ==, 0);
++    g_setenv("ESP32_TAP_TEST_QEMU", *script, TRUE);
++    args = g_strdup_printf("-machine esp32,trace-end-ns=%s,trace-faults='%s' -smp 2",
++                           end, faults);
++    qts = qtest_init_with_env("ESP32_TAP_TEST_QEMU", args);
++    g_unsetenv("ESP32_TAP_TEST_QEMU");
++    return qts;
++}
++
++static void remove_captured_files(char *script, char *errfile)
++{
++    g_unlink(script);
++    g_unlink(errfile);
++    g_free(script);
++    g_free(errfile);
++}
++
++static char *read_captured(const char *path)
++{
++    g_autofree char *text = NULL;
++    gsize len = 0;
++
++    g_assert_true(g_file_get_contents(path, &text, &len, NULL));
++    return g_steal_pointer(&text);
++}
++
++
++static void drive_pad5_high(QTestState *qts)
++{
++    /* Push-pull (PIN) and routed to the GPIO signal, as the tap test does */
++    qtest_writel(qts, IO_MUX_BASE + IO_MUX_GPIO5, 0x2b00);
++    qtest_writel(qts, GPIO_BASE + PIN_REG(5), 0);
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), SIG_GPIO | FUNC_OEN_SEL);
++    qtest_writel(qts, GPIO_BASE + ENABLE_W1TS_REG, BIT(5));
++    qtest_writel(qts, GPIO_BASE + OUT_W1TS_REG, BIT(5));
++}
++
++static int find_line(GPtrArray *records, const char *text, int from)
++{
++    for (int i = from; i < (int)records->len; i++) {
++        if (g_strcmp0(g_ptr_array_index(records, i), text) == 0) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static int count_prefix(GPtrArray *records, const char *prefix)
++{
++    int count = 0;
++    for (guint i = 0; i < records->len; i++) {
++        if (g_str_has_prefix(g_ptr_array_index(records, i), prefix)) {
++            count++;
++        }
++    }
++    return count;
++}
++
++/*
++ * The pair for one fault at time t: begin, then only P/W/R/U records at t,
++ * then end. Returns the number of R records inside it through *resets.
++ */
++static void check_pair(GPtrArray *records, const char *index, gint64 t,
++                       int *resets)
++{
++    g_autofree char *begin = g_strdup_printf("F %" G_GINT64_FORMAT " %s begin",
++                                             t, index);
++    g_autofree char *end = g_strdup_printf("F %" G_GINT64_FORMAT " %s end",
++                                           t, index);
++    int b = find_line(records, begin, 0);
++    int e = find_line(records, end, 0);
++
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, >, b);
++    *resets = 0;
++    for (int i = b + 1; i < e; i++) {
++        const char *line = g_ptr_array_index(records, i);
++        g_autofree char *stamp = g_strdup_printf(" %" G_GINT64_FORMAT " ", t);
++
++        g_assert_true(strchr("PWRU", line[0]) != NULL);
++        g_assert_nonnull(strstr(line, stamp));
++        if (line[0] == 'R') {
++            (*resets)++;
++        }
++    }
++}
++
++/*
++ * Every reset kind: its R inside the pair at the scheduled time, with the
++ * mask and the causes from table 7.1-1 of the ESP32 Technical Reference
++ * Manual, chapter 7, and
++ * the APP cause left as it was (1, the power-on value) for the PRO-only kinds
++ * and the PRO cause for the APP-only kind.
++ */
++static void test_reset_kinds(void)
++{
++    /* Causes: reset reason values of table 7.1-1 (ESP32 Technical Reference
++     * Manual, chapter 7). RTC kinds: the pinned QEMU's names, SYS 9 and RTC 16. */
++    static const struct {
++        const char *kind;
++        const char *r;
++    } cases[] = {
++        { "dig", "R 1000000 7 3 3" },
++        { "mwdt0-sys", "R 1000000 7 7 7" },
++        { "mwdt1-sys", "R 1000000 7 8 8" },
++        { "mwdt0-cpu", "R 1000000 1 11 1" },
++        { "mwdt1-cpu", "R 1000000 2 1 11" },
++        { "rtcwdt-sys", "R 1000000 7 9 9" },
++        { "rtcwdt-rtc", "R 1000000 f 16 16" },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
++        Esp32TapFile tap;
++        g_autofree char *faults = g_strdup_printf("t=1000000:reset=%s",
++                                                  cases[i].kind);
++        QTestState *qts;
++        GPtrArray *records;
++        int resets = 0;
++        int b, e, r;
++
++        esp32_tap_open(&tap);
++        qts = start_faults(&tap, faults);
++        qtest_clock_step(qts, 999999);
++        records = esp32_tap_records(&tap);
++        g_assert_cmpint(count_prefix(records, "F "), ==, 0);
++        g_ptr_array_unref(records);
++        qtest_clock_step(qts, 1);
++        records = esp32_tap_records(&tap);
++        check_pair(records, "0", 1000000, &resets);
++        b = find_line(records, "F 1000000 0 begin", 0);
++        e = find_line(records, "F 1000000 0 end", 0);
++        r = find_line(records, cases[i].r, 0);
++        g_assert_cmpint(r, >, b);
++        g_assert_cmpint(r, <, e);
++        g_assert_cmpint(resets, ==, 1);
++        g_assert_cmpint(count_prefix(records, "R "), ==, 1);
++        g_assert_cmpint(count_prefix(records, "F "), ==, 2);
++        g_ptr_array_unref(records);
++        qtest_quit(qts);
++        esp32_tap_close(&tap);
++    }
++}
++
++/*
++ * The digital reset line records the software system reset's cause, the cause
++ * of the dig row: the record is R 0 7 3 3 for both CPUs, with the same QMP RESET
++ * event as the pin tap's test_reset_record_digital.
++ */
++static void test_dig_input_records_sw_reset_cause(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = esp32_tap_start(&tap, "esp32");
++    records = esp32_tap_records(&tap);
++    g_ptr_array_unref(records);
++    qtest_set_irq_in(qts, "/machine/soc", "dig-reset", 0, 1);
++    qtest_set_irq_in(qts, "/machine/soc", "dig-reset", 0, 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    records = esp32_tap_records(&tap);
++    g_assert_cmpuint(records->len, >=, 1);
++    g_assert_cmpstr(g_ptr_array_index(records, 0), ==, "R 0 7 3 3");
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A digital reset changes the pad driven high: its P record lies in the pair */
++static void test_reset_pad_inside_pair(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int resets = 0;
++    int b, r, p, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=2000:reset=dig");
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_prefix(records, "P 1000 5 H "), ==, 1);
++    check_pair(records, "0", 2000, &resets);
++    g_assert_cmpint(resets, ==, 1);
++    /* The digital reset's pad record lies between the R record and F end */
++    b = find_line(records, "F 2000 0 begin", 0);
++    r = find_line(records, "R 2000 7 3 3", 0);
++    p = find_line(records, "P 2000 5 X U iomux0 c", 0);
++    e = find_line(records, "F 2000 0 end", 0);
++    g_assert_cmpint(b, <, r);
++    g_assert_cmpint(r, <, p);
++    g_assert_cmpint(p, <, e);
++    g_assert_cmpint(count_prefix(records, "P 2000 5 "), ==, 1);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A pad trigger fires at the rise plus its offset, and only then */
++static void test_pad_trigger_first(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, r, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "gpio5=H+500000:reset=dig");
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 499999);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 0);
++    g_ptr_array_unref(records);
++    qtest_clock_step(qts, 1);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 501000 0 begin", 0);
++    r = find_line(records, "R 501000 7 3 3", 0);
++    e = find_line(records, "F 501000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(r, >, b);
++    g_assert_cmpint(e, >, r);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 2);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* gpio5=H#2: the second rise counts; the first does not fire it */
++static void test_pad_trigger_occurrence(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, r, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "gpio5=H#2+100:reset=dig");
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    qtest_writel(qts, GPIO_BASE + OUT_W1TC_REG, BIT(5));
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 99);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 0);
++    g_ptr_array_unref(records);
++    qtest_clock_step(qts, 1);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 3100 0 begin", 0);
++    r = find_line(records, "R 3100 7 3 3", 0);
++    e = find_line(records, "F 3100 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(r, >, b);
++    g_assert_cmpint(e, >, r);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 2);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A trigger whose condition never occurs never fires */
++static void test_pad_trigger_never(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "gpio5=H+1:reset=dig");
++    qtest_clock_step(qts, 5000000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 0);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++/* Only F begin and F end (the stall changes no pad): the stalled CPU is not run by QTest */
++/*
++ * A poke writes through the GPIO model's register path: a W record for the
++ * pad and field inside the pair, and nothing else.
++ */
++static void expect_poke(const char *faults, const char *line)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    g_autofree char *begin = g_strdup_printf("F 1000 0 begin");
++    g_autofree char *end = g_strdup_printf("F 1000 0 end");
++    int b, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, faults);
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, begin, 0);
++    e = find_line(records, end, 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, ==, b + 2);
++    g_assert_cmpstr(g_ptr_array_index(records, b + 1), ==, line);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++static void test_poke_gpio_out(void)
++{
++    expect_poke("t=1000:poke=gpio.out.5=1", "W 1000 5 out");
++}
++
++static void test_poke_gpio_enable(void)
++{
++    expect_poke("t=1000:poke=gpio.enable.5=0", "W 1000 5 enable");
++}
++
++static void test_poke_gpio_out_sel(void)
++{
++    expect_poke("t=1000:poke=gpio.out_sel.5=80", "W 1000 5 out_sel");
++}
++
++/* GPIO 26 is written by no other write: a poke on it names only pad 26 */
++static void test_poke_gpio26_only(void)
++{
++    expect_poke("t=1000:poke=gpio.enable.26=1", "W 1000 26 enable");
++}
++
++
++
++/* A brown-out with the detector off: the pair only, and no interrupt is raised */
++static void test_brownout_detector_off(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_clock_step(qts, 1000000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpuint(records->len, ==, 2);
++    g_assert_cmpint(find_line(records, "F 1000000 0 begin", 0), ==, 0);
++    g_assert_cmpint(find_line(records, "F 1000000 0 end", 0), ==, 1);
++    g_ptr_array_unref(records);
++    g_assert_cmpuint(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_RAW), ==, 0);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * With the detector enabled (BROWN_OUT bit 30) and its interrupt enabled
++ * (INT_ENA bit 7), a brown-out raises the RAW bit and the status bit; a clear
++ * (INT_CLR bit 7) removes the RAW bit.
++ */
++static void test_brownout_raises_and_clears(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 1000000);
++    g_assert_cmpuint(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_RAW), ==, BROWNOUT_INT);
++    g_assert_cmpuint(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_ST), ==, BROWNOUT_INT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_CLR, BROWNOUT_INT);
++    g_assert_cmpuint(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_RAW), ==, 0);
++    g_assert_cmpuint(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_ST), ==, 0);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* An enable of another RTC source is stored, and reported as unmodelled */
++static void test_rtc_other_source_unmodelled(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BIT(0));
++    g_assert_cmpuint(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_ENA), ==, BIT(0));
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "U 0 rtc_cntl 3c 1", 0), >=, 0);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++
++/* True if a record in [from, to) starts with prefix */
++static gboolean has_line_prefix(GPtrArray *records, int from, int to,
++                                const char *prefix)
++{
++    for (int i = from; i < to; i++) {
++        if (g_str_has_prefix(g_ptr_array_index(records, i), prefix)) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++/* The driver's peripheral enable: reset asserted and released, then the clock */
++static void rmt_periph_enable(QTestState *qts)
++{
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, 0);
++    qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                 qtest_readl(qts, DPORT_PERIP_CLK_EN) | DPORT_PERIP_RMT);
++}
++
++/* The idle-level overwrite: stored in CONF1 of the channel, inside the pair */
++static void test_poke_rmt_idle_level(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:poke=rmt.idle_level.0=1");
++    rmt_periph_enable(qts);
++    /* Pad 5 routed to the channel 0 signal, so the channel's write shows on the tap */
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 87);
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 1000 0 begin", 0);
++    e = find_line(records, "F 1000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, >, b);
++    g_assert_true(has_line_prefix(records, b, e, "W 1000 5 "));
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & CONF1_IDLE_OUT_LV,
++                    ==, CONF1_IDLE_OUT_LV);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* The idle-enable overwrite sets only the enable; the strobes stay clear */
++static void test_poke_rmt_idle_enable(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, e;
++    uint32_t conf1;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:poke=rmt.idle_enable.3=1");
++    rmt_periph_enable(qts);
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 1000 0 begin", 0);
++    e = find_line(records, "F 1000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, >, b);
++    g_ptr_array_unref(records);
++    conf1 = qtest_readl(qts, RMT_BASE + RMT_CONF1(3));
++    g_assert_cmphex(conf1 & CONF1_IDLE_OUT_EN, ==, CONF1_IDLE_OUT_EN);
++    g_assert_cmphex(conf1 & (CONF1_TX_START | CONF1_MEM_RD_RST), ==, 0);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* No transmission in progress: the end marker cannot be applied, the run aborts */
++static void test_poke_rmt_end_marker_aborts_idle(void)
++{
++    GString *err = g_string_new(NULL);
++    int code = run_emulator(",trace-end-ns=" END_NS
++                            ",trace-faults=t=1000:poke=rmt.end_marker.0=0",
++                            true, err);
++
++    g_assert_cmpint(code, ==, 1);
++    g_assert_nonnull(strstr(err->str, "the pulse generator's clock is gated"));
++    g_string_free(err, TRUE);
++}
++
++/*
++ * Channel 0 sends entries 0 (3 ticks, level 1), 1 (4 ticks, level 0), 2 (the
++ * end marker), 3 (6 ticks, level 1), and a marker in entry 4. At 5 us the
++ * transmitter has read entry 1 and not entry 2. The overwrite clears the period
++ * of entry 2 (a one-bit change, its level kept): the transmission goes on and
++ * ends at entry 4, at 14 us. The write is reported as an unmodelled record.
++ */
++static void test_poke_rmt_end_marker_continues(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    uint32_t conf0;
++    uint32_t conf1;
++    int b, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=5000:poke=rmt.end_marker.0=0");
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 87);
++    rmt_periph_enable(qts);
++    /* The driver sets FIFO_MASK before it touches the memory (direct access) */
++    qtest_writel(qts, RMT_BASE + RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    qtest_writel(qts, RMT_BASE + RMT_RAM, 0x00048003);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 4, 0x80060000);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 8, 0);
++    /* One count is 1 us: the reference tick is 1 MHz, divided by 1 (DIV_CNT) */
++    conf0 = qtest_readl(qts, RMT_BASE + RMT_CONF0(0));
++    /* The reset value has the carrier on, which refuses a start: it is off here */
++    qtest_writel(qts, RMT_BASE + RMT_CONF0(0),
++                 (conf0 & ~(0xffu | CONF0_CARRIER_EN)) | 1);
++    conf1 = qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & ~CONF1_MEM_RD_RST;
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_MEM_RD_RST);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_TX_START);
++
++    qtest_clock_step(qts, 5000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 5000 0 begin", 0);
++    e = find_line(records, "F 5000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, >, b);
++    g_assert_cmpint(find_line(records, "U 5000 rmt 804 80060001", b), >, b);
++    g_assert_cmpint(find_line(records, "U 5000 rmt 804 80060001", b), <, e);
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_RAM + 4), ==, 0x80060001);
++
++    qtest_clock_step(qts, 13999 - 5000);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_INT_RAW) & INT_TX_END0, ==, 0);
++    qtest_clock_step(qts, 1);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_INT_RAW) & INT_TX_END0, ==,
++                    INT_TX_END0);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++/*
++ * The stall lines of the SoC (cpu-stall-fault), watched through the qtest
++ * intercept, which forwards each level to the device unchanged. The intercept
++ * numbers the lines by CPU, so the test asserts the lines of the entry's CPUs.
++ */
++static void test_stall_lines_app_only(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:stall=app");
++    qtest_irq_intercept_in(qts, "/machine/soc");
++    qtest_clock_step(qts, 1000);
++    g_assert_true(qtest_get_irq(qts, 1));
++    g_assert_false(qtest_get_irq(qts, 0));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++static void test_stall_lines_pro_only(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:stall=pro");
++    qtest_irq_intercept_in(qts, "/machine/soc");
++    qtest_clock_step(qts, 1000);
++    g_assert_true(qtest_get_irq(qts, 0));
++    g_assert_false(qtest_get_irq(qts, 1));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A reset of the other CPU does not end the stall */
++static void test_stall_survives_other_cpu_reset(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:stall=app");
++    qtest_irq_intercept_in(qts, "/machine/soc");
++    /* PRO's watchdog resets PRO alone at 2 us (80 ticks of 25 ns) */
++    timg_wdt_stage0(qts, TIMG0_BASE, TIMG_MODE_CPURESET, 80);
++    qtest_clock_step(qts, 2000);
++    qtest_readl(qts, TIMG0_BASE + TIMG_WDTCONFIG0);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_suffix(records, 0, " 1 11 1"), >=, 0);
++    g_ptr_array_unref(records);
++    g_assert_true(qtest_get_irq(qts, 1));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A reset whose scope includes the stalled CPU ends the stall */
++/*
++ * APP's stall is raised through the SoC's stall input (cpu-stall-fault), and a scheduled
++ * mwdt1-cpu reset of APP at 2 us is the only event after it: no other input moves on the
++ * intercepted indices. The reset's record lies inside the pair, and APP's line falls.
++ */
++static void test_stall_released_by_own_cpu_reset(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, r, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=2000:reset=mwdt1-cpu");
++    qtest_irq_intercept_in(qts, "/machine/soc");
++    qtest_clock_step(qts, 1000);
++    qtest_set_irq_in(qts, "/machine/soc", "cpu-stall-fault", 1, 1);
++    g_assert_true(qtest_get_irq(qts, 1));
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 2000 0 begin", 0);
++    r = find_prefix(records, 0, "R 2000 2 ");
++    e = find_line(records, "F 2000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(r, >, b);
++    g_assert_cmpint(e, >, r);
++    g_ptr_array_unref(records);
++    g_assert_false(qtest_get_irq(qts, 1));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * A digital reset of a both-stall releases PRO: both stalls are raised through the stall input,
++ * and a scheduled digital reset at 2 us is the only event after them. Its record lies inside
++ * the pair, and PRO's line falls. APP's line is not read here: its index is shared with a line
++ * the DPORT block lowers at the same reset under the test's interception. APP's release is
++ * shown by test_stall_released_by_own_cpu_reset.
++ */
++static void test_stall_both_dig_reset_releases_pro(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, r, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=2000:reset=dig");
++    qtest_irq_intercept_in(qts, "/machine/soc");
++    qtest_clock_step(qts, 1000);
++    qtest_set_irq_in(qts, "/machine/soc", "cpu-stall-fault", 0, 1);
++    qtest_set_irq_in(qts, "/machine/soc", "cpu-stall-fault", 1, 1);
++    g_assert_true(qtest_get_irq(qts, 0));
++    g_assert_true(qtest_get_irq(qts, 1));
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 2000 0 begin", 0);
++    r = find_prefix(records, 0, "R 2000 7 ");
++    e = find_line(records, "F 2000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(r, >, b);
++    g_assert_cmpint(e, >, r);
++    g_ptr_array_unref(records);
++    g_assert_false(qtest_get_irq(qts, 0));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A PRO reset of a both-stall releases PRO and leaves APP stalled */
++/*
++ * Both stalls are raised through the stall input, and a scheduled mwdt0-cpu reset of PRO at
++ * 2 us is the only event after them. Its record lies inside the pair; PRO's line falls and
++ * APP's stays up.
++ */
++static void test_stall_both_pro_reset_releases_pro_only(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, r, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=2000:reset=mwdt0-cpu");
++    qtest_irq_intercept_in(qts, "/machine/soc");
++    qtest_clock_step(qts, 1000);
++    qtest_set_irq_in(qts, "/machine/soc", "cpu-stall-fault", 0, 1);
++    qtest_set_irq_in(qts, "/machine/soc", "cpu-stall-fault", 1, 1);
++    g_assert_true(qtest_get_irq(qts, 0));
++    g_assert_true(qtest_get_irq(qts, 1));
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 2000 0 begin", 0);
++    r = find_prefix(records, 0, "R 2000 1 ");
++    e = find_line(records, "F 2000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(r, >, b);
++    g_assert_cmpint(e, >, r);
++    g_ptr_array_unref(records);
++    g_assert_false(qtest_get_irq(qts, 0));
++    g_assert_true(qtest_get_irq(qts, 1));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++
++/* A pad rise at time zero: the entry does not fire (no pair, nothing applied) */
++static void test_pad_rise_at_zero_does_not_fire(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "gpio5=H+0:reset=dig");
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 0);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++/* The selector overwrite changes OUT_SEL and keeps INV_SEL, OEN_SEL and OEN_INV_SEL */
++static void test_poke_out_sel_keeps_other_fields(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:poke=gpio.out_sel.5=80");
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 0xe00 | 87);
++    qtest_clock_step(qts, 1000);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5)), ==, 0xe00 | 80);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* An input-only pad has no output register: the selector, OUT and ENABLE targets are refused */
++static void test_poke_out_sel_input_only_refused(void)
++{
++    expect_refused(",trace-end-ns=" END_NS ",trace-faults=t=1:poke=gpio.out_sel.34=5",
++                   true, "no output register");
++}
++
++
++/* The register's reset value is the SDK's: threshold 2 and reset wait 0x3ff */
++static void test_brownout_reset_value(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT), ==, 0x13ff0000);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* With the detector enabled, the event sets the detect bit (read-only, assumed until RTC reset) */
++static void test_brownout_sets_detect_bit(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 1000000);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT) & BIT(31), ==, BIT(31));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* Flash closed on the event (BROWN_OUT bit 14): reported as U, and the interrupt goes on */
++static void test_brownout_close_flash_reported(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT | BIT(14));
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 1000000);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_RAW), ==, BROWNOUT_INT);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(has_line_prefix(records, 0, records->len, "U 1000000 rtc_cntl d4 "), ==, TRUE);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++/* The failure and the bound in one clock step: status 1 and no bound line */
++static void test_failure_and_bound_one_drain(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured(&tap, "5000000", "t=4999999:poke=rmt.end_marker.0=0",
++                                &script, &errfile);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 5000000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "esp32 pin tap: the pulse generator's clock is gated"));
++    g_assert_null(strstr(text, "trace-end-ns reached"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * The read-pointer strobe stored by a write does not reset the cursor of an idle
++ * overwrite: the transmission ends at its marker (entry 2, 7 us), as without the poke.
++ */
++static void test_rmt_idle_poke_keeps_cursor(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    uint32_t conf1;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=5000:poke=rmt.idle_level.0=1");
++    rmt_periph_enable(qts);
++    qtest_writel(qts, RMT_BASE + RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    qtest_writel(qts, RMT_BASE + RMT_RAM, 0x00048003);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 4, 0x80060000);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 8, 0);
++    qtest_writel(qts, RMT_BASE + RMT_CONF0(0),
++                 (qtest_readl(qts, RMT_BASE + RMT_CONF0(0)) & ~(0xffu | CONF0_CARRIER_EN)) | 1);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), CONF1_MEM_RD_RST);
++    conf1 = qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & ~CONF1_MEM_RD_RST;
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_MEM_RD_RST | CONF1_TX_START);
++    qtest_clock_step(qts, 5000);
++    records = esp32_tap_records(&tap);
++    g_ptr_array_unref(records);
++    qtest_clock_step(qts, 6999 - 5000);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_INT_RAW) & INT_TX_END0, ==, 0);
++    qtest_clock_step(qts, 1);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_INT_RAW) & INT_TX_END0, ==, INT_TX_END0);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A failed entry ends the run before the bound: no bound line is printed */
++static void test_failed_entry_then_bound_no_certificate(void)
++{
++    GString *err = g_string_new(NULL);
++    int code = run_emulator(",trace-end-ns=" END_NS ",trace-faults=t=1000:poke=rmt.end_marker.0=0",
++                            true, err);
++
++    g_assert_cmpint(code, ==, 1);
++    g_assert_null(strstr(err->str, "trace-end-ns reached"));
++    g_string_free(err, TRUE);
++}
++
++
++static gboolean has_line_containing(GPtrArray *records, const char *text)
++{
++    for (unsigned i = 0; i < records->len; i++) {
++        if (strstr(g_ptr_array_index(records, i), text)) {
++            return TRUE;
++        }
++    }
++    return FALSE;
++}
++
++/* A narrow store to the brown-out register is reported and has no effect */
++static void test_rtc_narrow_store_reported(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writeb(qts, RTCCNTL_BASE + RTC_BROWN_OUT + 3, 0x40);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT) & BROWN_OUT_ENA_BIT, ==, 0);
++    records = esp32_tap_records(&tap);
++    g_assert_true(has_line_containing(records, "rtc_cntl d7"));
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* The retained brown-out level is driven to the matrix again after a digital reset */
++static void test_rtc_level_redriven_after_digital_reset(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 1000000);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PRO_INTR_STATUS_1) & RTC_CORE_MATRIX_BIT, ==,
++                    RTC_CORE_MATRIX_BIT);
++    qtest_clock_step(qts, 2000000 - 1000000);
++    qtest_set_irq_in(qts, "/machine/soc", "dig-reset", 0, 1);
++    qtest_set_irq_in(qts, "/machine/soc", "dig-reset", 0, 0);
++    qtest_readl(qts, RTCCNTL_BASE + RTC_INT_ENA);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_suffix(records, 0, " 7 3 3"), >=, 0);
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PRO_INTR_STATUS_1) & RTC_CORE_MATRIX_BIT, ==,
++                    RTC_CORE_MATRIX_BIT);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++/* A digital reset keeps the RTC registers and resets the GPIO selector */
++static void test_reset_dig_keeps_rtc_clears_gpio(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:reset=dig");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 87);
++    qtest_clock_step(qts, 1000);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT), ==, BROWN_OUT_ENA_BIT);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5)), !=, 87);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A stored strobe (read-pointer reset) is not set by an idle overwrite */
++static void test_rmt_idle_poke_sets_no_strobe(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:poke=rmt.idle_level.0=1");
++    rmt_periph_enable(qts);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), CONF1_MEM_RD_RST);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & CONF1_MEM_RD_RST, ==,
++                    CONF1_MEM_RD_RST);
++    qtest_clock_step(qts, 1000);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & CONF1_MEM_RD_RST, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & CONF1_IDLE_OUT_LV, ==,
++                    CONF1_IDLE_OUT_LV);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* The end marker is the upper half of a word: the overwrite clears that half only */
++static void test_poke_rmt_end_marker_upper_half(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    uint32_t conf0;
++    uint32_t conf1;
++    int b, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=5000:poke=rmt.end_marker.0=0");
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 87);
++    rmt_periph_enable(qts);
++    qtest_writel(qts, RMT_BASE + RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    qtest_writel(qts, RMT_BASE + RMT_RAM, 0x00048003);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 4, 0x00008006);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 8, 0);
++    conf0 = qtest_readl(qts, RMT_BASE + RMT_CONF0(0));
++    qtest_writel(qts, RMT_BASE + RMT_CONF0(0),
++                 (conf0 & ~(0xffu | CONF0_CARRIER_EN)) | 1);
++    conf1 = qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & ~CONF1_MEM_RD_RST;
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_MEM_RD_RST);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_TX_START);
++
++    qtest_clock_step(qts, 5000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 5000 0 begin", 0);
++    e = find_line(records, "F 5000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, >, b);
++    g_assert_cmpint(find_line(records, "U 5000 rmt 804 18006", b), >, b);
++    g_assert_cmpint(find_line(records, "U 5000 rmt 804 18006", b), <, e);
++    g_assert_cmpint(find_line(records, "W 5000 5 rmt", b), >, b);
++    g_assert_cmpint(find_line(records, "W 5000 5 rmt", b), <, e);
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_RAM + 4), ==, 0x00018006);
++
++    /* The transmission reads entry 3 (one tick, level 0) and ends at 14 us */
++    qtest_clock_step(qts, 13999 - 5000);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_INT_RAW) & INT_TX_END0, ==, 0);
++    qtest_clock_step(qts, 1);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_INT_RAW) & INT_TX_END0, ==,
++                    INT_TX_END0);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++/*
++ * The brown-out with the detector's own reset enabled: the event is not
++ * applied, the emulator exits with status 1 by itself, the tap has the begin
++ * record and the register's U, and no end record.
++ */
++static void test_brownout_reset_enabled_aborts(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured(&tap, END_NS, "t=1000000:brownout", &script, &errfile);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT | BIT(26));
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 1000000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "F 1000000 0 begin", 0), >=, 0);
++    g_assert_cmpint(find_line(records, "F 1000000 0 end", 0), ==, -1);
++    g_assert_true(has_line_prefix(records, 0, records->len, "U 1000000 rtc_cntl d4 "));
++    g_ptr_array_unref(records);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "the detector's reset is enabled"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * The module's clock is gated (the default): the idle-level overwrite is refused
++ * before anything is written, so no U record, no end record, and the run exits 1.
++ */
++static void test_poke_rmt_gated_refused(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured(&tap, END_NS, "t=1000:poke=rmt.idle_level.0=1", &script, &errfile);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 2000000000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "F 1000 0 begin", 0), >=, 0);
++    g_assert_cmpint(find_line(records, "F 1000 0 end", 0), ==, -1);
++    g_assert_false(has_line_prefix(records, 0, records->len, "U 1000 rmt "));
++    g_ptr_array_unref(records);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "esp32 pin tap: the pulse generator's clock is gated"));
++    g_assert_null(strstr(text, "trace-faults entry"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * The module's clock is on and its reset is held: the idle-level overwrite is
++ * refused in the same way.
++ */
++static void test_poke_rmt_reset_held_refused(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured(&tap, END_NS, "t=1000:poke=rmt.idle_level.0=1", &script, &errfile);
++    qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                 qtest_readl(qts, DPORT_PERIP_CLK_EN) | DPORT_PERIP_RMT);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 2000000000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "F 1000 0 begin", 0), >=, 0);
++    g_assert_cmpint(find_line(records, "F 1000 0 end", 0), ==, -1);
++    g_assert_false(has_line_prefix(records, 0, records->len, "U 1000 rmt "));
++    g_ptr_array_unref(records);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "esp32 pin tap: the pulse generator's reset is held"));
++    g_assert_null(strstr(text, "trace-faults entry"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * A transmission with no end marker ahead of the transmitter in its region:
++ * the overwrite is refused, the emulator exits with status 1, no end record.
++ */
++static void test_rmt_end_marker_no_marker_ahead_refused(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *script;
++    char *errfile;
++    char *text;
++    uint32_t conf0;
++    uint32_t conf1;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured(&tap, END_NS, "t=5000:poke=rmt.end_marker.0=0", &script, &errfile);
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 87);
++    rmt_periph_enable(qts);
++    qtest_writel(qts, RMT_BASE + RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    for (unsigned w = 0; w < 64; w++) {
++        qtest_writel(qts, RMT_BASE + RMT_RAM + 4 * w, 0x80018001);
++    }
++    conf0 = qtest_readl(qts, RMT_BASE + RMT_CONF0(0));
++    qtest_writel(qts, RMT_BASE + RMT_CONF0(0),
++                 (conf0 & ~(0xffu | CONF0_CARRIER_EN | (0xfu << 24))) | 1 | (1u << 24));
++    conf1 = qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & ~CONF1_MEM_RD_RST;
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_MEM_RD_RST);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_TX_START);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 5000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "F 5000 0 begin", 0), >=, 0);
++    g_assert_cmpint(find_line(records, "F 5000 0 end", 0), ==, -1);
++    g_ptr_array_unref(records);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "esp32 pin tap: the transmission has no end marker ahead"));
++    g_assert_null(strstr(text, "trace-faults entry"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * An entry due at the bound (a pad rise at 1000 ns plus 4999000 ns,
++ * with trace-end-ns=5000000) does not fire: no pair, and the run ends at its
++ * bound with status 0 and the bound line.
++ */
++static void test_entry_due_at_bound_does_not_fire(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *script;
++    char *errfile;
++    char *text;
++    char *args;
++    const char *qemu = g_getenv("QTEST_QEMU_BINARY");
++
++    esp32_tap_open(&tap);
++    g_assert_nonnull(qemu);
++    script = g_build_filename(tap.dir, "qemu.sh", NULL);
++    errfile = g_build_filename(tap.dir, "stderr.txt", NULL);
++    text = g_strdup_printf("#!/bin/sh\nexec '%s' \"$@\" 2>'%s'\n", qemu, errfile);
++    g_assert_true(g_file_set_contents(script, text, -1, NULL));
++    g_assert_cmpint(g_chmod(script, 0755), ==, 0);
++    g_free(text);
++    g_setenv("ESP32_TAP_TEST_QEMU", script, TRUE);
++    args = g_strdup_printf("-machine esp32,trace-end-ns=5000000,"
++                           "trace-faults='gpio5=H+4999000:reset=dig' "
++                           "-smp 2 -chardev file,id=tap,path=%s "
++                           "-global driver=esp32.gpio,property=tap,value=tap", tap.path);
++    qts = qtest_init_with_env("ESP32_TAP_TEST_QEMU", args);
++    g_free(args);
++    g_unsetenv("ESP32_TAP_TEST_QEMU");
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_set_expected_status(qts, 0);
++    qtest_clock_step(qts, 5000000 - 1000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 0);
++    g_ptr_array_unref(records);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "trace-end-ns reached"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * The end marker after the ring wrap: channel 7 with two blocks starts at word
++ * 448; entry 128 is word 0 (the wrap), its low half. The overwrite clears that
++ * half's period to one tick and writes the word back through the RAM path.
++ */
++static void test_rmt_end_marker_after_wrap(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    uint32_t conf0;
++    uint32_t conf1;
++    int b, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1500:poke=rmt.end_marker.7=0");
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 94);
++    rmt_periph_enable(qts);
++    qtest_writel(qts, RMT_BASE + RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    for (unsigned w = 448; w < 512; w++) {
++        qtest_writel(qts, RMT_BASE + RMT_RAM + 4 * w, 0x80018001);
++    }
++    qtest_writel(qts, RMT_BASE + RMT_RAM, 0x80010000);
++    conf0 = qtest_readl(qts, RMT_BASE + RMT_CONF0(7));
++    qtest_writel(qts, RMT_BASE + RMT_CONF0(7),
++                 (conf0 & ~(0xffu | CONF0_CARRIER_EN | (0xfu << 24))) | 1 | (2u << 24));
++    conf1 = qtest_readl(qts, RMT_BASE + RMT_CONF1(7)) & ~CONF1_MEM_RD_RST;
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(7), conf1 | CONF1_MEM_RD_RST);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(7), conf1);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(7), conf1 | CONF1_TX_START);
++
++    qtest_clock_step(qts, 1500);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 1500 0 begin", 0);
++    e = find_line(records, "F 1500 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, >, b);
++    g_assert_cmpint(find_line(records, "U 1500 rmt 800 80010001", b), >, b);
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, RMT_BASE + RMT_RAM), ==, 0x80010001);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++
++/* reset=poweron: the whole chip, RTC domain included, as one pair with cause POWERON */
++
++/*
++ * The watchdog's system-reset stage expires at 1 ms (40000 ticks), and a reset entry is
++ * due at the same time. Timers of equal expiry run in the order they were inserted, and
++ * the watchdog's stage timer is armed when the watchdog is configured, at time zero. The
++ * entry is a pad trigger, armed at 500 us by a rise that the test causes, so it is inserted
++ * after the watchdog's timer and the watchdog's request is made first. The entry then finds
++ * the request pending: refused before its begin record, status 1, the reason on standard
++ * error, no bound line.
++ */
++static void test_reset_refused_when_watchdog_requested(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured(&tap, END_NS, "gpio5=H+500000:reset=dig", &script, &errfile);
++    timg_wdt_stage0(qts, TIMG0_BASE, TIMG_MODE_SYSRESET, 40000);
++    qtest_clock_step(qts, 500000);
++    drive_pad5_high(qts);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 500000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_fault_index(records, 0), ==, 0);
++    g_ptr_array_unref(records);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "esp32 pin tap: a reset is already requested"));
++    g_assert_null(strstr(text, "trace-end-ns reached"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * The same expiry, the other order: the time-trigger entry was armed at start, so it is the
++ * earlier insertion and runs first. It is a pad write, not a reset, and fires at its own
++ * time; the watchdog's system reset is then taken, after the entry's end record.
++ */
++static void test_watchdog_request_after_entry_taken(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, e, cpu, sys;
++
++    esp32_tap_open(&tap);
++    /* A scheduled CPU-only reset of PRO at 1 ms; the watchdog's system reset expires at 1 ms too */
++    /* -no-shutdown: a refused reset pauses the machine, so the missing record is what fails */
++    qts = start_faults_args(&tap, "esp32,trace-end-ns=" END_NS ",trace-faults=t=1000000:reset=mwdt0-cpu",
++                            "-no-shutdown");
++    timg_wdt_stage0(qts, TIMG0_BASE, TIMG_MODE_SYSRESET, 40000);
++    qtest_clock_step(qts, 1000200);
++    /* A register read lets the main loop apply the watchdog's reset */
++    qtest_readl(qts, TIMG0_BASE + TIMG_WDTCONFIG0);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 1000000 0 begin", 0);
++    e = find_line(records, "F 1000000 0 end", 0);
++    cpu = find_prefix(records, 0, "R 1000000 1 11 ");
++    sys = find_suffix(records, e, " 7 7 7");
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(cpu, >, b);
++    g_assert_cmpint(cpu, <, e);
++    g_assert_cmpint(sys, >, e);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* The trace-test property's command, as the tap test sends it */
++static void gpio_trace_test(QTestState *qts, const char *command)
++{
++    QDict *rsp = qtest_qmp(qts,
++        "{'execute': 'qom-set', 'arguments': {'path': '/machine/soc/gpio', "
++        "'property': 'trace-test', 'value': %s}}", command);
++
++    g_assert_true(qdict_haskey(rsp, "return"));
++    qobject_unref(rsp);
++}
++
++/* Channel 0 transmits (as the end-marker tests do): its first timer callback is at a few us */
++static void start_channel0_transmission(QTestState *qts)
++{
++    uint32_t conf0;
++    uint32_t conf1;
++
++    rmt_periph_enable(qts);
++    qtest_writel(qts, RMT_BASE + RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    qtest_writel(qts, RMT_BASE + RMT_RAM, 0x00048003);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 4, 0x80060000);
++    qtest_writel(qts, RMT_BASE + RMT_RAM + 8, 0);
++    conf0 = qtest_readl(qts, RMT_BASE + RMT_CONF0(0));
++    qtest_writel(qts, RMT_BASE + RMT_CONF0(0),
++                 (conf0 & ~(0xffu | CONF0_CARRIER_EN)) | 1);
++    conf1 = qtest_readl(qts, RMT_BASE + RMT_CONF1(0)) & ~CONF1_MEM_RD_RST;
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_MEM_RD_RST);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1);
++    qtest_writel(qts, RMT_BASE + RMT_CONF1(0), conf1 | CONF1_TX_START);
++}
++
++/*
++ * Once the tap has failed, nothing fires. The failure is made inside a clock step: the test
++ * opens a section (trace-test section-begin), and the pulse generator's first transmit timer
++ * begins another one, which the tap refuses. The reset entry is due at 15 us, later in the same
++ * step. It is not applied: its target, the GPIO output register, keeps the bit set before it
++ * (a digital reset clears it). The machine is started with -no-shutdown, so the failure pauses
++ * it and the register can be read; the tap's own line names the failure.
++ */
++static void test_nothing_fires_after_tap_failed(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured_args(&tap, END_NS, "t=15000:reset=dig", "-no-shutdown",
++                                     &script, &errfile);
++    qtest_writel(qts, GPIO_BASE + OUT_W1TS_REG, BIT(5));
++    start_channel0_transmission(qts);
++    gpio_trace_test(qts, "section-begin");
++    qtest_clock_step(qts, 15000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_fault_index(records, 0), ==, 0);
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + GPIO_OUT_REG) & BIT(5), ==, BIT(5));
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "esp32 pin tap: peripheral section opened while one is open"));
++    g_free(text);
++    qtest_set_expected_status(qts, 1);
++    qtest_quit(qts);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++static void test_reset_poweron_whole_chip(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    int b, e;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:reset=poweron");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 87);
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    b = find_line(records, "F 1000 0 begin", 0);
++    e = find_line(records, "F 1000 0 end", 0);
++    g_assert_cmpint(b, >=, 0);
++    g_assert_cmpint(e, >, b);
++    g_assert_cmpint(find_line(records, "R 1000 f 1 1", b), >, b);
++    g_assert_cmpint(find_line(records, "R 1000 f 1 1", b), <, e);
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT), ==, 0x13ff0000);
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5)), !=, 87);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A rewrite of the brown-out register that leaves the detector enabled keeps the detect bit */
++static void test_brownout_detect_survives_rewrite(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 1000000);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT) & BIT(31), ==, BIT(31));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* No tap: a refused event and the bound in one clock step: no line, status 1 */
++static void test_bound_without_tap_after_refused_poke(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_no_tap_captured(&tap, END_NS, "t=1000:poke=rmt.idle_level.0=1", &script, &errfile);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 2000000000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    text = read_captured(errfile);
++    g_assert_nonnull(strstr(text, "trace-faults entry 0: the pulse generator's clock is gated"));
++    g_assert_null(strstr(text, "trace-end-ns reached"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * With a tap: a refusal one nanosecond before the bound, the bound in the same step: no
++ * line, status 1. The refusal is not at the bound because nothing of the device is
++ * diagnosed at the bound: the bound is checked first, so no entry fires there.
++ */
++static void test_bound_with_tap_after_refusal_at_edge(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    char *script;
++    char *errfile;
++    char *text;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_captured(&tap, END_NS, "t=1999999999:poke=rmt.idle_level.0=1", &script, &errfile);
++    qtest_set_expected_status(qts, 1);
++    qtest_clock_step(qts, 2000000000);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    text = read_captured(errfile);
++    g_assert_null(strstr(text, "trace-end-ns reached"));
++    g_free(text);
++    remove_captured_files(script, errfile);
++    esp32_tap_close(&tap);
++}
++
++/* The detect bit is set by the event and an interrupt clear does not clear it */
++static void test_brownout_detect_survives_int_clear(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 1000000);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_CLR, BROWNOUT_INT);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_INT_RAW) & BROWNOUT_INT, ==, 0);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT) & BIT(31), ==, BIT(31));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * The detect bit is set by the brown-out event and survives a digital reset: the digital
++ * reset's record is asserted, not inferred from a read. Its clearing by a reset that includes
++ * the RTC domain is test_brownout_detect_cleared_by_system_reset.
++ */
++static void test_brownout_detect_survives_digital_reset(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 2000000);
++    qtest_set_irq_in(qts, "/machine/soc", "dig-reset", 0, 1);
++    qtest_set_irq_in(qts, "/machine/soc", "dig-reset", 0, 0);
++    qtest_readl(qts, RTCCNTL_BASE + RTC_INT_ENA);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_suffix(records, 0, " 7 3 3"), >=, 0);
++    g_ptr_array_unref(records);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT) & BIT(31), ==, BIT(31));
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/*
++ * A set detect bit is cleared by a reset that includes the RTC domain. In this model that is
++ * the host's reset of the whole machine (the monitor's system_reset), which the brown-out's
++ * scheduled entry does not make: the entry only sets the bit. The reset's RESET event is
++ * awaited before the bit is read.
++ */
++static void test_brownout_detect_cleared_by_system_reset(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA_BIT);
++    qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
++    qtest_clock_step(qts, 2000000);
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT) & BIT(31), ==, BIT(31));
++    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
++    qtest_qmp_eventwait(qts, "RESET");
++    g_assert_cmphex(qtest_readl(qts, RTCCNTL_BASE + RTC_BROWN_OUT) & BIT(31), ==, 0);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A byte and a halfword read return the addressed bytes of the register's word */
++static void test_rtc_narrow_reads_return_bytes(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:brownout");
++    qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, 0x53ff0000);
++    g_assert_cmphex(qtest_readb(qts, RTCCNTL_BASE + RTC_BROWN_OUT + 3), ==, 0x53);
++    g_assert_cmphex(qtest_readb(qts, RTCCNTL_BASE + RTC_BROWN_OUT + 2), ==, 0xff);
++    g_assert_cmphex(qtest_readw(qts, RTCCNTL_BASE + RTC_BROWN_OUT + 2), ==, 0x53ff);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* shift=auto is not the fixed mode the fault argument needs: refused at start-up */
++static void test_icount_auto_refused(void)
++{
++    GString *err = g_string_new(NULL);
++    int code = run_emulator_args(",trace-end-ns=" END_NS ",trace-faults=t=1:reset=dig",
++                                 "shift=auto,align=off,sleep=off", NULL, err);
++
++    g_assert_cmpint(code, ==, 1);
++    g_assert_nonnull(strstr(err->str, "fixed icount"));
++    g_string_free(err, TRUE);
++}
++
++
++/* The state text of a pad's last record (after its time and number), or NULL */
++static char *last_pad_state(GPtrArray *records, unsigned pad)
++{
++    char *state = NULL;
++
++    for (unsigned i = 0; i < records->len; i++) {
++        const char *l = g_ptr_array_index(records, i);
++        const char *q;
++        unsigned p;
++
++        if (!g_str_has_prefix(l, "P ")) {
++            continue;
++        }
++        q = strchr(l + 2, ' ');
++        if (!q || sscanf(q, " %u", &p) != 1 || p != pad) {
++            continue;
++        }
++        g_free(state);
++        state = g_strdup(strchr(q + 1, ' '));
++    }
++    return state;
++}
++
++/*
++ * The selector overwrite writes OUT_SEL and nothing else: the inversion and
++ * output-enable fields stay unknown, so the pad's drive stays unknown ('X'), and
++ * the write is recorded as a pad write at the poke's time.
++ */
++static void test_poke_out_sel_keeps_unknown_neighbours(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    char *state;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000:poke=gpio.out_sel.5=256");
++    /* Pad 5 on its GPIO function; OUT and ENABLE known; OUT_SEL bits 0 to 7 known only */
++    qtest_writel(qts, IO_MUX_BASE + IO_MUX_GPIO5, 0x2b00);
++    qtest_writel(qts, GPIO_BASE + PIN_REG(5), 0);
++    qtest_writeb(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), 0);
++    qtest_writel(qts, GPIO_BASE + OUT_W1TS_REG, BIT(5));
++    qtest_writel(qts, GPIO_BASE + ENABLE_W1TS_REG, BIT(5));
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "F 1000 0 begin", 0), >=, 0);
++    g_assert_cmpint(count_prefix(records, "W 1000 5 out_sel"), ==, 1);
++    state = last_pad_state(records, 5);
++    g_assert_nonnull(state);
++    g_assert_true(g_str_has_prefix(state, " X "));
++    g_free(state);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A rise after the selected one never fires the entry again */
++static void test_rise_after_select_no_refire(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "gpio5=H+1:reset=dig");
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    qtest_writel(qts, GPIO_BASE + OUT_W1TC_REG, BIT(5));
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    qtest_writel(qts, GPIO_BASE + OUT_W1TC_REG, BIT(5));
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "F 1001 0 begin", 0), >=, 0);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 2);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A pad deadline at or after the bound is not armed: nothing fires at the bound */
++static void test_pad_deadline_at_bound_not_armed(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_args(&tap,
++                            "esp32,trace-end-ns=2000000000,trace-faults='gpio5=H+1999999000:reset=dig'",
++                            "-no-shutdown");
++    qtest_clock_step(qts, 1000);
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 2000000000 - 1000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 0);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* The schedule accepts the machine's own limit (900 s) */
++static void test_schedule_limit_accepted(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++
++    esp32_tap_open(&tap);
++    qts = start_faults_args(&tap,
++                            "esp32,trace-end-ns=900000000000,trace-faults='t=899999999999:reset=dig'",
++                            "");
++    qtest_clock_step(qts, 899999999999);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "R 899999999999 7 3 3", 0), >=, 0);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++/* A property written after the machine starts is refused; the schedule is unchanged */
++static void test_property_after_start_refused(void)
++{
++    Esp32TapFile tap;
++    QTestState *qts;
++    GPtrArray *records;
++    QDict *rsp;
++
++    esp32_tap_open(&tap);
++    qts = start_faults(&tap, "t=1000000:reset=dig");
++    rsp = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': {'path': '/machine', "
++                    "'property': 'trace-faults', 'value': 't=5:reset=dig'}}");
++    g_assert_true(qdict_haskey(rsp, "error"));
++    qobject_unref(rsp);
++    qtest_clock_step(qts, 1000000);
++    records = esp32_tap_records(&tap);
++    g_assert_cmpint(find_line(records, "F 1000000 0 begin", 0), >=, 0);
++    g_assert_cmpint(count_prefix(records, "F "), ==, 2);
++    g_ptr_array_unref(records);
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/xtensa/trace/esp32/faults/refusals", test_refusals);
++    g_test_add_func("/xtensa/trace/esp32/faults/refused-comma",
++                    test_refused_comma);
++    g_test_add_func("/xtensa/trace/esp32/faults/icount-required",
++                    test_refused_without_icount);
++    g_test_add_func("/xtensa/trace/esp32/faults/dig-input-records-sw-reset-cause",
++                    test_dig_input_records_sw_reset_cause);
++    g_test_add_func("/xtensa/trace/esp32/faults/reset-kinds", test_reset_kinds);
++    g_test_add_func("/xtensa/trace/esp32/faults/reset-pad-inside-pair",
++                    test_reset_pad_inside_pair);
++    g_test_add_func("/xtensa/trace/esp32/faults/pad-trigger-first",
++                    test_pad_trigger_first);
++    g_test_add_func("/xtensa/trace/esp32/faults/pad-trigger-occurrence",
++                    test_pad_trigger_occurrence);
++    g_test_add_func("/xtensa/trace/esp32/faults/pad-trigger-never",
++                    test_pad_trigger_never);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-gpio-out", test_poke_gpio_out);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-gpio-enable", test_poke_gpio_enable);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-gpio-out-sel", test_poke_gpio_out_sel);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-gpio26-only", test_poke_gpio26_only);
++    g_test_add_func("/xtensa/trace/esp32/faults/rise-after-select-no-refire",
++                    test_rise_after_select_no_refire);
++    g_test_add_func("/xtensa/trace/esp32/faults/pad-deadline-at-bound-not-armed",
++                    test_pad_deadline_at_bound_not_armed);
++    g_test_add_func("/xtensa/trace/esp32/faults/schedule-limit-accepted",
++                    test_schedule_limit_accepted);
++    g_test_add_func("/xtensa/trace/esp32/faults/property-after-start-refused",
++                    test_property_after_start_refused);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-detector-off", test_brownout_detector_off);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-raises-and-clears", test_brownout_raises_and_clears);
++    g_test_add_func("/xtensa/trace/esp32/faults/rtc-other-source-unmodelled", test_rtc_other_source_unmodelled);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-idle-level", test_poke_rmt_idle_level);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-idle-enable", test_poke_rmt_idle_enable);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-end-marker-aborts-idle", test_poke_rmt_end_marker_aborts_idle);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-end-marker-continues", test_poke_rmt_end_marker_continues);
++    g_test_add_func("/xtensa/trace/esp32/faults/stall-lines-app-only", test_stall_lines_app_only);
++    g_test_add_func("/xtensa/trace/esp32/faults/stall-lines-pro-only", test_stall_lines_pro_only);
++    g_test_add_func("/xtensa/trace/esp32/faults/stall-survives-other-cpu-reset", test_stall_survives_other_cpu_reset);
++    g_test_add_func("/xtensa/trace/esp32/faults/stall-released-by-own-cpu-reset", test_stall_released_by_own_cpu_reset);
++    g_test_add_func("/xtensa/trace/esp32/faults/stall-both-dig-reset-releases-pro",
++                    test_stall_both_dig_reset_releases_pro);
++    g_test_add_func("/xtensa/trace/esp32/faults/stall-both-pro-reset-releases-pro-only", test_stall_both_pro_reset_releases_pro_only);
++    g_test_add_func("/xtensa/trace/esp32/faults/pad-rise-at-zero-does-not-fire", test_pad_rise_at_zero_does_not_fire);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-out-sel-keeps-other-fields", test_poke_out_sel_keeps_other_fields);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-out-sel-input-only-refused", test_poke_out_sel_input_only_refused);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-reset-value", test_brownout_reset_value);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-sets-detect-bit", test_brownout_sets_detect_bit);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-close-flash-reported", test_brownout_close_flash_reported);
++    g_test_add_func("/xtensa/trace/esp32/faults/failure-and-bound-one-drain", test_failure_and_bound_one_drain);
++    g_test_add_func("/xtensa/trace/esp32/faults/rmt-idle-poke-keeps-cursor", test_rmt_idle_poke_keeps_cursor);
++    g_test_add_func("/xtensa/trace/esp32/faults/failed-entry-then-bound-no-certificate", test_failed_entry_then_bound_no_certificate);
++    g_test_add_func("/xtensa/trace/esp32/faults/rtc-narrow-store-reported", test_rtc_narrow_store_reported);
++    g_test_add_func("/xtensa/trace/esp32/faults/rtc-level-redriven-after-digital-reset", test_rtc_level_redriven_after_digital_reset);
++    g_test_add_func("/xtensa/trace/esp32/faults/reset-dig-keeps-rtc-clears-gpio", test_reset_dig_keeps_rtc_clears_gpio);
++    g_test_add_func("/xtensa/trace/esp32/faults/rmt-idle-poke-sets-no-strobe", test_rmt_idle_poke_sets_no_strobe);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-end-marker-upper-half", test_poke_rmt_end_marker_upper_half);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-reset-enabled-aborts", test_brownout_reset_enabled_aborts);
++    g_test_add_func("/xtensa/trace/esp32/faults/rmt-end-marker-no-marker-ahead-refused", test_rmt_end_marker_no_marker_ahead_refused);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-gated-refused", test_poke_rmt_gated_refused);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-reset-held-refused", test_poke_rmt_reset_held_refused);
++    g_test_add_func("/xtensa/trace/esp32/faults/entry-due-at-bound-does-not-fire", test_entry_due_at_bound_does_not_fire);
++    g_test_add_func("/xtensa/trace/esp32/faults/rmt-end-marker-after-wrap", test_rmt_end_marker_after_wrap);
++    g_test_add_func("/xtensa/trace/esp32/faults/reset-poweron-whole-chip", test_reset_poweron_whole_chip);
++    g_test_add_func("/xtensa/trace/esp32/faults/nothing-fires-after-tap-failed", test_nothing_fires_after_tap_failed);
++    g_test_add_func("/xtensa/trace/esp32/faults/refused-second-entry", test_refused_second_entry);
++    g_test_add_func("/xtensa/trace/esp32/faults/reset-refused-when-watchdog-requested", test_reset_refused_when_watchdog_requested);
++    g_test_add_func("/xtensa/trace/esp32/faults/watchdog-request-after-entry-taken", test_watchdog_request_after_entry_taken);
++    g_test_add_func("/xtensa/trace/esp32/faults/bound-without-tap-after-refused-poke", test_bound_without_tap_after_refused_poke);
++    g_test_add_func("/xtensa/trace/esp32/faults/bound-with-tap-refusal-at-edge", test_bound_with_tap_after_refusal_at_edge);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-detect-survives-int-clear", test_brownout_detect_survives_int_clear);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-detect-survives-rewrite", test_brownout_detect_survives_rewrite);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-detect-survives-digital-reset", test_brownout_detect_survives_digital_reset);
++    g_test_add_func("/xtensa/trace/esp32/faults/brownout-detect-cleared-by-system-reset", test_brownout_detect_cleared_by_system_reset);
++    g_test_add_func("/xtensa/trace/esp32/faults/rtc-narrow-reads-return-bytes", test_rtc_narrow_reads_return_bytes);
++    g_test_add_func("/xtensa/trace/esp32/faults/icount-auto-refused", test_icount_auto_refused);
++    g_test_add_func("/xtensa/trace/esp32/faults/poke-out-sel-keeps-unknown-neighbours", test_poke_out_sel_keeps_unknown_neighbours);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 2cb731f..2a750bb 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -277,7 +277,8 @@ qtests_xtensa = \
+   ['esp-machine-test'] + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? [
+     'trace-esp32-gpio-test', 'trace-esp32-flash-read-test',
+-    'esp32-trace-end-test', 'trace-esp32-tap-test'] : []) + \
++    'esp32-trace-end-test', 'trace-esp32-tap-test',
++    'esp32-faults-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-rmt-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-clock-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+-- 
+2.54.0 (Apple Git-157)
+

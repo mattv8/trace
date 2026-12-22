@@ -13,6 +13,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from tracecad.esp32.flash import _write_image
+
 FLASH_SIZE = 4 * 1024 * 1024
 FLASH_PROFILES = {"esp32-default-4m": FLASH_SIZE, "esp32-issi-16m": 16 * 1024 * 1024}
 BOOTLOADER_OFFSET = 0x1000
@@ -109,14 +111,14 @@ def make_flash(
         raise ValueError("Unknown flash profile")
     images = ((BOOTLOADER_OFFSET, 0x8000, bootloader), (0x8000, 0x10000, partitions),
               (0x10000, FLASH_SIZE, firmware))
-    data = bytearray(b"\xff" * FLASH_PROFILES[flash_profile])
+    regions = []
     for start, end, path in images:
         with path.open("rb") as source:
             content = source.read(end - start + 1)
         if not content or len(content) > end - start:
             raise ValueError(f"Invalid image size: {path.name}")
-        data[start : start + len(content)] = content
-    destination.write_bytes(data)
+        regions.append((start, end, content))
+    _write_image(destination, regions, FLASH_PROFILES[flash_profile])
 
 
 def _bootloader_entry_line(flash: Path) -> bytes | None:

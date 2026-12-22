@@ -1,0 +1,360 @@
+From 1d3468a677d6d0847cd492ceb0d279fc796c9639 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Mon, 21 Dec 2026 19:05:21 -0700
+Subject: [PATCH] hw/xtensa: esp32: add a virtual-time bound
+
+Add the machine property trace-end-ns=N to the esp32 machine. N is a decimal
+integer from 1 to 60000000000 with no sign, space, suffix or leading zero; any
+other value is a start-up error (exit status 1). When QEMU_CLOCK_VIRTUAL reaches
+N nanoseconds since power-on, the machine writes "trace-end-ns reached N" and a
+newline to standard error, using the value captured when the timer was armed,
+then requests an orderly shutdown. The exit status is 0. If the line cannot be
+written the status is 1, so status 0 implies the line was written. Unset means
+no timer and no output.
+
+The timer is armed at the end of machine initialisation and is on no reset path,
+so a guest reset does not cancel or re-arm it.
+
+The guest is not stopped at the bound. The shutdown request only sets a flag, and
+the vCPUs keep running until the main thread exits. The guest may therefore run
+for a short time after N. Measured (firmware, N=400 ms, five runs each): the
+virtual clock read 444824 ns past N at exit in every run, and the same with a
+vm_stop() before the request, so the stop made no measurable difference and was
+left out. The source of the advance is not identified. The pin tap must write
+nothing after N.
+
+With -no-shutdown or -action shutdown=pause the line is printed and the process
+does not exit. The launcher passes neither option.
+---
+ hw/xtensa/esp32.c                  |  61 +++++++++
+ tests/qtest/esp32-trace-end-test.c | 192 +++++++++++++++++++++++++++++
+ tests/qtest/meson.build            |   2 +-
+ 3 files changed, 254 insertions(+), 1 deletion(-)
+ create mode 100644 tests/qtest/esp32-trace-end-test.c
+
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index 14a4b1b..d2aa25c 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -29,6 +29,8 @@
+ #include "hw/sd/dwc_sdmmc.h"
+ #include "core-esp32/core-isa.h"
+ #include "qemu/datadir.h"
++#include "qemu/cutils.h"
++#include "qemu/timer.h"
+ #include "sysemu/sysemu.h"
+ #include "sysemu/reset.h"
+ #include "sysemu/cpus.h"
+@@ -758,11 +760,19 @@ static uint64_t translate_phys_addr(void *opaque, uint64_t addr)
+ }
+ 
+ 
++/* Largest accepted trace-end-ns: 60 seconds of virtual time */
++#define ESP32_TRACE_END_NS_MAX 60000000000ULL
++
+ struct Esp32MachineState {
+     MachineState parent;
+ 
+     Esp32SocState esp32;
+     DeviceState *flash_dev;
++    /* Virtual-time bound since power-on; 0 means no bound */
++    uint64_t trace_end_ns;
++    /* The bound the timer was armed with; the line prints this value */
++    uint64_t trace_end_armed_ns;
++    QEMUTimer trace_end_timer;
+ };
+ #define TYPE_ESP32_MACHINE MACHINE_TYPE_NAME("esp32")
+ 
+@@ -859,6 +869,45 @@ static void esp32_machine_init_sd(Esp32SocState *ss)
+     }
+ }
+ 
++/*
++ * Fires at the bound: announces it on standard error, then asks for an
++ * orderly shutdown. The exit status is 0 only if the line was written. With
++ * -no-shutdown or -action shutdown=pause the line is printed and the process
++ * does not exit.
++ */
++static void esp32_trace_end_timer_cb(void *opaque)
++{
++    Esp32MachineState *ms = opaque;
++    int exit_code = 0;
++
++    if (fprintf(stderr, "trace-end-ns reached %llu\n",
++                (unsigned long long)ms->trace_end_armed_ns) < 0 ||
++        fflush(stderr) != 0) {
++        exit_code = 1;
++    }
++    qemu_system_shutdown_request_with_code(SHUTDOWN_CAUSE_GUEST_SHUTDOWN,
++                                           exit_code);
++}
++
++static void esp32_machine_set_trace_end_ns(Object *obj, const char *value,
++                                           Error **errp)
++{
++    Esp32MachineState *ms = ESP32_MACHINE(obj);
++    const char *end = NULL;
++    uint64_t ns = 0;
++
++    /* Canonical decimal: no sign, space, suffix, leading zero or empty text */
++    if (value[0] == '\0' || value[0] == '0' ||
++        strspn(value, "0123456789") != strlen(value) ||
++        qemu_strtou64(value, &end, 10, &ns) != 0 || *end != '\0' ||
++        ns < 1 || ns > ESP32_TRACE_END_NS_MAX) {
++        error_setg(errp,
++                   "trace-end-ns must be a decimal integer from 1 to 60000000000");
++        return;
++    }
++    ms->trace_end_ns = ns;
++}
++
+ static void esp32_machine_init(MachineState *machine)
+ {
+     BlockBackend* blk = NULL;
+@@ -872,6 +921,7 @@ static void esp32_machine_init(MachineState *machine)
+ 
+     Esp32MachineState *ms = ESP32_MACHINE(machine);
+     object_initialize_child(OBJECT(ms), "soc", &ms->esp32, TYPE_ESP32_SOC);
++
+     Esp32SocState *ss = ESP32_SOC(&ms->esp32);
+ 
+     if (blk) {
+@@ -971,6 +1021,13 @@ static void esp32_machine_init(MachineState *machine)
+         }
+         g_free(rom_binary);
+     }
++
++    if (ms->trace_end_ns != 0) {
++        ms->trace_end_armed_ns = ms->trace_end_ns;
++        timer_init_ns(&ms->trace_end_timer, QEMU_CLOCK_VIRTUAL,
++                      esp32_trace_end_timer_cb, ms);
++        timer_mod_ns(&ms->trace_end_timer, ms->trace_end_armed_ns);
++    }
+ }
+ 
+ static ram_addr_t esp32_fixup_ram_size(ram_addr_t requested_size)
+@@ -999,6 +1056,10 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+     mc->default_cpus = 2;
+     mc->default_ram_size = 0;
+     mc->fixup_ram_size = esp32_fixup_ram_size;
++    object_class_property_add_str(oc, "trace-end-ns", NULL,
++                                  esp32_machine_set_trace_end_ns);
++    object_class_property_set_description(oc, "trace-end-ns",
++        "stop at this virtual time in nanoseconds (1 to 60000000000)");
+ }
+ 
+ static const TypeInfo esp32_info = {
+diff --git a/tests/qtest/esp32-trace-end-test.c b/tests/qtest/esp32-trace-end-test.c
+new file mode 100644
+index 0000000..4f15aff
+--- /dev/null
++++ b/tests/qtest/esp32-trace-end-test.c
+@@ -0,0 +1,192 @@
++/*
++ * Virtual-time bound of the classic ESP32 machine (trace-end-ns). QTest cannot
++ * observe a self-exit or standard error, so these cases run the emulator binary
++ * named by QTEST_QEMU_BINARY with the runner's icount options and no firmware.
++ * Each run has a wall-clock limit: a run still going is killed and reaped.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include <poll.h>
++#include <signal.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include "libqtest.h"
++
++#define END_LINE_PREFIX "trace-end-ns reached "
++#define WALL_LIMIT_MS 30000
++
++static const char *qemu_binary(void)
++{
++    return getenv("QTEST_QEMU_BINARY");
++}
++
++/* The runner's icount options, with the machine property given in machine */
++static char **emulator_argv(const char *machine)
++{
++    static char *argv[16];
++    static char machine_arg[128];
++
++    snprintf(machine_arg, sizeof(machine_arg), "esp32%s", machine);
++    argv[0] = (char *)qemu_binary();
++    argv[1] = (char *)"-machine";
++    argv[2] = machine_arg;
++    argv[3] = (char *)"-smp";
++    argv[4] = (char *)"2";
++    argv[5] = (char *)"-display";
++    argv[6] = (char *)"none";
++    argv[7] = (char *)"-monitor";
++    argv[8] = (char *)"none";
++    argv[9] = (char *)"-icount";
++    argv[10] = (char *)"shift=3,align=off,sleep=off";
++    argv[11] = (char *)"-serial";
++    argv[12] = (char *)"null";
++    argv[13] = (char *)"-nic";
++    argv[14] = (char *)"none";
++    argv[15] = NULL;
++    return argv;
++}
++
++/*
++ * Runs the emulator to its exit, or kills it at wall_ms and sets *timed_out.
++ * Captures standard error, reaps the child, and returns the exit status (or
++ * -1 if it died from a signal).
++ */
++static int run_emulator(const char *machine, int wall_ms, bool *timed_out,
++                        GString *err)
++{
++    GPid pid = 0;
++    GError *error = NULL;
++    int fd = -1;
++    int status = 0;
++    gint64 deadline = g_get_monotonic_time() + (gint64)wall_ms * 1000;
++    char buffer[4096];
++
++    *timed_out = false;
++    g_assert_true(g_spawn_async_with_pipes(NULL, emulator_argv(machine), NULL,
++                                           G_SPAWN_DO_NOT_REAP_CHILD, NULL,
++                                           NULL, &pid, NULL, NULL, &fd,
++                                           &error));
++    g_assert_null(error);
++    for (;;) {
++        gint64 left = (deadline - g_get_monotonic_time()) / 1000;
++        struct pollfd pfd = { .fd = fd, .events = POLLIN };
++        ssize_t n;
++
++        if (left <= 0) {
++            *timed_out = true;
++            kill(pid, SIGKILL);
++            break;
++        }
++        if (poll(&pfd, 1, (int)left) <= 0) {
++            continue;
++        }
++        n = read(fd, buffer, sizeof(buffer));
++        if (n <= 0) {
++            break;
++        }
++        g_string_append_len(err, buffer, n);
++    }
++    close(fd);
++    g_assert_cmpint(waitpid(pid, &status, 0), ==, pid);
++    g_spawn_close_pid(pid);
++    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
++}
++
++/* The number of times text holds exactly the line, as a whole line */
++static int count_whole_lines(const char *text, const char *line)
++{
++    size_t len = strlen(line);
++    const char *p = text;
++    int count = 0;
++
++    while ((p = strstr(p, line)) != NULL) {
++        if ((p == text || p[-1] == '\n') && (p[len] == '\n')) {
++            count++;
++        }
++        p += len;
++    }
++    return count;
++}
++
++static void test_bound_exits_with_line(void)
++{
++    GString *err = g_string_new(NULL);
++    bool timed_out;
++    int code = run_emulator(",trace-end-ns=20000000", WALL_LIMIT_MS,
++                            &timed_out, err);
++
++    g_assert_false(timed_out);
++    g_assert_cmpint(code, ==, 0);
++    g_assert_cmpint(count_whole_lines(err->str,
++                    END_LINE_PREFIX "20000000"), ==, 1);
++    g_string_free(err, TRUE);
++}
++
++static void test_bound_of_one_nanosecond(void)
++{
++    GString *err = g_string_new(NULL);
++    bool timed_out;
++    int code = run_emulator(",trace-end-ns=1", WALL_LIMIT_MS, &timed_out, err);
++
++    g_assert_false(timed_out);
++    g_assert_cmpint(code, ==, 0);
++    g_assert_cmpint(count_whole_lines(err->str, END_LINE_PREFIX "1"), ==, 1);
++    g_string_free(err, TRUE);
++}
++
++/* Without the property the emulator runs on and never prints the line */
++static void test_unset_prints_nothing(void)
++{
++    GString *err = g_string_new(NULL);
++    bool timed_out;
++    int code = run_emulator("", 2000, &timed_out, err);
++
++    g_assert_true(timed_out);
++    g_assert_cmpint(code, ==, -1);
++    g_assert_null(strstr(err->str, END_LINE_PREFIX));
++    g_string_free(err, TRUE);
++}
++
++/*
++ * Values outside 1..60000000000 and anything but a canonical decimal are
++ * start-up errors: exit status 1, and no line.
++ */
++static void test_invalid_values_are_rejected(void)
++{
++    static const char *const values[] = {
++        ",trace-end-ns=0", ",trace-end-ns=0005", ",trace-end-ns=+5",
++        ",trace-end-ns= 5", ",trace-end-ns=5 ",
++        ",trace-end-ns=60000000001", ",trace-end-ns=abc", ",trace-end-ns=1x",
++        ",trace-end-ns=0x10", ",trace-end-ns=-5", ",trace-end-ns=",
++        ",trace-end-ns=99999999999999999999999",
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(values); i++) {
++        GString *err = g_string_new(NULL);
++        bool timed_out;
++        int code = run_emulator(values[i], WALL_LIMIT_MS, &timed_out, err);
++
++        g_assert_false(timed_out);
++        g_assert_cmpint(code, ==, 1);
++        g_assert_null(strstr(err->str, END_LINE_PREFIX));
++        g_string_free(err, TRUE);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    if (qemu_binary() == NULL) {
++        g_test_skip("QTEST_QEMU_BINARY is not set");
++        return g_test_run();
++    }
++    g_test_add_func("/esp32/trace-end/exits-with-line",
++                    test_bound_exits_with_line);
++    g_test_add_func("/esp32/trace-end/one-nanosecond",
++                    test_bound_of_one_nanosecond);
++    g_test_add_func("/esp32/trace-end/unset-prints-nothing",
++                    test_unset_prints_nothing);
++    g_test_add_func("/esp32/trace-end/invalid-rejected",
++                    test_invalid_values_are_rejected);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 6d0089c..53353ed 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -275,7 +275,7 @@ qtests_riscv32 = \
+ 
+ qtests_xtensa = \
+   ['esp-machine-test'] + \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-gpio-test', 'trace-esp32-flash-read-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-gpio-test', 'trace-esp32-flash-read-test', 'esp32-trace-end-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,6 +1,27 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, matchesComponent, currentFindings, groupFindings, viewerProject } from './api'
 import type { Project } from './types'
+import { pinTrace } from './labFirmware.fixtures.test-utils'
+
+test('reads firmware evidence for the revision and keeps a null answer as null', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('null', { status: 200 }))
+  vi.stubGlobal('fetch', fetcher)
+  await expect(createApi('secret').labFirmware('garage/controller', 'rev 1')).resolves.toBeNull()
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/garage%2Fcontroller/lab/firmware?revision=rev%201', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+})
+test('rejects a firmware evidence response that is not the expected shape', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"revision":"r1"}', { status: 200 })))
+  await expect(createApi('').labFirmware('board', 'r1')).rejects.toThrow('Unexpected firmware evidence response.')
+})
+test('reads one pin trace by digest and surfaces a missing file as a not-found error', async () => {
+  const digest = 'b'.repeat(64)
+  const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(pinTrace({ sha256: digest })), { status: 200 }))
+    .mockResolvedValueOnce(new Response('Not found', { status: 404 }))
+  vi.stubGlobal('fetch', fetcher)
+  await expect(createApi('').labPinTrace('board', digest)).resolves.toMatchObject({ sha256: digest })
+  expect(fetcher).toHaveBeenLastCalledWith(`/api/projects/board/lab/pin-traces/${digest}`, expect.anything())
+  await expect(createApi('').labPinTrace('board', digest)).rejects.toMatchObject({ status: 404 } satisfies Partial<ApiError>)
+})
 
 test('parses project deep links safely', () => {
   expect(projectFromHash('#/projects/led-circuit')).toBe('led-circuit')

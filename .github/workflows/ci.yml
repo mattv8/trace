@@ -110,9 +110,65 @@ jobs:
         env:
           TRACE_RENODE_TEST: "1"
 
+  netsim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Run network self-test
+        timeout-minutes: 12
+        run: docker compose -f tools/esp32/netsim/compose.yml --profile selftest up --build --abort-on-container-exit --exit-code-from selftest
+      - name: Run network test bench unit tests
+        run: docker run --rm --network none --entrypoint python trace-netsim:local -m pytest -q tests
+      - name: Tear down network self-test
+        if: always()
+        run: docker compose -f tools/esp32/netsim/compose.yml --profile selftest down -v
+
+  esp32-emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check emulator inputs
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            parents=$(git rev-list --parents -n 1 HEAD)
+            read -r -a parent_list <<< "$parents"
+            if [ "${#parent_list[@]}" -ne 3 ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              changes=$(git diff --name-only HEAD^1 HEAD -- tools/esp32/qemu)
+              if [ -n "$changes" ]; then
+                echo "changed=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "changed=false" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and test patched emulator
+        if: steps.changes.outputs.changed == 'true'
+        env:
+          DOCKER_BUILDKIT: "1"
+        run: docker build --target test -t trace-esp32-qemu:test tools/esp32/qemu
+      - name: Report unchanged emulator inputs
+        if: steps.changes.outputs.changed == 'false'
+        run: echo "Emulator inputs unchanged; build not needed."
+
   required:
     if: always()
-    needs: [backend, web, mcu, renode]
+    needs: [backend, web, mcu, renode, netsim, esp32-emulator]
     runs-on: ubuntu-latest
     steps:
       - name: Require all CI jobs

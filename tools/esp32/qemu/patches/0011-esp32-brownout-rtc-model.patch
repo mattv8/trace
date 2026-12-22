@@ -1,0 +1,264 @@
+From 3b5b931d4d07186798cfd2ab3da64ccb51c0d46c Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Tue, 22 Dec 2026 06:57:19 -0700
+Subject: [PATCH] esp32: brown-out interrupt and RTC register model
+
+The RTC controller models the brown-out interrupt registers (INT_ENA at 0x3c, INT_RAW at
+0x40, INT_ST at 0x44 as the raw and enable product, INT_CLR at 0x48 as write-one-to-clear)
+and the BROWN_OUT register at 0xd4: the enable at bit 30, the detector's own reset at bit
+26, the read-only detect bit at 31. The brown-out source is bit 7 of the interrupt
+registers. The RTC core line goes to interrupt matrix source 46 (ETS_RTC_CORE_INTR_SOURCE),
+and is driven again after the matrix's own reset, so a pending level reaches the matrix.
+
+Other interrupt sources are stored and read back; an enable of one is reported as an
+unmodelled record. Narrow stores to the modelled registers are reported as guest writes
+and have no effect; narrow reads return the addressed lanes of the register's word.
+
+The brown-out event (brownout_event) is a stimulus: with the detector disabled it changes
+nothing. With the detector's own reset enabled it is not applied and returns false. With
+the flash-close or radio-power-down bits set, it is reported and the raw bit is set;
+the interrupt line follows raw and enable. Assumed: the detect bit is set by the event and cleared only by an RTC reset;
+threshold and reset-wait bits are stored with no effect; the flash and the radio are not
+modelled. Reset values are the SDK's (0x13ff0000 for BROWN_OUT).
+---
+ hw/misc/esp32_rtc_cntl.c         | 132 +++++++++++++++++++++++++++++++
+ hw/xtensa/esp32.c                |   4 +
+ include/hw/misc/esp32_rtc_cntl.h |  13 +++
+ 3 files changed, 149 insertions(+)
+
+diff --git a/hw/misc/esp32_rtc_cntl.c b/hw/misc/esp32_rtc_cntl.c
+index 09312d4..bd4601c 100644
+--- a/hw/misc/esp32_rtc_cntl.c
++++ b/hw/misc/esp32_rtc_cntl.c
+@@ -20,6 +20,27 @@
+ #include "hw/hw.h"
+ #include "hw/sysbus.h"
+ #include "hw/irq.h"
++
++/*
++ * Brown-out interrupt registers (SDK soc/esp32/include/soc/rtc_cntl_reg.h):
++ * INT_ENA 0x3c, INT_RAW 0x40, INT_ST 0x44, INT_CLR 0x48, BROWN_OUT 0xd4 (ENA bit
++ * 30, DET bit 31). The brown-out source bit is bit 7 of the interrupt registers.
++ * The RTC core interrupt is source 46 (ETS_RTC_CORE_INTR_SOURCE, connected in
++ * the SoC).
++ */
++#define RTC_INT_ENA_OFF 0x3c
++#define RTC_INT_RAW_OFF 0x40
++#define RTC_INT_ST_OFF 0x44
++#define RTC_INT_CLR_OFF 0x48
++#define RTC_BROWN_OUT_OFF 0xd4
++#define RTC_BROWNOUT_INT_BIT (1u << 7)
++#define RTC_BROWN_OUT_ENA_BIT (1u << 30)
++#define RTC_BROWN_OUT_DET_BIT (1u << 31)
++#define RTC_BROWN_OUT_RST_ENA_BIT (1u << 26)
++#define RTC_BROWN_OUT_CLOSE_FLASH_BIT (1u << 14)
++#define RTC_BROWN_OUT_PD_RF_BIT (1u << 15)
++/* The SDK reset value: threshold 2 (bits 29:27) and reset wait 0x3ff (bits 25:16) */
++#define RTC_BROWN_OUT_RESET_VALUE 0x13ff0000u
+ #include "hw/qdev-properties.h"
+ #include "hw/misc/esp32_reg.h"
+ #include "hw/misc/esp32_rtc_cntl.h"
+@@ -27,11 +48,39 @@
+ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s);
+ static void esp32_rtc_update_clk(Esp32RtcCntlState* s);
+ 
++static void esp32_rtc_cntl_update_brownout_irq(Esp32RtcCntlState *s);
++
++/* The registers this model implements at their word offsets (the brown-out block) */
++static bool esp32_rtc_cntl_modelled_word(hwaddr word)
++{
++    return word == RTC_INT_ENA_OFF || word == RTC_INT_RAW_OFF ||
++           word == RTC_INT_ST_OFF || word == RTC_INT_CLR_OFF ||
++           word == RTC_BROWN_OUT_OFF;
++}
++
+ static uint64_t esp32_rtc_cntl_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
+     uint64_t r = 0;
++    /* A narrow read returns the addressed bytes of the register's word */
++    if (size != 4 && esp32_rtc_cntl_modelled_word(addr & ~(hwaddr)3)) {
++        uint64_t word = esp32_rtc_cntl_read(opaque, addr & ~(hwaddr)3, 4);
++
++        return (word >> (8 * (addr & 3))) & MAKE_64BIT_MASK(0, size * 8);
++    }
+     switch (addr) {
++    case RTC_INT_ENA_OFF:
++        r = s->int_ena_reg;
++        break;
++    case RTC_INT_RAW_OFF:
++        r = s->int_raw_reg;
++        break;
++    case RTC_INT_ST_OFF:
++        r = s->int_raw_reg & s->int_ena_reg;
++        break;
++    case RTC_BROWN_OUT_OFF:
++        r = s->brown_out_reg;
++        break;
+     case A_RTC_CNTL_OPTIONS0:
+         r = s->options0_reg;
+         break;
+@@ -145,6 +194,11 @@ static bool esp32_rtc_pll_forced_down(const Esp32RtcCntlState *s);
+ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+                                  unsigned int size)
+ {
++    /* A narrow store to a modelled register is reported and has no effect */
++    if (size != 4 && esp32_rtc_cntl_modelled_word(addr & ~(hwaddr)3)) {
++        esp32_trace_guest_unmodelled("rtc_cntl", addr, value);
++        return;
++    }
+     Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
+     /*
+      * The clock configuration is written whole: a narrow store to it is not
+@@ -164,6 +218,31 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+         return;
+     }
+     switch (addr) {
++    case RTC_INT_ENA_OFF:
++        /* Stored whole; any source other than brown-out is not modelled */
++        if (value & ~RTC_BROWNOUT_INT_BIT) {
++            esp32_trace_guest_unmodelled("rtc_cntl", RTC_INT_ENA_OFF, value);
++        }
++        s->int_ena_reg = value;
++        esp32_rtc_cntl_update_brownout_irq(s);
++        return;
++    case RTC_INT_CLR_OFF:
++        s->int_raw_reg &= ~(uint32_t)value;
++        esp32_rtc_cntl_update_brownout_irq(s);
++        return;
++    case RTC_INT_RAW_OFF:
++    case RTC_INT_ST_OFF:
++        /* Read-only: a write has no effect */
++        return;
++    case RTC_BROWN_OUT_OFF:
++        /* The detector output (bit 31) is read-only and is not modelled as driven */
++        /* The detect bit is set by the event and cleared only by an RTC reset: a write keeps it */
++        s->brown_out_reg = (value & ~RTC_BROWN_OUT_DET_BIT) | (s->brown_out_reg & RTC_BROWN_OUT_DET_BIT);
++        return;
++    default:
++        break;
++    }
++    switch (addr) {
+     case A_RTC_CNTL_OPTIONS0:
+         /* The SoC decides requests and causes; each pulse follows the prior one. */
+         if (value & R_RTC_CNTL_OPTIONS0_SW_SYS_RESET_MASK) {
+@@ -305,6 +384,54 @@ static const MemoryRegionOps esp32_rtc_cntl_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/* The brown-out interrupt: the line to the matrix is the RAW-and-ENA level */
++static void esp32_rtc_cntl_update_brownout_irq(Esp32RtcCntlState *s)
++{
++    qemu_set_irq(s->irq, (s->int_raw_reg & s->int_ena_reg) != 0);
++}
++
++/*
++ * The brown-out event (the fault action). Model rules, assumed where the
++ * hardware is not reproduced (the SDK's rtc_cntl_reg.h gives the bits):
++ * - detector disabled (ENA, bit 30 clear): a stimulus with no response; nothing
++ *   is set;
++ * - the detector's own reset enabled (RST_ENA, bit 26): the event is not applied,
++ *   since the hardware would reset the chip directly, which is not modelled; the
++ *   register is reported as unmodelled and the event returns false, so the run
++ *   aborts with no end record;
++ * - otherwise the event sets the detect bit (31, read-only, cleared by an RTC
++ *   domain reset: assumed) and the brown-out raw bit (7), and the interrupt path
++ *   goes on. Closing the flash (CLOSE_FLASH_ENA, bit 14) and powering down the
++ *   radio (PD_RF_ENA, bit 15) are not modelled: with either enabled the register
++ *   is reported as unmodelled, and the interrupt path is still taken.
++ */
++/*
++ * The matrix forgets its inputs at its own reset; the retained level is driven
++ * again so that a pending RTC interrupt reaches source 46 after a digital reset.
++ */
++void esp32_rtc_cntl_redrive_irq(Esp32RtcCntlState *s)
++{
++    esp32_rtc_cntl_update_brownout_irq(s);
++}
++
++bool esp32_rtc_cntl_brownout(Esp32RtcCntlState *s)
++{
++    if (!(s->brown_out_reg & RTC_BROWN_OUT_ENA_BIT)) {
++        return true;
++    }
++    if (s->brown_out_reg & RTC_BROWN_OUT_RST_ENA_BIT) {
++        esp32_trace_unmodelled("rtc_cntl", RTC_BROWN_OUT_OFF, s->brown_out_reg);
++        return false;
++    }
++    if (s->brown_out_reg & (RTC_BROWN_OUT_PD_RF_BIT | RTC_BROWN_OUT_CLOSE_FLASH_BIT)) {
++        esp32_trace_unmodelled("rtc_cntl", RTC_BROWN_OUT_OFF, s->brown_out_reg);
++    }
++    s->brown_out_reg |= RTC_BROWN_OUT_DET_BIT;
++    s->int_raw_reg |= RTC_BROWNOUT_INT_BIT;
++    esp32_rtc_cntl_update_brownout_irq(s);
++    return true;
++}
++
+ /*
+  * A reset that includes the RTC domain puts the clock selection back to its
+  * reset value (the crystal; TRM 7.2.3, SOC_CLK_SEL) and reapplies the clock
+@@ -336,6 +463,11 @@ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
+     s->options0_reg &= ~ESP32_RTC_OPTIONS0_BBPLL_FORCE_PD;
+     esp32_rtc_clock_power_on(s);
+     esp32_rtc_update_clk(s);
++    /* The RTC domain's brown-out registers reset with it (the SDK reset value) */
++    s->int_ena_reg = 0;
++    s->int_raw_reg = 0;
++    s->brown_out_reg = RTC_BROWN_OUT_RESET_VALUE;
++    esp32_rtc_cntl_update_brownout_irq(s);
+ }
+ 
+ static void esp32_rtc_cntl_realize(DeviceState *dev, Error **errp)
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index eefb0aa..d8f8770 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -199,6 +199,7 @@ static void esp32_soc_reset(DeviceState *dev)
+     if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
+         device_cold_reset(DEVICE(&s->dport));
+         device_cold_reset(DEVICE(&s->intmatrix));
++        esp32_rtc_cntl_redrive_irq(&s->rtc_cntl);
+         device_cold_reset(DEVICE(&s->aes));
+         device_cold_reset(DEVICE(&s->rsa));
+         device_cold_reset(DEVICE(&s->gpio));
+@@ -462,6 +463,9 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     esp32_soc_add_periph_device(sys_mem, &s->ledc, DR_REG_LEDC_BASE);
+ 
+     qdev_realize(DEVICE(&s->rtc_cntl), &s->rtc_bus, &error_fatal);
++    /* The RTC core interrupt (brown-out and the RTC watchdog) goes to matrix source 46 */
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->rtc_cntl), 0,
++                       qdev_get_gpio_in(DEVICE(&s->intmatrix), ETS_RTC_CORE_INTR_SOURCE));
+     esp32_soc_add_periph_device(sys_mem, &s->rtc_cntl, DR_REG_RTCCNTL_BASE);
+ 
+     qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_DIG_RESET_GPIO, 0,
+diff --git a/include/hw/misc/esp32_rtc_cntl.h b/include/hw/misc/esp32_rtc_cntl.h
+index 32c240e..8787884 100644
+--- a/include/hw/misc/esp32_rtc_cntl.h
++++ b/include/hw/misc/esp32_rtc_cntl.h
+@@ -70,6 +70,10 @@ typedef struct Esp32RtcCntlState {
+     uint32_t options0_reg;
+     uint64_t time_reg;
+     uint32_t sw_cpu_stall_reg;
++    /* Brown-out interrupt (ENA, RAW; ST and CLR are views) and the detector register */
++    uint32_t int_ena_reg;
++    uint32_t int_raw_reg;
++    uint32_t brown_out_reg;
+     uint32_t scratch_reg[ESP32_RTC_CNTL_SCRATCH_REG_COUNT];
+     Esp32ResetCause reset_cause[ESP32_CPU_COUNT];
+     bool stat_vector_sel[ESP32_CPU_COUNT];
+@@ -115,3 +119,12 @@ REG32(RTC_CNTL_STORE7, 0xbc)
+ REG32(RTC_CNTL_DATE,   0x13c)
+ 
+ #define ESP32_RTC_CNTL_SIZE (A_RTC_CNTL_DATE + 4)
++
++/*
++ * A brown-out event (the fault action): sets the brown-out raw bit only if the
++ * detector is enabled (BROWN_OUT bit 30); otherwise nothing changes.
++ */
++bool esp32_rtc_cntl_brownout(Esp32RtcCntlState *s);
++
++/* Drives the RTC interrupt level again (after the matrix reset) */
++void esp32_rtc_cntl_redrive_irq(Esp32RtcCntlState *s);
+-- 
+2.54.0 (Apple Git-157)
+

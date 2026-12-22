@@ -1,16 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
 import type { LabReport } from './lab'
-import { formatSi, groupTraces, initialTraceNames, nearestIndex, SI_UNITS, tracePoints } from './labScope'
+import { format, formatSi, groupTraces, initialTraceNames, nearestIndex, SI_UNITS, tracePoints } from './labScope'
 import './LabScope.css'
 
 const TRACE_COLORS = ['var(--scope-1)', 'var(--scope-2)', 'var(--scope-3)', 'var(--scope-4)']
 const LEFT = 64
 const RIGHT = 40
 const LANE_HEIGHT = 160
-
-function format(value: number): string {
-  return Number(value.toPrecision(5)).toString()
-}
 
 export function LabScope({ report, general = false }: { report: LabReport; general?: boolean }) {
   const { x, traces, axis, events } = report

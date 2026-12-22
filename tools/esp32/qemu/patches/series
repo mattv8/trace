@@ -1,0 +1,12 @@
+0001-esp32-gpio-output-enable-registers.patch
+0002-esp32-gpio-output-matrix.patch
+0003-esp32-spi-flash-dummy-cycles.patch
+0004-esp32-trace-end-ns.patch
+0005-esp32-wifi-wpa2-psk-access-point.patch
+0006-esp32-iomux-rtcio-pads.patch
+0007-esp32-trace-pin-tap.patch
+0008-esp32-rmt-transmit.patch
+0009-esp32-clock-config-unmodelled.patch
+0010-esp32-trace-end-ns-limit.patch
+0011-esp32-brownout-rtc-model.patch
+0012-esp32-scheduled-faults.patch

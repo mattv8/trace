@@ -1,3 +1,4 @@
+import hashlib
 import math
 import re
 import shutil
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from tracecad.cli import example
+from tracecad.cosim import Drive
 from tracecad.lab import GarageSettings
 from tracecad.lab_garage import _CHANNELS, _INTEGRATION, CORNERS, netlist, run_garage
 from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
@@ -15,6 +17,181 @@ from tracecad.lab_rmt import pulses
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+
+
+# Generated from 13e900c; deliberate model changes update these in the same commit.
+BASELINE_DECKS = {
+    ("startup", "nominal"): ("f28f9053dbddd903822482742abe9d2ec58df95da2e0f886a9b5bd42ec15d5c9", 0.6),
+    ("startup", "low"): ("893f8a85cee5d560a03e5397300c883f1a7985b85647bd6871dc809c0a16bf1c", 0.6),
+    ("startup", "high"): ("2396f75fdf246dc7690ce70638444ff22443a800e588b08313c87c741b78caa3", 0.6),
+    ("door", "nominal"): ("4b42258a4be7f65d58b820794a5b433abe3c71fe0a7c1babafb4d3f1d27da1d6", 0.85),
+    ("door", "low"): ("cc6b6a392279cc1dca6f2d079476614ae22420cd20cc1e44ef77a4d5e48b8fb9", 0.85),
+    ("door", "high"): ("7ae9a5e7e3a919dca38f9a0a588bf8f12129387e1134a4e3f71b29d16eb2bafd", 0.85),
+    ("light", "nominal"): ("391a4d325206a3840473a21256054b42cd6a16766c9fbab49a312134a12e3823", 0.85),
+    ("light", "low"): ("db60d50a319ee198db34f20775a9ddddcef574795e20038670ae8f93e4b348cc", 0.85),
+    ("light", "high"): ("ef954fb1a54e96a95e8f2fd2e58b2fc353620dffbed4cf9a1c88c2e06bb3c101", 0.85),
+    ("lock", "nominal"): ("93fcb128162e2d56432ae4810ec9a0f59c915af1387dc2ce9411419d830ac20f", 2.8000000000000003),
+    ("lock", "low"): ("3a1d44d81e1f59fe00d01d41a016913140f9d36ccc7941465293ced43787f527", 2.8000000000000003),
+    ("lock", "high"): ("773e85f2e4ff9dddb752182c71663d4334ecc0798db8e3be0ef2b86d4ed8caa8", 2.8000000000000003),
+    ("brownout", "nominal"): ("fa3f504880aa62f74b4ef28da880c3ebdcd49631fb09ca4e7084ea66b0aaaab8", 1.3),
+    ("brownout", "low"): ("46ce011034eca43a1f8164cd0f4009d32e095dd08cd1d11b18d81d6a4e392727", 1.3),
+    ("brownout", "high"): ("c62bd52a78b9194cd8982759561532334897cd1114e0f9646c3e5e0502b577bd", 1.3),
+    ("reset", "nominal"): ("4613824ba7319ece5951971bca6c7dc5eb99685115f166b395d45d29627036dc", 1.3),
+    ("reset", "low"): ("6f3c984b0febf6569874076c6ddeee2758608c0dddb8612899b0173657986d46", 1.3),
+    ("reset", "high"): ("f2fad8278194d2280ac73167d0ee3e8967dcda92cca9a416879dd31d8527c8ca", 1.3),
+    ("sweep", "nominal"): ("f4a0f0e2a789dfef9cccfe9d5903dfa2a1f76eaf711d21a03c77e15e9a059647", 4.0),
+    ("sweep", "low"): ("57b9cb2163ac8f23456e2e73f316ea2897c5c5d1f04bc5d0b160e447348140fb", 4.0),
+    ("sweep", "high"): ("741d6f2c34200fb883bff59200b8956b3c67e7b43073ff81e42123f119346d1e", 4.0),
+    ("usb", "nominal"): ("58ddcd4f36fb7c5fa5c09fba7710fff6034144d5e56772adca36adaab52382eb", 0.6),
+    ("usb", "low"): ("0281a0ec948018336860374bfe2657f682daf11f56d897ba03776357176fed66", 0.6),
+    ("usb", "high"): ("22887cdb8d3492d2a9fffc98206c64a259c0dfd96ec88836a5f416c9229402a8", 0.6),
+    ("both", "nominal"): ("08bdb4783123a883189ffddc3d177706f6efa39b407c42a6d11326430969d9e5", 0.6),
+    ("both", "low"): ("760cd21bd98d71be9153cccb4c8a33e8928bcd358055be94c8715829d37ecc76", 0.6),
+    ("both", "high"): ("1c444d5dbf330bfe19604bbe33d9963daf497694134c2268947ef24dedb1393d", 0.6),
+    ("crash", "nominal"): ("eb0e7886947cfd0d22d03ebd6969a3c387b6695192172a1b401f3723d5acce94", 1.3),
+    ("crash", "low"): ("75773ca05bee37baf2279d76f8b7bd2d5a6c81dcec339f6cd0969d8b99bfad35", 1.3),
+    ("crash", "high"): ("de04b6684fb36341ecff7769a3c804b10c03661bb4894b62f4fc50bde5f5cf79", 1.3),
+    ("decay", "nominal"): ("7c0765ec1e77ea471127f11b48eb750e0175604b697bf3e7529d190be2955798", 0.85),
+    ("decay", "low"): ("0675389752f450c3dfe49360b7f025008b8744207c4bbb059e69153c2d345e37", 0.85),
+    ("decay", "high"): ("cd0023c7ef8721398718274eb76b7a76f9e291f0033575b6c6341644069177e3", 0.85),
+    ("handover", "nominal"): ("b039cc9bb5726b7526fefdd1bec270d4240c04cb6551caa9e9c54ed472b86195", 1.25),
+    ("handover", "low"): ("8baa12434e3a94708bda544b42820d3054ec07e2cae4e5fc9dee7e7e30921775", 1.25),
+    ("handover", "high"): ("fd300ec0cac2e85d31be56e3162195bec989959bc4bb5ddeb8894a49028276ee", 1.25),
+}
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS)
+@pytest.mark.parametrize("corner", CORNERS)
+def test_no_drive_deck_matches_pre_change_baseline(scenario, corner):
+    design = example("garage-controller")
+    settings = GarageSettings(scenario=scenario).model_dump()
+    deck, stop = netlist(design, settings, pulses(), corner)
+    assert (hashlib.sha256(deck.encode()).hexdigest(), stop) == BASELINE_DECKS[(scenario, corner)]
+
+
+def command_drive(channel="door", width_ms=250.0, extra=None, limitations=None):
+    intervals = {name: [] for name in _CHANNELS}
+    intervals[channel] = [(0.5, 0.5 + width_ms / 1000)]
+    if extra:
+        intervals.update(extra)
+    return Drive(intervals=intervals, pulse_ms={channel: width_ms}, limitations=limitations or [])
+
+
+@pytest.mark.parametrize("channel", _CHANNELS)
+@pytest.mark.parametrize("corner", CORNERS)
+def test_equivalent_drive_deck_matches_capture(channel, corner):
+    design = example("garage-controller")
+    settings = GarageSettings(scenario=channel).model_dump()
+    widths = pulses()
+    drive = command_drive(channel, widths[channel])
+    assert netlist(design, settings, widths, corner, drive=drive) == netlist(design, settings, widths, corner)
+
+
+@pytest.mark.parametrize(("width", "expected"), [(250.0, "pass"), (300.0, "fail")])
+def test_driven_command_width_uses_independent_specification(width, expected):
+    report = run_garage(example("garage-controller"), GarageSettings(scenario="door").model_dump(),
+                        {"door": 1000.0}, drive=command_drive(width_ms=width))
+    assert report["status"] == "simulated"
+    assert check(report, "Command pulse width") == expected
+    if width == 300.0:
+        detail = next(item["detail"] for item in report["checks"] if item["name"] == "Command pulse width")
+        assert "specification 250 ms" in detail
+
+
+def test_driven_other_channel_fails_inactive_check():
+    drive = command_drive(extra={"light": [(0.55, 0.65)]}, limitations=["trace limitation"])
+    report = run_garage(example("garage-controller"), GarageSettings(scenario="door").model_dump(), {}, drive=drive)
+    result = next(item for item in report["checks"] if item["name"] == "Inactive outputs")
+    assert report["status"] == "simulated"
+    assert result["status"] == "fail" and "light contact" in result["detail"]
+    assert "trace limitation" in report["limitations"]
+
+
+def test_drive_runs_long_enough_to_check_late_other_channel():
+    drive = command_drive(extra={"light": [(0.9, 1.0)]})
+    report = run_garage(example("garage-controller"), GarageSettings(scenario="door").model_dump(), {}, drive=drive)
+    result = next(item for item in report["checks"] if item["name"] == "Inactive outputs")
+    assert report["status"] == "simulated"
+    assert result["status"] == "fail" and "light contact" in result["detail"]
+
+
+@pytest.mark.parametrize(("intervals", "reason"), [
+    ([(0.55, 0.5500005)], "pulse"),
+    ([(0.55, 0.6), (0.6000005, 0.65)], "gap"),
+    ([(0.7, 0.8), (0.55, 0.6)], "ordered"),
+    ([(0.55, 0.7), (0.6, 0.8)], "ordered"),
+    ([(0.55, 0.6), (0.6, 0.7)], "ordered"),
+])
+def test_drive_rejects_unrepresentable_intervals(intervals, reason):
+    drive = command_drive(extra={"light": intervals})
+    design = example("garage-controller")
+    settings = GarageSettings(scenario="door").model_dump()
+    with pytest.raises(ValueError, match=reason):
+        netlist(design, settings, {}, "nominal", drive=drive)
+    report = run_garage(design, settings, {}, drive=drive)
+    assert report["status"] == "unavailable" and reason in report["limitations"][0]
+
+
+def test_drive_accepts_two_separated_secondary_pulses():
+    drive = command_drive(extra={"light": [(0.55, 0.6), (0.7, 0.8)]})
+    design = example("garage-controller")
+    settings = GarageSettings(scenario="door").model_dump()
+    deck, _ = netlist(design, settings, {}, "nominal", drive=drive)
+    assert "Vcmd_light cmd_light 0 PWL(0 0 0.55 0 0.550001 1 0.6 1 0.600001 0 0.7 0 0.700001 1 0.8 1 0.800001 0" in deck
+
+
+@pytest.mark.parametrize("intervals", [
+    [(1.1, 1.100001001)],
+    [(1.0, 1.1), (1.100001001, 1.2)],
+])
+def test_drive_rejects_timestamps_colliding_after_pwl_formatting(intervals):
+    drive = command_drive(extra={"light": intervals})
+    design = example("garage-controller")
+    settings = GarageSettings(scenario="door").model_dump()
+    with pytest.raises(ValueError, match="PWL"):
+        netlist(design, settings, {}, "nominal", drive=drive)
+    report = run_garage(design, settings, {}, drive=drive)
+    assert report["status"] == "unavailable" and "PWL" in report["limitations"][0]
+
+
+@pytest.mark.parametrize("intervals", [[(59.5, 60.0)], [(60.1, 60.2)]])
+def test_drive_rejects_intervals_outside_observation_budget(intervals):
+    drive = command_drive(extra={"light": intervals})
+    design = example("garage-controller")
+    settings = GarageSettings(scenario="door").model_dump()
+    with pytest.raises(ValueError, match="observation"):
+        netlist(design, settings, {}, "nominal", drive=drive)
+    assert run_garage(design, settings, {}, drive=drive)["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("defect", ["missing", "mismatch", "no_interval", "two_intervals"])
+def test_drive_requires_consistent_scenario_width(defect):
+    drive = command_drive()
+    if defect == "missing":
+        drive.pulse_ms.clear()
+    elif defect == "mismatch":
+        drive.pulse_ms["door"] = 250.05
+    elif defect == "no_interval":
+        drive.intervals["door"] = []
+    else:
+        drive.intervals["door"] = [(0.5, 0.75), (0.8, 1.05)]
+    design = example("garage-controller")
+    settings = GarageSettings(scenario="door").model_dump()
+    with pytest.raises(ValueError, match="scenario|width"):
+        netlist(design, settings, {}, "nominal", drive=drive)
+    assert run_garage(design, settings, {}, drive=drive)["status"] == "unavailable"
+
+
+@pytest.mark.parametrize(("scenario", "fault"), [("startup", "none"), ("door", "open_led")])
+def test_drive_rejects_unsupported_scenarios_and_faults(scenario, fault):
+    design = example("garage-controller")
+    settings = GarageSettings(scenario=scenario, fault=fault).model_dump()
+    drive = command_drive()
+    report = run_garage(design, settings, {}, drive=drive)
+    assert report["status"] == "unavailable"
+    assert any("scenario" in reason or "fault" in reason for reason in report["limitations"])
+    with pytest.raises(ValueError, match="scenario|fault"):
+        netlist(design, settings, {}, "nominal", drive=drive)
 
 
 def run(**changes):

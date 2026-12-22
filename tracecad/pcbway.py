@@ -12,6 +12,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
+from . import cosim, evidence
 from .qualification import design_digest
 
 SIMULATION = "simulation.json"
@@ -99,11 +100,20 @@ def _nonempty_file(path: Path) -> bool:
     return path.is_file() and not path.is_symlink() and path.stat().st_size > 0
 
 
-def _read_json(path: Path) -> dict | None:
+def _unique_members(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON member")
+        result[key] = value
+    return result
+
+
+def _read_json(path: Path, *, reject_duplicates: bool = False) -> dict | None:
     if not _nonempty_file(path):
         return None
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_text(), object_pairs_hook=_unique_members if reject_duplicates else None)
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
@@ -193,20 +203,20 @@ def _resolved_evidence(design: dict) -> set[str]:
 
 
 def _simulation_reasons(
-    directory: Path, design: dict, revision: str, trusted: dict | None
+    directory: Path, design: dict, revision: str, trusted: dict | None = None
 ) -> list[str]:
     if not _nonempty_text(revision):
         return ["revision: missing"]
     general = design.get("simulation_spec") is not None
     if trusted is not None:
-        if _read_json(directory / SIMULATION) != trusted:
+        if _read_json(directory / SIMULATION, reject_duplicates=True) != trusted:
             return ["simulation: archived report does not match the fresh qualification run"]
         result = trusted
     elif general:
         # Orphan reports cannot qualify a general design; only this attempt's run can.
         return ["simulation: fresh qualification report required"]
     else:
-        result = _read_json(directory / SIMULATION)
+        result = _read_json(directory / SIMULATION, reject_duplicates=True)
     if result is None:
         return ["simulation: simulation.json missing or unreadable"]
     if general:
@@ -225,15 +235,34 @@ def _simulation_reasons(
         reasons.append("simulation: profile missing or unsupported")
     if not isinstance(result.get("blockers"), list) or result["blockers"]:
         reasons.append("simulation: blockers present")
+    capture_sha256 = None
+    if profile == "garage":
+        try:
+            capture_sha256 = cosim.capture_identity()["sha256"]
+        except Exception:  # noqa: BLE001 - unreadable capture must block export
+            reasons.append("simulation: pinned capture unreadable")
     runs = result.get("runs")
     if not isinstance(runs, list) or not runs:
         reasons.append("simulation: no runs")
     else:
-        reasons.extend(
-            f"simulation: run {index} {problem}"
-            for index, run in enumerate(runs, start=1)
-            for problem in _run_problems(run)
-        )
+        for index, run in enumerate(runs, start=1):
+            reasons.extend(f"simulation: run {index} {problem}" for problem in _run_problems(run))
+            if profile == "garage" and capture_sha256 is not None and isinstance(run, dict):
+                if "stimulus" not in run:
+                    reasons.append(f"simulation: run {index} is stale: no stimulus recorded; rerun qualification")
+                    continue
+                stimulus = run["stimulus"]
+                canonical = {"kind": "capture", "method": "calculation", "sha256": capture_sha256}
+                try:
+                    accepted = type(stimulus) is dict and stimulus == canonical and evidence.evaluate_stimulus(
+                        "export-stimulus",
+                        [{"method": stimulus["method"], "sha256": stimulus["sha256"], "interventions": []}],
+                        capture_sha256=capture_sha256,
+                    ).passed
+                except Exception:  # noqa: BLE001 - gate errors must block export
+                    accepted = False
+                if not accepted:
+                    reasons.append(f"simulation: run {index} was not driven by the pinned calculation")
     return reasons
 
 

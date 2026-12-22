@@ -1,0 +1,4849 @@
+From a254e07b23f3694dd8d03bc9bf8018e4ac08bcf9 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Mon, 21 Dec 2026 21:53:36 -0700
+Subject: [PATCH] hw/misc: add an ESP32 RMT transmit model
+
+Model transmission of channel memory through the ESP32 GPIO matrix,
+using the clock source, divider and memory size latched at the start.
+The model generates TX_END at an end marker and uses the channel's idle
+output. REF_TICK is fixed at 1 MHz; the APB frequency follows the SoC.
+
+A start with invalid memory size, receive, carrier, continuous mode or
+memory power-down is reported and refused. An independent idle change in
+the same write still applies. A second start while active is reported and
+ignored. Running out of the latched region without a marker is reported
+when reached, not at start, and halts without TX_END.
+
+Direct RAM writes changing pending entries are reported, stored and
+subsequently read. FIFO data writes are reported and ignored. Live
+divider, clock source, carrier and ownership changes are reported; the
+active transmission keeps its latched timing. Disabling idle output and
+starting with it disabled are reported. A never-enabled idle output is
+assumed to drive low.
+
+The threshold event is not modelled. The first qualifying fetch or change
+of the stored TX_LIM word during a transmission is reported once, including
+a marker fetch; limit zero reports on the first fetch. A change to reserved
+high bits alone also reports, using the same nine-bit limit value. A changed
+limit reports at the write and is stored; the report does not end TX.
+
+Delivered aligned writes narrower than a word are reported without effect.
+An outer transfer may split into several accesses, each handled separately.
+Aligned narrow reads return the addressed lanes of the word read. FIFO data
+and unmodelled register reads report and return zero; RAM reads return the
+model's backing word, not modelled FIFO-mode semantics. All register and RAM
+writes while the clock is gated or reset held are reported and ignored.
+A guest gate-off during transmission is reported and transmission continues;
+a peripheral reset during transmission is reported and ends it.
+
+Report offsets below 0x1000 identify guest addresses; 0x1000 and above are
+synthetic tags. Reports at guest addresses include applied or ignored
+writes, start refusals, and transmission region exhaustion. The tags are
+0x1000 for APB frequency, 0x1001 for clock gate, 0x1002 for peripheral
+reset, 0x1003 for threshold, and 0x1004 for an unmodelled read, whose
+value is the aligned word offset.
+
+Digital and full machine resets cancel active transmissions after the
+reset record, before reset-induced clock and gate notifications. CPU-only
+resets preserve transmissions. TRM 30.2.4 describes return to idle after
+the marker but not its latency; immediate return is a model assumption.
+The fixture's high entries are followed by an explicit low entry, so its
+closing edge does not depend on marker latency.
+
+Deadlines are absolute from transmission start and are not accumulated.
+An edge is recorded at the clock read by its callback, never backdated to
+its deadline. See the tap's clock statement in hw/misc/esp32_trace.c:
+under fixed icount shift 3, instruction-budget rounding adds 0 to 7 ns,
+not a bound on dispatch. With sleep=off an idle advance reaches the next
+eligible deadline exactly; with sleep=on there is no bound. Width error due
+to dispatch is the closing edge's lateness minus the opening edge's lateness.
+Networked runs do not judge pulse width; the width verdict is unknown.
+---
+ hw/misc/esp32_dport.c               |   67 +
+ hw/misc/esp32_rmt.c                 |  827 +++++++
+ hw/misc/meson.build                 |    1 +
+ hw/xtensa/esp32.c                   |   30 +-
+ include/hw/misc/esp32_dport.h       |   24 +-
+ include/hw/misc/esp32_rmt.h         |   81 +
+ include/hw/xtensa/esp32.h           |    2 +
+ tests/qtest/meson.build             |    1 +
+ tests/qtest/trace-esp32-gpio-test.c |   42 +-
+ tests/qtest/trace-esp32-rmt-test.c  | 3478 +++++++++++++++++++++++++++
+ 10 files changed, 4533 insertions(+), 20 deletions(-)
+ create mode 100644 hw/misc/esp32_rmt.c
+ create mode 100644 include/hw/misc/esp32_rmt.h
+ create mode 100644 tests/qtest/trace-esp32-rmt-test.c
+
+diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
+index cb9b779..0bf0f08 100644
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -57,10 +57,55 @@ static inline void set_mmu_entry(Esp32CacheRegionState* crs, hwaddr base, hwaddr
+     }
+ }
+ 
++static void esp32_dport_drive_periph(Esp32DportState *s);
++
++/* PERIP_CLK_EN and PERIP_RST_EN: any byte or half of either word addresses it */
++static bool esp32_dport_is_periph(hwaddr addr)
++{
++    hwaddr word = addr & ~(hwaddr)3;
++
++    return word == A_DPORT_PERIP_CLK_EN || word == A_DPORT_PERIP_RST_EN;
++}
++
++static uint32_t *esp32_dport_periph_reg(Esp32DportState *s, hwaddr addr)
++{
++    return (addr & ~(hwaddr)3) == A_DPORT_PERIP_CLK_EN ? &s->perip_clk_en :
++                                                         &s->perip_rst_en;
++}
++
++/*
++ * A write of size bytes at addr replaces only those lanes of the word. The
++ * other lanes keep their value, so bit 9 survives a low-byte write.
++ */
++static void esp32_dport_write_periph(Esp32DportState *s, hwaddr addr,
++                                     uint64_t value, unsigned int size)
++{
++    unsigned shift = 8 * (addr & 3);
++    uint32_t lanes = size >= 4 ? 0xffffffffu : ((1u << (8 * size)) - 1);
++    uint32_t mask = lanes << shift;
++    uint32_t *reg = esp32_dport_periph_reg(s, addr);
++
++    *reg = (*reg & ~mask) | (((uint32_t)value << shift) & mask);
++    esp32_dport_drive_periph(s);
++}
++
++static uint64_t esp32_dport_read_periph(Esp32DportState *s, hwaddr addr,
++                                        unsigned int size)
++{
++    unsigned shift = 8 * (addr & 3);
++    uint32_t lanes = size >= 4 ? 0xffffffffu : ((1u << (8 * size)) - 1);
++
++    return (*esp32_dport_periph_reg(s, addr) >> shift) & lanes;
++}
++
+ static uint64_t esp32_dport_read(void *opaque, hwaddr addr, unsigned int size)
+ {
+     Esp32DportState *s = ESP32_DPORT(opaque);
+     uint64_t r = 0;
++
++    if (esp32_dport_is_periph(addr)) {
++        return esp32_dport_read_periph(s, addr, size);
++    }
+     switch (addr) {
+     case A_DPORT_APPCPU_RESET:
+         r = s->appcpu_reset_state;
+@@ -130,12 +175,29 @@ static uint64_t esp32_dport_read(void *opaque, hwaddr addr, unsigned int size)
+     return r;
+ }
+ 
++/*
++ * The pulse generator's gate and reset lines follow bit 9 of the two
++ * registers. The receiver acts on edges, so the level is sent on every write.
++ */
++static void esp32_dport_drive_periph(Esp32DportState *s)
++{
++    qemu_set_irq(s->rmt_clk_en_req,
++                 !!(s->perip_clk_en & ESP32_DPORT_PERIP_RMT));
++    qemu_set_irq(s->rmt_rst_req,
++                 !!(s->perip_rst_en & ESP32_DPORT_PERIP_RMT));
++}
++
+ static void esp32_dport_write(void *opaque, hwaddr addr,
+                               uint64_t value, unsigned int size)
+ {
+     Esp32DportState *s = ESP32_DPORT(opaque);
+     bool old_state;
+     uint32_t old_val;
++
++    if (esp32_dport_is_periph(addr)) {
++        esp32_dport_write_periph(s, addr, value, size);
++        return;
++    }
+     switch (addr) {
+     case A_DPORT_APPCPU_RESET:
+         old_state = s->appcpu_reset_state;
+@@ -382,6 +444,9 @@ static void esp32_dport_reset_hold(Object *obj, ResetType type)
+     s->appcpu_stall_state = false;
+     s->cache_ill_trap_en_reg = 0;
+     s->core_rst_en = 0;
++    s->perip_clk_en = ESP32_DPORT_PERIP_CLK_EN_RESET;
++    s->perip_rst_en = ESP32_DPORT_PERIP_RST_EN_RESET;
++    esp32_dport_drive_periph(s);
+     esp32_cache_reset(&s->cache_state[0]);
+     esp32_cache_reset(&s->cache_state[1]);
+     qemu_irq_lower(s->appcpu_stall_req);
+@@ -454,6 +519,8 @@ static void esp32_dport_init(Object *obj)
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->wifi_mac_rst_gpio,
+                              ESP32_DPORT_WIFI_MAC_RST_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->flash_dec_en_gpio, ESP32_DPORT_FLASH_DEC_EN_GPIO, 1);
++    qdev_init_gpio_out_named(DEVICE(sbd), &s->rmt_clk_en_req, ESP32_DPORT_RMT_CLK_EN_GPIO, 1);
++    qdev_init_gpio_out_named(DEVICE(sbd), &s->rmt_rst_req, ESP32_DPORT_RMT_RST_GPIO, 1);
+ }
+ 
+ static Property esp32_dport_properties[] = {
+diff --git a/hw/misc/esp32_rmt.c b/hw/misc/esp32_rmt.c
+new file mode 100644
+index 0000000..4d9b2de
+--- /dev/null
++++ b/hw/misc/esp32_rmt.c
+@@ -0,0 +1,827 @@
++/*
++ * ESP32 RMT transmit model (TRM chapter 30).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Modelled: transmission of channel memory through each channel's matrix
++ * output, the clock source and divider, the idle level, the transmit end
++ * interrupt, and the driver's read-pointer resets.
++ *
++ * A start with invalid memory size, receive, carrier, continuous transmission
++ * or memory power-down is reported and refused. An independent idle-level
++ * change in the same write still applies. A second start while active is
++ * reported and ignored. Region exhaustion without a marker is reported when
++ * reached, not at start, and halts transmission without a transmit-end event.
++ *
++ * Direct RAM writes that change pending entries are reported, stored and read
++ * later; FIFO data writes are reported and ignored. Live divider, source,
++ * carrier and ownership changes, disabling idle output, and starting with idle
++ * output disabled are reported. Unsupported reads return zero and are
++ * reported because firmware could act on the invented value. Threshold events
++ * are not generated: the first qualifying fetch or live limit change is
++ * reported once per transmission.
++ *
++ * Delivered aligned writes narrower than a word are reported and ignored;
++ * an outer transfer may split into several accesses, each handled separately.
++ * Aligned narrow reads return the addressed lanes of the word read. Every
++ * write while the clock is gated or reset is held is reported and ignored.
++ * Gating an active clock is reported and transmission continues; asserting
++ * peripheral reset during a transmission reports and ends it.
++ * Digital and full machine resets cancel transmission; CPU-only resets do not.
++ */
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/host-utils.h"
++#include "hw/irq.h"
++#include "hw/registerfields.h"
++#include "hw/misc/esp32_rmt.h"
++#include "hw/misc/esp32_trace.h"
++
++#define RMT_DATA_CH_LIMIT 0x20
++#define RMT_CONF_BASE 0x20
++#define RMT_STATUS_BASE 0x60
++#define RMT_APB_MEM_ADDR_BASE 0x80
++#define RMT_INT_RAW 0xa0
++#define RMT_INT_ST 0xa4
++#define RMT_INT_ENA 0xa8
++#define RMT_INT_CLR 0xac
++#define RMT_CARRIER_DUTY_BASE 0xb0
++#define RMT_TX_LIM_BASE 0xd0
++#define RMT_APB_CONF 0xf0
++#define RMT_DATE 0xfc
++#define RMT_RAM_BASE 0x800
++
++#define RMT_CONF0(ch) (RMT_CONF_BASE + 8 * (ch))
++#define RMT_CONF1(ch) (RMT_CONF_BASE + 4 + 8 * (ch))
++
++FIELD(RMT_CONF0, DIV_CNT, 0, 8)
++FIELD(RMT_CONF0, IDLE_THRES, 8, 16)
++FIELD(RMT_CONF0, MEM_SIZE, 24, 4)
++FIELD(RMT_CONF0, CARRIER_EN, 28, 1)
++FIELD(RMT_CONF0, CARRIER_OUT_LV, 29, 1)
++FIELD(RMT_CONF0, MEM_PD, 30, 1)
++FIELD(RMT_CONF0, CLK_EN, 31, 1)
++
++FIELD(RMT_CONF1, TX_START, 0, 1)
++FIELD(RMT_CONF1, RX_EN, 1, 1)
++FIELD(RMT_CONF1, MEM_WR_RST, 2, 1)
++FIELD(RMT_CONF1, MEM_RD_RST, 3, 1)
++FIELD(RMT_CONF1, APB_MEM_RST, 4, 1)
++FIELD(RMT_CONF1, MEM_OWNER, 5, 1)
++FIELD(RMT_CONF1, TX_CONTI_MODE, 6, 1)
++FIELD(RMT_CONF1, RX_FILTER_EN, 7, 1)
++FIELD(RMT_CONF1, RX_FILTER_THRES, 8, 8)
++FIELD(RMT_CONF1, REF_CNT_RST, 16, 1)
++FIELD(RMT_CONF1, REF_ALWAYS_ON, 17, 1)
++FIELD(RMT_CONF1, IDLE_OUT_LV, 18, 1)
++FIELD(RMT_CONF1, IDLE_OUT_EN, 19, 1)
++
++FIELD(RMT_APB_CONF, FIFO_MASK, 0, 1)
++FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
++
++/* A RAM entry: 15-bit period in bits 0 to 14, level in bit 15 */
++#define RMT_ENTRY_LEVEL_BIT 15
++#define RMT_ENTRY_PERIOD_MASK 0x7fff
++
++/* Interrupt bits: TX_END of channel n is bit 3n; TX_THR_EVENT is bit 24 + n */
++#define RMT_TX_END_INT(ch) BIT(3 * (ch))
++/* RMT_TX_LIM_CHn is 9 bits (bits 8 to 0; SDK rmt_reg.h) */
++#define RMT_TX_LIM_MASK 0x1ffu
++
++/* Reset values from the SDK register header (default: comments) */
++#define RMT_CONF0_RESET 0x31100002u
++#define RMT_CONF1_RESET 0x00000f20u
++#define RMT_TX_LIM_RESET 0x80u
++/* Carrier high and low ticks, both 0x40 (SDK header default) */
++#define RMT_CARRIER_DUTY_RESET 0x00400040u
++#define RMT_DATE_RESET 0x16022600u
++
++/*
++ * The APB frequency at reset is the crystal's, 40 MHz: rtc_cntl's
++ * xtal_apb_freq (esp32_rtc_cntl.c). The PLL's 80 MHz arrives only through
++ * the RTC clock configuration, which the SoC applies by its clock update.
++ */
++#define APB_FREQ_RESET 40000000u
++/*
++ * REF_TICK is a constant 1 MHz (TRM 30.2.3). It is not derived from the
++ * APB_CTRL tick configuration, which the model does not hold.
++ */
++#define REF_TICK_HZ 1000000ULL
++/* Output level not yet driven: forces the next set on the line */
++#define RMT_LEVEL_UNKNOWN 2
++/*
++ * Report offsets below 0x1000 identify guest addresses; 0x1000 and above are
++ * synthetic tags. Reports at guest addresses include applied or ignored
++ * writes, start refusals, and transmission region exhaustion.
++ */
++#define RMT_TAG_APB_FREQ 0x1000
++/* The clock gate turned off, and the reset asserted, during a transmission */
++#define RMT_TAG_PERIP_CLK 0x1001
++#define RMT_TAG_PERIP_RST 0x1002
++/* A threshold use (TX_LIM reached by the fetches of one transmission) */
++#define RMT_TAG_THRESHOLD 0x1003
++/* A read of an unmodelled location, with the aligned word offset as value */
++#define RMT_TAG_READ 0x1004
++
++static bool esp32_rmt_any_active(const Esp32RmtState *s)
++{
++    for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
++        if (s->chan[ch].active) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void esp32_rmt_update_irq(Esp32RmtState *s)
++{
++    qemu_set_irq(s->irq, (s->int_raw & s->int_ena) != 0);
++}
++
++static void esp32_rmt_report(hwaddr offset, uint64_t value)
++{
++    esp32_trace_unmodelled("rmt", offset, value);
++}
++
++static void esp32_rmt_signal_config(unsigned ch)
++{
++    esp32_trace_signal_config(ESP32_RMT_SIG_OUT0 + ch);
++}
++
++/* The idle output: IDLE_OUT_LV when enabled, else low (TRM 30.2.4) */
++static unsigned esp32_rmt_idle_level(const Esp32RmtChannel *c)
++{
++    if (FIELD_EX32(c->conf1, RMT_CONF1, IDLE_OUT_EN)) {
++        return FIELD_EX32(c->conf1, RMT_CONF1, IDLE_OUT_LV);
++    }
++    return 0;
++}
++
++/* Drives the channel's level; a level already driven is not driven again */
++static void esp32_rmt_set_level(Esp32RmtState *s, unsigned ch, unsigned level)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++
++    if (c->level != level) {
++        c->level = level;
++        qemu_set_irq(s->outputs[ESP32_RMT_OUT_LEVEL(ch)], level);
++    }
++}
++
++/*
++ * Stops channel ch and drives its idle level when the end marker is read.
++ */
++static void esp32_rmt_stop(Esp32RmtState *s, unsigned ch)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++
++    c->active = false;
++    timer_del(&c->timer);
++    esp32_rmt_set_level(s, ch, esp32_rmt_idle_level(c));
++}
++
++/* Stops channel ch and keeps its output at the last level (no idle level) */
++static void esp32_rmt_halt(Esp32RmtState *s, unsigned ch)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++
++    c->active = false;
++    timer_del(&c->timer);
++}
++
++/*
++ * A machine reset that includes the peripherals: every transmission stops at
++ * once, without a report. The R record has already named the reset, and the
++ * clock and gate changes the reset makes are not guest writes.
++ */
++void esp32_rmt_cancel_for_reset(Esp32RmtState *s)
++{
++    for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
++        if (s->chan[ch].active) {
++            esp32_rmt_halt(s, ch);
++        }
++    }
++}
++
++/*
++ * Time of the edge after `ticks` ticks, exact: one multiplication and one
++ * division, no per-tick rounding. muldiv64 takes 32-bit factors, so the
++ * tick count is multiplied by the divider first.
++ */
++static int64_t esp32_rmt_edge_ns(const Esp32RmtChannel *c, uint64_t ticks)
++{
++    return c->start_ns + muldiv64(ticks * c->tick_div,
++                                  NANOSECONDS_PER_SECOND, c->tick_hz);
++}
++
++/*
++ * Reads entry `index` of channel ch. The memory is read at each entry
++ * boundary, so a guest write during a transmission takes effect from the
++ * next entry the transmitter reads.
++ */
++static void esp32_rmt_fetch(Esp32RmtState *s, unsigned ch, uint32_t index,
++                            uint32_t *period, unsigned *level)
++{
++    uint32_t word = s->ram[(ch * ESP32_RMT_BLOCK_WORDS + index / 2) %
++                           ESP32_RMT_RAM_WORDS];
++    uint32_t entry = (index & 1) ? word >> 16 : word & 0xffff;
++
++    *period = entry & RMT_ENTRY_PERIOD_MASK;
++    *level = (entry >> RMT_ENTRY_LEVEL_BIT) & 1;
++}
++
++/*
++ * The threshold event is not raised: the manual's unit, boundary and
++ * repetition of TX_LIM are not established, and the SDK programs the limit in
++ * 32-bit items. The first fetch that reaches the limit within one transmission
++ * writes one U (tag 1003, the limit's value); the report does not end TX.
++ * Every fetch counts, including an end marker; a limit of 0 is reached by the
++ * first fetch. A change to the stored limit word during transmission uses the
++ * same report latch: reserved high bits alone also trigger it, with the same
++ * nine-bit reported value.
++ */
++static void esp32_rmt_threshold_use(Esp32RmtState *s, unsigned ch)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++    uint32_t limit = c->tx_lim & RMT_TX_LIM_MASK;
++
++    if (!c->thr_reported && c->fetched >= MAX(limit, 1)) {
++        c->thr_reported = true;
++        esp32_rmt_report(RMT_TAG_THRESHOLD, limit);
++    }
++}
++
++/*
++ * Applies the next entry's level and arms the end of that entry. A zero
++ * period is the end marker: the channel goes idle and raises tx end. The
++ * first entry is read in the tx_start write, so its start latency is zero.
++ * Deadlines are absolute from the start of the transmission and do not
++ * accumulate. Edges are recorded at the clock read by their callback, never
++ * backdated to the deadline. See esp32_trace.c for the tap clock's behaviour:
++ * fixed shift 3 instruction-budget rounding adds 0 to 7 ns, not a bound on
++ * dispatch; idle sleep=off advances exactly to the next eligible deadline,
++ * while sleep=on has no bound. Width error due to dispatch is the closing
++ * edge's lateness minus the opening edge's lateness. Networked runs do not
++ * judge width; their width verdict is unknown. The first entry is applied in
++ * the start write, so it is not necessarily a visible transition. TRM 30.2.4
++ * documents TX_END and return to idle after an end marker, but not the latency;
++ * an immediate return is assumed. The fixture's high entries are followed by
++ * an explicit low entry, so its closing edge does not depend on marker latency.
++ * Absolute times need not be multiples of 8 ns.
++ */
++static void esp32_rmt_tx_step(Esp32RmtState *s, unsigned ch)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++    uint32_t period;
++    unsigned level;
++
++    /*
++     * TRM 30.2.4: a channel's region is mem_size blocks from its own block.
++     * Reading past the region without an end marker is not modelled: it is
++     * reported at the first word beyond the region, and the transmission
++     * stops with its output at the last level and no tx end.
++     */
++    if (c->entry >= 2 * ESP32_RMT_BLOCK_WORDS * c->latched_mem) {
++        esp32_rmt_report(RMT_RAM_BASE + 4 * ((ch * ESP32_RMT_BLOCK_WORDS +
++                         ESP32_RMT_BLOCK_WORDS * c->latched_mem) %
++                         ESP32_RMT_RAM_WORDS), c->entry);
++        esp32_rmt_halt(s, ch);
++        return;
++    }
++    esp32_rmt_fetch(s, ch, c->entry, &period, &level);
++    c->fetched++;
++    esp32_rmt_threshold_use(s, ch);
++    if (period == 0) {
++        esp32_rmt_stop(s, ch);
++        s->int_raw |= RMT_TX_END_INT(ch);
++        esp32_rmt_update_irq(s);
++        return;
++    }
++    c->entry++;
++    c->ticks += period;
++    esp32_rmt_set_level(s, ch, level);
++    timer_mod(&c->timer, esp32_rmt_edge_ns(c, c->ticks));
++}
++
++static void esp32_rmt_timer_cb(void *opaque)
++{
++    Esp32RmtChannel *c = opaque;
++
++    esp32_trace_peripheral_begin();
++    esp32_rmt_tx_step(c->parent, c->index);
++    esp32_trace_peripheral_end();
++}
++
++/*
++ * An unsupported start is reported and refused; a separate idle change in the
++ * same write is still applied. The divider phase starts at this write;
++ * hardware's divider free-runs unless REF_CNT_RST is written (an error under
++ * one tick, not modelled).
++ */
++static void esp32_rmt_start(Esp32RmtState *s, unsigned ch)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++    uint32_t div = FIELD_EX32(c->conf0, RMT_CONF0, DIV_CNT);
++    uint32_t mem = FIELD_EX32(c->conf0, RMT_CONF0, MEM_SIZE);
++    bool ref_apb = FIELD_EX32(c->conf1, RMT_CONF1, REF_ALWAYS_ON);
++
++    /*
++     * Manual 30.2.4 gives no region for mem_size 0 or above 8 (eight blocks
++     * in RAM): reported and refused.
++     */
++    if (mem == 0 || mem > ESP32_RMT_BLOCKS) {
++        esp32_rmt_report(RMT_CONF0(ch), c->conf0);
++        return;
++    }
++    if (FIELD_EX32(c->conf0, RMT_CONF0, CARRIER_EN)) {
++        esp32_rmt_report(RMT_CONF0(ch), c->conf0);
++        return;
++    }
++    if (FIELD_EX32(c->conf1, RMT_CONF1, TX_CONTI_MODE) ||
++        FIELD_EX32(c->conf1, RMT_CONF1, RX_EN)) {
++        esp32_rmt_report(RMT_CONF1(ch), c->conf1);
++        return;
++    }
++    /* The power-down bit is the whole device's: channel 0's bit stops every start */
++    if (FIELD_EX32(s->chan[0].conf0, RMT_CONF0, MEM_PD)) {
++        esp32_rmt_report(RMT_CONF0(0), s->chan[0].conf0);
++        return;
++    }
++    /*
++     * IDLE_OUT_EN clear: TRM 30.2.4 gives the output's level at the end mark
++     * (0) and says nothing about its drive with the output disabled. The
++     * start proceeds, as the model has always run it, and is reported.
++     */
++    if (!FIELD_EX32(c->conf1, RMT_CONF1, IDLE_OUT_EN)) {
++        esp32_rmt_report(RMT_CONF1(ch), c->conf1);
++    }
++    c->latched_div_cnt = div;
++    c->latched_ref_apb = ref_apb;
++    c->fetched = 0;
++    c->thr_reported = false;
++    c->latched_mem = mem;
++    c->tick_div = div ? div : 256;
++    c->tick_hz = ref_apb ? s->apb_freq : REF_TICK_HZ;
++    c->start_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    c->ticks = 0;
++    c->active = true;
++    esp32_rmt_tx_step(s, ch);
++}
++
++/*
++ * Changing the divider or enabling the carrier while transmitting is
++ * reported; the transmission keeps the settings it latched at its start.
++ * Writing the same values stays quiet, as the driver's read-modify-writes do.
++ */
++static void esp32_rmt_write_conf0(Esp32RmtState *s, unsigned ch,
++                                  uint32_t value)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++
++    /* The memory power-down bit exists on channel 0 only */
++    if (ch == 0 && FIELD_EX32(value, RMT_CONF0, MEM_PD)) {
++        esp32_rmt_report(RMT_CONF0(ch), value);
++    }
++    if (c->active && (FIELD_EX32(value, RMT_CONF0, DIV_CNT) !=
++                      c->latched_div_cnt ||
++                      FIELD_EX32(value, RMT_CONF0, MEM_SIZE) !=
++                      c->latched_mem ||
++                      FIELD_EX32(value, RMT_CONF0, CARRIER_EN))) {
++        esp32_rmt_report(RMT_CONF0(ch), value);
++    }
++    /* CARRIER_OUT_LV has no effect while carrier modulation is off */
++    c->conf0 = value;
++    esp32_rmt_signal_config(ch);
++}
++
++/*
++ * TX_START reads back 0 (assumed, rule 5): the driver sets it for every
++ * transmission and read-modify-writes CONF1 between transmissions, which
++ * would restart a transmission if the bit read back 1. Its first use in a
++ * write while the channel transmits is reported, as is a changed clock
++ * source.
++ */
++static void esp32_rmt_write_conf1(Esp32RmtState *s, unsigned ch,
++                                  uint32_t value)
++{
++    Esp32RmtChannel *c = &s->chan[ch];
++    bool start = FIELD_EX32(value, RMT_CONF1, TX_START);
++    bool ref_apb = FIELD_EX32(value, RMT_CONF1, REF_ALWAYS_ON);
++
++    /* The channel's state before this write, before any step below changes it */
++    bool active_before = c->active;
++
++    /* 1. The stored fields: changes a transmitting channel does not apply, reported */
++    if (active_before && FIELD_EX32(value, RMT_CONF1, MEM_OWNER) !=
++                     FIELD_EX32(c->conf1, RMT_CONF1, MEM_OWNER)) {
++        esp32_rmt_report(RMT_CONF1(ch), value);
++    }
++    if (FIELD_EX32(value, RMT_CONF1, RX_EN) ||
++        FIELD_EX32(value, RMT_CONF1, TX_CONTI_MODE) ||
++        (FIELD_EX32(value, RMT_CONF1, REF_CNT_RST) && active_before)) {
++        esp32_rmt_report(RMT_CONF1(ch), value);
++    }
++    if (active_before && ref_apb != c->latched_ref_apb) {
++        esp32_rmt_report(RMT_CONF1(ch), value);
++    }
++    /*
++     * IDLE_OUT_EN set to clear: the drive of an output that was enabled is not
++     * documented (TRM 30.4). Reported whenever it happens, transmitting or
++     * idle, and the stored value follows. A channel never enabled since reset
++     * is not a change, and is assumed to drive low.
++     */
++    if (FIELD_EX32(c->conf1, RMT_CONF1, IDLE_OUT_EN) &&
++        !FIELD_EX32(value, RMT_CONF1, IDLE_OUT_EN)) {
++        esp32_rmt_report(RMT_CONF1(ch), value);
++    }
++    c->conf1 = FIELD_DP32(value, RMT_CONF1, TX_START, 0);
++    /*
++     * 2. The read-pointer reset: ends a transmission with no end event. The
++     * output keeps its level here; stage 3 applies the idle level once.
++     */
++    if (FIELD_EX32(value, RMT_CONF1, MEM_RD_RST)) {
++        c->entry = 0;
++        if (c->active) {
++            esp32_rmt_halt(s, ch);
++        }
++    }
++    /* 3. The idle output: one pad change at most (set_level skips a repeat) */
++    if (!c->active) {
++        esp32_rmt_set_level(s, ch, esp32_rmt_idle_level(c));
++    }
++    esp32_rmt_signal_config(ch);
++    /* 4. The start, judged against the state the steps above left */
++    if (start) {
++        if (c->active) {
++            esp32_rmt_report(RMT_CONF1(ch), value);
++        } else {
++            esp32_rmt_start(s, ch);
++        }
++    }
++}
++
++/*
++ * RAM accessed with FIFO_MASK clear is the FIFO access path, which the
++ * model does not implement: reported. The driver sets the mask in
++ * rmt_internal_config before it touches the memory (rmt.c:577).
++ */
++/*
++ * Word offset of RAM word `index` inside channel ch's region. The RAM is a ring
++ * of ESP32_RMT_RAM_WORDS words, so the offset is taken modulo the ring size; the
++ * sum stays positive because the channel's base is less than the ring size.
++ */
++static uint32_t esp32_rmt_ring_offset(uint32_t index, unsigned ch)
++{
++    return (index + ESP32_RMT_RAM_WORDS - ch * ESP32_RMT_BLOCK_WORDS) %
++           ESP32_RMT_RAM_WORDS;
++}
++
++/*
++ * A RAM word write during a transmission. Entry k of channel ch is in word
++ * ch * 64 + k / 2 (the fetch's mapping), so a write reaches an active channel's
++ * entries when the word lies in its latched region. An entry the transmitter
++ * has not read yet (k at or after the read position) whose value changes is
++ * reported once for the write; the transmitter reads the new value at its
++ * entry boundary, as the model does.
++ */
++static void esp32_rmt_check_ram_write(Esp32RmtState *s, uint32_t index,
++                                      uint32_t old, uint32_t value)
++{
++    for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
++        const Esp32RmtChannel *c = &s->chan[ch];
++        uint32_t word = esp32_rmt_ring_offset(index, ch);
++
++        if (!c->active || word >= ESP32_RMT_BLOCK_WORDS * c->latched_mem) {
++            continue;
++        }
++        for (unsigned half = 0; half < 2; half++) {
++            uint32_t entry = 2 * word + half;
++            uint32_t shift = 16 * half;
++
++            if (entry >= c->entry &&
++                ((old >> shift) & 0xffff) != ((value >> shift) & 0xffff)) {
++                esp32_rmt_report(RMT_RAM_BASE + 4 * index, value);
++                return;
++            }
++        }
++    }
++}
++
++static void esp32_rmt_write_ram(Esp32RmtState *s, uint32_t index,
++                                uint32_t value)
++{
++    if (!FIELD_EX32(s->apb_conf, RMT_APB_CONF, FIFO_MASK)) {
++        esp32_rmt_report(RMT_RAM_BASE + 4 * index, value);
++    }
++    esp32_rmt_check_ram_write(s, index, s->ram[index], value);
++    s->ram[index] = value;
++    for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
++        uint32_t blocks = MAX(FIELD_EX32(s->chan[ch].conf0, RMT_CONF0,
++                                         MEM_SIZE), 1);
++        if (esp32_rmt_ring_offset(index, ch) < blocks * ESP32_RMT_BLOCK_WORDS) {
++            esp32_rmt_signal_config(ch);
++        }
++    }
++}
++
++static uint64_t esp32_rmt_read_conf(Esp32RmtState *s, hwaddr addr)
++{
++    unsigned ch = (addr - RMT_CONF_BASE) / 8;
++
++    if ((addr - RMT_CONF_BASE) % 8 == 0) {
++        return s->chan[ch].conf0;
++    }
++    return s->chan[ch].conf1;
++}
++
++static void esp32_rmt_write_conf(Esp32RmtState *s, hwaddr addr, uint32_t value)
++{
++    unsigned ch = (addr - RMT_CONF_BASE) / 8;
++
++    if ((addr - RMT_CONF_BASE) % 8 == 0) {
++        esp32_rmt_write_conf0(s, ch, value);
++    } else {
++        esp32_rmt_write_conf1(s, ch, value);
++    }
++}
++
++static uint64_t esp32_rmt_read_status(Esp32RmtState *s, unsigned ch)
++{
++    const Esp32RmtChannel *c = &s->chan[ch];
++
++    /* MEM_RADDR_EX in bits 21 to 12 (rmt_reg.h:1040); STATE in 26 to 24 */
++    return ((c->entry & 0x3ff) << 12) | (c->active ? BIT(24) : 0);
++}
++
++static uint32_t esp32_rmt_read_word(Esp32RmtState *s, hwaddr addr)
++{
++    if (addr >= RMT_RAM_BASE) {
++        uint32_t index = ((addr - RMT_RAM_BASE) / 4) % ESP32_RMT_RAM_WORDS;
++
++        /* Backing RAM only; FIFO-mode access semantics are not modelled. */
++        return s->ram[index];
++    }
++    if (addr < RMT_DATA_CH_LIMIT) {
++        esp32_rmt_report(RMT_TAG_READ, addr);
++        return 0;
++    }
++    if (addr < RMT_CONF_BASE + 8 * ESP32_RMT_CHANNELS) {
++        return esp32_rmt_read_conf(s, addr);
++    }
++    switch (addr) {
++    case RMT_STATUS_BASE ... RMT_STATUS_BASE + 4 * 8 - 1:
++        return esp32_rmt_read_status(s, (addr - RMT_STATUS_BASE) / 4);
++    case RMT_APB_MEM_ADDR_BASE ... RMT_APB_MEM_ADDR_BASE + 4 * 8 - 1:
++        return s->chan[(addr - RMT_APB_MEM_ADDR_BASE) / 4].apb_mem_addr;
++    case RMT_CARRIER_DUTY_BASE ... RMT_CARRIER_DUTY_BASE + 4 * 8 - 1:
++        return s->chan[(addr - RMT_CARRIER_DUTY_BASE) / 4].carrier_duty;
++    case RMT_TX_LIM_BASE ... RMT_TX_LIM_BASE + 4 * 8 - 1:
++        return s->chan[(addr - RMT_TX_LIM_BASE) / 4].tx_lim;
++    case RMT_INT_RAW:
++        return s->int_raw;
++    case RMT_INT_ST:
++        return s->int_raw & s->int_ena;
++    case RMT_INT_ENA:
++        return s->int_ena;
++    case RMT_APB_CONF:
++        return s->apb_conf;
++    case RMT_DATE:
++        return RMT_DATE_RESET;
++    default:
++        esp32_rmt_report(RMT_TAG_READ, addr);
++        break;
++    }
++    return 0;
++}
++
++static uint64_t esp32_rmt_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Esp32RmtState *s = opaque;
++    uint32_t value = esp32_rmt_read_word(s, addr & ~(hwaddr)3);
++
++    if (size == 4) {
++        return value;
++    }
++    return (value >> (8 * (addr & 3))) & (size == 1 ? 0xffu : 0xffffu);
++}
++
++static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
++                            unsigned size)
++{
++    Esp32RmtState *s = opaque;
++    uint32_t v = value;
++
++    /* Delivered aligned writes narrower than a word never mutate RMT. */
++    if (size < 4) {
++        esp32_rmt_report(addr, v);
++        return;
++    }
++
++    /*
++     * While the clock is gated or the reset is held, a write is reported and has
++     * no effect: nothing is stored and no pad changes. The driver enables the
++     * module before it writes a register (ESP-IDF rmt_config).
++     */
++    if (!s->clk_en || s->rst_in) {
++        esp32_rmt_report(addr, v);
++        return;
++    }
++    if (addr >= RMT_RAM_BASE) {
++        esp32_rmt_write_ram(s, ((addr - RMT_RAM_BASE) / 4) %
++                            ESP32_RMT_RAM_WORDS, v);
++        return;
++    }
++    if (addr < RMT_DATA_CH_LIMIT) {
++        esp32_rmt_report(addr, v);
++        return;
++    }
++    if (addr < RMT_CONF_BASE + 8 * ESP32_RMT_CHANNELS) {
++        esp32_rmt_write_conf(s, addr, v);
++        return;
++    }
++    switch (addr) {
++    case RMT_APB_MEM_ADDR_BASE ... RMT_APB_MEM_ADDR_BASE + 4 * 8 - 1:
++        /* Read-only in the SDK header: a write has no effect */
++        break;
++    case RMT_CARRIER_DUTY_BASE ... RMT_CARRIER_DUTY_BASE + 4 * 8 - 1:
++        /* Carrier modulation is off in every modelled transmission */
++        s->chan[(addr - RMT_CARRIER_DUTY_BASE) / 4].carrier_duty = v;
++        break;
++    case RMT_TX_LIM_BASE ... RMT_TX_LIM_BASE + 4 * 8 - 1:
++    {
++        Esp32RmtChannel *c = &s->chan[(addr - RMT_TX_LIM_BASE) / 4];
++
++        if (c->active && c->tx_lim != v && !c->thr_reported) {
++            c->thr_reported = true;
++            esp32_rmt_report(RMT_TAG_THRESHOLD, v & RMT_TX_LIM_MASK);
++        }
++        c->tx_lim = v;
++        break;
++    }
++    case RMT_INT_ENA:
++        s->int_ena = v;
++        break;
++    case RMT_INT_CLR:
++        s->int_raw &= ~v;
++        break;
++    case RMT_APB_CONF:
++        /*
++         * MEM_TX_WRAP_EN: stored and quiet. The driver sets it in every
++         * rmt_config (rmt.c:622). A region that ends without an end marker
++         * is reported where the wraparound would matter.
++         */
++        s->apb_conf = v;
++        break;
++    default:
++        break;
++    }
++    esp32_rmt_update_irq(s);
++}
++
++static const MemoryRegionOps esp32_rmt_ops = {
++    .read = esp32_rmt_read,
++    .write = esp32_rmt_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
++static void esp32_rmt_get_apb_freq(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    Esp32RmtState *s = ESP32_RMT(opaque);
++
++    visit_type_uint32(v, name, &s->apb_freq, errp);
++}
++
++/*
++ * The APB frequency follows the clock configuration. A zero frequency would
++ * divide by zero at the next start, so it is rejected. A change while a
++ * channel transmits is reported; the transmission keeps its latched clock.
++ */
++static void esp32_rmt_set_apb_freq(Object *obj, Visitor *v, const char *name,
++                                   void *opaque, Error **errp)
++{
++    Esp32RmtState *s = ESP32_RMT(opaque);
++    uint32_t hz;
++
++    if (!visit_type_uint32(v, name, &hz, errp)) {
++        return;
++    }
++    if (hz == 0) {
++        error_setg(errp, "RMT apb_freq must not be zero");
++        return;
++    }
++    if (hz != s->apb_freq && esp32_rmt_any_active(s)) {
++        esp32_rmt_report(RMT_TAG_APB_FREQ, hz);
++    }
++    s->apb_freq = hz;
++}
++
++/*
++ * The clock gate and the reset from DPORT. Turning the clock off during a
++ * transmission is reported and the transmission goes on: the model does not
++ * guess what a gated transmitter does to the pin. A reset asserted performs
++ * the device's own reset; a transmission it cuts short is reported. The
++ * clock gate is not part of the device's reset: DPORT owns it.
++ */
++static void esp32_rmt_periph_in(void *opaque, int n, int level)
++{
++    Esp32RmtState *s = opaque;
++
++    if (n == ESP32_RMT_IN_CLK) {
++        if (!level && s->clk_en && esp32_rmt_any_active(s)) {
++            esp32_rmt_report(RMT_TAG_PERIP_CLK, 0);
++        }
++        s->clk_en = level;
++        return;
++    }
++    if (level && !s->rst_in) {
++        s->rst_in = level;
++        if (esp32_rmt_any_active(s)) {
++            esp32_rmt_report(RMT_TAG_PERIP_RST, 1);
++        }
++        device_cold_reset(DEVICE(s));
++        return;
++    }
++    s->rst_in = level;
++}
++
++/*
++ * Device reset: registers, channel state and outputs; not the RAM (the
++ * manual gives no reset value for it). The level cache is cleared so the
++ * idle level is driven even where the GPIO matrix forgot it.
++ */
++static void esp32_rmt_reset_hold(Object *obj, ResetType type)
++{
++    Esp32RmtState *s = ESP32_RMT(obj);
++
++    s->int_raw = 0;
++    s->int_ena = 0;
++    s->apb_conf = 0;
++    for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
++        Esp32RmtChannel *c = &s->chan[ch];
++
++        timer_del(&c->timer);
++        c->active = false;
++        c->conf0 = RMT_CONF0_RESET;
++        c->conf1 = RMT_CONF1_RESET;
++        c->tx_lim = RMT_TX_LIM_RESET;
++        c->carrier_duty = RMT_CARRIER_DUTY_RESET;
++        c->apb_mem_addr = 0;
++        c->entry = 0;
++        c->level = RMT_LEVEL_UNKNOWN;
++        esp32_rmt_set_level(s, ch, 0);
++        qemu_set_irq(s->outputs[ESP32_RMT_OUT_OE(ch)], 1);
++    }
++    esp32_rmt_update_irq(s);
++}
++
++static void esp32_rmt_init(Object *obj)
++{
++    Esp32RmtState *s = ESP32_RMT(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &esp32_rmt_ops, s, TYPE_ESP32_RMT,
++                          ESP32_RMT_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    qdev_init_gpio_out(DEVICE(obj), s->outputs, ESP32_RMT_OUTPUTS);
++    qdev_init_gpio_in(DEVICE(obj), esp32_rmt_periph_in, ESP32_RMT_INPUTS);
++
++    object_property_add(obj, "apb_freq", "uint32", esp32_rmt_get_apb_freq,
++                        esp32_rmt_set_apb_freq, NULL, obj);
++    s->apb_freq = APB_FREQ_RESET;
++    for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
++        Esp32RmtChannel *c = &s->chan[ch];
++
++        c->parent = s;
++        c->index = ch;
++        c->level = RMT_LEVEL_UNKNOWN;
++        timer_init_ns(&c->timer, QEMU_CLOCK_VIRTUAL, esp32_rmt_timer_cb, c);
++    }
++}
++
++static void esp32_rmt_class_init(ObjectClass *klass, void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    rc->phases.hold = esp32_rmt_reset_hold;
++}
++
++static const TypeInfo esp32_rmt_info = {
++    .name = TYPE_ESP32_RMT,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32RmtState),
++    .instance_init = esp32_rmt_init,
++    .class_init = esp32_rmt_class_init,
++};
++
++static void esp32_rmt_register_types(void)
++{
++    type_register_static(&esp32_rmt_info);
++}
++
++type_init(esp32_rmt_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 1e4d6d0..2fe358d 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -144,6 +144,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+   'esp32_sha.c',
+   'esp32_aes.c',
+   'esp32_ledc.c',
++  'esp32_rmt.c',
+   'esp32_flash_enc.c',
+   'ssi_psram.c'
+ ))
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index 9ae5579..2a9d1df 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -165,6 +165,13 @@ static void esp32_soc_reset(DeviceState *dev)
+     }
+     esp32_trace_reset(s->requested_reset, s->rtc_cntl.reset_cause[0],
+                       s->rtc_cntl.reset_cause[1]);
++    /*
++     * A reset that includes the peripherals ends their transmissions before the
++     * clock and gate changes it makes: those are not guest writes.
++     */
++    if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
++        esp32_rmt_cancel_for_reset(&s->rmt);
++    }
+     if (s->requested_reset & ESP32_SOC_RESET_RTC) {
+         device_cold_reset(DEVICE(&s->rtc_cntl));
+         /*
+@@ -179,6 +186,7 @@ static void esp32_soc_reset(DeviceState *dev)
+         device_cold_reset(DEVICE(&s->aes));
+         device_cold_reset(DEVICE(&s->rsa));
+         device_cold_reset(DEVICE(&s->gpio));
++        device_cold_reset(DEVICE(&s->rmt));
+         for (int i = 0; i < ESP32_UART_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->uart[i]));
+         }
+@@ -261,6 +269,7 @@ static void esp32_clk_update(void* opaque, int n, int level)
+     qdev_prop_set_int32(DEVICE(&s->frc_timer), "apb_freq", apb_clk_freq);
+     qdev_prop_set_int32(DEVICE(&s->timg[0]), "apb_freq", apb_clk_freq);
+     qdev_prop_set_int32(DEVICE(&s->timg[1]), "apb_freq", apb_clk_freq);
++    qdev_prop_set_int32(DEVICE(&s->rmt), "apb_freq", apb_clk_freq);
+     clock_update_hz(s->cpu_clk, cpu_clk_freq);
+ }
+ 
+@@ -455,6 +464,25 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     esp32_soc_add_periph_region(sys_mem, &s->gpio, 1, DR_REG_IO_MUX_BASE, 1);
+     esp32_soc_add_periph_region(sys_mem, &s->gpio, 2, DR_REG_RTCIO_BASE, 1);
+ 
++    qdev_realize(DEVICE(&s->rmt), &s->periph_bus, &error_fatal);
++    esp32_soc_add_periph_device(sys_mem, &s->rmt, DR_REG_RMT_BASE);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->rmt), 0,
++                       qdev_get_gpio_in(intmatrix_dev, ETS_RMT_INTR_SOURCE));
++    /* Input names of the GPIO matrix, as esp32_gpio.c defines them */
++    for (int i = 0; i < ESP32_RMT_CHANNELS; i++) {
++        qdev_connect_gpio_out(DEVICE(&s->rmt), ESP32_RMT_OUT_LEVEL(i),
++                              qdev_get_gpio_in_named(DEVICE(&s->gpio),
++                                  "matrix-level", ESP32_RMT_SIG_OUT0 + i));
++        qdev_connect_gpio_out(DEVICE(&s->rmt), ESP32_RMT_OUT_OE(i),
++                              qdev_get_gpio_in_named(DEVICE(&s->gpio),
++                                  "matrix-oe", ESP32_RMT_SIG_OUT0 + i));
++    }
++    /* The pulse generator's clock gate and reset, from DPORT's PERIP registers */
++    qdev_connect_gpio_out_named(DEVICE(&s->dport), ESP32_DPORT_RMT_CLK_EN_GPIO, 0,
++                                qdev_get_gpio_in(DEVICE(&s->rmt), ESP32_RMT_IN_CLK));
++    qdev_connect_gpio_out_named(DEVICE(&s->dport), ESP32_DPORT_RMT_RST_GPIO, 0,
++                                qdev_get_gpio_in(DEVICE(&s->rmt), ESP32_RMT_IN_RST));
++
+     for (int i = 0; i < ESP32_UART_COUNT; ++i) {
+         const hwaddr uart_base[] = {DR_REG_UART_BASE, DR_REG_UART1_BASE, DR_REG_UART2_BASE};
+         qdev_realize(DEVICE(&s->uart[i]), &s->periph_bus, &error_fatal);
+@@ -599,7 +627,6 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     esp32_soc_add_unimp_device(sys_mem, "esp32.apbctrl", DR_REG_APB_CTRL_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.i2s0", DR_REG_I2S_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.i2s1", DR_REG_I2S1_BASE, 0x1000);
+-    esp32_soc_add_unimp_device(sys_mem, "esp32.rmt", DR_REG_RMT_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.pcnt", DR_REG_PCNT_BASE, 0x1000);
+ 
+     /* Emulation of a fake register used to mark that the chip is run via QEMU */
+@@ -676,6 +703,7 @@ static void esp32_soc_init(Object *obj)
+     object_property_add_alias(obj, "serial2", OBJECT(&s->uart[2]), "chardev");
+ 
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_ESP32_GPIO);
++    object_initialize_child(obj, "rmt", &s->rmt, TYPE_ESP32_RMT);
+ 
+     object_initialize_child(obj, "dport", &s->dport, TYPE_ESP32_DPORT);
+ 
+diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
+index 8742d79..836c5c6 100644
+--- a/include/hw/misc/esp32_dport.h
++++ b/include/hw/misc/esp32_dport.h
+@@ -68,6 +68,11 @@ typedef struct Esp32DportState {
+     qemu_irq flash_dec_en_gpio;
+     qemu_irq wifi_mac_rst_gpio;
+     uint32_t core_rst_en;
++    /* Peripheral clock gate and reset; bit 9 is the pulse generator (RMT) */
++    qemu_irq rmt_clk_en_req;
++    qemu_irq rmt_rst_req;
++    uint32_t perip_clk_en;
++    uint32_t perip_rst_en;
+ 
+     bool appcpu_reset_state;
+     bool appcpu_stall_state;
+@@ -88,7 +93,24 @@ void esp32_dport_clear_ill_trap_state(Esp32DportState* s);
+ #define ESP32_DPORT_FLASH_ENC_EN_GPIO   "flash-enc-en"
+ #define ESP32_DPORT_FLASH_DEC_EN_GPIO   "flash-dec-en"
+ #define ESP32_DPORT_WIFI_MAC_RST_GPIO   "wifi-mac-rst"
+-
++#define ESP32_DPORT_RMT_CLK_EN_GPIO     "rmt-clk-en"
++#define ESP32_DPORT_RMT_RST_GPIO        "rmt-rst"
++
++/*
++ * Reset values from the SDK header (dport_reg.h, DPORT_PERIP_CLK_EN_REG and
++ * DPORT_PERIP_RST_EN_REG comments): PERIP_CLK_EN default 0xf9c1e06f,
++ * PERIP_RST_EN default 0. Bit 9 is DPORT_RMT_CLK_EN and DPORT_RMT_RST in each
++ * register, both 0 at reset. The manual's register figure (TRM 12.19, 12.20)
++ * gives bit 9 as 0 too, read from a text export, not the PDF: assumed, and
++ * the other bits of that figure are not used here.
++ */
++#define ESP32_DPORT_PERIP_CLK_EN_RESET  0xf9c1e06fu
++#define ESP32_DPORT_PERIP_RST_EN_RESET  0u
++#define ESP32_DPORT_PERIP_RMT           (1u << 9)
++
++
++REG32(DPORT_PERIP_CLK_EN, 0xc0)
++REG32(DPORT_PERIP_RST_EN, 0xc4)
+ 
+ REG32(DPORT_APPCPU_RESET, 0x2c)
+ REG32(DPORT_APPCPU_CLK, 0x30)
+diff --git a/include/hw/misc/esp32_rmt.h b/include/hw/misc/esp32_rmt.h
+new file mode 100644
+index 0000000..8c7507c
+--- /dev/null
++++ b/include/hw/misc/esp32_rmt.h
+@@ -0,0 +1,81 @@
++/*
++ * ESP32 RMT transmit model (TRM chapter 30).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "qemu/timer.h"
++
++#define TYPE_ESP32_RMT "misc.esp32.rmt"
++#define ESP32_RMT(obj) OBJECT_CHECK(Esp32RmtState, (obj), TYPE_ESP32_RMT)
++
++#define ESP32_RMT_CHANNELS 8
++#define ESP32_RMT_RAM_WORDS 512
++#define ESP32_RMT_BLOCK_WORDS 64
++/* RAM blocks; MEM_SIZE selects 1 to this many (TRM 30.2.4) */
++#define ESP32_RMT_BLOCKS 8
++#define ESP32_RMT_SIZE 0x1000
++
++/* Matrix output signal of channel 0; channel n drives 87 + n (TRM ch. 6) */
++#define ESP32_RMT_SIG_OUT0 87
++
++/* Output lines: 0 to 7 carry the channel level, 8 to 15 the output enable */
++#define ESP32_RMT_OUT_LEVEL(ch) (ch)
++#define ESP32_RMT_OUT_OE(ch) (ESP32_RMT_CHANNELS + (ch))
++#define ESP32_RMT_OUTPUTS (2 * ESP32_RMT_CHANNELS)
++
++/* Input lines from DPORT: the peripheral clock gate and the reset (bit 9) */
++#define ESP32_RMT_IN_CLK 0
++#define ESP32_RMT_IN_RST 1
++#define ESP32_RMT_INPUTS 2
++
++typedef struct Esp32RmtState Esp32RmtState;
++
++typedef struct Esp32RmtChannel {
++    Esp32RmtState *parent;
++    unsigned index;
++    uint32_t conf0;
++    uint32_t conf1;
++    uint32_t tx_lim;
++    uint32_t carrier_duty;
++    uint32_t apb_mem_addr;
++    /* Transmitter read pointer in entries, moved by mem_rd_rst */
++    uint32_t entry;
++    bool active;
++    /* Last level driven on the output line; a value out of range is unknown */
++    unsigned level;
++    /* Half-entries fetched by this transmission, and whether its threshold use is reported */
++    uint32_t fetched;
++    bool thr_reported;
++    /* Settings of the current transmission, latched at tx_start */
++    uint32_t latched_div_cnt;
++    bool latched_ref_apb;
++    uint32_t latched_mem;
++    uint32_t tick_div;
++    uint64_t tick_hz;
++    /* Virtual time of tx_start and ticks from it to the current entry's end */
++    int64_t start_ns;
++    uint64_t ticks;
++    QEMUTimer timer;
++} Esp32RmtChannel;
++
++struct Esp32RmtState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++    qemu_irq outputs[ESP32_RMT_OUTPUTS];
++    uint32_t apb_freq;
++    uint32_t int_raw;
++    uint32_t int_ena;
++    uint32_t apb_conf;
++    /* Peripheral clock gate and reset lines as last driven by DPORT */
++    bool clk_en;
++    bool rst_in;
++    uint32_t ram[ESP32_RMT_RAM_WORDS];
++    Esp32RmtChannel chan[ESP32_RMT_CHANNELS];
++};
++
++/* Reset of the peripherals in a machine reset: cancels transmissions silently */
++void esp32_rmt_cancel_for_reset(Esp32RmtState *s);
+diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
+index ce5bf06..98d53af 100644
+--- a/include/hw/xtensa/esp32.h
++++ b/include/hw/xtensa/esp32.h
+@@ -12,6 +12,7 @@
+ #include "hw/misc/esp32_sha.h"
+ #include "hw/misc/esp32_aes.h"
+ #include "hw/misc/esp32_ledc.h"
++#include "hw/misc/esp32_rmt.h"
+ #include "hw/misc/esp32_rsa.h"
+ #include "hw/timer/esp32_frc_timer.h"
+ #include "hw/timer/esp32_timg.h"
+@@ -50,6 +51,7 @@ typedef struct Esp32SocState {
+     Esp32AesState aes;
+     Esp32RsaState rsa;
+     Esp32LEDCState ledc;
++    Esp32RmtState rmt;
+     Esp32EfuseState efuse;
+     Esp32FlashEncryptionState flash_enc;
+     ESPRgbState rgb;
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 5920fad..7aee89f 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -278,6 +278,7 @@ qtests_xtensa = \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? [
+     'trace-esp32-gpio-test', 'trace-esp32-flash-read-test',
+     'esp32-trace-end-test', 'trace-esp32-tap-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-rmt-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
+diff --git a/tests/qtest/trace-esp32-gpio-test.c b/tests/qtest/trace-esp32-gpio-test.c
+index f4e4b88..bef2fde 100644
+--- a/tests/qtest/trace-esp32-gpio-test.c
++++ b/tests/qtest/trace-esp32-gpio-test.c
+@@ -413,18 +413,22 @@ static void test_matrix_open_drain(void)
+     qtest_quit(qts);
+ }
+ 
+-/* Case 6: a signal nobody supplies resolves x, with its number as source */
++/*
++ * Case 6: a signal nobody supplies resolves x, with its number as source.
++ * Signal 80 is used: the RMT model supplies signals 87 to 94, and it idles
++ * low (TRM 30.2.4), so signal 87 is no longer unsupplied on this machine.
++ */
+ static void test_matrix_unsupplied(void)
+ {
+     QTestState *qts = start();
+     select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+-    write_reg(qts, FUNC_OUT_SEL_REG(25), 87 | FUNC_OEN_SEL);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 80 | FUNC_OEN_SEL);
+     write_reg(qts, ENABLE_REG, BIT(25));
+-    expect_state(qts, 25, "X N sig87");
+-    write_reg(qts, FUNC_OUT_SEL_REG(25), 87);
+-    expect_state(qts, 25, "X N sig87");
++    expect_state(qts, 25, "X N sig80");
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 80);
++    expect_state(qts, 25, "X N sig80");
+     qtest_quit(qts);
+ }
+ 
+@@ -515,10 +519,10 @@ static void test_matrix_resets(void)
+     write_reg(qts, OUT_REG, BIT(25));
+     write_reg(qts, ENABLE_REG, BIT(25));
+     expect_state(qts, 25, "H N gpio");
+-    supply(qts, "matrix-level", 87, 1);
++    supply(qts, "matrix-level", 80, 1);
+     write_reg(qts, PIN_REG(26), 0);
+-    write_reg(qts, FUNC_OUT_SEL_REG(26), 87);
+-    expect_state(qts, 26, "H N sig87");
++    write_reg(qts, FUNC_OUT_SEL_REG(26), 80);
++    expect_state(qts, 26, "H N sig80");
+ 
+     pulse(qts, "dig-reset", 0);
+     qtest_qmp_eventwait(qts, "RESET");
+@@ -538,11 +542,12 @@ static void test_matrix_resets(void)
+     write_reg(qts, PIN_REG(25), 0);
+     expect_state(qts, 25, "H N gpio");
+ 
+-    /* The supplier's level survived the reset: visible only once routed */
++    /* The supplier's level survived the reset: visible only once routed. */
++    /* Signal 80 is used: the RMT resets its own outputs on digital reset. */
+     select_gpio(qts, 26);
+     write_reg(qts, PIN_REG(26), 0);
+-    write_reg(qts, FUNC_OUT_SEL_REG(26), 87);
+-    expect_state(qts, 26, "H N sig87");
++    write_reg(qts, FUNC_OUT_SEL_REG(26), 80);
++    expect_state(qts, 26, "H N sig80");
+ 
+     /* APP CPU reset: the GPIO state, including the supplier's, is unchanged */
+     drive_pad25_high(qts);
+@@ -551,7 +556,7 @@ static void test_matrix_resets(void)
+     pulse(qts, "cpu-reset", 1);
+     await_appcpu_reset(qts);
+     expect_state(qts, 25, "H N gpio");
+-    expect_state(qts, 26, "H N sig87");
++    expect_state(qts, 26, "H N sig80");
+     g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==,
+                     SIG_GPIO | FUNC_OEN_SEL);
+     qtest_quit(qts);
+@@ -644,7 +649,8 @@ static void test_matrix_invalid_signal(void)
+ /*
+  * Signals 92, 93 and 128 to 139 are named by gpio_sig_map.h, but their
+  * Table 6.9-1 rows cannot be read from the extract, so their enable is
+- * taken as supplied.
++ * taken as supplied. Signal 93 is an RMT output (87 to 94), so the probe
++ * uses signal 139, which no device drives; signal 128 covers the rest.
+  */
+ static void test_matrix_damaged_rows(void)
+ {
+@@ -652,11 +658,11 @@ static void test_matrix_damaged_rows(void)
+     select_gpio_all(qts);
+ 
+     write_reg(qts, PIN_REG(25), 0);
+-    supply(qts, "matrix-level", 93, 1);
+-    write_reg(qts, FUNC_OUT_SEL_REG(25), 93);
+-    expect_state(qts, 25, "X N sig93");
+-    supply(qts, "matrix-oe", 93, 1);
+-    expect_state(qts, 25, "H N sig93");
++    supply(qts, "matrix-level", 139, 1);
++    write_reg(qts, FUNC_OUT_SEL_REG(25), 139);
++    expect_state(qts, 25, "X N sig139");
++    supply(qts, "matrix-oe", 139, 1);
++    expect_state(qts, 25, "H N sig139");
+ 
+     supply(qts, "matrix-level", 128, 1);
+     write_reg(qts, FUNC_OUT_SEL_REG(25), 128);
+diff --git a/tests/qtest/trace-esp32-rmt-test.c b/tests/qtest/trace-esp32-rmt-test.c
+new file mode 100644
+index 0000000..3f64677
+--- /dev/null
++++ b/tests/qtest/trace-esp32-rmt-test.c
+@@ -0,0 +1,3478 @@
++/*
++ * Classic ESP32 RMT transmit tests. Written from TRM chapter 30, the ESP32
++ * SDK register header (soc/rmt_reg.h; reset values from its default
++ * comments), and the ESP-IDF v4.4.7 driver: components/driver/rmt.c,
++ * components/hal/rmt_hal.c and components/hal/esp32/include/hal/rmt_ll.h.
++ * Pad states come from the GPIO device's pad property; pad changes, unmodelled
++ * records and signal writes come from the pin tap (trace-tap 1, esp32-tap.h).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/timer.h"
++#include "libqtest.h"
++#include "qapi/qmp/qdict.h"
++#include "esp32-tap.h"
++
++#define GPIO_BASE 0x3ff44000
++#define RMT_BASE 0x3ff56000
++#define RTC_CNTL_BASE 0x3ff48000
++#define RTC_CNTL_CLK_CONF 0x70
++/* RTC_CNTL_CLK_CONF SOC_CLK_SEL = 1: the PLL (TRM 6.2, SOC_CLK_SEL) */
++#define RTC_CNTL_CLK_CONF_PLL (1u << 27)
++
++/* DPORT PERIP_CLK_EN and PERIP_RST_EN (dport_reg.h); bit 9 is the RMT */
++#define DPORT_PERIP_CLK_EN 0x3ff000c0
++#define DPORT_PERIP_RST_EN 0x3ff000c4
++#define DPORT_PERIP_RMT (1u << 9)
++/* PERIP_CLK_EN reset value from the SDK header (default 32'hf9c1e06f) */
++#define DPORT_PERIP_CLK_EN_RESET 0xf9c1e06fu
++
++/* RMT RAM: 512 x 32 bits; channel n starts at word 64 * n (TRM 30.2.2) */
++#define RMT_RAM 0x800
++#define RMT_RAM_WORDS 512
++#define RMT_BLOCK_WORDS 64
++#define RMT_CONF0(ch) (0x20 + 8 * (ch))
++#define RMT_CONF1(ch) (0x24 + 8 * (ch))
++#define RMT_STATUS(ch) (0x60 + 4 * (ch))
++#define RMT_APB_MEM_ADDR(ch) (0x80 + 4 * (ch))
++#define RMT_INT_RAW 0xa0
++#define RMT_INT_ST 0xa4
++#define RMT_INT_ENA 0xa8
++#define RMT_INT_CLR 0xac
++#define RMT_CARRIER_DUTY(ch) (0xb0 + 4 * (ch))
++#define RMT_TX_LIM(ch) (0xd0 + 4 * (ch))
++#define RMT_APB_CONF 0xf0
++
++/* Reset values from the SDK register header (default: comments) */
++#define CONF0_RESET 0x31100002u
++#define CONF1_RESET 0x00000f20u
++#define TX_LIM_RESET 0x80u
++#define CARRIER_DUTY_RESET 0x00400040u
++
++#define CONF0_CARRIER_EN BIT(28)
++#define CONF0_CARRIER_OUT_LV BIT(29)
++#define CONF0_MEM_PD BIT(30)
++#define CONF0_MEM_SIZE(n) ((uint32_t)(n) << 24)
++#define CONF0_IDLE_THRES_RESET (0x1000u << 8)
++
++#define CONF1_TX_START BIT(0)
++#define CONF1_RX_EN BIT(1)
++#define CONF1_MEM_RD_RST BIT(3)
++#define CONF1_TX_CONTI_MODE BIT(6)
++#define CONF1_REF_CNT_RST BIT(16)
++#define CONF1_REF_ALWAYS_ON BIT(17)
++#define CONF1_IDLE_OUT_LV BIT(18)
++#define CONF1_IDLE_OUT_EN BIT(19)
++
++/* RMT_CHn_TX_END_INT is bit 3n; TX_THR_EVENT is bit 24 + n (TRM 30.2.6) */
++#define INT_TX_END(ch) BIT(3 * (ch))
++#define INT_TX_THR(ch) BIT(24 + (ch))
++#define APB_CONF_FIFO_MASK BIT(0)
++#define APB_CONF_MEM_TX_WRAP_EN BIT(1)
++
++/* Matrix signal of RMT channel n (RMT_SIG_OUT0_IDX is 87) */
++#define SIG_RMT_OUT(ch) (87 + (ch))
++#define PIN_REG(pad) (0x88 + 4 * (pad))
++#define FUNC_OUT_SEL_REG(pad) (0x530 + 4 * (pad))
++
++/*
++ * The clock at reset is the crystal, 40 MHz; the PLL APB is 80 MHz (rtc_cntl
++ * xtal_apb_freq and pll_apb_freq). REF_TICK is 1 MHz (TRM 30.2.3).
++ */
++#define APB_RESET_HZ 40000000u
++#define APB_PLL_HZ 80000000u
++#define REF_TICK_HZ 1000000u
++/* One run of identical levels: `ticks` channel-clock ticks at `level` */
++typedef struct Seg {
++    unsigned level;
++    uint32_t ticks;
++} Seg;
++
++/* A pad level that must hold at virtual time `ns` */
++typedef struct Check {
++    int64_t ns;
++    unsigned pad;
++    unsigned level;
++} Check;
++
++/* A recorded pad change: the level it changed to, at virtual time `ns` */
++typedef struct Change {
++    int64_t ns;
++    unsigned level;
++} Change;
++
++#define MAX_CHECKS 512
++/* The GPIO pads the tap reports in its initial block */
++#define TAP_PADS 40
++#define MAX_CHANGES 64
++
++/* IO_MUX register per pad (SDK offsets, as the GPIO test has them) */
++#define IO_MUX_BASE 0x3ff49000
++static const unsigned iomux_offsets[40] = {
++    0x44, 0x88, 0x40, 0x84, 0x48, 0x6c, 0x60, 0x64, 0x68, 0x54,
++    0x58, 0x5c, 0x34, 0x38, 0x30, 0x3c, 0x4c, 0x50, 0x70, 0x74,
++    0x78, 0x7c, 0x80, 0x8c, 0, 0x24, 0x28, 0x2c, 0, 0, 0, 0,
++    0x1c, 0x20, 0x14, 0x18, 0x04, 0x08, 0x0c, 0x10,
++};
++
++/*
++ * Selects function 2 (the GPIO function) on a pad, keeping its pulls and drive.
++ * The matrix drives a pad only through function 2, as the driver selects it.
++ */
++static void select_gpio(QTestState *qts, unsigned pad)
++{
++    uint64_t reg = IO_MUX_BASE + iomux_offsets[pad];
++    uint32_t value = qtest_readl(qts, reg);
++
++    qtest_writel(qts, reg, (value & 0x0fff) | (2u << 12));
++}
++
++/* The tap of the test's machine and every record since the test started */
++static Esp32TapFile tap;
++static GString *tap_text;
++
++static void tap_check_start(void);
++static char *tap_log(void);
++
++/* A machine with the tap, and the pulse generator's clock gated off (reset) */
++static QTestState *start_raw(void)
++{
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    tap_text = g_string_new(NULL);
++    qts = esp32_tap_start(&tap, "esp32");
++    /* Before any assertion: a test never passes with the tap not recording */
++    tap_check_start();
++    return qts;
++}
++
++/*
++ * The driver's RMT bring-up, in the order the driver makes it: the module's
++ * reset is asserted and released (periph_module_reset), then its clock is
++ * enabled (periph_module_enable). Bit 9 is the pulse generator in both
++ * registers.
++ */
++static void periph_enable(QTestState *qts)
++{
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, 0);
++    qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                 qtest_readl(qts, DPORT_PERIP_CLK_EN) | DPORT_PERIP_RMT);
++}
++
++/* The usual test machine: the pulse generator's clock enabled, as the driver does */
++static QTestState *start(void)
++{
++    QTestState *qts = start_raw();
++
++    periph_enable(qts);
++    return qts;
++}
++
++/* Ends the test: the machine, then the tap file and its directory */
++static void stop(QTestState *qts)
++{
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++    g_string_free(tap_text, TRUE);
++    tap_text = NULL;
++}
++
++static void pulse(QTestState *qts, const char *name, int index)
++{
++    qtest_set_irq_in(qts, "/machine/soc", name, index, 1);
++    qtest_set_irq_in(qts, "/machine/soc", name, index, 0);
++}
++
++static char *pad_state(QTestState *qts, unsigned pad)
++{
++    char *property = g_strdup_printf("pad%u", pad);
++    QDict *rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': "
++                           "{'path': '/machine/soc/gpio', 'property': %s}}",
++                           property);
++    char *state;
++
++    g_free(property);
++    g_assert_true(qdict_haskey(rsp, "return"));
++    state = g_strdup(qdict_get_str(rsp, "return"));
++    qobject_unref(rsp);
++    return state;
++}
++
++static void expect_level(QTestState *qts, unsigned pad, unsigned level)
++{
++    char *state = pad_state(qts, pad);
++
++    g_assert_cmpint(state[0], ==, level ? 'H' : 'L');
++    g_free(state);
++}
++
++/*
++ * Every tap record since the test started, one per line. The tap file only
++ * grows, so the text is extended with the complete records written since the
++ * previous call.
++ */
++/*
++ * The tap's start-up: the header, then the initial block (every pad once, at
++ * time 0, in pad order). A dead tap has neither, so no test can pass with it.
++ */
++static void tap_check_start(void)
++{
++    char *log = tap_log();
++    char **lines = g_strsplit(log, "\n", -1);
++
++    g_assert_cmpstr(lines[0], ==, "trace-tap 1");
++    for (unsigned pad = 0; pad < TAP_PADS; pad++) {
++        long long ns;
++        unsigned p_pad;
++
++        g_assert_nonnull(lines[pad + 1]);
++        g_assert_cmpint(sscanf(lines[pad + 1], "P %lld %u", &ns, &p_pad),
++                        ==, 2);
++        g_assert_cmpint(ns, ==, 0);
++        g_assert_cmpuint(p_pad, ==, pad);
++    }
++    g_strfreev(lines);
++    g_free(log);
++}
++
++static char *tap_log(void)
++{
++    GPtrArray *records = esp32_tap_records(&tap);
++
++    for (guint i = 0; i < records->len; i++) {
++        g_string_append(tap_text, g_ptr_array_index(records, i));
++        g_string_append_c(tap_text, '\n');
++    }
++    g_ptr_array_unref(records);
++    return g_strdup(tap_text->str);
++}
++
++/*
++ * Unmodelled records ("U <ns> <block> <offset-hex> <value-hex>") whose text
++ * after the time contains `want` (for example "rmt 24 "), or every record for
++ * NULL.
++ */
++static unsigned count_u(const char *log, const char *want)
++{
++    unsigned n = 0;
++    char **lines = g_strsplit(log, "\n", -1);
++
++    for (char **l = lines; *l; l++) {
++        if (strncmp(*l, "U ", 2) == 0 && (!want || strstr(*l, want))) {
++            n++;
++        }
++    }
++    g_strfreev(lines);
++    return n;
++}
++
++/* Unmodelled records of the tap matching `want`, freeing the tap's copy */
++static unsigned tap_count_u(const char *want)
++{
++    char *log = tap_log();
++    unsigned n = count_u(log, want);
++
++    g_free(log);
++    return n;
++}
++
++
++/*
++ * Pad records of `pad` whose last field is `cause`: "p" when a peripheral
++ * model's own timing made the change, "c" when a guest register write did.
++ */
++static unsigned count_pad_cause(const char *log, unsigned pad, char cause)
++{
++    unsigned n = 0;
++    char **lines = g_strsplit(log, "\n", -1);
++
++    for (char **l = lines; *l; l++) {
++        long long ns;
++        unsigned p_pad;
++        size_t len = strlen(*l);
++
++        if (len > 0 && (*l)[len - 1] == cause &&
++            sscanf(*l, "P %lld %u", &ns, &p_pad) == 2 && p_pad == pad) {
++            n++;
++        }
++    }
++    g_strfreev(lines);
++    return n;
++}
++
++/* Signal writes of `pad` ending in `field`: "W <ns> <pad> <field>" */
++static unsigned count_w(const char *log, unsigned pad, const char *field)
++{
++    unsigned n = 0;
++    char **lines = g_strsplit(log, "\n", -1);
++    char *suffix = g_strdup_printf(" %s", field);
++
++    for (char **l = lines; *l; l++) {
++        long long ns;
++        unsigned p_pad;
++
++        if (sscanf(*l, "W %lld %u", &ns, &p_pad) == 2 && p_pad == pad &&
++            g_str_has_suffix(*l, suffix)) {
++            n++;
++        }
++    }
++    g_free(suffix);
++    g_strfreev(lines);
++    return n;
++}
++
++/*
++ * The pad changes recorded at or after `from`, in order. Each "P" record is
++ * "P <ns> <pad> <state> <section>"; the state's first character is the level.
++ */
++static size_t pad_changes(const char *log, unsigned pad, int64_t from,
++                          Change *out, size_t max)
++{
++    const char *p = log;
++    size_t n = 0;
++
++    while (*p) {
++        long long ns;
++        unsigned p_pad;
++        int consumed = 0;
++
++        if (sscanf(p, "P %lld %u %n", &ns, &p_pad, &consumed) == 2 &&
++            p_pad == pad && ns >= from && n < max) {
++            out[n].ns = ns;
++            out[n].level = p[consumed] == 'H' ? 1 : 0;
++            n++;
++        }
++        p = strchr(p, '\n');
++        if (!p) {
++            break;
++        }
++        p++;
++    }
++    return n;
++}
++
++/* The trace log is append-only: its length marks where a step begins */
++static size_t log_length(void)
++{
++    char *log = tap_log();
++    size_t n = strlen(log);
++
++    g_free(log);
++    return n;
++}
++
++/* The pad changes recorded since `mark` (not the boot or routing changes) */
++static size_t pad_changes_since(size_t mark, unsigned pad, Change *out,
++                                size_t max)
++{
++    char *log = tap_log();
++    size_t n = pad_changes(log + mark, pad, 0, out, max);
++
++    g_free(log);
++    return n;
++}
++
++static void write_reg(QTestState *qts, unsigned offset, uint32_t value)
++{
++    qtest_writel(qts, RMT_BASE + offset, value);
++}
++
++static uint32_t read_reg(QTestState *qts, unsigned offset)
++{
++    return qtest_readl(qts, RMT_BASE + offset);
++}
++
++/* Read-modify-write of the bits in `mask`, as the driver's bit-field writes */
++static void rmw(QTestState *qts, unsigned offset, uint32_t mask, uint32_t value)
++{
++    uint32_t v = read_reg(qts, offset);
++
++    write_reg(qts, offset, (v & ~mask) | (value & mask));
++}
++
++static uint32_t apb_freq(QTestState *qts)
++{
++    QDict *rsp = qtest_qmp(qts, "{'execute': 'qom-get', 'arguments': "
++                           "{'path': '/machine/soc/rmt', 'property': "
++                           "'apb_freq'}}");
++    uint32_t hz;
++
++    g_assert_true(qdict_haskey(rsp, "return"));
++    hz = qdict_get_int(rsp, "return");
++    qobject_unref(rsp);
++    return hz;
++}
++
++static int64_t now_ns(QTestState *qts)
++{
++    return qtest_clock_step(qts, 0);
++}
++
++static void advance_to(QTestState *qts, int64_t ns)
++{
++    int64_t now = now_ns(qts);
++
++    g_assert_cmpint(ns, >=, now);
++    qtest_clock_step(qts, ns - now);
++}
++
++/* Route matrix signal of channel `ch` to `pad` through FUNCn_OUT_SEL */
++static void route(QTestState *qts, unsigned pad, unsigned ch)
++{
++    select_gpio(qts, pad);
++    qtest_writel(qts, GPIO_BASE + PIN_REG(pad), 0);
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(pad), SIG_RMT_OUT(ch));
++}
++
++/* An entry: 15-bit period in bits 0 to 14, level bit 15 (rmt_item32_t) */
++static uint32_t entry_of(Seg seg)
++{
++    return (seg.level ? 0x8000u : 0) | seg.ticks;
++}
++
++/*
++ * Writes `n` entries of `segs` into channel memory, two per word, the low
++ * entry first. When `end` is set, a zero-period entry follows them.
++ */
++static void load_entries(QTestState *qts, unsigned ch, const Seg *segs,
++                         size_t n, bool end)
++{
++    size_t entries = n + (end ? 1 : 0);
++    uint32_t base = RMT_RAM + 4 * RMT_BLOCK_WORDS * ch;
++
++    for (size_t w = 0; w * 2 < entries; w++) {
++        uint32_t word = 0;
++
++        for (size_t half = 0; half < 2; half++) {
++            size_t e = 2 * w + half;
++
++            if (e < n) {
++                word |= entry_of(segs[e]) << (16 * half);
++            }
++        }
++        qtest_writel(qts, RMT_BASE + base + 4 * w, word);
++    }
++}
++
++static void load(QTestState *qts, unsigned ch, const Seg *segs, size_t n)
++{
++    for (size_t i = 0; i < n; i++) {
++        g_assert_cmpuint(segs[i].ticks, <=, 32767);
++    }
++    load_entries(qts, ch, segs, n, true);
++}
++
++/* Channel configuration: `mem` blocks, divider `div`, clock source */
++static void configure_mem(QTestState *qts, unsigned ch, uint32_t div, bool apb,
++                          unsigned mem)
++{
++    /* rmt.c:577 rmt_ll_enable_mem_access(dev, true): the memory is direct */
++    write_reg(qts, RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    write_reg(qts, RMT_CONF0(ch), CONF0_MEM_SIZE(mem) |
++              CONF0_IDLE_THRES_RESET | (div & 0xff));
++    /* The driver's rmt_config enables the idle output (idle_output_en) */
++    write_reg(qts, RMT_CONF1(ch),
++              (apb ? CONF1_REF_ALWAYS_ON : 0) | CONF1_IDLE_OUT_EN);
++}
++
++static void configure(QTestState *qts, unsigned ch, uint32_t div, bool apb)
++{
++    configure_mem(qts, ch, div, apb, 1);
++}
++
++/* The driver's tx start: a read-pointer reset, then the start bit */
++static void transmit(QTestState *qts, unsigned ch)
++{
++    write_reg(qts, RMT_CONF1(ch), read_reg(qts, RMT_CONF1(ch)) |
++              CONF1_TX_START);
++}
++
++static void reset_read_pointer(QTestState *qts, unsigned ch)
++{
++    uint32_t conf1 = read_reg(qts, RMT_CONF1(ch)) & ~CONF1_MEM_RD_RST;
++
++    write_reg(qts, RMT_CONF1(ch), conf1 | CONF1_MEM_RD_RST);
++    write_reg(qts, RMT_CONF1(ch), conf1);
++}
++
++/* Edge after `ticks` ticks of a clock at `hz`, with div_cnt 0 as 256 */
++static int64_t edge_ns(int64_t t0, uint64_t ticks, uint32_t div, uint32_t hz)
++{
++    uint32_t factor = div ? div : 256;
++
++    return t0 + (int64_t)(ticks * factor * NANOSECONDS_PER_SECOND / hz);
++}
++
++/*
++ * Adds the checks for one transmission: each segment's level at its first
++ * and last nanosecond, and the idle level after the end marker.
++ */
++static size_t add_checks(Check *checks, size_t n, unsigned pad, int64_t t0,
++                         uint32_t div, uint32_t hz, const Seg *segs,
++                         size_t nsegs, unsigned idle)
++{
++    uint64_t ticks = 0;
++
++    for (size_t i = 0; i < nsegs; i++) {
++        int64_t begin = edge_ns(t0, ticks, div, hz);
++
++        ticks += segs[i].ticks;
++        checks[n++] = (Check){ begin, pad, segs[i].level };
++        checks[n++] = (Check){ edge_ns(t0, ticks, div, hz) - 1, pad,
++                               segs[i].level };
++    }
++    checks[n++] = (Check){ edge_ns(t0, ticks, div, hz), pad, idle };
++    return n;
++}
++
++static int compare_checks(const void *a, const void *b)
++{
++    const Check *x = a;
++    const Check *y = b;
++
++    if (x->ns != y->ns) {
++        return x->ns < y->ns ? -1 : 1;
++    }
++    return 0;
++}
++
++/* Steps the virtual clock to each check in time order and reads the pad */
++static void run_checks(QTestState *qts, Check *checks, size_t n)
++{
++    qsort(checks, n, sizeof(*checks), compare_checks);
++    for (size_t i = 0; i < n; i++) {
++        advance_to(qts, checks[i].ns);
++        expect_level(qts, checks[i].pad, checks[i].level);
++    }
++}
++
++/* One channel, one pattern: pad high and low for the programmed ticks */
++/*
++ * The tap's pad records of the pattern, since `mark`: each change is one of
++ * the pattern's boundaries at its computed time. The first (the tx_start write)
++ * is caused by the guest (c), every later one by the RMT's timer (p). A level
++ * change of the pattern is recorded, and no other change is.
++ */
++/* The matrix source of the RMT (ETS_RMT_INTR_SOURCE 47): word 1, bit 15 */
++#define DPORT_PRO_INTR_STATUS_1 0x3ff000f0
++#define RMT_MATRIX_BIT (1u << (47 - 32))
++
++/*
++ * Whether the tap has an R record whose scope mask is `mask` (the body is
++ * "mask pro_cause app_cause", hex mask; esp32_trace.c esp32_trace_reset).
++ */
++static bool has_reset_record(unsigned mask)
++{
++    char *log = tap_log();
++    char **lines = g_strsplit(log, "\n", -1);
++    bool found = false;
++
++    for (char **l = lines; *l && !found; l++) {
++        char **f = g_strsplit(*l, " ", -1);
++
++        found = g_strv_length(f) >= 3 && strcmp(f[0], "R") == 0 &&
++                strtoul(f[2], NULL, 16) == mask;
++        g_strfreev(f);
++    }
++    g_strfreev(lines);
++    g_free(log);
++    return found;
++}
++
++/* The R records in the tap: one per reset dispatched */
++static unsigned reset_records(void)
++{
++    char *log = tap_log();
++    unsigned n = 0;
++    char **lines = g_strsplit(log, "\n", -1);
++
++    for (char **l = lines; *l; l++) {
++        n += g_str_has_prefix(*l, "R ");
++    }
++    g_strfreev(lines);
++    g_free(log);
++    return n;
++}
++
++/*
++ * The pad's P records after `mark`, compared with the expected changes in
++ * order: each boundary where the entries change the level (the first entry
++ * at the start write, and the return to idle at the end mark), with its level
++ * and cause ("c" for the start, "p" for every later edge). A record that is
++ * out of order, repeated at a boundary, missing, or extra fails.
++ */
++static void check_tap_edges(const char *log, size_t mark, unsigned pad,
++                            int64_t base, uint32_t div, uint32_t hz,
++                            const Seg *segs, size_t n)
++{
++    int64_t *bounds = g_new(int64_t, n + 1);
++    size_t *exp_k = g_new(size_t, n + 1);
++    unsigned *exp_level = g_new(unsigned, n + 1);
++    size_t exp_n = 0;
++    size_t got = 0;
++    unsigned prev = 0;
++    uint64_t ticks = 0;
++    char **lines = g_strsplit(log + mark, "\n", -1);
++
++    for (size_t k = 0; k <= n; k++) {
++        if (k > 0) {
++            ticks += segs[k - 1].ticks;
++        }
++        bounds[k] = edge_ns(base, ticks, div, hz);
++    }
++    for (size_t k = 0; k <= n; k++) {
++        unsigned level = k < n ? segs[k].level : 0;
++
++        if (level != prev) {
++            exp_k[exp_n] = k;
++            exp_level[exp_n] = level;
++            exp_n++;
++            prev = level;
++        }
++    }
++    for (char **l = lines; *l; l++) {
++        char **f;
++        long long ns;
++        unsigned p_pad;
++        size_t k;
++
++        if (!g_str_has_prefix(*l, "P ")) {
++            continue;
++        }
++        g_assert_cmpint(sscanf(*l, "P %lld %u", &ns, &p_pad), ==, 2);
++        if (p_pad != pad) {
++            continue;
++        }
++        g_assert_cmpuint(got, <, exp_n);
++        f = g_strsplit(*l, " ", -1);
++        g_assert_cmpint(g_strv_length(f), ==, 7);
++        k = exp_k[got];
++        g_assert_cmpint(ns, ==, bounds[k]);
++        g_assert_cmpstr(f[3], ==, exp_level[got] ? "H" : "L");
++        g_assert_cmpstr(f[6], ==, k == 0 ? "c" : "p");
++        g_strfreev(f);
++        got++;
++    }
++    g_assert_cmpuint(got, ==, exp_n);
++    g_strfreev(lines);
++    g_free(bounds);
++    g_free(exp_k);
++    g_free(exp_level);
++}
++
++static void check_pattern(QTestState *qts, unsigned ch, unsigned pad,
++                          uint32_t div, bool apb, uint32_t hz,
++                          const Seg *segs, size_t n)
++{
++    Check checks[MAX_CHECKS];
++    size_t count;
++    size_t mark;
++    int64_t base;
++    char *log;
++
++    route(qts, pad, ch);
++    configure(qts, ch, div, apb);
++    load(qts, ch, segs, n);
++    reset_read_pointer(qts, ch);
++    mark = log_length();
++    transmit(qts, ch);
++    base = now_ns(qts);
++    count = add_checks(checks, 0, pad, base, div, hz, segs, n, 0);
++    run_checks(qts, checks, count);
++    log = tap_log();
++    check_tap_edges(log, mark, pad, base, div, hz, segs, n);
++    g_free(log);
++}
++
++/* Reset state: crystal clock, 40 MHz, and the reset register values */
++static void test_reset_values(void)
++{
++    QTestState *qts = start();
++
++    g_assert_cmpuint(apb_freq(qts), ==, APB_RESET_HZ);
++    for (unsigned ch = 0; ch < 8; ch++) {
++        g_assert_cmphex(read_reg(qts, RMT_CONF0(ch)), ==, CONF0_RESET);
++        g_assert_cmphex(read_reg(qts, RMT_CONF1(ch)), ==, CONF1_RESET);
++        g_assert_cmphex(read_reg(qts, RMT_TX_LIM(ch)), ==, TX_LIM_RESET);
++        g_assert_cmphex(read_reg(qts, RMT_CARRIER_DUTY(ch)), ==,
++                        CARRIER_DUTY_RESET);
++        g_assert_cmphex(read_reg(qts, RMT_APB_MEM_ADDR(ch)), ==, 0);
++        g_assert_cmphex(read_reg(qts, RMT_STATUS(ch)), ==, 0);
++    }
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW), ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_ENA), ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_APB_CONF), ==, 0);
++    stop(qts);
++}
++
++/* The PLL: the APB clock follows RTC_CNTL_CLK_CONF SOC_CLK_SEL */
++static void test_apb_pll_switch(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = {
++    { 1, 30000 }, { 0, 5000 }, { 1, 32767 }, { 1, 12233 },
++    };
++
++    g_assert_cmpuint(apb_freq(qts), ==, APB_RESET_HZ);
++    check_pattern(qts, 0, 25, 250, true, APB_RESET_HZ, segs,
++              G_N_ELEMENTS(segs));
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF, RTC_CNTL_CLK_CONF_PLL);
++    g_assert_cmpuint(apb_freq(qts), ==, APB_PLL_HZ);
++    check_pattern(qts, 0, 25, 250, true, APB_PLL_HZ, segs, G_N_ELEMENTS(segs));
++    stop(qts);
++}
++
++static void test_apb_div250(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = {
++    { 1, 30000 }, { 0, 5000 }, { 1, 32767 }, { 1, 12233 },
++    };
++
++    check_pattern(qts, 0, 25, 250, true, APB_RESET_HZ, segs,
++              G_N_ELEMENTS(segs));
++    stop(qts);
++}
++
++static void test_apb_div1(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 3000 }, { 1, 2000 } };
++
++    check_pattern(qts, 0, 25, 1, true, APB_RESET_HZ, segs, G_N_ELEMENTS(segs));
++    stop(qts);
++}
++
++/* div_cnt 0 means 256 (TRM 30.2.3, RMT_DIV_CNT_CHn) */
++static void test_apb_div0(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 }, { 0, 50 }, { 1, 200 } };
++
++    check_pattern(qts, 0, 25, 0, true, APB_RESET_HZ, segs, G_N_ELEMENTS(segs));
++    stop(qts);
++}
++
++static void test_ref_tick(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 40 }, { 0, 4 }, { 1, 8 } };
++
++    check_pattern(qts, 0, 25, 250, false, REF_TICK_HZ, segs,
++              G_N_ELEMENTS(segs));
++    stop(qts);
++}
++
++/*
++ * Two consecutive high entries at the maximum period, then a low: the pad
++ * changes twice in all, to high at the start and to low at the end of the
++ * second entry. Asserted on the recorded pad changes, not on samples.
++ */
++static void test_max_entry(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 1, 32767 }, { 0, 10 } };
++    int64_t t0;
++    Change changes[MAX_CHANGES];
++    size_t mark, n;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 2, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    mark = log_length();
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, edge_ns(t0, 32767 * 2 + 10, 2, APB_RESET_HZ) + 1000);
++    n = pad_changes_since(mark, 25, changes, MAX_CHANGES);
++    g_assert_cmpuint(n, ==, 2);
++    g_assert_cmpint(changes[0].ns, ==, t0);
++    g_assert_cmpuint(changes[0].level, ==, 1);
++    g_assert_cmpint(changes[1].ns, ==, edge_ns(t0, 65534, 2, APB_RESET_HZ));
++    g_assert_cmpuint(changes[1].level, ==, 0);
++    stop(qts);
++}
++
++/* Tx end: raw status and the enable; cleared by INT_CLR (TRM 30.2.6) */
++static void test_tx_end_interrupt(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    int64_t t0;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    write_reg(qts, RMT_INT_ENA, 0);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ) - 1);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW), ==, 0);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ));
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW), ==, INT_TX_END(0));
++    g_assert_cmphex(read_reg(qts, RMT_INT_ST), ==, 0);
++    /* Enable clear: the raw event does not reach the matrix (source 47) */
++    g_assert_cmphex(qtest_readl(qts, DPORT_PRO_INTR_STATUS_1) & RMT_MATRIX_BIT,
++                    ==, 0);
++    write_reg(qts, RMT_INT_CLR, INT_TX_END(0));
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW), ==, 0);
++
++    write_reg(qts, RMT_INT_ENA, INT_TX_END(0));
++    reset_read_pointer(qts, 0);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    g_assert_cmphex(read_reg(qts, RMT_INT_ST), ==, INT_TX_END(0));
++    g_assert_cmphex(qtest_readl(qts, DPORT_PRO_INTR_STATUS_1) & RMT_MATRIX_BIT,
++                    ==, RMT_MATRIX_BIT);
++    write_reg(qts, RMT_INT_CLR, INT_TX_END(0));
++    g_assert_cmphex(read_reg(qts, RMT_INT_ST), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PRO_INTR_STATUS_1) & RMT_MATRIX_BIT,
++                    ==, 0);
++    stop(qts);
++}
++
++/* Idle level and idle enable, both values each (TRM 30.4, IDLE_OUT_*) */
++static void test_idle_level(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 0, 10 } };
++    const struct { uint32_t conf1; unsigned level; } idle[] = {
++        { CONF1_IDLE_OUT_EN | CONF1_IDLE_OUT_LV, 1 },
++        { CONF1_IDLE_OUT_EN, 0 },
++        { CONF1_IDLE_OUT_LV, 0 },
++        { 0, 0 },
++    };
++
++    route(qts, 25, 0);
++    for (size_t i = 0; i < G_N_ELEMENTS(idle); i++) {
++        write_reg(qts, RMT_CONF1(0), idle[i].conf1);
++        expect_level(qts, 25, idle[i].level);
++    }
++
++    /* After the end marker, the idle level is what the channel drives */
++    for (size_t i = 0; i < G_N_ELEMENTS(idle); i++) {
++        configure(qts, 0, 250, true);
++        write_reg(qts, RMT_CONF1(0), idle[i].conf1 | CONF1_REF_ALWAYS_ON);
++        load(qts, 0, segs, 1);
++        reset_read_pointer(qts, 0);
++        transmit(qts, 0);
++        advance_to(qts, now_ns(qts) + 10 * 6250);
++        expect_level(qts, 25, idle[i].level);
++    }
++    stop(qts);
++}
++
++/* The first edge is caused by the tx_start write; later edges are timed */
++static void test_peripheral_section(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 }, { 0, 100 } };
++    char *before;
++    char *after;
++    char *later;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 2);
++    before = tap_log();
++    /* The signal's configuration is a W rmt record for the pad routed to it */
++    g_assert_cmpuint(count_w(before, 25, "rmt"), >=, 1);
++    transmit(qts, 0);
++    after = tap_log();
++    /* The start write's edge is a guest write (c); no edge is timed yet (p) */
++    g_assert_cmpuint(count_pad_cause(after, 25, 'p'), ==, 0);
++    g_assert_cmpuint(count_pad_cause(after, 25, 'c'),
++                     ==, count_pad_cause(before, 25, 'c') + 1);
++    advance_to(qts, edge_ns(now_ns(qts), 100, 250, APB_RESET_HZ));
++    later = tap_log();
++    /* The falling edge is timed by the RMT's own timer (p) */
++    g_assert_cmpuint(count_pad_cause(later, 25, 'p'), ==, 1);
++    g_free(before);
++    g_free(after);
++    g_free(later);
++    stop(qts);
++}
++
++/*
++ * A second tx_start while the channel transmits is reported and changes
++ * nothing: the first transmission keeps its end (TRM 30.4 TX_START, and the
++ * driver sets it without clearing).
++ */
++static void test_start_while_active(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    int64_t t0;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 100000);
++    transmit(qts, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 24 "), ==, 1);
++    g_free(log);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ) - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    stop(qts);
++}
++
++/*
++ * The driver's rmt_tx_stop: the first entry is cleared (rmt_ll.h:100-106
++ * writes data32[0] = 0), tx_start 0, then a read-pointer reset. The
++ * transmission stops and the pad goes idle, with no unmodelled record.
++ */
++static void test_driver_stop(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 10000 }, { 0, 10 } };
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000 * 6250);
++    expect_level(qts, 25, 1);
++
++    /* The driver's stop writes keep IDLE_OUT_EN set (read-modify-write) */
++    write_reg(qts, RMT_RAM, 0);
++    write_reg(qts, RMT_CONF1(0), CONF1_REF_ALWAYS_ON | CONF1_IDLE_OUT_EN);
++    write_reg(qts, RMT_CONF1(0),
++              CONF1_REF_ALWAYS_ON | CONF1_IDLE_OUT_EN | CONF1_MEM_RD_RST);
++    write_reg(qts, RMT_CONF1(0), CONF1_REF_ALWAYS_ON | CONF1_IDLE_OUT_EN);
++    expect_level(qts, 25, 0);
++    advance_to(qts, now_ns(qts) + 20000 * 6250);
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++
++    /* A new transmission starts from the reset read pointer */
++    load(qts, 0, segs, 1);
++    reset_read_pointer(qts, 0);
++    transmit(qts, 0);
++    expect_level(qts, 25, 1);
++    stop(qts);
++}
++
++/*
++ * The controller's rmt_config and rmt_driver_install, then one
++ * rmt_write_items, replayed as ESP-IDF v4.4.7 makes the register writes for
++ * one TX channel. Line references are to components/driver/rmt.c
++ * from line 557; rmt_driver_install 1080-1115; rmt_write_items 1116-1157;
++ * rmt_tx_start 248-270; the ISR 742-770) and to rmt_ll.h (ESP32 HAL) and
++ * rmt_hal.c (rmt_hal_tx_channel_reset). The pulse is at the reset clock.
++ */
++static void test_driver_sequence(void)
++{
++    QTestState *qts = start();
++    const unsigned ch = 0;
++    const Seg door[] = { { 1, 20000 }, { 0, 5000 }, { 1, 15000 } };
++    Check checks[MAX_CHECKS];
++    size_t count;
++    int64_t t0;
++    char *log;
++
++    route(qts, 25, ch);
++    /* rmt.c:577 rmt_ll_enable_mem_access(dev, true): APB_CONF.fifo_mask */
++    rmw(qts, RMT_APB_CONF, APB_CONF_FIFO_MASK, APB_CONF_FIFO_MASK);
++    /* rmt.c:592 clock source APB: CONF1.ref_always_on (rmt_ll.h:56) */
++    rmw(qts, RMT_CONF1(ch), CONF1_REF_ALWAYS_ON, CONF1_REF_ALWAYS_ON);
++    /* rmt.c:612 divider 250: CONF0.div_cnt (rmt_ll.h:139) */
++    rmw(qts, RMT_CONF0(ch), 0xff, 250);
++    /* rmt.c:613 one block: CONF0.mem_size (rmt_ll.h:115) */
++    rmw(qts, RMT_CONF0(ch), 0xf << 24, 1 << 24);
++    /* rmt.c:614 reset pointer: CONF1.mem_rd_rst (rmt_ll.h:80) */
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, CONF1_MEM_RD_RST);
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, 0);
++    /* rmt.c:615 no loop: CONF1.tx_conti_mode (rmt_ll.h:195) */
++    rmw(qts, RMT_CONF1(ch), CONF1_TX_CONTI_MODE, 0);
++    /* rmt.c:622 ping-pong: APB_CONF.mem_tx_wrap_en (rmt_ll.h:165) */
++    rmw(qts, RMT_APB_CONF, APB_CONF_MEM_TX_WRAP_EN, APB_CONF_MEM_TX_WRAP_EN);
++    /* rmt.c:624 idle enable: CONF1.idle_out_en (rmt_ll.h:225) */
++    rmw(qts, RMT_CONF1(ch), CONF1_IDLE_OUT_EN, CONF1_IDLE_OUT_EN);
++    /* rmt.c:625 idle low: CONF1.idle_out_lv (rmt_ll.h:237) */
++    rmw(qts, RMT_CONF1(ch), CONF1_IDLE_OUT_LV, 0);
++    /* rmt.c:627 no carrier: CONF0.carrier_en (rmt_ll.h:395) */
++    rmw(qts, RMT_CONF0(ch), CONF0_CARRIER_EN, 0);
++    /* rmt.c:636 carrier level 0: CONF0.carrier_out_lv (rmt_ll.h:401) */
++    rmw(qts, RMT_CONF0(ch), CONF0_CARRIER_OUT_LV, 0);
++    /* rmt.c:637 carrier ticks 0: CARRIER_DUTY (rmt_ll.h:381) */
++    write_reg(qts, RMT_CARRIER_DUTY(ch), 0);
++    /*
++     * rmt_driver_install (rmt.c:1110) -> rmt_hal_tx_channel_reset
++     * (rmt_hal.c): reset pointer, interrupts for err, end and threshold off,
++     * and their raw bits cleared (rmt_ll.h:267-340).
++     */
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, CONF1_MEM_RD_RST);
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, 0);
++    rmw(qts, RMT_INT_ENA, INT_TX_END(ch) | BIT(3 * ch + 2) | INT_TX_THR(ch), 0);
++    write_reg(qts, RMT_INT_CLR, INT_TX_END(ch) | BIT(3 * ch + 2) |
++              INT_TX_THR(ch));
++
++    /*
++     * rmt_write_items (rmt.c:1116): rmt_fill_memory writes the two items
++     * (words 0 and 1), then the stop word at index 2, level idle, period 0
++     * (rmt.c:1153). Each item carries two entries.
++     */
++    load_entries(qts, ch, door, 3, false);
++    write_reg(qts, RMT_RAM + 4 * 2, 0);
++    /* rmt.c:1156 rmt_tx_start(channel, true), rmt.c:248-270 */
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, CONF1_MEM_RD_RST);
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, 0);
++    write_reg(qts, RMT_INT_CLR, INT_TX_END(ch));
++    rmw(qts, RMT_INT_ENA, INT_TX_END(ch), INT_TX_END(ch));
++    t0 = now_ns(qts);
++    rmw(qts, RMT_CONF1(ch), CONF1_TX_START, CONF1_TX_START);
++
++    count = add_checks(checks, 0, 25, t0, 250, APB_RESET_HZ, door, 3, 0);
++    run_checks(qts, checks, count);
++
++    /* The end interrupt handler (rmt.c:757-769): pointer reset, clear raw */
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, CONF1_MEM_RD_RST);
++    rmw(qts, RMT_CONF1(ch), CONF1_MEM_RD_RST, 0);
++    write_reg(qts, RMT_INT_CLR, INT_TX_END(ch));
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(ch), ==, 0);
++
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/* TIMG0 watchdog registers (TRM 13, WDT); the write-protect key as the model */
++#define TIMG0_BASE 0x3ff5f000
++#define TIMG_WDTCONFIG0 0x48
++#define TIMG_WDTWPROTECT 0x64
++#define TIMG_WDT_WKEY 0x50d83aa1u
++
++/* Disables TG0's watchdog the way the bootloader does: unlock, clear, lock */
++static void tg0_wdt_disable(QTestState *qts)
++{
++    qtest_writel(qts, TIMG0_BASE + TIMG_WDTWPROTECT, TIMG_WDT_WKEY);
++    qtest_writel(qts, TIMG0_BASE + TIMG_WDTCONFIG0, 0);
++    qtest_writel(qts, TIMG0_BASE + TIMG_WDTWPROTECT, 0);
++}
++
++/*
++ * A dig-reset in the driver's terms: the transmission stops, the outputs
++ * return to idle, and the register reset values are back. The pad is routed
++ * again and the idle low is driven.
++ */
++static void test_digital_reset_mid_tx(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 1, 32767 }, { 1, 32767 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    char *state;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000 * 6250);
++    expect_level(qts, 25, 1);
++
++    pulse(qts, "dig-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    /* The GPIO reset clears the route (as in the GPIO test's digital reset) */
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==,
++                    0);
++    g_assert_cmphex(read_reg(qts, RMT_CONF0(0)), ==, CONF0_RESET);
++    g_assert_cmphex(read_reg(qts, RMT_CONF1(0)), ==, CONF1_RESET);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW), ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_TX_LIM(0)), ==, TX_LIM_RESET);
++    route(qts, 25, 0);
++    state = pad_state(qts, 25);
++    g_assert_cmpint(state[0], ==, 'L');
++    g_free(state);
++    /*
++     * The reset arms the TIMG0 watchdog, and nothing feeds it in a qtest run:
++     * its system stage resets the core about 650 ms later. The bootloader
++     * disables it after reset; the test does the same, so that the only reset
++     * is this one.
++     */
++    tg0_wdt_disable(qts);
++    /*
++     * The transmission's edges that the reset cancelled would fall inside the
++     * window below: any pad change recorded there is a stale timer callback.
++     */
++    mark = log_length();
++    advance_to(qts, now_ns(qts) + 200000 * 6250);
++    expect_level(qts, 25, 0);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW), ==, 0);
++    stop(qts);
++}
++
++/* Pads that exist on every package: 20 and 24 and 28 to 31 do not */
++static const unsigned eight_pads[8] = { 25, 26, 27, 32, 33, 16, 17, 18 };
++
++/* Eight channels, eight pads; two of them transmit with different dividers */
++static void test_eight_channels(void)
++{
++    QTestState *qts = start();
++    Check checks[MAX_CHECKS];
++    size_t count = 0;
++    int64_t t0;
++
++    for (unsigned ch = 0; ch < 8; ch++) {
++        const Seg segs[] = { { 1, 100 + 10 * ch }, { 0, 50 }, { 1, 8 } };
++        uint32_t div = ch == 1 ? 1 : 250;
++
++        route(qts, eight_pads[ch], ch);
++        configure(qts, ch, div, true);
++        load(qts, ch, segs, G_N_ELEMENTS(segs));
++    }
++    t0 = now_ns(qts);
++    for (unsigned ch = 0; ch < 8; ch++) {
++        const Seg segs[] = { { 1, 100 + 10 * ch }, { 0, 50 }, { 1, 8 } };
++        uint32_t div = ch == 1 ? 1 : 250;
++
++        reset_read_pointer(qts, ch);
++        transmit(qts, ch);
++        count = add_checks(checks, count, eight_pads[ch], t0, div,
++                           APB_RESET_HZ, segs, G_N_ELEMENTS(segs), 0);
++    }
++    run_checks(qts, checks, count);
++    stop(qts);
++}
++
++/*
++ * Unmodelled features: the record is made, and a start with the feature in
++ * effect is refused, so the pad does not change.
++ */
++static void test_unmodelled_rx(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    char *log;
++
++    route(qts, 25, 0);
++    /* The reset has the carrier on, which would refuse first: it is off here */
++    write_reg(qts, RMT_CONF0(0), CONF0_RESET & ~CONF0_CARRIER_EN);
++    write_reg(qts, RMT_CONF1(0), CONF1_RESET | CONF1_RX_EN);
++    load(qts, 0, segs, 1);
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    expect_level(qts, 25, 0);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    /* The reason: the start refuses the receive bit, stored value 0xf22 */
++    log = tap_log();
++    g_assert_nonnull(strstr(log + mark, " rmt 24 f22\n"));
++    g_free(log);
++    stop(qts);
++}
++
++static void test_unmodelled_conti(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    write_reg(qts, RMT_CONF1(0), CONF1_REF_ALWAYS_ON | CONF1_TX_CONTI_MODE);
++    load(qts, 0, segs, 1);
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    expect_level(qts, 25, 0);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    /* The reason: the start refuses the mode bit, stored value 0x20040 */
++    log = tap_log();
++    g_assert_nonnull(strstr(log + mark, " rmt 24 20040\n"));
++    g_free(log);
++    stop(qts);
++}
++
++/* Carrier is on at reset: the start is refused and reported */
++static void test_unmodelled_carrier(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    char *log;
++
++    Change changes[MAX_CHANGES];
++    size_t mark;
++
++    route(qts, 25, 0);
++    load(qts, 0, segs, 1);
++    write_reg(qts, RMT_CONF1(0), CONF1_REF_ALWAYS_ON);
++    mark = log_length();
++    transmit(qts, 0);
++    expect_level(qts, 25, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    expect_level(qts, 25, 0);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 20 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* Memory power-down on channel 0: the start is refused and reported */
++static void test_unmodelled_mem_pd(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    char *log;
++
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    route(qts, 25, 0);
++    write_reg(qts, RMT_CONF0(0),
++              (CONF0_RESET & ~CONF0_CARRIER_EN) | CONF0_MEM_PD);
++    load(qts, 0, segs, 1);
++    write_reg(qts, RMT_CONF1(0), CONF1_REF_ALWAYS_ON);
++    /* The power-down write is reported at the write: count from here */
++    before = tap_count_u("rmt 20 ");
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    expect_level(qts, 25, 0);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 20 "), ==, before + 1);
++    g_free(log);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    stop(qts);
++}
++
++/* The wrap bit is set by the driver in every rmt_config: quiet at the write */
++static void test_wrap_bit_quiet(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    write_reg(qts, RMT_APB_CONF, APB_CONF_MEM_TX_WRAP_EN);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * A transmission with no end marker inside its channel's region (mem_size
++ * blocks from its own block; TRM 30.2.4): reported when the region ends,
++ * the output stays at its last level, and no transmit end is raised.
++ */
++static void region_end(bool wrap)
++{
++    QTestState *qts = start();
++    Seg segs[128];
++    int64_t t0;
++    char *log;
++    uint32_t apb_conf = APB_CONF_FIFO_MASK | (wrap ? APB_CONF_MEM_TX_WRAP_EN : 0);
++
++    for (size_t i = 0; i < G_N_ELEMENTS(segs); i++) {
++        segs[i] = (Seg){ 1, 1 };
++    }
++    route(qts, 25, 0);
++    configure(qts, 0, 1, true);
++    /* configure() writes APB_CONF with FIFO_MASK only: the wrap bit goes after it */
++    write_reg(qts, RMT_APB_CONF, apb_conf);
++    g_assert_cmphex(read_reg(qts, RMT_APB_CONF), ==, apb_conf);
++    load_entries(qts, 0, segs, G_N_ELEMENTS(segs), false);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 128 * 25 - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, t0 + 128 * 25 + 1000000);
++    expect_level(qts, 25, 1);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    log = tap_log();
++    /* Word 64 is the first word past the one-block region: RAM 0x800+256 */
++    g_assert_cmpuint(count_u(log, "rmt 900 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++static void test_region_end_reported(void)
++{
++    region_end(false);
++}
++
++static void test_region_end_wrap_set(void)
++{
++    region_end(true);
++}
++
++/* mem_size 0 has no region in the manual: reported at the start, refused */
++static void test_mem_size_zero(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    char *log;
++    Change changes[MAX_CHANGES];
++    size_t mark;
++
++    route(qts, 25, 0);
++    configure_mem(qts, 0, 250, true, 0);
++    load(qts, 0, segs, 1);
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    expect_level(qts, 25, 0);
++    /* No pad record since the start: a start only reported moves nothing */
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES), ==, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 20 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * mem_size 2: 200 entries, the last 72 in the second block, then the end
++ * marker inside the region. Transmits in full; nothing reported.
++ */
++static void test_mem_size_two_crossing(void)
++{
++    QTestState *qts = start();
++    Seg segs[200];
++    int64_t t0;
++    char *log;
++
++    for (size_t i = 0; i < G_N_ELEMENTS(segs); i++) {
++        segs[i] = (Seg){ 1, 1 };
++    }
++    route(qts, 25, 0);
++    configure_mem(qts, 0, 1, true, 2);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, edge_ns(t0, 200, 1, APB_RESET_HZ) - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 200, 1, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==,
++                    INT_TX_END(0));
++    /*
++     * Crossing the two blocks is not reported. The reset TX_LIM (128) is
++     * reached by the fetches of this transmission, so its one threshold use
++     * is the only record.
++     */
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 1);
++    /* The record's value is the limit in hex: 128 is 0x80 */
++    g_assert_cmpuint(count_u(log, "rmt 1003 80"), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* Enabling the threshold interrupt alone is quiet; TX_LIM is stored. */
++static void test_threshold_enable_quiet(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    write_reg(qts, RMT_TX_LIM(0), 0x12);
++    g_assert_cmphex(read_reg(qts, RMT_TX_LIM(0)), ==, 0x12);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    write_reg(qts, RMT_INT_ENA, INT_TX_END(0));
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    /* Enabling alone is quiet; no threshold event is modelled. */
++    write_reg(qts, RMT_INT_ENA, INT_TX_THR(0));
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * The threshold use is reported, not raised: the model does not know the
++ * unit, boundary or repetition of TX_LIM (the SDK programs 32-bit items), so
++ * the first fetch that could reach the limit writes one U with the tag 1003
++ * and the limit's value. INT_RAW stays clear. A limit of 0 or 1 is reached by
++ * the first fetch, which is the start.
++ */
++#define THR_TAG "rmt 1003 "
++
++static void expect_threshold_record(int64_t time, uint32_t value);
++
++/* Five entries of 6.25 ms each, limit 3: reported at the third fetch (12.5 ms) */
++static void test_threshold_report_at_count(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 }, { 1, 1000 }, { 0, 1000 },
++                         { 1, 1000 } };
++    int64_t t0;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    write_reg(qts, RMT_TX_LIM(0), 3);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 12500000 - 1);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 0);
++    advance_to(qts, t0 + 12500000);
++    expect_threshold_record(t0 + 12500000, 3);
++    advance_to(qts, t0 + 40000000);
++    expect_threshold_record(t0 + 12500000, 3);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_THR(0), ==, 0);
++    stop(qts);
++}
++
++/* The same with the interrupt enabled: the report is the same, the raw bit stays clear */
++static void test_threshold_report_unmasked(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 }, { 1, 1000 }, { 0, 1000 },
++                         { 1, 1000 } };
++    int64_t t0;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    write_reg(qts, RMT_TX_LIM(0), 3);
++    write_reg(qts, RMT_INT_ENA, INT_TX_THR(0));
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 13 * 1000000);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 1);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_THR(0), ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_ST) & INT_TX_THR(0), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PRO_INTR_STATUS_1) & RMT_MATRIX_BIT,
++                    ==, 0);
++    stop(qts);
++}
++
++/* A limit above the transmission's length is never reached: quiet */
++static void test_threshold_above_length_quiet(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 }, { 1, 1000 }, { 0, 1000 },
++                         { 1, 1000 } };
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    write_reg(qts, RMT_TX_LIM(0), 0x1ff);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000000);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 0);
++    stop(qts);
++}
++
++/* A limit of 1 is reached by the first fetch: reported at the start itself */
++static void test_threshold_limit_one_at_start(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    write_reg(qts, RMT_TX_LIM(0), 1);
++    transmit(qts, 0);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 1);
++    log = tap_log();
++    g_assert_nonnull(strstr(log, THR_TAG "1\n"));
++    g_free(log);
++    stop(qts);
++}
++
++/* A limit of 0 is reported at the first fetch too */
++static void test_threshold_limit_zero_at_start(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    write_reg(qts, RMT_TX_LIM(0), 0);
++    transmit(qts, 0);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 1);
++    stop(qts);
++}
++
++/* A second transmission counts its fetches from zero: reported again */
++static void test_threshold_second_tx_from_zero(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 }, { 1, 1000 }, { 0, 1000 },
++                         { 1, 1000 } };
++    int64_t t1;
++    char *log;
++    char *record;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    write_reg(qts, RMT_TX_LIM(0), 3);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000000);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 1);
++    /* The marker is at entry 5; replace it without resetting the pointer. */
++    write_reg(qts, RMT_RAM + 8,
++              (read_reg(qts, RMT_RAM + 8) & 0xffffu) |
++              (entry_of(segs[0]) << 16));
++    write_reg(qts, RMT_RAM + 12,
++              entry_of(segs[1]) | (entry_of(segs[2]) << 16));
++    write_reg(qts, RMT_RAM + 16, 0);
++    t1 = now_ns(qts);
++    transmit(qts, 0);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 1);
++    advance_to(qts, t1 + 12500000 - 1);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 1);
++    advance_to(qts, t1 + 12500000);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 2);
++    log = tap_log();
++    record = g_strdup_printf("U %" PRId64 " rmt 1003 3\n", t1 + 12500000);
++    g_assert_nonnull(strstr(log, record));
++    g_free(record);
++    g_free(log);
++    advance_to(qts, t1 + 20000000);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 2);
++    stop(qts);
++}
++
++/* A change to the divider while transmitting is reported; timing unchanged */
++static void test_change_div_while_active(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    int64_t t0;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 100000);
++    write_reg(qts, RMT_CONF0(0), CONF0_MEM_SIZE(1) | CONF0_IDLE_THRES_RESET |
++              100);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 20 "), ==, 1);
++    g_free(log);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ) - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    stop(qts);
++}
++
++/* Rewriting the same values while transmitting stays quiet */
++static void test_rewrite_same_quiet(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    int64_t t0;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 100000);
++    write_reg(qts, RMT_CONF0(0), CONF0_MEM_SIZE(1) | CONF0_IDLE_THRES_RESET |
++              250);
++    /* The same values as configure() stored: IDLE_OUT_EN stays set */
++    write_reg(qts, RMT_CONF1(0), CONF1_REF_ALWAYS_ON | CONF1_IDLE_OUT_EN);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/* The clock source changed while transmitting is reported */
++static void test_change_source_while_active(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100000);
++    /* Only the source changes: IDLE_OUT_EN stays set, so no idle report */
++    write_reg(qts, RMT_CONF1(0), CONF1_IDLE_OUT_EN);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 24 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* Carrier enabled while transmitting is reported */
++static void test_carrier_enable_while_active(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100000);
++    write_reg(qts, RMT_CONF0(0), CONF0_MEM_SIZE(1) | CONF0_IDLE_THRES_RESET |
++              250 | CONF0_CARRIER_EN);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 20 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* A change of the APB frequency while a channel transmits is reported */
++static void test_apb_change_while_active(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    int64_t t0;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 100000);
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF, RTC_CNTL_CLK_CONF_PLL);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 1000 "), ==, 1);
++    g_free(log);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ) - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    stop(qts);
++}
++
++/* RAM with the FIFO mask clear is FIFO access: reported; with it set, quiet */
++static void test_ram_fifo_mask_clear(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    write_reg(qts, RMT_RAM, 0x1234);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 800 "), ==, 1);
++    g_free(log);
++    /* RAM reads return backing storage even when FIFO mode is unmodelled. */
++    (void)read_reg(qts, RMT_RAM + 8);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 1);
++    g_free(log);
++    write_reg(qts, RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    write_reg(qts, RMT_RAM + 4, 0x5678);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 804 "), ==, 0);
++    g_assert_cmpuint(count_u(log, NULL), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* The first entry is the end marker: the end is immediate, the idle shows */
++static void test_zero_first_entry(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    write_reg(qts, RMT_CONF1(0), CONF1_REF_ALWAYS_ON | CONF1_IDLE_OUT_EN |
++              CONF1_IDLE_OUT_LV);
++    write_reg(qts, RMT_RAM, 0);
++    transmit(qts, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==,
++                    INT_TX_END(0));
++    expect_level(qts, 25, 1);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/* A zero in the high half of a word: the transmission ends after the low */
++static void test_zero_second_half(void)
++{
++    QTestState *qts = start();
++    const Seg first[] = { { 1, 100 } };
++    int64_t t0;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load_entries(qts, 0, first, 1, false);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ) - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==,
++                    INT_TX_END(0));
++    stop(qts);
++}
++
++/* A CPU-only reset leaves a transmission running (the peripheral is kept) */
++/*
++ * A CPU reset (PRO or APP) resets only the core (TRM 7.1: CPU reset): the
++ * dispatch in esp32.c (esp32_cpu_reset) sets only that core's request, so the
++ * peripherals' reset does not run, and the transmission continues.
++ */
++static void cpu_reset_keeps(unsigned cpu)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 20000 } };
++    int64_t t0;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 50000000);
++    pulse(qts, "cpu-reset", cpu);
++    /* The reset is processed by the main loop: let it run, then assert its record */
++    advance_to(qts, now_ns(qts) + 1000000);
++    g_assert_true(has_reset_record(1u << cpu));
++    /*
++     * Read back after the reset: the route is still the channel's
++     * (FUNCn_OUT_SEL is not reset by a CPU reset), and the transmitter's read
++     * pointer, in MEM_RADDR_EX (TRM 30.4, rmt_reg.h:1040), has moved past the
++     * first entry: the transmission went on.
++     */
++    g_assert_cmphex(qtest_readl(qts, GPIO_BASE + FUNC_OUT_SEL_REG(25)), ==,
++                    SIG_RMT_OUT(0));
++    g_assert_cmpuint((read_reg(qts, RMT_STATUS(0)) >> 12) & 0x3ff, !=, 0);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 20000, 250, APB_RESET_HZ) - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 20000, 250, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==,
++                    INT_TX_END(0));
++    stop(qts);
++}
++
++static void test_cpu_reset_keeps_transmission(void)
++{
++    cpu_reset_keeps(0);
++    cpu_reset_keeps(1);
++}
++
++/* FIFO data reads and writes are reported. */
++static void test_fifo_data_access(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    (void)read_reg(qts, 0x00);
++    (void)read_reg(qts, 0x1c);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 1004 0"), ==, 1);
++    g_assert_cmpuint(count_u(log, "rmt 1004 1c"), ==, 1);
++    g_assert_cmpuint(count_u(log, NULL), ==, 2);
++    g_free(log);
++    write_reg(qts, 0x04, 0x55);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 4 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++typedef struct RmtReadCase {
++    uint32_t offset;
++    unsigned size;
++    uint32_t expected;
++    bool reported;
++} RmtReadCase;
++
++static void test_read_report(gconstpointer data)
++{
++    const RmtReadCase *test = data;
++    QTestState *qts = start();
++    uint32_t value;
++    int64_t time;
++    char *log;
++    char *record;
++
++    write_reg(qts, RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    write_reg(qts, RMT_RAM, 0x12345678);
++    time = now_ns(qts);
++    if (test->size == 1) {
++        value = qtest_readb(qts, RMT_BASE + test->offset);
++    } else if (test->size == 2) {
++        value = qtest_readw(qts, RMT_BASE + test->offset);
++    } else {
++        value = read_reg(qts, test->offset);
++    }
++    g_assert_cmphex(value, ==, test->expected);
++    log = tap_log();
++    record = g_strdup_printf("U %" PRId64 " rmt 1004 %x\n",
++                             time, test->offset & ~3u);
++    if (test->reported) {
++        g_assert_nonnull(strstr(log, record));
++        g_assert_cmpuint(count_u(log, NULL), ==, 1);
++    } else {
++        g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    }
++    g_free(record);
++    g_free(log);
++    stop(qts);
++}
++
++static void test_ram_write_reset_tag_distinct(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 } };
++    int64_t time;
++    char *log;
++    char *write_record;
++    char *reset_record;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    time = now_ns(qts);
++    qtest_writeb(qts, RMT_BASE + 0xffd, 1);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    log = tap_log();
++    write_record = g_strdup_printf("U %" PRId64 " rmt ffd 1\n", time);
++    reset_record = g_strdup_printf("U %" PRId64 " rmt 1002 1\n", time);
++    g_assert_nonnull(strstr(log, write_record));
++    g_assert_nonnull(strstr(log, reset_record));
++    g_assert_cmpuint(count_u(log, NULL), ==, 2);
++    g_free(write_record);
++    g_free(reset_record);
++    g_free(log);
++    stop(qts);
++}
++
++/* MEM_SIZE above 8 is not a block count the manual gives: reported, refused */
++static void test_mem_size_above_eight(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    char *log;
++    Change changes[MAX_CHANGES];
++    size_t mark;
++
++    route(qts, 25, 0);
++    configure_mem(qts, 0, 250, true, 9);
++    load(qts, 0, segs, 1);
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    expect_level(qts, 25, 0);
++    /* No pad record since the start: a start only reported moves nothing */
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES), ==, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 20 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* MEM_SIZE written while transmitting: reported; the transmission keeps 1 */
++static void test_change_mem_while_active(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    int64_t t0;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 1);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 100000);
++    write_reg(qts, RMT_CONF0(0), CONF0_MEM_SIZE(2) | CONF0_IDLE_THRES_RESET |
++              250);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 20 "), ==, 1);
++    g_free(log);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    stop(qts);
++}
++
++/*
++ * The region of one block is entries 0 to 127. An end marker at index 127,
++ * the last entry in the region, finishes the transmission normally.
++ */
++static void test_region_last_marker(void)
++{
++    QTestState *qts = start();
++    Seg segs[127];
++    int64_t t0;
++    char *log;
++
++    for (size_t i = 0; i < G_N_ELEMENTS(segs); i++) {
++        segs[i] = (Seg){ 1, 1 };
++    }
++    route(qts, 25, 0);
++    configure(qts, 0, 1, true);
++    /* Keep the threshold above the data entries and the final marker. */
++    write_reg(qts, RMT_TX_LIM(0), 129);
++    load_entries(qts, 0, segs, G_N_ELEMENTS(segs), true);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, edge_ns(t0, 127, 1, APB_RESET_HZ) - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 127, 1, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==,
++                    INT_TX_END(0));
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, NULL), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * The same 128 data entries, with the end marker one position later (index
++ * 128, the first entry outside the region): reported at the region end.
++ */
++static void test_region_marker_outside(void)
++{
++    QTestState *qts = start();
++    Seg segs[128];
++    char *log;
++
++    for (size_t i = 0; i < G_N_ELEMENTS(segs); i++) {
++        segs[i] = (Seg){ 1, 1 };
++    }
++    route(qts, 25, 0);
++    configure(qts, 0, 1, true);
++    load_entries(qts, 0, segs, G_N_ELEMENTS(segs), false);
++    write_reg(qts, RMT_RAM + 4 * RMT_BLOCK_WORDS, 0);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 128 * 25 + 1000);
++    expect_level(qts, 25, 1);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 900 "), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* A start refused for MEM_SIZE 9 does not stop a correct start after it */
++static void test_start_after_refused(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 100 } };
++    int64_t t0;
++
++    route(qts, 25, 0);
++    configure_mem(qts, 0, 250, true, 9);
++    load(qts, 0, segs, 1);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 6250);
++    expect_level(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    reset_read_pointer(qts, 0);
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    expect_level(qts, 25, 1);
++    advance_to(qts, edge_ns(t0, 100, 250, APB_RESET_HZ));
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==,
++                    INT_TX_END(0));
++    stop(qts);
++}
++
++/* The APB frequency setter rejects zero (a divide by zero at the next start) */
++static void test_apb_freq_zero_rejected(void)
++{
++    QTestState *qts = start();
++    QDict *rsp = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': "
++                           "{'path': '/machine/soc/rmt', 'property': "
++                           "'apb_freq', 'value': 0}}");
++
++    g_assert_true(qdict_haskey(rsp, "error"));
++    qobject_unref(rsp);
++    g_assert_cmpuint(apb_freq(qts), ==, APB_RESET_HZ);
++    rsp = qtest_qmp(qts, "{'execute': 'qom-set', 'arguments': "
++                    "{'path': '/machine/soc/rmt', 'property': "
++                    "'apb_freq', 'value': 80000000}}");
++    g_assert_true(qdict_haskey(rsp, "return"));
++    qobject_unref(rsp);
++    g_assert_cmpuint(apb_freq(qts), ==, APB_PLL_HZ);
++    stop(qts);
++}
++
++/*
++ * Memory writes during a transmission. Entry k of channel 0 is word k / 2 of
++ * the RAM, the low half for even k. A write that changes an entry the
++ * transmitter has not yet read is reported; a write to an entry already sent
++ * is quiet, and so is one that leaves the entry's value as it was. MEM_OWNER
++ * changed while the channel transmits is reported (MEM_OWNER is bit 5 of
++ * CONF1; the driver leaves it set, so the reset value is not a change).
++ */
++#define CONF1_MEM_OWNER_BIT (1u << 5)
++
++static void ram_entry_write(QTestState *qts, unsigned entry, uint32_t value)
++{
++    uint64_t reg = RMT_BASE + RMT_RAM + 4 * (entry / 2);
++    uint32_t shift = (entry & 1) ? 16 : 0;
++    uint32_t word = qtest_readl(qts, reg);
++
++    word = (word & ~(0xffffu << shift)) | ((value & 0xffffu) << shift);
++    qtest_writel(qts, reg, word);
++}
++
++static void test_ram_write_ahead_reported(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 }, { 1, 32767 } };
++    unsigned before;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    before = tap_count_u("rmt");
++    /* Entry 2 is ahead of the read position (entry 1): RAM word 1, low half */
++    ram_entry_write(qts, 2, 0x0005);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    log = tap_log();
++    g_assert_nonnull(strstr(log, " rmt 804 "));
++    g_free(log);
++    stop(qts);
++}
++
++static void test_ram_write_sent_quiet(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 }, { 1, 32767 } };
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    before = tap_count_u("rmt");
++    /* Entry 0 is being sent (read position 1): changing it is not reported */
++    ram_entry_write(qts, 0, 0x0005);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before);
++    stop(qts);
++}
++
++static void test_ram_write_same_quiet(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 }, { 1, 32767 } };
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    before = tap_count_u("rmt");
++    /* Entry 2 ahead, rewritten with its own value: no entry changes */
++    ram_entry_write(qts, 2, 0x8000u | 32767);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before);
++    stop(qts);
++}
++
++static void test_owner_change_during_tx(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 } };
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    /* The driver leaves MEM_OWNER set: configure() cleared it, so set it again */
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) | CONF1_MEM_OWNER_BIT);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    before = tap_count_u("rmt");
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) & ~CONF1_MEM_OWNER_BIT);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    stop(qts);
++}
++
++static void test_owner_idle_quiet(void)
++{
++    QTestState *qts = start();
++    unsigned before = tap_count_u("rmt");
++
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) & ~CONF1_MEM_OWNER_BIT);
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) | CONF1_MEM_OWNER_BIT);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before);
++    stop(qts);
++}
++
++/*
++ * Reset scope and the clock select. A full reset (the RTC domain included)
++ * puts the select back to the crystal, and the APB clock with it: 80,000
++ * ticks at divider 250 then take 500 ms at 40 MHz, not 250 ms at 80 MHz.
++ */
++static uint32_t rtc_soc_clk_sel(QTestState *qts)
++{
++    return (qtest_readl(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF) >> 27) & 3;
++}
++
++/* A digital-only reset keeps the RTC domain, so the PLL selection stays */
++static void test_digital_reset_keeps_pll(void)
++{
++    QTestState *qts = start();
++    unsigned resets_before;
++
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF, RTC_CNTL_CLK_CONF_PLL);
++    g_assert_cmpuint(apb_freq(qts), ==, 80000000);
++    resets_before = reset_records();
++    pulse(qts, "dig-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    /* The R record names the digital scope; the PLL selection survives it */
++    g_assert_cmpuint(reset_records() - resets_before, ==, 1);
++    g_assert_true(has_reset_record(0x7));
++    g_assert_cmpuint(rtc_soc_clk_sel(qts), ==, 1);
++    g_assert_cmpuint(apb_freq(qts), ==, 80000000);
++    /* A peripheral register is back at its reset value */
++    g_assert_cmphex(read_reg(qts, RMT_CONF0(0)), ==, CONF0_RESET);
++    stop(qts);
++}
++
++static void test_full_reset_returns_crystal(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32000 }, { 1, 32000 }, { 1, 16000 }, { 0, 1000 } };
++    int64_t t0;
++
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF, RTC_CNTL_CLK_CONF_PLL);
++    g_assert_cmpuint(apb_freq(qts), ==, 80000000);
++    qtest_qmp(qts, "{'execute': 'system_reset'}");
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    g_assert_cmpuint(rtc_soc_clk_sel(qts), ==, 0);
++    g_assert_cmpuint(apb_freq(qts), ==, APB_RESET_HZ);
++    /* The reset gates the pulse generator's clock again: the driver enables it */
++    periph_enable(qts);
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    t0 = now_ns(qts);
++    advance_to(qts, t0 + 499000000);
++    expect_level(qts, 25, 1);
++    advance_to(qts, t0 + 501000000);
++    expect_level(qts, 25, 0);
++    stop(qts);
++}
++
++/*
++ * Memory power-down is the whole device's: channel 0's bit stops a start on
++ * any channel. A write that combines actions applies, in order, the stored
++ * fields, the read-pointer reset (ends a transmission without an end event),
++ * the idle output (one pad change at most), and then the start, which is
++ * judged against the state those steps left.
++ */
++static void test_start_ch1_with_ch0_powered_down(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    rmw(qts, RMT_CONF0(0), CONF0_MEM_PD, CONF0_MEM_PD);
++    route(qts, 27, 1);
++    configure(qts, 1, 250, true);
++    load(qts, 1, segs, G_N_ELEMENTS(segs));
++    before = tap_count_u("rmt");
++    mark = log_length();
++    transmit(qts, 1);
++    /* A pulse started by mistake would be high for its first 6.25 ms entry */
++    advance_to(qts, now_ns(qts) + 3 * 1000000);
++    expect_level(qts, 27, 0);
++    g_assert_cmpuint(pad_changes_since(mark, 27, changes, MAX_CHANGES),
++                     ==, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    g_assert_cmpuint(pad_changes_since(mark, 27, changes, MAX_CHANGES),
++                     ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(1), ==, 0);
++    stop(qts);
++}
++
++/* A start refused by power-down still applies the same write's idle level */
++static void test_refused_start_keeps_idle_level(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 0, 1000 }, { 1, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    rmw(qts, RMT_CONF0(0), CONF0_MEM_PD, CONF0_MEM_PD);
++    route(qts, 27, 1);
++    configure(qts, 1, 250, true);
++    load(qts, 1, segs, G_N_ELEMENTS(segs));
++    before = tap_count_u("rmt");
++    mark = log_length();
++    write_reg(qts, RMT_CONF1(1),
++              read_reg(qts, RMT_CONF1(1)) | CONF1_TX_START |
++              CONF1_IDLE_OUT_LV | CONF1_IDLE_OUT_EN);
++    expect_level(qts, 27, 1);
++    /* A pulse started by mistake would drive the first entry, low, at once */
++    advance_to(qts, now_ns(qts) + 3 * 1000000);
++    expect_level(qts, 27, 1);
++    g_assert_cmpuint(pad_changes_since(mark, 27, changes, MAX_CHANGES),
++                     ==, 1);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    expect_level(qts, 27, 1);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(1), ==, 0);
++    stop(qts);
++}
++
++/* A read-pointer reset and a start in one write: one stop, one start, no second-start report */
++static void test_mem_rd_rst_with_start_during_tx(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 }, { 1, 32767 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++    int64_t t_write;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    expect_level(qts, 25, 1);
++    before = tap_count_u("rmt");
++    mark = log_length();
++    t_write = now_ns(qts);
++    /* Read-pointer reset and start, with REF_CNT_RST: one stop, one restart */
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) | CONF1_MEM_RD_RST |
++              CONF1_TX_START | CONF1_REF_CNT_RST);
++    /* REF_CNT_RST during a transmission is reported; the restart is not a second start */
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    /* Ordered transitions at the write: low (the stop), then high (the restart) */
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 2);
++    g_assert_cmpint(changes[0].level, ==, 0);
++    g_assert_cmpint(changes[1].level, ==, 1);
++    g_assert_cmpint(changes[0].ns, ==, t_write);
++    g_assert_cmpint(changes[1].ns, ==, t_write);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    /* The restarted first entry ends at its own deadline, 204.8 ms after the write */
++    advance_to(qts, t_write + 32767 * 6250 - 1);
++    expect_level(qts, 25, 1);
++    advance_to(qts, t_write + 32767 * 6250);
++    expect_level(qts, 25, 0);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES), ==, 3);
++    g_assert_cmpint(changes[2].ns, ==, t_write + 32767 * 6250);
++    g_assert_cmpuint(changes[2].level, ==, 0);
++    stop(qts);
++}
++
++/*
++ * The idle output disabled (IDLE_OUT_EN clear): the manual gives the level
++ * with the output at the end mark (0) and says nothing about its drive in
++ * that state (TRM 30.2.4). A start in that state is reported and proceeds
++ * as before; the real firmware always enables the output.
++ */
++static void test_start_idle_disabled_reported(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) & ~CONF1_IDLE_OUT_EN);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    before = tap_count_u("rmt");
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 2);
++    stop(qts);
++}
++
++/*
++ * A machine reset that includes the peripherals is not a guest write: the R
++ * record names its scope, the transmission is cancelled, and no clock or gate
++ * record is written for the change the reset itself makes.
++ */
++static void reset_mid_entry(bool full)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 }, { 1, 32767 } };
++    Change changes[MAX_CHANGES];
++    int64_t t0;
++    unsigned before;
++    size_t mark;
++
++    route(qts, 25, 0);
++    if (full) {
++        /* The PLL: the reset returns the APB clock to the crystal */
++        qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF,
++                     RTC_CNTL_CLK_CONF_PLL);
++        configure(qts, 0, 250, true);
++        g_assert_cmpuint(apb_freq(qts), ==, 80000000);
++    } else {
++        configure(qts, 0, 250, true);
++    }
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 1000000);
++    expect_level(qts, 25, 1);
++    before = tap_count_u(NULL);
++    if (full) {
++        qtest_qmp(qts, "{'execute': 'system_reset'}");
++    } else {
++        pulse(qts, "dig-reset", 0);
++    }
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    g_assert_true(has_reset_record(full ? 0xf : 0x7));
++    g_assert_cmpuint(tap_count_u(NULL), ==, before);
++    g_assert_cmphex(read_reg(qts, RMT_CONF0(0)), ==, CONF0_RESET);
++    g_assert_cmphex(read_reg(qts, RMT_STATUS(0)) & BIT(24), ==, 0);
++    route(qts, 25, 0);
++    expect_level(qts, 25, 0);
++    /* Observe a restored route past every old entry and its marker. */
++    mark = log_length();
++    advance_to(qts, t0 + 3 * 32767 * 6250 + 1000000);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    g_assert_cmpuint(tap_count_u(NULL), ==, before);
++    stop(qts);
++}
++
++
++/*
++ * One write to RTC OPTIONS0 requesting the system reset and a CPU reset: one
++ * reset is dispatched, its scope is the system's, and the transmission stops
++ * without a report.
++ */
++static void test_sys_and_cpu_one_reset(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 }, { 1, 32767 } };
++    Change changes[MAX_CHANGES];
++    int64_t t0;
++    unsigned before;
++    unsigned resets_before;
++    size_t mark;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 1000000);
++    before = tap_count_u(NULL);
++    resets_before = reset_records();
++    qtest_writel(qts, RTC_CNTL_BASE + 0x0, BIT(31) | BIT(5));
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    g_assert_cmpuint(reset_records() - resets_before, ==, 1);
++    g_assert_true(has_reset_record(0x7));
++    g_assert_cmpuint(tap_count_u(NULL), ==, before);
++    g_assert_cmphex(read_reg(qts, RMT_CONF0(0)), ==, CONF0_RESET);
++    g_assert_cmphex(read_reg(qts, RMT_STATUS(0)) & BIT(24), ==, 0);
++    route(qts, 25, 0);
++    expect_level(qts, 25, 0);
++    mark = log_length();
++    advance_to(qts, t0 + 3 * 32767 * 6250 + 1000000);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    g_assert_cmpuint(tap_count_u(NULL), ==, before);
++    stop(qts);
++}
++
++/* PRO and APP requested in one write: one reset of both, one R naming both */
++static void test_pro_and_app_one_reset(void)
++{
++    QTestState *qts = start();
++    unsigned resets_before = reset_records();
++
++    qtest_writel(qts, RTC_CNTL_BASE + 0x0, BIT(5) | BIT(4));
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    g_assert_cmpuint(reset_records() - resets_before, ==, 1);
++    g_assert_true(has_reset_record(0x3));
++    stop(qts);
++}
++
++static void test_digital_reset_mid_entry(void)
++{
++    reset_mid_entry(false);
++}
++
++static void test_full_reset_mid_entry(void)
++{
++    reset_mid_entry(true);
++}
++
++/*
++ * Pending RAM: entries 2k and 2k+1 share word k. At an odd read pointer the
++ * entry already sent is the low half and the high half is pending: a change
++ * to the low half is quiet, a change to the high half is reported.
++ */
++static void test_ram_odd_pointer_halves(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 }, { 1, 32767 },
++                         { 0, 32767 } };
++    uint32_t word;
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    /* The read pointer is 1: entry 0 (low half of word 0) was sent */
++    before = tap_count_u("rmt 800 ");
++    word = read_reg(qts, RMT_RAM);
++    write_reg(qts, RMT_RAM, (word & 0xffff0000u) | 0x0002u);
++    g_assert_cmpuint(tap_count_u("rmt 800 "), ==, before);
++    word = read_reg(qts, RMT_RAM);
++    write_reg(qts, RMT_RAM, (word & 0xffffu) | (0x0002u << 16));
++    g_assert_cmpuint(tap_count_u("rmt 800 "), ==, before + 1);
++    stop(qts);
++}
++
++/*
++ * Word 0 is channel 0's entries 0 and 1 and channel 7's entries 128 and 129
++ * (channel 7 has two blocks). Both channels pending: one report, not one per
++ * channel.
++ */
++static void test_ram_shared_word_one_report(void)
++{
++    QTestState *qts = start();
++    Seg segs[130];
++    unsigned before;
++
++    for (size_t i = 0; i < G_N_ELEMENTS(segs); i++) {
++        segs[i] = (Seg){ (i & 1) ? 0u : 1u, 32767 };
++    }
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, 4);
++    configure_mem(qts, 7, 250, true, 2);
++    load(qts, 7, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    transmit(qts, 7);
++    advance_to(qts, now_ns(qts) + 1000000);
++    before = tap_count_u("rmt 800 ");
++    /* Only ch7 can report the low half: ch0 has consumed its entry 0. */
++    write_reg(qts, RMT_RAM, (read_reg(qts, RMT_RAM) & 0xffff0000u) | 2u);
++    g_assert_cmpuint(tap_count_u("rmt 800 "), ==, before + 1);
++    /* Both channels match; the one word write still produces one report. */
++    write_reg(qts, RMT_RAM, 0x00030003u);
++    g_assert_cmpuint(tap_count_u("rmt 800 "), ==, before + 2);
++    stop(qts);
++}
++
++/*
++ * The audited region is the one latched at the start. MEM_SIZE raised during
++ * the transmission does not move it: word 64 (entry 128) is outside the
++ * latched one-block region, so a change to it is not reported.
++ */
++static void test_mem_size_change_keeps_audit(void)
++{
++    QTestState *qts = start();
++    Seg segs[200];
++    unsigned before;
++
++    for (size_t i = 0; i < G_N_ELEMENTS(segs); i++) {
++        segs[i] = (Seg){ (i & 1) ? 0u : 1u, 1 };
++    }
++    route(qts, 25, 0);
++    configure_mem(qts, 0, 1, true, 1);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    write_reg(qts, RMT_CONF0(0), CONF0_MEM_SIZE(2) | 1);
++    before = tap_count_u("rmt 900 ");
++    write_reg(qts, RMT_RAM + 4 * 64, 0x0002u);
++    g_assert_cmpuint(tap_count_u("rmt 900 "), ==, before);
++    stop(qts);
++}
++
++/* Match the whole threshold record, including its virtual time and value. */
++static void expect_threshold_record(int64_t time, uint32_t value)
++{
++    char *log = tap_log();
++    char **lines = g_strsplit(log, "\n", -1);
++    unsigned count = 0;
++
++    for (char **line = lines; *line; line++) {
++        unsigned long long ns, tag, reported;
++        char block[32], extra;
++
++        if (sscanf(*line, "U %llu %31s %llx %llx %c",
++                   &ns, block, &tag, &reported, &extra) == 4 &&
++            strcmp(block, "rmt") == 0 && tag == 0x1003) {
++            g_assert_cmpuint(ns, ==, time);
++            g_assert_cmphex(reported, ==, value);
++            count++;
++        }
++    }
++    g_assert_cmpuint(count, ==, 1);
++    g_strfreev(lines);
++    g_free(log);
++}
++
++typedef enum ThresholdBoundaryCase {
++    THRESHOLD_LOWER_MARKER,
++    THRESHOLD_LOWER_STOP,
++    THRESHOLD_RAISE,
++    THRESHOLD_ZERO_MARKER,
++    THRESHOLD_NONZERO_MARKER,
++    THRESHOLD_UNCHANGED,
++} ThresholdBoundaryCase;
++
++static void test_threshold_boundary(gconstpointer data)
++{
++    ThresholdBoundaryCase which = GPOINTER_TO_INT(data);
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 } };
++    int64_t start_ns, report_ns;
++    uint32_t initial = which == THRESHOLD_ZERO_MARKER ? 0 :
++                       which == THRESHOLD_NONZERO_MARKER ? 2 : 10;
++    uint32_t reported = initial;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, which == THRESHOLD_ZERO_MARKER ? 0 : 1);
++    write_reg(qts, RMT_TX_LIM(0), initial);
++    g_assert_cmpuint(tap_count_u(THR_TAG), ==, 0);
++    start_ns = now_ns(qts);
++    transmit(qts, 0);
++    report_ns = start_ns;
++
++    if (which == THRESHOLD_NONZERO_MARKER) {
++        advance_to(qts, edge_ns(start_ns, 1000, 250, APB_RESET_HZ));
++        report_ns = now_ns(qts);
++    } else if (which != THRESHOLD_ZERO_MARKER) {
++        advance_to(qts, start_ns + 1000000);
++        if (which == THRESHOLD_UNCHANGED) {
++            write_reg(qts, RMT_TX_LIM(0), initial);
++            g_assert_cmpuint(tap_count_u(THR_TAG), ==, 0);
++        }
++        reported = which == THRESHOLD_RAISE ? 20 : 1;
++        report_ns = now_ns(qts);
++        write_reg(qts, RMT_TX_LIM(0), reported);
++        g_assert_cmphex(read_reg(qts, RMT_TX_LIM(0)), ==, reported);
++    }
++    expect_threshold_record(report_ns, reported);
++    if (which == THRESHOLD_LOWER_STOP) {
++        reset_read_pointer(qts, 0);
++    } else if (which == THRESHOLD_RAISE) {
++        /* Another live change must not produce a second report. */
++        write_reg(qts, RMT_TX_LIM(0), 1);
++    } else if (which == THRESHOLD_LOWER_MARKER) {
++        /* Raising the limit again before the marker keeps the first report. */
++        write_reg(qts, RMT_TX_LIM(0), 20);
++    }
++    advance_to(qts, start_ns + 20000000);
++    expect_threshold_record(report_ns, reported);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_THR(0), ==, 0);
++    stop(qts);
++}
++
++typedef struct NarrowReadCase {
++    unsigned word_offset;
++    unsigned lane;
++    unsigned size;
++} NarrowReadCase;
++
++/* Each narrow read returns the addressed lanes of the same word read. */
++static void test_narrow_read(gconstpointer data)
++{
++    const NarrowReadCase *test = data;
++    const uint32_t value = 0x12345678;
++    QTestState *qts = start();
++    uint32_t result;
++    uint32_t mask = test->size == 1 ? 0xff : 0xffff;
++    size_t mark;
++    char *log;
++    char **lines;
++
++    route(qts, 25, 0);
++    write_reg(qts, RMT_APB_CONF, APB_CONF_FIFO_MASK);
++    write_reg(qts, test->word_offset, value);
++    g_assert_cmphex(read_reg(qts, test->word_offset), ==, value);
++    mark = log_length();
++    if (test->size == 1) {
++        result = qtest_readb(qts, RMT_BASE + test->word_offset + test->lane);
++    } else {
++        result = qtest_readw(qts, RMT_BASE + test->word_offset + test->lane);
++    }
++    g_assert_cmphex(result, ==, (value >> (8 * test->lane)) & mask);
++    g_assert_cmphex(read_reg(qts, test->word_offset), ==, value);
++    log = tap_log();
++    lines = g_strsplit(log + mark, "\n", -1);
++    for (char **line = lines; *line; line++) {
++        g_assert_false(g_str_has_prefix(*line, "U "));
++        g_assert_false(g_str_has_prefix(*line, "P "));
++    }
++    g_strfreev(lines);
++    g_free(log);
++    stop(qts);
++}
++
++typedef struct NarrowWriteCase {
++    unsigned state;
++    unsigned offset;
++    unsigned size;
++} NarrowWriteCase;
++
++/* An aligned narrow write is reported without changing the word or any pad. */
++static void test_narrow_write(gconstpointer data)
++{
++    const NarrowWriteCase *test = data;
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 } };
++    uint32_t word_offset = test->offset & ~3u;
++    uint32_t value = test->size == 1 ? 0xa5 : 0xb6c7;
++    uint32_t before_word;
++    uint32_t before_status;
++    int64_t start_ns = 0;
++    size_t mark;
++    char *log;
++    char **lines;
++    unsigned reports = 0;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    if (test->state == 0) {
++        start_ns = now_ns(qts);
++        transmit(qts, 0);
++    } else if (test->state == 1) {
++        qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                     qtest_readl(qts, DPORT_PERIP_CLK_EN) & ~DPORT_PERIP_RMT);
++    } else {
++        qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    }
++    before_word = read_reg(qts, word_offset);
++    before_status = read_reg(qts, RMT_STATUS(0));
++    mark = log_length();
++    if (test->size == 1) {
++        qtest_writeb(qts, RMT_BASE + test->offset, value);
++    } else {
++        qtest_writew(qts, RMT_BASE + test->offset, value);
++    }
++    advance_to(qts, now_ns(qts) + 1000);
++    g_assert_cmphex(read_reg(qts, word_offset), ==, before_word);
++    g_assert_cmphex(read_reg(qts, RMT_STATUS(0)), ==, before_status);
++    log = tap_log();
++    lines = g_strsplit(log + mark, "\n", -1);
++    for (char **line = lines; *line; line++) {
++        unsigned long long ns, offset, reported_value;
++        char block[32], extra;
++
++        g_assert_false(g_str_has_prefix(*line, "P "));
++        if (g_str_has_prefix(*line, "U ")) {
++            g_assert_cmpint(sscanf(*line, "U %llu %31s %llx %llx %c",
++                                   &ns, block, &offset, &reported_value,
++                                   &extra), ==, 4);
++            g_assert_cmpstr(block, ==, "rmt");
++            g_assert_cmphex(offset, ==, test->offset);
++            g_assert_cmphex(reported_value, ==, value);
++            reports++;
++        }
++    }
++    g_assert_cmpuint(reports, ==, 1);
++    g_strfreev(lines);
++    g_free(log);
++    if (test->state == 0) {
++        advance_to(qts, edge_ns(start_ns, 32767, 250, APB_RESET_HZ) - 1);
++        expect_level(qts, 25, 1);
++        advance_to(qts, edge_ns(start_ns, 32767, 250, APB_RESET_HZ));
++        expect_level(qts, 25, 0);
++    }
++    stop(qts);
++}
++
++/*
++ * While the clock is gated or the reset is held, each register or RAM write
++ * is reported and has no effect: nothing is stored and no pad changes. After
++ * release the registers hold their reset values.
++ */
++static void gated_writes(QTestState *qts, bool gate)
++{
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    route(qts, 25, 0);
++    if (gate) {
++        qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                     qtest_readl(qts, DPORT_PERIP_CLK_EN) & ~DPORT_PERIP_RMT);
++    } else {
++        qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    }
++    mark = log_length();
++    before = tap_count_u("rmt");
++    write_reg(qts, RMT_CONF0(0), CONF0_MEM_SIZE(2) | 0x42);
++    g_assert_cmphex(read_reg(qts, RMT_CONF0(0)), ==, CONF0_RESET);
++    write_reg(qts, RMT_RAM, 0x1234);
++    g_assert_cmphex(read_reg(qts, RMT_RAM), ==, 0);
++    write_reg(qts, RMT_CONF1(0), CONF1_TX_START | CONF1_IDLE_OUT_LV |
++              CONF1_IDLE_OUT_EN);
++    g_assert_cmphex(read_reg(qts, RMT_CONF1(0)), ==, CONF1_RESET);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 3);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    expect_level(qts, 25, 0);
++
++    if (gate) {
++        qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                     qtest_readl(qts, DPORT_PERIP_CLK_EN) | DPORT_PERIP_RMT);
++    } else {
++        qtest_writel(qts, DPORT_PERIP_RST_EN, 0);
++    }
++    g_assert_cmphex(read_reg(qts, RMT_CONF0(0)), ==, CONF0_RESET);
++    g_assert_cmphex(read_reg(qts, RMT_CONF1(0)), ==, CONF1_RESET);
++    g_assert_cmphex(read_reg(qts, RMT_RAM), ==, 0);
++}
++
++static void test_gated_writes_no_effect(void)
++{
++    QTestState *qts = start();
++
++    gated_writes(qts, true);
++    stop(qts);
++}
++
++static void test_held_reset_writes_no_effect(void)
++{
++    QTestState *qts = start();
++
++    gated_writes(qts, false);
++    stop(qts);
++}
++
++/*
++ * Both the gate and the reset held, then released in either order: the
++ * pulse generator works afterwards, and nothing is reported for the releases.
++ */
++static void release_order(bool gate_first)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                 qtest_readl(qts, DPORT_PERIP_CLK_EN) & ~DPORT_PERIP_RMT);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    before = tap_count_u("rmt");
++    if (gate_first) {
++        qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                     qtest_readl(qts, DPORT_PERIP_CLK_EN) | DPORT_PERIP_RMT);
++        write_reg(qts, RMT_CONF1(0), CONF1_TX_START);
++        g_assert_cmphex(read_reg(qts, RMT_CONF1(0)), ==, CONF1_RESET);
++        qtest_writel(qts, DPORT_PERIP_RST_EN, 0);
++    } else {
++        qtest_writel(qts, DPORT_PERIP_RST_EN, 0);
++        write_reg(qts, RMT_CONF1(0), CONF1_TX_START);
++        g_assert_cmphex(read_reg(qts, RMT_CONF1(0)), ==, CONF1_RESET);
++        qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                     qtest_readl(qts, DPORT_PERIP_CLK_EN) | DPORT_PERIP_RMT);
++    }
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    before++;
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 2);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before);
++    stop(qts);
++}
++
++static void test_release_gate_first(void)
++{
++    release_order(true);
++}
++
++static void test_release_reset_first(void)
++{
++    release_order(false);
++}
++
++/*
++ * Channel 7 with a two-block region: its relative words 64 and up are RAM
++ * words 0 and up. Writing word 0 while the transmitter has not read that half
++ * changes a pending entry: reported at the RAM address.
++ */
++static void test_ch7_block0_write_pending(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1 }, { 0, 1 } };
++    Seg many[130];
++    uint32_t word0;
++    unsigned before;
++    char *log;
++
++    for (size_t i = 0; i < G_N_ELEMENTS(many); i++) {
++        many[i] = segs[i & 1];
++    }
++    route(qts, 27, 7);
++    configure_mem(qts, 7, 1, true, 2);
++    load(qts, 7, many, G_N_ELEMENTS(many));
++    transmit(qts, 7);
++    /* Entry 128 (the first of block 0) is pending: the read pointer is at 1 */
++    word0 = read_reg(qts, RMT_RAM);
++    before = tap_count_u("rmt");
++    write_reg(qts, RMT_RAM, (word0 & 0xffff0000u) | 0x0002u);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    log = tap_log();
++    g_assert_nonnull(strstr(log, " rmt 800 "));
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * A live change of IDLE_OUT_EN from set to clear is reported, whenever it
++ * happens: while transmitting, alone or with a read-pointer reset, and on an
++ * idle channel. Setting it, and the reset default (clear, never set), are quiet.
++ */
++static void test_idle_live_clear_transmitting(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 } };
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    before = tap_count_u("rmt 24 ");
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) & ~CONF1_IDLE_OUT_EN);
++    g_assert_cmpuint(tap_count_u("rmt 24 "), ==, before + 1);
++    stop(qts);
++}
++
++static void test_idle_live_clear_with_stop(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 } };
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    before = tap_count_u("rmt 24 ");
++    write_reg(qts, RMT_CONF1(0),
++              (read_reg(qts, RMT_CONF1(0)) & ~CONF1_IDLE_OUT_EN) |
++              CONF1_MEM_RD_RST);
++    g_assert_cmpuint(tap_count_u("rmt 24 "), ==, before + 1);
++    stop(qts);
++}
++
++static void test_idle_live_clear_idle(void)
++{
++    QTestState *qts = start();
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    before = tap_count_u("rmt 24 ");
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) & ~CONF1_IDLE_OUT_EN);
++    g_assert_cmpuint(tap_count_u("rmt 24 "), ==, before + 1);
++    stop(qts);
++}
++
++static void test_idle_set_quiet(void)
++{
++    QTestState *qts = start();
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) & ~CONF1_IDLE_OUT_EN);
++    before = tap_count_u("rmt 24 ");
++    write_reg(qts, RMT_CONF1(0),
++              read_reg(qts, RMT_CONF1(0)) | CONF1_IDLE_OUT_EN);
++    g_assert_cmpuint(tap_count_u("rmt 24 "), ==, before);
++    stop(qts);
++}
++
++/* A channel never enabled since reset (the bit clear) is quiet; assumed low */
++static void test_idle_reset_default_quiet(void)
++{
++    QTestState *qts = start();
++    unsigned before;
++
++    route(qts, 25, 0);
++    before = tap_count_u("rmt 24 ");
++    write_reg(qts, RMT_CONF1(0), CONF1_RESET);
++    g_assert_cmpuint(tap_count_u("rmt 24 "), ==, before);
++    stop(qts);
++}
++
++/*
++ * Byte lanes of the two DPORT registers: bit 9 is in byte 1, so a byte write
++ * there must reach the pulse generator, and a low-byte write must keep it.
++ */
++static void test_perip_byte1_reset_refuses_start(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    /* Reset asserted through byte 1 of PERIP_RST_EN (bit 9 is byte 1, bit 1) */
++    qtest_writeb(qts, DPORT_PERIP_RST_EN + 1, DPORT_PERIP_RMT >> 8);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_RST_EN), ==, DPORT_PERIP_RMT);
++    before = tap_count_u("rmt");
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    stop(qts);
++}
++
++static void test_perip_byte1_gate_refuses_start(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    qtest_writeb(qts, DPORT_PERIP_CLK_EN + 1, 0);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_CLK_EN) & DPORT_PERIP_RMT,
++                    ==, 0);
++    before = tap_count_u("rmt");
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    stop(qts);
++}
++
++/* A low-byte write keeps bit 9 of both registers and the other bytes */
++static void test_perip_low_byte_keeps_bit9(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, DPORT_PERIP_CLK_EN, 0xf9c1e26fu);
++    qtest_writeb(qts, DPORT_PERIP_CLK_EN, 0x12);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_CLK_EN), ==, 0xf9c1e212u);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT | 0x44u);
++    qtest_writeb(qts, DPORT_PERIP_RST_EN, 0x55);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_RST_EN), ==,
++                    DPORT_PERIP_RMT | 0x55u);
++    stop(qts);
++}
++
++/* Each byte reads back its own lane */
++static void test_perip_lane_readback(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, DPORT_PERIP_CLK_EN, 0x44332211u);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_CLK_EN), ==, 0x11);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_CLK_EN + 1), ==, 0x22);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_CLK_EN + 2), ==, 0x33);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_CLK_EN + 3), ==, 0x44);
++    g_assert_cmphex(qtest_readw(qts, DPORT_PERIP_CLK_EN), ==, 0x2211);
++    g_assert_cmphex(qtest_readw(qts, DPORT_PERIP_CLK_EN + 2), ==, 0x4433);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, 0x88776655u);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_RST_EN), ==, 0x55);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_RST_EN + 1), ==, 0x66);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_RST_EN + 2), ==, 0x77);
++    g_assert_cmphex(qtest_readb(qts, DPORT_PERIP_RST_EN + 3), ==, 0x88);
++    g_assert_cmphex(qtest_readw(qts, DPORT_PERIP_RST_EN), ==, 0x6655);
++    g_assert_cmphex(qtest_readw(qts, DPORT_PERIP_RST_EN + 2), ==, 0x8877);
++    qtest_writew(qts, DPORT_PERIP_RST_EN, 0x1234);
++    qtest_writew(qts, DPORT_PERIP_RST_EN + 2, 0x5678);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_RST_EN), ==, 0x56781234);
++    qtest_writew(qts, DPORT_PERIP_CLK_EN, 0x1234);
++    qtest_writew(qts, DPORT_PERIP_CLK_EN + 2, 0x5678);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_CLK_EN), ==, 0x56781234);
++    stop(qts);
++}
++
++/* Peripheral gate and reset (DPORT PERIP registers, bit 9) */
++
++static void test_perip_reset_values(void)
++{
++    QTestState *qts = start_raw();
++
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_CLK_EN), ==,
++                    DPORT_PERIP_CLK_EN_RESET);
++    g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_RST_EN), ==, 0);
++    stop(qts);
++}
++
++static void test_perip_readback(void)
++{
++    QTestState *qts = start_raw();
++    const uint32_t values[] = { 0x12345678u, 0xdeadbeefu, 0 };
++
++    for (unsigned i = 0; i < G_N_ELEMENTS(values); i++) {
++        qtest_writel(qts, DPORT_PERIP_CLK_EN, values[i]);
++        g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_CLK_EN), ==, values[i]);
++        qtest_writel(qts, DPORT_PERIP_RST_EN, values[i]);
++        g_assert_cmphex(qtest_readl(qts, DPORT_PERIP_RST_EN), ==, values[i]);
++    }
++    stop(qts);
++}
++
++/* A start with the clock never enabled: refused and reported, no pad change */
++static void test_start_clock_never_enabled(void)
++{
++    QTestState *qts = start_raw();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    before = tap_count_u("rmt");
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(tap_count_u("rmt"), >, before);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_STATUS(0)) & BIT(24), ==, 0);
++    stop(qts);
++}
++
++/* A start with the reset asserted: refused; the same start after release runs */
++static void test_start_reset_held(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    before = tap_count_u("rmt");
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(tap_count_u("rmt"), >, before);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++
++    qtest_writel(qts, DPORT_PERIP_RST_EN, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     >, 0);
++    stop(qts);
++}
++
++/* The clock turned off in the middle of a high item: reported, and the pulse goes on */
++static void test_clock_off_mid_high(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++    int64_t t0;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, t0 + 1000000);
++    expect_level(qts, 25, 1);
++    before = tap_count_u("rmt");
++    mark = log_length();
++    qtest_writel(qts, DPORT_PERIP_CLK_EN,
++                 qtest_readl(qts, DPORT_PERIP_CLK_EN) & ~DPORT_PERIP_RMT);
++    /* The gate's own record: tag 1001, value 0 */
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    char *log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 1001 0"), ==, 1);
++    g_free(log);
++    /* The transmission goes on: its fall is at the entry's deadline, exactly */
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 1);
++    g_assert_cmpint(changes[0].level, ==, 0);
++    g_assert_cmpint(changes[0].ns, ==, edge_ns(t0, 1000, 250, APB_RESET_HZ));
++    stop(qts);
++}
++
++/* The reset asserted in the middle of a high item: reported, device reset, no further edge */
++static void test_reset_mid_high(void)
++{
++    QTestState *qts = start();
++    const Seg segs[] = { { 1, 32767 }, { 0, 32767 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++    int64_t t0;
++    char *log;
++
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    t0 = now_ns(qts);
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 1000000);
++    expect_level(qts, 25, 1);
++    before = tap_count_u("rmt");
++    qtest_writel(qts, DPORT_PERIP_RST_EN, DPORT_PERIP_RMT);
++    /* The reset's record: tag 1002, value 1 */
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 1002 1"), ==, 1);
++    g_free(log);
++    expect_level(qts, 25, 0);
++    g_assert_cmphex(read_reg(qts, RMT_CONF0(0)), ==, CONF0_RESET);
++    /* The next entry is low; the old marker follows both entries. */
++    mark = log_length();
++    advance_to(qts, t0 + 2 * 32767 * 6250 + 1000000);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     ==, 0);
++    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(0), ==, 0);
++    qtest_writel(qts, DPORT_PERIP_RST_EN, 0);
++    stop(qts);
++}
++
++/* The driver's start-up (reset asserted and released, clock enabled) is quiet */
++static void test_driver_startup_quiet(void)
++{
++    QTestState *qts = start_raw();
++    const Seg segs[] = { { 1, 1000 }, { 0, 1000 } };
++    Change changes[MAX_CHANGES];
++    size_t mark;
++    unsigned before;
++
++    before = tap_count_u(NULL);
++    periph_enable(qts);
++    route(qts, 25, 0);
++    configure(qts, 0, 250, true);
++    load(qts, 0, segs, G_N_ELEMENTS(segs));
++    mark = log_length();
++    transmit(qts, 0);
++    advance_to(qts, now_ns(qts) + 100 * 1000 * 6250);
++    g_assert_cmpuint(tap_count_u(NULL), ==, before);
++    g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
++                     >, 0);
++    stop(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    static const RmtReadCase read_cases[] = {
++        { 0x00, 4, 0, true }, { 0x05, 1, 0, true },
++        { 0x0a, 2, 0, true }, { 0x100, 4, 0, true },
++        { 0x105, 1, 0, true }, { 0x10a, 2, 0, true },
++        { RMT_CONF0(0), 4, CONF0_RESET, false },
++        { RMT_STATUS(0), 4, 0, false },
++        { RMT_RAM, 4, 0x12345678, false },
++    };
++    static const char *const read_names[] = {
++        "fifo-word", "fifo-byte", "fifo-halfword",
++        "default-word", "default-byte", "default-halfword",
++        "conf-quiet", "status-quiet", "ram-quiet",
++    };
++    for (size_t i = 0; i < G_N_ELEMENTS(read_cases); i++) {
++        char *path = g_strdup_printf("/trace/esp32/rmt/read-report/%s",
++                                     read_names[i]);
++
++        qtest_add_data_func(path, &read_cases[i], test_read_report);
++        g_free(path);
++    }
++    qtest_add_func("/trace/esp32/rmt/report-tag/write-reset-distinct",
++                   test_ram_write_reset_tag_distinct);
++    static const NarrowReadCase narrow_reads[] = {
++        { RMT_CONF0(0), 0, 1 }, { RMT_CONF0(0), 1, 1 },
++        { RMT_CONF0(0), 2, 1 }, { RMT_CONF0(0), 3, 1 },
++        { RMT_CONF0(0), 0, 2 }, { RMT_CONF0(0), 2, 2 },
++        { RMT_RAM, 0, 1 }, { RMT_RAM, 1, 1 },
++        { RMT_RAM, 2, 1 }, { RMT_RAM, 3, 1 },
++        { RMT_RAM, 0, 2 }, { RMT_RAM, 2, 2 },
++    };
++    static const char *const narrow_read_names[] = {
++        "conf-byte0", "conf-byte1", "conf-byte2", "conf-byte3",
++        "conf-half0", "conf-half2",
++        "ram-byte0", "ram-byte1", "ram-byte2", "ram-byte3",
++        "ram-half0", "ram-half2",
++    };
++    for (size_t i = 0; i < G_N_ELEMENTS(narrow_reads); i++) {
++        char *path = g_strdup_printf("/trace/esp32/rmt/narrow-read/%s",
++                                     narrow_read_names[i]);
++
++        qtest_add_data_func(path, &narrow_reads[i], test_narrow_read);
++        g_free(path);
++    }
++    static const NarrowWriteCase narrow_cases[] = {
++        { 0, RMT_CONF1(0) + 1, 1 }, { 0, RMT_CONF1(0) + 2, 2 },
++        { 0, RMT_RAM + 1, 1 }, { 0, RMT_RAM + 2, 2 },
++        { 1, RMT_CONF1(0) + 1, 1 }, { 1, RMT_CONF1(0) + 2, 2 },
++        { 1, RMT_RAM + 1, 1 }, { 1, RMT_RAM + 2, 2 },
++        { 2, RMT_CONF1(0) + 1, 1 }, { 2, RMT_CONF1(0) + 2, 2 },
++        { 2, RMT_RAM + 1, 1 }, { 2, RMT_RAM + 2, 2 },
++    };
++    static const char *const narrow_names[] = {
++        "enabled-conf-byte", "enabled-conf-half",
++        "enabled-ram-byte", "enabled-ram-half",
++        "gated-conf-byte", "gated-conf-half",
++        "gated-ram-byte", "gated-ram-half",
++        "held-conf-byte", "held-conf-half",
++        "held-ram-byte", "held-ram-half",
++    };
++    for (size_t i = 0; i < G_N_ELEMENTS(narrow_cases); i++) {
++        char *path = g_strdup_printf("/trace/esp32/rmt/narrow/%s",
++                                     narrow_names[i]);
++
++        qtest_add_data_func(path, &narrow_cases[i], test_narrow_write);
++        g_free(path);
++    }
++
++    qtest_add_func("/trace/esp32/rmt/reset-values", test_reset_values);
++    qtest_add_func("/trace/esp32/rmt/fifo-data-access", test_fifo_data_access);
++    qtest_add_func("/trace/esp32/rmt/mem-size-above-eight",
++                   test_mem_size_above_eight);
++    qtest_add_func("/trace/esp32/rmt/change-mem-active",
++                   test_change_mem_while_active);
++    qtest_add_func("/trace/esp32/rmt/region-last-marker",
++                   test_region_last_marker);
++    qtest_add_func("/trace/esp32/rmt/region-marker-outside",
++                   test_region_marker_outside);
++    qtest_add_func("/trace/esp32/rmt/start-after-refused",
++                   test_start_after_refused);
++    qtest_add_func("/trace/esp32/rmt/apb-freq-zero",
++                   test_apb_freq_zero_rejected);
++    qtest_add_func("/trace/esp32/rmt/ram/ahead-reported",
++                   test_ram_write_ahead_reported);
++    qtest_add_func("/trace/esp32/rmt/ram/sent-quiet", test_ram_write_sent_quiet);
++    qtest_add_func("/trace/esp32/rmt/ram/same-quiet", test_ram_write_same_quiet);
++    qtest_add_func("/trace/esp32/rmt/owner/during-tx-reported",
++                   test_owner_change_during_tx);
++    qtest_add_func("/trace/esp32/rmt/owner/idle-quiet", test_owner_idle_quiet);
++    qtest_add_func("/trace/esp32/rmt/reset/digital-keeps-pll",
++                   test_digital_reset_keeps_pll);
++    qtest_add_func("/trace/esp32/rmt/reset/full-returns-crystal",
++                   test_full_reset_returns_crystal);
++    qtest_add_func("/trace/esp32/rmt/idle/disabled-reported",
++                   test_start_idle_disabled_reported);
++    qtest_add_func("/trace/esp32/rmt/power/ch1-with-ch0-down",
++                   test_start_ch1_with_ch0_powered_down);
++    qtest_add_func("/trace/esp32/rmt/power/refused-keeps-idle",
++                   test_refused_start_keeps_idle_level);
++    qtest_add_func("/trace/esp32/rmt/combined/rd-rst-start",
++                   test_mem_rd_rst_with_start_during_tx);
++    qtest_add_func("/trace/esp32/rmt/memory/odd-pointer-halves",
++                   test_ram_odd_pointer_halves);
++    qtest_add_func("/trace/esp32/rmt/memory/shared-word-one-report",
++                   test_ram_shared_word_one_report);
++    qtest_add_func("/trace/esp32/rmt/memory/mem-size-keeps-audit",
++                   test_mem_size_change_keeps_audit);
++    qtest_add_data_func("/trace/esp32/rmt/threshold/lower-next-marker",
++                        GINT_TO_POINTER(THRESHOLD_LOWER_MARKER),
++                        test_threshold_boundary);
++    qtest_add_data_func("/trace/esp32/rmt/threshold/lower-then-stop",
++                        GINT_TO_POINTER(THRESHOLD_LOWER_STOP),
++                        test_threshold_boundary);
++    qtest_add_data_func("/trace/esp32/rmt/threshold/raise-live",
++                        GINT_TO_POINTER(THRESHOLD_RAISE),
++                        test_threshold_boundary);
++    qtest_add_data_func("/trace/esp32/rmt/threshold/zero-immediate-marker",
++                        GINT_TO_POINTER(THRESHOLD_ZERO_MARKER),
++                        test_threshold_boundary);
++    qtest_add_data_func("/trace/esp32/rmt/threshold/nonzero-marker",
++                        GINT_TO_POINTER(THRESHOLD_NONZERO_MARKER),
++                        test_threshold_boundary);
++    qtest_add_data_func("/trace/esp32/rmt/threshold/idle-unchanged-quiet",
++                        GINT_TO_POINTER(THRESHOLD_UNCHANGED),
++                        test_threshold_boundary);
++    qtest_add_func("/trace/esp32/rmt/release/gate-first", test_release_gate_first);
++    qtest_add_func("/trace/esp32/rmt/release/reset-first", test_release_reset_first);
++    qtest_add_func("/trace/esp32/rmt/memory/ch7-block0-pending",
++                   test_ch7_block0_write_pending);
++    qtest_add_func("/trace/esp32/rmt/reset/sys-and-cpu-one",
++                   test_sys_and_cpu_one_reset);
++    qtest_add_func("/trace/esp32/rmt/reset/pro-and-app-one",
++                   test_pro_and_app_one_reset);
++    qtest_add_func("/trace/esp32/rmt/reset/digital-mid-entry",
++                   test_digital_reset_mid_entry);
++    qtest_add_func("/trace/esp32/rmt/reset/full-mid-entry",
++                   test_full_reset_mid_entry);
++    qtest_add_func("/trace/esp32/rmt/gated/writes-no-effect",
++                   test_gated_writes_no_effect);
++    qtest_add_func("/trace/esp32/rmt/held/writes-no-effect",
++                   test_held_reset_writes_no_effect);
++    qtest_add_func("/trace/esp32/rmt/idle/live-clear-transmitting",
++                   test_idle_live_clear_transmitting);
++    qtest_add_func("/trace/esp32/rmt/idle/live-clear-with-stop",
++                   test_idle_live_clear_with_stop);
++    qtest_add_func("/trace/esp32/rmt/idle/live-clear-idle",
++                   test_idle_live_clear_idle);
++    qtest_add_func("/trace/esp32/rmt/idle/set-quiet", test_idle_set_quiet);
++    qtest_add_func("/trace/esp32/rmt/idle/reset-default-quiet",
++                   test_idle_reset_default_quiet);
++    qtest_add_func("/trace/esp32/rmt/perip/lane-byte1-reset",
++                   test_perip_byte1_reset_refuses_start);
++    qtest_add_func("/trace/esp32/rmt/perip/lane-byte1-gate",
++                   test_perip_byte1_gate_refuses_start);
++    qtest_add_func("/trace/esp32/rmt/perip/lane-low-keeps-bit9",
++                   test_perip_low_byte_keeps_bit9);
++    qtest_add_func("/trace/esp32/rmt/perip/lane-readback",
++                   test_perip_lane_readback);
++    qtest_add_func("/trace/esp32/rmt/perip/reset-values",
++                   test_perip_reset_values);
++    qtest_add_func("/trace/esp32/rmt/perip/readback", test_perip_readback);
++    qtest_add_func("/trace/esp32/rmt/perip/clock-never-enabled",
++                   test_start_clock_never_enabled);
++    qtest_add_func("/trace/esp32/rmt/perip/reset-held", test_start_reset_held);
++    qtest_add_func("/trace/esp32/rmt/perip/clock-off-mid-high",
++                   test_clock_off_mid_high);
++    qtest_add_func("/trace/esp32/rmt/perip/reset-mid-high",
++                   test_reset_mid_high);
++    qtest_add_func("/trace/esp32/rmt/perip/driver-startup-quiet",
++                   test_driver_startup_quiet);
++    qtest_add_func("/trace/esp32/rmt/apb-pll-switch", test_apb_pll_switch);
++    qtest_add_func("/trace/esp32/rmt/apb-div250", test_apb_div250);
++    qtest_add_func("/trace/esp32/rmt/apb-div1", test_apb_div1);
++    qtest_add_func("/trace/esp32/rmt/apb-div0", test_apb_div0);
++    qtest_add_func("/trace/esp32/rmt/ref-tick", test_ref_tick);
++    qtest_add_func("/trace/esp32/rmt/max-entry", test_max_entry);
++    qtest_add_func("/trace/esp32/rmt/tx-end-interrupt", test_tx_end_interrupt);
++    qtest_add_func("/trace/esp32/rmt/idle-level", test_idle_level);
++    qtest_add_func("/trace/esp32/rmt/peripheral-section",
++                   test_peripheral_section);
++    qtest_add_func("/trace/esp32/rmt/start-while-active",
++                   test_start_while_active);
++    qtest_add_func("/trace/esp32/rmt/driver-stop", test_driver_stop);
++    qtest_add_func("/trace/esp32/rmt/driver-sequence", test_driver_sequence);
++    qtest_add_func("/trace/esp32/rmt/digital-reset-mid-tx",
++                   test_digital_reset_mid_tx);
++    qtest_add_func("/trace/esp32/rmt/eight-channels", test_eight_channels);
++    qtest_add_func("/trace/esp32/rmt/unmodelled/rx", test_unmodelled_rx);
++    qtest_add_func("/trace/esp32/rmt/unmodelled/conti", test_unmodelled_conti);
++    qtest_add_func("/trace/esp32/rmt/unmodelled/carrier",
++                   test_unmodelled_carrier);
++    qtest_add_func("/trace/esp32/rmt/unmodelled/mem-pd",
++                   test_unmodelled_mem_pd);
++    qtest_add_func("/trace/esp32/rmt/wrap-bit-quiet", test_wrap_bit_quiet);
++    qtest_add_func("/trace/esp32/rmt/region-end", test_region_end_reported);
++    qtest_add_func("/trace/esp32/rmt/region-end-wrap",
++                   test_region_end_wrap_set);
++    qtest_add_func("/trace/esp32/rmt/mem-size-zero", test_mem_size_zero);
++    qtest_add_func("/trace/esp32/rmt/mem-size-two", test_mem_size_two_crossing);
++    qtest_add_func("/trace/esp32/rmt/threshold-enable",
++                   test_threshold_enable_quiet);
++    qtest_add_func("/trace/esp32/rmt/threshold/report-at-count",
++                   test_threshold_report_at_count);
++    qtest_add_func("/trace/esp32/rmt/threshold/report-unmasked",
++                   test_threshold_report_unmasked);
++    qtest_add_func("/trace/esp32/rmt/threshold/above-length",
++                   test_threshold_above_length_quiet);
++    qtest_add_func("/trace/esp32/rmt/threshold/limit-one",
++                   test_threshold_limit_one_at_start);
++    qtest_add_func("/trace/esp32/rmt/threshold/limit-zero",
++                   test_threshold_limit_zero_at_start);
++    qtest_add_func("/trace/esp32/rmt/threshold/second-tx",
++                   test_threshold_second_tx_from_zero);
++    qtest_add_func("/trace/esp32/rmt/change-div-active",
++                   test_change_div_while_active);
++    qtest_add_func("/trace/esp32/rmt/rewrite-same-quiet",
++                   test_rewrite_same_quiet);
++    qtest_add_func("/trace/esp32/rmt/change-source-active",
++                   test_change_source_while_active);
++    qtest_add_func("/trace/esp32/rmt/carrier-enable-active",
++                   test_carrier_enable_while_active);
++    qtest_add_func("/trace/esp32/rmt/apb-change-active",
++                   test_apb_change_while_active);
++    qtest_add_func("/trace/esp32/rmt/ram-fifo-mask-clear",
++                   test_ram_fifo_mask_clear);
++    qtest_add_func("/trace/esp32/rmt/zero-first-entry", test_zero_first_entry);
++    qtest_add_func("/trace/esp32/rmt/zero-second-half", test_zero_second_half);
++    qtest_add_func("/trace/esp32/rmt/cpu-reset-keeps-tx",
++                   test_cpu_reset_keeps_transmission);
++    return g_test_run();
++}

@@ -1,0 +1,22 @@
+{
+  "qemu": {
+    "url": "https://github.com/fipsi7/esp_qemu/archive/fe9e6cc460eef0358d409614ceeebf67bf96846c.tar.gz",
+    "commit": "fe9e6cc460eef0358d409614ceeebf67bf96846c",
+    "sha256": "080de80af239751a09ee55689214b59d0927bf7dadcbc6aced75676b6081ab52"
+  },
+  "keycodemapdb": {
+    "url": "https://gitlab.com/qemu-project/keycodemapdb/-/archive/f5772a62ec52591ff6870b7e8ef32482371f22c6/keycodemapdb-f5772a62ec52591ff6870b7e8ef32482371f22c6.tar.gz",
+    "commit": "f5772a62ec52591ff6870b7e8ef32482371f22c6",
+    "sha256": "d014b53382dbb17b8196ad12f50de7f20d0ef1b9f7d54b0be51a6cbb14209195"
+  },
+  "berkeley-softfloat-3": {
+    "url": "https://gitlab.com/qemu-project/berkeley-softfloat-3/-/archive/b64af41c3276f97f0e181920400ee056b9c88037/berkeley-softfloat-3-b64af41c3276f97f0e181920400ee056b9c88037.tar.gz",
+    "commit": "b64af41c3276f97f0e181920400ee056b9c88037",
+    "sha256": "faae889814ea6a292f7ca03d9b36e6c7e95bab2a64777804883cc822b8d48757"
+  },
+  "berkeley-testfloat-3": {
+    "url": "https://gitlab.com/qemu-project/berkeley-testfloat-3/-/archive/e7af9751d9f9fd3b47911f51a5cfd08af256a9ab/berkeley-testfloat-3-e7af9751d9f9fd3b47911f51a5cfd08af256a9ab.tar.gz",
+    "commit": "e7af9751d9f9fd3b47911f51a5cfd08af256a9ab",
+    "sha256": "e7a09d51dc7e96cb8422c919c85fc3833d4f788567638c9162ef5cd7db59b1df"
+  }
+}

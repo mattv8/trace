@@ -1,8 +1,11 @@
+import hashlib
 import json
+import shutil
 
 import pytest
 from fastapi.testclient import TestClient
 
+from tracecad import evidence, lab, lab_rmt, pintrace
 from tracecad.api import create_app
 from tracecad.cli import example
 from tracecad.store import Store
@@ -18,6 +21,219 @@ def bench(tmp_path):
 
 
 URL = "/api/projects/garage-controller/lab"
+
+
+def recorded_trace(*, method="emulated-peripheral", interventions=None, extra_light=False):
+    events = [
+        {"t_ns": 1_000_000_000, "gpio": 25, "drive": "high", "pull": "none",
+         "source": "rmt", "timed_by": "peripheral"},
+        {"t_ns": 1_250_000_000, "gpio": 25, "drive": "hiz", "pull": "none",
+         "source": "rmt", "timed_by": "peripheral"},
+    ]
+    if extra_light:
+        events.extend([
+            {"t_ns": 1_050_000_000, "gpio": 27, "drive": "high", "pull": "none",
+             "source": "rmt", "timed_by": "peripheral"},
+            {"t_ns": 1_150_000_000, "gpio": 27, "drive": "hiz", "pull": "none",
+             "source": "rmt", "timed_by": "peripheral"},
+        ])
+    trace = pintrace.PinTrace.model_validate({
+        "schema": "trace.pin-trace/1", "time_base": "virtual_ns",
+        "producer": {"backend": "test", "method": method}, "duration_ns": 2_000_000_000,
+        "pins": [25, 27, 32], "initial": {str(gpio): {"drive": "hiz", "pull": "none"}
+                                          for gpio in (25, 27, 32)},
+        "events": sorted(events, key=lambda event: event["t_ns"]), "resets": [], "audits": {},
+        "interventions": interventions or [], "circuit": None, "limitations": [],
+    })
+    declared = evidence.StimulusInput(method=method, sha256=pintrace.digest(trace),
+                                      interventions=trace.interventions)
+    return trace, declared
+
+
+def passive_design():
+    design = example("led-circuit")
+    _, first, second = design["components"]
+    second.update(ref="R2", value="330", footprint=first["footprint"])
+    design["components"] = [first, second]
+    return design
+
+
+def test_default_garage_reports_capture_stimulus():
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"})
+    assert report["stimulus"] == {"kind": "capture", "method": "calculation",
+                                  "sha256": hashlib.sha256(lab_rmt.CAPTURE.read_bytes()).hexdigest()}
+    assert "capture" in report
+    assert "GPIO timing replays the pinned host RMT capture, not live firmware." in report["limitations"]
+
+
+def test_capture_identity_matches_snapshot_used_by_solver(tmp_path, monkeypatch):
+    source = lab_rmt.CAPTURE.read_bytes()
+    capture = tmp_path / "capture.json"
+    capture.write_bytes(source)
+    monkeypatch.setattr(lab, "CAPTURE", capture)
+    monkeypatch.setattr(lab_rmt, "CAPTURE", capture)
+    observed = {}
+
+    def solve(design, settings, pulse_widths):
+        observed.update(pulse_widths)
+        capture.write_bytes(b"replacement")
+        return {"status": "simulated", "limitations": []}
+
+    monkeypatch.setattr(lab, "run_garage", solve)
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"})
+    assert observed == lab_rmt.validate(json.loads(source))
+    assert report["capture"] == json.loads(source)
+    assert report["stimulus"]["sha256"] == hashlib.sha256(source).hexdigest()
+
+
+@pytest.mark.parametrize("design", [example("led-circuit"), passive_design()])
+def test_non_garage_without_trace_has_no_stimulus(design):
+    assert "stimulus" not in lab._analyze(design, {})
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize("extra_light", [False, True])
+def test_recorded_trace_drives_garage(extra_light):
+    stimulus = recorded_trace(extra_light=extra_light)
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, stimulus)
+    assert report["status"] == "simulated"
+    assert report["stimulus"] == {"kind": "pin-trace", "method": "emulated-peripheral",
+                                  "sha256": pintrace.digest(stimulus[0]), "label": "emulated-peripheral",
+                                  "steered": False, "interventions": []}
+    assert "capture" not in report
+    assert "GPIO timing replays a recorded pin trace; the emulator did not respond to this circuit." in report["limitations"]
+    assert "GPIO timing replays the pinned host RMT capture, not live firmware." not in report["limitations"]
+    checks = {check["name"]: check["status"] for check in report["checks"]}
+    assert checks["Command pulse width"] == "pass"
+    assert checks["Inactive outputs"] == ("fail" if extra_light else "pass")
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_steered_trace_stays_labelled():
+    intervention = evidence.Intervention(id="auth", kind="guest-state", description="override",
+                                         image_sha256="a" * 64, count=1, confirmed_by="observer")
+    stimulus = recorded_trace(interventions=[intervention])
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, stimulus)
+    assert report["status"] == "simulated" and report["stimulus"]["steered"]
+    assert evidence.STEERED_LABEL in report["stimulus"]["label"]
+    assert report["stimulus"] == {
+        "kind": "pin-trace", "method": "emulated-peripheral", "sha256": pintrace.digest(stimulus[0]),
+        "label": "emulated-peripheral; interventions: auth (guest-state); " + evidence.STEERED_LABEL,
+        "steered": True, "interventions": ["auth"],
+    }
+
+
+def test_bad_trace_digest_is_unavailable_and_identified():
+    trace, declared = recorded_trace()
+    declared.sha256 = "f" * 64
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, (trace, declared))
+    assert report["status"] == "unavailable" and report["traces"] == []
+    assert report["stimulus"] == {"kind": "pin-trace", "sha256": pintrace.digest(trace)}
+    assert "sha256" in " ".join(report["limitations"])
+
+
+def test_mock_trace_is_unavailable_and_identified():
+    trace, declared = recorded_trace(method="mock")
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, (trace, declared))
+    assert report["status"] == "unavailable" and report["traces"] == []
+    assert report["stimulus"] == {"kind": "pin-trace", "sha256": pintrace.digest(trace)}
+    assert "mock" in " ".join(report["limitations"])
+
+
+def test_invalid_driven_settings_are_unavailable():
+    stimulus = recorded_trace()
+    report = lab._analyze(example("garage-controller"), {"voltage": 31}, stimulus)
+    assert report["status"] == "unavailable" and report["traces"] == []
+    assert report["stimulus"] == {"kind": "pin-trace", "sha256": pintrace.digest(stimulus[0])}
+    assert "voltage" in " ".join(report["limitations"])
+
+
+def test_invalid_default_settings_still_raise():
+    with pytest.raises(ValueError):
+        lab._analyze(example("garage-controller"), {"voltage": 31})
+
+
+def test_malformed_trace_state_is_unavailable():
+    trace, declared = recorded_trace()
+    del trace.initial["25"]
+    declared.sha256 = pintrace.digest(trace)
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, (trace, declared))
+    assert report["status"] == "unavailable" and report["traces"] == []
+    assert report["stimulus"] == {"kind": "pin-trace", "sha256": pintrace.digest(trace)}
+    assert "25" in " ".join(report["limitations"])
+
+
+def test_undigestible_trace_is_unavailable_without_claimed_hash():
+    trace, declared = recorded_trace()
+    claimed = declared.sha256
+    trace.limitations.append(object())
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, (trace, declared))
+    assert report["status"] == "unavailable" and report["traces"] == []
+    assert report["stimulus"] == {"kind": "pin-trace", "sha256": None}
+    assert report["stimulus"]["sha256"] != claimed
+    assert report["limitations"]
+
+
+def test_driven_boundary_handles_error_with_broken_string(monkeypatch):
+    class BrokenError(Exception):
+        def __str__(self):
+            raise RuntimeError("broken formatting")
+
+    def fail(*args):
+        raise BrokenError()
+
+    monkeypatch.setattr(lab.cosim, "trace_identity", fail)
+    stimulus = recorded_trace()
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, stimulus)
+    assert report["status"] == "unavailable"
+    assert report["stimulus"]["sha256"] == pintrace.digest(stimulus[0])
+    assert report["limitations"]
+
+
+def test_invalid_driven_solver_result_is_unavailable(monkeypatch):
+    monkeypatch.setattr(lab, "run_garage", lambda *args, **kwargs: {})
+    stimulus = recorded_trace()
+    report = lab._analyze(example("garage-controller"), {"scenario": "door"}, stimulus)
+    assert report["status"] == "unavailable"
+    assert report["stimulus"]["sha256"] == pintrace.digest(stimulus[0])
+
+
+def test_fault_with_trace_is_unavailable_and_identified():
+    stimulus = recorded_trace()
+    report = lab._analyze(example("garage-controller"), {"scenario": "door", "fault": "open_led"}, stimulus)
+    assert report["status"] == "unavailable" and report["traces"] == []
+    assert report["stimulus"] == {"kind": "pin-trace", "sha256": pintrace.digest(stimulus[0])}
+    assert "fault" in " ".join(report["limitations"]) and "capture" not in report
+
+
+def test_driven_netlist_avoids_discarded_duration(monkeypatch):
+    from tracecad import lab_garage
+    from tracecad.cosim import Drive
+
+    calls = []
+    original = lab_garage._duration
+
+    def duration(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(lab_garage, "_duration", duration)
+    drive = Drive(intervals={"door": [(0.5, 0.75)], "light": [], "lock": []},
+                  pulse_ms={"door": 250.0}, limitations=[])
+    lab_garage.netlist(example("garage-controller"), lab.GarageSettings(scenario="door").model_dump(),
+                       {}, "nominal", drive=drive)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(("design", "settings"), [
+    (example("garage-controller"), {"scenario": "startup"}),
+    (passive_design(), {}),
+])
+def test_unsupported_trace_use_is_unavailable_and_identified(design, settings):
+    stimulus = recorded_trace()
+    report = lab._analyze(design, settings, stimulus)
+    assert report["status"] == "unavailable" and report["traces"] == []
+    assert report["stimulus"] == {"kind": "pin-trace", "sha256": pintrace.digest(stimulus[0])}
 
 
 @pytest.mark.parametrize("scenario", ["decay", "handover"])

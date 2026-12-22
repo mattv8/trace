@@ -33,6 +33,7 @@ def test_passive_real_solver_qualification():
     assert [run["settings"]["mode"] for run in report["runs"]] == ["op", "dc", "tran"]
     assert all(run["checks"] for run in report["runs"])
     assert all(run.get("passed") is True for run in report["runs"])
+    assert all("stimulus" not in run for run in report["runs"])
 
 
 def test_missing_passive_settings_block():
@@ -58,11 +59,13 @@ def test_bad_passive_limits_block(change):
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_garage_runs_scenarios_and_faults():
+    from tracecad.cosim import capture_identity
     from tracecad.qualification import simulate
 
     report = simulate(example("garage-controller"), "revision")
     assert report["passed"], report["blockers"]
     assert len(report["runs"]) == 20
+    assert all(run["stimulus"] == capture_identity() for run in report["runs"])
     assert all(run["status"] == "simulated" and run["engine"] == "ngspice" for run in report["runs"])
     assert {run["settings"]["scenario"] for run in report["runs"]} == {
         "startup", "door", "light", "lock", "brownout", "reset",
@@ -131,3 +134,193 @@ def test_lab_exception_is_reported(monkeypatch):
     report = simulate(divider(), "revision")
     assert not report["passed"]
     assert any("solver failed" in blocker for blocker in report["blockers"])
+
+
+@pytest.mark.parametrize("stimulus", [
+    None,
+    {"kind": "pin-trace", "method": "calculation", "sha256": "pinned"},
+    {"kind": "capture", "method": "calculation", "sha256": "a" * 64},
+    {"kind": "capture", "method": "mock", "sha256": "pinned"},
+    {"kind": "pin-trace", "method": "emulated-peripheral", "sha256": "a" * 64},
+    {"kind": "capture", "method": "calculation"},
+    "not a stimulus",
+])
+def test_garage_qualification_rejects_wrong_stimulus(monkeypatch, stimulus):
+    from tracecad import cosim, lab
+    from tracecad.qualification import simulate
+
+    if isinstance(stimulus, dict) and stimulus.get("sha256") == "pinned":
+        stimulus = {**stimulus, "sha256": cosim.capture_identity()["sha256"]}
+
+    def fake_analyze(design, settings):
+        result = {"status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
+                  "traces": [{"values": [0.0, 0.0]}],
+                  "checks": [{"name": "ok", "status": "pass"}], "limitations": []}
+        if stimulus is not None:
+            result["stimulus"] = stimulus
+        return result
+
+    monkeypatch.setattr(lab, "_analyze", fake_analyze)
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"]
+    assert len(report["runs"]) == 20
+    assert all(not run["passed"] and any("stimulus" in blocker.lower() for blocker in run["blockers"])
+               for run in report["runs"])
+    assert all("stimulus" in run for run in report["runs"])
+    if isinstance(stimulus, dict):
+        assert all(run["stimulus"] != stimulus and run["stimulus"]["status"] == "rejected"
+                   for run in report["runs"])
+
+
+def test_garage_qualification_blocks_capture_read_failure(monkeypatch):
+    from tracecad import cosim, lab
+    from tracecad.qualification import simulate
+
+    monkeypatch.setattr(cosim, "capture_identity", lambda: (_ for _ in ()).throw(OSError("capture unavailable")))
+    monkeypatch.setattr(lab, "_analyze", lambda *_args: pytest.fail("capture read failure must stop qualification"))
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"]
+    assert any("capture unavailable" in blocker for blocker in report["blockers"])
+
+
+def test_garage_cannot_qualify_capture_with_declared_intervention(monkeypatch):
+    from tracecad import cosim, lab
+    from tracecad.qualification import simulate
+
+    stimulus = {**cosim.capture_identity(), "interventions": ["guest-state"], "steered": True}
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
+        "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
+        "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
+        "limitations": [], "stimulus": stimulus,
+    })
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"]
+    assert all(not run["passed"] for run in report["runs"])
+
+
+def test_capture_reference_is_read_once_per_garage_qualification(monkeypatch):
+    from tracecad import cosim, lab
+    from tracecad.qualification import simulate
+
+    identity = cosim.capture_identity()
+    calls = []
+
+    def capture():
+        calls.append(True)
+        return identity
+
+    monkeypatch.setattr(cosim, "capture_identity", capture)
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
+        "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
+        "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
+        "limitations": [], "stimulus": identity,
+    })
+    report = simulate(example("garage-controller"), "revision")
+    assert report["passed"]
+    assert len(calls) == 1
+    assert all(run["stimulus"] == identity for run in report["runs"])
+
+
+def test_refused_undigestible_trace_identity_is_summarized(monkeypatch):
+    from tracecad import lab
+    from tracecad.qualification import simulate
+
+    identity = {"kind": "pin-trace", "sha256": None}
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
+        "status": "unavailable", "engine": "none", "x": [], "traces": [],
+        "checks": [], "limitations": ["cannot digest"], "stimulus": identity,
+    })
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"]
+    assert all(run["stimulus"]["kind"] == "pin-trace" and run["stimulus"]["status"] == "rejected"
+               for run in report["runs"])
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ({"interventions": ["guest-state"]}, "interventions"),
+    ({"interventions": []}, "interventions"),
+    ({"steered": True}, "steered"),
+    ({"steered": False}, "steered"),
+    ({"label": "emulated-peripheral; steered"}, "label"),
+    ({"label": ""}, "label"),
+    ({"sha256": "not-a-sha256"}, "sha256"),
+    ({"oversized": "x" * 10000}, "oversized"),
+])
+def test_noncanonical_stimulus_is_rejected_with_specific_reason(monkeypatch, change, expected):
+    from tracecad import cosim, lab
+    from tracecad.qualification import simulate
+
+    stimulus = {**cosim.capture_identity(), **change}
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
+        "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
+        "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
+        "limitations": [], "stimulus": stimulus,
+    })
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"]
+    for run in report["runs"]:
+        assert not run["passed"]
+        assert any(expected in blocker.lower() for blocker in run["blockers"])
+        assert run["stimulus"] != stimulus
+        assert len(json.dumps(run["stimulus"])) < 1000
+
+
+def test_hostile_colliding_stimulus_key_blocks_each_run(monkeypatch):
+    from tracecad import lab
+    from tracecad.qualification import simulate
+
+    class HostileKey:
+        def __hash__(self):
+            return hash("kind")
+
+        def __eq__(self, other):
+            raise RuntimeError("hostile equality")
+
+    stimulus = {HostileKey(): "value"}
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
+        "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
+        "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
+        "limitations": [], "stimulus": stimulus,
+    })
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"] and len(report["runs"]) == 20
+    assert all(not run["passed"] and run["blockers"] for run in report["runs"])
+
+
+def test_unprintable_stimulus_exception_blocks_each_run(monkeypatch):
+    from tracecad import cosim, evidence, lab
+    from tracecad.qualification import simulate
+
+    class BrokenError(Exception):
+        def __str__(self):
+            raise RuntimeError("cannot format")
+
+    def fail(*args, **kwargs):
+        raise BrokenError()
+
+    stimulus = cosim.capture_identity()
+    monkeypatch.setattr(evidence, "evaluate_stimulus", fail)
+    monkeypatch.setattr(lab, "_analyze", lambda design, settings: {
+        "status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
+        "traces": [{"values": [0.0, 0.0]}], "checks": [{"status": "pass"}],
+        "limitations": [], "stimulus": stimulus,
+    })
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"] and len(report["runs"]) == 20
+    assert all(not run["passed"] and "Stimulus examination failed." in run["blockers"] for run in report["runs"])
+
+
+def test_unprintable_capture_error_fails_closed(monkeypatch):
+    from tracecad import cosim
+    from tracecad.qualification import simulate
+
+    class BrokenError(Exception):
+        def __str__(self):
+            raise RuntimeError("cannot format")
+
+    def fail():
+        raise BrokenError()
+
+    monkeypatch.setattr(cosim, "capture_identity", fail)
+    report = simulate(example("garage-controller"), "revision")
+    assert not report["passed"] and report["blockers"]

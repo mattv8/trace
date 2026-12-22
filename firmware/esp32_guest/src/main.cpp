@@ -50,6 +50,7 @@ void setup() {
   relay::resume();  // Isolated controller-level stimulus; no network boot policy is included.
   mark("ready", relay::ready());
   mark("unknown", !relay::press("unknown"));
+  delay(1000);
   pulse("door", RMT_CHANNEL_0, 250);
   pulse("light", RMT_CHANNEL_1, 250);
   pulse("lock", RMT_CHANNEL_2, 2200);

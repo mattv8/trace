@@ -1,0 +1,677 @@
+"""Evidence vocabulary and fail-closed allow-list gates."""
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Mapping, Sequence
+from itertools import pairwise
+from types import MappingProxyType
+from typing import Annotated, Literal
+
+from pydantic import ConfigDict, Field, model_serializer, model_validator
+
+from .engine import Record
+
+Method = Literal["calculation", "mock", "emulated-peripheral", "emulated-system"]
+InterventionKind = Literal["environment", "guest-state", "guest-image"]
+SubjectKind = Literal["fixture", "production-image", "profile-image", "test-key-image"]
+TARGET_PATTERN = r"^[a-z0-9][a-z0-9._-]{0,63}$"
+Target = Annotated[str, Field(pattern=TARGET_PATTERN)]
+
+
+class Intervention(Record):
+    id: str
+    kind: InterventionKind
+    description: str
+    image_sha256: str | None = None
+    count: int | None = None
+    confirmed_by: str | None = None
+
+
+class Subject(Record):
+    kind: SubjectKind
+    target: Target
+    silicon_variant: str
+    firmware_sha256: str
+    elf_sha256: str
+    bootloader_sha256: str
+    partitions_sha256: str
+    source_commit: str
+    source_commit_verified: bool
+    controller_sources_sha256: dict[str, str] | None = None
+    toolchain: dict[str, str]
+
+    @model_validator(mode="after")
+    def _validate_sources(self):
+        if self.kind == "fixture" and not self.controller_sources_sha256:
+            raise ValueError("fixture controller_sources_sha256 must be non-empty")
+        if self.controller_sources_sha256 and any(
+            not _valid_sha(value) for value in self.controller_sources_sha256.values()
+        ):
+            raise ValueError("controller_sources_sha256 must contain valid SHA-256 values")
+        return self
+
+
+class Emulator(Record):
+    base_commit: str
+    patch_series_sha256: str
+    binary_sha256: str
+    options: list[str]
+    seed: int
+
+
+class ModelRule(Record):
+    id: str
+    basis: Literal["documented", "observed-on-silicon", "assumed"]
+
+
+class Model(Record):
+    name: str
+    version: str
+    validation: Literal["self-authored", "silicon-correlated"]
+    rules: list[ModelRule]
+
+
+class Check(Record):
+    name: str
+    status: Literal["pass", "fail", "unknown"]
+    detail: str
+
+
+class Closure(Record):
+    fault: str = Field(min_length=1)
+    gpio: int = Field(ge=0, le=39)
+    closure_ns: int | None = Field(ge=0)
+    window_ns: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _check_window(self):
+        if not self.fault.strip():
+            raise ValueError("fault must be non-blank")
+        if self.closure_ns is not None and self.closure_ns > self.window_ns:
+            raise ValueError("closure_ns exceeds window_ns")
+        return self
+
+
+ObservationDigests = Annotated[list[Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]],
+                               Field(min_length=1, max_length=16)]
+
+
+TIER_B_CONTRACT = "tierb-v2"
+CONTRACT_GATES = ("firmware-network", "firmware-ota")
+LaunchId = Annotated[str, Field(pattern=r"^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")]
+LaunchIds = Annotated[list[LaunchId], Field(min_length=1, max_length=16)]
+
+
+class Scenario(Record):
+    id: str
+    passed: bool
+    checks: list[Check]
+    pin_trace_sha256: str | None = None
+    runs: int = Field(ge=0)
+    reproducibility: Literal["shape", "outcome"]
+    closures: list[Closure] = Field(default_factory=list)
+    shape_sha256: str | None = None
+    cpu_time_spread_ns: int | None = Field(default=None, ge=0)
+    # One digest per run of the canonical observation file. Required for emulated-system.
+    observations_sha256: ObservationDigests | None = None
+    # One runner-issued launch identity per observation digest, in the same order (contract tierb-v2 only).
+    launch_ids: LaunchIds | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_observations(self, handler):
+        """Leave the keys out when absent, so a record of any other method serializes and digests as before the fields."""
+        data = handler(self)
+        if data.get("observations_sha256") is None:
+            data.pop("observations_sha256", None)
+        if data.get("launch_ids") is None:
+            data.pop("launch_ids", None)
+        return data
+
+
+class FirmwareEvidence(Record):
+    schema_: Literal["trace.firmware-evidence/1"] = Field(alias="schema")
+    method: Method
+    subject: Subject
+    emulator: Emulator
+    models: list[Model]
+    scenarios: list[Scenario]
+    interventions: list[Intervention]
+    not_evidence_for: list[str]
+    created_at: str
+    tierb_contract: Literal["tierb-v2"] | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_contract(self, handler):
+        data = handler(self)
+        if data.get("tierb_contract") is None:
+            data.pop("tierb_contract", None)
+        return data
+
+    @model_validator(mode="after")
+    def _observation_digests_follow_the_method(self):
+        """A system record lists one observation digest per run of every scenario; other methods list none."""
+        if self.tierb_contract is not None and self.method != "emulated-system":
+            raise ValueError("the tierb-v2 contract marker is only for emulated-system records")
+        for scenario in self.scenarios:
+            if scenario.launch_ids is not None and self.tierb_contract is None:
+                raise ValueError("launch identities need the tierb-v2 contract marker")
+            if self.method != "emulated-system":
+                if scenario.observations_sha256 is not None:
+                    raise ValueError("observation digests are only for emulated-system records")
+                if scenario.launch_ids is not None:
+                    raise ValueError("launch identities are only for emulated-system records")
+            elif scenario.observations_sha256 is None or len(scenario.observations_sha256) != scenario.runs:
+                raise ValueError("an emulated-system scenario lists one observation digest per run")
+            elif scenario.launch_ids is not None and len(scenario.launch_ids) != len(scenario.observations_sha256):
+                raise ValueError("launch identities follow the observation digests one for one")
+        return self
+
+
+class StimulusInput(Record):
+    method: Method
+    sha256: str
+    interventions: list[Intervention]
+
+
+class Gate(Record):
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    id: str
+    claim: str
+    methods: tuple[Method, ...]
+    scenarios: tuple[str, ...]
+    subject_kinds: tuple[SubjectKind, ...] | None
+    intervention_kinds: tuple[InterventionKind, ...]
+    reproducibility: Literal["shape", "outcome"] | None
+
+
+class GateResult(Record):
+    gate: str
+    passed: bool
+    blockers: list[str]
+    label: str
+    steered: bool
+    models: list[Model]
+    not_evidence_for: list[str]
+    closures: list[dict] = Field(default_factory=list)
+
+
+PHYSICAL_ONLY = frozenset({"startup", "stuck-contact", "contacts", "supply", "slow-power-down"})
+FIXED_NOT_EVIDENCE_FOR = (
+    "startup", "stuck-contact", "contacts", "supply", "slow-power-down",
+    "physical pin timing, drive strength and power-up glitches", "RF, range and antenna",
+    "WPA2 handshake and encryption", "a real Home Assistant", "GitHub-initiated updates",
+    "any board other than the subject target",
+)
+STEERED_LABEL = "unmodified image, steered execution"
+
+_GATE_ROWS = {
+    "firmware-pulses": Gate(id="firmware-pulses", claim="The controller source, through the real IDF RMT driver, programs the modelled RMT and GPIO matrix so GPIO25/27 are high 250 ms and GPIO32 2200 ms, and GPIO26 is never configured", methods=("emulated-peripheral",), scenarios=("A1", "A2", "A3", "A4", "A5"), subject_kinds=("fixture",), intervention_kinds=("environment", "guest-image"), reproducibility="shape"),
+    "firmware-faults": Gate(id="firmware-faults", claim="Named faults were injected and the modelled closure durations were recorded", methods=("emulated-peripheral",), scenarios=("A6-pro", "A6-app", "A6-both", "A7-dig", "A7-mwdt0-sys", "A7-mwdt1-sys", "A7-mwdt0-cpu", "A7-mwdt1-cpu", "A7-rtcwdt-sys", "A7-rtcwdt-rtc", "A7-poweron", "A8", "A9-gpio-out", "A9-gpio-enable", "A9-gpio-out-sel", "A9-idle-level", "A9-end-marker"), subject_kinds=("fixture",), intervention_kinds=("environment", "guest-state", "guest-image"), reproducibility="shape"),
+    "firmware-network": Gate(id="firmware-network", claim="The firmware image exhibited the specified provisioning, network, relay-command and manual-upload refusal outcomes in emulation", methods=("emulated-system",), scenarios=("B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"), subject_kinds=("production-image", "profile-image"), intervention_kinds=("environment", "guest-state"), reproducibility="outcome"),
+    "firmware-ota": Gate(id="firmware-ota", claim="The test-key image exhibited the specified manual-upload refusals and accepted, booted and confirmed the replacement in emulation", methods=("emulated-system",), scenarios=("B8",), subject_kinds=("test-key-image",), intervention_kinds=("environment", "guest-state", "guest-image"), reproducibility="outcome"),
+    "lab-stimulus": Gate(id="lab-stimulus", claim="This pin trace may drive Lab co-simulation", methods=("calculation", "emulated-peripheral", "emulated-system"), scenarios=(), subject_kinds=None, intervention_kinds=("environment", "guest-state", "guest-image"), reproducibility=None),
+    "export-stimulus": Gate(id="export-stimulus", claim="This stimulus may feed PCB export qualification", methods=("calculation",), scenarios=(), subject_kinds=(), intervention_kinds=(), reproducibility=None),
+}
+
+
+# The Tier B check names, as policy: a contract gate accepts a scenario only when its checks are exactly these names, in
+# this order, and each is pass. Any other scenario and subject combination has no names, so no gate accepts it.
+COMMON_CHECKS = ("runs", "complete", "tap", "controls", "resets", "driver-identity", "ap-handshake")
+FAULT_CHECKS = (
+    "runs", "complete", "modelled", "pins", "trace-digest", "shape", "fault", "fired", "trigger",
+    "trigger-pad-high", "action-observed", "closures-agree", "closure-rows", "sequence",
+)
+_PULSE_COMMON_CHECKS = ("runs", "complete", "modelled", "pins", "target", "boot-resets-only",
+                        "trace-digest", "shape")
+_ONE_PULSE_CHECKS = ("one-pulse", "width", "peripheral-timed", "source", "uninterrupted", "returns-low")
+PULSE_CHECKS = MappingProxyType({
+    "A1": (*_PULSE_COMMON_CHECKS, "gpio26-untouched", "never-high-outside-pulses", "idle-driven-low",
+           "configured-before-pulse"),
+    "A2": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
+    "A3": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
+    "A4": (*_PULSE_COMMON_CHECKS, *_ONE_PULSE_CHECKS),
+    "A5": (*_PULSE_COMMON_CHECKS, "markers", "waits", "order", "spacing"),
+})
+FAULT_ACTIONS = MappingProxyType({
+    "A6-pro": "stall", "A6-app": "stall", "A6-both": "stall",
+    "A7-dig": "reset", "A7-mwdt0-sys": "reset", "A7-mwdt1-sys": "reset",
+    "A7-mwdt0-cpu": "reset", "A7-mwdt1-cpu": "reset", "A7-rtcwdt-sys": "reset",
+    "A7-rtcwdt-rtc": "reset", "A7-poweron": "reset", "A8": "brownout",
+    "A9-gpio-out": "poke", "A9-gpio-enable": "poke", "A9-gpio-out-sel": "poke",
+    "A9-idle-level": "poke", "A9-end-marker": "poke",
+})
+FAULT_RUN_END_NS = 20_000_000_000
+CLOSURE_ROWS_LIMIT = 256
+FAULT_RELAY_PINS = (25, 27, 32)
+FAULT_TRIGGER_PIN = 25
+FAULT_UNKNOWN_SUFFIX = " (pad state unknown)"
+MIN_FAULT_RUNS = 3
+MAX_FAULT_RUNS = 5
+PRODUCTION_SUBJECTS = ("production-image", "profile-image")
+_SCENARIO_CHECKS = {
+    "B1": ("invalid-replies", "provisioned", "rebooted", "joined"),
+    "B2": ("early-send-silence", "early-send-silence-timing", "late-press-observed", "late-press-observed-timing",
+           "late-pulse"),
+    "B3": ("nine-entities", "retained-configs", "availability-online", "last-will"),
+    "B4": ("broker-policy-refusals", "broker-accepted-send-silence", "accepted-presses", "cooldown-send-silence",
+           "cooldown-send-silence-timing", "rate-limit-send-silence", "rate-limit-send-silence-timing", "door-pulses",
+           "pulse-door", "gpio26-untouched"),
+    "B5": ("ap-outage-not-covered",),
+    "B6": ("disconnect-seen", "guest-mqtt-outage", "reconnect-after-start", "guest-mqtt-recovered",
+           "discovery-republished", "online-republished", "state-republished", "no-press-observed-after-reconnect"),
+    "B7": ("ntp-silent", "no-session-without-time"),
+}
+# Pulse width is not judged in networked runs. Any check of a pulse's width, or of one edge's
+# time against another's, in a networked scenario is `unknown` with this detail. No such check exists yet (B2's
+# `late-pulse` and B4's `pulse-door` are the ones it will govern); when one is written it must use this sentence.
+PULSE_WIDTH_NOT_JUDGED = "Pulse width is not judged in networked runs."
+_B8_PRODUCTION = ("wrong-token", "missing-headers", "foreign-signature", "no-reboot")
+_B8_TEST_KEY = ("digest-mismatch", "size-mismatch", "cut-upload", "oversize", "older-version", "equal-version",
+                "foreign-target", "upload-accepted", "restart-after-upload", "new-version-reported",
+                "pending-then-confirmed", "no-further-restart")
+
+
+def scenario_check_names(scenario_id: str, subject_kind: str) -> tuple[str, ...] | None:
+    """The scenario's own check names for a subject kind, or None when no check set is defined for the pair."""
+    if scenario_id == "B8":
+        if subject_kind in PRODUCTION_SUBJECTS:
+            return _B8_PRODUCTION
+        return _B8_TEST_KEY if subject_kind == "test-key-image" else None
+    if subject_kind in PRODUCTION_SUBJECTS:
+        return _SCENARIO_CHECKS.get(scenario_id)
+    return None
+
+
+def expected_checks(scenario_id: str, subject_kind: str) -> tuple[str, ...] | None:
+    """The full ordered check names a contract scenario must carry: the common checks, then the scenario's own.
+    B5 is never launched, so its result is its one check and no common check describes it."""
+    if scenario_id == "B5" and subject_kind in PRODUCTION_SUBJECTS:
+        return _SCENARIO_CHECKS["B5"]
+    names = scenario_check_names(scenario_id, subject_kind)
+    return None if names is None else (*COMMON_CHECKS, *names)
+
+
+_GATE_POLICY = MappingProxyType({key: value.model_dump_json() for key, value in _GATE_ROWS.items()})
+del _GATE_ROWS
+
+
+class _GateTable(Mapping[str, Gate]):
+    __slots__ = ()
+
+    def __getitem__(self, key: str) -> Gate:
+        return Gate.model_validate_json(_GATE_POLICY[key])
+
+    def __iter__(self):
+        return iter(_GATE_POLICY)
+
+    def __len__(self):
+        return len(_GATE_POLICY)
+
+
+GATES: Mapping[str, Gate] = _GateTable()
+
+
+def _json_loads(text: str):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    def invalid(value):
+        raise ValueError(f"Non-finite JSON number: {value}")
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid,
+                      parse_float=lambda value: _finite_float(value))
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+def parse(text: str) -> FirmwareEvidence:
+    return FirmwareEvidence.model_validate(_json_loads(text))
+
+
+def _valid_sha(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def digest(record: Record | dict) -> str:
+    data = record.model_dump(mode="json", by_alias=True) if isinstance(record, Record) else record
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def merged_exclusions(limitations: Sequence[str]) -> list[str]:
+    return list(dict.fromkeys((*FIXED_NOT_EVIDENCE_FOR, *limitations)))
+
+
+def _result(gate_id: str, blockers: list[str], methods: list[str], interventions: list[Intervention],
+            models: list[Model], limitations: list[str], *, declared_steered: bool = False,
+            closures: list[dict] | None = None, subject_kind: str | None = None) -> GateResult:
+    interventions = list({(item.id, item.kind, item.description, item.image_sha256, item.count,
+                           item.confirmed_by): item for item in interventions}.values())
+    steered = declared_steered or any(item.kind == "guest-state" for item in interventions)
+    label = ", ".join(methods) or "unknown method"
+    if gate_id in CONTRACT_GATES and subject_kind is not None:
+        label = f"{subject_kind}; {label}"
+    if interventions:
+        label += "; interventions: " + ", ".join(f"{item.id} ({item.kind})" for item in interventions)
+    if steered:
+        label += "; " + STEERED_LABEL
+    if gate_id == "firmware-faults":
+        label += "; reports closure durations and answers no safety question"
+    return GateResult(gate=gate_id, passed=not blockers, blockers=blockers, label=label, steered=steered,
+                      models=models, not_evidence_for=merged_exclusions(limitations),
+                      closures=closures or [])
+
+
+def _contract_blockers(scenario: Scenario, subject_kind: str) -> list[str]:
+    expected = expected_checks(scenario.id, subject_kind)
+    if expected is None or [check.name for check in scenario.checks] != list(expected):
+        return [f"Scenario {scenario.id} checks are not the contract checks for this subject kind."]
+    if scenario.launch_ids is None:
+        return [f"Scenario {scenario.id} has no launch identities."]
+    if len(set(scenario.launch_ids)) != len(scenario.launch_ids):
+        return [f"Scenario {scenario.id} repeats a launch identity."]
+    if len(scenario.launch_ids) < 3:
+        return [f"Scenario {scenario.id} needs at least three distinct launch identities."]
+    return []
+
+
+def _scenario_blockers(gate: Gate, scenarios: list[Scenario], subject_kind: str) -> list[str]:
+    blockers = []
+    if gate.reproducibility == "shape":
+        if any(item.id not in gate.scenarios for item in scenarios):
+            blockers.append("Record holds a scenario that is not one of this gate's.")
+        if len({item.runs for item in scenarios if item.id in gate.scenarios}) > 1:
+            blockers.append("Scenarios do not share one run count.")
+    for scenario_id in gate.scenarios:
+        matching = [item for item in scenarios if item.id == scenario_id]
+        if len(matching) != 1:
+            blockers.append(f"Scenario {scenario_id} must appear exactly once.")
+            continue
+        scenario = matching[0]
+        if not scenario.passed:
+            blockers.append(f"Scenario {scenario_id} did not pass.")
+        if not scenario.checks:
+            blockers.append(f"Scenario {scenario_id} has no checks.")
+        if gate.id in CONTRACT_GATES:
+            blockers.extend(_contract_blockers(scenario, subject_kind))
+        if gate.id == "firmware-pulses" and tuple(check.name for check in scenario.checks) != PULSE_CHECKS[scenario_id]:
+            blockers.append(f"Scenario {scenario_id} checks are not the pulse policy checks.")
+        if gate.id == "firmware-faults":
+            if tuple(check.name for check in scenario.checks) != FAULT_CHECKS:
+                blockers.append(f"Scenario {scenario_id} checks are not the fault policy checks.")
+            if len(scenario.closures) > CLOSURE_ROWS_LIMIT:
+                blockers.append(f"Scenario {scenario_id} exceeds the closure row limit.")
+            if any(closure.window_ns > FAULT_RUN_END_NS for closure in scenario.closures):
+                blockers.append(f"Scenario {scenario_id} closure window exceeds the fault run bound.")
+            if not MIN_FAULT_RUNS <= scenario.runs <= MAX_FAULT_RUNS:
+                blockers.append(f"Scenario {scenario_id} requires three to five fault runs.")
+            if any(row.gpio not in FAULT_RELAY_PINS for row in scenario.closures):
+                blockers.append(f"Scenario {scenario_id} closure pin is not a relay pin.")
+            if scenario.closures and (scenario.closures[0].gpio != FAULT_TRIGGER_PIN
+                                      or scenario.closures[0].fault != scenario_id):
+                blockers.append(f"Scenario {scenario_id} first closure is not the trigger closure.")
+            if any(row.fault not in (scenario_id, scenario_id + FAULT_UNKNOWN_SUFFIX)
+                   for row in scenario.closures[1:]):
+                blockers.append(f"Scenario {scenario_id} closure name does not match the fault.")
+            if any(row.window_ns <= 0 for row in scenario.closures):
+                blockers.append(f"Scenario {scenario_id} closure window must be positive.")
+            if any(row.closure_ns is not None and row.closure_ns >= row.window_ns
+                   for row in scenario.closures):
+                blockers.append(f"Scenario {scenario_id} closure ends at or beyond the fault run bound.")
+            if _overlapping_fault_closures(scenario.closures):
+                blockers.append(f"Scenario {scenario_id} has overlapping closures on one pin.")
+        if gate.reproducibility == "outcome" and scenario.reproducibility != "outcome":
+            blockers.append(f"Scenario {scenario_id} requires outcome reproducibility.")
+        for check in scenario.checks:
+            if check.name == "ap-outage-not-covered" and check.status == "pass":
+                blockers.append(f"Scenario {scenario_id} check ap-outage-not-covered cannot pass: B5 is not covered.")
+            if check.status != "pass":
+                blockers.append(f"Scenario {scenario_id} check {check.name} is {check.status}.")
+        if scenario.runs < 3:
+            blockers.append(f"Scenario {scenario_id} requires at least three runs.")
+        if gate.id == "firmware-faults" and not scenario.closures:
+            blockers.append(f"Scenario {scenario_id} requires closures.")
+        if gate.reproducibility == "shape":
+            if scenario.reproducibility != "shape":
+                blockers.append(f"Scenario {scenario_id} requires shape reproducibility.")
+            if not _valid_sha(scenario.pin_trace_sha256):
+                blockers.append(f"Scenario {scenario_id} requires pin_trace_sha256.")
+            if not _valid_sha(scenario.shape_sha256):
+                blockers.append(f"Scenario {scenario_id} requires shape_sha256.")
+            if scenario.cpu_time_spread_ns is None:
+                blockers.append(f"Scenario {scenario_id} requires cpu_time_spread_ns.")
+    return blockers
+
+
+def _overlapping_fault_closures(closures: list[Closure]) -> bool:
+    for gpio in FAULT_RELAY_PINS:
+        spans = []
+        for row in closures:
+            if row.gpio == gpio:
+                start = FAULT_RUN_END_NS - row.window_ns
+                end = FAULT_RUN_END_NS if row.closure_ns is None else start + row.closure_ns
+                spans.append((start, end))
+        spans.sort()
+        if any(current[0] < previous[1] for previous, current in pairwise(spans)):
+            return True
+    return False
+
+
+def _intervention_blockers(gate: Gate, items: list[Intervention], image: str | None) -> list[str]:
+    blockers = []
+    for item in items:
+        if item.kind not in gate.intervention_kinds:
+            blockers.append(f"Intervention {item.id} kind {item.kind} is not allowed.")
+        if item.kind == "guest-state":
+            if not _valid_sha(item.image_sha256):
+                blockers.append(f"Intervention {item.id} image_sha256 must be a valid SHA-256.")
+            if image is not None and item.image_sha256 != image:
+                blockers.append(f"Intervention {item.id} image_sha256 does not match subject firmware_sha256.")
+            if item.count is None or item.count <= 0:
+                blockers.append(f"Intervention {item.id} count must be positive.")
+            if not item.confirmed_by or not item.confirmed_by.strip():
+                blockers.append(f"Intervention {item.id} confirmed_by must be non-empty.")
+    return blockers
+
+
+def _fault_intervention_blockers(items: list[Intervention]) -> list[str]:
+    blockers = []
+    for scenario_id, action in FAULT_ACTIONS.items():
+        pattern = re.compile(rf"{re.escape(scenario_id)}-fault-\d+-[^-]+")
+        matching = [item for item in items if pattern.fullmatch(item.id)]
+        expected_id = f"{scenario_id}-fault-0-{action}"
+        expected_kind = "guest-state" if action == "poke" else "environment"
+        if len(matching) != 1 or matching[0].id != expected_id or matching[0].kind != expected_kind:
+            blockers.append(f"Scenario {scenario_id} requires exactly one {expected_id} intervention of kind {expected_kind}.")
+            continue
+        item = matching[0]
+        if action != "poke":
+            if item.image_sha256 is not None or item.count is not None or item.confirmed_by is not None:
+                blockers.append(f"Scenario {scenario_id} fault intervention has unexpected fields.")
+            continue
+        if item.count != 1:
+            blockers.append(f"Scenario {scenario_id} fault intervention count must be one.")
+        field = {"A9-gpio-out": "out", "A9-gpio-enable": "enable",
+                 "A9-gpio-out-sel": "out_sel"}.get(scenario_id)
+        if field:
+            valid_confirmation = item.confirmed_by == f"tap W GPIO25 {field}"
+        else:
+            match = re.fullmatch(r"tap W GPIO([0-9]+) rmt", item.confirmed_by or "")
+            valid_confirmation = bool(match and str(int(match[1])) == match[1] and int(match[1]) <= 39)
+        if not valid_confirmation:
+            blockers.append(f"Scenario {scenario_id} fault intervention confirmation is invalid.")
+    return blockers
+
+
+def _declares_steering(data: object) -> bool:
+    if not isinstance(data, dict) or not isinstance(data.get("interventions"), list):
+        return False
+    return any(isinstance(item, dict) and item.get("kind") == "guest-state" for item in data["interventions"])
+
+
+def _error_text(error: Exception) -> str:
+    try:
+        return f"{type(error).__name__}: {error!s}"[:500]
+    except Exception:  # noqa: BLE001
+        return "Unexpected validation error."
+
+
+def _is_exactly(value, *types):
+    return any(type(value) is allowed for allowed in types)
+
+
+def _input_boundary(gate_id, value, *, stimulus, capture_sha256=None):
+    if type(gate_id) is not str:
+        raise TypeError("gate_id must be a plain string.")
+    if capture_sha256 is not None and type(capture_sha256) is not str:
+        raise TypeError("capture_sha256 must be a plain string or None.")
+    if stimulus:
+        if not _is_exactly(value, list, tuple):
+            raise TypeError("inputs must be a list or tuple.")
+        if any(not _is_exactly(item, StimulusInput, dict) for item in value):
+            raise TypeError("Each input must be a StimulusInput or dictionary.")
+    elif not _is_exactly(value, FirmwareEvidence, dict):
+        raise TypeError("evidence must be FirmwareEvidence or a dictionary.")
+
+    models = (Intervention, Subject, Emulator, ModelRule, Model, Check, Closure, Scenario,
+              FirmwareEvidence, StimulusInput, Gate, GateResult)
+
+    def walk(item):
+        kind = type(item)
+        if _is_exactly(item, str, int, float, bool, type(None)):
+            return item
+        if _is_exactly(item, list, tuple):
+            return [walk(element) for element in item]
+        if kind is dict:
+            if any(type(key) is not str for key in item):
+                raise TypeError("Object keys must be plain strings.")
+            return {key: walk(element) for key, element in item.items()}
+        if _is_exactly(item, *models):
+            return {(field.alias or name): walk(getattr(item, name))
+                    for name, field in kind.model_fields.items()}
+        raise TypeError("Input contains an unsupported value type.")
+
+    if stimulus:
+        entries = []
+        for item in value:
+            try:
+                entries.append((walk(item), None))
+            except Exception as error:  # noqa: BLE001
+                entries.append((None, _error_text(error)))
+        return gate_id, entries, capture_sha256
+    return gate_id, walk(value), capture_sha256
+
+
+def _safe_result(gate_id: str, blockers: list[str], methods: list[str], interventions: list[Intervention],
+                 models: list[Model], limitations: list[str], *, declared_steered: bool = False,
+                 closures: list[dict] | None = None, subject_kind: str | None = None) -> GateResult:
+    try:
+        return _result(gate_id, blockers, methods, interventions, models, limitations,
+                       declared_steered=declared_steered, closures=closures, subject_kind=subject_kind)
+    except Exception as error:  # noqa: BLE001
+        return GateResult(gate=gate_id, passed=False, blockers=[f"Result error: {_error_text(error)}"],
+                          label="invalid evidence", steered=declared_steered, models=[],
+                          not_evidence_for=list(FIXED_NOT_EVIDENCE_FOR), closures=[])
+
+
+def evaluate(gate_id: str, evidence: FirmwareEvidence | dict) -> GateResult:
+    blockers: list[str] = []
+    methods: list[str] = []
+    interventions: list[Intervention] = []
+    models: list[Model] = []
+    limitations: list[str] = []
+    closures: list[dict] = []
+    declared_steered = False
+    subject_kind: str | None = None
+    safe_gate = "<invalid>"
+    try:
+        safe_gate, data, _ = _input_boundary(gate_id, evidence, stimulus=False)
+        declared_steered = _declares_steering(data)
+        record = FirmwareEvidence.model_validate(data)
+        subject_kind = record.subject.kind
+        methods = [record.method]
+        interventions = record.interventions
+        models = record.models
+        limitations = record.not_evidence_for
+        gate = Gate.model_validate_json(_GATE_POLICY[safe_gate])
+        if not gate.scenarios:
+            raise ValueError("Stimulus gate requires evaluate_stimulus.")
+        if record.method not in gate.methods:
+            blockers.append(f"Method {record.method} is not allowed.")
+        if gate.subject_kinds is not None and record.subject.kind not in gate.subject_kinds:
+            blockers.append(f"Subject kind {record.subject.kind} is not allowed.")
+        for name in ("firmware_sha256", "elf_sha256", "bootloader_sha256", "partitions_sha256"):
+            if not _valid_sha(getattr(record.subject, name)):
+                blockers.append(f"Subject {name} must be a valid SHA-256.")
+        for name in ("patch_series_sha256", "binary_sha256"):
+            if not _valid_sha(getattr(record.emulator, name)):
+                blockers.append(f"Emulator {name} must be a valid SHA-256.")
+        if gate.id in CONTRACT_GATES and record.tierb_contract != TIER_B_CONTRACT:
+            blockers.append("Record has no tierb-v2 contract marker.")
+        blockers.extend(_scenario_blockers(gate, record.scenarios, record.subject.kind))
+        blockers.extend(_intervention_blockers(gate, interventions, record.subject.firmware_sha256))
+        if gate.id == "firmware-faults":
+            blockers.extend(_fault_intervention_blockers(interventions))
+            closures = [{"scenario": item.id, **closure.model_dump()} for item in record.scenarios
+                        if item.id in gate.scenarios for closure in item.closures]
+    except Exception as error:  # noqa: BLE001
+        blockers.append(f"Evidence error: {_error_text(error)}")
+    return _safe_result(safe_gate, blockers, methods, interventions, models, limitations,
+                        declared_steered=declared_steered, closures=closures, subject_kind=subject_kind)
+
+
+def evaluate_stimulus(gate_id: str, inputs: list[StimulusInput | dict] | tuple[StimulusInput | dict, ...], *,
+                      capture_sha256: str | None = None) -> GateResult:
+    blockers: list[str] = []
+    methods: list[str] = []
+    interventions: list[Intervention] = []
+    declared_steered = False
+    safe_gate = "<invalid>"
+    try:
+        safe_gate, values, capture_sha256 = _input_boundary(gate_id, inputs, stimulus=True, capture_sha256=capture_sha256)
+        parsed = []
+        for index, (value, error) in enumerate(values):
+            if error is not None:
+                blockers.append(f"Input {index} error: {error}")
+                continue
+            try:
+                declared_steered = declared_steered or _declares_steering(value)
+                item = StimulusInput.model_validate(value)
+                parsed.append((index, item))
+                methods.append(item.method)
+                interventions.extend(item.interventions)
+            except Exception as error:  # noqa: BLE001
+                blockers.append(f"Input {index} error: {_error_text(error)}")
+        gate = Gate.model_validate_json(_GATE_POLICY[safe_gate])
+        if gate.scenarios:
+            raise ValueError("Firmware gate requires evaluate.")
+        if not values:
+            blockers.append("At least one stimulus input is required.")
+        if safe_gate == "export-stimulus" and len(values) != 1:
+            blockers.append("Export requires exactly one stimulus input.")
+        for index, item in parsed:
+            if item.method not in gate.methods:
+                blockers.append(f"Input {index} method {item.method} is not allowed.")
+            if not _valid_sha(item.sha256):
+                blockers.append(f"Input {index} sha256 must be a valid SHA-256.")
+            blockers.extend(_intervention_blockers(gate, item.interventions, None))
+            if safe_gate == "export-stimulus":
+                if item.interventions:
+                    blockers.append(f"Input {index} interventions are not allowed.")
+                if not _valid_sha(capture_sha256) or item.sha256 != capture_sha256:
+                    blockers.append(f"Input {index} sha256 does not match capture_sha256.")
+    except Exception as error:  # noqa: BLE001
+        blockers.append(f"Stimulus error: {_error_text(error)}")
+    return _safe_result(safe_gate, blockers, methods, interventions, [], [], declared_steered=declared_steered)
