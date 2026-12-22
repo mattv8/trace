@@ -1,6 +1,7 @@
 """Render transactional email messages."""
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
 
@@ -29,10 +30,11 @@ def render_message(template: str, subject: str, **context: object) -> Message:
     )
 
 
-def password_reset(url: str, expires_minutes: int) -> Message:
+def password_reset(url: str, expires_at: int, expires_minutes: int) -> Message:
     return render_message(
         "password_reset",
         "Reset your Trace password",
         url=url,
+        deadline=datetime.fromtimestamp(expires_at, UTC).strftime("%d %b %Y, %H:%M:%S UTC"),
         expires_minutes=expires_minutes,
     )

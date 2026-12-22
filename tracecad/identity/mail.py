@@ -91,8 +91,8 @@ def settings() -> Settings | None:
     )
 
 
-def send_reset(settings: Settings, recipient: str, url: str) -> None:
-    send_message(settings, recipient, password_reset(url, RESET_LIFETIME // 60))
+def send_reset(settings: Settings, recipient: str, url: str, expires_at: int) -> None:
+    send_message(settings, recipient, password_reset(url, expires_at, RESET_LIFETIME // 60))
 
 
 def send_message(settings: Settings, recipient: str, rendered: Message) -> None:

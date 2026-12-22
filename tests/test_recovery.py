@@ -26,7 +26,7 @@ def recovery_client(identity_db, tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
     monkeypatch.setattr(mail, "settings", lambda: object())
     messages = queue.Queue()
-    monkeypatch.setattr(mail, "send_reset", lambda settings, recipient, url: messages.put((recipient, url)))
+    monkeypatch.setattr(mail, "send_reset", lambda settings, recipient, url, expires_at: messages.put((recipient, url, expires_at)))
     bootstrap(identity_db, "owner@example.com", "correct horse battery staple", "Owner")
     client = TestClient(create_app(Store(tmp_path), None, identity_db=identity_db), base_url="http://localhost")
     return client, messages
@@ -41,13 +41,14 @@ def test_recovery_delivery_and_redemption(recovery_client, identity_db):
     assert client.get("/api/auth/me").json()["password_recovery"] is True
     response = request(client, " Owner@Example.com ")
     assert response.status_code == 202 and response.json() == {}
-    recipient, url = messages.get(timeout=5)
+    recipient, url, expires_at = messages.get(timeout=5)
     assert recipient == "owner@example.com"
     assert url.startswith("http://localhost/#/reset/")
     token = url.rsplit("/", 1)[1]
     with connect(identity_db) as conn:
-        rows = conn.execute("SELECT token_hash FROM password_resets").fetchall()
+        rows = conn.execute("SELECT token_hash, expires_at FROM password_resets").fetchall()
     assert [row["token_hash"] for row in rows] == [digest(token)]
+    assert expires_at == rows[0]["expires_at"]
     assert all(token not in str(row) for row in rows)
     payload = {"token": token, "password": "new-long-password"}
     headers = {"X-Trace-Request": "1"}
@@ -93,7 +94,7 @@ def test_delivery_failure_keeps_manual_link(recovery_client, identity_db, monkey
         original_warning(message)
         logged.set()
 
-    def fail(settings, recipient, url):
+    def fail(settings, recipient, url, expires_at):
         attempted.append(url.rsplit("/", 1)[1])
         raise OSError("SMTP failure containing secret credential")
 
