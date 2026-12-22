@@ -531,3 +531,22 @@ def test_two_passes_release_parsed_record_before_next(project, monkeypatch):
     view = firmware_view(store, "garage-controller")
     assert [item["sha256"] for item in view["records"]] == [second, first]
     assert len(references) == 4
+
+
+def test_pin_trace_view_shows_an_unknown_pull(project):
+    store, _ = project
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    headers = {"Authorization": "Bearer secret"}
+    data = trace_data()
+    data["initial"]["25"]["pull"] = "unknown"
+    data["events"][0]["pull"] = "unknown"
+    trace = pintrace.PinTrace.model_validate(data)
+    sha = pintrace.digest(trace)
+    directory = store.pin_trace_dir("garage-controller")
+    directory.mkdir()
+    (directory / f"{sha}.json").write_text(trace.model_dump_json(by_alias=True))
+    response = client.get(f"/api/projects/garage-controller/lab/pin-traces/{sha}", headers=headers)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["initial"]["25"]["pull"] == "unknown"
+    assert body["events"][0]["pull"] == "unknown"

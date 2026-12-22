@@ -348,7 +348,7 @@ def _unobserved(end_ns: int) -> tap.Decoded:
         "schema": "trace.pin-trace/1", "time_base": "virtual_ns",
         "producer": {"backend": "qemu-esp32", "method": "emulated-peripheral"},
         "duration_ns": end_ns, "pins": list(scenarios.PINS),
-        "initial": {str(pin): {"drive": "unknown", "pull": "none"} for pin in scenarios.PINS},
+        "initial": {str(pin): {"drive": "unknown", "pull": "unknown"} for pin in scenarios.PINS},
         "events": [], "resets": [], "audits": {}, "interventions": [], "circuit": None,
         "limitations": ["tap not observed"],
     })

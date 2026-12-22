@@ -7,7 +7,7 @@ export type InterventionKind = 'environment' | 'guest-state' | 'guest-image'
 export type FirmwareGateId = 'firmware-pulses' | 'firmware-faults' | 'firmware-network' | 'firmware-ota'
 export type EvidenceReproducibility = 'shape' | 'outcome'
 export type PinDrive = 'high' | 'low' | 'hiz' | 'unknown'
-export type PinPull = 'none' | 'up' | 'down'
+export type PinPull = 'none' | 'up' | 'down' | 'unknown'
 export type BadgeStatus = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
 export type Badge = { status: BadgeStatus; word: string }
 

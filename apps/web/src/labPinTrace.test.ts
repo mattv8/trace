@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { ApiError } from './api'
 import { UnexpectedResponse } from './labFirmwareGuard'
 import type { PinDrive, PinTraceView } from './labFirmware'
-import { auditSentence, driveRuns, pinIntervals, pinsLabel, traceFailure } from './labPinTrace'
+import { PULL_WORDS, auditSentence, driveRuns, pinIntervals, pinsLabel, traceFailure } from './labPinTrace'
 
 type EventInput = { t: number; gpio?: number; drive: PinDrive; source?: string; timedBy?: 'peripheral' | 'cpu' }
 
@@ -152,5 +152,18 @@ describe('pin audits and labels', () => {
   it('lists pins in order with a final "and"', () => {
     expect(pinsLabel([25, 26, 27, 32])).toBe('GPIO25, GPIO26, GPIO27 and GPIO32')
     expect(pinsLabel([25])).toBe('GPIO25')
+  })
+})
+
+describe('unknown pull', () => {
+  it('is shown as Unknown in the table and never as None', () => {
+    expect(PULL_WORDS.unknown).toBe('Unknown')
+    const [interval] = pinIntervals(trace({ initial: { '25': { drive: 'hiz', pull: 'unknown' } } }))
+    expect(interval.pull).toBe('unknown')
+  })
+
+  it('gives a pin with no initial state an unknown pull', () => {
+    const [interval] = pinIntervals(trace({ pins: [26], initial: {} }))
+    expect(interval).toMatchObject({ gpio: 26, drive: 'unknown', pull: 'unknown' })
   })
 })

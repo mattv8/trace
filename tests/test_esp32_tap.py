@@ -294,3 +294,21 @@ def test_event_limit_inside_fault_pair(count):
     else:
         with pytest.raises(ValueError, match="line 10005.*10000"):
             run(text)
+
+
+def test_unknown_pull_is_accepted_in_initial_state_and_event():
+    result = run("trace-tap 1\nP 0 25 Z X gpio c\nP 0 26 L N gpio c\nP 1 25 H X sig1 p\n")
+    assert result.trace.initial["25"].pull == "unknown"
+    assert result.trace.events[0].pull == "unknown"
+
+
+@pytest.mark.parametrize("letter", ["Q", "x", "0", "Y", "?"])
+def test_pull_letters_outside_the_vocabulary_are_rejected(letter):
+    with pytest.raises(ValueError, match="pull"):
+        run(BASE + f"P 1 25 H {letter} gpio p\n")
+
+
+@pytest.mark.parametrize("source", ["unset", "pkg"])
+def test_unset_and_pkg_sources_decode(source):
+    result = run(BASE + f"P 1 25 H N {source} p\n")
+    assert result.trace.events[0].source == source

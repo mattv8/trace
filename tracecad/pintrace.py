@@ -11,7 +11,7 @@ from .evidence import Intervention, Method, _json_loads
 from .evidence import digest as evidence_digest
 
 Drive = Literal["high", "low", "hiz", "unknown"]
-Pull = Literal["none", "up", "down"]
+Pull = Literal["none", "up", "down", "unknown"]
 Gpio = Annotated[int, Field(ge=0, le=39)]
 Time = Annotated[int, Field(ge=0, le=60_000_000_000)]
 

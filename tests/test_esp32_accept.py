@@ -571,3 +571,8 @@ def test_http_and_mcp_import_chains_never_load_acceptance():
     result = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True,
                             timeout=120, check=True)
     assert result.stdout.strip() == "[]"
+
+
+def test_unobserved_placeholder_claims_no_pull():
+    decoded = accept._unobserved(1_000)
+    assert {state.pull for state in decoded.trace.initial.values()} == {"unknown"}

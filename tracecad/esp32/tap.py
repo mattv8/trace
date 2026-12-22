@@ -25,7 +25,7 @@ RESET_CAUSES: Mapping[int, str] = {
 }
 
 _DRIVES = {"H": "high", "L": "low", "Z": "hiz", "X": "unknown"}
-_PULLS = {"N": "none", "U": "up", "D": "down"}
+_PULLS = {"N": "none", "U": "up", "D": "down", "X": "unknown"}
 _TIMING = {"p": "peripheral", "c": "cpu"}
 _REGISTERS = {"out", "enable", "out_sel", "pin", "iomux", "rtcio", "rmt"}
 _FIELD_COUNTS = {"P": 7, "W": 4, "R": 5, "U": 5, "F": 4}

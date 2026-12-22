@@ -177,3 +177,17 @@ def test_first_peripheral_event_delay_is_from_zero():
     first = pintrace.shape_digest(PinTrace.model_validate(data))
     data["events"][0]["t_ns"] = 31
     assert pintrace.shape_digest(PinTrace.model_validate(data)) != first
+
+
+def test_unknown_pull_round_trips_and_is_not_none():
+    data = trace_data()
+    data["initial"]["25"]["pull"] = "unknown"
+    data["events"][0]["pull"] = "unknown"
+    text = json.dumps(data)
+    trace = pintrace.parse(text)
+    assert trace.initial["25"].pull == "unknown" and trace.events[0].pull == "unknown"
+    assert PinTrace.model_validate(trace.model_dump(mode="json", by_alias=True)) == trace
+    assert digest(trace) == digest(pintrace.parse(text))
+    as_none = copy.deepcopy(data)
+    as_none["events"][0]["pull"] = "none"
+    assert digest(PinTrace.model_validate(as_none)) != digest(trace)

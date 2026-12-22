@@ -11,7 +11,7 @@ const PIN_AXIS_HEIGHT = 35
 export const PIN_LEVEL: Record<'high' | 'low' | 'hiz', number> = { high: 4, low: 32, hiz: 18 }
 
 export const DRIVE_WORDS: Record<PinDrive, string> = { high: 'High', low: 'Low', hiz: 'High impedance', unknown: 'Unknown' }
-export const PULL_WORDS: Record<PinPull, string> = { none: 'None', up: 'Up', down: 'Down' }
+export const PULL_WORDS: Record<PinPull, string> = { none: 'None', up: 'Up', down: 'Down', unknown: 'Unknown' }
 export const TIMED_BY_WORDS: Record<'peripheral' | 'cpu', string> = { peripheral: 'Peripheral', cpu: 'CPU' }
 export const INJECTED_BY_WORDS: Record<'firmware' | 'circuit' | 'test', string> = { firmware: 'Firmware', circuit: 'Circuit', test: 'Test' }
 
@@ -45,7 +45,7 @@ export function pinIntervals(trace: PinTraceView): PinInterval[] {
   const intervals: PinInterval[] = []
   const add = (interval: PinInterval | null) => { if (interval) intervals.push(interval) }
   for (const gpio of trace.pins) {
-    const initial = trace.initial[String(gpio)] ?? { drive: 'unknown', pull: 'none' }
+    const initial = trace.initial[String(gpio)] ?? { drive: 'unknown', pull: 'unknown' }
     let state: PinState = { startNs: 0, drive: initial.drive, pull: initial.pull, source: null, timedBy: null }
     for (const event of trace.events) {
       if (event.gpio !== gpio) continue

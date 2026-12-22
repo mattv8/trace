@@ -11,7 +11,7 @@ const UNEXPECTED_VIEW = 'Unexpected firmware evidence response.'
 const UNEXPECTED_TRACE = 'Unexpected pin trace response.'
 const DIGEST = /^[0-9a-f]{64}$/
 const PIN_DRIVES = ['high', 'low', 'hiz', 'unknown']
-const PIN_PULLS = ['none', 'up', 'down']
+const PIN_PULLS = ['none', 'up', 'down', 'unknown']
 const CHECK_STATUSES = ['pass', 'fail', 'unknown']
 const REPRODUCIBILITY = ['shape', 'outcome']
 

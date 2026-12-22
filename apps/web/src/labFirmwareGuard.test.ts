@@ -79,6 +79,15 @@ describe('pin trace boundary (V7, R2-O3)', () => {
     expect(() => parsePinTrace(badPull)).toThrow(UnexpectedResponse)
   })
 
+  it('accepts an unknown pull on a pad and in an event', () => {
+    const trace = pinTrace({
+      initial: { '25': { drive: 'hiz', pull: 'unknown' } },
+      events: [{ ...pinTrace().events[0], pull: 'unknown' }],
+    })
+    expect(parsePinTrace(trace).initial['25'].pull).toBe('unknown')
+    expect(parsePinTrace(trace).events[0].pull).toBe('unknown')
+  })
+
   it('throws an UnexpectedResponse when the top-level shape is wrong', () => {
     expect(() => parsePinTrace({ sha256: DIGEST_TRACE })).toThrow(UnexpectedResponse)
   })
