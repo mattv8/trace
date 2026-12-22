@@ -57,38 +57,46 @@ keep the application port on loopback. Anyone with Docker access on the host can
 see `POSTGRES_PASSWORD` using `docker inspect`. Changing the variable does not
 rotate an existing database password.
 
-For first install and each update, download both release assets. Verify the
-image reference with Cosign 3 and the independently checked release commit:
+Each release moves the image tag `latest`, which the Compose file uses. For a
+first install, start the stack and create the first administrator:
+
+```sh
+docker compose pull
+docker compose up -d --wait
+docker compose run --rm web tracecad accounts bootstrap owner@example.org
+```
+
+To update, make a [coordinated backup](#back-up-and-restore-both-volumes), then run:
+
+```sh
+docker compose pull
+docker compose up -d --wait
+```
+
+Web applies pending account migrations before it starts, so updates briefly
+interrupt service. Check `/api/health/ready` for the commit of the new release
+and confirm `/mcp` rejects requests without a token. `docker compose pull`
+does not update the Compose file or the gateway configuration; when a release
+changes them, copy the new files first.
+
+If the administrator loses access, run
+`docker compose run --rm web tracecad accounts recover owner@example.org` in a
+private terminal. Open the printed single-use reset link within 30 minutes.
+
+### Pin or verify a release
+
+`latest` trusts the registry. To stay on one release, set `TRACE_IMAGE` in `.env`
+to its tag, such as `ghcr.io/mattv8/trace:v0.9.0`. To check the signature as well,
+download `release.json` and `release.sigstore.json` from the release and run
+this with Cosign 3 and the independently checked release commit:
 
 ```sh
 python3 verify.py release.json release.sigstore.json "$EXPECTED_SHA"
 ```
 
-Set `TRACE_IMAGE` to the printed digest reference and `TRACE_RELEASE` to the
-commit. For a first install, pull the image, migrate and bootstrap the first
-administrator, then start the stack:
-
-```sh
-docker compose pull
-docker compose run --rm web tracecad accounts migrate
-docker compose run --rm web tracecad accounts bootstrap owner@example.org
-docker compose up -d --no-build --wait
-```
-
-For an update, keep the previous values and a coordinated backup. Pull the
-image, stop web and worker, migrate, then start the stack:
-
-```sh
-docker compose pull
-docker compose stop web worker
-docker compose run --rm web tracecad accounts migrate
-docker compose up -d --no-build --wait
-```
-
-Updates briefly interrupt service. Check `/api/health/ready` for the expected
-commit and confirm `/mcp` rejects requests without a token. If the administrator
-loses access, run `docker compose run --rm web tracecad accounts recover owner@example.org`
-in a private terminal. Open the printed single-use reset link within 30 minutes.
+Set `TRACE_IMAGE` to the digest reference it prints. While `TRACE_IMAGE` is set,
+`docker compose pull` stays on that image. Do not go back to an older image after
+a migration without restoring the matching backup.
 
 ## Enable password reset emails
 
@@ -156,6 +164,12 @@ Restoring a snapshot can revive previously revoked credentials and shares;
 reconcile changes since the backup. Roll back with a matched image and backup
 pair. Never expose a shared-token release against private projects.
 `docker compose down -v` deletes the volumes.
+
+## Switch a pinned installation to latest
+
+Replace `docker-compose.yml` with the current `docker-compose.prod.yml` and remove
+`TRACE_IMAGE` and `TRACE_RELEASE` from `.env`. Do this once `latest` is a release
+newer than the one you run.
 
 ## Upgrade from the secret-file layout
 

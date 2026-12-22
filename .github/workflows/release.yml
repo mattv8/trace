@@ -55,6 +55,7 @@ jobs:
         run: |
           mkdir -p "$DOCKER_CONFIG"
           docker build --platform linux/amd64 \
+            --build-arg TRACE_RELEASE="$SHA" \
             --label "org.opencontainers.image.source=https://github.com/mattv8/trace" \
             --label "org.opencontainers.image.revision=$SHA" \
             --label "org.opencontainers.image.version=$TAG" \
@@ -73,7 +74,7 @@ jobs:
           docker run --rm --network none "$IMAGE:$TAG" sh docker/image/smoke.sh
           docker run -d --name trace-smoke -p 127.0.0.1:18301:8300 \
             --network trace-smoke-net -e TRACE_IDENTITY_DB -e TRACE_HOST=localhost \
-            -e TRACE_PUBLIC_URL=https://localhost -e TRACE_RELEASE="$SHA" "$IMAGE:$TAG"
+            -e TRACE_PUBLIC_URL=https://localhost "$IMAGE:$TAG"
           for _ in {1..60}; do
             if curl --fail --silent --show-error -H 'Host: localhost' \
               http://127.0.0.1:18301/api/health/ready > "$RUNNER_TEMP/ready.json"; then
@@ -110,6 +111,10 @@ jobs:
           cosign sign-blob --yes --bundle release.sigstore.json release.json
       - name: Publish GitHub release
         run: gh release create "$TAG" release.json release.sigstore.json --verify-tag --title "$TAG" --generate-notes
+      - name: Point latest at this release
+        run: |
+          docker tag "$IMAGE:$TAG" "$IMAGE:latest"
+          docker push "$IMAGE:latest"
       - name: Clean up job resources
         if: always()
         run: |

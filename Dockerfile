@@ -72,5 +72,7 @@ COPY docker/image/smoke.sh docker/image/smoke.sh
 COPY LICENSE LICENSE
 RUN uv sync --frozen --no-dev --no-cache
 COPY --from=web /app/apps/web/dist apps/web/dist
+ARG TRACE_RELEASE=""
+ENV TRACE_RELEASE=$TRACE_RELEASE
 USER trace
 CMD ["tracecad", "serve", "--host", "0.0.0.0", "--port", "8300"]

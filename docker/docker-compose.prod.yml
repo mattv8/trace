@@ -21,13 +21,14 @@ services:
       retries: 12
 
   web:
-    image: ${TRACE_IMAGE:?Set TRACE_IMAGE to the verified image}
+    image: ${TRACE_IMAGE:-ghcr.io/mattv8/trace:latest}
     restart: unless-stopped
+    # Applies pending account migrations, so an update is only pull and up.
+    command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
     environment:
       TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@identity-db/trace
       TRACE_HOST: ${TRACE_HOST:?Set TRACE_HOST}
       TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:?Set TRACE_PUBLIC_URL}
-      TRACE_RELEASE: ${TRACE_RELEASE:?Set TRACE_RELEASE}
       # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
       TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
       TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
@@ -68,7 +69,7 @@ services:
       start_period: 5s
 
   worker:
-    image: ${TRACE_IMAGE:?Set TRACE_IMAGE to the verified image}
+    image: ${TRACE_IMAGE:-ghcr.io/mattv8/trace:latest}
     restart: unless-stopped
     command: ["tracecad", "worker"]
     # Workers execute project tools without network access.
