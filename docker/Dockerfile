@@ -68,7 +68,7 @@ COPY examples/ examples/
 COPY firmware/rmt_host/ firmware/rmt_host/
 COPY tools/renode/ tools/renode/
 COPY --from=mcu /app/tools/mcu/ tools/mcu/
-COPY docker/image/smoke.sh docker/image/smoke.sh
+COPY docker/scripts/smoke.sh docker/scripts/smoke.sh
 COPY LICENSE LICENSE
 RUN uv sync --frozen --no-dev --no-cache
 COPY --from=web /app/apps/web/dist apps/web/dist

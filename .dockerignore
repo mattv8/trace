@@ -17,3 +17,10 @@
 .trace
 firmware/*
 !firmware/rmt_host/
+
+.vscode
+.openchamber
+docs
+tests
+docker-compose.yml
+docker/docker-compose*.yml

@@ -26,10 +26,11 @@ and LGPL texts in `/opt/qemu-licenses`, system package notices in
 Upstream source: https://github.com/renode/renode/tree/v1.16.1 and
 https://github.com/espressif/qemu/tree/esp-develop-9.2.2-20261109.
 
-After building locally, check the image without network access:
+Build locally and check the image without network access:
 
 ```sh
-docker run --rm --network none --entrypoint sh trace:local /app/docker/image/smoke.sh
+docker build -f docker/Dockerfile -t trace:local .
+docker run --rm --network none --entrypoint sh trace:local /app/docker/scripts/smoke.sh
 ```
 
 This is a presence and startup check, not a firmware or circuit validation.
