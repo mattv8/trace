@@ -1,20 +1,292 @@
 import json
 from pathlib import Path
 
-from tracecad.engine import Design
-from tracecad.firmware.inventory import inventory
-from tracecad.firmware.qualification import evaluate
+import pytest
+from pydantic import ValidationError
+
+from tracecad.engine import MCU, Design, NonProgrammable
+from tracecad.firmware.inventory import inventory, non_programmable
+from tracecad.firmware.ledger import Ledger
+from tracecad.firmware.qualification import circuit_digest, digest, evaluate
+
+STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
 
 
-def test_garage_mcu_inventory_uses_reviewed_pads_and_mandatory_scenarios():
+def test_unclassified_stm32_requires_catalog_lookup():
+    component = {"ref": "U1", "mpn": "STM32F103C8T6", "pins": {"P1": "SIGNAL"}}
+    row = inventory({"components": [component]})[0]
+    assert all(word in " ".join(row["issues"]).lower() for word in ("catalog", "datasheet", "source", "reason"))
+
+
+def test_supported_part_without_declaration_keeps_head_inventory_row():
+    component = {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL", "13": "OTHER"}}
+    assert inventory({"components": [component]}) == [{
+        "ref": "U1", "target": "esp32-mini-1-n4", "mpn": "ESP32-MINI-1-N4",
+        "pins": {"32": "SIGNAL", "25": "OTHER"}, "required": ["functional"], "issues": [],
+    }]
+    tiny = {"ref": "X1", "mpn": "TinyPICO", "pins": {"GPIO23": "DATA"}}
+    assert inventory({"components": [tiny]})[0]["pins"] == {"23": "DATA"}
+    assert not inventory({"components": [tiny]})[0]["issues"]
+
+
+def test_mcu_declaration_requires_datasheet_or_catalog_source():
+    component = {"ref": "U1", "mpn": "STM32F103C8T6", "pins": {"11": "SIGNAL"},
+                 "mcu": {"target": "stm32", "pads": {"32": "11"}}}
+    assert any("source" in issue.lower() for issue in inventory({"components": [component]})[0]["issues"])
+    component["mcu"]["source"] = "https://www.espressif.com/sites/default/files/documentation/esp32-mini-1_datasheet_en.pdf"
+    assert not inventory({"components": [component]})[0]["issues"]
+
+
+def test_supported_mcu_metadata_does_not_require_source():
+    component = {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL"},
+                 "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}}}
+    assert not inventory({"components": [component]})[0]["issues"]
+
+
+@pytest.mark.parametrize("source", [
+    "https://example.com/<x", "https://example.com/>x", 'https://example.com/"x',
+    "https://example.com/`x", "https://example.com/\\x", "https://user@example.com/path",
+])
+def test_source_rejects_checklist_unsafe_urls(source):
+    with pytest.raises(ValidationError):
+        NonProgrammable.model_validate({**STATEMENT, "source": source})
+    with pytest.raises(ValidationError):
+        MCU.model_validate({"target": "custom", "source": source})
+
+
+def test_mcu_source_change_preserves_historical_failure(tmp_path):
+    mcu = {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL"},
+           "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}}}
+    original = {"components": [mcu]}
+    revised = {"components": [{**mcu, "mcu": {**mcu["mcu"], "source": "https://example.com/mcu"}}]}
+    ledger = Ledger(tmp_path / "lab")
+    rev = "a" * 32
+    ledger.assign(rev, "U1", "esp32-mini-1-n4", "b" * 64)
+    ledger.save_scenario(rev, "U1", {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]})
+    run = ledger.enqueue(rev, digest(original), "U1", "functional", "qualification", "local",
+                         circuit_sha256=circuit_digest(original))
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
+    assert circuit_digest(original) == circuit_digest(revised)
+    assert any(row["status"] == "fail" for row in evaluate(revised, "c" * 32, ledger.snapshot("c" * 32))["rows"])
+    corrected = {"components": [{**mcu, "mcu": {**mcu["mcu"], "source": "https://example.com/corrected"}}]}
+    assert circuit_digest(revised) == circuit_digest(corrected)
+
+
+def test_old_non_mcu_part_now_requires_declaration():
+    component = {"ref": "U1", "mpn": "LMR36510ADDAR", "pins": {}}
+    assert inventory({"components": [component]})[0]["issues"]
+    statement = {"mpn": component["mpn"], "reason": "Buck regulator",
+                 "source": "https://www.ti.com/lit/ds/symlink/lmr36510.pdf"}
+    assert not inventory({"components": [{**component, "non_programmable": statement}]})
+
+
+def test_module_library_requires_classification_but_footprint_name_does_not():
+    module = {"ref": "X1", "value": "unknown", "footprint": "RF_Module:Generic", "pins": {}}
+    assert inventory({"components": [module]})[0]["issues"]
+    assert not inventory({"components": [{**module, "footprint": "Package:Module"}]})
+
+
+@pytest.mark.parametrize("ref,pads,blocked", [
+    ("VR1", 4, True), ("Q1", 5, False), ("D1", 5, False), ("QF1", 4, True),
+])
+def test_package_library_requires_classification_except_standard_transistor_and_diode_refs(ref, pads, blocked):
+    part = {"ref": ref, "value": "component", "footprint": "Package_TO_SOT_SMD:SOT-23",
+            "pins": {str(i): "GND" for i in range(1, pads + 1)}}
+    assert bool(inventory({"components": [part]})) is blocked
+
+
+def test_photo_relay_in_package_library_requires_statement():
+    part = {"ref": "K1", "value": "relay", "mpn": "AQY212S", "footprint": "Package_SO:SO-4",
+            "pins": {str(i): "GND" for i in range(1, 5)}}
+    assert inventory({"components": [part]})[0]["issues"]
+    statement = {"mpn": "AQY212S", "reason": "Photo relay",
+                 "source": "https://industry.panasonic.com/ac/cdn/e/control/relay/photomos/catalog/semi_eng_gu1a_aqy21_s.pdf"}
+    assert not inventory({"components": [{**part, "non_programmable": statement}]})
+
+
+def test_unsupported_issues_are_visible_in_qualification():
+    design = {"components": [{"ref": "U1", "value": "unknown", "pins": {}}]}
+    result = evaluate(design, "a" * 32, {})
+    assert result["rows"][0]["status"] == "unsupported"
+    assert "datasheet" in result["rows"][0]["detail"]
+    assert "datasheet" in result["blockers"][0]
+
+
+@pytest.mark.parametrize("change", ["explicit", "requirements", "source", "mapping"])
+def test_mcu_metadata_changes_preserve_real_ledger_failure(tmp_path, change):
+    base = {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL", "13": "OTHER"}}
+    metadata = {"target": "esp32-mini-1-n4", "pads": {"32": "11"}}
+    original = {"components": [base if change == "explicit" else {**base, "mcu": metadata}]}
+    changed = dict(metadata)
+    if change == "requirements":
+        changed["required"] = ["new"]
+    elif change == "source":
+        changed["source"] = "https://example.com/mcu"
+    elif change == "mapping":
+        changed["pads"] = {"25": "13"}
+    revised = {"components": [{**base, "mcu": changed}]}
+    ledger = Ledger(tmp_path / "lab")
+    revision = "a" * 32
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    ledger.save_scenario(revision, "U1", {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]})
+    run = ledger.enqueue(revision, digest(original), "U1", "functional", "qualification", "local",
+                         circuit_sha256=circuit_digest(original))
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
+    assert circuit_digest(original) == circuit_digest(revised)
+    result = evaluate(revised, "c" * 32, ledger.snapshot("c" * 32))
+    assert any(row["status"] == "fail" for row in result["rows"])
+
+
+def test_passing_run_cannot_qualify_changed_mcu_declaration(tmp_path):
+    part = {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL"}}
+    original = {"components": [part]}
+    revised = {"components": [{**part, "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}}}]}
+    ledger = Ledger(tmp_path / "lab")
+    old, new = "a" * 32, "c" * 32
+    scenario = {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]}
+    ledger.assign(old, "U1", "esp32-mini-1-n4", "b" * 64)
+    ledger.save_scenario(old, "U1", scenario)
+    run = ledger.enqueue(old, digest(original), "U1", "functional", "qualification", "local",
+                         circuit_sha256=circuit_digest(original))
+    ledger.claim("local")
+    ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+    ledger.assign(new, "U1", "esp32-mini-1-n4", "b" * 64)
+    ledger.save_scenario(new, "U1", scenario)
+    assert evaluate(revised, new, ledger.snapshot(new))["rows"][0]["status"] == "missing"
+
+
+@pytest.mark.parametrize("source", ["https://example.com:bad/data", "https://example.com:99999/data"])
+def test_source_rejects_invalid_port(source):
+    with pytest.raises(ValidationError):
+        NonProgrammable.model_validate({**STATEMENT, "source": source})
+
+
+def test_resistor_value_does_not_imply_microcontroller():
+    assert not inventory({"components": [{"ref": "R1", "value": "ESP32", "pins": {}}]})
+
+
+def test_unknown_stm32_declaration_not_rejected_by_name():
+    statement = {"mpn": "STM32F103C8T6", "reason": "Catalog statement",
+                 "source": "https://example.com/part"}
+    assert not inventory({"components": [{"ref": "U1", "mpn": statement["mpn"],
+                                           "non_programmable": statement, "pins": {}}]})
+
+
+def test_requirements_do_not_depend_on_garage_name_or_net_names():
+    part = {"ref": "U1", "mpn": "ESP32-MINI-1-N4",
+            "pins": {"11": "DOOR_A", "13": "DOOR_B", "15": "LIGHT_A", "21": "LIGHT_B",
+                     "35": "LOCK_A", "36": "LOCK_B"},
+            "mcu": {"target": "esp32-mini-1-n4", "source": "https://example.com/mcu",
+                    "pads": {"32": "11", "25": "13", "27": "15", "0": "21", "3": "35", "1": "36"},
+                    "required": ["pulses"]}}
+    garage = {"name": "garage-controller", "components": [part]}
+    other = {"name": "other", "components": [{**part, "pins": {
+        pad: f"N{i}" for i, pad in enumerate(part["pins"], 1)
+    }}]}
+    assert inventory(garage)[0]["required"] == inventory(other)[0]["required"] == ["pulses"]
+    assert evaluate(garage, "a" * 32, {})["rows"][0]["status"] == evaluate(other, "a" * 32, {})["rows"][0]["status"]
+
+
+def test_garage_named_scenario_passing_retest_clears_failure(tmp_path):
+    component = {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL"},
+                 "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"},
+                         "required": ["pulses"], "source": "https://example.com/mcu"}}
+    design = {"name": "garage-controller", "components": [component]}
+    revision = "a" * 32
+    ledger = Ledger(tmp_path / "lab")
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    ledger.save_scenario(revision, "U1", {"id": "pulses", "end_ns": 100, "checks": [{"kind": "level"}]})
+    for status in ("fail", "pass"):
+        run = ledger.enqueue(revision, digest(design), "U1", "pulses", "qualification", "local")
+        ledger.claim("local")
+        ledger.finish(run["id"], status, [{"status": status}], "engine")
+    assert evaluate(design, revision, ledger.snapshot(revision))["status"] == "pass"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("reason", "analog\n# injected"), ("reason", "analog\u2028heading"),
+    ("reason", "analog\x00amplifier"), ("source", "https://example.com/a\x00b"),
+])
+def test_non_programmable_rejects_nonprintable_text(field, value):
+    with pytest.raises(ValidationError):
+        NonProgrammable.model_validate({**STATEMENT, field: value})
+
+
+def test_non_programmable_classification_and_refusals():
+    part = {"ref": "U2", "value": "LM358", "mpn": "LM358", "pins": {},
+            "non_programmable": STATEMENT}
+    assert inventory({"components": [part]}) == []
+    assert inventory({"components": [{**part, "mpn": "lm358"}]}) == []
+    assert [item["ref"] for item in non_programmable({"components": [part, {**part, "ref": "U1"}]})] == [
+        "U1", "U2"
+    ]
+    for changes, text in [
+        ({"mpn": None}, "MPN"),
+        ({"mpn": "LM359"}, "match"),
+        ({"mpn": "ESP32-MINI-1-N4"}, "microcontroller"),
+    ]:
+        row = inventory({"components": [{**part, **changes}]})[0]
+        assert any(text.lower() in issue.lower() for issue in row["issues"])
+    assert "datasheet" in inventory({"components": [{k: v for k, v in part.items()
+                                                        if k != "non_programmable"}]})[0]["issues"][0]
+
+
+def test_non_programmable_schema_validation():
     design = json.loads(Path("examples/garage-controller/design.json").read_text())
-    rows = inventory(design)
-    mcu = next(row for row in rows if row["ref"] == "U1")
-    assert mcu["target"] == "esp32-mini-1-n4"
-    assert mcu["pins"]["32"] == "GPIO32"
-    assert mcu["pins"]["0"] == "BOOT"
-    assert set(mcu["required"]) >= {"pulses", "faults", "network", "ota"}
-    assert not mcu["issues"]
+    part = design["components"][0]
+    part.pop("mcu", None)
+    part["non_programmable"] = STATEMENT
+    assert Design.model_validate(design).model_dump(exclude_none=True)["components"][0]["non_programmable"] == STATEMENT
+    invalid = [
+        {**STATEMENT, "reason": "   "}, {**STATEMENT, "reason": "x" * 257},
+        {**STATEMENT, "source": "http://example.com/a"},
+        {**STATEMENT, "source": "https:///a"}, {**STATEMENT, "source": "https://x/" + "a" * 1024},
+        {**STATEMENT, "extra": "x"},
+    ]
+    for statement in invalid:
+        part["non_programmable"] = statement
+        with pytest.raises(ValidationError):
+            Design.model_validate(design)
+    part["non_programmable"] = STATEMENT
+    part["mcu"] = {"target": "x"}
+    with pytest.raises(ValidationError):
+        Design.model_validate(design)
+
+
+def test_existing_design_digest_is_unchanged():
+    design = json.loads(Path("examples/garage-controller/design.json").read_text())
+    design["components"][0].pop("mcu", None)
+    normalized = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
+    assert all("non_programmable" not in part for part in normalized["components"])
+    assert digest(normalized) == "17264c070302e3b842d3fd488bdf912e9ebc5adbef3ff01401d7c80955b48d9b"
+
+
+def test_classifying_other_part_preserves_failure_and_recognised_mcu_cannot_be_suppressed(tmp_path):
+    mcu = {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "value": "ESP32-MINI-1-N4",
+           "pins": {"11": "SIGNAL"}, "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"},
+                                               "source": "https://example.com/mcu"}}
+    amp = {"ref": "U2", "mpn": "LM358", "value": "LM358", "pins": {}}
+    original = {"components": [mcu, amp]}
+    classified = {"components": [mcu, {**amp, "non_programmable": STATEMENT}]}
+    ledger = Ledger(tmp_path / "lab")
+    revision = "a" * 32
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    ledger.save_scenario(revision, "U1", {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]})
+    run = ledger.enqueue(revision, digest(original), "U1", "functional", "qualification", "local",
+                         circuit_sha256=circuit_digest(original))
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
+    snapshot = ledger.snapshot("c" * 32)
+    result = evaluate(classified, "c" * 32, snapshot)
+    assert circuit_digest(original) == circuit_digest(classified)
+    assert any(row["status"] == "fail" for row in result["rows"])
+    assert result["non_programmable"] == [{"ref": "U2", **STATEMENT}]
+    replacement = {k: v for k, v in mcu.items() if k != "mcu"}
+    replacement["non_programmable"] = {**STATEMENT, "mpn": mcu["mpn"]}
+    assert evaluate({"components": [replacement]}, "c" * 32, snapshot)["status"] == "blocked"
+    assert inventory({"components": [replacement]})[0]["issues"]
 
 
 def test_unknown_ic_blocks_and_passive_design_does_not():
@@ -24,12 +296,12 @@ def test_unknown_ic_blocks_and_passive_design_does_not():
     assert rows[0]["issues"]
 
 
-def test_reviewed_non_mcu_components_do_not_block():
+def test_previously_reviewed_non_mcu_components_need_classification():
     components = [
         {"ref": "U1", "value": "Ideal opamp", "pins": {}},
         {"ref": "U2", "value": "LMR36510ADDA", "mpn": "LMR36510ADDAR", "pins": {}},
     ]
-    assert inventory({"name": "simple", "components": components}) == []
+    assert len(inventory({"name": "simple", "components": components})) == 2
 
 
 def test_mcu_without_connected_reviewed_gpio_blocks():
@@ -59,7 +331,7 @@ def test_mcu_metadata_round_trips_and_absent_metadata_is_omitted():
 def test_declared_unsupported_mcu_can_be_covered_by_human_exception():
     component = {
         "ref": "X1", "mpn": "STM32F103C8T6", "pins": {"P1": "SIGNAL"},
-        "mcu": {"target": "stm32f103", "pads": {"5": "P1"}, "required": []},
+        "mcu": {"target": "stm32f103", "pads": {"5": "P1"}, "required": [], "source": "https://example.com/mcu"},
     }
     row = inventory({"name": "test", "components": [component]})[0]
     assert row["target"] == "stm32f103"
@@ -79,10 +351,10 @@ def test_unsupported_mcu_rejects_missing_mpn_duplicate_pad_and_noncanonical_gpio
     assert inventory({"components": [component]})[0]["issues"]
 
 
-def test_tinypico_requires_explicit_reviewed_header_labels():
+def test_tinypico_uses_reviewed_header_labels():
     component = {
         "ref": "X1", "mpn": "TinyPICO", "pins": {"GPIO23": "DATA"},
-        "mcu": {"target": "tinypico", "pads": {"23": "GPIO23"}},
+        "mcu": {"target": "tinypico", "pads": {"23": "GPIO23"}, "source": "https://example.com/mcu"},
     }
     row = inventory({"components": [component]})[0]
     assert row["pins"] == {"23": "DATA"}
@@ -90,29 +362,23 @@ def test_tinypico_requires_explicit_reviewed_header_labels():
     component["mcu"]["pads"] = {"23": "GPIO19"}
     assert inventory({"components": [component]})[0]["issues"]
     del component["mcu"]
-    assert inventory({"components": [component]})[0]["issues"]
+    assert not inventory({"components": [component]})[0]["issues"]
 
 
 def test_mini_supports_additional_datasheet_pads():
     component = {
         "ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"30": "CLK"},
-        "mcu": {"target": "esp32-mini-1-n4", "pads": {"18": "30"}},
+        "mcu": {"target": "esp32-mini-1-n4", "pads": {"18": "30"}, "source": "https://example.com/mcu"},
     }
     row = inventory({"components": [component]})[0]
     assert row["pins"] == {"18": "CLK"}
     assert not row["issues"]
 
 
-def test_renamed_garage_circuit_retains_requirements():
-    design = json.loads(Path("examples/garage-controller/design.json").read_text())
-    design["name"] = "renamed"
-    assert set(inventory(design)[0]["required"]) >= {"pulses", "faults", "network", "ota"}
-
-
-def test_suspected_mcu_with_nonstandard_reference_is_not_ignored():
+def test_only_module_library_with_nonstandard_reference_is_inventoried():
     component = {"ref": "X1", "mpn": "ESP32-S3-WROOM-1", "pins": {"1": "GND"}}
-    assert inventory({"components": [component]})[0]["issues"]
+    assert inventory({"components": [component]}) == []
     component = {"ref": "X2", "value": "module", "footprint": "RF_Module:ESP32-X", "pins": {"1": "GND"}}
     assert inventory({"components": [component]})[0]["issues"]
     component = {"ref": "X3", "value": "module", "footprint": "MCU_Generic:Package", "pins": {"1": "GND"}}
-    assert inventory({"components": [component]})[0]["issues"]
+    assert inventory({"components": [component]}) == []

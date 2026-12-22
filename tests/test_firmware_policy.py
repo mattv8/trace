@@ -14,7 +14,8 @@ from tracecad.store import Store
 REV = "a" * 32
 IMAGE = "b" * 64
 DESIGN = {"name": "board", "components": [
-    {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+    {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"},
+     "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "source": "https://example.com/mcu"}}
 ]}
 SCENARIO = {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]}
 
@@ -151,34 +152,6 @@ def test_empty_passing_checks_cannot_clear_failure(ledger):
     assert result(ledger)["rows"][0]["status"] == "fail"
 
 
-def test_generic_passing_test_does_not_cover_garage_suite(ledger):
-    garage = {**DESIGN, "name": "garage-controller"}
-    ledger.assign(REV, "U1", "esp32-mini-1-n4", IMAGE)
-    scenario = {**SCENARIO, "id": "pulses"}
-    ledger.save_scenario(REV, "U1", scenario)
-    item = ledger.enqueue(REV, digest(garage), "U1", "pulses", "qualification", "local")
-    ledger.claim("local")
-    ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine")
-    outcome = evaluate(garage, REV, ledger.snapshot(REV))
-    assert outcome["status"] == "blocked"
-    assert next(row for row in outcome["rows"] if row["scenario"] == "pulses")["status"] != "pass"
-
-
-def test_renamed_garage_generic_test_is_not_suite_evidence(ledger):
-    garage = {**DESIGN, "components": DESIGN["components"] + [
-        {"ref": "J1", "pins": dict(enumerate(
-            ["DOOR_A", "DOOR_B", "LIGHT_A", "LIGHT_B", "LOCK_A", "LOCK_B"]))}
-    ]}
-    ledger.assign(REV, "U1", "esp32-mini-1-n4", IMAGE)
-    scenario = {**SCENARIO, "id": "pulses"}
-    ledger.save_scenario(REV, "U1", scenario)
-    item = ledger.enqueue(REV, digest(garage), "U1", "pulses", "qualification", "local")
-    ledger.claim("local")
-    ledger.finish(item["id"], "pass", [{"status": "pass"}], "engine")
-    outcome = evaluate(garage, REV, ledger.snapshot(REV))
-    assert next(row for row in outcome["rows"] if row["scenario"] == "pulses")["status"] != "pass"
-
-
 def test_pending_older_run_prevents_exception_after_later_run_finishes(ledger):
     setup(ledger)
     ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "hosted")
@@ -215,7 +188,12 @@ def test_exception_receipt_records_image_and_timestamp(ledger):
 
 def test_restored_identical_store_design_retains_failure(tmp_path):
     store = Store(tmp_path / "store")
-    created = store.save(example("garage-controller"), None)
+    fixture = example("garage-controller")
+    fixture["components"][0]["mcu"] = {
+        "target": "esp32-mini-1-n4", "pads": {"32": "11"}, "required": ["pulses"],
+        "source": "https://example.com/mcu",
+    }
+    created = store.save(fixture, None)
     original = created["revision"]
     design = created["design"]
     mcu = next(item for item in inventory(design) if item["target"] == "esp32-mini-1-n4")
@@ -240,7 +218,8 @@ def test_restored_identical_store_design_retains_failure(tmp_path):
 def test_requirement_only_edit_preserves_failures(ledger):
     first = {"name": "board", "components": [{
         **DESIGN["components"][0],
-        "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "required": ["functional"]},
+        "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "required": ["functional"],
+                "source": "https://example.com/mcu"},
     }]}
     edited = {"name": "board", "components": [{
         **first["components"][0],
@@ -291,3 +270,72 @@ def test_passing_row_includes_exact_run_provenance(ledger):
     row = result(ledger)["rows"][0]
     assert (row["run_id"], row["engine"], row["origin"], row["scenario_digest"]) == (
         item["id"], "engine-tag", "hosted", item["digest"])
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_trace_reserve_covers_event_storage(ledger, large):
+    import json
+
+    from tracecad.firmware.ledger import MAX_TRACE_BYTES
+    from tracecad.identity.accounting import RUN_RESERVE_BYTES
+
+    setup(ledger)
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    if large:
+        events = [{"data": "x" * (MAX_TRACE_BYTES // 9 - 11)} for _ in range(9)]
+    else:
+        events = [{"data": "x" * (MAX_TRACE_BYTES // 10000 - 11)} for _ in range(10000)]
+    encoded = sum(len(json.dumps(event, separators=(",", ":")).encode()) for event in events)
+    events[-1]["data"] += "x" * (MAX_TRACE_BYTES - encoded)
+    assert sum(len(json.dumps(event, separators=(",", ":")).encode()) for event in events) == MAX_TRACE_BYTES
+    before = ledger.retained_bytes()
+    ledger.append(item["id"], events)
+    assert ledger.retained_bytes() - before <= RUN_RESERVE_BYTES
+
+
+def test_trace_reserve_covers_mixed_event_sizes(ledger):
+    from tracecad.firmware.ledger import MAX_TRACE_BYTES
+    from tracecad.identity.accounting import RUN_RESERVE_BYTES
+
+    setup(ledger)
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    events = [{"data": ""} for _ in range(10000)]
+    remaining = MAX_TRACE_BYTES - 11 * len(events)
+    for event in events:
+        size = min(1991, remaining)
+        event["data"] = "x" * size
+        remaining -= size
+        if not remaining:
+            break
+    assert remaining == 0
+    before = ledger.retained_bytes()
+    ledger.append(item["id"], events)
+    assert ledger.retained_bytes() - before <= RUN_RESERVE_BYTES
+
+
+def test_reclaim_keeps_qualification_and_current_image(ledger):
+    setup(ledger)
+    images = ledger.root / "images"
+    images.mkdir()
+    (images / IMAGE).write_bytes(b"assigned")
+    unused = images / ("c" * 64)
+    unused.write_bytes(b"unused")
+    qualified = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    ledger.append(qualified["id"], [{"kind": "observation"}])
+    ledger.finish(qualified["id"], "pass", [{"status": "pass"}], "engine")
+    experiment = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "experiment", "local")
+    ledger.claim("local")
+    ledger.finish(experiment["id"], "unknown", [], "engine")
+    before = result(ledger)
+    ledger.reclaim(REV, len(b"unused"))
+    if unused.exists():
+        ledger.reclaim(REV, len(b"unused"))
+    assert result(ledger) == before
+    assert (images / IMAGE).exists()
+    assert not unused.exists()
+    assert ledger.trace(qualified["id"])["events"] == [{"kind": "observation"}]
+    with pytest.raises(KeyError):
+        ledger.get(experiment["id"])

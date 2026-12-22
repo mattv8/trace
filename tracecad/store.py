@@ -153,6 +153,14 @@ class Store:
             directory, _ = self._revision(name, expected)
             yield _read_json(directory / "design.json")
 
+    @contextmanager
+    def release_read(self, name: str, revision: str):
+        with self._lock(name):
+            if self._head(name)["revision"] != revision:
+                raise RuntimeError("revision conflict")
+            directory, _ = self._revision(name, revision)
+            yield _read_json(directory / "design.json")
+
     def evidence_dir(self, name: str) -> Path:
         self._head(name)
         return self._project(name) / "firmware-evidence"

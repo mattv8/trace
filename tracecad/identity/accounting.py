@@ -1,8 +1,11 @@
 """Hosted usage accounting, with offline job reconciliation."""
 
+import fcntl
 import json
 import os
+import sqlite3
 import time
+from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +18,8 @@ from .policy import project_access
 
 OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
+FIRMWARE_BUDGET_BYTES = 512 * 1024 * 1024
+RUN_RESERVE_BYTES = 5 * 1024 * 1024
 
 
 def _files_size(root: Path) -> tuple[int, int]:
@@ -61,6 +66,206 @@ def _reconcile(conn, store, user_id=None):
             continue
 
 
+def _firmware_ledger(store, name):
+    from tracecad.firmware.ledger import Ledger
+
+    root = store._project(name) / "firmware-lab"
+    if not (root / "ledger.sqlite3").is_file():
+        return None
+    return Ledger(root)
+
+
+@contextmanager
+def _publish_lock(root, *, blocking):
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".publish.lock").open("a+b") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _update_firmware_usage(conn, row, usage):
+    status = usage["status"] if usage else "error"
+    status = {"pass": "ready", "fail": "ready", "unknown": "ready", "error": "failed"}.get(status, status)
+    conn.execute(
+        """UPDATE job_usage SET status = %s, started_at = %s, finished_at = %s,
+           duration_ms = %s WHERE id = %s""",
+        (status, usage["started_at"] if usage else None, usage["finished_at"] if usage else None,
+         usage["duration_ms"] if usage else None, row["id"]),
+    )
+
+
+def _reconcile_firmware(conn, store, user_id=None, owner_id=None):
+    rows = conn.execute(
+        """SELECT j.id, j.job_id, p.slug FROM job_usage j
+           JOIN projects p ON p.id = j.project_id
+           WHERE j.job_kind LIKE 'firmware:%%' AND j.status IN ('queued', 'running')
+             AND (%s::text IS NULL OR j.user_id = %s OR p.owner_id = %s)
+           FOR UPDATE OF j""", (user_id, user_id, owner_id),
+    ).fetchall()
+    for row in rows:
+        try:
+            ledger = _firmware_ledger(store, row["slug"])
+            usage = ledger.usage(row["job_id"]) if ledger else None
+        except KeyError:
+            usage = None
+        except (sqlite3.Error, OSError):
+            continue
+        if usage is None:
+            root = store._project(row["slug"]) / "firmware-lab"
+            try:
+                with _publish_lock(root, blocking=False) as acquired:
+                    if not acquired:
+                        continue
+                    ledger = _firmware_ledger(store, row["slug"])
+                    try:
+                        usage = ledger.usage(row["job_id"]) if ledger else None
+                    except KeyError:
+                        usage = None
+                    _update_firmware_usage(conn, row, usage)
+            except (sqlite3.Error, OSError):
+                continue
+            continue
+        _update_firmware_usage(conn, row, usage)
+
+
+class _FirmwareAccount:
+    def __init__(self, conn=None, store=None, principal=None, project_id=None, owner_id=None, revision=None, name=None):
+        self.conn = conn
+        self.store = store
+        self.principal = principal
+        self.project_id = project_id
+        self.owner_id = owner_id
+        self.revision = revision
+        self.project_name = name
+        self.pending_record = None
+
+    def admit_bytes(self, ledger, incoming, *, preserve_source=False):
+        if self.conn is None:
+            return
+        _reconcile_firmware(self.conn, self.store, self.principal.user_id, self.owner_id)
+        projects = self.conn.execute("SELECT slug FROM projects WHERE owner_id = %s", (self.owner_id,)).fetchall()
+        unpublished = self.conn.execute(
+            """SELECT p.slug, j.job_id FROM job_usage j JOIN projects p ON p.id = j.project_id
+               WHERE p.owner_id=%s AND j.job_kind LIKE 'firmware:%%'
+                 AND j.status IN ('queued', 'running')""", (self.owner_id,),
+        ).fetchall()
+        pending_by_project = defaultdict(list)
+        for row in unpublished:
+            pending_by_project[row["slug"]].append(row["job_id"])
+        total = 0
+        try:
+            for project in projects:
+                other = ledger if project["slug"] == self.project_name else _firmware_ledger(self.store, project["slug"])
+                for run_id in pending_by_project[project["slug"]]:
+                    try:
+                        if other is None:
+                            raise KeyError("run not found")
+                        other.usage(run_id)
+                    except KeyError:
+                        total += RUN_RESERVE_BYTES
+                if other:
+                    total += other.retained_bytes() + other.pending() * RUN_RESERVE_BYTES
+            missing = total + incoming - FIRMWARE_BUDGET_BYTES
+            if missing > 0 and not preserve_source:
+                missing -= ledger.reclaim(self.revision, missing)
+        except (sqlite3.Error, OSError) as error:
+            raise RuntimeError("firmware storage unavailable") from error
+        if missing > 0:
+            raise RuntimeError("firmware storage budget reached")
+
+    def admit_run(self, ledger, source_run=None):
+        if self.conn is None:
+            return
+        _reconcile_firmware(self.conn, self.store, self.principal.user_id, self.owner_id)
+        pending = self.conn.execute(
+            """SELECT count(*) AS n FROM job_usage WHERE user_id = %s
+               AND job_kind LIKE 'firmware:%%' AND status IN ('queued', 'running')""",
+            (self.principal.user_id,),
+        ).fetchone()["n"]
+        if pending >= 2:
+            raise RuntimeError("too many pending firmware runs")
+        ledger.check_run_capacity()
+        self.admit_bytes(ledger, RUN_RESERVE_BYTES, preserve_source=source_run is not None)
+
+    def prepare_run(self, kind):
+        run_id = uid()
+        if self.conn is None:
+            return run_id
+        self.conn.execute(
+            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+               VALUES (%s, %s, %s, %s, %s, %s, 'queued')""",
+            (uid(), f"firmware:{kind}", run_id, self.project_id, self.principal.user_id, now()),
+        )
+        audit(self.conn, self.principal.user_id, "firmware.run", project_id=self.project_id,
+              target_type="job", target_id=run_id, source=self.principal.source)
+        self.conn.commit()
+        self.pending_record = run_id
+        return run_id
+
+    @contextmanager
+    def publishing(self, ledger):
+        if self.conn is None:
+            yield
+        else:
+            with _publish_lock(ledger.root, blocking=True):
+                yield
+
+    def enqueued(self):
+        self.pending_record = None
+
+
+@contextmanager
+def firmware_admission(store, name, expected, capability):
+    from .scoped_store import ScopedStore
+
+    principal = current()
+    if principal is None and isinstance(store, ScopedStore):
+        require()
+    if principal is None or not isinstance(store, ScopedStore):
+        with store.firmware_write(name, expected, capability) as design:
+            yield design, _FirmwareAccount()
+        return
+    if capability == "share" and (principal.source != "web" or not principal.session_id):
+        raise PermissionError("Firmware exceptions require an interactive session")
+    account = None
+    try:
+        with connect(principal.db, write=True) as conn:
+            row = conn.execute("SELECT owner_id FROM projects WHERE slug = %s", (name,)).fetchone()
+            if not row:
+                raise FileNotFoundError(name)
+            owner_id = row["owner_id"]
+            for user_id in sorted({principal.user_id, owner_id}):
+                conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('firmware:' || %s, 0))", (user_id,))
+            conn.execute("SELECT id FROM users WHERE id = %s FOR KEY SHARE", (principal.user_id,))
+            project_id, _ = project_access(conn, name, principal.user_id, capability, lock=True)
+            if conn.execute("SELECT owner_id FROM projects WHERE id = %s", (project_id,)).fetchone()["owner_id"] != owner_id:
+                raise RuntimeError("project owner changed; retry")
+            account = _FirmwareAccount(conn, store._store, principal, project_id, owner_id, expected, name)
+            with store._store.firmware_write(name, expected, capability) as design:
+                yield design, account
+    except BaseException as error:
+        if account and account.pending_record:
+            try:
+                with connect(principal.db, write=True) as conn:
+                    conn.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (account.project_id,))
+                    conn.execute(
+                        """UPDATE job_usage SET status='failed', finished_at=%s
+                           WHERE job_id=%s AND project_id=%s AND job_kind LIKE 'firmware:%%'
+                             AND status IN ('queued', 'running')""",
+                        (now(), account.pending_record, account.project_id),
+                    )
+            except Exception as cleanup_error:  # noqa: BLE001 - preserve the original failure
+                error.add_note(f"Could not mark firmware usage as failed: {cleanup_error}")
+        raise
+
+
 @contextmanager
 def submit_job(store, name, job):
     principal = current()
@@ -68,8 +273,8 @@ def submit_job(store, name, job):
         yield
         return
     with connect(principal.db, write=True) as conn:
-        conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (principal.user_id,))
-        project_id, _ = project_access(conn, name, principal.user_id, "run")
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended('jobs:' || %s, 0))", (principal.user_id,))
+        project_id, _ = project_access(conn, name, principal.user_id, "run", lock=True)
         _reconcile(conn, getattr(store, "_store", store), principal.user_id)
         pending = conn.execute(
             """SELECT count(*) AS n FROM job_usage WHERE user_id = %s
@@ -106,7 +311,7 @@ def simulation(name: str, kind: str, *, _outcome: dict | None = None):
             job_id = uid()
             start = time.monotonic()
             with connect(principal.db, write=True) as conn:
-                project_id, _ = project_access(conn, name, principal.user_id, "run")
+                project_id, _ = project_access(conn, name, principal.user_id, "run", lock=True)
                 timestamp = now()
                 conn.execute(
                     """UPDATE job_usage SET status = 'failed', finished_at = %s,
@@ -132,6 +337,7 @@ def simulation(name: str, kind: str, *, _outcome: dict | None = None):
                 raise
             finally:
                 with connect(principal.db, write=True) as conn:
+                    conn.execute("SELECT id FROM projects WHERE id = %s FOR UPDATE", (project_id,))
                     conn.execute(
                         """UPDATE job_usage SET status = %s, finished_at = %s, duration_ms = %s
                            WHERE job_kind = %s AND job_id = %s""",
@@ -169,6 +375,9 @@ def install(app, store):
         with connect(principal.db, write=True) as conn:
             _admin(conn, principal)
             _reconcile(conn, store)
+            _reconcile_firmware(conn, store)
+        with connect(principal.db, write=True) as conn:
+            _admin(conn, principal)
             projects = conn.execute("SELECT id, slug FROM projects").fetchall()
             for project in projects:
                 root = store.root / "projects" / project["slug"]

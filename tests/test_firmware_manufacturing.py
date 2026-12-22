@@ -1,5 +1,7 @@
 import json
 import zipfile
+from contextlib import contextmanager
+from html import unescape
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,7 +10,33 @@ from tracecad.firmware.ledger import Ledger
 from tracecad.firmware.qualification import digest, evaluate, record_exception
 from tracecad.firmware.service import Lab, ledger_for
 from tracecad.jobs import Jobs
-from tracecad.pcbway import _firmware_reasons
+from tracecad.pcbway import _checklist, _firmware_reasons
+
+
+def test_checklist_renders_reason_as_literal_text():
+    reason = "# title | `code` [link](https://example.com) <tag>"
+    design = {"components": [{"ref": "U1", "mpn": "LM358", "value": "LM358",
+                              "non_programmable": {"mpn": "LM358", "reason": reason,
+                                                   "source": "https://example.com/data.pdf"}}]}
+    checklist = _checklist(design, "a" * 32, [])
+    assert "&#35; title &#124; &#96;code&#96;" in checklist
+    assert "&#91;link&#93;&#40;https&#58;&#47;&#47;example&#46;com&#41;" in checklist
+    assert "&#60;tag&#62;" in checklist
+
+
+def test_checklist_renders_source_as_literal_text():
+    source = "https://example.com/a_(b)?x=[y]&z=*bold*"
+    design = {"components": [{"ref": "U1", "mpn": "LM358", "value": "LM358",
+                              "non_programmable": {"mpn": "LM358", "reason": "analog",
+                                                   "source": source}}]}
+    checklist = _checklist(design, "a" * 32, [])
+    assert "https&#58;&#47;&#47;example&#46;com&#47;a&#95;&#40;b&#41;" in checklist
+    assert "&#91;y&#93;&#38;z&#61;&#42;bold&#42;" in checklist
+
+
+def test_checklist_states_when_no_non_programmable_declarations():
+    checklist = _checklist({"components": []}, "a" * 32, [])
+    assert "## Non-programmable declarations\n\n- None.\n" in checklist
 
 
 def test_missing_and_stale_firmware_evaluation_block():
@@ -23,6 +51,33 @@ def test_missing_and_stale_firmware_evaluation_block():
 
 def test_non_mcu_does_not_require_firmware_evaluation():
     assert not _firmware_reasons({"components": []}, "a" * 32, None)
+
+
+def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypatch):
+    from test_pcbway import make_design, make_run, write_artifacts
+
+    from tracecad.manufacturing import qualify
+
+    design = make_design()
+    design["components"][0].update(value="LM358", mpn="LM358", footprint="Package_SO:SOIC-8")
+    design["components"][0].pop("mcu")
+    revision = "a" * 32
+    write_artifacts(tmp_path, design)
+    report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": [make_run()]}
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
+    evaluation = evaluate(design, revision, {})
+    trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
+    assert qualify(tmp_path, design, revision, [], trusted)["status"] == "blocked"
+    statement = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
+    design["components"][0]["non_programmable"] = statement
+    report["design_sha256"] = digest(design)
+    evaluation = evaluate(design, revision, {})
+    trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
+    gate = qualify(tmp_path, design, revision, [], trusted)
+    assert gate["status"] == "eligible", gate["blockers"]
+    checklist = (tmp_path / "pcbway-checklist.md").read_text()
+    assert "LM358" in checklist and statement["source"] in unescape(checklist) and "not checked" in checklist
 
 
 def test_standalone_manufacturing_blocks_mcu_without_trusted_evaluation(tmp_path, monkeypatch):
@@ -49,7 +104,8 @@ def test_standalone_manufacturing_blocks_mcu_without_trusted_evaluation(tmp_path
 @pytest.mark.parametrize("decision", ["pass", "exception"])
 def test_current_qualified_firmware_allows_gate(tmp_path, decision):
     design = {"name": "board", "components": [
-        {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+        {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"},
+         "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "source": "https://example.com/mcu"}}
     ]}
     revision = "a" * 32
     ledger = Ledger(tmp_path / "lab")
@@ -106,6 +162,12 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
 
         def evidence_dir(self, name):
             return self.root / "evidence" / name
+
+        @contextmanager
+        def release_read(self, name, rev):
+            if rev != revision:
+                raise RuntimeError("revision conflict")
+            yield design
 
         def list(self):
             return [{"name": "project"}]

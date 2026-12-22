@@ -1,10 +1,13 @@
 """Persistent, locally locked queue for isolated KiCad jobs."""
 
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
+import stat
 import tempfile
 import time
 import uuid
@@ -77,6 +80,20 @@ def _write_job(path: Path, job: dict) -> None:
 
 def _regular_file(path: Path) -> bool:
     return not path.is_symlink() and path.is_file() and path.stat().st_size <= MAX_FILE_BYTES
+
+
+def _hash_handle(handle) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _firmware_binding(design: dict, revision: str, snapshot: dict) -> dict:
+    from .firmware.qualification import digest, evaluate
+
+    return {"revision": revision, "design_sha256": digest(design),
+            "evaluation": evaluate(design, revision, snapshot), "snapshot": {"runs": snapshot["runs"]}}
 
 
 class Jobs:
@@ -171,18 +188,21 @@ class Jobs:
         return job
 
     def _firmware(self, name: str, revision: str) -> dict:
-        from .firmware.qualification import digest, evaluate
         from .firmware.service import Lab, ledger_for
 
         design = self.store.inspect(name, revision)["design"]
         evaluation = Lab(self.store, "local").qualification(name, revision)
         snapshot = ledger_for(self.store, name).snapshot(revision)
-        if evaluate(design, revision, snapshot) != evaluation:
+        binding = _firmware_binding(design, revision, snapshot)
+        if binding["evaluation"] != evaluation:
             raise ValueError("firmware qualification changed during evaluation")
-        return {"revision": revision, "design_sha256": digest(design),
-                "evaluation": evaluation, "snapshot": {"runs": snapshot["runs"]}}
+        return binding
 
     def file(self, name: str, job_id: str, filename: str) -> Path:
+        """Return an artifact path; serving the submission must use open_submission."""
+        if filename == SUBMISSION:
+            with self.open_submission(name, job_id):
+                return self._directory(name, job_id) / "files" / filename
         if not isinstance(filename, str) or filename not in OUTPUT_FILES | set(SOURCE_FILES):
             raise ValueError("invalid filename")
         job = self.get(name, job_id)
@@ -191,18 +211,82 @@ class Jobs:
         path = self._directory(name, job_id) / "files" / filename
         if not _regular_file(path):
             raise FileNotFoundError(filename)
-        if filename == SUBMISSION:
-            gate = job.get("gate", {})
-            if (job["kind"] != "manufacturing" or job["status"] != "ready"
-                    or gate.get("job_id") != job_id or gate.get("status") != "eligible"
-                    or gate.get("revision") != job["revision"] or not _complete_steps(gate, job["revision"])
-                    or gate.get("blockers") != [] or gate.get("submission_files") != [filename]
-                    or gate.get("submission_sha256") != _digest(path)):
+        return path
+
+    def open_submission(self, name: str, job_id: str):
+        """Open an authorized submission; published job files are never written in place."""
+        from .firmware.service import ledger_for
+        from .pcbway import _firmware_reasons
+
+        filename = SUBMISSION
+        directory = self._directory(name, job_id)
+        try:
+            job = json.loads((directory / "job.json").read_text())
+        except (OSError, ValueError):
+            raise FileNotFoundError(filename) from None
+        if not isinstance(job, dict) or not isinstance(job.get("gate"), dict):
+            raise FileNotFoundError(filename)
+        gate = job["gate"]
+        revision = job.get("revision")
+        if (not isinstance(revision, str) or not JOB_ID.fullmatch(revision)
+                or job.get("id") != job_id or filename not in job.get("files", [])
+                or job.get("kind") != "manufacturing" or job.get("status") != "ready"
+                or gate.get("job_id") != job_id or gate.get("status") != "eligible"
+                or gate.get("revision") != revision or not _complete_steps(gate, revision)
+                or gate.get("blockers") != [] or gate.get("submission_files") != [filename]):
+            raise FileNotFoundError(filename)
+        path = directory / "files" / filename
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise FileNotFoundError(filename) from None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
+                raise OSError("invalid archive")
+            handle = os.fdopen(fd, "rb")
+        except OSError:
+            os.close(fd)
+            raise FileNotFoundError(filename) from None
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            if gate.get("submission_sha256") != _hash_handle(handle):
                 raise FileNotFoundError(filename)
-            design = self.store.inspect(name, job["revision"]).get("design", {})
+            design = self.store.inspect(name, revision).get("design", {})
             if design.get("simulation_spec") is not None:
                 self._verify_general_gate(name, job_id, job, design, gate, filename)
-        return path
+            ledger = ledger_for(self.store, name)
+            with (_lock(directory.parent / ".queue.lock"),
+                  self.store.release_read(name, revision) as design,
+                  ledger.frozen(revision) as snapshot):
+                newer = any(other.get("kind") == "manufacturing" and other.get("revision") == revision
+                            and other["id"] != job_id and other["created_at"] >= job["created_at"]
+                            for other in self._jobs(directory.parent))
+                current = _firmware_binding(design, revision, snapshot)
+                if (newer or gate.get("firmware_binding") != current
+                        or gate.get("firmware") != current["evaluation"]
+                        or _firmware_reasons(design, revision, current)):
+                    raise FileNotFoundError(filename)
+            handle.seek(0)
+            return handle
+        except (OSError, sqlite3.DatabaseError, json.JSONDecodeError):
+            handle.close()
+            raise FileNotFoundError(filename) from None
+        except RuntimeError as error:
+            handle.close()
+            if str(error) == "revision conflict":
+                raise FileNotFoundError(filename) from None
+            raise
+        except ValueError as error:
+            handle.close()
+            if str(error) in {"revision source is missing", "revision source has changed"}:
+                raise FileNotFoundError(filename) from None
+            raise
+        except BaseException:
+            handle.close()
+            raise
 
     def _verify_general_gate(self, name: str, job_id: str, job: dict, design: dict, gate: dict,
                              filename: str) -> None:

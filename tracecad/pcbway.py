@@ -6,6 +6,7 @@ import io
 import json
 import math
 import re
+import string
 import zipfile
 from pathlib import Path
 
@@ -642,7 +643,14 @@ def _csv_bytes(fieldnames: list[str], rows: list[dict]) -> bytes:
 
 
 def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
+    from .firmware.inventory import non_programmable
+
     eligible = not reasons
+    declarations = [
+        f'- {part["ref"]}: design states {part["mpn"]} is non-programmable: '
+        f'{_markdown_text(part["reason"])}. Source: {_markdown_text(part["source"])} (not checked by Trace).'
+        for part in non_programmable(design)
+    ]
     lines = [
         "# PCBWay readiness checklist",
         "",
@@ -658,6 +666,10 @@ def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
         "## Blockers",
         "",
         *([f"- {reason}" for reason in reasons] or ["- None."]),
+        "",
+        "## Non-programmable declarations",
+        "",
+        *(declarations or ["- None."]),
         "",
         "## Coordinates",
         "",
@@ -677,6 +689,10 @@ def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
         "",
     ]
     return "\n".join(lines)
+
+
+def _markdown_text(text: str) -> str:
+    return "".join(f"&#{ord(char)};" if char in string.punctuation else char for char in text)
 
 
 def _write_submission(directory: Path, design: dict) -> None:
