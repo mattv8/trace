@@ -1,6 +1,6 @@
 import type { LabCheck } from './lab'
 
-// Field names follow contracts.md section 9 (the endpoint passes the Python records through).
+// Field names follow what _record_view and firmware_view return in tracecad/lab_evidence.py (the endpoint passes the Python records through).
 
 export type EvidenceMethod = 'calculation' | 'mock' | 'emulated-peripheral' | 'emulated-system'
 export type InterventionKind = 'environment' | 'guest-state' | 'guest-image'
@@ -38,6 +38,8 @@ export type EvidenceScenario = {
   reproducibility: EvidenceReproducibility
   pin_trace_sha256: string | null
   pin_trace_available: boolean
+  // One digest per run of the stored observation file; null outside emulated-system records.
+  observations_sha256?: string[] | null
 }
 
 // GateResult.label is intentionally not sent; the view builds its words from these fields.
@@ -48,6 +50,8 @@ export type FirmwareGateView = {
   blockers: string[]
   steered: boolean
   reproducibility: EvidenceReproducibility | null
+  // The smallest run count among the record's scenarios the gate requires, when the gate passed; null otherwise.
+  runs: number | null
 }
 
 export type FaultClosure = {
@@ -59,8 +63,10 @@ export type FaultClosure = {
   window_ns: number
 }
 
-export type EvidenceSubjectKind = 'fixture' | 'production-image' | 'test-key-image' | 'mini-profile-image'
-export type EvidenceTarget = 'tinypico' | 'esp32-mini-1-profile'
+export type EvidenceSubjectKind = 'fixture' | 'production-image' | 'profile-image' | 'test-key-image'
+// The build profile's name as the build's record states it. Not a closed list: a new board is a new name.
+export type EvidenceTarget = string
+export const TARGET_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/
 
 export type FirmwareEvidenceRecordView = {
   sha256: string
@@ -135,32 +141,20 @@ export const GATE_NAMES: Record<FirmwareGateId, string> = {
   'firmware-ota': 'Manual OTA',
 }
 
-// The gate-to-scenario table, copied from tracecad/evidence.py (GATES) so the view can count the runs behind a gate.
-// The endpoint does not send a gate's scenario ids; keep this in step with evidence.py.
-const GATE_SCENARIOS: Record<FirmwareGateId, string[]> = {
-  'firmware-pulses': ['A1', 'A2', 'A3', 'A4', 'A5'],
-  'firmware-faults': ['A6', 'A7', 'A8', 'A9'],
-  'firmware-network': ['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7'],
-  'firmware-ota': ['B8'],
-}
-
 export const METHOD_COPY: Record<EvidenceMethod, { heading: string; sentence: string }> = {
   calculation: { heading: 'Calculation', sentence: 'Encoded RMT ticks captured on the host. No chip was emulated.' },
   mock: { heading: 'Mock', sentence: 'RMT calls replaced by a timer model at link time. The real driver did not run.' },
   'emulated-peripheral': { heading: 'Emulated peripheral', sentence: 'Fixture firmware with the real IDF driver on Trace\'s patched emulator, no network.' },
-  'emulated-system': { heading: 'Emulated system', sentence: 'Production image on Trace\'s patched emulator with a simulated network.' },
+  'emulated-system': { heading: 'Emulated system', sentence: 'Firmware image on Trace\'s patched emulator with a simulated network.' },
 }
+
+export const PROFILE_IMAGE_SENTENCE = 'Built from the production firmware\'s source with a derived build profile, not the production one. Results apply to this profile\'s settings only.'
 
 export const SUBJECT_KIND_WORDS: Record<EvidenceSubjectKind, string> = {
   fixture: 'Fixture image',
   'production-image': 'Production image',
+  'profile-image': 'Derived-profile image',
   'test-key-image': 'Test-key image',
-  'mini-profile-image': 'MINI-1 profile image',
-}
-
-export const TARGET_WORDS: Record<EvidenceTarget, string> = {
-  tinypico: 'TinyPICO',
-  'esp32-mini-1-profile': 'ESP32-MINI-1 profile',
 }
 
 export const INTERVENTION_KIND_WORDS: Record<InterventionKind, string> = {
@@ -200,8 +194,8 @@ function runsWord(runs: number): string {
   return runs === 1 ? '1 run' : `${runs} runs`
 }
 
-export function recordHeading(record: FirmwareEvidenceRecordView): string {
-  return `${METHOD_COPY[record.method].heading}: ${SUBJECT_KIND_WORDS[record.subject.kind]} for ${TARGET_WORDS[record.subject.target]}`
+export function recordHeadingLead(record: FirmwareEvidenceRecordView): string {
+  return `${METHOD_COPY[record.method].heading}: ${SUBJECT_KIND_WORDS[record.subject.kind]}, build profile `
 }
 
 // A gate is met only when it passed with no blockers and the method is not a mock.
@@ -244,16 +238,9 @@ export function physicalBadge(item: PhysicalDesignItem): Badge {
   return { status: 'warning', word: 'Resolved without a measurement' }
 }
 
-// The smallest run count among the record's scenarios that back the gate; null for a gate this client does not know.
-export function gateRuns(record: FirmwareEvidenceRecordView, gate: string): number | null {
-  if (!Object.hasOwn(GATE_SCENARIOS, gate)) return null
-  const ids = GATE_SCENARIOS[gate as FirmwareGateId]
-  const runs = record.scenarios.filter((scenario) => ids.includes(scenario.id)).map((scenario) => scenario.runs)
-  return runs.length ? Math.min(...runs) : null
-}
-
-// Repeatability describes what passed. It is never shown beside a gate that did not pass.
-export function gateReproducibilityLine(gate: FirmwareGateView, method: EvidenceMethod, runs: number | null): string | null {
+// Repeatability describes what passed. It is never shown beside a gate that did not pass, which names no run count.
+export function gateReproducibilityLine(gate: FirmwareGateView, method: EvidenceMethod): string | null {
+  const runs = gate.runs
   if (!gateMet(gate, method) || !gate.reproducibility || runs === null) return null
   if (gate.reproducibility === 'outcome') return `Same outcome over ${runsWord(runs)}.`
   return `Same pin-trace shape and peripheral-timed widths over ${runsWord(runs)}. ${REPEAT_CAVEAT}, and ${runs === 1 ? 'one run does' : `${runs} runs do`} not cover every timing.`
@@ -269,7 +256,7 @@ export function interventionConsequence(kind: InterventionKind): string {
   return INTERVENTION_CONSEQUENCES[kind]
 }
 
-// The guest-state sentence, built from parts so a missing value is said plainly (S10).
+// The guest-state sentence, built from parts so a missing value is said plainly.
 export function guestStateSentence(intervention: EvidenceIntervention): string {
   const count = intervention.count === null ? 'Write count not recorded'
     : intervention.count === 1 ? 'Written once'

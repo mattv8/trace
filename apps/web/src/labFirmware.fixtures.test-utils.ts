@@ -1,4 +1,4 @@
-// Shared test data shaped like the server's contract (contracts.md section 9). Only tests import this module.
+// Shared test data with the field names that _record_view and firmware_view return in tracecad/lab_evidence.py. Only tests import this module.
 import type { EvidenceScenario, FirmwareEvidenceRecordView, FirmwareEvidenceView, FirmwareGateView, PhysicalDesignItem, PinTraceView } from './labFirmware'
 
 export const DIGEST_TRACE = 'b'.repeat(64)
@@ -22,6 +22,7 @@ export function scenario(overrides: Partial<EvidenceScenario> = {}): EvidenceSce
     reproducibility: 'shape',
     pin_trace_sha256: DIGEST_TRACE,
     pin_trace_available: true,
+    observations_sha256: null,
     ...overrides,
   }
 }
@@ -34,6 +35,7 @@ export function gate(overrides: Partial<FirmwareGateView> = {}): FirmwareGateVie
     blockers: [],
     steered: false,
     reproducibility: 'shape',
+    runs: 3,
     ...overrides,
   }
 }

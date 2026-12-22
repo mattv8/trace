@@ -1,6 +1,6 @@
 // Runtime checks at the API boundary. The types in labFirmware.ts describe what this client understands;
 // anything else is refused here, so no render path sees an unexpected value.
-import { INTERVENTION_KIND_WORDS, METHOD_COPY, SUBJECT_KIND_WORDS, TARGET_WORDS, GATE_NAMES, type EvidenceMethod, type FirmwareEvidenceRecordView, type FirmwareEvidenceView, type PinTraceView } from './labFirmware'
+import { INTERVENTION_KIND_WORDS, METHOD_COPY, SUBJECT_KIND_WORDS, TARGET_NAME, GATE_NAMES, type EvidenceMethod, type FirmwareEvidenceRecordView, type FirmwareEvidenceView, type PinTraceView } from './labFirmware'
 
 type Json = Record<string, unknown>
 
@@ -20,10 +20,14 @@ const isString = (value: unknown): value is string => typeof value === 'string'
 const isNumber = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 const isBoolean = (value: unknown): value is boolean => typeof value === 'boolean'
 const isOneOf = (values: readonly string[], value: unknown): boolean => isString(value) && values.includes(value)
+const isRunCount = (value: unknown, least: number): boolean => Number.isSafeInteger(value) && (value as number) >= least
 const isNullable = <T>(value: unknown, guard: (item: unknown) => item is T): value is T | null => value === null || guard(value)
 const isListOf = (value: unknown, guard: (item: unknown) => boolean): boolean => Array.isArray(value) && value.every(guard)
 const isStringList = (value: unknown): value is string[] => isListOf(value, isString)
-const isStringMap = (value: unknown): value is Record<string, string> => isObject(value) && Object.values(value).every(isString)
+// The length is checked before any item, so a huge list is refused without being scanned.
+const isListUpTo = (value: unknown, max: number, guard: (item: unknown) => boolean): boolean => Array.isArray(value) && value.length <= max && value.every(guard)
+const isStringListUpTo = (value: unknown, max: number): boolean => isListUpTo(value, max, isString)
+const isStringMapUpTo = (value: unknown, max: number): boolean => isObject(value) && Object.keys(value).length <= max && Object.values(value).every(isString)
 
 function isPhysicalItem(value: unknown): boolean {
   return isObject(value) && isString(value.id) && isString(value.summary) && isString(value.status) && isString(value.category)
@@ -53,17 +57,31 @@ function isCheck(value: unknown): boolean {
   return isObject(value) && isString(value.name) && isOneOf(CHECK_STATUSES, value.status) && isString(value.detail)
 }
 
-function isScenario(value: unknown): boolean {
+// The 1 to 16 bound is the server's (check_record_bounds in tracecad/lab_evidence.py); change both together.
+function isObservationDigests(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length >= 1 && value.length <= 16
+    && value.every((item) => isString(item) && DIGEST.test(item))
+}
+
+// Shape only: the server checks that the list holds one digest per run (evidence.py). Do not add a second check here.
+function isObservationsField(value: unknown, method: string): boolean {
+  if (method === 'emulated-system') return isObservationDigests(value)
+  return value === undefined || value === null
+}
+
+function isScenario(value: unknown, method: string): boolean {
   return isObject(value) && isString(value.id) && isString(value.title) && isBoolean(value.passed)
-    && isListOf(value.checks, isCheck) && isNumber(value.runs)
+    && isListOf(value.checks, isCheck) && isRunCount(value.runs, 0)
     && isOneOf(REPRODUCIBILITY, value.reproducibility)
     && isNullable(value.pin_trace_sha256, isString) && isBoolean(value.pin_trace_available)
+    && isObservationsField(value.observations_sha256, method)
 }
 
 function isGate(value: unknown): boolean {
   return isObject(value) && isOneOf(Object.keys(GATE_NAMES), value.gate) && isString(value.claim)
     && isBoolean(value.passed) && isStringList(value.blockers) && isBoolean(value.steered)
     && isNullable(value.reproducibility, (item): item is string => isOneOf(REPRODUCIBILITY, item))
+    && isNullable(value.runs, (item): item is number => isRunCount(item, 1))
 }
 
 function isIntervention(value: unknown): boolean {
@@ -77,10 +95,16 @@ function isFault(value: unknown): boolean {
     && isNumber(value.gpio) && isNullable(value.closure_ns, isNumber) && isNumber(value.window_ns)
 }
 
+// The server's reader holds the same limits in tracecad/lab_evidence.py; change both together.
+const NOT_EVIDENCE_FOR_LIMIT = 64
+const TOOLCHAIN_LIMIT = 16
+const CONTROLLER_SOURCES_LIMIT = 16
+
 function isSubject(value: unknown): boolean {
-  return isObject(value) && isOneOf(Object.keys(SUBJECT_KIND_WORDS), value.kind) && isOneOf(Object.keys(TARGET_WORDS), value.target)
+  return isObject(value) && isOneOf(Object.keys(SUBJECT_KIND_WORDS), value.kind) && isString(value.target) && TARGET_NAME.test(value.target)
     && isString(value.firmware_sha256) && isString(value.source_commit) && isBoolean(value.source_commit_verified)
-    && isNullable(value.controller_sources_sha256, isStringMap) && isStringMap(value.toolchain)
+    && (value.controller_sources_sha256 === null || isStringMapUpTo(value.controller_sources_sha256, CONTROLLER_SOURCES_LIMIT))
+    && isStringMapUpTo(value.toolchain, TOOLCHAIN_LIMIT)
 }
 
 function isEmulator(value: unknown): boolean {
@@ -91,8 +115,8 @@ function isEmulator(value: unknown): boolean {
 export function understoodRecord(value: unknown): value is FirmwareEvidenceRecordView {
   return isObject(value) && isString(value.sha256) && isOneOf(Object.keys(METHOD_COPY), value.method)
     && isSubject(value.subject) && isEmulator(value.emulator)
-    && isListOf(value.models, isModel) && isListOf(value.scenarios, isScenario)
-    && isListOf(value.interventions, isIntervention) && isStringList(value.not_evidence_for)
+    && isListOf(value.models, isModel) && isListOf(value.scenarios, (item) => isScenario(item, String(value.method)))
+    && isListOf(value.interventions, isIntervention) && isStringListUpTo(value.not_evidence_for, NOT_EVIDENCE_FOR_LIMIT)
     && isString(value.created_at) && isListOf(value.gates, isGate) && isListOf(value.faults, isFault)
 }
 
@@ -142,12 +166,19 @@ function isAudit(value: unknown): boolean {
   return isObject(value) && isNumber(value.register_writes)
 }
 
+// The server's reader holds the same bounds in tracecad/pintrace.py; change both together.
+const MAX_EVENTS = 10000
+const MAX_RESETS = 1024
+const MAX_LIMITATIONS = 64
+// The server limits pins to the forty pads (Gpio 0 to 39 in tracecad/pintrace.py) with no named constant, so no drift test reads this value.
+const MAX_PINS = 40
+
 export function parsePinTrace(value: unknown): PinTraceView {
   if (!isObject(value) || !isString(value.sha256) || value.schema !== 'trace.pin-trace/1' || value.time_base !== 'virtual_ns'
-    || !isNumber(value.duration_ns) || !isListOf(value.pins, isNumber) || !isObject(value.initial)
-    || !Object.values(value.initial).every(isStatePair) || !isListOf(value.events, isPinEvent)
-    || !isListOf(value.resets, isReset) || !isObject(value.audits) || !Object.values(value.audits).every(isAudit)
-    || !isStringList(value.limitations)) {
+    || !isNumber(value.duration_ns) || !isListUpTo(value.pins, MAX_PINS, isNumber) || !isObject(value.initial)
+    || !Object.values(value.initial).every(isStatePair) || !isListUpTo(value.events, MAX_EVENTS, isPinEvent)
+    || !isListUpTo(value.resets, MAX_RESETS, isReset) || !isObject(value.audits) || !Object.values(value.audits).every(isAudit)
+    || !isStringListUpTo(value.limitations, MAX_LIMITATIONS)) {
     throw new UnexpectedResponse(UNEXPECTED_TRACE)
   }
   return value as unknown as PinTraceView

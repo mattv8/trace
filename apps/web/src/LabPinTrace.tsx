@@ -70,7 +70,7 @@ function LoadedTrace({ trace, width }: { trace: PinTraceView; width: number }) {
     <p id="lab-pin-audits">{trace.pins.map((gpio) => <span key={gpio} className="lab-pin-audit" data-pin={gpio}>{auditSentence(gpio, trace)}</span>)}</p>
     {trace.resets.length > 0 && <div id="lab-pin-resets">
       <h4 className="lab-evidence-subtitle">Resets</h4>
-      <div className="lab-evidence-table"><table className="data-table">
+      <div className="lab-evidence-table"><table id="lab-pin-resets-table" className="data-table">
         <thead><tr><th>Time (ms)</th><th>Scope</th><th>Cause</th><th>Injected by</th></tr></thead>
         <tbody>{trace.resets.map((reset) => <tr key={resetKey(reset)} data-reset-time={reset.t_ns}>
           <td className="num">{milliseconds(reset.t_ns)}</td><td>{resetScopeWord(reset.scope)}</td><td>{reset.cause}</td><td>{INJECTED_BY_WORDS[reset.injected_by]}</td>
@@ -79,7 +79,7 @@ function LoadedTrace({ trace, width }: { trace: PinTraceView; width: number }) {
     </div>}
     <div id="lab-pin-intervals">
       <h4 className="lab-evidence-subtitle">Intervals</h4>
-      <div className="lab-evidence-table"><table className="data-table">
+      <div className="lab-evidence-table"><table id="lab-pin-intervals-table" className="data-table">
         <caption className="muted">Every state of each pin, from power-on to the end of the run.</caption>
         <thead><tr><th>Pin</th><th>From (ms)</th><th>To (ms)</th><th>Duration (ms)</th><th>Drive</th><th>Pull</th><th>Source</th><th>Timed by</th></tr></thead>
         <tbody>{intervals.map((interval) => <IntervalRow key={`${interval.gpio}:${interval.startNs}`} interval={interval} />)}</tbody>

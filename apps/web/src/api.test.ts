@@ -9,7 +9,7 @@ test('reads firmware evidence for the revision and keeps a null answer as null',
   await expect(createApi('secret').labFirmware('garage/controller', 'rev 1')).resolves.toBeNull()
   expect(fetcher).toHaveBeenCalledWith('/api/projects/garage%2Fcontroller/lab/firmware?revision=rev%201', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
 })
-test('rejects a firmware evidence response that is not the expected shape (V7)', async () => {
+test('rejects a firmware evidence response that is not the expected shape', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"revision":"r1"}', { status: 200 })))
   await expect(createApi('').labFirmware('board', 'r1')).rejects.toThrow('Unexpected firmware evidence response.')
 })

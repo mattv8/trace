@@ -1,9 +1,16 @@
 import { describe, expect, it } from 'vitest'
-import { gateBadge, gateReproducibilityLine, gateRuns, mockPassReason, physicalBadge, scenarioBadge } from './labFirmware'
+import { gateBadge, gateReproducibilityLine, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge } from './labFirmware'
 import { gate, record, scenario } from './labFirmware.fixtures.test-utils'
 
+describe('record heading', () => {
+  it('gives the words before the target, which the page sets as a name after them', () => {
+    expect(recordHeadingLead(record({ method: 'emulated-system', subject: { ...record().subject, kind: 'profile-image', target: 'mini' } })))
+      .toBe('Emulated system: Derived-profile image, build profile ')
+  })
+})
+
 describe('gate badges', () => {
-  it('meets in emulation only when the gate passed with no blockers (V8)', () => {
+  it('meets in emulation only when the gate passed with no blockers', () => {
     expect(gateBadge(gate({ passed: true, blockers: [] }), 'emulated-peripheral')).toEqual({ status: 'info', word: 'Met in emulation' })
     expect(gateBadge(gate({ passed: true, blockers: ['Scenario A3 did not pass.'] }), 'emulated-peripheral')).toEqual({ status: 'warning', word: 'Blocked' })
   })
@@ -25,19 +32,19 @@ describe('gate badges', () => {
 })
 
 describe('physical design items', () => {
-  it('uses the success tone only for resolved measurements (V6)', () => {
+  it('uses the success tone only for resolved measurements', () => {
     expect(physicalBadge({ id: 'supply', summary: '', status: 'resolved', category: 'measurement' })).toEqual({ status: 'pass', word: 'Measured' })
     expect(physicalBadge({ id: 'contacts', summary: '', status: 'resolved', category: 'inspection' })).toEqual({ status: 'warning', word: 'Resolved without a measurement' })
     expect(physicalBadge({ id: 'startup', summary: '', status: 'open', category: 'measurement' })).toEqual({ status: 'neutral', word: 'Open' })
   })
 
-  it('does not treat an unknown status as resolved or measured (V6)', () => {
+  it('does not treat an unknown status as resolved or measured', () => {
     expect(physicalBadge({ id: 'supply', summary: '', status: 'closed' as never, category: 'measurement' })).toEqual({ status: 'neutral', word: 'Unknown status' })
   })
 })
 
 describe('scenario badges', () => {
-  it('does not read a scenario with no checks as a pass (V4)', () => {
+  it('does not read a scenario with no checks as a pass in its badge', () => {
     expect(scenarioBadge(scenario({ passed: true, checks: [] }))).toEqual({ status: 'warning', word: 'Not verified' })
   })
 
@@ -47,30 +54,33 @@ describe('scenario badges', () => {
   })
 })
 
-describe('repeatability line (V3)', () => {
-  it('is shown for a gate that passed with no blockers', () => {
-    const passed = gate({ passed: true, blockers: [], reproducibility: 'shape' })
-    expect(gateReproducibilityLine(passed, 'emulated-peripheral', 3)).toBe(
+describe('repeatability line', () => {
+  it('is shown for a gate that passed with no blockers, from the run count the server names', () => {
+    const passed = gate({ passed: true, blockers: [], reproducibility: 'shape', runs: 3 })
+    expect(gateReproducibilityLine(passed, 'emulated-peripheral')).toBe(
       'Same pin-trace shape and peripheral-timed widths over 3 runs. CPU-timed edges can differ between runs, and 3 runs do not cover every timing.')
   })
 
-  it('is not shown beside a blocked gate, even one whose requirement is outcome', () => {
-    const blocked = gate({ passed: false, blockers: ['Scenario B3 did not pass.'], reproducibility: 'outcome' })
-    expect(gateReproducibilityLine(blocked, 'emulated-peripheral', 3)).toBeNull()
+  it('says same outcome for a gate whose requirement is outcome', () => {
+    expect(gateReproducibilityLine(gate({ passed: true, reproducibility: 'outcome', runs: 3 }), 'emulated-peripheral'))
+      .toBe('Same outcome over 3 runs.')
+  })
+
+  it('is shown for a passed fault gate, which records observations and names its runs', () => {
+    const faults = gate({ gate: 'firmware-faults', passed: true, reproducibility: 'shape', runs: 3 })
+    expect(gateReproducibilityLine(faults, 'emulated-peripheral')).toContain('over 3 runs')
+  })
+
+  it('is not shown beside a blocked gate, which names no run count', () => {
+    const blocked = gate({ passed: false, blockers: ['Scenario B3 did not pass.'], reproducibility: 'outcome', runs: null })
+    expect(gateReproducibilityLine(blocked, 'emulated-peripheral')).toBeNull()
+  })
+
+  it('is not shown beside a passed gate with blockers, even when the server names a count', () => {
+    expect(gateReproducibilityLine(gate({ passed: true, blockers: ['A scenario has no checks.'], reproducibility: 'shape', runs: 3 }), 'emulated-peripheral')).toBeNull()
   })
 
   it('is not shown for a mock that the server marked passed', () => {
-    expect(gateReproducibilityLine(gate({ passed: true, reproducibility: 'outcome' }), 'mock', 3)).toBeNull()
-  })
-
-  it('is not shown for a gate id this client does not know', () => {
-    expect(gateRuns(record(), 'firmware-future')).toBeNull()
-    const unknown = gate({ gate: 'firmware-future' as never, passed: true })
-    expect(gateReproducibilityLine(unknown, 'emulated-peripheral', gateRuns(record(), 'firmware-future'))).toBeNull()
-  })
-
-  it('counts the runs of the scenarios that back the gate, not of other scenarios', () => {
-    const mixed = record({ scenarios: [scenario({ id: 'A2', runs: 3 }), scenario({ id: 'B1', runs: 1 })] })
-    expect(gateRuns(mixed, 'firmware-pulses')).toBe(3)
+    expect(gateReproducibilityLine(gate({ passed: true, reproducibility: 'outcome', runs: 3 }), 'mock')).toBeNull()
   })
 })
