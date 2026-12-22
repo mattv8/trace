@@ -103,6 +103,53 @@ that a model predicts physical temperature behavior.
   bound, unavailable effect or invalid measurement cannot pass. Explicit
   `effect` names the applicable analysis, not unmodeled physics such as EMI.
 
+### Packaged devices and hardware checks
+
+Use `model_search` with the exact MPN, then inspect `pin_map`, `currents`,
+`faults`, `characterization` and `limitations`. The following behavioral
+models require the listed device's MPN, footprint and package pad mapping.
+They support `op` and `tran` only. Their digests cover the model version,
+default parameters, pinout, limitations and source records. The compiled
+digest also covers the emitted circuit, including overrides.
+
+| Model | Current observables (A) | Scope |
+|---|---|---|
+| `aqy212sx` | `led`, `contact` | LED and isolated contacts with hysteresis and delay; `led_open`, `contact_open`, `contact_short` |
+| `ss110`, `smaj33a` | `junction` | Forward junction and approximate reverse behavior |
+| `fuse0466` | `fuse` | Cold resistance, forced open/short; no melting model |
+| `lmr36510a` | `input` | Averaged converter with external inductor and divider; set `feedback_ratio` to VOUT/VFB |
+| `tps2116` | `primary`, `secondary` | Supply selection and idealized reverse blocking |
+| `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
+| `tlv803ea29` | `sink` | Reset threshold, hysteresis and delayed release |
+
+For example, `{"id":"button","kind":"device_current","ref":"K1","observable":"contact"}`
+measures current entering terminal `a`. A contact circuit needs its own
+return and reference path. Relay isolation does not establish dielectric
+withstand. The buck model cannot establish ripple, loop stability or EMI.
+
+Rated passives such as `4.7uF 100V` and `220Ω 1%` use their nominal value.
+Ratings do not create limits or automatic corners. For example, a corner
+can specify `{"id":"warm","temperature_c":50,"source_resistance_ohm":{"supply":1},
+"variations":{"C1":{"derating":0.6,"esr_ohm":0.02},"R1":{"tolerance_pct":1,"tempco_ppm":100}}}`.
+The value scales by `(1 + tolerance_pct/100) × derating × (1 + tempco_ppm × (temperature_c - 25)/1e6)`.
+`esr_ohm` adds series resistance to capacitors or inductors. Specifying
+`saturation_a` blocks compilation because the linear inductor cannot
+predict saturation. The packaged models and these physical variations
+are excluded from manufacturing qualification even with a matching approval.
+
+`peak_abs` measures magnitude. Transient checks include `i2t` (A²s),
+`duration_below`, `longest_above`, `longest_below` and `pulse_count`
+(transitions from at or below to strictly above the threshold).
+`below_while_enabled` totals time below `threshold` while a `reference`
+trace exceeds `reference_threshold`. `delay` accepts `direction` and
+`reference_direction` (`rising` by default or `falling`) and a separate
+reference threshold. `settling_time` uses an absolute band around the
+last sample of the selected window; it cannot establish future stability.
+
+See the [opener fixture](../examples/garage-controller/simulation/README.md)
+for complete examples and [hardware correlation](hardware-correlation.md)
+for local comparison against independently collected captures.
+
 ### Digital and firmware boundaries
 
 Use `analysis: "digital"` with `digital.gates`, timed `digital.events`,
