@@ -42,6 +42,16 @@ test('shows loading and failed details while retaining fallback steps', () => {
   expect(failed).toContain('id="onboarding-step-starter"')
 })
 
+test('distinguishes hosted sign-in from legacy local HTTP', () => {
+  const hosted = render({ info: { ...props.info!, mode: 'hosted', http_mcp_enabled: true }, transportOverride: 'http' })
+  expect(hosted).toContain('OAuth')
+  expect(hosted).toContain('Account')
+  expect(hosted).toContain('personal token')
+  const local = render({ info: { ...props.info!, http_mcp_enabled: true }, transportOverride: 'http' })
+  expect(local).toContain('TRACE_TOKEN_FILE')
+  expect(local).not.toContain('OAuth')
+})
+
 test('keeps refresh focusable and announces only the static listening message', () => {
   const html = render({ checkingProjects: true })
   expect(html).toMatch(/<span role="status">Waiting for your first project/)

@@ -16,6 +16,7 @@ type LabProps = {
   api: ReturnType<typeof createApi>
   onError: (error: unknown) => void
   requestedRevision?: string
+  canWrite?: boolean
 }
 
 function numberFields(info: LabInfo) {
@@ -53,7 +54,7 @@ function modelCounts(models: LabInfo['models']) {
   }))
 }
 
-export function Lab({ project, api, onError, requestedRevision }: LabProps) {
+export function Lab({ project, api, onError, requestedRevision, canWrite = true }: LabProps) {
   const revision = requestedRevision || project.revision
   const identity = `${project.name}\0${revision}`
   const current = useRef(identity)
@@ -129,7 +130,7 @@ export function Lab({ project, api, onError, requestedRevision }: LabProps) {
 
   async function run(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!info || running || revision !== project.revision || !validSettings(info, settings, nets)) return
+    if (!canWrite || !info || running || revision !== project.revision || !validSettings(info, settings, nets)) return
     const sent = { ...settings }
     numberFields(info).forEach(({ key }) => { sent[key] = Number(sent[key]) })
     const requestIdentity = identity
@@ -172,7 +173,7 @@ export function Lab({ project, api, onError, requestedRevision }: LabProps) {
   const diagnostics = (running ? info?.diagnostics : (report?.diagnostics ?? info?.diagnostics ?? [])) ?? []
   const shownDiagnostics = diagnostics.filter(item => !(noBenches && item.code === 'NO_BENCH'))
   const shownLimitations = !report ? [] : general && report.status === 'unavailable' ? report.limitations.filter(item => !shownDiagnostics.some(diagnostic => diagnostic.message === item)) : report.limitations
-  const runDescribedBy = [noBenches && 'lab-no-benches', staleRevision && 'lab-run-reason'].filter(Boolean).join(' ') || undefined
+  const runDescribedBy = [noBenches && 'lab-no-benches', staleRevision && 'lab-run-reason', !canWrite && 'lab-viewer-reason'].filter(Boolean).join(' ') || undefined
 
   return <section id="lab-panel" className="page">
     <div className="page-header">
@@ -184,7 +185,7 @@ export function Lab({ project, api, onError, requestedRevision }: LabProps) {
     {inspectError ? <div role="alert" className="banner lab-error" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
       {info.profile === 'unsupported' && <p>This revision has no supported lab profile.</p>}
       <div id="lab-layout" className="lab-layout">
-        {info.profile !== 'unsupported' && <form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}</fieldset><button className="btn lab-run" data-variant="primary" type="submit" disabled={running || staleRevision || !validSettings(info, settings, nets)} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.profile === 'garage' ? 'Run scenario' : 'Run analysis'}</button>{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}</form>}
+        {info.profile !== 'unsupported' && <form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}</fieldset><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || running || staleRevision || !validSettings(info, settings, nets)} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.profile === 'garage' ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}</form>}
         <div id="lab-results" ref={resultsRef} aria-busy={running}>
           {runError && <div role="alert" className="banner lab-error" data-tone="error">{runError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRunError('')}>Dismiss</button></div>}
           <LabDiagnostics diagnostics={shownDiagnostics} />
