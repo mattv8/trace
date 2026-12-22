@@ -73,6 +73,27 @@ ESP-IDF's main-flash timing compensation assumes for IOMUX pins. A guest that
 reads the main flash at 80 MHz without that compensation would mis-sample on the
 real chip. In this model it receives data shifted by one byte.
 
+## Patch 0004: virtual-time bound (`trace-end-ns`)
+
+This patch adds the `trace-end-ns=N` property to the classic `esp32` machine.
+`N` is a decimal integer from 1 to 60000000000 with no sign, space, suffix or
+leading zero. Any other value is a start-up error with exit status 1.
+
+When the virtual clock (`QEMU_CLOCK_VIRTUAL`) reaches `N` nanoseconds since
+power-on, the machine writes `trace-end-ns reached N` and a newline to standard
+error, then requests an orderly shutdown. The exit status is 0. If the line cannot
+be written, the status is 1, so status 0 implies the line was written. Without the
+property there is no timer and no output.
+
+The guest may run for a short time after `N`. Measured with the firmware at
+`N = 400000000` in five runs with and without a stop before the shutdown request,
+the virtual clock read 444824 ns past `N` at exit in every run, and no UART bytes
+arrived after `N`. Nothing stops the vCPUs at `N`, so a consumer that needs
+nothing after `N` must enforce that itself.
+
+Do not pass `-no-shutdown` or `-action shutdown=pause`. With either option the line
+is printed and the process does not exit. The launcher passes neither.
+
 ## Licensing and source
 
 QEMU is distributed under GPL-2.0 (and contains components under other
