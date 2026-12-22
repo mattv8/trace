@@ -99,14 +99,32 @@ Report which checks ran and distinguish simulated results from native tool and
 physical hardware evidence. See the [hosting reference](docs/hosting.md) for
 storage and deployment considerations.
 
+## Merging
+
+Changes reach `development` only through a pull request whose `required` check has
+passed on an up-to-date branch. Turn on auto-merge and **Merge serializer** updates
+waiting pull requests one at a time, oldest first. Pull requests from forks and
+those with conflicts need a manual update.
+
+The workflow is generated from the merge serializer template in the private
+`homelab-ops` repository; change it there. It needs the `PR_AUTOMATION_TOKEN` secret
+and an Actions policy that allows `pull_request_target` for this workflow.
+
 ## Releases
 
-Maintainers release with a `v*` tag. The release workflow needs
-`HARBOR_USERNAME` and `HARBOR_PASSWORD` secrets; README sync needs
-`README_SYNC_DEPLOY_KEY`. `latest` only moves forward. A failed release run
-can be rerun until the GitHub release is published, and reuses an image it already
-signed. Push one tag at a time: a third run cancels the one still waiting, which
-you can rerun.
+Every merge to `development` is released once its CI passes: **Tag release** tags
+the commit with the next minor version, and the tag starts **Release**, which
+publishes to Harbor. Releases build one at a time, and `latest` only moves
+forward. If a later merge passes CI first, its release also covers the earlier one.
+
+For a patch or major version, push that `v*` tag yourself to a commit on
+`development` whose CI has passed. Automatic versions continue from the highest tag.
+
+If no tag appeared, rerun **Tag release**. If the tag exists but its release
+failed, rerun **Release**; it reuses an image it already signed. The build needs
+the `HARBOR_USERNAME` and `HARBOR_PASSWORD` secrets. Tagging and README sync share
+the `README_SYNC_DEPLOY_KEY` deploy key. The tag rulesets let that key create `v*`
+tags, but not move or delete them.
 
 ## Transactional email
 

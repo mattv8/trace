@@ -147,7 +147,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const applyProjectName = useCallback((nextName: string, updateHash = false) => {
     if (nextName !== nameRef.current) {
       if (!nextName) { setFocusName(nameRef.current); setFocusHome(true) }
-      setAccountPanel(null)
+      // Losing access closes Share, which belongs to the project, but not Account or Administration.
+      setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
       setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setLabVisited(false); setName(nextName)
     }
@@ -284,6 +285,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
 
   useEffect(() => {
     const onHashChange = async () => {
+      setAccountPanel(null)
       setHomeNotice('')
       const requested = projectFromHash(window.location.hash)
       hashLookup.current = 0
@@ -312,7 +314,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         }
       } else if (isProjectHomeHash(window.location.hash)) {
         if (projectsStatus !== 'loading') projectsReqSeq.current++
-        setFocusHome(true); setOnboardingOpen(false); setAccountPanel(null); applyProjectName('')
+        setFocusHome(true); setOnboardingOpen(false); applyProjectName('')
       } else missingProject()
     }
     window.addEventListener('hashchange', onHashChange)
@@ -492,6 +494,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     setOnboardingOpen(false)
     setHomeNotice('')
     if (value === name) return
+    setAccountPanel(null)
     applyProjectName(value, true)
   }
   function chooseRevision(value: string) { setRevision(value === currentRevision ? '' : value); if (tab !== 'Lab') setProject(null) }

@@ -326,19 +326,36 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
     assert response.status == 200
 
+    # Hold the open project's request, so that the project list reports the lost access first.
+    project_url = f"{url}/api/projects/{PROJECT}"
+    held: list[Route] = []
+    member.route(project_url, held.append)
     row.get_by_role("button", name="Remove", exact=True).click()
     row.get_by_role("button", name="Confirm remove").click()
     expect(row).to_have_count(0)
+    menu(admin, "Account…")
+    menu(admin, "All projects")
+    expect(admin.locator(f'[data-project-card="{PROJECT}"] a')).to_be_focused()
     assert member.request.get(f"{url}/api/projects/{PROJECT}").status == 404
     expect(member.locator("#onboarding-panel")).to_be_visible(timeout=15000)
-    expect(member.locator("#main-view")).to_contain_text("That project doesn't exist or you no longer have access.")
 
     menu(member, "Account…")
-    member.get_by_label("Token name").fill("smoke token")
+    token_name = member.get_by_label("Token name")
+    token_name.fill("smoke token")
+    with member.expect_response(project_url) as lost_project:
+        for route in held:
+            route.continue_()
+        member.unroute(project_url)
+    assert lost_project.value.status == 404
+    member.wait_for_timeout(500)
+    expect(member.locator("#account-panel")).to_be_visible()
+    expect(token_name).to_have_value("smoke token")
     member.get_by_role("button", name="Create token").click()
     expect(member.locator("#account-tokens .account-secret")).to_be_visible()
     expect(member.locator("#account-tokens [data-token-id]").filter(has_text="smoke token")).to_be_visible()
     member.locator("#account-tokens .account-secret").get_by_role("button", name="Dismiss").click()
+    member.locator("#account-panel").get_by_role("button", name="Close").click()
+    expect(member.locator("#main-view")).to_contain_text("That project doesn't exist or you no longer have access.")
     menu(member, "Sign out")
     expect(member.get_by_role("heading", name="Sign in")).to_be_visible()
     email = member.get_by_label("Email", exact=True)
