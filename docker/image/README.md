@@ -33,3 +33,11 @@ docker run --rm --network none --entrypoint sh trace:local /app/docker/image/smo
 ```
 
 This is a presence and startup check, not a firmware or circuit validation.
+
+To run the emulator directly without networking:
+
+```sh
+docker run --rm --network none --read-only --tmpfs /tmp:size=1g --cap-drop ALL \
+  --security-opt no-new-privileges:true --memory 2g --cpus 2 --pids-limit 256 \
+  trace:local renode --help
+```
