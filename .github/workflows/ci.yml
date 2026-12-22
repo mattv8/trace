@@ -166,9 +166,24 @@ jobs:
         if: steps.changes.outputs.changed == 'false'
         run: echo "Emulator inputs unchanged; build not needed."
 
+  stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: bash tests/check_readme_sync.sh --check
+      - name: Validate Compose configurations
+        run: |
+          cp .env.example "$RUNNER_TEMP/trace.env"
+          echo 'POSTGRES_PASSWORD=ci-dummy-password' >> "$RUNNER_TEMP/trace.env"
+          docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml config --quiet
+          docker compose -f docker/docker-compose.dev.yml config --quiet
+      - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh
+
   required:
     if: always()
-    needs: [backend, web, mcu, renode, netsim, esp32-emulator]
+    needs: [backend, web, mcu, renode, netsim, esp32-emulator, stack]
     runs-on: ubuntu-latest
     steps:
       - name: Require all CI jobs
