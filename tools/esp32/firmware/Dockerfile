@@ -39,11 +39,13 @@ ARG BASE_IMAGE
 ARG SUBJECT
 ARG TEST_KEY_SHA256
 ARG SUBSTITUTED_HEADERS
+ARG FIXTURE_COMMIT
+ARG FIXTURE_VERIFIED
 COPY --from=firmware . /work/
 COPY profile/ /profile/
 WORKDIR /work
 RUN --network=none pio run -e "$PIO_ENV" ${PIO_CONFIG:+-c "$PIO_CONFIG"}
-RUN --network=none python /tool/record_build.py --build-dir ".pio/build/$PIO_ENV" --lock /pins/platformio-ci.lock --source-file src/ota/image.cpp --out /work/build.json --profile "$PROFILE" --env "$PIO_ENV" --commit "$SOURCE_COMMIT" --verified "$SOURCE_VERIFIED" --arch "$BUILD_ARCH" --tool-sha256 "$TOOL_SHA256" --source-tree-sha256 "$SOURCE_TREE_SHA256" --base-image "$BASE_IMAGE" --subject "$SUBJECT" --test-key-sha256 "$TEST_KEY_SHA256" --substituted "$SUBSTITUTED_HEADERS"
+RUN --network=none python /tool/record_build.py --build-dir ".pio/build/$PIO_ENV" --lock /pins/platformio-ci.lock --source-file src/ota/image.cpp --out /work/build.json --profile "$PROFILE" --env "$PIO_ENV" --commit "$SOURCE_COMMIT" --verified "$SOURCE_VERIFIED" --arch "$BUILD_ARCH" --tool-sha256 "$TOOL_SHA256" --source-tree-sha256 "$SOURCE_TREE_SHA256" --base-image "$BASE_IMAGE" --subject "$SUBJECT" --test-key-sha256 "$TEST_KEY_SHA256" --substituted "$SUBSTITUTED_HEADERS" --fixture-commit "$FIXTURE_COMMIT" --fixture-verified "$FIXTURE_VERIFIED" --work /work
 
 FROM scratch AS out
 ARG PIO_ENV
@@ -52,3 +54,4 @@ COPY --from=build /work/.pio/build/${PIO_ENV}/firmware.elf /
 COPY --from=build /work/.pio/build/${PIO_ENV}/bootloader.bin /
 COPY --from=build /work/.pio/build/${PIO_ENV}/partitions.bin /
 COPY --from=build /work/build.json /
+COPY --from=build /work/export/ /

@@ -30,6 +30,8 @@ TOOL_PIN_NOTE = {
     "wheels": "aarch64 digests recorded from one download each; trust on first use",
 }
 MARKER = b"garage-door-opener:firmware-target:"
+VERSION_MARKER = b"garage-door-opener:firmware-version:"
+VERSION_TEXT = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}")
 TARGET_NAME = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,29}[a-z0-9])?")
 MANIFEST_TARGET = re.compile(r'snprintf\(manifest, sizeof\(manifest\), "([a-z0-9-]+)\\n%s')
 
@@ -59,6 +61,9 @@ class RecordFacts:
     source_tree_sha256: str | None = None
     test_key_sha256: str = ""
     substituted: tuple = field(default=())
+    fixture: dict | None = None
+    firmware_version: str | None = None
+    firmware_version_from: str = "unknown"
 
 
 def marker_names(image: bytes) -> list[bytes]:
@@ -73,6 +78,19 @@ def marker_names(image: bytes) -> list[bytes]:
         names.append(image[begin:end])
         start = end
     return names
+
+
+def firmware_version(image: bytes) -> str | None:
+    """The version the image's version marker names: the marker must occur once, and its text,
+    up to the NUL that ends it, must be a version. Anything else is None."""
+    if image.count(VERSION_MARKER) != 1:
+        return None
+    begin = image.index(VERSION_MARKER) + len(VERSION_MARKER)
+    end = image.find(b"\0", begin)
+    if end == -1:
+        return None
+    text = image[begin:end].decode("ascii", "replace")
+    return text if VERSION_TEXT.fullmatch(text) else None
 
 
 def literal_target(source_text: str) -> str | None:
@@ -147,6 +165,8 @@ def build_record(facts: RecordFacts) -> dict:
         "base_image": facts.base_image,
         "subject": facts.subject,
         "tool_content_sha256": facts.tool_sha256,
+        "firmware_version": facts.firmware_version,
+        "firmware_version_from": facts.firmware_version_from,
     }
     if facts.arch == "arm64":
         record["tool_pin_provenance"] = dict(TOOL_PIN_NOTE)
@@ -160,7 +180,32 @@ def build_record(facts: RecordFacts) -> dict:
         record["test_key_public_sha256"] = facts.test_key_sha256
     if facts.substituted:
         record["substituted_headers"] = list(facts.substituted)
+    if facts.fixture is not None:
+        collisions = sorted(set(facts.fixture) & set(record))
+        if collisions:
+            raise RecordError("the fixture's keys collide with the record's own keys: " + ", ".join(collisions))
+        record.update(facts.fixture)
     return record
+
+
+def fixture_facts(work: Path, export: Path, commit: str, verified: bool) -> dict:
+    """The fixture's inputs as built: its own files by SHA-256, and the controller sources, hashed and
+    copied into the export's sources/ from the same bytes."""
+    fixture_files = {name: hashlib.sha256((work / name).read_bytes()).hexdigest()
+                     for name in pins.FIXTURE_FILES}
+    sources = export / "sources"
+    sources.mkdir(parents=True, exist_ok=True)
+    controllers = {}
+    for name in pins.CONTROLLER_FILES:
+        data = (work / "src" / name).read_bytes()
+        controllers[name] = hashlib.sha256(data).hexdigest()
+        (sources / name).write_bytes(data)
+    return {"fixture_commit": commit or None, "fixture_commit_verified": verified,
+            "fixture_files": fixture_files, "controller_sources": controllers}
+
+
+def count_trace_line(image: bytes) -> int:
+    return len(pins.TRACE_TARGET_PATTERN.findall(image))
 
 
 def optional_file(path: Path | None) -> bytes | None:
@@ -183,7 +228,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tool-sha256", required=True)
     parser.add_argument("--source-tree-sha256", default="")
     parser.add_argument("--base-image", required=True)
-    parser.add_argument("--subject", choices=("firmware-image", "test-key-image"), required=True)
+    parser.add_argument("--subject", choices=("firmware-image", "test-key-image", "fixture"), required=True)
+    parser.add_argument("--fixture-commit", default="")
+    parser.add_argument("--fixture-verified", choices=("true", "false"), default="false")
+    parser.add_argument("--work", type=Path, default=Path("/work"))
     parser.add_argument("--test-key-sha256", default="")
     parser.add_argument("--substituted", default="")
     parser.add_argument("--provenance", type=Path, default=Path("/pins/wheel-provenance.json"))
@@ -202,18 +250,34 @@ def main() -> int:
     if args.verified == "true" and not args.commit:
         print("error: a verified build needs its source commit", file=sys.stderr)
         return 1
+    if args.fixture_verified == "true" and not args.fixture_commit:
+        print("error: a verified fixture needs its fixture commit", file=sys.stderr)
+        return 1
     if not args.provenance.is_file():
         print(f"error: {args.provenance} is missing; the fetch stage always writes it", file=sys.stderr)
         return 1
     image = (args.build_dir / "firmware.bin").read_bytes()
-    try:
-        target, origin = resolve_target(image, read_source_literal(args.source_file))
-    except RecordError as error:
-        print(f"error: {error}", file=sys.stderr)
-        return 1
-    if target is None:
-        print("warning: the image has no target marker and the source has no manifest literal; "
-              "manifest_target is recorded as null", file=sys.stderr)
+    export = args.work / "export"
+    export.mkdir(parents=True, exist_ok=True)
+    fixture = None
+    version, version_origin = None, "not-applicable"
+    if args.subject == "fixture":
+        if count_trace_line(image) != 1:
+            print("error: a fixture image must contain TRACE_TARGET native-rmt exactly once", file=sys.stderr)
+            return 1
+        target, origin = None, "not-applicable"
+        fixture = fixture_facts(args.work, export, args.fixture_commit, args.fixture_verified == "true")
+    else:
+        try:
+            target, origin = resolve_target(image, read_source_literal(args.source_file))
+        except RecordError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        if target is None:
+            print("warning: the image has no target marker and the source has no manifest literal; "
+                  "manifest_target is recorded as null", file=sys.stderr)
+        version = firmware_version(image)
+        version_origin = "image-marker" if version else "unknown"
     profile_bytes = optional_file(args.profile_json)
     ini_bytes = optional_file(args.profile_ini)
     provenance = json.loads(args.provenance.read_text(encoding="utf-8"))
@@ -237,11 +301,19 @@ def main() -> int:
         source_tree_sha256=args.source_tree_sha256 or None,
         test_key_sha256=args.test_key_sha256,
         substituted=tuple(args.substituted.split(",")) if args.substituted else (),
+        fixture=fixture,
+        firmware_version=version,
+        firmware_version_from=version_origin,
     )
     if not facts.verified and facts.source_tree_sha256 is None:
         print("error: an unverified build must record the hash of the source tree it built", file=sys.stderr)
         return 1
-    args.out.write_text(json.dumps(build_record(facts), indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    try:
+        record = build_record(facts)
+    except RecordError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    args.out.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0
 
 

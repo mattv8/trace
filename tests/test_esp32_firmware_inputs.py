@@ -126,7 +126,7 @@ def test_linux_arm64_lock_pins_are_exact_and_digested():
 
 def test_profiles_parse_and_use_only_allowed_keys():
     names = sorted(path.stem for path in PROFILES.glob("*.json"))
-    assert names == ["mini", "tinypico"]
+    assert names == ["fixture-native-rmt", "mini", "tinypico"]
     for name in names:
         data = json.loads((PROFILES / f"{name}.json").read_text())
         assert set(data) <= ALLOWED_PROFILE_KEYS, name
@@ -533,6 +533,7 @@ RECORD = TOOL / "container" / "record_build.py"
 PAIR = TOOL / "container" / "pair_check.py"
 README = TOOL / "README.md"
 MARKER = b"garage-door-opener:firmware-target:"
+VERSION_MARKER = b"garage-door-opener:firmware-version:"
 SOURCE_LITERAL = 'int length = snprintf(manifest, sizeof(manifest), "tinypico\\n%s\\n%u\\n%s\\n",\n'
 
 
@@ -815,7 +816,7 @@ def test_fetch_tag_follows_the_pins_and_the_architecture(tmp_path):
 def capture_fetch_tag(context: Path, arch: str, monkeypatch) -> str:
     captured = []
     monkeypatch.setattr(build, "run_logged", lambda argv, log: captured.append(argv))
-    build.build_fetch_image(build.Workspace(context=context, firmware=context, log=context / "log"), arch)
+    build.build_fetch_image(build.Workspace(context=context, source_context=context, log=context / "log"), arch)
     return captured[0][captured[0].index("-t") + 1]
 
 
@@ -845,7 +846,7 @@ def test_profile_files_are_written_outside_the_pins_directory(tmp_path):
     (firmware / "platformio.ini").write_text("[platformio]\n[env:tinypico]\nbuild_flags = -Wall\n")
     context = tmp_path / "context"
     context.mkdir()
-    workspace = build.Workspace(context=context, firmware=firmware, log=tmp_path / "log")
+    workspace = build.Workspace(context=context, source_context=firmware, log=tmp_path / "log")
     mini = build.load_profile("mini")
     build.write_context(workspace, "amd64", mini)
     assert (context / "profile" / "profile.ini").is_file()
@@ -1151,30 +1152,16 @@ def mounts_of(argv: list[str]) -> list[str]:
     return [argv[index + 1] for index, item in enumerate(argv) if item == "-v"]
 
 
-def fake_docker(monkeypatch) -> list[list[str]]:
-    """Replace the Docker layer: record every argument list and write what the builds would write."""
-    calls: list[list[str]] = []
+class Docker:
+    """What the faked Docker layer was asked to do: every argument list, and for each build what its contexts held."""
 
-    def run_logged(argv, log):
-        calls.append(list(argv))
-        if "--output" in argv:
-            dest = Path(argv[argv.index("--output") + 1].split("dest=", 1)[1])
-            dest.mkdir(parents=True, exist_ok=True)
-            for name in pins.ARTIFACTS:
-                (dest / name).write_bytes(name.encode())
-            record = {"outputs": {}, "source_commit": "", "source_commit_verified": False, "source_dirty": True,
-                      "build_arch": "arm64", "pio_env": "tinypico", "manifest_target": "tinypico",
-                      "manifest_target_from": "image-marker"}
-            (dest / "build.json").write_text(json.dumps(record))
-        if "/tool/pair_check.py" in argv:
-            out_mount = next(item for item in mounts_of(argv) if item.endswith(":/out"))
-            out = Path(out_mount[: -len(":/out")])
-            (out / "test-1.1.1.manifest.json").write_text("{}\n")
-            (out / "pair-check.json").write_text("{}\n")
+    def __init__(self):
+        self.calls: list[list[str]] = []
+        self.builds: list[dict] = []
 
-    monkeypatch.setattr(build, "run_logged", run_logged)
-    monkeypatch.setattr(build, "docker_arch", lambda: "arm64")
-    return calls
+
+def fake_docker(monkeypatch) -> Docker:
+    return faithful_docker(monkeypatch)
 
 
 def test_git_cannot_read_source_is_refused_with_or_without_the_flag(tmp_path):
@@ -1202,7 +1189,7 @@ def test_test_pair_is_a_test_key_image_from_a_verified_source_with_read_only_mou
     (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
     (keys / "test-ota-private.pem").write_bytes(test_private)
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
-    calls = fake_docker(monkeypatch)
+    calls = fake_docker(monkeypatch).calls
     out = tmp_path / "out"
     build.run_build_test_pair(source, keys, out, build.Options())
     builds = [argv for argv in calls if "--output" in argv]
@@ -1235,7 +1222,7 @@ def test_no_cache_rebuilds_only_the_build_and_out_stages_of_the_pair(tmp_path, m
     (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
     (keys / "test-ota-private.pem").write_bytes(test_private)
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
-    calls = fake_docker(monkeypatch)
+    calls = fake_docker(monkeypatch).calls
     build.run_build_test_pair(source, keys, tmp_path / "out", build.Options(no_cache=True))
     fetch = [argv for argv in calls if "fetch" in argv and "--target" in argv]
     assert len(fetch) == 1 and "--no-cache" in fetch[0]
@@ -1246,12 +1233,12 @@ def test_no_cache_rebuilds_only_the_build_and_out_stages_of_the_pair(tmp_path, m
 
 
 def record_main(tmp_path, monkeypatch, *, verified="true", commit="c" * 40, tree="", provenance="present",
-                source_file=True):
+                source_file=True, image=None):
     record = load_module(RECORD, "esp32_record_main")
     tmp_path.mkdir(parents=True, exist_ok=True)
     build_dir = tmp_path / "build"
     build_dir.mkdir(exist_ok=True)
-    (build_dir / "firmware.bin").write_bytes(b"\x7fELF" + MARKER + b"tinypico\0")
+    (build_dir / "firmware.bin").write_bytes(image or b"\x7fELF" + MARKER + b"tinypico\0")
     for name in ("firmware.elf", "bootloader.bin", "partitions.bin"):
         (build_dir / name).write_bytes(b"x")
     lock = tmp_path / "lock"
@@ -1270,7 +1257,7 @@ def record_main(tmp_path, monkeypatch, *, verified="true", commit="c" * 40, tree
             "--verified", verified, "--arch", "arm64", "--tool-sha256", "1" * 64,
             "--base-image", "python@sha256:" + "0" * 64, "--subject", "firmware-image",
             "--provenance", str(prov), "--profile-json", str(tmp_path / "none.json"),
-            "--profile-ini", str(tmp_path / "none.ini")]
+            "--profile-ini", str(tmp_path / "none.ini"), "--work", str(tmp_path / "work")]
     if tree:
         argv += ["--source-tree-sha256", tree]
     monkeypatch.setattr(sys, "argv", argv)
@@ -1508,3 +1495,926 @@ def test_the_linux_aarch64_name_is_required_in_the_override():
     lock = FIRMWARE_TOOLCHAIN_LINE + "\n"
     with pytest.raises(ValueError, match="linux_aarch64"):
         pins.apply_toolchain(lock, "arm64", {**tool["toolchain"], "url": "https://example.invalid/x-linux_x86_64.tar.gz"})
+
+
+# --- the pulse fixture (build-fixture) ---
+
+FIXTURE_FILES_TEXT = {
+    "platformio.ini": "[platformio]\ndefault_envs = native-rmt\n\n[env]\nplatform = espressif32@6.12.0\n\n"
+                    "[env:native-rmt]\nbuild_src_filter = +<*> -<rmt_timer.cpp>\n",
+    "src/main.cpp": 'void setup() { std::printf("TRACE_TARGET native-rmt\\n"); }\n',
+    "src/rmt_timer.cpp": "// timer stand-in\n",
+}
+CONTROL_TEXT = {"relay_controller.cpp": "// controller\n", "relay_controller.h": "// header\n",
+                "pulse_state.h": "// state\n"}
+TRACE_LINE = b"TRACE_TARGET native-rmt\0"  # the compiled form: GCC turns printf("...\\n") into puts()
+TRACE_LINE_NEWLINE = b"TRACE_TARGET native-rmt\n"
+
+
+def trace_repo(root: Path) -> str:
+    """This repository's fixture directory, committed; returns the commit."""
+    root.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    return commit_files(root, {f"firmware/esp32_guest/{name}": text for name, text in FIXTURE_FILES_TEXT.items()})
+
+
+def firmware_repo(root: Path) -> str:
+    """A firmware-shaped repository with the three controller files under src/control/."""
+    root.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    files = {f"src/control/{name}": text for name, text in CONTROL_TEXT.items()}
+    files["platformio.ini"] = "[platformio]\n"
+    files["tools/platformio-ci.lock"] = ("8026\t" + "1" * 64 + "\thttps://dl.registry.platformio.org/download/"
+                                         "platformio/platform/espressif32/6.12.0/espressif32-6.12.0.tar.gz\n"
+                                         + FIRMWARE_TOOLCHAIN_LINE + "\n")
+    files["tools/install_toolchain.py"] = "# firmware installer\n"
+    files["tools/esptool-ci.txt"] = "bitstring==4.3.1 --hash=sha256:" + "a" * 64 + "\n"
+    files["requirements-ci.txt"] = "platformio==6.1.18 --hash=sha256:" + "b" * 64 + "\n"
+    return commit_files(root, files)
+
+
+def commit_symlink(root: Path, relative: str, target: str) -> str:
+    link = root / relative
+    link.unlink()
+    link.symlink_to(target)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "-m", "link"], check=True)
+    return subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def firmware_export(root: Path) -> Path:
+    """A directory shaped like the firmware's export: src/control/ holds the three controller files."""
+    control = root / "src" / "control"
+    control.mkdir(parents=True)
+    for name, text in CONTROL_TEXT.items():
+        (control / name).write_text(text)
+    return root
+
+
+def test_the_fixture_profile_is_a_fixture_and_the_build_command_refuses_it(tmp_path):
+    profile = build.load_profile("fixture-native-rmt")
+    assert profile["source_config"] == "fixture"
+    assert profile["pio_env"] == "native-rmt"
+    with pytest.raises(build.BuildError, match="build-fixture"):
+        build.run_build(tmp_path / "src", "fixture-native-rmt", tmp_path / "out", build.Options())
+
+
+def test_the_controller_file_list_is_the_acceptances_list():
+    text = (ROOT / "tracecad" / "esp32" / "accept.py").read_text(encoding="utf-8")
+    listed = re.search(r"CONTROLLER_SOURCES = \((.*?)\)", text).group(1)
+    assert build.CONTROLLER_FILES == tuple(re.findall(r'"([^"]+)"', listed))
+
+
+def test_a_missing_controller_file_is_named(tmp_path):
+    firmware = tmp_path / "firmware"
+    (firmware / "src" / "control").mkdir(parents=True)
+    for name in ("relay_controller.cpp", "relay_controller.h"):
+        (firmware / "src" / "control" / name).write_text("x\n")
+    with pytest.raises(build.BuildError, match="pulse_state.h"):
+        build.copy_controller_sources(firmware, tmp_path / "dest")
+
+
+def test_a_clean_trace_fixture_is_verified_at_its_commit(tmp_path):
+    commit = trace_repo(tmp_path / "trace")
+    assert build.resolve_fixture(tmp_path / "trace", False) == (commit, True)
+
+
+def test_a_dirty_trace_fixture_is_refused_without_the_flag_and_recorded_with_it(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    (root / "firmware" / "esp32_guest" / "src" / "main.cpp").write_text("changed\n")
+    with pytest.raises(build.BuildError, match="firmware/esp32_guest"):
+        build.resolve_fixture(root, False)
+    commit, verified = build.resolve_fixture(root, True)
+    assert re.fullmatch(r"[0-9a-f]{40}", commit) and verified is False
+
+
+def test_the_fixture_files_come_from_the_commit_and_the_controllers_from_the_firmware(tmp_path):
+    root = tmp_path / "trace"
+    commit = trace_repo(root)
+    firmware = firmware_export(tmp_path / "firmware")
+    project = tmp_path / "project"
+    build.write_fixture_project(project, root, commit, firmware)
+    for name, text in FIXTURE_FILES_TEXT.items():
+        assert (project / name).read_text() == text
+    for name, text in CONTROL_TEXT.items():
+        assert (project / "src" / name).read_text() == text
+
+
+def test_a_committed_fixture_link_is_refused_by_name(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    commit = commit_symlink(root, "firmware/esp32_guest/src/main.cpp", "rmt_timer.cpp")
+    with pytest.raises(build.BuildError, match="src/main.cpp"):
+        build.write_fixture_project(tmp_path / "project", root, commit, firmware_export(tmp_path / "firmware"))
+
+
+def test_an_uncommitted_fixture_link_is_refused_by_name(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    main = root / "firmware" / "esp32_guest" / "src" / "main.cpp"
+    main.unlink()
+    (tmp_path / "elsewhere.cpp").write_text("OUTSIDE\n")
+    main.symlink_to(tmp_path / "elsewhere.cpp")
+    with pytest.raises(build.BuildError, match="src/main.cpp"):
+        build.write_fixture_project(tmp_path / "project", root, None, firmware_export(tmp_path / "firmware"))
+
+
+def test_write_context_takes_the_pins_from_the_firmware_source(tmp_path):
+    firmware = tmp_path / "firmware"
+    (firmware / "tools").mkdir(parents=True)
+    (firmware / "tools" / "platformio-ci.lock").write_text(FIRMWARE_TOOLCHAIN_LINE + "\n")
+    (firmware / "tools" / "install_toolchain.py").write_text("# firmware installer\n")
+    (firmware / "tools" / "esptool-ci.txt").write_text("bitstring==4.3.1 --hash=sha256:" + "a" * 64 + "\n")
+    (firmware / "requirements-ci.txt").write_text("platformio==6.1.18 --hash=sha256:" + "b" * 64 + "\n")
+    project = tmp_path / "project"
+    project.mkdir()
+    context = tmp_path / "context"
+    context.mkdir()
+    workspace = build.Workspace(context=context, source_context=project, log=tmp_path / "log")
+    build.write_context(workspace, "amd64", build.load_profile("fixture-native-rmt"), firmware)
+    assert (context / "pins" / "install_toolchain.py").read_text() == "# firmware installer\n"
+
+
+def test_build_fixture_refuses_an_output_directory_inside_a_repository(tmp_path, capsys):
+    repo = git_repo(tmp_path / "repo", dirty=False)
+    code = build.main(["build-fixture", str(tmp_path / "src"), str(repo / "out")])
+    assert code == 2
+    assert "git repository" in capsys.readouterr().err
+
+
+def record_fixture_main(tmp_path, monkeypatch, *, trace_lines: int = 1, fixture_commit: str = "d" * 40,
+                       extra: bytes = b"", fixture_verified: str = "true"):
+    record = load_module(RECORD, "esp32_record_fixture")
+    work = tmp_path / "work"
+    (work / "src").mkdir(parents=True, exist_ok=True)
+    for name, text in FIXTURE_FILES_TEXT.items():
+        (work / name).write_text(text)
+    for name, text in CONTROL_TEXT.items():
+        (work / "src" / name).write_text(text)
+    build_dir = tmp_path / "build"
+    build_dir.mkdir(exist_ok=True)
+    (build_dir / "firmware.bin").write_bytes(b"\x7fELF\0" + TRACE_LINE * trace_lines + extra)
+    for name in ("firmware.elf", "bootloader.bin", "partitions.bin"):
+        (build_dir / name).write_bytes(b"x")
+    lock = tmp_path / "lock"
+    lock.write_text("8026\t" + "1" * 64 + "\thttps://dl.registry.platformio.org/download/platformio/platform/"
+                    "espressif32/6.12.0/espressif32-6.12.0.tar.gz\n")
+    prov = tmp_path / "prov.json"
+    prov.write_text("[]")
+    out = tmp_path / "build.json"
+    argv = ["record_build", "--build-dir", str(build_dir), "--lock", str(lock),
+            "--source-file", str(tmp_path / "none.cpp"), "--out", str(out),
+            "--profile", "fixture-native-rmt", "--env", "native-rmt", "--commit", "c" * 40, "--verified", "true",
+            "--arch", "arm64", "--tool-sha256", "1" * 64, "--base-image", "python@sha256:" + "0" * 64,
+            "--subject", "fixture", "--fixture-commit", fixture_commit, "--fixture-verified", fixture_verified,
+            "--provenance", str(prov), "--profile-json", str(tmp_path / "none.json"),
+            "--profile-ini", str(tmp_path / "none.ini"), "--work", str(work)]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: "6.1.18")
+    return record.main(), out
+
+
+def test_record_requires_the_trace_target_line_exactly_once(tmp_path, monkeypatch):
+    code, _ = record_fixture_main(tmp_path / "one", monkeypatch, trace_lines=1)
+    assert code == 0
+    code, out = record_fixture_main(tmp_path / "none", monkeypatch, trace_lines=0)
+    assert code == 1 and not out.exists()
+    code, out = record_fixture_main(tmp_path / "two", monkeypatch, trace_lines=2)
+    assert code == 1 and not out.exists()
+
+
+def test_the_trace_line_counts_in_either_compiled_form(tmp_path, monkeypatch):
+    record = load_module(RECORD, "esp32_record_trace_forms")
+    assert record.count_trace_line(b"\x7fELF\0" + TRACE_LINE) == 1
+    assert record.count_trace_line(b"\x7fELF\0" + TRACE_LINE_NEWLINE) == 1
+    assert record.count_trace_line(b"\x7fELF\0" + TRACE_LINE + TRACE_LINE_NEWLINE) == 2
+    assert record.count_trace_line(b"\x7fELF") == 0
+
+
+def test_the_record_of_a_fixture_names_its_inputs_and_has_no_manifest_target(tmp_path, monkeypatch):
+    code, out = record_fixture_main(tmp_path, monkeypatch)
+    assert code == 0
+    written = json.loads(out.read_text())
+    assert written["subject"] == "fixture"
+    assert written["fixture_commit"] == "d" * 40
+    assert written["fixture_commit_verified"] is True
+    assert set(written["fixture_files"]) == set(FIXTURE_FILES_TEXT)
+    assert set(written["controller_sources"]) == set(CONTROL_TEXT)
+    assert written["manifest_target"] is None
+    assert written["manifest_target_from"] == "not-applicable"
+
+
+def test_the_summary_says_what_a_fixture_image_is_in_one_line():
+    profile = build.load_profile("fixture-native-rmt")
+    record = {"source_commit": "a" * 40, "source_commit_verified": True, "build_arch": "arm64",
+              "pio_env": "native-rmt", "manifest_target": None, "manifest_target_from": "not-applicable",
+              "subject": "fixture", "outputs": {}}
+    lines = build.summary_lines(record, profile)
+    assert lines[0].startswith("This image is a test fixture that links the controller sources")
+    assert "not the production firmware" in lines[0]
+    assert "WARNING" not in "\n".join(lines)
+
+
+# --- the fix round for build-fixture: result checks, exports, inputs, platform, target text ---
+
+CONTAINER_DIR = TOOL / "container"
+
+
+def snapshot(root: Path) -> dict[str, bytes]:
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+
+
+def hash_of(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def firmware_version_of(named: Path) -> str | None:
+    """The version the source's header names, which the fake image carries as its marker."""
+    header = named / "include" / "firmware_version.h"
+    found = re.search(r'#define FIRMWARE_VERSION "([^"]+)"', header.read_text()) if header.is_file() else None
+    return None if found is None else found.group(1)
+
+
+def fake_image(version: str | None) -> bytes:
+    if version is None:
+        return b"firmware.bin"
+    return b"\x7fELF" + VERSION_MARKER + version.encode() + b"\0"
+
+
+def container_result(argv: list[str], mutate) -> dict:
+    """What the container writes for one build, from its arguments and the two contexts it was given."""
+    args = build_args(argv)
+    context = Path(argv[-1])
+    named = Path(argv[argv.index("--build-context") + 1].split("=", 1)[1])
+    dest = Path(argv[argv.index("--output") + 1].split("dest=", 1)[1])
+    seen = {"args": args, "context": snapshot(context), "named": snapshot(named)}
+    dest.mkdir(parents=True, exist_ok=True)
+    fixture = args["SUBJECT"] == "fixture"
+    version = None if fixture else firmware_version_of(named)
+    for name in pins.ARTIFACTS:
+        (dest / name).write_bytes(fake_image(version) if name == "firmware.bin" else name.encode())
+    record = {
+        "subject": args["SUBJECT"], "profile": args["PROFILE"], "pio_env": args["PIO_ENV"],
+        "source_commit": args["SOURCE_COMMIT"] or None,
+        "source_commit_verified": args["SOURCE_VERIFIED"] == "true",
+        "outputs": {name: {"sha256": hash_of(dest / name), "size": (dest / name).stat().st_size}
+                    for name in pins.ARTIFACTS},
+        "build_arch": args["BUILD_ARCH"],
+        "manifest_target": None if fixture else args["PIO_ENV"],
+        "manifest_target_from": "not-applicable" if fixture else "image-marker",
+        "firmware_version": version,
+        "firmware_version_from": "not-applicable" if fixture else ("image-marker" if version else "unknown"),
+        "base_image": args["BASE_IMAGE"], "tool_content_sha256": args["TOOL_SHA256"],
+    }
+    if args["SOURCE_TREE_SHA256"]:
+        record["source_tree_sha256"] = args["SOURCE_TREE_SHA256"]
+    if args["TEST_KEY_SHA256"]:
+        record["test_key_public_sha256"] = args["TEST_KEY_SHA256"]
+    if args["SUBSTITUTED_HEADERS"]:
+        record["substituted_headers"] = args["SUBSTITUTED_HEADERS"].split(",")
+    if fixture:
+        record.update(
+            fixture_commit=args["FIXTURE_COMMIT"] or None,
+            fixture_commit_verified=args["FIXTURE_VERIFIED"] == "true",
+            fixture_files={name: hash_of(named / name) for name in pins.FIXTURE_FILES},
+            controller_sources={name: hash_of(named / "src" / name) for name in pins.CONTROLLER_FILES},
+        )
+        (dest / "sources").mkdir()
+        for name in pins.CONTROLLER_FILES:
+            (dest / "sources" / name).write_bytes((named / "src" / name).read_bytes())
+    if mutate is not None:
+        mutate(record, dest)
+    (dest / "build.json").write_text(json.dumps(record))
+    return seen
+
+
+def faithful_docker(monkeypatch, mutate=None) -> Docker:
+    """Replace the Docker layer: each build writes what its container would write, and mutate(record, dest)
+    may change what is returned. The tool's own checks then see that result."""
+    docker = Docker()
+
+    def run_logged(argv, log):
+        docker.calls.append(list(argv))
+        if "--output" in argv:
+            docker.builds.append(container_result(argv, mutate))
+        if "/tool/pair_check.py" in argv:
+            out_mount = next(item for item in mounts_of(argv) if item.endswith(":/out"))
+            out = Path(out_mount[: -len(":/out")])
+            (out / "test-1.1.1.manifest.json").write_text("{}\n")
+            (out / "pair-check.json").write_text("{}\n")
+
+    monkeypatch.setattr(build, "run_logged", run_logged)
+    monkeypatch.setattr(build, "docker_arch", lambda: "arm64")
+    return docker
+
+
+def fixture_setup(tmp_path, monkeypatch) -> tuple[Path, Path]:
+    """This repository with its fixture committed, and a committed firmware source; returns (trace, firmware)."""
+    trace = tmp_path / "trace"
+    trace_repo(trace)
+    monkeypatch.setattr(build, "TRACE_ROOT", trace)
+    firmware = tmp_path / "firmware"
+    firmware_repo(firmware)
+    return trace, firmware
+
+
+def test_fixture_build_sends_exactly_the_expected_paths_and_the_fixture_bytes(tmp_path, monkeypatch):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    (seen,) = docker.builds
+    assert set(seen["named"]) == {"platformio.ini", "src/main.cpp", "src/rmt_timer.cpp",
+                                  *(f"src/{name}" for name in CONTROL_TEXT)}
+    assert set(seen["context"]) == {
+        "Dockerfile", "profile/profile.json",
+        *(f"container/{path.name}" for path in CONTAINER_DIR.glob("*.py")),
+        "pins/platformio-ci.lock", "pins/install_toolchain.py", "pins/requirements-ci.txt",
+        "pins/esptool-ci.txt", "pins/requirements-pio.txt", "pins/linux-arm64.json",
+    }
+    for name, text in FIXTURE_FILES_TEXT.items():
+        assert seen["named"][name] == text.encode()
+
+
+def test_a_committed_fixture_sends_the_commit_bytes_when_the_worktree_is_hidden_changed(tmp_path, monkeypatch):
+    trace, firmware = fixture_setup(tmp_path, monkeypatch)
+    (trace / "firmware" / "esp32_guest" / "src" / "main.cpp").write_text("hidden change\n")
+    subprocess.run(["git", "-C", str(trace), "update-index", "--assume-unchanged",
+                    "firmware/esp32_guest/src/main.cpp"], check=True)
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    assert docker.builds[0]["named"]["src/main.cpp"] == FIXTURE_FILES_TEXT["src/main.cpp"].encode()
+    assert docker.builds[0]["args"]["FIXTURE_VERIFIED"] == "true"
+
+
+def test_an_uncommitted_fixture_sends_the_working_copy_and_is_recorded_unverified(tmp_path, monkeypatch):
+    trace, firmware = fixture_setup(tmp_path, monkeypatch)
+    (trace / "firmware" / "esp32_guest" / "src" / "main.cpp").write_text("changed\n")
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options(allow_uncommitted=True))
+    assert docker.builds[0]["named"]["src/main.cpp"] == b"changed\n"
+    written = json.loads((tmp_path / "out" / "build.json").read_text())
+    assert written["fixture_commit_verified"] is False
+    assert written["source_commit_verified"] is True
+
+
+@pytest.mark.parametrize("firmware_dirty, fixture_dirty", [(False, False), (False, True), (True, False), (True, True)])
+def test_each_flag_follows_its_own_repository(tmp_path, monkeypatch, firmware_dirty, fixture_dirty):
+    trace, firmware = fixture_setup(tmp_path, monkeypatch)
+    if firmware_dirty:
+        (firmware / "src" / "control" / "relay_controller.cpp").write_text("dirty\n")
+    if fixture_dirty:
+        (trace / "firmware" / "esp32_guest" / "src" / "main.cpp").write_text("dirty\n")
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options(allow_uncommitted=True))
+    args = docker.builds[0]["args"]
+    assert args["SOURCE_VERIFIED"] == ("false" if firmware_dirty else "true")
+    assert args["FIXTURE_VERIFIED"] == ("false" if fixture_dirty else "true")
+
+
+def test_a_change_elsewhere_in_this_repository_leaves_the_fixture_verified(tmp_path, monkeypatch):
+    trace, firmware = fixture_setup(tmp_path, monkeypatch)
+    commit_files(trace, {"other/a.txt": "one\n"})
+    (trace / "other" / "a.txt").write_text("two\n")
+    (trace / "other" / "new.txt").write_text("untracked\n")
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    assert docker.builds[0]["args"]["FIXTURE_VERIFIED"] == "true"
+
+
+@pytest.mark.parametrize("name", ["README.md", "run.py"])
+def test_an_uncommitted_file_that_is_not_an_input_does_not_unverify_the_fixture(tmp_path, name):
+    root = tmp_path / "trace"
+    commit = trace_repo(root)
+    (root / "firmware" / "esp32_guest" / name).write_text("uncommitted\n")
+    assert build.resolve_fixture(root, False) == (commit, True)
+
+
+def test_the_fixture_file_list_is_the_content_of_the_fixture_directory():
+    directory = build.TRACE_ROOT / build.FIXTURE_DIRECTORY
+    sources = [path.relative_to(directory).as_posix() for path in (directory / "src").rglob("*") if path.is_file()]
+    assert sorted(build.FIXTURE_FILES) == sorted(["platformio.ini", *sources])
+
+
+def test_the_repository_root_constant_finds_the_real_fixture():
+    assert build.TRACE_ROOT == ROOT
+    assert (build.TRACE_ROOT / build.FIXTURE_DIRECTORY / "platformio.ini").is_file()
+
+
+def test_an_uncommitted_fixture_link_to_an_existing_file_is_refused_without_reading_it(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    outside = tmp_path / "outside.cpp"
+    outside.write_text("OUTSIDE\n")
+    main = root / "firmware" / "esp32_guest" / "src" / "main.cpp"
+    main.unlink()
+    main.symlink_to(outside)
+    with pytest.raises(build.BuildError, match="src/main.cpp"):
+        build.read_working_fixture(root, "src/main.cpp")
+
+
+def test_an_uncommitted_fixture_reached_through_a_linked_directory_is_refused(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "main.cpp").write_text("OUTSIDE\n")
+    src = root / "firmware" / "esp32_guest" / "src"
+    for child in src.iterdir():
+        child.unlink()
+    src.rmdir()
+    src.symlink_to(outside)
+    with pytest.raises(build.BuildError, match="src/main.cpp"):
+        build.read_working_fixture(root, "src/main.cpp")
+
+
+def set_key(key, value):
+    def mutate(record, dest):
+        record[key] = value
+    return mutate
+
+
+def replace_file(relative, data):
+    def mutate(record, dest):
+        (dest / relative).write_bytes(data)
+    return mutate
+
+
+FIXTURE_RESULT_CHANGES = [
+    ("subject", set_key("subject", "firmware-image"), "subject"),
+    ("profile", set_key("profile", "tinypico"), "profile"),
+    ("pio_env", set_key("pio_env", "tinypico"), "pio_env"),
+    ("source commit", set_key("source_commit", "e" * 40), "source_commit"),
+    ("source verified flag", set_key("source_commit_verified", False), "source_commit_verified"),
+    ("fixture commit", set_key("fixture_commit", "f" * 40), "fixture_commit"),
+    ("fixture verified flag", set_key("fixture_commit_verified", False), "fixture_commit_verified"),
+    ("output hash in the record", lambda record, dest: record["outputs"]["firmware.bin"].update(sha256="0" * 64),
+     "firmware.bin"),
+    ("output bytes after the hash", replace_file("firmware.bin", b"other"), "firmware.bin"),
+    ("an extra file in sources", lambda record, dest: (dest / "sources" / "extra.cpp").write_text("x"), "sources"),
+    ("a missing file in sources", lambda record, dest: (dest / "sources" / "pulse_state.h").unlink(), "sources"),
+    ("sources bytes", replace_file("sources/relay_controller.cpp", b"changed"), "relay_controller.cpp"),
+    ("controller hash in the record",
+     lambda record, dest: record["controller_sources"].update({"pulse_state.h": "0" * 64}), "controller_sources"),
+    ("fixture file hash in the record",
+     lambda record, dest: record["fixture_files"].update({"src/main.cpp": "0" * 64}), "fixture_files"),
+]
+
+
+@pytest.mark.parametrize("mutate, names", [(mutate, names) for _, mutate, names in FIXTURE_RESULT_CHANGES],
+                         ids=[label for label, _, _ in FIXTURE_RESULT_CHANGES])
+def test_a_fixture_result_that_differs_from_the_request_is_refused(tmp_path, monkeypatch, mutate, names):
+    fixture_setup(tmp_path, monkeypatch)
+    faithful_docker(monkeypatch, mutate)
+    with pytest.raises(build.BuildError, match=names):
+        build.run_build_fixture(tmp_path / "firmware", tmp_path / "out", build.Options())
+    assert not (tmp_path / "out" / "firmware.bin").exists()
+
+
+FIRMWARE_RESULT_CHANGES = [
+    ("subject", set_key("subject", "test-key-image"), "subject"),
+    ("profile", set_key("profile", "mini"), "profile"),
+    ("pio_env", set_key("pio_env", "mini"), "pio_env"),
+    ("source commit", set_key("source_commit", "e" * 40), "source_commit"),
+    ("verified flag", set_key("source_commit_verified", False), "source_commit_verified"),
+    ("output bytes", replace_file("firmware.bin", b"other"), "firmware.bin"),
+    ("a sources directory", lambda record, dest: (dest / "sources").mkdir(), "sources"),
+]
+
+
+@pytest.mark.parametrize("mutate, names", [(mutate, names) for _, mutate, names in FIRMWARE_RESULT_CHANGES],
+                         ids=[label for label, _, _ in FIRMWARE_RESULT_CHANGES])
+def test_a_firmware_result_that_differs_from_the_request_is_refused(tmp_path, monkeypatch, mutate, names):
+    firmware = tmp_path / "firmware"
+    firmware_repo(firmware)
+    faithful_docker(monkeypatch, mutate)
+    with pytest.raises(build.BuildError, match=names):
+        build.run_build(firmware, "tinypico", tmp_path / "out", build.Options())
+    assert not (tmp_path / "out" / "firmware.bin").exists()
+
+
+def test_the_record_of_a_fixture_build_has_the_hash_values_of_the_committed_files(tmp_path, monkeypatch):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+    faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    written = json.loads((tmp_path / "out" / "build.json").read_text())
+    for name, text in FIXTURE_FILES_TEXT.items():
+        assert written["fixture_files"][name] == hashlib.sha256(text.encode()).hexdigest()
+    for name, text in CONTROL_TEXT.items():
+        assert written["controller_sources"][name] == hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_a_verified_build_without_its_commit_is_refused_by_the_tool():
+    spec = build.BuildSpec(profile="tinypico", pio_env="tinypico", pio_config="", arch="arm64",
+                           base_image="python@sha256:" + "0" * 64, commit="", verified=True)
+    with pytest.raises(build.BuildError, match="source commit"):
+        build.build_arguments(spec)
+
+
+def test_a_verified_fixture_without_its_commit_is_refused_by_the_tool():
+    spec = build.BuildSpec(profile="fixture-native-rmt", pio_env="native-rmt", pio_config="", arch="arm64",
+                           base_image="python@sha256:" + "0" * 64, commit="a" * 40, verified=True,
+                           subject="fixture", fixture_commit="", fixture_verified=True)
+    with pytest.raises(build.BuildError, match="fixture commit"):
+        build.build_arguments(spec)
+
+
+def test_a_fixture_record_without_its_commit_is_refused_by_the_record_writer(tmp_path, monkeypatch):
+    code, out = record_fixture_main(tmp_path, monkeypatch, fixture_commit="")
+    assert code == 1 and not out.exists()
+
+
+def test_the_record_refuses_a_fixture_key_that_collides_with_its_own_key():
+    record = load_module(RECORD, "esp32_record_collision")
+    facts = record.RecordFacts(
+        profile="fixture-native-rmt", pio_env="native-rmt", subject="fixture", commit="c" * 40, verified=True,
+        base_image="python@sha256:" + "0" * 64, arch="arm64", manifest_target=None,
+        manifest_target_from="not-applicable", tool_sha256="1" * 64, pins_from_tool_lock={},
+        platformio_core_version="6.1.18", packages=[], outputs={}, fixture={"outputs": {}},
+    )
+    with pytest.raises(record.RecordError, match="outputs"):
+        record.build_record(facts)
+
+
+def test_a_failed_listing_of_a_committed_fixture_file_names_the_file(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    with pytest.raises(build.BuildError, match="ls-tree failed for firmware/esp32_guest/src/main.cpp"):
+        build.read_committed_fixture(root, "0" * 40, "src/main.cpp")
+
+
+def test_a_failed_blob_read_names_the_file(tmp_path, monkeypatch):
+    root = tmp_path / "trace"
+    commit = trace_repo(root)
+
+    def listing(*args):
+        return subprocess.CompletedProcess(args, 0, stdout="100644 blob " + "0" * 40 +
+                                           "\tfirmware/esp32_guest/src/main.cpp\n", stderr="")
+
+    monkeypatch.setattr(build, "git", listing)
+    with pytest.raises(build.BuildError, match="cat-file failed for firmware/esp32_guest/src/main.cpp"):
+        build.read_committed_fixture(root, commit, "src/main.cpp")
+
+
+def test_a_tree_entry_that_is_not_a_blob_is_refused_by_name(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    subprocess.run(["git", "-C", str(root), "update-index", "--add", "--cacheinfo",
+                    "160000," + "1" * 40 + ",firmware/esp32_guest/src/main.cpp"], check=True)
+    # Commit the index as it is: commit_files would run git add -A, which puts the working file's blob back.
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                    "commit", "-q", "-m", "gitlink"], check=True)
+    commit = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+                            check=True).stdout.strip()
+    with pytest.raises(build.BuildError, match="src/main.cpp is not a file"):
+        build.read_committed_fixture(root, commit, "src/main.cpp")
+
+
+FIRMWARE_LOCK_6_12 = ("8026\t" + "1" * 64 + "\thttps://dl.registry.platformio.org/download/platformio/platform/"
+                      "espressif32/6.12.0/espressif32-6.12.0.tar.gz\n")
+
+
+def test_the_fixture_platform_must_be_the_one_the_fetch_stage_installs():
+    asked = "[env]\nplatform = espressif32@6.13.0\n\n[env:native-rmt]\nbuild_flags = -Wall\n"
+    with pytest.raises(build.BuildError, match="6.13.0") as error:
+        build.check_platform_pin(asked, FIRMWARE_LOCK_6_12, "native-rmt")
+    assert "6.12.0" in str(error.value)
+    build.check_platform_pin(asked.replace("6.13.0", "6.12.0"), FIRMWARE_LOCK_6_12, "native-rmt")
+
+
+def test_a_fixture_without_a_platform_is_refused():
+    with pytest.raises(build.BuildError, match="no espressif32 platform"):
+        build.check_platform_pin("[env:native-rmt]\nbuild_flags = -Wall\n", FIRMWARE_LOCK_6_12, "native-rmt")
+
+
+def test_the_real_fixture_platform_matches_the_firmware_pin():
+    text = (build.TRACE_ROOT / build.FIXTURE_DIRECTORY / "platformio.ini").read_text(encoding="utf-8")
+    build.check_platform_pin(text, FIRMWARE_LOCK_6_12, "native-rmt")
+
+
+def test_the_allow_uncommitted_help_for_the_fixture_names_both_source_trees(capsys):
+    with pytest.raises(SystemExit):
+        build.parse_arguments(["build-fixture", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "firmware source" in text and "fixture files" in text
+
+
+@pytest.mark.parametrize("image, count", [
+    (b"TRACE_TARGET native-rmt\0", 1),
+    (b"\x7fELF" + b"XTRACE_TARGET native-rmt\0", 0),
+    (b"\x7fELF\0" + b"TRACE_TARGET timed-fake-rmt\0", 0),
+    (b"\x7fELF\0" + b"TRACE_TARGET native-rmt-x\0", 0),
+    (b"\x7fELF\0" + b"TRACE_TARGET native-rmt\r\n", 0),
+    (b"\x7fELF\0" + TRACE_LINE + TRACE_LINE, 2),
+], ids=["at-the-start", "prefixed", "other-target", "longer-name", "carriage-return", "text-twice"])
+def test_the_trace_line_must_start_after_a_non_printable_byte(image, count):
+    record = load_module(RECORD, "esp32_record_near_miss")
+    assert record.count_trace_line(image) == count
+
+
+def test_the_record_writes_the_controller_files_it_hashes_into_the_export(tmp_path, monkeypatch):
+    code, out = record_fixture_main(tmp_path, monkeypatch)
+    assert code == 0
+    exported = tmp_path / "work" / "export" / "sources"
+    assert sorted(path.name for path in exported.iterdir()) == sorted(CONTROL_TEXT)
+    written = json.loads(out.read_text())
+    for name, text in CONTROL_TEXT.items():
+        assert (exported / name).read_text() == text
+        assert hash_of(exported / name) == written["controller_sources"][name]
+
+
+def test_the_record_hashes_the_fixture_files_it_names(tmp_path, monkeypatch):
+    code, out = record_fixture_main(tmp_path, monkeypatch)
+    assert code == 0
+    written = json.loads(out.read_text())
+    for name, text in FIXTURE_FILES_TEXT.items():
+        assert written["fixture_files"][name] == hashlib.sha256(text.encode()).hexdigest()
+
+
+def test_a_firmware_record_still_creates_the_export_directory_the_image_copies(tmp_path, monkeypatch):
+    code, _ = record_main(tmp_path, monkeypatch)
+    assert code == 0
+    export = tmp_path / "work" / "export"
+    assert export.is_dir() and not any(export.iterdir())
+
+
+def test_a_fixture_changed_in_the_working_copy_is_refused_without_the_flag(tmp_path, monkeypatch):
+    trace, firmware = fixture_setup(tmp_path, monkeypatch)
+    (trace / "firmware" / "esp32_guest" / "src" / "main.cpp").write_text("changed\n")
+    docker = faithful_docker(monkeypatch)
+    with pytest.raises(build.BuildError, match="uncommitted"):
+        build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    assert docker.calls == []
+
+
+# --- the firmware version in the record (addition A) ---
+
+
+@pytest.mark.parametrize("image, version, origin", [
+    (b"\x7fELF" + VERSION_MARKER + b"1.1.0\0", "1.1.0", "image-marker"),
+    (b"\x7fELF" + VERSION_MARKER + b"12.3.45\0", "12.3.45", "image-marker"),
+    (b"\x7fELF", None, "unknown"),
+    (b"\x7fELF" + VERSION_MARKER + b"1.1.0\0" + VERSION_MARKER + b"1.1.0\0", None, "unknown"),
+    (b"\x7fELF" + VERSION_MARKER + b"1.1.0-rc1\0", None, "unknown"),
+    (b"\x7fELF" + VERSION_MARKER + b"1.1\0", None, "unknown"),
+    (b"\x7fELF" + VERSION_MARKER + b"123456.1.1\0", None, "unknown"),
+], ids=["one-marker", "longer-parts", "no-marker", "two-markers", "suffix", "two-parts", "six-digit-part"])
+def test_the_firmware_version_is_read_from_its_one_marker_or_left_null(tmp_path, monkeypatch, image, version,
+                                                                      origin):
+    code, out = record_main(tmp_path, monkeypatch, image=image + MARKER + b"tinypico\0")
+    assert code == 0
+    written = json.loads(out.read_text())
+    assert written["firmware_version"] == version
+    assert written["firmware_version_from"] == origin
+
+
+def test_a_fixture_record_has_no_firmware_version_even_with_a_marker(tmp_path, monkeypatch):
+    code, out = record_fixture_main(tmp_path, monkeypatch, extra=VERSION_MARKER + b"1.1.0\0")
+    assert code == 0
+    written = json.loads(out.read_text())
+    assert written["firmware_version"] is None
+    assert written["firmware_version_from"] == "not-applicable"
+
+
+def test_the_summary_names_the_firmware_version_and_where_it_came_from():
+    profile = build.load_profile("tinypico")
+    record = {"source_commit": "a" * 40, "source_commit_verified": True, "build_arch": "arm64",
+              "pio_env": "tinypico", "manifest_target": "tinypico", "manifest_target_from": "image-marker",
+              "firmware_version": "1.1.0", "firmware_version_from": "image-marker", "outputs": {}}
+    assert "firmware version: 1.1.0 (from image-marker)" in build.summary_lines(record, profile)
+
+
+def delete_key(key):
+    def mutate(record, dest):
+        del record[key]
+    return mutate
+
+
+def set_output_size(name, size):
+    def mutate(record, dest):
+        record["outputs"][name]["size"] = size
+    return mutate
+
+
+CHECKED_FIELD_CHANGES = [
+    ("build arch missing", delete_key("build_arch"), "build_arch"),
+    ("base image missing", delete_key("base_image"), "base_image"),
+    ("tool hash missing", delete_key("tool_content_sha256"), "tool_content_sha256"),
+    ("source commit missing", delete_key("source_commit"), "source_commit"),
+    ("firmware size", set_output_size("firmware.bin", 1), "firmware.bin"),
+]
+
+
+@pytest.mark.parametrize("mutate, names", [(mutate, names) for _, mutate, names in CHECKED_FIELD_CHANGES],
+                         ids=[label for label, _, _ in CHECKED_FIELD_CHANGES])
+def test_a_firmware_result_missing_or_altering_a_checked_field_is_refused(tmp_path, monkeypatch, mutate, names):
+    firmware = tmp_path / "firmware"
+    firmware_repo(firmware)
+    faithful_docker(monkeypatch, mutate)
+    with pytest.raises(build.BuildError, match=names):
+        build.run_build(firmware, "tinypico", tmp_path / "out", build.Options())
+    assert not (tmp_path / "out" / "firmware.bin").exists()
+
+
+def test_a_plain_directory_builds_unverified_and_its_record_names_no_commit(tmp_path, monkeypatch):
+    root = tmp_path / "plain"
+    firmware_repo(root)
+    shutil.rmtree(root / ".git")
+    faithful_docker(monkeypatch)
+    build.run_build(root, "tinypico", tmp_path / "out", build.Options(allow_uncommitted=True))
+    written = json.loads((tmp_path / "out" / "build.json").read_text())
+    assert written["source_commit"] is None and written["source_commit_verified"] is False
+
+
+def test_a_plain_directory_whose_record_lacks_its_commit_is_refused(tmp_path, monkeypatch):
+    root = tmp_path / "plain"
+    firmware_repo(root)
+    shutil.rmtree(root / ".git")
+    faithful_docker(monkeypatch, delete_key("source_commit"))
+    with pytest.raises(build.BuildError, match="source_commit"):
+        build.run_build(root, "tinypico", tmp_path / "out", build.Options(allow_uncommitted=True))
+
+
+def test_a_missing_artifact_is_refused_by_name(tmp_path, monkeypatch):
+    firmware = tmp_path / "firmware"
+    firmware_repo(firmware)
+
+    def drop_elf(record, dest):
+        (dest / "firmware.elf").unlink()
+
+    faithful_docker(monkeypatch, drop_elf)
+    with pytest.raises(build.BuildError, match="firmware.elf"):
+        build.run_build(firmware, "tinypico", tmp_path / "out", build.Options())
+
+
+def test_a_build_json_that_is_not_json_is_a_build_error(tmp_path):
+    result = tmp_path / "result"
+    result.mkdir()
+    (result / "build.json").write_text("{not json")
+    spec = build.BuildSpec(profile="tinypico", pio_env="tinypico", pio_config="", arch="arm64",
+                           base_image="python@sha256:" + "0" * 64, commit="c" * 40, verified=True)
+    with pytest.raises(build.BuildError, match="build.json"):
+        build.check_result(spec, result, None)
+
+
+def pair_setup(tmp_path):
+    release_pem, _ = throwaway_keys()
+    test_pem, test_private = throwaway_keys()
+    source = firmware_source(tmp_path / "src", release_pem)
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
+    (keys / "test-ota-private.pem").write_bytes(test_private)
+    (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
+    return source, keys
+
+
+PAIR_FIELD_CHANGES = [
+    ("test key hash missing", delete_key("test_key_public_sha256"), "test_key_public_sha256"),
+    ("substituted headers missing", delete_key("substituted_headers"), "substituted_headers"),
+    ("source tree hash missing", delete_key("source_tree_sha256"), "source_tree_sha256"),
+]
+
+
+@pytest.mark.parametrize("mutate, names", [(mutate, names) for _, mutate, names in PAIR_FIELD_CHANGES],
+                         ids=[label for label, _, _ in PAIR_FIELD_CHANGES])
+def test_a_test_pair_result_missing_a_checked_field_is_refused(tmp_path, monkeypatch, mutate, names):
+    pytest.importorskip("cryptography")
+    source, keys = pair_setup(tmp_path)
+    faithful_docker(monkeypatch, mutate)
+    with pytest.raises(build.BuildError, match=names):
+        build.run_build_test_pair(source, keys, tmp_path / "out", build.Options())
+
+
+@pytest.mark.parametrize("name", list(CONTROL_TEXT))
+def test_each_controller_file_in_sources_is_compared_with_the_context(tmp_path, monkeypatch, name):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+    faithful_docker(monkeypatch, replace_file(f"sources/{name}", b"changed"))
+    with pytest.raises(build.BuildError, match=name):
+        build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+
+
+def test_a_fixture_build_copies_its_sources_into_the_output_directory(tmp_path, monkeypatch):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+    faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    for name, text in CONTROL_TEXT.items():
+        assert (tmp_path / "out" / "sources" / name).read_text() == text
+
+
+def test_a_fixture_asking_for_another_platform_is_refused_before_docker(tmp_path, monkeypatch):
+    trace, firmware = fixture_setup(tmp_path, monkeypatch)
+    text = FIXTURE_FILES_TEXT["platformio.ini"].replace("espressif32@6.12.0", "espressif32@6.13.0")
+    commit_files(trace, {"firmware/esp32_guest/platformio.ini": text})
+    docker = faithful_docker(monkeypatch)
+    with pytest.raises(build.BuildError, match="6.13.0"):
+        build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    assert docker.calls == []
+
+
+def test_the_platform_pin_refuses_a_lock_without_exactly_one_espressif32_line():
+    ini = "[env]\nplatform = espressif32@6.12.0\n"
+    framework = "8070\t" + "2" * 64 + "\thttps://dl.registry.platformio.org/download/platformio/tool/x/1.0/x.tar.gz\n"
+    with pytest.raises(build.BuildError, match="exactly one"):
+        build.check_platform_pin(ini, framework, "native-rmt")
+    with pytest.raises(build.BuildError, match="exactly one"):
+        build.check_platform_pin(ini, FIRMWARE_LOCK_6_12 + FIRMWARE_LOCK_6_12, "native-rmt")
+
+
+def test_the_platform_pin_refuses_a_platform_that_is_not_espressif32():
+    with pytest.raises(build.BuildError, match="names no espressif32 platform"):
+        build.check_platform_pin("[env]\nplatform = atmelavr@1.0\n", FIRMWARE_LOCK_6_12, "native-rmt")
+
+
+def test_a_fixture_build_passes_no_platformio_config(tmp_path, monkeypatch):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "out", build.Options())
+    assert docker.builds[0]["args"]["PIO_CONFIG"] == ""
+
+
+def test_the_fixture_summary_states_its_commit_its_verified_state_and_the_firmware_commit():
+    profile = build.load_profile("fixture-native-rmt")
+    record = {"source_commit": "a" * 40, "source_commit_verified": True, "fixture_commit": "b" * 40,
+              "fixture_commit_verified": False, "outputs": {}}
+    lines = build.summary_lines(record, profile)
+    assert f"source: firmware commit {'a' * 40}, verified" in lines
+    assert f"fixture: commit {'b' * 40}, NOT verified" in lines
+    record["fixture_commit_verified"] = True
+    assert f"fixture: commit {'b' * 40}, verified" in build.summary_lines(record, profile)
+
+
+def test_the_summary_says_unknown_when_the_record_has_no_version():
+    profile = build.load_profile("tinypico")
+    record = {"source_commit": "a" * 40, "source_commit_verified": True, "build_arch": "arm64",
+              "pio_env": "tinypico", "manifest_target": "tinypico", "manifest_target_from": "image-marker",
+              "firmware_version": None, "firmware_version_from": "unknown", "outputs": {}}
+    assert "firmware version: unknown (from unknown)" in build.summary_lines(record, profile)
+
+
+def test_the_fixture_needs_the_trace_repository_to_be_a_work_tree(tmp_path):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    with pytest.raises(build.BuildError, match="not a git work tree"):
+        build.resolve_fixture(plain, False)
+
+
+def test_an_unterminated_version_marker_gives_no_version():
+    record = load_module(RECORD, "esp32_record_unterminated")
+    assert record.firmware_version(b"\x7fELF" + VERSION_MARKER + b"1.1.0") is None
+
+
+def test_a_changed_firmware_source_sends_its_working_copy_and_hashes_it(tmp_path, monkeypatch):
+    _, firmware = fixture_setup(tmp_path, monkeypatch)
+    controller = firmware / "src" / "control" / "relay_controller.cpp"
+    controller.write_text("dirty one\n")
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "first", build.Options(allow_uncommitted=True))
+    assert docker.builds[0]["named"]["src/relay_controller.cpp"] == b"dirty one\n"
+    controller.write_text("dirty two\n")
+    docker = faithful_docker(monkeypatch)
+    build.run_build_fixture(firmware, tmp_path / "second", build.Options(allow_uncommitted=True))
+    assert docker.builds[0]["named"]["src/relay_controller.cpp"] == b"dirty two\n"
+    assert docker.builds[0]["args"]["SOURCE_TREE_SHA256"] != ""
+
+
+def test_a_fixture_record_says_when_the_fixture_is_not_verified(tmp_path, monkeypatch):
+    code, out = record_fixture_main(tmp_path, monkeypatch, fixture_verified="false")
+    assert code == 0
+    assert json.loads(out.read_text())["fixture_commit_verified"] is False
+
+
+def test_an_uncommitted_fixture_file_that_is_missing_is_named(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    (root / "firmware" / "esp32_guest" / "src" / "main.cpp").unlink()
+    with pytest.raises(build.BuildError, match="src/main.cpp is missing"):
+        build.read_working_fixture(root, "src/main.cpp")
+
+
+def test_a_link_in_the_trace_fixture_names_the_trace_repository(tmp_path):
+    root = tmp_path / "trace"
+    trace_repo(root)
+    main = root / "firmware" / "esp32_guest" / "src" / "main.cpp"
+    main.unlink()
+    main.symlink_to(tmp_path / "elsewhere.cpp")
+    with pytest.raises(build.BuildError, match="the Trace repository holds a symbolic link"):
+        build.read_working_fixture(root, "src/main.cpp")
+
+
+def test_a_test_build_that_names_another_version_than_requested_is_refused(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    release_pem, _ = throwaway_keys()
+    test_pem, test_private = throwaway_keys()
+    source = firmware_source(tmp_path / "src", release_pem)
+    keys = tmp_path / "keys"
+    keys.mkdir()
+    (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
+    (keys / "test-ota-private.pem").write_bytes(test_private)
+    (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
+    faithful_docker(monkeypatch, set_key("firmware_version", "9.9.9"))
+    with pytest.raises(build.BuildError, match="firmware_version"):
+        build.run_build_test_pair(source, keys, tmp_path / "out", build.Options())
+    assert not (tmp_path / "out" / "test-1.1.0").exists()

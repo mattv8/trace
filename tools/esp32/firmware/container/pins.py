@@ -6,6 +6,12 @@ import re
 KEY_KIND = "synthetic-test-key"
 ARTIFACTS = ("firmware.bin", "firmware.elf", "bootloader.bin", "partitions.bin")
 OUTPUT_FILES = (*ARTIFACTS, "build.json")
+FIXTURE_FILES = ("platformio.ini", "src/main.cpp", "src/rmt_timer.cpp")
+CONTROLLER_FILES = ("relay_controller.cpp", "relay_controller.h", "pulse_state.h")
+# The string as the image holds it: GCC compiles printf("...\\n") to puts("..."), so the image has a
+# NUL where the source had a newline. Either byte ends the text. The text must start after a
+# non-printable byte, so a longer or prefixed string does not count.
+TRACE_TARGET_PATTERN = re.compile(rb"(?<![\x20-\x7e])TRACE_TARGET native-rmt[\n\x00]")
 KIND_DIGEST_PREFIX = "public-sha256: "
 # requirements-ci.txt pins cryptography 51.0.1 for release signing; the esptool pin (45.0.7) is the one PlatformIO's esptool needs.
 RELEASE_ONLY = frozenset({"cryptography"})

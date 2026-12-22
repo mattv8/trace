@@ -1,0 +1,6 @@
+{
+  "name": "fixture-native-rmt",
+  "description": "The pulse acceptance fixture: a small application that links the three controller sources from the firmware source (src/control/) with this repository's firmware/esp32_guest sources, in PlatformIO environment native-rmt. It is not the production firmware and not a release target.",
+  "pio_env": "native-rmt",
+  "source_config": "fixture"
+}

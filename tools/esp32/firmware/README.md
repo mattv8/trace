@@ -14,6 +14,7 @@ Run with the project's Python (3.12), from the repository root:
 
     uv run --project . python tools/esp32/firmware/build.py build <source-dir> <profile> <out-dir>
     uv run --project . python tools/esp32/firmware/build.py build-test-pair <source-dir> <key-dir> <out-dir>
+    uv run --project . python tools/esp32/firmware/build.py build-fixture <source-dir> <out-dir>
 
 - `<source-dir>`: the top level of a git work tree of the firmware repository. A
   subdirectory of a work tree is refused. The build uses `HEAD`.
@@ -21,7 +22,8 @@ Run with the project's Python (3.12), from the repository root:
 - `<out-dir>`: empty, and outside every git repository. It receives `firmware.bin`,
   `firmware.elf`, `bootloader.bin`, `partitions.bin` and `build.json`.
 - `--allow-uncommitted`: builds a source with uncommitted changes, or a directory that is
-  not a repository, and records it as unverified (`source_commit_verified: false`).
+  not a repository, and records it as unverified (`source_commit_verified: false`). For
+  `build-fixture` it also allows uncommitted changes in the fixture's three input files.
 - `--no-cache`: rebuilds the fetch stage once (so packages are downloaded once per run),
   then the build and out stages, without the Docker cache. An intended option, for an
   independent repeat.
@@ -34,6 +36,47 @@ key block equal to the test public key, and names its target in its target marke
 1.1.1 manifest is signed with the test private key and verified against the key compiled
 into that image. Outputs: `test-1.1.0/`, `test-1.1.1/`, `test-1.1.1.manifest.json`,
 `pair-check.json`.
+
+## The pulse fixture (`build-fixture`)
+
+    uv run --project . python tools/esp32/firmware/build.py build-fixture [--allow-uncommitted] [--no-cache] <firmware-source-dir> <out-dir>
+
+This builds the acceptance's fixture: the application in `firmware/esp32_guest` (its
+`platformio.ini` and `src/main.cpp`, `src/rmt_timer.cpp`), linked with the three controller
+sources, PlatformIO environment `native-rmt` only, in the same pinned, offline stages as
+`build`. It is not the production firmware; `build.json` and the summary say so.
+
+Inputs and their rules:
+
+- The firmware source (`<firmware-source-dir>`) is copied by the rules of `build`: the verified
+  archive of a clean commit, or the listed files of a work tree with `--allow-uncommitted`.
+  The three controller files are taken from its `src/control/`; one that is missing is refused
+  by name.
+- The fixture's input files are `platformio.ini`, `src/main.cpp` and `src/rmt_timer.cpp` in
+  `firmware/esp32_guest`. They come from this repository's commit when all three equal that
+  commit, read as git blobs of it. Otherwise the command needs `--allow-uncommitted`, and the
+  fixture is recorded as not verified. An uncommitted README or `run.py` there does not count:
+  neither is read.
+- The fixture's platform must be the one the firmware's lock installs: `platformio.ini` must
+  ask for exactly `espressif32@<version>` (in `[env:<env>]` or `[env]`), and the version must
+  equal the one in the firmware lock's platform line. Any other request, a range or a URL, is
+  refused before Docker runs, and the message names both versions.
+- A symbolic link among the files read is refused and named, in either source; the message
+  names the tree that holds the link.
+
+Outputs, in `<out-dir>`: `firmware.bin`, `firmware.elf`, `bootloader.bin`, `partitions.bin`;
+`sources/` with the three controller files exactly as built (the acceptance's
+`--fixture-sources`); and `build.json`, which records the fixture commit and whether it is
+verified, the SHA-256 of each fixture file and each controller file, and `manifest_target: null`
+with origin `not-applicable`. A fixture has no manifest target and no firmware version
+(`firmware_version: null`, origin `not-applicable`).
+
+The build fails unless the text `TRACE_TARGET native-rmt` occurs exactly once in `firmware.bin`,
+in either compiled form: GCC turns `printf("...\n")` into `puts`, so the text may end in a NUL
+or a newline. The text must be preceded by a non-printable byte or by the start of the image,
+so a longer name or a prefixed string does not count. The record check says that the image
+contains the text once; it is not proof that the image prints it. The acceptance's own check
+of the serial line is that proof. `--no-cache` applies as for `build`.
 
 ## Refusals
 
@@ -116,7 +159,12 @@ git's `core.fsmonitor` is not disabled; the source is trusted for that reason to
 - `build` runs `pio run` and `record_build.py` under `RUN --network=none`. The profile's
   files (`profile.json`, and `profile.ini` for a derived profile) reach this stage only,
   so the fetch stage is shared by every profile.
-- `out` holds only the output files and `build.json`.
+- `record_build.py` writes `build.json` and an `export/` directory for every build; a fixture
+  build also writes `export/sources/`, with the three controller files it hashed. The `out`
+  stage copies `export/` and the output files: `out` holds the output files, `build.json`, and
+  for a fixture `sources/`. A firmware build's export is empty.
+- Before the output is copied, the tool compares the returned record and files with what it
+  sent (see "What the record is checked against").
 
 Every `docker build` and `docker run` names its platform (`--platform linux/<arch>`), and
 every container the tool runs has `--network none`. Both come from one command builder
@@ -158,6 +206,13 @@ Each build writes `build.json` beside its outputs. It holds no timestamps. It re
 - `manifest_target` and `manifest_target_from`: the target read from the built image's
   marker (`image-marker`), or from the source's manifest literal for an older commit
   (`source-literal`), or `null` with `unknown`;
+- `firmware_version` and `firmware_version_from`: the version the image's marker names,
+  `image-marker`, or `null` with origin `unknown`. The rule: the marker
+  `garage-door-opener:firmware-version:` occurs exactly once in `firmware.bin`, the text up to
+  the NUL after it is three numeric parts of one to five digits each (for example `1.1.0`).
+  `unknown` covers an image with no marker, two markers, a marker without its NUL, and text that
+  is not a version such as `1.1.0-rc1` or `1.1`. A fixture has `null` with origin
+  `not-applicable`;
 - `pins_from_tool_lock`: which pins came from the tool's own lock (the arm64 toolchain
   and the arm64 wheels), and `tool_pin_provenance` with the trust-on-first-use note;
 - the locked packages, `platformio_core_version`, `tool_content_sha256` (below), and each
@@ -169,7 +224,42 @@ Each build writes `build.json` beside its outputs. It holds no timestamps. It re
 
 `tool_content_sha256` covers the files that decide what a build does: the Dockerfile,
 `build.py`, the container scripts, the locks and the profiles. The README and other files
-do not count. It is computed when a build is assembled.
+do not count. It is computed from the working tree when a build is assembled, not from a
+commit: a tool with uncommitted changes records the hash of those changes.
+
+### What the record is checked against
+
+After the container returns, before any output is copied, the tool compares the returned
+`build.json` and files with what it sent. The record must carry each of these with the value
+sent: `subject`, `profile`, `pio_env`, `build_arch`, `base_image`, `source_commit` (`null` for
+a directory that is not a repository), `source_commit_verified` and `tool_content_sha256`. It
+must also carry `source_tree_sha256` when one was sent (an unverified build), and for a
+test-key build `test_key_public_sha256` and `substituted_headers`. A `firmware_version` is
+compared only for a test-key build, which asks for one version per image; a normal build asks
+for none. A fixture's record must carry `fixture_commit`, `fixture_commit_verified`,
+`fixture_files` and `controller_sources`, and `sources/` must hold exactly the three controller
+files, each with the bytes whose hash the record gives. Each output file must exist, and its
+record's SHA-256 and size must equal the file's. A missing key is a difference, whatever was
+sent. A firmware build must not have `sources/`. A refusal names the difference and writes no
+output.
+
+### What a build record does and does not say
+
+- `source_commit` names the firmware commit, not the thing built. Read `subject` with it: a
+  fixture's record names the firmware commit it was built with, not a production image.
+- A `null` `manifest_target` with origin `not-applicable` is a fixture, which has no target.
+  It is not `unknown`, which is a firmware image whose target could not be found.
+- `fixture_commit` names what was built only when `fixture_commit_verified` is `true`. When it
+  is `false`, HEAD of this repository is not what was built.
+- A fixture is verified when `source_commit_verified` and `fixture_commit_verified` are both
+  `true`. `source_commit_verified` covers the firmware's commit only. `fixture_commit_verified`
+  covers the three fixture input files: they equal this repository's commit.
+- The record is not signed. Beside its outputs it shows that the outputs agree with it, not
+  where they came from.
+- Both flags are about source bytes. Neither says anything about the tool that built the image;
+  the tool is identified only by `tool_content_sha256`, from the working tree.
+- The record is not proof that the image prints the target line. The acceptance's check of the
+  serial line is that proof.
 
 ## Derived profiles
 
@@ -279,16 +369,18 @@ SHA-256 in `build.json`.
 - `record_build.main` on a temporary build directory: the verified flag, commit and tree
   requirements, the provenance mapping, a missing source file;
 - the pair check: the origin and marker rules, and its signature on synthetic bytes;
-- the summary's warning for a derived profile, and the tool-content hash's allow-list.
+- the summary's warning for a derived profile, and the tool-content hash's allow-list;
+- the fixture: its profile and refusals, its input files from the commit or the working copy,
+  its links, its flags for each repository, the exact build context, the record writer's
+  fixture fields, the result check for each field, the platform pin and the output's `sources/`.
 
-Thirteen mutations of the tool were run in scratch copies outside the repository, each
-against this test file; each mutation failed at least one named test. The mutations are not
-part of the suite.
+The tests run with Docker replaced by a fake that writes what the container writes. They do not
+run the container, so the Dockerfile's own steps are checked only by a real build.
 
 ## Limits
 
 - Tested on an arm64 host (Colima, Docker 29). amd64 is not exercised.
 - Python 3.12 is required.
-- `build.py` is one module of about 800 lines; splitting it into export, keys and Docker
-  modules is a follow-up.
+- `build.py` is one module of about 1000 lines. It is not split into export, keys and Docker
+  modules.
 - Localized git is not exercised beyond running it in the C locale.
