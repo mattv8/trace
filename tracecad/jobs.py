@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from pathlib import Path
 
 from .manufacturing import SUBMISSION, _digest
 from .worker import MAX_FILE_BYTES, run_job
+
+logger = logging.getLogger(__name__)
 
 KINDS = {"preview", "checks", "manufacturing"}
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
@@ -372,6 +375,8 @@ class Jobs:
 
     def _run(self, name: str, directory: Path, job: dict) -> None:
         started = time.monotonic()
+        logger.info("Job %s started: project=%s kind=%s", job["id"], name, job["kind"])
+        error_type = None
         job.update(status="running", findings=[], files=[], started_at=int(time.time()))
         job.pop("finished_at", None)
         job.pop("duration_ms", None)
@@ -416,10 +421,18 @@ class Jobs:
                 if "gate" in result:
                     job["gate"] = {**result["gate"], "job_id": job["id"]}
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker
+            error_type = type(exc).__name__
             job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",
                                                     "message": str(exc)}], files=[])
         job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
         _write_job(directory / "job.json", job)
+        level = {"ready": logging.INFO, "partial": logging.WARNING, "failed": logging.ERROR}[job["status"]]
+        if error_type:
+            logger.log(level, "Job %s finished: status=%s duration_ms=%s error=%s",
+                       job["id"], job["status"], job["duration_ms"], error_type)
+        else:
+            logger.log(level, "Job %s finished: status=%s duration_ms=%s",
+                       job["id"], job["status"], job["duration_ms"])
 
     def work(self) -> None:
         while True:

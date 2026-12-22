@@ -2,19 +2,22 @@
 
 import argparse
 import fcntl
+import logging
 import os
 import re
 import shutil
 import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 
 from tracecad.firmware import execution
 from tracecad.firmware.ledger import Ledger
 from tracecad.firmware.runner import run_one, staging_guard, store_label
+from tracecad.logs import configure_logging
 from tracecad.store import SLUG, Store
+
+logger = logging.getLogger("tracecad.firmware.worker")
 
 
 def _project_names(store: Store):
@@ -32,7 +35,7 @@ def poll(store: Store, origin: str, image: str) -> bool:
             if (store.evidence_dir(name).parent / "firmware-lab" / "ledger.sqlite3").is_file():
                 worked = run_one(store, name, origin, image) or worked
         except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
-            print(f"{name}: {type(error).__name__}", file=sys.stderr)
+            logger.warning("%s: %s", name, type(error).__name__)
     return worked
 
 
@@ -104,11 +107,11 @@ def reconcile(store: Store) -> None:
                     except Exception as error:  # noqa: BLE001 - isolate each staging item
                         protected.add(run_id)
                         live.add(run_id)
-                        print(f"{name}: {type(error).__name__}", file=sys.stderr)
+                        logger.warning("%s: %s", name, type(error).__name__)
                 ledger.expire(live)
         except Exception as error:  # noqa: BLE001 - isolate projects
             inspected_all = False
-            print(f"{name}: {type(error).__name__}", file=sys.stderr)
+            logger.warning("%s: %s", name, type(error).__name__)
     if not available or not inspected_all:
         return
     for container, run_id in containers.items():
@@ -121,6 +124,7 @@ def _terminate(_signum, _frame):
 
 
 def main() -> None:
+    configure_logging()
     parser = argparse.ArgumentParser()
     parser.add_argument("--origin", required=True, choices=("local", "hosted"))
     parser.add_argument("--image", required=True)
