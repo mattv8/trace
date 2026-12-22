@@ -211,7 +211,8 @@ Each build writes `build.json` beside its outputs. It holds no timestamps. It re
 - `firmware_version` and `firmware_version_from`: the version the image's marker names,
   `image-marker`, or `null` with origin `unknown`. The rule: the marker
   `garage-door-opener:firmware-version:` occurs exactly once in `firmware.bin`, the text up to
-  the NUL after it is three numeric parts of one to four digits each (for example `1.1.0`).
+  the NUL after it is three numeric parts, each `0` or one to four digits without a leading
+  zero (for example `1.1.0`); a part with a leading zero is outside Trace's shape.
   The firmware's own parser accepts up to nine digits per part and refuses a leading zero; a
   version outside Trace's shape is not recorded as a version.
   `unknown` covers an image with no marker, two markers, a marker without its NUL, and text that

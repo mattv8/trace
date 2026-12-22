@@ -31,7 +31,7 @@ TOOL_PIN_NOTE = {
 }
 MARKER = b"garage-door-opener:firmware-target:"
 VERSION_MARKER = b"garage-door-opener:firmware-version:"
-VERSION_TEXT = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
+VERSION_TEXT = re.compile(r"(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})\.(?:0|[1-9][0-9]{0,3})")
 TARGET_NAME = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,29}[a-z0-9])?")
 MANIFEST_TARGET = re.compile(r'snprintf\(manifest, sizeof\(manifest\), "([a-z0-9-]+)\\n%s')
 

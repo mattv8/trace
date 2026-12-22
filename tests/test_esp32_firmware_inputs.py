@@ -1614,7 +1614,7 @@ def test_the_fixture_profile_is_a_fixture_and_the_build_command_refuses_it(tmp_p
 
 
 def test_the_controller_file_list_is_the_acceptances_list():
-    text = (ROOT / "tracecad" / "esp32" / "accept.py").read_text(encoding="utf-8")
+    text = (ROOT / "tracecad" / "esp32" / "record.py").read_text(encoding="utf-8")
     listed = re.search(r"CONTROLLER_SOURCES = \((.*?)\)", text).group(1)
     assert build.CONTROLLER_FILES == tuple(re.findall(r'"([^"]+)"', listed))
 
@@ -2423,6 +2423,40 @@ def test_the_fixture_needs_the_trace_repository_to_be_a_work_tree(tmp_path):
 def test_an_unterminated_version_marker_gives_no_version():
     record = load_module(RECORD, "esp32_record_unterminated")
     assert record.firmware_version(b"\x7fELF" + VERSION_MARKER + b"1.1.0") is None
+
+
+@pytest.mark.parametrize(("version", "expected"), [
+    ("01.2.3", None), ("1.02.3", None), ("1.2.03", None), ("00.0.0", None),
+    ("0.0.0", "0.0.0"), ("1.1.0", "1.1.0"), ("9999.9999.9999", "9999.9999.9999"),
+])
+def test_firmware_version_requires_canonical_parts(version, expected):
+    record = load_module(RECORD, "esp32_record_canonical")
+    assert record.firmware_version(VERSION_MARKER + version.encode() + b"\0") == expected
+
+
+@pytest.mark.parametrize(("version", "expected", "origin"), [
+    ("01.2.3", None, "unknown"), ("1.2.3", "1.2.3", "image-marker"),
+])
+def test_produced_version_record_is_accepted_by_reader(tmp_path, monkeypatch, version, expected, origin):
+    from tracecad.esp32.record import read_build_record
+
+    image = MARKER + b"tinypico\0" + VERSION_MARKER + version.encode() + b"\0"
+    code, out = record_main(tmp_path, monkeypatch, image=image)
+    assert code == 0
+    written = json.loads(out.read_text())
+    shutil.copyfile(out, tmp_path / "build" / "build.json")
+    result = read_build_record(tmp_path / "build", "c" * 40)
+    assert result is not None
+    assert result.firmware_version == expected
+    assert written["firmware_version"] == expected
+    assert written["firmware_version_from"] == origin
+
+
+def test_producer_and_reader_version_patterns_match():
+    from tracecad.esp32.record import VERSION_PATTERN
+
+    record = load_module(RECORD, "esp32_record_pattern")
+    assert record.VERSION_TEXT.pattern == VERSION_PATTERN
 
 
 def test_a_changed_firmware_source_sends_its_working_copy_and_hashes_it(tmp_path, monkeypatch):
