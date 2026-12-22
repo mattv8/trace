@@ -23,7 +23,7 @@ SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kica
 OUTPUT_FILES = {
     "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", SUBMISSION,
     "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "board.kicad_pcb",
-    "top.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
+    "top.png", "iso.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
     "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
     "board-PTH.drl", "board-NPTH.drl",
 } | {f"board-{layer}.gbr" for layer in (
