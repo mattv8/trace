@@ -236,7 +236,8 @@ A stale, incomplete or failed run blocks submission.
 
 For Compose, mount the same operator-managed directory read-only into
 `web` and `worker` so both see revocations. For example, merge this override
-with `docker-compose.yml` after provisioning `/etc/trace/review` on the host:
+with `docker/docker-compose.prod.yml` (installed as `docker-compose.yml` in
+the deployment directory) after provisioning `/etc/trace/review` on the host:
 
 ```yaml
 services:

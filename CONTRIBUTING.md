@@ -6,6 +6,10 @@ Open pull requests against `development`.
 
 ## Development
 
+The root Compose file runs the packaged stack locally; see the
+[Docker setup](docs/hosting.md). Use the native uv/npm workflow below for
+hot reload.
+
 Install Python 3.12+, uv, Node.js 22.12+, and KiCad 10 with footprint libraries.
 ngspice enables supported simulations. From the repository root:
 
