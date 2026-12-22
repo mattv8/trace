@@ -92,7 +92,7 @@ export function pinTrace(overrides: Partial<PinTraceView> = {}): PinTraceView {
       { t_ns: 4_100_000_000, gpio: 25, drive: 'high', pull: 'none', source: 'rmt_ch0', timed_by: 'peripheral' },
       { t_ns: 4_350_000_000, gpio: 25, drive: 'low', pull: 'none', source: 'rmt_ch0', timed_by: 'peripheral' },
     ],
-    resets: [{ t_ns: 4_200_000_000, cause: 'EXT_EN', injected_by: 'circuit' }],
+    resets: [{ t_ns: 4_200_000_000, cause: 'EXT_EN', scope: 'power-on', injected_by: 'circuit' }],
     audits: { '25': { register_writes: 2 }, '26': { register_writes: 0 } },
     limitations: [],
     ...overrides,

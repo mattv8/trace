@@ -48,7 +48,7 @@ def test_lock_pulse_width_exact():
     ("door", trace(pulse()), 1.5, 0.2, "start"),
     ("door", trace(pulse(), duration_ns=1_300_000_000), 0.5, 0.2, "end"),
     ("door", trace(pulse(), initial={27: "unknown"}), 0.5, 0.2, "unknown"),
-    ("door", trace(pulse(), resets=[{"t_ns": 1_100_000_000, "cause": "reset", "injected_by": "test"}]),
+    ("door", trace(pulse(), resets=[{"t_ns": 1_100_000_000, "cause": "reset", "scope": "digital", "injected_by": "test"}]),
      0.5, 0.2, "reset"),
     ("door", trace(pulse() + pulse(25, 1_300_000_000, 1_400_000_000)), 0.5, 0.2, "multiple"),
     ("door", trace([event(25, 1_000_000_000, "high")]), 0.5, 0.0, "high"),
@@ -171,7 +171,7 @@ def test_low_starting_before_window_is_reported():
 
 @pytest.mark.parametrize("time,blocked", [(500_000_000, True), (1_500_000_000, False)])
 def test_reset_at_window_boundaries(time, blocked):
-    value = trace(pulse(), resets=[{"t_ns": time, "cause": "reset", "injected_by": "test"}])
+    value = trace(pulse(), resets=[{"t_ns": time, "cause": "reset", "scope": "digital", "injected_by": "test"}])
     if blocked:
         with pytest.raises(ValueError, match="reset"):
             cosim.drive_from_trace(value, "door", 0.5, 0.25)

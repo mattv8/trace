@@ -16,7 +16,7 @@ def trace_data():
         "initial": {"25": {"drive": "low", "pull": "none"}, "26": {"drive": "hiz", "pull": "none"}},
         "events": [{"t_ns": 20, "gpio": 25, "drive": "high", "pull": "up", "source": "rmt",
                     "timed_by": "peripheral"}],
-        "resets": [{"t_ns": 50, "cause": "reset", "injected_by": "test"}],
+        "resets": [{"t_ns": 50, "cause": "reset", "scope": "digital", "injected_by": "test"}],
         "audits": {"26": {"register_writes": 0}}, "interventions": [], "circuit": None, "limitations": [],
     }
 
@@ -46,6 +46,9 @@ def test_audit_prevents_untouched():
     lambda d: d["events"][0].update(t_ns=101),
     lambda d: d["pins"].append(40),
     lambda d: d["resets"][0].update(injected_by="circuit"),
+    lambda d: d["resets"][0].update(scope="other"),
+    lambda d: d["resets"][0].update(scope="mask-G"),
+    lambda d: d["resets"][0].pop("scope"),
     lambda d: d.update(events=d["events"] * 10001),
 ])
 def test_invalid_trace_rejected(change):
@@ -102,6 +105,7 @@ def test_shape_digest_cpu_jitter_and_peripheral_delay():
         lambda d: d["events"][1].update(source="other"),
         lambda d: d["audits"]["26"].update(register_writes=1),
         lambda d: d["resets"][0].update(cause="other"),
+        lambda d: d["resets"][0].update(scope="app-cpu"),
         lambda d: d["events"].reverse(),
     ):
         changed = copy.deepcopy(data)
@@ -110,6 +114,13 @@ def test_shape_digest_cpu_jitter_and_peripheral_delay():
             for event in changed["events"]:
                 event["t_ns"] = 30
         assert pintrace.shape_digest(PinTrace.model_validate(changed)) != base
+
+
+@pytest.mark.parametrize("scope", ["power-on", "digital", "pro-cpu", "app-cpu", "cpus", "mask-a0"])
+def test_reset_scope_accepts_named_and_mask_forms(scope):
+    data = trace_data()
+    data["resets"][0]["scope"] = scope
+    assert PinTrace.model_validate(data).resets[0].scope == scope
 
 
 def test_boundary_reset_transition_unknown_and_end_pulse():

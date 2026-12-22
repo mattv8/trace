@@ -27,7 +27,9 @@ def good_run(shift=0):
             "producer": {"backend": "qemu", "method": "emulated-peripheral"},
             "duration_ns": 9_000_000_000, "pins": [25, 26, 27, 32],
             "initial": {str(pin): {"drive": "unknown", "pull": "none"} for pin in (25, 26, 27, 32)},
-            "events": sorted(events, key=lambda e: e["t_ns"]), "resets": [],
+            "events": sorted(events, key=lambda e: e["t_ns"]),
+            # Every boot starts the APP CPU once, before the guest configures the relay pads.
+            "resets": [{"t_ns": 363_811_176, "cause": "SW_CPU", "scope": "app-cpu", "injected_by": "firmware"}],
             "audits": {str(pin): {"register_writes": 0} for pin in (25, 26, 27, 32)},
             "interventions": [], "circuit": None, "limitations": []}
     return Run(decoded=tap.Decoded(trace=pintrace.PinTrace.model_validate(data), unmodelled=[],

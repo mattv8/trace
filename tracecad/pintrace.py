@@ -14,6 +14,7 @@ Drive = Literal["high", "low", "hiz", "unknown"]
 Pull = Literal["none", "up", "down", "unknown"]
 Gpio = Annotated[int, Field(ge=0, le=39)]
 Time = Annotated[int, Field(ge=0, le=60_000_000_000)]
+ResetScope = Literal["power-on", "digital", "pro-cpu", "app-cpu", "cpus"] | Annotated[str, Field(pattern=r"^mask-[0-9a-f]+$")]
 
 
 class PinState(Record):
@@ -31,6 +32,7 @@ class PinEvent(PinState):
 class ResetEvent(Record):
     t_ns: Time
     cause: str
+    scope: ResetScope
     injected_by: Literal["firmware", "circuit", "test"]
 
 
@@ -132,7 +134,7 @@ def shape_digest(trace: PinTrace) -> str:
         "initial": {key: value.model_dump() for key, value in trace.initial.items()},
         "audits": {key: value.model_dump() for key, value in trace.audits.items()},
         "events": events,
-        "resets": [[reset.cause, reset.injected_by] for reset in trace.resets],
+        "resets": [[reset.cause, reset.scope, reset.injected_by] for reset in trace.resets],
         "high_widths": high_widths,
     })
 

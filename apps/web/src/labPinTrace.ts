@@ -1,6 +1,6 @@
 import { ApiError } from './api'
 import { UnexpectedResponse } from './labFirmwareGuard'
-import type { PinDrive, PinPull, PinTraceView } from './labFirmware'
+import type { PinDrive, PinPull, PinTraceView, ResetScope } from './labFirmware'
 
 // Lane geometry in SVG units. The chart uses the same width rules as LabScope.
 export const PIN_LANE_HEIGHT = 36
@@ -14,6 +14,20 @@ export const DRIVE_WORDS: Record<PinDrive, string> = { high: 'High', low: 'Low',
 export const PULL_WORDS: Record<PinPull, string> = { none: 'None', up: 'Up', down: 'Down', unknown: 'Unknown' }
 export const TIMED_BY_WORDS: Record<'peripheral' | 'cpu', string> = { peripheral: 'Peripheral', cpu: 'CPU' }
 export const INJECTED_BY_WORDS: Record<'firmware' | 'circuit' | 'test', string> = { firmware: 'Firmware', circuit: 'Circuit', test: 'Test' }
+const RESET_SCOPE_WORDS: Record<Exclude<ResetScope, `mask-${string}`>, string> = {
+  'power-on': 'Power-on', digital: 'Digital', 'pro-cpu': 'PRO CPU', 'app-cpu': 'APP CPU', cpus: 'Both CPUs',
+}
+
+// Identifies one reset in the chart and the table; the scope keeps resets at one time apart.
+export function resetKey(reset: PinTraceView['resets'][number]): string {
+  return `${reset.t_ns}|${reset.cause}|${reset.scope}|${reset.injected_by}`
+}
+
+// A named scope in words; any other reset mask is shown as its hex value.
+export function resetScopeWord(scope: ResetScope): string {
+  if (scope.startsWith('mask-')) return `Mask 0x${scope.slice('mask-'.length).toUpperCase()}`
+  return RESET_SCOPE_WORDS[scope as Exclude<ResetScope, `mask-${string}`>]
+}
 
 export type PinInterval = {
   gpio: number

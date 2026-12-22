@@ -126,8 +126,15 @@ function isPinEvent(value: unknown): boolean {
     && isOneOf(PIN_PULLS, value.pull) && isString(value.source) && isOneOf(['peripheral', 'cpu'], value.timed_by)
 }
 
+const RESET_SCOPES = ['power-on', 'digital', 'pro-cpu', 'app-cpu', 'cpus']
+const MASK_SCOPE = /^mask-[0-9a-f]+$/
+
+function isResetScope(value: unknown): boolean {
+  return isOneOf(RESET_SCOPES, value) || (isString(value) && MASK_SCOPE.test(value))
+}
+
 function isReset(value: unknown): boolean {
-  return isObject(value) && isNumber(value.t_ns) && isString(value.cause)
+  return isObject(value) && isNumber(value.t_ns) && isString(value.cause) && isResetScope(value.scope)
     && isOneOf(['firmware', 'circuit', 'test'], value.injected_by)
 }
 

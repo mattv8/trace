@@ -1,10 +1,10 @@
 import pytest
 
 from tracecad.esp32.tap import decode
-from tracecad.pintrace import Circuit
+from tracecad.pintrace import Circuit, ResetEvent
 
 METHOD = "emulated-peripheral"
-BASE = "trace-tap 1\nP 0 25 Z N gpio c\nP 0 26 L D none c\n"
+BASE = "trace-tap 1\nP 0 25 Z N gpio c\nP 0 26 L D none c\nR 0 f 1 1\n"
 
 
 def run(text, **kwargs):
@@ -30,8 +30,8 @@ def test_scripted_trace():
             {"t_ns": 5, "gpio": 25, "drive": "unknown", "pull": "down",
              "source": "input-only", "timed_by": "cpu"},
         ],
-        "resets": [{"t_ns": 6, "cause": "SW", "injected_by": "test"},
-                   {"t_ns": 7, "cause": "UNKNOWN_99", "injected_by": "firmware"}],
+        "resets": [{"t_ns": 6, "cause": "POWERON", "scope": "mask-a", "injected_by": "test"},
+                   {"t_ns": 7, "cause": "UNKNOWN_99", "scope": "power-on", "injected_by": "firmware"}],
         "audits": {"25": {"register_writes": 2}, "26": {"register_writes": 0}},
         "interventions": [], "circuit": None, "limitations": [],
     }
@@ -90,12 +90,12 @@ def test_circuit_metadata_without_injection(circuit):
     ("U 1 rmt 100000000 1", "range"),
 ])
 def test_malformed_lines_report_line(line, reason):
-    with pytest.raises(ValueError, match=rf"line 4.*{reason}"):
+    with pytest.raises(ValueError, match=rf"line 5.*{reason}"):
         run(BASE + line + "\n")
 
 
 def test_timestamp_order():
-    with pytest.raises(ValueError, match="line 5.*timestamp"):
+    with pytest.raises(ValueError, match="line 6.*timestamp"):
         run(BASE + "W 2 25 out\nW 1 25 out\n")
 
 
@@ -110,12 +110,12 @@ def test_bad_header():
 
 
 def test_event_limit():
-    with pytest.raises(ValueError, match="line 10004.*10000"):
+    with pytest.raises(ValueError, match="line 10005.*10000"):
         run(BASE + "P 1 25 H N gpio p\n" * 10001)
 
 
 def test_ignored_records_still_validate():
-    with pytest.raises(ValueError, match="line 4.*drive"):
+    with pytest.raises(ValueError, match="line 5.*drive"):
         run(BASE + "P 1 30 bad N gpio c\n")
 
 
@@ -125,8 +125,8 @@ def test_no_terminating_header_is_invalid():
 
 
 def test_duplicate_requested_initial_is_error():
-    with pytest.raises(ValueError, match="line 4: duplicate initial state for GPIO 25"):
-        run(BASE + "P 0 25 H N gpio c\n")
+    with pytest.raises(ValueError, match="line 3: duplicate initial state for GPIO 25"):
+        run("trace-tap 1\nP 0 25 Z N gpio c\nP 0 25 H N gpio c\n")
 
 
 @pytest.mark.parametrize("record", ["R 0 1 3 3", "W 0 25 out"])
@@ -139,8 +139,84 @@ def test_zero_time_pin_after_initial_block_is_event(record):
 
 def test_repeated_unrequested_pin_ends_initial_block():
     text = "trace-tap 1\nP 0 30 Z N gpio c\nP 0 30 H N gpio c\n" + BASE.split("\n", 1)[1]
-    with pytest.raises(ValueError, match="missing initial"):
+    with pytest.raises(ValueError, match="line 3: repeated pad in the initial block"):
         run(text)
+
+
+@pytest.mark.parametrize(("mask", "scope"), [
+    ("f", "power-on"), ("7", "digital"), ("1", "pro-cpu"), ("2", "app-cpu"),
+    ("3", "cpus"), ("a", "mask-a"), ("8", "mask-8"),
+])
+def test_reset_scope_comes_from_mask(mask, scope):
+    assert run(BASE + f"R 1 {mask} 1 1\n").trace.resets[0].scope == scope
+
+
+def test_cause_comes_from_pro_cpu_only_when_its_bit_is_set():
+    resets = run(BASE + "R 1 2 3 12\nR 2 1 3 12\n").trace.resets
+    assert [(reset.cause, reset.scope) for reset in resets] == [("SW_CPU", "app-cpu"), ("SW", "pro-cpu")]
+
+
+def test_real_boot_records_decode_to_one_app_cpu_reset():
+    text = ("trace-tap 1\nP 0 25 X N iomux0 c\nP 0 26 L D none c\nP 0 27 X X iomux0 c\nP 0 32 X N iomux0 c\n"
+            "R 0 f 1 1\nR 363811176 2 1 12\nW 702071936 25 out\n")
+    result = decode(text, pins=[25, 26, 27, 32], duration_ns=800_000_000, method=METHOD)
+    assert result.trace.resets == [
+        ResetEvent(t_ns=363811176, cause="SW_CPU", scope="app-cpu", injected_by="firmware")]
+    assert result.first_writes == {"25": 702071936}
+    assert result.trace.audits["25"].register_writes == 1
+
+
+def test_first_write_per_pad_is_the_earliest_one():
+    assert run(BASE + "W 5 25 pin\nW 7 25 out\n").first_writes == {"25": 5}
+
+
+def test_write_inside_fault_pair_is_recorded_as_a_first_write():
+    assert run(BASE + "F 1 0 begin\nW 1 25 out\nF 1 0 end\n").first_writes == {"25": 1}
+
+
+def test_unrequested_pin_write_is_not_recorded():
+    assert run(BASE + "W 1 30 out\nW 2 26 out\n").first_writes == {"26": 2}
+
+
+def test_truncated_tap_without_power_on_returns_a_truncated_decode():
+    result = run("trace-tap 1\nP 0 25 Z N gpio c\nP 0 26 L D none c\nR 0 f 1")
+    assert result.truncated and result.dropped_tail == "R 0 f 1"
+    assert result.trace.limitations == ["tap truncated at end of run"]
+    assert result.trace.resets == []
+
+
+def test_truncated_tap_whose_complete_line_ends_the_block_is_not_an_error():
+    result = run("trace-tap 1\nP 0 25 Z N gpio c\nP 0 26 L D none c\nP 1 25 H N gpio c\nP 2 2")
+    assert result.truncated and result.dropped_tail == "P 2 2"
+    assert [(event.t_ns, event.drive) for event in result.trace.events] == [(1, "high")]
+
+
+def test_missing_power_on_record_is_error():
+    with pytest.raises(ValueError, match="line 4.*power-on"):
+        run("trace-tap 1\nP 0 25 Z N gpio c\nP 0 26 L D none c\nP 1 25 H N gpio c\n")
+
+
+def test_power_on_record_elsewhere_is_error():
+    with pytest.raises(ValueError, match="line 5.*power-on"):
+        run(BASE + "R 0 f 1 1\n")
+
+
+def test_power_on_record_with_other_mask_is_missing():
+    with pytest.raises(ValueError, match="line 4.*power-on"):
+        run("trace-tap 1\nP 0 25 Z N gpio c\nP 0 26 L D none c\nR 0 1 3 3\n")
+
+
+def test_fault_at_zero_directly_after_block_is_missing_power_on():
+    with pytest.raises(ValueError, match="line 3.*power-on"):
+        run("trace-tap 1\nP 0 25 Z N gpio c\nF 0 0 begin\nF 0 0 end\nP 0 26 L N gpio c\n")
+
+
+def test_digital_reset_inside_fault_pair_keeps_scope_and_mask():
+    result = run(BASE + "F 1 0 begin\nR 1 7 3 3\nF 1 0 end\n", injected=[(1, "test")])
+    assert result.trace.resets[0].scope == "digital"
+    assert result.trace.resets[0].injected_by == "test"
+    assert [reset.model_dump() for reset in result.faults[0].resets] == [
+        {"mask": 7, "pro_cause": "SW", "app_cause": "SW"}]
 
 
 @pytest.mark.parametrize("tail", ["U 1 rmt 10 ff", "W 1 25 out"])
@@ -184,17 +260,17 @@ def test_empty_and_multiple_fault_pairs_in_tap_order():
 
 
 @pytest.mark.parametrize(("records", "line"), [
-    ("F 1 0 end\n", 4),
-    ("F 1 0 begin\nF 1 1 begin\n", 5),
-    ("F 1 0 begin\nF 1 1 end\n", 5),
-    ("F 1 0 begin\nF 2 0 end\n", 5),
-    ("F 1 0 begin\nW 2 25 out\n", 5),
-    ("F 1 0 begin\nF 1 0 end\nF 2 0 begin\n", 6),
-    ("F 1 0 begin\n", 4),
-    ("F 1 8 begin\n", 4),
-    ("F 1 00 begin\n", 4),
-    ("F 1 0 START\n", 4),
-    ("F 1 0 begin\nQ 1\n", 5),
+    ("F 1 0 end\n", 5),
+    ("F 1 0 begin\nF 1 1 begin\n", 6),
+    ("F 1 0 begin\nF 1 1 end\n", 6),
+    ("F 1 0 begin\nF 2 0 end\n", 6),
+    ("F 1 0 begin\nW 2 25 out\n", 6),
+    ("F 1 0 begin\nF 1 0 end\nF 2 0 begin\n", 7),
+    ("F 1 0 begin\n", 5),
+    ("F 1 8 begin\n", 5),
+    ("F 1 00 begin\n", 5),
+    ("F 1 0 START\n", 5),
+    ("F 1 0 begin\nQ 1\n", 6),
 ])
 def test_fault_pair_violations_report_line(records, line):
     with pytest.raises(ValueError, match=rf"line {line}(?:\D|$)"):
@@ -220,7 +296,7 @@ def test_rmt_write_counts_like_other_configuring_writes():
 
 
 def test_unknown_register_inside_fault_is_rejected():
-    with pytest.raises(ValueError, match="line 5.*register"):
+    with pytest.raises(ValueError, match="line 6.*register"):
         run(BASE + "F 1 0 begin\nW 1 25 unknown\nF 1 0 end\n")
 
 
@@ -230,21 +306,15 @@ def test_fault_write_limit(count, valid):
     if valid:
         assert len(run(text).faults[0].writes) == count
     else:
-        with pytest.raises(ValueError, match="line 69"):
+        with pytest.raises(ValueError, match="line 70"):
             run(text)
 
 
 def test_fault_reset_accepts_test_injection_and_rejects_circuit_origin(circuit):
     text = BASE + "F 1 0 begin\nR 1 1 3 3\nF 1 0 end\n"
     assert run(text, injected=[(1, "test")]).trace.resets[0].injected_by == "test"
-    with pytest.raises(ValueError, match="line 5"):
+    with pytest.raises(ValueError, match="line 6"):
         run(text, injected=[(1, "circuit")], circuit=circuit)
-
-
-def test_fault_record_at_zero_ends_initial_block():
-    text = "trace-tap 1\nP 0 25 Z N gpio c\nF 0 0 begin\nF 0 0 end\nP 0 26 L N gpio c\n"
-    with pytest.raises(ValueError, match="missing initial"):
-        run(text)
 
 
 def test_same_timestamp_pad_events_are_sliced_by_position():
@@ -292,12 +362,12 @@ def test_event_limit_inside_fault_pair(count):
     if count == 10000:
         assert run(text).faults[0].events_inside == 10000
     else:
-        with pytest.raises(ValueError, match="line 10005.*10000"):
+        with pytest.raises(ValueError, match="line 10006.*10000"):
             run(text)
 
 
 def test_unknown_pull_is_accepted_in_initial_state_and_event():
-    result = run("trace-tap 1\nP 0 25 Z X gpio c\nP 0 26 L N gpio c\nP 1 25 H X sig1 p\n")
+    result = run("trace-tap 1\nP 0 25 Z X gpio c\nP 0 26 L N gpio c\nR 0 f 1 1\nP 1 25 H X sig1 p\n")
     assert result.trace.initial["25"].pull == "unknown"
     assert result.trace.events[0].pull == "unknown"
 

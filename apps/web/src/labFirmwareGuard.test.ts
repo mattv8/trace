@@ -71,6 +71,19 @@ describe('pin trace boundary (V7, R2-O3)', () => {
     expect(parsePinTrace(pinTrace()).sha256).toBe(DIGEST_TRACE)
   })
 
+  it('accepts each reset scope and refuses an unknown or missing one', () => {
+    for (const scope of ['power-on', 'digital', 'pro-cpu', 'app-cpu', 'cpus', 'mask-a0'] as const) {
+      const trace = pinTrace({ resets: [{ t_ns: 1, cause: 'SW_CPU', scope, injected_by: 'firmware' }] })
+      expect(parsePinTrace(trace).resets[0].scope).toBe(scope)
+    }
+    for (const scope of ['app', 'mask-', 'mask-G', 'Power-on', '']) {
+      const trace = pinTrace({ resets: [{ t_ns: 1, cause: 'SW_CPU', scope: scope as never, injected_by: 'firmware' }] })
+      expect(() => parsePinTrace(trace)).toThrow(UnexpectedResponse)
+    }
+    const missing = pinTrace({ resets: [{ t_ns: 1, cause: 'SW_CPU', injected_by: 'firmware' } as never] })
+    expect(() => parsePinTrace(missing)).toThrow(UnexpectedResponse)
+  })
+
   it('throws an UnexpectedResponse for an unknown drive or pull value', () => {
     const badDrive = pinTrace({ events: [{ ...pinTrace().events[0], drive: 'open-drain' as never }] })
     expect(() => parsePinTrace(badDrive)).toThrow(UnexpectedResponse)

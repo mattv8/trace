@@ -225,7 +225,7 @@ def test_en_low_needs_exactly_one_power_on_reset_at_hold(resets, injected_by, pa
     for run in runs:
         for offset, cause in resets:
             run.decoded.trace.resets.append(
-                pintrace.ResetEvent(t_ns=1_100_000_000 + offset, cause=cause, injected_by=injected_by))
+                pintrace.ResetEvent(t_ns=1_100_000_000 + offset, cause=cause, scope="power-on", injected_by=injected_by))
     result = scenario("A7", "en-low", fault, runs)
     status = next(item for item in result.checks if item.name == "action-observed").status
     assert (status == "pass") is passes
@@ -255,7 +255,7 @@ def _marked_run(*, before=(), inside=(), after=(), writes=(), resets=()):
     trace.events.sort(key=lambda event: event.t_ns)
     events_before = sum(event.t_ns < mark_time for event in trace.events) + len(before)
     for record in resets:
-        trace.resets.append(pintrace.ResetEvent(t_ns=mark_time, cause=record.pro_cause, injected_by="test"))
+        trace.resets.append(pintrace.ResetEvent(t_ns=mark_time, cause=record.pro_cause, scope="digital", injected_by="test"))
     base.decoded.faults = [tap.FaultMark(index=0, t_ns=mark_time, events_before=events_before,
                                          events_inside=len(inside), resets=list(resets), writes=list(writes))]
     return FaultRun(decoded=base.decoded, status="ended")
@@ -330,7 +330,7 @@ def test_unrelated_later_reset_cannot_prove_reset_action():
 
     runs = [_marked_run() for _ in range(3)]
     for run in runs:
-        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_001, cause="reset", injected_by="test"))
+        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_001, cause="reset", scope="digital", injected_by="test"))
     result = scenario("A7", "reset", parse("gpio25=H+100000000:reset=dig")[0], runs)
     assert next(check for check in result.checks if check.name == "action-observed").status == "fail"
 
@@ -509,9 +509,22 @@ def test_en_low_with_empty_pair_is_not_proven_by_later_reset():
     fault = parse("gpio25=H+100000000:en-low=100")[0]
     runs = [_marked_run() for _ in range(3)]
     for run in runs:
-        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_100, cause="POWERON", injected_by="test"))
+        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_100, cause="POWERON", scope="power-on", injected_by="test"))
     result = scenario("A7", "en-low", fault, runs)
     assert next(item for item in result.checks if item.name == "action-observed").status == "fail"
+
+
+@pytest.mark.parametrize(("scope", "passes"), [("power-on", True), ("digital", False), ("app-cpu", False)])
+def test_en_low_release_must_be_a_power_on_scope(scope, passes):
+    from tracecad.esp32.faults import parse, scenario
+
+    fault = parse("gpio25=H+100000000:en-low=100")[0]
+    runs = [_marked_run(inside=[_event(1_100_000_000, 25, "low")]) for _ in range(3)]
+    for run in runs:
+        run.decoded.trace.resets.append(
+            pintrace.ResetEvent(t_ns=1_100_000_100, cause="POWERON", scope=scope, injected_by="test"))
+    result = scenario("A7", "en-low", fault, runs)
+    assert (next(item for item in result.checks if item.name == "action-observed").status == "pass") is passes
 
 
 @pytest.mark.parametrize(("release", "passes"), [
@@ -525,7 +538,7 @@ def test_en_low_release_of_trigger_pad_must_be_inside_pair(release, passes):
     fault = parse("gpio25=H+100000000:en-low=100")[0]
     runs = [_marked_run(inside=[copy.deepcopy(release)]) for _ in range(3)]
     for run in runs:
-        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_100, cause="POWERON", injected_by="test"))
+        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_100, cause="POWERON", scope="power-on", injected_by="test"))
     result = scenario("A7", "en-low", fault, runs)
     assert (next(item for item in result.checks if item.name == "action-observed").status == "pass") is passes
 
@@ -552,7 +565,7 @@ def test_en_low_requires_release_while_trigger_closure_is_open_through_unknown()
         trace.events.append(_event(1_050_000_000, 25, "unknown"))
         trace.events.sort(key=lambda event: event.t_ns)
         run.decoded.faults[0].events_before += 1
-        trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_100, cause="POWERON", injected_by="test"))
+        trace.resets.append(pintrace.ResetEvent(t_ns=1_100_000_100, cause="POWERON", scope="power-on", injected_by="test"))
     result = scenario("A7", "en-low", fault, runs)
     assert next(item for item in result.checks if item.name == "action-observed").status == "fail"
 

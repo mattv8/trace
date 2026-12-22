@@ -3,7 +3,7 @@ import { ApiError } from './api'
 import type { createApi } from './api'
 import { MetaRow } from './MetaRow'
 import { format } from './labScope'
-import { INJECTED_BY_WORDS, PIN_LANE_HEIGHT, PIN_LEVEL, PIN_TOP, DRIVE_WORDS, PULL_WORDS, TIMED_BY_WORDS, auditSentence, driveRuns, pinChartHeight, pinIntervals, pinLaneTop, pinsLabel, traceFailure, type DriveRun, type PinInterval } from './labPinTrace'
+import { INJECTED_BY_WORDS, PIN_LANE_HEIGHT, PIN_LEVEL, PIN_TOP, DRIVE_WORDS, PULL_WORDS, TIMED_BY_WORDS, auditSentence, driveRuns, pinChartHeight, pinIntervals, pinLaneTop, pinsLabel, resetKey, resetScopeWord, traceFailure, type DriveRun, type PinInterval } from './labPinTrace'
 import { METHOD_COPY, NS_PER_MS, STEERED_WORD, milliseconds, shortHash, type EvidenceMethod, type PinTraceView } from './labFirmware'
 import './LabScope.css'
 
@@ -71,9 +71,9 @@ function LoadedTrace({ trace, width }: { trace: PinTraceView; width: number }) {
     {trace.resets.length > 0 && <div id="lab-pin-resets">
       <h4 className="lab-evidence-subtitle">Resets</h4>
       <div className="lab-evidence-table"><table className="data-table">
-        <thead><tr><th>Time (ms)</th><th>Cause</th><th>Injected by</th></tr></thead>
-        <tbody>{trace.resets.map((reset) => <tr key={`${reset.t_ns}|${reset.cause}|${reset.injected_by}`} data-reset-time={reset.t_ns}>
-          <td className="num">{milliseconds(reset.t_ns)}</td><td>{reset.cause}</td><td>{INJECTED_BY_WORDS[reset.injected_by]}</td>
+        <thead><tr><th>Time (ms)</th><th>Scope</th><th>Cause</th><th>Injected by</th></tr></thead>
+        <tbody>{trace.resets.map((reset) => <tr key={resetKey(reset)} data-reset-time={reset.t_ns}>
+          <td className="num">{milliseconds(reset.t_ns)}</td><td>{resetScopeWord(reset.scope)}</td><td>{reset.cause}</td><td>{INJECTED_BY_WORDS[reset.injected_by]}</td>
         </tr>)}</tbody>
       </table></div>
     </div>}
@@ -172,10 +172,10 @@ function PinChart({ trace, intervals, width }: { trace: PinTraceView; intervals:
       </pattern>
     </defs>
     {trace.pins.map((gpio, lane) => <PinLane key={gpio} gpio={gpio} top={pinLaneTop(lane)} runs={driveRuns(intervals, gpio)} xAt={xAt} plotWidth={plotWidth} />)}
-    {trace.resets.map((reset) => <g key={`${reset.t_ns}|${reset.cause}|${reset.injected_by}`}>
+    {trace.resets.map((reset) => <g key={resetKey(reset)}>
       <line x1={xAt(reset.t_ns)} x2={xAt(reset.t_ns)} y1={PIN_TOP} y2={bottom} strokeWidth="1" strokeDasharray="2 2" style={{ stroke: 'var(--color-warning)' }} />
       <text x={xAt(reset.t_ns)} y={PIN_TOP - 6} textAnchor="middle">R</text>
-      <title>{`Reset at ${format(reset.t_ns / NS_PER_MS)} ms, ${reset.cause}, injected by ${INJECTED_BY_WORDS[reset.injected_by]}`}</title>
+      <title>{`Reset at ${format(reset.t_ns / NS_PER_MS)} ms, ${resetScopeWord(reset.scope)}, ${reset.cause}, injected by ${INJECTED_BY_WORDS[reset.injected_by]}`}</title>
     </g>)}
     {ticks.map((value) => <text key={value} x={xAt(value)} y={height - 8} textAnchor="middle">
       {format(value / NS_PER_MS)}{value === durationNs ? ' ms' : ''}

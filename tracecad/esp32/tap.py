@@ -24,6 +24,9 @@ RESET_CAUSES: Mapping[int, str] = {
     15: "BROWNOUT", 16: "RTCWDT_RTC",
 }
 
+_SCOPES: Mapping[int, str] = {0xF: "power-on", 0x7: "digital", 0x1: "pro-cpu", 0x2: "app-cpu", 0x3: "cpus"}
+_POWER_ON_MASK = 0xF
+_PRO_CPU_BIT = 0x1
 _DRIVES = {"H": "high", "L": "low", "Z": "hiz", "X": "unknown"}
 _PULLS = {"N": "none", "U": "up", "D": "down", "X": "unknown"}
 _TIMING = {"p": "peripheral", "c": "cpu"}
@@ -74,10 +77,16 @@ class Decoded(Record):
     truncated: bool
     dropped_tail: str
     faults: list[FaultMark] = Field(default_factory=list)
+    # Time of the first configuring write (a W record) per requested pin, keyed by GPIO number.
+    first_writes: dict[str, int] = Field(default_factory=dict)
 
 
 def _cause(code: int) -> str:
     return RESET_CAUSES.get(code, f"UNKNOWN_{code}")
+
+
+def _scope(mask: int) -> str:
+    return _SCOPES.get(mask, f"mask-{mask:x}")
 
 
 def _error(line: int, reason: str) -> ValueError:
@@ -154,6 +163,8 @@ def decode(
     previous = 0
     initial_block = True
     initial_gpios: set[int] = set()
+    power_on_seen = False
+    first_writes: dict[str, int] = {}
     for line_no, line in enumerate(lines[1:], 2):
         fields = line.split(" ")
         kind = fields[0]
@@ -172,8 +183,12 @@ def decode(
             if timestamp != active.t_ns:
                 raise _error(line_no, "fault pair timestamp differs")
         previous = timestamp
-        if kind != "P" or timestamp != 0:
+        block_end = initial_block and (kind != "P" or timestamp != 0)
+        if block_end:
             initial_block = False
+            # A cut-off tap may have lost its power-on record; only a complete tap can be faulted for it.
+            if not truncated and (kind != "R" or timestamp != 0 or _number(fields[2], line_no, base=16) != _POWER_ON_MASK):
+                raise _error(line_no, "missing power-on reset")
         if kind == "F":
             if re.fullmatch(r"[0-7]", fields[2], flags=re.ASCII) is None:
                 raise _error(line_no, "invalid fault index")
@@ -205,7 +220,7 @@ def decode(
             if initial_block and gpio in initial_gpios:
                 if gpio in pins:
                     raise _error(line_no, f"duplicate initial state for GPIO {gpio}")
-                initial_block = False
+                raise _error(line_no, "repeated pad in the initial block")
             if initial_block:
                 initial_gpios.add(gpio)
             if gpio in pins:
@@ -226,10 +241,17 @@ def decode(
                 active.writes.append(FaultWrite(gpio=gpio, field=fields[3]))
             if gpio in pins:
                 audits[str(gpio)].register_writes += 1
+                first_writes.setdefault(str(gpio), timestamp)
         elif kind == "R":
             mask = _number(fields[2], line_no, base=16)
             cause = _number(fields[3], line_no)
             app_cause = _number(fields[4], line_no)
+            if block_end and mask == _POWER_ON_MASK and timestamp == 0:
+                # The power-on record starts the run; it is the origin, not a reset event.
+                power_on_seen = True
+                continue
+            if mask == _POWER_ON_MASK and timestamp == 0:
+                raise _error(line_no, "power-on reset outside the start of the run")
             origin = injections.get(timestamp, "firmware")
             if active is not None:
                 if timestamp in injections and origin != "test":
@@ -239,7 +261,10 @@ def decode(
                                                 app_cause=_cause(app_cause)))
             if timestamp in injections:
                 matched.add(timestamp)
-            resets.append(ResetEvent(t_ns=timestamp, cause=_cause(cause), injected_by=origin))
+            # The PRO CPU's cause is reported only when its bit is set; otherwise the APP CPU's applies.
+            reported = cause if mask & _PRO_CPU_BIT else app_cause
+            resets.append(ResetEvent(t_ns=timestamp, cause=_cause(reported), scope=_scope(mask),
+                                     injected_by=origin))
         else:
             block = _token(fields[2], line_no)
             offset = _number(fields[3], line_no, base=16)
@@ -249,6 +274,8 @@ def decode(
         raise _error(fault_line, "fault pair is not closed")
     if len(initial) != len(pins):
         raise _error(len(lines), "missing initial state")
+    if not power_on_seen and not truncated:
+        raise _error(len(lines), "missing power-on reset")
     if set(injections) != matched:
         raise _error(len(lines), "unmatched injected reset")
     trace = PinTrace(
@@ -258,4 +285,5 @@ def decode(
         interventions=list(interventions), circuit=circuit,
         limitations=["tap truncated at end of run"] if truncated else [],
     )
-    return Decoded(trace=trace, unmodelled=unmodelled, truncated=truncated, dropped_tail=dropped_tail, faults=faults)
+    return Decoded(trace=trace, unmodelled=unmodelled, truncated=truncated, dropped_tail=dropped_tail,
+                   faults=faults, first_writes=first_writes)

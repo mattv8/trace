@@ -98,8 +98,8 @@ sys.exit(0)
 
 
 def render_tap(width_delta=0):
-    lines = ["trace-tap 1", *(f"P 0 {gpio} X N none c" for gpio in range(40))]
-    events = []
+    lines = ["trace-tap 1", *(f"P 0 {gpio} X N none c" for gpio in range(40)), "R 0 f 1 1"]
+    events = [(363_811_176, "R 363811176 2 1 12")]  # the boot that starts the APP CPU
     for pin, signal_number, start, width in SPECS:
         end = start + width + (width_delta if pin == 25 else 0)
         for time, drive, source, timing in ((start - 500_000_000, "L", "gpio", "c"),

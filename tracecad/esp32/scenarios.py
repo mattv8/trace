@@ -15,6 +15,7 @@ from tracecad.evidence import Check, Scenario
 
 RMT_TICK_NS = 3125
 PINS = (25, 26, 27, 32)
+_RELAY_PINS = (25, 27, 32)
 _PULSES = ((25, 87, 250_000_000), (27, 88, 250_000_000), (32, 89, 2_200_000_000))
 _MARKERS = ("setup", "initialized", "boot_inhibited", "ready", "unknown",
             "door", "busy", "light", "busy", "lock", "busy", "maintenance", "released", "done")
@@ -35,6 +36,44 @@ def check(name: str, observations, predicate) -> Check:
         try:
             if run is None or not predicate(run):
                 return Check(name=name, status="fail", detail=f"Run {index} failed {name}.")
+        except Exception:  # noqa: BLE001 - malformed observations cannot pass
+            return Check(name=name, status="unknown", detail=f"Run {index} has invalid data for {name}.")
+    return Check(name=name, status="pass", detail=f"All runs passed {name}.")
+
+
+def _first_configuration(run: Run) -> int | None:
+    """The earliest configuring write or pad event on a relay pad, or None when there is none."""
+    times = [run.decoded.first_writes[str(gpio)] for gpio in _RELAY_PINS if str(gpio) in run.decoded.first_writes]
+    times += [event.t_ns for event in run.decoded.trace.events if event.gpio in _RELAY_PINS]
+    return min(times, default=None)
+
+
+def _boot_resets(observations) -> Check:
+    """Exactly one reset: the firmware's APP CPU start, before the relay pads are configured."""
+    name = "boot-resets-only"
+    if not observations:
+        return Check(name=name, status="unknown", detail="No runs were available.")
+    for index, run in enumerate(observations, 1):
+        try:
+            resets = run.decoded.trace.resets
+            found = ", ".join(f"{reset.scope} by {reset.injected_by} at {reset.t_ns} ns"
+                              for reset in resets) or "none"
+            unrecorded = [gpio for gpio in _RELAY_PINS if run.decoded.trace.audits[str(gpio)].register_writes
+                          and str(gpio) not in run.decoded.first_writes]
+            if unrecorded:
+                # A configured pad without a write time cannot be placed against the reset.
+                return Check(name=name, status="unknown",
+                             detail=f"Run {index} has configuring writes on GPIO {unrecorded} without a "
+                                    "recorded write time.")
+            first = _first_configuration(run)
+            boot = (len(resets) == 1 and resets[0].scope == "app-cpu" and resets[0].injected_by == "firmware"
+                    and first is not None and resets[0].t_ns < first)
+            if not boot:
+                boundary = "none recorded" if first is None else f"{first} ns"
+                return Check(name=name, status="fail",
+                             detail=f"Run {index} resets: {found}; required one app-cpu reset by firmware "
+                                    f"before the first configuring write or event on GPIO25, 27 or 32 "
+                                    f"({boundary}).")
         except Exception:  # noqa: BLE001 - malformed observations cannot pass
             return Check(name=name, status="unknown", detail=f"Run {index} has invalid data for {name}.")
     return Check(name=name, status="pass", detail=f"All runs passed {name}.")
@@ -277,8 +316,7 @@ def tier_a(runs: Sequence[Run]) -> list[Scenario]:
         except Exception:  # noqa: BLE001 - models may have been mutated after creation
             observations.append(None)
     common, digest, shape, spread = common_observation_checks(observations)
-    common[4:4] = [check("target", observations, _target),
-                   check("no-resets", observations, lambda r: not r.decoded.trace.resets)]
+    common[4:4] = [check("target", observations, _target), _boot_resets(observations)]
     cache = _pulses(observations)
     a1 = [
         check("gpio26-untouched", observations, lambda r: pintrace.untouched(r.decoded.trace, 26)),

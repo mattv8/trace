@@ -321,7 +321,7 @@ def _action_observed(fault: Fault, mark: tap.FaultMark, trace: pintrace.PinTrace
         return bool(mark.resets)
     if isinstance(action, EnLow):
         released = [reset for reset in trace.resets if reset.t_ns == mark.t_ns + action.hold_ns]
-        return (len(released) == 1 and released[0].cause == "POWERON"
+        return (len(released) == 1 and released[0].cause == "POWERON" and released[0].scope == "power-on"
                 and _trigger_released_inside(fault.trigger.gpio, trace, mark))
     if isinstance(action, Poke):
         return _matching_write(fault, mark) is not None

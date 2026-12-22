@@ -35,7 +35,7 @@ def test_empty_runs_fail_closed():
 
 @pytest.mark.parametrize(("change", "name"), [
     ("few", "runs"), ("timeout", "complete"), ("truncated", "complete"), ("tail", "complete"),
-    ("unmodelled", "modelled"), ("pins", "pins"), ("target", "target"), ("reset", "no-resets"),
+    ("unmodelled", "modelled"), ("pins", "pins"), ("target", "target"), ("reset", "boot-resets-only"),
     ("shape", "shape"), ("pin-order", "pins"),
 ])
 def test_common_checks_fail_every_scenario(change, name):
@@ -60,10 +60,90 @@ def test_common_checks_fail_every_scenario(change, name):
     elif change == "target":
         run.uart = run.uart.replace("native-rmt", "fake-rmt")
     elif change == "reset":
-        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=10, cause="reset", injected_by="test"))
+        run.decoded.trace.resets.append(pintrace.ResetEvent(t_ns=10, cause="reset", scope="digital", injected_by="test"))
     elif change == "shape":
         run.decoded.trace.events[1].source = "gpio"
     assert all(failed(scenarios(runs), name_, name) for name_ in ("A1", "A2", "A3", "A4", "A5"))
+
+
+@pytest.mark.parametrize(("change", "passes"), [
+    ("boot-only", True),
+    ("none", False),
+    ("digital", False),
+    ("app-cpu-after-config", False),
+    ("pro-cpu", False),
+    ("injected-by-test", False),
+    ("two-boots", False),
+])
+def test_boot_resets_only_requires_the_single_app_cpu_boot_reset(change, passes):
+    run = good_run()
+    resets = run.decoded.trace.resets
+    if change == "none":
+        resets.clear()
+    elif change == "digital":
+        resets[0].scope = "digital"
+    elif change == "app-cpu-after-config":
+        resets[0].t_ns = 1_500_000_000
+    elif change == "pro-cpu":
+        resets[0].scope = "pro-cpu"
+    elif change == "injected-by-test":
+        resets[0].injected_by = "test"
+    elif change == "two-boots":
+        resets.append(pintrace.ResetEvent(t_ns=100_000_000, cause="SW_CPU", scope="app-cpu", injected_by="firmware"))
+    result = scenarios([run, run, run])
+    assert all(item.passed is passes for item in result.values())
+    if not passes:
+        assert failed(result, "A1", "boot-resets-only")
+
+
+def _boot_check(run):
+    return next(item for item in scenarios([run, run, run])["A1"].checks if item.name == "boot-resets-only")
+
+
+def _without_relay_events(run):
+    run.decoded.trace.events = [event for event in run.decoded.trace.events if event.gpio not in (25, 27, 32)]
+
+
+def test_write_before_reset_fails_with_no_relay_events():
+    run = good_run()
+    _without_relay_events(run)
+    run.decoded.first_writes = {"25": 100_000_000}
+    assert _boot_check(run).status == "fail"
+
+
+def test_recorded_write_before_reset_fails_though_events_come_later():
+    # Only the recorded write time, not the later relay event, can fail this run.
+    run = good_run()
+    run.decoded.first_writes = {"25": 100_000_000}
+    assert _boot_check(run).status == "fail"
+
+
+def test_no_relay_configuration_at_all_fails_the_boot_check():
+    run = good_run()
+    _without_relay_events(run)
+    run.decoded.first_writes = {}
+    assert _boot_check(run).status == "fail"
+
+
+def test_reset_at_the_first_write_time_fails():
+    run = good_run()
+    run.decoded.first_writes = {"25": 363_811_176}
+    assert _boot_check(run).status == "fail"
+
+
+def test_configured_pad_without_a_recorded_write_time_is_unknown():
+    run = good_run()
+    run.decoded.trace.audits["25"].register_writes = 1
+    run.decoded.first_writes = {}
+    assert _boot_check(run).status == "unknown"
+
+
+def test_boot_resets_detail_names_what_was_found():
+    run = good_run()
+    run.decoded.trace.resets[0].scope = "digital"
+    check_ = next(item for item in scenarios([run, run, run])["A1"].checks if item.name == "boot-resets-only")
+    assert check_.status == "fail"
+    assert "digital" in check_.detail and "363811176" in check_.detail
 
 
 @pytest.mark.parametrize(("case", "scenario", "checks"), [

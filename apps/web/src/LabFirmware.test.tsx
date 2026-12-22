@@ -415,10 +415,22 @@ describe('pin trace panel', () => {
     expect(textOf(byId(root, 'lab-pin-audits'))).toContain('GPIO25: 2 configuring register writes.')
     expect(textOf(byId(root, 'lab-pin-audits'))).toContain('GPIO26: untouched (no events, 0 configuring register writes).')
     expect(all(root, (item) => item.attrs['data-reset-time'] !== undefined)).toHaveLength(1)
+    expect(textOf(byId(root, 'lab-pin-resets'))).toContain('Power-on')
     // GPIO25 has three states (power-on, high, low) and GPIO26 one (power-on to the end of the run).
     expect(all(root, (item) => item.attrs['data-pin'] !== undefined && item.tag === 'tr')).toHaveLength(4)
     expect(byId(root, 'lab-pin-chart').attrs['aria-label']).toContain('Pin timeline for GPIO25 and GPIO26')
     expect(textOf(byId(root, 'lab-pin-legend'))).toContain('High impedance')
+  })
+
+  it('names the scope of each reset in its chart tooltip, so same-time resets are told apart', () => {
+    const root = panel({ status: 'loaded', trace: pinTrace({ resets: [
+      { t_ns: 4_200_000_000, cause: 'SW', scope: 'power-on', injected_by: 'test' },
+      { t_ns: 4_200_000_000, cause: 'SW', scope: 'digital', injected_by: 'test' },
+    ] }) })
+    const tips = all(byId(root, 'lab-pin-chart'), (item) => item.tag === 'title').map((item) => textOf(item))
+    expect(tips).toHaveLength(2)
+    expect(tips[0]).toContain('Power-on')
+    expect(tips[1]).toContain('Digital')
   })
 })
 

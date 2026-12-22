@@ -104,6 +104,9 @@ export type FirmwareEvidenceView = {
   unrecognized: { sha256: string | null }[]
 }
 
+// Which reset domains a reset reached: a named scope, or `mask-<hex>` for any other reset mask.
+export type ResetScope = 'power-on' | 'digital' | 'pro-cpu' | 'app-cpu' | 'cpus' | `mask-${string}`
+
 export type PinTraceView = {
   sha256: string
   schema: 'trace.pin-trace/1'
@@ -112,7 +115,7 @@ export type PinTraceView = {
   pins: number[]
   initial: Record<string, { drive: PinDrive; pull: PinPull }>
   events: { t_ns: number; gpio: number; drive: PinDrive; pull: PinPull; source: string; timed_by: 'peripheral' | 'cpu' }[]
-  resets: { t_ns: number; cause: string; injected_by: 'firmware' | 'circuit' | 'test' }[]
+  resets: { t_ns: number; cause: string; scope: ResetScope; injected_by: 'firmware' | 'circuit' | 'test' }[]
   audits: Record<string, { register_writes: number }>
   limitations: string[]
 }

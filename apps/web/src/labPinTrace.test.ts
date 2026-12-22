@@ -2,7 +2,26 @@ import { describe, expect, it } from 'vitest'
 import { ApiError } from './api'
 import { UnexpectedResponse } from './labFirmwareGuard'
 import type { PinDrive, PinTraceView } from './labFirmware'
-import { PULL_WORDS, auditSentence, driveRuns, pinIntervals, pinsLabel, traceFailure } from './labPinTrace'
+import { PULL_WORDS, auditSentence, driveRuns, pinIntervals, pinsLabel, resetKey, resetScopeWord, traceFailure } from './labPinTrace'
+
+describe('reset keys', () => {
+  it('keeps two resets at one time apart when only their scope differs', () => {
+    const reset = { t_ns: 5, cause: 'SW', scope: 'power-on' as const, injected_by: 'test' as const }
+    expect(resetKey(reset)).not.toBe(resetKey({ ...reset, scope: 'digital' }))
+    expect(resetKey(reset)).toBe(resetKey({ ...reset }))
+  })
+})
+
+describe('reset scope words', () => {
+  it('names each scope in words and shows any other mask in hex', () => {
+    expect(resetScopeWord('power-on')).toBe('Power-on')
+    expect(resetScopeWord('digital')).toBe('Digital')
+    expect(resetScopeWord('pro-cpu')).toBe('PRO CPU')
+    expect(resetScopeWord('app-cpu')).toBe('APP CPU')
+    expect(resetScopeWord('cpus')).toBe('Both CPUs')
+    expect(resetScopeWord('mask-a0')).toBe('Mask 0xA0')
+  })
+})
 
 type EventInput = { t: number; gpio?: number; drive: PinDrive; source?: string; timedBy?: 'peripheral' | 'cpu' }
 
