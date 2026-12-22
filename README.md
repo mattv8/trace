@@ -5,33 +5,227 @@ browser workspace shows schematic and PCB previews, checks, simulation results
 and downloadable files. An MCP server lets compatible clients inspect and edit
 designs.
 
-## Get started
+## Quick Start
 
-For the packaged stack, follow [Docker setup](docs/hosting.md). It includes
-KiCad, ngspice, the web workspace and the firmware tools.
+### Prerequisites
 
-For a local source checkout, install Python 3.12 or newer, [uv](https://docs.astral.sh/uv/),
-Node.js 22.12 or newer, and KiCad 10 with its footprint libraries. Install
-ngspice for supported simulations.
+Install Docker with Docker Compose 2.23.1 or newer (check with
+`docker compose version`). The image is several gigabytes and built for
+linux/amd64; other processors have to emulate it, which is slower.
 
-```sh
-uv sync --frozen
-npm --prefix apps/web ci
-npm --prefix apps/web run build
-uv run tracecad demo
-uv run tracecad worker
+### Setup
+
+The blocks below are generated from [`.env.example`](.env.example) and
+[`docker-compose.yml`](docker-compose.yml).
+
+1. Create `.env` in a new directory:
+
+   <details>
+   <summary>Click to expand .env template</summary>
+
+   ```bash
+   # =============================================================================
+   # Trace - Environment Configuration
+   # =============================================================================
+   # Copy this file to .env beside docker-compose.yml. Only POSTGRES_PASSWORD is required.
+
+   # -----------------------------------------------------------------------------
+   # Database
+   # -----------------------------------------------------------------------------
+   # Generate with: openssl rand -hex 32
+   # Changing this later does not change the password of an existing database.
+   POSTGRES_PASSWORD=
+
+   # -----------------------------------------------------------------------------
+   # Access
+   # -----------------------------------------------------------------------------
+   # By default only this computer can open Trace, at http://localhost:8300.
+   # To serve it at your own address, use an HTTPS reverse proxy that keeps the
+   # Host header, and set both names. The URL must match the browser's exactly.
+   # TRACE_HOST=trace.example.com
+   # TRACE_PUBLIC_URL=https://trace.example.com
+
+   # Set the bind address when the proxy runs on another machine. This also exposes
+   # unencrypted HTTP on that address; signing in works only at TRACE_PUBLIC_URL.
+   # TRACE_BIND_IP=127.0.0.1
+   # TRACE_PORT=8300
+
+   # -----------------------------------------------------------------------------
+   # Image
+   # -----------------------------------------------------------------------------
+   # Stay on one release instead of following the latest.
+   # TRACE_IMAGE=hub.docker.visnovsky.us/library/trace:vX.Y.Z
+
+   # -----------------------------------------------------------------------------
+   # Password reset email (optional)
+   # -----------------------------------------------------------------------------
+   # Without a host, an administrator issues reset links.
+   # TRACE_SMTP_HOST=smtp.example.org
+   # TRACE_SMTP_FROM=no-reply@example.org
+   # TRACE_SMTP_SECURITY=starttls
+   # TRACE_SMTP_PORT=587
+   # TRACE_SMTP_DOMAIN=example.org
+   # TRACE_SMTP_AUTHENTICATION=auto
+   # TRACE_SMTP_USERNAME=no-reply@example.org
+   # TRACE_SMTP_PASSWORD_FILE=/etc/trace/smtp-password
+   ```
+   </details>
+
+2. Set `POSTGRES_PASSWORD` in `.env` to a hex password generated with
+   `openssl rand -hex 32`. Restrict the file with `chmod 600 .env`.
+
+3. Create `docker-compose.yml` in the same directory:
+
+   <details>
+   <summary>Click to expand docker-compose.yml</summary>
+
+   ```yaml
+   # =============================================================================
+   # Trace - Self-Hosted Docker Compose
+   # =============================================================================
+   # Usage:
+   #   1. Save this file and .env in one directory and set POSTGRES_PASSWORD in .env
+   #   2. docker compose up -d --wait
+   #   3. docker compose exec web tracecad accounts bootstrap you@example.com
+   #   4. Open http://localhost:8300
+
+   services:
+     identity-db:
+       image: postgres:16
+       restart: unless-stopped
+       environment:
+         POSTGRES_USER: postgres
+         POSTGRES_DB: trace
+         POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}
+       volumes:
+         - identity-data:/var/lib/postgresql/data
+       configs:
+         - source: identity-init
+           target: /docker-entrypoint-initdb.d/identity.sql
+           mode: 0444
+       networks: [identity]
+       healthcheck:
+         test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trace -d trace"]
+         interval: 5s
+         timeout: 5s
+         retries: 12
+
+     web:
+       image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
+       restart: unless-stopped
+       # Applies pending account migrations, so an update is only pull and up.
+       command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
+       environment:
+         TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@identity-db/trace
+         TRACE_HOST: ${TRACE_HOST:-localhost}
+         TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${TRACE_PORT:-8300}}
+         # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
+         TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
+         TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
+         TRACE_SMTP_SECURITY: ${TRACE_SMTP_SECURITY:-starttls}
+         TRACE_SMTP_FROM: ${TRACE_SMTP_FROM:-}
+         TRACE_SMTP_DOMAIN: ${TRACE_SMTP_DOMAIN:-}
+         TRACE_SMTP_AUTHENTICATION: ${TRACE_SMTP_AUTHENTICATION:-auto}
+         TRACE_SMTP_USERNAME: ${TRACE_SMTP_USERNAME:-}
+         TRACE_SMTP_PASSWORD_FILE: ${TRACE_SMTP_PASSWORD_FILE:+/run/secrets/smtp-password}
+       ports:
+         - "${TRACE_BIND_IP:-127.0.0.1}:${TRACE_PORT:-8300}:8300"
+       networks: [default, identity]
+       depends_on:
+         identity-db:
+           condition: service_healthy
+       volumes:
+         - trace-data:/data
+         - type: bind
+           source: ${TRACE_SMTP_PASSWORD_FILE:-/dev/null}
+           target: /run/secrets/smtp-password
+           read_only: true
+           bind:
+             create_host_path: false
+       read_only: true
+       tmpfs:
+         - /tmp:size=1g
+       cap_drop: [ALL]
+       security_opt:
+         - no-new-privileges:true
+       mem_limit: 2g
+       cpus: 2
+       pids_limit: 256
+       healthcheck:
+         test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8300/api/health/ready', timeout=3).read()"]
+         interval: 5s
+         timeout: 5s
+         retries: 12
+         start_period: 5s
+
+     worker:
+       image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
+       restart: unless-stopped
+       command: ["tracecad", "worker"]
+       # Workers execute project tools without network access.
+       network_mode: none
+       volumes:
+         - trace-data:/data
+       read_only: true
+       tmpfs:
+         - /tmp:size=1g
+       cap_drop: [ALL]
+       security_opt:
+         - no-new-privileges:true
+       mem_limit: 2g
+       cpus: 2
+       pids_limit: 256
+       healthcheck:
+         test: ["CMD", "python", "-c", "import os, shutil; assert shutil.which('kicad-cli') and shutil.which('ngspice') and os.access('/data', os.W_OK)"]
+         interval: 5s
+         timeout: 5s
+         retries: 12
+         start_period: 5s
+
+   volumes:
+     trace-data:
+     identity-data:
+
+   networks:
+     identity:
+       internal: true
+
+   configs:
+     identity-init:
+       content: |
+         -- Only the dedicated application role needs password access over the network.
+         \getenv app_password POSTGRES_PASSWORD
+         CREATE ROLE trace LOGIN PASSWORD :'app_password';
+         ALTER DATABASE trace OWNER TO trace;
+         ALTER ROLE postgres PASSWORD NULL;
+   ```
+   </details>
+
+4. Start the stack:
+
+   ```bash
+   docker compose up -d --wait
+   ```
+
+5. Create the first administrator with your own email address. The command asks
+   for a password. Then sign in at [localhost:8300](http://localhost:8300):
+
+   ```bash
+   docker compose exec web tracecad accounts bootstrap you@example.com
+   ```
+
+To open Trace from other devices, set up an HTTPS proxy as described in
+[Hosting](docs/hosting.md#install).
+
+### Updating
+
+[Back up both volumes](docs/hosting.md#back-up-and-restore-both-volumes) first,
+then pull and start the new image:
+
+```bash
+docker compose pull
+docker compose up -d --wait
 ```
-
-Leave the worker running. In another terminal, run `uv run tracecad serve` and
-open [the LED circuit](http://127.0.0.1:8300/#/projects/led-circuit). Wait for
-the preview job, then inspect **PCB**, **Checks** and **Files**. A partial job
-can still contain useful exports; check its findings before relying on them.
-
-The CLI, worker and server must use the same `TRACE_HOME` (default `.trace` in
-the current directory). For a custom KiCad installation, set `KICAD_CLI`,
-`KICAD10_FOOTPRINT_DIR` and `KICAD10_3DMODEL_DIR` as needed. Missing footprints
-produce approximate review pads; installing libraries later requires a new
-revision. `demo` skips existing projects.
 
 ## Work with a design
 

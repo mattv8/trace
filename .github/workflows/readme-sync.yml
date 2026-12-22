@@ -1,0 +1,57 @@
+name: Sync README
+
+on:
+  pull_request:
+    paths:
+      - README.md
+      - .env.example
+      - docker-compose.yml
+      - tests/check_readme_sync.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readme-sync-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Only branches of this repository reach the deploy key. Whoever can push one could edit this
+  # workflow too, so the key trusts every account with write access.
+  sync:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.head_ref }}
+          persist-credentials: false
+      - run: bash tests/check_readme_sync.sh --write
+      - name: Commit and push synced README
+        env:
+          DEPLOY_KEY: ${{ secrets.README_SYNC_DEPLOY_KEY }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- README.md; then
+            echo "README is already synchronized."
+            exit 0
+          fi
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::notice::README_SYNC_DEPLOY_KEY is not configured; README was not pushed."
+            exit 0
+          fi
+          key_file="$(mktemp "$RUNNER_TEMP/readme-sync-key.XXXXXX")"
+          hosts_file="$(mktemp "$RUNNER_TEMP/readme-sync-hosts.XXXXXX")"
+          trap 'rm -f "$key_file" "$hosts_file"' EXIT
+          chmod 600 "$key_file"
+          printf '%s\n' "$DEPLOY_KEY" > "$key_file"
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$hosts_file"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- README.md
+          git commit -m 'Sync the README setup blocks'
+          export GIT_SSH_COMMAND="ssh -i $key_file -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$hosts_file"
+          if ! git push "git@github.com:$GITHUB_REPOSITORY.git" "HEAD:refs/heads/$HEAD_BRANCH"; then
+            echo "::notice::README sync push failed; the branch may have moved. CI will report any stale blocks."
+          fi

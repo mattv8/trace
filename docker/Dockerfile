@@ -68,9 +68,11 @@ COPY examples/ examples/
 COPY firmware/rmt_host/ firmware/rmt_host/
 COPY tools/renode/ tools/renode/
 COPY --from=mcu /app/tools/mcu/ tools/mcu/
-COPY docker/image/smoke.sh docker/image/smoke.sh
+COPY docker/scripts/smoke.sh docker/scripts/smoke.sh
 COPY LICENSE LICENSE
 RUN uv sync --frozen --no-dev --no-cache
 COPY --from=web /app/apps/web/dist apps/web/dist
+ARG TRACE_RELEASE=""
+ENV TRACE_RELEASE=$TRACE_RELEASE
 USER trace
 CMD ["tracecad", "serve", "--host", "0.0.0.0", "--port", "8300"]

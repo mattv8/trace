@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react'
 // The API rejects writes whose Origin does not match Host, so the proxy must keep the browser's Host.
 // When the API is down, answer 502 rather than the 500 Vite would send for a server bug.
 const api: ProxyOptions = {
-  target: 'http://127.0.0.1:8301',
+  target: process.env.TRACE_DEV_API_TARGET || 'http://127.0.0.1:8301',
   changeOrigin: false,
   configure: (proxy) => {
     proxy.on('error', (_error, _request, response) => {
@@ -17,5 +17,13 @@ const api: ProxyOptions = {
 
 export default defineConfig({
   plugins: [react()],
-  server: { host: '127.0.0.1', port: 8300, strictPort: true, proxy: { '/api': api, '/mcp': api } },
+  server: {
+    host: process.env.TRACE_DEV_HOST || '127.0.0.1',
+    port: 8300,
+    strictPort: true,
+    proxy: {
+      '/api': api, '/mcp': api, '/.well-known': api,
+      '/authorize': api, '/token': api, '/register': api, '/revoke': api,
+    },
+  },
 })

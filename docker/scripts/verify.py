@@ -29,7 +29,7 @@ def validate_manifest(data, expected_sha):
         raise ValueError("invalid manifest fields")
     patterns = {
         "sha": r"[0-9a-f]{40}",
-        "image": r"ghcr\.io/mattv8/trace@sha256:[0-9a-f]{64}",
+        "image": r"hub\.docker\.visnovsky\.us/library/trace@sha256:[0-9a-f]{64}",
         "tag": r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?",
     }
     if (
