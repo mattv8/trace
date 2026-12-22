@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from tracecad.esp32 import record
+
 ROOT = Path(__file__).resolve().parents[1] / "tools" / "esp32" / "qemu"
 ARCHIVE_PATTERNS = {
     "github.com": r"/[^/]+/[^/]+/archive/([^/]+)\.tar\.gz",
@@ -213,3 +215,75 @@ class TestPatchRunner(unittest.TestCase):
             "@@ -5,3 +5,3 @@\n e\n-f\n+F\n g\n"
         )
         self.run_case("a\nb\nc\nd\ne\nwrong\ng\n", patch, False)
+
+
+MODELS_PATH = ROOT / "models.json"
+ASSUMED_PHRASE = "If this assumption is wrong,"
+SCRATCH_MARKERS = (r"\.sessions", "reports/", "refs/", "ledger", r"\blane\b", "L1-", "review/", "/Users", "orchestrator")
+ALLOWED_BASES = {"documented", "assumed"}
+SOURCE_NAMES = ("Technical Reference Manual", "TRM", "ESP-IDF", "IEEE", "RFC")
+MIN_CONSEQUENCE_TAIL = 40
+
+
+def load_model_entries() -> list[dict]:
+    return json.loads(MODELS_PATH.read_text(encoding="utf-8"))
+
+
+def all_rules() -> list[tuple[str, dict]]:
+    return [(model["name"], rule) for model in load_model_entries() for rule in model["rules"]]
+
+
+def test_models_file_loads_through_record_reader():
+    models = record.models(MODELS_PATH)
+    assert models
+    assert all(model.rules for model in models)
+
+
+def test_rule_ids_are_unique_within_each_model():
+    for model in load_model_entries():
+        ids = [rule["id"] for rule in model["rules"]]
+        assert len(ids) == len(set(ids)), model["name"]
+
+
+def test_every_rule_has_reference_and_text():
+    for name, rule in all_rules():
+        assert rule["reference"].strip(), (name, rule["id"])
+        assert rule["text"].strip(), (name, rule["id"])
+
+
+def test_rule_basis_is_documented_or_assumed_only():
+    for name, rule in all_rules():
+        assert rule["basis"] in ALLOWED_BASES, (name, rule["id"])
+
+
+def test_references_and_text_name_no_scratch_paths():
+    for name, rule in all_rules():
+        combined = f"{rule['reference']} {rule['text']}"
+        for pattern in SCRATCH_MARKERS:
+            assert re.search(pattern, combined) is None, (name, rule["id"], pattern)
+
+
+def test_model_names_are_unique():
+    names = [model["name"] for model in load_model_entries()]
+    assert len(names) == len(set(names))
+
+
+def test_assumed_rules_say_what_follows_if_wrong():
+    for name, rule in all_rules():
+        if rule["basis"] == "assumed":
+            assert ASSUMED_PHRASE in rule["text"], (name, rule["id"])
+
+
+def test_consequence_has_a_reasonable_tail():
+    for name, rule in all_rules():
+        if rule["basis"] == "assumed":
+            tail = rule["text"].split(ASSUMED_PHRASE, 1)[1]
+            assert len(tail.strip()) >= MIN_CONSEQUENCE_TAIL, (name, rule["id"])
+
+
+def test_documented_rules_cite_a_source_and_carry_no_consequence():
+    for name, rule in all_rules():
+        if rule["basis"] == "documented":
+            assert not rule["reference"].startswith("none"), (name, rule["id"])
+            assert any(source in rule["reference"] for source in SOURCE_NAMES), (name, rule["id"])
+            assert ASSUMED_PHRASE not in rule["text"], (name, rule["id"])

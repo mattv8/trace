@@ -1,0 +1,633 @@
+[
+  {
+    "name": "base-machine",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "reset-groups",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 7 (Reset and Clock), sections 7.1 and 7.1.1, Table 7.1-1",
+        "text": "A power-on reset resets every block. A digital (core) reset resets both CPUs and the digital peripherals, and leaves the RTC domain and RTC IO unchanged. A system reset also resets the RTC domain. A CPU reset resets only that CPU."
+      },
+      {
+        "id": "base-peripheral-list",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The base resets only the peripherals that its esp32_soc_reset lists for a digital reset (mask 4): the DPORT, interrupt matrix, AES, RSA, GPIO, UARTs, timers, SPI, I2C, TWAI and eFuse. The RMT is not in that list. If this assumption is wrong, a peripheral the chip resets but the base does not keeps its state across a digital reset, silently."
+      },
+      {
+        "id": "rtc-watchdog-brownout-not-dispatched",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The unpatched base dispatches these resets: power-on (mask f, at start or on a monitor system_reset), the software system reset and the timer-group watchdog system reset (digital, mask 7, causes 3, 7 and 8), CPU resets (masks 1 and 2, causes 11 and 12), and the APP CPU start (mask 2). It dispatches no RTC watchdog, brown-out or deep-sleep reset. If this assumption is wrong, a run could miss a reset that happened or show one that did not."
+      },
+      {
+        "id": "app-cpu-start-reset-cause",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, cpu_start.c (call_start_cpu0, DPORT_APPCPU_RESETTING); ESP32 Technical Reference Manual v5.9, chapter 7, Table 7.1-1",
+        "text": "Each boot has one reset of scope app-cpu, made when the application's start-up code starts the APP CPU. The base records its cause as 12, where Table 7.1-1 gives 0x0E (14). If this assumption is wrong, the decoded cause of that reset is wrong, silently, and its scope is unchanged, so the boot-resets-only check still passes."
+      }
+    ]
+  },
+  {
+    "name": "trace-gpio-pads",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "output-registers",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6 (IO MUX and GPIO Matrix), sections 6.12.1 and 6.13.1 (GPIO output and output enable registers)",
+        "text": "GPIO_OUT, GPIO_OUT1, GPIO_ENABLE and GPIO_ENABLE1 hold one bit per pad. Their set and clear registers change only the bits written as 1."
+      },
+      {
+        "id": "unknown-bits-read-zero",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The TRM gives these register bits an unknown (x) reset value. The model reads a bit that was never written as zero and reports the pad's level or enable as unknown until a write sets the bit. The set and clear aliases also read as zero. If this assumption is wrong, firmware that reads a never-written bit and branches on it takes a different path than the chip, silently; the pad states the record shows stay unknown until written, so no wrong level is shown for them."
+      },
+      {
+        "id": "select-256-is-gpio-register",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.32 (GPIO_FUNCn_OUT_SEL_CFG); ESP-IDF v4.4.7, components/soc/esp32/include/soc/gpio_sig_map.h (SIG_GPIO_OUT_IDX 256)",
+        "text": "Output signal 256 drives a pad's level from that pad's GPIO_OUT bit."
+      },
+      {
+        "id": "select-256-enable-reading",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.32 (selector text and the general OEN_SEL text)",
+        "text": "The output enable of signal 256 is the pad's GPIO_ENABLE bit, for either value of the enable-select bit. This is a reading: the selector's own text is taken over the general OEN_SEL text, and the drivers depend on it. If this assumption is wrong, a pad driven by signal 256 with the enable-select bit clear takes its enable from a different source, silently."
+      },
+      {
+        "id": "invert-before-open-drain",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The model applies output inversion before open drain. The TRM places inversion in the matrix and open drain at the pad, and does not state their order. If this assumption is wrong, a pad with both set drives the opposite level, silently: the level the record shows for that pad is wrong and nothing flags the order."
+      },
+      {
+        "id": "open-drain",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.30 (GPIO_PINn_REG), field PAD_DRIVER",
+        "text": "With PAD_DRIVER set to 1 the pad is open drain: a low level drives the pad low, and a high level releases it, which the model reports as not driving (Z)."
+      },
+      {
+        "id": "high-needs-pad-driver-written",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.30 (GPIO_PINn_REG), reset value of PAD_DRIVER",
+        "text": "A pad whose PAD_DRIVER has never been written resolves a high level to X, because the TRM gives PAD_DRIVER an unknown reset value: the pad could be high or released. A low level stays L. This governs the first state of every pad until the firmware writes PAD_DRIVER."
+      },
+      {
+        "id": "select-unset-until-written",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.32 (GPIO_FUNCn_OUT_SEL_CFG), reset value",
+        "text": "A pad whose output select has never been written resolves to unset, because the TRM gives the select register a reset value of x. A partly written select also reads unset."
+      },
+      {
+        "id": "constant-enable-signals",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Table 6.9-1 (peripheral output signals and their enables)",
+        "text": "Table 6.9-1 gives several peripheral output signals a constant output enable. With the enable-select bit clear, such a signal drives its pad whenever it has a level. A signal whose enable is another signal drives only while that enable is high."
+      },
+      {
+        "id": "damaged-rows-enable-supplied",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Table 6.9-1 (rows for signals 92, 93 and 128 to 139)",
+        "text": "The Table 6.9-1 rows for signals 93 and 128 to 139 are absent from the extract, and row 92 is labelled differently from the SDK (`rmt_sig_out6` against `RMT_SIG_OUT5_IDX`) though it reads enable 1'd1. The model classes all of them as having a supplied enable: a pad routed to one drives only when a device supplies both its level and its enable, and reads unknown otherwise. If this assumption is wrong, a pad routed to one of these signals could read unknown where the chip drives it, or, for a signal a device supplies, show a definite level where the chip's enable is not 1."
+      },
+      {
+        "id": "unnamed-signals-unknown",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Table 6.9-1 (peripheral output signals)",
+        "text": "Only the signals named in Table 6.9-1 are valid output signals. A signal number with no named output never drives a pad, and the model reports a pad routed to such a signal as unknown."
+      },
+      {
+        "id": "selectors-257-511-unknown",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The TRM does not describe selector values 257 to 511, so the model reports a pad routed to one as unknown. If this assumption is wrong, a pad routed to such a selector shows unknown where the chip drives a level: visible, and no level is claimed."
+      },
+      {
+        "id": "named-signal-needs-supply",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A named peripheral signal drives its pad only when a device supplies its level. An unsupplied named signal reads X. If this assumption is wrong, a pad driven by a signal that no model supplies shows X where the chip drives it: visible, and no level is claimed."
+      },
+      {
+        "id": "gpio20-package-unknown",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, section 6.1 (GPIO 20 note) and the footnotes to Table 6.12-2 and Register 6.34",
+        "text": "GPIO 20 exists only on the PICO packages. The emulated package is not fixed, so the model reports GPIO 20 as X X pkg. If this assumption is wrong, GPIO 20 is reported with the wrong existence: visible as pkg, but a level the chip drives on it is hidden."
+      },
+      {
+        "id": "absent-pads",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, section 6.1 (I/O pads)",
+        "text": "GPIO 24 and GPIO 28 to 31 are not pads in the TRM's pad list. The model reports them as none."
+      },
+      {
+        "id": "input-only-pads",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, section 6.1 (I/O pads) and section 6.10 notes",
+        "text": "GPIO 34 to 39 are input only, with no pull circuit. They never drive, and the model reports them as Z with pull N and source input-only."
+      },
+      {
+        "id": "pad-input-not-modelled",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The model does not model pad input levels: GPIO_IN reads 0, and the input select has no effect. If this assumption is wrong, firmware that reads a pad's level back, for example a switch, sees 0, silently, and takes a different path than the chip."
+      },
+      {
+        "id": "matrix-write-makes-known",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A write to a matrix select or pad register makes the bits it addresses known. A field the driver does not address but echoes in a read-modify-write is known as the model's read-back zero. This can happen to PAD_DRIVER through interrupt and wakeup calls made before any open-drain call, and may happen to OEN_SEL through the ROM connect function, which was not read. If this assumption is wrong, a pad could read H where the chip releases it, or read driven where the chip's enable is off."
+      },
+      {
+        "id": "narrow-writes-known-lanes",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A byte or halfword write makes only the bits of the bytes it addresses known, and a narrow read returns the addressed byte. If this assumption is wrong, a narrow write marks bits known that the chip did not set, so a pad can show a definite level the chip does not have, silently."
+      },
+      {
+        "id": "matrix-inputs-survive-reset",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "Supplied signal levels and enables survive a GPIO reset, because the TRM does not say they are cleared. After a digital reset a pad reads X with its pull and source iomux0, not unset, until function 2 is selected. If this assumption is wrong, a pad rerouted after a reset shows the old supplied level as if it were current, silently."
+      }
+    ]
+  },
+  {
+    "name": "trace-iomux-rtcio-pads",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "iomux-reset",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, the IO_MUX pad register reset row",
+        "text": "After reset each IO_MUX pad register selects function 0 (MCU_SEL 0) and keeps FUN_DRV at 2. On GPIO 34 to 39, FUN_WPU, FUN_WPD and FUN_DRV read 0."
+      },
+      {
+        "id": "iomux-reset-pulls-from-table",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Table 6.10-1 (reset column) and the IO_MUX pad register reset row",
+        "text": "The register's reset row gives input enable and both pulls as 0, while Table 6.10-1 gives per-pad values. The model takes the table's per-pad values. If this assumption is wrong, a pad's pull reads as definite from reset with the wrong value, silently."
+      },
+      {
+        "id": "reset-domains",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 7, section 7.1.1; chapter 6, section 6.5 (RTC IO)",
+        "text": "A digital reset resets IO_MUX and the GPIO matrix, and keeps RTC IO. A system reset also resets RTC IO and the RTC hold register. A CPU reset resets neither."
+      },
+      {
+        "id": "function-2-is-gpio",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, section 6.3.2 (step 3) and Table 6.10-1 (function 2 column)",
+        "text": "Function 2 selects the GPIO function on every output pad. The model treats no other function as the GPIO matrix."
+      },
+      {
+        "id": "function-0-unknown",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The model reports a pad selected to function 0 as unknown, with source iomux0, even where Table 6.10-1 names that function GPIOn, because neither source says function 0 routes through the matrix. Every output pad reads X with its pull and source iomux0 at reset, until function 2 is selected. If this assumption is wrong, a pad driven through function 0 shows unknown where the chip drives it: visible, and the level is hidden rather than shown wrong."
+      },
+      {
+        "id": "touch-pull-digital",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.53 (RTCIO_TOUCH_PADn_REG), field RTCIO_TOUCH_PADn_MUX_SEL",
+        "text": "While a touch pad's MUX_SEL is 0, the IO_MUX pull bits FUN_WPU and FUN_WPD control its pull."
+      },
+      {
+        "id": "touch-pull-rtc",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.53 (RTCIO_TOUCH_PADn_REG), field RTCIO_TOUCH_PADn_MUX_SEL",
+        "text": "While a touch pad's MUX_SEL is 1, the RTC RUE and RDE bits of that touch register control its pull."
+      },
+      {
+        "id": "touch-8-9-no-route",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.54 (touch pads 8 and 9)",
+        "text": "TOUCH_PAD8 and TOUCH_PAD9, on pads 33 and 32, have no MUX_SEL, RUE or RDE field in the TRM, so the model takes no documented route or pull from them. Their XPD and START bits are assumed routes (see crystal-touch-power-route)."
+      },
+      {
+        "id": "pad-dac-mux-route",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Registers 6.49 and 6.50 (PAD_DAC1 and PAD_DAC2) and the XTAL_32K text in section 6.13",
+        "text": "The MUX_SEL bit of PAD_DAC1 and PAD_DAC2 routes pads 25 and 26 to the RTC block. The X32P and X32N MUX_SEL bits route pads 32 and 33 to it."
+      },
+      {
+        "id": "adc-route-gpio34-35",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7, components/soc/esp32/rtc_io_periph.c (ADC pad rows)",
+        "text": "The ADC1 and ADC2 MUX_SEL bits route GPIO 34 and GPIO 35 only. Both pads are input only."
+      },
+      {
+        "id": "dac-power-route",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "Powering a DAC pad, through XPD_DAC or DAC_XPD_FORCE, puts that pad in the RTC domain with unknown drive. The TRM says the pin must be tristated when the DAC is powered, but does not name this as a route. If this assumption is wrong, the record shows unknown drive for a DAC pad the chip drives digitally: visible, and the level is hidden rather than shown wrong."
+      },
+      {
+        "id": "crystal-touch-power-route",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The crystal's XPD bit, and the XPD and START bits of TOUCH_PAD8 and TOUCH_PAD9, are treated as assumed routes for GPIO 32 and 33: the pad they affect reports unknown drive. Their reset values come from the ESP-IDF defaults, because the TRM has no reset row for TOUCH_PAD8 and TOUCH_PAD9. If this assumption is wrong, the record shows unknown drive where the chip may drive a level: visible, with no definite level claimed through that route."
+      },
+      {
+        "id": "pull-agreement",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.53 and Table 6.10-1; ESP-IDF v4.4.7, components/soc/esp32/include/soc/soc_caps.h (SOC_GPIO_SUPPORT_RTC_INDEPENDENT not defined) and components/driver/gpio.c (gpio_pullup_en, gpio_config)",
+        "text": "For an RTC-capable pad the model reports a pull only when two readings agree. The first takes the IO_MUX pull bits for a digital pad and the RTC bits for an RTC-routed pad. The second takes the RTC bits for every route. The TRM gives the IO_MUX bits for a digital pad, but the ESP-IDF driver writes the RTC bits for these pads. So after the driver sets a pull on a digital-routed pad, the pull reads unknown. If this assumption is wrong, the record shows unknown for a pull the chip has, which is visible. A wrong pull is reported only if both readings agree on it, which is silent and depends on pull-agreement-premise."
+      },
+      {
+        "id": "pull-agreement-premise",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The agreement rule assumes that the chip's pull is one of the two readings: the pad does not combine both circuits. If this assumption is wrong, a pull the model reports can be wrong while both readings agree, silently."
+      },
+      {
+        "id": "pull-costs-by-pad",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, components/driver/gpio.c (gpio_pullup_en, gpio_config); ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.53",
+        "text": "Three cases cost the most. GPIO 27's pull reads X for the whole run unless the firmware sets its pull-down (RDE) to 1. GPIO 0, 14 and 15 have unknown reset bits, so their pull reads X until the firmware has written both RUE and RDE as 1. A digital-routed RTC-capable pad (25, 26, 27, 32 or 33) that the driver sets with gpio_pullup_en reads X, because ESP-IDF writes only the RTC bits for these pads. If this assumption is wrong, a pull shown as X has a defined value on the chip: visible, not a wrong value."
+      },
+      {
+        "id": "pull-both-bits-unknown",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "With both pull bits set in one candidate, the pull reads unknown, because the TRM does not describe that combination. If this assumption is wrong, the record shows unknown for a pull the chip has defined: visible, and no wrong pull is shown."
+      },
+      {
+        "id": "touch-reset-conflicts-unknown",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.53 (reset row); ESP-IDF v4.4.7, components/soc/esp32/include/soc/rtc_io_reg.h (reset defaults)",
+        "text": "Where the TRM reset row and the ESP-IDF register header disagree on a touch-pad bit, the bit is unknown until written. The disagreeing bits are RUE and RDE of TOUCH_PAD1, TOUCH_PAD3 and TOUCH_PAD6, and RDE of TOUCH_PAD7. If this assumption is wrong, a pull the firmware never writes shows unknown while the chip has a defined value: visible, not a wrong value."
+      },
+      {
+        "id": "dac-adc-sensor-reset",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, Register 6.51 (reset row) and the reset rows of the PAD_DAC, ADC_PAD and SENSOR_PADS registers; ESP-IDF v4.4.7, components/soc/esp32/include/soc/rtc_io_reg.h (reset defaults)",
+        "text": "The reset values of PAD_DAC1, PAD_DAC2, ADC_PAD and SENSOR_PADS agree in the TRM and the ESP-IDF header. The reset row and the ESP-IDF default for XTAL_32K_PAD agree (0x84100010), so the model takes that register as known too."
+      },
+      {
+        "id": "rtc-io-write-makes-known-on-one",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A plain write to an RTC IO register makes a bit known only when the write sets it to 1. A write of 0 leaves an unknown bit unknown, because a read-modify-write echoes the model's zero. An RTC reset makes those bits unknown again. If this assumption is wrong, a bit the firmware set to 0 shows unknown where the chip has a known 0, so its pull reads unknown: visible, not a wrong value."
+      },
+      {
+        "id": "held-pads-unknown",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 6, section 6.7, Register 6.46 and Table 6.13-1 (pad hold); ESP-IDF v4.4.7, components/soc/esp32/gpio_periph.c (GPIO_HOLD_MASK, the DIG_PAD_HOLD bits)",
+        "text": "A pad whose hold bit is set reports an unknown drive and pull, with source hold, whatever is configured; the model does not latch the level the pad held. The hold bits are the DIG_PAD_HOLD bits given by GPIO_HOLD_MASK, and the RTC pad hold bits. If this assumption is wrong, the record hides the pad's level behind unknown: visible, with no wrong level shown."
+      },
+      {
+        "id": "sleep-fields-stored-only",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The IO_MUX sleep fields, including SLP_SEL, are stored and never used, because light sleep is not modelled. If this assumption is wrong, the pad states during light sleep are not shown, silently: a run that sleeps records the awake states."
+      }
+    ]
+  },
+  {
+    "name": "trace-pin-tap",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "model-state-not-electrical",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The pin tap reports the model's state for each pad: drive, pull and source. It does not record electrical behaviour such as drive strength, edge shape, glitches or the level a pad holds at power-up. If this assumption is wrong, a pad with a slow, glitching or wrong power-up edge shows a clean level change, and a pulse check passes silently."
+      },
+      {
+        "id": "initial-block",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "Every run begins with a header and the state of all 40 pads at time 0, a literal zero, taken from the models' start-up state, before the guest runs. If this assumption is wrong, a pad the chip drives at power-up is shown at the model's start level from time 0 until its first change, silently."
+      },
+      {
+        "id": "change-records",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A P record is written only when a pad's drive, pull or source changes, and a W record is written for each guest write that configures a pad, including a write of the same value. If this assumption is wrong, a write that touched a pad and was not recorded makes the untouched-pad audit pass silently."
+      },
+      {
+        "id": "bank-writes",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A whole-register write to GPIO_OUT, GPIO_ENABLE or their bank 1 registers gives a W record for every pad of the bank, a set or clear register gives one for each bit written as 1, and a narrow write covers only the pads of its byte lanes. If this assumption is wrong, the untouched-pad audit fails loudly on a pad that was not touched, or, if a set or clear write is under-counted, passes a pad that was touched, silently."
+      },
+      {
+        "id": "w-register-rules",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A W record is written for writes to the GPIO output and enable registers, PIN, FUNCn_OUT_SEL, the IO_MUX and RTC IO pad registers and DIG_PAD_HOLD, and for an IO_MUX write before its U check, but not for IO_MUX_PIN_CTRL, the matrix input select registers or the sleep fields. If this assumption is wrong, a pad whose routing changes through an unrecorded register changes with no record, silently."
+      },
+      {
+        "id": "peripheral-cause",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A change made while a peripheral model's timed section is open is recorded with cause p, and any other change with cause c; a guest write inside an open section fails the tap rather than being recorded as peripheral-timed. If this assumption is wrong, a guest change is recorded as peripheral-timed, and a closing edge that the pulse check accepts for that reason passes silently."
+      },
+      {
+        "id": "iomux-function-unmodelled",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "An IO_MUX write whose resulting function is neither 0 nor 2 gives a U record, except on GPIO 6 to 11. If this assumption is wrong, a function the model does not implement passes unreported, and the pad keeps the model's older state, silently."
+      },
+      {
+        "id": "flash-pads-selected-by-boot",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "GPIO 6 to 11 carry the module's flash; the bootloader selects their flash functions on every boot, so writes that select another function on those pads give no U record, and the pad reads unknown with source iomux<F>. If this assumption is wrong, a firmware that routes one of those pads to another function passes silently; the only sign is the unknown iomux<F> state."
+      },
+      {
+        "id": "rtc-gpio-bank-rule",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "After a write to the RTC GPIO output or enable register, a U record is written if either retained bank word is non-zero, including after a write whose bits are all reserved. If this assumption is wrong, an output or enable left set by a write passes unreported, silently."
+      },
+      {
+        "id": "dac-power-unmodelled",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "After a write to DAC1 or DAC2, a U record is written if XPD_DAC or DAC_XPD_FORCE is set. If this assumption is wrong, a DAC left powered on GPIO 25 or 26 passes unreported, silently."
+      },
+      {
+        "id": "hold-force-unmodelled",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A write to RTC_CNTL HOLD_FORCE that sets one of bits 0 to 17 in the bytes it addresses gives a U record. If this assumption is wrong, a forced hold passes unreported, silently."
+      },
+      {
+        "id": "dig-iso-unmodelled",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A write to DIG_ISO that sets DG_PAD_FORCE_ISO (bit 13), DG_PAD_FORCE_HOLD (bit 15) or DG_PAD_AUTOHOLD_EN (bit 11) in the addressed bytes gives a U record. If this assumption is wrong, a forced isolation or hold passes unreported, silently."
+      },
+      {
+        "id": "sleep-enable-unmodelled",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A write to RTC_CNTL_STATE0 that sets SLEEP_EN (bit 31) in the addressed bytes gives a U record. If this assumption is wrong, a sleep enable passes unreported, silently."
+      },
+      {
+        "id": "dig-pad-hold-unmapped",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A write to DIG_PAD_HOLD that sets bit 13 or any of bits 17 to 31 gives a U record, because no visible pad maps to those bits. If this assumption is wrong, an unmapped hold bit passes unreported, silently."
+      },
+      {
+        "id": "options0-narrow-write",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A narrow access to RTC_CNTL OPTIONS0 gives a U record and has no effect: it neither resets nor changes the register or the reset cause. If this assumption is wrong, a narrow write would reset or change state the trace does not show, silently."
+      },
+      {
+        "id": "sar-i2c-change",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A write to SAR_I2C_IO that changes bits 31 to 23 from the value the previous write left gives a U record. If this assumption is wrong, an I2C select change passes unreported, silently."
+      },
+      {
+        "id": "other-unmodelled-writes",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A peripheral model's unimplemented behaviour gives a U record from that model's own call, and any other RTC IO write the model does not implement is ignored without a record. If this assumption is wrong, a write that changes a pad passes unreported, silently."
+      },
+      {
+        "id": "reset-records",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The tap writes one R record when the base dispatches a SoC reset, at the virtual time of the dispatch, with the mask and both CPUs' cause codes. If this assumption is wrong, a reset is missing or stamped at the wrong time, silently."
+      },
+      {
+        "id": "reset-scope-decoder",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The decoder gives each reset its scope from the mask and treats a mask-f record at time 0 after the header as the start of the run; a mask-f record at time 0 anywhere else is an error. If this assumption is wrong, a reset carries the wrong scope, and the boot-resets-only check, which depends on scope, fails loudly."
+      },
+      {
+        "id": "reset-causes",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 7 (Reset and Clock), Table 7.1-1 (reset causes)",
+        "text": "The cause recorded for each CPU is the RTC reset cause code for that CPU, in the TRM's numbering. The base records one value that differs from the TRM; see the base-machine model."
+      },
+      {
+        "id": "window-half-open",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The window is [0, N): an operation whose clock reads N or more has no effect, and the reader rejects a record at or above the duration. If this assumption is wrong, a change at or after N is recorded inside the window, silently."
+      },
+      {
+        "id": "recorded-times",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A record carries the virtual clock read once at the producer's entry, after the availability check. If this assumption is wrong, a recorded time differs from the change's time by the dispatch lateness, silently."
+      },
+      {
+        "id": "fault-marks",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The tap writes F begin and F end records with the same time around a scheduled fault action, and every record between them is caused by that action. No caller in this series schedules a fault. If this assumption is wrong, a pad change is attributed to the wrong fault, silently."
+      },
+      {
+        "id": "fail-closed",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A failed or short tap write, a guest write or guest U inside a peripheral section, a reset inside a section, a section opened while one is open, a section closed while none is open, or a section still open at the bound makes the tap fail: the run is asked to exit with status 1, nothing more is written, and no bound line is printed. If this assumption is wrong, a broken tap leaves a complete-looking trace, and the run is not failed, silently."
+      },
+      {
+        "id": "model-failure-call",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A model calls esp32_trace_fail when it cannot go on in a way the trace can vouch for, and the call latches the same failure, with no effect at or after the bound or on a sealed tap. No caller in this series makes the call yet. If this assumption is wrong, a model that cannot go on continues and its later records are certified, silently."
+      },
+      {
+        "id": "guest-u-not-tap-failure",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A guest U outside a peripheral section does not latch a tap failure; the reader fails the run on it through the modelled check. If this assumption is wrong, the tap would end the run at its first U instead; the run still fails, and loudly."
+      },
+      {
+        "id": "rmt-signal-writes",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A call to the signal-configuration function gives a W record with the field rmt for each pad whose matrix selector names that signal and whose selector bits are all known; it is a conservative audit, not proof that the signal reached the pad. If this assumption is wrong, a signal change is missing from the record for the affected pad, silently: the pad shows its previous state."
+      },
+      {
+        "id": "certified-run-meaning",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "A run whose tap is certified, has no U record and decodes completely shows no audited write and no modelled transition on the pads inside [0, N); it does not show that the pads were inactive at or after N, that no register access took place, or anything about the physical relay. If this assumption is wrong, a register access outside the audit can change a pad inside the window with no record, silently."
+      }
+    ]
+  },
+  {
+    "name": "trace-spi-flash",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "compensation-values",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7, components/esp_rom/include/esp32/rom/spi_flash.h, lines 127 to 130 (ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M, _40M, _26M and _20M)",
+        "text": "The ROM constants for main-flash dummy compensation in ESP-IDF v4.4.7 are 2 at 80 MHz, 1 at 40 MHz, and 0 at 26 MHz and at 20 MHz."
+      },
+      {
+        "id": "compensation-firmware",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, components/hal/spi_flash_hal.c (get_dummy_n, which the project did not read); observed register value USER1 0x6c000006 on the unmodified firmware",
+        "text": "The firmware's main-flash compensation uses those constants, and the clock divider maps to frequency as follows: a divider of 1 gives 2 cycles, 2 gives 1, and 3 or more give 0. The application computes its own count in get_dummy_n, which the project did not read; the mapping is inferred from the observed USER1 value. If this assumption is wrong, the flash receives a different number of dummy cycles for those transactions and returns data shifted by a byte, silently; the firmware's NVS checks are the only sign."
+      },
+      {
+        "id": "compensation-scope",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, components/hal/spi_flash_hal_common.inc (the compensation for latency of the GPIO matrix and the external delay)",
+        "text": "The model removes those cycles only for SPI1 with chip select 0 selected, and only for a transaction with both a dummy phase and a data-in phase. Every other transaction is passed on unchanged. If this assumption is wrong, the flash receives a different number of dummy cycles for those transactions and returns data shifted by a byte, silently; the firmware's NVS checks are the only sign."
+      },
+      {
+        "id": "receive-latency",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, components/hal/spi_flash_hal.c (get_dummy_n, with its iomux parameter) and components/hal/spi_flash_hal_common.inc (main-flash timing compensation for IOMUX pins)",
+        "text": "The emulated SPI1 receive path has the input latency that ESP-IDF's main-flash compensation assumes for IOMUX pins. If this assumption is wrong, Quad I/O reads at 80 MHz return data shifted by one byte, silently: the trace shows no fault, and firmware that depends on the bytes, such as NVS, sees a different state."
+      },
+      {
+        "id": "gd-quad-read-dummy-clocks",
+        "basis": "assumed",
+        "reference": "GigaDevice GD25Q32C datasheet, Fast Read Quad I/O (EBh) command",
+        "text": "The flash model expects four dummy clocks for Fast Read Quad I/O, as the GigaDevice datasheet describes. The project read this from a search excerpt, not from the datasheet PDF. If this assumption is wrong, the flash model returns shifted data for Quad I/O reads, silently, and the firmware sees the wrong bytes."
+      }
+    ]
+  },
+  {
+    "name": "trace-wifi-ap",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "wpa2-handshake",
+        "basis": "documented",
+        "reference": "IEEE Std 802.11-2020, section 12.7.6 (four-way handshake)",
+        "text": "The access point runs the four-way handshake of IEEE 802.11. Message 2 must match the replay counter of message 1 and carry a valid MIC. Message 4 must match the replay counter of message 3 and carry a valid MIC. Message 4 is accepted only after message 3 was sent, and only with keys derived for that session."
+      },
+      {
+        "id": "wpa2-rsn-and-capabilities",
+        "basis": "assumed",
+        "reference": "IEEE Std 802.11-2020, section 12.7.6 (the RSN element is compared with the station's association request)",
+        "text": "The model compares the RSN element in message 2 with the one it advertised, and it does not compare capabilities. The standard compares the RSN element with the station's association request. If this assumption is wrong, a station whose message 2 RSN element differs from its association request is accepted by the model and rejected by the chip, silently: the record shows a join the chip would not make."
+      },
+      {
+        "id": "wpa2-pmk-mapping",
+        "basis": "documented",
+        "reference": "IEEE Std 802.11-2020, Annex J.4 (suggested pass-phrase-to-PSK mapping; the annex is informative)",
+        "text": "The standard's suggested passphrase-to-PMK mapping is PBKDF2-HMAC-SHA1 of the passphrase, with the SSID as salt, 4096 iterations and 256 bits. The annex is informative, so this is a suggestion that the model follows."
+      },
+      {
+        "id": "wpa2-key-derivation",
+        "basis": "documented",
+        "reference": "IEEE Std 802.11-2020, section 12.7.1.2 (PRF); RFC 3394 (AES Key Wrap)",
+        "text": "The PTK is derived with PRF-384. The EAPOL-Key MIC is HMAC-SHA1 truncated to 16 bytes. The group key is wrapped with the RFC 3394 algorithm."
+      },
+      {
+        "id": "frame-protection-substituted",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "Frame protection is substituted. Data frames carry a CCMP header with an all-zero MIC and are not encrypted, and station data is decapsulated without a MIC check. A join therefore shows the handshake against this model only, not encryption and not interoperability. If this assumption is wrong, the data frames of a run differ from the chip's frames, silently, and the record's data exchange describes the model's frames."
+      },
+      {
+        "id": "nonces-not-repeatable-by-seed",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The access point draws the ANonce and group key for each association from the emulator's random source. That source does not repeat for a given seed, so a same-seed repeat does not match byte for byte, and runs are compared by outcome. If this assumption is wrong, a same-seed repeat would match byte for byte, and the stated reproducibility understates it; no pass or fail changes."
+      },
+      {
+        "id": "single-station",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The model serves one station. A second station that authenticates takes over the association. If this assumption is wrong, a second station's association is shown as the first station's, silently."
+      },
+      {
+        "id": "null-frames-dropped",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "Unprotected null-function frames from the station are dropped; they carry no payload. If this assumption is wrong, the station's power-save signalling is missing from the run, silently."
+      },
+      {
+        "id": "key-length-unchecked",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The model does not check the Key Length field of message 2, which the firmware sends as 0 where CCMP's length is 16. The EAPOL-Key MIC covers that field, so an altered field fails the MIC. If this assumption is wrong, the chip rejects a message 2 that the model accepts, and the record shows a join the chip would not make, silently."
+      },
+      {
+        "id": "no-message3-retransmit",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The access point has no retransmit timer for message 3. A lost message 4 is recovered only when the station repeats message 2. If this assumption is wrong, a join that loses one frame fails in the model where a real access point would retry; the failure is reported in the run, so it is visible."
+      },
+      {
+        "id": "open-default-unchanged",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "With the passphrase file unset, the access point is open, and its beacon and probe response bytes are unchanged from the base. If this assumption is wrong, open-network runs differ from the base, silently, and the record describes a different open network than the base's."
+      },
+      {
+        "id": "wpa2-scope",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The model has no rekeying or group-key handshake, no PMF, TKIP or WPA3, and no fragmentation, A-MSDU or power save. Re-association and deauthentication reset the session and remove its queued EAPOL frames. If this assumption is wrong, a run that depends on rekeying, power save or fragmentation shows a join or a rekey that the chip would handle differently, silently."
+      }
+    ]
+  },
+  {
+    "name": "trace-end-bound",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "bound-line-and-status",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "At the bound, if the tap has not failed and no section is open, the machine writes the line 'trace-end-ns reached N' to standard error and requests exit status 0; if that write fails the status is 1. The accepted N is 1 to 60000000000 ns in this patch. If this assumption is wrong, the line can appear without the bound being reached, and the launcher would accept a window shorter than N, silently."
+      },
+      {
+        "id": "bound-marker-meaning",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The marker and status 0 show that the machine reached its bound; with no tap attached they show nothing about pin evidence, because the seal certifies the bound without a tap. If this assumption is wrong, a run with no tap could pass as pin evidence, silently."
+      },
+      {
+        "id": "bound-first-boundary",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "With a CPU executing under the fixed instruction-count shift, the instruction budget rounds up by 0 to 7 ns, and this is not a bound on when every future timer is dispatched. If this assumption is wrong, the window's end differs from N by more than that rounding, silently: a change in the gap is counted or missed."
+      },
+      {
+        "id": "sleep-off-idle-clock",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "With sleep=off, when every CPU is idle the clock advances exactly to the next eligible deadline, and an overdue callback runs at the next opportunity without its clock being moved back. If this assumption is wrong, a callback runs at a time other than its deadline, silently, and a record stamped at that time is misplaced."
+      },
+      {
+        "id": "sleep-on-no-bound",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "With sleep=on the callback runs when the host wakes, so no bound applies to its time, and the networked tier does not claim pulse width. If this assumption is wrong, a networked run would support a pulse-width claim it cannot make, silently."
+      },
+      {
+        "id": "guest-runs-after-bound",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "Shutdown is only requested at the bound. The guest's CPUs keep running until the process exits. For N of 400 ms in the measured configuration the process exited 444824 ns of virtual time after N, and no UART output appeared after N. The source of that advance is not identified. If this assumption is wrong, output after N occurs in other configurations, and only the tap's cut and the decoder's duration check keep pin records from including it; UART output after N would reach the log, silently."
+      },
+      {
+        "id": "bound-timer-armed-once",
+        "basis": "assumed",
+        "reference": "none: project assumption",
+        "text": "The bound timer is armed once when the machine starts, and no reset path touches it, so a guest reset neither cancels nor re-arms it. If this assumption is wrong, a run with a guest reset ends early, silently and showing a shorter window, or never ends, which the wall limit reports as a failure."
+      }
+    ]
+  }
+]

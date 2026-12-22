@@ -3,3 +3,5 @@
 0003-esp32-spi-flash-dummy-cycles.patch
 0004-esp32-trace-end-ns.patch
 0005-esp32-wifi-wpa2-psk-access-point.patch
+0006-esp32-iomux-rtcio-pads.patch
+0007-esp32-trace-pin-tap.patch

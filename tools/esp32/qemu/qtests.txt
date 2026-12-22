@@ -3,3 +3,4 @@ esp32-intmatrix-test
 trace-esp32-gpio-test
 trace-esp32-flash-read-test
 esp32-trace-end-test
+trace-esp32-tap-test
