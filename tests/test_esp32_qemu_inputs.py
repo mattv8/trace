@@ -1,0 +1,181 @@
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1] / "tools" / "esp32" / "qemu"
+ARCHIVE_PATTERNS = {
+    "github.com": r"/[^/]+/[^/]+/archive/([^/]+)\.tar\.gz",
+    "codeload.github.com": r"/[^/]+/[^/]+/tar\.gz/([^/]+)",
+    "gitlab.com": r"/(?:[^/]+/)+-/archive/([^/]+)/[^/]+\.tar\.gz",
+}
+
+
+def archive_pins_commit(url: str, commit: str) -> bool:
+    """True when the archive path's revision segment is exactly commit, with no query or fragment."""
+    parts = urlsplit(url)
+    pattern = ARCHIVE_PATTERNS.get(parts.netloc)
+    if pattern is None or parts.scheme != "https" or "?" in url or "#" in url:
+        return False
+    match = re.fullmatch(pattern, parts.path)
+    return match is not None and match.group(1) == commit
+
+
+def split_series(data: bytes) -> list[str] | None:
+    """Return the series lines, or None where apply-series.sh would reject the bytes."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for line in lines:
+        if not line or "\r" in line or line != line.strip():
+            return None
+    return lines
+
+
+def test_source_lock_has_full_commits_and_sha256():
+    sources = json.loads((ROOT / "source.lock").read_text())
+    assert set(sources) == {
+        "qemu",
+        "keycodemapdb",
+        "berkeley-softfloat-3",
+        "berkeley-testfloat-3",
+    }
+    for source in sources.values():
+        assert re.fullmatch(r"[0-9a-f]{40}", source["commit"])
+        assert archive_pins_commit(source["url"], source["commit"]), source["url"]
+        assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
+    dockerfile = (ROOT / "Dockerfile").read_text()
+    assert 'json.load(open("/source.lock"))["qemu"]["url"]' in dockerfile
+
+
+def test_archive_urls_must_pin_commit_in_path():
+    commit = "a" * 40
+    other = "b" * 40
+    assert archive_pins_commit(
+        f"https://github.com/o/r/archive/{commit}.tar.gz", commit
+    )
+    assert archive_pins_commit(
+        f"https://codeload.github.com/o/r/tar.gz/{commit}", commit
+    )
+    assert archive_pins_commit(
+        f"https://gitlab.com/g/sub/r/-/archive/{commit}/r-{commit}.tar.gz", commit
+    )
+    assert not archive_pins_commit(
+        f"https://github.com/o/r/archive/main.tar.gz?commit={commit}", commit
+    )
+    assert not archive_pins_commit("https://github.com/o/r/archive/main.tar.gz", commit)
+    assert not archive_pins_commit(
+        "https://gitlab.com/g/r/-/archive/main/r-main.tar.gz", commit
+    )
+    assert not archive_pins_commit(
+        f"https://github.com/o/r/archive/{other}.tar.gz", commit
+    )
+    assert not archive_pins_commit(
+        f"https://github.com/o/r/archive/{commit}.tar.gz#x", commit
+    )
+    assert not archive_pins_commit(
+        f"http://github.com/o/r/archive/{commit}.tar.gz", commit
+    )
+
+
+def test_patch_series_lists_every_patch_once():
+    directory = ROOT / "patches"
+    lines = split_series((directory / "series").read_bytes())
+    assert lines is not None
+    assert all(
+        re.fullmatch(r"#[^\r\n]*\S|#|[A-Za-z0-9][A-Za-z0-9._+-]*\.patch", line)
+        for line in lines
+    )
+    entries = [line for line in lines if line and not line.startswith("#")]
+    assert len(entries) == len(set(entries))
+    assert set(entries) == {path.name for path in directory.glob("*.patch")}
+    assert all((directory / entry).is_file() for entry in entries)
+
+
+def test_series_rejects_crlf_and_padded_entries():
+    assert split_series(b"") == []
+    assert split_series(b"# note\na.patch\n") == ["# note", "a.patch"]
+    assert split_series(b"a.patch") == ["a.patch"]
+    assert split_series(b"a.patch\r\nb.patch\r\n") is None
+    assert split_series(b"a.patch \n") is None
+    assert split_series(b" a.patch\n") is None
+    assert split_series(b"a.patch\n\nb.patch\n") is None
+    assert split_series(b"a.patch\n\n") is None
+
+
+def test_added_files_have_licence_header():
+    for patch in (ROOT / "patches").glob("*.patch"):
+        text = patch.read_text()
+        for diff in text.split("diff --git ")[1:]:
+            if "\nnew file mode " not in diff:
+                continue
+            additions = "\n".join(
+                line[1:]
+                for line in diff.splitlines()
+                if line.startswith("+") and not line.startswith("+++")
+            )
+            header = "\n".join(additions.splitlines()[:15])
+            assert re.search(
+                r"(?m)^\s*(?:[/#*;!-]+\s*)?SPDX-License-Identifier:\s*"
+                r"[A-Za-z0-9][A-Za-z0-9.+()-]*(?:\s+(?:AND|OR|WITH)\s+"
+                r"[A-Za-z0-9][A-Za-z0-9.+()-]*)*\s*(?:\*/)?\s*$",
+                header,
+            ), patch
+
+
+def has_gnu_patch():
+    if not shutil.which("patch"):
+        return False
+    result = subprocess.run(["patch", "--version"], capture_output=True, text=True, check=False)
+    return "GNU patch" in result.stdout
+
+
+@unittest.skipUnless(has_gnu_patch(), "GNU patch is required")
+class TestPatchRunner(unittest.TestCase):
+    def run_case(self, original, patch_text, expected):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tree = root / "tree"
+            patches = root / "patches"
+            tree.mkdir()
+            patches.mkdir()
+            (tree / "file").write_text(original)
+            (patches / "series").write_text("case.patch\n" if patch_text else "")
+            if patch_text:
+                (patches / "case.patch").write_text(patch_text)
+            result = subprocess.run(
+                ["sh", str(ROOT / "apply-series.sh"), str(patches)],
+                cwd=tree,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+            if not expected:
+                self.assertEqual((tree / "file").read_text(), original)
+
+    def test_clean_and_empty_series(self):
+        patch = "--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"
+        self.run_case("a\nb\nc\n", patch, True)
+        self.run_case("a\nb\nc\n", "", True)
+
+    def test_rejects_reversed_offset_and_fuzz(self):
+        patch = "--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"
+        for text in ("a\nB\nc\n", "extra\na\nb\nc\n", "x\nb\nc\n"):
+            with self.subTest(text=text):
+                self.run_case(text, patch, False)
+
+    def test_rejects_partial_application(self):
+        patch = (
+            "--- a/file\n+++ b/file\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n"
+            "@@ -5,3 +5,3 @@\n e\n-f\n+F\n g\n"
+        )
+        self.run_case("a\nb\nc\nd\ne\nwrong\ng\n", patch, False)
