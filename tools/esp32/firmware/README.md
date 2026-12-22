@@ -348,7 +348,9 @@ signature over a manifest. Its key directory must be outside every git repositor
 `$HOME` on Colima. The tool creates the pair when the directory is empty (private key mode
 0600, generated inside the build container, never printed, never on a command line, in a
 build argument or in a layer). A non-empty directory is accepted only if it holds exactly
-the two key files and a `KIND` marker that carries the SHA-256 of the public key file.
+the two key files and a `KIND` marker that carries the SHA-256 of the public key file. On that
+reuse path the tool refuses a key directory or a private key that has any group or other permission bit,
+and prints the `chmod go-rwx` that repairs it; it does not check owners or access control lists.
 
 What the key checks are, and what they are not:
 

@@ -22,6 +22,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -63,7 +64,8 @@ VERSION_HEADER = "include/firmware_version.h"
 KEY_BLOCK = re.compile(r'R"PEM\(.*?\)PEM"', re.DOTALL)
 VERSION_LITERAL = re.compile(r'(#define\s+FIRMWARE_VERSION\s+")[0-9.]+(")')
 BASE_IMAGE_PATTERN = re.compile(r"(?m)^FROM (\S+@sha256:[0-9a-f]{64}) AS fetch$")
-KEY_FILES = frozenset({"KIND", "test-ota-private.pem", "test-ota-public.pem"})
+PRIVATE_KEY_NAME = "test-ota-private.pem"
+KEY_FILES = frozenset({"KIND", PRIVATE_KEY_NAME, "test-ota-public.pem"})
 EXCLUDED_NAMES = frozenset({".git", ".pio", ".sessions", "__pycache__"})
 BARE_MARKERS = ("HEAD", "objects", "refs")
 PUBLIC_BLOCK = re.compile(r"-----BEGIN PUBLIC KEY-----\s*(.*?)\s*-----END PUBLIC KEY-----", re.DOTALL)
@@ -946,12 +948,21 @@ def check_key_dir(key_dir: Path, source: Path) -> KeyDir:
     for entry in entries:
         if entry.is_symlink():
             raise BuildError(f"the key directory holds a symbolic link, which is refused: {entry.name}")
+    dir_mode = key_dir.lstat().st_mode & 0o777
+    if dir_mode & 0o077:
+        raise BuildError(f"the key directory has group or other permission bits (mode {dir_mode:04o}): {key_dir}; "
+                         f"run: chmod go-rwx {shlex.quote(str(key_dir))}")
     names = {entry.name for entry in entries}
     if names < KEY_FILES:
         raise BuildError(f"a failed key generation left part of a key pair in {key_dir}; "
                          "delete that directory and run again")
     if names != KEY_FILES:
         raise BuildError(f"key directory is not a synthetic test key directory: {key_dir}")
+    private = key_dir / PRIVATE_KEY_NAME
+    private_mode = private.lstat().st_mode & 0o777
+    if private_mode & 0o077:
+        raise BuildError(f"the private test key has group or other permission bits (mode {private_mode:04o}): {private}; "
+                         f"run: chmod go-rwx {shlex.quote(str(private))}")
     try:
         kind, digest = pins.parse_kind((key_dir / "KIND").read_text(encoding="utf-8"))
     except ValueError:

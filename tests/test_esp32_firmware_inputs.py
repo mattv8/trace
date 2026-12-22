@@ -191,6 +191,7 @@ def test_build_test_pair_refuses_a_key_directory_that_is_not_a_test_key():
         keys = Path(temporary) / "keys"
         keys.mkdir()
         (keys / "release-signing.pem").write_text("not a test key\n")
+        os.chmod(keys, 0o700)
         result = run_build(
             "build-test-pair", str(source), "tinypico", str(keys), str(Path(temporary) / "out"),
             cwd=Path(temporary),
@@ -375,6 +376,19 @@ def test_relative_key_directory_is_used_as_its_absolute_path(monkeypatch):
         assert build.absolute(Path("keys")) == Path(os.getcwd()) / "keys"
 
 
+def synthetic_key_dir(root: Path, name: str = "keys") -> Path:
+    """A key directory as the tool leaves it: a valid KIND digest, the directory at 0700 and the private key at 0600."""
+    keys = root / name
+    keys.mkdir()
+    public = b"public key stand-in\n"
+    (keys / "test-ota-private.pem").write_text("x\n")
+    (keys / "test-ota-public.pem").write_bytes(public)
+    (keys / "KIND").write_text(pins.kind_file(public))
+    os.chmod(keys, 0o700)
+    os.chmod(keys / "test-ota-private.pem", 0o600)
+    return keys
+
+
 def test_key_directory_holding_the_release_public_key_is_refused():
     pytest.importorskip("cryptography")
     with tempfile.TemporaryDirectory() as temporary:
@@ -389,16 +403,15 @@ def test_key_directory_holding_the_release_public_key_is_refused():
         (keys / "test-ota-public.pem").write_text(release_pem)
         (keys / "test-ota-private.pem").write_text("not read\n")
         (keys / "KIND").write_text(pins.kind_file(release_pem.encode()))
+        os.chmod(keys, 0o700)
+        os.chmod(keys / "test-ota-private.pem", 0o600)
         with pytest.raises(build.BuildError, match="release"):
             build.check_key_dir(keys, source)
 
 
 def test_kind_without_a_digest_is_refused():
     with tempfile.TemporaryDirectory() as temporary:
-        keys = Path(temporary) / "keys"
-        keys.mkdir()
-        (keys / "test-ota-private.pem").write_text("x\n")
-        (keys / "test-ota-public.pem").write_text("y\n")
+        keys = synthetic_key_dir(Path(temporary))
         (keys / "KIND").write_text("synthetic-test-key\n")
         with pytest.raises(build.BuildError, match="synthetic test key"):
             build.check_key_dir(keys, Path(temporary))
@@ -406,10 +419,7 @@ def test_kind_without_a_digest_is_refused():
 
 def test_kind_with_a_wrong_digest_is_refused():
     with tempfile.TemporaryDirectory() as temporary:
-        keys = Path(temporary) / "keys"
-        keys.mkdir()
-        (keys / "test-ota-private.pem").write_text("x\n")
-        (keys / "test-ota-public.pem").write_text("y\n")
+        keys = synthetic_key_dir(Path(temporary))
         (keys / "KIND").write_text("synthetic-test-key\npublic-sha256: " + "0" * 64 + "\n")
         with pytest.raises(build.BuildError, match="synthetic test key"):
             build.check_key_dir(keys, Path(temporary))
@@ -417,13 +427,48 @@ def test_kind_with_a_wrong_digest_is_refused():
 
 def test_kind_with_the_right_digest_is_accepted():
     with tempfile.TemporaryDirectory() as temporary:
-        keys = Path(temporary) / "keys"
-        keys.mkdir()
-        public = b"public key stand-in\n"
-        (keys / "test-ota-private.pem").write_text("x\n")
-        (keys / "test-ota-public.pem").write_bytes(public)
-        (keys / "KIND").write_text(pins.kind_file(public))
+        keys = synthetic_key_dir(Path(temporary))
         assert build.check_key_dir(keys, Path(temporary)) is build.KeyDir.EXISTING
+
+
+def test_key_directory_with_other_permission_bits_is_refused(tmp_path):
+    keys = synthetic_key_dir(tmp_path)
+    os.chmod(keys, 0o755)
+    with pytest.raises(build.BuildError) as error:
+        build.check_key_dir(keys, tmp_path)
+    assert str(error.value) == (f"the key directory has group or other permission bits (mode 0755): {keys}; "
+                                f"run: chmod go-rwx {keys}")
+
+
+def test_private_key_with_other_permission_bits_is_refused(tmp_path):
+    keys = synthetic_key_dir(tmp_path)
+    os.chmod(keys / "test-ota-private.pem", 0o644)
+    with pytest.raises(build.BuildError) as error:
+        build.check_key_dir(keys, tmp_path)
+    assert str(error.value) == (f"the private test key has group or other permission bits (mode 0644): "
+                                f"{keys / 'test-ota-private.pem'}; run: chmod go-rwx {keys / 'test-ota-private.pem'}")
+
+
+def test_key_directory_path_with_a_space_is_quoted_in_the_repair_command(tmp_path):
+    keys = synthetic_key_dir(tmp_path, "Test Keys")
+    os.chmod(keys, 0o755)
+    with pytest.raises(build.BuildError) as error:
+        build.check_key_dir(keys, tmp_path)
+    assert str(error.value).endswith(f"; run: chmod go-rwx '{keys}'")
+
+
+@pytest.mark.parametrize(("mode", "label", "path_name"), [
+    (0o750, "the key directory", None),
+    (0o640, "the private test key", "test-ota-private.pem"),
+], ids=["directory", "private"])
+def test_group_readable_key_material_is_refused(tmp_path, mode, label, path_name):
+    keys = synthetic_key_dir(tmp_path)
+    found = keys if path_name is None else keys / path_name
+    os.chmod(found, mode)
+    with pytest.raises(build.BuildError) as error:
+        build.check_key_dir(keys, tmp_path)
+    assert str(error.value) == (f"{label} has group or other permission bits (mode {mode:04o}): {found}; "
+                                f"run: chmod go-rwx {found}")
 
 
 def test_link_inside_the_key_directory_is_refused():
@@ -438,7 +483,8 @@ def test_link_inside_the_key_directory_is_refused():
 def test_half_made_key_directory_says_to_delete_it():
     with tempfile.TemporaryDirectory() as temporary:
         keys = Path(temporary) / "keys"
-        keys.mkdir()
+        keys.mkdir(mode=0o700)
+        os.chmod(keys, 0o700)
         (keys / "test-ota-private.pem").write_text("x\n")
         with pytest.raises(build.BuildError, match="delete"):
             build.check_key_dir(keys, Path(temporary))
@@ -1191,6 +1237,8 @@ def test_test_pair_is_a_test_key_image_from_a_verified_source_with_read_only_mou
     (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
     (keys / "test-ota-private.pem").write_bytes(test_private)
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
+    os.chmod(keys, 0o700)
+    os.chmod(keys / "test-ota-private.pem", 0o600)
     calls = fake_docker(monkeypatch).calls
     out = tmp_path / "out"
     build.run_build_test_pair(source, "tinypico", keys, out, build.Options())
@@ -1224,6 +1272,8 @@ def test_no_cache_rebuilds_only_the_build_and_out_stages_of_the_pair(tmp_path, m
     (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
     (keys / "test-ota-private.pem").write_bytes(test_private)
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
+    os.chmod(keys, 0o700)
+    os.chmod(keys / "test-ota-private.pem", 0o600)
     calls = fake_docker(monkeypatch).calls
     build.run_build_test_pair(source, "tinypico", keys, tmp_path / "out", build.Options(no_cache=True))
     fetch = [argv for argv in calls if "fetch" in argv and "--target" in argv]
@@ -2275,6 +2325,8 @@ def pair_setup(tmp_path):
     (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
     (keys / "test-ota-private.pem").write_bytes(test_private)
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
+    os.chmod(keys, 0o700)
+    os.chmod(keys / "test-ota-private.pem", 0o600)
     return source, keys
 
 
@@ -2421,6 +2473,8 @@ def test_a_test_build_that_names_another_version_than_requested_is_refused(tmp_p
     (keys / "test-ota-public.pem").write_bytes(test_pem.encode())
     (keys / "test-ota-private.pem").write_bytes(test_private)
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
+    os.chmod(keys, 0o700)
+    os.chmod(keys / "test-ota-private.pem", 0o600)
     faithful_docker(monkeypatch, set_key("firmware_version", "9.9.9"))
     with pytest.raises(build.BuildError, match="firmware_version"):
         build.run_build_test_pair(source, "tinypico", keys, tmp_path / "out", build.Options())
