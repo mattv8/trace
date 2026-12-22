@@ -15,7 +15,7 @@ x-web: &web
   command: ["tracecad", "serve", "--host", "0.0.0.0", "--port", "8300"]
   volumes:
     - trace-data:/data
-    - ${TRACE_TOKEN_FILE:-./.trace/token}:/run/secrets/trace-token:ro
+    - ${TRACE_IDENTITY_DB_FILE:-./.trace/identity-dsn}:/run/secrets/identity-dsn:ro
   healthcheck:
     test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8300/api/health/ready', headers={'Host': os.environ['TRACE_HOST']}), timeout=3).read()"]
     interval: 5s
@@ -41,18 +41,58 @@ x-worker: &worker
     start_period: 5s
 
 services:
+  identity-db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_DB: trace
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres-password
+    volumes:
+      - identity-data:/var/lib/postgresql/data
+      - ./docker/identity.sql:/docker-entrypoint-initdb.d/identity.sql:ro
+      - ${TRACE_POSTGRES_PASSWORD_FILE:-./.trace/postgres-password}:/run/secrets/postgres-password:ro
+    networks: [identity]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trace -d trace"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
   web:
     <<: *web
     build: .
     restart: unless-stopped
     environment:
       TRACE_HOME: /data
-      TRACE_TOKEN_FILE: /run/secrets/trace-token
+      TRACE_IDENTITY_DB_FILE: /run/secrets/identity-dsn
       TRACE_HOST: ${TRACE_HOST:-localhost}
       TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:8300}
       TRACE_RELEASE: ${TRACE_RELEASE:-local}
     ports:
       - "127.0.0.1:${TRACE_PORT:-8300}:8300"
+    networks: [default, identity]
+    depends_on:
+      identity-db:
+        condition: service_healthy
+
+  admin:
+    <<: *runtime
+    profiles: [tools]
+    image: ${TRACE_IMAGE:-trace:local}
+    build: .
+    entrypoint: ["tracecad", "accounts"]
+    environment:
+      TRACE_HOME: /data
+      TRACE_IDENTITY_DB_FILE: /run/secrets/identity-dsn
+      TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:8300}
+    volumes:
+      - trace-data:/data
+      - ${TRACE_IDENTITY_DB_FILE:-./.trace/identity-dsn}:/run/secrets/identity-dsn:ro
+    networks: [identity]
+    depends_on:
+      identity-db:
+        condition: service_healthy
 
   worker:
     <<: *worker
@@ -103,3 +143,8 @@ services:
 volumes:
   trace-data:
   emulator-data:
+  identity-data:
+
+networks:
+  identity:
+    internal: true

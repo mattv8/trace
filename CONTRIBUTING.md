@@ -43,6 +43,9 @@ npm --prefix apps/web test
 npm --prefix apps/web run build
 ```
 
+Set `TRACE_TEST_DATABASE_URL` to a disposable PostgreSQL 16 database to run
+the account integration tests. The test role needs permission to create and
+drop schemas. CI provides its own service. Never point tests at hosted data.
 Set `KICAD_CLI` and `KICAD10_FOOTPRINT_DIR` to include native KiCad tests.
 Adapter-specific prerequisites and checks are in [MCU](docs/mcu.md),
 [Renode](docs/renode.md) and [ESP32](docs/esp32-lab.md). For browser checks,
