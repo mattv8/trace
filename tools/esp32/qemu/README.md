@@ -52,6 +52,27 @@ Append its filename to `patches/series` in application order; the series file ha
 apply exactly, without fuzz, offsets or rejects. Every file a patch adds needs an
 `SPDX-License-Identifier:` line in its first 15 lines. Run the input checks and the container test stage.
 
+## Patch 0003: SPI1 dummy cycles on the main flash
+
+This patch changes the ESP32 SPI controller model (`hw/ssi/esp32_spi.c`). The
+flash device is unchanged. On the main flash controller (SPI1, chip select 0),
+the latency cycles that ESP-IDF adds to a dummy phase at 80 and 40 MHz are no
+longer sent to the device. The cycle count comes from the clock register. The
+correction applies only to a transaction with a dummy phase and a data-in phase.
+Every other transaction, including other SPI ports, chip selects 1 and 2, and
+dummy phases without data-in, is forwarded literally.
+
+It is based on the register values the firmware programs for a Quad I/O (0xEB)
+NVS read, on ESP-IDF v4.4.7 (the flash HAL's compensation and the ROM constants
+`ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_*`), and on the GigaDevice GD25Q32C command
+format. The application's flash HAL computes its own extra dummy count; that
+computation was not read.
+
+It assumes that the emulated SPI1 receive path has the input latency that
+ESP-IDF's main-flash timing compensation assumes for IOMUX pins. A guest that
+reads the main flash at 80 MHz without that compensation would mis-sample on the
+real chip. In this model it receives data shifted by one byte.
+
 ## Licensing and source
 
 QEMU is distributed under GPL-2.0 (and contains components under other

@@ -1,3 +1,4 @@
 esp-machine-test
 esp32-intmatrix-test
 trace-esp32-gpio-test
+trace-esp32-flash-read-test

@@ -1,0 +1,545 @@
+From 8906f630bd280de5efbef416476c0bbdd0f620fd Mon Sep 17 00:00:00 2001
+From: l1a4 scratch <l1a4@scratch.invalid>
+Date: Mon, 21 Dec 2026 20:11:05 -0700
+Subject: [PATCH] hw/ssi: esp32: send only the flash's dummy cycles to the
+ flash
+
+The ESP32 SPI controller model forwarded every programmed dummy cycle to the
+attached device. ESP-IDF programs extra dummy cycles on the main flash at
+80 MHz. A Quad I/O (0xEB) read of the NVS partition programmed 7 cycles on 28
+address bits (ADDR_BITLEN 27, DUMMY_CYCLELEN 6). The flash expects three
+address bytes, one mode byte and four dummy clocks, so the two extra cycles
+reached the device as one more byte before the data. The returned data was
+shifted by one byte. NVS then failed its entry CRCs and erased the page at the
+next boot.
+
+The latency cycles are removed only when all of these hold: the controller is
+SPI1, the main flash controller (the main-flash device property, set in
+esp32.c); chip select 0 is enabled and chip selects 1 and 2 are disabled (PIN
+bits 2:0 are 110); and the transaction has a dummy phase and a data-in (MISO)
+phase. Every other transaction is forwarded literally.
+
+The number of latency cycles comes from the clock register. The divider is
+CLK_EQU_SYSCLK (divider 1), or (CLKDIV_PRE + 1) * (CLKCNT_N + 1). A divider of
+1 gives 2 cycles, 2 gives 1, and 3 or more give 0. The values are the ROM
+constants ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M, _40M, _26M and _20M (2, 1, 0,
+0) from the ESP-IDF v4.4.7 SDK header esp_rom/include/esp32/rom/spi_flash.h.
+The application's flash HAL computes its own extra dummy count. That
+computation was not read. Only the ROM constants and the observed register
+values are used.
+
+Assumed: the emulated SPI1 receive path has the input latency that ESP-IDF's
+main-flash timing compensation assumes for IOMUX pins. A guest that reads the
+main flash at 80 MHz without that compensation would mis-sample on the real
+chip. Here it would receive the shifted data.
+
+Sources:
+- GigaDevice GD25Q32C datasheet, revision 4.1, Fast Read Quad I/O (EBh):
+  three address bytes, a continuous-read mode byte, then four dummy clocks.
+  The model's GigaDevice decoder (decode_qio_read_cmd in hw/block/m25p80.c)
+  expects 3 + 1 + 2 bytes after the command. The datasheet was not checked
+  against the PDF for this commit.
+- ESP-IDF v4.4.7: components/spi_flash/spi_flash_chip_generic.c and
+  spi_flash_defs.h give a QIO base of 6 cycles. components/hal/
+  spi_flash_hal_common.inc moves the conf bits into the address (+4 bits),
+  removes one dummy cycle, then adds the compensation.
+- Observed on the unmodified firmware, 330 0xEB transactions in one boot:
+  CLOCK 0x80000000, USER 0xf0000020, USER1 0x6c000006, USER2 0x700000eb,
+  CTRL 0x01002000. USER1 is written by the application's flash HAL
+  (spi_flash_ll_set_addr_bitlen and spi_flash_ll_set_dummy, located in the
+  firmware ELF). The table g_rom_spiflash_dummy_len_plus at 0x3ffae290 holds
+  2 at index 1 (SPI1) after boot, read from the debugger's memory with the
+  guest interrupted and no breakpoint.
+
+The CLOCK reset value is the SDK value 0x80003043. The base had no CLOCK
+register.
+---
+ hw/ssi/esp32_spi.c                        |  81 +++++-
+ hw/xtensa/esp32.c                         |   2 +
+ include/hw/ssi/esp32_spi.h                |   9 +
+ tests/qtest/meson.build                   |   2 +-
+ tests/qtest/trace-esp32-flash-read-test.c | 290 ++++++++++++++++++++++
+ 5 files changed, 376 insertions(+), 8 deletions(-)
+ create mode 100644 tests/qtest/trace-esp32-flash-read-test.c
+
+diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
+index 65ca666..0878c44 100644
+--- a/hw/ssi/esp32_spi.c
++++ b/hw/ssi/esp32_spi.c
+@@ -63,6 +63,9 @@ static uint64_t esp32_spi_read(void *opaque, hwaddr addr, unsigned int size)
+     case A_SPI_CTRL2:
+         r = s->ctrl2_reg;
+         break;
++    case A_SPI_CLOCK:
++        r = s->clock_reg;
++        break;
+     case A_SPI_USER:
+         r = s->user_reg;
+         break;
+@@ -117,6 +120,9 @@ static void esp32_spi_write(void *opaque, hwaddr addr,
+     case A_SPI_CTRL2:
+         s->ctrl2_reg = value;
+         break;
++    case A_SPI_CLOCK:
++        s->clock_reg = value;
++        break;
+     case A_SPI_USER:
+         s->user_reg = value;
+         break;
+@@ -194,14 +200,68 @@ static inline int bitlen_to_bytes(uint32_t val)
+ }
+ 
+ /*
+- * The dummy phase in the bytes the emulated flash counts. A DIO or QIO read has
+- * 4 mode bits at the end of a 28-bit address phase, so the two phases share a
+- * byte. Round down: IDF adds cycles to compensate for input delay, which the
+- * flash does not see as data.
++ * Dummy cycles that the ROM and ESP-IDF add to the flash's own count to
++ * compensate for the latency of the controller's input path. The amount depends
++ * on the SPI clock divider: ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_80M, _40M, _26M and
++ * _20M are 2, 1, 0 and 0 (ESP-IDF v4.4.7 SDK header
++ * esp_rom/include/esp32/rom/spi_flash.h), for divider 1, 2, 3 and 4. They are
++ * latency compensation, not flash dummy cycles, so they are not sent to the
++ * flash. The divider is an integer, so the equality tests below are the same as
++ * thresholds: divider 3 and above give 0.
++ */
++static int esp32_spi_input_latency_cycles(Esp32SpiState *s)
++{
++    uint32_t div = 1;
++
++    if (!FIELD_EX32(s->clock_reg, SPI_CLOCK, CLK_EQU_SYSCLK)) {
++        div = (FIELD_EX32(s->clock_reg, SPI_CLOCK, CLKDIV_PRE) + 1) *
++              (FIELD_EX32(s->clock_reg, SPI_CLOCK, CLKCNT_N) + 1);
++    }
++    switch (div) {
++    case 1:
++        return 2;
++    case 2:
++        return 1;
++    default:
++        return 0;
++    }
++}
++
++/*
++ * Dummy cycles to send to the device for a transaction with a dummy phase.
++ *
++ * Assumed property of the emulated SPI1 receive path: on the main flash (SPI1,
++ * chip select 0) with a data-in phase, the input latency that ESP-IDF's
++ * main-flash timing compensation assumes is part of the programmed dummy
++ * cycles, and it is not sent to the flash as data. Everything else is literal.
++ * A guest that reads the main flash at 80 MHz without compensating would
++ * mis-sample on the chip, and here it would read shifted data.
++ */
++static int esp32_spi_dummy_cycles(Esp32SpiState *s, bool data_in)
++{
++    int cycles = FIELD_EX32(s->user1_reg, SPI_USER1, DUMMY_CYCLELEN) + 1;
++    /* PIN bits 2:0 are 110: CS0 enabled (active low), CS1 and CS2 disabled */
++    const bool cs0_only = (s->pin_reg & 7) == 6;
++
++    if (s->main_flash && data_in && cs0_only) {
++        cycles -= esp32_spi_input_latency_cycles(s);
++    }
++    return MAX(cycles, 0);
++}
++
++/*
++ * Dummy bytes the emulated flash counts. The address phase is addr_bytes, which
++ * rounds addr_bits up to whole bytes. A dummy cycle carries one bit per line
++ * (1 for SPI, 2 for DIO, 4 for QIO). The address and dummy bits are added and
++ * floored to whole bytes, then the address bytes already sent are subtracted:
++ * floor((addr_bits + cycles * lines) / 8) - ceil(addr_bits / 8). Any remainder
++ * of the dummy bits is dropped. A DIO or QIO read has 4 mode bits in a 28-bit
++ * address phase, so the two phases share a byte.
+  */
+-static int esp32_spi_dummy_bytes(Esp32SpiState *s, int addr_bits, int addr_bytes)
++static int esp32_spi_dummy_bytes(Esp32SpiState *s, int addr_bits,
++                                 int addr_bytes, bool data_in)
+ {
+-    const int cycles = FIELD_EX32(s->user1_reg, SPI_USER1, DUMMY_CYCLELEN) + 1;
++    const int cycles = esp32_spi_dummy_cycles(s, data_in);
+     int lines = 1;
+ 
+     if (FIELD_EX32(s->ctrl_reg, SPI_CTRL, FREAD_QIO)) {
+@@ -311,7 +371,8 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+         if (FIELD_EX32(s->user_reg, SPI_USER, DUMMY)) {
+             const int addr_bits = t.addr_bytes ?
+                 FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN) + 1 : 0;
+-            t.dummy_bytes = esp32_spi_dummy_bytes(s, addr_bits, t.addr_bytes);
++            t.dummy_bytes = esp32_spi_dummy_bytes(s, addr_bits, t.addr_bytes,
++                FIELD_EX32(s->user_reg, SPI_USER, MISO));
+         }
+         if (FIELD_EX32(s->user_reg, SPI_USER, MOSI)) {
+             t.data = &s->data_reg[0];
+@@ -343,6 +404,11 @@ static void esp32_spi_reset_hold(Object *obj, ResetType type)
+     s->user1_reg = FIELD_DP32(s->user1_reg, SPI_USER1, DUMMY_CYCLELEN, 7);
+     s->user2_reg = FIELD_DP32(0, SPI_USER2, COMMAND_BITLEN, 4);
+     s->user2_reg = FIELD_DP32(s->user2_reg, SPI_USER2, COMMAND_VALUE, 0);
++    /* SDK reset value of SPI_CLOCK: 0x80003043 */
++    s->clock_reg = FIELD_DP32(0, SPI_CLOCK, CLK_EQU_SYSCLK, 1);
++    s->clock_reg = FIELD_DP32(s->clock_reg, SPI_CLOCK, CLKCNT_N, 3);
++    s->clock_reg = FIELD_DP32(s->clock_reg, SPI_CLOCK, CLKCNT_H, 1);
++    s->clock_reg = FIELD_DP32(s->clock_reg, SPI_CLOCK, CLKCNT_L, 3);
+     s->status_reg = 0;
+ }
+ 
+@@ -365,6 +431,7 @@ static void esp32_spi_init(Object *obj)
+ }
+ 
+ static Property esp32_spi_properties[] = {
++    DEFINE_PROP_BOOL("main-flash", Esp32SpiState, main_flash, false),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+ 
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index 1669eba..14a4b1b 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -485,6 +485,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+         const hwaddr spi_base[] = {
+             DR_REG_SPI0_BASE, DR_REG_SPI1_BASE, DR_REG_SPI2_BASE, DR_REG_SPI3_BASE
+         };
++        object_property_set_bool(OBJECT(&s->spi[i]), "main-flash", i == 1,
++                                 &error_fatal);
+         qdev_realize(DEVICE(&s->spi[i]), &s->periph_bus, &error_fatal);
+ 
+         esp32_soc_add_periph_device(sys_mem, &s->spi[i], spi_base[i]);
+diff --git a/include/hw/ssi/esp32_spi.h b/include/hw/ssi/esp32_spi.h
+index ead97f8..143cb21 100644
+--- a/include/hw/ssi/esp32_spi.h
++++ b/include/hw/ssi/esp32_spi.h
+@@ -30,6 +30,9 @@ typedef struct Esp32SpiState {
+     uint32_t mosi_dlen_reg;
+     uint32_t miso_dlen_reg;
+     uint32_t pin_reg;
++    uint32_t clock_reg;
++    /* SPI1, the main flash controller: its receive path has input latency */
++    bool main_flash;
+     uint32_t data_reg[ESP32_SPI_BUF_WORDS];
+ } Esp32SpiState;
+ 
+@@ -61,6 +64,12 @@ REG32(SPI_STATUS, 0x10)
+ 
+ REG32(SPI_CTRL1, 0x0c)
+ REG32(SPI_CTRL2, 0x14)
++REG32(SPI_CLOCK, 0x18)
++    FIELD(SPI_CLOCK, CLK_EQU_SYSCLK, 31, 1)
++    FIELD(SPI_CLOCK, CLKDIV_PRE, 18, 13)
++    FIELD(SPI_CLOCK, CLKCNT_N, 12, 6)
++    FIELD(SPI_CLOCK, CLKCNT_H, 6, 6)
++    FIELD(SPI_CLOCK, CLKCNT_L, 0, 6)
+ REG32(SPI_USER, 0x1C)
+     FIELD(SPI_USER, COMMAND, 31, 1)
+     FIELD(SPI_USER, ADDR, 30, 1)
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 4abfd6f..6d0089c 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -275,7 +275,7 @@ qtests_riscv32 = \
+ 
+ qtests_xtensa = \
+   ['esp-machine-test'] + \
+-  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-gpio-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-gpio-test', 'trace-esp32-flash-read-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
+diff --git a/tests/qtest/trace-esp32-flash-read-test.c b/tests/qtest/trace-esp32-flash-read-test.c
+new file mode 100644
+index 0000000..fbcc7fc
+--- /dev/null
++++ b/tests/qtest/trace-esp32-flash-read-test.c
+@@ -0,0 +1,290 @@
++/*
++ * Classic ESP32 SPI flash controller tests. The Quad I/O (0xEB) register values
++ * are those the ESP-IDF 4.4.7 firmware programmed for an NVS read at 80 MHz
++ * (observed in a run). The other cases vary one thing: the divider encoding,
++ * the speed, the read mode, the port or the phase layout.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++#include <unistd.h>
++
++#define SPI0_BASE            0x3ff43000
++#define SPI1_BASE            0x3ff42000
++#define SPI_CMD(b)           ((b) + 0x00)
++#define SPI_ADDR(b)          ((b) + 0x04)
++#define SPI_CTRL(b)          ((b) + 0x08)
++#define SPI_CLOCK(b)         ((b) + 0x18)
++#define SPI_USER(b)          ((b) + 0x1c)
++#define SPI_USER1(b)         ((b) + 0x20)
++#define SPI_USER2(b)         ((b) + 0x24)
++#define SPI_MOSI_DLEN(b)     ((b) + 0x28)
++#define SPI_MISO_DLEN(b)     ((b) + 0x2c)
++#define SPI_PIN(b)           ((b) + 0x34)
++#define SPI_W0(b)            ((b) + 0x80)
++
++#define SPI_CMD_USR          BIT(18)
++#define SPI_CMD_WREN         BIT(30)
++#define SPI_CTRL_FASTRD_MODE BIT(13)
++#define SPI_CTRL_FREAD_QIO   BIT(24)
++#define SPI_CTRL_FREAD_DIO   BIT(23)
++#define SPI_USER_CS_SETUP    BIT(5)
++#define SPI_USER_COMMAND     BIT(31)
++#define SPI_USER_ADDR        BIT(30)
++#define SPI_USER_DUMMY       BIT(29)
++#define SPI_USER_MISO        BIT(28)
++#define SPI_USER_MOSI        BIT(27)
++#define SPI_CLOCK_EQU_SYSCLK BIT(31)
++
++/* Observed at 80 MHz: CLOCK 0x80000000, CTRL 0x01002000, USER 0xf0000020 */
++#define USER_QIO_READ        (SPI_USER_CS_SETUP | SPI_USER_COMMAND | \
++                              SPI_USER_ADDR | SPI_USER_DUMMY | SPI_USER_MISO)
++#define USER_DIO_READ        (SPI_USER_COMMAND | SPI_USER_ADDR | \
++                              SPI_USER_DUMMY | SPI_USER_MISO)
++#define USER_READ_0X03       (SPI_USER_COMMAND | SPI_USER_ADDR | SPI_USER_MISO)
++#define USER_PAGE_PROGRAM    (SPI_USER_COMMAND | SPI_USER_ADDR | \
++                              SPI_USER_DUMMY | SPI_USER_MOSI)
++#define CLOCK_20MHZ          0x3043   /* CLKCNT_N 3, CLKCNT_H 1, CLKCNT_L 3 */
++#define CLOCK_40MHZ_PREDIV   0x40000  /* CLKDIV_PRE 1, CLKCNT_N 0: divider 2 */
++#define CLOCK_40MHZ_DIV      0x1001   /* CLKCNT_N 1, CLKCNT_L 1: divider 2 */
++#define CLOCK_80MHZ_EQU_DIV  (SPI_CLOCK_EQU_SYSCLK | (1u << 18) | 0x3043)
++
++#define FLASH_SIZE           (4 * 1024 * 1024)
++#define READ_BYTES           32
++#define READ_ADDR            0x009800
++
++static uint8_t image[FLASH_SIZE];
++
++static void make_image(void)
++{
++    for (size_t i = 0; i < FLASH_SIZE; i++) {
++        image[i] = (uint8_t)((i * 2654435761u) >> 24);
++    }
++}
++
++/*
++ * Starts the machine with a flash image of the given contents. The image goes
++ * to a temporary file that is removed as soon as QEMU has opened it, so no
++ * scratch file is left behind even if an assertion aborts the test.
++ */
++static QTestState *start_with_flash(const uint8_t *contents)
++{
++    char *path = g_strdup_printf("%s/trace-esp32-flash-XXXXXX",
++                                  g_get_tmp_dir());
++    QTestState *qts;
++
++    close(g_mkstemp(path));
++    g_assert_true(g_file_set_contents(path, (const char *)contents,
++                                      FLASH_SIZE, NULL));
++    qts = qtest_initf("-machine esp32 -drive file=%s,if=mtd,format=raw", path);
++    unlink(path);
++    g_free(path);
++    return qts;
++}
++
++static QTestState *start_with_image(void)
++{
++    return start_with_flash(image);
++}
++
++/*
++ * Writes the registers of one transaction the way the firmware does, without
++ * starting it. The address goes in the top bits of ADDR; the low byte is the
++ * 0xFF mode byte of a read.
++ */
++static void program_regs(QTestState *qts, uint32_t base, uint32_t clock,
++                         uint32_t ctrl, uint32_t user, uint32_t addr_bitlen,
++                         uint32_t dummy_cycles, uint32_t cmd, uint32_t addr,
++                         uint32_t data_bits)
++{
++    qtest_writel(qts, SPI_CLOCK(base), clock);
++    qtest_writel(qts, SPI_CTRL(base), ctrl);
++    qtest_writel(qts, SPI_USER(base), user);
++    qtest_writel(qts, SPI_USER1(base), (addr_bitlen << 26) |
++                 (dummy_cycles ? dummy_cycles - 1 : 0));
++    qtest_writel(qts, SPI_USER2(base), (7u << 28) | cmd);
++    qtest_writel(qts, SPI_ADDR(base), (addr << 8) | 0xff);
++    qtest_writel(qts, SPI_MISO_DLEN(base), data_bits - 1);
++}
++
++static void start(QTestState *qts, uint32_t base)
++{
++    qtest_writel(qts, SPI_CMD(base), SPI_CMD_USR);
++}
++
++static void program(QTestState *qts, uint32_t base, uint32_t clock,
++                    uint32_t ctrl, uint32_t user, uint32_t addr_bitlen,
++                    uint32_t dummy_cycles, uint32_t cmd, uint32_t addr,
++                    uint32_t data_bits)
++{
++    program_regs(qts, base, clock, ctrl, user, addr_bitlen, dummy_cycles,
++                 cmd, addr, data_bits);
++    start(qts, base);
++}
++
++/* Compares READ_BYTES returned bytes with the image, starting shift bytes on */
++static void check_read_shifted(QTestState *qts, uint32_t addr, uint32_t shift)
++{
++    for (uint32_t i = 0; i < READ_BYTES; i += 4) {
++        uint32_t word = qtest_readl(qts, SPI_W0(SPI1_BASE) + i);
++
++        for (uint32_t b = 0; b < 4; b++) {
++            g_assert_cmphex((word >> (8 * b)) & 0xff, ==,
++                            image[addr + shift + i + b]);
++        }
++    }
++}
++
++static void check_read(QTestState *qts, uint32_t addr)
++{
++    check_read_shifted(qts, addr, 0);
++}
++
++/* QIO read at 80 MHz as observed: 7 programmed cycles on 28 address bits */
++static void test_qio_80mhz(void)
++{
++    QTestState *qts = start_with_image();
++    const uint32_t addrs[] = { 0x000000, READ_ADDR, 0x3ffe00 };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(addrs); i++) {
++        program(qts, SPI1_BASE, SPI_CLOCK_EQU_SYSCLK,
++                SPI_CTRL_FREAD_QIO | SPI_CTRL_FASTRD_MODE, USER_QIO_READ,
++                27, 7, 0xeb, addrs[i], READ_BYTES * 8);
++        check_read(qts, addrs[i]);
++    }
++    qtest_quit(qts);
++}
++
++/*
++ * The same transaction with CS1 enabled as well (PIN 0x4: CS0 and CS1 enabled,
++ * CS2 disabled). The predicate is then false, so the cycles are sent literally
++ * and the data comes back one byte late.
++ */
++static void test_qio_80mhz_cs1_enabled(void)
++{
++    QTestState *qts = start_with_image();
++    const uint32_t addrs[] = { 0x000000, READ_ADDR };
++
++    qtest_writel(qts, SPI_PIN(SPI1_BASE), 0x4);
++    for (size_t i = 0; i < G_N_ELEMENTS(addrs); i++) {
++        program(qts, SPI1_BASE, SPI_CLOCK_EQU_SYSCLK,
++                SPI_CTRL_FREAD_QIO | SPI_CTRL_FASTRD_MODE, USER_QIO_READ,
++                27, 7, 0xeb, addrs[i], READ_BYTES * 8);
++        check_read_shifted(qts, addrs[i], 1);
++    }
++    qtest_quit(qts);
++}
++
++/* QIO at 20 MHz has no latency cycles: 5 programmed cycles, sent literally */
++static void test_qio_20mhz(void)
++{
++    QTestState *qts = start_with_image();
++
++    program(qts, SPI1_BASE, CLOCK_20MHZ,
++            SPI_CTRL_FREAD_QIO | SPI_CTRL_FASTRD_MODE, USER_QIO_READ,
++            27, 5, 0xeb, READ_ADDR, READ_BYTES * 8);
++    check_read(qts, READ_ADDR);
++    qtest_quit(qts);
++}
++
++/* 40 MHz reached through CLKDIV_PRE: divider 2, one latency cycle */
++static void test_qio_40mhz_prediv(void)
++{
++    QTestState *qts = start_with_image();
++
++    program(qts, SPI1_BASE, CLOCK_40MHZ_PREDIV,
++            SPI_CTRL_FREAD_QIO | SPI_CTRL_FASTRD_MODE, USER_QIO_READ,
++            27, 6, 0xeb, READ_ADDR, READ_BYTES * 8);
++    check_read(qts, READ_ADDR);
++    qtest_quit(qts);
++}
++
++/* CLK_EQU_SYSCLK with non-zero divider fields: the divider is 1, 80 MHz */
++static void test_qio_80mhz_equ_with_divider_fields(void)
++{
++    QTestState *qts = start_with_image();
++
++    program(qts, SPI1_BASE, CLOCK_80MHZ_EQU_DIV,
++            SPI_CTRL_FREAD_QIO | SPI_CTRL_FASTRD_MODE, USER_QIO_READ,
++            27, 7, 0xeb, READ_ADDR, READ_BYTES * 8);
++    check_read(qts, READ_ADDR);
++    qtest_quit(qts);
++}
++
++/* DIO at 40 MHz on SPI1 CS0 with data-in: base 2 after conf, one latency */
++static void test_dio_40mhz(void)
++{
++    QTestState *qts = start_with_image();
++
++    program(qts, SPI1_BASE, CLOCK_40MHZ_DIV, SPI_CTRL_FREAD_DIO,
++            USER_DIO_READ, 27, 3, 0xbb, READ_ADDR, READ_BYTES * 8);
++    check_read(qts, READ_ADDR);
++    qtest_quit(qts);
++}
++
++/* A plain 0x03 read has no dummy phase: unchanged */
++static void test_read_0x03(void)
++{
++    QTestState *qts = start_with_image();
++
++    program(qts, SPI1_BASE, SPI_CLOCK_EQU_SYSCLK, 0, USER_READ_0X03,
++            23, 0, 0x03, READ_ADDR, READ_BYTES * 8);
++    check_read(qts, READ_ADDR);
++    qtest_quit(qts);
++}
++
++/*
++ * Dummy phase on SPI1 CS0 without data-in, at 80 MHz: a page program. The
++ * programmed dummy bytes are sent literally, so the flash stores them as the
++ * first two data bytes. The expected readback is literal: 00 00 11 22 33 44.
++ * The erased image is in memory, and the same QEMU process reads it back.
++ */
++static void test_page_program_dummy_without_datain(void)
++{
++    static uint8_t erased[FLASH_SIZE];
++    const uint32_t addr = 0x001000;
++    const uint32_t expected[] = { 0x00, 0x00, 0x11, 0x22, 0x33, 0x44,
++                                  0xff, 0xff };
++    QTestState *qts;
++
++    memset(erased, 0xff, FLASH_SIZE);
++    qts = start_with_flash(erased);
++    qtest_writel(qts, SPI_CMD(SPI1_BASE), SPI_CMD_WREN);
++    /* Registers only: a start before the data is loaded would program it */
++    program_regs(qts, SPI1_BASE, SPI_CLOCK_EQU_SYSCLK, 0, USER_PAGE_PROGRAM,
++                 23, 16, 0x02, addr, 32);
++    qtest_writel(qts, SPI_MOSI_DLEN(SPI1_BASE), 4 * 8 - 1);
++    qtest_writel(qts, SPI_W0(SPI1_BASE), 0x44332211);
++    start(qts, SPI1_BASE);
++
++    program(qts, SPI1_BASE, SPI_CLOCK_EQU_SYSCLK, 0, USER_READ_0X03,
++            23, 0, 0x03, addr, 8 * 8);
++    for (uint32_t i = 0; i < G_N_ELEMENTS(expected); i++) {
++        uint32_t word = qtest_readl(qts, SPI_W0(SPI1_BASE) + (i / 4) * 4);
++
++        g_assert_cmphex((word >> (8 * (i % 4))) & 0xff, ==, expected[i]);
++    }
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    make_image();
++
++    qtest_add_func("/trace/esp32/flash-read/qio-80mhz", test_qio_80mhz);
++    qtest_add_func("/trace/esp32/flash-read/qio-80mhz-cs1-enabled",
++                   test_qio_80mhz_cs1_enabled);
++    qtest_add_func("/trace/esp32/flash-read/qio-20mhz", test_qio_20mhz);
++    qtest_add_func("/trace/esp32/flash-read/qio-40mhz-prediv",
++                   test_qio_40mhz_prediv);
++    qtest_add_func("/trace/esp32/flash-read/qio-80mhz-equ-divider",
++                   test_qio_80mhz_equ_with_divider_fields);
++    qtest_add_func("/trace/esp32/flash-read/dio-40mhz", test_dio_40mhz);
++    qtest_add_func("/trace/esp32/flash-read/0x03", test_read_0x03);
++    qtest_add_func("/trace/esp32/flash-read/pp-dummy-without-datain",
++                   test_page_program_dummy_without_datain);
++
++    return g_test_run();
++}
+-- 
+2.54.0 (Apple Git-157)
+
