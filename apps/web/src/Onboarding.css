@@ -1,0 +1,27 @@
+#onboarding-panel .page-body { max-width: 760px; }
+#onboarding-listening, #onboarding-local-http-warning { margin-block: var(--space-3); }
+#onboarding-transport-bar { margin-top: var(--space-3); }
+#onboarding-summary { margin: var(--space-3) 0 0; }
+.onboarding-summary-value { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.onboarding-tool-item { display: inline-flex; align-items: center; gap: var(--space-1); }
+#onboarding-clients { display: flex; flex-wrap: wrap; max-width: 100%; }
+.onboarding-step-head, .onboarding-block-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.onboarding-step-head { margin: var(--space-5) 0 var(--space-2); }
+.onboarding-step-head .section-title { margin: 0; }
+.onboarding-block-bar { margin: var(--space-3) 0 var(--space-2); }
+.onboarding-snippet { margin: 0; max-width: 100%; min-width: 0; overflow-x: auto; padding: var(--space-3); background: var(--color-input-bg); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.onboarding-prompt { margin: 0; max-width: 100%; min-width: 0; padding: var(--space-3); background: var(--color-input-bg); border: 1px solid var(--color-border); border-radius: var(--radius-control); white-space: pre-wrap; overflow-wrap: anywhere; }
+.onboarding-locations { margin-top: var(--space-2); color: var(--color-text-secondary); overflow-wrap: anywhere; }
+.onboarding-note { margin: var(--space-2) 0 0; color: var(--color-text-secondary); }
+#onboarding-secondary-config, #onboarding-troubleshooting { margin-top: var(--space-4); }
+#onboarding-secondary-config > summary, #onboarding-troubleshooting > summary { cursor: pointer; }
+.onboarding-issue-list { margin-top: var(--space-2); }
+.onboarding-issue { grid-template-columns: minmax(88px, auto) minmax(140px, 1fr) minmax(0, 2fr); }
+.onboarding-issue > .badge { justify-self: start; }
+@media (max-width: 719px) {
+  #onboarding-summary { grid-template-columns: minmax(0, 1fr); }
+  .onboarding-issue { grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-1) var(--space-3); }
+  .onboarding-issue > span:nth-child(1) { grid-column: 2; grid-row: 1; }
+  .onboarding-issue > span:nth-child(2) { grid-column: 1; grid-row: 1; }
+  .onboarding-issue > span:nth-child(3) { grid-column: 1 / -1; }
+}

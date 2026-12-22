@@ -1,5 +1,6 @@
 import type { Component, Finding, Job, Project, ProjectSummary } from './types'
 import type { LabInfo, LabReport, LabSettings } from './lab'
+import type { OnboardingInfo } from './onboarding'
 
 export function projectFromHash(hash: string): string {
   const match = /^#\/projects\/([^/]+)\/?$/.exec(hash)
@@ -61,6 +62,7 @@ export function createApi(token: string) {
   }
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
   return {
+    onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
     startJob: async (name: string, revision: string, kind: string): Promise<Job> => (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind }) })).json(),
