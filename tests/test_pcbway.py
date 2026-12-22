@@ -2,7 +2,9 @@ import copy
 import csv
 import hashlib
 import json
+import shutil
 import zipfile
+from pathlib import Path
 
 import pytest
 from pypdf import PdfWriter
@@ -154,6 +156,13 @@ def make_run(**overrides):
         "limitations": [],
         "blockers": [],
         "passed": True,
+        "stimulus": {
+            "kind": "capture",
+            "method": "calculation",
+            "sha256": hashlib.sha256(
+                (Path(__file__).resolve().parents[1] / "tracecad" / "rmt_capture.json").read_bytes()
+            ).hexdigest(),
+        },
     }
     run.update(overrides)
     return run
@@ -423,6 +432,122 @@ def test_malformed_failed_or_stale_run_blocks(ready, run, problem):
     write_simulation(directory, design, runs=[make_run(), run])
     reasons = pcbway.prepare(directory, design, REVISION, [])
     assert any(item.startswith(f"simulation: run 2 {problem}") for item in reasons)
+
+
+def test_missing_stimulus_is_stale_and_in_checklist(ready):
+    directory, design = ready
+    run = make_run()
+    del run["stimulus"]
+    write_simulation(directory, design, runs=[make_run(), run])
+    reason = "simulation: run 2 is stale: no stimulus recorded; rerun qualification"
+    reasons = pcbway.prepare(directory, design, REVISION, [])
+    assert reasons == [reason]
+    assert reason in (directory / pcbway.CHECKLIST).read_text()
+    assert not (directory / pcbway.SUBMISSION).exists()
+
+
+@pytest.mark.parametrize("stimulus", [
+    {"status": "rejected"},
+    {"kind": "pin-trace", "method": "emulated-peripheral", "sha256": "a" * 64},
+    {**make_run()["stimulus"], "sha256": "0" * 64},
+    {**make_run()["stimulus"], "method": "mock"},
+    {**make_run()["stimulus"], "label": "untrusted"},
+    None,
+    [],
+])
+def test_noncanonical_stimulus_blocks_archive(ready, stimulus):
+    directory, design = ready
+    write_simulation(directory, design, runs=[make_run(), make_run(stimulus=stimulus)])
+    assert pcbway.prepare(directory, design, REVISION, []) == [
+        "simulation: run 2 was not driven by the pinned calculation"
+    ]
+    assert not (directory / pcbway.SUBMISSION).exists()
+
+
+def test_unreadable_capture_blocks_archive(ready, monkeypatch):
+    from tracecad import cosim
+
+    directory, design = ready
+
+    def fail():
+        raise OSError("private detail")
+
+    monkeypatch.setattr(cosim, "capture_identity", fail)
+    assert pcbway.prepare(directory, design, REVISION, []) == ["simulation: pinned capture unreadable"]
+    assert not (directory / pcbway.SUBMISSION).exists()
+
+
+@pytest.mark.parametrize("profile", ["passive", "led"])
+def test_other_profiles_do_not_require_or_examine_stimulus(ready, profile):
+    directory, design = ready
+    run = make_run()
+    del run["stimulus"]
+    write_simulation(directory, design, profile=profile, runs=[run, make_run(stimulus=["invalid"])])
+    assert pcbway.prepare(directory, design, REVISION, []) == []
+
+
+def test_export_gate_is_enforced_for_canonical_stimulus(ready, monkeypatch):
+    from types import SimpleNamespace
+
+    from tracecad import evidence
+
+    directory, design = ready
+    monkeypatch.setattr(evidence, "evaluate_stimulus", lambda *args, **kwargs: SimpleNamespace(passed=False))
+    assert pcbway.prepare(directory, design, REVISION, []) == [
+        "simulation: run 1 was not driven by the pinned calculation",
+        "simulation: run 2 was not driven by the pinned calculation",
+    ]
+    assert not (directory / pcbway.SUBMISSION).exists()
+
+
+@pytest.mark.parametrize(("original", "replacement"), [
+    ('"method": "calculation"', '"method": "mock", "method": "calculation"'),
+    ('"stimulus": {', '"stimulus": null, "stimulus": {'),
+])
+def test_duplicate_simulation_members_block_archive(ready, original, replacement):
+    directory, design = ready
+    path = directory / pcbway.SIMULATION
+    text = path.read_text()
+    assert original in text
+    path.write_text(text.replace(original, replacement, 1))
+    assert pcbway._read_json(path) is not None
+    assert pcbway.prepare(directory, design, REVISION, []) == [
+        "simulation: simulation.json missing or unreadable"
+    ]
+    assert not (directory / pcbway.SUBMISSION).exists()
+
+
+def test_export_gate_exception_removes_archive_and_writes_checklist(ready, monkeypatch):
+    from tracecad import evidence
+
+    directory, design = ready
+    (directory / pcbway.SUBMISSION).write_bytes(b"stale")
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private gate detail")
+
+    monkeypatch.setattr(evidence, "evaluate_stimulus", fail)
+    reasons = pcbway.prepare(directory, design, REVISION, [])
+    assert reasons == [
+        "simulation: run 1 was not driven by the pinned calculation",
+        "simulation: run 2 was not driven by the pinned calculation",
+    ]
+    checklist = (directory / pcbway.CHECKLIST).read_text()
+    assert all(reason in checklist for reason in reasons)
+    assert "private gate detail" not in checklist and "private gate detail" not in str(reasons)
+    assert not (directory / pcbway.SUBMISSION).exists()
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_real_garage_qualification_report_passes_simulation_gate(tmp_path):
+    from tracecad.cli import example
+    from tracecad.qualification import simulate
+
+    design = example("garage-controller")
+    report = simulate(design, REVISION)
+    assert report["passed"], report["blockers"]
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report, allow_nan=False, indent=2))
+    assert pcbway._simulation_reasons(tmp_path, design, REVISION) == []
 
 
 def test_missing_simulation_blocks(ready):
