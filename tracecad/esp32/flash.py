@@ -6,11 +6,17 @@ from pathlib import Path
 from typing import Literal
 
 from tracecad.engine import Record
+from tracecad.esp32 import record
 
 FLASH_BYTES = 4 * 1024 * 1024
 BOOTLOADER_OFFSET = 0x1000
 PARTITIONS_OFFSET = 0x8000
+PARTITION_TABLE_LIMIT = 0xC00
 _ENTRY_BYTES = 32
+
+
+class BuildOutputChanged(ValueError):
+    pass
 
 
 class Partition(Record):
@@ -31,6 +37,8 @@ class FlashInputs(Record):
 
 
 def _parse_partitions(table: bytes, size: int) -> list[Partition]:
+    if len(table) > PARTITION_TABLE_LIMIT:
+        raise ValueError("partition table is too large")
     result: list[Partition] = []
     for start in range(0, len(table), _ENTRY_BYTES):
         entry = table[start:start + _ENTRY_BYTES]
@@ -69,20 +77,19 @@ def _write_image(destination: Path, regions: list[tuple[int, int, bytes]], size:
 
 def assemble(
     destination: Path, bootloader: Path, partitions: Path, firmware: Path,
-    *, size: int = FLASH_BYTES,
+    *, bootloader_sha256: str, partitions_sha256: str, firmware_sha256: str, size: int = FLASH_BYTES,
 ) -> FlashInputs:
     paths = (bootloader, partitions, firmware)
     if any(destination.resolve() == path.resolve() or (
         destination.exists() and destination.samefile(path)
     ) for path in paths):
         raise ValueError("Destination must not overwrite an input")
-    boot, table, app = (path.read_bytes() for path in paths)
-    if not boot or not table or not app:
-        raise ValueError("Empty image input")
-    if len(boot) >= PARTITIONS_OFFSET - BOOTLOADER_OFFSET:
-        raise ValueError("Bootloader reaches partition table")
-    if app[0] != 0xE9:
-        raise ValueError("Invalid firmware magic")
+    boot = record._read_file(bootloader, limit=PARTITIONS_OFFSET - BOOTLOADER_OFFSET - 1)
+    table = record._read_file(partitions, limit=min(PARTITION_TABLE_LIMIT, max(0, size - PARTITIONS_OFFSET)))
+    boot_hash = hashlib.sha256(boot).hexdigest()
+    table_hash = hashlib.sha256(table).hexdigest()
+    if boot_hash != bootloader_sha256 or table_hash != partitions_sha256:
+        raise BuildOutputChanged("build output changed after its record was checked")
     entries = _parse_partitions(table, size)
     slot = next((p for p in entries if p.type == 0 and p.subtype == 0x10), None)
     if slot is None:
@@ -91,14 +98,19 @@ def assemble(
         raise ValueError("No application partition")
     if any(p.offset < PARTITIONS_OFFSET + len(table) for p in entries):
         raise ValueError("Partition overlaps partition table")
+    app = record._read_file(firmware, limit=slot.size)
+    app_hash = hashlib.sha256(app).hexdigest()
+    if app_hash != firmware_sha256:
+        raise BuildOutputChanged("build output changed after its record was checked")
+    if app[0] != 0xE9:
+        raise ValueError("Invalid firmware magic")
     image = _write_image(destination, [
         (BOOTLOADER_OFFSET, PARTITIONS_OFFSET, boot),
         (PARTITIONS_OFFSET, min(p.offset for p in entries), table),
         (slot.offset, slot.offset + slot.size, app),
     ], size)
-    hashes = [hashlib.sha256(data).hexdigest() for data in (boot, table, app, image)]
-    return FlashInputs(bootloader_sha256=hashes[0], partitions_sha256=hashes[1],
-                       firmware_sha256=hashes[2], image_sha256=hashes[3],
+    return FlashInputs(bootloader_sha256=boot_hash, partitions_sha256=table_hash,
+                       firmware_sha256=app_hash, image_sha256=hashlib.sha256(image).hexdigest(),
                        app_offset=slot.offset, app_slot_bytes=slot.size)
 
 

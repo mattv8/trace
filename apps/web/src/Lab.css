@@ -22,7 +22,7 @@
 .lab-evidence-head h3 { margin: 0; font-size: var(--text-base); font-weight: 700; color: var(--color-text-strong); overflow-wrap: anywhere; }
 .lab-evidence-badges { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .lab-evidence-badges .badge { flex: none; white-space: nowrap; }
-.lab-evidence-method { margin: var(--space-1) 0 0; }
+.lab-evidence-method, .lab-evidence-kind { margin: var(--space-1) 0 0; }
 .lab-evidence-subtitle { font-size: var(--text-base); font-weight: 700; color: var(--color-text-strong); margin: var(--space-3) 0 var(--space-1); }
 .lab-evidence-gate { grid-template-columns: minmax(120px, max-content) minmax(0, 1fr) minmax(0, 220px); }
 .lab-evidence-gate .lab-evidence-badges { align-self: start; }

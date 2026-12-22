@@ -147,7 +147,9 @@ class Lab:
                 for path, data in zip(paths, parts, strict=True):
                     path.write_bytes(data)
                 image = root / "flash"
-                assemble(image, *paths)
+                bootloader, partitions, firmware = (hashlib.sha256(data).hexdigest() for data in parts)
+                assemble(image, *paths, bootloader_sha256=bootloader, partitions_sha256=partitions,
+                         firmware_sha256=firmware)
                 return self._assign(ledger, project, ref, image.read_bytes())
 
     def scenario(self, name: str, expected: str, ref: str, scenario: dict) -> dict:

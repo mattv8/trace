@@ -6,9 +6,9 @@ import { MetaRow } from './MetaRow'
 import { format } from './labScope'
 import type { StimulusView } from './labFirmwareGuard'
 import {
-  GATE_NAMES, INTERVENTION_KIND_WORDS, METHOD_COPY, MOCK_BLOCKER, NOT_RECOGNIZED_REASON, NS_PER_MS, SCENARIO_REPEAT_NOTE, STEERED_HEADER_SENTENCE, STEERED_WORD, UNKNOWN_STIMULUS_SENTENCE,
-  checkBadge, findStimulusScenario, gateBadge, gateReproducibilityLine, gateRuns, guestStateSentence, interventionConsequence,
-  isSteered, milliseconds, mockPassReason, physicalBadge, recordHeading, scenarioBadge, scenarioRunsLine, shortHash, unreadableSentence, unrecognizedSentence,
+  GATE_NAMES, INTERVENTION_KIND_WORDS, METHOD_COPY, MOCK_BLOCKER, NOT_RECOGNIZED_REASON, NS_PER_MS, PROFILE_IMAGE_SENTENCE, SCENARIO_REPEAT_NOTE, STEERED_HEADER_SENTENCE, STEERED_WORD, UNKNOWN_STIMULUS_SENTENCE,
+  checkBadge, findStimulusScenario, gateBadge, gateReproducibilityLine, guestStateSentence, interventionConsequence,
+  isSteered, milliseconds, mockPassReason, physicalBadge, recordHeadingLead, scenarioBadge, scenarioRunsLine, shortHash, unreadableSentence, unrecognizedSentence,
   type EvidenceRule, type EvidenceScenario, type FaultClosure, type FirmwareEvidenceRecordView, type FirmwareEvidenceView, type FirmwareGateView,
   type FirmwareLoad, type OpenTrace, type PhysicalDesignItem,
 } from './labFirmware'
@@ -81,7 +81,7 @@ function FirmwareBody({ view, api, projectName, onError, openTrace, openCount, o
   const hiddenCount = view.unreadable.length + view.unrecognized.length
   const current = view.current_firmware
   return <>
-    <p id="lab-firmware-intro" className="muted">Results from running firmware in an emulator, a mock or a calculation, recorded by a local command. They describe the firmware in a model of the ESP32, not this board.</p>
+    <p id="lab-firmware-intro" className="muted">Stored records of firmware run in an emulator, a mock or a calculation. They describe the firmware in a model of the ESP32, not this board. The page shows what each record states and does not check who wrote it.</p>
     <dl id="lab-firmware-current" className="kv">
       <dt>Current build</dt>
       <dd>{current
@@ -144,16 +144,17 @@ function EvidenceRecord({ record, physicalIds, onShowTrace }: {
   const controllerSources = Object.entries(subject.controller_sources_sha256 ?? {})
   return <article className="lab-evidence-record" data-evidence-sha256={record.sha256} aria-labelledby={headingId}>
     <header className="lab-evidence-head">
-      <h3 id={headingId} tabIndex={-1}>{recordHeading(record)}</h3>
+      <h3 id={headingId} tabIndex={-1}>{recordHeadingLead(record)}<span className="mono lab-evidence-target" translate="no">{subject.target}</span></h3>
       {steered && <span className="lab-evidence-badges"><SteeredBadge /></span>}
       {steered && <p className="muted lab-evidence-steered">{STEERED_HEADER_SENTENCE}</p>}
       <p className="muted lab-evidence-method">{METHOD_COPY[record.method].sentence}</p>
+      {subject.kind === 'profile-image' && <p className="muted lab-evidence-kind">{PROFILE_IMAGE_SENTENCE}</p>}
     </header>
     <dl className="kv" data-evidence-part="build">
       <dt>Firmware</dt>
       <dd><span className="mono" title={subject.firmware_sha256}>{shortHash(subject.firmware_sha256)}</span></dd>
       <dt>Source</dt>
-      <dd><span className="mono">{subject.source_commit.slice(0, 7)}</span> <span className="muted">{subject.source_commit_verified ? 'built from this commit by the run' : 'link to this commit not verified'}</span></dd>
+      <dd><span className="mono">{subject.source_commit.slice(0, 7)}</span> <span className="muted">{subject.source_commit_verified ? 'per the image\'s build record' : 'build record does not confirm this commit'}</span></dd>
       {subject.kind === 'fixture' && controllerSources.length > 0 && <>
         <dt>Controller sources</dt>
         <dd><MetaRow items={controllerSources.map(([file, sha256]) => <><span>{file}</span> <span className="mono">{shortHash(sha256, 8)}</span></>)} /></dd>
@@ -180,7 +181,7 @@ function EvidenceRecord({ record, physicalIds, onShowTrace }: {
       <dd>{formatRecorded(record.created_at)}</dd>
     </dl>
     <div data-evidence-part="gates">
-      <h4 className="lab-evidence-subtitle">Gates</h4>
+      <h4 className="lab-evidence-subtitle">Gate results in this record</h4>
       {record.gates.length === 0
         ? <p className="muted">No firmware gate covers these scenarios.</p>
         : record.gates.map((gate) => <GateRow key={gate.gate} gate={gate} record={record} />)}
@@ -188,7 +189,7 @@ function EvidenceRecord({ record, physicalIds, onShowTrace }: {
     <div data-evidence-part="interventions">
       <h4 className="lab-evidence-subtitle">Interventions</h4>
       {record.interventions.length === 0
-        ? <p className="muted">None declared. A run fails if anything is changed without being declared.</p>
+        ? <p className="muted">This record declares none.</p>
         : record.interventions.map((intervention) => <div className="record-row" data-intervention-id={intervention.id} key={`${intervention.kind}|${intervention.id}`}>
           <span><span className="badge" data-status="neutral">{INTERVENTION_KIND_WORDS[intervention.kind]}</span></span>
           <div>
@@ -230,7 +231,7 @@ function formatRecorded(createdAt: string): string {
 
 function GateRow({ gate, record }: { gate: FirmwareGateView; record: FirmwareEvidenceRecordView }) {
   const badge = gateBadge(gate, record.method)
-  const repeat = gateReproducibilityLine(gate, record.method, gateRuns(record, gate.gate))
+  const repeat = gateReproducibilityLine(gate, record.method)
   const reasons = [...gate.blockers, ...(mockPassReason(gate, record.method) ? [MOCK_BLOCKER] : [])]
   // A steered record labels every gate row, because the image was steered for the whole run.
   const steered = gate.steered || isSteered(record)
@@ -253,7 +254,7 @@ function FaultTable({ faults }: { faults: FaultClosure[] }) {
   return <div data-evidence-part="faults">
     <h4 className="lab-evidence-subtitle">Closure durations</h4>
     <p className="muted">Time each output stayed closed after the fault, in emulator time. No limit is applied and nothing here passes or fails. The longest closure on a real board is the stuck-contact measurement.</p>
-    <div className="lab-evidence-table"><table className="data-table">
+    <div className="lab-evidence-table"><table className="data-table" data-evidence-part="fault-table">
       <thead><tr><th>Fault</th><th>Scenario</th><th>GPIO</th><th>Closed for</th><th>Observed for</th></tr></thead>
       <tbody>{faults.map((fault) => <tr key={`${fault.id}|${fault.window_ns}`} data-fault-id={fault.id}>
         <td>{fault.fault}</td>
@@ -281,7 +282,7 @@ function ScenarioRow({ scenario, record, onShowTrace }: {
     <div>
       <strong>{scenario.id} {scenario.title}</strong>
       <p className="muted">{scenario.checks.length === 0 ? 'No checks recorded' : `${passing} of ${scenario.checks.length} checks pass`}</p>
-      {scenario.checks.length > 0 && <ul className="lab-evidence-checks">
+      {scenario.checks.length > 0 && <ul className="lab-evidence-checks" data-evidence-part="checks">
         {scenario.checks.map((check) => {
           const word = checkBadge(check)
           return <li key={`${check.name}|${check.detail}`} data-check-name={check.name}>
@@ -310,7 +311,7 @@ export function stimulusSummary(stimulus: StimulusView): string {
   }
 }
 
-// The stimulus of a run (Q4). A pin trace is always named by its method. Without firmware data loaded,
+// The stimulus of a run. A pin trace is always named by its method. Without firmware data loaded,
 // the line makes no match verdict.
 export function LabStimulusLine({ stimulus, load, onShowTrace }: {
   stimulus: StimulusView

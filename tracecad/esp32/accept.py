@@ -15,14 +15,15 @@ import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import NamedTuple
 
 from tracecad import evidence, lab, pintrace
 from tracecad.engine import Record
-from tracecad.esp32 import emulator, flash, scenarios, tap
+from tracecad.esp32 import emulator, flash, runs, scenarios, tap
 from tracecad.esp32 import record as records
 from tracecad.store import Store
 
-CONTROLLER_SOURCES = ("relay_controller.cpp", "relay_controller.h", "pulse_state.h")
+CONTROLLER_SOURCES = records.CONTROLLER_SOURCES
 TOOLCHAIN = {"platform": "espressif32@6.12.0", "framework": "arduino 2.0.17", "idf": "4.4.7"}
 PULSE_MAC = bytes.fromhex("020000000001")
 PACKAGE = "pico-d4"
@@ -35,7 +36,7 @@ QUERY_HEAD_BYTES = 4096
 QUERY_TAIL_CHARS = 200
 TAP_LIMIT = 8 * 1024 * 1024
 UART_LIMIT = 1024 * 1024
-MIN_RUNS, MAX_RUNS = 3, 5
+MIN_RUNS, MAX_RUNS = evidence.MIN_FAULT_RUNS, evidence.MAX_FAULT_RUNS
 
 
 class Fixture(Record):
@@ -51,47 +52,44 @@ class Result(Record):
     stored: bool
     outcomes: list[str]
     source_commit_verified: bool
+    subject_kind: str
 
 
-def _utc_now() -> datetime:
+def utc_now() -> datetime:
     return datetime.now(UTC)
 
 
 def accept_pulses(
     store: Store, project: str, fixture: Fixture, *, image: str, qemu: Path,
     docker: str = "docker", runs: int = 3, end_ns: int = 12_000_000_000,
-    wall_timeout_s: float = 300.0, seed: int = 1, now: Callable[[], datetime] = _utc_now,
+    wall_timeout_s: float = 300.0, seed: int = 1, now: Callable[[], datetime] = utc_now,
     query_timeout_s: float = IMAGE_QUERY_TIMEOUT_S,
 ) -> Result:
     if type(runs) is not int or not MIN_RUNS <= runs <= MAX_RUNS:
         raise ValueError("runs must be between 3 and 5")
     if not re.fullmatch(r"[0-9a-f]{40}", fixture.source_commit):
         raise ValueError("source commit must be 40 lower-case hex digits")
-    given = _runtime(image, docker)
-    _require_garage(store, project)
-    template = _template(end_ns, seed, wall_timeout_s)
-    subject = _subject(fixture)
-    models = _models(qemu)
-    runtime = _runtime(_image_id(given, query_timeout_s), docker)
-    binary = _binary_hash(runtime, query_timeout_s)
-    options = emulator.arguments(template, "/work")
-    facts = _emulator(qemu, binary, [option.replace("/work/", "") for option in options], seed)
-    expected = _expected_environment(options, end_ns, seed, runtime.image)
+    prepared = prepare(store, project, fixture, image=image, qemu=qemu, docker=docker, end_ns=end_ns, seed=seed,
+                       wall_timeout_s=wall_timeout_s, query_timeout_s=query_timeout_s)
+    expected = expected_environment(prepared.options, end_ns, seed, prepared.runtime.image)
 
     statuses, observed, observations = [], [], []
     with tempfile.TemporaryDirectory(prefix="trace-esp32-flash-") as private:
-        _assemble_once(fixture, subject, Path(private))
+        assemble_fixture(fixture, prepared.subject, Path(private))
         for _ in range(runs):
-            status, seen, observation = _observe(Path(private), template=template, runtime=runtime,
-                                                 expected=expected)
+            status, seen, observation = _observe(Path(private), template=prepared.template,
+                                                 runtime=prepared.runtime, expected=expected)
             statuses.append(status)
             observed.append(seen)
             observations.append(observation)
 
     scenario_list = scenarios.tier_a(observations)
+    record = prepared.record
     item = records.assemble(
-        method="emulated-peripheral", subject=subject, emulator=facts, models=models,
-        scenarios=scenario_list, interventions=_interventions(options, seed, runtime.image),
+        method="emulated-peripheral", subject=prepared.subject, emulator=prepared.facts, models=prepared.models,
+        scenarios=scenario_list,
+        interventions=[*launch_interventions(prepared.options, seed, prepared.runtime.image),
+                       records.build_record_intervention(record)],
         created_at=now().astimezone(UTC).isoformat(),
     )
     gate = evidence.evaluate("firmware-pulses", item)
@@ -104,10 +102,46 @@ def accept_pulses(
     else:
         record_sha256 = evidence.digest(item)
     return Result(record_sha256=record_sha256, gate=gate, scenarios=scenario_list, stored=stored,
-                  outcomes=statuses, source_commit_verified=subject.source_commit_verified)
+                  outcomes=statuses, source_commit_verified=prepared.subject.source_commit_verified,
+                  subject_kind=prepared.subject.kind)
 
 
-def _require_garage(store: Store, project: str) -> None:
+class Prepared(NamedTuple):
+    """What every launch of a command needs before the first run: the template, the runtime, the subject, the
+    emulator's facts and options (without any schedule), and the build's record."""
+
+    template: emulator.Launch
+    runtime: emulator.Runtime
+    subject: evidence.Subject
+    models: list[evidence.Model]
+    facts: evidence.Emulator
+    options: list[str]
+    record: records.BuildRecord
+
+
+def prepare(store: Store, project: str, fixture: Fixture, *, image: str, qemu: Path, docker: str, end_ns: int,
+            seed: int, wall_timeout_s: float, query_timeout_s: float) -> Prepared:
+    given = runtime_for(image, docker)
+    require_garage(store, project)
+    template = launch_template(end_ns, seed, wall_timeout_s)
+    try:
+        record = records.read_build_record(fixture.build, fixture.source_commit)
+    except OSError:
+        raise ValueError("fixture files are missing or invalid") from None
+    if record is None:
+        raise ValueError("build record is required")
+    if record.kind == "fixture":
+        record = records.check_fixture_sources(record, fixture.sources)
+    subject = subject_for(fixture, record)
+    models = models_for(qemu)
+    runtime = runtime_for(image_identifier(given, query_timeout_s), docker)
+    binary = emulator_binary_hash(runtime, query_timeout_s)
+    options = emulator.arguments(template, "/work")
+    facts = emulator_facts(qemu, binary, [option.replace("/work/", "") for option in options], seed)
+    return Prepared(template=template, runtime=runtime, subject=subject, models=models, facts=facts,
+                    options=options, record=record)
+
+def require_garage(store: Store, project: str) -> None:
     try:
         design = store.inspect(project)["design"]
     except FileNotFoundError:
@@ -122,14 +156,14 @@ def _require_garage(store: Store, project: str) -> None:
         raise ValueError("project is not a garage project")
 
 
-def _runtime(image: str, docker: str) -> emulator.Runtime:
+def runtime_for(image: str, docker: str) -> emulator.Runtime:
     try:
         return emulator.Runtime(image=image, docker=docker)
     except ValueError:
         raise ValueError("invalid image or Docker executable") from None
 
 
-def _template(end_ns: int, seed: int, wall_timeout_s: float) -> emulator.Launch:
+def launch_template(end_ns: int, seed: int, wall_timeout_s: float) -> emulator.Launch:
     try:
         return emulator.Launch(workdir=Path("/work"), end_ns=end_ns, seed=seed, uart="log", tap=True,
                                gdb=False, wall_timeout_s=float(wall_timeout_s))
@@ -137,42 +171,41 @@ def _template(end_ns: int, seed: int, wall_timeout_s: float) -> emulator.Launch:
         raise ValueError("invalid run parameters") from None
 
 
-def _subject(fixture: Fixture) -> evidence.Subject:
-    build = fixture.build
+def subject_for(fixture: Fixture, record: records.BuildRecord) -> evidence.Subject:
+    """Use the build record's kind, profile and verification claim."""
     try:
         return records.subject(
-            "fixture", "tinypico", firmware=build / "firmware.bin", elf=build / "firmware.elf",
-            bootloader=build / "bootloader.bin", partitions=build / "partitions.bin",
-            source_commit=fixture.source_commit, source_commit_verified=False,
-            controller_sources={name: fixture.sources / name for name in CONTROLLER_SOURCES},
+            record.kind, record.profile,
+            build_record=record,
+            source_commit=fixture.source_commit,
+            source_commit_verified=record.verified,
             toolchain=TOOLCHAIN,
         )
     except (OSError, ValueError):
         raise ValueError("fixture files are missing or invalid") from None
 
 
-def _assemble_once(fixture: Fixture, subject: evidence.Subject, private: Path) -> None:
+def assemble_fixture(fixture: Fixture, subject: evidence.Subject, private: Path) -> None:
     build = fixture.build
     try:
-        inputs = flash.assemble(private / "flash.bin", build / "bootloader.bin", build / "partitions.bin",
-                                build / "firmware.bin")
+        flash.assemble(private / "flash.bin", build / "bootloader.bin", build / "partitions.bin",
+                       build / "firmware.bin", bootloader_sha256=subject.bootloader_sha256,
+                       partitions_sha256=subject.partitions_sha256, firmware_sha256=subject.firmware_sha256)
+    except flash.BuildOutputChanged:
+        raise
     except (OSError, ValueError):
         raise ValueError("fixture cannot be assembled") from None
-    flashed = (inputs.bootloader_sha256, inputs.partitions_sha256, inputs.firmware_sha256)
-    named = (subject.bootloader_sha256, subject.partitions_sha256, subject.firmware_sha256)
-    if flashed != named:
-        raise ValueError("fixture changed while it was read")
     (private / "efuse.bin").write_bytes(EFUSE)
 
 
-def _models(qemu: Path) -> list[evidence.Model]:
+def models_for(qemu: Path) -> list[evidence.Model]:
     try:
         return records.models(qemu / "models.json")
     except (OSError, ValueError):
         raise ValueError("models file is missing or invalid") from None
 
 
-def _emulator(qemu: Path, binary: str, options: list[str], seed: int) -> evidence.Emulator:
+def emulator_facts(qemu: Path, binary: str, options: list[str], seed: int) -> evidence.Emulator:
     try:
         return records.emulator(qemu, binary_sha256=binary, options=options, seed=seed)
     except (OSError, ValueError):
@@ -183,7 +216,7 @@ def _environment() -> dict[str, str]:
     return {name: os.environ[name] for name in emulator.ENVIRONMENT if name in os.environ}
 
 
-def _image_id(runtime: emulator.Runtime, timeout: float) -> str:
+def image_identifier(runtime: emulator.Runtime, timeout: float) -> str:
     text = _query(runtime.docker, ["image", "inspect", "--format", "{{.Id}}", runtime.image], timeout=timeout)
     identifier = text.strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", identifier):
@@ -191,7 +224,7 @@ def _image_id(runtime: emulator.Runtime, timeout: float) -> str:
     return identifier
 
 
-def _binary_hash(runtime: emulator.Runtime, timeout: float) -> str:
+def emulator_binary_hash(runtime: emulator.Runtime, timeout: float) -> str:
     name = f"trace-esp32-query-{secrets.token_hex(8)}"
     text = _query(runtime.docker, ["run", "--rm", "--pull", "never", "--network", "none", "--name", name,
                                    runtime.image, "sh", "-c", HASH_SCRIPT],
@@ -203,31 +236,57 @@ def _binary_hash(runtime: emulator.Runtime, timeout: float) -> str:
 
 
 def _query(docker: str, arguments: list[str], *, timeout: float, container: str | None = None) -> str:
-    try:
-        process = subprocess.Popen([docker, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, env=_environment())
-    except OSError:
-        raise ValueError("emulator image query could not run") from None
     head: list[bytes] = []
     tail: list[bytes] = []
-    readers = [
-        threading.Thread(target=_drain_head, args=(process.stdout, head), daemon=True),
-        threading.Thread(target=_drain_tail, args=(process.stderr, tail), daemon=True),
-    ]
-    for reader in readers:
-        reader.start()
+    started = []
+    process = None
     try:
+        try:
+            process = subprocess.Popen([docker, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, env=_environment())
+        except OSError:
+            raise ValueError("emulator image query could not run") from None
+        readers = [
+            threading.Thread(target=_drain_head, args=(process.stdout, head), daemon=True),
+            threading.Thread(target=_drain_tail, args=(process.stderr, tail), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+            started.append(reader)
         code = process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
         for reader in readers:
             reader.join()
-        if container is not None and not _remove(docker, container):
-            raise ValueError("emulator image query timed out; container removal failed") from None
-        raise ValueError("emulator image query timed out") from None
-    for reader in readers:
-        reader.join()
+    except BaseException as error:
+        if process is None:
+            raise
+        timed_out = isinstance(error, subprocess.TimeoutExpired)
+        cause = ValueError("emulator image query timed out") if timed_out else error
+        # A second interruption during cleanup is recorded, not handled by another cleanup pass.
+        for name, action in (("kill", process.kill), ("reap", lambda: process.wait(timeout=REMOVE_TIMEOUT_S))):
+            try:
+                action()
+            except BaseException as failure:  # noqa: BLE001 - preserve the original interruption
+                cause.add_note(f"query cleanup {name}: {type(failure).__name__}: {failure}")
+        for reader in started:
+            try:
+                reader.join(timeout=REMOVE_TIMEOUT_S)
+                if reader.is_alive():
+                    cause.add_note("query cleanup: output reader did not stop")
+            except BaseException as failure:  # noqa: BLE001 - preserve the original interruption
+                cause.add_note(f"query cleanup reader: {type(failure).__name__}: {failure}")
+        if container is not None:
+            removed = False
+            try:
+                removed = _remove(docker, container)
+                if not removed:
+                    cause.add_note("query cleanup: container removal failed")
+            except BaseException as failure:  # noqa: BLE001 - preserve the original interruption
+                cause.add_note(f"query cleanup removal: {type(failure).__name__}: {failure}")
+            if timed_out and not removed:
+                cause.args = ("emulator image query timed out; container removal failed",)
+        if timed_out:
+            raise cause from None
+        raise
     if code != 0:
         message = _printable(tail[0] if tail else b"")
         raise ValueError(f"emulator image query failed: {message}")
@@ -270,16 +329,20 @@ def _value(options: list[str], flag: str) -> str:
     return options[options.index(flag) + 1]
 
 
-def _expected_environment(options: list[str], end_ns: int, seed: int, image: str) -> dict:
+def expected_environment(options: list[str], end_ns: int, seed: int, image: str,
+                         faults: str | None = None) -> dict:
     """The launch facts each outcome must report; a different outcome makes that run unobserved."""
-    return {
+    expected = {
         "seed": seed, "icount": _value(options, "-icount"), "rtc": _value(options, "-rtc"),
         "end_ns": end_ns, "runtime": "docker", "image": image, "flash_bytes": flash.FLASH_BYTES,
         "efuse_sha256": hashlib.sha256(EFUSE).hexdigest(),
     }
+    if faults is not None:
+        expected["faults"] = faults
+    return expected
 
 
-def _interventions(options: list[str], seed: int, image: str) -> list[evidence.Intervention]:
+def launch_interventions(options: list[str], seed: int, image: str) -> list[evidence.Intervention]:
     mac = ":".join(f"{byte:02x}" for byte in PULSE_MAC)
     return [
         evidence.Intervention(id="synthetic-efuse", kind="environment",
@@ -296,10 +359,19 @@ def _interventions(options: list[str], seed: int, image: str) -> list[evidence.I
     ]
 
 
-def _observe(private: Path, *, template: emulator.Launch, runtime: emulator.Runtime,
-             expected: dict) -> tuple[str, bool, scenarios.Run]:
-    workdir = Path(tempfile.mkdtemp(prefix="trace-esp32-accept-"))
-    try:
+class Launched(NamedTuple):
+    """One launch as the runner saw it: how it ended, whether its launch facts were the expected ones, and the
+    bounded texts of its tap and UART files."""
+
+    status: str
+    environment_ok: bool
+    tap_text: str
+    uart_text: str
+
+
+def launch_once(private: Path, *, template: emulator.Launch, runtime: emulator.Runtime,
+                expected: dict) -> Launched:
+    with runs.run_directory("trace-esp32-accept-") as workdir:
         shutil.copyfile(private / "flash.bin", workdir / "flash.bin")
         shutil.copyfile(private / "efuse.bin", workdir / "efuse.bin")
         launch = template.model_copy(update={"workdir": workdir})
@@ -307,18 +379,25 @@ def _observe(private: Path, *, template: emulator.Launch, runtime: emulator.Runt
             outcome = emulator.run(launch, runtime)
         except (ValueError, OSError):
             raise ValueError("emulator could not be started") from None
+        if runs.ENGINE_CANNOT_SEE in outcome.stderr_tail:
+            raise ValueError(runs.engine_cannot_see_message(workdir))
         tap_text = _read(workdir / "tap.txt", TAP_LIMIT)
         uart_text = _read(workdir / "uart.log", UART_LIMIT)
-    finally:
-        shutil.rmtree(workdir)
-    if outcome.environment != expected:
-        return outcome.status, False, _unobserved_run(template.end_ns)
+    return Launched(status=outcome.status, environment_ok=outcome.environment == expected,
+                    tap_text=tap_text, uart_text=uart_text)
+
+
+def _observe(private: Path, *, template: emulator.Launch, runtime: emulator.Runtime,
+             expected: dict) -> tuple[str, bool, scenarios.Run]:
+    launched = launch_once(private, template=template, runtime=runtime, expected=expected)
+    if not launched.environment_ok:
+        return launched.status, False, _unobserved_run(template.end_ns)
     try:
-        decoded = tap.decode(tap_text, pins=scenarios.PINS, duration_ns=template.end_ns,
+        decoded = tap.decode(launched.tap_text, pins=scenarios.PINS, duration_ns=template.end_ns,
                              method="emulated-peripheral")
     except Exception:  # noqa: BLE001 - an undecodable tap is not an observation
-        return outcome.status, False, _unobserved_run(template.end_ns)
-    return outcome.status, True, scenarios.Run(decoded=decoded, uart=uart_text, status=outcome.status)
+        return launched.status, False, _unobserved_run(template.end_ns)
+    return launched.status, True, scenarios.Run(decoded=decoded, uart=launched.uart_text, status=launched.status)
 
 
 def _read(path: Path, limit: int) -> str:
@@ -326,20 +405,24 @@ def _read(path: Path, limit: int) -> str:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return ""
-    with os.fdopen(fd, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            return ""
-        data = stream.read(limit + 1)
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return ""
+            data = stream.read(limit + 1)
+    except OSError:
+        # An input error after the file was opened is the same as a file that cannot be read: it is not observed.
+        return ""
     if len(data) > limit:
         return ""
     return data.decode("utf-8", errors="replace")
 
 
 def _unobserved_run(end_ns: int) -> scenarios.Run:
-    return scenarios.Run(decoded=_unobserved(end_ns), uart="", status="exited")
+    return scenarios.Run(decoded=unobserved_trace(end_ns), uart="", status="exited")
 
 
-def _unobserved(end_ns: int) -> tap.Decoded:
+def unobserved_trace(end_ns: int) -> tap.Decoded:
     """Internal fail-closed placeholder for a run whose tap was not observed: every pad unknown, no events, no audits.
 
     It is never stored; it only makes the scenario checks fail.
@@ -353,3 +436,6 @@ def _unobserved(end_ns: int) -> tap.Decoded:
         "limitations": ["tap not observed"],
     })
     return tap.Decoded(trace=trace, unmodelled=[], truncated=True, dropped_tail="")
+
+
+

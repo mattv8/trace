@@ -112,7 +112,7 @@ describe('firmware evidence section', () => {
     expect(all(root, (item) => item.attrs['data-evidence-sha256'] !== undefined)).toHaveLength(0)
   })
 
-  it('does not call the records empty when every file was unreadable (S4)', () => {
+  it('does not call the records empty when every file was unreadable', () => {
     const root = render({ load: { status: 'loaded', view: view({ unreadable: [{ file: 'a.json', reason: 'invalid record' }] }) } })
     const empty = byId(root, 'lab-firmware-empty')
     expect(textOf(empty)).toContain('No readable firmware evidence')
@@ -133,19 +133,19 @@ describe('firmware evidence section', () => {
     expect(buttons(error, 'Retry')).toHaveLength(1)
   })
 
-  it('says the current build is unknown, not that the user can set it (S1)', () => {
+  it('says the current build is unknown, not that the user can set it', () => {
     const root = render()
     expect(textOf(byId(root, 'lab-firmware-current'))).toContain(
       "Unknown. Trace does not know which firmware build is current, so records are not checked against one.")
   })
 
-  it('explains an empty physical block instead of showing a heading over nothing (S5)', () => {
+  it('explains an empty physical block instead of showing a heading over nothing', () => {
     const root = render({ load: { status: 'loaded', view: view({ physical_items: [] }) } })
     expect(textOf(byId(root, 'lab-firmware-physical'))).toContain(
       "This revision's design lists none of the items that only a measurement can resolve. Each record's \"Not evidence for\" list still applies.")
   })
 
-  it('shows the physical items with their own badges and only one success tone (V6)', () => {
+  it('shows the physical items with their own badges and only one success tone', () => {
     const root = render()
     expect(textOf(all(root, (item) => item.attrs['data-design-item'] === 'supply')[0])).toContain('Measured')
     expect(textOf(all(root, (item) => item.attrs['data-design-item'] === 'startup')[0])).toContain('Open')
@@ -162,12 +162,59 @@ describe('records', () => {
     expect(textOf(row)).not.toContain('Met by calculation')
   })
 
-  it('names the record for its target, not "on" it (S6)', () => {
+  it('names the record for its target, not "on" it', () => {
     const root = loaded([record()])
-    expect(textOf(byId(root, 'lab-evidence-cccccccccccc'))).toBe('Emulated peripheral: Fixture image for TinyPICO')
+    expect(textOf(byId(root, 'lab-evidence-cccccccccccc'))).toBe('Emulated peripheral: Fixture image, build profile tinypico')
   })
 
-  it('shows a blocked gate with every blocker, and no repeatability line beside it (V3)', () => {
+  it('states neither " on " nor " for " in the heading of any kind, and sets the target as a name', () => {
+    for (const kind of ['fixture', 'production-image', 'profile-image', 'test-key-image'] as const) {
+      const heading = byId(loaded([record({ subject: { ...record().subject, kind } })]), 'lab-evidence-cccccccccccc')
+      expect(textOf(heading)).toContain(', build profile tinypico')
+      expect(textOf(heading)).not.toContain(' on ')
+      expect(textOf(heading)).not.toContain(' for ')
+      expect(all(heading, (item) => item.attrs.translate === 'no').map(textOf)).toEqual(['tinypico'])
+    }
+  })
+
+  it('does not call an emulated-system image of another kind a production image', () => {
+    const testKey = record({
+      method: 'emulated-system',
+      subject: { ...record().subject, kind: 'test-key-image' },
+      scenarios: [scenario({ observations_sha256: ['c'.repeat(64)] })],
+    })
+    const text = textOf(loaded([testKey]))
+    expect(text).toContain("Firmware image on Trace's patched emulator with a simulated network.")
+    expect(text).not.toContain('Production image on')
+  })
+
+  it('explains the derived-profile kind in one sentence, and shows it for no other kind', () => {
+    const sentence = "Built from the production firmware's source with a derived build profile, not the production one. Results apply to this profile's settings only."
+    for (const kind of ['fixture', 'production-image', 'test-key-image'] as const) {
+      const root = loaded([record({ subject: { ...record().subject, kind } })])
+      expect(all(root, (item) => item.attrs.class === 'muted lab-evidence-kind')).toHaveLength(0)
+      expect(textOf(root)).not.toContain('Built from the production firmware')
+    }
+    const [explained] = all(loaded([record({ subject: { ...record().subject, kind: 'profile-image', target: 'mini' } })]), (item) => item.attrs.class === 'muted lab-evidence-kind')
+    expect(textOf(explained)).toBe(sentence)
+  })
+
+  it('states the run count the gate carries, not the count of its scenarios', () => {
+    const row = all(loaded([record({ gates: [gate({ runs: 5 })] })]), (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
+    expect(textOf(row)).toContain('Same pin-trace shape and peripheral-timed widths over 5 runs. CPU-timed edges can differ between runs, and 5 runs do not cover every timing.')
+  })
+
+  it('uses the singular words for a gate that carries one run', () => {
+    const row = all(loaded([record({ gates: [gate({ runs: 1 })] })]), (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
+    expect(textOf(row)).toContain('Same pin-trace shape and peripheral-timed widths over 1 run. CPU-timed edges can differ between runs, and one run does not cover every timing.')
+  })
+
+  it('shows a profile image and its target as given, with the profile kind named plainly', () => {
+    const profile = record({ subject: { ...record().subject, kind: 'profile-image', target: 'mini' } })
+    expect(textOf(byId(loaded([profile]), 'lab-evidence-cccccccccccc'))).toBe('Emulated peripheral: Derived-profile image, build profile mini')
+  })
+
+  it('shows a blocked gate with every blocker, and no repeatability line beside it', () => {
     const blocked = record({ gates: [gate({ passed: false, blockers: ['Scenario A2 did not pass.', 'Method mock is not allowed.'], reproducibility: 'outcome' })] })
     const root = loaded([blocked])
     const row = all(root, (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
@@ -176,24 +223,25 @@ describe('records', () => {
     expect(textOf(row)).not.toContain('Same outcome')
   })
 
-  it('shows a passed gate with blockers as blocked, not met (V8)', () => {
+  it('shows a passed gate with blockers as blocked, not met', () => {
     const odd = record({ gates: [gate({ passed: true, blockers: ['A scenario has no checks.'] })] })
     const row = all(loaded([odd]), (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
     expect(textOf(row)).toContain('Blocked')
     expect(textOf(row)).not.toContain('Met in emulation')
+    expect(textOf(row)).not.toContain('Same ')
   })
 
-  it('shows the mock reason beside a mock that the server marked passed (S17)', () => {
+  it('shows the mock reason beside a mock that the server marked passed', () => {
     const mock = record({ method: 'mock', gates: [gate({ passed: true, blockers: [] })] })
     const row = all(loaded([mock]), (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
     expect(textOf(row)).toContain('Blocked')
     expect(textOf(row)).toContain('A mock result cannot meet a firmware gate.')
   })
 
-  it('labels every gate row of a steered record with the steered badge (V5)', () => {
+  it('labels every gate row of a steered record with the steered badge', () => {
     const steered = record({
       interventions: [{ id: 'auth-threshold', kind: 'guest-state', description: 'Threshold override.', image_sha256: 'g'.repeat(64), count: 1, confirmed_by: 'serial log' }],
-      gates: [gate({ steered: true }), gate({ gate: 'firmware-faults', steered: false, passed: true, reproducibility: null })],
+      gates: [gate({ steered: true }), gate({ gate: 'firmware-faults', steered: false, passed: true, reproducibility: 'shape', runs: 3 })],
     })
     const root = loaded([steered])
     const rows = all(root, (item) => item.attrs['data-gate-id'] !== undefined)
@@ -206,13 +254,13 @@ describe('records', () => {
     expect(textOf(root)).toContain('Unmodified image, steered execution')
   })
 
-  it('explains the steered label in the header without changing it (S7)', () => {
+  it('explains the steered label in the header without changing it', () => {
     const steered = record({ interventions: [{ id: 'x', kind: 'guest-state', description: 'd', image_sha256: 'g'.repeat(64), count: 1, confirmed_by: 'log' }] })
     const header = byId(loaded([steered]), 'lab-evidence-cccccccccccc').parent!
     expect(textOf(header)).toContain('The image file was not changed during the run. A tool wrote to its memory or registers while it ran, so the results show steered behavior.')
   })
 
-  it('writes guest-state details from parts, with the missing values said plainly (S10)', () => {
+  it('writes guest-state details from parts, with the missing values said plainly', () => {
     const one = record({ interventions: [{ id: 'x', kind: 'guest-state', description: 'd', image_sha256: 'g'.repeat(64), count: 1, confirmed_by: 'serial log' }] })
     expect(textOf(loaded([one]))).toContain(`Written once into image ${'g'.repeat(12)}. Confirmed by serial log.`)
     const many = record({ interventions: [{ id: 'x', kind: 'guest-state', description: 'd', image_sha256: null, count: 3, confirmed_by: null }] })
@@ -243,7 +291,7 @@ describe('records', () => {
     }
   })
 
-  it('does not read a scenario with no checks as a pass (V4)', () => {
+  it('does not read a scenario with no checks as a pass on the page', () => {
     const noChecks = record({ scenarios: [scenario({ checks: [] })] })
     const row = all(loaded([noChecks]), (item) => item.attrs['data-scenario-id'] !== undefined)[0]
     expect(textOf(row)).toContain('Not verified')
@@ -252,7 +300,7 @@ describe('records', () => {
     expect(all(row, (item) => item.attrs['data-status'] === 'info')).toHaveLength(0)
   })
 
-  it('states the repeatability caveat for shape-reproducible gates and scenarios (S2)', () => {
+  it('states the repeatability caveat for shape-reproducible gates and scenarios', () => {
     const root = loaded([record()])
     const gateRow = all(root, (item) => item.attrs['data-gate-id'] === 'firmware-pulses')[0]
     expect(textOf(gateRow)).toContain(
@@ -261,30 +309,31 @@ describe('records', () => {
     expect(textOf(root)).not.toContain('One schedule')
   })
 
-  it('shows the faulty record as observations: closures, the open closure in the warning tone, and no verdict (O2, O3)', () => {
+  it('shows the faulty record as observations: closures, the open closure in the warning tone, and no verdict', () => {
     const faulty = record({
-      scenarios: [scenario({ id: 'A7', title: 'EN reset mid-pulse', checks: [] })],
-      gates: [gate({ gate: 'firmware-faults', passed: true })],
+      scenarios: [scenario({ id: 'A7-poweron', title: 'Reset during a pulse: power-on through EN', checks: [] })],
+      gates: [gate({ gate: 'firmware-faults', passed: true, runs: 3 })],
       faults: [
-        { id: 'A7:EXT_EN:gpio25', scenario: 'A7', fault: 'EXT_EN', gpio: 25, closure_ns: 1_500_000, window_ns: 2_000_000_000 },
-        { id: 'A7:EXT_EN:gpio27', scenario: 'A7', fault: 'EXT_EN', gpio: 27, closure_ns: null, window_ns: 2_000_000_000 },
+        { id: 'A7-poweron:A7-poweron:gpio25', scenario: 'A7-poweron', fault: 'A7-poweron', gpio: 25, closure_ns: 1_500_000, window_ns: 2_000_000_000 },
+        { id: 'A7-poweron:A7-poweron:gpio27', scenario: 'A7-poweron', fault: 'A7-poweron', gpio: 27, closure_ns: null, window_ns: 2_000_000_000 },
       ],
     })
     const root = loaded([faulty])
     const rows = all(root, (item) => item.attrs['data-fault-id'] !== undefined)
-    expect(rows.map(row => row.attrs['data-fault-id'])).toEqual(['A7:EXT_EN:gpio25', 'A7:EXT_EN:gpio27'])
+    expect(rows.map(row => row.attrs['data-fault-id'])).toEqual(['A7-poweron:A7-poweron:gpio25', 'A7-poweron:A7-poweron:gpio27'])
     expect(textOf(rows[0])).toContain('1.5000 ms')
     expect(textOf(rows[1])).toContain('Still closed at the end of the 2000 ms window')
     expect(all(rows[1], (item) => item.attrs.class === 'lab-warning')).toHaveLength(1)
     const faultGate = all(root, (item) => item.attrs['data-gate-id'] === 'firmware-faults')[0]
     expect(textOf(faultGate)).toContain('Recorded')
     expect(textOf(faultGate)).toContain('No pass or fail on safety')
+    expect(textOf(faultGate)).toContain('Same pin-trace shape and peripheral-timed widths over 3 runs.')
     expect(all(faultGate, (item) => item.attrs['data-status'] === 'info' || item.attrs['data-status'] === 'pass')).toHaveLength(0)
   })
 
   it('shows the mock method in the heading and on the record', () => {
     const mock = record({ method: 'mock', gates: [gate({ passed: false, blockers: ['Method mock is not allowed.'] })] })
-    expect(textOf(loaded([mock]))).toContain('Mock: Fixture image for TinyPICO')
+    expect(textOf(loaded([mock]))).toContain('Mock: Fixture image, build profile tinypico')
   })
 })
 
@@ -304,7 +353,7 @@ describe('unreadable files', () => {
   })
 })
 
-describe('stimulus line (Q4)', () => {
+describe('stimulus line', () => {
   const matchingView = view({ records: [record()] })
   const stimulusLine = (raw: unknown, status: unknown, load: Parameters<typeof LabStimulusLine>[0]['load'] = { status: 'loaded', view: matchingView }) => {
     const stimulus = classifyStimulus(raw, status)
@@ -314,7 +363,7 @@ describe('stimulus line (Q4)', () => {
   const refused = { kind: 'pin-trace', sha256: DIGEST_TRACE }
   const accepted = { kind: 'pin-trace', method: 'emulated-peripheral', sha256: DIGEST_TRACE, steered: false, label: 'x' }
 
-  it('says a refused trace was not used, even when a record lists its digest (V1)', () => {
+  it('says a refused trace was not used, even when a record lists its digest', () => {
     const line = byId(stimulusLine(refused, 'unavailable'), 'lab-stimulus')
     expect(textOf(line)).toContain('Refused')
     expect(textOf(line)).toContain('Not used for this run. See Limitations for the reason.')
@@ -322,26 +371,26 @@ describe('stimulus line (Q4)', () => {
     expect(buttons(line, 'Show pin trace')).toHaveLength(0)
   })
 
-  it('says a refused trace was not used when its digest could not be computed (V1)', () => {
+  it('says a refused trace was not used when its digest could not be computed', () => {
     const line = byId(stimulusLine({ kind: 'pin-trace', sha256: null }, 'unavailable'), 'lab-stimulus')
     expect(textOf(line)).toContain('Not used for this run.')
     expect(buttons(line, 'Show pin trace')).toHaveLength(0)
   })
 
-  it('names the method and the scenario of an accepted trace, with a link to it (V2)', () => {
+  it('names the method and the scenario of an accepted trace, with a link to it', () => {
     const line = byId(stimulusLine(accepted, 'simulated'), 'lab-stimulus')
     expect(textOf(line)).toContain('Emulated peripheral pin trace, scenario A2 GPIO25 pulse from RMT channel 0')
     expect(buttons(line, 'Show pin trace')).toHaveLength(1)
   })
 
-  it('names the method of an accepted trace that no record lists, and says so (V2)', () => {
+  it('names the method of an accepted trace that no record lists, and says so', () => {
     const line = byId(stimulusLine(accepted, 'simulated', { status: 'loaded', view: view() }), 'lab-stimulus')
     expect(textOf(line)).toContain('Emulated peripheral pin trace')
     expect(textOf(line)).toContain('Not in any record')
     expect(textOf(line)).not.toContain('Recorded pin trace')
   })
 
-  it('names the method while the firmware view is still loading, without a verdict (V2)', () => {
+  it('names the method while the firmware view is still loading, without a verdict', () => {
     const line = byId(stimulusLine(accepted, 'simulated', null), 'lab-stimulus')
     expect(textOf(line)).toContain('Emulated peripheral pin trace')
     expect(textOf(line)).not.toContain('Not in any record')
@@ -381,7 +430,7 @@ describe('pin trace panel', () => {
     method: 'emulated-peripheral', steered: false, width, onRetry: () => undefined, onClose: () => undefined,
   })))
 
-  it('names the method in its heading and says it is not a capture from this board (S9)', () => {
+  it('names the method in its heading and says it is not a capture from this board', () => {
     const root = panel({ status: 'loading' })
     expect(textOf(byId(root, 'lab-pin-trace-title'))).toBe('Emulated peripheral pin trace, A2 GPIO25 pulse from RMT channel 0')
     expect(buttons(root, 'Close pin trace')).toHaveLength(1)
@@ -434,7 +483,7 @@ describe('pin trace panel', () => {
   })
 })
 
-describe('records this version does not recognize (R2-S3)', () => {
+describe('records this version does not recognize', () => {
   const NOT_RECOGNIZED = 'not recognized by this version of the app'
 
   it('names the hidden record by its full digest and says it is not recognized', () => {
@@ -491,7 +540,7 @@ describe('records this version does not recognize (R2-S3)', () => {
   })
 })
 
-describe('stimulus summary for the screen-reader run line (R2-S1)', () => {
+describe('stimulus summary for the screen-reader run line', () => {
   it('names the method of an accepted pin trace, the way the visible line names it', () => {
     expect(stimulusSummary({ kind: 'pin-trace', sha256: DIGEST_TRACE, method: 'emulated-peripheral', steered: false }))
       .toBe('emulated peripheral pin trace')
@@ -534,5 +583,44 @@ describe('section failure fallback (V7 backstop)', () => {
     const root = parse(renderToStaticMarkup(createElement(FirmwareFailure, { onRetry: () => undefined })))
     expect(textOf(root)).toContain("Couldn't load firmware evidence.")
     expect(buttons(root, 'Retry')).toHaveLength(1)
+  })
+})
+
+describe('stable hooks on repeated boundaries', () => {
+  it('gives the checks list, the fault table and the two pin tables a hook', () => {
+    const scenarioRoot = loaded([record({ faults: [{ id: 'f1', scenario: 'A2', fault: 'short', gpio: 25, closure_ns: 1, window_ns: 2 }] })])
+    expect(all(scenarioRoot, (item) => item.attrs['data-evidence-part'] === 'checks')).toHaveLength(1)
+    expect(all(scenarioRoot, (item) => item.attrs['data-evidence-part'] === 'fault-table')).toHaveLength(1)
+    const pinRoot = parse(renderToStaticMarkup(createElement(PinTracePanel, {
+      state: { status: 'loaded', trace: pinTrace() }, sha256: DIGEST_TRACE, scenario: { id: 'A2', title: 'GPIO25 pulse from RMT channel 0' },
+      method: 'emulated-peripheral', steered: false, width: 800, onRetry: () => undefined, onClose: () => undefined,
+    })))
+    expect(byId(pinRoot, 'lab-pin-resets-table').tag).toBe('table')
+    expect(byId(pinRoot, 'lab-pin-intervals-table').tag).toBe('table')
+  })
+})
+
+describe('source line and section intro wording', () => {
+  const buildRow = (root: Element) => all(root, (item) => item.attrs['data-evidence-part'] === 'build')[0]
+
+  it('states what the build record says about the source commit, for each verification state', () => {
+    expect(textOf(buildRow(loaded([record()])))).toContain("per the image's build record")
+    const unverified = record({ subject: { ...record().subject, source_commit_verified: false } })
+    expect(textOf(buildRow(loaded([unverified])))).toContain('build record does not confirm this commit')
+  })
+
+  it('states in the intro what the stored records are and what the page does not check', () => {
+    expect(textOf(byId(render(), 'lab-firmware-intro'))).toBe('Stored records of firmware run in an emulator, a mock or a calculation. They describe the firmware in a model of the ESP32, not this board. The page shows what each record states and does not check who wrote it.')
+  })
+
+  it('says a record that declares no interventions declares none', () => {
+    const text = textOf(loaded([record({ interventions: [] })]))
+    expect(text).toContain('This record declares none.')
+    expect(text).not.toContain('A run fails if anything is changed')
+  })
+
+  it('labels the gates of a record as the results in this record', () => {
+    const heading = all(loaded([record()]), (item) => item.tag === 'h4' && textOf(item) === 'Gate results in this record')
+    expect(heading).toHaveLength(1)
   })
 })

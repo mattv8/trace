@@ -67,7 +67,13 @@ def _cpu_reset_limitation(resets: list[ResetEvent]) -> str:
     return f"CPU resets ({described}) lie inside the window; {note}"
 
 
+CO_SIMULATION_MAX_NS = 60_000_000_000
+
+
 def drive_from_trace(trace: PinTrace, scenario: str, command_s: float, lead_out_s: float) -> Drive:
+    if trace.duration_ns > CO_SIMULATION_MAX_NS:
+        raise ValueError(f"Co-simulation accepts pin traces of at most 60 s; this trace runs "
+                         f"{trace.duration_ns / 1_000_000_000:g} s and is refused rather than cut.")
     if scenario not in TRACE_SCENARIOS:
         raise ValueError(f"Unsupported scenario: {scenario}")
     command_ns = _seconds_to_ns(command_s, "command_s")

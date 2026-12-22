@@ -1,4 +1,5 @@
 import pytest
+from esp32_fixtures import initial_pads
 
 from tracecad.firmware.models import Scenario
 from tracecad.firmware.stream import Stream
@@ -6,7 +7,7 @@ from tracecad.firmware.stream import Stream
 
 def fixture(tmp_path):
     (tmp_path / "tap.txt").write_text(
-        "trace-tap 1\nP 0 4 L N gpio p\nR 0 f 1 1\nP 10 4 H N gpio p\n"
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\nP 10 4 H N gpio p\n"
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\n")
     (tmp_path / "uart.log").write_bytes(b"password=secret\n")
@@ -26,7 +27,7 @@ def test_complete_and_incremental_trace_hides_uart(tmp_path):
 
 
 @pytest.mark.parametrize("file,content", [
-    ("tap.txt", "trace-tap 1\nP 0 4 L N gpio p\n"),
+    ("tap.txt", "trace-tap 1\n" + initial_pads(g4="L N")),
     ("lab.events", "trace-lab 1\nI 0 4 Z"),
 ])
 def test_incomplete_stream_fails_closed(tmp_path, file, content):
@@ -52,7 +53,7 @@ def test_feedback_matches_initial_and_delayed_transitions(tmp_path):
         "feedback": [{"output": 4, "input": 5, "delay_ns": 3, "inverted": True}],
     })
     (tmp_path / "tap.txt").write_text(
-        "trace-tap 1\nP 0 4 L N gpio p\nP 0 5 Z N gpio p\nR 0 f 1 1\nP 10 4 H N gpio p\n"
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\nP 10 4 H N gpio p\n"
     )
     (tmp_path / "lab.events").write_text(
         "trace-lab 1\nF 3 4 5 1\nF 14 4 5 0\n"
@@ -135,7 +136,7 @@ def test_script_at_zero_without_pull(tmp_path):
 def test_boot_reset_does_not_offset_following_reset(tmp_path):
     scenario = fixture(tmp_path)
     (tmp_path / "tap.txt").write_text(
-        "trace-tap 1\nP 0 4 L N gpio p\nR 0 f 1 1\nR 20 1 3 0\n"
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\nR 20 1 3 0\n"
     )
     events = Stream(tmp_path, scenario, {4}).finish()
     assert [(e["at_ns"], e["detail"]) for e in events if e["kind"] == "reset"] == [(20, "SW")]
@@ -180,7 +181,7 @@ def test_missing_feedback_within_last_seven_ns_is_inconclusive(tmp_path, timesta
         "feedback": [{"output": 4, "input": 5, "delay_ns": 0, "inverted": False}],
     })
     (tmp_path / "tap.txt").write_text(
-        f"trace-tap 1\nP 0 4 L N gpio p\nP 0 5 Z N gpio p\nR 0 f 1 1\n"
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\n"
         f"P {timestamp} 4 H N gpio p\n"
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nF 0 4 5 0\n")
@@ -198,7 +199,7 @@ def test_missing_feedback_before_last_seven_ns_is_error(tmp_path):
         "feedback": [{"output": 4, "input": 5, "delay_ns": 0, "inverted": False}],
     })
     (tmp_path / "tap.txt").write_text(
-        "trace-tap 1\nP 0 4 L N gpio p\nR 0 f 1 1\nP 92 4 H N gpio p\n"
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\nP 92 4 H N gpio p\n"
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nF 0 4 5 0\n")
     with pytest.raises(ValueError):
@@ -212,7 +213,7 @@ def test_wrong_feedback_near_cutoff_is_error(tmp_path):
         "feedback": [{"output": 4, "input": 5, "delay_ns": 0, "inverted": False}],
     })
     (tmp_path / "tap.txt").write_text(
-        "trace-tap 1\nP 0 4 L N gpio p\nR 0 f 1 1\nP 93 4 H N gpio p\n"
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\nP 93 4 H N gpio p\n"
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nF 0 4 5 0\nF 96 4 5 0\n")
     with pytest.raises(ValueError):

@@ -126,7 +126,7 @@ describe('drive runs', () => {
   })
 })
 
-describe('pin trace failures (S6)', () => {
+describe('pin trace failures', () => {
   const apiError = (status: number, message: string) => new ApiError(status, message)
 
   it('reports a missing file as missing', () => {
@@ -137,7 +137,7 @@ describe('pin trace failures (S6)', () => {
     expect(traceFailure(apiError(422, 'pin trace is larger than 8 MiB'))).toEqual({ status: 'unreadable', message: 'pin trace is larger than 8 MiB' })
   })
 
-  it('reports contents this version does not recognize as terminal, with no retry (R2-O3)', () => {
+  it('reports contents this version does not recognize as terminal, with no retry', () => {
     expect(traceFailure(new UnexpectedResponse('Unexpected pin trace response.')))
       .toEqual({ status: 'unreadable', message: 'This version of the app does not recognize its contents.' })
   })

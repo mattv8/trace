@@ -1,6 +1,7 @@
 import hashlib
 
 import pytest
+from esp32_fixtures import initial_pads
 
 from tracecad.firmware import runner
 from tracecad.firmware.adapter import lab_events, lab_script
@@ -78,8 +79,7 @@ def prepared_runner(tmp_path, kind):
 
 def write_trace(root):
     (root / "tap.txt").write_text(
-        "trace-tap 1\nP 0 25 Z N gpio p\nP 0 27 H N gpio p\n"
-        "P 0 32 Z N gpio p\nR 0 f 1 1\n"
+        "trace-tap 1\n" + initial_pads(g27="H N") + "R 0 f 1 1\n"
     )
     (root / "lab.events").write_text("trace-lab 1\nI 0 32 1\nI 10 25 1\n")
     (root / "uart.log").write_bytes(b"")

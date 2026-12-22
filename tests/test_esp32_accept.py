@@ -1,5 +1,6 @@
 import ast
 import hashlib
+import io
 import json
 import struct
 import subprocess
@@ -13,7 +14,7 @@ from test_esp32_scenarios import SPECS, UART
 
 from tracecad import evidence, pintrace
 from tracecad.cli import example
-from tracecad.esp32 import accept, emulator, flash
+from tracecad.esp32 import accept, emulator, flash, runs
 from tracecad.lab_evidence import firmware_view
 from tracecad.store import Store
 
@@ -23,6 +24,8 @@ IMAGE_ID = "sha256:" + "e" * 64
 BINARY = "/usr/local/bin/qemu-system-xtensa"
 HASH_SCRIPT = 'sha256sum "$(command -v qemu-system-xtensa)"'
 SOURCE = "c" * 40
+# Modules that run or evaluate firmware; the HTTP and MCP servers may import none of them.
+FIRMWARE_MODULES = frozenset({"tracecad.esp32.accept", "tracecad.esp32.emulator"})
 END_NS = 9_000_000_000
 HASH = "a" * 64
 NOW = datetime(2026, 12, 21, tzinfo=UTC)
@@ -58,11 +61,18 @@ if any("sha256sum" in argument for argument in args):
 with (here / "calls.jsonl").open("r", encoding="utf-8") as log:
     calls = [json.loads(line)["args"] for line in log]
 number = sum("-machine" in call for call in calls)
-variant = config["variants"].get(str(number), config["default"])
-texts = config["texts"][variant]
+machine = args[args.index("-machine") + 1]
+schedule = machine.split("trace-faults=", 1)[1] if "trace-faults=" in machine else None
+if schedule is None:
+    variant = config["variants"].get(str(number), config["default"])
+    texts = config["texts"][variant]
+else:
+    # A fault launch: its own tap and variant, chosen by the schedule it was given.
+    variant = config["fault_variants"].get(schedule, "good")
+    texts = config["fault_texts"][schedule]
 mount = args[args.index("-v") + 1]
 root = Path(mount[: -len(":/work")])
-end = args[args.index("-machine") + 1].split("trace-end-ns=", 1)[1]
+end = machine.split("trace-end-ns=", 1)[1].split(",", 1)[0]
 flash_bytes = (root / "flash.bin").read_bytes()
 with (here / "launches.jsonl").open("a", encoding="utf-8") as record:
     record.write(json.dumps({
@@ -172,6 +182,10 @@ class World:
 
 @pytest.fixture
 def world(tmp_path):
+    return build_world(tmp_path)
+
+
+def build_world(tmp_path):
     store = Store(tmp_path / "home")
     store.save(example(PROJECT), None)
     build = tmp_path / "build"
@@ -203,10 +217,12 @@ def world(tmp_path):
         "image_id": IMAGE_ID, "inspect_exit": 0, "inspect_stderr": "", "inspect_hang": False,
         "hash_line": f"{HASH}  {BINARY}", "hash_exit": 0, "hash_stderr": "", "hash_hang": False,
         "default": "good", "variants": {}, "texts": VARIANT_TEXTS, "mutate": None,
+        "fault_variants": {}, "fault_texts": {},
     }
     result = World(store=store, fixture=accept.Fixture(build=build, sources=sources, source_commit=SOURCE),
                    qemu=qemu, docker=docker, build=build, config=config, home=tmp_path / "home")
     result.write_config()
+    write_fixture_record(result)
     return result
 
 
@@ -225,6 +241,27 @@ def read_record(world, digest):
     return evidence.parse((world.evidence_dir() / f"{digest}.json").read_text(encoding="utf-8"))
 
 
+def test_pulse_command_refuses_a_build_without_a_record(world):
+    (world.build / "build.json").unlink(missing_ok=True)
+    with pytest.raises(ValueError, match="build record"):
+        run_accept(world)
+    assert world.launches() == []
+
+
+def test_pulse_subject_uses_the_fixture_record_profile(world):
+    write_fixture_record(world, subject="fixture", profile="fixture-native-rmt")
+    result = run_accept(world)
+    assert read_record(world, result.record_sha256).subject.target == "fixture-native-rmt"
+
+
+def test_pulse_production_record_runs_but_cannot_pass_fixture_gate(world):
+    write_fixture_record(world, subject="firmware-image", profile="production-board")
+    result = run_accept(world)
+    assert result.subject_kind == "production-image"
+    assert not result.gate.passed
+    assert any("Subject kind production-image is not allowed" in item for item in result.gate.blockers)
+
+
 def workdir_of(call):
     mount = call["args"][call["args"].index("-v") + 1]
     return Path(mount[: -len(":/work")])
@@ -235,8 +272,11 @@ def firmware_sha(build):
 
 
 def assembled_image_sha(build, tmp_path):
+    digests = [hashlib.sha256((build / name).read_bytes()).hexdigest()
+               for name in ("bootloader.bin", "partitions.bin", "firmware.bin")]
     flash.assemble(tmp_path / "expected.bin", build / "bootloader.bin", build / "partitions.bin",
-                   build / "firmware.bin")
+                   build / "firmware.bin", bootloader_sha256=digests[0],
+                   partitions_sha256=digests[1], firmware_sha256=digests[2])
     return hashlib.sha256((tmp_path / "expected.bin").read_bytes()).hexdigest()
 
 
@@ -266,10 +306,11 @@ def test_interventions_are_the_environment_declarations_and_name_the_image(world
     assert [(item.id, item.kind) for item in record.interventions] == [
         ("synthetic-efuse", "environment"), ("rng-seed", "environment"), ("icount", "environment"),
         ("rtc-base", "environment"), ("flash-image", "environment"), ("emulator-image", "environment"),
+        ("build-record", "environment"),
     ]
     assert all(item.description for item in record.interventions)
-    assert IMAGE_ID in record.interventions[-1].description
-    assert record.subject.kind == "fixture" and record.subject.target == "tinypico"
+    assert IMAGE_ID in record.interventions[-2].description
+    assert record.subject.kind == "fixture" and record.subject.target == "fixture-native-rmt"
 
 
 def test_emulator_options_use_file_names_and_no_debugger(world):
@@ -337,10 +378,36 @@ def test_fixture_changed_before_assembly_refuses_before_any_launch(world, monkey
         return real_assemble(destination, bootloader, partitions, firmware, **kwargs)
 
     monkeypatch.setattr(flash, "assemble", changing_assemble)
-    with pytest.raises(ValueError, match="fixture changed while it was read"):
+    with pytest.raises(ValueError, match="build output changed after its record was checked"):
         run_accept(world)
     assert world.launches() == []
     assert not world.evidence_dir().exists()
+
+
+def test_fixture_changed_after_record_validation_is_refused(world, monkeypatch):
+    real = accept.records.read_build_record
+    def changed(*args):
+        record = real(*args)
+        (world.build / "firmware.bin").write_bytes(b"\xe9replacement")
+        return record
+    monkeypatch.setattr(accept.records, "read_build_record", changed)
+    with pytest.raises(ValueError):
+        run_accept(world)
+    assert world.launches() == []
+
+
+@pytest.mark.parametrize("change", ["extra-id", "mixed-runs"])
+def test_pulse_gate_blocks_inconsistent_command_record(world, change):
+    result = run_accept(world)
+    data = read_record(world, result.record_sha256).model_dump(mode="json", by_alias=True)
+    assert evidence.evaluate("firmware-pulses", data).passed
+    if change == "extra-id":
+        data["scenarios"].append({**data["scenarios"][0], "id": "A99"})
+    else:
+        data["scenarios"][0]["runs"] = 4
+    result = evidence.evaluate("firmware-pulses", data)
+    assert not result.passed
+    assert not any("A99" in blocker for blocker in result.blockers)
 
 
 def test_repeated_accept_is_idempotent(world):
@@ -502,6 +569,102 @@ def test_timed_out_hash_query_removes_its_container_by_name(world):
     assert world.launches() == []
 
 
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("cleanup_failure", ["none", "kill", "remove", "remove-false"])
+def test_interrupted_hash_query_reaps_and_removes(monkeypatch, interruption, cleanup_failure):
+    calls = []
+    original = interruption("interrupted")
+
+    class Process:
+        stdout = io.BytesIO(b"")
+        stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            calls.append(("wait", timeout))
+            if len([call for call in calls if call[0] == "wait"]) == 1:
+                raise original
+            return 0
+
+        def kill(self):
+            calls.append(("kill",))
+            if cleanup_failure == "kill":
+                raise OSError("kill failed")
+
+    def remove(docker, name):
+        calls.append(("remove", name))
+        if cleanup_failure == "remove":
+            raise OSError("remove failed")
+        return cleanup_failure != "remove-false"
+
+    monkeypatch.setattr(accept.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(accept, "_remove", remove)
+    with pytest.raises(interruption) as caught:
+        accept._query("docker", [], timeout=1.0, container="query-name")
+    assert caught.value is original
+    assert calls == [("wait", 1.0), ("kill",), ("wait", accept.REMOVE_TIMEOUT_S), ("remove", "query-name")]
+    if cleanup_failure != "none":
+        assert any(("container removal failed" if cleanup_failure == "remove-false" else f"{cleanup_failure} failed")
+                   in note for note in caught.value.__notes__)
+
+
+@pytest.mark.parametrize("phase", ["start", "join", "timeout", "timeout-remove-fails", "timeout-kill-interrupt"])
+def test_query_cleanup_covers_reader_lifetime(monkeypatch, phase):
+    calls = []
+    readers = []
+    interruption = KeyboardInterrupt("interrupted")
+
+    class Process:
+        stdout = io.BytesIO(b"")
+        stderr = io.BytesIO(b"")
+        def wait(self, timeout=None):
+            calls.append(("wait", timeout))
+            if timeout == 1.0 and phase.startswith("timeout"):
+                raise subprocess.TimeoutExpired("docker", 1.0)
+            return 0
+        def kill(self):
+            calls.append(("kill",))
+            if phase == "timeout-kill-interrupt":
+                raise SystemExit("cleanup interrupted")
+
+    class Reader:
+        def __init__(self, **kwargs):
+            self.index = len(readers)
+            readers.append(self)
+        def start(self):
+            calls.append(("start", self.index))
+            if self.index == 0 and phase == "start":
+                raise interruption
+        def join(self, timeout=None):
+            calls.append(("join", self.index, timeout))
+            if self.index == 0 and phase == "join" and timeout is None:
+                raise interruption
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(accept.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(accept.threading, "Thread", Reader)
+    monkeypatch.setattr(accept, "_remove", lambda docker, name: (
+        calls.append(("remove", name)), phase != "timeout-remove-fails")[1])
+    if phase.startswith("timeout"):
+        message = "container removal failed" if phase == "timeout-remove-fails" else "query timed out"
+        with pytest.raises(ValueError, match=message) as caught:
+            accept._query("docker", [], timeout=1.0, container="query-name")
+        if phase == "timeout-kill-interrupt":
+            assert any("SystemExit" in note for note in caught.value.__notes__)
+    else:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            accept._query("docker", [], timeout=1.0, container="query-name")
+        assert caught.value is interruption
+    assert ("kill",) in calls and ("wait", accept.REMOVE_TIMEOUT_S) in calls
+    assert ("remove", "query-name") in calls
+    if phase == "start":
+        assert not any(call[0] == "join" for call in calls)
+        assert ("start", 1) not in calls
+    else:
+        assert ("join", 0, accept.REMOVE_TIMEOUT_S) in calls
+        assert ("join", 1, accept.REMOVE_TIMEOUT_S) in calls
+
+
 @pytest.mark.parametrize("change", [
     "unknown-project", "not-garage", "fixture-missing", "models-missing", "hash-malformed",
     "hash-uppercase", "hash-relative-path", "image-id-malformed", "commit-invalid",
@@ -547,7 +710,10 @@ def test_result_names_the_fixture_source_commit_as_unverified(world):
     assert run_accept(world).source_commit_verified is False
 
 
-@pytest.mark.parametrize("module", ["api.py", "mcp_server.py", "hosted_mcp.py"])
+# cli.py is not in this static list: its `esp32` commands import the firmware modules inside the command function (the
+# local firmware entry point). The runtime import-chain test below pins that nothing loads them at import time.
+@pytest.mark.parametrize("module", ["api.py", "mcp_server.py", "hosted_mcp.py", "lab.py", "worker.py", "jobs.py",
+                                    "pcbway.py", "qualification.py"])
 def test_http_and_mcp_never_import_firmware_acceptance(module):
     source = (Path(accept.__file__).resolve().parents[1] / module).read_text(encoding="utf-8")
     imported = set()
@@ -560,13 +726,14 @@ def test_http_and_mcp_never_import_firmware_acceptance(module):
                 base = f"tracecad.{base}".rstrip(".")
             imported.add(base)
             imported.update(f"{base}.{alias.name}" for alias in node.names)
-    assert not imported & {"tracecad.esp32.accept", "tracecad.esp32.emulator"}
+    assert not imported & FIRMWARE_MODULES
 
 
 def test_http_and_mcp_import_chains_never_load_acceptance():
-    code = ("import sys, tracecad.api, tracecad.mcp_server, tracecad.hosted_mcp\n"
-            "print([name for name in ('tracecad.esp32.accept', 'tracecad.esp32.emulator') "
-            "if name in sys.modules])")
+    # The server modules, and the CLI and the PCB, export and manufacturing paths that the servers share code with.
+    code = ("import sys, tracecad.api, tracecad.mcp_server, tracecad.hosted_mcp, tracecad.cli, tracecad.lab, "
+            "tracecad.worker, tracecad.jobs, tracecad.pcbway, tracecad.qualification\n"
+            f"print([name for name in {tuple(sorted(FIRMWARE_MODULES))!r} if name in sys.modules])")
     root = Path(accept.__file__).resolve().parents[2]
     result = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True,
                             timeout=120, check=True)
@@ -574,5 +741,114 @@ def test_http_and_mcp_import_chains_never_load_acceptance():
 
 
 def test_unobserved_placeholder_claims_no_pull():
-    decoded = accept._unobserved(1_000)
+    decoded = accept.unobserved_trace(1_000)
     assert {state.pull for state in decoded.trace.initial.values()} == {"unknown"}
+
+
+# ---- the build's own record gives the fixture's claims (tools/esp32/firmware, build.json) -----------------------
+
+def write_build_metadata(build, fields):
+    fields["outputs"] = {
+        name: {"sha256": hashlib.sha256((build / name).read_bytes()).hexdigest(), "size": (build / name).stat().st_size}
+        for name in ("firmware.bin", "firmware.elf", "bootloader.bin", "partitions.bin")
+    }
+    (build / "build.json").write_text(json.dumps(fields), encoding="utf-8")
+
+
+def write_fixture_record(world, **changes):
+    fields = {"source_commit": SOURCE, "source_commit_verified": True, "tool_content_sha256": "f" * 64,
+              "subject": "fixture", "profile": "fixture-native-rmt",
+              "controller_sources": {name: hashlib.sha256((world.fixture.sources / name).read_bytes()).hexdigest()
+                                     for name in CONTROLLER}}
+    fields.update(changes)
+    write_build_metadata(world.build, fields)
+
+
+def stored_fixture_record(world, digest):
+    return json.loads((world.store.root / "projects" / PROJECT / "firmware-evidence" / f"{digest}.json")
+                      .read_text(encoding="utf-8"))
+
+
+def test_the_fixture_record_gives_the_verified_claim_when_both_flags_hold(world):
+    write_fixture_record(world, subject="fixture", fixture_commit_verified=True)
+    result = run_accept(world)
+    assert result.source_commit_verified is True
+    assert stored_fixture_record(world, result.record_sha256)["subject"]["kind"] == "fixture"
+
+
+def test_a_fixture_record_for_another_commit_refuses_the_build(world):
+    write_fixture_record(world, source_commit="a" * 40)
+    with pytest.raises(ValueError, match="another source commit"):
+        run_accept(world)
+
+
+def test_a_test_key_record_gives_a_test_key_subject_and_is_named_by_one_intervention(world):
+    write_fixture_record(world, subject="test-key-image", source_commit_verified=False)
+    result = run_accept(world)
+    stored = stored_fixture_record(world, result.record_sha256)
+    assert stored["subject"]["kind"] == "test-key-image"
+    interventions = {item["id"]: item["description"] for item in stored["interventions"]}
+    record_sha = hashlib.sha256((world.build / "build.json").read_bytes()).hexdigest()
+    assert record_sha in interventions["build-record"]
+
+
+# ---- M: the pulse acceptance's run directories are the networked runs' (the same root, the same refusal) -----------
+
+def test_the_pulse_run_directories_are_under_the_runs_root(world, monkeypatch, tmp_path):
+    root = tmp_path / "runs-root"
+    monkeypatch.setattr(runs, "RUNS_ROOT", root)
+    seen = []
+    real_run = accept.emulator.run
+
+    def recording(launch, runtime):
+        seen.append(str(launch.workdir))
+        return real_run(launch, runtime)
+
+    monkeypatch.setattr(accept.emulator, "run", recording)
+    run_accept(world)
+    assert seen and all(path.startswith(str(root.resolve()) + "/") for path in seen)
+
+
+def test_a_pulse_run_the_engine_cannot_see_is_refused_with_the_setting(world, monkeypatch):
+    engine = 'Error response from daemon: invalid mount config for type "bind": bind source path does not exist: /x'
+
+    def refused(launch, runtime):
+        return accept.emulator.Outcome(status="exited", exit_code=125, wall_s=0.0, stderr_tail=engine,
+                                       environment={}, cleanup_error=None)
+
+    monkeypatch.setattr(accept.emulator, "run", refused)
+    with pytest.raises(ValueError) as error:
+        run_accept(world)
+    assert "TRACE_ESP32_RUNS" in str(error.value) and "cannot see" in str(error.value)
+
+
+def test_a_changed_fixture_source_refuses_the_pulse_acceptance_by_name(world):
+    write_fixture_record(world, subject="fixture", fixture_commit_verified=True)
+    (world.fixture.sources / "relay_controller.cpp").write_text("// changed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="relay_controller.cpp differs from its build record"):
+        run_accept(world)
+
+
+def test_the_pulse_result_names_the_fixture_kind_beside_the_verified_claim(world):
+    assert run_accept(world).subject_kind == "fixture"
+
+
+def test_an_input_error_while_the_tap_is_read_is_an_unreadable_tap_not_an_exception(tmp_path, monkeypatch):
+    # An error after the file was opened is the same as a file that cannot be read: it is not observed.
+    import os
+
+    from tracecad.esp32 import accept
+
+    tap_file = tmp_path / "tap.txt"
+    tap_file.write_text("trace-tap 1\n", encoding="utf-8")
+
+    real_fstat = os.fstat
+
+    def failing_stat(fd):
+        # Only the accept module's read fails; the test runner's own calls are unaffected.
+        if sys._getframe(1).f_globals.get("__name__") == accept.__name__:
+            raise OSError("input error")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", failing_stat)
+    assert accept._read(tap_file, 4096) == ""

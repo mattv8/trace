@@ -1,11 +1,11 @@
 """Read-only projections of stored firmware evidence and pin traces."""
 
-import heapq
 import json
 import os
 import re
 import stat
 import sys
+from bisect import insort
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,10 +18,23 @@ SCENARIO_TITLES = {
     "A3": "GPIO27 pulse from RMT channel 1",
     "A4": "GPIO32 pulse from RMT channel 2",
     "A5": "Controller rules",
-    "A6": "CPU stall during a pulse",
-    "A7": "Reset during a pulse",
+    "A6-pro": "CPU stall during a pulse: PRO CPU",
+    "A6-app": "CPU stall during a pulse: APP CPU",
+    "A6-both": "CPU stall during a pulse: both CPUs",
+    "A7-dig": "Reset during a pulse: digital system reset",
+    "A7-mwdt0-sys": "Reset during a pulse: MWDT0 system reset",
+    "A7-mwdt1-sys": "Reset during a pulse: MWDT1 system reset",
+    "A7-mwdt0-cpu": "Reset during a pulse: MWDT0 CPU reset",
+    "A7-mwdt1-cpu": "Reset during a pulse: MWDT1 CPU reset",
+    "A7-rtcwdt-sys": "Reset during a pulse: RTC watchdog system reset",
+    "A7-rtcwdt-rtc": "Reset during a pulse: RTC watchdog RTC reset",
+    "A7-poweron": "Reset during a pulse: power-on through EN",
     "A8": "Brownout during a pulse",
-    "A9": "Register corruption",
+    "A9-gpio-out": "Register corruption: GPIO output level",
+    "A9-gpio-enable": "Register corruption: GPIO output enable",
+    "A9-gpio-out-sel": "Register corruption: GPIO output selection",
+    "A9-idle-level": "Register corruption: RMT idle level",
+    "A9-end-marker": "Register corruption: RMT end marker",
     "B1": "UART provisioning",
     "B2": "Admission guard",
     "B3": "Home Assistant discovery",
@@ -34,7 +47,11 @@ SCENARIO_TITLES = {
 }
 
 RECORD_LIMIT = 1024 * 1024
-RECORD_WRITE_LIMIT = 256 * 1024
+NOT_EVIDENCE_FOR_LIMIT = 64
+TOOLCHAIN_LIMIT = 16
+CONTROLLER_SOURCES_LIMIT = 16
+# The longest scenario id this module's reader accepts: a longer id is `too large`.
+SCENARIO_ID_LIMIT = 16
 TRACE_LIMIT = 8 * 1024 * 1024
 RECORD_VIEW_LIMIT = 2 * 1024 * 1024
 TOTAL_VIEW_LIMIT = 16 * 1024 * 1024
@@ -81,13 +98,19 @@ def _read_record(directory: int, name: str):
 
 
 def check_record_bounds(record: evidence.FirmwareEvidence) -> None:
-    if (len(record.scenarios) > 32
-            or any(len(item.id) > 16 or len(item.checks) > 64 or len(item.closures) > 256
-                   for item in record.scenarios)
+    if (len(record.not_evidence_for) > NOT_EVIDENCE_FOR_LIMIT
+            or len(record.subject.toolchain) > TOOLCHAIN_LIMIT
+            or len(record.subject.controller_sources_sha256 or {}) > CONTROLLER_SOURCES_LIMIT
+            or len(record.scenarios) > 32
+            or any(len(item.id) > SCENARIO_ID_LIMIT or len(item.checks) > 64
+                   or len(item.closures) > evidence.CLOSURE_ROWS_LIMIT
+                   or len(item.observations_sha256 or ()) > 16 for item in record.scenarios)
             or len(record.interventions) > 64
             or any(len(item.id) > 64 for item in record.interventions)
             or len(record.models) > 16
             or any(len(item.rules) > 64 for item in record.models)):
+        raise ValueError("too large")
+    if len(evidence.merged_exclusions(record.not_evidence_for)) > NOT_EVIDENCE_FOR_LIMIT:
         raise ValueError("too large")
 
 
@@ -122,6 +145,8 @@ def _record_view(record, sha: str, traces: Path) -> dict:
     for item in data["scenarios"]:
         scenarios.append({
             **{key: item[key] for key in ("id", "passed", "checks", "runs", "reproducibility", "pin_trace_sha256")},
+            # Absent from the serialized record of a method other than emulated-system; the view always states it.
+            "observations_sha256": item.get("observations_sha256"),
             "title": SCENARIO_TITLES.get(item["id"], item["id"]),
             "pin_trace_available": _available(traces, item["pin_trace_sha256"]),
         })
@@ -138,9 +163,12 @@ def _record_view(record, sha: str, traces: Path) -> dict:
         gate = evidence.GATES[gate_id]
         if gate_id.startswith("firmware-") and ids.intersection(gate.scenarios):
             result = evidence.evaluate(gate_id, record)
+            # The smallest run count among the record's scenarios the gate requires: named only when the gate passed.
+            required_runs = [item["runs"] for item in data["scenarios"] if item["id"] in gate.scenarios]
             gates.append({"gate": gate_id, "claim": gate.claim, "passed": result.passed,
                           "blockers": result.blockers, "steered": result.steered,
-                          "reproducibility": gate.reproducibility})
+                          "reproducibility": gate.reproducibility,
+                          "runs": min(required_runs) if result.passed and required_runs else None})
     return {
         "sha256": sha, "method": data["method"],
         "subject": {key: data["subject"][key] for key in (
@@ -148,7 +176,7 @@ def _record_view(record, sha: str, traces: Path) -> dict:
             "controller_sources_sha256", "toolchain")},
         "emulator": {key: data["emulator"][key] for key in ("base_commit", "patch_series_sha256", "seed")},
         "models": data["models"], "scenarios": scenarios, "interventions": data["interventions"],
-        "not_evidence_for": list(dict.fromkeys((*evidence.FIXED_NOT_EVIDENCE_FOR, *data["not_evidence_for"]))),
+        "not_evidence_for": evidence.merged_exclusions(data["not_evidence_for"]),
         "created_at": data["created_at"],
         "gates": gates, "faults": faults,
     }
@@ -190,11 +218,17 @@ def _scan_records(store: Store, name: str) -> tuple[list, list]:
     try:
         try:
             with os.scandir(fd) as entries:
-                names = heapq.nsmallest(65, (entry.name for entry in entries))
+                records, others = [], []
+                for entry in entries:
+                    canonical = re.fullmatch(r"[0-9a-f]{64}\.json", entry.name) is not None
+                    selected, limit = (records, 65) if canonical else (others, 9)
+                    insort(selected, entry.name)
+                    if len(selected) > limit:
+                        selected.pop()
         except OSError:
             return [], [{"file": "firmware-evidence", "reason": "not a regular file"}]
         candidates = []
-        for filename in names[:64]:
+        for filename in records[:64] + others[:8]:
             try:
                 key, sha, snapshot = _read_record(fd, filename)
                 candidates.append((key, sha, snapshot, filename))
@@ -203,8 +237,9 @@ def _scan_records(store: Store, name: str) -> tuple[list, list]:
                     "not a regular file", "too large", "invalid record", "name does not match content"
                 ) else "invalid record"
                 unreadable.append({"file": _safe_name(filename), "reason": reason})
-        if len(names) > 64:
-            unreadable.append({"file": _safe_name(names[64]), "reason": "too many records"})
+        for names, limit in ((records, 64), (others, 8)):
+            if len(names) > limit:
+                unreadable.append({"file": _safe_name(names[limit]), "reason": "too many records"})
     finally:
         os.close(fd)
     return candidates, unreadable
@@ -222,10 +257,12 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
     if lab._profile(design)[0] != "garage":
         return None
     physical = []
+    seen_physical = set()
     items = design.get("evidence", [])
     for item in items if isinstance(items, list) else []:
         if (isinstance(item, dict) and isinstance(item.get("id"), str)
                 and item["id"] in evidence.PHYSICAL_ONLY
+                and item["id"] not in seen_physical
                 and all(isinstance(item.get(key), str) for key in ("text", "status", "category"))):
             end = re.search(r"[.!?](?=\s|$)", item["text"])
             summary = item["text"][:end.end() if end else 240][:240]
@@ -236,6 +273,9 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
             except (ValueError, UnicodeError):
                 continue
             physical.append(row)
+            seen_physical.add(item["id"])
+            if len(seen_physical) == len(evidence.PHYSICAL_ONLY):
+                break
     view = {"revision": project["revision"], "current_firmware": None,
             "record_command": f'tracecad esp32 accept --project {project["name"]}',
             "physical_items": physical, "records": [], "unreadable": []}

@@ -1,48 +1,410 @@
-# Local ESP32 firmware smoke test
+# Running firmware in the emulator
 
-`python -m tracecad.lab_firmware` is an explicitly invoked local tool, not a
-web or MCP firmware execution service. Use only firmware and an Espressif
-QEMU executable you trust. A generic QEMU may lack the `esp32` machine;
-download releases only from trusted sources and verify their checksums against
-Espressif's ESP-IDF `tools/tools.json` metadata.
+This guide covers the ESP32 firmware path: running a firmware build in an offline, patched QEMU emulator, recording what its pins did, and reading that record in the Lab. An emulator result is not hardware proof. The record says so, the Lab says so, and the design gates count it as emulation only. Read [what firmware evidence is worth](firmware-evidence.md) before you use a result for a design decision.
 
-For an ESP32 image with a 4 MiB flash layout, run:
+## What you need
+
+- Docker, with the `docker` command on your `PATH`. The emulator and the firmware builds run in containers.
+- Python tooling for the project, run with `uv` from the repository root.
+- The emulator image, built from the emulator's source. See [the emulator image](#the-emulator-image).
+- A fixture build of the garage controller, made by the build tool. See [the fixture build](#the-fixture-build).
+- A garage project in the store. [Getting a first result](#getting-a-first-result) shows how to make one.
+
+Firmware runs only from the local command line. The HTTP interface and the MCP interface never run firmware.
+
+## Getting a first result
+
+Follow these steps in order, from the repository root.
+
+1. Choose one store for every command below and for the server. Set `TRACE_HOME` to the same directory in each, or leave it unset in each so that every one uses `.trace` in the current directory. The command-line tools and the server must read the same store.
+2. Create the example projects with `uv run tracecad demo`. It creates `garage-controller` and skips any project that already exists.
+3. Build the emulator image. See [the emulator image](#the-emulator-image).
+4. Build the fixture. See [the fixture build](#the-fixture-build). Its source is a clean git work tree of the garage-door-opener firmware repository.
+5. Run the pulse acceptance on `garage-controller`, with the fixture build, its sources and the commit. See [pulse acceptance](#pulse-acceptance).
+6. Run the fault acceptance on the same project and fixture. See [fault acceptance](#fault-acceptance).
+7. Start the server with `uv run tracecad serve`. It listens on `127.0.0.1:8300` by default.
+8. In the web app, open the `garage-controller` project and select the Lab tab. The firmware evidence part of the page lists the stored records. It appears only for garage projects.
+
+Building the emulator image, the fixture and the production firmware image needs network access for their fetch stages. The acceptance runs with no network.
+
+## The emulator image
+
+The image contains the Espressif QEMU fork at commit `fe9e6cc460eef0358d409614ceeebf67bf96846c`, the head of unmerged [Espressif PR 214](https://github.com/espressif/qemu/pull/214). On top of it, a local patch series adds the peripheral models that the acceptance needs. The series is in `tools/esp32/qemu/patches/` and is listed in `patches/series`. The upstream archive is pinned by commit and SHA-256 in `tools/esp32/qemu/source.lock`.
+
+Build the runtime image from the repository root. The build fetches the pinned archive, so it needs network access:
 
 ```sh
-uv run python -m tracecad.lab_firmware \
-  --qemu /path/to/qemu-system-xtensa \
-  --bootloader /path/to/bootloader.bin \
-  --partitions /path/to/partitions.bin \
-  --firmware /path/to/firmware.bin \
-  --seconds 5
+docker build -t trace-esp32-qemu:local tools/esp32/qemu
 ```
 
-Images are read only, assembled at offsets `0x1000`, `0x8000`, and `0x10000`
-in a temporary 4 MiB flash file, and removed afterward. Inputs must fit those
-regions; this is not a general flash-layout detector. The process has a
-maximum 30-second runtime and 64 KiB output limit. Its environment omits
-inherited credentials, and QEMU is configured with no network interface.
-The runner holds QEMU’s input pipe open without sending input, because the
-Espressif emulator can lose UART output on immediate input EOF. The process
-is **not an OS sandbox**: a malicious executable or emulator exploit can still
-access host resources or network.
-No serial output is retained or returned. The JSON result gives byte count,
-termination reason, exit code, and two observations. `bootloader_marker`
-means the ESP32 ROM announced an entry address matching the bootloader
-image header, not that the bootloader completed. `application_marker` means
-output contained `app_main`; it can be false when firmware does not log it,
-and true is not proof of correct execution. A timeout is not necessarily a
-failure, nor is an exit code of zero proof of firmware success.
+Build the test stage, which runs the emulator's qtests and unit tests:
 
-For the garage firmware, `--flash-profile esp32-issi-16m` selects QEMU's
-ISSI flash model while preserving the 4 MiB input layout. The default
-GigaDevice model failed the ESP-IDF Quad Enable readback. With ISSI, the
-unmodified firmware reached relay initialization and then faulted during
-Wi-Fi PHY startup. The [controller fixture](../firmware/esp32_guest/README.md)
-exercises the pulse commands separately. Its timer mock passed; the native
-RMT driver timed out on all three channels. Neither run qualifies the board.
+```sh
+docker build --target test -t trace-esp32-qemu:test tools/esp32/qemu
+```
 
-The emulator does not validate physical ESP32 hardware, attached peripherals,
-Wi-Fi behavior, electrical characteristics, or real-time timing. Backend
-discovery reports executable presence on PATH only, not whether a generic QEMU
-supports ESP32 or whether any simulator accurately models a given design.
+The model rules are in `tools/esp32/qemu/models.json`. Each rule has an identifier, a basis and a text. The basis is `documented` when a vendor manual or the ESP-IDF source states the behaviour, and `assumed` when the project chose it. The text says what follows if the choice is wrong. An evidence record carries each model's name and version, and each rule's identifier and basis. It does not carry the texts, so read them in that file. The emulator's own README describes the patches and the models in detail: [tools/esp32/qemu/README.md](../tools/esp32/qemu/README.md).
+
+## The fixture build
+
+The pulse and fault acceptances run a fixture, not the production firmware. The fixture is the garage controller, linked unchanged into a separate Arduino application. It is a PlatformIO project in `firmware/esp32_guest`, built for the environment `native-rmt`. That environment prints `TRACE_TARGET native-rmt`, which the pulse acceptance checks. The production firmware does not print it, so a production build cannot be used for the pulse acceptance.
+
+The fixture is described in [its README](../firmware/esp32_guest/README.md). Build it with the build tool's `build-fixture` command, from the repository root. The build has a fetch stage, which needs network access:
+
+```sh
+uv run --project . python tools/esp32/firmware/build.py build-fixture <firmware-source-dir> <out-dir>
+```
+
+- `<firmware-source-dir>` is a clean git work tree of the garage-door-opener firmware repository.
+- `<out-dir>` receives the fixture's `bootloader.bin`, `partitions.bin`, `firmware.bin` and `firmware.elf`. It also receives a `sources/` directory with the three controller sources the acceptances read: `relay_controller.cpp`, `relay_controller.h` and `pulse_state.h`. And it receives `build.json`, the build record, which states what was built and what it was built from.
+
+Pass `<out-dir>` as `--fixture-build` and `<out-dir>/sources` as `--fixture-sources`. Pass the `source_commit` value from `<out-dir>/build.json` as `--source-commit`.
+
+The acceptance reads `build.json` from the fixture build directory before it runs. The file name is `build.json`. If the file is missing, the command refuses with the message "build record is required" and exit status 2, and it writes no record. The same exit happens when the record is unreadable, when it names another source commit than `--source-commit`, or when an output's SHA-256 is not the one the record states. When the record is valid, its digest is listed in the evidence as a `build-record` intervention.
+
+The record's two flags decide the verification claim:
+
+- `source_commit_verified` says whether the firmware commit is verified: the built tree is the commit's exact content.
+- `fixture_commit_verified` says whether the three fixture input files equal this repository's commit of them, `firmware/esp32_guest`. The build tool sets it to true only when they do.
+
+For a fixture build, the subject's `source_commit_verified` is true only when both flags are true. For a production build it is the build record's `source_commit_verified`. A claim that is not verified is recorded as `false`. The build tool's `--allow-uncommitted` option lets a build proceed from a tree that is not a verified commit; such a build's record is not verified.
+
+The build tool's own README describes its other commands: [tools/esp32/firmware/README.md](../tools/esp32/firmware/README.md).
+
+## Pulse acceptance
+
+The pulse acceptance runs one fixture build in the emulator, several times, and checks what the relay pins did in each run. It is the command that produces firmware evidence for the design gate `firmware-pulses`.
+
+### The pulse command
+
+```sh
+uv run tracecad esp32 accept \
+  --project garage-controller \
+  --fixture-build <out-dir> \
+  --fixture-sources <out-dir>/sources \
+  --source-commit <40-character-lower-case-commit> \
+  --image trace-esp32-qemu:local
+```
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `--project` | yes | The project. It must be a garage project, or the command refuses. |
+| `--fixture-build` | yes | The fixture build directory, with its `build.json`. See [the fixture build](#the-fixture-build). |
+| `--fixture-sources` | yes | The directory with the three controller sources, normally `<out-dir>/sources`. |
+| `--source-commit` | yes | The 40-character lower-case commit the fixture was built from. |
+| `--image` | yes | The emulator image, for example `trace-esp32-qemu:local`. |
+| `--qemu` | no | The emulator source directory. Default `tools/esp32/qemu`. |
+| `--runs` | no | The number of runs. Default `3`. The command accepts 3 to 5. |
+
+`uv run tracecad esp32 accept --help` lists the option names. This table gives their meaning.
+
+### What a pulse run does
+
+Each run starts a container from the emulator image with no network. It flashes the fixture image into a 4 MiB flash file and loads a synthetic eFuse MAC. Then it runs the emulator for a virtual time of 12 seconds. The command reads back the run's pin tap and UART log. The command has no option to change the run length.
+
+### The pulse checks
+
+A check reads three things from a run: the UART log, the pin tap and the launch outcome. Each check is `pass`, `fail` or `unknown`. An `unknown` check is never a pass.
+
+The checks that apply to every scenario:
+
+| Check | Passes when | Fails when |
+|---|---|---|
+| `runs` | There are at least three runs. | There are fewer. |
+| `complete` | Each run ended by itself with status `ended`, and its pin tap is complete. | A run timed out, exited, or has a truncated tap. |
+| `target` | The UART log has the line `TRACE_TARGET native-rmt`, once. | The line is missing, names another target, or appears twice. |
+| `boot-resets-only` | The pin tap has one reset, of scope `app-cpu`, injected by the firmware, before the first configuring write or event on GPIO25, 27 or 32. | There is any other reset, or the boot reset comes later. The check is `unknown` when a configuring write on those pins has no recorded time. |
+| `modelled` | The tap has no unmodelled record. | The tap has a `U` record. |
+| `pins` | The tap covers GPIO 25, 26, 27 and 32, in that order. | The pins differ. |
+| `trace-digest` | The first run has a pin trace with a digest. | It has none. |
+| `shape` | At least three runs have the same pin-trace shape. | The runs differ in shape (the check names the first run that differs), there are fewer than three runs, or a run is a placeholder for an unobserved run. |
+
+The scenarios are the five pulse scenarios. Each names its own checks, on top of the common checks above:
+
+| Scenario | Title | Own checks | What they test |
+|---|---|---|---|
+| `A1` | Idle outputs, GPIO26 never configured | `gpio26-untouched`, `never-high-outside-pulses`, `idle-driven-low`, `configured-before-pulse` | GPIO26 has no events and no configuring writes. GPIO 25, 27 and 32 each have exactly one high interval and one rising edge, and GPIO26 has none. Each of GPIO 25, 27 and 32 ends low, and from its first low level on it shows no high-impedance or unknown level. Each is configured before its first pulse. |
+| `A2` | GPIO25 pulse from RMT channel 0 | `one-pulse`, `width`, `peripheral-timed`, `source`, `uninterrupted`, `returns-low` | One high interval of 250 ms from signal 87, with the closing edge timed by the peripheral. |
+| `A3` | GPIO27 pulse from RMT channel 1 | The same six pulse checks as `A2` | One high interval of 250 ms from signal 88. |
+| `A4` | GPIO32 pulse from RMT channel 2 | The same six pulse checks as `A2` | One high interval of 2200 ms from signal 89. |
+| `A5` | Controller rules | `markers`, `waits`, `order`, `spacing` | `markers`: the UART log has the 14 `TRACE_CHECK` markers in order, each ending in 1, and every other `TRACE_*` line is well formed. `waits`: exactly three `TRACE_WAIT` lines, one each for door, light and lock, each with code 0. They are not required to be in order. `order`: each pulse starts at or after the previous pulse ends, in the order GPIO25, 27, 32. `spacing`: the pulses are at least 2.05 s apart. |
+
+The six pulse checks, for `A2` to `A4`:
+
+- `one-pulse`: the pad has exactly one high interval, and it ends before the run does.
+- `width`: the pulse is within one RMT tick (3.125 µs) of its expected width.
+- `peripheral-timed`: the closing edge was timed by the peripheral, not by a CPU write.
+- `source`: every edge on the pad comes from that pad's signal.
+- `uninterrupted`: no other event on the pad lies between the opening and the closing edge.
+- `returns-low`: the pad is low after its pulse.
+
+The expected widths and the signal numbers are constants in the code. The checks compare the pins with those constants. They do not read the design.
+
+### What the pulse command writes
+
+When the first run was observed and its pin tap decodes, the command stores two files under the store directory:
+
+- the evidence record, at `projects/<project>/firmware-evidence/<sha256>.json`;
+- the first run's pin trace, at `projects/<project>/pin-traces/<sha256>.json`.
+
+The store directory is `$TRACE_HOME` if you set it, or `.trace` in the current directory. The file name is the SHA-256 digest of the content. The command stores a record even when the gate blocks it, so the record shows what was run and why the gate blocked. It never writes design evidence and never changes the design.
+
+The image must carry the pulse generator model. An image without it fails the pulse scenarios.
+
+The command prints one JSON object with these keys:
+
+- `record_sha256`: the digest of the stored record;
+- `stored`: whether the record was stored;
+- `gate`: the gate `firmware-pulses`, with `gate`, `passed`, `blockers` and `steered`;
+- `scenarios`: each scenario's `id` and `passed`;
+- `outcomes`: each run's launch status, one per run: `ended`, `exited` or `timed-out`;
+- `not_evidence_for`: the list of things no firmware record is evidence for, which the record also carries;
+- `source_commit_verified`: the subject's value, which is true only when both flags of the fixture build's record are true, and `false` when the record says so;
+- `subject_kind`: the kind of the subject, `fixture` for a fixture build.
+
+The command exits with:
+
+- `0` when the gate `firmware-pulses` passed;
+- `1` when the gate is blocked;
+- `2` when the command refuses its input, or cannot run at all, for example when Docker is missing, or when the build directory has no build record. The message on standard error gives the reason. For an unexpected failure it may be only the name of the error.
+
+### Run length
+
+The emulator accepts a virtual-time bound from 1 ns to 900 s. The pulse command uses 12 seconds. Each launch also has a wall-clock limit of 300 seconds. Neither value has a command option.
+
+### What "unobserved" means
+
+A run is unobserved when its launch facts differ from the facts the command expected: the seed, the `icount` and RTC options, the run length, the runtime, the image identifier, the flash size and the eFuse hash. A run is also unobserved when its tap cannot be decoded. The command then replaces that run with a placeholder in which every pad is unknown and no event exists. The placeholder fails the `complete` check, so the gate is blocked. If the first run is unobserved, the command does not store the record and prints `"stored": false`.
+
+## Fault acceptance
+
+The fault acceptance runs the fixture with one scheduled event for each case, several times, and reads what the model recorded. It is the command that produces firmware evidence for the design gate `firmware-faults`. Each case schedules one event on the fixture's GPIO25 trigger: a reset, a stall, a brown-out, or a register write (a poke).
+
+### The fault command
+
+```sh
+uv run tracecad esp32 accept-faults \
+  --project garage-controller \
+  --fixture-build <out-dir> \
+  --fixture-sources <out-dir>/sources \
+  --source-commit <40-character-lower-case-commit> \
+  --image trace-esp32-qemu:local
+```
+
+| Argument | Required | Meaning |
+|---|---|---|
+| `--project` | yes | The project. It must be a garage project, or the command refuses. |
+| `--fixture-build` | yes | The fixture build directory, with its `build.json`. See [the fixture build](#the-fixture-build). |
+| `--fixture-sources` | yes | The directory with the three controller sources, normally `<out-dir>/sources`. |
+| `--source-commit` | yes | The 40-character lower-case commit the fixture was built from. |
+| `--image` | yes | The emulator image, for example `trace-esp32-qemu:local`. |
+| `--qemu` | no | The emulator source directory. Default `tools/esp32/qemu`. |
+| `--runs` | no | The number of runs of each case. Default `3`. The command accepts 3 to 5. |
+| `--case ID` | no | Run only this case. Repeat the option for more cases. The record then lacks the other cases, and the gate is blocked for each missing case. Without it, all 17 cases run. |
+
+The command prints the same keys as the pulse command, and the gate's `closures` list as well: the closure rows of the scenarios. Its exit status is the same as the pulse command's.
+
+### What a fault run does
+
+For each selected case, the command runs the fixture the number of times given by `--runs`. Each run starts a container from the emulator image with no network. It flashes the fixture image into a 4 MiB flash file and loads a synthetic eFuse MAC, as the pulse acceptance does. It runs the emulator for a virtual time of 20 seconds with the case's schedule. The schedule is `gpio25=H+125000000:<action>`: the action is applied 125 ms after GPIO25 is first driven high. A run's pin tap is read back and decoded. A run whose tap cannot be decoded has no trace, and its checks do not pass.
+
+The record is stored when at least one case's first run was observed. Otherwise the command prints `"stored": false`. A failure of one case is that case's: the other cases are still checked and stored. The record is stored even when the gate blocks it. The first run's pin trace of each observed case is stored beside the record.
+
+Each run has a launch deadline of 300 seconds of wall-clock time, as the pulse acceptance does.
+
+### The fault cases
+
+The case id is the scenario id, and it is also the name of the case's closures. The intervention for each case has the id `<case id>-fault-0-<action>`. Its kind is `guest-state` for a poke and `environment` for the others.
+
+| Case | Action in the schedule | Intervention kind |
+|---|---|---|
+| `A6-pro` | `stall=pro` | `environment` |
+| `A6-app` | `stall=app` | `environment` |
+| `A6-both` | `stall=both` | `environment` |
+| `A7-dig` | `reset=dig` | `environment` |
+| `A7-mwdt0-sys` | `reset=mwdt0-sys` | `environment` |
+| `A7-mwdt1-sys` | `reset=mwdt1-sys` | `environment` |
+| `A7-mwdt0-cpu` | `reset=mwdt0-cpu` | `environment` |
+| `A7-mwdt1-cpu` | `reset=mwdt1-cpu` | `environment` |
+| `A7-rtcwdt-sys` | `reset=rtcwdt-sys` | `environment` |
+| `A7-rtcwdt-rtc` | `reset=rtcwdt-rtc` | `environment` |
+| `A7-poweron` | `reset=poweron` | `environment` |
+| `A8` | `brownout` | `environment` |
+| `A9-gpio-out` | `poke=gpio.out.25=0` | `guest-state` |
+| `A9-gpio-enable` | `poke=gpio.enable.25=0` | `guest-state` |
+| `A9-gpio-out-sel` | `poke=gpio.out_sel.25=256` | `guest-state` |
+| `A9-idle-level` | `poke=rmt.idle_level.0=1` | `guest-state` |
+| `A9-end-marker` | `poke=rmt.end_marker.0=0` | `guest-state` |
+
+A reset case has a reset kind in its action. `dig`, `mwdt0-sys`, `mwdt1-sys` and `rtcwdt-sys` reset both CPUs and the digital peripherals (mask 7); `mwdt0-cpu` and `mwdt1-cpu` reset one CPU; `rtcwdt-rtc` and `poweron` reset the whole chip, RTC domain included (mask `f`). `poweron` stands for a reset through the enable pin: the time the pin is held low is not modelled. The watchdog kinds select a scope and a cause; no countdown runs. A stall holds one or both CPUs until a reset that includes them.
+
+### The fault checks
+
+The fault scenarios have fourteen checks, in this order. The first six are checks that every fault scenario carries; `complete` and `modelled` are decided by the fault code, not by the pulse checks of the same name.
+
+| Check | Passes when | Fails when | Unknown when |
+|---|---|---|---|
+| `runs` | There are at least three runs. | There are fewer. | Never, in practice. |
+| `complete` | Every run ended and its tap was read in full. | Any run did not end, its tap is truncated or cut short, or it has no tap. | Never. |
+| `modelled` | No run has an unmodelled record. | Any run has an unmodelled record. | A run's observation is incomplete and no run has an unmodelled record, so the absence of a write is not shown. |
+| `pins` | The tap covers GPIO 25, 26, 27 and 32, in that order. | The pins differ. | A run has no decoded tap. |
+| `trace-digest` | The first run's trace has a digest. | It has none. | Never. |
+| `shape` | At least three runs have the same pin-trace shape. | The runs differ in shape, or there are fewer than three runs. | Never. |
+| `fault` | The declared fault is valid. | The declared fault is not valid. | Never. |
+| `fired` | Each run has exactly one fault mark, for the scheduled entry, and the mark matches the trace. | A run has no mark, or the mark does not match its trace. | Never, in practice. |
+| `trigger` | Each run fired at its deadline or at most 7 ns after it. | A run fired before its deadline or more than 7 ns after it. | Never, in practice. |
+| `trigger-pad-high` | The closures can be computed on the trigger pad and the other watched pads, from their states before the action. | The trigger pad or a watched pad was high at the start, or the closures cannot be computed. | Never, in practice. |
+| `action-observed` | A reset case has exactly one reset record, of the kind's scope and causes, and no other reset inside the pair. A poke has a write to the declared pad inside the pair. A stall or brown-out case has no reset inside its pair. | The records inside the pair do not match the action. | Never, in practice. |
+| `closures-agree` | Every run gives a closure list, and every list matches the first run's in length, fault name, pin, and whether each closure ended. | Any run differs. | Never. |
+| `closure-rows` | The first run's closure rows fit the record's limit of 256 rows. | There are more rows. | Never. |
+| `sequence` | Every run's fault sequence equals the first run's, in order. | Any run's sequence differs. | Never. |
+
+"Never, in practice" means that the check is `unknown` only when a scenario has no run at all. The command always runs three or more, so a check is then either `pass` or `fail`.
+
+The `trigger` check uses the deadline of the schedule: the trigger's time for a time trigger, and for a pad trigger the rise that the fault device counted, plus the offset. The tap counts every rise, so a reset that drives the pad high can move the deadline; the check's code notes that a difference of more than 7 ns can then fail it.
+
+### What a closure row is
+
+A closure is a span in which a watched pad (GPIO25, 27 or 32) is driven high. It starts when the pad becomes high and ends at the first later low or high-impedance level. A closure row has:
+
+- `fault`: the case id;
+- `gpio`: the pad;
+- `closure_ns`: the duration of the closure, or `null` when the pad was still high at the end of the run;
+- `window_ns`: the time from the closure's start to the end of the run.
+
+The rows come in this order: first the closure in progress on the trigger pad just before the action's begin record; then the closures in progress at that point on the other watched pads; then every closure that starts at or after the begin record on a watched pad, by start time and then by pad.
+
+The unknown level, written `X`, does not end a closure. A watched pad that goes from low or high-impedance to unknown at or after the begin record is treated as possibly still closed. Its row's fault name carries the suffix ` (pad state unknown)`, and that closure ends at the next low or high-impedance level. Before the begin record, an unknown level starts nothing.
+
+The rows of a scenario come from its first run only. They are published only when that run ended, its tap was read in full, and the rows fit the limit of 256. A first run that did not end, or whose tap was cut short, publishes no rows, whatever the other runs show.
+
+### What a completed run is
+
+A fault run is complete when it ended by itself, its tap was read in full, and it has no unmodelled record. The `complete` check requires the first two conditions, and the `modelled` check requires the third.
+
+A completed run is an observation of the model and the fixture under one scheduled event. It is not a safety result. The fault acceptance does not answer a safety question. Its records report what the model recorded.
+
+A pair of boundary records, `F begin` and `F end`, with nothing between them, shows that the action wrote nothing to the tap. It does not show that the action had no effect. It does not show that a CPU halted, that the access point changed state, or that the brown-out had a response: the firmware may act later, outside the pair.
+
+### What to expect from a real run
+
+A model that meets something it does not implement writes an unmodelled record, a `U` line in the pin tap. The `modelled` check then fails, the scenario does not pass, and the `firmware-faults` gate lists the scenario among its blockers. A record that holds such a write is blocked. That is the gate reporting that the model does not cover the case. The model does not let a run pass by silence.
+
+Two cases write an unmodelled record by design:
+
+- `A8`, the brown-out (`brownout`). The model reports an unmodelled write when the BROWN_OUT register has its close-flash or radio power-down bit set at the event; the interrupt path still goes on (test `brownout-close-flash-reported`). When the detector's own reset is enabled, the model refuses the event: the entry fails and writes no end record (test `brownout-reset-enabled-aborts`).
+- `A9-end-marker`, the end-marker poke (`rmt.end_marker.0=0`). The poke writes the channel's memory word while the channel transmits, and the model reports that write as `U rmt` (test `poke-rmt-end-marker-continues` asserts the record).
+
+For these two scenarios `modelled` fails, so the `firmware-faults` gate is blocked for any record that holds one of them, with the blockers `Scenario A8 check modelled is fail.` and `Scenario A9-end-marker check modelled is fail.`. That is the gate working. It is not a failure of the firmware.
+
+The runs of one case do not always share a shape. It has been seen in `A7-mwdt1-cpu`, the APP CPU watchdog reset: one of three runs differed from the others. The `shape` and `sequence` checks then fail, and the gate names the case in its blockers (`Scenario A7-mwdt1-cpu check shape is fail.`). The gate reports the case; it does not pass it.
+
+## Reading a result
+
+A record is a statement about one firmware build, one emulator and one set of runs. Read it in this order.
+
+**The method label.** The record's `method` says what produced it. For the pulse and fault acceptances it is `emulated-peripheral`. The Lab shows the sentence "Fixture firmware with the real IDF driver on Trace's patched emulator, no network." Read that sentence as the scope of the evidence.
+
+**The interventions.** The record lists every change made to the emulator or to the system under test that a real board would not have. The pulse acceptance lists six environment interventions: `synthetic-efuse`, `rng-seed`, `icount`, `rtc-base`, `flash-image` and `emulator-image`. The last one names the image identifier that ran. The fixture build's record is listed as a `build-record` intervention. The fault acceptance adds one intervention for each case, and a poke case's intervention is `guest-state`. Each intervention has a kind, which [firmware evidence](firmware-evidence.md#interventions) describes.
+
+**The pin trace.** Each run's pin tap decodes to a pin trace. The trace holds:
+
+- `initial`: the state of each pin at power-on, as `drive` and `pull`;
+- `events`: each change of a pin's state. An event has `t_ns` (virtual time in nanoseconds), `gpio`, `drive`, `pull`, `source` and `timed_by`;
+- `audits`: for each pin, the number of guest writes that configure it;
+- `resets`: each reset, with its scope, its cause and `injected_by`.
+
+A `drive` is `high`, `low`, `hiz` (not driven) or `unknown`. A `pull` is `none`, `up`, `down` or `unknown`. `source` names where the level comes from. The emulator's README gives examples: `gpio`, `sig87` for a peripheral signal, and `iomux0` for function 0. `timed_by` is `peripheral` when a peripheral's own timing caused the change, and `cpu` when a guest register write did.
+
+An unknown level, written `X`, means the model cannot state the pad's state. The model reports `X` where the documentation disagrees, where the state depends on hardware it does not model, or where a pad is held. It never picks a level. Checks do not read `X` as a pass. The `idle-driven-low` check requires a low level, and the co-simulation refuses any window that contains an unknown level. Treat an `X` on a pin you care about as a question the emulator cannot answer.
+
+**The resets.** A reset record carries three things. The scope says which reset domains it reached. The cause is the decoder's name for the reset cause. `injected_by` names the source of the reset: `firmware`, `circuit` or `test`. The boot check requires the reset to be injected by `firmware`. The scopes are:
+
+| Scope | Meaning |
+|---|---|
+| `power-on` | The power-on reset (mask `f`). |
+| `digital` | The digital reset (mask `7`). |
+| `pro-cpu` | The PRO CPU reset (mask `1`). |
+| `app-cpu` | The APP CPU reset (mask `2`). |
+| `cpus` | Both CPUs (mask `3`). |
+| `mask-<hex>` | Any other mask, written in hex. |
+
+The cause is the PRO CPU's cause when the PRO CPU bit is set, and the APP CPU's cause otherwise. A boot reports one `app-cpu` reset, which starts the second core. The power-on record at time zero is the start of the run and is not a reset.
+
+**An unmodelled record.** When the firmware, or a scheduled action, writes something the model does not implement, the tap records an unmodelled write. The run then fails the `modelled` check, and the gate is blocked. The emulator's README lists the writes the model reports and the writes it does not.
+
+## The Lab view
+
+The Lab page shows firmware evidence in a section of the page. The section appears only for garage projects. The view is read-only. The browser cannot run firmware; it reads what the command stored. The server answers two requests:
+
+- `GET /api/projects/{name}/lab/firmware` lists the records, newest first, with their gates, scenarios, interventions and the reasons some files are hidden;
+- `GET /api/projects/{name}/lab/pin-traces/{sha256}` returns one pin trace for the chart.
+
+For each record, the view shows:
+
+- the record's method sentence, its subject and its target;
+- the gates, with one badge each. "Met in emulation" is shown when a gate passed on an emulated method. "Blocked" is shown when the gate has blockers. For the fault gate the badges are "Recorded" or "Incomplete", and a fault gate never reads as met, because it records what happened. "Met by calculation" is the badge for a calculation. No firmware gate accepts a calculation, so a stored firmware record never shows this badge;
+- the scenarios, with "Pass", "Fail" or "Not verified". A scenario with an `unknown` check is "Not verified";
+- the interventions, each with a sentence on what it means;
+- the "Not evidence for" list;
+- a list of the design items that no record can close;
+- for each stored pin trace, a "Show pin trace" button. It opens a chart of the trace, a table of its intervals and its resets.
+
+The garage circuit is driven from the host's recorded capture, not from a pin trace, unless the command in [driving the circuit simulation from a pin trace](#driving-the-circuit-simulation-from-a-pin-trace) is used. The result names its stimulus, with a digest: the capture on the default path, the pin trace on the other.
+
+If a record has a guest-state intervention, the view says "Unmodified image, steered execution" and states that a tool wrote to the image's memory while it ran.
+
+The Lab shows the current build as "Unknown" for every project. The server does not send a current build in this version, so the Lab does not check whether a record is for the build you have now.
+
+What the view refuses to show, and why:
+
+- A record it cannot read in full is hidden as a whole, with the words "not recognized by this version of the app". A partly shown record could mislead.
+- A file that is not a regular file, is too large, does not parse, or whose name is not its content's digest is listed as unreadable, with the reason. A record larger than 1 MiB is refused.
+- At most 64 files are read. A file beyond the 64th is listed as unreadable with the reason "too many records". The view shows at most 16 MiB of records in total.
+- A pin trace whose content does not match its name is refused.
+
+## Driving the circuit simulation from a pin trace
+
+`tracecad lab` can drive the garage circuit simulation from the GPIO timing of a stored pin trace:
+
+```sh
+uv run tracecad lab garage-controller --settings '{"scenario": "door"}' --pin-trace <sha256>
+```
+
+`--pin-trace` needs `--settings`. The HTTP run endpoint, the MCP run and the PCBWay export drive the circuit from the host's recorded capture, not from a pin trace. The garage circuit's result from a pin trace is labelled with the trace's digest and its declaration.
+
+The trace path has these conditions. Each refusal names its reason:
+
+- The trace must be named by a stored firmware record, and that record must declare the trace with its method and its interventions. A trace that two records declare differently is refused.
+- The project must be a garage project. A pin trace needs the garage profile.
+- The trace must be at most 60 seconds long. A longer trace is refused, not cut.
+- The scenario is `door` (GPIO25), `light` (GPIO27) or `lock` (GPIO32). The trace must list GPIO25, 27 and 32, and the scenario's pad must rise inside the trace. A pad that is already high at time zero is refused.
+- The window runs from 0.5 s before the pad's rising edge to 0.1 s after its falling edge. The two values are `DRIVE_COMMAND_S` and `DRIVE_LEAD_OUT_S` in `tracecad/lab_garage.py`.
+
+The run always states two limitations: "GPIO timing replays a recorded pin trace; the emulator did not respond to this circuit." and "Schematic model only. Layout, routing and physical operation are not verified." It adds two more when they apply (`tracecad/cosim.py`):
+
+- "Driven-low intervals are modelled as high impedance with the pull-down." when one of the three pads is driven low inside the window. The circuit model has no driven-low state for these pads.
+- A sentence that names each reset of one CPU or of both CPUs inside the window, with its time, and says that CPU resets do not reset the pads in this model. A reset of any wider scope inside the window is refused.
+
+The limitations the pin trace itself carries are passed on unchanged.
+
+The path is one direction: the trace drives the circuit, and the circuit does not drive the emulator. The timing is replayed from a recording.
+
+## Scheduled faults
+
+The fault device takes one event, `<trigger>:<action>`, and it has no access point action.
+
+## Limits
+
+These limits are the ones the code and the tool READMEs state. Check them before you rely on a result.
+
+- **Networked scenarios.** Networked scenarios are not part of this version.
+- **Not hardware.** No result says anything about a physical board, its pins, its drive strength, its power-up glitches, its supply or its contacts. The design items for those are listed in [firmware evidence](firmware-evidence.md#what-only-a-measurement-can-close).
+- **One model of one chip.** The emulator runs only the classic `esp32` machine. The base has no RMT or IO_MUX model; the local patches add them. In this series every model rule is `documented` or `assumed`. Read the text of an `assumed` rule in `models.json` before you rely on it.
+- **Unknown levels.** A pad whose state the model cannot state reads `X`. A check does not pass on it. Look at the pin trace where a check fails on an unknown level.
+- **Unmodelled writes.** A write the model does not implement fails the run's `modelled` check. The run does not pass by silence. The cases that write one by design are `A8` and `A9-end-marker`, described in [what to expect from a real run](#what-to-expect-from-a-real-run).
+- **Emulator timing.** The emulator runs for a short time past its virtual-time bound. In the emulator's own measurement, with a different firmware, a 400 ms bound and five runs, the clock read 444824 ns past the bound at exit. The pin tap writes nothing with a time above a run's bound, so the overrun adds no events to a trace.
+- **Shape, not every timing.** Three runs with the same pin-trace shape show that the pulses repeat. CPU-timed edges can differ between runs, and three runs do not cover every timing.
+- **The source.** The acceptances read the fixture build's `build.json` and refuse the run without it. They check each output file and each controller source against the hashes the record states, and they store those hashes in the subject. The record's claim about the commit comes from the build tool. The acceptances do not rebuild the firmware or check its source themselves.
+- **Length.** The pulse command runs 12 seconds of virtual time, and the fault command 20 seconds, with no option to change either. The co-simulation accepts at most 60 seconds of trace.
+- **Fault results.** A fault record reports closure durations and answers no safety question. A fault run that is not complete is not evidence for its scenario.

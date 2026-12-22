@@ -57,6 +57,21 @@ def test_physical_summary_stops_at_first_sentence_end(project, monkeypatch):
     assert firmware_view(store, "garage-controller")["physical_items"][0]["summary"] == "Use 3.0 V."
 
 
+def test_physical_items_use_first_valid_entry_per_id(project, monkeypatch):
+    from tracecad.lab_evidence import firmware_view
+
+    store, head = project
+    head["design"]["evidence"] = [
+        {"id": "startup", "text": "Missing status", "category": "decision"},
+        {"id": "startup", "text": "First.", "status": "open", "category": "decision"},
+        {"id": "startup", "text": "Second.", "status": "closed", "category": "other"},
+        {"id": "startup", "text": "Third.", "status": "open", "category": "other"},
+    ]
+    monkeypatch.setattr(store, "inspect", lambda *args: head)
+    assert firmware_view(store, "garage-controller")["physical_items"] == [
+        {"id": "startup", "summary": "First.", "status": "open", "category": "decision"}]
+
+
 def test_record_projection_gates_faults_and_steering(project):
     from tracecad.lab_evidence import firmware_view
 
@@ -75,11 +90,11 @@ def test_record_projection_gates_faults_and_steering(project):
                                    "source_commit_verified", "controller_sources_sha256", "toolchain"}
     assert set(item["emulator"]) == {"base_commit", "patch_series_sha256", "seed"}
     assert set(item["scenarios"][0]) == {"id", "title", "passed", "checks", "runs", "reproducibility",
-                                         "pin_trace_sha256", "pin_trace_available"}
+                                         "pin_trace_sha256", "pin_trace_available", "observations_sha256"}
     assert item["scenarios"][0]["title"] == "Idle outputs, GPIO26 never configured"
     assert item["scenarios"][0]["pin_trace_available"] is False
     assert len(item["gates"]) == 1
-    assert set(item["gates"][0]) == {"gate", "claim", "passed", "blockers", "steered", "reproducibility"}
+    assert set(item["gates"][0]) == {"gate", "claim", "passed", "blockers", "steered", "reproducibility", "runs"}
     assert item["gates"][0]["steered"] is True
     assert item["faults"][0] == {"id": "A1:reset:gpio25", "scenario": "A1", "fault": "reset",
                                  "gpio": 25, "closure_ns": None, "window_ns": 10}
@@ -148,6 +163,38 @@ def test_record_limit_and_ordering(project):
         (directory / f"z{number:02}.json").write_text("{}")
     assert sum(item["reason"] == "too many records"
                for item in firmware_view(store, "garage-controller")["unreadable"]) == 1
+
+
+def test_non_records_do_not_consume_record_budget(project):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record(*GATE_CASES[0][1:])
+    first = save_record(store, data)
+    data["created_at"] = "2027-01-01T00:00:00+00:00"
+    second = save_record(store, data)
+    directory = store.evidence_dir("garage-controller")
+    for number in range(64):
+        (directory / f"!{number:02}.json").write_text("{}")
+    view = firmware_view(store, "garage-controller")
+    assert {item["sha256"] for item in view["records"]} == {first, second}
+    assert len(view["unreadable"]) == 9
+    assert view["unreadable"][-1] == {"file": "_08.json", "reason": "too many records"}
+
+
+def test_read_pin_trace_rejects_excess_resets(project):
+    from tracecad.lab_evidence import UnreadablePinTrace, read_pin_trace
+
+    store, _ = project
+    data = trace_data()
+    data["resets"] *= 1025
+    content = json.dumps(data).encode()
+    sha = evidence.digest(data)
+    directory = store.pin_trace_dir("garage-controller")
+    directory.mkdir()
+    (directory / f"{sha}.json").write_bytes(content)
+    with pytest.raises(UnreadablePinTrace, match="invalid record"):
+        read_pin_trace(store, "garage-controller", sha)
 
 
 def test_tied_records_and_long_hostile_filename(project):
@@ -269,6 +316,49 @@ def test_non_garage_has_no_firmware_view(tmp_path):
     assert firmware_view(store, "led-circuit") is None
 
 
+@pytest.mark.parametrize(("field", "limit"), [
+    ("not_evidence_for", 64),
+    ("toolchain", 16),
+    ("controller_sources_sha256", 16),
+])
+def test_record_projection_collection_bounds(field, limit):
+    from tracecad.lab_evidence import check_record_bounds
+
+    item = evidence.FirmwareEvidence.model_validate(record(*GATE_CASES[0][1:]))
+    values = [f"value-{number}" for number in range(limit)]
+    if field == "not_evidence_for":
+        item.not_evidence_for = [*evidence.FIXED_NOT_EVIDENCE_FOR,
+                                 *values[:limit - len(evidence.FIXED_NOT_EVIDENCE_FOR)]]
+    elif field == "toolchain":
+        item.subject.toolchain = dict.fromkeys(values, "value")
+    else:
+        item.subject.controller_sources_sha256 = dict.fromkeys(values, "a" * 64)
+    check_record_bounds(item)
+    if field == "not_evidence_for":
+        item.not_evidence_for.append("extra")
+    else:
+        getattr(item.subject, field)["extra"] = "a" * 64
+    with pytest.raises(ValueError, match="too large"):
+        check_record_bounds(item)
+
+
+@pytest.mark.parametrize("merged_count", [64, 65])
+def test_view_bounds_merged_exclusions(project, merged_count):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record(*GATE_CASES[0][1:])
+    data["not_evidence_for"] = [f"extra-{index}" for index in range(
+        merged_count - len(evidence.FIXED_NOT_EVIDENCE_FOR))]
+    sha = save_record(store, data)
+    view = firmware_view(store, "garage-controller")
+    if merged_count == 64:
+        assert len(view["records"][0]["not_evidence_for"]) == 64
+    else:
+        assert not view["records"]
+        assert view["unreadable"] == [{"file": f"{sha}.json", "reason": "too large"}]
+
+
 def test_unserializable_record_projection_is_isolated(project):
     from tracecad.lab_evidence import firmware_view
 
@@ -376,12 +466,12 @@ def test_directory_scan_streams_first_65(project, monkeypatch):
     directory = store.evidence_dir("garage-controller")
     directory.mkdir()
     for number in range(120):
-        (directory / f"{number:03}.json").write_text("{}")
+        (directory / f"{number:064x}.json").write_text("{}")
     monkeypatch.setattr(lab_evidence.os, "listdir", lambda *_: pytest.fail("must stream"))
     unreadable = lab_evidence.firmware_view(store, "garage-controller")["unreadable"]
     assert len(unreadable) == 65
-    assert unreadable[0] == {"file": "000.json", "reason": "invalid record"}
-    assert unreadable[-1] == {"file": "064.json", "reason": "too many records"}
+    assert unreadable[0] == {"file": f"{0:064x}.json", "reason": "invalid record"}
+    assert unreadable[-1] == {"file": f"{64:064x}.json", "reason": "too many records"}
 
 
 def test_required_exclusions_are_deduplicated(project):
@@ -588,3 +678,32 @@ def test_pin_trace_view_shows_an_unknown_pull(project):
     body = response.json()
     assert body["initial"]["25"]["pull"] == "unknown"
     assert body["events"][0]["pull"] == "unknown"
+
+
+def test_the_gate_view_names_the_shared_run_count_when_it_passed(project):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    trace = pintrace.PinTrace.model_validate(trace_data())
+    sha = pintrace.digest(trace)
+    directory = store.pin_trace_dir("garage-controller")
+    directory.mkdir()
+    (directory / f"{sha}.json").write_text(trace.model_dump_json(by_alias=True))
+    data = record(*GATE_CASES[0][1:])
+    data["scenarios"][0]["pin_trace_sha256"] = sha
+    for scenario in data["scenarios"]:
+        scenario["runs"] = 4
+    save_record(store, data)
+    gate = firmware_view(store, "garage-controller")["records"][0]["gates"][0]
+    assert gate["passed"] and gate["runs"] == 4
+
+
+def test_the_gate_view_names_no_run_count_when_the_gate_did_not_pass(project):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record(*GATE_CASES[0][1:])
+    data["scenarios"][0]["passed"] = False
+    save_record(store, data)
+    gate = firmware_view(store, "garage-controller")["records"][0]["gates"][0]
+    assert not gate["passed"] and gate["runs"] is None

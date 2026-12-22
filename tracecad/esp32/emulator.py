@@ -23,12 +23,15 @@ from typing import Literal
 from pydantic import field_validator, model_validator
 
 from tracecad.engine import Record
+from tracecad.esp32 import faults as fault_schedule
 
 _ICOUNT = "shift=3,align=off,sleep=off"
 _RTC = "base=2026-01-01T00:00:00,clock=vm"
 _OUTPUTS = ("tap.txt", "uart.log", "uart.sock", "gdb.sock")
 ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT")
 _REMOVE_TIMEOUT_S = 10.0
+# The virtual-time limit of one pulse run (the Tier A acceptance).
+PULSE_RUN_LIMIT_NS = 60_000_000_000
 
 
 class Launch(Record):
@@ -39,6 +42,8 @@ class Launch(Record):
     tap: bool = True
     gdb: bool = False
     wall_timeout_s: float = 120.0
+    # A fault schedule of one entry (tracecad.esp32.faults.encode), or None for a run with no scheduled action.
+    faults: str | None = None
 
     @field_validator("end_ns", "seed", "wall_timeout_s", mode="before")
     @classmethod
@@ -48,12 +53,21 @@ class Launch(Record):
             raise ValueError(f"{info.field_name} has invalid type")
         return value
 
+    @field_validator("faults")
+    @classmethod
+    def _schedule(cls, value):
+        if value is not None and not fault_schedule.parse(value):
+            raise ValueError("fault schedule is empty")
+        return value
+
     @model_validator(mode="after")
     def _bounds(self):
+        if self.faults is not None and self.end_ns is None:
+            raise ValueError("a fault schedule needs a virtual-time bound")
         if self.end_ns is None:
             if self.uart != "socket":
                 raise ValueError("end_ns is required for log UART")
-        elif not 1 <= self.end_ns <= 60_000_000_000:
+        elif not 1 <= self.end_ns <= PULSE_RUN_LIMIT_NS:
             raise ValueError("end_ns out of range")
         if not 0 <= self.seed < 2**31:
             raise ValueError("seed out of range")
@@ -111,6 +125,8 @@ def arguments(launch: Launch, root: str) -> list[str]:
         raise ValueError("root must be absolute")
     root = root.rstrip("/")
     machine = "esp32" + (f",trace-end-ns={launch.end_ns}" if launch.end_ns is not None else "")
+    if launch.faults is not None:
+        machine += f",trace-faults={launch.faults}"
     uart = (f"file:{root}/uart.log" if launch.uart == "log"
             else f"unix:{root}/uart.sock,server=on,wait=off")
     result = [
@@ -389,6 +405,8 @@ def start(launch: Launch, runtime: Runtime) -> Session:
         "flash_bytes": (root / "flash.bin").stat().st_size,
         "efuse_sha256": hashlib.sha256((root / "efuse.bin").read_bytes()).hexdigest(),
     }
+    if launch.faults is not None:
+        facts["faults"] = launch.faults
     child_env = {name: os.environ[name] for name in ENVIRONMENT if name in os.environ}
     fallback = Outcome(status="exited", exit_code=None, wall_s=0.0, stderr_tail="",
                        environment=facts, cleanup_error="supervisor failure")

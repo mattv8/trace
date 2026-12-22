@@ -3,6 +3,8 @@ import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+from esp32_fixtures import initial_pads
+
 from tracecad.firmware import runner, worker
 from tracecad.firmware.service import Lab
 
@@ -157,7 +159,7 @@ def test_drain_large_completed_stream(tmp_path, monkeypatch):
     def execute(root, image, end_ns, pump):
         records = "".join(f"P {i} 32 H N gpio p\n" for i in range(1, 5001))
         assert len(records) > 65536
-        (root / "tap.txt").write_text("trace-tap 1\nP 0 32 L N gpio p\nR 0 f 1 1\n" + records)
+        (root / "tap.txt").write_text("trace-tap 1\n" + initial_pads(g32="L N") + "R 0 f 1 1\n" + records)
         (root / "lab.events").write_text("trace-lab 1\n")
         (root / "uart.log").write_bytes(b"")
         return "engine"
