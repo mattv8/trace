@@ -1,0 +1,488 @@
+"""General simulation tools shared by MCP and the CLI.
+
+Inputs and outputs are plain JSON values. Rejected requests raise ValueError with one
+bounded line. Solver text, local paths and private model internals never leave this module.
+"""
+
+import copy
+import functools
+import hashlib
+import json
+import math
+import os
+import re
+import tempfile
+from pathlib import Path
+
+from . import models
+from .contracts import Binding, Contract, Identifier, SimulationSpec
+
+MAX_RECORD_BYTES = 256 * 1024
+REVISION = re.compile(r"[0-9a-f]{32}\Z")
+DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+PROJECT = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+PRIVATE_PREFIX = "private-"
+ABSOLUTE = re.compile(r"(^|\s)/\S*")
+DENIED_KEYS = frozenset(
+    {
+        "deck",
+        "spice",
+        "vectors",
+        "path",
+        "paths",
+        "file",
+        "files",
+        "stdout",
+        "stderr",
+        "traceback",
+        "registry",
+        "raw",
+        "capture",
+        "values",
+        "command",
+        "argv",
+    }
+)
+SUMMARY_KEYS = (
+    "status",
+    "engine",
+    "version",
+    "axis",
+    "settings",
+    "checks",
+    "diagnostics",
+    "coverage",
+    "limitations",
+    "waveform_sha256",
+    "compiled_sha256",
+)
+
+
+class Settings(Contract):
+    bench: Identifier
+    corner: Identifier | None = None
+
+
+def _public(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except ValueError as error:
+            text = " ".join(
+                ABSOLUTE.sub(
+                    lambda match: match.group(1) + "[path]", str(error)
+                ).split()
+            )
+            raise ValueError(text[:200] or "invalid simulation request") from None
+
+    return wrapper
+
+
+def _safe(value):
+    if isinstance(value, dict):
+        return {
+            str(key): _safe(item)
+            for key, item in value.items()
+            if str(key) not in DENIED_KEYS
+        }
+    if isinstance(value, list):
+        return [_safe(item) for item in value]
+    if isinstance(value, str):
+        return ABSOLUTE.sub(lambda match: match.group(1) + "[path]", value)[:1000]
+    return value
+
+
+def _revision(value) -> str:
+    if not isinstance(value, str) or not REVISION.fullmatch(value):
+        raise ValueError("invalid revision")
+    return value
+
+
+def _project_name(value) -> str:
+    if not isinstance(value, str) or not PROJECT.fullmatch(value):
+        raise ValueError("invalid project name")
+    return value
+
+
+def _select(store, name, revision):
+    project = store.inspect(name, revision)
+    return project["revision"], project["design"]
+
+
+def _settings(settings) -> dict:
+    if not isinstance(settings, dict):
+        raise ValueError("settings must be an object with bench")  # noqa: TRY004 - invalid request input
+    return Settings.model_validate(settings).model_dump(exclude_none=True)
+
+
+def _reject_private(model, hosted: bool) -> None:
+    if hosted and isinstance(model, str) and model.startswith(PRIVATE_PREFIX):
+        raise ValueError("private models are unavailable on hosted projects")
+
+
+def check_private(design: dict, hosted: bool) -> None:
+    """Refuse private model bindings for hosted callers; also used by legacy lab tools."""
+    if not hosted:
+        return
+    spec = design.get("simulation_spec")
+    bindings = spec.get("bindings", {}) if isinstance(spec, dict) else {}
+    for binding in bindings.values() if isinstance(bindings, dict) else []:
+        _reject_private(
+            binding.get("model") if isinstance(binding, dict) else None, hosted
+        )
+
+
+def _component(design: dict, ref) -> dict:
+    for component in design.get("components", []):
+        if isinstance(ref, str) and component.get("ref") == ref:
+            return component
+    raise ValueError("unknown component reference")
+
+
+def _current_spec(design: dict) -> dict:
+    current = design.get("simulation_spec")
+    return (
+        copy.deepcopy(current)
+        if isinstance(current, dict)
+        else {"version": 1, "ground": "GND"}
+    )
+
+
+def _model_summary(manifest: dict) -> dict:
+    return _safe(manifest)
+
+
+def _summary(record: dict) -> dict:
+    summary = {key: record[key] for key in SUMMARY_KEYS if key in record}
+    summary["traces"] = [
+        trace["name"]
+        for trace in record.get("traces", [])
+        if isinstance(trace, dict) and "name" in trace
+    ]
+    summary["points"] = len(record["x"]) if isinstance(record.get("x"), list) else 0
+    return summary
+
+
+def _results(store) -> Path:
+    return Path(store.root) / "simulation-results"
+
+
+def _persist(store, name: str, revision: str, record: dict) -> str:
+    body = (
+        json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":"))
+        + "\n"
+    ).encode()
+    if len(body) > MAX_RECORD_BYTES:
+        raise ValueError("simulation result is too large to store")
+    digest = hashlib.sha256(body).hexdigest()
+    directory = _results(store) / _project_name(name) / _revision(revision)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = directory / f"{digest}.json"
+    if not path.exists():
+        descriptor, temporary = tempfile.mkstemp(dir=directory, prefix=".result-")
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(body)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return digest
+
+
+def _save_spec(store, name: str, design: dict, spec: dict, expected: str) -> str:
+    checked = SimulationSpec.model_validate(spec).model_dump(
+        mode="json", exclude_none=True
+    )
+    return store.save({**design, "simulation_spec": checked}, expected)["revision"]
+
+
+@_public
+def capabilities() -> dict:
+    from . import service
+
+    # Schema-bearing output keeps its property names and $ref pointers; only JSON-safety is enforced.
+    report = service.capabilities()
+    json.dumps(report, allow_nan=False)
+    return report
+
+
+@_public
+def inspect_design(
+    store, name: str, revision: str | None = None, *, hosted: bool = False
+) -> dict:
+    from . import service
+
+    selected, design = _select(store, name, revision)
+    check_private(design, hosted)
+    if not isinstance(design.get("simulation_spec"), dict):
+        return {
+            "revision": selected,
+            "benches": [],
+            "models": [],
+            "backends": [],
+            "diagnostics": [
+                {
+                    "code": "simulation_spec_missing",
+                    "message": "No simulation_spec. Apply one with testbench_apply.",
+                }
+            ],
+        }
+    return {**_safe(service.inspect_design(design)), "revision": selected}
+
+
+@_public
+def compile_design(
+    store, name: str, revision: str | None, settings, *, hosted: bool = False
+) -> dict:
+    from . import service
+
+    selected, design = _select(store, name, revision)
+    check_private(design, hosted)
+    request = _settings(settings)
+    if not isinstance(design.get("simulation_spec"), dict):
+        raise ValueError(  # noqa: TRY004 - invalid request input
+            "simulation_spec is required before compile; apply one with testbench_apply"
+        )
+    report = _safe(service.compile_report(design, request))
+    return {**report, "revision": selected, "settings": request}
+
+
+@_public
+def submit(
+    store, name: str, revision: str | None, settings, *, hosted: bool = False
+) -> dict:
+    from ..lab import Run, run_lab
+
+    selected, design = _select(store, name, revision)
+    check_private(design, hosted)
+    request = _settings(settings)
+    report = _safe(run_lab(store, name, Run(revision=selected, settings=request)))
+    if not isinstance(report, dict):
+        raise ValueError("invalid simulation report")  # noqa: TRY004 - invalid solver output
+    record = {**_summary(report), "revision": selected, "settings": request}
+    return {**record, "id": _persist(store, name, selected, record)}
+
+
+@_public
+def read_result(
+    store, name: str, result_id: str, revision: str | None = None, *, hosted: bool = False
+) -> dict:
+    if not isinstance(result_id, str) or not DIGEST.fullmatch(result_id):
+        raise ValueError("invalid result id")
+    project = store.inspect(name, revision)
+    check_private(project["design"], hosted)
+    selected = project["revision"]
+    path = _results(store) / _project_name(name) / selected / f"{result_id}.json"
+    try:
+        body = path.read_bytes()
+    except FileNotFoundError:
+        raise ValueError("simulation result not found") from None
+    if len(body) > MAX_RECORD_BYTES or hashlib.sha256(body).hexdigest() != result_id:
+        raise ValueError("simulation result is invalid")
+    record = json.loads(body)
+    if not isinstance(record, dict) or record.get("revision") != selected:
+        raise ValueError("simulation result is invalid")
+    return {**record, "id": result_id}
+
+
+def _checks(record: dict) -> dict:
+    return {
+        check["name"]: check.get("status")
+        for check in record.get("checks", [])
+        if isinstance(check, dict) and "name" in check
+    }
+
+
+def _baselines(store, name: str, record: dict) -> dict:
+    design = store.inspect(name, record["revision"])["design"]
+    spec = design.get("simulation_spec") or {}
+    settings = record.get("settings") or {}
+    bench = next(
+        (item for item in spec.get("testbenches", []) if item["id"] == settings.get("bench")),
+        {},
+    )
+    requirements = spec.get("requirements", {})
+    return {
+        item["id"]: {
+            **{key: item.get(key) for key in (
+                "requirement", "metric", "probe", "minimum", "maximum", "threshold",
+                "start", "stop", "at", "reference", "effect",
+            )},
+            "reference_threshold": item.get("reference_threshold", item.get("threshold")) if item["metric"] == "delay"
+                                   else item.get("reference_threshold"),
+            "direction": item.get("direction", "rising"),
+            "reference_direction": item.get("reference_direction", "rising"),
+            "requirement_text": requirements.get(item.get("requirement")),
+        }
+        for item in bench.get("assertions", [])
+    }
+
+
+def _measurements(record: dict) -> dict:
+    return {
+        check["name"]: check
+        for check in record.get("checks", [])
+        if isinstance(check, dict) and isinstance(check.get("name"), str)
+    }
+
+
+def _delta(left, right):
+    if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+           for value in (left, right)):
+        return None
+    result = right - left
+    return result if math.isfinite(result) else None
+
+
+@_public
+def compare(
+    store,
+    name: str,
+    before: str,
+    after: str,
+    before_revision: str | None = None,
+    after_revision: str | None = None,
+    *,
+    hosted: bool = False,
+) -> dict:
+    left = read_result(store, name, before, before_revision, hosted=hosted)
+    right = read_result(store, name, after, after_revision, hosted=hosted)
+    left_checks, right_checks = _checks(left), _checks(right)
+    left_baselines = _baselines(store, name, left)
+    right_baselines = _baselines(store, name, right)
+    left_measurements, right_measurements = _measurements(left), _measurements(right)
+    baselines = []
+    deltas = []
+    for check in sorted(set(left_baselines) | set(right_baselines)):
+        left_base, right_base = left_baselines.get(check), right_baselines.get(check)
+        if left_base is None or right_base is None:
+            baselines.append({"name": check, "fields": ["added" if left_base is None else "removed"]})
+            continue
+        fields = [field for field in left_base if left_base[field] != right_base[field]]
+        if fields:
+            baselines.append({"name": check, "fields": fields})
+            continue
+        first, second = left_measurements.get(check, {}), right_measurements.get(check, {})
+        unit = first.get("unit")
+        if not isinstance(unit, str) or unit != second.get("unit"):
+            continue
+        values = {f"{field}_delta": _delta(first.get(field), second.get(field)) for field in ("value", "margin")}
+        values = {key: value for key, value in values.items() if value is not None}
+        if values:
+            deltas.append({"name": check, "unit": unit, **values})
+    changed = [
+        {
+            "name": check,
+            "before": left_checks.get(check),
+            "after": right_checks.get(check),
+        }
+        for check in sorted(set(left_checks) | set(right_checks))
+        if left_checks.get(check) != right_checks.get(check)
+    ]
+    return {
+        "before": {
+            "id": before,
+            "revision": left["revision"],
+            "status": left.get("status"),
+            "settings": left.get("settings", {}),
+        },
+        "after": {
+            "id": after,
+            "revision": right["revision"],
+            "status": right.get("status"),
+            "settings": right.get("settings", {}),
+        },
+        "same_waveform": bool(left.get("waveform_sha256"))
+        and left.get("waveform_sha256") == right.get("waveform_sha256"),
+        "changed_checks": changed,
+        "changed_baselines": baselines,
+        "measurement_deltas": deltas,
+    }
+
+
+@_public
+def qualify(
+    store, name: str, revision: str | None = None, *, hosted: bool = False
+) -> dict:
+    from ..jobs import Jobs
+
+    selected, design = _select(store, name, revision)
+    check_private(design, hosted)
+    if not isinstance(design.get("simulation_spec"), dict):
+        raise ValueError("simulation_spec is required before qualification")  # noqa: TRY004 - invalid request input
+    job = Jobs(store).submit(name, selected, "manufacturing")
+    return {
+        "job": {
+            "id": job["id"],
+            "kind": job["kind"],
+            "revision": job["revision"],
+            "status": job["status"],
+        },
+        "next_step": "Follow job_status for this revision. The manufacturing gate decides "
+        "qualification; this call records no evidence.",
+    }
+
+
+@_public
+def model_search(query: str, *, hosted: bool = False) -> list[dict]:
+    return [
+        _model_summary(item)
+        for item in models.search(query)
+        if not (hosted and item.get("private"))
+    ]
+
+
+@_public
+def model_inspect(model: str, *, hosted: bool = False) -> dict:
+    _reject_private(model, hosted)
+    manifest = models.inspect(model)
+    if hosted and manifest.get("private"):
+        raise ValueError("private models are unavailable on hosted projects")
+    return _model_summary(manifest)
+
+
+@_public
+def model_bind(
+    store, name: str, expected: str, ref: str, binding, *, hosted: bool = False
+) -> dict:
+    _revision(expected)
+    _, design = _select(store, name, expected)
+    check_private(design, hosted)
+    component = _component(design, ref)
+    parsed = Binding.model_validate(binding).model_dump(mode="json", exclude_none=True)
+    _reject_private(parsed["model"], hosted)
+    manifest = models.resolve(component, parsed)
+    spec = _current_spec(design)
+    spec.setdefault("bindings", {})[ref] = {**parsed, "digest": manifest["digest"]}
+    revision = _save_spec(store, name, design, spec, expected)
+    return {
+        "revision": revision,
+        "ref": ref,
+        "model": manifest["id"],
+        "digest": manifest["digest"],
+    }
+
+
+@_public
+def testbench_apply(
+    store, name: str, expected: str, spec, *, hosted: bool = False
+) -> dict:
+    _revision(expected)
+    checked = SimulationSpec.model_validate(spec).model_dump(
+        mode="json", exclude_none=True
+    )
+    _, design = _select(store, name, expected)
+    pinned = {}
+    for ref, binding in checked["bindings"].items():
+        _reject_private(binding["model"], hosted)
+        manifest = models.resolve(_component(design, ref), binding)
+        pinned[ref] = {**binding, "digest": manifest["digest"]}
+    checked["bindings"] = pinned
+    revision = _save_spec(store, name, design, checked, expected)
+    return {
+        "revision": revision,
+        "bindings": sorted(pinned),
+        "testbenches": [bench["id"] for bench in checked["testbenches"]],
+    }

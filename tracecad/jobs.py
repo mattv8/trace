@@ -99,6 +99,8 @@ class Jobs:
         return self.store.source(name, revision)
 
     def submit(self, name: str, revision: str, kind: str) -> dict:
+        from .identity.accounting import submit_job
+
         if not isinstance(kind, str) or kind not in KINDS:
             raise ValueError("invalid job kind")
         self._revision(name, revision)
@@ -109,11 +111,19 @@ class Jobs:
                 raise RuntimeError("too many pending jobs")
             job_id = uuid.uuid4().hex
             directory = self._directory(name, job_id)
-            directory.mkdir(mode=0o700, parents=True)
             job = {"id": job_id, "revision": revision, "kind": kind,
                    "status": "queued", "findings": [], "files": [],
                    "created_at": datetime.now(UTC).isoformat()}
-            _write_job(directory / "job.json", job)
+            created = False
+            try:
+                with submit_job(self.store, name, job):
+                    directory.mkdir(mode=0o700, parents=True)
+                    created = True
+                    _write_job(directory / "job.json", job)
+            except BaseException:
+                if created:
+                    shutil.rmtree(directory)
+                raise
             return job
 
     def _jobs(self, root: Path):
@@ -164,7 +174,27 @@ class Jobs:
                     or gate.get("blockers") != [] or gate.get("submission_files") != [filename]
                     or gate.get("submission_sha256") != _digest(path)):
                 raise FileNotFoundError(filename)
+            design = self.store.inspect(name, job["revision"]).get("design", {})
+            if design.get("simulation_spec") is not None:
+                self._verify_general_gate(name, job_id, job, design, gate, filename)
         return path
+
+    def _verify_general_gate(self, name: str, job_id: str, job: dict, design: dict, gate: dict,
+                             filename: str) -> None:
+        """Download-time check of a general design against the current policy and archived report."""
+        from .sim.qualification import reasons as general_reasons
+        from .sim.qualification import recheck
+
+        report_path = self._directory(name, job_id) / "files" / "simulation.json"
+        if not _regular_file(report_path) or gate.get("simulation_sha256") != _digest(report_path):
+            raise FileNotFoundError(filename)
+        try:
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raise FileNotFoundError(filename) from None
+        # Digests, then the full re-derivation (solver version, approval and compiled digests).
+        if recheck(design) or general_reasons(report, design, job["revision"]):
+            raise FileNotFoundError(filename)
 
     def run_once(self) -> bool:
         for project in self.store.list():
@@ -185,7 +215,10 @@ class Jobs:
         return False
 
     def _run(self, name: str, directory: Path, job: dict) -> None:
-        job.update(status="running", findings=[], files=[])
+        started = time.monotonic()
+        job.update(status="running", findings=[], files=[], started_at=int(time.time()))
+        job.pop("finished_at", None)
+        job.pop("duration_ms", None)
         _write_job(directory / "job.json", job)
         try:
             if job["kind"] not in KINDS:
@@ -228,6 +261,7 @@ class Jobs:
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker
             job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",
                                                     "message": str(exc)}], files=[])
+        job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
         _write_job(directory / "job.json", job)
 
     def work(self) -> None:

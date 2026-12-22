@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import subprocess
@@ -29,7 +30,40 @@ def test_demo_integrates_power_and_usb_without_overwriting(tmp_path):
 def test_serve_blocks_unauthenticated_external_address(tmp_path):
     result = invoke(tmp_path, "serve", "--host", "0.0.0.0")
     assert result.returncode != 0
+    assert "TRACE_IDENTITY_DB" in result.stderr
+
+
+def test_accounts_requires_database(tmp_path):
+    result = invoke(tmp_path, "accounts", "migrate")
+    assert result.returncode != 0
+    assert "TRACE_IDENTITY_DB" in result.stderr
+
+
+def test_serve_rejects_mixed_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_IDENTITY_DB", "postgresql://localhost/trace")
+    monkeypatch.setenv("TRACE_TOKEN_FILE", str(tmp_path / "token"))
+    result = invoke(tmp_path, "serve")
+    assert result.returncode != 0
     assert "TRACE_TOKEN" in result.stderr
+
+
+def test_identity_database_reads_secret_file(tmp_path, monkeypatch):
+    from tracecad.cli import identity_database
+
+    secret = tmp_path / "dsn"
+    secret.write_text("postgresql://trace:secret@identity-db/trace\n")
+    monkeypatch.delenv("TRACE_IDENTITY_DB", raising=False)
+    monkeypatch.setenv("TRACE_IDENTITY_DB_FILE", str(secret))
+    assert identity_database(argparse.ArgumentParser()) == "postgresql://trace:secret@identity-db/trace"
+
+
+def test_identity_database_rejects_both_sources(tmp_path, monkeypatch):
+    from tracecad.cli import identity_database
+
+    monkeypatch.setenv("TRACE_IDENTITY_DB", "postgresql://localhost/trace")
+    monkeypatch.setenv("TRACE_IDENTITY_DB_FILE", str(tmp_path / "dsn"))
+    with pytest.raises(SystemExit):
+        identity_database(argparse.ArgumentParser())
 
 
 @pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires KiCad")

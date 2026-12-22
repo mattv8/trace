@@ -1,0 +1,7 @@
+.account-gate { display: grid; place-items: center; min-height: 100dvh; padding: var(--space-4); background: var(--color-editor); }
+.account-card { width: min(100%, 400px); display: grid; gap: var(--space-3); padding: var(--space-5); background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-pane); }
+.account-brand { color: var(--color-text-strong); font-weight: 700; }
+.sign-in-form { display: grid; gap: var(--space-3); }
+.sign-in-form .field-control { width: 100%; }
+@media (pointer: coarse) { .account-gate .btn { min-height: var(--h-touch); } }
+.account-hint { color: var(--color-text-secondary); font-size: var(--text-sm); }

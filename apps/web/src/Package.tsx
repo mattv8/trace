@@ -9,6 +9,7 @@ type PackageProps = {
   view: PackageView
   requestedRevision: string
   busy: boolean
+  readOnly?: boolean
   onRun: () => void
   onDownload: (jobId: string, file: string) => void
   onSelectRef: (ref: string) => void
@@ -31,7 +32,7 @@ function stepBadge(status: PackageView['steps'][number]['status']) {
   return 'warning'
 }
 
-export function Package({ project, view, requestedRevision, busy, onRun, onDownload, onSelectRef }: PackageProps) {
+export function Package({ project, view, requestedRevision, busy, readOnly = false, onRun, onDownload, onSelectRef }: PackageProps) {
   const [copy, setCopy] = useState<CopyState>('idle')
   const guard = packageRunGuard(project, requestedRevision, busy, view)
   const refsLinkable = view.state !== 'stale'
@@ -44,9 +45,10 @@ export function Package({ project, view, requestedRevision, busy, onRun, onDownl
   return <section id="package-panel" data-package-state={view.state}>
     <div className="page-header">
       <div><h2 className="page-title">PCBWay package</h2><p id="package-summary" className="page-subtitle" aria-live="polite">{view.summary}</p></div>
-      <button id="package-run" className="btn" data-variant="primary" type="button" aria-disabled={!guard.enabled} aria-describedby={guard.reason ? 'package-disabled-reason' : undefined} onClick={() => { if (guard.enabled) onRun() }}>{runLabel(view, busy)}</button>
+      <button id="package-run" className="btn" data-variant="primary" type="button" aria-disabled={!guard.enabled || readOnly} aria-describedby={[guard.reason && 'package-disabled-reason', readOnly && 'package-read-only'].filter(Boolean).join(' ') || undefined} onClick={() => { if (guard.enabled && !readOnly) onRun() }}>{runLabel(view, busy)}</button>
     </div>
     {guard.reason && <p id="package-disabled-reason" className="muted">{guard.reason}</p>}
+    {readOnly && <p id="package-read-only" className="muted">Viewers cannot build packages.</p>}
     {view.state === 'idle' && <p id="package-idle-note" className="muted">Runs engineering checks, simulation, PCBWay rules and the review package for this revision. Submission files are built only when every step passes.</p>}
     <dl id="package-revision" className="kv">
       <dt>Revision</dt><dd><span className="mono">{project.revision}</span> <button type="button" className="btn" data-variant="link" onClick={copyRevision}>{copyLabel(copy)}</button></dd>

@@ -1,0 +1,31 @@
+"""Sourced model characterization, separate from unmeasured assumptions.
+
+These values describe exploratory models, not physical measurements or approval.
+"""
+
+from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
+
+_MODELS = {
+    "aqy212sx": ("AQY212S", ()),
+    "lmr36510a": ("LMR36510A", (
+        "buck_efficiency", "buck_current_loop_gain", "buck_proportional_gain", "buck_integral_gain",
+    )),
+    "tps2116": ("TPS2116", ("mux_priority_hysteresis",)),
+    "ap2112": ("AP2112K-3.3", ("ldo_current_limit",)),
+    "ss110": ("SS110", ()),
+    "smaj33a": ("SMAJ33A", ("tvs_dynamic_resistance",)),
+    "fuse0466": ("0466.750NR", ()),
+    "tlv803ea29": ("TLV803EA29", ()),
+}
+
+
+def lookup(model: str) -> dict:
+    """Return independent copies of documented limits and explicit assumptions."""
+    if not isinstance(model, str) or model not in _MODELS:
+        raise ValueError("unknown characterization model")
+    part, assumptions = _MODELS[model]
+    return {
+        "part": part,
+        "facts": {name: limit._asdict() for name, limit in PARTS[part].items()},
+        "assumptions": {name: ASSUMPTIONS[name]._asdict() for name in assumptions},
+    }

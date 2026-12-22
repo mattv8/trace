@@ -1,11 +1,18 @@
+import json
+
 import anyio
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from tracecad.api import create_app
 from tracecad.cli import example
+from tracecad.identity.context import Principal, bind
+from tracecad.identity.scoped_store import ScopedStore
+from tracecad.identity.tool_policy import HOSTED_TOOLS, authorize_call
+from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
 
@@ -55,3 +62,117 @@ def test_real_hosted_mcp(tmp_path, monkeypatch):
                 assert preview.content[0].text == "https://trace.example/#/projects/led-circuit"
 
     anyio.run(run)
+
+
+def _tool_names(server) -> set[str]:
+    return {tool.name for tool in anyio.run(server.list_tools)}
+
+
+def test_hosted_exposes_exactly_the_registered_capability_map(tmp_path):
+    names = _tool_names(create_server(Store(tmp_path), hosted=True))
+    assert names == set(HOSTED_TOOLS)
+    assert not {"remote_push", "remote_inspect"} & names
+
+
+def test_unlisted_hosted_tools_are_denied_by_default():
+    with pytest.raises(PermissionError):
+        authorize_call("remote_push", {"name": "demo"})
+    with pytest.raises(PermissionError):
+        authorize_call("not_a_tool", {})
+
+
+def test_local_server_keeps_full_legacy_surface(tmp_path, monkeypatch):
+    monkeypatch.setenv("TRACE_REMOTE_URL", "https://remote.example")
+    names = _tool_names(create_server(Store(tmp_path)))
+    assert {"remote_push", "remote_inspect", "project_list"} <= names
+
+
+def _user(dsn: str, email: str) -> str:
+    from tracecad.identity.db import connect, now, uid
+
+    user_id = uid()
+    timestamp = now()
+    with connect(dsn, write=True) as conn:
+        conn.execute(
+            """INSERT INTO users (id, email, email_normalized, display_name, password_hash, site_role,
+                                  status, created_at, updated_at)
+               VALUES (%s, %s, %s, %s, 'x', 'member', 'active', %s, %s)""",
+            (user_id, email, email, email, timestamp, timestamp),
+        )
+    return user_id
+
+
+def _call_as(server, dsn: str, user_id: str | None, tool: str, **arguments):
+    async def invoke():
+        if user_id is None:
+            return await server.call_tool(tool, arguments)
+        with bind(Principal(db=dsn, user_id=user_id, site_role="member", source="mcp")):
+            return await server.call_tool(tool, arguments)
+
+    result = anyio.run(invoke)
+    if isinstance(result, tuple):
+        structured = result[1]
+        return structured.get("result", structured)
+    if isinstance(result, dict):
+        return result
+    return json.loads(result[0].text)
+
+
+def test_hosted_calls_are_isolated_by_request_principal(identity_db, tmp_path):
+    alice = _user(identity_db, "alice@example.test")
+    bob = _user(identity_db, "bob@example.test")
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    design = {**example("led-circuit"), "name": "alpha"}
+
+    _call_as(server, identity_db, alice, "project_create", design=design)
+
+    alice_names = {item["name"] for item in _call_as(server, identity_db, alice, "project_list")}
+    bob_names = {item["name"] for item in _call_as(server, identity_db, bob, "project_list")}
+    assert "alpha" in alice_names
+    assert "alpha" not in bob_names
+    with pytest.raises(Exception, match="alpha"):
+        _call_as(server, identity_db, bob, "project_inspect", name="alpha")
+    with pytest.raises(Exception, match="alpha"):
+        _call_as(server, identity_db, bob, "project_create", design=design)
+    with pytest.raises(Exception, match="Sign in required"):
+        _call_as(server, identity_db, None, "project_list")
+
+
+def test_viewer_reads_but_cannot_write(identity_db, tmp_path):
+    from tracecad.identity.db import connect, now
+
+    alice = _user(identity_db, "alice2@example.test")
+    viewer = _user(identity_db, "viewer@example.test")
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    revision = _call_as(server, identity_db, alice, "project_create",
+                        design={**example("led-circuit"), "name": "beta"})["revision"]
+    with connect(identity_db, write=True) as conn:
+        project = conn.execute("SELECT id FROM projects WHERE slug = %s", ("beta",)).fetchone()
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, %s, 'viewer', %s, %s, %s)""",
+            (project["id"], viewer, alice, now(), now()),
+        )
+    assert _call_as(server, identity_db, viewer, "project_inspect", name="beta")["revision"] == revision
+    with pytest.raises(Exception, match="insufficient project permissions"):
+        _call_as(server, identity_db, viewer, "schematic_apply", name="beta", expected=revision,
+                 upsert=[], remove=[])
+
+
+def test_simulation_actions_are_metered_exactly_once(tmp_path, monkeypatch):
+    from tracecad import mcp_server
+    from tracecad.sim import tools as sim_tools
+
+    events = []
+
+    def recorder(name, kind, operation):
+        events.append((name, kind))
+        return operation()
+
+    monkeypatch.setattr(mcp_server, "run_simulation", recorder)
+    monkeypatch.setattr(sim_tools, "submit", lambda *args, **kwargs: {"id": "0" * 64})
+    server = create_server(Store(tmp_path))
+
+    _call_as(server, "", None, "simulation_submit", name="demo", settings={"bench": "b"})
+    _call_as(server, "", None, "simulation_run", name="demo", settings={"bench": "b"})
+    assert events == [("demo", "simulation"), ("demo", "simulation")]

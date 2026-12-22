@@ -70,12 +70,17 @@ FIXED_GERBER_EXTENSIONS = {
 
 
 def prepare(
-    directory: Path, design: dict, revision: str, findings: list[dict]
+    directory: Path, design: dict, revision: str, findings: list[dict],
+    report: dict | None = None,
 ) -> list[str]:
-    """Write the PCBWay checklist; return blocking reasons and archive only when eligible."""
+    """Write the PCBWay checklist; return blocking reasons and archive only when eligible.
+
+    `report` is the fresh qualification run from this manufacturing attempt. It is the
+    trusted linkage: the archived simulation.json must equal it exactly.
+    """
     resolved = _resolved_evidence(design)
     reasons = [
-        *_simulation_reasons(directory, design, revision),
+        *_simulation_reasons(directory, design, revision, report),
         *_evidence_reasons(resolved),
         *_finding_reasons(findings, resolved),
         *_artifact_reasons(directory, design),
@@ -197,12 +202,27 @@ def _resolved_evidence(design: dict) -> set[str]:
     }
 
 
-def _simulation_reasons(directory: Path, design: dict, revision: str) -> list[str]:
+def _simulation_reasons(
+    directory: Path, design: dict, revision: str, trusted: dict | None = None
+) -> list[str]:
     if not _nonempty_text(revision):
         return ["revision: missing"]
-    result = _read_json(directory / SIMULATION, reject_duplicates=True)
+    general = design.get("simulation_spec") is not None
+    if trusted is not None:
+        if _read_json(directory / SIMULATION, reject_duplicates=True) != trusted:
+            return ["simulation: archived report does not match the fresh qualification run"]
+        result = trusted
+    elif general:
+        # Orphan reports cannot qualify a general design; only this attempt's run can.
+        return ["simulation: fresh qualification report required"]
+    else:
+        result = _read_json(directory / SIMULATION, reject_duplicates=True)
     if result is None:
         return ["simulation: simulation.json missing or unreadable"]
+    if general:
+        from .sim.qualification import reasons as general_reasons
+
+        return general_reasons(result, design, revision)
     reasons = []
     if result.get("revision") != revision:
         reasons.append("simulation: revision does not match the current revision")

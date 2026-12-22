@@ -78,9 +78,12 @@ Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(
 
 Hex, `rgb()` and named colours belong only in `tokens.css`. Approved exceptions: the three.js light
 colours in `Viewer.tsx`, the colour arithmetic in `kicadColors.ts`, the two `theme-color` metas
-in `index.html`, and the Layout layer swatches. A swatch takes the colour read from the KiCad render,
-passed as an inline `--layer-color` property, with the light-mode swaps applied. Elsewhere use tokens,
-`color-mix()` of tokens, `transparent` or `currentColor`.
+in `index.html`, the Layout layer swatches, and the `PAGE_TOKENS` block in
+`tracecad/identity/oauth_pages.py`, which mirrors `tokens.css` for the server-rendered OAuth pages
+(their CSP blocks external stylesheets; `tests/test_oauth_pages.py` checks that the values match).
+A swatch takes the colour read from the KiCad render, passed as an inline `--layer-color` property,
+with the light-mode swaps applied. Elsewhere use tokens, `color-mix()` of tokens, `transparent` or
+`currentColor`.
 The legacy variables `--surface`, `--panel`, `--ink`, `--muted`, `--accent` and `--canvas` are gone.
 No fallback values inside `var()`.
 
@@ -238,6 +241,9 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 - Known gaps: the close and add buttons still sit inside `role="tablist"` (deferred, because the
   move changes behaviour tied to the sticky phone add button); the smoke test does not emulate a
   touch pointer.
+- OAuth pages follow the OS light or dark mode, because no script may read `trace-theme` there.
+- `.consent-actions` on the OAuth pages is a local class, not a primitive.
+- The OAuth error banner is a tint without the inline-start stripe. This applies to those pages only.
 
 ## Themes
 

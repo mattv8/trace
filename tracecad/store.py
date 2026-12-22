@@ -53,6 +53,14 @@ def _write_json(path, value):
     path.write_text(json.dumps(value, sort_keys=True), encoding="utf-8")
 
 
+def _sync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class Store:
     def __init__(self, root: Path):
         self.root = Path(root)
@@ -142,7 +150,7 @@ class Store:
         self._head(name)
         return self._project(name) / "pin-traces"
 
-    def _publish(self, name, expected, populate, *, validate_current=True):
+    def _publish(self, name, expected, populate, *, validate_current=True, attribution=None):
         with self._lock(name):
             try:
                 head = self._head(name)
@@ -169,13 +177,26 @@ class Store:
                     for filename in SOURCE_FILES
                 }
                 _write_json(temporary / "manifest.json", {"digests": digests, "findings": findings})
+                if attribution is not None:
+                    with (temporary / "attribution.json").open("w", encoding="utf-8") as receipt:
+                        json.dump(attribution, receipt, sort_keys=True)
+                        receipt.flush()
+                        os.fsync(receipt.fileno())
+                    _sync_directory(temporary)
                 temporary.rename(revisions / revision)
+                if attribution is not None:
+                    _sync_directory(revisions)
                 history = [revision] + (head["history"] if head else [])
                 fd, head_temp = tempfile.mkstemp(prefix=".head-", dir=self._project(name))
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8") as stream:
                         json.dump({"revision": revision, "history": history}, stream)
+                        if attribution is not None:
+                            stream.flush()
+                            os.fsync(stream.fileno())
                     os.replace(head_temp, self._project(name) / "head.json")
+                    if attribution is not None:
+                        _sync_directory(self._project(name))
                 finally:
                     if os.path.exists(head_temp):
                         os.unlink(head_temp)
@@ -184,7 +205,7 @@ class Store:
                     shutil.rmtree(temporary)
             return self.inspect(name)
 
-    def save(self, design: dict, expected: str | None) -> dict:
+    def save(self, design: dict, expected: str | None, *, attribution: dict | None = None) -> dict:
         if not isinstance(design, dict):
             raise ValueError("design must be an object")  # noqa: TRY004 - invalid project input
         name = _slug(design.get("name"))
@@ -217,9 +238,9 @@ class Store:
                         (destination / "design.json").write_text(json.dumps(reopened, indent=2) + "\n")
             return findings
 
-        return self._publish(name, expected, generate)
+        return self._publish(name, expected, generate, attribution=attribution)
 
-    def restore(self, name: str, revision: str, expected: str) -> dict:
+    def restore(self, name: str, revision: str, expected: str, *, attribution: dict | None = None) -> dict:
         _slug(name)
         _identifier(revision)
         _identifier(expected)
@@ -231,4 +252,4 @@ class Store:
                 shutil.copyfile(source / filename, destination / filename)
             return manifest["findings"]
 
-        return self._publish(name, expected, copy_revision, validate_current=False)
+        return self._publish(name, expected, copy_revision, validate_current=False, attribution=attribution)

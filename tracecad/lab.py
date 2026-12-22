@@ -1,4 +1,4 @@
-"""Revision-bound workbench. Only fixed models are reachable from HTTP and MCP."""
+"""Revision-bound workbench for declared testbenches and legacy circuits."""
 
 import json
 import re
@@ -60,6 +60,10 @@ def _circuit(design: dict) -> dict:
 def _profile(design: dict) -> tuple[str, dict, str]:
     from .cli import example
 
+    if design.get("simulation_spec") is not None:
+        from .sim.service import inspect_design
+
+        return "general", inspect_design(design)["defaults"], ""
     circuit = _circuit(design)
     if circuit == _circuit(example("garage-controller")):
         return "garage", GarageSettings().model_dump(), ""
@@ -134,6 +138,10 @@ def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
     from .lab_firmware import backends
 
     project = store.inspect(name, revision)
+    if project["design"].get("simulation_spec") is not None:
+        from .sim.service import inspect_design
+
+        return {**inspect_design(project["design"]), "revision": project["revision"]}
     profile, defaults, reason = _profile(project["design"])
     models = [_model(profile, c["ref"]) for c in project["design"]["components"]]
     if reason:
@@ -160,6 +168,10 @@ def _led(voltage: float) -> dict:
 
 
 def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None) -> dict:
+    if design.get("simulation_spec") is not None and stimulus is None:
+        from .sim.service import run
+
+        return run(design, settings)
     profile, defaults, reason = _profile(design)
     if stimulus is not None:
         refused = {"kind": "pin-trace", "sha256": None}

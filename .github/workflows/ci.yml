@@ -12,6 +12,16 @@ permissions:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: trace-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -26,9 +36,21 @@ jobs:
       - run: uv sync --frozen
       - run: uv run ruff check
       - run: uv run pytest
+        env:
+          TRACE_TEST_DATABASE_URL: postgresql://postgres:trace-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
 
   web:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: trace-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 12
     defaults:
       run:
         working-directory: apps/web
@@ -42,6 +64,17 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        with:
+          version: "0.9.18"
+      - name: Exercise hosted accounts in Chromium
+        working-directory: .
+        env:
+          TRACE_TEST_DATABASE_URL: postgresql://postgres:trace-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+        run: |
+          uv run --frozen --with playwright==1.66.0 playwright install --with-deps chromium
+          uv run --frozen --with playwright==1.66.0 python tests/browser_accounts.py
+          TRACE_TEST_SMTP=1 uv run --frozen --with playwright==1.66.0 --with aiosmtpd==1.4.6 python tests/browser_accounts.py
 
   mcu:
     runs-on: ubuntu-latest

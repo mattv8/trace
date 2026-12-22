@@ -133,9 +133,28 @@ def _channel_errors(components: list[dict], ref: str, name: str, gpio: str) -> l
     return errors
 
 
+ENGINEERING_REVIEW_ID = "engineering-review"
+
+
+def engineering_review_valid(design: dict) -> bool:
+    """A resolved decision with a non-empty source records the engineering review."""
+    return any(
+        entry.get("id") == ENGINEERING_REVIEW_ID
+        and entry.get("category") == "decision"
+        and entry.get("status") == "resolved"
+        and str(entry.get("source") or "").strip()
+        for entry in design.get("evidence", [])
+    )
+
+
 def validate(design: dict) -> list[dict]:
     """Check the specified example's connectivity without asserting load safety."""
     if design.get("name") != "garage-controller":
+        if design.get("simulation_spec") is not None:
+            # The general spec is qualified by its gate, which separately requires operator policy.
+            if engineering_review_valid(design):
+                return []
+            return [{"severity": "warning", "code": "no_validation_profile", "message": "No engineering validation profile is available for this design."}]
         from .engine import SimulationTarget
         from .lab import _profile
         from .lab_spice import validate_network
@@ -144,14 +163,7 @@ def validate(design: dict) -> list[dict]:
             target = SimulationTarget.model_validate(design.get("simulation")).model_dump()
             profile, _, _ = _profile(design)
             validate_network(design, {**target, "mode": "tran"})
-            reviewed = any(
-                entry.get("id") == "engineering-review"
-                and entry.get("category") == "decision"
-                and entry.get("status") == "resolved"
-                and str(entry.get("source") or "").strip()
-                for entry in design.get("evidence", [])
-            )
-            if profile == "passive" and reviewed:
+            if profile == "passive" and engineering_review_valid(design):
                 return []
         except (ValueError, TypeError, KeyError):
             pass

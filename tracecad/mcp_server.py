@@ -5,10 +5,16 @@ import json
 import os
 from urllib.parse import quote
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import engineering, remote
+from .identity.accounting import run_simulation
+from .identity.scoped_store import ScopedStore
+from .identity.tool_policy import HOSTED_TOOLS, guard
+from .onboarding import mcp_workspace_status, sanitize_base_url
+from .sim import tools as simulation
 from .store import Store
 
 LAYOUT_GUIDANCE = (
@@ -20,8 +26,19 @@ LAYOUT_GUIDANCE = (
     "Do not retry identical deterministic routes, suppress checks, weaken clearances, change "
     "pin mappings or invent approvals. If progress stalls, report the exact blockers and "
     "needed decisions. Never edit for a read-only request. Manufacturing requires separate "
-    "passing simulation and package gates."
+    "passing simulation and package gates. For new circuits inspect simulation_capabilities "
+    "and simulation_inspect, verify model pin maps, then testbench_apply, simulation_compile "
+    "and simulation_submit for each bench and corner. Compare results across revisions. "
+    "Do not treat a completed run, unknown checks or unverified models as qualification."
 )
+
+ONBOARDING_GUIDANCE = (
+    "For a read-only connection check, call workspace_status, project_list and design_schema without creating or modifying projects. "
+    "Call design_schema before project_create or full component replacement. "
+    "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
+    "poll job_status through completion, and call preview_open for the browser URL."
+)
+SERVER_INSTRUCTIONS = f"{ONBOARDING_GUIDANCE}\n\n{LAYOUT_GUIDANCE}"
 
 
 def _job_feedback(job: dict) -> dict:
@@ -44,9 +61,17 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
     from .jobs import Jobs
 
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False) if hosted else None
-    server = FastMCP("Trace", instructions=LAYOUT_GUIDANCE, stateless_http=hosted,
+    server = FastMCP("Trace", instructions=SERVER_INSTRUCTIONS, stateless_http=hosted,
                      json_response=hosted, transport_security=security)
     jobs = Jobs(store)
+    enforced = isinstance(store, ScopedStore)
+
+    def expose(function):
+        """Register a hosted tool; hosted mode exposes only tools named in HOSTED_TOOLS."""
+        if hosted and function.__name__ not in HOSTED_TOOLS:
+            return function
+        server.tool()(guard(function.__name__, function) if enforced else function)
+        return function
 
     def design_at(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)["design"]
@@ -55,11 +80,16 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         selected = store.inspect(name, revision)["revision"]
         return jobs.submit(name, selected, kind)
 
-    @server.tool()
+    @expose
     def project_list() -> list[dict]:
         return store.list()
 
-    @server.tool()
+    @expose
+    async def workspace_status() -> dict[str, object]:
+        """Return read-only transport, project count, preview base URL and server tool availability."""
+        return await anyio.to_thread.run_sync(lambda: mcp_workspace_status(store, hosted=hosted))
+
+    @expose
     def design_schema() -> dict:
         """Get the JSON schema for project_create and full component replacements."""
         from .engine import Design
@@ -77,12 +107,12 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
             """Send the current design including notes; expected is the remote head or null for create."""
             return remote.push(store, name, expected)
 
-    @server.tool()
+    @expose
     def project_create(design: dict) -> dict:
         """Create from structured GPIO, footprint and placement data; call design_schema first."""
         return store.save(design, None)
 
-    @server.tool()
+    @expose
     def project_evidence(name: str, expected: str, entry: dict) -> dict:
         """Record or update one engineering task or decision by stable ID. See design_schema."""
         from .engine import Evidence
@@ -94,25 +124,25 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         design["evidence"] = list(entries.values())
         return store.save(design, expected)
 
-    @server.tool()
+    @expose
     def project_inspect(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)
 
-    @server.tool()
+    @expose
     def project_snapshot(name: str) -> str:
         return store.inspect(name)["revision"]
 
-    @server.tool()
+    @expose
     def project_diff(name: str, before: str, after: str) -> str:
         left = (json.dumps(design_at(name, before), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)
         right = (json.dumps(design_at(name, after), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)
         return "".join(difflib.unified_diff(left, right, fromfile=before, tofile=after))
 
-    @server.tool()
+    @expose
     def project_restore(name: str, revision: str, expected: str) -> dict:
         return store.restore(name, revision, expected)
 
-    @server.tool()
+    @expose
     def project_record(name: str, expected: str, note: str) -> dict:
         if not note.strip():
             raise ValueError("note must not be empty")
@@ -120,11 +150,11 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         design.setdefault("notes", []).append(note)
         return store.save(design, expected)
 
-    @server.tool()
+    @expose
     def schematic_read(name: str, revision: str | None = None) -> dict:
         return design_at(name, revision)
 
-    @server.tool()
+    @expose
     def schematic_apply(name: str, expected: str, upsert: list[dict], remove: list[str]) -> dict:
         design = design_at(name, expected)
         refs = [component.get("ref") for component in upsert]
@@ -143,7 +173,7 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         ] + list(replacements.values())
         return store.save(design, expected)
 
-    @server.tool()
+    @expose
     def schematic_trace_net(name: str, net: str, revision: str | None = None) -> list[dict]:
         return [
             {"ref": component["ref"], "pin": pin}
@@ -151,20 +181,20 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
             for pin, connected in component.get("pins", {}).items() if connected and connected == net
         ]
 
-    @server.tool()
+    @expose
     def schematic_validate(name: str, revision: str | None = None) -> dict:
         return submit(name, revision, "checks")
 
-    @server.tool()
+    @expose
     def pcb_validate(name: str, revision: str | None = None) -> dict:
         """Queue native checks. Follow job_status to completion; fix authorized defects and recheck."""
         return submit(name, revision, "checks")
 
-    @server.tool()
+    @expose
     def pcb_read(name: str, revision: str | None = None) -> dict:
         return design_at(name, revision)
 
-    @server.tool()
+    @expose
     def pcb_place(name: str, expected: str, ref: str, x: float, y: float, rotation: float) -> dict:
         design = design_at(name, expected)
         component = next((item for item in design.get("components", []) if item["ref"] == ref), None)
@@ -173,7 +203,7 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         component.update(x=x, y=y, rotation=rotation)
         return store.save(design, expected)
 
-    @server.tool()
+    @expose
     def pcb_route(name: str, expected: str) -> dict:
         """Attempt routing. Inspect findings, then pcb_validate and job_status. Change placement or
         routing inputs before retrying blocked nets; identical inputs yield the same route."""
@@ -181,7 +211,7 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         design["autoroute"] = True
         return store.save(design, expected)
 
-    @server.tool()
+    @expose
     def pcb_arrange(name: str, expected: str, locked: list[str]) -> dict:
         """Generate a new placement revision, preserving fixed references. Check unplaced parts."""
         from .placement import propose
@@ -190,66 +220,140 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         saved = store.save(proposal.pop("design"), expected)
         return {**proposal, "revision": saved["revision"], "findings": saved["findings"]}
 
-    @server.tool()
+    @expose
     def component_search(query: str) -> list[dict]:
         return engineering.search(query)
 
-    @server.tool()
+    @expose
     def component_inspect(mpn: str) -> dict:
         component = next((item for item in engineering.search(mpn) if item["mpn"].casefold() == mpn.casefold()), None)
         if component is None:
             raise ValueError("component not found in local catalog")
         return component
 
-    @server.tool()
+    @expose
     def component_verify(mpn: str) -> dict:
         component = component_inspect(mpn)
         return {"component": component, "verified": False, "message": "Local catalog listing is not verification; consult primary documentation."}
 
-    @server.tool()
+    @expose
     def lab_inspect(name: str, revision: str | None = None) -> dict[str, object]:
         """Return model coverage, simulator availability, revision and default settings."""
         from .lab import inspect_lab
 
-        return inspect_lab(store, name, revision)
+        project = store.inspect(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return inspect_lab(store, name, project["revision"])
 
-    @server.tool()
+    def lab_run_unmetered(name: str, revision: str, settings: dict) -> dict[str, object]:
+        from .lab import Run, run_lab
+
+        project = store.inspect(name, revision)
+        simulation.check_private(project["design"], hosted)
+        return run_lab(store, name, Run(revision=project["revision"], settings=settings))
+
+    @expose
     def lab_run(name: str, revision: str, settings: dict) -> dict[str, object]:
         """Run lab_inspect defaults or override scenario (startup/door/light/lock/reset/brownout/crash/usb/both/sweep/decay/handover),
         voltage, usb_voltage, temperature_c, tolerance_pct, load_ma or fault (none/open_fuse/open_led).
         RC settings: mode op/dc/tran, voltage, supply, output and duration_s. LED: voltage only.
         """
-        from .lab import Run, run_lab
+        return run_simulation(name, "lab", lambda: lab_run_unmetered(name, revision, settings))
 
-        return run_lab(store, name, Run(revision=revision, settings=settings))
-
-    @server.tool()
+    @expose
     def simulation_run(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
-        """Omit settings for PhotoMOS drive. For R/C networks specify supply, output, voltage and mode op/dc/tran."""
+        """Run a declared bench, or its defaults. Legacy designs retain PhotoMOS and R/C analysis."""
         from .simulation import analyze
 
-        design = design_at(name, revision)
-        return engineering.simulate(design) if settings is None else analyze(design, settings)
+        def run():
+            if isinstance(settings, dict) and "bench" in settings:
+                return simulation.submit(store, name, revision, settings, hosted=hosted)
+            project = store.inspect(name, revision)
+            design = project["design"]
+            if design.get("simulation_spec") is not None:
+                return lab_run_unmetered(name, project["revision"], settings or {})
+            return engineering.simulate(design) if settings is None else analyze(design, settings)
 
-    @server.tool()
+        return run_simulation(name, "simulation", run)
+
+    @expose
+    def simulation_capabilities() -> dict:
+        """List general simulation analyses, limits and backends. Returns summaries only."""
+        return simulation.capabilities()
+
+    @expose
+    def simulation_inspect(name: str, revision: str | None = None) -> dict:
+        """Show benches, corners and model coverage for a revision's simulation_spec."""
+        return simulation.inspect_design(store, name, revision, hosted=hosted)
+
+    @expose
+    def model_search(query: str) -> list[dict]:
+        """Search built-in models and, when configured, local private models. Hosted omits private models."""
+        return simulation.model_search(query, hosted=hosted)
+
+    @expose
+    def model_inspect(model: str) -> dict:
+        """Inspect one model manifest by ID. Returns no SPICE text; hosted refuses private models."""
+        return simulation.model_inspect(model, hosted=hosted)
+
+    @expose
+    def model_bind(name: str, expected: str, ref: str, binding: dict) -> dict:
+        """Bind a component reference to a model with pin_map and parameters. Pins the resolved digest."""
+        return simulation.model_bind(store, name, expected, ref, binding, hosted=hosted)
+
+    @expose
+    def testbench_apply(name: str, expected: str, spec: dict) -> dict:
+        """Replace the revision's simulation_spec. Follow with simulation_inspect."""
+        return simulation.testbench_apply(store, name, expected, spec, hosted=hosted)
+
+    @expose
+    def simulation_compile(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
+        """Compile one bench and corner from settings {bench, corner?}. Returns a summary, never the deck."""
+        return run_simulation(name, "compile", lambda: simulation.compile_design(
+            store, name, revision, settings, hosted=hosted))
+
+    @expose
+    def simulation_submit(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
+        """Run settings {bench, corner?} synchronously and store a bounded result. Returns its id and summary."""
+        return run_simulation(name, "simulation", lambda: simulation.submit(
+            store, name, revision, settings, hosted=hosted))
+
+    @expose
+    def simulation_result(name: str, id: str, revision: str | None = None) -> dict:
+        """Read a stored simulation result summary by its digest id."""
+        return simulation.read_result(store, name, id, revision, hosted=hosted)
+
+    @expose
+    def simulation_compare(name: str, before: str, after: str, before_revision: str | None = None,
+                           after_revision: str | None = None) -> dict:
+        """Compare two stored simulation results by id: check status changes and waveform identity."""
+        return simulation.compare(store, name, before, after, before_revision, after_revision, hosted=hosted)
+
+    @expose
+    def simulation_qualify(name: str, revision: str | None = None) -> dict:
+        """Queue the existing manufacturing job, whose simulation gate decides. Follow job_status."""
+        return simulation.qualify(store, name, revision, hosted=hosted)
+
+    @expose
     def preview_generate(name: str, revision: str | None = None) -> dict:
         """Queue a preview. Check job_status for unresolved layout defects even if images render."""
         return submit(name, revision, "preview")
 
-    @server.tool()
+    @expose
     def manufacturing_export(name: str, revision: str | None = None) -> dict:
         """Run KiCad, simulation and PCBWay checks. Read job_status.gate before using any package."""
         return submit(name, revision, "manufacturing")
 
-    @server.tool()
+    @expose
     def job_status(name: str, id: str) -> dict:
         """Inspect revision-specific findings and next steps. Review archives are not submission packages."""
         return _job_feedback(jobs.get(name, id))
 
-    @server.tool()
+    @expose
     def preview_open(name: str) -> str:
         store.inspect(name)
-        base = os.environ.get("TRACE_PUBLIC_URL") if hosted else os.environ.get("TRACE_URL")
-        return (base or "http://127.0.0.1:8300/").rstrip("/") + "/#/projects/" + quote(name, safe="")
+        raw_base = os.environ.get("TRACE_PUBLIC_URL") if hosted else os.environ.get("TRACE_URL")
+        base = sanitize_base_url(raw_base) or "http://127.0.0.1:8300"
+        return base + "/#/projects/" + quote(name, safe="")
 
     return server

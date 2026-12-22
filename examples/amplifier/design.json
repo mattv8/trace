@@ -1,0 +1,57 @@
+{
+  "name": "amplifier",
+  "width": 35,
+  "height": 25,
+  "layers": 2,
+  "notes": [
+    "Exploratory non-inverting amplifier simulation only, not a physical design or fabrication approval.",
+    "U1 uses a common five-pin SOT-23 op-amp pin arrangement: 1 output, 2 negative supply, 3 non-inverting input, 4 inverting input, 5 positive supply. Select a real part and verify its datasheet, package, input range, output swing, stability and decoupling before use.",
+    "The idealized model has no bandwidth limit, offset, noise, input common-mode restrictions or real output swing. Independent engineering review is required."
+  ],
+  "components": [
+    {"ref": "J1", "value": "Supply", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 5, "pins": {"1": "VCC", "2": "GND"}},
+    {"ref": "J2", "value": "Signal", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical", "x": 4, "y": 16, "pins": {"1": "IN", "2": "OUT", "3": "GND"}},
+    {"ref": "U1", "value": "Ideal opamp", "footprint": "Package_TO_SOT_SMD:SOT-23-5", "x": 20, "y": 8, "pins": {"1": "OUT", "2": "GND", "3": "IN", "4": "FB", "5": "VCC"}},
+    {"ref": "R1", "value": "1k", "footprint": "Resistor_SMD:R_0805_2012Metric", "x": 15, "y": 17, "pins": {"1": "FB", "2": "GND"}},
+    {"ref": "R2", "value": "2k", "footprint": "Resistor_SMD:R_0805_2012Metric", "x": 25, "y": 17, "pins": {"1": "OUT", "2": "FB"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"input": "1", "output": "2", "ground": "3"}},
+      "U1": {"model": "opamp", "pin_map": {"out": "1", "vn": "2", "plus": "3", "minus": "4", "vp": "5"}, "parameters": {"gain": 100000}},
+      "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "nominal-output": "Source: illustrative design target based on the resistor ratio, not a device specification. With a 5 V supply and 1 V input, output should be near 3 V.",
+      "small-signal": "Source: illustrative design target based on the resistor ratio, not a bandwidth specification. Ideal small-signal gain should be near 3 over the simulated range."
+    },
+    "testbenches": [
+      {
+        "id": "operating-point",
+        "analysis": "op",
+        "sources": [
+          {"id": "supply", "net": "VCC", "kind": "dc", "value": 5},
+          {"id": "signal", "net": "IN", "kind": "dc", "value": 1}
+        ],
+        "probes": [{"id": "output", "kind": "voltage", "net": "OUT"}],
+        "corners": [{"id": "nominal"}, {"id": "saturation", "sources": {"signal": 2}}],
+        "assertions": [{"id": "output-near-three", "requirement": "nominal-output", "probe": "output", "metric": "last", "minimum": 2.95, "maximum": 3.05}]
+      },
+      {
+        "id": "frequency-response",
+        "analysis": "ac",
+        "sources": [
+          {"id": "supply", "net": "VCC", "kind": "dc", "value": 5},
+          {"id": "signal", "net": "IN", "kind": "dc", "value": 1, "ac": 1}
+        ],
+        "sweep": {"start": 10, "stop": 10000, "points": 21},
+        "probes": [{"id": "output", "kind": "voltage", "net": "OUT"}],
+        "assertions": [{"id": "ideal-gain", "requirement": "small-signal", "probe": "output", "metric": "last", "minimum": 2.95, "maximum": 3.05}]
+      }
+    ]
+  }
+}

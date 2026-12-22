@@ -1,0 +1,5 @@
+{% from "components/styles.html" import font_stack %}
+{% macro link_fallback(url, lead) %}
+<p style="margin:0 0 8px; color:#616161; font-family:{{ font_stack }}; font-size:14px; line-height:20px;">{{ lead }}</p>
+<p data-email="link-fallback" style="margin:0 0 16px; font-size:13px; line-height:20px; word-break:break-all; overflow-wrap:anywhere;"><a href="{{ url }}" style="color:#005fb8; text-decoration:underline; font-family:Consolas, Menlo, 'Courier New', monospace;">{{ url }}</a></p>
+{% endmacro %}

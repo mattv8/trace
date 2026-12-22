@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
 import type { LabReport } from './lab'
-import { format, groupTraces, initialTraceNames, nearestIndex, tracePoints } from './labScope'
+import { format, formatSi, groupTraces, initialTraceNames, nearestIndex, SI_UNITS, tracePoints } from './labScope'
 import './LabScope.css'
 
 const TRACE_COLORS = ['var(--scope-1)', 'var(--scope-2)', 'var(--scope-3)', 'var(--scope-4)']
@@ -8,11 +8,15 @@ const LEFT = 64
 const RIGHT = 40
 const LANE_HEIGHT = 160
 
-export function LabScope({ report }: { report: LabReport }) {
+export function LabScope({ report, general = false }: { report: LabReport; general?: boolean }) {
   const { x, traces, axis, events } = report
+  const si = general && axis !== 'ms'
+  const eventsOnAxis = axis === 'ms' || (general && axis === 's')
+  const eventX = (timeMs: number) => axis === 's' ? timeMs / 1000 : timeMs
+  const display = (value: number, unit: string) => si && SI_UNITS.includes(unit) ? formatSi(value, unit) : `${format(value)} ${unit}`
   const { groups, omitted } = useMemo(() => groupTraces(x, traces), [x, traces])
   const validTraces = useMemo(() => groups.flatMap(group => group.traces), [groups])
-  const [visible, setVisible] = useState(() => initialTraceNames(validTraces, report.settings.scenario))
+  const [visible, setVisible] = useState(() => initialTraceNames(validTraces, report.settings.scenario, general))
   const [cursor, setCursor] = useState(0)
   const [pinned, setPinned] = useState(false)
   const scope = useRef<HTMLElement>(null)
@@ -25,10 +29,10 @@ export function LabScope({ report }: { report: LabReport }) {
   }, [])
 
   useEffect(() => {
-    setVisible(initialTraceNames(validTraces, report.settings.scenario))
+    setVisible(initialTraceNames(validTraces, report.settings.scenario, general))
     setCursor(0)
     setPinned(false)
-  }, [report, validTraces])
+  }, [report, validTraces, general])
 
   const validAxis = x.length > 0 && x.every(Number.isFinite)
   const safeCursor = Math.min(cursor, Math.max(0, x.length - 1))
@@ -74,7 +78,10 @@ export function LabScope({ report }: { report: LabReport }) {
       <h2 className="section-title">Scope</h2>
       <div className="toolbar muted"><span>{visible.length} of {validTraces.length} traces</span><span>{pinned ? 'Cursor pinned' : 'Click to pin the cursor'}</span>{pinned && <span>click to release</span>}<span>← → to step</span></div>
       {omitted.map((item, index) => <p className="muted" key={`${item.name}-${index}`}>Omitted {item.name}: {item.reason}.</p>)}
-      {!validAxis ? <p className="empty-state" data-inline>{x.length ? 'Invalid waveform axis.' : 'No waveform for this run.'}</p> : <>
+      {!validAxis ? <p className="empty-state" data-inline>{x.length ? 'Invalid waveform axis.' : 'No waveform for this run.'}</p> : general && x.length === 1 ? <table id="lab-op-values" className="data-table">
+        <thead><tr><th>Trace</th><th>Value</th></tr></thead>
+        <tbody>{validTraces.map(trace => <tr key={trace.name} data-lab-trace={trace.name}><td>{trace.name}</td><td className="num">{display(trace.values[0], trace.unit)}</td></tr>)}</tbody>
+      </table> : <>
         <div id="lab-legend" className="toolbar" aria-label="Trace visibility">
           {validTraces.map(trace => {
             const style = traceStyle(trace.name)
@@ -89,7 +96,7 @@ export function LabScope({ report }: { report: LabReport }) {
         {visibleGroups.length === 0 ? <p className="empty-state" data-inline>All traces hidden.</p> : <>
           <svg id="lab-waveforms" className="lab-scope-chart" viewBox={`0 0 ${width} ${chartHeight}`}
             role="group" tabIndex={0}
-            aria-label={`Scope, ${visible.length} traces, cursor at ${format(x[safeCursor])} ${axis}`}
+            aria-label={`Scope, ${visible.length} traces, cursor at ${display(x[safeCursor], axis)}`}
             onKeyDown={onKeyDown} onPointerMove={event => { if (!pinned || event.pointerType === 'touch') movePointer(event) }}
             onClick={event => { movePointer(event); setPinned(!pinned) }}>
             {visibleGroups.map((group, lane) => {
@@ -113,17 +120,17 @@ export function LabScope({ report }: { report: LabReport }) {
             })}
             <line x1={xPosition(x[safeCursor])} x2={xPosition(x[safeCursor])} y1="12" y2={visibleGroups.length * LANE_HEIGHT - 18} className="lab-scope-cursor" data-pinned={pinned} />
             {ticks.map((value, index) => <text key={index} x={xPosition(value)} y={chartHeight - 8}
-              textAnchor="middle">{format(value)}{index === ticks.length - 1 ? ` ${axis}` : ''}</text>)}
-            {axis === 'ms' && events.filter(event => Number.isFinite(event.time_ms) && event.time_ms >= xMin && event.time_ms <= xMax).map((event, index) =>
-              <line key={index} x1={xPosition(event.time_ms)} x2={xPosition(event.time_ms)}
+              textAnchor="middle">{si ? formatSi(value, axis) : `${format(value)}${index === ticks.length - 1 ? ` ${axis}` : ''}`}</text>)}
+            {eventsOnAxis && events.filter(event => Number.isFinite(event.time_ms) && eventX(event.time_ms) >= xMin && eventX(event.time_ms) <= xMax).map((event, index) =>
+              <line key={index} x1={xPosition(eventX(event.time_ms))} x2={xPosition(eventX(event.time_ms))}
                 y1={chartHeight - 32} y2={chartHeight - 23} className="lab-scope-event"><title>{event.message}</title></line>)}
           </svg>
           <div id="lab-readout">
             <h3>Cursor readout</h3>
             <dl id="lab-cursor-values" className="kv">
-              <dt>Position</dt><dd className="num">{format(x[safeCursor])} {axis}</dd>
+              <dt>Position</dt><dd className="num">{display(x[safeCursor], axis)}</dd>
               {validTraces.filter(trace => visible.includes(trace.name)).map(trace =>
-                <Fragment key={trace.name}><dt>{trace.name}</dt><dd className="num">{format(trace.values[safeCursor])} {trace.unit}</dd></Fragment>)}
+                <Fragment key={trace.name}><dt>{trace.name}</dt><dd className="num">{display(trace.values[safeCursor], trace.unit)}</dd></Fragment>)}
             </dl>
           </div>
         </>}
@@ -133,9 +140,9 @@ export function LabScope({ report }: { report: LabReport }) {
       <h2 className="section-title">Events</h2>
       {events.length === 0 ? <p className="empty-state" data-inline>No events.</p> : <ul id="lab-event-list">
         {events.map((event, index) => <li key={index} data-event-time={event.time_ms}>
-          <button className="list-row" type="button" disabled={!validAxis || axis !== 'ms' || !Number.isFinite(event.time_ms)}
+          <button className="list-row" type="button" disabled={!validAxis || !eventsOnAxis || !Number.isFinite(event.time_ms)}
             onClick={() => {
-              setCursor(nearestIndex(x, event.time_ms))
+              setCursor(nearestIndex(x, eventX(event.time_ms)))
               setPinned(true)
               scope.current?.querySelector('svg[role="group"]')?.scrollIntoView({ block: 'center' })
             }}>

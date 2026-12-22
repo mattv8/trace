@@ -332,6 +332,62 @@ def exercise_mobile_add_view_pointer(page: Page) -> None:
         fresh.close()
 
 
+def exercise_onboarding(page: Page, label: str) -> None:
+    page.goto(URL, wait_until="domcontentloaded")
+    expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("led-circuit")
+    page.get_by_role("button", name="Open menu").click()
+    page.locator("#app-menu").get_by_role("button", name="Connect AI harness…").click()
+    panel = page.locator("#onboarding-panel")
+    expect(panel).to_be_visible()
+    expect(page.locator("#onboarding-title")).to_be_focused()
+    for selector in ("#tool-rail", "#drawers", "#inspector"):
+        expect(page.locator(selector)).to_have_count(0)
+    expect(page.locator("#onboarding-close")).to_be_visible()
+    expect(page.locator('[data-transport="stdio"]')).to_have_attribute("aria-pressed", "true")
+    page.locator('[data-transport="http"]').click()
+    warning = page.locator("#onboarding-local-http-warning")
+    expect(warning).to_be_visible()
+    expect(warning).to_contain_text("TRACE_TOKEN_FILE")
+    for client in ("opencode", "claude-code", "codex", "cursor", "claude-desktop", "continue", "cline"):
+        button = page.locator(f'#onboarding-clients [data-client="{client}"]')
+        button.click()
+        expect(button).to_have_attribute("aria-pressed", "true")
+        expect(page.locator("#onboarding-config-snippet")).to_contain_text(
+            re.compile(r"TRACE_MCP_TOKEN|--header-file|<YOUR_TRACE_TOKEN>")
+        )
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.locator("#onboarding-troubleshooting > summary").click()
+    expect(page.locator('[data-issue="store-mismatch"]')).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-onboarding.png"))
+    page.keyboard.press("Escape")
+    expect(panel).to_have_count(0)
+    expect(page.locator("#menu-trigger")).to_be_focused()
+
+
+def exercise_empty_onboarding(page: Page) -> None:
+    projects_url = "http://127.0.0.1:18300/api/projects"
+    seeded_projects = [item for item in page.request.get(projects_url).json() if item["name"] == "led-circuit"]
+    state = {"empty": True}
+    fresh = page.context.new_page()
+    try:
+        fresh.route(projects_url, lambda route: route.fulfill(json=[] if state["empty"] else seeded_projects))
+        fresh.goto("http://127.0.0.1:18300/", wait_until="domcontentloaded")
+        expect(fresh.locator("#onboarding-panel")).to_be_visible()
+        expect(fresh.locator("#onboarding-listening")).to_be_visible()
+        expect(fresh.locator("#onboarding-close")).to_have_count(0)
+        expect(fresh.locator("#tool-rail")).to_have_count(0)
+        state["empty"] = False
+        fresh.locator("#onboarding-refresh-projects").click()
+        expect(fresh.locator("#onboarding-panel")).to_have_count(0)
+        expect(fresh.get_by_role("combobox", name="Project", exact=True)).to_have_value(seeded_projects[0]["name"])
+        expect_render(fresh, "Schematic")
+    finally:
+        fresh.close()
+
+
 def main() -> None:
     SCREENSHOTS.mkdir(parents=True, exist_ok=True)
     tested = []
@@ -352,6 +408,9 @@ def main() -> None:
                             writes: list[str] = []
                             context.route("**/*", partial(block_writes, writes=writes))
                             page = context.new_page()
+                            exercise_onboarding(page, label)
+                            if viewport_name == "desktop":
+                                exercise_empty_onboarding(page)
                             exercise_workspace(page, label)
                             if viewport_name == "desktop":
                                 exercise_saved_layers(page)

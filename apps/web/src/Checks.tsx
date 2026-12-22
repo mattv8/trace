@@ -14,12 +14,13 @@ interface ChecksProps {
   submission?: string
   busy: boolean
   running: boolean
+  readOnly?: boolean
   onRun: () => void
   onPackage: () => void
   onSelect: (ref: string) => void
 }
 
-export function Checks({ groups, notes, submission, busy, running, onRun, onPackage, onSelect }: ChecksProps) {
+export function Checks({ groups, notes, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
   const scroll = useRef<HTMLDivElement>(null)
@@ -38,8 +39,9 @@ export function Checks({ groups, notes, submission, busy, running, onRun, onPack
         <h2 id="checks-title" className="page-title">Checks</h2>
         {submission && <p id="checks-package-status" className="page-subtitle">{submission} <button className="btn" data-variant="link" onClick={onPackage}>View package</button></p>}
       </div>
-      <button className="btn" data-variant="secondary" disabled={busy || running} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
+      <button className="btn" data-variant="secondary" disabled={busy || running || readOnly} aria-describedby={readOnly ? 'checks-read-only' : undefined} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
     </header>
+    {readOnly && <p id="checks-read-only" className="muted">Viewers cannot run checks.</p>}
     {groups.length > 0 && <div id="checks-toolbar" className="toolbar">
       <div id="checks-filters" className="segmented scroll-quiet" role="group" aria-label="Filter by severity">
         {filters.map(([value, label]) => (value === 'all' || severity === value || groups.some(({ finding }) => finding.severity === value)) &&

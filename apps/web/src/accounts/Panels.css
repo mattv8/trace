@@ -1,0 +1,78 @@
+.account-page {
+  display: grid;
+  align-content: start;
+  gap: var(--space-4);
+}
+
+.account-section {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--color-border);
+}
+
+.account-section-title {
+  font-size: var(--text-base);
+  font-weight: 700;
+  color: var(--color-text-strong);
+}
+
+.account-muted {
+  color: var(--color-text-secondary);
+}
+
+.account-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-2);
+}
+
+.account-destructive {
+  color: var(--color-error);
+}
+
+.confirm-action {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.account-actions {
+  white-space: nowrap;
+}
+
+.account-actions > * + * {
+  margin-inline-start: var(--space-2);
+}
+
+.account-secret {
+  align-items: flex-start;
+}
+
+.account-secret-body {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.account-secret-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.secret-value {
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+}
+
+@media (max-width: 719px) {
+  .account-form > * {
+    flex: 1 1 100%;
+  }
+}

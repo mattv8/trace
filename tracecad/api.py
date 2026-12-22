@@ -10,12 +10,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
+import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
 from . import lab, lab_evidence
+from .onboarding import api_onboarding_payload
 
 if TYPE_CHECKING:
     from tracecad.store import Store
@@ -34,10 +36,19 @@ MEDIA_TYPES = {
 }
 
 
-def create_app(store: "Store", token: str | None) -> FastAPI:
+def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
     from tracecad.hosted_mcp import create_hosted_mcp
+    from tracecad.identity import routes
     from tracecad.jobs import Jobs
 
+    raw_store = store
+    if identity_db is not None:
+        from tracecad.identity import accounting, auth, db, oauth
+        from tracecad.identity import projects as project_identity
+        from tracecad.identity.context import bind
+        from tracecad.identity.scoped_store import ScopedStore
+
+        store = ScopedStore(raw_store)
     jobs = Jobs(store)
     mcp, mcp_app = create_hosted_mcp(store)
 
@@ -81,7 +92,37 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
 
         is_api = request.url.path == "/api" or request.url.path.startswith("/api/")
         public_health = request.url.path == "/api/health/ready" and request.method in {"GET", "HEAD"}
-        protected = (is_api and not public_health) or is_mcp
+        local_mode = identity_db is None and request.url.path == "/api/auth/me" and request.method == "GET"
+        protected = (is_api and not public_health and not local_mode) or is_mcp
+        if identity_db is not None and protected:
+            authorization = request.headers.get("authorization", "")
+            has_cookies = "trace_session" in request.cookies
+            if (authorization and has_cookies) or (is_mcp and has_cookies):
+                return JSONResponse({"detail": "Mixed credentials denied"}, status_code=403)
+            if (is_api and request.method not in {"GET", "HEAD", "OPTIONS"} and not authorization
+                    and request.headers.get("x-trace-request") != "1"):
+                return JSONResponse({"detail": "Request verification required"}, status_code=403)
+            anonymous = (
+                (request.url.path == "/api/auth/me" and request.method == "GET")
+                or (request.url.path in {"/api/auth/login", "/api/auth/accept", "/api/auth/reset", "/api/auth/reset-status",
+                                         "/api/auth/forgot-password"}
+                    and request.method == "POST")
+            )
+            if authorization and (request.url.path.startswith("/api/auth/") or request.url.path.startswith("/api/admin/")):
+                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
+            try:
+                principal = await run_in_threadpool(auth.authenticate, identity_db, request)
+                if principal is None and is_mcp:
+                    principal = await run_in_threadpool(oauth.authenticate, identity_db, request)
+                if principal is None and not anonymous:
+                    headers = {"WWW-Authenticate": oauth.challenge(request) if is_mcp else "Bearer"}
+                    return JSONResponse({"detail": "Unauthorized"}, status_code=401, headers=headers)
+                with bind(principal):
+                    response = await call_next(request)
+                    response.headers["Cache-Control"] = "no-store"
+                    return response
+            except psycopg.Error:
+                return JSONResponse({"detail": "Identity service unavailable"}, status_code=503)
         if protected and (token is not None or is_mcp):
             authorization = request.headers.get("authorization", "")
             supplied = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
@@ -99,6 +140,14 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
     async def invalid_request(request: Request, exc: ValueError):
         return JSONResponse({"detail": "Invalid request"}, status_code=400)
 
+    @app.exception_handler(PermissionError)
+    async def forbidden(request: Request, exc: PermissionError):
+        return JSONResponse({"detail": "Forbidden"}, status_code=403)
+
+    @app.exception_handler(psycopg.Error)
+    async def identity_unavailable(request: Request, exc: psycopg.Error):
+        return JSONResponse({"detail": "Identity service unavailable"}, status_code=503)
+
     @app.exception_handler(RuntimeError)
     async def conflict(request: Request, exc: RuntimeError):
         return JSONResponse({"detail": "Request could not be completed"}, status_code=409)
@@ -106,12 +155,14 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
     @app.get("/api/health/ready")
     def health():
         try:
-            store.list()
-            if hasattr(store, "root"):
-                with tempfile.TemporaryFile(dir=store.root) as probe:
+            raw_store.list()
+            if hasattr(raw_store, "root"):
+                with tempfile.TemporaryFile(dir=raw_store.root) as probe:
                     probe.write(b"ready")
                     probe.flush()
-        except (OSError, ValueError):
+            if identity_db is not None:
+                db.check(identity_db)
+        except (OSError, ValueError, psycopg.Error):
             return JSONResponse({"status": "not ready"}, status_code=503, headers={"Cache-Control": "no-store"})
         return JSONResponse(
             {"status": "ready", "release": os.getenv("TRACE_RELEASE", "")},
@@ -122,9 +173,14 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
     def projects():
         return store.list()
 
+    @app.get("/api/onboarding")
+    def onboarding():
+        hosted_token = token or ("accounts" if identity_db is not None else None)
+        return JSONResponse(api_onboarding_payload(store, hosted_token), headers={"Cache-Control": "no-store"})
+
     @app.post("/api/snapshots")
     async def snapshot(request: Request):
-        if not token:
+        if not token and identity_db is None:
             raise HTTPException(status_code=404, detail="Not found")
         body = bytearray()
         async for chunk in request.stream():
@@ -154,7 +210,24 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
 
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
-        return lab.inspect_lab(store, name, revision)
+        selected = public_lab_revision(name, revision)
+        return lab.inspect_lab(store, name, selected)
+
+    def public_lab_revision(name: str, revision: str | None) -> str:
+        project = store.inspect(name, revision)
+        spec = project["design"].get("simulation_spec") or {}
+        if any(binding["model"].startswith("private-") for binding in spec.get("bindings", {}).values()):
+            raise ValueError("Private models are not available through HTTP")
+        return project["revision"]
+
+    def run_public_lab(name: str, inputs: lab.Run) -> dict:
+        selected = public_lab_revision(name, inputs.revision)
+        if identity_db is not None:
+            project_identity.authorize(name, "run")
+            return accounting.run_simulation(
+                name, "lab", lambda: lab.run_lab(store, name, inputs.model_copy(update={"revision": selected}))
+            )
+        return lab.run_lab(store, name, inputs.model_copy(update={"revision": selected}))
 
     @app.get("/api/projects/{name}/lab/firmware")
     def firmware_evidence(name: str, revision: str | None = None):
@@ -177,7 +250,7 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
                 raise HTTPException(status_code=413, detail="Request too large")
             body.extend(chunk)
         inputs = lab.Run.model_validate_json(body)
-        return await run_in_threadpool(lab.run_lab, store, name, inputs)
+        return await run_in_threadpool(run_public_lab, name, inputs)
 
     @app.post("/api/projects/{name}/jobs")
     async def submit_job(name: str, request: Request):
@@ -216,6 +289,11 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
             },
         )
 
+    routes.install(app, identity_db)
+    if identity_db is not None:
+        project_identity.install(app)
+        accounting.install(app, raw_store)
+        oauth.install(app, identity_db)
     app.router.routes.extend(mcp_app.routes)
     dist = Path(__file__).resolve().parent.parent / "apps" / "web" / "dist"
     if dist.is_dir():

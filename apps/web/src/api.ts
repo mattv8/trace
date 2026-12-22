@@ -2,6 +2,7 @@ import type { Component, Finding, Job, Project, ProjectSummary } from './types'
 import type { LabInfo, LabReport, LabSettings } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
+import type { OnboardingInfo } from './onboarding'
 
 export function projectFromHash(hash: string): string {
   const match = /^#\/projects\/([^/]+)\/?$/.exec(hash)
@@ -47,22 +48,27 @@ export function isUnreachable(error: unknown): boolean {
   return error instanceof ApiError && [502, 503, 504].includes(error.status)
 }
 
-export function createApi(token: string) {
+export function createApi(token: string, canWrite: (path: string) => boolean = () => true, notifyUnauthorized = true) {
   async function request(path: string, init: RequestInit = {}): Promise<Response> {
     const headers: Record<string, string> = {}
+    const mutation = !['GET', 'HEAD'].includes((init.method ?? 'GET').toUpperCase())
+    if (mutation && !canWrite(path)) throw new ApiError(403, 'This project is read-only')
     if (token) headers.Authorization = `Bearer ${token}`
     if (init.body) headers['Content-Type'] = 'application/json'
+    if (mutation) headers['X-Trace-Request'] = '1'
     let response: Response
     try {
       response = await fetch(path, { ...init, headers })
     } catch (error) {
       throw new NetworkError(error instanceof Error ? error.message : String(error), { cause: error })
     }
+    if (response.status === 401 && notifyUnauthorized && typeof window !== 'undefined') window.dispatchEvent(new Event('trace:unauthorized'))
     if (!response.ok) throw new ApiError(response.status, (await response.text()) || response.statusText)
     return response
   }
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
   return {
+    onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),
     startJob: async (name: string, revision: string, kind: string): Promise<Job> => (await request(`${projectPath(name)}/jobs`, { method: 'POST', body: JSON.stringify({ revision, kind }) })).json(),

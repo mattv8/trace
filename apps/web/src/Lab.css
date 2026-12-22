@@ -58,3 +58,10 @@
   .lab-model-fidelity { grid-column: 2; grid-row: 1; }
   .lab-model-detail { grid-column: 1 / -1; color: var(--color-text-secondary); }
 }
+#lab-run-reason { margin-top: var(--space-2); }
+#lab-no-benches { margin-bottom: var(--space-3); }
+#lab-settings-notice { margin-top: var(--space-3); }
+#lab-settings-notice:empty { margin: 0; }
+@media (max-width: 719px) {
+  .lab-meta-corner { flex-basis: 100%; }
+}

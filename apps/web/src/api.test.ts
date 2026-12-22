@@ -59,6 +59,13 @@ test('groups identical findings and orders errors first', () => {
 })
 
 afterEach(() => vi.unstubAllGlobals())
+test('loads onboarding details with bearer authentication', async () => {
+  const payload = { mode: 'local', project_count: null }
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload)))
+  vi.stubGlobal('fetch', fetcher)
+  expect(await createApi('secret').onboarding()).toEqual(payload)
+  expect(fetcher).toHaveBeenCalledWith('/api/onboarding', expect.objectContaining({ headers: { Authorization: 'Bearer secret' } }))
+})
 test('encodes project and revision and sends bearer authentication', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ name: 'a/b' }), { status: 200 }))
   vi.stubGlobal('fetch', fetcher)
@@ -74,6 +81,29 @@ test('sends a job request for the selected revision', async () => {
 test('surfaces unauthorized responses', async () => {
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 })))
   await expect(createApi('').projects()).rejects.toMatchObject({ status: 401 } satisfies Partial<ApiError>)
+})
+test('notifies the account gate on unauthorized responses', async () => {
+  vi.stubGlobal('window', new EventTarget())
+  const listener = vi.fn()
+  window.addEventListener('trace:unauthorized', listener)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 })))
+  await expect(createApi('').projects()).rejects.toMatchObject({ status: 401 })
+  expect(listener).toHaveBeenCalledOnce()
+  window.removeEventListener('trace:unauthorized', listener)
+})
+test('blocks viewer job and lab submissions before fetch', async () => {
+  const fetcher = vi.fn()
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('', () => false)
+  await expect(api.startJob('board', 'r1', 'preview')).rejects.toMatchObject({ status: 403 })
+  await expect(api.labRun('board', 'r1', { voltage: 3.3 })).rejects.toMatchObject({ status: 403 })
+  expect(fetcher).not.toHaveBeenCalled()
+})
+test('sends the request header on mutations', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{}'))
+  vi.stubGlobal('fetch', fetcher)
+  await createApi('').startJob('board', 'r1', 'preview')
+  expect(fetcher).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ headers: expect.objectContaining({ 'X-Trace-Request': '1' }) }))
 })
 test('reports a rejected fetch as an unreachable network error', async () => {
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')))

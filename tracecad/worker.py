@@ -17,6 +17,7 @@ from shapely.geometry import Polygon, box
 
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
+from .sim.parity import board_parity
 
 TIMEOUT_SECONDS = 45
 MAX_FILE_BYTES = 100 * 1024 * 1024
@@ -476,7 +477,17 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             job.findings.extend(generation_findings or [])
             if any(finding.get("severity") == "error" for finding in job.findings):
                 job.failed = True
-            job.checks()
+            parity_findings = board_parity(design, work / "board.kicad_pcb") if design.get("simulation_spec") is not None else []
+            job.findings.extend(parity_findings)
+            if parity_findings:
+                job.failed = True
+            if not any(finding["code"] == "simulation_parity_unavailable" for finding in parity_findings):
+                job.checks()
+            if design.get("simulation_spec") is not None and job.board_filled:
+                for finding in board_parity(design, work / "board.kicad_pcb"):
+                    if finding not in job.findings:
+                        job.findings.append(finding)
+                    job.failed = True
             if job.board_filled:
                 job.findings.extend(_ground_plane_findings(work / "board.kicad_pcb", design))
                 shutil.copyfile(work / "board.kicad_pcb", artifacts / "board.kicad_pcb")
