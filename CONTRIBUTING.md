@@ -4,11 +4,43 @@ Use synthetic designs and credentials in tests. Do not commit tokens, local
 stores, firmware binaries, generated outputs or private deployment details.
 Open pull requests against `development`.
 
-## Development
+## Docker development
 
-The root Compose file runs the packaged stack locally; see the
-[Docker setup](docs/hosting.md). Use the native uv/npm workflow below for
-hot reload.
+With Docker Compose 2.32 or newer, run **Start Development Stack** from the VS
+Code tasks or OpenChamber actions, or run this from the repository root:
+
+```sh
+docker compose -f docker/docker-compose.dev.yml up --build --watch
+```
+
+Create the first administrator with the VS Code **Create Administrator** task
+or, in another terminal:
+
+```sh
+docker compose -f docker/docker-compose.dev.yml exec web tracecad accounts bootstrap you@example.com
+```
+
+Open http://localhost:8300. Vite reloads UI changes; Compose restarts web and
+worker for Python or example changes and rebuilds them when dependencies change.
+Stop it with the corresponding task or
+`docker compose -f docker/docker-compose.dev.yml down`; adding `-v` deletes its
+data.
+
+All worktrees share the `trace-dev` project and its database, so a branch with a
+new account migration also upgrades it for the others. For a separate stack,
+export `COMPOSE_PROJECT_NAME=trace-dev-<name>` and another `TRACE_PORT` in your
+shell. The stack doesn't read the root `.env`, and the OpenChamber action always
+opens port 8300.
+
+If port 8300 is taken, stop native serving or a stack started from the earlier
+root Compose file. Find that one with `docker compose ls -a` and remove its
+containers with `docker compose -p <name> down`, without `-v` to keep its data.
+
+Edit `.env.example` or `docker-compose.yml`, not their README snippets. For PRs
+from branches in this repository, a workflow commits refreshed snippets; fork
+contributors should run `bash tests/check_readme_sync.sh --write`.
+
+## Native development
 
 Install Python 3.12+, uv, Node.js 22.12+, and KiCad 10 with footprint libraries.
 ngspice enables supported simulations. From the repository root:
@@ -24,6 +56,12 @@ uv run tracecad worker
 In another terminal run `uv run tracecad serve`. The default local store is
 `.trace`; set `TRACE_HOME` consistently for all processes to use another
 store. The demo skips projects already present in the store.
+For custom KiCad installations set `KICAD_CLI`, `KICAD10_FOOTPRINT_DIR` and
+`KICAD10_3DMODEL_DIR` as needed. Missing footprints produce approximate review
+pads; installing libraries later requires a new revision. After running the demo,
+open http://127.0.0.1:8300/#/projects/led-circuit, wait for the preview, and
+inspect **PCB**, **Checks** and **Files**. A partial job can contain useful
+exports, but check its findings before relying on them.
 
 To hot-reload the browser UI, serve the API on port 8301 and let Vite take port
 8300. Restart the API to pick up Python changes.
@@ -60,6 +98,15 @@ Chromium and WebKit installations.
 Report which checks ran and distinguish simulated results from native tool and
 physical hardware evidence. See the [hosting reference](docs/hosting.md) for
 storage and deployment considerations.
+
+## Releases
+
+Maintainers release with a `v*` tag. The release workflow needs
+`HARBOR_USERNAME` and `HARBOR_PASSWORD` secrets; README sync needs
+`README_SYNC_DEPLOY_KEY`. `latest` only moves forward. A failed release run
+can be rerun until the GitHub release is published, and reuses an image it already
+signed. Push one tag at a time: a third run cancels the one still waiting, which
+you can rerun.
 
 ## Transactional email
 

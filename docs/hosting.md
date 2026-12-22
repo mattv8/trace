@@ -1,194 +1,211 @@
 # Hosting Trace
 
-Run one Compose stack for an invite-only site. The web service handles the
-browser, API, MCP and Lab. The offline KiCad worker shares `trace-data` with
-web. PostgreSQL 16 runs on a private Compose network with its own `identity-data`
-volume and no published port. It stores accounts, permissions, audit and usage.
+Run one Compose stack for an invite-only site. Web handles the browser, API,
+MCP and Lab; an offline worker shares `trace-data` with web. PostgreSQL stores
+accounts and permissions in the private `identity-data` volume.
 
-## Local Docker
+## Install
 
-For a new development installation, run from the repository root. No secret
-files are needed. Replace `owner@example.org` with the first administrator's
-email; the password prompt is interactive.
+Follow the [Quick Start](../README.md#quick-start), and keep `.env` at mode
+`0600`. Anyone with Docker access can inspect its database password. Changing
+`POSTGRES_PASSWORD` later doesn't rotate the password in an existing database.
 
-```sh
-docker compose build web
-docker compose run --rm web tracecad accounts migrate
-docker compose run --rm web tracecad accounts bootstrap owner@example.org
-docker compose up -d --no-build --wait
-```
+For remote access, put an HTTPS reverse proxy in front of
+`TRACE_BIND_IP:TRACE_PORT` and preserve the `Host` and `Authorization` headers.
+Set `TRACE_HOST` to the public hostname and `TRACE_PUBLIC_URL` to the exact
+HTTPS origin. Trace ignores forwarded client headers (`proxy_headers=False`).
+If `TRACE_BIND_IP` is not loopback, other devices on that network can open
+Trace over unencrypted HTTP. Sign in only through HTTPS and firewall the port
+so only the proxy's address can reach it. Docker publishes ports past most host
+firewalls such as ufw, so put that rule in the `DOCKER-USER` chain or on the
+network.
 
-Open [localhost:8300](http://localhost:8300), sign in and [invite a member](accounts.md).
-To add demo data, run `docker compose run --rm web tracecad demo`, then
-[assign the projects](#move-an-existing-workspace-to-accounts) `led-circuit`
-and `garage-controller` to your account. The local database password is for
-development only.
+## Update
 
-## Move an existing workspace to accounts
-
-Stop web and worker, save a copy of `trace-data` and keep the same Compose project
-name. Remove `TRACE_TOKEN` and `TRACE_TOKEN_FILE`. Follow the setup above through
-bootstrap. Existing projects stay hidden until an operator assigns each one to
-an existing account. For example, to assign the demo project:
-
-```sh
-docker compose run --rm web tracecad accounts adopt owner@example.org led-circuit
-```
-
-Repeat for each project, then start the stack. Check that the owner sees the
-original revision and that a member without access cannot see it. Adoption preserves
-the project directory and history. Treat local CLI and stdio access to this
-volume as privileged operator access.
-
-## Production and updates
-
-From a trusted checkout, copy the contents of `docker/`, including `verify.py`,
-into a protected deployment directory. Install `docker-compose.prod.yml` there as `docker-compose.yml`. Copy
-[`docker/.env.example`](../docker/.env.example) to `.env` in that directory,
-set its production values and restrict it to mode `0600`. Keep `identity.sql`
-and `gateway/haproxy.cfg` at mode `0644`, because their containers read them as
-unprivileged users. Run the commands in this section from that directory.
-
-Set `POSTGRES_PASSWORD` to a newly generated hex password, `TRACE_HOST` to the
-hostname and `TRACE_PUBLIC_URL` to its exact HTTPS origin. Point your HTTPS
-proxy at `TRACE_BIND_IP:8300`, preserve `Host` and `Authorization`, and set
-`TRACE_EDGE_IP` to the proxy's source address. The gateway uses host networking;
-keep the application port on loopback. Anyone with Docker access on the host can
-see `POSTGRES_PASSWORD` using `docker inspect`. Changing the variable does not
-rotate an existing database password.
-
-Each release moves the image tag `latest`, which the Compose file uses. For a
-first install, start the stack and create the first administrator:
+[Back up both volumes](#back-up-and-restore-both-volumes) before changing the
+Compose file or `.env`, then update:
 
 ```sh
 docker compose pull
-docker compose up -d --wait
-docker compose run --rm web tracecad accounts bootstrap owner@example.org
+docker compose up -d --wait --wait-timeout 180
 ```
 
-To update, make a [coordinated backup](#back-up-and-restore-both-volumes), then run:
-
-```sh
-docker compose pull
-docker compose up -d --wait
-```
-
-Web applies pending account migrations before it starts, so updates briefly
-interrupt service. Check `/api/health/ready` for the commit of the new release
-and confirm `/mcp` rejects requests without a token. `docker compose pull`
-does not update the Compose file or the gateway configuration; when a release
-changes them, copy the new files first.
-
-If the administrator loses access, run
-`docker compose run --rm web tracecad accounts recover owner@example.org` in a
-private terminal. Open the printed single-use reset link within 30 minutes.
+Check `/api/health/ready` and confirm `/mcp` rejects anonymous requests. If web
+doesn't become healthy, run `docker compose logs web`. Compose doesn't roll
+back automatically; restoring needs the matching image and backup pair.
 
 ### Pin or verify a release
 
-`latest` trusts the registry. To stay on one release, set `TRACE_IMAGE` in `.env`
-to its tag, such as `ghcr.io/mattv8/trace:v0.9.0`. To check the signature as well,
-download `release.json` and `release.sigstore.json` from the release and run
-this with Cosign 3 and the independently checked release commit:
+Only a digest pin guarantees the same image. Set `TRACE_IMAGE` in `.env` to a
+digest reference, then pull and start as above. A tag can move. To verify a
+release, download `release.json` and `release.sigstore.json` from that release
+and get `verify.py` from the same tag at
+`https://raw.githubusercontent.com/mattv8/trace/<tag>/docker/scripts/verify.py`.
+With Cosign 3 and the independently checked release commit, run:
 
 ```sh
 python3 verify.py release.json release.sigstore.json "$EXPECTED_SHA"
 ```
 
-Set `TRACE_IMAGE` to the digest reference it prints. While `TRACE_IMAGE` is set,
-`docker compose pull` stays on that image. Do not go back to an older image after
-a migration without restoring the matching backup.
-
-## Enable password reset emails
-
-Set `TRACE_SMTP_HOST` and `TRACE_SMTP_FROM` in the stack's protected `.env`.
-Use a bare sender address approved by the relay. Trace uses STARTTLS on port
-587 by default. For implicit TLS set `TRACE_SMTP_SECURITY=tls` (port 465).
-Set `TRACE_SMTP_PORT` only to override the default. The relay certificate must
-match the host and chain to a trusted authority.
-If your relay specifies an EHLO domain, set `TRACE_SMTP_DOMAIN` to that DNS
-name. Otherwise Trace uses the local host identity.
-
-If the relay requires authentication, set `TRACE_SMTP_USERNAME` and point
-`TRACE_SMTP_PASSWORD_FILE` to a file outside the checkout containing only the
-password. Make it readable by the web container's group (Linux: `root:10001`,
-mode `0440`). For a relay that authenticates by network, omit both settings.
-By default, Trace negotiates the authentication method after TLS. Set
-`TRACE_SMTP_AUTHENTICATION=plain` to require the relay to offer PLAIN over
-the verified connection. Only web needs outbound SMTP. Keep `TRACE_PUBLIC_URL` set to the public HTTPS
-origin; Trace uses it to build the email link.
-
-Recreate web with `docker compose up -d --no-build --no-deps --force-recreate --wait web`.
-Use **Forgot password?** with a test account and check delivery, the link's
-hostname and sign-in with the new password. The confirmation screen alone
-does not establish delivery. Leave the host unset to use administrator-issued
-reset links exclusively. Invitation links are still shared manually.
-
-Trace schedules up to three emails per address and 100 site-wide in 15
-minutes. Each web process handles up to 300 anonymous requests per 15-minute
-window and up to four recovery tasks at once. Requests
-over those limits return the same confirmation. Delivery runs in memory;
-if web restarts during delivery, request a new link. Check the web logs for
-`Password recovery email delivery failed` if messages do not arrive.
+Set `TRACE_IMAGE` to the digest reference it prints. Releases up to v0.9.0
+were published to GHCR with an older layout; the first Harbor release is newer
+than v0.9.0. Don't run an older image after migration without restoring its
+matching backup.
 
 ## Back up and restore both volumes
 
-Stop writes from all clients, operators and workers. From the deployment
-directory, save both files together, then move them to a protected backup location:
+Stop writes from all clients, operators and workers. Before changing the Compose
+file or `.env`, run these commands in the deployment directory and keep the
+resulting files together in a protected backup location:
 
 ```sh
 umask 077
-docker compose stop web worker
-docker compose exec -T identity-db pg_dump -U trace -Fc trace > identity.dump
-docker compose run --rm -T --no-deps web tar -C /data -cf - . > projects.tar
-docker compose up -d --no-build --wait
+backup="backup-$(date +%Y%m%d-%H%M%S)"
+mkdir "$backup" &&
+docker compose stop web worker &&
+docker inspect "$(docker compose ps -aq web)" --format '{{.Image}}' > "$backup/image-id.txt" &&
+docker image inspect "$(cat "$backup/image-id.txt")" --format '{{index .RepoDigests 0}}' > "$backup/image-digest.txt" &&
+cp .env docker-compose.yml "$backup/" &&
+docker compose exec -T identity-db pg_dump -U trace -Fc trace > "$backup/identity.dump" &&
+docker compose run --rm -T --no-deps web tar -C /data -cf - . > "$backup/projects.tar" &&
+echo "Backup complete: $backup"
+docker compose start web worker
 ```
 
-Test recovery from a separate protected deployment directory with a separate
-Compose project name, empty volumes and the corresponding image. Copy the backup
-files there, configure its `.env` and set a different `TRACE_PORT` for the
-rehearsal. Use `-p <name>` on every Compose
-command so none targets the live project. The gateway uses host networking, so
-start only `identity-db`, `web` and `worker` during the rehearsal:
+Continue only if it prints `Backup complete`, then copy the new directory to a
+protected location. Recording the digest requires an image pulled from a registry.
+`start` resumes existing containers without applying a pending update.
+
+### Rehearse a restore
+
+Use a separate protected directory with a copy of the backup files. Edit the
+copied `.env` so the rehearsal cannot touch the live site or send email:
+
+- Remove `COMPOSE_PROJECT_NAME` and every `TRACE_SMTP_` setting.
+- Set `TRACE_IMAGE` to the reference in `image-digest.txt`.
+- Set `TRACE_PORT` to an unused port, `TRACE_BIND_IP=127.0.0.1`,
+  `TRACE_HOST=localhost` and `TRACE_PUBLIC_URL=http://localhost:<port>`.
+
+Keep `-p rehearsal` on every command:
 
 ```sh
-docker compose -p <name> up -d --wait identity-db
-docker compose -p <name> exec -T identity-db pg_restore -U trace -d trace --exit-on-error --no-owner < identity.dump
-docker compose -p <name> run --rm -T --no-deps web tar -C /data -xf - < projects.tar
-docker compose -p <name> run --rm web tracecad accounts migrate
-docker compose -p <name> up -d --no-build --wait identity-db web worker
+docker compose -p rehearsal up -d --wait identity-db
+docker compose -p rehearsal exec -T identity-db pg_restore -U trace -d trace --exit-on-error --no-owner < identity.dump
+docker compose -p rehearsal run --rm -T --no-deps web tar -C /data -xf - < projects.tar
+docker compose -p rehearsal up -d --wait identity-db web worker
 ```
 
-Replace `<name>` with the rehearsal project name in every command. Check
-sign-in, membership, current revision and an artifact before switching traffic.
-Restoring a snapshot can revive previously revoked credentials and shares;
-reconcile changes since the backup. Roll back with a matched image and backup
-pair. Never expose a shared-token release against private projects.
-`docker compose down -v` deletes the volumes.
+Check sign-in, membership, the current revision and an artifact, then delete
+the rehearsal and its volumes with `docker compose -p rehearsal down -v`.
 
-## Switch a pinned installation to latest
+### Restore the live site
 
-Replace `docker-compose.yml` with the current `docker-compose.prod.yml` and remove
-`TRACE_IMAGE` and `TRACE_RELEASE` from `.env`. Do this once `latest` is a release
-newer than the one you run.
+This replaces all current data with the backup, so [rehearse](#rehearse-a-restore)
+that backup first and keep a copy of it on another machine. A restore can revive revoked
+credentials and shares, so reconcile changes made since the backup. From the
+deployment directory, with `backup` set to the backup directory:
 
-## Upgrade from the secret-file layout
-
-Keep the existing Compose project name and volumes, and save the old `.env`
-and Compose file for rollback. The production file defaults to `trace-production`;
-if the existing name differs, use `docker compose -p <name>` on every command
-with the existing name. Set `POSTGRES_PASSWORD` to the existing database
-password; changing the variable does not rotate it. Remove `COMPOSE_PROFILES`,
-`TRACE_POSTGRES_PASSWORD_FILE` and `TRACE_IDENTITY_DB_FILE` from the new
-configuration. Set `TRACE_PORT` explicitly, since its default changed from 8300
-to 18301, and carry over any local Compose changes such as
-[approval mounts](simulation.md). Check the result with `docker compose config --quiet`,
-then follow the production update procedure above. If the release is unchanged,
-skip `docker compose pull`.
-
-Existing local development databases retain their old password. Either use a
-different project name or change the role password through
-`docker compose exec identity-db psql -U postgres -d trace`:
-
-```sql
-ALTER ROLE trace PASSWORD 'trace_dev';
+```sh
+docker compose down
+cp "$backup/.env" "$backup/docker-compose.yml" .
+docker compose config --format json | jq -r '.volumes[].name'
 ```
+
+Set `TRACE_IMAGE` in `.env` to the reference in `image-digest.txt`. Remove the two
+printed volumes with `docker volume rm`, then load the backup:
+
+```sh
+docker compose up -d --wait identity-db &&
+docker compose exec -T identity-db pg_restore -U trace -d trace --exit-on-error --no-owner < "$backup/identity.dump" &&
+docker compose run --rm -T --no-deps web tar -C /data -xf - < "$backup/projects.tar" &&
+docker compose up -d --wait
+```
+
+If a step fails, web and worker stay stopped. Remove both volumes again and
+repeat the load after fixing the cause.
+
+## Upgrade from the gateway layout
+
+Installations up to v0.9.0 used the project name `trace-production`, a pinned
+GHCR image and an HAProxy gateway on `TRACE_BIND_IP:8300`. The new layout has no
+gateway, so the filter on the proxy's address (`TRACE_EDGE_IP`) goes away. Add a
+[firewall rule](#install) first if only the proxy may reach Trace.
+
+1. [Back up both volumes](#back-up-and-restore-both-volumes). Also copy
+   `identity.sql` and the `gateway` directory into the backup; the old layout
+   can't start without them.
+2. Create a protected `prepared` directory with the new `docker-compose.yml` and
+   a copy of `.env`. In that copy set `TRACE_PORT=8300` and remove `TRACE_IMAGE`,
+   `TRACE_RELEASE` and `TRACE_EDGE_IP`. Keep the other values, and carry over
+   local Compose changes such as [approval mounts](simulation.md).
+3. The new file doesn't fix the project name. If the deployment directory isn't
+   named `trace-production`, add `COMPOSE_PROJECT_NAME=trace-production` to the
+   prepared `.env`. Otherwise Compose creates empty volumes.
+4. Check the volume names and pull while the site is still running:
+
+   ```sh
+   new="docker compose --project-directory . --env-file prepared/.env -f prepared/docker-compose.yml"
+   sh -c "$new config --format json" | jq -r '.volumes[].name'
+   sh -c "$new pull"
+   ```
+
+   Continue only if this prints `trace-production_identity-data` and
+   `trace-production_trace-data`.
+5. Remove the gateway with the old file, because it holds port 8300. Then switch
+   to the new files:
+
+   ```sh
+   docker compose rm -sf gateway
+   cp prepared/docker-compose.yml prepared/.env .
+   docker compose up -d --wait --wait-timeout 180
+   ```
+
+6. Run the checks in [Update](#update).
+
+To go back, [restore the live site](#restore-the-live-site) from the backup and
+put `identity.sql` and `gateway` back before starting it. Don't run the old image
+against a migrated database.
+
+## Move an existing workspace to accounts
+
+Stop web and worker, back up `trace-data`, and keep the same Compose project
+name. Remove `TRACE_TOKEN` and `TRACE_TOKEN_FILE`, then follow the Quick Start
+through administrator bootstrap. Existing projects remain hidden until an
+operator assigns each one:
+
+```sh
+docker compose exec web tracecad accounts adopt owner@example.org led-circuit
+```
+
+Repeat for each project. Check that the owner sees the original revision and a
+member without access cannot see it. Adoption preserves the project directory
+and history. Treat local CLI and stdio access to the volume as privileged.
+
+## Recover an administrator
+
+Run `docker compose exec web tracecad accounts recover owner@example.org` in a
+private terminal. Open the printed single-use reset link within 30 minutes.
+
+## Enable password reset emails
+
+Set `TRACE_SMTP_HOST` and `TRACE_SMTP_FROM` in the protected `.env`. Use a bare
+sender address approved by the relay. Trace uses STARTTLS on port 587 by default;
+for implicit TLS set `TRACE_SMTP_SECURITY=tls` (port 465). Set `TRACE_SMTP_PORT`
+only to override the default. The relay certificate must match the host and chain
+to a trusted authority. Set `TRACE_SMTP_DOMAIN` if the relay specifies an EHLO
+domain; otherwise Trace uses the local host identity.
+
+For authentication, set `TRACE_SMTP_USERNAME` and point
+`TRACE_SMTP_PASSWORD_FILE` to a file outside the checkout containing only the
+password. Make it readable by the web container's group (Linux: `root:10001`,
+mode `0440`). For network authentication omit both settings. Trace negotiates
+the method after TLS by default; set `TRACE_SMTP_AUTHENTICATION=plain` to
+require PLAIN over the verified connection. Keep `TRACE_PUBLIC_URL` set to the
+public HTTPS origin because Trace uses it in reset links.
+
+Recreate web with `docker compose up -d --no-deps --force-recreate --wait web`.
+Use **Forgot password?** with a test account and check delivery, the link hostname
+and sign-in with the new password. The confirmation screen doesn't establish
+delivery. Trace schedules up to three emails per address and 100 site-wide in 15
+minutes; requests over a limit show the same confirmation. If web restarts during delivery, request a new link. Check web logs
+for `Password recovery email delivery failed` if messages don't arrive.
