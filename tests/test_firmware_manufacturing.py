@@ -1,0 +1,178 @@
+import json
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tracecad.firmware.ledger import Ledger
+from tracecad.firmware.qualification import digest, evaluate, record_exception
+from tracecad.firmware.service import Lab, ledger_for
+from tracecad.jobs import Jobs
+from tracecad.pcbway import _firmware_reasons
+
+
+def test_missing_and_stale_firmware_evaluation_block():
+    design = {"components": [{"ref": "U1", "value": "mystery", "pins": {}}]}
+    revision = "a" * 32
+    evaluation = evaluate(design, revision, {})
+    trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
+    assert _firmware_reasons(design, revision, None)
+    assert _firmware_reasons(design, revision, trusted)
+    assert _firmware_reasons(design, "b" * 32, trusted)
+
+
+def test_non_mcu_does_not_require_firmware_evaluation():
+    assert not _firmware_reasons({"components": []}, "a" * 32, None)
+
+
+def test_standalone_manufacturing_blocks_mcu_without_trusted_evaluation(tmp_path, monkeypatch):
+    from test_pcbway import make_design, make_run, write_artifacts
+
+    from tracecad.manufacturing import qualify
+    from tracecad.pcbway import prepare
+
+    design = make_design()
+    revision = "a" * 32
+    write_artifacts(tmp_path, design)
+    (tmp_path / "firmware-qualification.json").write_text('{"status":"pass"}')
+    assert "firmware: trusted current qualification required" in prepare(tmp_path, design, revision, [])
+    assert not (tmp_path / "pcbway-submission.zip").exists()
+    report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": [make_run()]}
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
+    gate = qualify(tmp_path, design, revision, [])
+    assert gate["status"] == "blocked"
+    assert any(item["step"] == "firmware" for item in gate["blockers"])
+    assert not (tmp_path / "pcbway-submission.zip").exists()
+
+
+@pytest.mark.parametrize("decision", ["pass", "exception"])
+def test_current_qualified_firmware_allows_gate(tmp_path, decision):
+    design = {"name": "board", "components": [
+        {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+    ]}
+    revision = "a" * 32
+    ledger = Ledger(tmp_path / "lab")
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    scenario = {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]}
+    ledger.save_scenario(revision, "U1", scenario)
+    if decision == "pass":
+        run = ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local")
+        ledger.claim("local")
+        ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+        evaluation = evaluate(design, revision, ledger.snapshot(revision))
+    else:
+        before = evaluate(design, revision, ledger.snapshot(revision))
+        evaluation = record_exception(ledger, design, revision, "U1", "functional", "hardware",
+                                      "bench verified", "owner", before["fingerprint"])
+    assert evaluation["status"] == decision
+    trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
+    assert not _firmware_reasons(design, revision, trusted)
+    assert _firmware_reasons(design, "c" * 32, trusted)
+    assert _firmware_reasons({**design, "name": "changed"}, revision, trusted)
+
+
+@pytest.mark.parametrize("decision", ["pass", "exception"])
+def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_path, monkeypatch, decision):
+    from test_pcbway import make_design, make_run, write_artifacts
+
+    from tracecad import worker
+
+    design = make_design()
+    revision = "a" * 32
+
+    class Store:
+        def __init__(self):
+            self.root = tmp_path
+            self.source_dir = tmp_path / "source"
+            self.source_dir.mkdir()
+            (self.source_dir / "design.json").write_text(json.dumps(design))
+            for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+                (self.source_dir / name).write_text("fixture")
+
+        def inspect(self, name, rev=None):
+            assert name == "project" and rev in (None, revision)
+            root = self.root / "jobs" / name
+            saved_jobs = [json.loads(path.read_text()) for path in root.glob("*/job.json")]
+            return {"name": name, "revision": revision, "design": design,
+                    "findings": [], "jobs": saved_jobs}
+
+        def source(self, name, rev):
+            self.inspect(name, rev)
+            return self.source_dir
+
+        def job_dir(self, name, job_id):
+            return self.root / "jobs" / name / job_id
+
+        def evidence_dir(self, name):
+            return self.root / "evidence" / name
+
+        def list(self):
+            return [{"name": "project"}]
+
+    store = Store()
+    ledger = ledger_for(store, "project")
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    scenario = {"id": "functional", "end_ns": 100, "checks": [{"kind": "level"}]}
+    ledger.save_scenario(revision, "U1", scenario)
+    lab = Lab(store, "local")
+    if decision == "pass":
+        run = ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local")
+        ledger.claim("local")
+        ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+    else:
+        current = lab.qualification("project", revision)
+        record_exception(ledger, design, revision, "U1", "functional", "hardware",
+                         "bench verified", "owner", current["fingerprint"])
+
+    monkeypatch.setattr(worker.shutil, "which", lambda _: "/bin/true")
+    monkeypatch.setattr(worker, "prepare_libraries", lambda _: None)
+    monkeypatch.setattr(worker, "_ground_plane_findings", lambda *args: [])
+    monkeypatch.setattr(worker._Job, "checks", lambda job: setattr(job, "board_filled", True))
+    monkeypatch.setattr(worker._Job, "manufacturing", lambda job, layers: write_artifacts(job.artifacts, design))
+    report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": [make_run()]}
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
+    jobs = Jobs(store)
+    submitted = jobs.submit("project", revision, "manufacturing")
+    assert jobs.run_once()
+    result = jobs.get("project", submitted["id"])
+    assert result["gate"]["status"] == "eligible", result
+    assert result["gate"]["firmware"]["status"] == decision
+    assert next(step for step in result["gate"]["steps"] if step["id"] == "firmware")["status"] == "pass"
+    submission = jobs.file("project", submitted["id"], "pcbway-submission.zip")
+    review = jobs.file("project", submitted["id"], "pcbway-review.zip")
+    for archive_path in (submission, review):
+        with zipfile.ZipFile(archive_path) as archive:
+            saved = json.loads(archive.read("firmware-qualification.json"))
+            assert saved["evaluation"] == lab.qualification("project", revision)
+            if decision == "exception":
+                assert saved["evaluation"]["rows"][0]["exception"]["reason"] == "bench verified"
+            else:
+                archived_run = next(item for item in saved["snapshot"]["runs"] if item["id"] == run["id"])
+                assert archived_run["origin"] == "local"
+                assert archived_run["engine"] == "engine"
+                assert archived_run["image"] == "b" * 64
+
+    from tracecad.api import create_app
+
+    client = TestClient(create_app(store, None), base_url="http://localhost")
+    project_paths = ["/api/projects/project", f"/api/projects/project/revisions/{revision}"]
+    for path in project_paths:
+        assert client.get(path).json()["jobs"][0]["gate"]["status"] == "eligible"
+    download_path = f"/api/projects/project/jobs/{submitted['id']}/files/pcbway-submission.zip"
+    assert client.get(download_path).status_code == 200
+
+    run = ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [{"status": "fail"}], "engine")
+    assert jobs.get("project", submitted["id"])["gate"]["status"] == "blocked"
+    for path in project_paths:
+        result = client.get(path)
+        assert result.status_code == 200
+        stale = result.json()["jobs"][0]
+        assert stale["gate"]["status"] == "blocked"
+        assert "pcbway-submission.zip" not in stale["files"]
+    with pytest.raises(FileNotFoundError):
+        jobs.file("project", submitted["id"], "pcbway-submission.zip")
+    assert client.get(download_path).status_code == 404

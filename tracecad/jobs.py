@@ -18,7 +18,7 @@ from .worker import MAX_FILE_BYTES, run_job
 KINDS = {"preview", "checks", "manufacturing"}
 SOURCE_FILES = ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb")
 OUTPUT_FILES = {
-    "simulation.json", "pcbway-checklist.md", SUBMISSION,
+    "simulation.json", "firmware-qualification.json", "pcbway-checklist.md", SUBMISSION,
     "erc.json", "drc.json", "parity.json", "schematic.svg", "pcb.svg", "board.kicad_pcb",
     "top.png", "board.glb", "position.csv", "bom.csv", "assembly.pdf",
     "board.step", "manifest.json", "pcbway-review.zip", "board.drl",
@@ -37,7 +37,7 @@ OUTPUT_FILES = {
 )} | {f"pcb-{layer}-nofill.svg" for layer in ("F_Cu", "B_Cu", *(f"In{i}_Cu" for i in range(1, 31)))}
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 PENDING_LIMIT = 8
-REQUIRED_STEPS = {"checks", "simulation", "pcbway_rules", "review_package", "submission_package"}
+REQUIRED_STEPS = {"checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"}
 
 
 def _complete_steps(gate: dict, revision: str) -> bool:
@@ -149,13 +149,38 @@ class Jobs:
             newer = any(other.get("kind") == "manufacturing" and other.get("revision") == job["revision"]
                         and other["id"] != job_id and other["created_at"] >= job["created_at"]
                         for other in self._jobs(directory.parent))
-            if newer or self.store.inspect(name)["revision"] != job["revision"]:
+            try:
+                from .pcbway import _firmware_reasons
+
+                current = self._firmware(name, job["revision"])
+                firmware_stale = (gate.get("firmware_binding") != current
+                                  or gate.get("firmware") != current.get("evaluation")
+                                  or bool(_firmware_reasons(
+                                      self.store.inspect(name, job["revision"])["design"],
+                                      job["revision"], current)))
+            except Exception:  # noqa: BLE001 - unavailable evidence must invalidate the package
+                firmware_stale = True
+            if newer or self.store.inspect(name)["revision"] != job["revision"] or firmware_stale:
                 gate.update(status="blocked", submission_files=[], blockers=[{
                     "step": "submission_package", "code": "stale",
-                    "message": "A newer revision or manufacturing attempt supersedes this package.",
+                    "message": ("Firmware qualification changed or is unavailable."
+                                if firmware_stale else
+                                "A newer revision or manufacturing attempt supersedes this package."),
                 }])
                 job["files"] = [f for f in job["files"] if f != SUBMISSION]
         return job
+
+    def _firmware(self, name: str, revision: str) -> dict:
+        from .firmware.qualification import digest, evaluate
+        from .firmware.service import Lab, ledger_for
+
+        design = self.store.inspect(name, revision)["design"]
+        evaluation = Lab(self.store, "local").qualification(name, revision)
+        snapshot = ledger_for(self.store, name).snapshot(revision)
+        if evaluate(design, revision, snapshot) != evaluation:
+            raise ValueError("firmware qualification changed during evaluation")
+        return {"revision": revision, "design_sha256": digest(design),
+                "evaluation": evaluation, "snapshot": {"runs": snapshot["runs"]}}
 
     def file(self, name: str, job_id: str, filename: str) -> Path:
         if not isinstance(filename, str) or filename not in OUTPUT_FILES | set(SOURCE_FILES):
@@ -237,8 +262,9 @@ class Jobs:
                 self._revision(name, job["revision"])
                 if job["kind"] == "manufacturing":
                     findings = self.store.inspect(name, job["revision"]).get("findings", [])
+                    firmware = self._firmware(name, job["revision"])
                     result = run_job(source_copy, output, job["kind"], generation_findings=findings,
-                                     revision=job["revision"])
+                                     revision=job["revision"], firmware=firmware)
                 else:
                     result = run_job(source_copy, output, job["kind"])
                 if result.get("status") not in {"ready", "partial", "failed"} or not isinstance(result.get("findings"), list):

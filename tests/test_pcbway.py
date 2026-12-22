@@ -10,6 +10,32 @@ import pytest
 from pypdf import PdfWriter
 
 from tracecad import pcbway
+from tracecad.firmware.inventory import inventory
+from tracecad.firmware.qualification import digest as firmware_digest
+from tracecad.firmware.qualification import evaluate
+
+
+def prepare_qualified(directory, design, revision, findings):
+    """Exercise artifact checks with passing, policy-evaluated firmware evidence."""
+    mcus = inventory(design)
+    assignments, scenarios, runs = {}, {}, []
+    for mcu in mcus:
+        image = "b" * 64
+        assignments[mcu["ref"]] = {"target": mcu["target"], "image": image}
+        scenarios[mcu["ref"]] = {}
+        for scenario_id in mcu["required"]:
+            scenario = {"id": scenario_id, "checks": [{"kind": "level"}]}
+            scenario_digest = firmware_digest(scenario)
+            scenarios[mcu["ref"]][scenario_id] = {"scenario": scenario, "digest": scenario_digest}
+            runs.append({"revision": revision, "design_sha256": firmware_digest(design),
+                         "id": f"{len(runs):032x}", "origin": "local", "engine": "sha256:" + "c" * 64,
+                         "ref": mcu["ref"], "target": mcu["target"], "image": image,
+                         "digest": scenario_digest, "scenario": scenario, "kind": "qualification",
+                         "status": "pass", "checks": [{"status": "pass"}], "seq": len(runs)})
+    snapshot = {"assignments": assignments, "scenarios": scenarios, "runs": runs}
+    evaluation = evaluate(design, revision, snapshot)
+    firmware = {"revision": revision, "design_sha256": firmware_digest(design), "evaluation": evaluation}
+    return pcbway.prepare(directory, design, revision, findings, firmware=firmware)
 
 REVISION = "a" * 32
 EXPECTED_ARCHIVE = {
@@ -29,6 +55,7 @@ EXPECTED_ARCHIVE = {
     "pcbway-bom.csv",
     "pcbway-cpl.csv",
     "pcbway-checklist.md",
+    "firmware-qualification.json",
     "SHA256SUMS.txt",
 }
 RESOLVED_EVIDENCE = [
@@ -111,6 +138,7 @@ def make_design(**overrides):
                 "value": "ESP32-MINI-1-N4",
                 "footprint": "Espressif:ESP32-MINI-1",
                 "mpn": "ESP32-MINI-1-N4",
+                "pins": {"11": "SIGNAL"},
                 "x": 7.0,
                 "y": 12.6,
                 "rotation": 0,
@@ -256,7 +284,7 @@ def ready(tmp_path):
 
 def test_eligible_design_writes_allowlisted_submission(ready):
     directory, design = ready
-    assert pcbway.prepare(directory, design, REVISION, []) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
     with zipfile.ZipFile(directory / "pcbway-submission.zip") as archive:
         assert set(archive.namelist()) == EXPECTED_ARCHIVE
     cpl = archive_text(directory, "pcbway-cpl.csv")
@@ -276,6 +304,7 @@ def test_real_exported_placement_matches_native_frame(tmp_path):
                 "value": "ESP32-MINI-1-N4",
                 "footprint": "Espressif:ESP32-MINI-1",
                 "mpn": "ESP32-MINI-1-N4",
+                "pins": {"11": "SIGNAL"},
                 "x": 7.0,
                 "y": 12.6,
                 "rotation": 0,
@@ -303,7 +332,7 @@ def test_real_exported_placement_matches_native_frame(tmp_path):
     directory = tmp_path / "real"
     write_artifacts(directory, design)
     (directory / "position.csv").write_text(REAL_POSITION)
-    assert pcbway.prepare(directory, design, REVISION, []) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
     cpl = archive_text(directory, "pcbway-cpl.csv")
     assert "J2,36.540,-6.980,Top,270" in cpl
     assert "J3,2.450,-23.900,Top,0" in cpl
@@ -311,7 +340,7 @@ def test_real_exported_placement_matches_native_frame(tmp_path):
 
 def test_cpl_is_unshifted_native_frame_not_lower_left(ready):
     directory, design = ready
-    pcbway.prepare(directory, design, REVISION, [])
+    prepare_qualified(directory, design, REVISION, [])
     cpl = archive_text(directory, "pcbway-cpl.csv")
     assert "17.400" not in cpl
     assert "U1,7.000,-12.600" in cpl
@@ -319,7 +348,7 @@ def test_cpl_is_unshifted_native_frame_not_lower_left(ready):
 
 def test_checklist_documents_origin_units_axis_and_rotation(ready):
     directory, design = ready
-    pcbway.prepare(directory, design, REVISION, [])
+    prepare_qualified(directory, design, REVISION, [])
     checklist = (directory / "pcbway-checklist.md").read_text()
     assert "top-left corner" in checklist
     assert "Units: mm" in checklist
@@ -333,7 +362,7 @@ def test_shifted_outline_blocks(ready):
     # Same rectangle shifted to Y 0..30, as a lower-left origin export would produce.
     shifted = "%FSLAX46Y46*%\n%MOMM*%\nX0Y0D02*\nX40000000Y0D01*\nX40000000Y30000000D01*\nX0Y30000000D01*\nM02*\n"
     (directory / "board-Edge_Cuts.gm1").write_text(shifted)
-    reasons = pcbway.prepare(directory, design, REVISION, [])
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert any(item.startswith("outline: Edge_Cuts does not span") for item in reasons)
 
 
@@ -342,14 +371,14 @@ def test_drill_outside_board_blocks(ready):
     (directory / "board.drl").write_text(REAL_DRILL.replace("X2.45Y-23.9", "X2.45Y5.0"))
     assert (
         "drill: board.drl has holes outside the board origin frame"
-        in pcbway.prepare(directory, design, REVISION, [])
+        in prepare_qualified(directory, design, REVISION, [])
     )
 
 
 def test_checklist_written_when_archive_blocked(ready):
     directory, design = ready
     (directory / "pcbway-submission.zip").write_bytes(b"stale")
-    assert pcbway.prepare(directory, design, "b" * 32, [])
+    assert prepare_qualified(directory, design, "b" * 32, [])
     assert not (directory / "pcbway-submission.zip").exists()
     checklist = (directory / "pcbway-checklist.md").read_text()
     assert "blocked" in checklist and "simulation: revision does not match" in checklist
@@ -374,14 +403,14 @@ def test_placement_tolerances_are_separate(ready):
 @pytest.mark.parametrize("revision", ["", "   "])
 def test_empty_revision_blocks(ready, revision):
     directory, design = ready
-    assert pcbway.prepare(directory, design, revision, []) == ["revision: missing"]
+    assert prepare_qualified(directory, design, revision, []) == ["revision: missing"]
     assert not (directory / "pcbway-submission.zip").exists()
 
 
 def test_empty_simulation_revision_blocks(ready):
     directory, design = ready
     write_simulation(directory, design, revision="")
-    assert "simulation: revision does not match the current revision" in pcbway.prepare(
+    assert "simulation: revision does not match the current revision" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -401,7 +430,7 @@ def test_empty_simulation_revision_blocks(ready):
 def test_mismatched_or_partial_report_blocks(ready, overrides, reason):
     directory, design = ready
     write_simulation(directory, design, **overrides)
-    reasons = pcbway.prepare(directory, design, REVISION, [])
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert any(reason in item for item in reasons)
     assert not (directory / "pcbway-submission.zip").exists()
 
@@ -430,7 +459,7 @@ def test_mismatched_or_partial_report_blocks(ready, overrides, reason):
 def test_malformed_failed_or_stale_run_blocks(ready, run, problem):
     directory, design = ready
     write_simulation(directory, design, runs=[make_run(), run])
-    reasons = pcbway.prepare(directory, design, REVISION, [])
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert any(item.startswith(f"simulation: run 2 {problem}") for item in reasons)
 
 
@@ -440,7 +469,7 @@ def test_missing_stimulus_is_stale_and_in_checklist(ready):
     del run["stimulus"]
     write_simulation(directory, design, runs=[make_run(), run])
     reason = "simulation: run 2 is stale: no stimulus recorded; rerun qualification"
-    reasons = pcbway.prepare(directory, design, REVISION, [])
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert reasons == [reason]
     assert reason in (directory / pcbway.CHECKLIST).read_text()
     assert not (directory / pcbway.SUBMISSION).exists()
@@ -458,7 +487,7 @@ def test_missing_stimulus_is_stale_and_in_checklist(ready):
 def test_noncanonical_stimulus_blocks_archive(ready, stimulus):
     directory, design = ready
     write_simulation(directory, design, runs=[make_run(), make_run(stimulus=stimulus)])
-    assert pcbway.prepare(directory, design, REVISION, []) == [
+    assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: run 2 was not driven by the pinned calculation"
     ]
     assert not (directory / pcbway.SUBMISSION).exists()
@@ -473,7 +502,7 @@ def test_unreadable_capture_blocks_archive(ready, monkeypatch):
         raise OSError("private detail")
 
     monkeypatch.setattr(cosim, "capture_identity", fail)
-    assert pcbway.prepare(directory, design, REVISION, []) == ["simulation: pinned capture unreadable"]
+    assert prepare_qualified(directory, design, REVISION, []) == ["simulation: pinned capture unreadable"]
     assert not (directory / pcbway.SUBMISSION).exists()
 
 
@@ -483,7 +512,7 @@ def test_other_profiles_do_not_require_or_examine_stimulus(ready, profile):
     run = make_run()
     del run["stimulus"]
     write_simulation(directory, design, profile=profile, runs=[run, make_run(stimulus=["invalid"])])
-    assert pcbway.prepare(directory, design, REVISION, []) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_export_gate_is_enforced_for_canonical_stimulus(ready, monkeypatch):
@@ -493,7 +522,7 @@ def test_export_gate_is_enforced_for_canonical_stimulus(ready, monkeypatch):
 
     directory, design = ready
     monkeypatch.setattr(evidence, "evaluate_stimulus", lambda *args, **kwargs: SimpleNamespace(passed=False))
-    assert pcbway.prepare(directory, design, REVISION, []) == [
+    assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: run 1 was not driven by the pinned calculation",
         "simulation: run 2 was not driven by the pinned calculation",
     ]
@@ -511,7 +540,7 @@ def test_duplicate_simulation_members_block_archive(ready, original, replacement
     assert original in text
     path.write_text(text.replace(original, replacement, 1))
     assert pcbway._read_json(path) is not None
-    assert pcbway.prepare(directory, design, REVISION, []) == [
+    assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: simulation.json missing or unreadable"
     ]
     assert not (directory / pcbway.SUBMISSION).exists()
@@ -527,7 +556,7 @@ def test_export_gate_exception_removes_archive_and_writes_checklist(ready, monke
         raise RuntimeError("private gate detail")
 
     monkeypatch.setattr(evidence, "evaluate_stimulus", fail)
-    reasons = pcbway.prepare(directory, design, REVISION, [])
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert reasons == [
         "simulation: run 1 was not driven by the pinned calculation",
         "simulation: run 2 was not driven by the pinned calculation",
@@ -553,7 +582,7 @@ def test_real_garage_qualification_report_passes_simulation_gate(tmp_path):
 def test_missing_simulation_blocks(ready):
     directory, design = ready
     (directory / "simulation.json").unlink()
-    assert pcbway.prepare(directory, design, REVISION, []) == [
+    assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: simulation.json missing or unreadable"
     ]
 
@@ -561,7 +590,7 @@ def test_missing_simulation_blocks(ready):
 def test_missing_gerber_layer_blocks(ready):
     directory, design = ready
     (directory / "board-B_Cu.gbl").unlink()
-    assert "file: board-B_Cu.gbl missing or empty" in pcbway.prepare(
+    assert "file: board-B_Cu.gbl missing or empty" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -569,7 +598,7 @@ def test_missing_gerber_layer_blocks(ready):
 def test_gerber_without_m02_blocks(ready):
     directory, design = ready
     (directory / "board-In1_Cu.g1").write_text("X0Y0D02*\n")
-    assert "file: board-In1_Cu.g1 does not end with M02*" in pcbway.prepare(
+    assert "file: board-In1_Cu.g1 does not end with M02*" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -580,13 +609,13 @@ def test_two_layer_board_needs_no_inner_layers(ready):
     write_artifacts(directory, design)
     for inner in ("board-In1_Cu.g1", "board-In2_Cu.g2"):
         (directory / inner).unlink()
-    assert pcbway.prepare(directory, design, REVISION, []) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_drill_without_plated_section_blocks(ready):
     directory, design = ready
     (directory / "board.drl").write_text("M48\nT1C0.3\nX1Y-1\nM30\n")
-    assert "drill: board.drl has no plated hole section" in pcbway.prepare(
+    assert "drill: board.drl has no plated hole section" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -594,7 +623,7 @@ def test_drill_without_plated_section_blocks(ready):
 def test_non_pdf_assembly_blocks(ready):
     directory, design = ready
     (directory / "assembly.pdf").write_text("not a pdf")
-    assert "assembly: assembly.pdf missing or not a PDF" in pcbway.prepare(
+    assert "assembly: assembly.pdf missing or not a PDF" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -605,7 +634,7 @@ def test_fake_pdf_blocks(ready, content):
     (directory / "assembly.pdf").write_bytes(content)
     assert any(
         "assembly:" in reason
-        for reason in pcbway.prepare(directory, design, REVISION, [])
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -615,7 +644,7 @@ def test_pdf_without_pages_blocks(ready):
         PdfWriter().write(handle)
     assert any(
         "assembly:" in reason
-        for reason in pcbway.prepare(directory, design, REVISION, [])
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -634,7 +663,7 @@ def test_invalid_copper_gerber_blocks(ready, replacement):
     (directory / "board-F_Cu.gtl").write_text(replacement)
     assert any(
         "board-F_Cu.gtl" in reason
-        for reason in pcbway.prepare(directory, design, REVISION, [])
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
     assert not (directory / "pcbway-submission.zip").exists()
 
@@ -644,7 +673,7 @@ def test_blank_paste_layer_is_allowed(ready):
     (directory / "board-B_Paste.gbp").write_text(
         "%TF.FileFunction,Paste,Bot*%\n%FSLAX46Y46*%\n%MOMM*%\nM02*\n"
     )
-    assert pcbway.prepare(directory, design, REVISION, []) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
 
 
 def test_placement_origin_requires_sourced_decision(ready):
@@ -657,7 +686,7 @@ def test_placement_origin_requires_sourced_decision(ready):
     write_simulation(directory, design)
     assert any(
         "pcbway-placement-origin" in reason
-        for reason in pcbway.prepare(directory, design, REVISION, [])
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -674,13 +703,13 @@ def test_placement_origin_must_be_a_sourced_resolved_decision(ready, field, valu
     write_simulation(directory, design)
     assert any(
         "pcbway-placement-origin" in reason
-        for reason in pcbway.prepare(directory, design, REVISION, [])
+        for reason in prepare_qualified(directory, design, REVISION, [])
     )
 
 
 def test_checklist_explains_footprint_anchor_datum(ready):
     directory, design = ready
-    pcbway.prepare(directory, design, REVISION, [])
+    prepare_qualified(directory, design, REVISION, [])
     checklist = (directory / "pcbway-checklist.md").read_text()
     assert "Mid X" in checklist and "Mid Y" in checklist
     assert "footprint anchor" in checklist and "off-center" in checklist
@@ -694,7 +723,7 @@ def test_bom_missing_mpn_blocks(ready):
         "R1,220,Resistor_SMD:R_0402_1005Metric,\n"
         "J2,Conn_01x06,Connector_JST:JST_GH,BM06B-GHS-TBT\n"
     )
-    assert "bom: R1 MPN differs from design" in pcbway.prepare(
+    assert "bom: R1 MPN differs from design" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -705,7 +734,7 @@ def test_bom_missing_component_blocks(ready):
     (directory / "bom.csv").write_text(
         "\n".join(line for line in lines if not line.startswith("R1,")) + "\n"
     )
-    assert "bom: R1 missing" in pcbway.prepare(directory, design, REVISION, [])
+    assert "bom: R1 missing" in prepare_qualified(directory, design, REVISION, [])
 
 
 def test_missing_position_reference_blocks(ready):
@@ -714,7 +743,7 @@ def test_missing_position_reference_blocks(ready):
     (directory / "position.csv").write_text(
         "\n".join(line for line in lines if not line.startswith("R1,")) + "\n"
     )
-    assert "placement: R1 missing from position.csv" in pcbway.prepare(
+    assert "placement: R1 missing from position.csv" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -723,7 +752,7 @@ def test_duplicate_position_reference_blocks(ready):
     directory, design = ready
     lines = (directory / "position.csv").read_text().splitlines()
     (directory / "position.csv").write_text("\n".join([*lines, lines[1]]) + "\n")
-    assert "placement: duplicate reference U1" in pcbway.prepare(
+    assert "placement: duplicate reference U1" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -764,7 +793,7 @@ def test_invalid_placement_blocks(ready, row, reason):
     (directory / "position.csv").write_text("\n".join(lines) + "\n")
     assert any(
         item.startswith(reason)
-        for item in pcbway.prepare(directory, design, REVISION, [])
+        for item in prepare_qualified(directory, design, REVISION, [])
     )
 
 
@@ -772,7 +801,7 @@ def test_component_outside_board_blocks(ready):
     directory, design = ready
     design["components"][0]["x"] = 41.0
     write_simulation(directory, design)
-    assert "placement: U1 is outside the board" in pcbway.prepare(
+    assert "placement: U1 is outside the board" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -782,13 +811,13 @@ def test_missing_or_unsourced_evidence_blocks(ready):
     design["evidence"] = [
         entry for entry in design["evidence"] if entry["id"] != "pcbway-pinout"
     ]
-    assert "evidence: pcbway-pinout must be resolved with a source" in pcbway.prepare(
+    assert "evidence: pcbway-pinout must be resolved with a source" in prepare_qualified(
         directory, design, REVISION, []
     )
     design = make_design()
     design["evidence"][0]["source"] = " "
     write_simulation(directory, design)
-    assert "evidence: pcbway-stackup must be resolved with a source" in pcbway.prepare(
+    assert "evidence: pcbway-stackup must be resolved with a source" in prepare_qualified(
         directory, design, REVISION, []
     )
 
@@ -796,13 +825,13 @@ def test_missing_or_unsourced_evidence_blocks(ready):
 def test_review_required_warning_does_not_block(ready):
     directory, design = ready
     findings = [{"severity": "warning", "code": "review_required", "message": "review"}]
-    assert pcbway.prepare(directory, design, REVISION, findings) == []
+    assert prepare_qualified(directory, design, REVISION, findings) == []
 
 
 def test_review_required_that_is_not_a_warning_blocks(ready):
     directory, design = ready
     findings = [{"severity": "error", "code": "review_required", "message": "review"}]
-    assert pcbway.prepare(directory, design, REVISION, findings) == [
+    assert prepare_qualified(directory, design, REVISION, findings) == [
         "finding review_required: review"
     ]
 
@@ -812,7 +841,7 @@ def test_pcbway_blocked_is_never_ignored(ready):
     findings = [
         {"severity": "warning", "code": "pcbway_blocked", "message": "earlier blocker"}
     ]
-    assert pcbway.prepare(directory, design, REVISION, findings) == [
+    assert prepare_qualified(directory, design, REVISION, findings) == [
         "finding pcbway_blocked: earlier blocker"
     ]
 
@@ -826,7 +855,7 @@ def test_engineering_and_job_findings_block(ready):
             "message": "Net ACC_IN: no route",
         }
     ]
-    assert pcbway.prepare(directory, design, REVISION, findings) == [
+    assert prepare_qualified(directory, design, REVISION, findings) == [
         "finding route_blocked: Net ACC_IN: no route"
     ]
 
@@ -836,12 +865,12 @@ def test_generic_symbols_requires_resolved_pin_review(ready):
     finding = [
         {"severity": "warning", "code": "generic_symbols", "message": "passive pins"}
     ]
-    assert pcbway.prepare(directory, design, REVISION, finding) == []
+    assert prepare_qualified(directory, design, REVISION, finding) == []
     design = make_design(
         evidence=[entry for entry in RESOLVED_EVIDENCE if entry["id"] != "pin-review"]
     )
     write_simulation(directory, design)
-    assert pcbway.prepare(directory, design, REVISION, finding) == [
+    assert prepare_qualified(directory, design, REVISION, finding) == [
         "finding generic_symbols: passive pins"
     ]
 
@@ -856,7 +885,7 @@ def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
     finding = [
         {"severity": "warning", "code": "generic_symbols", "message": "passive pins"}
     ]
-    assert "finding generic_symbols: passive pins" in pcbway.prepare(
+    assert "finding generic_symbols: passive pins" in prepare_qualified(
         directory, design, REVISION, finding
     )
 
@@ -885,7 +914,7 @@ def test_overhang_requires_matching_sourced_decision(ready, changes, finding_cha
     finding = {"severity": "warning", "code": "courtyard_overhang", "ref": "U1",
                "message": "Courtyard extends beyond board"}
     finding.update(finding_changes)
-    reasons = pcbway.prepare(directory, design, REVISION, [finding])
+    reasons = prepare_qualified(directory, design, REVISION, [finding])
     assert ("finding courtyard_overhang: Courtyard extends beyond board" not in reasons) is accepted
 
 
@@ -894,7 +923,7 @@ def test_checklist_written_when_artifacts_missing(tmp_path):
     directory.mkdir()
     design = make_design()
     write_simulation(directory, design)
-    reasons = pcbway.prepare(directory, design, REVISION, [])
+    reasons = prepare_qualified(directory, design, REVISION, [])
     assert "file: board-F_Cu.gtl missing or empty" in reasons
     assert (
         "- file: board-F_Cu.gtl missing or empty"
@@ -907,7 +936,7 @@ def test_archive_excludes_private_sources(ready):
     directory, design = ready
     (directory / "design.json").write_text(json.dumps(design))
     (directory / "board.kicad_pcb").write_text("(kicad_pcb)")
-    assert pcbway.prepare(directory, design, REVISION, []) == []
+    assert prepare_qualified(directory, design, REVISION, []) == []
     with zipfile.ZipFile(directory / "pcbway-submission.zip") as archive:
         names = set(archive.namelist())
     assert "design.json" not in names and "board.kicad_pcb" not in names
