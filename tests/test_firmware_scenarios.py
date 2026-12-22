@@ -263,3 +263,40 @@ def test_window_does_not_change_prior_evaluation_or_raw_events():
         {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0},
         {"at_ns": 10, "kind": "gpio", "gpio": 1, "level": 1},
     ]
+
+
+def test_feedback_is_unresolved_until_initial_application_or_pull():
+    feedback = [{"output": 1, "input": 2, "delay_ns": 100, "inverted": False}]
+    check = {"kind": "level", "gpio": 1}
+    events = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}]
+    no_pull = scenario(feedback=feedback, checks=[check])
+    assert evaluate(no_pull, events)["status"] == "unknown"
+    assert evaluate(scenario(feedback=feedback, pulls={"2": 0}, checks=[check]), events)["status"] == "pass"
+    assert evaluate(no_pull, [*events, {"at_ns": 10, "kind": "feedback", "gpio": 2, "level": 0}])["status"] == "unknown"
+    with_pull = scenario(feedback=feedback, pulls={"2": 0}, checks=[check])
+    assert evaluate(with_pull, [*events, {"at_ns": 10, "kind": "feedback", "gpio": 2, "level": 0}])["status"] == "pass"
+
+
+def test_feedback_application_at_or_before_window_start_resolves_initial_state():
+    check = scenario(
+        observe_from_ns=50,
+        feedback=[{"output": 1, "input": 2, "delay_ns": 10, "inverted": False}],
+        checks=[{"kind": "level", "gpio": 1}],
+    )
+    output = {"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}
+    for at_ns in (10, 50):
+        feedback = {"at_ns": at_ns, "kind": "feedback", "gpio": 2, "level": 0}
+        assert evaluate(check, [output, feedback])["status"] == "pass"
+    floating = {"at_ns": 10, "kind": "feedback", "gpio": 2, "level": "Z"}
+    boundary = {"at_ns": 50, "kind": "feedback", "gpio": 2, "level": 0}
+    assert evaluate(check, [output, floating, boundary])["status"] == "pass"
+    feedback = {"at_ns": 51, "kind": "feedback", "gpio": 2, "level": 0}
+    assert evaluate(check, [output, feedback])["status"] == "unknown"
+
+
+def test_inconclusive_feedback_downgrades_only_passes():
+    check = scenario(checks=[{"kind": "level", "gpio": 1}])
+    high = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}]
+    low = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0}]
+    assert evaluate(check, high, inconclusive_feedback=True)["status"] == "unknown"
+    assert evaluate(check, low, inconclusive_feedback=True)["status"] == "fail"

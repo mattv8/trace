@@ -1,0 +1,61 @@
+"""Strict serialization for the QEMU firmware lab GPIO protocol."""
+
+import re
+
+from tracecad.firmware.models import Scenario, validate_scenario
+
+_GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
+_NUMBER = re.compile(r"0|[1-9][0-9]*", re.ASCII)
+
+
+def lab_script(scenario: Scenario, mcu: dict) -> str:
+    """Serialize a validated scenario without inventing GPIO drivers."""
+    validate_scenario(scenario, mcu)
+    used = {item.gpio for item in scenario.inputs} | {item.gpio for item in scenario.checks}
+    used |= {int(pin) for pin in scenario.pulls}
+    used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
+    if not used <= _GPIO or any(link.output >= 34 for link in scenario.feedback):
+        raise ValueError("unsupported physical GPIO")
+    inputs = sorted(scenario.inputs, key=lambda item: (item.at_ns, item.gpio))
+    if any(item.at_ns >= scenario.end_ns for item in inputs):
+        raise ValueError("input occurs at or after end")
+    if len({(item.at_ns, item.gpio) for item in inputs}) != len(inputs):
+        raise ValueError("duplicate input event")
+    if len({link.input for link in scenario.feedback}) != len(scenario.feedback):
+        raise ValueError("duplicate feedback driver")
+    lines = [f"P {gpio} {value}" for gpio, value in
+             sorted(scenario.pulls.items(), key=lambda item: int(item[0]))]
+    lines += [f"F {link.output} {link.input} {link.delay_ns} {int(link.inverted)}"
+              for link in sorted(scenario.feedback, key=lambda item: item.input)]
+    lines += [f"I {item.at_ns} {item.gpio} {item.level}" for item in inputs]
+    return "".join(f"{line}\n" for line in lines)
+
+
+def lab_events(text: str, end_ns: int) -> list[dict]:
+    """Decode complete ordered lab events, retaining floating and unknown levels."""
+    if not text.endswith("\n"):
+        raise ValueError("incomplete lab event stream")
+    lines = text.splitlines()
+    if not lines or lines[0] != "trace-lab 1":
+        raise ValueError("invalid lab event header")
+    events = []
+    previous = 0
+    for line in lines[1:]:
+        fields = line.split(" ")
+        if (not fields or fields[0] not in ("I", "F")
+                or len(fields) != (4 if fields[0] == "I" else 5)):
+            raise ValueError("invalid lab event")
+        if any(not _NUMBER.fullmatch(value) for value in fields[1:-1]):
+            raise ValueError("invalid lab event number")
+        numbers = [int(value) for value in fields[1:-1]]
+        timestamp, *pins = numbers
+        if (timestamp < previous or timestamp >= end_ns
+                or any(pin not in _GPIO for pin in pins)
+                or (fields[0] == "F" and pins[0] >= 34)
+                or fields[-1] not in ("0", "1", "Z", "X")):
+            raise ValueError("invalid lab event value")
+        previous = timestamp
+        level = fields[-1]
+        events.append({"at_ns": timestamp, "kind": "input" if fields[0] == "I" else "feedback",
+                       "gpio": pins[-1], "level": int(level) if level in ("0", "1") else level})
+    return events

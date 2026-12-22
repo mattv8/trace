@@ -172,7 +172,7 @@ def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) 
     return {"kind": check.kind, "gpio": check.gpio, "status": status, "detail": detail}
 
 
-def evaluate(scenario: Scenario, events: list[dict]) -> dict:
+def evaluate(scenario: Scenario, events: list[dict], *, inconclusive_feedback: bool = False) -> dict:
     valid_events = [
         event for event in events
         if type(event.get("at_ns")) is int and 0 <= event["at_ns"] < scenario.end_ns
@@ -192,10 +192,23 @@ def evaluate(scenario: Scenario, events: list[dict]) -> dict:
             states[event["gpio"]] = {**event, "kind": "gpio", "level": "X"}
         elif event.get("kind") == "feedback":
             feedback_states[event.get("gpio")] = event
+    boundary_feedback = {
+        event.get("gpio") for event in window
+        if event.get("kind") == "feedback" and event["at_ns"] == start_ns
+    }
+    missing_feedback = any(
+        str(link.input) not in scenario.pulls
+        and link.input not in feedback_states
+        and link.input not in boundary_feedback
+        for link in scenario.feedback
+    )
     initial = [{**event, "at_ns": start_ns} for event in states.values()]
-    initial.extend({**event, "at_ns": start_ns} for event in feedback_states.values())
+    initial.extend(
+        {**event, "at_ns": start_ns} for gpio, event in feedback_states.items()
+        if gpio not in boundary_feedback
+    )
     window = initial + window
-    uncertain = len(valid_events) != len(events) or any(
+    uncertain = inconclusive_feedback or missing_feedback or len(valid_events) != len(events) or any(
         (event.get("kind") == "unknown" and event.get("gpio") is None)
         or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown")
         for event in valid_events

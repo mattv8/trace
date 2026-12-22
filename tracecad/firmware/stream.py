@@ -1,0 +1,193 @@
+"""Bounded live collection and conservative validation of emulator traces."""
+
+import os
+from pathlib import Path
+
+from tracecad.esp32.tap import RESET_CAUSES, decode
+from tracecad.firmware.adapter import lab_events
+from tracecad.firmware.models import Scenario
+
+_MAX_BYTES = 8 * 1024 * 1024
+_CHUNK = 64 * 1024
+_ICOUNT_ROUNDING_NS = 7
+_LEVEL = {"high": 1, "low": 0, "hiz": "Z", "unknown": "X"}
+
+
+class Stream:
+    def __init__(self, workdir: Path, scenario: Scenario, pins: set[int]):
+        self.workdir = workdir
+        self.scenario = scenario
+        self.pins = set(pins)
+        self._data = {name: bytearray() for name in ("tap.txt", "lab.events", "uart.log")}
+        self._identities = {}
+        self._emitted = {"tap": 0, "lab": 0, "uart": 0}
+        self._last_time = 0
+        self._uart_size = 0
+        self.inconclusive_feedback = False
+
+    def _read(self):
+        for name, data in self._data.items():
+            try:
+                with (self.workdir / name).open("rb") as source:
+                    info = os.fstat(source.fileno())
+                    identity = (info.st_dev, info.st_ino)
+                    if name in self._identities and self._identities[name] != identity:
+                        raise ValueError("trace file replaced")
+                    self._identities[name] = identity
+                    offset = self._uart_size if name == "uart.log" else len(data)
+                    if info.st_size < offset or info.st_size > _MAX_BYTES:
+                        raise ValueError("trace file truncated or too large")
+                    source.seek(offset)
+                    chunk = source.read(min(_CHUNK, _MAX_BYTES + 1 - offset))
+                    if name == "uart.log":
+                        self._uart_size += len(chunk)
+                    else:
+                        data.extend(chunk)
+            except FileNotFoundError:
+                if name in self._identities:
+                    raise ValueError("trace file disappeared") from None
+
+    def _tap(self, final):
+        text = bytes(self._data["tap.txt"]).decode("ascii")
+        if not final:
+            text = text[:text.rfind("\n") + 1]
+        decoded = decode(text, pins=sorted(self.pins), duration_ns=self.scenario.end_ns,
+                         method="emulated-peripheral")
+        if decoded.truncated:
+            raise ValueError("incomplete tap")
+        events = []
+        initial = True
+        for line in text.splitlines()[1:]:
+            fields = line.split(" ")
+            kind, time = fields[0], int(fields[1])
+            if time >= self.scenario.end_ns:
+                raise ValueError("tap event outside run")
+            if initial and (kind != "P" or time != 0):
+                initial = False
+                if kind == "R" and time == 0 and int(fields[2], 16) == 15:
+                    continue
+            if kind == "P" and int(fields[2]) in self.pins:
+                events.append({"at_ns": time, "kind": "gpio", "gpio": int(fields[2]),
+                               "level": _LEVEL[{"H": "high", "L": "low", "Z": "hiz",
+                                                "X": "unknown"}[fields[3]]]})
+            elif kind == "R":
+                if time:
+                    cause = int(fields[3] if int(fields[2], 16) & 1 else fields[4])
+                    events.append({"at_ns": time, "kind": "reset",
+                                   "detail": RESET_CAUSES.get(cause, f"UNKNOWN_{cause}")})
+            elif kind == "U":
+                events.append({"at_ns": time, "kind": "unknown", "detail": "unmodeled peripheral write"})
+        return events
+
+    def _lab(self, final):
+        raw = bytes(self._data["lab.events"])
+        if not final:
+            raw = raw[:raw.rfind(b"\n") + 1]
+        return lab_events(raw.decode("ascii"), self.scenario.end_ns)
+
+    def _validate(self, tap, lab):
+        pulls = sorted(map(int, self.scenario.pulls))
+        for index, gpio in enumerate(pulls):
+            if (index >= len(lab) or lab[index]["kind"] != "input"
+                    or lab[index]["at_ns"] != 0 or lab[index]["gpio"] != gpio
+                    or lab[index]["level"] != self.scenario.pulls[str(gpio)]):
+                raise ValueError("missing initial pull observation")
+        remaining = lab[len(pulls):]
+        for item in sorted(self.scenario.inputs, key=lambda value: (value.at_ns, value.gpio)):
+            match = next((e for e in remaining if e["kind"] == "input" and e["gpio"] == item.gpio), None)
+            if match is None or match["at_ns"] < item.at_ns or match["level"] != item.level:
+                raise ValueError("missing or invalid scripted input")
+            remaining.remove(match)
+        if any(event["kind"] == "input" and event["gpio"] in {item.gpio for item in self.scenario.inputs}
+               for event in remaining):
+            raise ValueError("unexpected scripted input")
+
+        lines = bytes(self._data["lab.events"]).decode("ascii").splitlines()[1:]
+        raw_feedback = [line.split(" ") for line in lines if line.startswith("F ")]
+        inconclusive_feedback = False
+        for link in self.scenario.feedback:
+            observed = [line for line in raw_feedback
+                        if int(line[2]) == link.output and int(line[3]) == link.input]
+            source = [event for event in tap if event["kind"] == "gpio" and event["gpio"] == link.output]
+            if not source:
+                raise ValueError("missing feedback source")
+            expected = []
+            previous = object()
+            for event in source:
+                value = event["level"]
+                if value == previous:
+                    continue
+                previous = value
+                if event["at_ns"] + link.delay_ns >= self.scenario.end_ns:
+                    continue
+                if type(value) is int and link.inverted:
+                    value = 1 - value
+                if value == "Z":
+                    value = self.scenario.pulls.get(str(link.input), "Z")
+                expected.append((event["at_ns"] + link.delay_ns, str(value)))
+            if len(observed) > len(expected):
+                raise ValueError("missing or unexpected feedback application")
+            if any(int(record[1]) < time or record[4] != value
+                   for record, (time, value) in zip(observed, expected)):
+                raise ValueError("invalid feedback application")
+            missing = expected[len(observed):]
+            if any(time < self.scenario.end_ns - _ICOUNT_ROUNDING_NS for time, _ in missing):
+                raise ValueError("missing or unexpected feedback application")
+            inconclusive_feedback |= bool(missing)
+        if len(raw_feedback) != sum(e["kind"] == "feedback" for e in lab):
+            raise ValueError("invalid feedback records")
+        if any(not any(int(line[2]) == link.output and int(line[3]) == link.input
+                       for link in self.scenario.feedback) for line in raw_feedback):
+            raise ValueError("unexpected feedback link")
+        self.inconclusive_feedback = inconclusive_feedback
+
+    def poll(self) -> list[dict]:
+        self._read()
+        result = []
+        for name, parser in (("tap", self._tap), ("lab", self._lab)):
+            try:
+                events = parser(False)
+            except (ValueError, UnicodeError):
+                continue
+            if name == "lab":
+                events = [event for event in events if event["gpio"] in self.pins]
+            if len(events) < self._emitted[name]:
+                raise ValueError("trace events lost")
+            result.extend(events[self._emitted[name]:])
+            self._emitted[name] = len(events)
+        self._last_time = max(self._last_time, *(event["at_ns"] for event in result), 0)
+        count = self._uart_size
+        if count > self._emitted["uart"]:
+            result.append({"at_ns": self._last_time,
+                           "kind": "uart", "detail": f"{count - self._emitted['uart']} bytes (untimed)"})
+            self._emitted["uart"] = count
+        return result
+
+    def finish(self) -> list[dict]:
+        while True:
+            sizes = (self._uart_size, *(len(data) for data in self._data.values()))
+            self._read()
+            if sizes == (self._uart_size, *(len(data) for data in self._data.values())):
+                break
+        if any(name not in self._identities for name in self._data):
+            raise ValueError("missing trace file")
+        for name in ("tap.txt", "lab.events"):
+            with (self.workdir / name).open("rb") as source:
+                info = os.fstat(source.fileno())
+                if ((info.st_dev, info.st_ino) != self._identities[name]
+                        or info.st_size != len(self._data[name])):
+                    raise ValueError("trace file changed")
+                for offset in range(0, info.st_size, _CHUNK):
+                    if source.read(_CHUNK) != self._data[name][offset:offset + _CHUNK]:
+                        raise ValueError("trace file changed")
+        try:
+            tap, lab = self._tap(True), self._lab(True)
+        except UnicodeError as error:
+            raise ValueError("invalid trace encoding") from error
+        self._validate(tap, lab)
+        events = sorted(tap + [event for event in lab if event["gpio"] in self.pins],
+                        key=lambda event: event["at_ns"])
+        if self._uart_size:
+            events.append({"at_ns": max((event["at_ns"] for event in events), default=0),
+                           "kind": "uart", "detail": f"{self._uart_size} bytes (untimed)"})
+        return events
