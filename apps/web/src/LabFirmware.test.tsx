@@ -322,6 +322,7 @@ describe('records', () => {
     const rows = all(root, (item) => item.attrs['data-fault-id'] !== undefined)
     expect(rows.map(row => row.attrs['data-fault-id'])).toEqual(['A7-poweron:A7-poweron:gpio25', 'A7-poweron:A7-poweron:gpio27'])
     expect(textOf(rows[0])).toContain('1.5000 ms')
+    expect(textOf(root)).toContain('How long each output stayed closed in total, including any time before the fault')
     expect(textOf(rows[1])).toContain('Still closed at the end of the 2000 ms window')
     expect(all(rows[1], (item) => item.attrs.class === 'lab-warning')).toHaveLength(1)
     const faultGate = all(root, (item) => item.attrs['data-gate-id'] === 'firmware-faults')[0]

@@ -15,9 +15,13 @@ GATE_CASES = [
 ]
 
 
-def record(method, kind, scenarios, repro):
+def record(method, kind, scenarios, repro, *, policy_checks=True):
     # An emulated-system record lists one observation digest per run; the other methods list none.
     observations = ["4" * 64] * 3 if method == "emulated-system" else None
+
+    def names(scenario):
+        return evidence.PULSE_CHECKS.get(scenario, ("check",)) if policy_checks else ("check",)
+
     return {
         "schema": "trace.firmware-evidence/1", "method": method,
         "subject": {
@@ -30,8 +34,8 @@ def record(method, kind, scenarios, repro):
                      "options": ["-icount"], "seed": 1},
         "models": [{"name": "rmt", "version": "1", "validation": "self-authored",
                     "rules": [{"id": "rule", "basis": "documented"}]}],
-        "scenarios": [{"id": scenario, "passed": True, "checks": [{"name": "check", "status": "pass",
-                       "detail": "ok"}], "pin_trace_sha256": "2" * 64, "shape_sha256": "3" * 64,
+        "scenarios": [{"id": scenario, "passed": True, "checks": [{"name": name, "status": "pass",
+                       "detail": "ok"} for name in names(scenario)], "pin_trace_sha256": "2" * 64, "shape_sha256": "3" * 64,
                        "cpu_time_spread_ns": 0, "runs": 3, "reproducibility": repro,
                        "closures": [{"fault": "reset", "gpio": 25, "closure_ns": 5, "window_ns": 10}],
                        "observations_sha256": observations}
@@ -68,7 +72,7 @@ COMMITTED_CASES = {
 
 def committed_text(method):
     """A record of a non-system method as the committed code wrote it: no observations key at all."""
-    data = record(method, *COMMITTED_CASES[method])
+    data = record(method, *COMMITTED_CASES[method], policy_checks=False)
     for item in data["scenarios"]:
         item.pop("observations_sha256", None)
     return json.dumps(data, sort_keys=True, separators=(",", ":"))
@@ -734,7 +738,7 @@ def test_legacy_networked_record_digest_is_unchanged():
 
 
 def test_stored_pulse_record_digest_is_unchanged():
-    pulse = record("emulated-peripheral", "fixture", ["A1", "A2", "A3", "A4", "A5"], "shape")
+    pulse = record("emulated-peripheral", "fixture", ["A1", "A2", "A3", "A4", "A5"], "shape", policy_checks=False)
     assert evidence.digest(pulse) == "d26bb0215737d32f049b4d09d0798ca0689d485b080d9e51d63c14179db8bc6e"
 
 
@@ -960,3 +964,25 @@ def test_old_profile_kind_is_rejected_at_validation():
     data = record("emulated-system", "mini-profile-image", ["B1"], "outcome")
     with pytest.raises(ValueError):
         evidence.FirmwareEvidence.model_validate(data)
+
+
+@pytest.mark.parametrize("scenario", ["A1", "A2", "A3", "A4", "A5"])
+@pytest.mark.parametrize("change", ["omit", "substitute", "duplicate"])
+def test_pulse_gate_requires_exactly_the_policy_checks(scenario, change):
+    data = record(*GATE_CASES[0][1:])
+    checks = next(item for item in data["scenarios"] if item["id"] == scenario)["checks"]
+    if change == "omit":
+        checks.pop()
+    elif change == "substitute":
+        checks[-1] = {**checks[-1], "name": "check"}
+    else:
+        checks.append(dict(checks[-1]))
+    assert (f"Scenario {scenario} checks are not the pulse policy checks."
+            in evidence.evaluate("firmware-pulses", data).blockers)
+
+
+def test_pulse_policy_names_the_checks_the_evaluation_writes():
+    from tracecad.esp32 import scenarios
+
+    assert dict(evidence.PULSE_CHECKS) == {
+        item.id: tuple(check.name for check in item.checks) for item in scenarios.tier_a([])}

@@ -436,6 +436,3 @@ def unobserved_trace(end_ns: int) -> tap.Decoded:
         "limitations": ["tap not observed"],
     })
     return tap.Decoded(trace=trace, unmodelled=[], truncated=True, dropped_tail="")
-
-
-

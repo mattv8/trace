@@ -253,7 +253,7 @@ function GateRow({ gate, record }: { gate: FirmwareGateView; record: FirmwareEvi
 function FaultTable({ faults }: { faults: FaultClosure[] }) {
   return <div data-evidence-part="faults">
     <h4 className="lab-evidence-subtitle">Closure durations</h4>
-    <p className="muted">Time each output stayed closed after the fault, in emulator time. No limit is applied and nothing here passes or fails. The longest closure on a real board is the stuck-contact measurement.</p>
+    <p className="muted">How long each output stayed closed in total, including any time before the fault, in emulator time. No limit is applied and nothing here passes or fails. The longest closure on a real board is the stuck-contact measurement.</p>
     <div className="lab-evidence-table"><table className="data-table" data-evidence-part="fault-table">
       <thead><tr><th>Fault</th><th>Scenario</th><th>GPIO</th><th>Closed for</th><th>Observed for</th></tr></thead>
       <tbody>{faults.map((fault) => <tr key={`${fault.id}|${fault.window_ns}`} data-fault-id={fault.id}>
