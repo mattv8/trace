@@ -99,6 +99,8 @@ class Jobs:
         return self.store.source(name, revision)
 
     def submit(self, name: str, revision: str, kind: str) -> dict:
+        from .identity.accounting import submit_job
+
         if not isinstance(kind, str) or kind not in KINDS:
             raise ValueError("invalid job kind")
         self._revision(name, revision)
@@ -109,11 +111,19 @@ class Jobs:
                 raise RuntimeError("too many pending jobs")
             job_id = uuid.uuid4().hex
             directory = self._directory(name, job_id)
-            directory.mkdir(mode=0o700, parents=True)
             job = {"id": job_id, "revision": revision, "kind": kind,
                    "status": "queued", "findings": [], "files": [],
                    "created_at": datetime.now(UTC).isoformat()}
-            _write_job(directory / "job.json", job)
+            created = False
+            try:
+                with submit_job(self.store, name, job):
+                    directory.mkdir(mode=0o700, parents=True)
+                    created = True
+                    _write_job(directory / "job.json", job)
+            except BaseException:
+                if created:
+                    shutil.rmtree(directory)
+                raise
             return job
 
     def _jobs(self, root: Path):
@@ -205,7 +215,10 @@ class Jobs:
         return False
 
     def _run(self, name: str, directory: Path, job: dict) -> None:
-        job.update(status="running", findings=[], files=[])
+        started = time.monotonic()
+        job.update(status="running", findings=[], files=[], started_at=int(time.time()))
+        job.pop("finished_at", None)
+        job.pop("duration_ms", None)
         _write_job(directory / "job.json", job)
         try:
             if job["kind"] not in KINDS:
@@ -248,6 +261,7 @@ class Jobs:
         except Exception as exc:  # noqa: BLE001 - a failed job must not stop the worker
             job.update(status="failed", findings=[{"severity": "error", "code": "job_failed",
                                                     "message": str(exc)}], files=[])
+        job.update(finished_at=int(time.time()), duration_ms=int((time.monotonic() - started) * 1000))
         _write_job(directory / "job.json", job)
 
     def work(self) -> None:
