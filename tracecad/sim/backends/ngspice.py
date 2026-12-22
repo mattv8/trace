@@ -1,0 +1,356 @@
+"""Bounded batch execution and strict reading of ngspice ASCII raw files."""
+
+import math
+import os
+import re
+import secrets
+import selectors
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from itertools import pairwise
+from pathlib import Path
+
+MAX_RAW_BYTES = 16 * 1024 * 1024
+MAX_DIAGNOSTIC_BYTES = 1024 * 1024
+MAX_POINTS = 100_000
+MAX_VARIABLES = 129
+TIMEOUT_SECONDS = 20
+VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
+FAILURE_DIAGNOSTIC = re.compile(
+    rb"(?im)^\s*(?:fatal|error|timestep too small)|"
+    rb"singular\s+matrix|(?:convergence|converging)[^\r\n]*fail|"
+    rb"fail(?:ed|ure)?[^\r\n]*converg|no\s+convergence|"
+    rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail"
+)
+UNSAFE_NATIVE_LINE = re.compile(r"(?i)^\s*(?:\+|a\S*(?:\s|$)|\.(?:control|endc|inc|include|lib)\b)")
+COMPILER_TITLE = "Trace electrical analysis"
+LIMITED_EXEC = (
+    "import os,resource,sys;"
+    f"resource.setrlimit(resource.RLIMIT_FSIZE,({MAX_RAW_BYTES},{MAX_RAW_BYTES}));"
+    f"resource.setrlimit(resource.RLIMIT_CPU,({TIMEOUT_SECONDS},{TIMEOUT_SECONDS + 1}));"
+    "os.execv(sys.argv[1],sys.argv[1:])"
+)
+
+
+def _parse_raw(raw: bytes) -> dict:
+    """Read one complete real or complex ASCII raw plot, without trusting its counts."""
+    if len(raw) > MAX_RAW_BYTES:
+        raise ValueError("Simulation output exceeds the size limit")
+    try:
+        text = raw.decode("ascii")
+        header, data = text.split("Values:\n", 1)
+        fields, variables = header.split("Variables:\n", 1)
+        metadata = dict(line.split(":", 1) for line in fields.splitlines() if ":" in line)
+        count = int(metadata["No. Variables"])
+        points = int(metadata["No. Points"])
+        flags = metadata["Flags"].strip().split()
+        if flags not in (["real"], ["complex"]) or not 1 <= count <= MAX_VARIABLES:
+            raise ValueError
+        if not 1 <= points <= MAX_POINTS:
+            raise ValueError
+        entries = [line.split() for line in variables.splitlines() if line.strip()]
+        if len(entries) != count or any(int(row[0]) != i or len(row) < 3 for i, row in enumerate(entries)):
+            raise ValueError
+        names = [row[1].lower() for row in entries]
+        if len(set(names)) != len(names):
+            raise ValueError
+        lines = [line.split() for line in data.splitlines() if line.strip()]
+        if len(lines) != count * points:
+            raise ValueError
+        values = []
+        for point in range(points):
+            row = []
+            for index in range(count):
+                parts = lines[point * count + index]
+                if index == 0:
+                    if len(parts) != 2 or int(parts[0]) != point:
+                        raise ValueError
+                    token = parts[1]
+                else:
+                    if len(parts) != 1:
+                        raise ValueError
+                    token = parts[0]
+                if flags == ["complex"]:
+                    real, imaginary = token.split(",")
+                    value = complex(float(real), float(imaginary))
+                else:
+                    value = float(token)
+                if not math.isfinite(value.real) or not math.isfinite(value.imag):
+                    raise ValueError
+                row.append(value)
+            values.append(row)
+        return {"variables": names, "values": values, "complex": flags == ["complex"]}
+    except (ValueError, KeyError, IndexError, UnicodeError, OverflowError):
+        raise ValueError("Invalid or incomplete simulation output") from None
+
+
+def _version(executable: str) -> str:
+    try:
+        result = subprocess.run(
+            [executable, "-n", "--version"], capture_output=True, timeout=5, check=True
+        )
+        output = result.stdout[:4096].decode("utf-8", "replace")
+        match = re.search(r"ngspice[-\s]+(\d+(?:\.\d+)*)", output, re.IGNORECASE)
+        if not match:
+            raise ValueError
+        return match.group(1)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ValueError("Unable to determine ngspice version") from None
+
+
+def _execute(executable: str, deck: str) -> bytes:
+    try:
+        with tempfile.TemporaryDirectory(prefix="tracecad-spice-") as directory:
+            path = Path(directory)
+            (path / "circuit.cir").write_text(deck, encoding="ascii")
+            with (path / "diagnostic").open("wb") as diagnostic:
+                result = subprocess.run(
+                    [sys.executable, "-I", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
+                    cwd=directory,
+                    stdin=subprocess.DEVNULL,
+                    stdout=diagnostic,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                    timeout=TIMEOUT_SECONDS,
+                    env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
+                )
+            if result.returncode or (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
+                raise ValueError
+            raw_path = path / "result.raw"
+            if raw_path.stat().st_size > MAX_RAW_BYTES:
+                raise ValueError
+            if FAILURE_DIAGNOSTIC.search((path / "diagnostic").read_bytes()):
+                raise ValueError
+            return raw_path.read_bytes()
+    except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
+        raise ValueError("Simulation failed or exceeded its limits") from None
+
+
+def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, bytes]:
+    process = None
+    completed = False
+    try:
+        process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        stdout, stderr = bytearray(), bytearray()
+        position = 0
+        deadline = time.monotonic() + TIMEOUT_SECONDS
+        with selectors.DefaultSelector() as selector:
+            for stream in (process.stdin, process.stdout, process.stderr):
+                os.set_blocking(stream.fileno(), False)
+            selector.register(process.stdin, selectors.EVENT_WRITE)
+            selector.register(process.stdout, selectors.EVENT_READ)
+            selector.register(process.stderr, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                for key, _ in selector.select(remaining):
+                    stream = key.fileobj
+                    if stream is process.stdin:
+                        position += os.write(stream.fileno(), deck[position:position + 65536])
+                        if position == len(deck):
+                            selector.unregister(stream)
+                            stream.close()
+                    else:
+                        chunk = os.read(stream.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(stream)
+                            stream.close()
+                            continue
+                        target = stdout if stream is process.stdout else stderr
+                        target.extend(chunk)
+                        limit = MAX_RAW_BYTES + MAX_DIAGNOSTIC_BYTES if target is stdout else MAX_DIAGNOSTIC_BYTES
+                        if len(target) > limit:
+                            raise ValueError
+        if process.wait(timeout=max(0.01, deadline - time.monotonic())):
+            raise ValueError
+        completed = True
+        return bytes(stdout), bytes(stderr)
+    finally:
+        if not completed:
+            if process is not None:
+                process.kill()
+                process.wait()
+            try:
+                subprocess.run(
+                    [command[0], "rm", "-f", name],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=5, check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+
+def _container_raw(output: bytes, stderr: bytes) -> tuple[bytes, str]:
+    lines = output.splitlines(keepends=True)
+    start = next((i for i, line in enumerate(lines) if line.startswith(b"Title: ")), None)
+    if start is None:
+        raise ValueError
+    marker = next((i for i in range(start, len(lines)) if lines[i].strip() == b"Values:"), None)
+    if marker is None:
+        raise ValueError
+    header = b"".join(lines[start:marker])
+    variables = re.search(rb"(?m)^No\. Variables:\s*(\d+)\s*$", header)
+    points = re.search(rb"(?m)^No\. Points:\s*(\d+)\s*$", header)
+    if not variables or not points:
+        raise ValueError
+    count, length = int(variables.group(1)), int(points.group(1))
+    if not 1 <= count <= MAX_VARIABLES or not 1 <= length <= MAX_POINTS:
+        raise ValueError
+    end = marker + 1
+    remaining = count * length
+    while remaining and end < len(lines):
+        if lines[end].strip():
+            remaining -= 1
+        end += 1
+    if remaining:
+        raise ValueError
+    diagnostic = b"".join(lines[:start] + lines[end:]) + stderr
+    version = re.search(rb"(?im)^Command:\s*ngspice[-\s]+(\d+(?:\.\d+)*)", header)
+    if not version:
+        version = re.search(rb"(?im)^ngspice[-\s]+(\d+(?:\.\d+)*) done\s*$", diagnostic)
+    if not version:
+        raise ValueError
+    if len(diagnostic) > MAX_DIAGNOSTIC_BYTES or FAILURE_DIAGNOSTIC.search(diagnostic):
+        raise ValueError
+    return b"".join(lines[start:end]), version.group(1).decode("ascii")
+
+
+def _image_without_volumes(docker: str, image: str) -> bool:
+    try:
+        result = subprocess.run(
+            [docker, "image", "inspect", "--format", "{{if .Config.Volumes}}yes{{else}}no{{end}}", image],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=True,
+        )
+        return result.stdout.strip() == b"no"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _execute_private(deck: str) -> tuple[bytes, str]:
+    image = os.environ.get("TRACE_NGSPICE_IMAGE", "")
+    docker = shutil.which("docker")
+    if (
+        not re.fullmatch(r"sha256:[0-9a-f]{64}", image)
+        or not docker
+        or not _image_without_volumes(docker, image)
+    ):
+        raise ValueError("Imported models require an isolated solver")
+    name = "tracecad-ngspice-" + secrets.token_hex(16)
+    command = [
+        docker, "run", "--pull=never", "--rm", "--network=none", "--read-only",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--user", "65534:65534", "--pids-limit", "16", "--cpus", "1",
+        "--memory", "256m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+        "--name", name, "--log-driver=none", "-i", "--entrypoint", "ngspice", image, "-n", "-b",
+    ]
+    try:
+        data = deck.encode("ascii")
+        if not data or len(data) > MAX_RAW_BYTES:
+            raise ValueError
+        output, stderr = _container_io(command, data, name)
+        return _container_raw(output, stderr)
+    except (OSError, UnicodeError, subprocess.SubprocessError, ValueError, TimeoutError):
+        raise ValueError("Isolated simulation failed or exceeded its limits") from None
+
+
+def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
+    analysis = bench["analysis"]
+    rows = parsed["values"]
+    names = parsed["variables"]
+    vectors = compiled["vectors"]
+    probes = bench.get("probes", [])
+    if len(vectors) != len(probes) or not vectors:
+        raise ValueError("Simulation vectors do not match probes")
+    expected_complex = analysis == "ac"
+    if parsed["complex"] != expected_complex:
+        raise ValueError("Simulation returned an unexpected data type")
+    if analysis == "op":
+        if len(rows) != 1:
+            raise ValueError("Incomplete operating point")
+        x = [0.0]
+    else:
+        x = [float(row[0].real) for row in rows]
+        descending = analysis == "dc" and bench["sweep"]["stop"] < bench["sweep"]["start"]
+        if any((b >= a if descending else b <= a) for a, b in pairwise(x)):
+            raise ValueError("Invalid simulation axis")
+        if analysis == "tran":
+            stop = float(bench["duration_s"])
+            if abs(x[0]) > max(1e-15, stop * 1e-6) or x[-1] < stop * (1 - 1e-6):
+                raise ValueError("Incomplete transient")
+            step = float(bench["step_s"])
+            if any(b - a > step * (1 + 1e-5) for a, b in pairwise(x)):
+                raise ValueError("Incomplete transient")
+        elif analysis in ("dc", "ac"):
+            sweep = bench["sweep"]
+            start, stop = float(sweep["start"]), float(sweep["stop"])
+            if len(x) != int(sweep["points"]):
+                raise ValueError("Incomplete sweep")
+            if not math.isclose(x[0], start, rel_tol=1e-6, abs_tol=1e-12) or not math.isclose(
+                x[-1], stop, rel_tol=1e-6, abs_tol=1e-12
+            ):
+                raise ValueError("Incomplete sweep")
+    traces = []
+    for vector, probe in zip(vectors, probes, strict=True):
+        try:
+            index = names.index(vector.lower())
+        except ValueError:
+            raise ValueError("Simulation omitted a requested vector") from None
+        values = [row[index] for row in rows]
+        kind = probe["kind"]
+        if analysis == "ac":
+            values = [math.degrees(math.atan2(value.imag, value.real)) if kind == "phase" else abs(value) for value in values]
+        else:
+            values = [float(value) for value in values]
+        if not all(math.isfinite(value) for value in values):
+            raise ValueError("Non-finite simulation output")
+        unit = {"voltage": "V", "current": "A", "phase": "deg", "power": "W", "logic": ""}.get(kind, "")
+        traces.append({"name": probe["id"], "unit": unit, "values": values})
+    axis = {"op": "V", "dc": "V", "tran": "s", "ac": "Hz"}[analysis]
+    if analysis == "dc":
+        source_id = bench["sweep"].get("source")
+        if any(source.get("id") == source_id and source.get("kind") == "current" for source in bench.get("sources", [])):
+            axis = "A"
+    return {"axis": axis, "x": x, "traces": traces, "engine": "ngspice", "version": version, "limitations": [], "events": []}
+
+
+def run(compiled: dict, bench: dict) -> dict:
+    """Run compiler-generated decks only; imported models are never run natively."""
+    private = compiled.get("private") or any(
+        model.get("private") or model.get("kind") == "subckt"
+        for model in compiled.get("models", {}).values()
+    )
+    if private and not re.fullmatch(r"sha256:[0-9a-f]{64}", os.environ.get("TRACE_NGSPICE_IMAGE", "")):
+        raise ValueError("Imported models require an isolated solver")
+    analysis = bench.get("analysis")
+    vectors = compiled.get("vectors", [])
+    deck = compiled.get("deck")
+    if analysis not in {"op", "dc", "ac", "tran"} or not isinstance(deck, str):
+        raise ValueError("Invalid simulation request")
+    lines = deck.splitlines()
+    if not lines or lines[0] != COMPILER_TITLE:
+        raise ValueError("Invalid simulation deck title")
+    if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
+        raise ValueError("Invalid simulation deck")
+    if not vectors or len(vectors) > MAX_VARIABLES - 1 or any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in vectors):
+        raise ValueError("Invalid simulation vectors")
+    deck += "\n.option filetype=ascii\n.save " + " ".join(vectors) + "\n"
+    if private:
+        output, version = _execute_private(
+            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
+        )
+    else:
+        executable = shutil.which("ngspice")
+        if not executable:
+            raise ValueError("ngspice is unavailable")
+        version = _version(executable)
+        output = _execute(executable, deck + ".end\n")
+    try:
+        return _wave(_parse_raw(output), compiled, bench, version)
+    except (KeyError, TypeError, OverflowError):
+        raise ValueError("Invalid simulation request or output") from None

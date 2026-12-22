@@ -1,0 +1,208 @@
+# Simulate a new circuit
+
+Use `simulation_spec` to describe electrical behavior separately from board
+placement. It takes precedence over legacy `simulation` targets and the
+Garage, LED and passive Lab profiles. An incomplete specification is useful
+while building a design: Trace reports missing bindings rather than guessing
+models or falling back to a different circuit.
+
+## Try the amplifier
+
+With `uv` and `ngspice` on PATH, use a store without an existing `amplifier`:
+
+```sh
+uv run tracecad import examples/amplifier/design.json
+uv run tracecad lab amplifier
+uv run tracecad lab amplifier --settings '{"bench":"operating-point","corner":"nominal"}'
+uv run tracecad lab amplifier --settings '{"bench":"operating-point","corner":"saturation"}'
+```
+
+The [design](../examples/amplifier/design.json) connects a 2 kΩ feedback
+resistor and 1 kΩ resistor to a non-inverting amplifier. The ideal gain is
+1 + 2/1 = 3. With 1 V in, expect about 3 V out. The second run intentionally
+asks for 6 V from a 5 V supply. The output clips at 5 V and the 2.95–3.05 V
+check fails. Both runs complete. Neither verifies an actual op-amp.
+
+In **Lab**, choose a testbench and corner. Inspect the model list and
+diagnostics first. `resolved` counts bound parts, not verified parts.
+`unlocked` means the design does not pin the model digest. Requirement
+coverage counts requirements with assertions, including failing assertions.
+An unavailable run has no usable measurements. Checks use the full solver
+waveform; the chart may show fewer points.
+
+## Agent workflow
+
+1. Call `design_schema`, `simulation_capabilities` and `project_inspect`.
+   Use `simulation_inspect` for binding diagnostics. MCP clients may prefix
+   these names with `trace_`.
+2. Search `model_search` and read `model_inspect`. Verify the exact device,
+   package, datasheet pin functions and **terminal order**. `model_bind`
+   takes a component `ref`, a `binding` and the current `expected` revision.
+   `testbench_apply` replaces the entire `simulation_spec` and locks the
+   supplied models. Preserve unrelated benches and requirements.
+3. Call `simulation_compile` with `name`, `revision` and `settings`, e.g.
+   `{"bench":"operating-point","corner":"nominal"}`. Check resolved values,
+   roles, unsupported behavior and source/load assumptions. A compile digest
+   identifies an input, not a successful execution.
+4. `simulation_submit` runs the selected case synchronously. Read the summary
+   with `simulation_result` using its `id` and revision. `lab_run` returns
+   display traces. Check every required corner, not just the default.
+5. On failure, inspect the probe, limits, margin and nets. Apply a circuit
+   change with `schematic_apply` against the current revision. Rebind if the
+   package or device changed. Rerun and use `simulation_compare` with
+   `before`, `after`, `before_revision` and `after_revision`. Stop on missing
+   source evidence or repeated failures. Don't widen limits to pass.
+6. `simulation_qualify` queues the manufacturing worker. Inspect
+   `job_status.gate` for that revision. This does not place an order.
+
+## Input reference
+
+`simulation_spec.version` is `1`. Use the schema returned by
+`simulation_capabilities` for the complete JSON contract. Quantities are SI
+unless named otherwise. `ground` selects one actual reference net. Separate
+returns remain separate. `components[].pins` maps physical pads to nets;
+an empty net means intentional no-connect. Each binding's `pin_map` maps
+model terminal names to pad strings and covers connected pads exactly once.
+Component reference prefixes do not select models.
+
+| Model ID | Terminals | Behavior |
+|---|---|---|
+| `resistor`, `capacitor`, `inductor` | `p,n` | Ideal; value from component or explicit SI parameter |
+| `diode`, `led` | `a,k` | Exponential junction (`is`, `n`) |
+| `npn`, `pnp` | `c,b,e` | Generic BJT (`is`, `bf`) |
+| `nmos`, `pmos` | `d,g,s` | Bulk tied to source (`vto`, `kp`) |
+| `opamp`, `comparator` | `plus,minus,vp,vn,out` | Finite gain clipped to rails, no dynamics |
+| `regulator` | `in,gnd,out` | Output set point and dropout, no current or thermal limit |
+| `switch` | `p,n,cp,cn` | Voltage-controlled resistance |
+| `port` | Named boundary pins | No internal device; declare external behavior in the bench |
+| `digital` | Gate roles | Timed logic or continuous bridge as described below |
+
+Each testbench has a unique `id`, an `analysis`, sources, loads, probes,
+assertions and optional named `corners`. No explicit corners means one
+`nominal` run. The complete matrix is limited to 32 runs. Corner `sources`
+override source values, `parameters` override model parameters by ref,
+`temperature_c` sets solver temperature and `faults` opens or shorts
+two-terminal parts. A short uses 1 µΩ. A temperature setting is not evidence
+that a model predicts physical temperature behavior.
+
+- `op` solves one DC operating point. `dc` sweeps a named source.
+  `ac` sweeps positive frequencies linearly using at least three points;
+  set a source's `ac` amplitude. `tran` requires `duration_s` and `step_s`.
+- Sources support `dc`, `current`, `pulse`, `sine` and `pwl`. Connect
+  `net` to `return_net` (defaults to the explicit ground). PWL points
+  are increasing `[seconds, volts]` pairs. A PWL corner value changes
+  the DC bias, not the table. Loads are parallel resistance/capacitance.
+- Voltage and phase probes name nets; current and power probes name voltage
+  sources. Positive current flows into the positive source terminal.
+  Power is signed absorbed power. Check the sign before integrating energy.
+- `requirements` maps IDs to source descriptions. Each assertion identifies
+  a requirement, probe, metric and acceptance bounds. Time windows use
+  seconds, AC positions use Hz. Timing metrics use interpolated crossings;
+  rise/fall times use 10–90% of the observed span. AC gain uses the magnitude
+  ratio at `at`; a missing frequency or zero reference is unknown. A missing
+  bound, unavailable effect or invalid measurement cannot pass. Explicit
+  `effect` names the applicable analysis, not unmodeled physics such as EMI.
+
+### Digital and firmware boundaries
+
+Use `analysis: "digital"` with `digital.gates`, timed `digital.events`,
+`duration_s` and logic probes. States are 0, 1, X (unknown) and Z (undriven);
+display traces encode X and Z as -1 and -2. The event model supports logic
+gates, tri-state, open-drain and rising-edge D flip-flops with active-high
+reset. It cannot verify electrical drive margins.
+
+For mixed transients, bind combinational `not`, `and`, `or` or `xor` gates
+with `vp`/`vn` and physical input/output pads. Thresholds are volts above
+`vn` by default; `threshold_mode: "rail_fraction"` selects a fraction of
+instantaneous supply. Continuous interpolation and an RC delay approximation
+run in the same ngspice circuit, including feedback. They are not a digital
+timing signoff.
+
+`firmware` declares a target, image digest, pin-to-net map, voltage and
+timestamped events including each initial level. Transient benches replay
+driven voltages only. Trace does not authenticate the capture or run uploaded
+firmware. The trusted in-process [adapter protocol](../tracecad/sim/firmware/protocol.py)
+accepts stateful firmware and electrical adapters with bounded virtual-time
+steps and up to one step of feedback latency. No live ESP32 adapter is
+registered. [ESP32 smoke testing](esp32-lab.md) remains separate.
+
+## Import a local model
+
+Set `TRACE_MODEL_DIR` to an absolute, private directory outside the project
+and store. Use `uv run tracecad model-import model.json` locally with a JSON
+object containing `manufacturer`, `mpn`, `footprint`, `source` (document
+reference), `version`, `license` and `spice` strings. The size limit is
+64 KiB. Use only models you have permission to run. Accepted declarations are
+`local-use`, `MIT` and `BSD-3-Clause`; Trace does not verify license ownership.
+
+The importer accepts a single numeric D, BJT or MOS `.model`, or a flat
+`.subckt` containing R/L/C and those devices with local model definitions.
+It rejects external dependencies, control commands, encrypted files and
+unsupported syntax. There is no automatic vendor translation. See the
+[buck compatibility result](buck-model.md). Pin the returned private ID and
+digest, then characterize the model against independent known points.
+
+Private execution requires Docker and `TRACE_NGSPICE_IMAGE` set to the full
+`sha256:` image ID of an already installed trusted image with ngspice.
+The runner uses a non-root, network-disabled container with read-only root,
+bounded resources and no project mounts. It never pulls an image or falls
+back to native execution. Keep the registry and Docker access off hosted
+services. HTTP Lab and hosted MCP reject private bindings. Snapshots carry
+references, not registry files.
+
+## Qualification
+
+General designs are blocked by default. Independent engineering review is
+required for the **specific mathematical scope** of the circuit, model
+approximations and requirements. Qualification cannot verify omitted physics.
+Private models, digital or mixed benches, and firmware replay are exploratory.
+The Garage three-corner suite remains separate; the general drive comparison
+in the regression tests covers only a powered LED input.
+
+The worker and service read `TRACE_SIM_APPROVALS`, an absolute operator-owned
+JSON file outside the checkout and store. Protect it from agents and service
+writes. Use a regular file, not a symlink, without group or other write
+permissions. Never store approval records in design JSON. The file contains
+an array of independently reviewed records:
+
+- `reviewer`, `source`: reviewer identity and external review reference.
+- `design_sha256`: exact saved design digest including evidence and tests.
+- `models`, `effects`: per-ref locked model digests and reviewed model
+  effects. `boundary_refs` explicitly names all external ports.
+- `compiled_sha256`: ordered list of compiled digests, in testbench order
+  then corner order. Review the values and pin maps from `simulation_compile`.
+- `solver_version`: the exact ngspice version reported by the runner.
+
+Every binding must pin its model digest. For qualification, take passive
+values from the BOM; a `value` override in a binding or corner blocks the
+gate. Each bench needs assertions, each requirement needs coverage, and each
+assertion needs at least one bound and an explicit `effect` matching the
+analysis. The operator must review the requirements, limits, completeness of the
+matrix, model applicability and port declarations before accepting those
+identifiers. Trace does not infer that a test suite is sufficient from its
+size. `engineering-review` must also be a resolved, sourced decision.
+The manufacturing worker reruns the matrix and checks measured values
+and margins. At download, Trace checks the archived report digest and
+revalidates the runs against the current policy, including solver version.
+A stale, incomplete or failed run blocks submission.
+[PCBWay checks](pcbway.md) remain independent.
+
+For Compose, mount the same operator-managed directory read-only into
+`web` and `worker` so both see revocations. For example, merge this override
+with `docker-compose.yml` after provisioning `/etc/trace/review` on the host:
+
+```yaml
+services:
+  web:
+    environment:
+      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
+    volumes:
+      - /etc/trace/review:/run/trace-review:ro
+  worker:
+    environment:
+      TRACE_SIM_APPROVALS: /run/trace-review/approvals.json
+    volumes:
+      - /etc/trace/review:/run/trace-review:ro
+```
+
+The amplifier example is for schematic simulation. Its board is unrouted.

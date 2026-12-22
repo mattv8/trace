@@ -1,0 +1,61 @@
+"""Deterministic electrical connectivity and resolved model elements."""
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Element:
+    ref: str
+    kind: str
+    nodes: tuple[str, ...]
+    parameters: dict
+    manifest: dict
+
+
+def graph(design: dict) -> dict:
+    """Map named nets to solver nodes, retaining intentional unconnected pads."""
+    ground = (design.get("simulation_spec") or {}).get("ground")
+    components = sorted(design.get("components", []), key=lambda component: component["ref"])
+    pads = {component["ref"]: dict(sorted(component["pins"].items())) for component in components}
+    nets = {net for pins in pads.values() for net in pins.values() if net}
+    if not ground or ground not in nets:
+        raise ValueError("MISSING_GROUND: design: ground net is not connected")
+    nodes = {ground: "0"}
+    nodes.update({net: str(index) for index, net in enumerate(sorted(nets - {ground}), 1)})
+    return {"nodes": nodes, "pads": pads}
+
+
+def resolve_elements(design: dict, corner: dict) -> list[Element]:
+    """Resolve explicit bindings and order their nodes by model terminal."""
+    from .models import resolve
+
+    connectivity = graph(design)
+    components = {component["ref"]: component for component in design.get("components", [])}
+    bindings = (design.get("simulation_spec") or {}).get("bindings", {})
+    missing = sorted(components.keys() - bindings.keys())
+    extra = sorted(bindings.keys() - components.keys())
+    if missing:
+        raise ValueError(f"MISSING_BINDING: {missing[0]}: model binding is required")
+    if extra:
+        raise ValueError(f"EXTRA_BINDING: {extra[0]}: no matching component")
+    overrides = corner.get("parameters", {})
+    unknown = sorted(overrides.keys() - components.keys())
+    if unknown:
+        raise ValueError(f"UNKNOWN_OVERRIDE: {unknown[0]}: no matching component")
+    elements = []
+    for ref in sorted(components):
+        binding = dict(bindings[ref])
+        binding["parameters"] = {**binding.get("parameters", {}), **overrides.get(ref, {})}
+        try:
+            manifest = resolve(components[ref], binding)
+            if manifest["kind"] in {"port", "digital"}:
+                nodes = ()
+            else:
+                nodes = tuple(
+                    connectivity["nodes"][connectivity["pads"][ref][binding["pin_map"][terminal]]]
+                    for terminal in manifest["terminals"]
+                )
+        except (KeyError, ValueError) as exc:
+            raise ValueError(f"INVALID_BINDING: {ref}: {exc}") from exc
+        elements.append(Element(ref, manifest["kind"], nodes, dict(manifest["parameters"]), manifest))
+    return elements

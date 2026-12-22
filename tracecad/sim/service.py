@@ -1,0 +1,209 @@
+"""Common Lab, MCP and qualification entry points. Never expose solver input."""
+
+import hashlib
+import json
+import shutil
+from functools import lru_cache
+
+from . import models
+from .bench import evaluate
+from .connectivity import resolve_elements
+from .contracts import SimulationSpec
+from .firmware import replay
+
+DISPLAY_POINTS = 2000
+LIMIT = "Schematic simulation only. Ratings, layout and physical operation require independent review."
+
+
+def _hash(data: object) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _backends() -> list[dict]:
+    return [
+        {"name": "ngspice", "available": bool(shutil.which("ngspice")), "detail": "OP, DC, AC and transient"},
+        {"name": "digital", "available": True, "detail": "Timed four-state logic; no electrical margins"},
+    ]
+
+
+@lru_cache(maxsize=1)
+def _schema() -> dict:
+    return SimulationSpec.model_json_schema()
+
+
+def capabilities() -> dict:
+    return {
+        "backends": _backends(),
+        "max_runs": 32, "display_points": DISPLAY_POINTS,
+        "firmware": "Recorded voltage replay only; no firmware upload or execution",
+        "schema": _schema(),
+    }
+
+
+def _corners(bench: dict) -> list[dict]:
+    return bench.get("corners") or [{"id": "nominal"}]
+
+
+def inspect_design(design: dict) -> dict:
+    spec = design.get("simulation_spec") or {}
+    bindings = spec.get("bindings", {})
+    parts, diagnostics, missing, unverified = [], [], [], []
+    terminals = total = 0
+    for component in design["components"]:
+        ref = component["ref"]
+        count = sum(bool(net) for net in component["pins"].values())
+        total += count
+        binding = bindings.get(ref)
+        try:
+            if not binding:
+                raise ValueError("No model bound")
+            model = models.resolve(component, binding)
+        except ValueError as error:
+            missing.append(ref)
+            diagnostics.append({"code": "INVALID_BINDING" if binding else "MISSING_BINDING",
+                                "ref": ref, "message": f"{ref}: {error}"})
+            parts.append({"ref": ref, "model": str(error), "fidelity": "unsupported", "source": ""})
+            continue
+        terminals += count
+        if not model["verified"]:
+            unverified.append(ref)
+        fidelity = "behavioral" if model["kind"] in {"port", "digital", "regulator", "opamp", "comparator"} else "spice"
+        parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
+                      **{key: model[key] for key in ("digest", "source", "verified", "private", "effects", "limitations")}})
+    for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):
+        diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: component removed"})
+    benches = [{"id": b["id"], "corners": [c["id"] for c in _corners(b)]} for b in spec.get("testbenches", [])]
+    defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
+    if not benches:
+        diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
+    if unverified:
+        diagnostics.append({"code": "UNVERIFIED", "message": "Model approximations are exploratory; qualification requires independent evidence."})
+    required = set(spec.get("requirements", {}))
+    exercised = {a["requirement"] for b in spec.get("testbenches", []) for a in b.get("assertions", [])}
+    coverage = {"resolved": len(parts) - len(missing), "total": len(parts), "missing": missing,
+                "unlocked": sorted(ref for ref, b in bindings.items() if not b.get("digest")),
+                "requirements": {"covered": len(required & exercised), "total": len(required)},
+                "runs": sum(len(b["corners"]) for b in benches),
+                "unverified": unverified, "terminals": {"covered": terminals, "total": total}}
+    return {"profile": "general", "defaults": defaults, "benches": benches, "models": parts,
+            "coverage": coverage, "diagnostics": diagnostics, "backends": _backends()}
+
+
+def _select(spec: dict, settings: dict) -> tuple[dict, dict]:
+    if set(settings) - {"bench", "corner"}:
+        raise ValueError("SETTINGS: select a declared bench and corner")
+    benches = spec["testbenches"]
+    if not benches:
+        raise ValueError("NO_BENCH: no testbench declared")
+    bench = next((b for b in benches if b["id"] == settings.get("bench", benches[0]["id"])), None)
+    if not bench:
+        raise ValueError("UNKNOWN_BENCH: select a declared testbench")
+    corners = _corners(bench)
+    corner = next((c for c in corners if c["id"] == settings.get("corner", corners[0]["id"])), None)
+    if not corner:
+        raise ValueError("UNKNOWN_CORNER: select a declared corner")
+    return bench, corner
+
+
+def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
+    if not design.get("simulation_spec"):
+        raise ValueError("NO_SPEC: declare a simulation specification")
+    spec = SimulationSpec.model_validate(design["simulation_spec"]).model_dump(exclude_none=True)
+    bench, corner = _select(spec, settings)
+    design = {**design, "simulation_spec": spec}
+    bench = replay(design, bench)
+    if not bench["probes"]:
+        raise ValueError("NO_PROBES: select at least one observable")
+    gates = {ref for ref, b in spec["bindings"].items() if b["model"] == "digital"}
+    if gates != {g["ref"] for g in bench.get("digital", {}).get("gates", [])}:
+        raise ValueError("DIGITAL_BINDING: every digital part needs exactly one gate")
+    if bench["analysis"] == "digital":
+        from .backends import digital
+
+        parts = resolve_elements(design, corner)
+        if not gates or any(p.kind not in {"port", "digital"} for p in parts) or bench["sources"] or bench["loads"]:
+            raise ValueError("DIGITAL_ONLY: use transient analysis for electrical components")
+        nets = {net for c in design["components"] for net in c["pins"].values() if net}
+        if any(i.get("net") not in nets for i in bench["digital"]["events"] + bench["probes"]):
+            raise ValueError("UNKNOWN_NET: every digital event and probe must target a circuit net")
+        digital.validate(design, bench, corner)
+        return bench, corner, {"models": {p.ref: p.manifest for p in parts},
+                               "digital": bench, "bindings": spec["bindings"],
+                               "pads": {c["ref"]: c["pins"] for c in design["components"]}}
+    from .compiler import compile_circuit
+
+    compiled = compile_circuit(design, bench, corner)
+    if bench.get("digital"):
+        from .backends.mixed import lower
+
+        compiled = lower(design, bench, corner, compiled)
+    return bench, corner, compiled
+
+
+def _blocked(error: ValueError, info: dict) -> dict:
+    message = str(error)[:500]
+    code = message.partition(":")[0]
+    return {"status": "unavailable", "engine": "none", "settings": {}, "axis": "s", "x": [],
+            "events": [], "checks": [], "traces": [], "limitations": [message, LIMIT],
+            "coverage": info["coverage"], "diagnostics": [*info["diagnostics"], {
+                "code": code if code.isupper() else "SIMULATION_ERROR", "message": message}]}
+
+
+def compile_report(design: dict, settings: dict) -> dict:
+    info = inspect_design(design)
+    try:
+        bench, corner, compiled = _compile(design, settings)
+    except ValueError as error:
+        return _blocked(error, info)
+    resolved = {ref: {"parameters": model["parameters"], "pin_map": design["simulation_spec"]["bindings"][ref]["pin_map"],
+                      "effects": model["effects"], "kind": model["kind"]} for ref, model in compiled["models"].items()}
+    return {"status": "compiled", "settings": {"bench": bench["id"], "corner": corner["id"]},
+            "design_sha256": _hash(design), "resolved": resolved,
+            "analysis": bench["analysis"], "coverage": info["coverage"], "diagnostics": info["diagnostics"],
+            "models": {ref: m["digest"] for ref, m in compiled["models"].items()},
+            "compiled_sha256": _hash(compiled)}
+
+
+def _display(wave: dict) -> dict:
+    n = len(wave["x"])
+    if n <= DISPLAY_POINTS:
+        return wave
+    indices = [i * (n - 1) // (DISPLAY_POINTS - 1) for i in range(DISPLAY_POINTS)]
+    return {**wave, "x": [wave["x"][i] for i in indices],
+            "traces": [{**t, "values": [t["values"][i] for i in indices]} for t in wave["traces"]],
+            "limitations": [*wave["limitations"], "Display samples reduced; checks use full solver data."]}
+
+
+def run(design: dict, settings: dict) -> dict:
+    info = inspect_design(design)
+    try:
+        bench, corner, compiled = _compile(design, settings)
+        if bench["analysis"] == "digital":
+            from .backends import digital
+
+            wave = digital.run(design, bench, corner)
+            wave["events"] = [
+                {**e, "time_ms": e["time_s"] * 1000, "message": f"{e['net']} = {e['level']}"}
+                for e in wave["events"]
+            ]
+        else:
+            from .backends import ngspice
+
+            wave = ngspice.run(compiled, bench)
+        digest = _hash(wave)
+    except (ValueError, ArithmeticError) as error:
+        return _blocked(ValueError(str(error)), info)
+    manifests = compiled["models"].values()
+    scopes = [set(m["effects"]) for m in manifests if m["kind"] != "port"]
+    effects = set.intersection(*scopes) if scopes else set()
+    checks = evaluate(bench, wave, sorted(effects & {bench["analysis"]}))
+    limitations = [LIMIT, *compiled.get("limitations", []), *wave["limitations"]]
+    limitations.extend(note for m in manifests for note in m["limitations"])
+    if design["simulation_spec"].get("firmware"):
+        limitations.append("Recorded GPIO replay, not live firmware execution or feedback.")
+    if info["coverage"]["unverified"]:
+        limitations.append("Unverified models: results apply to the declared approximations only.")
+    return _display({**wave, "status": "simulated", "waveform_sha256": digest, "compiled_sha256": _hash(compiled),
+                     "checks": checks, "limitations": list(dict.fromkeys(limitations)),
+                     "settings": {"bench": bench["id"], "corner": corner["id"]},
+                     "coverage": info["coverage"], "diagnostics": info["diagnostics"]})

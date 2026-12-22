@@ -159,7 +159,19 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
 
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
-        return lab.inspect_lab(store, name, revision)
+        selected = public_lab_revision(name, revision)
+        return lab.inspect_lab(store, name, selected)
+
+    def public_lab_revision(name: str, revision: str | None) -> str:
+        project = store.inspect(name, revision)
+        spec = project["design"].get("simulation_spec") or {}
+        if any(binding["model"].startswith("private-") for binding in spec.get("bindings", {}).values()):
+            raise ValueError("Private models are not available through HTTP")
+        return project["revision"]
+
+    def run_public_lab(name: str, inputs: lab.Run) -> dict:
+        selected = public_lab_revision(name, inputs.revision)
+        return lab.run_lab(store, name, inputs.model_copy(update={"revision": selected}))
 
     @app.post("/api/projects/{name}/lab")
     async def lab_run(name: str, request: Request):
@@ -169,7 +181,7 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
                 raise HTTPException(status_code=413, detail="Request too large")
             body.extend(chunk)
         inputs = lab.Run.model_validate_json(body)
-        return await run_in_threadpool(lab.run_lab, store, name, inputs)
+        return await run_in_threadpool(run_public_lab, name, inputs)
 
     @app.post("/api/projects/{name}/jobs")
     async def submit_job(name: str, request: Request):

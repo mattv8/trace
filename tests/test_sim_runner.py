@@ -1,0 +1,296 @@
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from tracecad.sim.backends import ngspice
+
+RAW = """Title: example
+Date: today
+Plotname: Transient Analysis
+Flags: real
+No. Variables: 3
+No. Points: 2
+Variables:
+	0	time	time
+	1	v(n1)	voltage
+	2	v(n2)	voltage
+Values:
+0	0
+	1
+	2
+1	1
+	3
+	4
+"""
+
+
+def test_reads_all_vectors_and_points():
+    data = ngspice._parse_raw(RAW.encode())
+    assert data["variables"] == ["time", "v(n1)", "v(n2)"]
+    assert data["values"] == [[0, 1, 2], [1, 3, 4]]
+
+
+@pytest.mark.parametrize("raw", [RAW.replace("\t4\n", ""), RAW.replace("\t4\n", "\tnan\n")])
+def test_rejects_incomplete_or_nonfinite_raw(raw):
+    with pytest.raises(ValueError):
+        ngspice._parse_raw(raw.encode())
+
+
+def test_imported_models_fail_closed(monkeypatch):
+    monkeypatch.delenv("TRACE_NGSPICE_IMAGE", raising=False)
+    with pytest.raises(ValueError, match="isolat"):
+        ngspice.run({"private": True}, {"analysis": "op", "probes": []})
+
+    with pytest.raises(ValueError, match="isolat"):
+        ngspice.run({"models": {"U1": {"kind": "subckt", "private": True}}},
+                    {"analysis": "op", "probes": []})
+
+
+@pytest.mark.parametrize(
+    ("analysis", "directive", "settings"),
+    [
+        ("op", ".op", {}),
+        ("tran", ".tran 1u 10u", {"duration_s": 1e-5, "step_s": 1e-6}),
+        ("dc", ".dc V1 0 1 0.25", {"sweep": {"start": 0, "stop": 1, "points": 5}}),
+        ("ac", ".ac lin 5 1 1000", {"sweep": {"start": 1, "stop": 1000, "points": 5}}),
+    ],
+)
+def test_real_solver_returns_multiple_vectors(analysis, directive, settings):
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    compiled = {
+        "deck": f"Trace electrical analysis\nV1 in 0 DC 1 AC 1\nR1 in out 1000\nR2 out 0 1000\n{directive}",
+        "vectors": ["v(in)", "v(out)"],
+    }
+    bench = {
+        "analysis": analysis,
+        "probes": [{"id": "input", "kind": "voltage"}, {"id": "output", "kind": "voltage"}],
+        **settings,
+    }
+    wave = ngspice.run(compiled, bench)
+    assert len(wave["x"]) > 0
+    assert len(wave["traces"]) == 2
+    assert wave["traces"][1]["values"][-1] == pytest.approx(0.5)
+
+
+def test_rejects_transient_with_large_missing_interval():
+    parsed = ngspice._parse_raw(RAW.encode())
+    with pytest.raises(ValueError):
+        ngspice._wave(
+            parsed,
+            {"vectors": ["v(n1)"]},
+            {"analysis": "tran", "duration_s": 1, "step_s": 0.1,
+             "probes": [{"id": "v", "kind": "voltage"}]},
+            "47",
+        )
+
+
+def test_real_solver_maps_source_current():
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    wave = ngspice.run(
+        {"deck": "Trace electrical analysis\nV1 in 0 1\nR1 in 0 1000\n.op", "vectors": ["i(v1)"]},
+        {"analysis": "op", "probes": [{"id": "current", "kind": "current"}]},
+    )
+    assert wave["traces"][0]["values"] == pytest.approx([-0.001])
+
+
+def test_rejects_sweep_with_missing_points():
+    parsed = ngspice._parse_raw(RAW.encode())
+    with pytest.raises(ValueError):
+        ngspice._wave(
+            parsed,
+            {"vectors": ["v(n1)"]},
+            {"analysis": "dc", "sweep": {"start": 0, "stop": 1, "points": 5},
+             "probes": [{"id": "v", "kind": "voltage"}]},
+            "47",
+        )
+
+
+def test_real_ac_phase_is_in_degrees():
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    wave = ngspice.run(
+        {"deck": "Trace electrical analysis\nV1 in 0 DC 0 AC 1\nR1 in out 1000\nC1 out 0 1u\n.ac lin 5 100 1000",
+         "vectors": ["v(out)"]},
+        {"analysis": "ac", "sweep": {"start": 100, "stop": 1000, "points": 5},
+         "probes": [{"id": "phase", "kind": "phase"}]},
+    )
+    assert -82 < wave["traces"][0]["values"][-1] < -80
+
+
+def test_private_runner_uses_pinned_isolated_container(monkeypatch):
+    image = "sha256:" + "a" * 64
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", image)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True, raising=False)
+    captured = {}
+
+    def invoke(command, deck, name):
+        captured.update(command=command, deck=deck, name=name)
+        return b"Title: test\nCommand: ngspice-47\nFlags: real\nNo. Variables: 1\nNo. Points: 1\nVariables:\n0 v(in) voltage\nValues:\n0 1\n\nNote: done\n", b""
+
+    monkeypatch.setattr(ngspice, "_container_io", invoke, raising=False)
+    wave = ngspice.run(
+        {"private": True, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]},
+        {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]},
+    )
+    command = captured["command"]
+    assert command[:3] == ["/usr/bin/docker", "run", "--pull=never"]
+    for option in ["--rm", "--network=none", "--read-only", "--cap-drop", "ALL",
+                   "--security-opt", "no-new-privileges", "--user", "65534:65534",
+                   "--pids-limit", "16", "--cpus", "1", "--memory", "256m",
+                   "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m", "--entrypoint", "ngspice"]:
+        assert option in command
+    assert command[-3:] == [image, "-n", "-b"]
+    assert "--log-driver=none" in command
+    assert not any(option in command for option in ("--env", "-e", "--mount", "-v", "--volume"))
+    assert captured["name"] in command
+    assert captured["deck"].startswith(b"Trace electrical analysis\n.op")
+    assert wave["version"] == "47" and wave["traces"][0]["values"] == [1]
+
+
+@pytest.mark.parametrize("image", ["", "ngspice:latest", "sha256:" + "a" * 63])
+def test_private_runner_rejects_unpinned_image(monkeypatch, image):
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", image)
+    with pytest.raises(ValueError, match="isolat"):
+        ngspice.run({"private": True}, {"analysis": "op", "probes": []})
+
+
+def test_private_failure_is_sanitized_and_never_uses_native(monkeypatch):
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True, raising=False)
+
+    def fail(*args):
+        raise OSError("private model text")
+
+    monkeypatch.setattr(ngspice, "_container_io", fail)
+    monkeypatch.setattr(ngspice, "_execute", lambda *args: pytest.fail("native fallback"))
+    with pytest.raises(ValueError, match="Isolated simulation") as error:
+        ngspice.run(
+            {"private": True, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]},
+            {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]},
+        )
+    assert "private model text" not in str(error.value)
+
+
+def test_private_rejects_image_with_implicit_volumes(monkeypatch):
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: False, raising=False)
+    with pytest.raises(ValueError, match="isolat"):
+        ngspice.run(
+            {"private": True, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]},
+            {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]},
+        )
+
+
+def test_container_timeout_forces_named_cleanup(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(ngspice.subprocess, "run", lambda command, **kwargs: calls.append(command))
+    with pytest.raises(TimeoutError):
+        ngspice._container_io([sys.executable, "-c", "import time; time.sleep(5)"], b"deck", "test-container")
+    assert calls == [[sys.executable, "rm", "-f", "test-container"]]
+
+
+def test_container_stream_parser_with_real_ngspice():
+    executable = ngspice.shutil.which("ngspice")
+    if not executable:
+        pytest.skip("ngspice is not installed")
+    deck = (b"test\nV1 in 0 1\nR1 in 0 1000\n.op\n.save v(in)\n"
+            b".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n")
+    output, errors = ngspice._container_io([executable, "-b"], deck, "unused")
+    raw, version = ngspice._container_raw(output, errors)
+    assert version
+    parsed = ngspice._parse_raw(raw)
+    assert parsed["values"][0][parsed["variables"].index("v(in)")] == 1
+
+
+def test_container_stream_parser_accepts_blank_lines_between_points():
+    output = RAW.replace("1\t1\n", "\n1\t1\n").encode() + b"\nngspice-42 done\n"
+    raw, version = ngspice._container_raw(output, b"")
+    assert version == "42"
+    assert ngspice._parse_raw(raw)["values"][-1] == [1, 3, 4]
+
+
+@pytest.mark.parametrize("line", [
+    ".control", ".include /etc/passwd", ".inc file", ".lib file",
+    "+ more", "Abridge in out model", "  .ENDC",
+])
+def test_native_rejects_unsafe_deck_lines(line):
+    compiled = {"deck": f"Trace electrical analysis\n{line}\n.op", "vectors": ["v(n)"]}
+    with pytest.raises(ValueError, match="deck"):
+        ngspice.run(compiled, {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]})
+
+
+@pytest.mark.parametrize("deck", ["V1 in 0 1\n.op", "\nV1 in 0 1\n.op", ".op"])
+def test_rejects_missing_compiler_title(deck):
+    with pytest.raises(ValueError, match="deck"):
+        ngspice.run({"deck": deck, "vectors": ["v(in)"]},
+                    {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]})
+
+
+@pytest.mark.parametrize("diagnostic", [
+    b"Warning: singular matrix: check node", b"Error: convergence failed",
+    b"Warning: source stepping failed", b"no convergence",
+])
+def test_container_rejects_numerical_failure(diagnostic):
+    raw = RAW.encode() + b"\nngspice-42 done\n" + diagnostic + b"\n"
+    with pytest.raises(ValueError):
+        ngspice._container_raw(raw, b"")
+
+
+def test_real_singular_matrix_fails_closed():
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    compiled = {"deck": "Trace electrical analysis\nR1 floating other 1000\n.op",
+                "vectors": ["v(floating)"]}
+    with pytest.raises(ValueError):
+        ngspice.run(compiled, {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]})
+
+
+def test_native_uses_isolated_exec_wrapper_without_preexec(monkeypatch):
+    executable = ngspice.shutil.which("ngspice")
+    if not executable:
+        pytest.skip("ngspice is not installed")
+    original = ngspice.subprocess.run
+    calls = []
+
+    def record(command, **kwargs):
+        calls.append((command, kwargs))
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(ngspice.subprocess, "run", record)
+    ngspice.run(
+        {"deck": "Trace electrical analysis\nV1 in 0 1\nR1 in 0 1000\n.op",
+         "vectors": ["v(in)"]},
+        {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]},
+    )
+    execution, kwargs = next(call for call in calls if "circuit.cir" in call[0])
+    assert "preexec_fn" not in kwargs
+    assert execution[0] == sys.executable
+    assert "-I" in execution and "-n" in execution
+
+
+def test_native_ignores_local_spiceinit(monkeypatch):
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    temporary_directory = ngspice.tempfile.TemporaryDirectory
+
+    @contextmanager
+    def with_hostile_init(**kwargs):
+        with temporary_directory(**kwargs) as directory:
+            Path(directory, ".spiceinit").write_text("quit\n")
+            yield directory
+
+    monkeypatch.setattr(ngspice.tempfile, "TemporaryDirectory", with_hostile_init)
+    wave = ngspice.run(
+        {"deck": "Trace electrical analysis\nV1 in 0 1\nR1 in 0 1000\n.op",
+         "vectors": ["v(in)"]},
+        {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]},
+    )
+    assert wave["traces"][0]["values"] == [1]

@@ -117,6 +117,11 @@ def design_digest(design: dict) -> str:
 
 def simulate(design: dict, revision: str) -> dict:
     """Run qualifying lab analyses, keeping the returned report bounded."""
+    if isinstance(design, dict) and design.get("simulation_spec") is not None:
+        # The general spec branch is ahead of the legacy lab profiles.
+        from .sim.qualification import qualify
+
+        return qualify(design, revision)
     report = {"revision": revision, "design_sha256": "", "profile": "unsupported",
               "passed": False, "blockers": [], "runs": [], "limitations": [_LIMITATION]}
     try:

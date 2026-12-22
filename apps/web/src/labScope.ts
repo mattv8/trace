@@ -23,7 +23,19 @@ export function nearestIndex(x: number[], value: number): number {
     Math.abs(sample - value) < Math.abs(x[best] - value) ? index : best, 0)
 }
 
-export function initialTraceNames(traces: ScopeTrace[], scenario?: string | number): string[] {
+export const SI_UNITS = ['s', 'Hz', 'V', 'A', 'W']
+
+const PREFIXES: [number, string][] = [[1e9, 'G'], [1e6, 'M'], [1e3, 'k'], [1, ''], [1e-3, 'm'], [1e-6, 'µ'], [1e-9, 'n'], [1e-12, 'p']]
+
+export function formatSi(value: number, unit: string): string {
+  if (!Number.isFinite(value)) return `${value}\u00a0${unit}`
+  if (value === 0) return `0\u00a0${unit}`
+  const [scale, prefix] = PREFIXES.find(([factor]) => Math.abs(value) >= factor) ?? PREFIXES[PREFIXES.length - 1]
+  return `${Number((value / scale).toPrecision(4))}\u00a0${prefix}${unit}`
+}
+
+export function initialTraceNames(traces: ScopeTrace[], scenario?: string | number, ordered = false): string[] {
+  if (ordered) return traces.slice(0, 8).map(trace => trace.name)
   if (traces.length <= 8) return traces.map(trace => trace.name)
   if (scenario) {
     const channel = scenario === 'lock' || scenario === 'light' ? scenario.toUpperCase() : 'DOOR'
