@@ -134,6 +134,14 @@ class Store:
         self._head(name)
         return self._project(name) / "jobs" / id
 
+    def evidence_dir(self, name: str) -> Path:
+        self._head(name)
+        return self._project(name) / "firmware-evidence"
+
+    def pin_trace_dir(self, name: str) -> Path:
+        self._head(name)
+        return self._project(name) / "pin-traces"
+
     def _publish(self, name, expected, populate, *, validate_current=True):
         with self._lock(name):
             try:

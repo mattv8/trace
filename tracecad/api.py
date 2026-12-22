@@ -15,7 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from . import lab
+from . import lab, lab_evidence
 
 if TYPE_CHECKING:
     from tracecad.store import Store
@@ -155,6 +155,19 @@ def create_app(store: "Store", token: str | None) -> FastAPI:
     @app.get("/api/projects/{name}/lab")
     def lab_profile(name: str, revision: str | None = None):
         return lab.inspect_lab(store, name, revision)
+
+    @app.get("/api/projects/{name}/lab/firmware")
+    def firmware_evidence(name: str, revision: str | None = None):
+        return lab_evidence.firmware_view(store, name, revision)
+
+    @app.get("/api/projects/{name}/lab/pin-traces/{sha256:path}")
+    def firmware_pin_trace(name: str, sha256: str):
+        if re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
+            raise HTTPException(status_code=400, detail="Invalid request")
+        try:
+            return lab_evidence.pin_trace_view(store, name, sha256)
+        except lab_evidence.UnreadablePinTrace:
+            raise HTTPException(status_code=422, detail="Unreadable pin trace") from None
 
     @app.post("/api/projects/{name}/lab")
     async def lab_run(name: str, request: Request):
