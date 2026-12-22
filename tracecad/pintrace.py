@@ -111,13 +111,11 @@ def parse(text: str) -> PinTrace:
 
 def shape_digest(trace: PinTrace) -> str:
     previous: dict[int, int] = {}
-    peripheral_pins: set[int] = set()
     events = []
     for event in trace.events:
         row = [event.gpio, event.drive, event.pull, event.source, event.timed_by]
         if event.timed_by == "peripheral":
-            row.append(event.t_ns - (previous[event.gpio] if event.gpio in peripheral_pins else 0))
-            peripheral_pins.add(event.gpio)
+            row.append(event.t_ns - previous.get(event.gpio, 0))
         previous[event.gpio] = event.t_ns
         events.append(row)
     high_widths = []

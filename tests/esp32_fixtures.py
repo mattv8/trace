@@ -17,9 +17,10 @@ def good_run(shift=0):
 
     events = []
     for pin, signal, start, width in SPECS:
+        # The guest's write starts the transmission (cpu-timed rising edge); the peripheral timer ends it.
         for time, drive, source, timing in ((start - 500_000_000 + shift, "low", "gpio", "cpu"),
-                                            (start, "high", f"sig{signal}", "peripheral"),
-                                            (start + width, "low", f"sig{signal}", "peripheral")):
+                                            (start + shift, "high", f"sig{signal}", "cpu"),
+                                            (start + width + shift, "low", f"sig{signal}", "peripheral")):
             events.append({"t_ns": time, "gpio": pin, "drive": drive, "pull": "none",
                            "source": source, "timed_by": timing})
     data = {"schema": "trace.pin-trace/1", "time_base": "virtual_ns",

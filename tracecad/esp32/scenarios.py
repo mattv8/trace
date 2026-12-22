@@ -164,16 +164,41 @@ def _width_check(observations, cache, gpio: int, expected: int) -> Check:
         try:
             pulse = cache[id(run)][gpio]
             start, end = pulse.single()
-            edges = pulse.observed_edges()
+            closing = pulse.observed_edges()[1]
             measured = end - start
-            if (any(edge.timed_by != "peripheral" for edge in edges)
-                    or abs(measured - expected) > RMT_TICK_NS):
+            if closing.timed_by != "peripheral" or abs(measured - expected) > RMT_TICK_NS:
                 return Check(name="width", status="fail",
                              detail=f"Run {index} GPIO{gpio} width {measured} ns; "
                                     f"required {expected} ns within {RMT_TICK_NS} ns.")
         except Exception:  # noqa: BLE001 - missing observations cannot qualify
             return Check(name="width", status="unknown", detail=f"Run {index} GPIO{gpio} width is unavailable.")
     return Check(name="width", status="pass", detail="All runs passed width.")
+
+
+def _peripheral_timed_check(observations, cache, gpio: int) -> Check:
+    if not observations:
+        return Check(name="peripheral-timed", status="unknown", detail="No runs were available.")
+    for index, run in enumerate(observations, 1):
+        try:
+            closing = cache[id(run)][gpio].observed_edges()[1]
+            if closing.timed_by != "peripheral":
+                return Check(name="peripheral-timed", status="fail",
+                             detail=f"Run {index} GPIO{gpio} closing edge is {closing.timed_by}-timed; "
+                                    "the closing edge must be peripheral-timed.")
+        except Exception:  # noqa: BLE001 - missing observations cannot qualify
+            return Check(name="peripheral-timed", status="unknown",
+                         detail=f"Run {index} GPIO{gpio} peripheral-timed is unavailable.")
+    return Check(name="peripheral-timed", status="pass", detail="All runs passed peripheral-timed.")
+
+
+def _uninterrupted(run: Run, gpio: int, cache) -> bool:
+    """No event on the pad lies between the pulse's opening and closing events."""
+    opening, closing = cache[id(run)][gpio].observed_edges()
+    pad = [event for event in run.decoded.trace.events if event.gpio == gpio]
+    position = next((index for index, event in enumerate(pad) if event is opening), None)
+    if position is None:
+        raise ValueError("opening edge is not on the pad")
+    return pad[position + 1] is closing
 
 
 def _spacing_check(observations, cache) -> Check:
@@ -270,10 +295,10 @@ def tier_a(runs: Sequence[Run]) -> list[Scenario]:
                    and cache[id(r)][p].high_count == 1
                    and cache[id(r)][p].single()[1] < r.decoded.trace.duration_ns),
             _width_check(observations, cache, gpio, width),
-            check("peripheral-timed", observations, lambda r, p=gpio:
-                   all(edge.timed_by == "peripheral" for edge in cache[id(r)][p].observed_edges())),
+            _peripheral_timed_check(observations, cache, gpio),
             check("source", observations, lambda r, p=gpio, s=signal:
                    all(edge.source == f"sig{s}" for edge in cache[id(r)][p].observed_edges())),
+            check("uninterrupted", observations, lambda r, p=gpio: _uninterrupted(r, p, cache)),
             check("returns-low", observations, lambda r, p=gpio:
                    cache[id(r)][p].single()[1] < r.decoded.trace.duration_ns
                    and pintrace.state_at(r.decoded.trace, p, cache[id(r)][p].single()[1]).drive == "low"),

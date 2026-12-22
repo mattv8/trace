@@ -103,7 +103,7 @@ def render_tap(width_delta=0):
     for pin, signal_number, start, width in SPECS:
         end = start + width + (width_delta if pin == 25 else 0)
         for time, drive, source, timing in ((start - 500_000_000, "L", "gpio", "c"),
-                                           (start, "H", f"sig{signal_number}", "p"),
+                                           (start, "H", f"sig{signal_number}", "c"),
                                            (end, "L", f"sig{signal_number}", "p")):
             events.append((time, f"P {time} {pin} {drive} N {source} {timing}"))
     lines.extend(text for _, text in sorted(events, key=lambda event: event[0]))

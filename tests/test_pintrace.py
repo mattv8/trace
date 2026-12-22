@@ -149,11 +149,31 @@ def test_shape_digest_detects_order_and_initial_state():
     assert pintrace.shape_digest(PinTrace.model_validate(data)) != initial
 
 
-def test_first_peripheral_delay_is_from_zero_even_after_cpu_event():
+def test_peripheral_delay_is_from_previous_event_after_cpu_event():
     data = trace_data()
     event = data["events"][0]
     data["events"] = [{**event, "t_ns": 10, "timed_by": "cpu", "drive": "low"},
                       {**event, "t_ns": 30, "drive": "low"}]
     first = pintrace.shape_digest(PinTrace.model_validate(data))
     data["events"][0]["t_ns"] = 11
+    assert pintrace.shape_digest(PinTrace.model_validate(data)) != first
+
+
+def test_cpu_event_and_its_peripheral_follower_moving_together_keep_digest():
+    data = trace_data()
+    event = data["events"][0]
+    data["events"] = [{**event, "t_ns": 10, "timed_by": "cpu", "drive": "low"},
+                      {**event, "t_ns": 30, "drive": "low"}]
+    first = pintrace.shape_digest(PinTrace.model_validate(data))
+    data["events"][0]["t_ns"] = 11
+    data["events"][1]["t_ns"] = 31
     assert pintrace.shape_digest(PinTrace.model_validate(data)) == first
+
+
+def test_first_peripheral_event_delay_is_from_zero():
+    data = trace_data()
+    event = data["events"][0]
+    data["events"] = [{**event, "t_ns": 30, "drive": "low"}]
+    first = pintrace.shape_digest(PinTrace.model_validate(data))
+    data["events"][0]["t_ns"] = 31
+    assert pintrace.shape_digest(PinTrace.model_validate(data)) != first

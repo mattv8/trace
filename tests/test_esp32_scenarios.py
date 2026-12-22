@@ -221,8 +221,8 @@ def test_same_time_pull_change_does_not_relabel_cpu_edge(edge):
         events.insert(events.index(event) + 1, later)
     result = scenarios(runs)
     assert all(item.shape_sha256 is not None for item in result.values())
-    assert failed(result, "A2", "peripheral-timed")
     assert failed(result, "A2", "source")
+    assert failed(result, "A2", "peripheral-timed") is (edge == "falling")
 
 
 @pytest.mark.parametrize(("gpio", "timestamp"), [(25, 2_000_000_000), (25, 9_000_000_000),
@@ -353,3 +353,115 @@ def test_public_common_observation_checks_match_tier_a():
         check.model_dump() for check in result.checks if check.name in names
     ]
     assert (digest, shape, spread) == (result.pin_trace_sha256, result.shape_sha256, result.cpu_time_spread_ns)
+
+
+PULSE_SCENARIOS = (("A2", 25), ("A3", 27), ("A4", 32))
+
+
+def _pulse_edges(run, gpio):
+    """The opening and closing events of the single pulse on a pin."""
+    trace = run.decoded.trace
+    events = [event for event in trace.events if event.gpio == gpio]
+    return events[1], events[2]
+
+
+def _resort(run):
+    run.decoded.trace.events.sort(key=lambda event: event.t_ns)
+
+
+def test_realistic_good_run_passes_all_scenarios():
+    runs = [good_run() for _ in range(3)]
+    result = scenarios(runs)
+    assert list(result) == ["A1", "A2", "A3", "A4", "A5"]
+    assert all(item.passed for item in result.values()), {
+        key: [check for check in item.checks if check.status != "pass"] for key, item in result.items()}
+
+
+@pytest.mark.parametrize(("scenario", "gpio"), PULSE_SCENARIOS)
+def test_peripheral_opening_edge_is_not_forbidden(scenario, gpio):
+    runs = [good_run() for _ in range(3)]
+    for run in runs:
+        opening, closing = _pulse_edges(run, gpio)
+        opening.timed_by = "peripheral"
+        assert closing.timed_by == "peripheral"
+    assert scenarios(runs)[scenario].passed
+
+
+@pytest.mark.parametrize("opening", ["cpu", "peripheral"])
+@pytest.mark.parametrize(("scenario", "gpio"), PULSE_SCENARIOS)
+def test_cpu_closing_edge_fails_peripheral_timed_and_width(opening, scenario, gpio):
+    runs = [good_run() for _ in range(3)]
+    for run in runs:
+        start, end = _pulse_edges(run, gpio)
+        start.timed_by = opening
+        end.timed_by, end.source, end.t_ns = "cpu", "gpio", end.t_ns - 100_000_000
+        _resort(run)
+    result = scenarios(runs)
+    assert failed(result, scenario, "peripheral-timed")
+    assert failed(result, scenario, "width")
+
+
+@pytest.mark.parametrize(("scenario", "gpio"), PULSE_SCENARIOS)
+def test_pulse_made_only_by_gpio_writes_fails_source_and_peripheral_timed(scenario, gpio):
+    runs = [good_run() for _ in range(3)]
+    for run in runs:
+        for edge in _pulse_edges(run, gpio):
+            edge.source, edge.timed_by = "gpio", "cpu"
+    result = scenarios(runs)
+    assert failed(result, scenario, "source")
+    assert failed(result, scenario, "peripheral-timed")
+
+
+@pytest.mark.parametrize(("scenario", "gpio"), PULSE_SCENARIOS)
+def test_pulse_opened_by_gpio_write_and_closed_by_rmt_timer_fails_source(scenario, gpio):
+    runs = [good_run() for _ in range(3)]
+    for run in runs:
+        opening, _ = _pulse_edges(run, gpio)
+        opening.source, opening.timed_by = "gpio", "cpu"
+    assert failed(scenarios(runs), scenario, "source")
+
+
+def test_moving_rising_edges_with_identical_widths_keep_equal_shapes():
+    runs = [good_run(0), good_run(50_000), good_run(120_000)]
+    result = scenarios(runs)
+    assert all(result[key].passed for key in ("A2", "A3", "A4"))
+    assert result["A2"].shape_sha256 is not None
+    assert result["A2"].cpu_time_spread_ns == 120_000
+
+
+@pytest.mark.parametrize(("scenario", "gpio"), PULSE_SCENARIOS)
+def test_source_switch_mid_pulse_fails_uninterrupted(scenario, gpio):
+    runs = [good_run() for _ in range(3)]
+    for run in runs:
+        opening, _ = _pulse_edges(run, gpio)
+        interior = opening.model_copy(update={"source": "gpio", "timed_by": "cpu",
+                                              "t_ns": opening.t_ns + 1_000_000})
+        back = opening.model_copy(update={"t_ns": opening.t_ns + 2_000_000, "timed_by": "peripheral"})
+        run.decoded.trace.events.extend([interior, back])
+        _resort(run)
+    result = scenarios(runs)
+    assert failed(result, scenario, "uninterrupted")
+    assert not result[scenario].passed
+
+
+def test_realistic_pulse_has_no_interior_event():
+    runs = [good_run() for _ in range(3)]
+    for run in runs:
+        for scenario, gpio in PULSE_SCENARIOS:
+            opening, closing = _pulse_edges(run, gpio)
+            pad = [event for event in run.decoded.trace.events if event.gpio == gpio]
+            assert pad.index(closing) == pad.index(opening) + 1
+    assert all(scenarios(runs)[scenario].passed for scenario, _ in PULSE_SCENARIOS)
+
+
+@pytest.mark.parametrize(("scenario", "gpio"), PULSE_SCENARIOS)
+def test_peripheral_timed_detail_names_the_closing_edge(scenario, gpio):
+    runs = [good_run() for _ in range(3)]
+    for run in runs:
+        _, closing = _pulse_edges(run, gpio)
+        closing.timed_by, closing.source = "cpu", "gpio"
+        closing.t_ns -= 100_000_000
+        _resort(run)
+    check = next(item for item in scenarios(runs)[scenario].checks if item.name == "peripheral-timed")
+    assert check.status == "fail"
+    assert "closing edge" in check.detail and "peripheral-timed" in check.detail
