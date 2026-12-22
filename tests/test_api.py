@@ -12,7 +12,7 @@ from tracecad.api import create_app
 
 class StubStore:
     def list(self):
-        return [{"name": "demo", "revision": "rev1"}]
+        return [{"name": "demo", "revision": "rev1", "modified_at": None}]
 
     def inspect(self, name, revision=None):
         if name != "demo":
@@ -32,6 +32,9 @@ def client(monkeypatch, tmp_path):
         def submit(self, name, revision, kind):
             return {"id": "a" * 32, "revision": revision, "kind": kind}
 
+        def preview_summary(self, name, revision):
+            return {"job_id": None, "revision": None, "file": None, "state": "missing"}
+
         def file(self, name, job_id, filename):
             if filename != "preview.svg":
                 raise FileNotFoundError("private path")
@@ -46,7 +49,8 @@ def test_api_requires_token_but_health_is_public(client):
     assert client.get("/api/projects").status_code == 401
     assert client.get("/api/projects", headers={"Authorization": "Bearer wrong"}).status_code == 401
     assert client.get("/api/projects", headers={"Authorization": "Bearer secret"}).json() == [
-        {"name": "demo", "revision": "rev1"}
+        {"name": "demo", "revision": "rev1", "modified_at": None,
+         "preview": {"job_id": None, "revision": None, "file": None, "state": "missing"}}
     ]
 
 
@@ -85,6 +89,9 @@ def test_local_mode_and_configured_host(monkeypatch):
     class StubJobs:
         def __init__(self, store):
             pass
+
+        def preview_summary(self, name, revision):
+            return {"job_id": None, "revision": None, "file": None, "state": "missing"}
 
     monkeypatch.setitem(sys.modules, "tracecad.jobs", types.SimpleNamespace(Jobs=StubJobs))
     monkeypatch.setenv("TRACE_HOST", "trace.example")

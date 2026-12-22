@@ -54,7 +54,9 @@ def test_save_history_and_restore(store):
     assert restored["design"]["width"] == 1
     assert restored["history"] == [restored["revision"], second["revision"], first["revision"]]
     assert store.inspect("example", first["revision"])["design"]["width"] == 1
-    assert store.list() == [{"name": "example", "revision": restored["revision"]}]
+    assert store.list() == [{"name": "example", "revision": restored["revision"],
+                             "modified_at": json.loads((store.source("example", restored["revision"]) /
+                                                        "manifest.json").read_text())["created_at"]}]
 
 
 def test_restore_recovers_from_damaged_current_revision(store):

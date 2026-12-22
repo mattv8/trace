@@ -50,6 +50,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
         store = ScopedStore(raw_store)
     jobs = Jobs(store)
+    summary_jobs = Jobs(raw_store)
     mcp, mcp_app = create_hosted_mcp(store)
 
     @asynccontextmanager
@@ -171,7 +172,14 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.get("/api/projects")
     def projects():
-        return store.list()
+        result = []
+        for project in store.list():
+            try:
+                preview = summary_jobs.preview_summary(project["name"], project["revision"])
+            except (FileNotFoundError, PermissionError):
+                continue
+            result.append({**project, "preview": preview})
+        return result
 
     @app.get("/api/onboarding")
     def onboarding():
