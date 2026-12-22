@@ -97,6 +97,59 @@ nothing after `N` must enforce that itself.
 Do not pass `-no-shutdown` or `-action shutdown=pause`. With either option the line
 is printed and the process does not exit. The launcher passes neither.
 
+## Patch 0005: WPA2-PSK access point
+
+This patch adds a WPA2-PSK authenticator to the emulated access point
+(`hw/net/esp_wifi_ap.c`, `hw/net/esp_wifi_wpa.c`). The passphrase is read from a
+file named by the `passphrase-file` property of `esp32_wifi`: 8 to 63 printable
+ASCII characters, with one trailing newline allowed. The property is the only
+switch. Unset, the access point is open and the beacon and probe response bytes
+are unchanged. A malformed file is a start-up error (exit status 1). Pass the
+passphrase as a file, never on the command line.
+
+What is real on both sides: the four-way handshake, with the checks the model
+makes. The PMK is PBKDF2-HMAC-SHA1 of the passphrase and SSID (4096 iterations,
+256 bits); the PTK is PRF-384; the EAPOL-Key MIC is HMAC-SHA1 truncated to 16
+bytes; the group key is wrapped with RFC 3394. Message 2 must match the replay
+counter of message 1, carry a valid MIC and carry an RSN element whose version,
+group cipher, pairwise suite and AKM suite match the advertised one; capabilities
+are not compared. Message 4 must match the replay counter of message 3 and carry
+a valid MIC. The Error, Request and Encrypted key-info bits must be clear in both.
+Message 4 is accepted only after message 3 was sent, and only with keys derived
+for that session. The ANonce and group key are drawn fresh at each association
+from the emulator's guest random source. Every received frame is bounds-checked
+before it is read.
+
+What is substituted: frame protection. The MAC hardware would encrypt and decrypt
+data frames with CCMP; this model does not run CCMP. Access-point-to-station data
+carries a CCMP header with an incrementing packet number and an all-zero MIC.
+Station-to-access-point data is decapsulated without a MIC check. The model's
+two ends are both this model, so the join does not exercise a real cipher. Each
+substitution is marked SUBSTITUTED in the code.
+
+It is based on the base's crypto library, which supplies every primitive, and on
+the firmware's observed handshake. The firmware sends message 2 with Key Length
+0, where CCMP's length is 16. The parser does not check that field, and the
+EAPOL-Key MIC covers it.
+
+Not reproducible by seed: the ANonce and group key come from the emulator's guest
+random source. They were observed to differ between runs with the same `-seed`,
+so a same-seed repeat is not an acceptance check.
+
+Simplifications: a single station (a second station that authenticates takes over
+the association); no rekeying and no group-key handshake; no PMF, TKIP or WPA3;
+no fragmentation, A-MSDU or power save. Unprotected null-function frames from the
+station are dropped. There is no message 3 retransmit timer, so a lost message 4 is
+recovered only when the station repeats message 2. Re-association and
+deauthentication reset the session and remove the old session's EAPOL frames from
+the transmit queue. Key material is wiped at device reset and when the device
+object is finalised.
+
+Two unit tests run in the test stage through `meson test`: `test-esp32-wifi-wpa`
+(known-answer and malformed-input tests of the primitives) and
+`test-esp32-wifi-ap-wpa` (device-level tests of the handlers, including the
+open-default and WPA2 beacon and probe response bytes).
+
 ## Licensing and source
 
 QEMU is distributed under GPL-2.0 (and contains components under other

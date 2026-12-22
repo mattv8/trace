@@ -1,0 +1,2768 @@
+From ea5cac03e3786be2fd441547de9df52daebaca43 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Mon, 21 Dec 2026 19:55:15 -0700
+Subject: [PATCH] hw/net: esp32_wifi: WPA2-PSK access point
+
+Let an ESP32 guest join through a WPA2-PSK access point model: the guest
+firmware completes the four-way handshake against the emulated access
+point and gets a DHCP lease. The passphrase is read from a file named by
+the new passphrase-file property (8 to 63 printable ASCII characters,
+one trailing newline allowed). With the property unset, the beacon and
+probe response bytes are unchanged and the access point stays open.
+
+Real on both sides:
+- PMK is PBKDF2-HMAC-SHA1 of the passphrase and SSID (4096 iterations,
+  256 bits). PTK is PRF-384. The EAPOL-Key MIC is HMAC-SHA1 truncated to
+  16 bytes, computed over the EAPOL frame body length. The group key is
+  wrapped with RFC 3394. All use the base's crypto library.
+- Message 2 must match the replay counter of message 1, carry a valid
+  MIC, and carry an RSN element whose version, group cipher, pairwise
+  suite and AKM suite match the advertised one. Capabilities are not
+  compared. Message 4 must match the replay counter of message 3 and
+  carry a valid MIC. The Error, Request and Encrypted key-info bits must
+  be clear in both. Message 4 is accepted only in the state after
+  message 3 was sent, and only with keys derived for that session.
+- The access point draws a fresh ANonce and group key from
+  qemu_guest_getrandom_nofail at each association. They come from the
+  emulator's guest random source and were observed to differ between
+  runs with the same -seed, so a same-seed repeat is not an acceptance
+  check.
+- Every received frame is bounds-checked before it is read. Protected
+  station data must come from the associated station's address.
+- Reassociation and deauthentication reset the session and remove the
+  EAPOL frames of the old session from the transmit queue.
+- Key material is wiped at device reset and when the device object is
+  finalised (the device has no unrealize hook). The device has no
+  migration state, so none is excluded.
+- There is no message 3 retransmit timer. A lost message 4 is recovered
+  only when the station repeats message 2.
+
+Substituted (each point is marked SUBSTITUTED in the code):
+- Frame protection. The MAC hardware would encrypt and decrypt data
+  frames with CCMP. This model does not run CCMP.
+  Access-point-to-station data carries a CCMP header with an
+  incrementing packet number and an all-zero MIC.
+  Station-to-access-point data is decapsulated without a MIC check.
+  Both ends would be this model, so the join does not exercise a real
+  cipher.
+
+Out of scope: a single station (a second station that authenticates
+takes over the association); rekeying and the group-key handshake; PMF;
+TKIP and WPA3; fragmentation, A-MSDU and power save. Unprotected
+null-function frames from the station are dropped; they carry no
+payload.
+
+Findings from the firmware:
+- The firmware sends message 2 with Key Length 0, where CCMP's length is
+  16. The parser does not check this field. The EAPOL-Key MIC covers it,
+  so an altered length makes the MIC check fail, and this model uses the
+  field for nothing else. test-esp32-wifi-wpa parses such a message 2.
+- A bound in the new access-point-to-station path compared the Ethernet
+  header length with the payload length. It now uses the payload length
+  after the twelve address bytes.
+
+Tests, both run with meson test under the system build:
+- test-esp32-wifi-wpa: known-answer tests for RFC 3394, PMK, HMAC-SHA1,
+  PRF, PTK and MIC, and malformed EAPOL-Key frames.
+- test-esp32-wifi-ap-wpa: device-level tests through the transmit path:
+  truncated, oversized and trailing-byte EAPOL frames, message 2 and 4
+  field checks, a forged message 4, protected data, sessions, the
+  passphrase loader, and the open-default and WPA2 beacon and probe
+  response bytes.
+---
+ hw/net/esp32_wifi.c                 |  10 +-
+ hw/net/esp_wifi_ap.c                | 609 +++++++++++++++++-
+ hw/net/esp_wifi_wpa.c               | 345 ++++++++++
+ hw/net/meson.build                  |   3 +-
+ hw/net/trace-events                 |   4 +
+ include/hw/net/esp_wifi_ap.h        |  39 ++
+ include/hw/net/esp_wifi_wpa.h       | 128 ++++
+ tests/unit/meson.build              |   7 +
+ tests/unit/test-esp32-wifi-ap-wpa.c | 940 ++++++++++++++++++++++++++++
+ tests/unit/test-esp32-wifi-wpa.c    | 367 +++++++++++
+ 10 files changed, 2445 insertions(+), 7 deletions(-)
+ create mode 100644 hw/net/esp_wifi_wpa.c
+ create mode 100644 include/hw/net/esp_wifi_wpa.h
+ create mode 100644 tests/unit/test-esp32-wifi-ap-wpa.c
+ create mode 100644 tests/unit/test-esp32-wifi-wpa.c
+
+diff --git a/hw/net/esp32_wifi.c b/hw/net/esp32_wifi.c
+index cf89990..f547132 100644
+--- a/hw/net/esp32_wifi.c
++++ b/hw/net/esp32_wifi.c
+@@ -9,6 +9,7 @@
+  *
+  *   -nic user,model=esp32_wifi[,hostfwd=tcp::8080-:80]
+  *   -global esp32_wifi.ssid=QEMU -global esp32_wifi.channel=1
++ *   -global esp32_wifi.passphrase-file=PATH   (WPA2-PSK, see below)
+  *
+  * Sources. The MAC register offsets and their behaviour, the RX status
+  * header layout, the interrupt bits and the values the radio blocks must
+@@ -33,8 +34,12 @@
+  * access point, the same as its SoftAP address, so one forward serves both.)
+  * The PICSimLab fork bridges its SoftAP the same way; this code is new.
+  *
+- * Limitations: open (unencrypted) networks only, one station on each side,
+- * no power save, a fixed channel, no migration.
++ * Security: open by default. With passphrase-file set, the access point runs
++ * WPA2-PSK: the four-way handshake is real, and frame protection is
++ * substituted (no CCMP, so data is not encrypted on the air).
++ *
++ * Limitations: one station on each side, no power save, a fixed channel,
++ * no migration.
+  *
+  * Copyright (c) 2026 AIT Austrian Institute of Technology
+  *
+@@ -379,6 +384,7 @@ static void esp32_wifi_finalize(Object *obj)
+ static Property esp32_wifi_properties[] = {
+     DEFINE_NIC_PROPERTIES(Esp32WifiState, ap.conf),
+     DEFINE_PROP_STRING("ssid", Esp32WifiState, ap.ssid),
++    DEFINE_PROP_STRING("passphrase-file", Esp32WifiState, ap.passphrase_file),
+     DEFINE_PROP_UINT8("channel", Esp32WifiState, ap.channel, 1),
+     DEFINE_PROP_END_OF_LIST(),
+ };
+diff --git a/hw/net/esp_wifi_ap.c b/hw/net/esp_wifi_ap.c
+index 293decf..07e37a9 100644
+--- a/hw/net/esp_wifi_ap.c
++++ b/hw/net/esp_wifi_ap.c
+@@ -18,6 +18,7 @@
+ #include "hw/net/esp_wifi_ap.h"
+ #include "hw/qdev-properties.h"
+ #include "net/net.h"
++#include "qemu/guest-random.h"
+ #include "trace.h"
+ 
+ #define FCS_LEN                 4
+@@ -76,6 +77,30 @@ static const uint8_t rates[] = {
+ };
+ static const uint8_t ext_rates[] = { 0x30, 0x48, 0x60, 0x6c };
+ 
++/*
++ * WPA2-PSK: RSN element body advertised when passphrase-file is set; CCMP group
++ * and pairwise, PSK AKM.
++ */
++static const uint8_t rsn_ie[] = {
++    0x01, 0x00,
++    0x00, 0x0f, 0xac, 0x04,
++    0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
++    0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
++    0x00, 0x00,
++};
++#define FC1_PROTECTED           0x40
++#define EAPOL_ETHERTYPE_HI      0x88
++#define EAPOL_ETHERTYPE_LO      0x8e
++#define WPA_MSG1_MAX_SENDS      10
++#define WPA_MSG3_MAX_SENDS      3
++#define WPA_RESEND_NS           (500 * 1000 * 1000LL)
++#define WPA_MSG3_BODY_LEN       (ESP_WPA_EAPOL_BODY_MIN + 56)
++#define WPA_KEY_DATA_LEN        48
++#define WPA_WRAPPED_LEN         (WPA_KEY_DATA_LEN + 8)
++#define CCMP_HDR_LEN            8
++#define CCMP_MIC_LEN            8
++#define KDE_OUI_TYPE_LEN        4
++
+ static const uint8_t *esp_wifi_ap_bssid(EspWifiApState *s)
+ {
+     return s->conf.macaddr.a;
+@@ -153,12 +178,26 @@ static void esp_wifi_ap_put_le16(EspWifiFrame *f, uint16_t v)
+     f->len += 2;
+ }
+ 
++static bool esp_wifi_ap_wpa2(const EspWifiApState *s)
++{
++    return s->wpa.psk_len != 0;
++}
++
++static uint16_t esp_wifi_ap_capability(const EspWifiApState *s)
++{
++    return CAP_ESS | CAP_SHORT_SLOT | (esp_wifi_ap_wpa2(s) ? CAP_PRIVACY : 0);
++}
++
+ static void esp_wifi_ap_put_rates(EspWifiFrame *f)
+ {
+     esp_wifi_ap_put_ie(f, 1, rates, sizeof(rates));
+     esp_wifi_ap_put_ie(f, 50, ext_rates, sizeof(ext_rates));
+ }
+ 
++static void esp_wifi_ap_wpa_wipe_session(EspWifiApState *s);
++static bool esp_wifi_ap_wpa_is_eapol(const uint8_t *frame, size_t len);
++static void esp_wifi_ap_wpa_associated(EspWifiApState *s);
++
+ static void esp_wifi_ap_send_bss(EspWifiApState *s, uint8_t fc0,
+                                  const uint8_t *da)
+ {
+@@ -169,7 +208,7 @@ static void esp_wifi_ap_send_bss(EspWifiApState *s, uint8_t fc0,
+ 
+     esp_wifi_ap_put(f, &tsf, sizeof(tsf));
+     esp_wifi_ap_put_le16(f, BEACON_INTERVAL_TU);
+-    esp_wifi_ap_put_le16(f, CAP_ESS | CAP_SHORT_SLOT);
++    esp_wifi_ap_put_le16(f, esp_wifi_ap_capability(s));
+     esp_wifi_ap_put_ie(f, 0, s->ssid, strlen(s->ssid));
+     esp_wifi_ap_put_ie(f, 1, rates, sizeof(rates));
+     esp_wifi_ap_put_ie(f, 3, &s->channel, 1);
+@@ -177,6 +216,9 @@ static void esp_wifi_ap_send_bss(EspWifiApState *s, uint8_t fc0,
+         esp_wifi_ap_put_ie(f, 5, tim, sizeof(tim));
+     }
+     esp_wifi_ap_put_ie(f, 50, ext_rates, sizeof(ext_rates));
++    if (esp_wifi_ap_wpa2(s)) {
++        esp_wifi_ap_put_ie(f, ESP_WPA_RSN_ELEMENT_ID, rsn_ie, sizeof(rsn_ie));
++    }
+     esp_wifi_ap_queue(s, f);
+ }
+ 
+@@ -210,6 +252,9 @@ static void esp_wifi_ap_mgmt(EspWifiApState *s, const uint8_t *frame,
+         esp_wifi_ap_put_le16(f, 2);
+         esp_wifi_ap_put_le16(f, 0);
+         esp_wifi_ap_queue(s, f);
++        if (esp_wifi_ap_wpa2(s)) {
++            esp_wifi_ap_wpa_wipe_session(s);
++        }
+         memcpy(s->sta_mac, sa, 6);
+         esp_wifi_ap_set_state(s, ESP_WIFI_STA_AUTHENTICATED);
+         break;
+@@ -218,17 +263,23 @@ static void esp_wifi_ap_mgmt(EspWifiApState *s, const uint8_t *frame,
+             break;
+         }
+         f = esp_wifi_ap_new_frame(s, FC_MGMT_ASSOC_RESP, 0, sa, bssid, bssid);
+-        esp_wifi_ap_put_le16(f, CAP_ESS | CAP_SHORT_SLOT);
++        esp_wifi_ap_put_le16(f, esp_wifi_ap_capability(s));
+         esp_wifi_ap_put_le16(f, 0);
+         esp_wifi_ap_put_le16(f, 0xc000 | AID);
+         esp_wifi_ap_put_rates(f);
+         esp_wifi_ap_queue(s, f);
+         esp_wifi_ap_set_state(s, ESP_WIFI_STA_ASSOCIATED);
++        if (esp_wifi_ap_wpa2(s)) {
++            esp_wifi_ap_wpa_associated(s);
++        }
+         break;
+     case FC_MGMT_DEAUTH:
+     case FC_MGMT_DISASSOC:
+         if (!memcmp(sa, s->sta_mac, 6)) {
+             esp_wifi_ap_set_state(s, ESP_WIFI_STA_NONE);
++            if (esp_wifi_ap_wpa2(s)) {
++                esp_wifi_ap_wpa_wipe_session(s);
++            }
+         }
+         break;
+     }
+@@ -269,6 +320,535 @@ static void esp_wifi_ap_data(EspWifiApState *s, const uint8_t *frame,
+     }
+ }
+ 
++
++/*
++ * WPA2-PSK, single station. Real, on both sides of the air: the four-way
++ * handshake, the PMK and PTK, the MICs and the group key wrap; the firmware's
++ * supplicant does its side and installs the keys. Substituted: frame
++ * protection. The MAC hardware would encrypt and decrypt data frames with CCMP.
++ * This model does not: it carries the payload in the clear, keeps the header
++ * and packet number the driver expects, and writes an all-zero MIC. Each such
++ * point is marked SUBSTITUTED below.
++ */
++
++static void esp_wifi_ap_wpa_put_be(uint8_t *p, uint64_t v, int bytes)
++{
++    for (int i = bytes - 1; i >= 0; i--) {
++        p[i] = v & 0xff;
++        v >>= 8;
++    }
++}
++
++/* Drop the EAPOL frames of the previous session; other queued frames stay. */
++static void esp_wifi_ap_wpa_purge_eapol(EspWifiApState *s)
++{
++    guint n = g_queue_get_length(&s->rx_queue);
++
++    for (guint i = 0; i < n; i++) {
++        EspWifiFrame *f = g_queue_pop_head(&s->rx_queue);
++
++        if (esp_wifi_ap_wpa_is_eapol(f->data, f->len)) {
++            g_free(f);
++        } else {
++            g_queue_push_tail(&s->rx_queue, f);
++        }
++    }
++}
++
++static void esp_wifi_ap_wpa_wipe_session(EspWifiApState *s)
++{
++    EspWifiWpa *w = &s->wpa;
++
++    esp_wifi_ap_wpa_purge_eapol(s);
++    w->keys_valid = false;
++
++    esp_wifi_wpa_wipe(w->anonce, sizeof(w->anonce));
++    esp_wifi_wpa_wipe(w->kck, sizeof(w->kck));
++    esp_wifi_wpa_wipe(w->kek, sizeof(w->kek));
++    esp_wifi_wpa_wipe(w->gtk, sizeof(w->gtk));
++    w->state = ESP_WIFI_WPA_IDLE;
++    w->replay = 0;
++    w->msg1_replay = 0;
++    w->msg3_replay = 0;
++    w->msg1_sends = 0;
++    w->msg3_sends = 0;
++    w->msg1_last_ns = 0;
++    w->pn = 0;
++}
++
++/*
++ * Device reset: session keys and the derived PMK go; the passphrase stays for
++ * the next start.
++ */
++static void esp_wifi_ap_wpa_reset(EspWifiApState *s)
++{
++    esp_wifi_ap_wpa_wipe_session(s);
++    esp_wifi_wpa_wipe(s->wpa.pmk, sizeof(s->wpa.pmk));
++    s->wpa.pmk_valid = false;
++}
++
++/* Unrealize: everything, including the passphrase. */
++static void esp_wifi_ap_wpa_wipe_all(EspWifiApState *s)
++{
++    esp_wifi_ap_wpa_reset(s);
++    esp_wifi_wpa_wipe(s->wpa.psk, sizeof(s->wpa.psk));
++    s->wpa.psk_len = 0;
++}
++
++/*
++ * A new association starts a fresh session with a fresh ANonce and group key.
++ */
++static void esp_wifi_ap_wpa_associated(EspWifiApState *s)
++{
++    esp_wifi_ap_wpa_wipe_session(s);
++    qemu_guest_getrandom_nofail(s->wpa.anonce, sizeof(s->wpa.anonce));
++    qemu_guest_getrandom_nofail(s->wpa.gtk, sizeof(s->wpa.gtk));
++    trace_esp32_wifi_wpa_event("associated");
++}
++
++static bool esp_wifi_ap_wpa_pmk(EspWifiApState *s)
++{
++    if (!s->wpa.pmk_valid) {
++        s->wpa.pmk_valid = esp_wifi_wpa_pmk(s->wpa.psk, s->wpa.psk_len,
++                                            (const uint8_t *)s->ssid,
++                                            strlen(s->ssid), s->wpa.pmk);
++    }
++    return s->wpa.pmk_valid;
++}
++
++static bool esp_wifi_ap_wpa_is_eapol(const uint8_t *frame, size_t len)
++{
++    return len >= HDR_LEN + LLC_SNAP_LEN + ESP_WPA_EAPOL_HDR_LEN &&
++           !memcmp(frame + HDR_LEN, llc_snap, sizeof(llc_snap)) &&
++           frame[HDR_LEN + 6] == EAPOL_ETHERTYPE_HI &&
++           frame[HDR_LEN + 7] == EAPOL_ETHERTYPE_LO;
++}
++
++static bool esp_wifi_ap_wpa_key_info_is(uint16_t ki, bool secure)
++{
++    return (ki & ESP_WPA_KI_VERSION_MASK) == ESP_WPA_KI_VERSION_HMAC &&
++           (ki & ESP_WPA_KI_PAIRWISE) && (ki & ESP_WPA_KI_MIC) &&
++           !(ki & (ESP_WPA_KI_ACK | ESP_WPA_KI_INSTALL | ESP_WPA_KI_ERROR |
++                   ESP_WPA_KI_REQUEST | ESP_WPA_KI_ENCRYPTED)) &&
++           !!(ki & ESP_WPA_KI_SECURE) == secure;
++}
++
++/*
++ * Assemble an EAPOL-Key frame addressed to the station; body is the 95-byte key
++ * body or longer.
++ */
++static EspWifiFrame *esp_wifi_ap_wpa_frame(EspWifiApState *s,
++                                           const uint8_t *eapol,
++                                           size_t eapol_len)
++{
++    EspWifiFrame *f = esp_wifi_ap_new_frame(s, FC_DATA, FC1_FROM_DS, s->sta_mac,
++                                            esp_wifi_ap_bssid(s),
++                                                    esp_wifi_ap_bssid(s));
++
++    esp_wifi_ap_put(f, llc_snap, sizeof(llc_snap));
++    esp_wifi_ap_put(f, (const uint8_t[]){ EAPOL_ETHERTYPE_HI,
++                    EAPOL_ETHERTYPE_LO }, 2);
++    esp_wifi_ap_put(f, eapol, eapol_len);
++    return f;
++}
++
++/* Message 1: ANonce, replay counter incremented for every message 1 sent. */
++static void esp_wifi_ap_wpa_send_msg1(EspWifiApState *s)
++{
++    EspWifiWpa *w = &s->wpa;
++    uint8_t eapol[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN] = { 0 };
++    uint8_t *body = eapol + ESP_WPA_EAPOL_HDR_LEN;
++    uint64_t replay = ++w->replay;
++
++    eapol[0] = 2;
++    eapol[1] = ESP_WPA_EAPOL_TYPE_KEY;
++    eapol[3] = ESP_WPA_EAPOL_BODY_MIN;
++    body[0] = ESP_WPA_DESC_RSN;
++    esp_wifi_ap_wpa_put_be(body + 1, ESP_WPA_KI_VERSION_HMAC |
++                           ESP_WPA_KI_PAIRWISE |
++                           ESP_WPA_KI_ACK, 2);
++    esp_wifi_ap_wpa_put_be(body + 3, ESP_WPA_KEY_LEN_CCMP, 2);
++    esp_wifi_ap_wpa_put_be(body + 5, replay, 8);
++    memcpy(body + 13, w->anonce, ESP_WPA_NONCE_LEN);
++    w->msg1_replay = replay;
++    w->msg1_sends++;
++    w->msg1_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    w->state = ESP_WIFI_WPA_MSG1_SENT;
++    trace_esp32_wifi_wpa_eapol(replay, sizeof(eapol));
++    esp_wifi_ap_queue(s, esp_wifi_ap_wpa_frame(s, eapol, sizeof(eapol)));
++}
++
++/*
++ * Message 3: RSN element and GTK KDE, wrapped with the KEK, MIC with the KCK.
++ */
++static void esp_wifi_ap_wpa_send_msg3(EspWifiApState *s)
++{
++    EspWifiWpa *w = &s->wpa;
++    uint8_t plain[WPA_KEY_DATA_LEN] = { 0 };
++    uint8_t wrapped[WPA_WRAPPED_LEN];
++    uint8_t eapol[ESP_WPA_EAPOL_HDR_LEN + WPA_MSG3_BODY_LEN] = { 0 };
++    uint8_t *body = eapol + ESP_WPA_EAPOL_HDR_LEN;
++    uint64_t replay = ++w->replay;
++
++    plain[0] = ESP_WPA_RSN_ELEMENT_ID;
++    plain[1] = sizeof(rsn_ie);
++    memcpy(plain + 2, rsn_ie, sizeof(rsn_ie));
++    plain[22] = 0xdd;
++    plain[23] = KDE_OUI_TYPE_LEN + 2 + ESP_WPA_GTK_LEN;
++    plain[24] = 0x00;
++    plain[25] = 0x0f;
++    plain[26] = 0xac;
++    plain[27] = 0x01;
++    memcpy(plain + 30, w->gtk, ESP_WPA_GTK_LEN);
++    plain[46] = 0xdd;
++    if (!esp_wifi_wpa_key_wrap(w->kek, plain, sizeof(plain), wrapped)) {
++        trace_esp32_wifi_wpa_frame_drop("key wrap failed");
++        esp_wifi_wpa_wipe(plain, sizeof(plain));
++        return;
++    }
++    esp_wifi_wpa_wipe(plain, sizeof(plain));
++
++    eapol[0] = 2;
++    eapol[1] = ESP_WPA_EAPOL_TYPE_KEY;
++    esp_wifi_ap_wpa_put_be(eapol + 2, WPA_MSG3_BODY_LEN, 2);
++    body[0] = ESP_WPA_DESC_RSN;
++    esp_wifi_ap_wpa_put_be(body + 1, ESP_WPA_KI_VERSION_HMAC |
++                           ESP_WPA_KI_PAIRWISE |
++                           ESP_WPA_KI_INSTALL | ESP_WPA_KI_ACK |
++                                   ESP_WPA_KI_MIC |
++                           ESP_WPA_KI_SECURE | ESP_WPA_KI_ENCRYPTED, 2);
++    esp_wifi_ap_wpa_put_be(body + 3, ESP_WPA_KEY_LEN_CCMP, 2);
++    esp_wifi_ap_wpa_put_be(body + 5, replay, 8);
++    memcpy(body + 13, w->anonce, ESP_WPA_NONCE_LEN);
++    esp_wifi_ap_wpa_put_be(body + 93, sizeof(wrapped), 2);
++    memcpy(body + ESP_WPA_EAPOL_BODY_MIN, wrapped, sizeof(wrapped));
++    if (!esp_wifi_wpa_mic(w->kck, eapol, sizeof(eapol),
++                          body + ESP_WPA_EAPOL_OFF_MIC -
++                                  ESP_WPA_EAPOL_HDR_LEN)) {
++        trace_esp32_wifi_wpa_frame_drop("message 3 mic failed");
++        return;
++    }
++    w->msg3_replay = replay;
++    w->msg3_sends++;
++    w->state = ESP_WIFI_WPA_MSG3_SENT;
++    trace_esp32_wifi_wpa_eapol(replay, sizeof(eapol));
++    esp_wifi_ap_queue(s, esp_wifi_ap_wpa_frame(s, eapol, sizeof(eapol)));
++}
++
++/*
++ * Message 2: replay counter must match message 1, MIC with the KCK, RSN element
++ * must match.
++ */
++static void esp_wifi_ap_wpa_msg2(EspWifiApState *s, const EspWpaEapolKey *key,
++                                 const uint8_t *eapol, size_t eapol_len)
++{
++    EspWifiWpa *w = &s->wpa;
++    uint8_t ptk[ESP_WPA_PTK_LEN];
++    uint8_t mic[ESP_WPA_MIC_LEN];
++    bool resend = w->state == ESP_WIFI_WPA_MSG3_SENT;
++    bool nonce_zero = true;
++
++    if (key->replay != w->msg1_replay) {
++        trace_esp32_wifi_wpa_frame_drop("message 2 replay counter");
++        return;
++    }
++    for (int i = 0; i < ESP_WPA_NONCE_LEN; i++) {
++        nonce_zero &= key->nonce[i] == 0;
++    }
++    if (nonce_zero) {
++        trace_esp32_wifi_wpa_frame_drop("message 2 zero snonce");
++        return;
++    }
++    if (resend) {
++        if (!w->keys_valid || w->msg3_sends >= WPA_MSG3_MAX_SENDS) {
++            return;
++        }
++    } else {
++        if (!esp_wifi_ap_wpa_pmk(s) ||
++            !esp_wifi_wpa_ptk(w->pmk, esp_wifi_ap_bssid(s), s->sta_mac,
++                              w->anonce, key->nonce, ptk)) {
++            trace_esp32_wifi_wpa_frame_drop("pmk or ptk derivation failed");
++            return;
++        }
++        memcpy(w->kck, ptk, ESP_WPA_KCK_LEN);
++        memcpy(w->kek, ptk + ESP_WPA_KCK_LEN, ESP_WPA_KEK_LEN);
++        w->keys_valid = true;
++        esp_wifi_wpa_wipe(ptk, sizeof(ptk));
++    }
++    if (!esp_wifi_wpa_mic(w->kck, eapol, key->frame_len, mic) ||
++        memcmp(mic, key->mic, ESP_WPA_MIC_LEN)) {
++        trace_esp32_wifi_wpa_frame_drop("message 2 mic mismatch; no message 3");
++        if (!resend) {
++
++            w->keys_valid = false;
++            esp_wifi_wpa_wipe(w->kck, sizeof(w->kck));
++            esp_wifi_wpa_wipe(w->kek, sizeof(w->kek));
++        }
++        return;
++    }
++    if (!esp_wifi_wpa_rsn_matches(key->key_data, key->key_data_len, rsn_ie,
++                                  sizeof(rsn_ie))) {
++        trace_esp32_wifi_wpa_frame_drop(
++            "message 2 rsn element mismatch; no message 3");
++        return;
++    }
++    trace_esp32_wifi_wpa_event(resend ? "message 2 repeated" :
++                               "message 2 verified");
++    esp_wifi_ap_wpa_send_msg3(s);
++}
++
++static void esp_wifi_ap_wpa_msg4(EspWifiApState *s, const EspWpaEapolKey *key,
++                                 const uint8_t *eapol, size_t eapol_len)
++{
++    EspWifiWpa *w = &s->wpa;
++    uint8_t mic[ESP_WPA_MIC_LEN];
++    if (!w->keys_valid) {
++        trace_esp32_wifi_wpa_frame_drop("message 4 without keys");
++        return;
++    }
++
++    if (key->replay != w->msg3_replay) {
++        trace_esp32_wifi_wpa_frame_drop("message 4 replay counter");
++        return;
++    }
++    if (!esp_wifi_wpa_mic(w->kck, eapol, key->frame_len, mic) ||
++        memcmp(mic, key->mic, ESP_WPA_MIC_LEN)) {
++        trace_esp32_wifi_wpa_frame_drop("message 4 mic mismatch");
++        return;
++    }
++    /*
++     * The temporal key is derived as the tail of the PTK and would be installed
++     * for CCMP here. SUBSTITUTED: no CCMP runs, so the TK is not kept.
++     */
++    esp_wifi_wpa_wipe(w->kck, sizeof(w->kck));
++    esp_wifi_wpa_wipe(w->kek, sizeof(w->kek));
++    esp_wifi_wpa_wipe(w->gtk, sizeof(w->gtk));
++    w->keys_valid = false;
++    w->state = ESP_WIFI_WPA_COMPLETE;
++    trace_esp32_wifi_wpa_event("handshake complete");
++}
++
++static void esp_wifi_ap_wpa_eapol_rx(EspWifiApState *s, const uint8_t *frame,
++                                     size_t len)
++{
++    const uint8_t *eapol = frame + HDR_LEN + LLC_SNAP_LEN;
++    size_t eapol_len = len - HDR_LEN - LLC_SNAP_LEN;
++    EspWpaEapolKey key;
++
++    if ((frame[1] & 3) != FC1_TO_DS || memcmp(frame + 4, esp_wifi_ap_bssid(s),
++                                              6) ||
++        memcmp(frame + 10, s->sta_mac, 6)) {
++        trace_esp32_wifi_wpa_frame_drop("eapol from another address");
++        return;
++    }
++    if (esp_wifi_wpa_eapol_parse(eapol, eapol_len, &key)) {
++        trace_esp32_wifi_wpa_frame_drop("malformed eapol-key");
++        return;
++    }
++    if (esp_wifi_ap_wpa_key_info_is(key.key_info, false) &&
++        (s->wpa.state == ESP_WIFI_WPA_MSG1_SENT || s->wpa.state ==
++         ESP_WIFI_WPA_MSG3_SENT)) {
++        esp_wifi_ap_wpa_msg2(s, &key, eapol, eapol_len);
++    } else if (esp_wifi_ap_wpa_key_info_is(key.key_info, true) &&
++               s->wpa.state == ESP_WIFI_WPA_MSG3_SENT) {
++        esp_wifi_ap_wpa_msg4(s, &key, eapol, eapol_len);
++    } else {
++        trace_esp32_wifi_wpa_frame_drop("unexpected eapol-key");
++    }
++}
++
++/*
++ * Station to access point. SUBSTITUTED: the MAC hardware would decrypt the
++ * frame with the pairwise key and check its MIC. This model strips the
++ * eight-byte CCMP header and bridges the payload, which the firmware already
++ * built in the clear. The trailer is removed by trimming to the IPv4 total
++ * length, not by a MIC check.
++ */
++static void esp_wifi_ap_wpa_station_data(EspWifiApState *s,
++                                         const uint8_t *frame, size_t len)
++{
++    uint8_t plain[FRAME_MAX];
++    size_t plain_len = len - CCMP_HDR_LEN;
++
++    memcpy(plain, frame, HDR_LEN);
++    plain[1] &= ~FC1_PROTECTED;
++    memcpy(plain + HDR_LEN, frame + HDR_LEN + CCMP_HDR_LEN, len - HDR_LEN -
++           CCMP_HDR_LEN);
++    if (plain_len >= HDR_LEN + LLC_SNAP_LEN + 4 &&
++        plain[HDR_LEN + 6] == 0x08 && plain[HDR_LEN + 7] == 0x00) {
++        size_t ip_total = (plain[HDR_LEN + LLC_SNAP_LEN + 2] << 8) |
++                          plain[HDR_LEN + LLC_SNAP_LEN + 3];
++
++        if (ip_total >= 20 && HDR_LEN + LLC_SNAP_LEN + ip_total <= plain_len) {
++            plain_len = HDR_LEN + LLC_SNAP_LEN + ip_total;
++        }
++    }
++    trace_esp32_wifi_wpa_substitute("station-to-ap", plain_len);
++    esp_wifi_ap_data(s, plain, plain_len);
++}
++
++static void esp_wifi_ap_wpa_data(EspWifiApState *s, const uint8_t *frame,
++                                 size_t len)
++{
++    if (len > FRAME_MAX) {
++        trace_esp32_wifi_wpa_frame_drop("frame too large");
++        return;
++    }
++    if (esp_wifi_ap_wpa_is_eapol(frame, len)) {
++        esp_wifi_ap_wpa_eapol_rx(s, frame, len);
++        return;
++    }
++    if (s->wpa.state != ESP_WIFI_WPA_COMPLETE) {
++        trace_esp32_wifi_wpa_frame_drop("data before the handshake completes");
++        return;
++    }
++    /*
++     * Null-function frames (type data, subtype 4) carry no payload and are
++     * never protected. The firmware sends them to signal power save, which
++     * this model does not implement. They are the frames dropped here.
++     */
++    if (!(frame[1] & FC1_PROTECTED)) {
++        trace_esp32_wifi_wpa_frame_drop(
++            "unprotected data after key installation");
++        return;
++    }
++    if ((frame[1] & 3) != FC1_TO_DS || len < HDR_LEN + CCMP_HDR_LEN +
++        LLC_SNAP_LEN ||
++        !(frame[HDR_LEN + 3] & 0x20)) {
++        trace_esp32_wifi_wpa_frame_drop("malformed protected data");
++        return;
++    }
++    if (memcmp(frame + 10, s->sta_mac, 6)) {
++        trace_esp32_wifi_wpa_frame_drop("protected data from another station");
++        return;
++    }
++    esp_wifi_ap_wpa_station_data(s, frame, len);
++}
++
++/*
++ * Protected data frame to the station: MAC header, CCMP header, LLC/SNAP,
++ * payload, MIC.
++ */
++static EspWifiFrame *esp_wifi_ap_new_frame_protected(EspWifiApState *s,
++                                                     const uint8_t *eth,
++                                                     const uint8_t *ccmp,
++                                                     const uint8_t *mic,
++                                                     size_t eth_len)
++{
++    /* Plaintext payload, not CCMP: see SUBSTITUTED above. */
++    EspWifiFrame *f = esp_wifi_ap_new_frame(s, FC_DATA, FC1_FROM_DS |
++                                            FC1_PROTECTED,
++                                            eth, esp_wifi_ap_bssid(s), eth + 6);
++
++    esp_wifi_ap_put(f, ccmp, CCMP_HDR_LEN);
++    esp_wifi_ap_put(f, llc_snap, sizeof(llc_snap));
++    esp_wifi_ap_put(f, eth + 12, eth_len - 12);
++    esp_wifi_ap_put(f, mic, CCMP_MIC_LEN);
++    return f;
++}
++
++/*
++ * Access point to station. SUBSTITUTED: the MAC hardware would encrypt the
++ * payload with CCMP under the group or pairwise key and write the MIC. This
++ * model writes the payload in clear, a CCMP header carrying an incrementing
++ * packet number, and an all-zero MIC. The firmware accepts this format.
++ */
++static void esp_wifi_ap_wpa_to_sta(EspWifiApState *s, const uint8_t *buf,
++                                   size_t size)
++{
++    uint8_t ccmp[CCMP_HDR_LEN];
++    uint8_t mic[CCMP_MIC_LEN] = { 0 };
++    uint64_t pn;
++
++    if (s->wpa.state != ESP_WIFI_WPA_COMPLETE) {
++        trace_esp32_wifi_wpa_frame_drop(
++            "frame to station before the handshake completes");
++        return;
++    }
++    if (size < ETH_HDR_LEN ||
++        size - 12 > FRAME_MAX - HDR_LEN - CCMP_HDR_LEN - LLC_SNAP_LEN -
++                CCMP_MIC_LEN) {
++        trace_esp32_wifi_wpa_frame_drop("frame too large");
++        return;
++    }
++    pn = ++s->wpa.pn;
++    ccmp[0] = pn & 0xff;
++    ccmp[1] = (pn >> 8) & 0xff;
++    ccmp[2] = 0;
++    ccmp[3] = 0x20;
++    ccmp[4] = (pn >> 16) & 0xff;
++    ccmp[5] = (pn >> 24) & 0xff;
++    ccmp[6] = (pn >> 32) & 0xff;
++    ccmp[7] = (pn >> 40) & 0xff;
++    trace_esp32_wifi_wpa_substitute("ap-to-station", size);
++    esp_wifi_ap_queue(s, esp_wifi_ap_new_frame_protected(s, buf, ccmp, mic,
++                                                         size));
++}
++
++/*
++ * Periodic work: message 1 is resent every 500 ms until message 2 arrives
++ * (bounded).
++ */
++static void esp_wifi_ap_wpa_tick(EspWifiApState *s)
++{
++    EspWifiWpa *w = &s->wpa;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (s->sta_state != ESP_WIFI_STA_ASSOCIATED ||
++        (w->state != ESP_WIFI_WPA_IDLE && w->state != ESP_WIFI_WPA_MSG1_SENT) ||
++        w->msg1_sends >= WPA_MSG1_MAX_SENDS) {
++        return;
++    }
++    if (w->msg1_sends && now - w->msg1_last_ns < WPA_RESEND_NS) {
++        return;
++    }
++    if (!esp_wifi_ap_wpa_pmk(s)) {
++        trace_esp32_wifi_wpa_frame_drop("pmk derivation failed");
++        return;
++    }
++    esp_wifi_ap_wpa_send_msg1(s);
++}
++
++/*
++ * Read passphrase-file: at most 63 characters and one optional trailing
++ * newline. The read is bounded, so a device file or a pipe cannot make the
++ * buffer grow. Errors name the property, never the content.
++ */
++static bool esp_wifi_ap_wpa_passphrase_load(EspWifiApState *s, Error **errp)
++{
++    uint8_t text[ESP_WPA_PSK_MAX_LEN + 2];
++    size_t len = 0;
++    bool ok = false;
++    FILE *f = fopen(s->passphrase_file, "rb");
++
++    if (!f) {
++        error_setg(errp, "passphrase-file: cannot open the file");
++        return false;
++    }
++    len = fread(text, 1, sizeof(text), f);
++    if (ferror(f)) {
++        error_setg(errp, "passphrase-file: cannot read the file");
++    } else if (len > ESP_WPA_PSK_MAX_LEN + 1) {
++        error_setg(errp,
++                   "passphrase-file: 8 to 63 printable ASCII characters");
++    } else {
++        if (len && text[len - 1] == '\n') {
++            len--;
++        }
++        if (!esp_wifi_wpa_psk_valid(text, len)) {
++            error_setg(errp,
++                       "passphrase-file: 8 to 63 printable ASCII characters");
++        } else {
++            memcpy(s->wpa.psk, text, len);
++            s->wpa.psk_len = len;
++            ok = true;
++        }
++    }
++    esp_wifi_wpa_wipe(text, sizeof(text));
++    fclose(f);
++    return ok;
++}
++
+ static void esp_wifi_ap_softap_set_state(EspWifiApState *s,
+                                          EspWifiSoftApState state)
+ {
+@@ -436,7 +1016,11 @@ void esp_wifi_ap_guest_tx(EspWifiApState *s, const uint8_t *frame, size_t len)
+                 !memcmp(frame + 10, s->softap_bssid, 6))) {
+         esp_wifi_ap_softap_frame(s, frame, len);
+     } else if ((frame[0] & FC_TYPE_MASK) == FC_TYPE_DATA) {
+-        esp_wifi_ap_data(s, frame, len);
++        if (esp_wifi_ap_wpa2(s)) {
++            esp_wifi_ap_wpa_data(s, frame, len);
++        } else {
++            esp_wifi_ap_data(s, frame, len);
++        }
+     } else if (!(frame[0] & FC_TYPE_MASK) &&
+                esp_wifi_ap_addr_match(frame + 4, esp_wifi_ap_bssid(s))) {
+         esp_wifi_ap_mgmt(s, frame, len);
+@@ -451,6 +1035,9 @@ static void esp_wifi_ap_beacon_timer(void *opaque)
+         esp_wifi_ap_send_bss(s, FC_MGMT_BEACON, broadcast_mac);
+     }
+     esp_wifi_ap_softap_tick(s);
++    if (esp_wifi_ap_wpa2(s)) {
++        esp_wifi_ap_wpa_tick(s);
++    }
+     timer_mod(s->beacon_timer,
+               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BEACON_NS);
+ }
+@@ -476,7 +1063,9 @@ static ssize_t esp_wifi_ap_receive(NetClientState *nc, const uint8_t *buf,
+     }
+     to_sta = s->sta_state == ESP_WIFI_STA_ASSOCIATED &&
+              (group || !memcmp(buf, s->sta_mac, 6));
+-    if (to_sta) {
++    if (to_sta && esp_wifi_ap_wpa2(s)) {
++        esp_wifi_ap_wpa_to_sta(s, buf, size);
++    } else if (to_sta) {
+         f = esp_wifi_ap_new_frame(s, FC_DATA, FC1_FROM_DS, buf,
+                                  esp_wifi_ap_bssid(s), buf + 6);
+         esp_wifi_ap_put(f, llc_snap, sizeof(llc_snap));
+@@ -509,6 +1098,7 @@ void esp_wifi_ap_init(EspWifiApState *s, void *opaque,
+ 
+ void esp_wifi_ap_finalize(EspWifiApState *s)
+ {
++    esp_wifi_ap_wpa_wipe_all(s);
+     g_queue_clear_full(&s->rx_queue, g_free);
+     timer_free(s->rx_timer);
+     timer_free(s->beacon_timer);
+@@ -529,6 +1119,16 @@ void esp_wifi_ap_realize(EspWifiApState *s, DeviceState *dev, Error **errp)
+                    object_get_typename(OBJECT(dev)));
+         return;
+     }
++    if (s->passphrase_file) {
++        if (!esp_wifi_ap_wpa_passphrase_load(s, errp)) {
++            return;
++        }
++        if (!esp_wifi_ap_wpa_pmk(s)) {
++            error_setg(errp,
++                       "passphrase-file: the PMK cannot be derived from this SSID");
++            return;
++        }
++    }
+     qemu_macaddr_default_if_unset(&s->conf.macaddr);
+     memcpy(s->softap_station, s->conf.macaddr.a, 6);
+     s->softap_station[5] ^= 0x80;
+@@ -540,6 +1140,7 @@ void esp_wifi_ap_realize(EspWifiApState *s, DeviceState *dev, Error **errp)
+ 
+ void esp_wifi_ap_reset(EspWifiApState *s)
+ {
++    esp_wifi_ap_wpa_reset(s);
+     g_queue_clear_full(&s->rx_queue, g_free);
+     timer_del(s->rx_timer);
+     s->sta_state = ESP_WIFI_STA_NONE;
+diff --git a/hw/net/esp_wifi_wpa.c b/hw/net/esp_wifi_wpa.c
+new file mode 100644
+index 0000000..f14b184
+--- /dev/null
++++ b/hw/net/esp_wifi_wpa.c
+@@ -0,0 +1,345 @@
++/*
++ * WPA2-PSK primitives for the ESP32 WiFi access point model
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "crypto/cipher.h"
++#include "crypto/hmac.h"
++#include "crypto/pbkdf.h"
++#include "hw/net/esp_wifi_wpa.h"
++
++#define PMK_ITERATIONS          4096
++#define PRF_LABEL_MAX          64
++#define RFC3394_IV              0xa6
++#define WRAP_BLOCK_LEN          8
++#define AES_BLOCK_LEN           16
++#define KEY_DATA_LEN_OFFSET (ESP_WPA_EAPOL_OFF_DATA_LEN - ESP_WPA_EAPOL_HDR_LEN)
++#define BODY_MIC_OFFSET         (ESP_WPA_EAPOL_OFF_MIC - ESP_WPA_EAPOL_HDR_LEN)
++#define BODY_KEYINFO_OFF    (ESP_WPA_EAPOL_OFF_KEY_INFO - ESP_WPA_EAPOL_HDR_LEN)
++#define BODY_NONCE_OFFSET (ESP_WPA_EAPOL_OFF_NONCE - ESP_WPA_EAPOL_HDR_LEN)
++#define RSN_CAPS_LEN            2
++
++static const uint8_t mic_zero[ESP_WPA_MIC_LEN];
++
++static uint64_t be64_load(const uint8_t *p)
++{
++    uint64_t v = 0;
++
++    for (int i = 0; i < 8; i++) {
++        v = (v << 8) | p[i];
++    }
++    return v;
++}
++
++static uint16_t be16_load(const uint8_t *p)
++{
++    return (uint16_t)((p[0] << 8) | p[1]);
++}
++
++static bool hmac_sha1_iov(const uint8_t *key, size_t key_len,
++                          const struct iovec *iov, size_t niov,
++                          uint8_t out[ESP_WPA_HMAC_SHA1_LEN])
++{
++    QCryptoHmac *hmac = qcrypto_hmac_new(QCRYPTO_HASH_ALGO_SHA1, key, key_len,
++                                         NULL);
++    uint8_t *digest = NULL;
++    size_t digest_len = 0;
++    bool ok = false;
++
++    if (!hmac) {
++        return false;
++    }
++    if (qcrypto_hmac_bytesv(hmac, iov, niov, &digest, &digest_len, NULL) == 0 &&
++        digest_len == ESP_WPA_HMAC_SHA1_LEN) {
++        memcpy(out, digest, ESP_WPA_HMAC_SHA1_LEN);
++        ok = true;
++    }
++    esp_wifi_wpa_wipe(digest, digest_len);
++    g_free(digest);
++    qcrypto_hmac_free(hmac);
++    return ok;
++}
++
++bool esp_wifi_wpa_hmac_sha1(const uint8_t *key, size_t key_len,
++                            const uint8_t *data, size_t data_len,
++                            uint8_t out[ESP_WPA_HMAC_SHA1_LEN])
++{
++    struct iovec iov = { .iov_base = (void *)data, .iov_len = data_len };
++
++    return hmac_sha1_iov(key, key_len, &iov, 1, out);
++}
++
++bool esp_wifi_wpa_psk_valid(const uint8_t *psk, size_t psk_len)
++{
++    if (!psk || psk_len < ESP_WPA_PSK_MIN_LEN || psk_len >
++        ESP_WPA_PSK_MAX_LEN) {
++        return false;
++    }
++    for (size_t i = 0; i < psk_len; i++) {
++        if (psk[i] < 0x20 || psk[i] > 0x7e) {
++            return false;
++        }
++    }
++    return true;
++}
++
++bool esp_wifi_wpa_pmk(const uint8_t *psk, size_t psk_len,
++                      const uint8_t *ssid, size_t ssid_len,
++                      uint8_t pmk[ESP_WPA_PMK_LEN])
++{
++    if (!esp_wifi_wpa_psk_valid(psk, psk_len) || !ssid ||
++        ssid_len == 0 || ssid_len > ESP_WPA_SSID_MAX_LEN) {
++        return false;
++    }
++    return qcrypto_pbkdf2(QCRYPTO_HASH_ALGO_SHA1, psk, psk_len, ssid, ssid_len,
++                          PMK_ITERATIONS, pmk, ESP_WPA_PMK_LEN, NULL) == 0;
++}
++
++bool esp_wifi_wpa_prf(const uint8_t *key, size_t key_len, const char *label,
++                      const uint8_t *data, size_t data_len,
++                      uint8_t *out, size_t out_len)
++{
++    size_t label_len = strlen(label);
++    const uint8_t zero = 0;
++    uint8_t digest[ESP_WPA_HMAC_SHA1_LEN];
++    size_t off = 0;
++
++    if (label_len > PRF_LABEL_MAX) {
++        return false;
++    }
++    for (uint8_t counter = 0; off < out_len; counter++) {
++        struct iovec iov[4] = {
++            { .iov_base = (void *)label, .iov_len = label_len },
++            { .iov_base = (void *)&zero, .iov_len = 1 },
++            { .iov_base = (void *)data, .iov_len = data_len },
++            { .iov_base = &counter, .iov_len = 1 },
++        };
++        size_t n = MIN(ESP_WPA_HMAC_SHA1_LEN, out_len - off);
++
++        if (!hmac_sha1_iov(key, key_len, iov, 4, digest)) {
++            return false;
++        }
++        memcpy(out + off, digest, n);
++        esp_wifi_wpa_wipe(digest, sizeof(digest));
++        off += n;
++    }
++    return true;
++}
++
++bool esp_wifi_wpa_ptk(const uint8_t pmk[ESP_WPA_PMK_LEN],
++                      const uint8_t aa[6], const uint8_t spa[6],
++                      const uint8_t anonce[ESP_WPA_NONCE_LEN],
++                      const uint8_t snonce[ESP_WPA_NONCE_LEN],
++                      uint8_t ptk[ESP_WPA_PTK_LEN])
++{
++    uint8_t data[2 * 6 + 2 * ESP_WPA_NONCE_LEN];
++    bool aa_low = memcmp(aa, spa, 6) < 0;
++    bool an_low = memcmp(anonce, snonce, ESP_WPA_NONCE_LEN) < 0;
++
++    memcpy(data, aa_low ? aa : spa, 6);
++    memcpy(data + 6, aa_low ? spa : aa, 6);
++    memcpy(data + 12, an_low ? anonce : snonce, ESP_WPA_NONCE_LEN);
++    memcpy(data + 12 + ESP_WPA_NONCE_LEN, an_low ? snonce : anonce,
++           ESP_WPA_NONCE_LEN);
++    return esp_wifi_wpa_prf(pmk, ESP_WPA_PMK_LEN, "Pairwise key expansion",
++                            data, sizeof(data), ptk, ESP_WPA_PTK_LEN);
++}
++
++bool esp_wifi_wpa_mic(const uint8_t kck[ESP_WPA_KCK_LEN],
++                      const uint8_t *eapol, size_t eapol_len,
++                      uint8_t mic[ESP_WPA_MIC_LEN])
++{
++    size_t mic_end = ESP_WPA_EAPOL_OFF_MIC + ESP_WPA_MIC_LEN;
++    uint8_t digest[ESP_WPA_HMAC_SHA1_LEN];
++    struct iovec iov[3];
++
++    if (!eapol || eapol_len < mic_end) {
++        return false;
++    }
++    iov[0] = (struct iovec){ .iov_base = (void *)eapol,
++            .iov_len = ESP_WPA_EAPOL_OFF_MIC };
++    iov[1] = (struct iovec){ .iov_base = (void *)mic_zero,
++            .iov_len = ESP_WPA_MIC_LEN };
++    iov[2] = (struct iovec){ .iov_base = (void *)(eapol + mic_end),
++                             .iov_len = eapol_len - mic_end };
++    if (!hmac_sha1_iov(kck, ESP_WPA_KCK_LEN, iov, 3, digest)) {
++        return false;
++    }
++    memcpy(mic, digest, ESP_WPA_MIC_LEN);
++    esp_wifi_wpa_wipe(digest, sizeof(digest));
++    return true;
++}
++
++/* XOR the 32-bit step counter t into the low four bytes of A, big-endian. */
++static void wrap_xor_counter(uint8_t a[WRAP_BLOCK_LEN], uint32_t t)
++{
++    for (int k = 0; k < 4; k++) {
++        a[7 - k] ^= (t >> (8 * k)) & 0xff;
++    }
++}
++
++bool esp_wifi_wpa_key_wrap(const uint8_t kek[ESP_WPA_KEK_LEN],
++                           const uint8_t *plain, size_t len, uint8_t *out)
++{
++    size_t n = len / WRAP_BLOCK_LEN;
++    uint8_t a[WRAP_BLOCK_LEN];
++    QCryptoCipher *cipher;
++    bool ok = true;
++
++    if (!plain || len < 2 * WRAP_BLOCK_LEN || len % WRAP_BLOCK_LEN) {
++        return false;
++    }
++    cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,
++                                QCRYPTO_CIPHER_MODE_ECB,
++                                kek, ESP_WPA_KEK_LEN, NULL);
++    if (!cipher) {
++        return false;
++    }
++    memset(a, RFC3394_IV, sizeof(a));
++    memcpy(out + WRAP_BLOCK_LEN, plain, len);
++    for (size_t j = 0; j < 6 && ok; j++) {
++        for (size_t i = 1; i <= n && ok; i++) {
++            uint8_t in[AES_BLOCK_LEN], enc[AES_BLOCK_LEN];
++
++            memcpy(in, a, WRAP_BLOCK_LEN);
++            memcpy(in + WRAP_BLOCK_LEN, out + WRAP_BLOCK_LEN * i,
++                   WRAP_BLOCK_LEN);
++            ok = qcrypto_cipher_encrypt(cipher, in, enc, AES_BLOCK_LEN, NULL) ==
++                    0;
++            memcpy(a, enc, WRAP_BLOCK_LEN);
++            wrap_xor_counter(a, (uint32_t)(n * j + i));
++            memcpy(out + WRAP_BLOCK_LEN * i, enc + WRAP_BLOCK_LEN,
++                   WRAP_BLOCK_LEN);
++            esp_wifi_wpa_wipe(in, sizeof(in));
++            esp_wifi_wpa_wipe(enc, sizeof(enc));
++        }
++    }
++    memcpy(out, a, WRAP_BLOCK_LEN);
++    esp_wifi_wpa_wipe(a, sizeof(a));
++    qcrypto_cipher_free(cipher);
++    return ok;
++}
++
++bool esp_wifi_wpa_key_unwrap(const uint8_t kek[ESP_WPA_KEK_LEN],
++                             const uint8_t *wrapped, size_t len, uint8_t *out)
++{
++    size_t n;
++    uint8_t a[WRAP_BLOCK_LEN];
++    QCryptoCipher *cipher;
++    bool ok = true;
++    uint8_t diff = 0;
++
++    if (!wrapped || len < 3 * WRAP_BLOCK_LEN || len % WRAP_BLOCK_LEN) {
++        return false;
++    }
++    n = (len - WRAP_BLOCK_LEN) / WRAP_BLOCK_LEN;
++    cipher = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_AES_128,
++                                QCRYPTO_CIPHER_MODE_ECB,
++                                kek, ESP_WPA_KEK_LEN, NULL);
++    if (!cipher) {
++        return false;
++    }
++    memcpy(a, wrapped, WRAP_BLOCK_LEN);
++    memcpy(out, wrapped + WRAP_BLOCK_LEN, len - WRAP_BLOCK_LEN);
++    for (size_t j = 6; j-- > 0 && ok;) {
++        for (size_t i = n; i >= 1 && ok; i--) {
++            uint8_t in[AES_BLOCK_LEN], dec[AES_BLOCK_LEN];
++
++            wrap_xor_counter(a, (uint32_t)(n * j + i));
++            memcpy(in, a, WRAP_BLOCK_LEN);
++            memcpy(in + WRAP_BLOCK_LEN, out + WRAP_BLOCK_LEN * (i - 1),
++                   WRAP_BLOCK_LEN);
++            ok = qcrypto_cipher_decrypt(cipher, in, dec, AES_BLOCK_LEN, NULL) ==
++                    0;
++            memcpy(a, dec, WRAP_BLOCK_LEN);
++            memcpy(out + WRAP_BLOCK_LEN * (i - 1), dec + WRAP_BLOCK_LEN,
++                   WRAP_BLOCK_LEN);
++            esp_wifi_wpa_wipe(in, sizeof(in));
++            esp_wifi_wpa_wipe(dec, sizeof(dec));
++        }
++    }
++    qcrypto_cipher_free(cipher);
++    /* Constant-time comparison of the integrity register against the IV. */
++    for (int k = 0; k < WRAP_BLOCK_LEN; k++) {
++        diff |= a[k] ^ RFC3394_IV;
++    }
++    esp_wifi_wpa_wipe(a, sizeof(a));
++    return ok && diff == 0;
++}
++
++int esp_wifi_wpa_eapol_parse(const uint8_t *buf, size_t len,
++                             EspWpaEapolKey *key)
++{
++    size_t body_len;
++    const uint8_t *body;
++    size_t key_data_len;
++
++    if (!buf || !key || len < ESP_WPA_EAPOL_HDR_LEN) {
++        return -1;
++    }
++    if (buf[0] < 1 || buf[0] > 3 || buf[1] != ESP_WPA_EAPOL_TYPE_KEY) {
++        return -1;
++    }
++    body_len = be16_load(buf + 2);
++    if (body_len < ESP_WPA_EAPOL_BODY_MIN || body_len > len -
++        ESP_WPA_EAPOL_HDR_LEN) {
++        return -1;
++    }
++    body = buf + ESP_WPA_EAPOL_HDR_LEN;
++    if (body[0] != ESP_WPA_DESC_RSN) {
++        return -1;
++    }
++    /*
++     * The key length field is not checked: the firmware's message 2 carries 0
++     * here, and the MIC covers the field.
++     */
++    key_data_len = be16_load(body + KEY_DATA_LEN_OFFSET);
++    if (key_data_len != body_len - ESP_WPA_EAPOL_BODY_MIN) {
++        return -1;
++    }
++    key->key_info = be16_load(body + BODY_KEYINFO_OFF);
++    key->replay = be64_load(body + 5);
++    key->nonce = body + BODY_NONCE_OFFSET;
++    key->mic = body + BODY_MIC_OFFSET;
++    key->key_data = body + ESP_WPA_EAPOL_BODY_MIN;
++    key->key_data_len = key_data_len;
++    key->frame_len = ESP_WPA_EAPOL_HDR_LEN + body_len;
++    return 0;
++}
++
++bool esp_wifi_wpa_rsn_matches(const uint8_t *data, size_t len,
++                              const uint8_t *advertised, size_t advertised_len)
++{
++    size_t pos = 0;
++    size_t want;
++
++    if (!data || !advertised || advertised_len < RSN_CAPS_LEN) {
++        return false;
++    }
++    want = advertised_len - RSN_CAPS_LEN;
++    while (pos + 2 <= len) {
++        uint8_t id = data[pos];
++        size_t elen = data[pos + 1];
++
++        if (pos + 2 + elen > len) {
++            return false;
++        }
++        if (id == ESP_WPA_RSN_ELEMENT_ID) {
++            return elen >= want && memcmp(data + pos + 2, advertised, want) ==
++                    0;
++        }
++        pos += 2 + elen;
++    }
++    return false;
++}
++
++void esp_wifi_wpa_wipe(void *buf, size_t len)
++{
++    /* volatile stops the compiler from removing the stores of secret bytes */
++    volatile uint8_t *p = buf;
++
++    while (len--) {
++        *p++ = 0;
++    }
++}
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index 1c67b23..8e32f32 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -21,7 +21,8 @@ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
+ system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))
+ system_ss.add(when: 'CONFIG_NE2000_ISA', if_true: files('ne2000-isa.c'))
+ system_ss.add(when: 'CONFIG_OPENCORES_ETH', if_true: files('opencores_eth.c'))
+-system_ss.add(when: 'CONFIG_ESP_WIFI_AP', if_true: files('esp_wifi_ap.c'))
++system_ss.add(when: 'CONFIG_ESP_WIFI_AP', if_true: files('esp_wifi_ap.c',
++                                                         'esp_wifi_wpa.c'))
+ system_ss.add(when: 'CONFIG_ESP32_WIFI', if_true: files('esp32_wifi.c'))
+ system_ss.add(when: 'CONFIG_ESP8266_WIFI', if_true: files('esp8266_wifi.c'))
+ system_ss.add(when: 'CONFIG_XGMAC', if_true: files('xgmac.c'))
+diff --git a/hw/net/trace-events b/hw/net/trace-events
+index 6c42e34..1a4ce48 100644
+--- a/hw/net/trace-events
++++ b/hw/net/trace-events
+@@ -34,6 +34,10 @@ esp32_wifi_rx_drop(uint8_t fc, size_t len) "queue full, fc 0x%02x len %zu"
+ esp32_wifi_rx_no_desc(uint32_t addr, uint32_t word0) "descriptor 0x%08x word0 0x%08x not ready"
+ esp32_wifi_sta_state(int state) "station state %d"
+ esp32_wifi_softap_state(int state, const char *ssid) "state %d in guest SoftAP \"%s\""
++esp32_wifi_wpa_event(const char *what) "%s"
++esp32_wifi_wpa_frame_drop(const char *why) "%s"
++esp32_wifi_wpa_eapol(uint64_t replay, size_t len) "replay %" PRIu64 " len %zu"
++esp32_wifi_wpa_substitute(const char *dir, size_t len) "%s len %zu"
+ esp8266_wifi_read(uint64_t addr, uint64_t value, unsigned size) "addr 0x%04" PRIx64 " value 0x%08" PRIx64 " size %u"
+ esp8266_wifi_write(uint64_t addr, uint64_t value, unsigned size) "addr 0x%04" PRIx64 " value 0x%08" PRIx64 " size %u"
+ 
+diff --git a/include/hw/net/esp_wifi_ap.h b/include/hw/net/esp_wifi_ap.h
+index 1044aee..03594ce 100644
+--- a/include/hw/net/esp_wifi_ap.h
++++ b/include/hw/net/esp_wifi_ap.h
+@@ -9,6 +9,7 @@
+ #ifndef HW_NET_ESP_WIFI_AP_H
+ #define HW_NET_ESP_WIFI_AP_H
+ 
++#include "hw/net/esp_wifi_wpa.h"
+ #include "hw/qdev-core.h"
+ #include "net/net.h"
+ #include "qemu/queue.h"
+@@ -20,6 +21,42 @@ typedef enum {
+     ESP_WIFI_STA_ASSOCIATED,
+ } EspWifiStaState;
+ 
++typedef enum {
++    ESP_WIFI_WPA_IDLE,
++    ESP_WIFI_WPA_MSG1_SENT,
++    ESP_WIFI_WPA_MSG3_SENT,
++    ESP_WIFI_WPA_COMPLETE,
++} EspWifiWpaState;
++
++/*
++ * WPA2-PSK state, used only when passphrase-file is set. Key material is wiped
++ * on device reset (the session keys) and on unrealize (everything), and the
++ * structure is not part of any migration state (the device has none).
++ */
++typedef struct EspWifiWpa {
++    EspWifiWpaState state;
++    uint8_t psk[ESP_WPA_PSK_MAX_LEN];
++    size_t psk_len;
++    bool pmk_valid;
++    /*
++     * Set when the PTK is derived for this session; cleared on wipe and on a
++     * MIC failure.
++     */
++    bool keys_valid;
++    uint8_t pmk[ESP_WPA_PMK_LEN];
++    uint8_t anonce[ESP_WPA_NONCE_LEN];
++    uint8_t kck[ESP_WPA_KCK_LEN];
++    uint8_t kek[ESP_WPA_KEK_LEN];
++    uint8_t gtk[ESP_WPA_GTK_LEN];
++    uint64_t replay;
++    uint64_t msg1_replay;
++    uint64_t msg3_replay;
++    unsigned msg1_sends;
++    unsigned msg3_sends;
++    int64_t msg1_last_ns;
++    uint64_t pn;
++} EspWifiWpa;
++
+ typedef enum {
+     ESP_WIFI_SOFTAP_NONE,
+     ESP_WIFI_SOFTAP_AUTHENTICATING,
+@@ -40,6 +77,8 @@ typedef struct EspWifiApState {
+     QEMUTimer *beacon_timer;
+ 
+     char *ssid;
++    char *passphrase_file;
++    EspWifiWpa wpa;
+     uint8_t channel;
+     EspWifiStaState sta_state;
+     uint8_t sta_mac[6];
+diff --git a/include/hw/net/esp_wifi_wpa.h b/include/hw/net/esp_wifi_wpa.h
+new file mode 100644
+index 0000000..9ca3b4e
+--- /dev/null
++++ b/include/hw/net/esp_wifi_wpa.h
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++/*
++ * WPA2-PSK primitives for the ESP32 WiFi access point model.
++ *
++ * Pure functions with no device state, so the unit tests link them without
++ * the device. Every function that reads guest-controlled bytes takes an
++ * explicit length and checks it before the read.
++ */
++
++#ifndef HW_NET_ESP_WIFI_WPA_H
++#define HW_NET_ESP_WIFI_WPA_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define ESP_WPA_PSK_MIN_LEN         8
++#define ESP_WPA_PSK_MAX_LEN         63
++#define ESP_WPA_SSID_MAX_LEN        32
++#define ESP_WPA_PMK_LEN             32
++#define ESP_WPA_PTK_LEN             48
++#define ESP_WPA_KCK_LEN             16
++#define ESP_WPA_KEK_LEN             16
++#define ESP_WPA_NONCE_LEN           32
++#define ESP_WPA_MIC_LEN             16
++#define ESP_WPA_GTK_LEN             16
++#define ESP_WPA_HMAC_SHA1_LEN       20
++
++/*
++ * EAPOL-Key layout, offsets from the start of the EAPOL header (802.1X,
++ * 802.11i)
++ */
++#define ESP_WPA_EAPOL_HDR_LEN       4
++#define ESP_WPA_EAPOL_TYPE_KEY      3
++#define ESP_WPA_EAPOL_OFF_KEY_INFO  5
++#define ESP_WPA_EAPOL_OFF_NONCE     17
++#define ESP_WPA_EAPOL_OFF_MIC       81
++#define ESP_WPA_EAPOL_OFF_DATA_LEN  97
++#define ESP_WPA_EAPOL_BODY_MIN      95
++#define ESP_WPA_DESC_RSN            2
++#define ESP_WPA_KEY_LEN_CCMP        16
++
++/* Key information bits */
++#define ESP_WPA_KI_VERSION_MASK     0x0007
++#define ESP_WPA_KI_VERSION_HMAC     2
++#define ESP_WPA_KI_PAIRWISE         0x0008
++#define ESP_WPA_KI_INSTALL          0x0040
++#define ESP_WPA_KI_ACK              0x0080
++#define ESP_WPA_KI_MIC              0x0100
++#define ESP_WPA_KI_SECURE           0x0200
++#define ESP_WPA_KI_ENCRYPTED       0x1000
++#define ESP_WPA_KI_ERROR           0x0400
++#define ESP_WPA_KI_REQUEST         0x0800
++#define ESP_WPA_RSN_ELEMENT_ID     48
++
++typedef struct EspWpaEapolKey {
++    uint16_t key_info;
++    uint64_t replay;
++    const uint8_t *nonce;
++    const uint8_t *mic;
++    const uint8_t *key_data;
++    size_t key_data_len;
++    size_t frame_len;
++} EspWpaEapolKey;
++
++/* PMK = PBKDF2-HMAC-SHA1(passphrase, SSID, 4096, 256 bits) */
++bool esp_wifi_wpa_pmk(const uint8_t *psk, size_t psk_len,
++                      const uint8_t *ssid, size_t ssid_len,
++                      uint8_t pmk[ESP_WPA_PMK_LEN]);
++
++/* 8 to 63 printable ASCII characters (IEEE 802.11i-2004 H.4) */
++bool esp_wifi_wpa_psk_valid(const uint8_t *psk, size_t psk_len);
++
++/* IEEE 802.11i PRF-X: HMAC-SHA1 over label, zero byte, data and a counter */
++bool esp_wifi_wpa_prf(const uint8_t *key, size_t key_len, const char *label,
++                      const uint8_t *data, size_t data_len,
++                      uint8_t *out, size_t out_len);
++
++/* PTK = PRF-384(PMK, "Pairwise key expansion", min/max of MACs and nonces) */
++bool esp_wifi_wpa_ptk(const uint8_t pmk[ESP_WPA_PMK_LEN],
++                      const uint8_t aa[6], const uint8_t spa[6],
++                      const uint8_t anonce[ESP_WPA_NONCE_LEN],
++                      const uint8_t snonce[ESP_WPA_NONCE_LEN],
++                      uint8_t ptk[ESP_WPA_PTK_LEN]);
++
++/* HMAC-SHA1 over one buffer, the primitive behind the PRF and the MIC */
++bool esp_wifi_wpa_hmac_sha1(const uint8_t *key, size_t key_len,
++                            const uint8_t *data, size_t data_len,
++                            uint8_t out[ESP_WPA_HMAC_SHA1_LEN]);
++
++/*
++ * EAPOL-Key MIC: first 16 bytes of HMAC-SHA1(KCK, frame), computed with the
++ * 16-byte MIC field treated as zero. The frame is the whole EAPOL frame.
++ */
++bool esp_wifi_wpa_mic(const uint8_t kck[ESP_WPA_KCK_LEN],
++                      const uint8_t *eapol, size_t eapol_len,
++                      uint8_t mic[ESP_WPA_MIC_LEN]);
++
++/* RFC 3394 key wrap: len is a multiple of 8, at least 16; out holds len + 8 */
++bool esp_wifi_wpa_key_wrap(const uint8_t kek[ESP_WPA_KEK_LEN],
++                           const uint8_t *plain, size_t len, uint8_t *out);
++
++/*
++ * RFC 3394 key unwrap: len is a multiple of 8, at least 24; out holds len - 8
++ */
++bool esp_wifi_wpa_key_unwrap(const uint8_t kek[ESP_WPA_KEK_LEN],
++                             const uint8_t *wrapped, size_t len, uint8_t *out);
++
++/*
++ * Parse an EAPOL-Key frame of exactly len bytes. Returns 0 on success, -1 for
++ * any malformed or truncated frame. On success the pointers reference buf.
++ */
++int esp_wifi_wpa_eapol_parse(const uint8_t *buf, size_t len,
++                             EspWpaEapolKey *key);
++
++/*
++ * True if the first RSN element (ID 48) in data matches the advertised RSN body
++ * in version, group, pairwise, AKM and cipher suites. The final two bytes of
++ * the advertised body (RSN capabilities) are not compared.
++ */
++bool esp_wifi_wpa_rsn_matches(const uint8_t *data, size_t len,
++                              const uint8_t *advertised, size_t advertised_len);
++
++/* Overwrite secret bytes; the stores are not optimised away. */
++void esp_wifi_wpa_wipe(void *buf, size_t len);
++
++#endif
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+index d5248ae..3a71fc2 100644
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -161,6 +161,13 @@ if have_system
+   endif
+ endif
+ 
++if have_system
++  tests += {
++    'test-esp32-wifi-wpa': [crypto, '../../hw/net/esp_wifi_wpa.c'],
++    'test-esp32-wifi-ap-wpa': [crypto, '../../hw/net/esp_wifi_wpa.c'],
++  }
++endif
++
+ if have_ga and host_os == 'linux'
+   tests += {'test-qga': ['../qtest/libqmp.c']}
+   test_deps += {'test-qga': qga}
+diff --git a/tests/unit/test-esp32-wifi-ap-wpa.c b/tests/unit/test-esp32-wifi-ap-wpa.c
+new file mode 100644
+index 0000000..233a1c2
+--- /dev/null
++++ b/tests/unit/test-esp32-wifi-ap-wpa.c
+@@ -0,0 +1,940 @@
++/*
++ * Device-level tests for the WPA2-PSK handlers of the ESP32 access point model.
++ *
++ * The device source is included so that the static handlers are reachable.
++ * Every frame enters through esp_wifi_ap_guest_tx(), the entry point the MAC
++ * transmit path uses. The frames the model emits are read back from its
++ * transmit queue. The QEMU network calls are stubbed, so no guest runs.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "../../hw/net/esp_wifi_ap.c"
++#include "qemu/main-loop.h"
++
++static size_t sent_packets;
++
++ssize_t qemu_send_packet(NetClientState *nc, const uint8_t *buf, int size)
++{
++    sent_packets++;
++    return size;
++}
++
++NetClientState *qemu_get_queue(NICState *nic)
++{
++    return NULL;
++}
++
++void *qemu_get_nic_opaque(NetClientState *nc)
++{
++    return NULL;
++}
++
++NICState *qemu_new_nic(NetClientInfo *info, NICConf *conf, const char *model,
++                       const char *name, MemReentrancyGuard *reentrancy_guard,
++                       void *opaque)
++{
++    return NULL;
++}
++
++void qemu_macaddr_default_if_unset(MACAddr *macaddr)
++{
++}
++
++void qemu_format_nic_info_str(NetClientState *nc, uint8_t macaddr[6])
++{
++}
++
++void qemu_flush_queued_packets(NetClientState *nc)
++{
++}
++
++static const uint8_t ap_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
++static const uint8_t sta_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x02 };
++static const uint8_t sta2_mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x03 };
++static uint8_t snonce[ESP_WPA_NONCE_LEN];
++
++/* Values read back from the model's message 1. */
++static uint8_t msg1_anonce[ESP_WPA_NONCE_LEN];
++static uint64_t msg1_replay;
++
++static uint64_t be64(const uint8_t *p)
++{
++    uint64_t v = 0;
++
++    for (int i = 0; i < 8; i++) {
++        v = (v << 8) | p[i];
++    }
++    return v;
++}
++
++static void put_be16(uint8_t *p, unsigned v)
++{
++    p[0] = v >> 8;
++    p[1] = v & 0xff;
++}
++
++static void put_be64(uint8_t *p, uint64_t v)
++{
++    for (int i = 7; i >= 0; i--) {
++        p[i] = v & 0xff;
++        v >>= 8;
++    }
++}
++
++static void ap_setup(EspWifiApState *s, bool wpa)
++{
++    memset(s, 0, sizeof(*s));
++    memcpy(s->conf.macaddr.a, ap_mac, 6);
++    s->ssid = g_strdup("QEMU");
++    s->channel = 1;
++    esp_wifi_ap_init(s, NULL, NULL);
++    if (wpa) {
++        memcpy(s->wpa.psk, "password", 8);
++        s->wpa.psk_len = 8;
++    }
++}
++
++static void ap_teardown(EspWifiApState *s)
++{
++    esp_wifi_ap_finalize(s);
++    g_free(s->ssid);
++}
++
++static size_t queued(EspWifiApState *s)
++{
++    return g_queue_get_length(&s->rx_queue);
++}
++
++static EspWifiFrame *queue_tail(EspWifiApState *s)
++{
++    return g_queue_peek_tail(&s->rx_queue);
++}
++
++static uint8_t *eapol_of(EspWifiFrame *f)
++{
++    return f->data + HDR_LEN + LLC_SNAP_LEN;
++}
++
++static void frame_header(uint8_t *f, uint8_t fc0, uint8_t fc1,
++                         const uint8_t *a1, const uint8_t *a2,
++                                 const uint8_t *a3)
++{
++    memset(f, 0, HDR_LEN);
++    f[0] = fc0;
++    f[1] = fc1;
++    memcpy(f + 4, a1, 6);
++    memcpy(f + 10, a2, 6);
++    memcpy(f + 16, a3, 6);
++}
++
++/*
++ * Hand a copy of exactly len bytes to the transmit path, so reads past it are
++ * visible to ASan.
++ */
++static void transmit(EspWifiApState *s, const uint8_t *buf, size_t len)
++{
++    uint8_t *copy = g_malloc(len ? len : 1);
++
++    memcpy(copy, buf, len);
++    esp_wifi_ap_guest_tx(s, copy, len);
++    g_free(copy);
++}
++
++static void send_mgmt(EspWifiApState *s, uint8_t fc0, const uint8_t *sa,
++                      const uint8_t *body, size_t body_len)
++{
++    uint8_t f[HDR_LEN + 8] = { 0 };
++
++    frame_header(f, fc0, 0, ap_mac, sa, ap_mac);
++    if (body_len) {
++        memcpy(f + HDR_LEN, body, body_len);
++    }
++    transmit(s, f, HDR_LEN + body_len);
++}
++
++static void do_auth(EspWifiApState *s, const uint8_t *sa)
++{
++    static const uint8_t body[6] = { 0, 0, 1, 0, 0, 0 };
++
++    send_mgmt(s, FC_MGMT_AUTH, sa, body, sizeof(body));
++}
++
++static void do_assoc(EspWifiApState *s, const uint8_t *sa)
++{
++    static const uint8_t body[4] = { 0x01, 0x00, 0x0a, 0x00 };
++
++    send_mgmt(s, FC_MGMT_ASSOC_REQ, sa, body, sizeof(body));
++}
++
++static void do_deauth(EspWifiApState *s, const uint8_t *sa)
++{
++    static const uint8_t body[2] = { 0x03, 0x00 };
++
++    send_mgmt(s, FC_MGMT_DEAUTH, sa, body, sizeof(body));
++}
++
++/*
++ * Station-to-access-point EAPOL frame of n bytes, with the LLC/SNAP header in
++ * front.
++ */
++static void send_eapol(EspWifiApState *s, const uint8_t *eapol, size_t n)
++{
++    uint8_t *f = g_malloc0(HDR_LEN + LLC_SNAP_LEN + n);
++
++    frame_header(f, FC_DATA, FC1_TO_DS, ap_mac, sta_mac, ap_mac);
++    memcpy(f + HDR_LEN, llc_snap, sizeof(llc_snap));
++    f[HDR_LEN + 6] = EAPOL_ETHERTYPE_HI;
++    f[HDR_LEN + 7] = EAPOL_ETHERTYPE_LO;
++    memcpy(f + HDR_LEN + LLC_SNAP_LEN, eapol, n);
++    transmit(s, f, HDR_LEN + LLC_SNAP_LEN + n);
++    g_free(f);
++}
++
++/* EAPOL-Key frame: header, key body and key data. Returns the frame length. */
++static size_t build_eapol(uint8_t *e, uint16_t key_info, uint64_t replay,
++                          const uint8_t *nonce, const uint8_t *key_data,
++                          size_t key_data_len)
++{
++    size_t n = ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN + key_data_len;
++
++    memset(e, 0, n);
++    e[0] = 2;
++    e[1] = ESP_WPA_EAPOL_TYPE_KEY;
++    put_be16(e + 2, ESP_WPA_EAPOL_BODY_MIN + key_data_len);
++    e[4] = ESP_WPA_DESC_RSN;
++    put_be16(e + 5, key_info);
++    put_be16(e + 7, ESP_WPA_KEY_LEN_CCMP);
++    put_be64(e + 9, replay);
++    if (nonce) {
++        memcpy(e + ESP_WPA_EAPOL_OFF_NONCE, nonce, ESP_WPA_NONCE_LEN);
++    }
++    put_be16(e + ESP_WPA_EAPOL_OFF_DATA_LEN, key_data_len);
++    if (key_data) {
++        memcpy(e + ESP_WPA_EAPOL_OFF_DATA_LEN + 2, key_data, key_data_len);
++    }
++    return n;
++}
++
++static void set_mic(uint8_t *e, size_t n, const uint8_t kck[ESP_WPA_KCK_LEN])
++{
++    g_assert_true(esp_wifi_wpa_mic(kck, e, n, e + ESP_WPA_EAPOL_OFF_MIC));
++}
++
++/* Key data for message 2: the RSN element the access point advertises. */
++static size_t rsn_key_data(uint8_t *kd, bool bad_cipher)
++{
++    kd[0] = ESP_WPA_RSN_ELEMENT_ID;
++    kd[1] = sizeof(rsn_ie);
++    memcpy(kd + 2, rsn_ie, sizeof(rsn_ie));
++    if (bad_cipher) {
++        kd[2 + 5] = 0x02;
++    }
++    return 2 + sizeof(rsn_ie);
++}
++
++/* Read message 1 from the queue, the last frame the model emitted. */
++static void read_msg1(EspWifiApState *s)
++{
++    EspWifiFrame *m1 = queue_tail(s);
++
++    g_assert_nonnull(m1);
++    g_assert_cmpint(eapol_of(m1)[ESP_WPA_EAPOL_HDR_LEN], ==, ESP_WPA_DESC_RSN);
++    memcpy(msg1_anonce, eapol_of(m1) + ESP_WPA_EAPOL_OFF_NONCE,
++           ESP_WPA_NONCE_LEN);
++    msg1_replay = be64(eapol_of(m1) + 9);
++}
++
++static void derive_kck(EspWifiApState *s, uint8_t kck[ESP_WPA_KCK_LEN])
++{
++    uint8_t ptk[ESP_WPA_PTK_LEN];
++
++    g_assert_true(esp_wifi_ap_wpa_pmk(s));
++    g_assert_true(esp_wifi_wpa_ptk(s->wpa.pmk, ap_mac, sta_mac, msg1_anonce,
++                                   snonce, ptk));
++    memcpy(kck, ptk, ESP_WPA_KCK_LEN);
++    esp_wifi_wpa_wipe(ptk, sizeof(ptk));
++}
++
++/* Authenticate, associate and send message 1 (the tick sends it). */
++static void associate(EspWifiApState *s)
++{
++    do_auth(s, sta_mac);
++    do_assoc(s, sta_mac);
++    esp_wifi_ap_wpa_tick(s);
++    read_msg1(s);
++}
++
++/* A valid message 2 for the current message 1, optionally altered. */
++static size_t make_msg2(EspWifiApState *s, uint8_t *e, uint64_t replay,
++                        bool bad_mic, bool bad_cipher)
++{
++    uint8_t kd[2 + 22];
++    uint8_t kck[ESP_WPA_KCK_LEN];
++    size_t kd_len = rsn_key_data(kd, bad_cipher);
++    size_t n = build_eapol(e, 0x010a, replay, snonce, kd, kd_len);
++
++    derive_kck(s, kck);
++    set_mic(e, n, kck);
++    if (bad_mic) {
++        e[ESP_WPA_EAPOL_OFF_MIC] ^= 1;
++    }
++    return n;
++}
++
++/*
++ * Message 2 with the expected replay and MIC; the model answers with message 3.
++ */
++static void send_msg2(EspWifiApState *s)
++{
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN + 22];
++    size_t n = make_msg2(s, e, msg1_replay, false, false);
++
++    send_eapol(s, e, n);
++}
++
++/*
++ * Full handshake: message 1, message 2, then message 4 (no message 3 is checked
++ * here).
++ */
++static void complete(EspWifiApState *s)
++{
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN];
++    uint8_t kck[ESP_WPA_KCK_LEN];
++    EspWifiFrame *m3;
++    uint64_t m3_replay;
++    size_t n;
++
++    associate(s);
++    send_msg2(s);
++    g_assert_cmpint(s->wpa.state, ==, ESP_WIFI_WPA_MSG3_SENT);
++    m3 = queue_tail(s);
++    m3_replay = be64(eapol_of(m3) + 9);
++    derive_kck(s, kck);
++    n = build_eapol(e, 0x030a, m3_replay, NULL, NULL, 0);
++    set_mic(e, n, kck);
++    send_eapol(s, e, n);
++    g_assert_cmpint(s->wpa.state, ==, ESP_WIFI_WPA_COMPLETE);
++}
++
++static void set_snonce(void)
++{
++    for (int i = 0; i < ESP_WPA_NONCE_LEN; i++) {
++        snonce[i] = 0x40 + i;
++    }
++}
++
++static bool all_zero(const uint8_t *p, size_t n)
++{
++    for (size_t i = 0; i < n; i++) {
++        if (p[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static size_t count_eapol(EspWifiApState *s)
++{
++    size_t n = 0;
++
++    for (GList *l = s->rx_queue.head; l; l = l->next) {
++        EspWifiFrame *f = l->data;
++
++        if (esp_wifi_ap_wpa_is_eapol(f->data, f->len)) {
++            n++;
++        }
++    }
++    return n;
++}
++
++/*
++ * Message 2 with a chosen key info and trailing bytes; the MIC covers the EAPOL
++ * frame only.
++ */
++static size_t make_msg2_full(EspWifiApState *s, uint8_t *e, size_t extra,
++                             uint64_t replay, uint16_t key_info,
++                             bool bad_mic, bool bad_cipher)
++{
++    uint8_t kd[2 + 22];
++    uint8_t kck[ESP_WPA_KCK_LEN];
++    size_t kd_len = rsn_key_data(kd, bad_cipher);
++    size_t n = build_eapol(e, key_info, replay, snonce, kd, kd_len);
++
++    derive_kck(s, kck);
++    set_mic(e, n, kck);
++    if (bad_mic) {
++        e[ESP_WPA_EAPOL_OFF_MIC] ^= 1;
++    }
++    memset(e + n, 0x5a, extra);
++    return n + extra;
++}
++
++/*
++ * Message 4 with a chosen key info; the MIC is under the KCK, or under a zero
++ * key.
++ */
++static size_t make_msg4(EspWifiApState *s, uint8_t *e, uint64_t replay,
++                        uint16_t key_info, bool zero_key)
++{
++    uint8_t kck[ESP_WPA_KCK_LEN] = { 0 };
++    size_t n = build_eapol(e, key_info, replay, NULL, NULL, 0);
++
++    if (!zero_key) {
++        derive_kck(s, kck);
++    }
++    set_mic(e, n, kck);
++    return n;
++}
++
++/* EAPOL-Key frame truncated at every length, and oversized frames. */
++static void test_eapol_truncated_and_oversized(void)
++{
++    EspWifiApState s;
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN + 22];
++    uint8_t big[FRAME_MAX + 8];
++    size_t n, before;
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    n = make_msg2(&s, e, msg1_replay, false, false);
++    before = queued(&s);
++    for (size_t len = 0; len < n; len++) {
++        send_eapol(&s, e, len);
++        g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++        g_assert_cmpuint(queued(&s), ==, before);
++    }
++    /* A claimed body length beyond the frame. */
++    e[3] = 200;
++    send_eapol(&s, e, n);
++    e[3] = n - 4;
++    /* A key-data length field beyond the frame. */
++    put_be16(e + ESP_WPA_EAPOL_OFF_DATA_LEN, 0xffff);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    g_assert_cmpuint(queued(&s), ==, before);
++    /* A frame larger than the receive buffer. */
++    memset(big, 0x5a, sizeof(big));
++    send_eapol(&s, big, sizeof(big));
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    /* The valid message 2 still completes after all the damaged frames. */
++    send_msg2(&s);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG3_SENT);
++    ap_teardown(&s);
++}
++
++static void test_msg2_rejected_fields(void)
++{
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN + 22];
++    EspWifiApState s;
++    size_t n;
++
++    size_t before;
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    before = queued(&s);
++    n = make_msg2(&s, e, msg1_replay + 1, false, false);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    g_assert_cmpuint(queued(&s), ==, before);
++    n = make_msg2(&s, e, msg1_replay, true, false);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    g_assert_cmpuint(queued(&s), ==, before);
++    n = make_msg2(&s, e, msg1_replay, false, true);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    g_assert_cmpuint(queued(&s), ==, before);
++    send_msg2(&s);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG3_SENT);
++    ap_teardown(&s);
++}
++
++static void test_msg4_before_msg3(void)
++{
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN];
++    EspWifiApState s;
++    size_t n, before;
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    before = queued(&s);
++    n = build_eapol(e, 0x030a, msg1_replay, NULL, NULL, 0);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    g_assert_cmpuint(queued(&s), ==, before);
++    send_msg2(&s);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG3_SENT);
++    ap_teardown(&s);
++}
++
++/* A protected data frame of len bytes, built in full and then cut to len. */
++static void send_protected_from(EspWifiApState *s, const uint8_t *sa,
++                                size_t len, bool extiv)
++{
++    uint8_t f[HDR_LEN + 8 + LLC_SNAP_LEN + 20 + 8];
++    static const uint8_t ip[20] = { 0x45, 0, 0, 20 };
++
++    memset(f, 0, sizeof(f));
++    frame_header(f, FC_DATA, FC1_TO_DS | FC1_PROTECTED, ap_mac, sa,
++                 ap_mac);
++    f[HDR_LEN + 3] = extiv ? 0x20 : 0x00;
++    memcpy(f + HDR_LEN + 8, llc_snap, sizeof(llc_snap));
++    f[HDR_LEN + 8 + 6] = 0x08;
++    memcpy(f + HDR_LEN + 8 + LLC_SNAP_LEN, ip, sizeof(ip));
++    transmit(s, f, len);
++}
++
++static void send_protected(EspWifiApState *s, size_t len, bool extiv)
++{
++    send_protected_from(s, sta_mac, len, extiv);
++}
++
++static void test_data_before_completion(void)
++{
++    EspWifiApState s;
++    size_t before;
++
++    ap_setup(&s, true);
++    associate(&s);
++    before = sent_packets;
++    send_protected(&s, HDR_LEN + 8 + LLC_SNAP_LEN + 20 + 8, true);
++    g_assert_cmpuint(sent_packets, ==, before);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    ap_teardown(&s);
++}
++
++static void test_protected_frame_short_and_malformed(void)
++{
++    EspWifiApState s;
++    size_t before, full = HDR_LEN + 8 + LLC_SNAP_LEN + 20 + 8;
++
++    set_snonce();
++    ap_setup(&s, true);
++    complete(&s);
++    before = sent_packets;
++    for (size_t len = 0; len < HDR_LEN + 8 + LLC_SNAP_LEN; len++) {
++        send_protected(&s, len, true);
++    }
++    g_assert_cmpuint(sent_packets, ==, before);
++    send_protected(&s, full, false);
++    g_assert_cmpuint(sent_packets, ==, before);
++    send_protected(&s, full, true);
++    g_assert_cmpuint(sent_packets, >, before);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_COMPLETE);
++    ap_teardown(&s);
++}
++
++static void test_second_station_takes_over(void)
++{
++    EspWifiApState s;
++    size_t before;
++
++    set_snonce();
++    ap_setup(&s, true);
++    complete(&s);
++    do_auth(&s, sta2_mac);
++    g_assert_cmpint(s.sta_state, ==, ESP_WIFI_STA_AUTHENTICATED);
++    g_assert_cmpmem(s.sta_mac, 6, sta2_mac, 6);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_IDLE);
++    before = sent_packets;
++    send_protected(&s, HDR_LEN + 8 + LLC_SNAP_LEN + 20 + 8, true);
++    g_assert_cmpuint(sent_packets, ==, before);
++    ap_teardown(&s);
++}
++
++static void test_reassociation_mid_handshake(void)
++{
++    EspWifiApState s;
++    uint8_t old_anonce[ESP_WPA_NONCE_LEN];
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    memcpy(old_anonce, msg1_anonce, sizeof(old_anonce));
++    do_assoc(&s, sta_mac);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_IDLE);
++    g_assert_cmpint(s.sta_state, ==, ESP_WIFI_STA_ASSOCIATED);
++    g_assert_cmpint(memcmp(s.wpa.anonce, old_anonce, sizeof(old_anonce)), !=,
++                    0);
++    esp_wifi_ap_wpa_tick(&s);
++    read_msg1(&s);
++    g_assert_cmpuint(msg1_replay, ==, 1);
++    complete(&s);
++    ap_teardown(&s);
++}
++
++static void test_deauthentication_mid_handshake(void)
++{
++    EspWifiApState s;
++    size_t before;
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    do_deauth(&s, sta_mac);
++    g_assert_cmpint(s.sta_state, ==, ESP_WIFI_STA_NONE);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_IDLE);
++    before = queued(&s);
++    send_msg2(&s);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_IDLE);
++    g_assert_cmpuint(queued(&s), ==, before);
++    do_assoc(&s, sta_mac);
++    complete(&s);
++    ap_teardown(&s);
++}
++
++/*
++ * The open default and the WPA2 advertisement, in beacons and probe responses.
++ */
++static void check_bss_frame(EspWifiApState *s, uint8_t fc0, bool wpa)
++{
++    EspWifiFrame *f;
++    uint16_t cap;
++    bool rsn = false;
++    size_t pos = HDR_LEN + 12;
++
++    esp_wifi_ap_send_bss(s, fc0,
++                         fc0 == FC_MGMT_BEACON ? broadcast_mac : sta_mac);
++    f = queue_tail(s);
++    g_assert_cmpint(f->data[0], ==, fc0);
++    cap = lduw_le_p(f->data + HDR_LEN + 10);
++    g_assert_cmpint(!!(cap & CAP_PRIVACY), ==, wpa);
++    while (pos + 2 <= f->len) {
++        size_t elen = f->data[pos + 1];
++
++        if (f->data[pos] == ESP_WPA_RSN_ELEMENT_ID) {
++            rsn = true;
++        }
++        pos += 2 + elen;
++    }
++    g_assert_cmpint(rsn, ==, wpa);
++}
++
++static void test_open_default_bss_bytes(void)
++{
++    EspWifiApState s;
++
++    ap_setup(&s, false);
++    check_bss_frame(&s, FC_MGMT_BEACON, false);
++    check_bss_frame(&s, FC_MGMT_PROBE_RESP, false);
++    ap_teardown(&s);
++}
++
++static void test_wpa2_bss_advertisement(void)
++{
++    EspWifiApState s;
++
++    ap_setup(&s, true);
++    check_bss_frame(&s, FC_MGMT_BEACON, true);
++    check_bss_frame(&s, FC_MGMT_PROBE_RESP, true);
++    ap_teardown(&s);
++}
++
++/* W1: a trailing byte after the declared body does not change the MIC check. */
++static void test_msg2_trailing_byte(void)
++{
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN + 22 + 1];
++    EspWifiApState s;
++    size_t n;
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    n = make_msg2_full(&s, e, 1, msg1_replay, 0x010a, false, false);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG3_SENT);
++    ap_teardown(&s);
++}
++
++/*
++ * W2: protected data from an address other than the associated station is
++ * dropped.
++ */
++static void test_protected_from_other_station(void)
++{
++    EspWifiApState s;
++    size_t before, full = HDR_LEN + 8 + LLC_SNAP_LEN + 20 + 8;
++
++    set_snonce();
++    ap_setup(&s, true);
++    complete(&s);
++    before = sent_packets;
++    send_protected_from(&s, sta2_mac, full, true);
++    g_assert_cmpuint(sent_packets, ==, before);
++    send_protected_from(&s, sta_mac, full, true);
++    g_assert_cmpuint(sent_packets, >, before);
++    ap_teardown(&s);
++}
++
++/*
++ * W3: a forged message 4 (replay 0, MIC under a zero key) is refused outside
++ * MSG3_SENT.
++ */
++static void test_msg4_forged_zero_key_idle(void)
++{
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN];
++    EspWifiApState s;
++    size_t n;
++
++    set_snonce();
++    ap_setup(&s, true);
++    do_auth(&s, sta_mac);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_IDLE);
++    n = make_msg4(&s, e, 0, 0x030a, true);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_IDLE);
++    ap_teardown(&s);
++}
++
++static void test_msg4_forged_zero_key_msg1_sent(void)
++{
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN];
++    EspWifiApState s;
++    size_t n;
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    n = make_msg4(&s, e, 0, 0x030a, true);
++    send_eapol(&s, e, n);
++    g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++    ap_teardown(&s);
++}
++
++/* W5: the Error, Request and Encrypted bits must be clear in message 2. */
++static void test_msg2_reserved_key_info_bits(void)
++{
++    static const uint16_t bits[] = { 0x0400, 0x0800, 0x1000 };
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN + 22 + 1];
++
++    for (size_t i = 0; i < ARRAY_SIZE(bits); i++) {
++        EspWifiApState s;
++        size_t n;
++
++        set_snonce();
++        ap_setup(&s, true);
++        associate(&s);
++        n = make_msg2_full(&s, e, 0, msg1_replay, 0x010a | bits[i], false,
++                           false);
++        send_eapol(&s, e, n);
++        g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG1_SENT);
++        ap_teardown(&s);
++    }
++}
++
++/* W5: the Error, Request and Encrypted bits must be clear in message 4. */
++static void test_msg4_reserved_key_info_bits(void)
++{
++    static const uint16_t bits[] = { 0x0400, 0x0800, 0x1000 };
++    uint8_t e[ESP_WPA_EAPOL_HDR_LEN + ESP_WPA_EAPOL_BODY_MIN];
++
++    for (size_t i = 0; i < ARRAY_SIZE(bits); i++) {
++        EspWifiApState s;
++        EspWifiFrame *m3;
++        size_t n;
++
++        set_snonce();
++        ap_setup(&s, true);
++        associate(&s);
++        send_msg2(&s);
++        g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG3_SENT);
++        m3 = queue_tail(&s);
++        n = make_msg4(&s, e, be64(eapol_of(m3) + 9), 0x030a | bits[i], false);
++        send_eapol(&s, e, n);
++        g_assert_cmpint(s.wpa.state, ==, ESP_WIFI_WPA_MSG3_SENT);
++        ap_teardown(&s);
++    }
++}
++
++/*
++ * W6: a re-association removes the old session's message 1 from the transmit
++ * queue.
++ */
++static void test_reassociation_purges_old_message1(void)
++{
++    EspWifiApState s;
++
++    set_snonce();
++    ap_setup(&s, true);
++    associate(&s);
++    g_assert_cmpuint(count_eapol(&s), ==, 1);
++    do_assoc(&s, sta_mac);
++    g_assert_cmpuint(count_eapol(&s), ==, 0);
++    esp_wifi_ap_wpa_tick(&s);
++    g_assert_cmpuint(count_eapol(&s), ==, 1);
++    read_msg1(&s);
++    g_assert_cmpmem(msg1_anonce, sizeof(msg1_anonce), s.wpa.anonce,
++                    sizeof(s.wpa.anonce));
++    ap_teardown(&s);
++}
++
++/* W10: message 4 wipes the group key together with the other session keys. */
++static void test_message4_wipes_session_keys(void)
++{
++    EspWifiApState s;
++
++    set_snonce();
++    ap_setup(&s, true);
++    complete(&s);
++    g_assert_true(all_zero(s.wpa.kck, sizeof(s.wpa.kck)));
++    g_assert_true(all_zero(s.wpa.kek, sizeof(s.wpa.kek)));
++    g_assert_true(all_zero(s.wpa.gtk, sizeof(s.wpa.gtk)));
++    g_assert_false(s.wpa.keys_valid);
++    ap_teardown(&s);
++}
++
++/*
++ * W15: the largest access-point-to-station payload is sent; one byte more is
++ * dropped.
++ */
++static void test_to_station_max_size(void)
++{
++    EspWifiApState s;
++    uint8_t *max = g_malloc0(12 + 1552);
++    uint8_t *over = g_malloc0(12 + 1553);
++    size_t before;
++
++    set_snonce();
++    ap_setup(&s, true);
++    complete(&s);
++    before = queued(&s);
++    esp_wifi_ap_wpa_to_sta(&s, max, 12 + 1552);
++    g_assert_cmpuint(queued(&s), ==, before + 1);
++    g_assert_cmpuint(queue_tail(&s)->len, ==,
++                     HDR_LEN + CCMP_HDR_LEN + 6 + 1552 + CCMP_MIC_LEN);
++    before = queued(&s);
++    esp_wifi_ap_wpa_to_sta(&s, over, 12 + 1553);
++    g_assert_cmpuint(queued(&s), ==, before);
++    g_free(max);
++    g_free(over);
++    ap_teardown(&s);
++}
++
++static bool load_passphrase(EspWifiApState *s)
++{
++    Error *err = NULL;
++    bool ok = esp_wifi_ap_wpa_passphrase_load(s, &err);
++
++    error_free(err);
++    return ok;
++}
++
++/*
++ * W7, W9: the passphrase loader accepts 8 to 63 characters and one trailing
++ * newline, and refuses the rest.
++ */
++static void write_file(const char *path, const char *text, size_t len)
++{
++    g_assert_true(g_file_set_contents(path, text, len, NULL));
++}
++
++static void test_passphrase_loader(void)
++{
++    EspWifiApState s;
++    char *path = g_build_filename(g_get_tmp_dir(), "l1a5-passphrase-test",
++                                  NULL);
++    char text[128];
++
++    ap_setup(&s, false);
++    s.passphrase_file = path;
++    write_file(path, "password\n", 9);
++    g_assert_true(load_passphrase(&s));
++    g_assert_cmpuint(s.wpa.psk_len, ==, 8);
++    memset(text, 'a', 63);
++    write_file(path, text, 63);
++    g_assert_true(load_passphrase(&s));
++    g_assert_cmpuint(s.wpa.psk_len, ==, 63);
++    text[63] = '\n';
++    write_file(path, text, 64);
++    g_assert_true(load_passphrase(&s));
++    g_assert_cmpuint(s.wpa.psk_len, ==, 63);
++    write_file(path, text, 65);
++    g_assert_false(load_passphrase(&s));
++    memset(text, 'a', 64);
++    write_file(path, text, 64);
++    g_assert_false(load_passphrase(&s));
++    write_file(path, "short\n", 6);
++    g_assert_false(load_passphrase(&s));
++    write_file(path, "", 0);
++    g_assert_false(load_passphrase(&s));
++    memset(text, 'a', sizeof(text));
++    write_file(path, text, sizeof(text));
++    g_assert_false(load_passphrase(&s));
++    s.passphrase_file = (char *)"/nonexistent/l1a5-passphrase";
++    g_assert_false(load_passphrase(&s));
++    remove(path);
++    g_free(path);
++    /* A device file must not make the read grow: it returns after 65 bytes. */
++    if (g_file_test("/dev/zero", G_FILE_TEST_EXISTS)) {
++        s.passphrase_file = (char *)"/dev/zero";
++        g_assert_false(load_passphrase(&s));
++    }
++    ap_teardown(&s);
++}
++
++/* W8: an empty SSID cannot derive a PMK, so realize refuses it. */
++static void test_pmk_empty_ssid_refused(void)
++{
++    EspWifiApState s;
++
++    ap_setup(&s, true);
++    g_free(s.ssid);
++    s.ssid = g_strdup("");
++    g_assert_false(esp_wifi_ap_wpa_pmk(&s));
++    ap_teardown(&s);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qemu_init_main_loop(&error_fatal);
++    g_test_add_func("/esp32-wifi-ap-wpa/eapol/truncated-and-oversized",
++                    test_eapol_truncated_and_oversized);
++    g_test_add_func("/esp32-wifi-ap-wpa/msg2/rejected-fields",
++                    test_msg2_rejected_fields);
++    g_test_add_func("/esp32-wifi-ap-wpa/msg4/before-msg3",
++                    test_msg4_before_msg3);
++    g_test_add_func("/esp32-wifi-ap-wpa/data/before-completion",
++                    test_data_before_completion);
++    g_test_add_func("/esp32-wifi-ap-wpa/data/protected-short-or-malformed",
++                    test_protected_frame_short_and_malformed);
++    g_test_add_func("/esp32-wifi-ap-wpa/station/second-takes-over",
++                    test_second_station_takes_over);
++    g_test_add_func("/esp32-wifi-ap-wpa/station/reassociate-mid-handshake",
++                    test_reassociation_mid_handshake);
++    g_test_add_func("/esp32-wifi-ap-wpa/station/deauth-mid-handshake",
++                    test_deauthentication_mid_handshake);
++    g_test_add_func("/esp32-wifi-ap-wpa/bss/open-default-bytes",
++                    test_open_default_bss_bytes);
++    g_test_add_func("/esp32-wifi-ap-wpa/bss/wpa2-advertisement",
++                    test_wpa2_bss_advertisement);
++    g_test_add_func("/esp32-wifi-ap-wpa/eapol/msg2-trailing-byte",
++                    test_msg2_trailing_byte);
++    g_test_add_func("/esp32-wifi-ap-wpa/data/protected-other-station",
++                    test_protected_from_other_station);
++    g_test_add_func("/esp32-wifi-ap-wpa/msg4/forged-zero-key-idle",
++                    test_msg4_forged_zero_key_idle);
++    g_test_add_func("/esp32-wifi-ap-wpa/msg4/forged-zero-key-msg1-sent",
++                    test_msg4_forged_zero_key_msg1_sent);
++    g_test_add_func("/esp32-wifi-ap-wpa/msg2/reserved-key-info-bits",
++                    test_msg2_reserved_key_info_bits);
++    g_test_add_func("/esp32-wifi-ap-wpa/msg4/reserved-key-info-bits",
++                    test_msg4_reserved_key_info_bits);
++    g_test_add_func("/esp32-wifi-ap-wpa/station/reassociate-purges-message1",
++                    test_reassociation_purges_old_message1);
++    g_test_add_func("/esp32-wifi-ap-wpa/msg4/wipes-session-keys",
++                    test_message4_wipes_session_keys);
++    g_test_add_func("/esp32-wifi-ap-wpa/to-station/max-size",
++                    test_to_station_max_size);
++    g_test_add_func("/esp32-wifi-ap-wpa/passphrase/loader",
++                    test_passphrase_loader);
++    g_test_add_func("/esp32-wifi-ap-wpa/pmk/empty-ssid-refused",
++                    test_pmk_empty_ssid_refused);
++    return g_test_run();
++}
+diff --git a/tests/unit/test-esp32-wifi-wpa.c b/tests/unit/test-esp32-wifi-wpa.c
+new file mode 100644
+index 0000000..3496817
+--- /dev/null
++++ b/tests/unit/test-esp32-wifi-wpa.c
+@@ -0,0 +1,367 @@
++/*
++ * Known-answer and malformed-input tests for the ESP32 WiFi WPA2-PSK primitives
++ * Vector sources are given next to each test. "Published" values come from the
++ * cited reference and were cross-checked with the standard-library Python
++ * hashlib.pbkdf2_hmac and hmac. "Independently computed" values were produced
++ * by a separate Python implementation of the definition, not from a published
++ * vector.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/net/esp_wifi_wpa.h"
++
++static void unhex(const char *hex, uint8_t *out, size_t len)
++{
++    for (size_t i = 0; i < len; i++) {
++        unsigned v = 0;
++
++        g_assert_cmpint(sscanf(hex + 2 * i, "%2x", &v), ==, 1);
++        out[i] = v;
++    }
++}
++
++/* RFC 3394 section 4.1, published. */
++static void test_key_wrap_rfc3394(void)
++{
++    uint8_t kek[16], plain[16], wrapped[24], out[24];
++
++    unhex("000102030405060708090a0b0c0d0e0f", kek, sizeof(kek));
++    unhex("00112233445566778899aabbccddeeff", plain, sizeof(plain));
++    unhex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5", wrapped,
++          sizeof(wrapped));
++
++    g_assert_true(esp_wifi_wpa_key_wrap(kek, plain, sizeof(plain), out));
++    g_assert_cmpmem(out, sizeof(wrapped), wrapped, sizeof(wrapped));
++    g_assert_true(esp_wifi_wpa_key_unwrap(kek, wrapped, sizeof(wrapped), out));
++    g_assert_cmpmem(out, sizeof(plain), plain, sizeof(plain));
++
++    wrapped[0] ^= 1;
++    g_assert_false(esp_wifi_wpa_key_unwrap(kek, wrapped, sizeof(wrapped), out));
++}
++
++/* Lengths the RFC 3394 wrap and unwrap must refuse. */
++static void test_key_wrap_lengths(void)
++{
++    uint8_t kek[16] = { 0 }, buf[32] = { 0 };
++
++    g_assert_false(esp_wifi_wpa_key_wrap(kek, buf, 8, buf));
++    g_assert_false(esp_wifi_wpa_key_wrap(kek, buf, 15, buf));
++    g_assert_false(esp_wifi_wpa_key_unwrap(kek, buf, 16, buf));
++    g_assert_false(esp_wifi_wpa_key_unwrap(kek, buf, 25, buf));
++}
++
++/*
++ * IEEE 802.11i-2004 Annex H.4 test vectors, published; cross-checked in Python.
++ */
++static void test_pmk_published(void)
++{
++    uint8_t pmk[ESP_WPA_PMK_LEN], want[ESP_WPA_PMK_LEN];
++
++    g_assert_true(esp_wifi_wpa_pmk((const uint8_t *)"password", 8,
++                                   (const uint8_t *)"IEEE", 4, pmk));
++    unhex("f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e",
++          want, sizeof(want));
++    g_assert_cmpmem(pmk, sizeof(pmk), want, sizeof(want));
++
++    g_assert_true(esp_wifi_wpa_pmk((const uint8_t *)"ThisIsAPassword", 15,
++                                   (const uint8_t *)"ThisIsASSID", 11, pmk));
++    unhex("0dc0d6eb90555ed6419756b9a15ec3e3209b63df707dd508d14581f8982721af",
++          want, sizeof(want));
++    g_assert_cmpmem(pmk, sizeof(pmk), want, sizeof(want));
++}
++
++static void test_pmk_refused_inputs(void)
++{
++    uint8_t pmk[ESP_WPA_PMK_LEN];
++    uint8_t ssid[33] = { 'a' };
++
++    g_assert_false(esp_wifi_wpa_pmk((const uint8_t *)"short", 5,
++                                    (const uint8_t *)"IEEE", 4, pmk));
++    g_assert_false(esp_wifi_wpa_pmk((const uint8_t *)"password", 8,
++                                    (const uint8_t *)"", 0, pmk));
++    g_assert_false(esp_wifi_wpa_pmk((const uint8_t *)"password", 8,
++                                    ssid, sizeof(ssid), pmk));
++}
++
++/* PSK syntax: 8 to 63 printable ASCII characters (IEEE 802.11i-2004 H.4). */
++static void test_psk_valid(void)
++{
++    uint8_t long63[63], long64[64];
++
++    memset(long63, 'a', sizeof(long63));
++    memset(long64, 'a', sizeof(long64));
++    g_assert_false(esp_wifi_wpa_psk_valid((const uint8_t *)"1234567", 7));
++    g_assert_true(esp_wifi_wpa_psk_valid((const uint8_t *)"12345678", 8));
++    g_assert_true(esp_wifi_wpa_psk_valid((const uint8_t *)"~~~~~~~~", 8));
++    g_assert_true(esp_wifi_wpa_psk_valid(long63, sizeof(long63)));
++    g_assert_false(esp_wifi_wpa_psk_valid(long64, sizeof(long64)));
++    g_assert_false(esp_wifi_wpa_psk_valid((const uint8_t *)"1234567\x1f", 8));
++    g_assert_false(esp_wifi_wpa_psk_valid((const uint8_t *)"1234567\x7f", 8));
++    g_assert_false(esp_wifi_wpa_psk_valid((const uint8_t *)"\xc3\xa9" "345678",
++                                          8));
++}
++
++/* HMAC-SHA1, RFC 2202 test case 1, published. */
++static void test_hmac_sha1_rfc2202(void)
++{
++    uint8_t key[20], out[ESP_WPA_HMAC_SHA1_LEN], want[ESP_WPA_HMAC_SHA1_LEN];
++
++    memset(key, 0x0b, sizeof(key));
++    unhex("b617318655057264e28bc0b6fb378c8ef146be00", want, sizeof(want));
++    g_assert_true(esp_wifi_wpa_hmac_sha1(key, sizeof(key),
++                                         (const uint8_t *)"Hi There", 8, out));
++    g_assert_cmpmem(out, sizeof(out), want, sizeof(want));
++}
++
++/*
++ * PRF-X, label "prefix", key from RFC 2202 case 1 and data "Hi There",
++ * 64 bytes (counters 0 to 3). Independently computed (Python hmac over
++ * label || 0x00 || data || counter), not a published vector. The first
++ * 16 bytes match the recollection of IEEE 802.11i-2004 Annex H.3 PRF test
++ * case 1. That match is suspected but not confirmed, because the annex
++ * could not be retrieved.
++ */
++static void test_prf_independent(void)
++{
++    uint8_t key[20], out[64], want[64];
++
++    memset(key, 0x0b, sizeof(key));
++    unhex("bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee"
++          "75df78c3d31e0f889f012120c0862beb"
++          "67753e7439ae242edb8373698356cf5a", want, sizeof(want));
++    g_assert_true(esp_wifi_wpa_prf(key, sizeof(key), "prefix",
++                                   (const uint8_t *)"Hi There", 8,
++                                   out, sizeof(out)));
++    g_assert_cmpmem(out, sizeof(out), want, sizeof(want));
++}
++
++/*
++ * PTK from the published PMK ("password", "IEEE") and fixed MACs and nonces.
++ * Independently computed (Python), not a published vector. The argument order
++ * of the MACs and nonces must not change the result.
++ */
++static void test_ptk_independent(void)
++{
++    uint8_t pmk[ESP_WPA_PMK_LEN], ptk[ESP_WPA_PTK_LEN],
++            swapped[ESP_WPA_PTK_LEN];
++    uint8_t want[ESP_WPA_PTK_LEN];
++    uint8_t aa[6], spa[6], an[ESP_WPA_NONCE_LEN], sn[ESP_WPA_NONCE_LEN];
++
++    unhex("f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e",
++          pmk, sizeof(pmk));
++    unhex("0a0b0c0d0e0f", aa, sizeof(aa));
++    unhex("1a1b1c1d1e1f", spa, sizeof(spa));
++    for (int i = 0; i < ESP_WPA_NONCE_LEN; i++) {
++        an[i] = i + 1;
++        sn[i] = i + 0x21;
++    }
++    unhex("6e6000b0d66ea1158cebf05e0a4e23e80ea09ea6fc7fe72f92313599916762e5"
++          "205cb5bbf000aca8650f52b29653a880", want, sizeof(want));
++
++    g_assert_true(esp_wifi_wpa_ptk(pmk, aa, spa, an, sn, ptk));
++    g_assert_cmpmem(ptk, sizeof(ptk), want, sizeof(want));
++    g_assert_true(esp_wifi_wpa_ptk(pmk, spa, aa, sn, an, swapped));
++    g_assert_cmpmem(swapped, sizeof(swapped), want, sizeof(want));
++}
++
++/*
++ * EAPOL-Key MIC over a fixed 99-byte frame and KCK 00..0f. Independently
++ * computed (Python hmac, MIC field zeroed), not a published vector.
++ */
++static void test_mic_independent(void)
++{
++    uint8_t frame[99], kck[16], mic[ESP_WPA_MIC_LEN], want[ESP_WPA_MIC_LEN];
++
++    for (int i = 0; i < sizeof(frame); i++) {
++        frame[i] = i;
++    }
++    for (int i = 0; i < sizeof(kck); i++) {
++        kck[i] = i;
++    }
++    unhex("99f301aba77c0edf08fe8f7ea9ee174f", want, sizeof(want));
++    g_assert_true(esp_wifi_wpa_mic(kck, frame, sizeof(frame), mic));
++    g_assert_cmpmem(mic, sizeof(mic), want, sizeof(want));
++    g_assert_false(esp_wifi_wpa_mic(kck, frame, 96, mic));
++}
++
++/* A 121-byte message 2 shaped EAPOL-Key frame with a 22-byte key data field. */
++#define MSG2_BODY_LEN  (ESP_WPA_EAPOL_BODY_MIN + 22)
++#define MSG2_LEN       (ESP_WPA_EAPOL_HDR_LEN + MSG2_BODY_LEN)
++
++static void build_msg2(uint8_t f[MSG2_LEN])
++{
++    memset(f, 0, MSG2_LEN);
++    f[0] = 2;
++    f[1] = ESP_WPA_EAPOL_TYPE_KEY;
++    f[3] = MSG2_BODY_LEN;
++    f[4] = ESP_WPA_DESC_RSN;
++    f[5] = 0x01;
++    f[6] = 0x0a;
++    f[8] = 0x10;
++    f[16] = 1;
++    memset(f + 17, 0x55, ESP_WPA_NONCE_LEN);
++    memset(f + ESP_WPA_EAPOL_OFF_MIC, 0xaa, ESP_WPA_MIC_LEN);
++    f[98] = 22;
++    memset(f + ESP_WPA_EAPOL_OFF_DATA_LEN + 2, 0x61, 22);
++}
++
++static void test_eapol_parse_valid(void)
++{
++    uint8_t f[MSG2_LEN];
++    EspWpaEapolKey key;
++
++    build_msg2(f);
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, sizeof(f), &key), ==, 0);
++    g_assert_cmpint(key.key_info, ==, 0x010a);
++    g_assert_cmpuint(key.replay, ==, 1);
++    g_assert_true(key.nonce == f + 17);
++    g_assert_true(key.mic == f + ESP_WPA_EAPOL_OFF_MIC);
++    g_assert_cmpuint(key.key_data_len, ==, 22);
++    g_assert_true(key.key_data == f + ESP_WPA_EAPOL_OFF_DATA_LEN + 2);
++}
++
++/* The firmware's message 2 carries Key Length 0; the MIC covers the field. */
++static void test_eapol_msg2_key_length_zero(void)
++{
++    uint8_t f[MSG2_LEN];
++    EspWpaEapolKey key;
++
++    build_msg2(f);
++    f[7] = 0x00;
++    f[8] = 0x00;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, 0);
++    g_assert_cmpuint(key.key_data_len, ==, 22);
++    f[8] = 0x10;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, 0);
++}
++
++/* Truncated frames, a header claiming more than the buffer, and bad fields. */
++static void test_eapol_malformed(void)
++{
++    uint8_t f[MSG2_LEN + 1];
++    EspWpaEapolKey key;
++
++    build_msg2(f);
++    for (size_t len = 0; len < MSG2_LEN; len++) {
++        g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, len, &key), ==, -1);
++    }
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(NULL, 0, &key), ==, -1);
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, NULL), ==, -1);
++
++    build_msg2(f);
++    f[3] = 200;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++    f[3] = 94;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++    f[98] = 23;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++    f[97] = 0xff;
++    f[98] = 0xff;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++    f[1] = 2;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++    f[0] = 0;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++    f[0] = 4;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++    f[ESP_WPA_EAPOL_HDR_LEN] = 1;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, MSG2_LEN, &key), ==, -1);
++    build_msg2(f);
++}
++
++/*
++ * The 802.11 payload may carry trailing bytes after the declared body; they are
++ * not read.
++ */
++static void test_eapol_trailing_bytes(void)
++{
++    uint8_t f[MSG2_LEN + 1];
++    EspWpaEapolKey key;
++
++    build_msg2(f);
++    f[MSG2_LEN] = 0;
++    g_assert_cmpint(esp_wifi_wpa_eapol_parse(f, sizeof(f), &key), ==, 0);
++    g_assert_cmpuint(key.key_data_len, ==, 22);
++}
++
++static void test_mic_short_frame(void)
++{
++    uint8_t kck[16] = { 0 }, mic[ESP_WPA_MIC_LEN], frame[MSG2_LEN];
++
++    build_msg2(frame);
++    g_assert_false(esp_wifi_wpa_mic(kck, frame, 96, mic));
++    g_assert_false(esp_wifi_wpa_mic(kck, NULL, MSG2_LEN, mic));
++}
++
++/*
++ * RSN element: advertised body is the 20-byte CCMP/PSK body; the last two bytes
++ * are capabilities.
++ */
++static void test_rsn_matches(void)
++{
++    static const uint8_t adv[20] = {
++        0x01, 0x00,
++        0x00, 0x0f, 0xac, 0x04,
++        0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
++        0x01, 0x00, 0x00, 0x0f, 0xac, 0x02,
++        0x00, 0x00,
++    };
++    uint8_t el[22];
++
++    el[0] = 48;
++    el[1] = 20;
++    memcpy(el + 2, adv, 20);
++    g_assert_true(esp_wifi_wpa_rsn_matches(el, sizeof(el), adv, sizeof(adv)));
++    el[2 + 9] = 0x02;
++    g_assert_false(esp_wifi_wpa_rsn_matches(el, sizeof(el), adv, sizeof(adv)));
++    el[2 + 9] = 0x00;
++    el[1] = 32;
++    g_assert_false(esp_wifi_wpa_rsn_matches(el, sizeof(el), adv, sizeof(adv)));
++    el[1] = 20;
++    g_assert_false(esp_wifi_wpa_rsn_matches(el, 10, adv, sizeof(adv)));
++    el[0] = 0x30;
++    g_assert_false(esp_wifi_wpa_rsn_matches(el, sizeof(el), adv, sizeof(adv)));
++}
++
++static void test_wipe(void)
++{
++    uint8_t buf[8];
++
++    memset(buf, 0xa5, sizeof(buf));
++    esp_wifi_wpa_wipe(buf, sizeof(buf));
++    for (int i = 0; i < sizeof(buf); i++) {
++        g_assert_cmpint(buf[i], ==, 0);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/esp32-wifi-wpa/key-wrap/rfc3394", test_key_wrap_rfc3394);
++    g_test_add_func("/esp32-wifi-wpa/key-wrap/lengths", test_key_wrap_lengths);
++    g_test_add_func("/esp32-wifi-wpa/pmk/published", test_pmk_published);
++    g_test_add_func("/esp32-wifi-wpa/pmk/refused", test_pmk_refused_inputs);
++    g_test_add_func("/esp32-wifi-wpa/psk/valid", test_psk_valid);
++    g_test_add_func("/esp32-wifi-wpa/hmac/rfc2202", test_hmac_sha1_rfc2202);
++    g_test_add_func("/esp32-wifi-wpa/prf/independent", test_prf_independent);
++    g_test_add_func("/esp32-wifi-wpa/ptk/independent", test_ptk_independent);
++    g_test_add_func("/esp32-wifi-wpa/mic/independent", test_mic_independent);
++    g_test_add_func("/esp32-wifi-wpa/mic/short-frame", test_mic_short_frame);
++    g_test_add_func("/esp32-wifi-wpa/eapol/valid", test_eapol_parse_valid);
++    g_test_add_func("/esp32-wifi-wpa/eapol/malformed", test_eapol_malformed);
++    g_test_add_func("/esp32-wifi-wpa/eapol/trailing",
++                    test_eapol_trailing_bytes);
++    g_test_add_func("/esp32-wifi-wpa/eapol/msg2-key-length-zero",
++                    test_eapol_msg2_key_length_zero);
++    g_test_add_func("/esp32-wifi-wpa/rsn/match", test_rsn_matches);
++    g_test_add_func("/esp32-wifi-wpa/wipe", test_wipe);
++    return g_test_run();
++}
+-- 
+2.54.0 (Apple Git-157)
+

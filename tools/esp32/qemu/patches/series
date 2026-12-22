@@ -2,3 +2,4 @@
 0002-esp32-gpio-output-matrix.patch
 0003-esp32-spi-flash-dummy-cycles.patch
 0004-esp32-trace-end-ns.patch
+0005-esp32-wifi-wpa2-psk-access-point.patch
