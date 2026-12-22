@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "projectActions": [
+    {
+      "id": "start-development-stack",
+      "name": "Start Development Stack",
+      "icon": "play",
+      "command": "docker compose -f docker/docker-compose.dev.yml up --build --watch",
+      "autoOpenUrl": true,
+      "openUrl": "http://localhost:8300"
+    },
+    {
+      "id": "stop-development-stack",
+      "name": "Stop Development Stack",
+      "icon": "stack",
+      "command": "docker compose -f docker/docker-compose.dev.yml down"
+    },
+    {
+      "id": "restart-development-stack",
+      "name": "Restart Development Stack",
+      "icon": "loop",
+      "command": "docker compose -f docker/docker-compose.dev.yml restart web worker"
+    },
+    {
+      "id": "rebuild-development-stack",
+      "name": "Rebuild Development Stack",
+      "icon": "build",
+      "command": "docker compose -f docker/docker-compose.dev.yml build --no-cache && docker compose -f docker/docker-compose.dev.yml up --force-recreate --watch",
+      "autoOpenUrl": true,
+      "openUrl": "http://localhost:8300"
+    }
+  ]
+}
