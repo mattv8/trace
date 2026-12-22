@@ -48,7 +48,7 @@ The other pinned source archives must also be available for a fresh build.
 
 In a scratch clone of the fork, check out the pinned commit, make and commit
 the change, then use `git format-patch` to produce a patch in `patches/`.
-Append its filename to `patches/series` in application order. Patches must
+Append its filename to `patches/series` in application order; the series file has one patch file name per line, no blank lines, no trailing whitespace, and LF line endings. Patches must
 apply exactly, without fuzz, offsets or rejects. Every file a patch adds needs an
 `SPDX-License-Identifier:` line in its first 15 lines. Run the input checks and the container test stage.
 

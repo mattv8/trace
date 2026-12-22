@@ -1,2 +1,3 @@
 esp-machine-test
 esp32-intmatrix-test
+trace-esp32-gpio-test
