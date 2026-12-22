@@ -1,0 +1,196 @@
+import smtplib
+import ssl
+import traceback
+from unittest.mock import MagicMock
+
+import pytest
+
+from tracecad.identity import mail
+
+
+@pytest.fixture(autouse=True)
+def clear_smtp_env(monkeypatch):
+    for name in ("HOST", "PORT", "SECURITY", "FROM", "USERNAME", "PASSWORD_FILE"):
+        monkeypatch.delenv(f"TRACE_SMTP_{name}", raising=False)
+
+
+def configure(monkeypatch, **values):
+    monkeypatch.setenv("TRACE_SMTP_HOST", "smtp.example.com")
+    monkeypatch.setenv("TRACE_SMTP_FROM", "trace@example.com")
+    for name, value in values.items():
+        monkeypatch.setenv(f"TRACE_SMTP_{name}", value)
+
+
+def test_missing_host_disables_mail():
+    assert mail.settings() is None
+
+
+@pytest.mark.parametrize(("security", "port"), [("starttls", 587), ("tls", 465)])
+def test_default_ports(monkeypatch, security, port):
+    configure(monkeypatch, SECURITY=security)
+    assert mail.settings().port == port
+
+
+@pytest.mark.parametrize(("security", "port"), [("starttls", 587), ("tls", 465)])
+def test_empty_port_uses_security_default(monkeypatch, security, port):
+    configure(monkeypatch, SECURITY=security, PORT="")
+    assert mail.settings().port == port
+
+
+def test_explicit_port(monkeypatch):
+    configure(monkeypatch, SECURITY="tls", PORT="2465")
+    assert mail.settings().port == 2465
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"SECURITY": "plain"},
+        {"PORT": "0"},
+        {"PORT": "65536"},
+        {"PORT": "no"},
+        {"FROM": "bad\nBcc: other@example.com"},
+        {"FROM": "bad"},
+        {"USERNAME": "user"},
+        {"PASSWORD_FILE": "/secret"},
+    ],
+)
+def test_invalid_configuration_is_rejected(monkeypatch, values):
+    configure(monkeypatch, **values)
+    with pytest.raises(ValueError):
+        mail.settings()
+
+
+def test_missing_sender_is_value_error(monkeypatch):
+    monkeypatch.setenv("TRACE_SMTP_HOST", "smtp.example.com")
+    with pytest.raises(ValueError, match="Invalid email address"):
+        mail.settings()
+
+
+@pytest.mark.parametrize(
+    "kind", ["missing", "directory", "empty", "newline", "unreadable", "invalid_utf8"]
+)
+def test_unusable_password_file_is_rejected_without_details(
+    monkeypatch, tmp_path, kind
+):
+    path = tmp_path / "secret-path"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "invalid_utf8":
+        path.write_bytes(b"\xff")
+    elif kind != "missing":
+        path.write_text(
+            "\n" if kind == "newline" else ("" if kind == "empty" else "secret")
+        )
+    if kind == "unreadable":
+        monkeypatch.setattr(
+            type(path), "read_text", MagicMock(side_effect=PermissionError("secret"))
+        )
+    configure(monkeypatch, USERNAME="user", PASSWORD_FILE=str(path))
+    with pytest.raises(ValueError) as error:
+        mail.settings()
+    assert "secret" not in "".join(traceback.format_exception(error.value))
+    assert str(path) not in str(error.value)
+
+
+def test_settings_repr_hides_credentials(monkeypatch, tmp_path):
+    password = tmp_path / "secret-path"
+    password.write_text("secret")
+    configure(monkeypatch, USERNAME="private-user", PASSWORD_FILE=str(password))
+    representation = repr(mail.settings())
+    assert "private-user" not in representation
+    assert str(password) not in representation
+    assert "secret" not in representation
+
+
+@pytest.mark.parametrize("security", ["starttls", "tls"])
+def test_send_uses_verified_tls_and_delivers_message(monkeypatch, security):
+    configure(monkeypatch, SECURITY=security)
+    client = MagicMock()
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    factory = MagicMock(return_value=connection)
+    monkeypatch.setattr(
+        mail.smtplib, "SMTP" if security == "starttls" else "SMTP_SSL", factory
+    )
+    mail.send_reset(
+        mail.settings(), "user@example.com", "https://example.com/#/reset/token"
+    )
+    context = (
+        client.starttls.call_args.kwargs["context"]
+        if security == "starttls"
+        else factory.call_args.kwargs["context"]
+    )
+    assert context.verify_mode == ssl.CERT_REQUIRED
+    assert context.check_hostname
+    assert factory.call_args.kwargs["timeout"] > 0
+    message = client.send_message.call_args.args[0]
+    assert message["From"] == "trace@example.com"
+    assert message["To"] == "user@example.com"
+    body = message.get_content()
+    assert "Trace" in body
+    assert "30 minutes" in body
+    assert "once" in body
+    assert "ignore" in body.lower()
+    assert "https://example.com/#/reset/token" in body.splitlines()
+    client.login.assert_not_called()
+
+
+def test_authentication_reads_password_file(monkeypatch, tmp_path):
+    password = tmp_path / "password"
+    password.write_text("secret\n")
+    configure(monkeypatch, USERNAME="user", PASSWORD_FILE=str(password))
+    client = MagicMock()
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    client.login.assert_called_once_with("user", "secret")
+    methods = [call[0] for call in client.method_calls]
+    assert (
+        methods.index("starttls")
+        < methods.index("login")
+        < methods.index("send_message")
+    )
+
+
+def test_failed_starttls_never_authenticates_or_sends(monkeypatch, tmp_path):
+    password = tmp_path / "password"
+    password.write_text("secret")
+    configure(monkeypatch, USERNAME="user", PASSWORD_FILE=str(password))
+    client = MagicMock()
+    client.starttls.side_effect = ssl.SSLError("TLS failed")
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
+    with pytest.raises(ssl.SSLError):
+        mail.send_reset(
+            mail.settings(), "user@example.com", "https://example.com/reset"
+        )
+    client.login.assert_not_called()
+    client.send_message.assert_not_called()
+    connection.close.assert_called_once()
+
+
+def test_quit_failure_after_delivery_does_not_raise_and_closes(monkeypatch):
+    configure(monkeypatch)
+    client = MagicMock()
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    connection.__exit__.side_effect = smtplib.SMTPServerDisconnected("quit failed")
+    monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
+    mail.send_reset(mail.settings(), "user@example.com", "https://example.com/reset")
+    client.send_message.assert_called_once()
+    connection.close.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "recipient", ["bad", "user@example.com\nBcc: evil@example.com"]
+)
+def test_invalid_recipient_rejected_before_connecting(monkeypatch, recipient):
+    configure(monkeypatch)
+    factory = MagicMock()
+    monkeypatch.setattr(mail.smtplib, "SMTP", factory)
+    with pytest.raises(ValueError):
+        mail.send_reset(mail.settings(), recipient, "https://example.com/reset")
+    factory.assert_not_called()
