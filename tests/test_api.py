@@ -101,6 +101,19 @@ def test_job_request_validation(client):
     assert client.post(url, headers={**headers, "Origin": "http://localhost"}, json={"revision": "rev1", "kind": "checks"}).status_code == 200
 
 
+def test_lab_stimulus_request_fields_rejected_at_both_levels(tmp_path):
+    from tracecad.cli import example
+    from tracecad.store import Store
+
+    store = Store(tmp_path)
+    head = store.save(example("garage-controller"), None)
+    client = TestClient(create_app(store, None), base_url="http://localhost")
+    url = "/api/projects/garage-controller/lab"
+    body = {"revision": head["revision"], "settings": {}}
+    assert client.post(url, json={**body, "stimulus": {}}).status_code == 400
+    assert client.post(url, json={**body, "settings": {"stimulus": {}}}).status_code == 400
+
+
 @pytest.mark.parametrize("operation", ["snapshot", "job"])
 def test_readiness_remains_available_during_write(monkeypatch, operation):
     started = threading.Event()

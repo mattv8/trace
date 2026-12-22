@@ -22,9 +22,11 @@ class Drive(Record):
     limitations: list[str]
 
 
-def capture_identity() -> dict:
+def capture_identity(data: bytes | None = None) -> dict:
+    if data is None:
+        data = lab_rmt.CAPTURE.read_bytes()
     return {"kind": "capture", "method": "calculation",
-            "sha256": hashlib.sha256(lab_rmt.CAPTURE.read_bytes()).hexdigest()}
+            "sha256": hashlib.sha256(data).hexdigest()}
 
 
 def trace_identity(trace: PinTrace, declared: StimulusInput) -> dict:

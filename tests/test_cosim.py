@@ -75,6 +75,13 @@ def test_capture_identity_uses_file_bytes():
     }
 
 
+def test_capture_identity_accepts_exact_byte_snapshot():
+    data = b"synthetic capture bytes"
+    assert cosim.capture_identity(data) == {
+        "kind": "capture", "method": "calculation", "sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
 def test_trace_identity_and_mismatch_and_mock():
     value = trace(pulse())
     sha = pintrace.digest(value)

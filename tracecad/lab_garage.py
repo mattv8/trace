@@ -25,7 +25,8 @@ _SERIES = {"door": "R1", "light": "R2", "lock": "R3"}
 _PULLDOWN = {"door": "R4", "light": "R5", "lock": "R6"}
 _PULSE_SPEC_S = {"door": 0.25, "light": 0.25, "lock": 2.2}
 _INTERRUPTED = ("brownout", "reset", "crash")
-_COMMAND_S = 0.5
+DRIVE_COMMAND_S = 0.5
+_COMMAND_S = DRIVE_COMMAND_S
 _DISTURBANCE_S = (0.6, 0.75)
 _RESET_END_S = 0.65
 _RESTART_S = 0.55
@@ -37,7 +38,7 @@ _MUX_LEAK_A = 1e-3
 _HANDOVER_LOAD_RELATIVE_TOLERANCE = 0.1
 _MAX_DURATION_S = 60.0
 _EDGE_S = 1e-6
-_DRIVE_TAIL_S = 0.1
+DRIVE_LEAD_OUT_S = 0.1
 _STATE_TAU_S = 5e-6
 _MAX_POINTS = 1001
 _TIMEOUT_S = 12
@@ -416,11 +417,10 @@ def _validate_drive(settings: dict, drive: Drive | None) -> None:
                 raise ValueError(f"{channel} pulse is too short for the fixed edge.")
             if previous_end is not None and start - previous_end <= _EDGE_S:
                 raise ValueError(f"{channel} gap is too short for the fixed edge.")
-            if end + _DRIVE_TAIL_S > _MAX_DURATION_S:
+            if end + DRIVE_LEAD_OUT_S > _MAX_DURATION_S:
                 raise ValueError(f"{channel} interval exceeds the observation budget.")
             previous_end = end
-    last_edge = max((end for intervals in drive.intervals.values() for _, end in intervals), default=0.0)
-    stop = min(max(_duration(scenario, scenario, drive.pulse_ms), last_edge + _DRIVE_TAIL_S), _MAX_DURATION_S)
+    stop = _drive_stop(scenario, drive)
     for channel, intervals in drive.intervals.items():
         serialized = _pwl(_drive_points(intervals, stop))[4:-1].split()
         times = [float(value) for value in serialized[::2]]
@@ -428,17 +428,17 @@ def _validate_drive(settings: dict, drive: Drive | None) -> None:
             raise ValueError(f"{channel} PWL times must be strictly increasing after formatting.")
 
 
+def _drive_stop(scenario: str, drive: Drive) -> float:
+    last_edge = max((end for intervals in drive.intervals.values() for _, end in intervals), default=0.0)
+    return min(max(_duration(scenario, scenario, drive.pulse_ms), last_edge + DRIVE_LEAD_OUT_S), _MAX_DURATION_S)
+
+
 def netlist(design: dict, settings: dict, pulses: dict[str, float], corner: str, *,
             drive: Drive | None = None) -> tuple[str, float]:
     """Return the ngspice deck and its stop time in seconds for one corner."""
     _validate_drive(settings, drive)
-    if drive is not None:
-        pulses = drive.pulse_ms
     channel = _channel(settings["scenario"])
-    stop = _duration(settings["scenario"], channel, pulses)
-    if drive is not None:
-        last_edge = max((end for intervals in drive.intervals.values() for _, end in intervals), default=0.0)
-        stop = min(max(stop, last_edge + _DRIVE_TAIL_S), _MAX_DURATION_S)
+    stop = _duration(settings["scenario"], channel, pulses) if drive is None else _drive_stop(settings["scenario"], drive)
     p = _parameters(design, settings, corner)
     stimulus = _stimulus(settings, pulses, stop, drive=drive)
     lines = ["Trace garage controller", *_supply_lines(p, stimulus), *_mux_lines(p, stimulus),

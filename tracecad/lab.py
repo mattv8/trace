@@ -7,11 +7,14 @@ from typing import Literal
 
 from pydantic import Field
 
+from . import cosim, pintrace
 from .engine import Net, Record
-from .lab_garage import run_garage
+from .evidence import StimulusInput
+from .lab_garage import DRIVE_COMMAND_S, DRIVE_LEAD_OUT_S, run_garage
 from .lab_garage_parts import ASSUMPTIONS, PARTS
 from .lab_rmt import CAPTURE, validate
 from .lab_spice import run_passive, validate_network
+from .pintrace import PinTrace
 from .store import Store
 
 _SLOTS = threading.BoundedSemaphore(2)
@@ -156,13 +159,42 @@ def _led(voltage: float) -> dict:
     }
 
 
-def _analyze(design: dict, settings: dict) -> dict:
+def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None) -> dict:
     profile, defaults, reason = _profile(design)
+    if stimulus is not None:
+        refused = {"kind": "pin-trace", "sha256": None}
+        normalized = {}
+        try:
+            trace, declared = stimulus
+            refused["sha256"] = pintrace.digest(trace)
+            if profile != "garage":
+                raise ValueError("Recorded pin traces require the garage profile.")
+            normalized = GarageSettings.model_validate(settings).model_dump()
+            identity = cosim.trace_identity(trace, declared)
+            drive = cosim.drive_from_trace(trace, normalized["scenario"], DRIVE_COMMAND_S, DRIVE_LEAD_OUT_S)
+            result = run_garage(design, normalized, {}, drive=drive)
+            if result["status"] == "unavailable":
+                result["stimulus"] = refused
+                return result
+            result["stimulus"] = identity
+            result["limitations"].append("GPIO timing replays a recorded pin trace; the emulator did not respond to this circuit.")
+            result["limitations"].append("Schematic model only. Layout, routing and physical operation are not verified.")
+            return {**result, "settings": normalized}
+        except Exception as error:  # noqa: BLE001 - driven boundary must refuse failures
+            try:
+                reason = str(error)
+            except Exception:  # noqa: BLE001 - the error itself may not format safely
+                reason = "Recorded pin trace analysis failed."
+            return {"status": "unavailable", "engine": "none", "settings": normalized, "axis": "s",
+                    "x": [], "traces": [], "events": [], "checks": [],
+                    "limitations": [reason], "stimulus": refused}
     if profile == "garage":
         normalized = GarageSettings.model_validate(settings).model_dump()
-        capture = json.loads(CAPTURE.read_text())
+        capture_bytes = CAPTURE.read_bytes()
+        capture = json.loads(capture_bytes)
         result = run_garage(design, normalized, validate(capture))
         result["capture"] = capture
+        result["stimulus"] = cosim.capture_identity(capture_bytes)
         result["limitations"].append("GPIO timing replays the pinned host RMT capture, not live firmware.")
     elif profile == "passive":
         normalized = PassiveSettings.model_validate({**defaults, **settings}).model_dump()
