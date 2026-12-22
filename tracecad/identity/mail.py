@@ -11,6 +11,9 @@ from email.headerregistry import Address
 from email.message import EmailMessage
 from pathlib import Path
 
+from tracecad.emails import Message, password_reset
+from tracecad.identity.auth import RESET_LIFETIME
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -89,18 +92,18 @@ def settings() -> Settings | None:
 
 
 def send_reset(settings: Settings, recipient: str, url: str) -> None:
+    send_message(settings, recipient, password_reset(url, RESET_LIFETIME // 60))
+
+
+def send_message(settings: Settings, recipient: str, rendered: Message) -> None:
     recipient = _address(recipient)
     sender = _address(settings.sender)
     message = EmailMessage()
     message["From"] = sender
     message["To"] = recipient
-    message["Subject"] = "Reset your Trace password"
-    message.set_content(
-        "Use this link to reset your Trace password:\n\n"
-        f"{url}\n\n"
-        "This link expires in 30 minutes and can only be used once. "
-        "If you did not request a password reset, please ignore this email.\n"
-    )
+    message["Subject"] = rendered.subject
+    message.set_content(rendered.text)
+    message.add_alternative(rendered.html, subtype="html")
 
     context = ssl.create_default_context()
     if settings.security == "tls":

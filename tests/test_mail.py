@@ -1,11 +1,16 @@
 import smtplib
 import ssl
 import traceback
+from email import policy
+from email.parser import BytesParser
+from html.parser import HTMLParser
 from unittest.mock import MagicMock
 
 import pytest
+from jinja2 import DictLoader, UndefinedError
 
-from tracecad.identity import mail
+from tracecad import emails
+from tracecad.identity import auth, mail
 
 
 @pytest.fixture(autouse=True)
@@ -245,6 +250,86 @@ def test_settings_repr_hides_credentials(monkeypatch, tmp_path):
     assert "secret" not in representation
 
 
+class LinkCollector(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.links.extend(value for name, value in attrs if name == "href")
+
+
+def test_render_message_supports_another_template(monkeypatch):
+    loader = DictLoader(
+        {
+            "notice.txt": "{{ subject }}: {{ name }}",
+            "notice.html": "<h1>{{ subject }}</h1><p>{{ name }}</p>",
+        }
+    )
+    monkeypatch.setattr(
+        emails, "_environment", emails._environment.overlay(loader=loader)
+    )
+    rendered = emails.render_message("notice", "Notice", name="<friend>")
+    assert rendered.subject == "Notice"
+    assert rendered.text == "Notice: <friend>"
+    assert rendered.html == "<h1>Notice</h1><p>&lt;friend&gt;</p>"
+    with pytest.raises(UndefinedError):
+        emails.render_message("notice", "Notice")
+
+
+def test_send_message_delivers_rendered_message(monkeypatch):
+    configure(monkeypatch)
+    client = MagicMock()
+    connection = MagicMock()
+    connection.__enter__.return_value = client
+    monkeypatch.setattr(mail.smtplib, "SMTP", MagicMock(return_value=connection))
+    rendered = emails.Message("Notice", "Text content", "<p>HTML content</p>")
+    mail.send_message(mail.settings(), "user@example.com", rendered)
+    message = BytesParser(policy=policy.default).parsebytes(
+        client.send_message.call_args.args[0].as_bytes()
+    )
+    assert message["Subject"] == "Notice"
+    parts = list(message.iter_parts())
+    assert [part.get_content_type() for part in parts] == ["text/plain", "text/html"]
+    assert parts[0].get_content().strip() == "Text content"
+    assert parts[1].get_content().strip() == "<p>HTML content</p>"
+
+
+def test_password_reset_renderer_escapes_html_and_preserves_text():
+    url = 'https://example.com/reset?x=1&y="quoted"'
+    result = emails.password_reset(url, 17)
+    assert url in result.text
+    assert "17" in result.text and "17" in result.html
+    assert "&amp;" in result.html
+    links = LinkCollector()
+    links.feed(result.html)
+    assert url in links.links
+    assert url not in result.html
+
+
+def test_html_macros_escape_and_missing_variables_fail(monkeypatch):
+    loader = DictLoader(
+        {
+            "password_reset.html": (
+                '{% from "components/test.html" import link %}{{ link(url) }}'
+            ),
+            "components/test.html": '{% macro link(value) %}<a href="{{ value }}">'
+            "{{ value }}</a>{% endmacro %}",
+            "password_reset.txt": "{{ url }} {{ missing }}",
+        }
+    )
+    monkeypatch.setattr(
+        emails, "_environment", emails._environment.overlay(loader=loader)
+    )
+    with pytest.raises(UndefinedError):
+        emails.password_reset('https://example.com/?a=1&b="x"', 30)
+    html = emails._environment.get_template("password_reset.html").render(
+        url='https://example.com/?a=1&b="x"'
+    )
+    assert "&amp;" in html and "&#34;" in html
+
+
 @pytest.mark.parametrize("security", ["starttls", "tls"])
 def test_send_uses_verified_tls_and_delivers_message(monkeypatch, security):
     configure(monkeypatch, SECURITY=security)
@@ -266,15 +351,23 @@ def test_send_uses_verified_tls_and_delivers_message(monkeypatch, security):
     assert context.verify_mode == ssl.CERT_REQUIRED
     assert context.check_hostname
     assert factory.call_args.kwargs["timeout"] > 0
-    message = client.send_message.call_args.args[0]
+    message = BytesParser(policy=policy.default).parsebytes(
+        client.send_message.call_args.args[0].as_bytes()
+    )
     assert message["From"] == "trace@example.com"
     assert message["To"] == "user@example.com"
-    body = message.get_content()
+    assert message.get_content_type() == "multipart/alternative"
+    parts = list(message.iter_parts())
+    assert [part.get_content_type() for part in parts] == ["text/plain", "text/html"]
+    body = parts[0].get_content()
     assert "Trace" in body
-    assert "30 minutes" in body
+    assert f"{auth.RESET_LIFETIME // 60} minutes" in body
     assert "once" in body
     assert "ignore" in body.lower()
     assert "https://example.com/#/reset/token" in body.splitlines()
+    links = LinkCollector()
+    links.feed(parts[1].get_content())
+    assert "https://example.com/#/reset/token" in links.links
     client.login.assert_not_called()
 
 

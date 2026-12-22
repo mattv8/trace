@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 import psycopg
-from playwright.sync_api import Page, expect, sync_playwright
+from playwright.sync_api import Page, Route, expect, sync_playwright
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
@@ -134,6 +134,57 @@ def authorize_client(page: Page, url: str) -> None:
     expect(grant).to_have_count(0)
 
 
+def redeem_email(member: Page, url: str, html: str, reset_link: str) -> None:
+    browser = member.context.browser
+    assert browser is not None
+    context = browser.new_context(service_workers="block")
+    blocked_requests: list[str] = []
+    navigating = False
+    trace_origin = urlsplit(url)
+
+    def route_request(route: Route) -> None:
+        request = route.request
+        target = urlsplit(request.url)
+        if navigating and (target.scheme, target.netloc) == (trace_origin.scheme, trace_origin.netloc):
+            route.continue_()
+        else:
+            blocked_requests.append("blocked")
+            route.abort()
+
+    context.route("**/*", route_request)
+    try:
+        page = context.new_page()
+        page.set_content(html, wait_until="networkidle")
+        cta = page.get_by_role("link", name="Reset password", exact=True)
+        expect(cta).to_be_visible()
+        assert cta.get_attribute("href") == reset_link
+        fallback = page.locator('[data-email="link-fallback"] a')
+        expect(fallback).to_have_count(1)
+        expect(fallback).to_be_visible()
+        assert fallback.get_attribute("href") == reset_link
+        assert fallback.inner_text() == reset_link
+        assert all(href == reset_link for href in page.locator("a[href]").evaluate_all(
+            "links => links.map(link => link.getAttribute('href'))"
+        ))
+        for width in (360, 1280):
+            page.set_viewport_size({"width": width, "height": 800})
+            page.wait_for_load_state("networkidle")
+            expect(cta).to_be_visible()
+            assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+            assert not blocked_requests
+        navigating = True
+        cta.click()
+        expect(page.get_by_role("heading", name="Reset password")).to_be_visible()
+        page.get_by_label("New password").fill(NEW_PASSWORD)
+        page.get_by_role("button", name="Reset password").click()
+        expect(page.get_by_role("heading", name="Sign in")).to_be_visible()
+        sign_in(page, MEMBER, NEW_PASSWORD)
+        expect(page.locator("#app-bar")).to_be_visible()
+        assert not blocked_requests
+    finally:
+        context.close()
+
+
 def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
@@ -230,13 +281,9 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     assert body is not None
     links = re.findall(re.escape(url) + r"/#/reset/[^\s<>]+", body.get_content())
     assert len(links) == 1
-    member.evaluate("(link) => { window.location.hash = new URL(link).hash }", links[0])
-    expect(member.get_by_role("heading", name="Reset password")).to_be_visible()
-    member.get_by_label("New password").fill(NEW_PASSWORD)
-    member.get_by_role("button", name="Reset password").click()
-    expect(member.get_by_role("heading", name="Sign in")).to_be_visible()
-    sign_in(member, MEMBER, NEW_PASSWORD)
-    expect(member.locator("#app-bar")).to_be_visible()
+    html = message.get_body(preferencelist=("html",))
+    assert html is not None
+    redeem_email(member, url, html.get_content(), links[0])
     assert messages.empty()
 
 

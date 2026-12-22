@@ -1,0 +1,8 @@
+{% from "components/styles.html" import font_stack %}
+{% macro button(url, label) %}
+<table data-email="action" class="button-table" role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 16px;">
+  <tr><td bgcolor="#005fb8" style="border-radius:4px; color:#ffffff; mso-padding-alt:12px 24px;">
+    <a class="action-button" href="{{ url }}" style="display:inline-block; padding:12px 24px; border:1px solid #005fb8; border-radius:4px; color:#ffffff; background:#005fb8; font-family:{{ font_stack }}; font-size:16px; line-height:20px; font-weight:700; text-decoration:none;">{{ label }}</a>
+  </td></tr>
+</table>
+{% endmacro %}
