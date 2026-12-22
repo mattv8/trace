@@ -6,12 +6,12 @@ from pathlib import Path
 
 import pytest
 
-spec = importlib.util.spec_from_file_location("verify", Path("docker/verify.py"))
+spec = importlib.util.spec_from_file_location("verify", Path("docker/scripts/verify.py"))
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
 
 SHA = "a" * 40
-IMAGE = "ghcr.io/mattv8/trace@sha256:" + "b" * 64
+IMAGE = "hub.docker.visnovsky.us/library/trace@sha256:" + "b" * 64
 MANIFEST = {
     "repository": "mattv8/trace",
     "environment": "production",
@@ -69,7 +69,7 @@ def test_bad_signature_has_no_stdout(release, monkeypatch, capsys):
     [
         {"sha": "c" * 40},
         {"sha": "A" * 40},
-        {"image": "ghcr.io/mattv8/trace:latest"},
+        {"image": "hub.docker.visnovsky.us/library/trace:latest"},
         {"image": "ghcr.io/other/trace@sha256:" + "b" * 64},
         {"repository": "other/trace"},
         {"environment": "staging"},
