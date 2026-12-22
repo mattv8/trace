@@ -1,5 +1,5 @@
 From 1d3468a677d6d0847cd492ceb0d279fc796c9639 Mon Sep 17 00:00:00 2001
-From: l1a4 scratch <l1a4@scratch.invalid>
+From: Trace <trace@example.invalid>
 Date: Mon, 21 Dec 2026 19:05:21 -0700
 Subject: [PATCH] hw/xtensa: esp32: add a virtual-time bound
 
