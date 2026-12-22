@@ -1,5 +1,6 @@
 import json
 import zipfile
+from contextlib import contextmanager
 from html import unescape
 
 import pytest
@@ -161,6 +162,12 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
 
         def evidence_dir(self, name):
             return self.root / "evidence" / name
+
+        @contextmanager
+        def release_read(self, name, rev):
+            if rev != revision:
+                raise RuntimeError("revision conflict")
+            yield design
 
         def list(self):
             return [{"name": "project"}]

@@ -116,6 +116,22 @@ do not establish quiet. Events cover `[0, end_ns)` and trace pages contain at
 most 512 events. UART events report untimed byte counts with an approximate
 associated trace timestamp, not serial bytes or timed UART activity.
 
+## Hosted limits
+
+A signed-in user may have two queued or running firmware runs across projects.
+New firmware data is refused once the project owner's retained firmware data
+and reserved run space reach the 512 MiB admission threshold across their
+projects, even when an editor makes the request. Exceptions, commands and
+bookkeeping can take usage slightly over that threshold.
+
+To make room, the project being written may discard old finished experiments
+and unused images. Qualification runs and their events, current assignments,
+scenarios, exceptions, and queued or running runs are retained. Data in another
+project is not removed; write to that project to reduce its data.
+Images used only by older revisions may be removed; their run records and
+traces still identify the image by its hash. Register the same file again to
+use it in a new run. An old run cannot be replayed from a different revision.
+
 ## Worker and access
 
 Run a firmware worker as a **separate process** from the API or MCP server,
@@ -134,6 +150,11 @@ otherwise local; MCP uses its hosted configuration. The ordinary Trace worker
 is separate. The worker polls projects and runs QEMU in a constrained,
 network-disabled container. Runs have a 120-second wall limit, 512 MiB memory,
 and bounded output; execution or stream errors are not passing evidence.
+
+On startup, a worker removes containers and staging folders left by a dead
+worker of the same store and marks its run as an error. An unsupervised container
+ends at its own time limit. Recovery assumes one worker host with the store and
+its Docker.
 
 The approved policy trusts any local or hosted worker with access to the store;
 there is no worker enrollment or attestation. Origin and engine are provenance,

@@ -52,12 +52,17 @@ class ScopedStore:
 
     @contextmanager
     def firmware_write(self, name: str, expected: str, capability: str):
+        from .accounting import firmware_admission
+
+        with firmware_admission(self, name, expected, capability) as (design, _):
+            yield design
+
+    @contextmanager
+    def release_read(self, name: str, revision: str):
         principal = require()
-        if capability == "share" and (principal.source != "web" or not principal.session_id):
-            raise PermissionError("Firmware exceptions require an interactive session")
         with connect(principal.db, write=True) as conn:
-            project_access(conn, name, principal.user_id, capability, lock=True)
-            with self._store.firmware_write(name, expected, capability) as design:
+            project_access(conn, name, principal.user_id, "read", lock=True)
+            with self._store.release_read(name, revision) as design:
                 yield design
 
     def evidence_dir(self, name: str) -> Path:

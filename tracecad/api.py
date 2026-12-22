@@ -283,18 +283,42 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.get("/api/projects/{name}/jobs/{job_id}/files/{filename}")
     def artifact(name: str, job_id: str, filename: str):
+        from fastapi.responses import StreamingResponse
+        from starlette.background import BackgroundTask
+
+        from tracecad.manufacturing import SUBMISSION
+
         if not JOB_ID.fullmatch(job_id) or not SAFE_NAME.fullmatch(filename) or ".." in filename:
             raise HTTPException(status_code=404, detail="Not found")
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "Cache-Control": "no-store",
+        }
+        if filename == SUBMISSION:
+            handle = jobs.open_submission(name, job_id)
+
+            async def chunks():
+                try:
+                    while chunk := await run_in_threadpool(handle.read, 64 * 1024):
+                        yield chunk
+                finally:
+                    handle.close()
+
+            try:
+                headers["Content-Length"] = str(os.fstat(handle.fileno()).st_size)
+                headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+                return StreamingResponse(chunks(), media_type=MEDIA_TYPES[".zip"], headers=headers,
+                                         background=BackgroundTask(handle.close))
+            except BaseException:
+                handle.close()
+                raise
         path = jobs.file(name, job_id, filename)
         return FileResponse(
             path,
             media_type=MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream"),
             filename=filename,
-            headers={
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox; default-src 'none'",
-                "Cache-Control": "no-store",
-            },
+            headers=headers,
         )
 
     routes.install(app, identity_db)

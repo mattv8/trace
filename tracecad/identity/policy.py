@@ -13,11 +13,13 @@ CAPABILITIES = {
 def project_access(conn, name: str, user_id: str, capability: str, *, lock: bool = False):
     if capability not in {"read", "write", "run", "share"}:
         raise ValueError("invalid capability")
+    if lock and not conn.execute("SELECT id FROM projects WHERE slug = %s FOR UPDATE", (name,)).fetchone():
+        raise FileNotFoundError(name)
     row = conn.execute(
         """SELECT p.id, p.owner_id, p.state, m.role
            FROM projects p LEFT JOIN project_members m
              ON m.project_id = p.id AND m.user_id = %s
-           WHERE p.slug = %s""" + (" FOR UPDATE OF p" if lock else ""),
+           WHERE p.slug = %s""",
         (user_id, name),
     ).fetchone()
     if not row or row["state"] != "active":

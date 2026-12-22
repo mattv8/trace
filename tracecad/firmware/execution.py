@@ -3,7 +3,6 @@
 import os
 import queue
 import re
-import secrets
 import stat
 import subprocess
 import tempfile
@@ -23,6 +22,10 @@ _IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?", re.ASCII)
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 _COMMAND = re.compile(rb"I (?:0|[1-9][0-9]?) [01]\n", re.ASCII)
 _OUTPUTS = ("tap.txt", "lab.events", "uart.log")
+
+
+class ContainerCleanupError(ValueError):
+    pass
 
 
 def _environment() -> dict[str, str]:
@@ -64,7 +67,7 @@ def _validate_workdir(workdir: Path) -> Path:
     return root
 
 
-def _command(root: Path, image: str, end_ns: int, name: str) -> list[str]:
+def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str) -> list[str]:
     qemu = arguments(Launch(workdir=root, end_ns=end_ns), "/work")
     qemu += [
         "-global", "driver=esp32.gpio,property=lab-script,value=/work/lab.script",
@@ -74,14 +77,15 @@ def _command(root: Path, image: str, end_ns: int, name: str) -> list[str]:
         "-global", "driver=esp32.gpio,property=lab-control,value=lab-control",
     ]
     return [
-        "docker", "run", "-i", "--pull", "never", "--name", name,
+        "docker", "run", "-i", "--pull", "never", "--name", "trace-firmware-" + run_id,
+        "--label", "trace.firmware.run=" + run_id, "--label", "trace.firmware.store=" + store_label,
         "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--read-only", "--memory", "512m", "--pids-limit", "128", "--cpus", "2",
         "--ulimit", f"fsize={_OUTPUT_LIMIT}:{_OUTPUT_LIMIT}", "--shm-size", "16m",
         "--log-driver", "none", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m",
         "--user", f"{os.getuid()}:{os.getgid()}",
-        "--mount", f"type=bind,src={root},dst=/work", "--entrypoint", "qemu-system-xtensa",
-        image, *qemu,
+        "--mount", f"type=bind,src={root},dst=/work", "--entrypoint", "timeout",
+        image, "--foreground", "-k", "5", str(_WALL_SECONDS + 10), "qemu-system-xtensa", *qemu,
     ]
 
 
@@ -164,21 +168,24 @@ def _supervise_loop(process, root, diagnostics, deadline, pending, requests, res
         time.sleep(min(0.02, max(0, deadline - time.monotonic())))
 
 
-def execute(workdir: Path, image: str, end_ns: int, pump: Callable[[], list[bytes]]) -> str:
+def execute(workdir: Path, image: str, end_ns: int, pump: Callable[[], list[bytes]],
+            run_id: str, store_label: str) -> str:
     """Run one QEMU process and return its immutable Docker image ID on completion."""
     if type(end_ns) is not int or not 1 <= end_ns <= 60_000_000_000 or not callable(pump):
         raise ValueError("invalid execution parameters")
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id) or not re.fullmatch(r"[0-9a-f]{64}", store_label):
+        raise ValueError("invalid run identity")
     root = _validate_workdir(workdir)
     env = _environment()
     identity = _resolve(image, env)
-    name = "trace-firmware-" + secrets.token_hex(16)
+    name = "trace-firmware-" + run_id
     process = None
     cleanup_error = None
     try:
         with tempfile.TemporaryFile() as diagnostics:
             try:
                 process = subprocess.Popen(
-                    _command(root, identity, end_ns, name), stdin=subprocess.PIPE,
+                    _command(root, identity, end_ns, run_id, store_label), stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL, stderr=diagnostics, env=env,
                 )
                 status = _supervise(process, root, diagnostics, pump)
@@ -211,7 +218,7 @@ def execute(workdir: Path, image: str, end_ns: int, pump: Callable[[], list[byte
                     except (OSError, subprocess.SubprocessError):
                         cleanup_error = "process cleanup failed"
                 if cleanup_error:
-                    raise ValueError(cleanup_error)
+                    raise ContainerCleanupError(cleanup_error)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError("QEMU execution failed") from error
     return identity

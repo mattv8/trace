@@ -139,6 +139,10 @@ def test_stale_claim_is_preserved_as_error_and_late_finish_rejected(tmp_path, mo
     assert ledger.claim("hosted") is None
     assert ledger.get(old["id"])["status"] == "running"
     monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 1901)
+    assert ledger.claim("local") is None
+    ledger.expire({old["id"]})
+    assert ledger.get(old["id"])["status"] == "running"
+    ledger.expire(set())
     assert ledger.claim("local")["id"] == new["id"]
     assert ledger.get(old["id"])["status"] == "error"
     with pytest.raises(ValueError):
@@ -246,3 +250,53 @@ def test_concurrent_first_access_adds_each_column_once(tmp_path):
             opened = [pool.submit(first_access, tmp_path / str(attempt), barrier) for _ in range(8)]
             for result in opened:
                 result.result()
+
+
+def test_abandon_and_usage_record_finished_run(tmp_path, monkeypatch):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 1000.5)
+    ledger.claim("local")
+    monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 1002.5)
+    ledger.abandon(run["id"])
+    assert ledger.usage(run["id"]) == {
+        "status": "error", "started_at": 1000, "finished_at": 1002, "duration_ms": 2000
+    }
+    assert ledger.get(run["id"])["checks"] == [
+        {"status": "error", "detail": "worker stopped before the run ended"}
+    ]
+    ledger.abandon(run["id"])
+    with ledger._db() as db:
+        assert db.execute("SELECT count(*) FROM run_transitions WHERE transition='finish'").fetchone()[0] == 1
+
+
+def test_trace_byte_capacity(tmp_path, monkeypatch):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    monkeypatch.setattr("tracecad.firmware.ledger.MAX_TRACE_BYTES", 20, raising=False)
+    ledger.append(run["id"], [{"v": "12345"}])
+    with pytest.raises(ValueError, match="trace capacity reached"):
+        ledger.append(run["id"], [{"v": "12345"}])
+
+
+def test_reclaim_preserves_qualification_and_active_images(tmp_path):
+    ledger = prepared(tmp_path)
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / IMAGE).write_bytes(b"a" * 100)
+    orphan = images / ("d" * 64)
+    orphan.write_bytes(b"b" * 100000)
+    experiment = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    ledger.append(experiment["id"], [{"x": "y" * 10000}])
+    ledger.finish(experiment["id"], "pass", [], "")
+    qualification = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    before = ledger.retained_bytes()
+    freed = ledger.reclaim(REVISION, 100000)
+    assert freed == before - ledger.retained_bytes()
+    with pytest.raises(KeyError):
+        ledger.get(experiment["id"])
+    assert ledger.get(qualification["id"])["status"] == "queued"
+    assert (images / IMAGE).exists()
+    assert not orphan.exists()

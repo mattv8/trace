@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import json
 import re
+import sqlite3
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -91,9 +92,21 @@ class Lab:
 
     @contextmanager
     def _write(self, name: str, expected: str, capability: str):
-        ledger = ledger_for(self.store, name)
-        with self.store.firmware_write(name, expected, capability) as design:
-            yield {"revision": expected, "design": design}, ledger
+        from tracecad.identity.accounting import _FirmwareAccount, firmware_admission
+        from tracecad.identity.context import current
+
+        try:
+            ledger = ledger_for(self.store, name)
+        except (sqlite3.Error, OSError) as error:
+            if self.origin == "hosted" and current() is not None:
+                raise RuntimeError("firmware storage unavailable") from error
+            raise
+        if self.origin == "local":
+            with self.store.firmware_write(name, expected, capability) as design:
+                yield {"revision": expected, "design": design, "account": _FirmwareAccount()}, ledger
+            return
+        with firmware_admission(self.store, name, expected, capability) as (design, account):
+            yield {"revision": expected, "design": design, "account": account}, ledger
 
     def capabilities(self, name: str, revision: str | None = None) -> dict:
         project = self.store.inspect(name, revision)
@@ -122,6 +135,7 @@ class Lab:
         if destination.exists():
             read_image(ledger.root, image)
         else:
+            project["account"].admit_bytes(ledger, FLASH_BYTES)
             if sum(1 for _ in directory.iterdir()) >= MAX_IMAGES:
                 raise ValueError("image archive capacity reached")
             with tempfile.NamedTemporaryFile(dir=directory) as temp:
@@ -163,6 +177,7 @@ class Lab:
             model = Scenario.model_validate(scenario)
             validate_scenario(model, mcu)
             data = model.model_dump(mode="json", exclude_none=True)
+            project["account"].admit_bytes(ledger, len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024)
             value = ledger.save_scenario(expected, ref, data)
             return {"digest": value, "scenario": data}
 
@@ -192,8 +207,13 @@ class Lab:
             validate_scenario(Scenario.model_validate(scenario), mcu)
             if len(read_image(ledger.root, image)) != FLASH_BYTES:
                 raise ValueError("invalid ESP32 flash")
-            run = ledger.enqueue(expected, design_hash, ref, scenario_id, kind, self.origin,
-                                 source_run=source_run, circuit_sha256=circuit_digest(project["design"]))
+            project["account"].admit_run(ledger, source_run)
+            with project["account"].publishing(ledger):
+                run_id = project["account"].prepare_run(kind)
+                run = ledger.enqueue(expected, design_hash, ref, scenario_id, kind, self.origin,
+                                     source_run=source_run, circuit_sha256=circuit_digest(project["design"]),
+                                     run_id=run_id)
+                project["account"].enqueued()
             if source_run is not None:
                 run["injectable"] = _injectable(ledger, run, mcu)
             return run

@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import sys
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -583,6 +584,12 @@ class JobStore:
 
     def evidence_dir(self, name):
         return self.root / "evidence" / name
+
+    @contextmanager
+    def release_read(self, name, revision):
+        if revision != self.revision:
+            raise RuntimeError("revision conflict")
+        yield self.design
 
 
 def general_download(tmp_path, design):

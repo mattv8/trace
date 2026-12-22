@@ -1,5 +1,6 @@
 import json
 import threading
+from contextlib import contextmanager
 
 import pytest
 import sexpdata
@@ -34,6 +35,15 @@ class Store:
         self.inspect(name)
         return self.root / "jobs" / name / job_id
 
+    def evidence_dir(self, name):
+        return self.root / "evidence" / name
+
+    @contextmanager
+    def release_read(self, name, revision):
+        if revision != self.revision:
+            raise RuntimeError("revision conflict")
+        yield self.inspect(name, revision)["design"]
+
 
 def test_queue_runs_and_serves_only_safe_artifacts(tmp_path, monkeypatch):
     store = Store(tmp_path)
@@ -60,20 +70,36 @@ def test_queue_runs_and_serves_only_safe_artifacts(tmp_path, monkeypatch):
     assert jobs.run_once() is False
 
 
+def test_rerun_replaces_files_without_changing_open_handle(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    content = [b"first"]
+
+    def worker(source, out, kind):
+        (out / "schematic.svg").write_bytes(content[0])
+        return {"status": "ready", "findings": []}
+
+    monkeypatch.setattr("tracecad.jobs.run_job", worker)
+    job = jobs.submit("project", store.revision, "preview")
+    assert jobs.run_once()
+    with jobs.file("project", job["id"], "schematic.svg").open("rb") as handle:
+        content[0] = b"second"
+        jobs._run("project", store.job_dir("project", job["id"]), jobs.get("project", job["id"]))
+        assert handle.read() == b"first"
+    assert jobs.file("project", job["id"], "schematic.svg").read_bytes() == b"second"
+
+
 def test_submission_download_requires_current_complete_evidence(tmp_path, monkeypatch):
     import hashlib
 
     store = Store(tmp_path)
     jobs = Jobs(store)
-    from tracecad.firmware.qualification import digest, evaluate
-
     design = {"components": []}
     original_inspect = store.inspect
     monkeypatch.setattr(store, "inspect", lambda name, revision=None: {
         **original_inspect(name, revision), "design": design,
     })
-    firmware = {"revision": store.revision, "design_sha256": digest(design),
-                "evaluation": evaluate(design, store.revision, {})}
+    firmware = jobs._firmware("project", store.revision)
     monkeypatch.setattr(jobs, "_firmware", lambda name, revision: firmware)
     job = jobs.submit("project", store.revision, "manufacturing")
     folder = store.job_dir("project", job["id"])
@@ -104,6 +130,9 @@ def test_submission_download_requires_current_complete_evidence(tmp_path, monkey
     metadata.write_text(json.dumps(job))
     monkeypatch.setattr(jobs, "_firmware", lambda name, revision: {"evaluation": {"fingerprint": "b" * 64}})
     assert jobs.get("project", job["id"])["gate"]["status"] == "blocked"
+    from tracecad.firmware.service import ledger_for
+
+    ledger_for(store, "project").assign(store.revision, "U1", "target", "b" * 64)
     with pytest.raises(FileNotFoundError):
         jobs.file("project", job["id"], archive.name)
     monkeypatch.setattr(jobs, "_firmware", lambda name, revision: firmware)

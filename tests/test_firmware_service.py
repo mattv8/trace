@@ -177,3 +177,49 @@ def test_read_image_verifies_hash_and_rejects_paths(tmp_path):
     (tmp_path / "images" / digest).write_bytes(b"tampered")
     with pytest.raises(ValueError):
         read_image(tmp_path, digest)
+
+
+def test_registration_requests_admission_only_for_new_image(tmp_path, monkeypatch):
+    from tracecad.identity import accounting
+
+    class Denied:
+        def admit_bytes(self, ledger, incoming):
+            raise RuntimeError("firmware storage budget reached")
+
+    @contextmanager
+    def admission(store, name, expected, capability):
+        with store.firmware_write(name, expected, capability) as design:
+            yield design, Denied()
+
+    monkeypatch.setattr(accounting, "firmware_admission", admission, raising=False)
+    store = Store(tmp_path)
+    lab = Lab(store, "hosted")
+    encoded = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with pytest.raises(RuntimeError, match="storage budget"):
+        lab.register("test", store.revision, "U1", encoded)
+
+
+def test_reclaimed_old_revision_image_can_be_registered_again(tmp_path):
+    store = Store(tmp_path)
+    lab = Lab(store, "local")
+    original_revision = store.revision
+    encoded = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    image = lab.register("test", original_revision, "U1", encoded)["image"]
+    lab.scenario("test", original_revision, "U1", {"id": "functional", "end_ns": 100})
+    run = lab.run("test", original_revision, "U1", "functional")
+    ledger = ledger_for(store, "test")
+    ledger.claim("local")
+    ledger.append(run["id"], [{"kind": "observation"}])
+    ledger.finish(run["id"], "unknown", [], "test")
+    before = ledger.get(run["id"])
+    store.revision = "b" * 32
+    assert ledger.reclaim(store.revision, 4 * 1024 * 1024) >= 4 * 1024 * 1024
+    assert ledger.get(run["id"]) == before
+    assert ledger.trace(run["id"])["events"] == [{"kind": "observation"}]
+    with pytest.raises(ValueError, match="image unavailable"):
+        read_image(ledger.root, image)
+    with pytest.raises(ValueError, match="source run configuration mismatch"):
+        lab.run("test", store.revision, "U1", "functional", "experiment", run["id"])
+    lab.register("test", store.revision, "U1", encoded)
+    lab.scenario("test", store.revision, "U1", {"id": "functional", "end_ns": 100})
+    assert lab.run("test", store.revision, "U1", "functional")["image"] == image

@@ -6,6 +6,17 @@ import pytest
 from tracecad.jobs import Jobs
 
 
+def _exit_holding_publish_lock(root, ready):
+    import fcntl
+    import os
+
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ready.set()
+        os._exit(0)
+
+
 def test_worker_records_execution_timestamps(tmp_path, monkeypatch):
     from test_jobs import Store
 
@@ -171,4 +182,746 @@ def test_admin_usage_measures_owner_storage_and_job_duration(tmp_path, account):
         response = client.get("/api/admin/usage")
         assert response.status_code == 200
         row = response.json()[0]
-        assert (row["projects"], row["jobs"], row["duration_ms"], row["total_bytes"]) == (1, 1, 123, 3)
+    assert (row["projects"], row["jobs"], row["duration_ms"], row["total_bytes"]) == (1, 1, 123, 3)
+
+
+@pytest.fixture
+def firmware_projects(tmp_path, account):
+    from contextlib import contextmanager
+
+    from tracecad.identity.db import connect, now
+    from tracecad.identity.scoped_store import ScopedStore
+
+    class RawStore:
+        root = tmp_path
+        revision = "a" * 32
+
+        def __init__(self):
+            self.design = {"name": "project", "components": [
+                {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"},
+                 "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"}, "required": ["functional"]}}
+            ]}
+
+        def _project(self, name):
+            return self.root / "projects" / name
+
+        def evidence_dir(self, name):
+            return self._project(name) / "firmware-evidence"
+
+        @contextmanager
+        def firmware_write(self, name, expected, capability):
+            assert expected == self.revision
+            yield self.design
+
+    with connect(account.db, write=True) as conn:
+        conn.execute(
+            """INSERT INTO projects (id, slug, owner_id, state, created_at, updated_at)
+               VALUES ('second-id', 'second', 'user', 'active', %s, %s)""", (now(), now()),
+        )
+        conn.execute(
+            """INSERT INTO users (id, email, email_normalized, display_name, password_hash,
+               site_role, status, created_at, updated_at)
+               VALUES ('editor', 'editor@example.test', 'editor@example.test', 'Editor', 'hash',
+                       'member', 'active', %s, %s)""", (now(), now()),
+        )
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES ('second-id', 'editor', 'editor', 'user', %s, %s)""", (now(), now()),
+        )
+    return ScopedStore(RawStore())
+
+
+def test_firmware_user_limit_reconciles_completed_runs(firmware_projects, account):
+    import base64
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        for name in ("project", "second"):
+            lab.register(name, revision, "U1", flash)
+            lab.scenario(name, revision, "U1", {"id": "functional", "end_ns": 100})
+        first = lab.run("project", revision, "U1", "functional")
+        lab.run("second", revision, "U1", "functional")
+        with pytest.raises(RuntimeError, match="too many pending firmware runs"):
+            lab.run("second", revision, "U1", "functional")
+        ledger = ledger_for(firmware_projects, "project")
+        ledger.claim("hosted")
+        ledger.finish(first["id"], "unknown", [], "test")
+        lab.run("second", revision, "U1", "functional")
+    with connect(account.db) as conn:
+        assert conn.execute("SELECT count(*) AS n FROM job_usage WHERE job_kind LIKE 'firmware:%%'").fetchone()["n"] == 3
+        assert conn.execute("SELECT count(*) AS n FROM audit_events WHERE action='firmware.run'").fetchone()["n"] == 3
+        assert conn.execute("SELECT status FROM job_usage WHERE job_id=%s", (first["id"],)).fetchone()["status"] == "ready"
+
+
+def test_firmware_owner_budget_and_existing_image(firmware_projects, account, monkeypatch):
+    import base64
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.context import Principal, bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    other = base64.b64encode(b"y" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        lab.register("project", revision, "U1", flash)
+        ledger = ledger_for(firmware_projects, "project")
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", ledger.retained_bytes())
+        lab.register("project", revision, "U1", flash)
+    editor = Principal(db=account.db, user_id="editor", site_role="member", source="web")
+    with bind(editor), pytest.raises(RuntimeError, match="firmware storage budget reached"):
+        lab.register("second", revision, "U1", other)
+
+
+def test_firmware_budget_reserves_unmetered_pending_run(firmware_projects, account, monkeypatch):
+    import base64
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.accounting import RUN_RESERVE_BYTES
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        lab.register("project", revision, "U1", flash)
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+        first = ledger_for(firmware_projects, "project")
+        second = ledger_for(firmware_projects, "second")
+        first.enqueue(revision, "c" * 64, "U1", "functional", "qualification", "local")
+        budget = first.retained_bytes() + second.retained_bytes() + RUN_RESERVE_BYTES // 2
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", budget)
+        with pytest.raises(RuntimeError, match="firmware storage budget reached"):
+            lab.scenario("second", revision, "U1", {"id": "functional", "end_ns": 100})
+
+
+def test_firmware_pending_limit_is_atomic_and_per_user(firmware_projects, account):
+    import base64
+
+    from tracecad.firmware.service import Lab
+    from tracecad.identity.context import Principal, bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        for name in ("project", "second"):
+            lab.register(name, revision, "U1", flash)
+            lab.scenario(name, revision, "U1", {"id": "functional", "end_ns": 100})
+        lab.run("project", revision, "U1", "functional")
+    barrier = threading.Barrier(2)
+    outcomes = []
+
+    def run(name):
+        with bind(account):
+            barrier.wait()
+            try:
+                lab.run(name, revision, "U1", "functional")
+                outcomes.append("admitted")
+            except RuntimeError as error:
+                outcomes.append(str(error))
+
+    threads = [threading.Thread(target=run, args=(name,)) for name in ("project", "second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+        assert not thread.is_alive()
+    assert sorted(outcomes) == ["admitted", "too many pending firmware runs"]
+    editor = Principal(db=account.db, user_id="editor", site_role="member", source="web")
+    with bind(editor):
+        assert lab.run("second", revision, "U1", "functional")["status"] == "queued"
+
+
+def test_firmware_record_failure_creates_no_run(firmware_projects, account, monkeypatch):
+    import base64
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        lab.register("project", revision, "U1", flash)
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+        def fail(*args, **kwargs):
+            raise RuntimeError("audit unavailable")
+        monkeypatch.setattr("tracecad.identity.accounting.audit", fail)
+        with pytest.raises(RuntimeError, match="audit unavailable"):
+            lab.run("project", revision, "U1", "functional")
+        assert not ledger_for(firmware_projects, "project").recent(revision)
+
+
+def test_firmware_exception_ignores_exhausted_budget(firmware_projects, account, monkeypatch):
+    import base64
+    from dataclasses import replace
+
+    from tracecad.firmware.service import Lab
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(replace(account, session_id="interactive")):
+        lab.register("project", revision, "U1", flash)
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+        # Qualification reads the design through inspect.
+        monkeypatch.setattr(firmware_projects, "inspect", lambda name, revision=None: {
+            "design": firmware_projects._store.design, "revision": revision or "a" * 32,
+        })
+        fingerprint = lab.qualification("project")["fingerprint"]
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", 0)
+        assert lab.exception("project", revision, "U1", "functional", "risk",
+                             "accepted", fingerprint, "owner")["status"] == "exception"
+
+
+def test_firmware_save_and_job_lock_order(tmp_path, account):
+    from dataclasses import replace
+
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from tracecad.cli import example
+    from tracecad.identity.accounting import firmware_admission, submit_job
+    from tracecad.identity.context import bind
+    from tracecad.identity.scoped_store import ScopedStore
+    from tracecad.store import Store
+
+    options = conninfo_to_dict(account.db).get("options", "")
+    account = replace(account, db=make_conninfo(account.db, options=f"{options} -cstatement_timeout=3000"))
+    raw = Store(tmp_path)
+    design = example("garage-controller")
+    design["name"] = "project"
+    revision = raw.save(design, None)["revision"]
+    store = ScopedStore(raw)
+    barrier = threading.Barrier(3)
+    errors = []
+
+    def run(operation):
+        with bind(account):
+            barrier.wait()
+            try:
+                operation()
+            except RuntimeError as error:
+                if "revision conflict" not in str(error):
+                    errors.append(str(error))
+            except Exception as error:  # noqa: BLE001 - report errors from worker threads
+                errors.append(str(error))
+
+    def firmware():
+        with firmware_admission(store, "project", revision, "run") as (_, admission):
+            admission.prepare_run("qualification")
+
+    def job():
+        with submit_job(store, "project", {"id": "job-test", "kind": "checks"}):
+            pass
+
+    threads = [threading.Thread(target=run, args=(operation,)) for operation in
+               (firmware, job, lambda: store.save(design, revision))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(8)
+        assert not thread.is_alive()
+    assert not errors
+
+
+def test_firmware_admin_reconciles_other_ledgers_when_one_is_corrupt(firmware_projects, account):
+    import base64
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.accounting import install
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        for name in ("project", "second"):
+            lab.register(name, revision, "U1", flash)
+            lab.scenario(name, revision, "U1", {"id": "functional", "end_ns": 100})
+        first = lab.run("project", revision, "U1", "functional")
+        second = lab.run("second", revision, "U1", "functional")
+        ledger = ledger_for(firmware_projects, "project")
+        ledger.claim("hosted")
+        ledger.finish(first["id"], "unknown", [], "test")
+        ledger_for(firmware_projects, "second").path.write_bytes(b"not a database")
+        app = FastAPI()
+        install(app, firmware_projects._store)
+        with TestClient(app) as client:
+            assert client.get("/api/admin/usage").status_code == 200
+    with connect(account.db) as conn:
+        statuses = {row["job_id"]: row["status"] for row in conn.execute(
+            "SELECT job_id, status FROM job_usage"
+        ).fetchall()}
+    assert statuses[first["id"]] == "ready"
+    assert statuses[second["id"]] == "queued"
+
+
+def test_firmware_admission_fails_closed_for_unreadable_owner_ledger(firmware_projects, account):
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    with bind(account):
+        ledger_for(firmware_projects, "second").path.write_bytes(b"not a database")
+        with pytest.raises(RuntimeError, match="firmware storage"):
+            lab.scenario("project", "a" * 32, "U1", {"id": "functional", "end_ns": 100})
+
+
+def test_firmware_admission_fails_closed_for_unreadable_current_ledger(firmware_projects, account):
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    with bind(account):
+        ledger_for(firmware_projects, "project").path.write_bytes(b"not a database")
+        with pytest.raises(RuntimeError, match="firmware storage"):
+            lab.scenario("project", "a" * 32, "U1", {"id": "functional", "end_ns": 100})
+
+
+def test_firmware_experiment_refusal_preserves_source_and_image(firmware_projects, account, monkeypatch):
+    import base64
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+
+    def encode(value):
+        return base64.b64encode(value * (4 * 1024 * 1024)).decode()
+
+    with bind(account):
+        original = lab.register("project", revision, "U1", encode(b"a"))
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+        first = lab.run("project", revision, "U1", "functional")
+        ledger = ledger_for(firmware_projects, "project")
+        ledger.claim("hosted")
+        ledger.finish(first["id"], "unknown", [], "test")
+        source = lab.run("project", revision, "U1", "functional", "experiment", first["id"])
+        ledger.claim("hosted")
+        ledger.finish(source["id"], "unknown", [], "test")
+        lab.register("project", revision, "U1", encode(b"b"))
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", 0)
+        with pytest.raises(RuntimeError, match="firmware storage budget"):
+            lab.run("project", revision, "U1", "functional", "experiment", source["id"])
+        assert ledger.get(source["id"])["id"] == source["id"]
+        assert (ledger.root / "images" / original["image"]).is_file()
+
+
+def prepare_firmware(lab, account):
+    import base64
+
+    from tracecad.identity.context import bind
+
+    revision = "a" * 32
+    with bind(account):
+        lab.register("project", revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+    return revision
+
+
+def test_firmware_commit_failure_creates_no_run(firmware_projects, account, monkeypatch):
+    from contextlib import contextmanager
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity import accounting
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = prepare_firmware(lab, account)
+    original = accounting.connect
+
+    class BrokenCommit:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, *args, **kwargs):
+            return self.conn.execute(*args, **kwargs)
+
+        def commit(self):
+            raise RuntimeError("commit unavailable")
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        with original(*args, **kwargs) as conn:
+            yield BrokenCommit(conn)
+
+    monkeypatch.setattr(accounting, "connect", connect)
+    with bind(account), pytest.raises(RuntimeError, match="commit unavailable"):
+        lab.run("project", revision, "U1", "functional")
+    with bind(account):
+        assert not ledger_for(firmware_projects, "project").recent(revision)
+
+
+def test_firmware_enqueue_failure_marks_usage_failed(firmware_projects, account, monkeypatch):
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.service import Lab
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = prepare_firmware(lab, account)
+
+    def fail(*args, **kwargs):
+        raise ValueError("enqueue failed")
+
+    monkeypatch.setattr(Ledger, "enqueue", fail)
+    with bind(account), pytest.raises(ValueError, match="enqueue failed"):
+        lab.run("project", revision, "U1", "functional")
+    with connect(account.db) as conn:
+        row = conn.execute("SELECT status FROM job_usage WHERE job_kind='firmware:qualification'").fetchone()
+    assert row is not None and row["status"] == "failed"
+
+
+def test_firmware_usage_exists_before_worker_can_claim(firmware_projects, account, monkeypatch):
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.service import Lab
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = prepare_firmware(lab, account)
+    original = Ledger.enqueue
+
+    def enqueue(ledger, *args, **kwargs):
+        run = original(ledger, *args, **kwargs)
+        with connect(account.db) as conn:
+            row = conn.execute("SELECT status FROM job_usage WHERE job_id=%s", (run["id"],)).fetchone()
+        assert row is not None and row["status"] == "queued"
+        assert ledger.claim("hosted")["id"] == run["id"]
+        return run
+
+    monkeypatch.setattr(Ledger, "enqueue", enqueue)
+    with bind(account):
+        lab.run("project", revision, "U1", "functional")
+
+
+def test_firmware_reconcile_fails_missing_runs_regardless_of_age(firmware_projects, account):
+    from tracecad.identity.accounting import _reconcile_firmware
+    from tracecad.identity.db import connect, now
+
+    with connect(account.db, write=True) as conn:
+        for name, submitted in (("fresh", now()), ("old", now() - 61)):
+            conn.execute(
+                """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+                   VALUES (%s, 'firmware:qualification', %s, 'project-id', 'user', %s, 'queued')""",
+                (name, name, submitted),
+            )
+        _reconcile_firmware(conn, firmware_projects._store)
+        rows = conn.execute("SELECT id,status FROM job_usage ORDER BY id").fetchall()
+    assert {row["id"]: row["status"] for row in rows} == {"fresh": "failed", "old": "failed"}
+
+
+def test_committed_unpublished_firmware_run_reserves_owner_bytes(firmware_projects, account, monkeypatch):
+    import fcntl
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.accounting import RUN_RESERVE_BYTES
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect, now
+
+    lab = Lab(firmware_projects, "hosted")
+    with bind(account):
+        first = ledger_for(firmware_projects, "project")
+        second = ledger_for(firmware_projects, "second")
+        budget = first.retained_bytes() + second.retained_bytes() + RUN_RESERVE_BYTES // 2
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", budget)
+        with connect(account.db, write=True) as conn:
+            conn.execute(
+                """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+                   VALUES ('fresh', 'firmware:qualification', 'fresh', 'project-id', 'user', %s, 'queued')""",
+                (now(),),
+            )
+        with (first.root / ".publish.lock").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with pytest.raises(RuntimeError, match="firmware storage budget"):
+                lab.scenario("second", "a" * 32, "U1", {"id": "functional", "end_ns": 100})
+
+
+def test_admin_releases_usage_rows_before_measuring_storage(firmware_projects, account, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from tracecad.identity import accounting
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect, now
+
+    with connect(account.db, write=True) as conn:
+        conn.execute(
+            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+               VALUES ('old', 'firmware:qualification', 'old', 'project-id', 'user', %s, 'queued')""",
+            (now() - 61,),
+        )
+    measuring, proceed = threading.Event(), threading.Event()
+    original = accounting._files_size
+
+    def measure(path):
+        measuring.set()
+        assert proceed.wait(5)
+        return original(path)
+
+    monkeypatch.setattr(accounting, "_files_size", measure)
+    app = FastAPI()
+    accounting.install(app, firmware_projects._store)
+    errors = []
+
+    def request():
+        try:
+            with bind(account), TestClient(app) as client:
+                assert client.get("/api/admin/usage").status_code == 200
+        except Exception as error:  # noqa: BLE001 - report errors from the worker
+            errors.append(error)
+
+    with connect(account.db, write=True) as conn:
+        conn.execute("SELECT id FROM projects WHERE id='project-id' FOR UPDATE")
+        thread = threading.Thread(target=request)
+        thread.start()
+        try:
+            assert measuring.wait(5)
+            conn.execute("SELECT id FROM job_usage WHERE id='old' FOR UPDATE NOWAIT")
+        finally:
+            proceed.set()
+    thread.join(5)
+    assert not thread.is_alive()
+    assert not errors
+
+
+def test_simulation_finish_locks_project_before_usage(account, monkeypatch):
+    from contextlib import contextmanager
+
+    from tracecad.identity import accounting
+    from tracecad.identity.context import bind
+
+    original = accounting.connect
+
+    class TrackedConnection:
+        def __init__(self, conn):
+            self.conn = conn
+            self.project_locked = False
+
+        def execute(self, query, *args, **kwargs):
+            if "FROM projects" in query and "FOR UPDATE" in query:
+                self.project_locked = True
+            if "WHERE job_kind = %s AND job_id = %s" in query:
+                assert self.project_locked, "usage update occurred before project lock"
+            return self.conn.execute(query, *args, **kwargs)
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        with original(*args, **kwargs) as conn:
+            yield TrackedConnection(conn)
+
+    monkeypatch.setattr(accounting, "connect", connect)
+    with bind(account), accounting.simulation("project", "test"):
+        pass
+
+
+def test_paused_publisher_keeps_old_missing_usage_queued(firmware_projects, account, monkeypatch):
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.service import Lab
+    from tracecad.identity.accounting import _reconcile_firmware
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect, now
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = prepare_firmware(lab, account)
+    entered, resume = threading.Event(), threading.Event()
+    original = Ledger.enqueue
+    errors = []
+
+    def paused(ledger, *args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return original(ledger, *args, **kwargs)
+
+    def publish():
+        try:
+            with bind(account):
+                lab.run("project", revision, "U1", "functional")
+        except Exception as error:  # noqa: BLE001 - report worker failure
+            errors.append(error)
+
+    monkeypatch.setattr(Ledger, "enqueue", paused)
+    thread = threading.Thread(target=publish)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        with connect(account.db, write=True) as conn:
+            conn.execute("UPDATE job_usage SET submitted_at=%s WHERE job_kind LIKE 'firmware:%%'", (now() - 1000,))
+            _reconcile_firmware(conn, firmware_projects._store)
+            assert conn.execute("SELECT status FROM job_usage").fetchone()["status"] == "queued"
+    finally:
+        resume.set()
+        thread.join(5)
+    assert not thread.is_alive()
+    assert not errors
+
+
+def test_reconcile_fails_fresh_missing_run_when_publish_lock_is_free(firmware_projects, account):
+    from tracecad.identity.accounting import _reconcile_firmware
+    from tracecad.identity.db import connect, now
+
+    with connect(account.db, write=True) as conn:
+        conn.execute(
+            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+               VALUES ('fresh', 'firmware:qualification', 'fresh', 'project-id', 'user', %s, 'queued')""", (now(),),
+        )
+        _reconcile_firmware(conn, firmware_projects._store)
+        assert conn.execute("SELECT status FROM job_usage").fetchone()["status"] == "failed"
+    assert not (firmware_projects._store._project("project") / "firmware-lab" / "ledger.sqlite3").exists()
+
+
+def test_reconcile_fails_missing_run_after_publisher_dies(firmware_projects, account):
+    import multiprocessing
+
+    from tracecad.identity.accounting import _reconcile_firmware
+    from tracecad.identity.db import connect, now
+
+    ready = multiprocessing.Event()
+    root = firmware_projects._store._project("project") / "firmware-lab"
+    process = multiprocessing.Process(target=_exit_holding_publish_lock, args=(root, ready))
+    process.start()
+    try:
+        assert ready.wait(5)
+        process.join(5)
+        assert process.exitcode == 0
+        with connect(account.db, write=True) as conn:
+            conn.execute(
+                """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+                   VALUES ('dead', 'firmware:qualification', 'dead', 'project-id', 'user', %s, 'queued')""", (now(),),
+            )
+            _reconcile_firmware(conn, firmware_projects._store)
+            assert conn.execute("SELECT status FROM job_usage").fetchone()["status"] == "failed"
+    finally:
+        if process.is_alive():
+            process.terminate()
+        process.join(5)
+
+
+def test_reconcile_checks_ledger_again_under_publish_lock(firmware_projects, account, monkeypatch):
+    from tracecad.firmware.ledger import Ledger
+    from tracecad.firmware.service import ledger_for
+    from tracecad.identity.accounting import _reconcile_firmware
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect, now
+
+    with bind(account):
+        ledger = ledger_for(firmware_projects, "project")
+        ledger.assign("a" * 32, "U1", "esp32-mini-1-n4", "b" * 64)
+        ledger.save_scenario("a" * 32, "U1", {"id": "functional"})
+        run = ledger.enqueue("a" * 32, "c" * 64, "U1", "functional", "qualification", "hosted")
+        ledger.claim("hosted")
+        ledger.finish(run["id"], "unknown", [], "test")
+    original = Ledger.usage
+    calls = []
+
+    def usage(instance, run_id):
+        calls.append(run_id)
+        if len(calls) == 1:
+            raise KeyError("run not found")
+        return original(instance, run_id)
+
+    monkeypatch.setattr(Ledger, "usage", usage)
+    with connect(account.db, write=True) as conn:
+        conn.execute(
+            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+               VALUES ('old', 'firmware:qualification', %s, 'project-id', 'user', %s, 'queued')""",
+            (run["id"], now() - 1000),
+        )
+        _reconcile_firmware(conn, firmware_projects._store)
+        assert conn.execute("SELECT status FROM job_usage").fetchone()["status"] == "ready"
+    assert len(calls) == 2
+
+
+def test_reconcile_marks_missing_usage_while_publish_lock_is_held(firmware_projects, account):
+    import fcntl
+
+    from tracecad.identity.accounting import _reconcile_firmware
+    from tracecad.identity.db import connect, now
+
+    class CheckedConnection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, query, *args, **kwargs):
+            if "UPDATE job_usage SET status" in query:
+                root = firmware_projects._store._project("project") / "firmware-lab"
+                with (root / ".publish.lock").open("a+b") as lock, pytest.raises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return self.conn.execute(query, *args, **kwargs)
+
+    with connect(account.db, write=True) as conn:
+        conn.execute(
+            """INSERT INTO job_usage (id, job_kind, job_id, project_id, user_id, submitted_at, status)
+               VALUES ('fresh', 'firmware:qualification', 'fresh', 'project-id', 'user', %s, 'queued')""", (now(),),
+        )
+        _reconcile_firmware(CheckedConnection(conn), firmware_projects._store)
+
+
+@pytest.mark.parametrize("problem", ["invalid scenario", "missing image"])
+def test_invalid_run_does_not_reclaim_data(firmware_projects, account, monkeypatch, problem):
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.accounting import RUN_RESERVE_BYTES
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = prepare_firmware(lab, account)
+    with bind(account):
+        ledger = ledger_for(firmware_projects, "project")
+        if problem == "invalid scenario":
+            ledger.save_scenario(revision, "U1", {"id": "functional", "end_ns": 0})
+        else:
+            image = ledger.snapshot(revision)["assignments"]["U1"]["image"]
+            (ledger.root / "images" / image).unlink()
+        orphan = ledger.root / "images" / ("e" * 64)
+        orphan.write_bytes(b"orphan")
+        budget = ledger.retained_bytes() + RUN_RESERVE_BYTES - 1
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", budget)
+        with pytest.raises(ValueError):
+            lab.run("project", revision, "U1", "functional")
+        assert orphan.read_bytes() == b"orphan"
+
+
+def test_partial_reclaim_refuses_admission(firmware_projects, account, monkeypatch):
+    from pathlib import Path
+
+    from tracecad.firmware.models import Scenario
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.context import bind
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = prepare_firmware(lab, account)
+    scenario = {"id": "new", "end_ns": 100}
+    data = Scenario.model_validate(scenario).model_dump(mode="json", exclude_none=True)
+    incoming = len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024
+    with bind(account):
+        ledger = ledger_for(firmware_projects, "project")
+        for name in ("d" * 64, "e" * 64):
+            (ledger.root / "images" / name).write_bytes(b"x" * 50000)
+        budget = ledger.retained_bytes() + incoming - 90000
+        monkeypatch.setattr("tracecad.identity.accounting.FIRMWARE_BUDGET_BYTES", budget)
+        original = Path.unlink
+        calls = []
+
+        def unlink(path, *args, **kwargs):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("disk error")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with pytest.raises(RuntimeError, match="firmware storage budget reached"):
+            lab.scenario("project", revision, "U1", scenario)
+        assert len(calls) == 2

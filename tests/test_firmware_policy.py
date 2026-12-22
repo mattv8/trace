@@ -270,3 +270,72 @@ def test_passing_row_includes_exact_run_provenance(ledger):
     row = result(ledger)["rows"][0]
     assert (row["run_id"], row["engine"], row["origin"], row["scenario_digest"]) == (
         item["id"], "engine-tag", "hosted", item["digest"])
+
+
+@pytest.mark.parametrize("large", [False, True])
+def test_trace_reserve_covers_event_storage(ledger, large):
+    import json
+
+    from tracecad.firmware.ledger import MAX_TRACE_BYTES
+    from tracecad.identity.accounting import RUN_RESERVE_BYTES
+
+    setup(ledger)
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    if large:
+        events = [{"data": "x" * (MAX_TRACE_BYTES // 9 - 11)} for _ in range(9)]
+    else:
+        events = [{"data": "x" * (MAX_TRACE_BYTES // 10000 - 11)} for _ in range(10000)]
+    encoded = sum(len(json.dumps(event, separators=(",", ":")).encode()) for event in events)
+    events[-1]["data"] += "x" * (MAX_TRACE_BYTES - encoded)
+    assert sum(len(json.dumps(event, separators=(",", ":")).encode()) for event in events) == MAX_TRACE_BYTES
+    before = ledger.retained_bytes()
+    ledger.append(item["id"], events)
+    assert ledger.retained_bytes() - before <= RUN_RESERVE_BYTES
+
+
+def test_trace_reserve_covers_mixed_event_sizes(ledger):
+    from tracecad.firmware.ledger import MAX_TRACE_BYTES
+    from tracecad.identity.accounting import RUN_RESERVE_BYTES
+
+    setup(ledger)
+    item = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    events = [{"data": ""} for _ in range(10000)]
+    remaining = MAX_TRACE_BYTES - 11 * len(events)
+    for event in events:
+        size = min(1991, remaining)
+        event["data"] = "x" * size
+        remaining -= size
+        if not remaining:
+            break
+    assert remaining == 0
+    before = ledger.retained_bytes()
+    ledger.append(item["id"], events)
+    assert ledger.retained_bytes() - before <= RUN_RESERVE_BYTES
+
+
+def test_reclaim_keeps_qualification_and_current_image(ledger):
+    setup(ledger)
+    images = ledger.root / "images"
+    images.mkdir()
+    (images / IMAGE).write_bytes(b"assigned")
+    unused = images / ("c" * 64)
+    unused.write_bytes(b"unused")
+    qualified = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "qualification", "local")
+    ledger.claim("local")
+    ledger.append(qualified["id"], [{"kind": "observation"}])
+    ledger.finish(qualified["id"], "pass", [{"status": "pass"}], "engine")
+    experiment = ledger.enqueue(REV, digest(DESIGN), "U1", "functional", "experiment", "local")
+    ledger.claim("local")
+    ledger.finish(experiment["id"], "unknown", [], "engine")
+    before = result(ledger)
+    ledger.reclaim(REV, len(b"unused"))
+    if unused.exists():
+        ledger.reclaim(REV, len(b"unused"))
+    assert result(ledger) == before
+    assert (images / IMAGE).exists()
+    assert not unused.exists()
+    assert ledger.trace(qualified["id"])["events"] == [{"kind": "observation"}]
+    with pytest.raises(KeyError):
+        ledger.get(experiment["id"])

@@ -8,6 +8,19 @@ from tracecad.firmware import execution
 IMAGE_ID = "sha256:" + "a" * 64
 
 
+def test_command_has_run_identity_labels_and_inner_timeout(tmp_path):
+    run_id, store = "a" * 32, "b" * 64
+    command = execution._command(tmp_path, IMAGE_ID, 100, run_id, store)
+    assert command[command.index("--name") + 1] == "trace-firmware-" + run_id
+    assert "trace.firmware.run=" + run_id in command
+    assert "trace.firmware.store=" + store in command
+    assert command[command.index("--entrypoint") + 1] == "timeout"
+    timeout = command[command.index(IMAGE_ID) + 1:]
+    assert timeout[:3] == ["--foreground", "-k", "5"]
+    assert int(timeout[3]) > execution._WALL_SECONDS
+    assert timeout[4] == "qemu-system-xtensa"
+
+
 def workdir(tmp_path):
     for name in ("flash.bin", "efuse.bin", "lab.script"):
         (tmp_path / name).write_bytes(b"data")
@@ -43,7 +56,7 @@ def test_launch_uses_immutable_image_and_sandbox(tmp_path, monkeypatch):
 
     monkeypatch.setattr(execution.subprocess, "run", run)
     monkeypatch.setattr(execution.subprocess, "Popen", launch)
-    assert execution.execute(workdir(tmp_path), "trusted:qemu", 100, list) == IMAGE_ID
+    assert execution.execute(workdir(tmp_path), "trusted:qemu", 100, list, "a" * 32, "b" * 64) == IMAGE_ID
     command = commands[1]
     assert command[command.index("--network") + 1] == "none"
     assert command[command.index("--cap-drop") + 1] == "ALL"
@@ -63,14 +76,14 @@ def test_missing_end_marker_is_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(execution.subprocess, "Popen", NoMarker)
     with pytest.raises(ValueError, match="marker"):
-        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list)
+        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list, "a" * 32, "b" * 64)
 
 
 def test_rejects_untrusted_image_id_response(tmp_path, monkeypatch):
     monkeypatch.setattr(execution.subprocess, "run", lambda *a, **kw:
                         subprocess.CompletedProcess(a[0], 0, stdout="not-an-id\n"))
     with pytest.raises(ValueError, match="image"):
-        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list)
+        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list, "a" * 32, "b" * 64)
 
 
 @pytest.mark.parametrize("failure", ["exit", "cleanup", "unterminated"])
@@ -93,7 +106,7 @@ def test_execution_failures_are_not_success(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(execution.subprocess, "run", run)
     monkeypatch.setattr(execution.subprocess, "Popen", FailedProcess)
     with pytest.raises(ValueError):
-        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list)
+        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list, "a" * 32, "b" * 64)
 
 
 def test_short_control_writes_are_retried(tmp_path, monkeypatch):
@@ -109,7 +122,8 @@ def test_short_control_writes_are_retried(tmp_path, monkeypatch):
     monkeypatch.setattr(execution, "_WALL_SECONDS", 2)
     monkeypatch.setattr(execution.os, "write", lambda fd, data: writes.append(bytes(data)) or min(3, len(data)))
     commands = iter([[b"I 4 1\n"]])
-    assert execution.execute(workdir(tmp_path), "trusted:qemu", 100, lambda: next(commands, [])) == IMAGE_ID
+    assert execution.execute(workdir(tmp_path), "trusted:qemu", 100, lambda: next(commands, []),
+                             "a" * 32, "b" * 64) == IMAGE_ID
     assert writes == [b"I 4 1\n", b" 1\n"]
 
 
@@ -124,11 +138,11 @@ def test_timeout_still_removes_container(tmp_path, monkeypatch):
     monkeypatch.setattr(execution.subprocess, "Popen", Process)
     monkeypatch.setattr(execution, "_WALL_SECONDS", 0)
     with pytest.raises(ValueError, match="timeout"):
-        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list)
+        execution.execute(workdir(tmp_path), "trusted:qemu", 100, list, "a" * 32, "b" * 64)
     assert commands[-1][:3] == ["docker", "rm", "-f"]
 
 
 def test_workdir_must_be_private(tmp_path):
     workdir(tmp_path).chmod(0o755)
     with pytest.raises(ValueError, match="directory"):
-        execution.execute(tmp_path, "trusted:qemu", 100, list)
+        execution.execute(tmp_path, "trusted:qemu", 100, list, "a" * 32, "b" * 64)
