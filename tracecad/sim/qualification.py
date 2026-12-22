@@ -30,7 +30,7 @@ MAX_RUNS = 32
 NOMINAL = "nominal"
 SOLVER_ENGINE = "ngspice"
 ANALOG_ANALYSES = frozenset({"op", "dc", "tran", "ac"})
-UNSUPPORTED_KINDS = frozenset({"digital", "mixed", "firmware"})
+UNSUPPORTED_KINDS = frozenset({"digital", "mixed", "firmware", *models.DEVICES})
 PASSIVE_MODELS = frozenset({"resistor", "capacitor", "inductor"})
 PORT_MODEL = "port"
 APPROVAL_KEYS = frozenset({
@@ -193,6 +193,8 @@ def _override_reasons(spec: SimulationSpec) -> list[str]:
                if "value" in (spec.bindings[ref].parameters or {})]
     for bench in spec.testbenches:
         for corner in bench.corners:
+            if corner.variations or corner.source_resistance_ohm:
+                reasons.append(f"corner {corner.id} uses exploratory physical variations")
             reasons.extend(f"corner {corner.id} overrides the BOM passive value of {ref}"
                            for ref, values in sorted(corner.parameters.items())
                            if ref in passive and "value" in values)

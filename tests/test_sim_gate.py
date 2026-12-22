@@ -126,6 +126,27 @@ def assert_blocked(design, *, revision=REVISION):
     return report
 
 
+def test_operator_digest_cannot_qualify_exploratory_device(policy, service):
+    design = base_design()
+    design["components"][0]["mpn"] = "0466.750NR"
+    design["components"][0]["footprint"] = "Fuse:Fuse_1206_3216Metric"
+    design["simulation_spec"]["bindings"]["R1"] = {"model": "fuse0466", "pin_map": {"p": "1", "n": "2"}}
+    lock_bindings(design)
+    policy([approval(design)])
+    assert_blocked(design)
+
+
+@pytest.mark.parametrize("variation", [
+    {"variations": {"R1": {"tolerance_pct": 1}}},
+    {"source_resistance_ohm": {"VS": 1}},
+])
+def test_exploratory_variations_block_even_with_matching_digest(policy, service, variation):
+    design = base_design()
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": "corner", **variation}]
+    policy([approval(design)])
+    assert_blocked(design)
+
+
 def test_approved_general_design_qualifies(policy, service):
     design = base_design()
     policy([approval(design)])

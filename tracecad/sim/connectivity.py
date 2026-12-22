@@ -42,12 +42,26 @@ def resolve_elements(design: dict, corner: dict) -> list[Element]:
     unknown = sorted(overrides.keys() - components.keys())
     if unknown:
         raise ValueError(f"UNKNOWN_OVERRIDE: {unknown[0]}: no matching component")
+    variations = corner.get("variations", {})
+    unknown_variations = sorted(variations.keys() - components.keys())
+    if unknown_variations:
+        raise ValueError(f"UNKNOWN_VARIATION: {unknown_variations[0]}: no matching component")
+    conflicts = sorted(ref for ref in variations if "value" in overrides.get(ref, {})
+                       or "value" in bindings[ref].get("parameters", {}))
+    if conflicts:
+        raise ValueError(f"VARIATION_CONFLICT: {conflicts[0]}: value override and variation")
     elements = []
     for ref in sorted(components):
         binding = dict(bindings[ref])
         binding["parameters"] = {**binding.get("parameters", {}), **overrides.get(ref, {})}
         try:
             manifest = resolve(components[ref], binding)
+            if ref in variations:
+                from .variations import apply_variations
+
+                if manifest["kind"] not in {"resistor", "capacitor", "inductor"}:
+                    raise ValueError("physical variations require a passive model")
+                manifest = apply_variations(ref, manifest, corner)
             if manifest["kind"] in {"port", "digital"}:
                 nodes = ()
             else:

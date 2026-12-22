@@ -83,10 +83,12 @@ class Load(Contract):
 
 class Probe(Contract):
     id: Identifier
-    kind: Literal["voltage", "current", "phase", "power", "logic"]
+    kind: Literal["voltage", "current", "phase", "power", "logic", "device_current"]
     net: Name | None = None
     source: Identifier | None = None
     return_net: Name | None = None
+    ref: Name | None = None
+    observable: Identifier | None = None
 
     @model_validator(mode="after")
     def has_target(self):
@@ -94,6 +96,8 @@ class Probe(Contract):
             raise ValueError("probe requires net")
         if self.kind in ("current", "power") and not self.source:
             raise ValueError("probe requires source")
+        if self.kind == "device_current" and (not self.ref or not self.observable):
+            raise ValueError("device current probe requires ref and observable")
         return self
 
 
@@ -110,12 +114,22 @@ class Sweep(Contract):
         return self
 
 
+class Variation(Contract):
+    tolerance_pct: Annotated[FiniteFloat, Field(gt=-100)] | None = None
+    derating: Annotated[FiniteFloat, Field(gt=0, le=1)] | None = None
+    tempco_ppm: Nonnegative | None = None
+    esr_ohm: Positive | None = None
+    saturation_a: Positive | None = None
+
+
 class Corner(Contract):
     id: Identifier
     temperature_c: Annotated[FiniteFloat, Field(gt=-273.15, le=1000)] | None = None
     sources: dict[Identifier, Number] = Field(default_factory=dict, max_length=128)
+    source_resistance_ohm: dict[Identifier, Positive] = Field(default_factory=dict, max_length=128)
     parameters: dict[Name, dict[Identifier, Number]] = Field(default_factory=dict, max_length=128)
-    faults: dict[Name, Literal["open", "short"]] = Field(default_factory=dict, max_length=128)
+    variations: dict[Name, Variation] = Field(default_factory=dict, max_length=128)
+    faults: dict[Name, Literal["open", "short", "led_open", "contact_short", "contact_open"]] = Field(default_factory=dict, max_length=128)
 
 
 class Assertion(Contract):
@@ -181,7 +195,7 @@ class Bench(Contract):
             raise ValueError("unknown probe source")
         if any(a.probe not in probes or (a.reference and a.reference not in probes) for a in self.assertions):
             raise ValueError("unknown assertion probe")
-        if any(not set(c.sources) <= sources for c in self.corners):
+        if any(not (set(c.sources) | set(c.source_resistance_ohm)) <= sources for c in self.corners):
             raise ValueError("unknown corner source")
         if self.analysis == "tran":
             if self.duration_s is None or self.step_s is None or self.step_s > self.duration_s:
@@ -228,6 +242,8 @@ class SimulationSpec(Contract):
             if any(a.requirement not in self.requirements for a in bench.assertions):
                 raise ValueError("unknown requirement")
             for corner in bench.corners:
-                if not (set(corner.parameters) | set(corner.faults)) <= set(self.bindings):
+                if not (set(corner.parameters) | set(corner.faults) | set(corner.variations)) <= set(self.bindings):
                     raise ValueError("unknown corner binding")
+            if any(probe.ref not in self.bindings for probe in bench.probes if probe.kind == "device_current"):
+                raise ValueError("unknown probe binding")
         return self
