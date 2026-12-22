@@ -1,4 +1,6 @@
+import base64
 import json
+from contextlib import contextmanager
 
 import anyio
 import httpx
@@ -60,6 +62,65 @@ def test_real_hosted_mcp(tmp_path, monkeypatch):
                 assert not (await client.call_tool("project_list", {})).isError
                 preview = await client.call_tool("preview_open", {"name": "led-circuit"})
                 assert preview.content[0].text == "https://trace.example/#/projects/led-circuit"
+
+    anyio.run(run)
+
+
+def test_hosted_firmware_upload_limits(tmp_path):
+    class FirmwareStore:
+        def inspect(self, name, revision=None):
+            return {"revision": "a" * 32, "design": {"name": name, "components": [
+                {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "signal"}}
+            ]}}
+
+        def evidence_dir(self, name):
+            return tmp_path / "firmware-evidence"
+
+        @contextmanager
+        def firmware_write(self, name, expected, capability):
+            yield self.inspect(name)["design"]
+
+    app = create_app(FirmwareStore(), "secret")
+    headers = {"Accept": "application/json, text/event-stream", "Authorization": "Bearer secret"}
+    image = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "firmware_register", "arguments": {
+                   "name": "demo", "expected": "a" * 32, "ref": "U1", "flash_b64": image}}}
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post("/mcp", json=request, headers=headers)
+        assert response.status_code == 200
+        assert not response.json()["result"].get("isError", False)
+        request["params"]["name"] = "project_inspect"
+        assert client.post("/mcp", json=request, headers=headers).status_code == 413
+        request["params"]["name"] = "firmware_build"
+        assert client.post("/mcp", json=request, headers=headers).status_code == 200
+        duplicate = json.dumps(request).replace(
+            '"name": "firmware_build"', '"name": "firmware_build", "name": "project_inspect"', 1
+        )
+        assert client.post("/mcp", content=duplicate, headers=headers).status_code == 413
+        assert client.post("/mcp", json=[request], headers=headers).status_code == 413
+        request["params"]["arguments"]["flash_b64"] = "x" * (8 * 1024 * 1024)
+        assert client.post("/mcp", json=request, headers=headers).status_code == 413
+
+
+def test_hosted_limits_chunked_requests_without_content_length(tmp_path):
+    app = create_app(Store(tmp_path), "secret")
+
+    async def run():
+        async def chunks():
+            yield b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_inspect","arguments":{"x":"'
+            yield b"x" * (4 * 1024 * 1024)
+            yield b'"}}}'
+
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client,
+        ):
+            response = await client.post("/mcp", content=chunks(), headers={
+                "Authorization": "Bearer secret", "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+            })
+            assert response.status_code == 413
 
     anyio.run(run)
 
