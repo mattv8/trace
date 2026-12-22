@@ -1,7 +1,7 @@
 """Build firmware images for the garage-door-opener repository, in Docker.
 
   build.py build <source-dir> <profile> <out-dir> [--allow-uncommitted] [--no-cache]
-  build.py build-test-pair <source-dir> <key-dir> <out-dir> [--allow-uncommitted] [--no-cache]
+  build.py build-test-pair <source-dir> <profile> <key-dir> <out-dir> [--allow-uncommitted] [--no-cache]
   build.py build-fixture <source-dir> <out-dir> [--allow-uncommitted] [--no-cache]
 
 The source directory is copied and never built in place. The output and key
@@ -40,7 +40,6 @@ sys.path.insert(0, str(CONTAINER_DIR))
 
 import pins
 
-TINYPICO = "tinypico"
 DOCKERFILE = TOOL_DIR / "Dockerfile"
 PROFILE_DIR = TOOL_DIR / "profiles"
 TOOL_LOCK = TOOL_DIR / "locks" / "linux-arm64.json"
@@ -109,7 +108,7 @@ class BuildSpec:
     base_image: str
     commit: str | None
     verified: bool
-    subject: str = "firmware-image"
+    subject: str
     test_key_sha256: str = ""
     substituted: tuple[str, ...] = field(default=())
     source_tree_sha256: str = ""
@@ -129,6 +128,20 @@ class FixtureInputs:
 class Options:
     allow_uncommitted: bool = False
     no_cache: bool = False
+
+
+SUBJECT_BY_SOURCE_CONFIG = {"repository": pins.FIRMWARE_IMAGE, "derived": pins.PROFILE_IMAGE,
+                            "fixture": pins.FIXTURE_SUBJECT}
+TEST_KEY_SUBJECT = pins.TEST_KEY_IMAGE
+
+
+def subject_word(profile: dict, *, test_key: bool = False) -> str:
+    """The word a build's record names its subject with. It follows the profile's kind alone, so a
+    new board is a new profile file; a test-key build is a test-key image whatever its profile."""
+    kind = profile["source_config"]
+    if kind not in SUBJECT_BY_SOURCE_CONFIG:
+        raise BuildError(f"no subject word for a profile of source_config {kind!r}")
+    return TEST_KEY_SUBJECT if test_key else SUBJECT_BY_SOURCE_CONFIG[kind]
 
 
 def validate_profile(data: dict) -> dict:
@@ -241,11 +254,12 @@ def fixture_summary_lines(record: dict) -> list[str]:
 
 def summary_lines(record: dict, profile: dict) -> list[str]:
     """What a finished build says about itself, for the person who ran it."""
+    subject_line = f"subject: {record.get('subject')}"
     if profile["source_config"] == "fixture":
-        return fixture_summary_lines(record)
+        return [subject_line, *fixture_summary_lines(record)]
     commit = record.get("source_commit") or "none (not a git repository)"
     verified = "verified" if record.get("source_commit_verified") else "NOT verified"
-    lines = [f"source: commit {commit}, {verified}"]
+    lines = [subject_line, f"source: commit {commit}, {verified}"]
     if record.get("source_dirty"):
         lines.append(f"  source tree sha256: {record.get('source_tree_sha256')}")
     lines.append(f"architecture: {record.get('build_arch')}")
@@ -769,6 +783,7 @@ def run_profile_build(source: Path, out_dir: Path, profile: dict, options: Optio
     source = absolute(source)
     out_dir = absolute(out_dir)
     fixture = profile["source_config"] == "fixture"
+    subject = subject_word(profile)
     prepare_empty_dir(out_dir, OUTPUT_DIRECTORY)
     commit, verified = resolve_source(source, options.allow_uncommitted)
     fixture_commit, fixture_verified = resolve_fixture(TRACE_ROOT, options.allow_uncommitted) if fixture else ("", False)
@@ -794,7 +809,7 @@ def run_profile_build(source: Path, out_dir: Path, profile: dict, options: Optio
         spec = BuildSpec(
             profile=profile["name"], pio_env=profile["pio_env"], pio_config=profile_config_path(profile),
             arch=arch, base_image=base_image(), commit=commit, verified=verified,
-            subject="fixture" if fixture else "firmware-image",
+            subject=subject,
             source_tree_sha256="" if verified else tree_sha256(firmware, CACHE_NAMES),
             fixture_commit=fixture_commit, fixture_verified=fixture_verified,
         )
@@ -1000,7 +1015,12 @@ def check_pair(key_dir: Path, arch: str, pairs: Path, check: Path, image: str, l
     ), log)
 
 
-def run_build_test_pair(source: Path, key_dir: Path, out_dir: Path, options: Options) -> None:
+def run_build_test_pair(source: Path, profile_name: str, key_dir: Path, out_dir: Path, options: Options) -> None:
+    profile = load_profile(profile_name)
+    if profile["source_config"] == "fixture":
+        raise BuildError(f"a fixture has no update to sign: {profile_name} is a fixture; a test pair takes a "
+                         "repository or derived profile")
+    subject = subject_word(profile, test_key=True)
     source = absolute(source)
     key_dir = absolute(key_dir)
     out_dir = absolute(out_dir)
@@ -1010,12 +1030,11 @@ def run_build_test_pair(source: Path, key_dir: Path, out_dir: Path, options: Opt
     if not (source / KEY_HEADER).is_file():
         raise BuildError(f"the source has no {KEY_HEADER}; the test pair needs that header to refuse the release key")
     commit, verified = resolve_source(source, options.allow_uncommitted)
-    tinypico = load_profile(TINYPICO)
     with scratch_directory() as scratch:
         workspace = make_workspace(scratch, options.no_cache)
         export_source(source, workspace.source_context, commit if verified else None)
         arch = docker_arch()
-        write_context(workspace, arch, tinypico)
+        write_context(workspace, arch, profile)
         image = build_fetch_image(workspace, arch)
         if key_state is KeyDir.CREATE:
             create_key_pair(key_dir, arch, image, workspace.log)
@@ -1025,8 +1044,10 @@ def run_build_test_pair(source: Path, key_dir: Path, out_dir: Path, options: Opt
         for version in TEST_VERSIONS:
             copy = version_sources(workspace.source_context, scratch, public_pem, version)
             spec = BuildSpec(
-                profile=TINYPICO, pio_env=TINYPICO, pio_config="", arch=arch, base_image=base_image(),
-                commit=commit, verified=False, subject="test-key-image", test_key_sha256=pair_key_sha,
+                profile=profile["name"], pio_env=profile["pio_env"], pio_config=profile_config_path(profile),
+                arch=arch, base_image=base_image(),
+                commit=commit, verified=False, subject=subject,
+                test_key_sha256=pair_key_sha,
                 substituted=(KEY_HEADER, VERSION_HEADER), source_tree_sha256=tree_sha256(copy, CACHE_NAMES),
                 expected_version=version,
             )
@@ -1037,7 +1058,7 @@ def run_build_test_pair(source: Path, key_dir: Path, out_dir: Path, options: Opt
         for version in TEST_VERSIONS:
             copy_outputs(pairs / f"test-{version}", out_dir / f"test-{version}")
             print(f"test-{version}:")
-            print_summary(pairs / f"test-{version}" / "build.json", tinypico)
+            print_summary(pairs / f"test-{version}" / "build.json", profile)
         shutil.copy2(check / "test-1.1.1.manifest.json", out_dir / "test-1.1.1.manifest.json")
         shutil.copy2(check / "pair-check.json", out_dir / "pair-check.json")
 
@@ -1064,6 +1085,7 @@ def parse_arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     pair.add_argument("--allow-uncommitted", action="store_true",
                       help="build a source with uncommitted changes; build.json says it is not verified")
     pair.add_argument("source", type=Path)
+    pair.add_argument("profile")
     pair.add_argument("key_dir", type=Path)
     pair.add_argument("out_dir", type=Path)
     return parser.parse_args(argv)
@@ -1078,7 +1100,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "build-fixture":
             run_build_fixture(args.source, args.out_dir, options)
         else:
-            run_build_test_pair(args.source, args.key_dir, args.out_dir, options)
+            run_build_test_pair(args.source, args.profile, args.key_dir, args.out_dir, options)
     except BuildError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2

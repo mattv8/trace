@@ -169,7 +169,7 @@ def test_build_test_pair_refuses_key_directory_inside_a_repository():
     with tempfile.TemporaryDirectory() as temporary:
         repo = git_repo(Path(temporary) / "repo", dirty=False)
         result = run_build(
-            "build-test-pair", str(repo), str(repo / "keys"), str(Path(temporary) / "out"),
+            "build-test-pair", str(repo), "tinypico", str(repo / "keys"), str(Path(temporary) / "out"),
             cwd=Path(temporary),
         )
         assert result.returncode != 0
@@ -191,7 +191,7 @@ def test_build_test_pair_refuses_a_key_directory_that_is_not_a_test_key():
         keys.mkdir()
         (keys / "release-signing.pem").write_text("not a test key\n")
         result = run_build(
-            "build-test-pair", str(source), str(keys), str(Path(temporary) / "out"),
+            "build-test-pair", str(source), "tinypico", str(keys), str(Path(temporary) / "out"),
             cwd=Path(temporary),
         )
         assert result.returncode != 0
@@ -783,7 +783,8 @@ def test_dockerfile_arguments_have_no_defaults():
 def test_every_dockerfile_argument_is_passed_by_build_py():
     names = set(re.findall(r"(?m)^ARG (\w+)", DOCKERFILE.read_text()))
     spec = build.BuildSpec(profile="tinypico", pio_env="tinypico", pio_config="", arch="arm64",
-                           base_image=build.base_image(), commit=None, verified=False)
+                           base_image=build.base_image(), commit=None, verified=False,
+                            subject="firmware-image")
     assert names <= set(build.build_arguments(spec))
 
 
@@ -973,7 +974,7 @@ def test_docker_build_argv_names_the_platform_and_the_cache_rule():
 def test_base_image_must_be_present_before_docker(monkeypatch):
     monkeypatch.setattr(build, "base_image", lambda: "")
     spec = build.BuildSpec(profile="tinypico", pio_env="tinypico", pio_config="", arch="arm64",
-                           base_image="", commit=None, verified=False)
+                           base_image="", commit=None, verified=False, subject="firmware-image")
     with pytest.raises(build.BuildError, match="base image"):
         build.build_arguments(spec)
 
@@ -1191,7 +1192,7 @@ def test_test_pair_is_a_test_key_image_from_a_verified_source_with_read_only_mou
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
     calls = fake_docker(monkeypatch).calls
     out = tmp_path / "out"
-    build.run_build_test_pair(source, keys, out, build.Options())
+    build.run_build_test_pair(source, "tinypico", keys, out, build.Options())
     builds = [argv for argv in calls if "--output" in argv]
     assert len(builds) == 2
     for argv in builds:
@@ -1223,7 +1224,7 @@ def test_no_cache_rebuilds_only_the_build_and_out_stages_of_the_pair(tmp_path, m
     (keys / "test-ota-private.pem").write_bytes(test_private)
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
     calls = fake_docker(monkeypatch).calls
-    build.run_build_test_pair(source, keys, tmp_path / "out", build.Options(no_cache=True))
+    build.run_build_test_pair(source, "tinypico", keys, tmp_path / "out", build.Options(no_cache=True))
     fetch = [argv for argv in calls if "fetch" in argv and "--target" in argv]
     assert len(fetch) == 1 and "--no-cache" in fetch[0]
     for argv in (argv for argv in calls if "--output" in argv):
@@ -1233,7 +1234,7 @@ def test_no_cache_rebuilds_only_the_build_and_out_stages_of_the_pair(tmp_path, m
 
 
 def record_main(tmp_path, monkeypatch, *, verified="true", commit="c" * 40, tree="", provenance="present",
-                source_file=True, image=None):
+                source_file=True, image=None, subject="firmware-image"):
     record = load_module(RECORD, "esp32_record_main")
     tmp_path.mkdir(parents=True, exist_ok=True)
     build_dir = tmp_path / "build"
@@ -1255,7 +1256,7 @@ def record_main(tmp_path, monkeypatch, *, verified="true", commit="c" * 40, tree
     argv = ["record_build", "--build-dir", str(build_dir), "--lock", str(lock), "--source-file", str(source),
             "--out", str(out), "--profile", "tinypico", "--env", "tinypico", "--commit", commit,
             "--verified", verified, "--arch", "arm64", "--tool-sha256", "1" * 64,
-            "--base-image", "python@sha256:" + "0" * 64, "--subject", "firmware-image",
+            "--base-image", "python@sha256:" + "0" * 64, "--subject", subject,
             "--provenance", str(prov), "--profile-json", str(tmp_path / "none.json"),
             "--profile-ini", str(tmp_path / "none.ini"), "--work", str(tmp_path / "work")]
     if tree:
@@ -1379,7 +1380,7 @@ def test_a_source_without_the_release_header_is_refused_before_anything_else(tmp
     source = tmp_path / "plain"
     source.mkdir()
     with pytest.raises(build.BuildError, match="include/ota_public_key.h"):
-        build.run_build_test_pair(source, tmp_path / "keys", tmp_path / "out", build.Options())
+        build.run_build_test_pair(source, "tinypico", tmp_path / "keys", tmp_path / "out", build.Options())
 
 
 def test_a_public_file_that_is_not_text_is_a_build_error_not_a_traceback(tmp_path):
@@ -1713,8 +1714,8 @@ def test_the_summary_says_what_a_fixture_image_is_in_one_line():
               "pio_env": "native-rmt", "manifest_target": None, "manifest_target_from": "not-applicable",
               "subject": "fixture", "outputs": {}}
     lines = build.summary_lines(record, profile)
-    assert lines[0].startswith("This image is a test fixture that links the controller sources")
-    assert "not the production firmware" in lines[0]
+    assert lines[1].startswith("This image is a test fixture that links the controller sources")
+    assert "not the production firmware" in lines[1]
     assert "WARNING" not in "\n".join(lines)
 
 
@@ -2008,7 +2009,8 @@ def test_the_record_of_a_fixture_build_has_the_hash_values_of_the_committed_file
 
 def test_a_verified_build_without_its_commit_is_refused_by_the_tool():
     spec = build.BuildSpec(profile="tinypico", pio_env="tinypico", pio_config="", arch="arm64",
-                           base_image="python@sha256:" + "0" * 64, commit="", verified=True)
+                           base_image="python@sha256:" + "0" * 64, commit="", verified=True,
+                           subject="firmware-image")
     with pytest.raises(build.BuildError, match="source commit"):
         build.build_arguments(spec)
 
@@ -2160,7 +2162,10 @@ def test_a_fixture_changed_in_the_working_copy_is_refused_without_the_flag(tmp_p
     (b"\x7fELF" + VERSION_MARKER + b"1.1.0-rc1\0", None, "unknown"),
     (b"\x7fELF" + VERSION_MARKER + b"1.1\0", None, "unknown"),
     (b"\x7fELF" + VERSION_MARKER + b"123456.1.1\0", None, "unknown"),
-], ids=["one-marker", "longer-parts", "no-marker", "two-markers", "suffix", "two-parts", "six-digit-part"])
+    (b"\x7fELF" + VERSION_MARKER + b"12345.1.1\0", None, "unknown"),
+    (b"\x7fELF" + VERSION_MARKER + b"9999.1.1\0", "9999.1.1", "image-marker"),
+], ids=["one-marker", "longer-parts", "no-marker", "two-markers", "suffix", "two-parts", "six-digit-part",
+        "five-digit-part", "four-digit-part"])
 def test_the_firmware_version_is_read_from_its_one_marker_or_left_null(tmp_path, monkeypatch, image, version,
                                                                       origin):
     code, out = record_main(tmp_path, monkeypatch, image=image + MARKER + b"tinypico\0")
@@ -2254,7 +2259,8 @@ def test_a_build_json_that_is_not_json_is_a_build_error(tmp_path):
     result.mkdir()
     (result / "build.json").write_text("{not json")
     spec = build.BuildSpec(profile="tinypico", pio_env="tinypico", pio_config="", arch="arm64",
-                           base_image="python@sha256:" + "0" * 64, commit="c" * 40, verified=True)
+                           base_image="python@sha256:" + "0" * 64, commit="c" * 40, verified=True,
+                           subject="firmware-image")
     with pytest.raises(build.BuildError, match="build.json"):
         build.check_result(spec, result, None)
 
@@ -2285,7 +2291,7 @@ def test_a_test_pair_result_missing_a_checked_field_is_refused(tmp_path, monkeyp
     source, keys = pair_setup(tmp_path)
     faithful_docker(monkeypatch, mutate)
     with pytest.raises(build.BuildError, match=names):
-        build.run_build_test_pair(source, keys, tmp_path / "out", build.Options())
+        build.run_build_test_pair(source, "tinypico", keys, tmp_path / "out", build.Options())
 
 
 @pytest.mark.parametrize("name", list(CONTROL_TEXT))
@@ -2416,5 +2422,169 @@ def test_a_test_build_that_names_another_version_than_requested_is_refused(tmp_p
     (keys / "KIND").write_text(pins.kind_file(test_pem.encode()))
     faithful_docker(monkeypatch, set_key("firmware_version", "9.9.9"))
     with pytest.raises(build.BuildError, match="firmware_version"):
-        build.run_build_test_pair(source, keys, tmp_path / "out", build.Options())
+        build.run_build_test_pair(source, "tinypico", keys, tmp_path / "out", build.Options())
     assert not (tmp_path / "out" / "test-1.1.0").exists()
+
+
+# --- the subject word follows the profile's kind: profile-image for a derived profile ---
+
+
+def derived_firmware_repo(root: Path) -> Path:
+    """A firmware repository whose platformio.ini has the environment a derived profile copies."""
+    firmware_repo(root)
+    commit_files(root, {"platformio.ini": "[platformio]\n[env:tinypico]\nbuild_flags = -Wall\n"})
+    return root
+
+
+@pytest.mark.parametrize("profile_name, test_key, word", [
+    ("tinypico", False, "firmware-image"),
+    ("mini", False, "profile-image"),
+    ("fixture-native-rmt", False, "fixture"),
+    ("mini", True, "test-key-image"),
+    ("tinypico", True, "test-key-image"),
+], ids=["repository", "derived", "fixture", "test-key-of-derived", "test-key-of-repository"])
+def test_the_subject_word_follows_the_profile_kind_and_a_test_key(profile_name, test_key, word):
+    assert build.subject_word(build.load_profile(profile_name), test_key=test_key) == word
+
+
+def test_a_derived_profile_build_names_its_image_profile_image(tmp_path, monkeypatch):
+    firmware = derived_firmware_repo(tmp_path / "firmware")
+    docker = faithful_docker(monkeypatch)
+    build.run_build(firmware, "mini", tmp_path / "out", build.Options())
+    assert docker.builds[0]["args"]["SUBJECT"] == "profile-image"
+    assert json.loads((tmp_path / "out" / "build.json").read_text())["subject"] == "profile-image"
+
+
+def test_a_repository_profile_build_names_its_image_firmware_image(tmp_path, monkeypatch):
+    firmware = tmp_path / "firmware"
+    firmware_repo(firmware)
+    docker = faithful_docker(monkeypatch)
+    build.run_build(firmware, "tinypico", tmp_path / "out", build.Options())
+    assert docker.builds[0]["args"]["SUBJECT"] == "firmware-image"
+
+
+def test_a_derived_build_whose_record_names_another_word_is_refused(tmp_path, monkeypatch):
+    firmware = derived_firmware_repo(tmp_path / "firmware")
+    faithful_docker(monkeypatch, set_key("subject", "firmware-image"))
+    with pytest.raises(build.BuildError, match="subject"):
+        build.run_build(firmware, "mini", tmp_path / "out", build.Options())
+    assert not (tmp_path / "out" / "firmware.bin").exists()
+
+
+def test_the_record_writer_accepts_the_profile_image_word(tmp_path, monkeypatch):
+    code, out = record_main(tmp_path, monkeypatch, subject="profile-image")
+    assert code == 0
+    assert json.loads(out.read_text())["subject"] == "profile-image"
+
+
+# --- the test-key pair takes its profile ---
+
+
+def test_the_tinypico_test_pair_builds_as_it_did_before_the_profile_argument(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    source, keys = pair_setup(tmp_path)
+    docker = faithful_docker(monkeypatch)
+    build.run_build_test_pair(source, "tinypico", keys, tmp_path / "out", build.Options())
+    assert len(docker.builds) == 2
+    for seen, version in zip(docker.builds, ("1.1.0", "1.1.1")):
+        args = seen["args"]
+        assert (args["PROFILE"], args["PIO_ENV"], args["PIO_CONFIG"]) == ("tinypico", "tinypico", "")
+        assert args["SUBJECT"] == "test-key-image"
+        assert (args["SOURCE_VERIFIED"], args["FIXTURE_COMMIT"], args["FIXTURE_VERIFIED"]) == ("false", "", "false")
+        assert args["SUBSTITUTED_HEADERS"] == "include/ota_public_key.h,include/firmware_version.h"
+        assert args["BUILD_ARCH"] == "arm64"
+        record = json.loads((tmp_path / "out" / f"test-{version}" / "build.json").read_text())
+        assert (record["profile"], record["pio_env"], record["subject"]) == ("tinypico", "tinypico", "test-key-image")
+        assert record["manifest_target"] == "tinypico"
+        assert record["firmware_version"] == version
+
+
+def test_a_derived_profile_test_pair_carries_its_profile_environment_and_subject(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    source, keys = pair_setup(tmp_path)
+    docker = faithful_docker(monkeypatch)
+    build.run_build_test_pair(source, "mini", keys, tmp_path / "out", build.Options())
+    assert len(docker.builds) == 2
+    for seen in docker.builds:
+        args = seen["args"]
+        assert (args["PROFILE"], args["PIO_ENV"]) == ("mini", "trace-derived-mini")
+        assert args["PIO_CONFIG"] == "/profile/profile.ini"
+        assert args["SUBJECT"] == "test-key-image"
+        assert "profile/profile.ini" in seen["context"]
+    record = json.loads((tmp_path / "out" / "test-1.1.0" / "build.json").read_text())
+    assert (record["profile"], record["pio_env"], record["subject"]) == ("mini", "trace-derived-mini", "test-key-image")
+
+
+def test_the_fixture_profile_has_no_test_pair_and_is_refused_before_docker(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    source, keys = pair_setup(tmp_path)
+    docker = faithful_docker(monkeypatch)
+    with pytest.raises(build.BuildError, match="a fixture has no update to sign"):
+        build.run_build_test_pair(source, "fixture-native-rmt", keys, tmp_path / "out", build.Options())
+    assert docker.calls == []
+
+
+def test_the_pair_command_takes_its_profile_and_refuses_a_call_without_one():
+    assert build.parse_arguments(["build-test-pair", "src", "tinypico", "keys", "out"]).profile == "tinypico"
+    with pytest.raises(SystemExit):
+        build.parse_arguments(["build-test-pair", "src", "keys", "out"])
+
+
+def test_a_profile_kind_the_table_does_not_know_is_refused_before_any_build(tmp_path, monkeypatch):
+    firmware = derived_firmware_repo(tmp_path / "firmware")
+    docker = faithful_docker(monkeypatch)
+    monkeypatch.delitem(build.SUBJECT_BY_SOURCE_CONFIG, "derived")
+    with pytest.raises(build.BuildError, match="no subject word"):
+        build.run_build(firmware, "mini", tmp_path / "out", build.Options())
+    assert docker.calls == []
+
+
+def test_a_test_pair_of_a_kind_the_table_does_not_know_is_refused_before_any_build(tmp_path, monkeypatch):
+    pytest.importorskip("cryptography")
+    source, keys = pair_setup(tmp_path)
+    docker = faithful_docker(monkeypatch)
+    monkeypatch.delitem(build.SUBJECT_BY_SOURCE_CONFIG, "derived")
+    with pytest.raises(build.BuildError, match="no subject word"):
+        build.run_build_test_pair(source, "mini", keys, tmp_path / "out", build.Options())
+    assert docker.calls == []
+
+
+def test_the_four_subject_words_are_defined_once_in_the_container_pins():
+    assert set(pins.SUBJECTS) == {"firmware-image", "profile-image", "test-key-image", "fixture"}
+    assert set(build.SUBJECT_BY_SOURCE_CONFIG.values()) | {build.TEST_KEY_SUBJECT} == set(pins.SUBJECTS)
+
+
+@pytest.mark.parametrize("subject", ["firmware-image", "profile-image", "test-key-image"])
+def test_the_record_writer_accepts_every_word_the_tool_names(tmp_path, monkeypatch, subject):
+    code, out = record_main(tmp_path, monkeypatch, subject=subject)
+    assert code == 0
+    assert json.loads(out.read_text())["subject"] == subject
+
+
+def test_the_summary_names_the_subject_on_its_first_line():
+    tinypico = build.load_profile("tinypico")
+    firmware = {"source_commit": "a" * 40, "source_commit_verified": True, "build_arch": "arm64",
+                "pio_env": "tinypico", "manifest_target": "tinypico", "manifest_target_from": "image-marker",
+                "firmware_version": "1.1.0", "firmware_version_from": "image-marker", "subject": "firmware-image",
+                "outputs": {}}
+    assert build.summary_lines(firmware, tinypico)[0] == "subject: firmware-image"
+    fixture = {"source_commit": "a" * 40, "source_commit_verified": True, "fixture_commit": "b" * 40,
+               "fixture_commit_verified": True, "subject": "fixture", "outputs": {}}
+    assert build.summary_lines(fixture, build.load_profile("fixture-native-rmt"))[0] == "subject: fixture"
+
+
+def test_the_pair_prints_a_derived_profiles_summary_with_its_profile_and_subject(tmp_path, monkeypatch, capsys):
+    pytest.importorskip("cryptography")
+    source, keys = pair_setup(tmp_path)
+    faithful_docker(monkeypatch)
+    build.run_build_test_pair(source, "mini", keys, tmp_path / "out", build.Options())
+    printed = capsys.readouterr().out
+    assert printed.count("subject: test-key-image") == 2
+    assert printed.count("profile: mini (environment trace-derived-mini)") == 2
+    assert "profile: tinypico" not in printed
+
+
+def test_a_build_spec_needs_its_subject():
+    with pytest.raises(TypeError):
+        build.BuildSpec(profile="mini", pio_env="trace-derived-mini", pio_config="/profile/profile.ini",
+                        arch="arm64", base_image="python@sha256:" + "0" * 64, commit="c" * 40, verified=True)

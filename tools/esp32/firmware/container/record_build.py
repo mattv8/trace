@@ -31,7 +31,7 @@ TOOL_PIN_NOTE = {
 }
 MARKER = b"garage-door-opener:firmware-target:"
 VERSION_MARKER = b"garage-door-opener:firmware-version:"
-VERSION_TEXT = re.compile(r"[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}")
+VERSION_TEXT = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}")
 TARGET_NAME = re.compile(r"[a-z0-9](?:[a-z0-9_-]{0,29}[a-z0-9])?")
 MANIFEST_TARGET = re.compile(r'snprintf\(manifest, sizeof\(manifest\), "([a-z0-9-]+)\\n%s')
 
@@ -228,7 +228,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tool-sha256", required=True)
     parser.add_argument("--source-tree-sha256", default="")
     parser.add_argument("--base-image", required=True)
-    parser.add_argument("--subject", choices=("firmware-image", "test-key-image", "fixture"), required=True)
+    parser.add_argument("--subject", choices=pins.SUBJECTS, required=True)
     parser.add_argument("--fixture-commit", default="")
     parser.add_argument("--fixture-verified", choices=("true", "false"), default="false")
     parser.add_argument("--work", type=Path, default=Path("/work"))

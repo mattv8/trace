@@ -6,6 +6,13 @@ import re
 KEY_KIND = "synthetic-test-key"
 ARTIFACTS = ("firmware.bin", "firmware.elf", "bootloader.bin", "partitions.bin")
 OUTPUT_FILES = (*ARTIFACTS, "build.json")
+# The words a build's record names its subject with. The tool's table and the record writer's choices
+# are both built from this definition.
+FIRMWARE_IMAGE = "firmware-image"
+PROFILE_IMAGE = "profile-image"
+TEST_KEY_IMAGE = "test-key-image"
+FIXTURE_SUBJECT = "fixture"
+SUBJECTS = (FIRMWARE_IMAGE, PROFILE_IMAGE, TEST_KEY_IMAGE, FIXTURE_SUBJECT)
 FIXTURE_FILES = ("platformio.ini", "src/main.cpp", "src/rmt_timer.cpp")
 CONTROLLER_FILES = ("relay_controller.cpp", "relay_controller.h", "pulse_state.h")
 # The string as the image holds it: GCC compiles printf("...\\n") to puts("..."), so the image has a

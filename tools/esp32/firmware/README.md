@@ -13,7 +13,7 @@ repository, and never writes output into a git repository.
 Run with the project's Python (3.12), from the repository root:
 
     uv run --project . python tools/esp32/firmware/build.py build <source-dir> <profile> <out-dir>
-    uv run --project . python tools/esp32/firmware/build.py build-test-pair <source-dir> <key-dir> <out-dir>
+    uv run --project . python tools/esp32/firmware/build.py build-test-pair <source-dir> <profile> <key-dir> <out-dir>
     uv run --project . python tools/esp32/firmware/build.py build-fixture <source-dir> <out-dir>
 
 - `<source-dir>`: the top level of a git work tree of the firmware repository. A
@@ -28,14 +28,16 @@ Run with the project's Python (3.12), from the repository root:
   then the build and out stages, without the Docker cache. An intended option, for an
   independent repeat.
 
-`build-test-pair` builds versions 1.1.0 and 1.1.1 of the `tinypico` profile with a
-synthetic test public key substituted into `include/ota_public_key.h` and the version
-changed in `include/firmware_version.h`, in scratch copies. It then runs the pair check
-(`container/pair_check.py`): each image has its version marker once, carries exactly one
-key block equal to the test public key, and names its target in its target marker; the
-1.1.1 manifest is signed with the test private key and verified against the key compiled
-into that image. Outputs: `test-1.1.0/`, `test-1.1.1/`, `test-1.1.1.manifest.json`,
-`pair-check.json`.
+`build-test-pair` builds versions 1.1.0 and 1.1.1 of the profile it names (`<profile>`, which
+must be a `repository` or a `derived` profile; a fixture has no update to sign and is refused).
+It has no default profile. Each build is made with that profile's environment and config, and
+its subject is `test-key-image`. The pair is built with a synthetic test public key substituted
+into `include/ota_public_key.h` and the version changed in `include/firmware_version.h`, in
+scratch copies. It then runs the pair check (`container/pair_check.py`): each image has its
+version marker once, carries exactly one key block equal to the test public key, and, when its
+target came from the image's marker, names that target in its target marker. The 1.1.1 manifest
+is signed with the test private key and verified against the key compiled into that image.
+Outputs: `test-1.1.0/`, `test-1.1.1/`, `test-1.1.1.manifest.json`, `pair-check.json`.
 
 ## The pulse fixture (`build-fixture`)
 
@@ -209,7 +211,9 @@ Each build writes `build.json` beside its outputs. It holds no timestamps. It re
 - `firmware_version` and `firmware_version_from`: the version the image's marker names,
   `image-marker`, or `null` with origin `unknown`. The rule: the marker
   `garage-door-opener:firmware-version:` occurs exactly once in `firmware.bin`, the text up to
-  the NUL after it is three numeric parts of one to five digits each (for example `1.1.0`).
+  the NUL after it is three numeric parts of one to four digits each (for example `1.1.0`).
+  The firmware's own parser accepts up to nine digits per part and refuses a leading zero; a
+  version outside Trace's shape is not recorded as a version.
   `unknown` covers an image with no marker, two markers, a marker without its NUL, and text that
   is not a version such as `1.1.0-rc1` or `1.1`. A fixture has `null` with origin
   `not-applicable`;
@@ -226,6 +230,18 @@ Each build writes `build.json` beside its outputs. It holds no timestamps. It re
 `build.py`, the container scripts, the locks and the profiles. The README and other files
 do not count. It is computed from the working tree when a build is assembled, not from a
 commit: a tool with uncommitted changes records the hash of those changes.
+
+### Subject words
+
+The record's `subject` names what the image is. The word follows the profile's kind, not its name:
+
+- `firmware-image`: an image of a `repository` profile, the firmware's own environment, unchanged.
+- `profile-image`: an image of a `derived` profile, built from the repository's flags for another board or environment; it is not the firmware's production image.
+- `fixture`: an image of a `fixture` profile, a test application that links the controller sources.
+- `test-key-image`: a test-key build, with the substituted test key, whatever its profile.
+
+A test-key build carries `test-key-image` whether its profile is a `repository` or a `derived` one;
+to tell them apart, read `profile` and `pio_env`.
 
 ### What the record is checked against
 
@@ -372,7 +388,13 @@ SHA-256 in `build.json`.
 - the summary's warning for a derived profile, and the tool-content hash's allow-list;
 - the fixture: its profile and refusals, its input files from the commit or the working copy,
   its links, its flags for each repository, the exact build context, the record writer's
-  fixture fields, the result check for each field, the platform pin and the output's `sources/`.
+  fixture fields, the result check for each field, the platform pin and the output's `sources/`;
+- the subject words: each word for each kind of profile and for a test key, the word refused when
+  the container returns another, the record writer's four words, the word's place on the summary's
+  first line, and a word decided before any container step;
+- the test pair's profile: the `tinypico` request as before, a derived profile's environment,
+  config, context, record and printed summary, the fixture refused before Docker, and a call
+  without a profile refused by the parser.
 
 The tests run with Docker replaced by a fake that writes what the container writes. They do not
 run the container, so the Dockerfile's own steps are checked only by a real build.
