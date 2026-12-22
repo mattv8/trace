@@ -1,0 +1,116 @@
+import hashlib
+import struct
+
+import pytest
+
+from tracecad.esp32 import flash
+
+
+def entry(name, kind, subtype, offset, size):
+    return struct.pack("<2sBBII16sI", b"\xaa\x50", kind, subtype, offset, size,
+                       name.encode(), 0)
+
+
+LAYOUT = [
+    ("nvs", 1, 2, 0x9000, 0x5000),
+    ("otadata", 1, 0, 0xE000, 0x2000),
+    ("app0", 0, 0x10, 0x10000, 0x1E0000),
+    ("app1", 0, 0x11, 0x1F0000, 0x1E0000),
+    ("spiffs", 1, 0x82, 0x3D0000, 0x20000),
+    ("coredump", 1, 3, 0x3F0000, 0x10000),
+]
+
+
+def table(entries=LAYOUT, terminator=b"\xff" * 32):
+    return b"".join(entry(*item) for item in entries) + terminator
+
+
+@pytest.mark.parametrize("terminator", [b"\xff" * 32, b"\xeb\xeb" + bytes(30)])
+def test_parse_layout(terminator):
+    partitions = flash.parse_partitions(table(terminator=terminator))
+    assert [(p.name, p.type, p.subtype, p.offset, p.size) for p in partitions] == LAYOUT
+
+
+@pytest.mark.parametrize("data", [
+    b"bad" + bytes(29),
+    entry("outside", 1, 0, 0x3F0000, 0x10001),
+    entry("one", 1, 0, 0x9000, 0x2000) + entry("two", 1, 0, 0xA000, 0x1000),
+    b"\xaa\x50",
+])
+def test_parse_rejects_invalid_entries(data):
+    with pytest.raises(ValueError):
+        flash.parse_partitions(data)
+
+
+def inputs(tmp_path, boot=b"boot", partitions=None, firmware=b"\xe9app"):
+    paths = [tmp_path / name for name in ("boot", "partitions", "firmware")]
+    contents = [boot, table() if partitions is None else partitions, firmware]
+    for path, content in zip(paths, contents, strict=True):
+        path.write_bytes(content)
+    return paths, contents
+
+
+def test_assemble_contents_hashes_and_immutable_inputs(tmp_path):
+    paths, contents = inputs(tmp_path)
+    output = tmp_path / "flash"
+    result = flash.assemble(output, *paths)
+    expected = bytearray(b"\xff" * flash.FLASH_BYTES)
+    for offset, content in zip((0x1000, 0x8000, 0x10000), contents, strict=True):
+        expected[offset:offset + len(content)] = content
+    assert output.read_bytes() == expected
+    assert [p.read_bytes() for p in paths] == contents
+    hashes = [hashlib.sha256(data).hexdigest() for data in [*contents, expected]]
+    assert [result.bootloader_sha256, result.partitions_sha256, result.firmware_sha256,
+            result.image_sha256] == hashes
+    assert (result.app_offset, result.app_slot_bytes) == (0x10000, 0x1E0000)
+
+
+def test_assemble_prefers_ota_then_factory(tmp_path):
+    entries = [("factory", 0, 0, 0x10000, 0x1000),
+               ("ota", 0, 0x10, 0x20000, 0x1000)]
+    paths, _ = inputs(tmp_path, partitions=table(entries))
+    assert flash.assemble(tmp_path / "out", *paths).app_offset == 0x20000
+    paths[1].write_bytes(table(entries[:1]))
+    assert flash.assemble(tmp_path / "out", *paths).app_offset == 0x10000
+
+
+@pytest.mark.parametrize(("boot", "partitions", "firmware", "size"), [
+    (b"", None, b"\xe9", flash.FLASH_BYTES),
+    (b"x", b"", b"\xe9", flash.FLASH_BYTES),
+    (b"x", None, b"", flash.FLASH_BYTES),
+    (b"x" * 0x7000, None, b"\xe9", flash.FLASH_BYTES),
+    (b"x", None, b"x", flash.FLASH_BYTES),
+    (b"x", None, b"\xe9" * (0x1E0000 + 1), flash.FLASH_BYTES),
+    (b"x", None, b"\xe9", 0x20000),
+    (b"x", table([]), b"\xe9", flash.FLASH_BYTES),
+    (b"x", b"x" * 0x8001, b"\xe9", flash.FLASH_BYTES),
+])
+def test_assemble_rejects_invalid_inputs(tmp_path, boot, partitions, firmware, size):
+    paths, _ = inputs(tmp_path, boot, partitions, firmware)
+    with pytest.raises(ValueError):
+        flash.assemble(tmp_path / "out", *paths, size=size)
+
+
+@pytest.mark.parametrize(("package", "digest"), [
+    ("pico-d4", "19ffc9107026f85c7141e4d646df06878a07833e7a85064a1c033247d37318cb"),
+    ("u4wdh", "f47286011a4fde4f606b70e0da1ef6bb63566c0341a7685b9482e4115de8c068"),
+])
+def test_efuse_vector(package, digest):
+    data = flash.efuse(bytes.fromhex("020000000025"), package)
+    assert len(data) == 124
+    assert hashlib.sha256(data).hexdigest() == digest
+
+
+def test_crc_reference():
+    assert flash._crc8(bytes.fromhex("100100c40a24")) == 0xFE
+
+
+@pytest.mark.parametrize("mac", [b"", bytes(6), b"\x03" + bytes(5), bytes(7)])
+def test_efuse_rejects_invalid_mac(mac):
+    with pytest.raises(ValueError):
+        flash.efuse(mac, "pico-d4")
+
+
+def test_efuse_rejects_unknown_package():
+    with pytest.raises(ValueError):
+        flash.efuse(bytes.fromhex("020000000025"), "unknown")
