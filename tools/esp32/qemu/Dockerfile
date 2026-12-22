@@ -41,10 +41,21 @@ RUN --network=none /qemu-source/configure --target-list=xtensa-softmmu --enable-
 FROM build AS test
 # unittests.txt is optional: a missing or empty file runs no unit tests
 COPY qtests.txt unittests.txt* /
-RUN --network=none set -e; while read -r test; do \
+RUN --network=none set -e; limit=600; while read -r test; do \
       [ -z "$test" ] && continue; \
       ninja "tests/qtest/$test"; \
-      QTEST_QEMU_BINARY=/qemu-build/qemu-system-xtensa "tests/qtest/$test"; \
+      QTEST_QEMU_BINARY=/qemu-build/qemu-system-xtensa \
+        timeout -k 10 "$limit" "tests/qtest/$test" || { \
+          status=$?; \
+          if [ "$status" -eq 124 ]; then \
+            echo "qtest $test ran longer than $limit s (status $status)" >&2; \
+          elif [ "$status" -eq 137 ]; then \
+            echo "qtest $test was killed (status $status) after running longer than $limit s, or by the system" >&2; \
+          else \
+            echo "qtest $test failed (status $status)" >&2; \
+          fi; \
+          exit 1; \
+        }; \
     done < /qtests.txt
 # Unit tests run through the build's own meson, with no network: the build
 # directory is already configured, and --no-rebuild runs what ninja built.
