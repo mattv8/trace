@@ -261,7 +261,10 @@ def exercise_late_response(page: Page) -> None:
     for selected in (other, revision):
         selector.select_option(selected)
         expect(page.locator("#lab-panel")).to_contain_text(selected[:12])
-        expect(run).to_be_enabled()
+        if selected == revision:
+            expect(run).to_be_enabled()
+        else:
+            expect(run).to_be_disabled()
     scenario.select_option("lock")
     run.click()
     check = page.locator('[data-check-name="Command pulse width"]')
