@@ -61,6 +61,10 @@ firmware adapters are documented for [AVR and RP2040](docs/mcu.md),
 [STM32/Renode](docs/renode.md), and [ESP32/QEMU](docs/esp32-lab.md).
 Run only trusted firmware and emulator executables.
 
+For revision-bound MCU qualification, see [Firmware Lab](docs/firmware-lab.md).
+It needs a separate firmware worker and records modeled digital evidence, not
+physical hardware proof.
+
 In **Files → PCBWay package**, select **Run checks and build package**. Agents
 can call `manufacturing_export` and inspect `job_status.gate`. The worker runs
 KiCad and simulation on the selected revision. A blocked result lists the

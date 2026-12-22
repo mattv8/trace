@@ -1,0 +1,151 @@
+# Firmware Lab
+
+Firmware Lab runs bounded instruction emulation for a revision of a design.
+It records modeled digital GPIO observations, not electrical behavior or proof
+that physical hardware works. Run only trusted firmware and trusted QEMU images.
+
+## Declare and inspect MCUs
+
+Use `design_schema` and the normal revision-guarded design editing tools to
+declare an MCU on its component. Its `mcu` object contains `target`, `pads`
+(canonical decimal GPIO strings mapped to component pad names), and `required`
+(scenario IDs). The exact MPN and connected pads must match a reviewed mapping.
+ESP32-MINI-1-N4 has a reviewed default mapping; TinyPICO needs explicit
+GPIO-labelled pads, such as `"25": "GPIO25"`. Unknown ICs require explicit
+classification; inventory issues block execution. The default required scenario
+is `functional`. Garage designs additionally require `pulses`, `faults`,
+`network`, and `ota`; generic GPIO scenarios do not establish that the legacy
+suites ran.
+
+Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
+supported targets (`esp32-mini-1-n4` and `tinypico`), assignments, scenarios,
+and recent runs. Omit `revision` for the current head. Unsupported targets
+cannot execute, although an explicitly declared unsupported MCU can have a
+bounded image assigned for exception identity.
+
+## Run a scenario
+
+1. Compile source separately using PlatformIO or your normal toolchain.
+   `firmware_build` does **not** compile source: it assembles already-built,
+   base64-encoded `bootloader_b64`, `partitions_b64`, and `firmware_b64` into
+   a 4 MiB ESP32 flash image and assigns it. Alternatively call
+   `firmware_register` with `flash_b64` containing an already assembled 4 MiB
+   raw flash image. Both take `name`, current `expected` revision, and MCU `ref`.
+   No remote paths or shell commands are accepted.
+2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
+   scenario below, adjusted to connected and reviewed pads.
+3. Call `firmware_run(name, expected, ref, scenario_id)` to queue qualification.
+   A separate firmware worker must be running. Poll `firmware_status` and
+   inspect `firmware_results`. Use `firmware_trace(name, run_id, after, limit)`
+   and continue with returned `next` while `more` is true.
+4. Call `firmware_qualification(name, revision)` and inspect each row and
+   blocker. A run without checks, incomplete observations, or an unknown
+   result does not qualify.
+
+Every mutation requires the current `expected` revision. Run provenance binds
+the design, revision, MCU, firmware hash, scenario, engine and origin.
+Experiments use `kind="experiment"` and a `source_run`; they pin that run's
+configuration and do not qualify. Interactive input is available through the
+HTTP injection endpoint for eligible experiment GPIOs, not through MCP.
+
+### Diagnostic example
+
+The diagnostic guest in `firmware/esp32_guest/lab_diagnostic` reads GPIO27,
+raises GPIO25, waits for GPIO32 feedback, then lowers GPIO25. Build it with
+PlatformIO before assembling its flash. This example requires all three GPIOs
+to be connected to distinct nets in the declared MCU:
+
+```json
+{
+  "id": "functional",
+  "observe_from_ns": 1000000000,
+  "end_ns": 15000000000,
+  "inputs": [{"at_ns": 5000000000, "gpio": 27, "level": 1}],
+  "feedback": [{"output": 25, "input": 32, "delay_ns": 200000000, "inverted": false}],
+  "pulls": {"27": 0, "32": 0},
+  "checks": [{"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 200000000, "max_ns": 230000000}]
+}
+```
+
+The equivalent low-level script is:
+
+```text
+P 27 0
+P 32 0
+F 25 32 200000000 0
+I 5000000000 27 1
+```
+
+These timings are a diagnostic example, not a validated hardware threshold.
+The guest's serial markers describe its intended sequence, but the Lab trace
+exposes UART byte counts, not UART content. Initial X or reset observations can
+make the full-run pulse result unknown. This example checks only the interval
+from one second after power-on to the end, carrying forward the last known
+levels. The trace still includes startup. Omit `observe_from_ns` to check
+from power-on. Changing the window creates a different test and cannot clear
+a previous failure.
+
+## Scenario and trace limits
+
+Times are integer virtual nanoseconds from power-on; `end_ns` is 1 to
+60,000,000,000. Inputs occur before the end. Up to 128 inputs, 16 feedback
+links and 128 checks are accepted. Pulls map GPIO strings to 0 or 1. Checks
+are `pulse`, `quiet`, or `level`; pulse bounds are optional. Pins must be
+bound to reviewed connected nets. Conflicting external drivers, pulls and
+assertions on externally driven nets are rejected.
+
+Feedback is a delayed, optionally inverted **digital** connection from an
+output to an input. It is not an analog, relay, or circuit simulation. The
+model supports direct GPIO input reads, not GPIO input matrix routing to
+peripherals. GPIO traces include modeled 0, 1, `Z` and `X`; reset and
+unmodeled events can make otherwise passing checks unknown. Empty observations
+do not establish quiet. Events cover `[0, end_ns)` and trace pages contain at
+most 512 events. UART events report untimed byte counts with an approximate
+associated trace timestamp, not serial bytes or timed UART activity.
+
+## Worker and access
+
+Run a firmware worker as a **separate process** from the API or MCP server,
+with access to the same `TRACE_HOME` store and a locally available trusted
+QEMU Docker image. Docker must be able to bind-mount directories under
+`TRACE_HOME`. Only a private, temporary run directory is mounted:
+
+```sh
+python -m tracecad.firmware.worker --origin local --image trace-esp32-qemu:local
+```
+
+Use `--origin hosted` for a hosted-origin queue and run it against that same
+hosted store. There is no automatic remote transfer. Origin must match the
+queue: the HTTP service uses hosted origin when token or identity is enabled,
+otherwise local; MCP uses its hosted configuration. The ordinary Trace worker
+is separate. The worker polls projects and runs QEMU in a constrained,
+network-disabled container. Runs have a 120-second wall limit, 512 MiB memory,
+and bounded output; execution or stream errors are not passing evidence.
+
+The approved policy trusts any local or hosted worker with access to the store;
+there is no worker enrollment or attestation. Origin and engine are provenance,
+not proof of a particular machine. Protect the store and the worker's Docker
+access accordingly. Project permissions still apply to API and MCP operations.
+
+HTTP uses `/api/projects/{name}/firmware`: GET `capabilities` and
+`qualification` accept optional `revision`; GET `runs/{run_id}` and
+`runs/{run_id}/trace` return status and paged trace. POST `register`, `build`,
+`scenario`, `run`, `inject`, and `exception` take the corresponding fields
+above as JSON. Trace accepts `after` and `limit` query parameters. Qualification
+also returns `can_review`.
+
+## Exceptions and manufacturing
+
+A signed-in web owner with review permission can record a `hardware` or `risk`
+exception for eligible missing, unsupported, or unknown coverage, with a
+reason and the current qualification fingerprint. The server records the
+actor. Exceptions are not exposed through MCP; local or token-only access
+cannot record them. A failure, pending run, execution error, missing image, or
+inventory issue cannot be excepted. Changing or removing a scenario or image
+does not erase a known failure. A later passing identical test is needed to
+resolve it; garage legacy-suite coverage is not supplied by generic tests.
+
+Firmware qualification is independent of the PCB package's other checks:
+passing or excepting firmware coverage does not waive KiCad, simulation, or
+other manufacturing gates. Inspect the package gate and checklist separately.
+Neither emulation nor an exception is physical hardware proof.
