@@ -1,9 +1,12 @@
 import copy
+import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from tracecad.engineering import _contacts_measurement_issue, search, simulate, validate
+from tracecad.evidence import PHYSICAL_ONLY
 
 
 @pytest.fixture
@@ -40,6 +43,73 @@ def test_valid_design_warns_about_unverified_load(garage):
     findings = validate(garage)
     assert not [f for f in findings if f["severity"] == "error"]
     assert any(f["severity"] == "warning" and "load" in f["message"].lower() for f in findings)
+
+
+PHYSICAL_IDS = {"startup", "stuck-contact", "contacts", "supply", "slow-power-down"}
+
+
+def physical_findings(design):
+    return [finding for finding in validate(design) if finding["code"] == "physical_only_evidence"]
+
+
+def test_physical_only_ids_and_unmodified_example():
+    assert set(PHYSICAL_ONLY) == PHYSICAL_IDS
+    design = json.loads((Path(__file__).resolve().parents[1] /
+                         "examples/garage-controller/design.json").read_text())
+    assert physical_findings(design) == []
+
+
+@pytest.mark.parametrize("identifier", sorted(PHYSICAL_IDS))
+@pytest.mark.parametrize(("category", "status", "error"), [
+    ("calculation", "resolved", True),
+    ("measurement", "resolved", False),
+    ("calculation", "open", False),
+])
+def test_physical_only_evidence(garage, identifier, category, status, error):
+    garage["evidence"] = [{"id": identifier, "category": category, "status": status,
+                           "source": "test record"}]
+    expected = [{
+        "severity": "error", "code": "physical_only_evidence", "ref": identifier,
+        "message": f"{identifier} can be resolved only by a measurement on the built board; "
+                   "simulation, emulation, calculation and decisions do not resolve it.",
+    }] if error else []
+    assert physical_findings(garage) == expected
+
+
+@pytest.mark.parametrize("category", ["task", "requirement", "decision", "question", "datasheet"])
+def test_other_nonmeasurement_categories_are_rejected(garage, category):
+    garage["evidence"] = [{"id": "startup", "category": category, "status": "resolved"}]
+    assert [item["ref"] for item in physical_findings(garage)] == ["startup"]
+
+
+def test_unrelated_evidence_and_non_garage_are_not_restricted(garage):
+    entry = {"id": "other", "category": "calculation", "status": "resolved"}
+    garage["evidence"] = [entry]
+    assert physical_findings(garage) == []
+    garage["name"] = "other"
+    entry["id"] = "startup"
+    assert physical_findings(garage) == []
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("id", []), ("category", []), ("status", []),
+])
+def test_malformed_evidence_fields_do_not_raise(garage, field, value):
+    entry = {"id": "contacts", "category": "calculation", "status": "resolved"}
+    entry[field] = value
+    garage["evidence"] = [entry]
+    findings = physical_findings(garage)
+    assert len(findings) == (field == "category")
+
+
+def test_physical_findings_are_sorted_and_include_each_matching_entry(garage):
+    garage["evidence"] = [
+        {"id": identifier, "category": "decision", "status": "resolved"}
+        for identifier in ("supply", "contacts", "contacts", "startup")
+    ]
+    assert [f["ref"] for f in physical_findings(garage)] == [
+        "contacts", "contacts", "startup", "supply"
+    ]
 
 
 @pytest.mark.parametrize(("text", "expected"), [

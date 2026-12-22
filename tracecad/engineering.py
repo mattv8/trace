@@ -156,19 +156,33 @@ def validate(design: dict) -> list[dict]:
         except (ValueError, TypeError, KeyError):
             pass
         return [{"severity": "warning", "code": "no_validation_profile", "message": "No engineering validation profile is available for this design."}]
+    from .evidence import PHYSICAL_ONLY
+
     components = design.get("components", [])
     findings = [
         {"severity": "error", "code": "channel_wiring", "ref": ref, "message": error}
         for ref, name, gpio in _CHANNELS
         for error in _channel_errors(components, ref, name, gpio)
     ]
+    findings.extend(
+        {
+            "severity": "error", "code": "physical_only_evidence", "ref": identifier,
+            "message": f"{identifier} can be resolved only by a measurement on the built board; "
+                       "simulation, emulation, calculation and decisions do not resolve it.",
+        }
+        for identifier in sorted(PHYSICAL_ONLY)
+        for entry in design.get("evidence", [])
+        if entry.get("id") == identifier and entry.get("status") == "resolved"
+        and entry.get("category") != "measurement"
+    )
     if _connections(components, "GPIO26"):
         findings.append({"severity": "error", "code": "gpio26_used", "message": "GPIO26 must remain unused."})
     unverified = [
         f"{description} ({identifier})"
         for identifier, (description, categories) in ASSUMPTION_EVIDENCE.items()
         if not any(
-            entry.get("id") == identifier and entry.get("category") in categories
+            entry.get("id") == identifier and isinstance(entry.get("category"), str)
+            and entry.get("category") in categories
             and entry.get("status") == "resolved"
             and isinstance(entry.get("source"), str) and entry["source"].strip()
             for entry in design.get("evidence", [])
