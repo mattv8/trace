@@ -23,6 +23,14 @@ test('reads one pin trace by digest and surfaces a missing file as a not-found e
   await expect(createApi('').labPinTrace('board', digest)).rejects.toMatchObject({ status: 404 } satisfies Partial<ApiError>)
 })
 
+test('reads a pin trace at the selected revision', async () => {
+  const digest = 'b'.repeat(64)
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(pinTrace({ sha256: digest }))))
+  vi.stubGlobal('fetch', fetcher)
+  await expect(createApi('').labPinTrace('board', digest, 'rev 1')).resolves.toMatchObject({ sha256: digest })
+  expect(fetcher).toHaveBeenCalledWith(`/api/projects/board/lab/pin-traces/${digest}?revision=rev%201`, expect.anything())
+})
+
 test('parses project deep links safely', () => {
   expect(projectFromHash('#/projects/led-circuit')).toBe('led-circuit')
   expect(projectFromHash('#/projects/a%20b')).toBe('a b')

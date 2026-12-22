@@ -115,7 +115,7 @@ function FirmwareBody({ view, api, projectName, onError, openTrace, openCount, o
         <p className="empty-state-title">{emptyTitle(view)}</p>
         <p>Records are made on your computer with <span className="mono">{view.record_command}</span> and appear here when it finishes. The browser cannot run firmware.</p>
       </div>}
-    {openTrace && <LabPinTrace key={openTrace.sha256} api={api} projectName={projectName} onError={onError}
+    {openTrace && <LabPinTrace key={openTrace.sha256} api={api} projectName={projectName} revision={view.revision} onError={onError}
       sha256={openTrace.sha256} scenario={openTrace.scenario} method={openTrace.record.method} steered={isSteered(openTrace.record)}
       openCount={openCount} onClose={onCloseTrace} />}
   </>

@@ -91,9 +91,10 @@ function LoadedTrace({ trace, width }: { trace: PinTraceView; width: number }) {
 
 // The panel owns the fetch. A reopened trace moves focus again (openCount changes), and focus never goes
 // to a hidden control: the heading takes focus, and on a phone the section scrolls to the top of the view.
-export function LabPinTrace({ api, projectName, onError, sha256, scenario, method, steered, openCount, onClose }: {
+export function LabPinTrace({ api, projectName, revision, onError, sha256, scenario, method, steered, openCount, onClose }: {
   api: ReturnType<typeof createApi>
   projectName: string
+  revision?: string
   onError: (error: unknown) => void
   sha256: string
   scenario: { id: string; title: string }
@@ -125,7 +126,7 @@ export function LabPinTrace({ api, projectName, onError, sha256, scenario, metho
   useEffect(() => {
     let active = true
     setState({ status: 'loading' })
-    api.labPinTrace(projectName, sha256).then((trace) => {
+    api.labPinTrace(projectName, sha256, revision).then((trace) => {
       if (!active) return
       if (trace.sha256 !== sha256) throw new Error('Pin trace returned for a different file.')
       setState({ status: 'loaded', trace })
@@ -135,7 +136,7 @@ export function LabPinTrace({ api, projectName, onError, sha256, scenario, metho
       else setState(traceFailure(error))
     })
     return () => { active = false }
-  }, [api, projectName, sha256, onError, attempt])
+  }, [api, projectName, revision, sha256, onError, attempt])
 
   return <PinTracePanel state={state} sha256={sha256} scenario={scenario} method={method} steered={steered} width={width}
     titleRef={title} sectionRef={section} onRetry={() => setAttempt((value) => value + 1)} onClose={onClose} />
