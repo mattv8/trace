@@ -1,0 +1,1657 @@
+From f29365fc6b397fbb7a8edcb9d4a35d0086477d8e Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Tue, 22 Dec 2026 02:23:37 -0700
+Subject: [PATCH] hw/misc: esp32: report unmodelled APB clock configuration
+
+Add the APB_CTRL SYSCON overlays and report clock configurations that
+the RMT timing model cannot represent. Every access to that device is logged
+under LOG_UNIMP in the existing placeholder's format; only the conditions
+below also generate U records. These overlays are not the placeholder;
+the separate RAM overlays at +0x78 and +0x7c are not accesses to this device.
+
+The zero-initialized byte shadow audits guest writes; it is not a model
+of the hardware reset values. A U syscon record carries the access-relative
+offset and value when a touched pre-divider field is nonzero after merging,
+when the XTAL or PLL TICK_NUM byte is touched with a value other than 39
+or 79, or when the CK8M or APLL TICK_NUM byte is touched.
+
+A narrow RTC CLK_CONF write is ignored and reported at its access-relative
+offset. Selecting RC_FAST or APLL reports U rtc at CLK_CONF offset 0x70;
+reserved ANA_CLK_RTC_SEL 3 reports there and retains the previous slow
+selection. Entering a state with PLL selected while BBPLL_FORCE_PD is set
+reports U rtc at the OPTIONS0 or CLK_CONF write that causes the transition.
+Reserved DPORT CPUPERIOD_SEL 3 reports U dport at offset 0x3c and keeps the
+previous selection. The record values are those of the relevant access;
+OPTIONS0 has reset strobes removed before its stored value is reported.
+
+An RTC-domain reset selects the crystal and clears BBPLL_FORCE_PD; a
+digital-only reset keeps the RTC selection and that bit. Both cold start
+and RTC reset retain the inherited fast-clock selection of 8 MHz, rather
+than the documented XTAL/4 default; this model does not use that clock.
+
+The SoC arbitrates scoped reset requests: a pending peripheral reset wins
+over later scoped requests, CPU requests join, and a peripheral request
+replaces pending CPU requests. An APP request joining a PRO request does
+not replace its guest-reset reason. Host-requested unscoped resets are
+outside this rule. System and CPU strobes in one OPTIONS0 write therefore
+record the system reset cause for both CPUs. A prior system-plus-APP test
+timed out waiting for QMP RESET; a missing event alone did not establish
+that reset was not dispatched.
+
+The model takes the APB rate as the 40 MHz crystal with no pre-division,
+or 80 MHz from the PLL. Unmodelled source or divider configurations are
+reported rather than treated as physical clock-tree evidence.
+---
+ hw/misc/esp32_apb_ctrl.c             | 195 +++++++
+ hw/misc/esp32_dport.c                |  11 +
+ hw/misc/esp32_rtc_cntl.c             | 112 +++-
+ hw/misc/meson.build                  |   1 +
+ hw/xtensa/esp32.c                    |  81 +--
+ include/hw/misc/esp32_apb_ctrl.h     |  27 +
+ include/hw/misc/esp32_dport.h        |   3 +
+ include/hw/xtensa/esp32.h            |   2 +
+ tests/qtest/meson.build              |   1 +
+ tests/qtest/trace-esp32-clock-test.c | 753 +++++++++++++++++++++++++++
+ tests/qtest/trace-esp32-rmt-test.c   | 144 +++++
+ tests/qtest/trace-esp32-tap-test.c   |   6 +-
+ 12 files changed, 1287 insertions(+), 49 deletions(-)
+ create mode 100644 hw/misc/esp32_apb_ctrl.c
+ create mode 100644 include/hw/misc/esp32_apb_ctrl.h
+ create mode 100644 tests/qtest/trace-esp32-clock-test.c
+
+diff --git a/hw/misc/esp32_apb_ctrl.c b/hw/misc/esp32_apb_ctrl.c
+new file mode 100644
+index 0000000..4e85bc4
+--- /dev/null
++++ b/hw/misc/esp32_apb_ctrl.c
+@@ -0,0 +1,195 @@
++/*
++ * ESP32 APB_CTRL block: the SYSCON clock registers (TRM chapter 7).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The guest sees reads return 0, while every access is logged under LOG_UNIMP
++ * in the placeholder's form. The mapped overlays are distinct from that
++ * placeholder. Only the conditions below also produce U records. The device
++ * keeps, for each tracked register, the bytes
++ * the guest has written since reset, merged byte by byte. These start at zero,
++ * not at the hardware's reset values, so they are an audit of the writes and
++ * not a register model; only the pre-divider count and the tick numbers are
++ * read from them. Two rules, one record per write:
++ *   - a write that touches a byte of SYSCON_PRE_DIV_CNT (SYSCLK_CONF bits 0 to 9)
++ *     and leaves the merged count nonzero: the CPU clock from the crystal is
++ *     then divided and the APB clock with it (TRM 7.2.3, Table 7.2-2);
++ *   - a write that touches the TICK_NUM byte of a tracked tick register and
++ *     leaves a value other than the one that gives REF_TICK = 1 MHz for its
++ *     clock (XTAL 39, PLL 79; TRM 7.2.4.2), or any write that touches the
++ *     TICK_NUM byte of CK8M_TICK or APLL_TICK.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "hw/misc/esp32_apb_ctrl.h"
++#include "hw/misc/esp32_trace.h"
++#include "hw/resettable.h"
++
++#define ESP32_APB_CTRL_NAME "esp32.apbctrl"
++/* The width the placeholder printed offsets with (0x1000 bytes) */
++#define ESP32_APB_CTRL_SIZE 0x1000
++#define ESP32_APB_CTRL_OFFSET_WIDTH 3
++
++/* SYSCON register offsets (TRM 7.3) */
++#define SYSCON_SYSCLK_CONF 0x000
++#define SYSCON_XTAL_TICK_CONF 0x004
++#define SYSCON_PLL_TICK_CONF 0x008
++#define SYSCON_CK8M_TICK_CONF 0x00c
++#define SYSCON_APLL_TICK_CONF 0x03c
++
++#define SYSCON_PRE_DIV_CNT_MASK 0x3ff
++#define SYSCON_TICK_NUM_MASK 0xff
++
++/* REF_TICK is 1 MHz: TICK_NUM = APB_CLK / 1 MHz - 1 (TRM 7.2.4.2) */
++#define REF_TICK_HZ 1000000
++/*
++ * The APB clocks the XTAL and PLL TICK_NUM values are derived from: the
++ * crystal (40 MHz, the machine's) and the PLL (80 MHz, TRM 7.2.4.1, Table
++ * 7.2-4). CK8M_TICK has no documented value that gives 1 MHz: its reset value
++ * is 11, the SDK never writes it, and RC_FAST is not exactly 8 MHz. Any write
++ * that touches it is reported, as for APLL_TICK.
++ */
++#define XTAL_APB_HZ 40000000
++#define PLL_APB_HZ 80000000
++
++enum {
++    REG_SYSCLK,
++    REG_XTAL_TICK,
++    REG_PLL_TICK,
++    REG_CK8M_TICK,
++    REG_APLL_TICK,
++};
++
++/*
++ * The TICK_NUM that gives REF_TICK = 1 MHz. -1 where there is no such value:
++ * APLL (its APB clock is not modelled) and CK8M (no documented value).
++ */
++static const int32_t expected_tick_num[ESP32_APB_CTRL_REGS] = {
++    [REG_XTAL_TICK] = XTAL_APB_HZ / REF_TICK_HZ - 1,
++    [REG_PLL_TICK] = PLL_APB_HZ / REF_TICK_HZ - 1,
++    [REG_CK8M_TICK] = -1,
++    [REG_APLL_TICK] = -1,
++};
++
++/* Index of a tracked register, or -1 for an untracked offset */
++static int tracked_index(hwaddr reg)
++{
++    switch (reg) {
++    case SYSCON_SYSCLK_CONF:
++        return REG_SYSCLK;
++    case SYSCON_XTAL_TICK_CONF:
++        return REG_XTAL_TICK;
++    case SYSCON_PLL_TICK_CONF:
++        return REG_PLL_TICK;
++    case SYSCON_CK8M_TICK_CONF:
++        return REG_CK8M_TICK;
++    case SYSCON_APLL_TICK_CONF:
++        return REG_APLL_TICK;
++    default:
++        return -1;
++    }
++}
++
++static uint64_t esp32_apb_ctrl_read(void *opaque, hwaddr offset, unsigned size)
++{
++    qemu_log_mask(LOG_UNIMP, "%s: unimplemented device read  "
++                  "(size %d, offset 0x%0*" HWADDR_PRIx ")\n",
++                  ESP32_APB_CTRL_NAME, size, ESP32_APB_CTRL_OFFSET_WIDTH,
++                  offset);
++    return 0;
++}
++
++static void esp32_apb_ctrl_write(void *opaque, hwaddr offset, uint64_t value,
++                                 unsigned size)
++{
++    Esp32ApbCtrlState *s = ESP32_APB_CTRL(opaque);
++    unsigned touched[ESP32_APB_CTRL_REGS] = { 0 };
++    bool report = false;
++
++    qemu_log_mask(LOG_UNIMP, "%s: unimplemented device write "
++                  "(size %d, offset 0x%0*" HWADDR_PRIx
++                  ", value 0x%0*" PRIx64 ")\n",
++                  ESP32_APB_CTRL_NAME, size, ESP32_APB_CTRL_OFFSET_WIDTH,
++                  offset, size << 1, value);
++
++    /* Merge the bytes this write covers into the tracked registers */
++    for (unsigned i = 0; i < size; i++) {
++        hwaddr addr = offset + i;
++        int reg = tracked_index(addr & ~(hwaddr)3);
++        unsigned shift = (addr & 3) * 8;
++
++        if (reg < 0) {
++            continue;
++        }
++        s->reg[reg] = (s->reg[reg] & ~(0xffu << shift)) |
++                      ((uint32_t)((value >> (8 * i)) & 0xff) << shift);
++        touched[reg] |= 1u << (addr & 3);
++    }
++
++    if ((touched[REG_SYSCLK] & 0x3) &&
++        (s->reg[REG_SYSCLK] & SYSCON_PRE_DIV_CNT_MASK)) {
++        report = true;
++    }
++    for (int reg = REG_XTAL_TICK; reg <= REG_APLL_TICK; reg++) {
++        if (!(touched[reg] & 0x1)) {
++            continue;
++        }
++        if (expected_tick_num[reg] < 0 ||
++            (s->reg[reg] & SYSCON_TICK_NUM_MASK) !=
++            (uint32_t)expected_tick_num[reg]) {
++            report = true;
++        }
++    }
++    if (report) {
++        esp32_trace_unmodelled("syscon", offset, value & 0xffffffffu);
++    }
++}
++
++static const MemoryRegionOps esp32_apb_ctrl_ops = {
++    .read = esp32_apb_ctrl_read,
++    .write = esp32_apb_ctrl_write,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 8,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 8,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++};
++
++static void esp32_apb_ctrl_realize(DeviceState *dev, Error **errp)
++{
++    Esp32ApbCtrlState *s = ESP32_APB_CTRL(dev);
++
++    memory_region_init_io(&s->iomem, OBJECT(s), &esp32_apb_ctrl_ops, s,
++                          ESP32_APB_CTRL_NAME, ESP32_APB_CTRL_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
++}
++
++static void esp32_apb_ctrl_reset_hold(Object *obj, ResetType type)
++{
++    Esp32ApbCtrlState *s = ESP32_APB_CTRL(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++}
++
++static void esp32_apb_ctrl_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = esp32_apb_ctrl_realize;
++    rc->phases.hold = esp32_apb_ctrl_reset_hold;
++}
++
++static const TypeInfo esp32_apb_ctrl_info = {
++    .name = TYPE_ESP32_APB_CTRL,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32ApbCtrlState),
++    .class_init = esp32_apb_ctrl_class_init,
++};
++
++static void esp32_apb_ctrl_register_types(void)
++{
++    type_register_static(&esp32_apb_ctrl_info);
++}
++
++type_init(esp32_apb_ctrl_register_types)
+diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
+index 0bf0f08..4935ed1 100644
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -22,6 +22,7 @@
+ #include "hw/misc/esp32_dport.h"
+ 
+ #include "hw/misc/esp32_flash_enc.h"
++#include "hw/misc/esp32_trace.h"
+ #include "hw/nvram/esp32_efuse.h"
+ 
+ 
+@@ -218,6 +219,16 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
+         s->appcpu_boot_addr = value;
+         break;
+     case A_DPORT_CPU_PER_CONF:
++        /*
++         * CPUPERIOD_SEL 3 is reserved: it would index the three-entry CPU
++         * clock multiplier table. Refused and reported; the period keeps its value.
++         */
++        if (FIELD_EX32(value, DPORT_CPU_PER_CONF, CPUPERIOD_SEL) ==
++            ESP32_CPUPERIOD_RESERVED) {
++            esp32_trace_unmodelled("dport", A_DPORT_CPU_PER_CONF,
++                                   value & 0xffffffffu);
++            break;
++        }
+         s->cpuperiod_sel = value & R_DPORT_CPU_PER_CONF_CPUPERIOD_SEL_MASK;
+         qemu_irq_pulse(s->clk_update_req);
+         break;
+diff --git a/hw/misc/esp32_rtc_cntl.c b/hw/misc/esp32_rtc_cntl.c
+index 1ed500a..09312d4 100644
+--- a/hw/misc/esp32_rtc_cntl.c
++++ b/hw/misc/esp32_rtc_cntl.c
+@@ -137,10 +137,23 @@ static bool esp32_rtc_cntl_unmodelled_write(hwaddr addr, uint64_t value,
+     return unmodelled;
+ }
+ 
++/* ANA_CLK_RTC_SEL value 3 is reserved (TRM chapter 7, RTC clock select) */
++#define ESP32_ANA_CLK_RTC_RESERVED 3
++
++static bool esp32_rtc_pll_forced_down(const Esp32RtcCntlState *s);
++
+ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+                                  unsigned int size)
+ {
+     Esp32RtcCntlState *s = ESP32_RTC_CNTL(opaque);
++    /*
++     * The clock configuration is written whole: a narrow store to it is not
++     * modelled, so it is reported and the select is kept.
++     */
++    if (size < 4 && (addr & ~(hwaddr)3) == A_RTC_CNTL_CLK_CONF) {
++        esp32_trace_unmodelled("rtc", addr, value & 0xffffffffu);
++        return;
++    }
+ 
+     if (esp32_rtc_cntl_unmodelled_write(addr, value, size)) {
+         esp32_trace_guest_unmodelled("rtc_cntl", addr & ~3,
+@@ -152,23 +165,27 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+     }
+     switch (addr) {
+     case A_RTC_CNTL_OPTIONS0:
++        /* The SoC decides requests and causes; each pulse follows the prior one. */
+         if (value & R_RTC_CNTL_OPTIONS0_SW_SYS_RESET_MASK) {
+-            s->reset_cause[0] = ESP32_SW_SYS_RESET;
+-            s->reset_cause[1] = ESP32_SW_SYS_RESET;
+             qemu_irq_pulse(s->dig_reset_req);
+-            value &= ~(R_RTC_CNTL_OPTIONS0_SW_SYS_RESET_MASK);
++        }
++        if (value & R_RTC_CNTL_OPTIONS0_SW_PROCPU_RESET_MASK) {
++            qemu_irq_pulse(s->cpu_reset_req[0]);
+         }
+         if (value & R_RTC_CNTL_OPTIONS0_SW_APPCPU_RESET_MASK) {
+-            s->reset_cause[1] = ESP32_SW_CPU_RESET;
+             qemu_irq_pulse(s->cpu_reset_req[1]);
+-            value &= ~(R_RTC_CNTL_OPTIONS0_SW_APPCPU_RESET_MASK);
+         }
+-        if (value & R_RTC_CNTL_OPTIONS0_SW_PROCPU_RESET_MASK) {
+-            s->reset_cause[0] = ESP32_SW_CPU_RESET;
+-            qemu_irq_pulse(s->cpu_reset_req[0]);
+-            value &= ~(R_RTC_CNTL_OPTIONS0_SW_PROCPU_RESET_MASK);
++        value &= ~(R_RTC_CNTL_OPTIONS0_SW_SYS_RESET_MASK |
++                   R_RTC_CNTL_OPTIONS0_SW_APPCPU_RESET_MASK |
++                   R_RTC_CNTL_OPTIONS0_SW_PROCPU_RESET_MASK);
++        {
++            bool was_pll_down = esp32_rtc_pll_forced_down(s);
++
++            s->options0_reg = value;
++            if (!was_pll_down && esp32_rtc_pll_forced_down(s)) {
++                esp32_trace_unmodelled("rtc", A_RTC_CNTL_OPTIONS0, value);
++            }
+         }
+-        s->options0_reg = value;
+         esp32_rtc_update_cpu_stall(s);
+         break;
+ 
+@@ -195,9 +212,36 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+         break;
+ 
+     case A_RTC_CNTL_CLK_CONF:
+-        s->soc_clk = FIELD_EX32(value, RTC_CNTL_CLK_CONF, SOC_CLK_SEL);
++        /*
++         * RC_FAST and APLL are not modelled as CPU clock sources: reported at
++         * each write that selects one (TRM 7.2.3, Table 7.2-1).
++         */
++        {
++            bool was_pll_down = esp32_rtc_pll_forced_down(s);
++
++            s->soc_clk = FIELD_EX32(value, RTC_CNTL_CLK_CONF, SOC_CLK_SEL);
++            if (!was_pll_down && esp32_rtc_pll_forced_down(s)) {
++                esp32_trace_unmodelled("rtc", A_RTC_CNTL_CLK_CONF,
++                                       value & 0xffffffffu);
++            }
++        }
++        if (s->soc_clk == ESP32_SOC_CLK_8M ||
++            s->soc_clk == ESP32_SOC_CLK_APLL) {
++            esp32_trace_unmodelled("rtc", A_RTC_CNTL_CLK_CONF,
++                                   value & 0xffffffffu);
++        }
+         s->rtc_fastclk = FIELD_EX32(value, RTC_CNTL_CLK_CONF, FAST_CLK_RTC_SEL);
+-        s->rtc_slowclk = FIELD_EX32(value, RTC_CNTL_CLK_CONF, ANA_CLK_RTC_SEL);
++        /*
++         * ANA_CLK_RTC_SEL 3 is reserved: it would index the slow clock table
++         * past its end. The write is reported and the select keeps its value.
++         */
++        if (FIELD_EX32(value, RTC_CNTL_CLK_CONF, ANA_CLK_RTC_SEL) ==
++            ESP32_ANA_CLK_RTC_RESERVED) {
++            esp32_trace_unmodelled("rtc", A_RTC_CNTL_CLK_CONF,
++                                   value & 0xffffffffu);
++        } else {
++            s->rtc_slowclk = FIELD_EX32(value, RTC_CNTL_CLK_CONF, ANA_CLK_RTC_SEL);
++        }
+         esp32_rtc_update_clk(s);
+         break;
+ 
+@@ -215,6 +259,20 @@ static void esp32_rtc_cntl_write(void *opaque, hwaddr addr, uint64_t value,
+     }
+ }
+ 
++/*
++ * BB_PLL forced down while the PLL is the source: RTC_CNTL_OPTIONS0 bit 10
++ * (BBPLL_FORCE_PD; SDK rtc_cntl_reg.h, TRM 7.2 and the RTC power register
++ * list). The model does not power the PLL, so a power-down under the PLL is
++ * reported where it begins.
++ */
++#define ESP32_RTC_OPTIONS0_BBPLL_FORCE_PD (1u << 10)
++
++static bool esp32_rtc_pll_forced_down(const Esp32RtcCntlState *s)
++{
++    return s->soc_clk == ESP32_SOC_CLK_PLL &&
++           (s->options0_reg & ESP32_RTC_OPTIONS0_BBPLL_FORCE_PD);
++}
++
+ static void esp32_rtc_update_cpu_stall(Esp32RtcCntlState* s)
+ {
+     uint32_t procpu_stall = (FIELD_EX32(s->sw_cpu_stall_reg, RTC_CNTL_SW_CPU_STALL, PROCPU_C1) << 2) |
+@@ -247,11 +305,37 @@ static const MemoryRegionOps esp32_rtc_cntl_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/*
++ * A reset that includes the RTC domain puts the clock selection back to its
++ * reset value (the crystal; TRM 7.2.3, SOC_CLK_SEL) and reapplies the clock
++ * to the models that use it. A digital-only reset does not come here: the
++ * selection is not reset by it.
++ */
++/*
++ * The clock selects at power-on: the one definition the cold start and the RTC
++ * reset both use. The fast clock is the base's power-on choice (8 MHz); the
++ * documented reset value is XTAL/4, which the model does not use.
++ */
++static void esp32_rtc_clock_power_on(Esp32RtcCntlState *s)
++{
++    s->soc_clk = ESP32_SOC_CLK_XTAL;
++    s->rtc_fastclk = ESP32_FAST_CLK_8M;
++    s->rtc_slowclk = ESP32_SLOW_CLK_RC;
++}
++
++/*
++ * The RTC domain's reset returns the clock selects to power-on and clears the
++ * BB_PLL force-down bit (its reset value 0). Other OPTIONS0 bits are not reset
++ * here; a digital reset does not come here, so it keeps the bit.
++ */
+ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
+ 
+     s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->options0_reg &= ~ESP32_RTC_OPTIONS0_BBPLL_FORCE_PD;
++    esp32_rtc_clock_power_on(s);
++    esp32_rtc_update_clk(s);
+ }
+ 
+ static void esp32_rtc_cntl_realize(DeviceState *dev, Error **errp)
+@@ -277,9 +361,7 @@ static void esp32_rtc_cntl_init(Object *obj)
+         s->stat_vector_sel[i] = true;
+     }
+ 
+-    s->rtc_slowclk = ESP32_SLOW_CLK_RC;
+-    s->rtc_fastclk = ESP32_FAST_CLK_8M;
+-    s->soc_clk = ESP32_SOC_CLK_XTAL;
++    esp32_rtc_clock_power_on(s);
+     s->xtal_apb_freq = 40000000;
+     s->pll_apb_freq = 80000000;
+     esp32_rtc_update_clk(s);
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 2fe358d..23e8d1a 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -145,6 +145,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+   'esp32_aes.c',
+   'esp32_ledc.c',
+   'esp32_rmt.c',
++  'esp32_apb_ctrl.c',
+   'esp32_flash_enc.c',
+   'ssi_psram.c'
+ ))
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index 2a9d1df..1abf8ce 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -11,6 +11,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
+ #include "hw/qdev-clock.h"
++#include "hw/misc/esp32_apb_ctrl.h"
+ #include "qemu/error-report.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
+@@ -100,54 +101,69 @@ static void remove_cpu_watchpoints(XtensaCPU* xcs)
+     }
+ }
+ 
++/*
++ * A pending peripheral reset wins over all later scoped requests. CPU resets
++ * join each other, while a peripheral reset replaces pending CPU resets.
++ * Host-requested resets without a scope are outside this rule.
++ */
++static void esp32_request_core_reset(Esp32SocState *s, Esp32ResetCause cause)
++{
++    if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
++        return;
++    }
++    esp32_dport_clear_ill_trap_state(&s->dport);
++    s->requested_reset |= ESP32_SOC_RESET_DIG;
++    for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
++        s->rtc_cntl.reset_cause[i] = cause;
++    }
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
++static void esp32_request_cpu_reset(Esp32SocState *s, int n,
++                                    Esp32ResetCause cause)
++{
++    bool pro_pending = s->requested_reset & ESP32_SOC_RESET_PROCPU;
++
++    if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
++        return;
++    }
++    s->requested_reset |= n == 0 ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
++    s->rtc_cntl.reset_cause[n] = cause;
++    /* Use different cause for APP CPU so that its reset doesn't cause QEMU to exit,
++     * when -no-reboot option is given.
++     */
++    if (n == 0) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    } else if (!pro_pending) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_SUBSYSTEM_RESET);
++    }
++}
++
+ static void esp32_dig_reset(void *opaque, int n, int level)
+ {
+-    Esp32SocState *s = ESP32_SOC(opaque);
+     if (level) {
+-        esp32_dport_clear_ill_trap_state(&s->dport);
+-        s->requested_reset = ESP32_SOC_RESET_DIG;
+-        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        esp32_request_core_reset(ESP32_SOC(opaque), ESP32_SW_SYS_RESET);
+     }
+ }
+ 
+-static void esp32_cpu_reset(void* opaque, int n, int level)
++static void esp32_cpu_reset(void *opaque, int n, int level)
+ {
+-    Esp32SocState *s = ESP32_SOC(opaque);
+     if (level) {
+-        s->requested_reset = (n == 0) ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
+-        /* Use different cause for APP CPU so that its reset doesn't cause QEMU to exit,
+-         * when -no-reboot option is given.
+-         */
+-        ShutdownCause cause = (n == 0) ? SHUTDOWN_CAUSE_GUEST_RESET : SHUTDOWN_CAUSE_SUBSYSTEM_RESET;
+-        s->rtc_cntl.reset_cause[n] = ESP32_SW_CPU_RESET;
+-        qemu_system_reset_request(cause);
++        esp32_request_cpu_reset(ESP32_SOC(opaque), n, ESP32_SW_CPU_RESET);
+     }
+ }
+ 
+-static void esp32_timg_cpu_reset(void* opaque, int n, int level)
++static void esp32_timg_cpu_reset(void *opaque, int n, int level)
+ {
+-    Esp32SocState *s = ESP32_SOC(opaque);
+     if (level) {
+-        s->requested_reset = (n == 0) ? ESP32_SOC_RESET_PROCPU : ESP32_SOC_RESET_APPCPU;
+-        /* Use different cause for APP CPU so that its reset doesn't cause QEMU to exit,
+-         * when -no-reboot option is given.
+-         */
+-        ShutdownCause cause = (n == 0) ? SHUTDOWN_CAUSE_GUEST_RESET : SHUTDOWN_CAUSE_SUBSYSTEM_RESET;
+-        s->rtc_cntl.reset_cause[n] = ESP32_TGWDT_CPU_RESET;
+-        qemu_system_reset_request(cause);
++        esp32_request_cpu_reset(ESP32_SOC(opaque), n, ESP32_TGWDT_CPU_RESET);
+     }
+ }
+ 
+-static void esp32_timg_sys_reset(void* opaque, int n, int level)
++static void esp32_timg_sys_reset(void *opaque, int n, int level)
+ {
+-    Esp32SocState *s = ESP32_SOC(opaque);
+     if (level) {
+-        esp32_dport_clear_ill_trap_state(&s->dport);
+-        s->requested_reset = ESP32_SOC_RESET_DIG;
+-        for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
+-            s->rtc_cntl.reset_cause[i] = ESP32_TG0WDT_SYS_RESET + n;
+-        }
+-        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        esp32_request_core_reset(ESP32_SOC(opaque), ESP32_TG0WDT_SYS_RESET + n);
+     }
+ }
+ 
+@@ -187,6 +203,7 @@ static void esp32_soc_reset(DeviceState *dev)
+         device_cold_reset(DEVICE(&s->rsa));
+         device_cold_reset(DEVICE(&s->gpio));
+         device_cold_reset(DEVICE(&s->rmt));
++        device_cold_reset(DEVICE(&s->apbctrl));
+         for (int i = 0; i < ESP32_UART_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->uart[i]));
+         }
+@@ -624,7 +641,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     esp32_soc_add_unimp_device(sys_mem, "esp32.hinf", DR_REG_HINF_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.slc", DR_REG_SLC_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.slchost", DR_REG_SLCHOST_BASE, 0x1000);
+-    esp32_soc_add_unimp_device(sys_mem, "esp32.apbctrl", DR_REG_APB_CTRL_BASE, 0x1000);
++    qdev_realize(DEVICE(&s->apbctrl), &s->periph_bus, &error_fatal);
++    esp32_soc_add_periph_device(sys_mem, &s->apbctrl, DR_REG_APB_CTRL_BASE);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.i2s0", DR_REG_I2S_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.i2s1", DR_REG_I2S1_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.pcnt", DR_REG_PCNT_BASE, 0x1000);
+@@ -704,6 +722,7 @@ static void esp32_soc_init(Object *obj)
+ 
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_ESP32_GPIO);
+     object_initialize_child(obj, "rmt", &s->rmt, TYPE_ESP32_RMT);
++    object_initialize_child(obj, "apbctrl", &s->apbctrl, TYPE_ESP32_APB_CTRL);
+ 
+     object_initialize_child(obj, "dport", &s->dport, TYPE_ESP32_DPORT);
+ 
+diff --git a/include/hw/misc/esp32_apb_ctrl.h b/include/hw/misc/esp32_apb_ctrl.h
+new file mode 100644
+index 0000000..e766f78
+--- /dev/null
++++ b/include/hw/misc/esp32_apb_ctrl.h
+@@ -0,0 +1,27 @@
++/*
++ * ESP32 APB_CTRL block: the SYSCON clock registers (TRM chapter 7).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32_APB_CTRL "misc.esp32.apbctrl"
++#define ESP32_APB_CTRL(obj) \
++    OBJECT_CHECK(Esp32ApbCtrlState, (obj), TYPE_ESP32_APB_CTRL)
++
++/* The tracked SYSCON registers, in the order of esp32_apb_ctrl.c */
++#define ESP32_APB_CTRL_REGS 5
++
++typedef struct Esp32ApbCtrlState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    /*
++     * The bytes the guest has written into each tracked register since reset,
++     * merged byte by byte. They start at zero, not at the hardware's reset
++     * values, so they are not a register model. Only the pre-divider count and
++     * the tick numbers are read from them; the rest of each write is checked
++     * as it arrives.
++     */
++    uint32_t reg[ESP32_APB_CTRL_REGS];
++} Esp32ApbCtrlState;
+diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
+index 836c5c6..b9d5538 100644
+--- a/include/hw/misc/esp32_dport.h
++++ b/include/hw/misc/esp32_dport.h
+@@ -108,6 +108,9 @@ void esp32_dport_clear_ill_trap_state(Esp32DportState* s);
+ #define ESP32_DPORT_PERIP_RST_EN_RESET  0u
+ #define ESP32_DPORT_PERIP_RMT           (1u << 9)
+ 
++/* CPUPERIOD_SEL value 3 is reserved (TRM chapter 7, CPU clock period) */
++#define ESP32_CPUPERIOD_RESERVED        3
++
+ 
+ REG32(DPORT_PERIP_CLK_EN, 0xc0)
+ REG32(DPORT_PERIP_RST_EN, 0xc4)
+diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
+index 98d53af..7a2791c 100644
+--- a/include/hw/xtensa/esp32.h
++++ b/include/hw/xtensa/esp32.h
+@@ -13,6 +13,7 @@
+ #include "hw/misc/esp32_aes.h"
+ #include "hw/misc/esp32_ledc.h"
+ #include "hw/misc/esp32_rmt.h"
++#include "hw/misc/esp32_apb_ctrl.h"
+ #include "hw/misc/esp32_rsa.h"
+ #include "hw/timer/esp32_frc_timer.h"
+ #include "hw/timer/esp32_timg.h"
+@@ -52,6 +53,7 @@ typedef struct Esp32SocState {
+     Esp32RsaState rsa;
+     Esp32LEDCState ledc;
+     Esp32RmtState rmt;
++    Esp32ApbCtrlState apbctrl;
+     Esp32EfuseState efuse;
+     Esp32FlashEncryptionState flash_enc;
+     ESPRgbState rgb;
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 7aee89f..2cb731f 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -279,6 +279,7 @@ qtests_xtensa = \
+     'trace-esp32-gpio-test', 'trace-esp32-flash-read-test',
+     'esp32-trace-end-test', 'trace-esp32-tap-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-rmt-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-clock-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
+diff --git a/tests/qtest/trace-esp32-clock-test.c b/tests/qtest/trace-esp32-clock-test.c
+new file mode 100644
+index 0000000..e06c0c2
+--- /dev/null
++++ b/tests/qtest/trace-esp32-clock-test.c
+@@ -0,0 +1,753 @@
++/*
++ * ESP32 clock configuration that the RMT's timing depends on: the SYSCON
++ * registers of the APB_CTRL block and the RTC clock select (TRM chapter 7).
++ * The guest reads what it read before (0, and the two RAM words); the rules
++ * are reported through the pin tap (trace-tap 1; the record format is in
++ * the README, Patch 0007).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "libqtest.h"
++#include "esp32-tap.h"
++
++#define APB_CTRL_BASE 0x3ff66000
++#define APB_ALIAS_BASE 0x60026000
++#define RTC_CNTL_BASE 0x3ff48000
++#define RTC_CNTL_CLK_CONF 0x70
++#define SOC_CLK_SEL_SHIFT 27
++#define APB_EMU_REG 0x78
++#define APB_DATE_REG 0x7c
++#define APB_EMU_VALUE 0x51454d55
++#define APB_DATE_VALUE 0x96042000
++
++#define TAP_PADS 40
++
++static Esp32TapFile tap;
++static GString *tap_text;
++
++static void tap_check_start(void);
++static char *tap_log(void);
++
++static QTestState *start(void)
++{
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    tap_text = g_string_new(NULL);
++    qts = esp32_tap_start(&tap, "esp32");
++    /* Before any assertion: a test never passes with the tap not recording */
++    tap_check_start();
++    return qts;
++}
++
++static void stop(QTestState *qts)
++{
++    qtest_quit(qts);
++    esp32_tap_close(&tap);
++    g_string_free(tap_text, TRUE);
++    tap_text = NULL;
++}
++
++/* The tap's header, then the initial block (every pad once, at time 0) */
++static void tap_check_start(void)
++{
++    char *log = tap_log();
++    char **lines = g_strsplit(log, "\n", -1);
++
++    g_assert_cmpstr(lines[0], ==, "trace-tap 1");
++    for (unsigned pad = 0; pad < TAP_PADS; pad++) {
++        long long ns;
++        unsigned p_pad;
++
++        g_assert_nonnull(lines[pad + 1]);
++        g_assert_cmpint(sscanf(lines[pad + 1], "P %lld %u", &ns, &p_pad),
++                        ==, 2);
++        g_assert_cmpint(ns, ==, 0);
++        g_assert_cmpuint(p_pad, ==, pad);
++    }
++    g_strfreev(lines);
++    g_free(log);
++}
++
++/* Every tap record since the test started, one per line */
++static char *tap_log(void)
++{
++    GPtrArray *records = esp32_tap_records(&tap);
++
++    for (guint i = 0; i < records->len; i++) {
++        g_string_append(tap_text, g_ptr_array_index(records, i));
++        g_string_append_c(tap_text, '\n');
++    }
++    g_ptr_array_unref(records);
++    return g_strdup(tap_text->str);
++}
++
++static void pulse(QTestState *qts, const char *name, int index)
++{
++    qtest_set_irq_in(qts, "/machine/soc", name, index, 1);
++    qtest_set_irq_in(qts, "/machine/soc", name, index, 0);
++}
++
++/* Unmodelled records of `block`: "U <ns> <block> <offset> <value>" */
++static unsigned count_block(const char *log, const char *block)
++{
++    unsigned n = 0;
++    char **lines = g_strsplit(log, "\n", -1);
++
++    for (char **l = lines; *l; l++) {
++        char **f = g_strsplit(*l, " ", -1);
++
++        if (g_strv_length(f) == 5 && strcmp(f[0], "U") == 0 &&
++            strcmp(f[2], block) == 0) {
++            n++;
++        }
++        g_strfreev(f);
++    }
++    g_strfreev(lines);
++    return n;
++}
++
++/* Whether "U <ns> <block> <offset> <value>" (hex) is in the log */
++static bool has_record(const char *log, const char *block, unsigned offset,
++                       unsigned value)
++{
++    char *want_off = g_strdup_printf("%x", offset);
++    char *want_val = g_strdup_printf("%x", value);
++    bool found = false;
++    char **lines = g_strsplit(log, "\n", -1);
++
++    for (char **l = lines; *l && !found; l++) {
++        char **f = g_strsplit(*l, " ", -1);
++
++        found = g_strv_length(f) == 5 && strcmp(f[0], "U") == 0 &&
++                strcmp(f[2], block) == 0 && strcmp(f[3], want_off) == 0 &&
++                strcmp(f[4], want_val) == 0;
++        g_strfreev(f);
++    }
++    g_strfreev(lines);
++    g_free(want_off);
++    g_free(want_val);
++    return found;
++}
++
++static void apb_write(QTestState *qts, uint64_t offset, uint32_t value)
++{
++    qtest_writel(qts, APB_CTRL_BASE + offset, value);
++}
++
++static void rtc_clk_select(QTestState *qts, unsigned soc_sel)
++{
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF,
++                 soc_sel << SOC_CLK_SEL_SHIFT);
++}
++
++/*
++ * Reads: every word of the block reads 0 except the two RAM words that the
++ * machine sets up (the chip's identification and date), and a write does not
++ * change a read. This is the guest's view the rules must not change.
++ */
++static void test_guest_view(void)
++{
++    QTestState *qts = start();
++
++    for (uint64_t off = 0; off < 0x1000; off += 4) {
++        uint32_t want = off == APB_EMU_REG ? APB_EMU_VALUE :
++                        off == APB_DATE_REG ? APB_DATE_VALUE : 0;
++
++        g_assert_cmphex(qtest_readl(qts, APB_CTRL_BASE + off), ==, want);
++    }
++    apb_write(qts, 0x0, 0x12345678);
++    apb_write(qts, 0x4, 0xffffffff);
++    g_assert_cmphex(qtest_readl(qts, APB_CTRL_BASE + 0x0), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, APB_CTRL_BASE + 0x4), ==, 0);
++    g_assert_cmphex(qtest_readb(qts, APB_CTRL_BASE + 0x0), ==, 0);
++    stop(qts);
++}
++
++/*
++ * SYSCON_PRE_DIV_CNT (bits 0 to 9): a nonzero field is reported; bit 10 is
++ * not in the field.
++ */
++static void test_pre_div(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    apb_write(qts, 0x0, 0x400);
++    apb_write(qts, 0x0, 0x0);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 0);
++    g_free(log);
++
++    apb_write(qts, 0x0, 0x3ff);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_assert_true(has_record(log, "syscon", 0x0, 0x3ff));
++    g_free(log);
++    stop(qts);
++}
++
++/* A byte write that sets a bit of the field is reported at its own offset */
++static void test_pre_div_byte(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writeb(qts, APB_CTRL_BASE + 0x1, 0x01);
++    log = tap_log();
++    g_assert_true(has_record(log, "syscon", 0x1, 0x01));
++    g_free(log);
++    stop(qts);
++}
++
++/* A half-word write covering the field is reported; one above it is quiet */
++static void test_pre_div_halfword(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writew(qts, APB_CTRL_BASE + 0x0, 0x0001);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_assert_true(has_record(log, "syscon", 0x0, 0x1));
++    g_free(log);
++
++    qtest_writew(qts, APB_CTRL_BASE + 0x2, 0x0001);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* The field stays nonzero: each write that leaves it so is reported */
++static void test_pre_div_unchanged(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    apb_write(qts, 0x0, 0x1);
++    apb_write(qts, 0x0, 0x1);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 2);
++    g_free(log);
++    stop(qts);
++}
++
++/* Bytes 2 and 3 of SYSCLK_CONF are reserved: not the field, so quiet */
++static void test_pre_div_high_bytes(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writeb(qts, APB_CTRL_BASE + 0x2, 0xff);
++    qtest_writeb(qts, APB_CTRL_BASE + 0x3, 0xff);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 0);
++    g_free(log);
++
++    /* Bits 14 and 15 are reserved (the SDK names bits 0 to 13): quiet */
++    apb_write(qts, 0x0, 0xc000);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/* A write of the same value through the APB alias reaches the same register */
++static void test_alias_write(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writel(qts, APB_ALIAS_BASE + 0x4, 39);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 0);
++    g_free(log);
++
++    qtest_writel(qts, APB_ALIAS_BASE + 0x4, 40);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_assert_true(has_record(log, "syscon", 0x4, 40));
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * REF_TICK divider with a documented value (XTAL 39, PLL 79): the value is
++ * quiet; another value is reported.
++ */
++static void test_tick(QTestState *qts, uint64_t reg, uint32_t good,
++                      uint32_t bad)
++{
++    char *log;
++
++    apb_write(qts, reg, good);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 0);
++    g_free(log);
++
++    apb_write(qts, reg, bad);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_assert_true(has_record(log, "syscon", reg, bad));
++    g_free(log);
++}
++
++static void test_xtal_tick(void)
++{
++    QTestState *qts = start();
++
++    test_tick(qts, 0x4, 39, 40);
++    stop(qts);
++}
++
++static void test_pll_tick(void)
++{
++    QTestState *qts = start();
++
++    test_tick(qts, 0x8, 79, 80);
++    stop(qts);
++}
++
++/*
++ * A divider with no value that gives 1 MHz (CK8M_TICK, APLL_TICK): a write to
++ * another byte is quiet, and any write that touches the field is reported with
++ * the value as written.
++ */
++static void test_no_value(QTestState *qts, uint64_t reg, uint32_t value)
++{
++    char *log;
++
++    qtest_writeb(qts, APB_CTRL_BASE + reg + 1, 0x12);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 0);
++    g_free(log);
++
++    apb_write(qts, reg, value);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_assert_true(has_record(log, "syscon", reg, value));
++    g_free(log);
++}
++
++static void test_ck8m_tick(void)
++{
++    QTestState *qts = start();
++
++    test_no_value(qts, 0xc, 7);
++    stop(qts);
++}
++
++static void test_apll_tick(void)
++{
++    QTestState *qts = start();
++
++    test_no_value(qts, 0x3c, 39);
++    stop(qts);
++}
++
++/* A write to another byte of a documented divider does not write its field */
++static void test_tick_other_byte(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writeb(qts, APB_CTRL_BASE + 0x5, 0x12);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 0);
++    g_free(log);
++
++    qtest_writeb(qts, APB_CTRL_BASE + 0x4, 0x28);
++    log = tap_log();
++    g_assert_true(has_record(log, "syscon", 0x4, 0x28));
++    g_free(log);
++    stop(qts);
++}
++
++/* The reported value is the access's value in 32 bits, not the 64-bit one */
++static void test_value_masked(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writeq(qts, APB_CTRL_BASE + 0x0, 0x100000001ULL);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_assert_true(has_record(log, "syscon", 0x0, 0x1));
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * After a digital reset the field is 0 again (the reset clears the device):
++ * the write that leaves it 0 is quiet. Before the reset the field was 1.
++ */
++static void test_reset_digital_shadow(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    apb_write(qts, 0x0, 0x1);
++    pulse(qts, "dig-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    qtest_writeb(qts, APB_CTRL_BASE + 0x1, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* A CPU reset does not reach this block: the field is still 1, so reported */
++static void test_reset_cpu_shadow(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    apb_write(qts, 0x0, 0x1);
++    pulse(qts, "cpu-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    qtest_writeb(qts, APB_CTRL_BASE + 0x1, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "syscon"), ==, 2);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * The two RAM words (0x78 and 0x7c) read by byte and half-word, and through
++ * the alias, which reads 0 there as the placeholder did.
++ */
++static void test_ram_words(void)
++{
++    QTestState *qts = start();
++
++    g_assert_cmphex(qtest_readb(qts, APB_CTRL_BASE + APB_EMU_REG), ==, 0x55);
++    g_assert_cmphex(qtest_readw(qts, APB_CTRL_BASE + APB_EMU_REG), ==, 0x4d55);
++    g_assert_cmphex(qtest_readb(qts, APB_CTRL_BASE + APB_DATE_REG), ==, 0x00);
++    g_assert_cmphex(qtest_readb(qts, APB_CTRL_BASE + 0x7d), ==, 0x20);
++    g_assert_cmphex(qtest_readw(qts, APB_CTRL_BASE + APB_DATE_REG), ==, 0x2000);
++    g_assert_cmphex(qtest_readw(qts, APB_CTRL_BASE + 0x7e), ==, 0x9604);
++    g_assert_cmphex(qtest_readl(qts, APB_ALIAS_BASE + APB_EMU_REG), ==, 0);
++    g_assert_cmphex(qtest_readb(qts, APB_ALIAS_BASE + APB_DATE_REG), ==, 0);
++    g_assert_cmphex(qtest_readw(qts, APB_ALIAS_BASE + APB_DATE_REG), ==, 0);
++    stop(qts);
++}
++
++/*
++ * RTC_CNTL_SOC_CLK_SEL: PLL (1) and XTAL (0) are quiet; RC_FAST (2) and APLL
++ * (3) are reported at the write that selects them, with the register's value.
++ */
++static void test_rtc_select(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    rtc_clk_select(qts, 1);
++    rtc_clk_select(qts, 0);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 0);
++    g_free(log);
++
++    rtc_clk_select(qts, 2);
++    log = tap_log();
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_CLK_CONF, 2u << 27));
++    g_free(log);
++
++    rtc_clk_select(qts, 3);
++    log = tap_log();
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_CLK_CONF, 3u << 27));
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 2);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * A narrow store to the clock configuration is not modelled: reported at its
++ * own address (the byte at 0x73, the half-word at 0x72), with the value.
++ */
++static void test_rtc_select_narrow(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writeb(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF + 3, 0x10);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 1);
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_CLK_CONF + 3, 0x10));
++    g_free(log);
++
++    qtest_writew(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF + 2, 0x1000);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 2);
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_CLK_CONF + 2, 0x1000));
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * The record is written from the RTC register write only: a CPU_PER_CONF write
++ * is not a clock-select write and writes no rtc record.
++ */
++static void test_rtc_not_on_clk_update(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    rtc_clk_select(qts, 2);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 1);
++    g_free(log);
++
++    pulse(qts, "clk-update", 0);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * BB_PLL power-down (RTC_CNTL_OPTIONS0 bit 10, SDK rtc_cntl_reg.h) while the
++ * PLL is the source: reported at the second of the two writes, in either
++ * order. Switching to the crystal first, then powering the PLL down, is quiet.
++ */
++#define RTC_CNTL_OPTIONS0 0x0
++#define RTC_OPTIONS0_BBPLL_FORCE_PD (1u << 10)
++#define RTC_SOC_CLK_PLL 1
++
++static void rtc_options0_write(QTestState *qts, uint32_t value)
++{
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_OPTIONS0, value);
++}
++
++/* The PLL selected, then the PLL powered down: reported at the power-down write */
++static void test_bbpll_pd_after_pll_select(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    rtc_clk_select(qts, RTC_SOC_CLK_PLL);
++    rtc_options0_write(qts, RTC_OPTIONS0_BBPLL_FORCE_PD);
++    log = tap_log();
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_OPTIONS0,
++                             RTC_OPTIONS0_BBPLL_FORCE_PD));
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* The PLL powered down first, then selected: reported at the selecting write */
++static void test_bbpll_pd_before_pll_select(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    rtc_options0_write(qts, RTC_OPTIONS0_BBPLL_FORCE_PD);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 0);
++    g_free(log);
++
++    rtc_clk_select(qts, RTC_SOC_CLK_PLL);
++    log = tap_log();
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_CLK_CONF,
++                             RTC_SOC_CLK_PLL << SOC_CLK_SEL_SHIFT));
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 1);
++    g_free(log);
++    stop(qts);
++}
++
++/* The crystal selected, then the PLL powered down: quiet */
++static void test_bbpll_pd_after_xtal_quiet(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    rtc_clk_select(qts, RTC_SOC_CLK_PLL);
++    rtc_clk_select(qts, 0);
++    rtc_options0_write(qts, RTC_OPTIONS0_BBPLL_FORCE_PD);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, 0);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * Reserved selector values (TRM chapter 7): ANA_CLK_RTC_SEL 3 (bits 31:30)
++ * and DPORT CPUPERIOD_SEL 3 (bits 1:0) would index the three-entry tables of
++ * the clock model. Each is refused: the field keeps its value and the write
++ * is reported.
++ */
++#define RTC_ANA_CLK_RTC_SEL_SHIFT 30
++#define DPORT_BASE 0x3ff00000
++#define DPORT_CPU_PER_CONF_OFFSET 0x3c
++
++static void test_ana_sel_reserved_refused(void)
++{
++    QTestState *qts = start();
++    char *log;
++    unsigned before;
++
++    rtc_clk_select(qts, 0);
++    log = tap_log();
++    before = count_block(log, "rtc");
++    g_free(log);
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF,
++                 3u << RTC_ANA_CLK_RTC_SEL_SHIFT);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, before + 1);
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_CLK_CONF,
++                             3u << RTC_ANA_CLK_RTC_SEL_SHIFT));
++    g_free(log);
++    g_assert_cmphex((qtest_readl(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF) >>
++                     RTC_ANA_CLK_RTC_SEL_SHIFT) & 3, ==, 0);
++    stop(qts);
++}
++
++static void test_cpuperiod_reserved_refused(void)
++{
++    QTestState *qts = start();
++    char *log;
++
++    qtest_writel(qts, DPORT_BASE + DPORT_CPU_PER_CONF_OFFSET, 1);
++    g_assert_cmphex(qtest_readl(qts, DPORT_BASE + DPORT_CPU_PER_CONF_OFFSET),
++                    ==, 1);
++    qtest_writel(qts, DPORT_BASE + DPORT_CPU_PER_CONF_OFFSET, 3);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "dport"), ==, 1);
++    g_assert_true(has_record(log, "dport", DPORT_CPU_PER_CONF_OFFSET, 3));
++    g_free(log);
++    g_assert_cmphex(qtest_readl(qts, DPORT_BASE + DPORT_CPU_PER_CONF_OFFSET),
++                    ==, 1);
++    stop(qts);
++}
++
++/*
++ * Reset defaults of the clock guard. The RTC reset returns BBPLL_FORCE_PD to
++ * its reset value (0, SDK rtc_cntl_reg.h); a digital reset keeps it. The
++ * watchdog is disabled after a reset, as the RMT tests do, so the reset is the
++ * only one.
++ */
++#define TIMG0_BASE 0x3ff5f000
++#define TIMG_WDTCONFIG0 0x48
++#define TIMG_WDTWPROTECT 0x64
++#define TIMG_WDT_WKEY 0x50d83aa1u
++
++static void tg0_wdt_disable(QTestState *qts)
++{
++    qtest_writel(qts, TIMG0_BASE + TIMG_WDTWPROTECT, TIMG_WDT_WKEY);
++    qtest_writel(qts, TIMG0_BASE + TIMG_WDTCONFIG0, 0);
++    qtest_writel(qts, TIMG0_BASE + TIMG_WDTWPROTECT, 0);
++}
++
++/* The PLL forced down on the crystal, then a full reset, then the PLL selected: quiet */
++static void test_bbpll_full_reset_clears(void)
++{
++    QTestState *qts = start();
++    char *log;
++    unsigned before;
++
++    rtc_options0_write(qts, RTC_OPTIONS0_BBPLL_FORCE_PD);
++    log = tap_log();
++    before = count_block(log, "rtc");
++    g_free(log);
++    qtest_qmp(qts, "{'execute': 'system_reset'}");
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    rtc_clk_select(qts, RTC_SOC_CLK_PLL);
++    log = tap_log();
++    g_assert_cmpuint(count_block(log, "rtc"), ==, before);
++    g_free(log);
++    stop(qts);
++}
++
++/* The same with a digital reset: the bit is kept, so selecting the PLL is reported */
++static void test_bbpll_digital_reset_keeps(void)
++{
++    QTestState *qts = start();
++    char *log;
++    unsigned before;
++
++    rtc_options0_write(qts, RTC_OPTIONS0_BBPLL_FORCE_PD);
++    pulse(qts, "dig-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    log = tap_log();
++    before = count_block(log, "rtc");
++    g_free(log);
++    rtc_clk_select(qts, RTC_SOC_CLK_PLL);
++    log = tap_log();
++    g_assert_true(has_record(log, "rtc", RTC_CNTL_CLK_CONF,
++                             RTC_SOC_CLK_PLL << SOC_CLK_SEL_SHIFT));
++    g_assert_cmpuint(count_block(log, "rtc"), ==, before + 1);
++    g_free(log);
++    stop(qts);
++}
++
++/*
++ * The RTC reset restores the fast clock select from the same definition the
++ * cold start uses: a changed select reads back the power-on value after a full
++ * reset.
++ */
++static void test_fast_select_after_full_reset(void)
++{
++    QTestState *qts = start();
++    uint32_t power_on = qtest_readl(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF);
++
++    qtest_writel(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF,
++                 power_on ^ (1u << 29));
++    g_assert_cmphex(qtest_readl(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF) &
++                    (1u << 29), ==, (power_on ^ (1u << 29)) & (1u << 29));
++    qtest_qmp(qts, "{'execute': 'system_reset'}");
++    qtest_qmp_eventwait(qts, "RESET");
++    tg0_wdt_disable(qts);
++    g_assert_cmphex(qtest_readl(qts, RTC_CNTL_BASE + RTC_CNTL_CLK_CONF), ==,
++                    power_on);
++    stop(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/trace/esp32/clock/guest-view", test_guest_view);
++    qtest_add_func("/trace/esp32/clock/pre-div", test_pre_div);
++    qtest_add_func("/trace/esp32/clock/pre-div-byte", test_pre_div_byte);
++    qtest_add_func("/trace/esp32/clock/pre-div-halfword",
++                   test_pre_div_halfword);
++    qtest_add_func("/trace/esp32/clock/pre-div-unchanged",
++                   test_pre_div_unchanged);
++    qtest_add_func("/trace/esp32/clock/pre-div-high-bytes",
++                   test_pre_div_high_bytes);
++    qtest_add_func("/trace/esp32/clock/alias-write", test_alias_write);
++    qtest_add_func("/trace/esp32/clock/xtal-tick", test_xtal_tick);
++    qtest_add_func("/trace/esp32/clock/pll-tick", test_pll_tick);
++    qtest_add_func("/trace/esp32/clock/ck8m-tick", test_ck8m_tick);
++    qtest_add_func("/trace/esp32/clock/apll-tick", test_apll_tick);
++    qtest_add_func("/trace/esp32/clock/tick-other-byte", test_tick_other_byte);
++    qtest_add_func("/trace/esp32/clock/value-masked", test_value_masked);
++    qtest_add_func("/trace/esp32/clock/reset-digital-shadow",
++                   test_reset_digital_shadow);
++    qtest_add_func("/trace/esp32/clock/reset-cpu-shadow",
++                   test_reset_cpu_shadow);
++    qtest_add_func("/trace/esp32/clock/ram-words", test_ram_words);
++    qtest_add_func("/trace/esp32/clock/rtc-select", test_rtc_select);
++    qtest_add_func("/trace/esp32/clock/rtc-select-narrow",
++                   test_rtc_select_narrow);
++    qtest_add_func("/trace/esp32/clock/rtc-not-on-clk-update",
++                   test_rtc_not_on_clk_update);
++    qtest_add_func("/trace/esp32/clock/bbpll-pd-after-pll",
++                   test_bbpll_pd_after_pll_select);
++    qtest_add_func("/trace/esp32/clock/bbpll-pd-before-pll",
++                   test_bbpll_pd_before_pll_select);
++    qtest_add_func("/trace/esp32/clock/bbpll-pd-after-xtal",
++                   test_bbpll_pd_after_xtal_quiet);
++    qtest_add_func("/trace/esp32/clock/ana-sel-reserved",
++                   test_ana_sel_reserved_refused);
++    qtest_add_func("/trace/esp32/clock/cpuperiod-reserved",
++                   test_cpuperiod_reserved_refused);
++    qtest_add_func("/trace/esp32/clock/bbpll-full-reset-clears",
++                   test_bbpll_full_reset_clears);
++    qtest_add_func("/trace/esp32/clock/bbpll-digital-reset-keeps",
++                   test_bbpll_digital_reset_keeps);
++    qtest_add_func("/trace/esp32/clock/fast-select-full-reset",
++                   test_fast_select_after_full_reset);
++    return g_test_run();
++}
+diff --git a/tests/qtest/trace-esp32-rmt-test.c b/tests/qtest/trace-esp32-rmt-test.c
+index 3f64677..d756e92 100644
+--- a/tests/qtest/trace-esp32-rmt-test.c
++++ b/tests/qtest/trace-esp32-rmt-test.c
+@@ -1051,9 +1051,15 @@ static void test_driver_sequence(void)
+ 
+ /* TIMG0 watchdog registers (TRM 13, WDT); the write-protect key as the model */
+ #define TIMG0_BASE 0x3ff5f000
++#define TIMG1_BASE 0x3ff60000
+ #define TIMG_WDTCONFIG0 0x48
++#define TIMG_WDTCONFIG1 0x4c
++#define TIMG_WDTCONFIG2 0x50
++#define TIMG_WDTFEED 0x60
+ #define TIMG_WDTWPROTECT 0x64
+ #define TIMG_WDT_WKEY 0x50d83aa1u
++#define TIMG_WDT_CPU_RESET 2
++#define TIMG_WDT_SYSTEM_RESET 3
+ 
+ /* Disables TG0's watchdog the way the bootloader does: unlock, clear, lock */
+ static void tg0_wdt_disable(QTestState *qts)
+@@ -2398,6 +2404,109 @@ static void reset_mid_entry(bool full)
+  * reset is dispatched, its scope is the system's, and the transmission stops
+  * without a report.
+  */
++typedef struct ResetCauseCase {
++    uint32_t strobes;
++    unsigned scope;
++    unsigned pro_cause;
++    unsigned app_cause;
++} ResetCauseCase;
++
++/* One OPTIONS0 write must dispatch one reset with the winning causes. */
++static void test_reset_causes(gconstpointer data)
++{
++    const ResetCauseCase *test = data;
++    QTestState *qts = start();
++    size_t mark = log_length();
++    char *log;
++    char **lines;
++    unsigned records = 0;
++
++    qtest_writel(qts, RTC_CNTL_BASE, test->strobes);
++    if (test->strobes == BIT(4)) {
++        qtest_clock_step(qts, 1);
++    } else {
++        qtest_qmp_eventwait(qts, "RESET");
++    }
++    log = tap_log();
++    lines = g_strsplit(log + mark, "\n", -1);
++    for (char **line = lines; *line; line++) {
++        unsigned long long ns;
++        unsigned scope, pro, app;
++        char extra;
++
++        if (!g_str_has_prefix(*line, "R ")) {
++            continue;
++        }
++        g_test_message("reset record: %s", *line);
++        g_assert_cmpint(sscanf(*line, "R %llu %x %u %u %c",
++                               &ns, &scope, &pro, &app, &extra), ==, 4);
++        g_assert_cmphex(scope, ==, test->scope);
++        g_assert_cmpuint(pro, ==, test->pro_cause);
++        g_assert_cmpuint(app, ==, test->app_cause);
++        records++;
++    }
++    g_assert_cmpuint(records, ==, 1);
++    g_assert_cmphex(qtest_readl(qts, RTC_CNTL_BASE) &
++                    (BIT(31) | BIT(5) | BIT(4)), ==, 0);
++    g_strfreev(lines);
++    g_free(log);
++    stop(qts);
++}
++
++typedef struct WatchdogResetCase {
++    unsigned mode0;
++    unsigned mode1;
++    unsigned cause;
++} WatchdogResetCase;
++
++static void configure_watchdog(QTestState *qts, uint32_t base,
++                               unsigned mode, unsigned timeout)
++{
++    qtest_writel(qts, base + TIMG_WDTWPROTECT, TIMG_WDT_WKEY);
++    qtest_writel(qts, base + TIMG_WDTCONFIG0, 0);
++    qtest_writel(qts, base + TIMG_WDTCONFIG1, 40u << 16);
++    qtest_writel(qts, base + TIMG_WDTCONFIG2, timeout);
++    qtest_writel(qts, base + TIMG_WDTCONFIG0, BIT(31) | (mode << 29));
++    qtest_writel(qts, base + TIMG_WDTFEED, 1);
++}
++
++static void test_watchdog_reset_order(gconstpointer data)
++{
++    const WatchdogResetCase *test = data;
++    QTestState *qts = start();
++    size_t mark = log_length();
++    char *log;
++    char **lines;
++    unsigned records = 0;
++
++    configure_watchdog(qts, TIMG0_BASE, test->mode0, 100);
++    configure_watchdog(qts, TIMG1_BASE, test->mode1, 200);
++    qtest_clock_step(qts, 300000);
++    qtest_qmp_eventwait(qts, "RESET");
++    log = tap_log();
++    lines = g_strsplit(log + mark, "\n", -1);
++    for (char **line = lines; *line; line++) {
++        unsigned long long ns;
++        unsigned scope, pro, app;
++        char extra;
++
++        if (!g_str_has_prefix(*line, "R ")) {
++            continue;
++        }
++        g_test_message("reset record: %s", *line);
++        g_assert_cmpint(sscanf(*line, "R %llu %x %u %u %c",
++                               &ns, &scope, &pro, &app, &extra), ==, 4);
++        g_assert_cmphex(scope, ==, 7);
++        g_assert_cmpuint(pro, ==, test->cause);
++        g_assert_cmpuint(app, ==, test->cause);
++        records++;
++    }
++    g_assert_cmpuint(records, ==, 1);
++    g_strfreev(lines);
++    g_free(log);
++    stop(qts);
++}
++
+ static void test_sys_and_cpu_one_reset(void)
+ {
+     QTestState *qts = start();
+@@ -3268,6 +3377,41 @@ int main(int argc, char **argv)
+     }
+     qtest_add_func("/trace/esp32/rmt/report-tag/write-reset-distinct",
+                    test_ram_write_reset_tag_distinct);
++    static const ResetCauseCase reset_causes[] = {
++        { BIT(31) | BIT(5), 7, 3, 3 },
++        { BIT(31) | BIT(4), 7, 3, 3 },
++        { BIT(31) | BIT(5) | BIT(4), 7, 3, 3 },
++        { BIT(5), 1, 12, 1 },
++        { BIT(4), 2, 1, 12 },
++        { BIT(5) | BIT(4), 3, 12, 12 },
++        { BIT(31), 7, 3, 3 },
++    };
++    static const char *const reset_cause_names[] = {
++        "system-pro", "system-app", "system-both", "pro-only", "app-only",
++        "pro-app", "system-only",
++    };
++    for (size_t i = 0; i < G_N_ELEMENTS(reset_causes); i++) {
++        char *path = g_strdup_printf("/trace/esp32/rmt/reset/causes/%s",
++                                     reset_cause_names[i]);
++
++        qtest_add_data_func(path, &reset_causes[i], test_reset_causes);
++        g_free(path);
++    }
++    static const WatchdogResetCase watchdog_cases[] = {
++        { TIMG_WDT_SYSTEM_RESET, TIMG_WDT_SYSTEM_RESET, 7 },
++        { TIMG_WDT_SYSTEM_RESET, TIMG_WDT_CPU_RESET, 7 },
++        { TIMG_WDT_CPU_RESET, TIMG_WDT_SYSTEM_RESET, 8 },
++    };
++    static const char *const watchdog_names[] = {
++        "system-system", "system-cpu", "cpu-system",
++    };
++    for (size_t i = 0; i < G_N_ELEMENTS(watchdog_cases); i++) {
++        char *path = g_strdup_printf("/trace/esp32/rmt/reset/watchdog/%s",
++                                     watchdog_names[i]);
++
++        qtest_add_data_func(path, &watchdog_cases[i], test_watchdog_reset_order);
++        g_free(path);
++    }
+     static const NarrowReadCase narrow_reads[] = {
+         { RMT_CONF0(0), 0, 1 }, { RMT_CONF0(0), 1, 1 },
+         { RMT_CONF0(0), 2, 1 }, { RMT_CONF0(0), 3, 1 },
+diff --git a/tests/qtest/trace-esp32-tap-test.c b/tests/qtest/trace-esp32-tap-test.c
+index 0e7177b..e247e36 100644
+--- a/tests/qtest/trace-esp32-tap-test.c
++++ b/tests/qtest/trace-esp32-tap-test.c
+@@ -1219,7 +1219,7 @@ static void test_narrow_out_sel(void)
+     esp32_tap_close(&tap);
+ }
+ 
+-/* A digital reset: R with mask 7 (PRO, APP, peripherals; RTC is not reset) */
++/* A digital reset records scope 7 and both software-system causes. */
+ static void test_reset_record_digital(void)
+ {
+     Esp32TapFile tap;
+@@ -1235,7 +1235,7 @@ static void test_reset_record_digital(void)
+     qtest_qmp_eventwait(qts, "RESET");
+     records = esp32_tap_records(&tap);
+     g_assert_cmpuint(records->len, >=, 1);
+-    g_assert_cmpstr(g_ptr_array_index(records, 0), ==, "R 0 7 1 1");
++    g_assert_cmpstr(g_ptr_array_index(records, 0), ==, "R 0 7 3 3");
+     g_ptr_array_unref(records);
+     qtest_quit(qts);
+     esp32_tap_close(&tap);
+@@ -2241,7 +2241,7 @@ static const char *const scripted_transcript[] = {
+     "F 0 1 end",
+     "W 0 25 rtcio", "U 0 rtcio 84 80040000", "P 0 25 X N rtc c",
+     "W 0 25 rtcio", "P 0 25 X N iomux0 c",
+-    "R 0 7 1 1", "P 0 5 X U iomux0 c",
++    "R 0 7 3 3", "P 0 5 X U iomux0 c",
+ };
+ 
+ /*

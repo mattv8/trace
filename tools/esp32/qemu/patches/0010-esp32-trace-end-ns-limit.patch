@@ -1,0 +1,147 @@
+From d2d6aa5633f3c50bfaf11fd591fc97960ea34b73 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Mon, 21 Dec 2026 22:53:56 -0700
+Subject: [PATCH] hw/xtensa: esp32: raise the trace-end-ns limit to 900 s
+
+Raise the maximum accepted trace-end-ns from 60 seconds to 900 seconds
+of virtual time. The range check, start-up error and property description
+share the same maximum. The rest of the range and the canonical decimal
+form are unchanged: no sign, whitespace, suffix or leading zero.
+
+The maximum-value test checks acceptance at start-up, not that a timer
+fires at 900 seconds. The next value is rejected with the limit reported
+in the error message.
+---
+ hw/xtensa/esp32.c                  | 17 +++++++----
+ tests/qtest/esp32-trace-end-test.c | 48 ++++++++++++++++++++++++++++--
+ 2 files changed, 58 insertions(+), 7 deletions(-)
+
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index 1abf8ce..eefb0aa 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -818,8 +818,11 @@ static uint64_t translate_phys_addr(void *opaque, uint64_t addr)
+ }
+ 
+ 
+-/* Largest accepted trace-end-ns: 60 seconds of virtual time */
+-#define ESP32_TRACE_END_NS_MAX 60000000000ULL
++/*
++ * Largest accepted trace-end-ns: 900 seconds of virtual time. The check, the
++ * start-up message and the property description are all built from it.
++ */
++#define ESP32_TRACE_END_NS_MAX 900000000000ULL
+ 
+ struct Esp32MachineState {
+     MachineState parent;
+@@ -965,7 +968,8 @@ static void esp32_machine_set_trace_end_ns(Object *obj, const char *value,
+         qemu_strtou64(value, &end, 10, &ns) != 0 || *end != '\0' ||
+         ns < 1 || ns > ESP32_TRACE_END_NS_MAX) {
+         error_setg(errp,
+-                   "trace-end-ns must be a decimal integer from 1 to 60000000000");
++                   "trace-end-ns must be a decimal integer from 1 to %" PRIu64,
++                   (uint64_t)ESP32_TRACE_END_NS_MAX);
+         return;
+     }
+     ms->trace_end_ns = ns;
+@@ -1115,6 +1119,7 @@ static ram_addr_t esp32_fixup_ram_size(ram_addr_t requested_size)
+ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
++    char *desc;
+     mc->desc = "Espressif ESP32 machine";
+     mc->init = esp32_machine_init;
+     mc->max_cpus = 2;
+@@ -1123,8 +1128,10 @@ static void esp32_machine_class_init(ObjectClass *oc, void *data)
+     mc->fixup_ram_size = esp32_fixup_ram_size;
+     object_class_property_add_str(oc, "trace-end-ns", NULL,
+                                   esp32_machine_set_trace_end_ns);
+-    object_class_property_set_description(oc, "trace-end-ns",
+-        "stop at this virtual time in nanoseconds (1 to 60000000000)");
++    desc = g_strdup_printf("stop at this virtual time in nanoseconds (1 to "
++                           "%" PRIu64 ")", (uint64_t)ESP32_TRACE_END_NS_MAX);
++    object_class_property_set_description(oc, "trace-end-ns", desc);
++    g_free(desc);
+ }
+ 
+ static const TypeInfo esp32_info = {
+diff --git a/tests/qtest/esp32-trace-end-test.c b/tests/qtest/esp32-trace-end-test.c
+index 4f15aff..713eb07 100644
+--- a/tests/qtest/esp32-trace-end-test.c
++++ b/tests/qtest/esp32-trace-end-test.c
+@@ -14,6 +14,7 @@
+ 
+ #define END_LINE_PREFIX "trace-end-ns reached "
+ #define WALL_LIMIT_MS 30000
++#define ACCEPT_WALL_LIMIT_MS 3000
+ 
+ static const char *qemu_binary(void)
+ {
+@@ -148,7 +149,47 @@ static void test_unset_prints_nothing(void)
+ }
+ 
+ /*
+- * Values outside 1..60000000000 and anything but a canonical decimal are
++ * The largest accepted value starts the emulator, and the test stops it at
++ * ACCEPT_WALL_LIMIT_MS. This shows that the value is accepted at start-up, not
++ * that the timer was armed: the guest executes instructions, so its virtual
++ * clock advances at the instruction rate and the bound is not reached in that
++ * time. Start-up is the only point where an out-of-range value is refused, so a
++ * running process means the value was accepted.
++ */
++static void test_limit_accepted(void)
++{
++    GString *err = g_string_new(NULL);
++    bool timed_out;
++    int code = run_emulator(",trace-end-ns=900000000000", ACCEPT_WALL_LIMIT_MS,
++                            &timed_out, err);
++
++    g_assert_true(timed_out);
++    g_assert_cmpint(code, ==, -1);
++    g_assert_null(strstr(err->str, "trace-end-ns must be"));
++    g_string_free(err, TRUE);
++}
++
++/*
++ * One nanosecond over the limit is refused, with the limit printed in the
++ * message.
++ */
++static void test_limit_refused_with_figure(void)
++{
++    GString *err = g_string_new(NULL);
++    bool timed_out;
++    int code = run_emulator(",trace-end-ns=900000000001", WALL_LIMIT_MS,
++                            &timed_out, err);
++
++    g_assert_false(timed_out);
++    g_assert_cmpint(code, ==, 1);
++    g_assert_nonnull(strstr(err->str,
++                     "trace-end-ns must be a decimal integer from 1 to "
++                     "900000000000\n"));
++    g_string_free(err, TRUE);
++}
++
++/*
++ * Values outside 1..900000000000 and anything but a canonical decimal are
+  * start-up errors: exit status 1, and no line.
+  */
+ static void test_invalid_values_are_rejected(void)
+@@ -156,7 +197,7 @@ static void test_invalid_values_are_rejected(void)
+     static const char *const values[] = {
+         ",trace-end-ns=0", ",trace-end-ns=0005", ",trace-end-ns=+5",
+         ",trace-end-ns= 5", ",trace-end-ns=5 ",
+-        ",trace-end-ns=60000000001", ",trace-end-ns=abc", ",trace-end-ns=1x",
++        ",trace-end-ns=900000000001", ",trace-end-ns=abc", ",trace-end-ns=1x",
+         ",trace-end-ns=0x10", ",trace-end-ns=-5", ",trace-end-ns=",
+         ",trace-end-ns=99999999999999999999999",
+     };
+@@ -186,6 +227,9 @@ int main(int argc, char **argv)
+                     test_bound_of_one_nanosecond);
+     g_test_add_func("/esp32/trace-end/unset-prints-nothing",
+                     test_unset_prints_nothing);
++    g_test_add_func("/esp32/trace-end/limit-accepted", test_limit_accepted);
++    g_test_add_func("/esp32/trace-end/limit-refused-with-figure",
++                    test_limit_refused_with_figure);
+     g_test_add_func("/esp32/trace-end/invalid-rejected",
+                     test_invalid_values_are_rejected);
+     return g_test_run();

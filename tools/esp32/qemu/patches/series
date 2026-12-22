@@ -5,3 +5,6 @@
 0005-esp32-wifi-wpa2-psk-access-point.patch
 0006-esp32-iomux-rtcio-pads.patch
 0007-esp32-trace-pin-tap.patch
+0008-esp32-rmt-transmit.patch
+0009-esp32-clock-config-unmodelled.patch
+0010-esp32-trace-end-ns-limit.patch

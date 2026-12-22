@@ -228,7 +228,8 @@ This patch adds a pin tap to the GPIO model, a hook in the RTC control device, a
 three SoC changes: the reset record, the setter that gives the tap its bound, and
 the bound's timer. The bound is set with the `trace-end-ns` machine property, for
 example `-machine esp32,trace-end-ns=<ns>`; its accepted values are those of patch
-0004. The tap writes one line per record, in the format below, with times in virtual
+0004, with the maximum raised to 900 s by patch 0010 (`ESP32_TRACE_END_NS_MAX` in `hw/xtensa/esp32.c`).
+The tap writes one line per record, in the format below, with times in virtual
 nanoseconds. Attach it with:
 
 ```
@@ -259,7 +260,8 @@ enumeration in `include/hw/misc/esp32_rtc_cntl.h`: 1 power-on, 3 software system
 reset, 4 overall watchdog, 5 deep sleep, 6 SDIO, 7 and 8 timer group system reset,
 9 RTC watchdog system reset, 11 timer group CPU reset, 12 software CPU reset, 13 RTC
 watchdog CPU reset, 14 external CPU reset, 15 brown-out, and 16 RTC reset. A digital
-reset has mask `7`, a system reset mask `f`, and a CPU reset mask `1` or `2`. The
+reset has mask `7`, a CPU reset mask `1` or `2`, and a reset with no request, such as
+power-on or a host reset, has mask `f` (the case where no request is pending in `esp32_soc_reset`). The
 power-on reset that follows the header is `R 0 f 1 1`. A software system reset,
 written to OPTIONS0 bit 31 as an aligned word, is a digital reset with mask `7` and
 causes `3` and `3`.
@@ -290,8 +292,11 @@ IO_MUX_PIN_CTRL, the matrix input select registers, or the sleep fields.
 
 `rmt` records come from a call to the signal-configuration function, for each pad
 whose matrix selector names the signal and whose selector bits are all known. The
-record is a conservative audit: it does not show that the signal reached the pad.
-The test-only property makes that call here; no device in this series makes it.
+RMT model makes that call (patch 0008) when a channel's CONF0 is written
+(`esp32_rmt_write_conf0`), when a channel's CONF1 is written (`esp32_rmt_write_conf1`), and
+when a RAM word inside a channel's region is written (`esp32_rmt_write_ram`). The test-only
+property makes it too. The record is a conservative audit: it does not show that the
+signal reached the pad.
 
 `U` is written for a guest write to a field the model does not implement, at most
 one per write. The scenario check `modelled` fails a run that has any `U` record,
@@ -310,11 +315,11 @@ are:
   includes a write whose bits are all reserved.
 - DAC1 and DAC2: after the write, XPD_DAC or DAC_XPD_FORCE is set.
 - RTC_CNTL HOLD_FORCE (offset 0xc8): a write that sets one of bits 0 to 17 in a byte
-  lane it addresses.
+  it addresses.
 - DIG_ISO (offset 0x88): a write that sets DG_PAD_FORCE_ISO (bit 13),
-  DG_PAD_FORCE_HOLD (bit 15) or DG_PAD_AUTOHOLD_EN (bit 11), in a byte lane it
+  DG_PAD_FORCE_HOLD (bit 15) or DG_PAD_AUTOHOLD_EN (bit 11), in a byte it
   addresses.
-- RTC_CNTL_STATE0 (offset 0x18): a write that sets SLEEP_EN (bit 31), in a byte lane
+- RTC_CNTL_STATE0 (offset 0x18): a write that sets SLEEP_EN (bit 31), in a byte
   it addresses.
 - RTC_CNTL OPTIONS0 (offset 0x00): any narrow access. The access has no effect: it
   neither resets nor changes the register or the reset cause.
@@ -386,6 +391,177 @@ The `trace-test` property is for the qtests only. Outside the qtest accelerator 
 is refused at start-up with `trace-test is only for qtest`, and the emulator does
 not start. Its arguments are parsed exactly: a signal is 0 to 255, and a fault
 index is 0 to 255.
+
+## Patch 0008: RMT transmit model
+
+This patch replaces the unimplemented RMT block at `0x3ff56000` with a model of
+the classic transmitter (`hw/misc/esp32_rmt.c`). Channels 0 to 7 drive matrix
+signals 87 to 94. A transmission is timed from the RMT registers. The divider and
+clock source are read when it starts (in `esp32_rmt_start`). The APB frequency is
+40 MHz at reset, and the SoC sets 80 MHz while the PLL is the clock source
+(`APB_FREQ_RESET` in `esp32_rmt_init`; `esp32_clk_update` in `hw/xtensa/esp32.c`).
+
+Timing. Each edge is scheduled at its deadline. Deadlines are counted from the
+start of the transmission and are not accumulated (`esp32_rmt_edge_ns`, the comment above `esp32_rmt_tx_step`, and `esp32_rmt_tx_step`). Each edge is recorded at the virtual clock its callback reads,
+never at the deadline. The tap's header describes that clock: under fixed
+`-icount shift=3` the instruction budget adds 0 to 7 ns, which is not a bound on
+callback dispatch; with `sleep=off` and every CPU idle, the clock reaches the next
+eligible deadline exactly; with `sleep=on` there is no bound (the header comment of `hw/misc/esp32_trace.c`).
+The width error due to dispatch is the closing edge's lateness minus the opening
+edge's. A networked run gives no width verdict. The first entry is applied by the
+start write, so its start latency is zero (the comment above `esp32_rmt_tx_step`; `esp32_rmt_start`). Later
+levels and the end are applied by a timer callback inside a peripheral section, so
+the tap records them with cause `p` (`esp32_rmt_timer_cb`).
+
+Threshold. The first fetch that reaches TX_LIM is reported once per transmission,
+with tag `1003` and the limit masked to nine bits (`esp32_rmt_threshold_use`). Every
+fetch counts, including an end marker (in `esp32_rmt_tx_step`), and a limit of 0 is reached by
+the first fetch. A write that changes the stored TX_LIM word while the channel
+transmits is reported at the write, under the same once-per-transmission report.
+Reserved high bits alone also report, with the same nine-bit value (the `RMT_TX_LIM_BASE` case of `esp32_rmt_write`).
+Neither report ends the transmission, and no threshold interrupt is raised.
+Enabling the threshold interrupt is quiet (the `RMT_INT_ENA` case of `esp32_rmt_write`).
+
+Gate and reset. A write while the clock is gated or the reset is held is reported
+and has no effect (the clock and reset check at the start of `esp32_rmt_write`). Gating the clock off during a transmission is
+reported with tag `1001` and value 0, and the transmission continues (`esp32_rmt_periph_in`, clock input).
+Asserting the peripheral reset during a transmission is reported with tag `1002`
+and value 1, and it ends the transmission (`esp32_rmt_periph_in`, reset input). The test
+`/trace/esp32/rmt/report-tag/write-reset-distinct` checks that the `1002` report
+and a guest write at offset `ffd` are told apart.
+
+Report offsets. A report with an offset below `0x1000` names a guest address of the
+block. Such a report includes applied or ignored writes, refused starts and region
+exhaustion, so it is not always a write that was not applied (the comment above `RMT_TAG_APB_FREQ`).
+Offsets `0x1000` and above are synthetic tags: `1000` for an APB frequency change
+during a transmission (`esp32_rmt_set_apb_freq`), `1001`, `1002` and `1003` as described above,
+and `1004` for a read, below.
+
+Reads. A read of a location the model holds no value for is reported with tag
+`1004`, and its value is the aligned word offset read. Those locations are the FIFO
+data ports at offsets `0x00` to `0x1f`, and every offset that falls to the read's
+default (the FIFO branch and the default of `esp32_rmt_read_word`). Such a read is reported at every width,
+once per delivered access, and it returns zero. Reads of modelled registers and of
+RAM are not reported (the RAM branch of `esp32_rmt_read_word`). RAM reads return the stored word; this does not claim that FIFO-mode
+reads are implemented. Reads of APB_MEM_ADDR return zero, because no write stores that
+field and reset clears it (`esp32_rmt_read_word`; `esp32_rmt_reset_hold`). STATUS reports only the transmit state and
+the read pointer (`esp32_rmt_read_status`). The tests
+`/trace/esp32/rmt/read-report/fifo-word` and
+`/trace/esp32/rmt/read-report/default-word` check the report and the zero; the
+`conf-quiet`, `status-quiet` and `ram-quiet` cases check that modelled reads are
+not reported.
+
+Writes to other offsets. A write to an offset with no register in the write switch,
+and a write to APB_MEM_ADDR, has no effect and gives no record (the APB_MEM_ADDR case of `esp32_rmt_write`,
+the default of its switch).
+
+Reset. A digital reset (mask 7) or a reset with mask f writes its `R` record, then
+cancels an active transmission before the RTC and peripheral resets. The cancellation
+makes no report (`esp32_soc_reset`). A CPU-only reset leaves
+transmissions running. The test `/trace/esp32/rmt/cpu-reset-keeps-tx` checks
+this, and `/trace/esp32/rmt/digital-reset-mid-tx` checks the digital case.
+
+Narrow accesses. A delivered write narrower than a word is reported with its own
+address and value, and it has no effect in any state (the narrow check at the start of `esp32_rmt_write`). An outer
+transfer may split into several accesses, and each is handled this way. A narrow read
+returns the addressed bytes of the aligned word read (`esp32_rmt_read`). The tests are
+`/trace/esp32/rmt/narrow-read/*` and `/trace/esp32/rmt/narrow/*`.
+
+Output. The model's pulses reach a pad only through the GPIO matrix, as for every
+peripheral signal (patch 0006). The output enable of channels 5 and 6 is an
+assumption (`models.json`, rule `output-enable-channels-5-6`).
+
+What is assumed: REF_TICK is 1 MHz (`REF_TICK_HZ`). The divider, clock
+source and region size are latched at the start write, and the divider's phase starts
+there (the comment above `esp32_rmt_start`). TX_START reads back 0 after a start (`esp32_rmt_write_conf1`). A start while a
+transmission is active is ignored and reported, and the transmission continues
+(the start step of `esp32_rmt_write_conf1`). Reading past a region without an end marker stops the transmission,
+with no end interrupt (the region check in `esp32_rmt_tx_step`). MEM_RD_RST cancels a transmission and drives the
+idle level (the MEM_RD_RST step of `esp32_rmt_write_conf1`). Carrier modulation is not modelled: a start with the carrier
+enabled is refused, and that includes the carrier's reset value 1 (the carrier check in `esp32_rmt_start`). The
+consequence of each assumption is stated in `models.json`.
+
+Reported and not refused: a change of divider, clock source, carrier enable, MEM_SIZE
+or APB frequency during a transmission (the transmission keeps the settings it
+started with, and the run fails on the report) (`esp32_rmt_write_conf0`, `esp32_rmt_write_conf1`, `esp32_rmt_set_apb_freq`),
+and writes to the FIFO data path, or to RAM while the FIFO mask is clear
+(`esp32_rmt_write_ram`, and the FIFO path of `esp32_rmt_write`). Refused and reported: receive mode, continuous transmission,
+memory power-down, carrier modulation, and a MEM_SIZE of 0 or above 8 (the refusal checks of `esp32_rmt_start`).
+A refused start leaves the pad unchanged, and the run fails. Reads are reported only
+as described under Reads above.
+
+No configuration is needed. The model runs whenever the firmware starts a
+transmission.
+
+## Patch 0009: clock configuration report
+
+This patch does not model the clocks. It reports clock register writes that the RMT
+timing and the APB clock depend on, when the value is one the model does not carry,
+so that a run that uses such a value fails. It also fixes which scoped reset requests
+the SoC accepts, and the causes it records.
+
+- APB_CTRL (`hw/misc/esp32_apb_ctrl.c`): every access to that device is logged under
+  `LOG_UNIMP`, and its reads return 0 (`esp32_apb_ctrl_read` and `esp32_apb_ctrl_write`). A `U syscon` record is written for
+  a write that touches a pre-divider byte of SYSCLK_CONF and leaves the merged count
+  nonzero (the pre-divider check in `esp32_apb_ctrl_write`); for a write that touches the TICK_NUM byte of
+  XTAL_TICK_CONF or PLL_TICK_CONF with a value other than 39 or 79 (the tick check in `esp32_apb_ctrl_write`); and
+  for any write that touches the TICK_NUM byte of CK8M_TICK_CONF or APLL_TICK_CONF
+  (the same check, for CK8M and APLL). The byte shadows start at zero, so they audit the bytes written since
+  reset, not the hardware's reset values (the byte merge in `esp32_apb_ctrl_write`; `esp32_apb_ctrl_reset_hold`). The RAM overlays at
+  offsets `0x78` and `0x7c` are not accesses to this device (patch 0009 message).
+- RTC_CNTL (`hw/misc/esp32_rtc_cntl.c`): a narrow write to CLK_CONF is reported at its
+  own offset and ignored (the narrow check at the start of `esp32_rtc_cntl_write`, CLK_CONF). Selecting the 8 MHz clock (value 2) or APLL
+  (value 3) as the CPU clock is reported at each write that selects one, at CLK_CONF
+  offset `0x70` (the CLK_CONF case of `esp32_rtc_cntl_write`). ANA_CLK_RTC_SEL value 3 is reserved: the write is
+  reported at offset `0x70`, and the select keeps its previous value (the same case).
+  Entering the PLL state with BBPLL_FORCE_PD set is reported at the write that causes
+  it, whether an OPTIONS0 or a CLK_CONF write (the OPTIONS0 and CLK_CONF cases of `esp32_rtc_cntl_write`; `esp32_rtc_pll_forced_down`).
+  The tests `/trace/esp32/clock/rtc-select-narrow`, `/trace/esp32/clock/ana-sel-reserved`
+  and `/trace/esp32/clock/bbpll-pd-after-pll` check these.
+- An RTC-domain reset clears BBPLL_FORCE_PD and returns the clock selects to their
+  power-on values; a digital reset keeps them (`esp32_rtc_clock_power_on`; `esp32_rtc_cntl_reset_hold`). The model keeps
+  the base emulator's 8 MHz fast clock, and nothing reads it (`esp32_rtc_update_clk`). The tests
+  `/trace/esp32/clock/bbpll-full-reset-clears` and
+  `/trace/esp32/clock/bbpll-digital-reset-keeps` check the reset behaviour.
+- DPORT (`hw/misc/esp32_dport.c`): a write of the reserved CPUPERIOD_SEL value 3 is
+  reported at offset `0x3c` and keeps the previous selection (the `A_DPORT_CPU_PER_CONF` case of `esp32_dport_write`). The test
+  `/trace/esp32/clock/cpuperiod-reserved` checks it.
+
+Reset requests. The RTC's OPTIONS0 write stores no reset cause. Its system, PRO CPU
+and APP CPU strobes pulse the system, PRO CPU and APP CPU requests in that order
+(the OPTIONS0 case of `esp32_rtc_cntl_write`, `hw/misc/esp32_rtc_cntl.c`). The SoC decides each request
+(`esp32_request_core_reset`, `esp32_request_cpu_reset`, and the handlers below them, in `hw/xtensa/esp32.c`). A pending peripheral reset wins: a later
+CPU request is not taken, and its cause is not recorded. CPU requests join one
+another, and each keeps its own cause. A peripheral (digital) request replaces the
+pending CPU requests, and records its cause for both CPUs. So a write that has the
+system strobe and a CPU strobe records the software system cause, 3, for both CPUs.
+A write with no strobe queues nothing. Written alone, the PRO strobe gives mask 1 with
+causes 12 and 1; the APP strobe gives mask 2 with causes 1 and 12; PRO and APP together
+give mask 3 with causes 12 and 12; and any write with the system strobe gives mask 7
+with causes 3 and 3, whether or not a CPU strobe is in the same write. A CPU that is
+not requested keeps its earlier cause, which is 1 after power-on. The digital reset
+line, `esp32_dig_reset`, records cause 3 for both CPUs without any RTC write
+(`esp32_dig_reset`). Host-requested resets without a scope are outside this rule. The tests
+`/trace/esp32/rmt/reset/causes/system-pro`, `/trace/esp32/rmt/reset/causes/system-app`,
+`/trace/esp32/rmt/reset/causes/system-both`, `/trace/esp32/rmt/reset/causes/pro-only`,
+`/trace/esp32/rmt/reset/causes/app-only`, `/trace/esp32/rmt/reset/causes/pro-app` and
+`/trace/esp32/rmt/reset/causes/system-only` check the records. The watchdog cases
+`/trace/esp32/rmt/reset/watchdog/system-system`,
+`/trace/esp32/rmt/reset/watchdog/system-cpu` and
+`/trace/esp32/rmt/reset/watchdog/cpu-system` check the watchdog requests, with the
+cause of the request that wins. `/trace/esp32/tap/options0-sw-reset-word` checks that
+a word write of the system strobe records `R 0 7 3 3`.
+
+## Patch 0010: trace-end-ns limit
+
+This patch raises the largest accepted `trace-end-ns` from 60 seconds to 900 seconds
+(`ESP32_TRACE_END_NS_MAX`). The range check is in `esp32_machine_set_trace_end_ns`,
+and the property description is in `esp32_machine_class_init`. The range check, the start-up error and the property description share
+the same maximum; the canonical decimal form is unchanged. The maximum is checked at
+start-up. The test
+`/esp32/trace-end/limit-accepted` accepts 900 s, and the test
+`/esp32/trace-end/limit-refused-with-figure` checks the refusal of the next value. Neither
+shows that a timer fires at that bound (patch 0010 message).
 
 ## Model rules
 
