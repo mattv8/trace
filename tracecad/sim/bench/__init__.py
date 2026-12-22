@@ -52,6 +52,31 @@ def _integral(x, y):
     return sum((x[i] - x[i - 1]) * (y[i] + y[i - 1]) / 2 for i in range(1, len(x)))
 
 
+def _squared_integral(x, y):
+    return sum(
+        (x[i] - x[i - 1]) * (y[i - 1] ** 2 + y[i - 1] * y[i] + y[i] ** 2) / 3
+        for i in range(1, len(x))
+    )
+
+
+def _threshold_intervals(x, y, threshold, above):
+    """Return continuous intervals strictly above or below a threshold."""
+    intervals = []
+    for i in range(1, len(x)):
+        a, b = y[i - 1], y[i]
+        cuts = [x[i - 1], x[i]]
+        if min(a, b) < threshold < max(a, b):
+            cuts.insert(1, x[i - 1] + (threshold - a) * (x[i] - x[i - 1]) / (b - a))
+        for start, stop in pairwise(cuts):
+            midpoint = _interpolate(x[i - 1:i + 1], y[i - 1:i + 1], (start + stop) / 2)
+            if (midpoint > threshold) if above else (midpoint < threshold):
+                if intervals and intervals[-1][1] == start and (start != x[i - 1] or a != threshold):
+                    intervals[-1] = (intervals[-1][0], stop)
+                else:
+                    intervals.append((start, stop))
+    return intervals
+
+
 def _minimum_delay(starts, ends, *, strict=False):
     index = 0
     best = None
@@ -83,14 +108,47 @@ def _measure(assertion, x, y, reference, axis):
         return fmean(y)
     if metric == "rms":
         if axis == "s" and len(x) > 1:
-            squared_integral = sum(
-                (x[i] - x[i - 1]) * (y[i - 1] ** 2 + y[i - 1] * y[i] + y[i] ** 2) / 3
-                for i in range(1, len(x))
-            )
-            return math.sqrt(squared_integral / (x[-1] - x[0]))
+            return math.sqrt(_squared_integral(x, y) / (x[-1] - x[0]))
         return math.sqrt(fmean(value * value for value in y))
     if metric == "peak_to_peak":
         return max(y) - min(y)
+    if metric == "peak_abs":
+        return max(abs(value) for value in y)
+    if metric == "i2t":
+        if len(x) < 2:
+            raise ValueError("i2t requires a time interval")
+        return _squared_integral(x, y)
+    if metric in {"duration_below", "longest_above", "longest_below", "pulse_count",
+                  "below_while_enabled", "settling_time"}:
+        if len(x) < 2:
+            raise ValueError("metric requires a time interval")
+        threshold = assertion["threshold"]
+        if metric == "pulse_count":
+            return sum(a <= threshold < b for a, b in pairwise(y))
+        if metric == "settling_time":
+            if threshold < 0:
+                raise ValueError("settling tolerance must be nonnegative")
+            outside = (_threshold_intervals(x, y, y[-1] + threshold, True)
+                       + _threshold_intervals(x, y, y[-1] - threshold, False))
+            return max((end - x[0] for _, end in outside), default=0.0)
+        intervals = _threshold_intervals(x, y, threshold, metric == "longest_above")
+        if metric == "below_while_enabled":
+            if reference is None:
+                raise ValueError("reference required")
+            enabled = _threshold_intervals(x, reference, assertion["reference_threshold"], True)
+            total = 0.0
+            i = j = 0
+            while i < len(intervals) and j < len(enabled):
+                start, end = intervals[i]
+                enabled_start, enabled_end = enabled[j]
+                total += max(0, min(end, enabled_end) - max(start, enabled_start))
+                if end <= enabled_end:
+                    i += 1
+                else:
+                    j += 1
+            return total
+        durations = [end - start for start, end in intervals]
+        return sum(durations) if metric == "duration_below" else max(durations, default=0.0)
     if metric == "energy":
         if len(x) < 2:
             raise ValueError("energy requires a time interval")
@@ -105,14 +163,21 @@ def _measure(assertion, x, y, reference, axis):
         return _minimum_delay(first, second, strict=True)
     if metric in ("frequency", "duration_above", "delay"):
         threshold = assertion["threshold"]
-        rising = _crossings(x, y, threshold, True)
         if metric == "frequency":
+            rising = _crossings(x, y, threshold, True)
             if len(rising) < 2:
                 raise ValueError("insufficient cycles")
             return (len(rising) - 1) / (rising[-1] - rising[0])
         if metric == "delay":
-            ref_crossings = _crossings(x, reference, threshold, True)
-            return _minimum_delay(ref_crossings, rising)
+            direction = assertion.get("direction") or "rising"
+            reference_direction = assertion.get("reference_direction") or "rising"
+            if direction not in ("rising", "falling") or reference_direction not in ("rising", "falling"):
+                raise ValueError("invalid crossing direction")
+            reference_threshold = assertion.get("reference_threshold")
+            if reference_threshold is None:
+                reference_threshold = threshold
+            ref_crossings = _crossings(x, reference, reference_threshold, reference_direction == "rising")
+            return _minimum_delay(ref_crossings, _crossings(x, y, threshold, direction == "rising"))
         duration = 0.0
         for i in range(1, len(x)):
             a, b = y[i - 1], y[i]
@@ -148,18 +213,29 @@ def evaluate(bench: dict, wave: dict, effects: list[str]) -> list[dict]:
             y = trace["values"]
             axis = wave.get("axis")
             digital = wave.get("engine") == "digital"
-            time_metrics = {"rise_time", "fall_time", "frequency", "energy", "duration_above", "delay"}
+            time_metrics = {"rise_time", "fall_time", "frequency", "energy", "duration_above", "delay",
+                            "i2t", "duration_below", "longest_above", "longest_below",
+                            "settling_time", "pulse_count", "below_while_enabled"}
             result["unit"] = ({"rise_time": "s", "fall_time": "s", "frequency": "Hz", "energy": "J",
-                               "duration_above": "s", "delay": "s", "gain": ""}.get(metric, trace.get("unit", "")))
+                               "duration_above": "s", "duration_below": "s", "delay": "s", "gain": "",
+                               "i2t": "A²s", "longest_above": "s", "longest_below": "s",
+                               "settling_time": "s", "pulse_count": "", "below_while_enabled": "s"
+                               }.get(metric, trace.get("unit", "")))
             if assertion.get("effect") and assertion["effect"] not in effects:
                 result["detail"] = "required effect unavailable"
                 continue
             if digital and metric not in {"at", "min", "max", "last"}:
                 raise ValueError("unsupported digital metric")
+            analog_timing_metrics = {"i2t", "duration_below", "longest_above", "longest_below",
+                                     "settling_time", "pulse_count", "below_while_enabled", "delay"}
+            if metric in analog_timing_metrics and bench.get("analysis") not in (None, "tran"):
+                raise ValueError("metric requires transient analysis")
             if metric in time_metrics and axis != "s":
                 raise ValueError("metric requires time axis")
             if metric == "energy" and trace.get("unit") != "W":
                 raise ValueError("energy requires power")
+            if metric == "i2t" and trace.get("unit") != "A":
+                raise ValueError("i2t requires current")
             if not x or len(x) != len(y) or any(not math.isfinite(v) for v in x + y):
                 raise ValueError("invalid waveform")
             if any(a >= b for a, b in pairwise(x)):

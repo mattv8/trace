@@ -123,7 +123,9 @@ class Assertion(Contract):
     requirement: Identifier
     probe: Identifier
     metric: Literal["min", "max", "last", "mean", "rms", "at", "peak_to_peak", "rise_time",
-                    "fall_time", "frequency", "energy", "duration_above", "gain", "delay"]
+                    "fall_time", "frequency", "energy", "duration_above", "gain", "delay",
+                    "i2t", "peak_abs", "duration_below", "longest_above", "longest_below",
+                    "settling_time", "pulse_count", "below_while_enabled"]
     minimum: Number | None = None
     maximum: Number | None = None
     start: Number | None = None
@@ -131,6 +133,9 @@ class Assertion(Contract):
     at: Number | None = None
     threshold: Number | None = None
     reference: Identifier | None = None
+    reference_threshold: Number | None = None
+    direction: Literal["rising", "falling"] | None = None
+    reference_direction: Literal["rising", "falling"] | None = None
     effect: Identifier | None = None
 
     @model_validator(mode="after")
@@ -141,10 +146,13 @@ class Assertion(Contract):
             raise ValueError("assertion window reversed")
         if self.metric == "at" and self.at is None:
             raise ValueError("at metric requires position")
-        if self.metric in ("duration_above", "delay", "frequency") and self.threshold is None:
+        if self.metric in ("duration_above", "duration_below", "longest_above", "longest_below",
+                           "settling_time", "pulse_count", "below_while_enabled", "delay", "frequency") and self.threshold is None:
             raise ValueError("metric requires threshold")
-        if self.metric in ("gain", "delay") and self.reference is None:
+        if self.metric in ("gain", "delay", "below_while_enabled") and self.reference is None:
             raise ValueError("metric requires reference")
+        if self.metric == "below_while_enabled" and self.reference_threshold is None:
+            raise ValueError("metric requires reference threshold")
         return self
 
 
