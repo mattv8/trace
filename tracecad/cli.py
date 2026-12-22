@@ -82,6 +82,7 @@ def main() -> None:
     bench.add_argument("name")
     bench.add_argument("--revision", help="Defaults to the current revision")
     bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
+    bench.add_argument("--pin-trace", metavar="SHA256", help="Drive the run from a stored pin trace; needs --settings")
     esp32 = commands.add_parser("esp32", help="Firmware emulation evidence")
     esp32_commands = esp32.add_subparsers(dest="esp32_command", required=True)
     accept_parser = esp32_commands.add_parser("accept", help="Run the emulator three times and store pulse evidence")
@@ -98,12 +99,16 @@ def main() -> None:
     match args.command:
         case "lab":
             from .lab import Run, inspect_lab, run_lab
+            from .lab_stimulus import stimulus_for
 
+            if args.pin_trace is not None and args.settings is None:
+                parser.error("--pin-trace requires --settings")
             try:
                 result = inspect_lab(store, args.name, args.revision)
                 if args.settings is not None:
                     request = Run(revision=result["revision"], settings=json.loads(args.settings))
-                    result = run_lab(store, args.name, request)
+                    stimulus = None if args.pin_trace is None else stimulus_for(store, args.name, args.pin_trace)
+                    result = run_lab(store, args.name, request, stimulus)
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))

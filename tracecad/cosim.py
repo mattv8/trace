@@ -8,10 +8,12 @@ from types import MappingProxyType
 from . import evidence, lab_rmt, pintrace
 from .engine import Record
 from .evidence import StimulusInput
-from .pintrace import PinTrace
+from .pintrace import PinTrace, ResetEvent
 
 CHANNEL_GPIO: Mapping[str, int] = MappingProxyType(dict(lab_rmt.PINS))
 TRACE_SCENARIOS = ("door", "light", "lock")
+# Reset scope names from tracecad/esp32/tap.py: one CPU or both CPUs, which leave the pads as they are in this model.
+CPU_RESET_SCOPES = ("pro-cpu", "app-cpu", "cpus")
 _NS_PER_SECOND = 1_000_000_000
 _LOW_LIMITATION = "Driven-low intervals are modelled as high impedance with the pull-down."
 
@@ -55,6 +57,16 @@ def _overlaps(interval: tuple[int, int], start: int, end: int) -> bool:
     return interval[0] < end and interval[1] > start
 
 
+def _cpu_reset_limitation(resets: list[ResetEvent]) -> str:
+    ordered = sorted(resets, key=lambda reset: reset.t_ns)
+    note = "CPU resets do not reset the pads in this model."
+    if len(ordered) == 1:
+        reset = ordered[0]
+        return f"A CPU reset ({reset.scope}) at {reset.t_ns} ns lies inside the window; {note}"
+    described = ", ".join(f"{reset.scope} at {reset.t_ns} ns" for reset in ordered)
+    return f"CPU resets ({described}) lie inside the window; {note}"
+
+
 def drive_from_trace(trace: PinTrace, scenario: str, command_s: float, lead_out_s: float) -> Drive:
     if scenario not in TRACE_SCENARIOS:
         raise ValueError(f"Unsupported scenario: {scenario}")
@@ -77,13 +89,16 @@ def drive_from_trace(trace: PinTrace, scenario: str, command_s: float, lead_out_
         raise ValueError("Window start precedes trace time zero.")
     if window_end > trace.duration_ns:
         raise ValueError("Window end exceeds trace duration.")
-    if any(window_start <= reset.t_ns < window_end for reset in trace.resets):
+    inside = [reset for reset in trace.resets if window_start <= reset.t_ns < window_end]
+    if any(reset.scope not in CPU_RESET_SCOPES for reset in inside):
         raise ValueError("A reset occurs inside the window.")
     if sum(_overlaps(interval, window_start, window_end) for interval in high) != 1:
         raise ValueError(f"Scenario {scenario} has multiple high intervals inside the window.")
 
     drives = {}
     limitations = list(trace.limitations)
+    if inside:
+        limitations.append(_cpu_reset_limitation(inside))
     for channel, gpio in CHANNEL_GPIO.items():
         if any(_overlaps(interval, window_start, window_end) for interval in pintrace.intervals(trace, gpio, "unknown")):
             raise ValueError(f"Channel {channel} GPIO {gpio} is unknown inside the window.")

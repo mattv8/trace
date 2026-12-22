@@ -179,6 +179,51 @@ def test_reset_at_window_boundaries(time, blocked):
         assert cosim.drive_from_trace(value, "door", 0.5, 0.25).pulse_ms == {"door": 250.0}
 
 
+def reset(t_ns, scope, injected_by="firmware"):
+    return {"t_ns": t_ns, "cause": "SW_CPU", "scope": scope, "injected_by": injected_by}
+
+
+def cpu_limitations(drive):
+    return [item for item in drive.limitations if "CPU reset" in item]
+
+
+@pytest.mark.parametrize("scope", ["pro-cpu", "app-cpu", "cpus"])
+def test_cpu_reset_inside_window_is_accepted_with_limitation(scope):
+    value = trace(pulse(), resets=[reset(500_000_000, scope)])
+    drive = cosim.drive_from_trace(value, "door", 0.5, 0.25)
+    assert drive.pulse_ms == {"door": 250.0}
+    assert cpu_limitations(drive) == [
+        (f"A CPU reset ({scope}) at 500000000 ns lies inside the window; "
+         "CPU resets do not reset the pads in this model.")]
+
+
+@pytest.mark.parametrize("scope", ["digital", "power-on", "mask-5"])
+def test_non_cpu_reset_inside_window_is_refused(scope):
+    value = trace(pulse(), resets=[reset(500_000_000, scope)])
+    with pytest.raises(ValueError, match="A reset occurs inside the window."):
+        cosim.drive_from_trace(value, "door", 0.5, 0.25)
+
+
+def test_cpu_reset_with_digital_reset_inside_window_is_refused():
+    value = trace(pulse(), resets=[reset(500_000_000, "app-cpu"), reset(600_000_000, "digital")])
+    with pytest.raises(ValueError, match="A reset occurs inside the window."):
+        cosim.drive_from_trace(value, "door", 0.5, 0.25)
+
+
+def test_two_cpu_resets_inside_window_share_one_limitation():
+    value = trace(pulse(), resets=[reset(600_000_000, "app-cpu"), reset(500_000_000, "pro-cpu")])
+    drive = cosim.drive_from_trace(value, "door", 0.5, 0.25)
+    assert cpu_limitations(drive) == [
+        ("CPU resets (pro-cpu at 500000000 ns, app-cpu at 600000000 ns) lie inside the window; "
+         "CPU resets do not reset the pads in this model.")]
+
+
+@pytest.mark.parametrize("time", [1_500_000_000, 100_000_000])
+def test_cpu_reset_outside_window_adds_no_limitation(time):
+    value = trace(pulse(), resets=[reset(time, "app-cpu")])
+    assert cpu_limitations(cosim.drive_from_trace(value, "door", 0.5, 0.25)) == []
+
+
 def test_unknown_beginning_at_window_end_is_accepted():
     value = trace(pulse() + [event(27, 1_500_000_000, "unknown")])
     assert cosim.drive_from_trace(value, "door", 0.5, 0.25).pulse_ms == {"door": 250.0}

@@ -174,6 +174,48 @@ def _date_key(created_at: str):
         return False, datetime.min.replace(tzinfo=UTC)
 
 
+def is_digest(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _scan_records(store: Store, name: str) -> tuple[list, list]:
+    """The record files the view reads, and the entries it lists as unreadable."""
+    try:
+        fd = _directory(store.evidence_dir(name))
+    except FileNotFoundError:
+        return [], []
+    except OSError:
+        return [], [{"file": "firmware-evidence", "reason": "not a regular file"}]
+    unreadable = []
+    try:
+        try:
+            with os.scandir(fd) as entries:
+                names = heapq.nsmallest(65, (entry.name for entry in entries))
+        except OSError:
+            return [], [{"file": "firmware-evidence", "reason": "not a regular file"}]
+        candidates = []
+        for filename in names[:64]:
+            try:
+                key, sha, snapshot = _read_record(fd, filename)
+                candidates.append((key, sha, snapshot, filename))
+            except Exception as error:  # noqa: BLE001 - isolate untrusted files
+                reason = str(error) if type(error) is ValueError and str(error) in (
+                    "not a regular file", "too large", "invalid record", "name does not match content"
+                ) else "invalid record"
+                unreadable.append({"file": _safe_name(filename), "reason": reason})
+        if len(names) > 64:
+            unreadable.append({"file": _safe_name(names[64]), "reason": "too many records"})
+    finally:
+        os.close(fd)
+    return candidates, unreadable
+
+
+def stored_records(store: Store, name: str) -> list[evidence.FirmwareEvidence]:
+    """The records the Lab view reads without error, as the view reads them."""
+    candidates, _ = _scan_records(store, name)
+    return [evidence.parse(snapshot.decode("utf-8")) for _, _, snapshot, _ in candidates]
+
+
 def firmware_view(store: Store, name: str, revision: str | None = None) -> dict | None:
     project = store.inspect(name, revision)
     design = project["design"]
@@ -197,34 +239,8 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
     view = {"revision": project["revision"], "current_firmware": None,
             "record_command": f'tracecad esp32 accept --project {project["name"]}',
             "physical_items": physical, "records": [], "unreadable": []}
-    try:
-        fd = _directory(store.evidence_dir(name))
-    except FileNotFoundError:
-        return view
-    except OSError:
-        view["unreadable"].append({"file": "firmware-evidence", "reason": "not a regular file"})
-        return view
-    try:
-        try:
-            with os.scandir(fd) as entries:
-                names = heapq.nsmallest(65, (entry.name for entry in entries))
-        except OSError:
-            view["unreadable"].append({"file": "firmware-evidence", "reason": "not a regular file"})
-            return view
-        candidates = []
-        for filename in names[:64]:
-            try:
-                key, sha, snapshot = _read_record(fd, filename)
-                candidates.append((key, sha, snapshot, filename))
-            except Exception as error:  # noqa: BLE001 - isolate untrusted files
-                reason = str(error) if type(error) is ValueError and str(error) in (
-                    "not a regular file", "too large", "invalid record", "name does not match content"
-                ) else "invalid record"
-                view["unreadable"].append({"file": _safe_name(filename), "reason": reason})
-        if len(names) > 64:
-            view["unreadable"].append({"file": _safe_name(names[64]), "reason": "too many records"})
-    finally:
-        os.close(fd)
+    candidates, unreadable = _scan_records(store, name)
+    view["unreadable"].extend(unreadable)
     candidates.sort(key=lambda item: item[1])
     candidates.sort(key=lambda item: item[0], reverse=True)
     total = 0
@@ -246,38 +262,51 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
     return view
 
 
-def pin_trace_view(store: Store, name: str, sha256: str) -> dict:
-    if not isinstance(sha256, str) or re.fullmatch(r"[0-9a-f]{64}", sha256) is None:
+def read_pin_trace(store: Store, name: str, sha256: str) -> pintrace.PinTrace:
+    """The stored pin trace with this digest, read as the view reads it: no links, and its content must match."""
+    if not is_digest(sha256):
         raise ValueError("invalid sha256")
-    if lab._profile(store.inspect(name)["design"])[0] != "garage":
-        raise FileNotFoundError
-    directory = store.pin_trace_dir(name)
     try:
-        fd = _directory(directory)
+        fd = _directory(store.pin_trace_dir(name))
     except FileNotFoundError:
         raise FileNotFoundError from None
     except OSError:
         raise UnreadablePinTrace("not a regular file") from None
     try:
-        try:
-            data = _snapshot(fd, f"{sha256}.json", TRACE_LIMIT)
-            trace = pintrace.parse(data.decode("utf-8"))
-            if pintrace.digest(trace) != sha256:
-                raise UnreadablePinTrace("name does not match content")
-            value = trace.model_dump(mode="json", by_alias=True)
-            result = {"sha256": sha256, **{key: value[key] for key in (
-                "schema", "time_base", "duration_ns", "pins", "initial", "events", "resets", "audits",
-                "limitations")}}
-            _json_size(result, TRACE_VIEW_LIMIT)
-        except FileNotFoundError:
-            raise
-        except UnreadablePinTrace:
-            raise
-        except ValueError as error:
-            reason = str(error) if str(error) in ("not a regular file", "too large") else "invalid record"
-            raise UnreadablePinTrace(reason) from None
-        except Exception:  # noqa: BLE001 - untrusted trace must not escape
-            raise UnreadablePinTrace("invalid record") from None
+        return _trace_at(fd, sha256)
     finally:
         os.close(fd)
+
+
+def _trace_at(fd: int, sha256: str) -> pintrace.PinTrace:
+    try:
+        trace = pintrace.parse(_snapshot(fd, f"{sha256}.json", TRACE_LIMIT).decode("utf-8"))
+        if pintrace.digest(trace) != sha256:
+            raise UnreadablePinTrace("name does not match content")
+        return trace
+    except FileNotFoundError:
+        raise
+    except UnreadablePinTrace:
+        raise
+    except ValueError as error:
+        reason = str(error) if str(error) in ("not a regular file", "too large") else "invalid record"
+        raise UnreadablePinTrace(reason) from None
+    except Exception:  # noqa: BLE001 - untrusted trace must not escape
+        raise UnreadablePinTrace("invalid record") from None
+
+
+def pin_trace_view(store: Store, name: str, sha256: str) -> dict:
+    if not is_digest(sha256):
+        raise ValueError("invalid sha256")
+    if lab._profile(store.inspect(name)["design"])[0] != "garage":
+        raise FileNotFoundError
+    trace = read_pin_trace(store, name, sha256)
+    value = trace.model_dump(mode="json", by_alias=True)
+    result = {"sha256": sha256, **{key: value[key] for key in (
+        "schema", "time_base", "duration_ns", "pins", "initial", "events", "resets", "audits",
+        "limitations")}}
+    try:
+        _json_size(result, TRACE_VIEW_LIMIT)
+    except ValueError:
+        raise UnreadablePinTrace("too large") from None
     return result

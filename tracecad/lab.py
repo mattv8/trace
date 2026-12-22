@@ -210,12 +210,13 @@ def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInp
     return {**result, "settings": normalized}
 
 
-def run_lab(store: Store, name: str, request: Run) -> dict:
+def run_lab(store: Store, name: str, request: Run,
+            stimulus: tuple[PinTrace, StimulusInput] | None = None) -> dict:
     if not _SLOTS.acquire(blocking=False):
         raise RuntimeError("Lab busy")
     try:
         project = store.inspect(name, request.revision)
-        report = _analyze(project["design"], request.settings)
+        report = _analyze(project["design"], request.settings, stimulus)
         json.dumps(report, allow_nan=False)
         return {**report, "revision": project["revision"]}
     finally:
