@@ -1,0 +1,127 @@
+services:
+  init:
+    image: trace-netsim:local
+    build: .
+    environment:
+      - NETSIM_WIFI_SSID
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 128
+    volumes:
+      - netsim-secrets:/run/netsim
+    networks: [netsim]
+    healthcheck:
+      test: ["CMD", "test", "-f", "/run/netsim/ready"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+  broker:
+    image: emqx:5.8.8@sha256:450fb37e7b14ee233f4eb9fb450b53519fa306bf62bd1b28e65d5b7d234fabb9
+    environment:
+      EMQX_NODE_NAME: emqx@127.0.0.1
+      ERL_EPMD_ADDRESS: 127.0.0.1
+      ERL_AFLAGS: "-kernel inet_dist_use_interface {127,0,0,1}"
+    depends_on:
+      init:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /opt/emqx/data:uid=1000,gid=1000
+      - /opt/emqx/log:uid=1000,gid=1000
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1g
+    pids_limit: 512
+    volumes:
+      - netsim-secrets:/run/netsim:ro
+      - ./emqx/emqx.conf:/opt/emqx/etc/emqx.conf:ro
+    networks:
+      netsim:
+        aliases: [broker.netsim.test]
+    healthcheck:
+      test: ["CMD", "/opt/emqx/bin/emqx", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+  ntp:
+    image: trace-netsim:local
+    command: ["ntp"]
+    depends_on:
+      broker:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    mem_limit: 256m
+    pids_limit: 128
+    networks:
+      netsim:
+        aliases: [ntp.netsim.test]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.sendto(b'\\x23'+bytes(47),('127.0.0.1',123));assert len(s.recv(512))==48"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  device-standin:
+    image: trace-netsim:local
+    profiles: [selftest]
+    command: ["standin"]
+    depends_on:
+      broker:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    mem_limit: 256m
+    pids_limit: 128
+    volumes:
+      - netsim-secrets:/run/netsim:ro
+    networks:
+      netsim:
+        aliases: [garage-controller.local]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket;s=socket.create_connection(('127.0.0.1',443),1);s.close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+  selftest:
+    image: trace-netsim:local
+    profiles: [selftest]
+    command: ["selftest"]
+    depends_on:
+      broker:
+        condition: service_healthy
+      ntp:
+        condition: service_healthy
+      device-standin:
+        condition: service_healthy
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 128
+    volumes:
+      - netsim-secrets:/run/netsim:ro
+    networks: [netsim]
+networks:
+  netsim:
+    internal: true
+volumes:
+  netsim-secrets:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=10001,gid=1000,mode=0770"
