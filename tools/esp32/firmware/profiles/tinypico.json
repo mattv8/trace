@@ -1,0 +1,6 @@
+{
+  "name": "tinypico",
+  "description": "The repository's tinypico environment, unchanged. Board: TinyPICO (ESP32-PICO-D4 with PSRAM flags from the board definition).",
+  "pio_env": "tinypico",
+  "source_config": "repository"
+}
