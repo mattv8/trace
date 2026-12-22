@@ -39,12 +39,23 @@ RUN --network=none /qemu-source/configure --target-list=xtensa-softmmu --enable-
     && ninja -j 10 qemu-system-xtensa
 
 FROM build AS test
-COPY qtests.txt /qtests.txt
+# unittests.txt is optional: a missing or empty file runs no unit tests
+COPY qtests.txt unittests.txt* /
 RUN --network=none set -e; while read -r test; do \
       [ -z "$test" ] && continue; \
       ninja "tests/qtest/$test"; \
       QTEST_QEMU_BINARY=/qemu-build/qemu-system-xtensa "tests/qtest/$test"; \
     done < /qtests.txt
+# Unit tests run through the build's own meson, with no network: the build
+# directory is already configured, and --no-rebuild runs what ninja built.
+RUN --network=none set -e; if [ -f /unittests.txt ]; then \
+      while read -r test; do \
+        [ -z "$test" ] && continue; \
+        ninja "tests/unit/$test"; \
+        /qemu-build/pyvenv/bin/meson test -C /qemu-build --no-rebuild \
+          --print-errorlogs "$test"; \
+      done < /unittests.txt; \
+    fi
 
 FROM runtime-base AS runtime
 COPY --from=build /qemu-build/qemu-system-xtensa /usr/local/bin/

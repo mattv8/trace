@@ -111,6 +111,40 @@ def test_series_rejects_crlf_and_padded_entries():
     assert split_series(b"a.patch\n\n") is None
 
 
+TEST_LISTS = ("qtests.txt", "unittests.txt")
+TEST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+
+
+def list_names(data: bytes) -> list[str] | None:
+    """Return the test names in a test list, or None where the list breaks the format."""
+    names = split_series(data)
+    if names is None or any(TEST_NAME.fullmatch(name) is None for name in names):
+        return None
+    return names
+
+
+def test_test_list_format_rules():
+    assert list_names(b"") == []
+    assert list_names(b"test-a\ntest-b\n") == ["test-a", "test-b"]
+    assert list_names(b"test-a\n\ntest-b\n") is None
+    assert list_names(b"test-a \n") is None
+    assert list_names(b"test-a\r\n") is None
+    assert list_names(b"-test\n") is None
+    assert list_names(b"tests/unit/test-a\n") is None
+
+
+def test_test_lists_are_well_formed():
+    assert (ROOT / "qtests.txt").is_file()
+    for name in TEST_LISTS:
+        path = ROOT / name
+        if name == "unittests.txt" and not path.exists():
+            # The Dockerfile treats a missing unittests.txt as no unit tests.
+            continue
+        names = list_names(path.read_bytes())
+        assert names is not None, name
+        assert len(names) == len(set(names)), name
+
+
 def test_added_files_have_licence_header():
     for patch in (ROOT / "patches").glob("*.patch"):
         text = patch.read_text()

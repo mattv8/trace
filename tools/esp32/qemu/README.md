@@ -31,8 +31,11 @@ until the timeout.
 The runtime base installs packages from the snapshot, and the source stage
 downloads and verifies inputs. All subsequent build and test commands use
 BuildKit `RUN --network=none`; the runtime can be run
-with `--network none`. `qtests.txt` lists the upstream ESP machine and ESP32
-interrupt matrix qtests built and run by the test stage.
+with `--network none`. `qtests.txt` lists the qtests that the test stage builds
+and runs, one name per line; a failing qtest fails the build. `unittests.txt`
+lists the QEMU unit tests the test stage builds with `ninja` and runs with the
+build's own `meson test`, one name per line, in the same format. The file is
+optional: a missing or empty `unittests.txt` runs no unit tests.
 On the arm64 build, the configure, compilation and both qtests completed in
 those network-disabled steps. A whole-build `docker build --network none`
 is different: BuildKit may invalidate the network-enabled source-stage cache,
