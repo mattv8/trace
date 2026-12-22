@@ -99,6 +99,17 @@ Report which checks ran and distinguish simulated results from native tool and
 physical hardware evidence. See the [hosting reference](docs/hosting.md) for
 storage and deployment considerations.
 
+## Merging
+
+Changes reach `development` only through a pull request whose `required` check has
+passed on an up-to-date branch. Turn on auto-merge and **Merge serializer** updates
+waiting pull requests one at a time, oldest first. Pull requests from forks and
+those with conflicts need a manual update.
+
+The workflow is generated from the merge serializer template in the private
+`homelab-ops` repository; change it there. It needs the `PR_AUTOMATION_TOKEN` secret
+and an Actions policy that allows `pull_request_target` for this workflow.
+
 ## Releases
 
 Every merge to `development` is released once its CI passes: **Tag release** tags
