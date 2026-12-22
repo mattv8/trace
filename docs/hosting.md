@@ -19,7 +19,9 @@ docker compose up -d --no-build --wait
 ```
 
 Open [localhost:8300](http://localhost:8300) and enter the token from the file.
-Skip `seed` for an empty workspace. The optional `emulator` service runs
+Skip `seed` for an empty workspace. The browser then opens **Connect your AI
+harness**. For Streamable HTTP `/mcp` client configuration, see
+[Connect an AI harness](byoh.md). The optional `emulator` service runs
 trusted inputs offline with separate storage.
 
 ## Production and updates
