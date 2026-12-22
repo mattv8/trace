@@ -60,14 +60,25 @@ def _design_value(value, kind):
     if not isinstance(value, str):
         raise ValueError("invalid component value")  # noqa: TRY004
     match = re.fullmatch(
-        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(meg|[TGMkKmunpfµμ])?\s*(Ω|ohm|F|H)?",
+        r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(meg|[TGMkKmunpfµμ])?\s*(Ω|ohm|F|H)?((?:\s+\S+)*)",
         value.strip(),
     )
     if not match:
         raise ValueError("invalid component value")
-    number, prefix, unit = match.groups()
+    number, prefix, unit, ratings = match.groups()
     if unit and unit not in {"resistor": {"Ω", "ohm"}, "capacitor": {"F"}, "inductor": {"H"}}[kind]:
         raise ValueError("component unit does not match model")
+    seen = set()
+    for rating in ratings.split():
+        parsed = re.fullmatch(r"(±)?((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)(%|V|A|W)", rating)
+        if not parsed:
+            raise ValueError("invalid component rating")
+        sign, amount, rating_unit = parsed.groups()
+        rating_value = float(amount)
+        if (rating_unit in seen or (sign and rating_unit != "%") or not math.isfinite(rating_value)
+                or rating_value <= 0 or rating_value > (100 if rating_unit == "%" else 1e100)):
+            raise ValueError("invalid component rating")
+        seen.add(rating_unit)
     multiplier = {"M": 1e6, "K": 1e3, "µ": 1e-6, "μ": 1e-6}.get(prefix)
     if multiplier is None:
         multiplier = _SCALE[prefix.lower()] if prefix else 1
@@ -310,7 +321,7 @@ def resolve(component: dict, binding: dict) -> dict:
             raise ValueError("unsupported digital terminal")
         manifest["terminals"] = list(mapping)
     elif name == "port":
-        manifest["terminals"] = list(mapping)
+        manifest["terminals"] = sorted(mapping)
     elif set(mapping) != set(manifest["terminals"]):
         raise ValueError("pin mapping must cover model terminals exactly")
     parameters = binding.get("parameters", {})
