@@ -38,6 +38,13 @@ test('groups identical findings and orders errors first', () => {
 })
 
 afterEach(() => vi.unstubAllGlobals())
+test('loads onboarding details with bearer authentication', async () => {
+  const payload = { mode: 'local', project_count: null }
+  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify(payload)))
+  vi.stubGlobal('fetch', fetcher)
+  expect(await createApi('secret').onboarding()).toEqual(payload)
+  expect(fetcher).toHaveBeenCalledWith('/api/onboarding', expect.objectContaining({ headers: { Authorization: 'Bearer secret' } }))
+})
 test('encodes project and revision and sends bearer authentication', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ name: 'a/b' }), { status: 200 }))
   vi.stubGlobal('fetch', fetcher)

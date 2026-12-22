@@ -2,7 +2,7 @@ import './styles/fonts.css'
 import './styles/tokens.css'
 import './styles/base.css'
 import './styles/primitives.css'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { initTheme, setThemePreference, useTheme } from './theme'
 import Viewer from './Viewer'
@@ -13,6 +13,8 @@ import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, jobBadgeTone, orderedTabs, tabLabel } from './EditorShell'
 import { Lab } from './Lab.tsx'
 import { Package } from './Package.tsx'
+import { Onboarding } from './Onboarding.tsx'
+import type { HarnessClientId, OnboardingInfo, OnboardingTransport } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import { renderState } from './renderStatus'
 import { historyFiles, jobTag, packageView } from './package'
@@ -48,7 +50,19 @@ function App() {
   const [tokenDraft, setTokenDraft] = useState('')
   const [authRequired, setAuthRequired] = useState(false)
   const [projects, setProjects] = useState<ProjectSummary[]>([])
+  const [projectsStatus, setProjectsStatus] = useState<'loading' | 'ready' | 'unauthorized' | 'failed'>('loading')
+  const projectsReqSeq = useRef(0)
+  const projectsInFlight = useRef(false)
+  const [checkingProjects, setCheckingProjects] = useState(false)
+  const [onboardingOpen, setOnboardingOpen] = useState(false)
+  const [onboardingInfo, setOnboardingInfo] = useState<OnboardingInfo | null>(null)
+  const [onboardingInfoStatus, setOnboardingInfoStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [onboardingRetry, setOnboardingRetry] = useState(0)
+  const [clientId, setClientId] = useState<HarnessClientId>('opencode')
+  const [transportOverride, setTransportOverride] = useState<OnboardingTransport | null>(null)
   const [name, setName] = useState(() => projectFromHash(window.location.hash))
+  const nameRef = useRef(name)
+  nameRef.current = name
   const [revision, setRevision] = useState('')
   const [project, setProject] = useState<Project | null>(null)
   const [comparisonRevision, setComparisonRevision] = useState('')
@@ -85,19 +99,81 @@ function App() {
     if (err instanceof ApiError && err.status === 401) setAuthRequired(true)
     setError(err instanceof Error ? err.message : 'Request failed')
   }, [])
+  const autoOnboarding = projectsStatus === 'ready' && projects.length === 0
+  const autoOnboardingRef = useRef(autoOnboarding)
+  autoOnboardingRef.current = autoOnboarding
+  const showOnboarding = onboardingOpen || autoOnboarding
+  const applyProjectName = useCallback((nextName: string, updateHash = false) => {
+    if (nextName !== nameRef.current) {
+      nameRef.current = nextName
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setLabVisited(false); setName(nextName)
+    }
+    if (updateHash && nextName) window.location.hash = `/projects/${encodeURIComponent(nextName)}`
+  }, [])
+
+  const checkProjectsSilently = useCallback(async (manual = false) => {
+    if (projectsInFlight.current) return
+    projectsInFlight.current = true
+    if (manual) setCheckingProjects(true)
+    const seq = ++projectsReqSeq.current
+    try {
+      const items = await api.projects()
+      if (seq !== projectsReqSeq.current) return
+      const wasAutoOnboarding = autoOnboardingRef.current
+      const focusInPanel = document.activeElement === document.body || !!document.activeElement?.closest('#onboarding-panel')
+      setUnreachable(false); setProjects(items)
+      if (items.length > 0) {
+        const requested = projectFromHash(window.location.hash)
+        if (requested && items.some(item => item.name === requested) && nameRef.current !== requested) {
+          applyProjectName(requested); setOnboardingOpen(false)
+        } else if (!nameRef.current) {
+          applyProjectName(items[0].name, true); setOnboardingOpen(false)
+        }
+        if (wasAutoOnboarding && focusInPanel) requestAnimationFrame(() => document.querySelector<HTMLSelectElement>('.compact-label select')?.focus())
+      }
+    } catch (err) {
+      if (seq === projectsReqSeq.current && err instanceof ApiError && err.status === 401) { setProjectsStatus('unauthorized'); handleError(err) }
+    } finally {
+      projectsInFlight.current = false
+      if (manual) setCheckingProjects(false)
+    }
+  }, [api, applyProjectName, handleError])
 
   useEffect(() => {
     let active = true
-    setLoading(true); setError('')
+    const seq = ++projectsReqSeq.current
+    setLoading(true); setError(''); setProjectsStatus('loading')
     api.projects().then((items) => {
-      if (!active) return
+      if (!active || seq !== projectsReqSeq.current) return
       setUnreachable(false)
       setProjects(items)
-      setName((current) => items.some((item) => item.name === current) ? current : items[0]?.name ?? '')
+      setProjectsStatus('ready')
+      const requested = projectFromHash(window.location.hash)
+      const target = items.some(item => item.name === requested) ? requested : items.some(item => item.name === nameRef.current) ? nameRef.current : items[0]?.name ?? ''
+      applyProjectName(target)
+      if (!items.length) setError('')
       setAuthRequired(false)
-    }).catch((err) => { if (active) handleError(err) }).finally(() => { if (active) setLoading(false) })
+    }).catch((err) => { if (active && seq === projectsReqSeq.current) { setProjectsStatus(err instanceof ApiError && err.status === 401 ? 'unauthorized' : 'failed'); handleError(err) } }).finally(() => { if (active && seq === projectsReqSeq.current) setLoading(false) })
     return () => { active = false }
-  }, [api, handleError, refresh])
+  }, [api, applyProjectName, handleError, refresh])
+
+  useEffect(() => {
+    if (projectsStatus !== 'ready' || projects.length > 0) return
+    const timer = window.setInterval(() => { if (document.visibilityState === 'visible') void checkProjectsSilently() }, REFRESH_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [projectsStatus, projects.length, checkProjectsSilently])
+
+  useEffect(() => {
+    if (!showOnboarding || projectsStatus !== 'ready') return
+    let active = true
+    setOnboardingInfoStatus('loading')
+    api.onboarding().then(info => { if (active) { setOnboardingInfo(info); setOnboardingInfoStatus('ready') } }).catch(err => {
+      if (!active) return
+      if (err instanceof ApiError && err.status === 401) { setProjectsStatus('unauthorized'); handleError(err) }
+      else setOnboardingInfoStatus('failed')
+    })
+    return () => { active = false }
+  }, [api, showOnboarding, projectsStatus, onboardingRetry, handleError])
 
   useEffect(() => {
     if (!name) { setProject(null); return }
@@ -127,14 +203,14 @@ function App() {
   useEffect(() => {
     const onHashChange = () => {
       const requested = projectFromHash(window.location.hash)
-      const next = projects.find(item => item.name === requested)?.name ?? projects[0]?.name
-      if (next && next !== name) {
-        chooseProject(next)
-      }
+      if (requested) {
+        if (projects.some(item => item.name === requested)) { setOnboardingOpen(false); applyProjectName(requested) }
+        else if (projectsStatus !== 'loading') void checkProjectsSilently()
+      } else if (projects[0]?.name && projects[0].name !== name) chooseProject(projects[0].name)
     }
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
-  }, [name, projects])
+  }, [name, projects, projectsStatus, applyProjectName, checkProjectsSilently])
 
   useEffect(() => {
     setComparison(null)
@@ -184,8 +260,9 @@ function App() {
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
-  const activateTab = (item: string) => { setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
+  const activateTab = (item: string) => { setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
+  const canvasActive = isCanvas && !showOnboarding
   // Drawers and Inspect are both bottom sheets on phones, so opening a drawer replaces Inspect.
   const clearPhoneSheet = () => { if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false) }
   useEffect(() => { sessionStorage.setItem('trace-project-views', JSON.stringify(views)) }, [views])
@@ -209,6 +286,7 @@ function App() {
       if (event.key === 'Escape') {
         if (addOpen) { setAddOpen(false); document.getElementById('add-view-trigger')?.focus() }
         else if (menuOpen) { setMenuOpen(false); document.getElementById('menu-trigger')?.focus() }
+        else if (onboardingOpen && projects.length > 0) { setOnboardingOpen(false); document.getElementById('menu-trigger')?.focus() }
         else if (tab === 'PCB' && layout.layers.length && layout.measuring) layout.stopMeasure()
         else if (tab === 'PCB' && layout.layers.length && layout.focus) layout.clearFocus()
         else if (target?.closest('#objects-panel')) { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }
@@ -221,6 +299,14 @@ function App() {
         return
       }
       if (target?.closest('input:not([type="checkbox"]), textarea, select, [contenteditable="true"]') || event.ctrlKey || event.metaKey || event.altKey) return
+      if (showOnboarding) {
+        if (projects.length > 0 && (event.key === '[' || event.key === ']')) {
+          const tabs = orderedTabs(openTabs)
+          const offset = event.key === ']' ? 1 : -1
+          activateTab(tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length])
+        }
+        return
+      }
       if (tab === 'PCB' && layout.layers.length) {
         const key = event.key.toLowerCase()
         if (key === 'b' && layout.canFlip) { layout.setFlipped(!layout.flipped); return }
@@ -251,7 +337,7 @@ function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selected, selectedNet, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout])
+  }, [selected, selectedNet, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, showOnboarding, onboardingOpen, projects.length])
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const worst = groupedFindings[0]?.finding.severity
@@ -284,10 +370,9 @@ function App() {
     } catch (err) { handleError(err) }
   }
   function chooseProject(value: string) {
+    setOnboardingOpen(false)
     if (value === name) return
-    setSearch('')
-    window.location.hash = `/projects/${encodeURIComponent(value)}`
-    setName(value); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setLabVisited(false)
+    applyProjectName(value, true)
   }
   function chooseRevision(value: string) { setRevision(value === currentRevision ? '' : value); if (tab !== 'Lab') setProject(null) }
   const compareParts = comparison?.design.components ?? []
@@ -311,6 +396,7 @@ function App() {
           <button className="menu-item" onClick={() => { activateTab('Files'); setMenuOpen(false); requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#package-panel button')?.focus()) }}>Generate manufacturing files…</button>
           <div className="menu-separator" />
           <button className="menu-item" onClick={() => { setAuthRequired(true); setMenuOpen(false) }}>Connection token…</button>
+          <button className="menu-item" onClick={() => { setOnboardingOpen(true); setMenuOpen(false); requestAnimationFrame(() => document.getElementById('onboarding-title')?.focus()) }}>Connect AI harness…</button>
           <button className="menu-item" onClick={() => { setSelected(''); setSelectedNet(''); setInspectorOpen(true); setMenuOpen(false) }}>Project details</button>
           <div className="menu-separator" />
           <div className="menu-label">Appearance</div>
@@ -335,18 +421,19 @@ function App() {
     <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace">
-      <section id="main-view" data-canvas={isCanvas} aria-label={`${tab} view`}>
-        {isCanvas && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
+      <section id="main-view" data-canvas={canvasActive} aria-label={showOnboarding ? 'Connect your AI harness' : `${tab} view`}>
+        {canvasActive && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
           onObjects={() => { setObjectsOpen(!objectsOpen); clearPhoneSheet(); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}
           onView={() => { setViewOpen(!viewOpen); clearPhoneSheet(); if (!viewOpen) requestAnimationFrame(() => document.querySelector<HTMLElement>('#view-options select, #view-options input, #view-options button')?.focus()) }}
           onBom={() => activateTab('BOM')} onReview={() => activateTab('Checks')} />}
-        {isCanvas && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
+        {canvasActive && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
           onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
-        {loading && !project ? <div className="empty-state">Loading project…</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
+        {showOnboarding && <Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} clientId={clientId} transportOverride={transportOverride} hasProjects={projects.length > 0} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onClientChange={setClientId} onTransportChange={setTransportOverride} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} />}
+        {!showOnboarding && (loading && !project ? <div className="empty-state">Loading project…</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
-          {isCanvas && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} selectedNet={selectedNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
+          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} selectedNet={selectedNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={name} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
           {tab === 'Checks' && <Checks
@@ -366,14 +453,14 @@ function App() {
             {project.jobs.length === 0 && <div className="empty-state" data-inline>No jobs yet. Update renders to generate files.</div>}
             {project.jobs.map((job) => <JobHistory key={job.id} job={job} tag={pkg ? jobTag(job, pkg) : undefined} onDownload={(file) => void download(job.id, file)} />)}
           </div></section>}
-          {labVisited && <div id="lab-view" hidden={tab !== 'Lab'}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} /></div>}
-        </>}
+        </>)}
+        {project && labVisited && <div id="lab-view" hidden={tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} /></div>}
       </section>
-      {inspectorOpen && tab !== 'Lab' && <Inspector project={project} part={part} selected={selected}
+      {inspectorOpen && tab !== 'Lab' && !showOnboarding && <Inspector project={project} part={part} selected={selected}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision} latest={latest}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={() => activateTab('Files')} />}
-      {!inspectorOpen && isCanvas && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
+      {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>
 }

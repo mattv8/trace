@@ -41,7 +41,9 @@ header from your client's secret store. Use `design_schema` before `project_crea
 Edits require the current revision ID as `expected`; on conflict, inspect the
 new head and reapply the intended change. `project_restore` creates a new head
 from an earlier revision, and `project_evidence` records decisions, sources
-and unresolved questions.
+and unresolved questions. For client configurations, read-only connection
+checks, and the difference between local `TRACE_HOME` and hosted `/mcp` setup,
+see [Connect an AI harness](docs/byoh.md).
 
 Download the `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` files together to open
 the project in KiCad. Work on a copy: Trace regenerates from `design.json` and
@@ -83,6 +85,7 @@ test, not a validated converter simulation.
 
 - [Contributing and development](CONTRIBUTING.md)
 - [Hosting and storage](docs/hosting.md)
+- [Connect an AI harness](docs/byoh.md)
 - [MIT license](LICENSE); the bundled
   [Espressif footprint](tracecad/footprints/README.md) retains its upstream
   CC BY-SA 4.0 license and electronic-design exception.

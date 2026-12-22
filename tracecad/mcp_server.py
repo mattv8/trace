@@ -5,10 +5,12 @@ import json
 import os
 from urllib.parse import quote
 
+import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 from . import engineering, remote
+from .onboarding import mcp_workspace_status, sanitize_base_url
 from .sim import tools as simulation
 from .store import Store
 
@@ -26,6 +28,14 @@ LAYOUT_GUIDANCE = (
     "and simulation_submit for each bench and corner. Compare results across revisions. "
     "Do not treat a completed run, unknown checks or unverified models as qualification."
 )
+
+ONBOARDING_GUIDANCE = (
+    "For a read-only connection check, call workspace_status, project_list and design_schema without creating or modifying projects. "
+    "Call design_schema before project_create or full component replacement. "
+    "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
+    "poll job_status through completion, and call preview_open for the browser URL."
+)
+SERVER_INSTRUCTIONS = f"{ONBOARDING_GUIDANCE}\n\n{LAYOUT_GUIDANCE}"
 
 
 def _job_feedback(job: dict) -> dict:
@@ -48,7 +58,7 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
     from .jobs import Jobs
 
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False) if hosted else None
-    server = FastMCP("Trace", instructions=LAYOUT_GUIDANCE, stateless_http=hosted,
+    server = FastMCP("Trace", instructions=SERVER_INSTRUCTIONS, stateless_http=hosted,
                      json_response=hosted, transport_security=security)
     jobs = Jobs(store)
 
@@ -62,6 +72,11 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
     @server.tool()
     def project_list() -> list[dict]:
         return store.list()
+
+    @server.tool()
+    async def workspace_status() -> dict[str, object]:
+        """Return read-only transport, project count, preview base URL and server tool availability."""
+        return await anyio.to_thread.run_sync(lambda: mcp_workspace_status(store, hosted=hosted))
 
     @server.tool()
     def design_schema() -> dict:
@@ -318,7 +333,8 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
     @server.tool()
     def preview_open(name: str) -> str:
         store.inspect(name)
-        base = os.environ.get("TRACE_PUBLIC_URL") if hosted else os.environ.get("TRACE_URL")
-        return (base or "http://127.0.0.1:8300/").rstrip("/") + "/#/projects/" + quote(name, safe="")
+        raw_base = os.environ.get("TRACE_PUBLIC_URL") if hosted else os.environ.get("TRACE_URL")
+        base = sanitize_base_url(raw_base) or "http://127.0.0.1:8300"
+        return base + "/#/projects/" + quote(name, safe="")
 
     return server
