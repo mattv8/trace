@@ -68,6 +68,8 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS command_faults (
                     run_id TEXT PRIMARY KEY);
             """)
+            # executescript commits the transaction, so the column checks need their own write lock.
+            db.execute("BEGIN IMMEDIATE")
             if "circuit_sha256" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
                 db.execute("ALTER TABLE runs ADD COLUMN circuit_sha256 TEXT")
             if "dispatched" not in {row["name"] for row in db.execute("PRAGMA table_info(commands)")}:

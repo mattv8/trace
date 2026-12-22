@@ -1,7 +1,7 @@
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event
+from threading import Barrier, Event
 
 import pytest
 
@@ -233,3 +233,16 @@ def test_generic_scripted_or_pull_events_do_not_acknowledge_commands(tmp_path):
     ledger.append(run["id"], [{"kind": "input", "gpio": 2, "level": 1, "at_ns": 0}])
     ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
     assert ledger.get(run["id"])["status"] == "error"
+
+
+def test_concurrent_first_access_adds_each_column_once(tmp_path):
+    def first_access(root, barrier):
+        barrier.wait()
+        return Ledger(root)
+
+    with ThreadPoolExecutor(8) as pool:
+        for attempt in range(20):
+            barrier = Barrier(8)
+            opened = [pool.submit(first_access, tmp_path / str(attempt), barrier) for _ in range(8)]
+            for result in opened:
+                result.result()
