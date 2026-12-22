@@ -181,6 +181,25 @@ Repeat for each project. Check that the owner sees the original revision and a
 member without access cannot see it. Adoption preserves the project directory
 and history. Treat local CLI and stdio access to the volume as privileged.
 
+## View logs
+
+Run `docker compose logs -f web worker` in the deployment directory. Each line
+has a timestamp, level, logger name, `request_id` and message. Lines outside a
+request show `request_id=-`. The request ID also appears on the uvicorn access
+line for that request.
+
+```text
+%(asctime)s | %(levelname)-8s | %(name)s | request_id=%(request_id)s | %(message)s
+```
+
+Successful health checks and browser polling are hidden by default. Failed
+requests always show. To show successful polling and debug messages, set
+`TRACE_DEBUG=true` in `.env` and run `docker compose up -d` to apply it.
+`TRACE_DEBUG` affects logging only. It accepts `1`, `true`, `yes` or `on`.
+
+`docker compose logs --no-color` removes only Compose's own colors. Trace's ANSI
+color codes remain in the output.
+
 ## Recover an administrator
 
 Run `docker compose exec web tracecad accounts recover owner@example.org` in a

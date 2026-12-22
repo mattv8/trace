@@ -57,6 +57,13 @@ The blocks below are generated from [`.env.example`](.env.example) and
    # TRACE_IMAGE=hub.docker.visnovsky.us/library/trace:vX.Y.Z
 
    # -----------------------------------------------------------------------------
+   # Logging (optional)
+   # -----------------------------------------------------------------------------
+   # Set to true to show polling requests and debug messages in docker compose logs.
+   # Affects logging only. Apply with docker compose up -d.
+   # TRACE_DEBUG=true
+
+   # -----------------------------------------------------------------------------
    # Password reset email (optional)
    # -----------------------------------------------------------------------------
    # Without a host, an administrator issues reset links.
@@ -119,6 +126,7 @@ The blocks below are generated from [`.env.example`](.env.example) and
          TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@identity-db/trace
          TRACE_HOST: ${TRACE_HOST:-localhost}
          TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${TRACE_PORT:-8300}}
+         TRACE_DEBUG: ${TRACE_DEBUG:-}
          # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
          TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
          TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
@@ -162,6 +170,8 @@ The blocks below are generated from [`.env.example`](.env.example) and
        image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
        restart: unless-stopped
        command: ["tracecad", "worker"]
+       environment:
+         TRACE_DEBUG: ${TRACE_DEBUG:-}
        # Workers execute project tools without network access.
        network_mode: none
        volumes:

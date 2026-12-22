@@ -42,6 +42,7 @@ services:
       TRACE_HOST: localhost
       TRACE_PUBLIC_URL: http://localhost:${TRACE_PORT:-8300}
       TRACE_RELEASE: local
+      TRACE_DEBUG: ${TRACE_DEBUG:-}
     networks: [default, identity]
     depends_on:
       identity-db:
@@ -82,6 +83,8 @@ services:
     image: trace:local
     restart: unless-stopped
     command: ["tracecad", "worker"]
+    environment:
+      TRACE_DEBUG: ${TRACE_DEBUG:-}
     network_mode: none
     volumes:
       - trace-data:/data
