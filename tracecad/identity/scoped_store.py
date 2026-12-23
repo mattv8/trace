@@ -1,5 +1,7 @@
 """Fail-closed project store for authenticated hosted requests."""
 
+from __future__ import annotations
+
 import json
 from contextlib import contextmanager
 from pathlib import Path
