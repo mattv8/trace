@@ -11,6 +11,7 @@ const filters = [
 interface ChecksProps {
   groups: { finding: Finding; count: number }[]
   notes?: string[]
+  revision?: string
   submission?: string
   busy: boolean
   running: boolean
@@ -36,7 +37,7 @@ export function summarizeRules(items: { finding: Finding; count: number }[]): { 
   return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
 }
 
-export function Checks({ groups, notes, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
+export function Checks({ groups, notes, revision, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
   const [selectedRule, setSelectedRule] = useState('')
@@ -117,8 +118,13 @@ export function Checks({ groups, notes, submission, busy, running, readOnly = fa
       </div>}
     </div>
     {!!notes?.length && <details id="design-notes" className="details-panel">
-      <summary>Design notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
-      <div className="details-panel-body"><ul className="design-notes-list">{notes.map((note, index) => <li className="design-note-card" key={`${index}:${note}`}>{note}</li>)}</ul></div>
+      <summary>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
+      <div className="details-panel-body">
+        <p className="muted design-notes-intro">{revision
+          ? <>Facts about the board, saved with revision <span className="mono">{revision.slice(0, 12)}</span>. They change only when the design changes.</>
+          : 'Facts about the board, saved with each revision. They change only when the design changes.'}</p>
+        <ul className="design-notes-list">{notes.map((note, index) => <li className="design-note-card" key={`${index}:${note}`}>{note}</li>)}</ul>
+      </div>
     </details>}
   </section>
 }

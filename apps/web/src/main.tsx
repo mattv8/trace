@@ -668,6 +668,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             key={`${name}:${project.revision}`}
             groups={groupedFindings}
             notes={project.design.notes}
+            revision={project.revision}
             submission={pkg?.checksLine}
             busy={busy}
             readOnly={!canWrite}
