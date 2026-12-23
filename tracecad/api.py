@@ -83,6 +83,10 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         if not valid_host:
             return JSONResponse({"detail": "Invalid host"}, status_code=400)
 
+        # PostgreSQL text cannot contain NUL characters.
+        if "\x00" in request.scope["path"] and request.scope["path"].startswith("/api/"):
+            return JSONResponse({"detail": "Not found"}, status_code=404)
+
         is_mcp = request.url.path == "/mcp" or request.url.path.startswith("/mcp/")
         if is_mcp or request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")

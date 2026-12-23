@@ -388,6 +388,12 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
   const closeAccountPanel = () => { setAccountPanel(null); document.getElementById('menu-trigger')?.focus() }
+  const goHome = () => {
+    setOnboardingOpen(false); setAccountPanel(null); setMenuOpen(false); setHomeNotice('')
+    if (!name && (accountPanel || showOnboarding)) {
+      requestAnimationFrame(() => document.querySelector<HTMLElement>(projects.length ? '#project-home .page-title' : '#onboarding-title')?.focus())
+    }
+  }
   const openAccountPanel = (panel: 'account' | 'admin' | 'share') => {
     shareClosedByPoll.current = ''
     setAccountPanel(panel); setMenuOpen(false)
@@ -587,7 +593,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           </div>
         </div>}
       </div>
-      <a id="brand-home" className="brand" href="#/projects" aria-label="Trace, all projects" aria-current={!name ? 'page' : undefined} onClick={() => { setOnboardingOpen(false); setAccountPanel(null); setMenuOpen(false); setHomeNotice('') }}><LogoMark size={18} /><strong>Trace</strong></a>{name && <><span className="sr-only">{name} {tabLabel(tab)}</span><span className="separator" />
+      <a id="brand-home" className="brand" href="#/projects" aria-label="Trace, all projects" aria-current={!name ? 'page' : undefined} onClick={goHome}><LogoMark size={18} /><strong>Trace</strong></a>{name && <><span className="sr-only">{name} {tabLabel(tab)}</span><span className="separator" />
       <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{user ? <>{ownedProjects.length > 0 && <optgroup label="My projects">{ownedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{sharedProjects.length > 0 && <optgroup label="Shared with me">{sharedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}</> : projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
       {user && (role === 'viewer' || role === 'editor') && <span className="badge" data-status="neutral">{role === 'viewer' ? 'Viewer' : 'Editor'}</span>}
       {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}</>}

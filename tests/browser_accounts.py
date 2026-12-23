@@ -239,6 +239,8 @@ def exercise_admin_views(page: Page) -> None:
         filters.get_by_role("button", name="Projects").click()
     assert "category=projects" in response.value.url
     expect(page.locator("#admin-audit-table [data-audit-id]").first).to_be_visible()
+    adopted = page.locator("#admin-audit-table [data-audit-id]").filter(has=page.locator('strong[title="project.adopt"]'))
+    expect(adopted.first.locator('[data-label="Actor"]')).to_have_text("Command line")
     assert all(
         action.startswith("project.")
         for action in page.locator("#admin-audit-table [data-audit-id] strong").evaluate_all(
@@ -360,6 +362,7 @@ def exercise_archive(admin: Page, member: Page, url: str) -> None:
     admin.locator("#brand-home").click()
     expect(screen).to_have_count(0)
     expect_project_home(admin)
+    expect(admin.locator("#project-home .page-title")).to_be_focused()
     open_home_project(admin, OTHER_PROJECT)
     menu(admin, "Account…")
     expect(admin.locator("#account-panel .page-title")).to_be_focused()
