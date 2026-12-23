@@ -434,7 +434,9 @@ class Jobs:
             logger.log(level, "Job %s finished: status=%s duration_ms=%s",
                        job["id"], job["status"], job["duration_ms"])
 
-    def work(self) -> None:
+    def work(self, tick=None) -> None:
         while True:
+            if tick is not None:
+                tick()
             if not self.run_once():
                 time.sleep(1)

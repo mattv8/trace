@@ -1,11 +1,11 @@
 import hashlib
-import subprocess
+import os
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Event
 
 import pytest
 from esp32_fixtures import initial_pads
+from firmware_fakes import FakeBackend
 
 from tracecad.firmware import runner, worker
 from tracecad.firmware.adapter import lab_events, lab_script
@@ -96,15 +96,13 @@ def test_claimed_run_is_locked_before_validation_even_after_lease(tmp_path, monk
     monkeypatch.setattr(store, "inspect", inspect)
     monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 1000)
     monkeypatch.setattr(worker, "_project_names", lambda _: iter(["test"]))
-    monkeypatch.setattr(worker.subprocess, "run", lambda cmd, **kw:
-                        subprocess.CompletedProcess(cmd, 1, stdout=""))
-    monkeypatch.setattr(runner.execution, "execute", lambda *args: (_ for _ in ()).throw(ValueError()))
+    backend = FakeBackend(lambda *args: (_ for _ in ()).throw(ValueError()))
     with ThreadPoolExecutor(max_workers=1) as pool:
-        task = pool.submit(runner.run_one, store, "test", "local", "qemu")
+        task = pool.submit(runner.run_one, store, "test", "local", backend)
         try:
             assert entered.wait(5)
             monkeypatch.setattr("tracecad.firmware.ledger.time.time", lambda: 2000)
-            worker.reconcile(store)
+            worker.reconcile(store, backend)
             assert ledger.get(item["id"])["status"] == "running"
         finally:
             release.set()
@@ -121,7 +119,7 @@ def test_validation_failure_cleans_already_locked_staging(tmp_path, monkeypatch)
         raise ValueError("invalid design")
 
     monkeypatch.setattr(store, "inspect", invalid)
-    assert runner.run_one(store, "test", "local", "qemu")
+    assert runner.run_one(store, "test", "local", FakeBackend())
     assert staged == [True]
     assert ledger.get(item["id"])["checks"] == [{"status": "error", "detail": "worker validation failed"}]
     assert not path.exists()
@@ -131,23 +129,23 @@ def test_empty_queue_creates_no_staging_directory(tmp_path):
     store, ledger, item = prepared_runner(tmp_path, "experiment")
     ledger.claim("local")
     ledger.finish(item["id"], "error", [], "")
-    assert runner.run_one(store, "test", "local", "qemu") is False
+    assert runner.run_one(store, "test", "local", FakeBackend()) is False
     assert not list(ledger.root.glob("trace-firmware-*"))
 
 
 def test_cannot_create_stage_finishes_claimed_run_as_staging_error(tmp_path, monkeypatch):
     store, ledger, item = prepared_runner(tmp_path, "experiment")
     stage = ledger.root / ("trace-firmware-" + item["id"])
-    original_mkdir = Path.mkdir
+    original_mkdir = os.mkdir
 
-    def mkdir(path, *args, **kwargs):
-        if path == stage:
+    def mkdir(name, *args, **kwargs):
+        if name == stage.name:
             raise PermissionError("private")
-        return original_mkdir(path, *args, **kwargs)
+        return original_mkdir(name, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(os, "mkdir", mkdir)
     monkeypatch.setattr(store, "inspect", lambda *args: (_ for _ in ()).throw(ValueError()))
-    assert runner.run_one(store, "test", "local", "qemu")
+    assert runner.run_one(store, "test", "local", FakeBackend())
     assert ledger.get(item["id"])["checks"] == [{"status": "error", "detail": "worker staging failed"}]
     assert not stage.exists()
 
@@ -156,15 +154,14 @@ def test_interruption_records_error_and_cleans_staging(tmp_path, monkeypatch):
     store, ledger, item = prepared_runner(tmp_path, "experiment")
 
     def execute(root, image, end_ns, pump, run_id, store_label):
-        assert root.name == "trace-firmware-" + item["id"]
+        assert root.path.name == "trace-firmware-" + item["id"]
         assert run_id == item["id"]
-        assert store_label == hashlib.sha256(str(store.root.resolve()).encode()).hexdigest()
-        (root / "uart.log").write_text("private")
+        (root.path / "uart.log").write_text("private")
         raise SystemExit(1)
 
-    monkeypatch.setattr(runner.execution, "execute", execute)
+    backend = FakeBackend(execute)
     with pytest.raises(SystemExit):
-        runner.run_one(store, "test", "local", "qemu")
+        runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "error"
     assert not (ledger.root / ("trace-firmware-" + item["id"])).exists()
 
@@ -184,9 +181,9 @@ def test_interruption_after_committed_finish_propagates(tmp_path, monkeypatch, i
 
     monkeypatch.setattr(runner, "ledger_for", lambda *_: ledger)
     monkeypatch.setattr(ledger, "finish", finish_then_interrupt)
-    monkeypatch.setattr(runner.execution, "execute", execute)
+    backend = FakeBackend(execute)
     with pytest.raises(interruption):
-        runner.run_one(store, "test", "local", "qemu")
+        runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "pass"
 
 
@@ -202,18 +199,18 @@ def test_interruption_propagates_when_recording_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "ledger_for", lambda *_: ledger)
     monkeypatch.setattr(ledger, "finish", fail_recording)
     monkeypatch.setattr(ledger, "abandon", fail_recording)
-    monkeypatch.setattr(runner.execution, "execute", execute)
+    backend = FakeBackend(execute)
     with pytest.raises(SystemExit) as raised:
-        runner.run_one(store, "test", "local", "qemu")
+        runner.run_one(store, "test", "local", backend)
     assert raised.value.code == 23
 
 
 def write_trace(root):
-    (root / "tap.txt").write_text(
+    (root.path / "tap.txt").write_text(
         "trace-tap 1\n" + initial_pads(g27="H N") + "R 0 f 1 1\n"
     )
-    (root / "lab.events").write_text("trace-lab 1\nI 0 32 1\nI 10 25 1\n")
-    (root / "uart.log").write_bytes(b"")
+    (root.path / "lab.events").write_text("trace-lab 1\nI 0 32 1\nI 10 25 1\n")
+    (root.path / "uart.log").write_bytes(b"")
 
 
 def test_runner_acknowledges_only_observed_live_commands(tmp_path, monkeypatch):
@@ -224,13 +221,13 @@ def test_runner_acknowledges_only_observed_live_commands(tmp_path, monkeypatch):
         assert pump() == []
         ledger.inject(item["id"], 32, 1)
         assert pump() == [b"I 32 1\n"]
-        with (root / "lab.events").open("a") as output:
+        with (root.path / "lab.events").open("a") as output:
             output.write("I 20 32 1\n")
         pump()
         return "engine"
 
-    monkeypatch.setattr(runner.execution, "execute", execute)
-    runner.run_one(store, "test", "local", "qemu")
+    backend = FakeBackend(execute)
+    runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "pass"
 
 
@@ -243,8 +240,8 @@ def test_pull_and_script_do_not_acknowledge_unobserved_live_command(tmp_path, mo
         assert pump() == [b"I 32 1\n"]
         return "engine"
 
-    monkeypatch.setattr(runner.execution, "execute", execute)
-    runner.run_one(store, "test", "local", "qemu")
+    backend = FakeBackend(execute)
+    runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "error"
 
 
@@ -253,13 +250,13 @@ def test_uncommanded_qualification_input_is_rejected(tmp_path, monkeypatch):
 
     def execute(root, image, end_ns, pump, *_identity):
         write_trace(root)
-        with (root / "lab.events").open("a") as output:
+        with (root.path / "lab.events").open("a") as output:
             output.write("I 20 32 1\n")
         pump()
         return "engine"
 
-    monkeypatch.setattr(runner.execution, "execute", execute)
-    runner.run_one(store, "test", "local", "qemu")
+    backend = FakeBackend(execute)
+    runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "error"
 
 
@@ -268,13 +265,13 @@ def test_uncommanded_experiment_input_is_rejected(tmp_path, monkeypatch):
 
     def execute(root, image, end_ns, pump, *_identity):
         write_trace(root)
-        with (root / "lab.events").open("a") as output:
+        with (root.path / "lab.events").open("a") as output:
             output.write("I 20 32 1\n")
         pump()
         return "engine"
 
-    monkeypatch.setattr(runner.execution, "execute", execute)
-    runner.run_one(store, "test", "local", "qemu")
+    backend = FakeBackend(execute)
+    runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "error"
 
 
@@ -283,15 +280,15 @@ def test_staging_uses_private_ledger_directory_and_is_cleaned(tmp_path, monkeypa
     paths = []
 
     def execute(root, image, end_ns, pump, *_identity):
-        paths.append(root)
-        assert root.parent == ledger.root
-        assert root.stat().st_mode & 0o077 == 0
+        paths.append(root.path)
+        assert root.path.parent == ledger.root
+        assert root.path.stat().st_mode & 0o077 == 0
         write_trace(root)
         pump()
         return "engine"
 
-    monkeypatch.setattr(runner.execution, "execute", execute)
-    runner.run_one(store, "test", "local", "qemu")
+    backend = FakeBackend(execute)
+    runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "pass"
     assert len(paths) == 1 and not paths[0].exists()
 
@@ -301,10 +298,10 @@ def test_staging_is_cleaned_after_execution_error(tmp_path, monkeypatch):
     paths = []
 
     def execute(root, image, end_ns, pump, *_identity):
-        paths.append(root)
+        paths.append(root.path)
         raise ValueError("execution failed")
 
-    monkeypatch.setattr(runner.execution, "execute", execute)
-    runner.run_one(store, "test", "local", "qemu")
+    backend = FakeBackend(execute)
+    runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "error"
     assert len(paths) == 1 and not paths[0].exists()

@@ -89,7 +89,7 @@ def backends() -> list[dict[str, object]]:
     """Report executable presence, not hardware support or fidelity."""
     names = (
         ("ngspice", "ngspice"),
-        ("Espressif QEMU", "qemu-system-xtensa"),
+        ("Trace QEMU", "qemu-system-xtensa"),
         ("Renode", "renode"),
         ("PICSimLab", "picsimlab"),
     )

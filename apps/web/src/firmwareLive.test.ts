@@ -38,6 +38,13 @@ describe('firmware live state', () => {
     expect(live.isSelectedRun('run-b', { id: 'run-a' })).toBe(false)
   })
 
+  it('explains an unavailable server only when the server says so', () => {
+    expect(live.firmwareUnavailableReason({ available: false })).toBe('Firmware runs are not available on this server.')
+    expect(live.firmwareUnavailableReason({ available: true })).toBe('')
+    expect(live.firmwareUnavailableReason({})).toBe('')
+    expect(live.firmwareUnavailableReason(null)).toBe('')
+  })
+
   it('uses only the server-provided injectable pins', () => {
     expect(live.injectablePins({ kind: 'experiment', injectable: [4, 5] })).toEqual([4, 5])
     expect(live.injectablePins({ kind: 'experiment' })).toEqual([])

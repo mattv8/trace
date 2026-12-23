@@ -143,6 +143,10 @@ QEMU Docker image. Docker must be able to bind-mount directories under
 python -m tracecad.firmware.worker --origin local --image trace-emulator:local
 ```
 
+Source checkouts still use this command. In the stack, the worker container
+runs the same worker as a child process with `--backend service`, and that
+sends each run to the `emulator` service instead of starting a container.
+
 Use `--origin hosted` for a hosted-origin queue and run it against that same
 hosted store. There is no automatic remote transfer. Origin must match the
 queue: the HTTP service uses hosted origin when token or identity is enabled,

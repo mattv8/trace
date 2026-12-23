@@ -23,7 +23,9 @@ network.
 ## Update
 
 [Back up both volumes](#back-up-and-restore-both-volumes) before changing the
-Compose file or `.env`, then update:
+Compose file or `.env`. The Compose file belongs to the release: when the release
+changes it, replace `docker-compose.yml` with that release's file first, and use
+that same file for every command below. Then update:
 
 ```sh
 docker compose pull
@@ -32,7 +34,22 @@ docker compose up -d --wait --wait-timeout 180
 
 Check `/api/health/ready` and confirm `/mcp` rejects anonymous requests. If web
 doesn't become healthy, run `docker compose logs web`. Compose doesn't roll
-back automatically; restoring needs the matching image and backup pair.
+back automatically. Going back to an older release means restoring the backup
+made before the upgrade, with that release's image and Compose file.
+
+### Upgrade to a release with firmware runs
+
+Firmware runs need the `emulator` service, which an image update alone does not
+add. Replace `docker-compose.yml` with the file from the release you install,
+keep `.env`, then pull and start as above. `TRACE_IMAGE` in `.env` must name that
+release or a later one. An older or pinned older image has no emulator service,
+so `docker compose up -d --wait` fails with the new file. The old file with the
+new image keeps working; firmware runs are refused until you replace it.
+
+Package checks also change: packages made before this version must be made
+again, and an ordinary IC needs a classification before a package is accepted.
+See [declaring MCUs](firmware-lab.md#declare-and-inspect-mcus) and
+[exceptions and manufacturing](firmware-lab.md#exceptions-and-manufacturing).
 
 ### Pin or verify a release
 
@@ -78,8 +95,10 @@ protected location. Recording the digest requires an image pulled from a registr
 
 ### Rehearse a restore
 
-Use a separate protected directory with a copy of the backup files. Edit the
-copied `.env` so the rehearsal cannot touch the live site or send email:
+Use a separate protected directory with a copy of the backup files, including
+its `docker-compose.yml`, which matches `image-digest.txt`. Don't use the current
+file for a rehearsal. Edit the copied `.env` so the rehearsal cannot touch the
+live site or send email:
 
 - Remove `COMPOSE_PROJECT_NAME` and every `TRACE_SMTP_` setting.
 - Set `TRACE_IMAGE` to the reference in `image-digest.txt`.
@@ -92,11 +111,13 @@ Keep `-p rehearsal` on every command:
 docker compose -p rehearsal up -d --wait identity-db
 docker compose -p rehearsal exec -T identity-db pg_restore -U trace -d trace --exit-on-error --no-owner < identity.dump
 docker compose -p rehearsal run --rm -T --no-deps web tar -C /data -xf - < projects.tar
-docker compose -p rehearsal up -d --wait identity-db web worker
+docker compose -p rehearsal up -d --wait
 ```
 
 Check sign-in, membership, the current revision and an artifact, then delete
-the rehearsal and its volumes with `docker compose -p rehearsal down -v`.
+the rehearsal and its volumes with `docker compose -p rehearsal down -v`. The
+`emulator` service has no data of its own; a firmware run in the rehearsal is
+optional.
 
 ### Restore the live site
 
@@ -111,8 +132,11 @@ cp "$backup/.env" "$backup/docker-compose.yml" .
 docker compose config --format json | jq -r '.volumes[].name'
 ```
 
-Set `TRACE_IMAGE` in `.env` to the reference in `image-digest.txt`. Remove the two
-printed volumes with `docker volume rm`, then load the backup:
+Set `TRACE_IMAGE` in `.env` to the reference in `image-digest.txt`. The printed
+volumes are `trace-data` and `identity-data`, which hold the data the backup
+restores, and `firmware-runs`, the emulator's shared folder. `firmware-runs` holds
+nothing to keep. Remove `trace-data` and `identity-data` with `docker volume rm`
+(with the project prefix Compose prints), then load the backup:
 
 ```sh
 docker compose up -d --wait identity-db &&
@@ -180,6 +204,27 @@ docker compose exec web tracecad accounts adopt owner@example.org led-circuit
 Repeat for each project. Check that the owner sees the original revision and a
 member without access cannot see it. Adoption preserves the project directory
 and history. Treat local CLI and stdio access to the volume as privileged.
+
+## Firmware runs
+
+Firmware Lab runs firmware in the `emulator` service, which is separate from
+`web` and `worker`. It runs the patched QEMU for one firmware at a time. It has
+no network, no Docker socket and no project data: it mounts only the
+`firmware-runs` volume, which it shares with `worker`. The service exits after
+each run on purpose, so every run gets a fresh container. The restart policy
+starts it again, and `docker compose ps` shows short uptimes for `emulator`.
+
+To see whether runs are available, read `available` in the response of
+`GET /api/projects/{name}/firmware/capabilities`. It is `true` while the
+firmware worker can reach the emulator.
+
+Without the emulator, a run is refused with "Firmware runs are not available on
+this server." Everything else keeps working. A queued run that no worker takes
+ends as an error after 24 hours.
+
+If the worker is killed during a run, that run ends as an error and new runs pause
+for about two and a half minutes: the worker first makes sure that nothing of the
+interrupted run is left. A normal stop or restart does not cause this pause.
 
 ## View logs
 

@@ -1,10 +1,10 @@
 """Bounded live collection and conservative validation of emulator traces."""
 
 import os
-from pathlib import Path
 
 from tracecad.esp32.tap import RESET_CAUSES, decode
 from tracecad.firmware.adapter import lab_events
+from tracecad.firmware.execution import OUTPUTS, RunFolder
 from tracecad.firmware.models import Scenario
 
 _MAX_BYTES = 8 * 1024 * 1024
@@ -14,11 +14,11 @@ _LEVEL = {"high": 1, "low": 0, "hiz": "Z", "unknown": "X"}
 
 
 class Stream:
-    def __init__(self, workdir: Path, scenario: Scenario, pins: set[int]):
-        self.workdir = workdir
+    def __init__(self, folder: RunFolder, scenario: Scenario, pins: set[int]):
+        self.folder = folder
         self.scenario = scenario
         self.pins = set(pins)
-        self._data = {name: bytearray() for name in ("tap.txt", "lab.events", "uart.log")}
+        self._data = {name: bytearray() for name in OUTPUTS}
         self._identities = {}
         self._emitted = {"tap": 0, "lab": 0, "uart": 0}
         self._last_time = 0
@@ -28,7 +28,7 @@ class Stream:
     def _read(self):
         for name, data in self._data.items():
             try:
-                with (self.workdir / name).open("rb") as source:
+                with self.folder.open(name) as source:
                     info = os.fstat(source.fileno())
                     identity = (info.st_dev, info.st_ino)
                     if name in self._identities and self._identities[name] != identity:
@@ -172,7 +172,7 @@ class Stream:
         if any(name not in self._identities for name in self._data):
             raise ValueError("missing trace file")
         for name in ("tap.txt", "lab.events"):
-            with (self.workdir / name).open("rb") as source:
+            with self.folder.open(name) as source:
                 info = os.fstat(source.fileno())
                 if ((info.st_dev, info.st_ino) != self._identities[name]
                         or info.st_size != len(self._data[name])):

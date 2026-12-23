@@ -12,6 +12,8 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS
+
 from .context import current, require
 from .db import audit, connect, now, uid
 from .policy import project_access
@@ -122,6 +124,8 @@ def _reconcile_firmware(conn, store, user_id=None, owner_id=None):
     for row in rows:
         try:
             ledger = _firmware_ledger(store, row["slug"])
+            if ledger:
+                ledger.expire_queued(QUEUED_LIMIT_SECONDS)
             usage = ledger.usage(row["job_id"]) if ledger else None
         except KeyError:
             usage = None

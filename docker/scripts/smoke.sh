@@ -9,6 +9,18 @@ ngspice --version
 node --version
 renode --version
 qemu-system-xtensa --version
+test -z "$(ldd /opt/qemu/bin/qemu-system-xtensa | grep 'not found' || true)"
+# A blank flash image: the ROM prints its banner, then stops at the invalid header, until the bound ends the run.
+flash="$(mktemp)"
+output="$(mktemp)"
+head -c 4194304 /dev/zero | tr '\000' '\377' > "$flash"
+status=0
+(sleep 8) | timeout -s TERM 6 qemu-system-xtensa -machine esp32 -drive "file=$flash,if=mtd,format=raw" \
+  -display none -monitor none -serial stdio -nic none > "$output" 2>&1 || status=$?
+test "$status" = 124
+grep -q '^ets Jul 29 2019' "$output"
+grep -q '^invalid header: 0xffffffff' "$output"
+rm -f "$flash" "$output"
 test -d "$KICAD10_FOOTPRINT_DIR"
 test -d "$KICAD10_3DMODEL_DIR"
 test -d "$KICAD10_SYMBOL_DIR"

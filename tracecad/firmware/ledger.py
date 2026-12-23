@@ -18,6 +18,7 @@ MAX_PENDING = 8
 MAX_SCENARIOS = 64
 MAX_EXCEPTIONS = 1024
 STALE_SECONDS = 900
+QUEUED_LIMIT_SECONDS = 24 * 60 * 60
 
 
 def _json(value: object) -> str:
@@ -85,6 +86,8 @@ class Ledger:
                 )
             if "dispatched" not in {row["name"] for row in db.execute("PRAGMA table_info(commands)")}:
                 db.execute("ALTER TABLE commands ADD COLUMN dispatched INTEGER NOT NULL DEFAULT 0")
+            if "submitted" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
+                db.execute("ALTER TABLE runs ADD COLUMN submitted REAL")
 
     @contextmanager
     def _db(self):
@@ -109,6 +112,7 @@ class Ledger:
         run = dict(row)
         run.pop("claimed")
         run.pop("finished")
+        run.pop("submitted")
         run.pop("trace_bytes")
         run["scenario"] = json.loads(run["scenario"])
         run["checks"] = json.loads(run["checks"])
@@ -199,10 +203,10 @@ class Ledger:
             run_id = run_id or uuid.uuid4().hex
             db.execute(
                 """INSERT INTO runs (id,revision,design_sha256,ref,target,image,scenario,digest,
-                   kind,origin,status,checks,engine,circuit_sha256)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,'queued','[]','',?)""",
+                   kind,origin,status,checks,engine,circuit_sha256,submitted)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,'queued','[]','',?,?)""",
                 (run_id, revision, design_sha256, ref, assignment["target"], image,
-                 scenario_text, digest, kind, origin, circuit_sha256),
+                 scenario_text, digest, kind, origin, circuit_sha256, time.time()),
             )
             return self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
 
@@ -300,10 +304,10 @@ class Ledger:
             db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'finish')", (run_id,))
 
     @staticmethod
-    def _abandon(db, run_id: str, detail: str, now: float) -> None:
+    def _abandon(db, run_id: str, detail: str, now: float, status: str = "running") -> None:
         updated = db.execute(
-            "UPDATE runs SET status='error', checks=?, engine=?, finished=? WHERE id=? AND status='running'",
-            (_json([{"status": "error", "detail": detail}]), detail, now, run_id),
+            "UPDATE runs SET status='error', checks=?, engine=?, finished=? WHERE id=? AND status=?",
+            (_json([{"status": "error", "detail": detail}]), detail, now, run_id, status),
         ).rowcount
         if updated:
             db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'finish')", (run_id,))
@@ -311,6 +315,21 @@ class Ledger:
     def abandon(self, run_id: str) -> None:
         with self._db() as db:
             self._abandon(db, run_id, "worker stopped before the run ended", time.time())
+
+    def expire_queued(self, max_age_s: float, now: float | None = None) -> None:
+        """End hosted queued runs that no worker took within max_age_s; without a submission time they count from now."""
+        if not isinstance(max_age_s, (int, float)) or max_age_s <= 0:
+            raise ValueError("invalid queue limit")
+        moment = time.time() if now is None else now
+        with self._db() as db:
+            db.execute("UPDATE runs SET submitted=? WHERE status='queued' AND origin='hosted' AND submitted IS NULL",
+                       (moment,))
+            stale = db.execute(
+                "SELECT id FROM runs WHERE status='queued' AND origin='hosted' AND submitted<=?",
+                (moment - max_age_s,),
+            ).fetchall()
+            for row in stale:
+                self._abandon(db, row["id"], "no firmware worker took this run", moment, status="queued")
 
     def usage(self, run_id: str) -> dict:
         with self._db() as db:

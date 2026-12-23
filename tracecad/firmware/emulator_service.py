@@ -1,0 +1,790 @@
+"""The firmware emulator service: one patched QEMU run at a time over the trace.emulator/1 socket protocol.
+
+It runs as PID 1 of the `emulator` container and exits after each run, so that the restart policy gives every run a
+fresh container. Importing it needs only the standard library; the QEMU helpers load on the run path.
+"""
+
+import argparse
+import ctypes
+import hashlib
+import json
+import os
+import re
+import resource
+import select
+import selectors
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+SCHEMA = "trace.emulator/1"
+SOCKET = "control.sock"
+VOLUME = "/run/trace-emulator"
+BINARY = "/opt/qemu/bin/qemu-system-xtensa"
+MAX_LINE = 4096
+MAX_STDERR = 1024 * 1024
+MAX_OUTPUT = 16 * 1024 * 1024
+ANSWER_SECONDS = 5
+PING_SECONDS = 2
+RUN_SECONDS = 130
+IDLE_SECONDS = 120
+STOP_SECONDS = 10
+# Docker doubles its restart delay for containers that lived less than 10 s.
+MIN_LIFE_SECONDS = 11
+MAX_PENDING = 8
+# The longest a run's connection can stay open after acceptance; a worker waits this long before it trusts the service again.
+LONGEST_LIFE_SECONDS = RUN_SECONDS + STOP_SECONDS + 10
+# Directory levels the iterative removal holds open at once; the volume's inode limit (64) is far below it.
+MAX_REMOVAL_DEPTH = 256
+END_NS_LIMIT = 60_000_000_000
+_RUN = re.compile(r"[0-9a-f]{32}", re.ASCII)
+_REQUEST_KEYS = {"schema", "run", "emulator", "chip", "params"}
+_PING_KEYS = {"schema", "ping"}
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_PR_SET_PDEATHSIG = 1
+_PR_SET_DUMPABLE = 4
+_PR_GET_DUMPABLE = 3
+_LINUX = sys.platform == "linux"
+_TERMINATION = (signal.SIGTERM, signal.SIGINT)
+_O_PATH = getattr(os, "O_PATH", os.O_RDONLY)
+
+
+@dataclass(frozen=True)
+class Part:
+    """What one (emulator, chip) pair accepts: its parameters and whether it takes control lines."""
+
+    params: tuple[str, ...]
+    control: bool
+
+
+EMULATOR, CHIP = "qemu-esp32", "esp32"
+PARTS = {(EMULATOR, CHIP): Part(params=("end_ns",), control=True)}
+
+
+class ProtocolError(ValueError):
+    pass
+
+
+class Refused(Exception):
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Request:
+    run: str
+    end_ns: int
+    part: Part
+
+
+def _execution():
+    """The QEMU helpers, loaded only when a run needs them."""
+    from tracecad.firmware import execution
+
+    return execution
+
+
+def _no_repeated_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("repeated key")
+        result[key] = value
+    return result
+
+
+def _refuse_constant(name):
+    raise ValueError("invalid constant " + name)
+
+
+def decode(line: bytes) -> dict:
+    """One protocol line, strictly: a single LF-terminated ASCII JSON object of at most MAX_LINE bytes."""
+    if (not isinstance(line, bytes) or len(line) > MAX_LINE or line.count(b"\n") != 1
+            or not line.endswith(b"\n") or b"\r" in line):
+        raise ProtocolError("invalid line")
+    try:
+        value = json.loads(line[:-1].decode("ascii"), object_pairs_hook=_no_repeated_keys,
+                           parse_constant=_refuse_constant)
+    except (ValueError, RecursionError):
+        raise ProtocolError("invalid JSON") from None
+    if type(value) is not dict:
+        raise ProtocolError("not an object")
+    return value
+
+
+def encode(message: dict) -> bytes:
+    return json.dumps(message, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
+
+
+def receive(connection: socket.socket, deadline: float) -> bytes:
+    """One chunk, waiting no longer than `deadline`, so that a slow sender cannot extend the limit."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("no complete line in time")
+    connection.settimeout(remaining)
+    return connection.recv(MAX_LINE)
+
+
+def read_line(connection: socket.socket, seconds: float) -> bytes:
+    """Read exactly one line within `seconds`."""
+    deadline = time.monotonic() + seconds
+    data = bytearray()
+    while True:
+        chunk = receive(connection, deadline)
+        if not chunk:
+            raise ProtocolError("connection closed")
+        data += chunk
+        end = data.find(b"\n")
+        if end >= 0:
+            if end != len(data) - 1:
+                raise ProtocolError("data after line")
+            return bytes(data)
+        if len(data) > MAX_LINE:
+            raise ProtocolError("line too long")
+
+
+def _blocking(connection: socket.socket) -> None:
+    connection.setblocking(True)
+    connection.settimeout(ANSWER_SECONDS)
+
+
+def _send(connection: socket.socket, message: dict) -> None:
+    _blocking(connection)
+    try:
+        connection.sendall(encode(message))
+    except OSError:
+        pass
+
+
+def _is_ping(message: dict) -> bool:
+    return set(message) == _PING_KEYS and message["schema"] == SCHEMA and message["ping"] is True
+
+
+def _request(message: dict) -> Request:
+    if set(message) != _REQUEST_KEYS or message["schema"] != SCHEMA:
+        raise ProtocolError("invalid request")
+    run, emulator, chip, params = message["run"], message["emulator"], message["chip"], message["params"]
+    if type(run) is not str or not _RUN.fullmatch(run) or type(emulator) is not str or type(chip) is not str:
+        raise ProtocolError("invalid request")
+    if (emulator, chip) not in PARTS:
+        raise Refused("unsupported")
+    part = PARTS[(emulator, chip)]
+    if type(params) is not dict or set(params) != set(part.params):
+        raise ProtocolError("invalid parameters")
+    end_ns = params["end_ns"]
+    if type(end_ns) is not int or not 1 <= end_ns <= END_NS_LIMIT:
+        raise ProtocolError("invalid end_ns")
+    return Request(run=run, end_ns=end_ns, part=part)
+
+
+def digest_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _prctl(option: int, value: int = 0) -> int | None:
+    if not _LINUX:
+        return None
+    try:
+        return ctypes.CDLL(None, use_errno=True).prctl(option, value, 0, 0, 0)
+    except (OSError, AttributeError):
+        return None
+
+
+def _harden() -> bool:
+    """Make this process undumpable, so that its own uid cannot attach to it; as PID 1 the result is checked."""
+    _prctl(_PR_SET_DUMPABLE, 0)
+    if os.getpid() == 1 and _LINUX:
+        return _prctl(_PR_GET_DUMPABLE, 0) == 0
+    return True
+
+
+def _child_limits() -> None:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (MAX_OUTPUT, MAX_OUTPUT))
+    _prctl(_PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
+class _Folder:
+    """A run folder, reached only by descriptor and by names relative to it."""
+
+    def __init__(self, descriptor: int):
+        self.descriptor = descriptor
+
+    def stat(self, name: str):
+        try:
+            return os.stat(name, dir_fd=self.descriptor, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+    def regular(self, name: str) -> bool:
+        info = self.stat(name)
+        return info is not None and stat.S_ISREG(info.st_mode)
+
+    def close(self) -> None:
+        os.close(self.descriptor)
+
+
+def _open_run(volume: Path, run: str) -> _Folder:
+    execution = _execution()
+    root = open_private_directory(volume)
+    try:
+        descriptor = os.open(run, _DIRECTORY, dir_fd=root)
+    except OSError:
+        raise ProtocolError("missing run") from None
+    finally:
+        os.close(root)
+    folder = _Folder(descriptor)
+    try:
+        if not all(folder.regular(name) for name in execution.INPUTS):
+            raise ProtocolError("missing input")
+        if any(folder.stat(name) is not None for name in execution.OUTPUTS):
+            raise ProtocolError("output exists")
+    except BaseException:
+        folder.close()
+        raise
+    return folder
+
+
+def open_private_directory(path, parent: int | None = None) -> int:
+    """Open a directory this process owns, refusing links. Its mode is set to 0700 first: a leftover may have closed it."""
+    first = os.open(path, _O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    try:
+        if _LINUX:
+            os.chmod(f"/proc/self/fd/{first}", 0o700)
+            return os.open(f"/proc/self/fd/{first}", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        return os.open(path, _DIRECTORY, dir_fd=parent)
+    finally:
+        os.close(first)
+
+
+def _unlink(parent: int, name: str) -> bool:
+    try:
+        os.unlink(name, dir_fd=parent)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
+def _rmdir(parent: int, name: str) -> bool:
+    try:
+        os.rmdir(name, dir_fd=parent)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return False
+    return True
+
+
+def _frame(parent: int, name: str) -> list:
+    """One directory level of the removal: its descriptor, the names still to visit, and where it sits."""
+    descriptor = open_private_directory(name, parent)
+    try:
+        names = os.listdir(descriptor)
+    except OSError:
+        os.close(descriptor)
+        raise
+    return [descriptor, names, name, parent]
+
+
+def _remove_tree(parent: int, name: str) -> bool:
+    """Remove an entry of an open directory without following links; iterative, one descriptor per level.
+
+    An entry that cannot be opened or removed, or that is deeper than MAX_REMOVAL_DEPTH, is left in place and reported;
+    the rest is still removed. Returns whether everything went.
+    """
+    try:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        return _unlink(parent, name)
+    try:
+        frames = [_frame(parent, name)]
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    complete = True
+    try:
+        while frames:
+            descriptor, names, current, owner = frames[-1]
+            if not names:
+                frames.pop()
+                os.close(descriptor)
+                complete &= _rmdir(owner, current)
+                continue
+            entry = names.pop()
+            try:
+                info = os.stat(entry, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                complete = False
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                complete &= _unlink(descriptor, entry)
+            elif len(frames) >= MAX_REMOVAL_DEPTH:
+                complete = False
+            else:
+                try:
+                    frames.append(_frame(descriptor, entry))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    complete = False
+    finally:
+        for frame in frames:
+            os.close(frame[0])
+    return complete
+
+
+def remove_entry(root: int, name: str) -> bool:
+    """Remove one entry of an open directory, never following it. An entry already gone counts as removed."""
+    return _remove_tree(root, name)
+
+
+def _is_socket(root: int, name: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(name, dir_fd=root, follow_symlinks=False).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def clear_entries(root: int, keep_sockets: bool = False, older_than: float | None = None) -> bool:
+    """Remove every entry of an open directory, and only the older ones when `older_than` is given.
+
+    A live socket named as the service's socket is kept when `keep_sockets`. Returns whether everything went.
+    """
+    complete = True
+    for name in os.listdir(root):
+        if keep_sockets and name == SOCKET and _is_socket(root, name):
+            continue
+        if older_than is not None:
+            try:
+                stamp = os.stat(name, dir_fd=root, follow_symlinks=False).st_mtime
+            except FileNotFoundError:
+                continue
+            if stamp > older_than:
+                continue
+        complete &= remove_entry(root, name)
+    return complete
+
+
+def _clear(volume: Path, keep_sockets: bool = False, older_than: float | None = None) -> bool:
+    root = open_private_directory(volume)
+    try:
+        return clear_entries(root, keep_sockets, older_than)
+    finally:
+        os.close(root)
+
+
+def _oversized(folder: _Folder, stderr, limit: int = MAX_OUTPUT) -> bool:
+    if os.fstat(stderr.fileno()).st_size > MAX_STDERR:
+        return True
+    for name in _execution().OUTPUTS:
+        info = folder.stat(name)
+        if info is not None and stat.S_ISREG(info.st_mode) and info.st_size > limit:
+            return True
+    return False
+
+
+class Service:
+    def __init__(self, volume: Path, binary: Path, run_seconds: float = RUN_SECONDS):
+        self.volume = Path(volume)
+        self.binary = Path(binary)
+        self.run_seconds = run_seconds
+        self.digest = digest_file(self.binary)
+        self.listener = None
+
+    def open(self) -> None:
+        """Publish the socket. Other entries stay, because the worker may still be reading the last run's outputs.
+
+        The worker clears the volume before each run. Only when leftovers prevent the start does the service do it.
+        """
+        try:
+            self.listener = self._publish()
+        except OSError:
+            _clear(self.volume)
+            self.listener = self._publish()
+
+    def _publish(self) -> socket.socket:
+        """Bind under a temporary name, then rename it into place; its mode is 0600."""
+        temporary = f"{SOCKET}.{os.getpid()}.tmp"
+        root = open_private_directory(self.volume)
+        try:
+            for name in (temporary, SOCKET):
+                remove_entry(root, name)
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                previous = os.umask(0o177)
+                try:
+                    listener.bind(str(self.volume / temporary))
+                finally:
+                    os.umask(previous)
+                listener.listen(MAX_PENDING)
+                os.rename(temporary, SOCKET, src_dir_fd=root, dst_dir_fd=root)
+            except BaseException:
+                listener.close()
+                raise
+        finally:
+            os.close(root)
+        return listener
+
+    def serve(self) -> None:
+        """Serve connections until one run has been done."""
+        while True:
+            ready, _, _ = select.select([self.listener], [], [], IDLE_SECONDS)
+            if not ready:
+                _clear(self.volume, keep_sockets=True, older_than=time.time() - IDLE_SECONDS)
+                continue
+            connection, _ = self.listener.accept()
+            with connection:
+                try:
+                    ran = self._handle(connection)
+                except BaseException:
+                    # The connection closes on the way out; by then nothing else may be left.
+                    _end_everything()
+                    raise
+                if ran:
+                    return
+
+    def _handle(self, connection: socket.socket) -> bool:
+        _blocking(connection)
+        try:
+            message = decode(read_line(connection, ANSWER_SECONDS))
+        except (ProtocolError, OSError):
+            _send(connection, {"refused": "invalid"})
+            return False
+        if _is_ping(message):
+            _send(connection, self.ready_answer())
+            return False
+        try:
+            request = _request(message)
+            folder = _open_run(self.volume, request.run)
+        except Refused as refusal:
+            _send(connection, {"refused": refusal.reason})
+            return False
+        except ProtocolError:
+            _send(connection, {"refused": "invalid"})
+            return False
+        try:
+            process, stderr = self._start(request)
+        except Refused as refusal:
+            folder.close()
+            _send(connection, {"refused": refusal.reason})
+            return False
+        try:
+            _send(connection, {"accepted": True, "sha256": self.digest})
+            self._drive(connection, request, folder, process, stderr)
+        finally:
+            folder.close()
+            stderr.close()
+        return True
+
+    def ready_answer(self) -> dict:
+        return {"ready": True, "supports": [
+            {"emulator": emulator, "chip": chip, "sha256": self.digest} for emulator, chip in PARTS]}
+
+    def _start(self, request: Request):
+        qemu = _execution().qemu_arguments(str(self.volume / request.run), request.end_ns)
+        stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the caller
+        try:
+            process = subprocess.Popen(
+                [str(self.binary), *qemu], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr,
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                preexec_fn=_child_limits,  # noqa: PLW1509 - the service runs one thread
+            )
+        except OSError:
+            stderr.close()
+            raise Refused("unavailable") from None
+        return process, stderr
+
+    def _drive(self, connection, request, folder, process, stderr) -> None:
+        """Pass control lines to QEMU until it exits or the run ends for another reason, then stop the container and answer.
+
+        The answer comes only after stop_container_processes has confirmed that nothing else is left; the outputs are
+        looked at only after that too.
+        """
+        execution = _execution()
+        selector = selectors.DefaultSelector()
+        pending: dict[socket.socket, tuple[bytearray, float]] = {}
+        buffer, outgoing = bytearray(), bytearray()
+        deadline = time.monotonic() + self.run_seconds
+        connection.setblocking(False)
+        self.listener.setblocking(False)
+        os.set_blocking(process.stdin.fileno(), False)
+        selector.register(self.listener, selectors.EVENT_READ, "listener")
+        ended, status = None, "ok"
+        try:
+            while process.poll() is None:
+                if time.monotonic() >= deadline:
+                    ended = "timeout"
+                    break
+                if _oversized(folder, stderr):
+                    ended = "output-limit"
+                    break
+                for key, _ in selector.select(timeout=0.05):
+                    if key.data == "listener":
+                        self._accept(selector, pending)
+                    else:
+                        self._pending(selector, pending, key.fileobj)
+                status = self._commands(connection, buffer, outgoing, request)
+                if status != "ok":
+                    break
+                self._expire(selector, pending)
+                self._flush(process, outgoing)
+            natural = ended is None and status == "ok"
+        finally:
+            _end_everything(process)
+            selector.close()
+            for other in pending:
+                other.close()
+            if process.stdin is not None:
+                process.stdin.close()
+        if natural:
+            ended = self._finished(process, folder, stderr, request, execution)
+        if status == "closed":
+            return
+        if status == "invalid":
+            _send(connection, {"refused": "invalid"})
+            return
+        code = process.returncode if process.returncode is not None and process.returncode >= 0 else None
+        _send(connection, {"exit": code, "ended": ended})
+
+    def _finished(self, process, folder, stderr, request, execution) -> str:
+        code = process.returncode
+        # A write past the file size limit fails inside QEMU, so an output at the limit means the run hit it.
+        if (_oversized(folder, stderr) or code == -signal.SIGXFSZ
+                or (code != 0 and _oversized(folder, stderr, limit=MAX_OUTPUT - 1))):
+            return "output-limit"
+        if code != 0 or not all(folder.regular(name) for name in execution.OUTPUTS):
+            return "exited"
+        stderr.seek(0)
+        lines = stderr.read(MAX_STDERR).split(b"\n")
+        return "complete" if execution.end_marker(request.end_ns).encode() in lines else "exited"
+
+    def _accept(self, selector, pending) -> None:
+        """Accept at most MAX_PENDING connections in one pass, so that a flood cannot keep the run from its deadline."""
+        for _ in range(MAX_PENDING):
+            try:
+                connection, _ = self.listener.accept()
+            except BlockingIOError:
+                return
+            if len(pending) >= MAX_PENDING:
+                connection.close()
+                continue
+            connection.setblocking(False)
+            pending[connection] = (bytearray(), time.monotonic() + ANSWER_SECONDS)
+            selector.register(connection, selectors.EVENT_READ, "pending")
+
+    def _pending(self, selector, pending, connection) -> None:
+        """A connection other than the run's: answer its first line, busy or ping, then close it."""
+        data, _ = pending[connection]
+        try:
+            chunk = connection.recv(MAX_LINE)
+        except BlockingIOError:
+            return
+        except OSError:
+            chunk = b""
+        data += chunk
+        if chunk and b"\n" not in data and len(data) <= MAX_LINE:
+            return
+        if chunk:
+            self._answer_pending(connection, bytes(data))
+        selector.unregister(connection)
+        del pending[connection]
+        connection.close()
+
+    def _answer_pending(self, connection, data: bytes) -> None:
+        try:
+            message = decode(data)
+        except ProtocolError:
+            _send(connection, {"refused": "invalid"})
+            return
+        if _is_ping(message):
+            _send(connection, self.ready_answer())
+        else:
+            _send(connection, {"refused": "busy"})
+
+    def _expire(self, selector, pending) -> None:
+        now = time.monotonic()
+        for connection, (_, deadline) in list(pending.items()):
+            if deadline <= now:
+                selector.unregister(connection)
+                del pending[connection]
+                connection.close()
+
+    def _commands(self, connection, buffer, outgoing, request) -> str:
+        """Read control lines from the run's connection: "ok", "closed" (no answer) or "invalid"."""
+        valid_command = _execution().valid_command
+        try:
+            chunk = connection.recv(MAX_LINE)
+        except BlockingIOError:
+            return "ok"
+        except OSError:
+            return "closed"
+        if not chunk:
+            return "closed"
+        buffer.extend(chunk)
+        while (end := buffer.find(b"\n")) >= 0:
+            line = bytes(buffer[:end + 1])
+            del buffer[:end + 1]
+            if not request.part.control or not valid_command(line):
+                return "invalid"
+            outgoing.extend(line)
+        if len(buffer) > MAX_LINE or len(outgoing) > MAX_LINE:
+            return "invalid"
+        return "ok"
+
+    def _flush(self, process, outgoing: bytearray) -> None:
+        if not outgoing:
+            return
+        try:
+            count = os.write(process.stdin.fileno(), outgoing)
+        except BlockingIOError:
+            return
+        except BrokenPipeError:
+            outgoing.clear()
+            return
+        del outgoing[:count]
+
+
+def _stuck() -> None:
+    """Exit without answering. The run's connection is still open here, so the worker waits for the kernel's end."""
+    os._exit(1)
+
+
+def _reap_children(child) -> None:
+    """Reap whatever has exited, without waiting; the run's child may be reaped here or by Popen, so both are recorded."""
+    while True:
+        try:
+            pid, status = os.waitpid(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+        if child is not None and pid == child.pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+
+
+def _stop_child(child) -> bool:
+    if child is None:
+        return True
+    try:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=STOP_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def stop_container_processes(child=None) -> bool:
+    """End every process of the container except PID 1; return whether none is left.
+
+    Invariant: the run's connection reaches end-of-file only after every other process in the container is dead.
+    PID 1 alone holds that descriptor (close-on-exec, and PID 1 is not dumpable), so a worker may rely on it.
+    kill(-1) fails with ESRCH only when nothing but PID 1 is left; exec'd health checks are not our children, so
+    waitpid's ECHILD proves nothing. Outside PID 1 only `child` is stopped.
+    """
+    if os.getpid() != 1:
+        return _stop_child(child)
+    deadline = time.monotonic() + STOP_SECONDS
+    while True:
+        try:
+            os.kill(-1, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        _reap_children(child)
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.02)
+
+
+def _end_everything(child=None) -> None:
+    """Return only when nothing else is left; a failure or an error here ends PID 1 with the connection still open."""
+    confirmed = False
+    try:
+        confirmed = stop_container_processes(child)
+    finally:
+        if not confirmed:
+            _stuck()
+
+
+def wait_out_restart_delay(started: float) -> None:
+    """As PID 1: live long enough that Docker restarts the container at once, however short the runs are."""
+    if os.getpid() == 1:
+        time.sleep(max(0.0, started + MIN_LIFE_SECONDS - time.monotonic()))
+
+
+def check(volume: Path) -> int:
+    """Health check: the socket answers a ping from a ready service that supports at least one pair."""
+    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        connection.settimeout(PING_SECONDS)
+        connection.connect(str(Path(volume) / SOCKET))
+        connection.sendall(encode({"schema": SCHEMA, "ping": True}))
+        answer = decode(read_line(connection, PING_SECONDS))
+    except (OSError, ProtocolError):
+        return 1
+    finally:
+        connection.close()
+    supports = answer.get("supports")
+    return 0 if answer.get("ready") is True and type(supports) is list and supports else 1
+
+
+def _terminate(_signum, _frame):
+    """End everything before the stack unwinds and closes a run's connection; firmware may send these signals too."""
+    for signum in _TERMINATION:
+        signal.signal(signum, signal.SIG_IGN)
+    _end_everything()
+    raise SystemExit(0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The volume comes from TRACE_EMULATOR_DIR; only --check is an option."""
+    parser = argparse.ArgumentParser(prog="python -m tracecad.firmware.emulator_service")
+    parser.add_argument("--check", action="store_true", help="health check of the running service")
+    args = parser.parse_args(argv)
+    volume = Path(os.environ.get("TRACE_EMULATOR_DIR") or VOLUME)
+    if args.check:
+        return check(volume)
+    started = time.monotonic()
+    if not _harden():
+        return 1
+    for signum in _TERMINATION:
+        signal.signal(signum, _terminate)
+    try:
+        service = Service(volume, Path(BINARY))
+        service.open()
+        service.serve()
+        service.listener.close()
+        stopped = stop_container_processes()
+        if stopped:
+            wait_out_restart_delay(started)
+    except (OSError, ProtocolError):
+        return 1
+    except SystemExit:
+        stop_container_processes()
+        return 0
+    return 0 if stopped else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

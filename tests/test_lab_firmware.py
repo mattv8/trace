@@ -12,7 +12,7 @@ def test_backends_are_presence_only(monkeypatch):
     monkeypatch.setattr(lab_firmware.shutil, "which", lambda name: None)
     result = lab_firmware.backends()
     assert {item["name"] for item in result} == {
-        "ngspice", "Espressif QEMU", "Renode", "PICSimLab"
+        "ngspice", "Trace QEMU", "Renode", "PICSimLab"
     }
     assert all(not item["available"] for item in result)
 

@@ -3,10 +3,13 @@
 import argparse
 import getpass
 import json
+import logging
 import os
 import re
 import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 from .jobs import Jobs
@@ -63,12 +66,75 @@ def _source_commit(value: str) -> str:
     return value
 
 
+logger = logging.getLogger("tracecad.cli")
 TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
 def _exit_on_termination(signum: int, frame) -> None:
     """A termination signal becomes SystemExit, so the launcher's teardown runs before the process ends."""
     raise SystemExit(128 + signum)
+
+
+class FirmwareChild:
+    """The stack's firmware worker, as a child process of `tracecad worker`; it never ends the parent."""
+
+    command = (sys.executable, "-m", "tracecad.firmware.worker", "--origin", "hosted", "--backend", "service")
+    first_delay = 1
+    max_delay = 30
+    stable_seconds = 60
+
+    def __init__(self):
+        self.process = None
+        self.started = 0.0
+        self.delay = self.first_delay
+        self.not_before = 0.0
+
+    def check(self) -> None:
+        """Keep the child running; after a stop, restart it after a delay that doubles from 1 s to 30 s."""
+        now = time.monotonic()
+        if self.process is not None:
+            if self.process.poll() is None:
+                if now - self.started >= self.stable_seconds:
+                    self.delay = self.first_delay
+                return
+            self.process = None
+            self.not_before = now + self.delay
+            self.delay = min(self.delay * 2, self.max_delay)
+            logger.warning("Firmware worker stopped; it will restart")
+        if now >= self.not_before:
+            try:
+                self.process = subprocess.Popen(self.command)
+            except OSError as error:
+                self.not_before = now + self.delay
+                self.delay = min(self.delay * 2, self.max_delay)
+                logger.warning("Firmware worker not started: %s", type(error).__name__)
+                return
+            self.started = now
+
+    def stop(self) -> None:
+        process, self.process = self.process, None
+        if process is None or process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+
+
+def run_worker(store: Store) -> None:
+    """KiCad jobs in this process; the firmware worker runs as a supervised child when TRACE_EMULATOR_DIR is set."""
+    jobs = Jobs(store)
+    child = FirmwareChild() if os.environ.get("TRACE_EMULATOR_DIR") else None
+    previous = {signum: signal.signal(signum, _exit_on_termination) for signum in TERMINATION_SIGNALS}
+    try:
+        jobs.work(tick=child.check if child else None)
+    finally:
+        if child is not None:
+            child.stop()
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
@@ -266,7 +332,7 @@ def main() -> None:
 
             create_server(store).run(transport="stdio")
         case "worker":
-            Jobs(store).work()
+            run_worker(store)
         case "serve":
             db = identity_database(parser)
             token = os.getenv("TRACE_TOKEN") or None

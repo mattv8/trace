@@ -186,11 +186,14 @@ def test_admin_usage_measures_owner_storage_and_job_duration(tmp_path, account):
 
 
 @pytest.fixture
-def firmware_projects(tmp_path, account):
+def firmware_projects(tmp_path, account, monkeypatch):
     from contextlib import contextmanager
 
+    from tracecad.firmware import presence
     from tracecad.identity.db import connect, now
     from tracecad.identity.scoped_store import ScopedStore
+
+    monkeypatch.setattr(presence, "available", lambda root, origin: True)
 
     class RawStore:
         root = tmp_path
@@ -229,6 +232,55 @@ def firmware_projects(tmp_path, account):
                VALUES ('second-id', 'editor', 'editor', 'user', %s, %s)""", (now(), now()),
         )
     return ScopedStore(RawStore())
+
+
+def test_firmware_refusal_uses_no_user_place_or_storage(firmware_projects, account, monkeypatch):
+    import base64
+
+    from tracecad.firmware import presence
+    from tracecad.firmware.service import FirmwareUnavailable, Lab, ledger_for
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        lab.register("project", revision, "U1", flash)
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+        monkeypatch.setattr(presence, "available", lambda root, origin: False)
+        with pytest.raises(FirmwareUnavailable, match="Firmware runs are not available on this server."):
+            lab.run("project", revision, "U1", "functional")
+        assert not ledger_for(firmware_projects, "project").recent(revision)
+    with connect(account.db) as conn:
+        assert conn.execute("SELECT count(*) AS n FROM job_usage WHERE job_kind LIKE 'firmware:%%'").fetchone()["n"] == 0
+        assert conn.execute("SELECT count(*) AS n FROM audit_events WHERE action='firmware.run'").fetchone()["n"] == 0
+
+
+def test_expired_hosted_run_fails_its_usage_on_reconcile(firmware_projects, account):
+    import base64
+    import sqlite3
+
+    from tracecad.firmware.service import Lab, ledger_for
+    from tracecad.identity.accounting import _reconcile_firmware
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect
+
+    lab = Lab(firmware_projects, "hosted")
+    revision = "a" * 32
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(account):
+        lab.register("project", revision, "U1", flash)
+        lab.scenario("project", revision, "U1", {"id": "functional", "end_ns": 100})
+        run = lab.run("project", revision, "U1", "functional")
+        ledger = ledger_for(firmware_projects, "project")
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("UPDATE runs SET submitted=0 WHERE id=?", (run["id"],))
+    with connect(account.db, write=True) as conn:
+        _reconcile_firmware(conn, firmware_projects._store)
+    with connect(account.db) as conn:
+        assert conn.execute("SELECT status FROM job_usage WHERE job_id=%s", (run["id"],)).fetchone()["status"] == "failed"
+    assert ledger.get(run["id"])["status"] == "error"
 
 
 def test_firmware_user_limit_reconciles_completed_runs(firmware_projects, account):

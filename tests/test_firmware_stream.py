@@ -1,5 +1,6 @@
 import pytest
 from esp32_fixtures import initial_pads
+from firmware_fakes import folder
 
 from tracecad.firmware.models import Scenario
 from tracecad.firmware.stream import Stream
@@ -16,7 +17,7 @@ def fixture(tmp_path):
 
 def test_complete_and_incremental_trace_hides_uart(tmp_path):
     scenario = fixture(tmp_path)
-    stream = Stream(tmp_path, scenario, {4})
+    stream = Stream(folder(tmp_path), scenario, {4})
     first = stream.poll()
     assert first
     assert stream.poll() == []
@@ -34,7 +35,7 @@ def test_incomplete_stream_fails_closed(tmp_path, file, content):
     scenario = fixture(tmp_path)
     (tmp_path / file).write_text(content)
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()
 
 
 def test_missing_script_input_fails(tmp_path):
@@ -43,7 +44,7 @@ def test_missing_script_input_fails(tmp_path):
         "id": "test", "end_ns": 100, "inputs": [{"at_ns": 20, "gpio": 4, "level": 1}],
     })
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()
 
 
 def test_feedback_matches_initial_and_delayed_transitions(tmp_path):
@@ -58,7 +59,7 @@ def test_feedback_matches_initial_and_delayed_transitions(tmp_path):
     (tmp_path / "lab.events").write_text(
         "trace-lab 1\nF 3 4 5 1\nF 14 4 5 0\n"
     )
-    events = Stream(tmp_path, scenario, {4, 5}).finish()
+    events = Stream(folder(tmp_path), scenario, {4, 5}).finish()
     assert [e["at_ns"] for e in events if e["kind"] == "feedback"] == [3, 14]
 
 
@@ -73,12 +74,12 @@ def test_feedback_missing_early_or_wrong_fails(tmp_path, last):
         "trace-lab 1\nF 3 4 5 1\n" + last
     )
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()
 
 
 def test_truncated_file_is_detected_after_poll(tmp_path):
     scenario = fixture(tmp_path)
-    stream = Stream(tmp_path, scenario, {4})
+    stream = Stream(folder(tmp_path), scenario, {4})
     stream.poll()
     (tmp_path / "tap.txt").write_text("")
     with pytest.raises(ValueError):
@@ -87,7 +88,7 @@ def test_truncated_file_is_detected_after_poll(tmp_path):
 
 def test_same_size_rewrite_is_detected(tmp_path):
     scenario = fixture(tmp_path)
-    stream = Stream(tmp_path, scenario, {4})
+    stream = Stream(folder(tmp_path), scenario, {4})
     stream.poll()
     path = tmp_path / "tap.txt"
     path.write_text(path.read_text().replace("P 10 4 H", "P 10 4 L"))
@@ -101,7 +102,7 @@ def test_script_application_and_tied_events_are_preserved(tmp_path):
         "id": "test", "end_ns": 100, "inputs": [{"at_ns": 9, "gpio": 4, "level": 1}],
     })
     (tmp_path / "lab.events").write_text("trace-lab 1\nI 10 4 1\n")
-    events = Stream(tmp_path, scenario, {4}).finish()
+    events = Stream(folder(tmp_path), scenario, {4}).finish()
     assert [event["kind"] for event in events if event["at_ns"] == 10] == ["gpio", "input", "uart"]
 
 
@@ -110,7 +111,7 @@ def test_missing_initial_observation_fails(tmp_path):
     scenario = Scenario(id="test", end_ns=100, pulls={"4": 1})
     (tmp_path / "lab.events").write_text("trace-lab 1\n")
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()
 
 
 def test_initial_pull_precedes_script_at_zero(tmp_path):
@@ -120,7 +121,7 @@ def test_initial_pull_precedes_script_at_zero(tmp_path):
         "inputs": [{"at_ns": 0, "gpio": 4, "level": 1}],
     })
     (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 4 0\nI 0 4 1\n")
-    assert [e["level"] for e in Stream(tmp_path, scenario, {4}).finish()
+    assert [e["level"] for e in Stream(folder(tmp_path), scenario, {4}).finish()
             if e["kind"] == "input"] == [0, 1]
 
 
@@ -130,7 +131,7 @@ def test_script_at_zero_without_pull(tmp_path):
         "id": "test", "end_ns": 100, "inputs": [{"at_ns": 0, "gpio": 4, "level": 1}],
     })
     (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 4 1\n")
-    assert any(e["kind"] == "input" for e in Stream(tmp_path, scenario, {4}).finish())
+    assert any(e["kind"] == "input" for e in Stream(folder(tmp_path), scenario, {4}).finish())
 
 
 def test_boot_reset_does_not_offset_following_reset(tmp_path):
@@ -138,7 +139,7 @@ def test_boot_reset_does_not_offset_following_reset(tmp_path):
     (tmp_path / "tap.txt").write_text(
         "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\nR 20 1 3 0\n"
     )
-    events = Stream(tmp_path, scenario, {4}).finish()
+    events = Stream(folder(tmp_path), scenario, {4}).finish()
     assert [(e["at_ns"], e["detail"]) for e in events if e["kind"] == "reset"] == [(20, "SW")]
 
 
@@ -147,7 +148,7 @@ def test_initial_pulls_are_required_in_gpio_order(tmp_path):
     scenario = Scenario(id="test", end_ns=100, pulls={"4": 0, "5": 1})
     (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 5 1\nI 0 4 0\n")
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()
 
 
 def test_initial_pull_level_must_match_configuration(tmp_path):
@@ -155,12 +156,12 @@ def test_initial_pull_level_must_match_configuration(tmp_path):
     scenario = Scenario(id="test", end_ns=100, pulls={"4": 1})
     (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 4 0\n")
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()
 
 
 def test_polls_emit_each_trace_event_once(tmp_path):
     scenario = fixture(tmp_path)
-    stream = Stream(tmp_path, scenario, {4})
+    stream = Stream(folder(tmp_path), scenario, {4})
     first = stream.poll()
     with (tmp_path / "tap.txt").open("a") as file:
         file.write("P 20 4 L N gpio p\n")
@@ -185,7 +186,7 @@ def test_missing_feedback_within_last_seven_ns_is_inconclusive(tmp_path, timesta
         f"P {timestamp} 4 H N gpio p\n"
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nF 0 4 5 0\n")
-    stream = Stream(tmp_path, scenario, {4, 5})
+    stream = Stream(folder(tmp_path), scenario, {4, 5})
     assert stream.inconclusive_feedback is False
     events = stream.finish()
     assert stream.inconclusive_feedback is True
@@ -203,7 +204,7 @@ def test_missing_feedback_before_last_seven_ns_is_error(tmp_path):
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nF 0 4 5 0\n")
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()
 
 
 def test_wrong_feedback_near_cutoff_is_error(tmp_path):
@@ -217,4 +218,4 @@ def test_wrong_feedback_near_cutoff_is_error(tmp_path):
     )
     (tmp_path / "lab.events").write_text("trace-lab 1\nF 0 4 5 0\nF 96 4 5 0\n")
     with pytest.raises(ValueError):
-        Stream(tmp_path, scenario, {4}).finish()
+        Stream(folder(tmp_path), scenario, {4}).finish()

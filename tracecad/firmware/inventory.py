@@ -9,6 +9,8 @@ from tracecad.engine import NonProgrammable, source_url
 EMULATOR_PARTS = {
     "ESP32-MINI-1-N4": {
         "target": "esp32-mini-1-n4",
+        "emulator": "qemu-esp32",
+        "chip": "esp32",
         "pads": {
             "36": "4", "37": "5", "38": "6", "39": "7", "34": "9", "35": "10",
             "32": "11", "33": "12", "25": "13", "26": "14", "27": "15", "14": "16",
@@ -19,6 +21,8 @@ EMULATOR_PARTS = {
     },
     "TINYPICO": {
         "target": "tinypico",
+        "emulator": "qemu-esp32",
+        "chip": "esp32",
         "pads": {gpio: f"GPIO{gpio}" for gpio in (
             "23", "19", "18", "5", "22", "21", "32", "33", "4", "14", "15", "27", "26", "25"
         )},

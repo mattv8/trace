@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from tracecad.esp32.flash import FLASH_BYTES, assemble
+from tracecad.firmware import presence
 from tracecad.firmware.inventory import SUPPORTED_TARGETS, inventory, non_programmable
 from tracecad.firmware.ledger import MAX_JSON_BYTES, Ledger
 from tracecad.firmware.models import Scenario, validate_scenario
@@ -23,6 +24,14 @@ from tracecad.firmware.qualification import (
 
 TARGETS = SUPPORTED_TARGETS
 MAX_IMAGES = 64
+UNAVAILABLE_MESSAGE = "Firmware runs are not available on this server."
+
+
+class FirmwareUnavailable(Exception):
+    """No firmware worker is alive for this origin, so a new run would wait for ever."""
+
+    def __init__(self):
+        super().__init__(UNAVAILABLE_MESSAGE)
 
 
 def ledger_for(store, name: str) -> Ledger:
@@ -90,6 +99,9 @@ class Lab:
         self.store = store
         self.origin = origin
 
+    def available(self) -> bool:
+        return self.origin == "local" or presence.available(self.store.root, self.origin)
+
     @contextmanager
     def _write(self, name: str, expected: str, capability: str):
         from tracecad.identity.accounting import _FirmwareAccount, firmware_admission
@@ -112,7 +124,7 @@ class Lab:
         project = self.store.inspect(name, revision)
         ledger = ledger_for(self.store, name)
         snapshot = ledger.snapshot(project["revision"])
-        return {"revision": project["revision"], "origin": self.origin,
+        return {"revision": project["revision"], "origin": self.origin, "available": self.available(),
                 "mcus": inventory(project["design"]), "targets": list(TARGETS),
                 "non_programmable": non_programmable(project["design"]),
                 "runs": ledger.recent(project["revision"]),
@@ -183,6 +195,8 @@ class Lab:
 
     def run(self, name: str, expected: str, ref: str, scenario_id: str,
             kind: str = "qualification", source_run: str | None = None) -> dict:
+        if not self.available():
+            raise FirmwareUnavailable()
         with self._write(name, expected, "run") as (project, ledger):
             mcu = _mcu(project["design"], ref)
             if mcu["issues"] or mcu["target"] not in TARGETS:

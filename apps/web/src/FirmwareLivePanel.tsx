@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { createApi } from './api'
 import type { FirmwareCapabilities, FirmwareEvent, FirmwareRun } from './firmwareLive'
-import { groupVisibleEvents, injectablePins, isSelectedRun, waveformPath } from './firmwareLive'
+import { firmwareUnavailableReason, groupVisibleEvents, injectablePins, isSelectedRun, waveformPath } from './firmwareLive'
 
 type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; current: boolean; canWrite: boolean }
 const ACTIVE = new Set(['queued', 'running'])
@@ -95,8 +95,9 @@ export function FirmwareLive({ api, name, revision, current, canWrite }: Props) 
     return () => { active = false; if (timer) clearTimeout(timer) }
   }, [api, name, revision, selected, retry])
 
+  const unavailable = firmwareUnavailableReason(capabilities)
   async function experiment() {
-    if (!run || !current || !canWrite || busy) return
+    if (!run || !current || !canWrite || busy || unavailable) return
     const requestEpoch = selectionEpoch.current
     setBusy(true); setError('')
     try {
@@ -145,7 +146,7 @@ export function FirmwareLive({ api, name, revision, current, canWrite }: Props) 
     {selected && !run && <p className="empty-state" data-inline>Loading selected run…</p>}
     {run && <div id="firmware-run-detail">
       <p><span className="badge" data-status={statusTone}>{statusLabel}</span> {run.ref} {run.kind} from {run.origin}{run.kind === 'experiment' && ' — ineligible for qualification'}</p>
-      <div id="firmware-run-toolbar" className="toolbar"><button className="btn" type="button" onClick={pausedPosition}>{paused ? 'Resume view' : 'Pause view'}</button><span className="muted">View only; execution continues.</span><button className="btn" type="button" disabled={!canWrite || !current || busy} onClick={() => void experiment()}>Start experiment from this run</button></div>
+      <div id="firmware-run-toolbar" className="toolbar"><button className="btn" type="button" onClick={pausedPosition}>{paused ? 'Resume view' : 'Pause view'}</button><span className="muted">View only; execution continues.</span><button className="btn" type="button" disabled={!canWrite || !current || busy || !!unavailable} aria-describedby={unavailable ? 'firmware-unavailable' : undefined} onClick={() => void experiment()}>Start experiment from this run</button></div>{unavailable && <p id="firmware-unavailable" className="muted">{unavailable}</p>}
       <div id="firmware-playhead-toolbar" className="toolbar"><button className="btn" type="button" onClick={() => movePlayhead(previousTime)}>Previous event</button><label>Replay time <input type="range" min="0" max={endTime} value={Math.min(shownTime, endTime)} onChange={event => movePlayhead(Number(event.target.value))} /> {ms(shownTime)} / {ms(endTime)}</label><button className="btn" type="button" onClick={() => movePlayhead(nextTime)}>Next event</button></div>
       <section id="firmware-gpio-lanes"><h3>GPIO events at emulator time</h3>{channels.length ? <><p className="muted">0–{ms(endTime)}. High, Z, X and low are shown top to bottom. Steps connect observations only; the vertical marker is the playhead.</p>{channels.map(channel => {
         const visible = channel.events.filter(event => event.at_ns <= shownTime)

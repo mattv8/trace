@@ -6,6 +6,7 @@
 #   2. docker compose up -d --wait
 #   3. docker compose exec web tracecad accounts bootstrap you@example.com
 #   4. Open http://localhost:8300
+# This file needs a Trace release that has the emulator service.
 
 services:
   identity-db:
@@ -88,10 +89,12 @@ services:
     command: ["tracecad", "worker"]
     environment:
       TRACE_DEBUG: ${TRACE_DEBUG:-}
+      TRACE_EMULATOR_DIR: /run/trace-emulator
     # Workers execute project tools without network access.
     network_mode: none
     volumes:
       - trace-data:/data
+      - firmware-runs:/run/trace-emulator
     read_only: true
     tmpfs:
       - /tmp:size=1g
@@ -108,9 +111,44 @@ services:
       retries: 12
       start_period: 5s
 
+  emulator:
+    image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
+    # The service ends after each run on purpose, so every run gets a fresh container.
+    restart: unless-stopped
+    # Runs firmware in the patched emulator. No network, no project data, one run at a time.
+    command: ["python", "-m", "tracecad.firmware.emulator_service"]
+    network_mode: none
+    environment:
+      TRACE_EMULATOR_DIR: /run/trace-emulator
+    volumes:
+      - firmware-runs:/run/trace-emulator
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 2
+    pids_limit: 128
+    ulimits:
+      fsize: 16777216
+    healthcheck:
+      test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
 volumes:
   trace-data:
   identity-data:
+  firmware-runs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
 
 networks:
   identity:
