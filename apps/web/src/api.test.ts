@@ -3,6 +3,30 @@ import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, isPr
 import type { Project } from './types'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('uses encoded chip routes and posts statements with mutation headers', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('secret')
+  await api.firmwareChips('a/b', 'rev 1')
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/firmware/chips?revision=rev%201', expect.anything())
+  await api.firmwareChipSuppliers('a/b', 'U/1', 'rev 1')
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/firmware/chips/U%2F1/suppliers?revision=rev%201', expect.objectContaining({
+    method: 'POST', headers: expect.objectContaining({ 'X-Trace-Request': '1', Authorization: 'Bearer secret' }),
+  }))
+  const body = { expected: 'rev 1', statements: { U1: { reason: 'Relay.', source: 'https://example.org' } } }
+  await api.firmwareDeclare('a/b', body)
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/firmware/declare', expect.objectContaining({
+    method: 'POST', body: JSON.stringify(body), headers: expect.objectContaining({ 'X-Trace-Request': '1', Authorization: 'Bearer secret' }),
+  }))
+})
+
+test('allows supplier lookups for read-only users', async () => {
+  const fetcher = vi.fn().mockResolvedValue(new Response('{}'))
+  vi.stubGlobal('fetch', fetcher)
+  await createApi('', () => false).firmwareChipSuppliers('board', 'U1', 'rev')
+  expect(fetcher).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ method: 'POST' }))
+})
+
 test('reads firmware evidence for the revision and keeps a null answer as null', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('null', { status: 200 }))
   vi.stubGlobal('fetch', fetcher)

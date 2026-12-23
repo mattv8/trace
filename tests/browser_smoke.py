@@ -234,7 +234,20 @@ def exercise_workspace(page: Page, label: str) -> None:
     page.get_by_role("tab", name="Files", exact=True).click()
     expect(page.locator("#files-panel")).to_contain_text("schematic.svg")
     expect(page.locator("#files-panel")).to_contain_text("pcb.svg")
+    exercise_package_chips(page)
     exercise_tables(page)
+
+
+def exercise_package_chips(page: Page) -> None:
+    chips = page.locator("#package-chips")
+    expect(chips).to_be_attached()
+    page.wait_for_function("() => document.querySelector('#package-chips')?.dataset.chipsState !== 'loading'")
+    expect(chips).to_have_attribute("data-chips-state", re.compile(r"^(ready|empty)$"))
+    accepted = page.locator("#package-chips-accepted")
+    if accepted.count():
+        accepted.locator("summary").click()
+        expect(page.locator("#package-chips-accepted-list")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
 
 
 def exercise_tables(page: Page) -> None:
