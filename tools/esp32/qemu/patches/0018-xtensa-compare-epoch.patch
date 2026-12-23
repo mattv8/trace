@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Wed, 23 Dec 2026 00:00:00 -0700
+Subject: [PATCH] target/xtensa: schedule CCOMPARE on the CCOUNT clock phase
+
+CCOUNT rounds elapsed time down to whole ticks. Adding the remaining whole
+cycles to the current nanosecond drops the fractional tick progress and
+therefore moves an unchanged compare target when it is rearmed. In icount
+idle mode that deadline can also move subsequent GPIO writes.
+
+Use the same fixed-point clock epoch as CCOUNT. Subtract the fractional
+tick progress before rounding the deadline up. Keep the positive 32-bit
+match distance and the clock-change rebase, including already-due compares.
+---
+diff --git a/target/xtensa/ccompare.h b/target/xtensa/ccompare.h
+new file mode 100644
+--- /dev/null
++++ b/target/xtensa/ccompare.h
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef XTENSA_CCOMPARE_H
++#define XTENSA_CCOMPARE_H
++
++#include "hw/clock.h"
++
++static inline int64_t xtensa_ccompare_deadline(const Clock *clock,
++                                              uint64_t epoch_ns,
++                                              uint64_t now_ns,
++                                              uint32_t epoch_count,
++                                              uint32_t target)
++{
++    uint64_t period = clock_get(clock);
++    uint64_t elapsed_ns = now_ns - epoch_ns;
++    uint64_t lo = elapsed_ns << 32;
++    uint64_t hi = elapsed_ns >> 32;
++    uint64_t phase, ticks, delay_ns;
++    uint32_t current;
++
++    if (!period) {
++        return now_ns;
++    }
++
++    /* CCOUNT uses the whole ticks; retain the fractional phase for CCOMPARE. */
++    phase = divu128(&lo, &hi, period);
++    current = epoch_count + (uint32_t)lo;
++    /* A target equal to CCOUNT matches only after a full 32-bit wrap. */
++    ticks = (uint64_t)(uint32_t)(target - current - 1) + 1;
++
++    /* Remaining time is ticks * period minus the progress into this tick. */
++    mulu64(&lo, &hi, ticks, period);
++    hi -= lo < phase;
++    lo -= phase;
++
++    /* Round up to the first nanosecond at which CCOUNT reaches the target. */
++    if (hi >> 31) {
++        return INT64_MAX;
++    }
++    delay_ns = (hi << 32) | (lo >> 32);
++    if (delay_ns >= INT64_MAX - now_ns) {
++        return INT64_MAX;
++    }
++    return now_ns + delay_ns + ((uint32_t)lo != 0);
++}
++
++#endif /* XTENSA_CCOMPARE_H */
+diff --git a/target/xtensa/op_helper.c b/target/xtensa/op_helper.c
+--- a/target/xtensa/op_helper.c
++++ b/target/xtensa/op_helper.c
+@@ -36,6 +36,8 @@
+
+ #ifndef CONFIG_USER_ONLY
+
++#include "ccompare.h"
++
+ void HELPER(update_ccount)(CPUXtensaState *env)
+ {
+     XtensaCPU *cpu = env_archcpu(env);
+@@ -70,10 +72,10 @@
+
+         if (timer && timer_pending(timer) &&
+             timer_expire_time_ns(timer) > env->time_base) {
+-            uint64_t dcc = (uint64_t)(env->sregs[CCOMPARE + i] -
+-                                      env->ccount_base - 1) + 1;
+-            timer_mod(timer,
+-                      env->time_base + clock_ticks_to_ns(cpu->clock, dcc));
++            timer_mod(timer,
++                      xtensa_ccompare_deadline(cpu->clock, env->time_base,
++                                              env->time_base, env->ccount_base,
++                                              env->sregs[CCOMPARE + i]));
+         }
+     }
+ }
+@@ -92,14 +94,14 @@
+ void HELPER(update_ccompare)(CPUXtensaState *env, uint32_t i)
+ {
+     XtensaCPU *cpu = env_archcpu(env);
+-    uint64_t dcc;
+
+     qatomic_and(&env->sregs[INTSET],
+                ~(1u << env->config->timerint[i]));
+     HELPER(update_ccount)(env);
+-    dcc = (uint64_t)(env->sregs[CCOMPARE + i] - env->sregs[CCOUNT] - 1) + 1;
+     timer_mod(env->ccompare[i].timer,
+-              env->ccount_time + clock_ticks_to_ns(cpu->clock, dcc));
++              xtensa_ccompare_deadline(cpu->clock, env->time_base,
++                                      env->ccount_time, env->ccount_base,
++                                      env->sregs[CCOMPARE + i]));
+     env->yield_needed = 1;
+ }
+
+diff --git a/tests/unit/meson.build b/tests/unit/meson.build
+--- a/tests/unit/meson.build
++++ b/tests/unit/meson.build
+@@ -49,6 +49,7 @@
+   'test-interval-tree': [],
+   'test-fifo': [],
+   'test-esp32-trace': ['../../hw/misc/esp32_trace.c'],
++  'test-xtensa-ccompare': [],
+ }
+
+ if have_system or have_tools
+diff --git a/tests/unit/test-xtensa-ccompare.c b/tests/unit/test-xtensa-ccompare.c
+new file mode 100644
+--- /dev/null
++++ b/tests/unit/test-xtensa-ccompare.c
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "qemu/osdep.h"
++#include "target/xtensa/ccompare.h"
++
++static const Clock cpu_clock = { .period = CLOCK_PERIOD_FROM_HZ(240000000) };
++
++static void test_rearm_phase(void)
++{
++    /* Same CCOUNT epoch and compare tick, rearmed on either side of a tick. */
++    g_assert_cmpuint(xtensa_ccompare_deadline(&cpu_clock, 768536016, 2999178222,
++                                            73263680, 608857438),
++                     ==, 3000176675);
++    g_assert_cmpuint(xtensa_ccompare_deadline(&cpu_clock, 768536016, 2999178219,
++                                            73263680, 608857438),
++                     ==, 3000176675);
++}
++
++static void test_wrap(void)
++{
++    g_assert_cmpuint(xtensa_ccompare_deadline(&cpu_clock, 100, 104,
++                                            UINT32_MAX - 1, 1), ==, 113);
++    g_assert_cmpuint(xtensa_ccompare_deadline(&cpu_clock, 100, 108,
++                                            UINT32_MAX - 1, 1), ==, 113);
++    /* Writing the current count as the target must wait a full wrap. */
++    g_assert_cmpuint(xtensa_ccompare_deadline(&cpu_clock, 100, 108, 7, 8),
++                     ==, UINT64_C(17895697171));
++}
++
++static void test_clock_epoch(void)
++{
++    const Clock changed_clock = { .period = CLOCK_PERIOD_FROM_HZ(160000000) };
++    const Clock stopped_clock = { 0 };
++
++    /* At the rebased counter value, three more ticks take ceil(18.75) ns. */
++    g_assert_cmpuint(xtensa_ccompare_deadline(&changed_clock, 500, 500, 25, 28),
++                     ==, 519);
++    g_assert_cmpuint(xtensa_ccompare_deadline(&stopped_clock, 500, 503, 25, 28),
++                     ==, 503);
++}
++
++static void test_deadline_overflow(void)
++{
++    const Clock slow_clock = { .period = UINT64_MAX };
++
++    g_assert_cmpuint(xtensa_ccompare_deadline(&cpu_clock, INT64_MAX - 1,
++                                            INT64_MAX - 1, 1, 2),
++                     ==, INT64_MAX);
++    g_assert_cmpuint(xtensa_ccompare_deadline(&slow_clock, 500, 500, 25, 25),
++                     ==, INT64_MAX);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    g_test_add_func("/xtensa/ccompare/rearm-phase", test_rearm_phase);
++    g_test_add_func("/xtensa/ccompare/wrap", test_wrap);
++    g_test_add_func("/xtensa/ccompare/clock-epoch", test_clock_epoch);
++    g_test_add_func("/xtensa/ccompare/overflow", test_deadline_overflow);
++    return g_test_run();
++}

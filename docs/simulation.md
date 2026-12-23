@@ -133,7 +133,8 @@ digest also covers the emitted circuit, including overrides.
 | `ss110`, `smaj33a` | `junction` | Forward junction and approximate reverse behavior |
 | `fuse0466` | `fuse` | Cold resistance, forced open/short; no melting model |
 | `lmr36510a` | `input` | Averaged converter with external inductor and divider; set `feedback_ratio` to VOUT/VFB |
-| `tps2116` | `primary`, `secondary` | Supply selection and idealized reverse blocking |
+| `tps2116` | `primary`, `secondary` | Supply selection, cold-start slew and idealized reverse blocking |
+| `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD |
 | `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
 | `tlv803ea29` | `sink` | Reset threshold, hysteresis and delayed release |
 
@@ -141,6 +142,14 @@ For example, `{"id":"button","kind":"device_current","ref":"K1","observable":"co
 measures current entering terminal `a`. A contact circuit needs its own
 return and reference path. Relay isolation does not establish dielectric
 withstand. The buck model cannot establish ripple, loop stability or EMI.
+
+New `lmr36510a` and `tps2116` bindings use version 2. The buck senses
+the far end of a single unfaulted inductor at SW, falling back to the
+divider estimate if that node is ambiguous. The mux uses the MODE voltage
+and PR1 decision even when VIN2 is absent. Its cold-start ramp uses typical
+10–90% rise times. It does not model the break between sources. Saved
+version 1 digests select the original emitters; regenerate a fixture to
+adopt the new models.
 
 Rated passives such as `4.7uF 100V` and `220Ω 1%` use their nominal value.
 Ratings do not create limits or automatic corners. For example, a corner
@@ -185,8 +194,133 @@ timestamped events including each initial level. Transient benches replay
 driven voltages only. Trace does not authenticate the capture or run uploaded
 firmware. The trusted in-process [adapter protocol](../tracecad/sim/firmware/protocol.py)
 accepts stateful firmware and electrical adapters with bounded virtual-time
-steps and up to one step of feedback latency. No live ESP32 adapter is
-registered. [ESP32 smoke testing](esp32-lab.md) remains separate.
+steps and up to one step of feedback latency. The local garage adapter can
+[replay stored faults or couple a trusted ESP32 guest](esp32-lab.md#scheduled-faults).
+
+## Garage supply transfer
+
+Run the built-in garage model with ngspice and the saved example project:
+
+```sh
+uv run tracecad lab garage-controller --settings '{"scenario":"handover"}'
+uv run tracecad lab garage-controller --settings '{"scenario":"handover_command"}'
+```
+
+**Source handover** checks that USB takes over and the MCU recovers.
+**Handover continuity** requires 3.0–3.6 V, valid EN and uninterrupted MCU
+operation from accessory loss to the end of the run. The command case also
+checks that the door pulse lasts its specified width. Checks use native
+solver samples at all three corners. The plot displays fewer samples. The
+report records each corner's ngspice version and integration method.
+
+Both scenarios count toward the 27-run suite at 20 V / 100 mA and at
+12, 20 and 30 V / 500 mA. An interrupted pulse or failed continuity check
+blocks PCBWay submission. Older packages without the required runs and
+checks cannot establish eligibility. The original buck-divider circuit
+still fails: its delayed PR1 decision lets the rail fall to about 1.3 V
+and cuts the nominal 250 ms command to about 101 ms of contact closure.
+
+The revised board monitors the protected accessory input with U7. USB
+turns on Q3, changing the nominal falling threshold from 3.45 to 4.24 V.
+This requests transfer before the buck output collapses. Without USB the
+lower threshold allows accessory startup. A low PR1 with VIN2 absent
+[can turn both paths off](https://e2e.ti.com/support/power-management-group/power-management/f/power-management-forum/1437587/tps2116-priority-when-vin2-is-absent).
+On a very slow rise, selection can retry before the MCU boots. Operation
+below the buck's 4.2 V rated input is an extrapolation.
+
+The Lab deck uses a 20 µs typical supervisor response and models the
+6.2 µs typical mux interval as time with both paths off. The fixed 3.3 V
+capacitance estimates come from Murata's typical bias plots:
+[C16, C25 and C28](https://pim.murata.com/en-us/pim/details?partNum=GRM31CR60J227ME11L)
+retain about 88 µF each, and
+[C17](https://pim.murata.com/en-us/pim/details?partNum=GRM31CR61A107MEA8L)
+about 53 µF. The corners vary these estimates by ±20%. The example's
+calculated feed resistance is 90.6 mΩ. The separate C28 branch uses
+28.4 mΩ of copper plus an assumed 1.6 mΩ ESR.
+Changing the layout leaves the electrical model available for exploration,
+but blocks qualification with those extracted resistances.
+
+In a separate ngspice 47 study, the 250 ms door command ran through abrupt
+loss, a 150 ms ramp down and accessory return with USB already powering the
+board. The 108 cases covered 12, 20 and 30 V, 100 and 500 mA, three component
+corners and two mux delays. The minimum rail was 3.088 V at 6.2 µs and
+3.044 V at 12.4 µs. Both minima occurred on abrupt loss at 12 V and 500 mA.
+EN stayed valid and the MCU kept running. The command is open-loop replay;
+turn-on and release delays yielded 249.19–249.83 ms of contact closure.
+Doubling a typical delay tests sensitivity, not a guaranteed worst case.
+
+With USB absent, a separate 20 V, 150 ms shutdown at zero programmed MCU
+load left the MCU running below 3 V for up to 2.94 ms, beyond the 1 ms
+allowance. At 100 and 500 mA the longest exposures were 0.50 and 0.27 ms.
+See the [packaged stress cases](../examples/garage-controller/simulation/README.md)
+for fuse and unloaded-buck findings. In Lab, open **Simulation limitations**
+for run-specific assumptions.
+
+### Explore a characterized input
+
+Use `tracecad.garage_characterization.Series` for external measurements,
+datasheet points, estimates or calculations. Declare the exact part and
+reference, quantity, unit, source, one varying condition, fixed conditions
+and absolute uncertainty per point. The resolver interpolates only inside
+the supplied range. It checks nominal operating conditions; a constant
+point cannot track load, bias or temperature throughout a transient.
+
+Supported inputs include capacitor bias derating, buck efficiency, GPIO
+source resistance, PR1 hysteresis and 3V3 feed resistance. The solver uses
+a 4 mV minimum hysteresis for numerical stability and reports substitutions.
+The [opener stress bench](../examples/garage-controller/simulation/stress.py)
+also accepts the first three through `sensitivity_design`.
+
+For a routed feed estimate, supply `board` as the generated KiCad PCB
+`Path` and `stack` as a [Stackup](../tracecad/sim/route_resistance.py).
+Specify each copper layer's depth and thickness in mm, resistivity in Ω·m
+at the stated temperature, via plating in mm and relative uncertainty.
+
+```python
+from tracecad.cli import example
+from tracecad.garage_sensitivity import Input, predict
+from tracecad.lab_garage import GarageSettings
+from tracecad.lab_rmt import pulses
+from tracecad.sim.route_resistance import feed_resistance
+
+design = example("garage-controller")
+settings = GarageSettings(scenario="handover", temperature_c=stack.temperature_c).model_dump()
+feed = feed_resistance(design, board, ("U3", "7"), ("U1", "3"), stack)
+inputs = [Input(feed, {"temperature_c": stack.temperature_c})]
+for run in predict(design, settings, pulses(), inputs).runs:
+    print(run.name, run.deck_sha256, run.solver_version, run.numerical_note)
+```
+
+The calculation uses ideal pads, track centerlines and plated via barrels.
+It rejects unsupported geometry such as a connected 3V3 plane or ambiguous
+intersections. The result depends on the declared stack and uncertainty.
+`predict` changes one input at a time and retains the deck, parameters,
+sources and full-resolution vectors. This does not change qualification.
+
+### Compare against independent captures
+
+Before examining holdout measurements, choose channel mappings, limits,
+timing offsets and separate calibration and holdout acquisition IDs.
+Use `solver_prediction(design, settings, pulses(), inputs, channels, board=board)`
+from [garage_predictions](../tracecad/sim/garage_predictions.py) to bind
+native vectors to the model, operating conditions and exact PCB bytes.
+The board check verifies pad/net parity and the presence of routed copper;
+it does not establish routing completeness or DRC compliance. Calculated
+feed resistance must come from this PCB's U3.7 to U1.3 path.
+
+Create a [GaragePlan](../tracecad/sim/garage_correlation.py) with a
+`CaptureDeclaration` for each acquisition and preserve its digest separately.
+Import the instrument CSVs with `tracecad.sim.measurements.import_csv`.
+Call `compare_frozen(plan, captures, predictions_by_id, saved_digest)`.
+Each CSV starts with `time_s` followed by the mapped channel columns.
+Synthetic captures cannot serve as holdouts.
+
+The comparison interpolates within the prediction interval only. Read
+`sample_coverage` before interpreting a pass: it applies only at the sampled
+instants and can miss an entire transfer. `buck_input_branch_current`
+excludes high-side diode current; `buck_inductor_current` is not the load
+current. Digests detect changes but cannot verify acquisition origin,
+independence or physical operation. No comparison grants manufacturing approval.
 
 ## Import a local model
 

@@ -12,7 +12,7 @@ from test_esp32_accept import (
     write_fixture_record,
 )
 
-from tracecad import evidence, lab_evidence
+from tracecad import cosim, evidence, lab_evidence, lab_stimulus
 from tracecad.cli import example
 from tracecad.esp32 import accept, accept_faults, emulator, faults
 
@@ -181,6 +181,86 @@ def test_fault_production_record_runs_but_cannot_pass_fixture_gate(world):
     result = run_faults(world, cases=["A6-pro"])
     assert result.subject_kind == "production-image"
     assert any("Subject kind production-image is not allowed" in item for item in result.gate.blockers)
+
+
+def test_record_preserves_observed_fault_time_and_schedule(world):
+    clean_taps(world)
+    result = run_faults(world, cases=["A6-pro"])
+    stored = read_record(world, result.record_sha256)
+    item = next(item for item in stored.interventions if item.id == "A6-pro-fault-0-stall")
+    assert f"schedule={SCHEDULES['A6-pro']}" in item.description
+    assert f"observed_fault_ns={FIRE}" in item.description
+    assert "fault_events_before=1 fault_events_inside=0" in item.description
+
+
+def test_unobserved_fault_never_gets_an_action_time(world, monkeypatch):
+    from test_esp32_accept import HASH, IMAGE_ID
+
+    monkeypatch.setattr(accept, "image_identifier", lambda *args: IMAGE_ID)
+    monkeypatch.setattr(accept, "emulator_binary_hash", lambda *args: HASH)
+    monkeypatch.setattr(accept, "launch_once", lambda *args, **kwargs: accept.Launched(
+        "ended", True, fault_tap(None), ""))
+    result = run_faults(world, cases=["A6-pro"])
+    stored = read_record(world, result.record_sha256)
+    item = next(item for item in stored.interventions if item.id == "A6-pro-fault-0-stall")
+    assert f"schedule={SCHEDULES['A6-pro']}" in item.description
+    assert "observed_fault_ns" not in item.description
+
+
+def test_recorded_multi_case_trace_selects_and_validates_fault_timeline(world, monkeypatch):
+    from test_esp32_accept import HASH, IMAGE_ID
+
+    monkeypatch.setattr(accept, "image_identifier", lambda *args: IMAGE_ID)
+    monkeypatch.setattr(accept, "emulator_binary_hash", lambda *args: HASH)
+
+    def launch(private, *, template, runtime, expected):
+        case = next(case for case, schedule in SCHEDULES.items() if template.faults == schedule)
+        text = fault_tap(EXPECTED_ACTIONS[case])
+        for gpio in (25, 27, 32):
+            text = text.replace(f"P 0 {gpio} X N", f"P 0 {gpio} Z N")
+        return accept.Launched("ended", True, text, "")
+
+    monkeypatch.setattr(accept, "launch_once", launch)
+    result = run_faults(world, cases=["A6-pro", "A6-app"])
+    stored = read_record(world, result.record_sha256)
+    sha = stored.scenarios[0].pin_trace_sha256
+    assert stored.scenarios[1].pin_trace_sha256 == sha
+    with pytest.raises(ValueError, match="ambiguous"):
+        lab_stimulus.fault_stimulus_for(world.store, PROJECT, sha)
+    trace, declared, scenario = lab_stimulus.fault_stimulus_for(world.store, PROJECT, sha, scenario_id="A6-app")
+    timeline = cosim.fault_timeline(trace, declared, scenario, command_s=0.5,
+                                    channels={"door": 25, "light": 27, "lock": 32})
+    assert timeline.scenario_id == "A6-app"
+    assert timeline.schedule == SCHEDULES["A6-app"]
+    assert timeline.trigger_ns == 500_000_000
+    assert timeline.action_ns == 625_000_000
+    assert timeline.initial_pins["26"].drive == "unknown"
+    assert [(item.t_ns, item.drive) for item in timeline.events] == [(500_000_000, "high"), (700_000_000, "low")]
+
+
+def test_recorded_a7_reset_releases_relay_inside_fault_pair(world, monkeypatch):
+    from test_esp32_accept import HASH, IMAGE_ID
+
+    monkeypatch.setattr(accept, "image_identifier", lambda *args: IMAGE_ID)
+    monkeypatch.setattr(accept, "emulator_binary_hash", lambda *args: HASH)
+    text = fault_tap("reset=dig")
+    for gpio in (25, 27, 32):
+        text = text.replace(f"P 0 {gpio} X N", f"P 0 {gpio} Z N")
+    text = text.replace(f"F {FIRE} 0 end",
+                        f"P {FIRE} 25 Z N gpio c\nP {FIRE} 26 X N gpio c\nF {FIRE} 0 end")
+    text = text.replace(f"P {LOW} 25 L N sig25 p\n", "")
+    monkeypatch.setattr(accept, "launch_once", lambda *args, **kwargs: accept.Launched("ended", True, text, ""))
+    result = run_faults(world, cases=["A7-dig"])
+    stored = read_record(world, result.record_sha256)
+    trace, declared, scenario = lab_stimulus.fault_stimulus_for(
+        world.store, PROJECT, stored.scenarios[0].pin_trace_sha256)
+    timeline = cosim.fault_timeline(trace, declared, scenario, command_s=0.5,
+                                    channels={"door": 25, "light": 27, "lock": 32})
+    assert timeline.initial_pins["26"].drive == "unknown"
+    assert timeline.resets[0].t_ns == timeline.action_ns
+    assert timeline.action_events_inside == 2
+    assert timeline.events[timeline.action_event_index].drive == "hiz"
+    assert timeline.events[timeline.action_event_index + 1].drive == "unknown"
 
 
 # ---- the case table, the gate and the titles agree --------------------------------------------------------------------

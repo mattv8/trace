@@ -21,7 +21,10 @@ def _summary(report):
     checks = report.get("checks", [])
     counts = {status: sum(check.get("status") == status for check in checks)
               for status in ("pass", "fail", "unknown")}
-    return {**{key: report.get(key) for key in ("status", "engine", "axis", "settings", "waveform_sha256")},
+    fault = {}
+    if report.get("fault_case"):
+        fault = {"fault_case": report["fault_case"], "stimulus_sha256": (report.get("stimulus") or {}).get("sha256")}
+    return {**fault, **{key: report.get(key) for key in ("status", "engine", "axis", "settings", "waveform_sha256")},
             "checks": counts, "check_status": {c["name"]: c["status"] for c in checks
                                                if "name" in c and "status" in c},
             "traces": [trace["name"] for trace in report.get("traces", []) if "name" in trace],

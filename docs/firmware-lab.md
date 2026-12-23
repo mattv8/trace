@@ -197,6 +197,12 @@ raises GPIO25, waits for GPIO32 feedback, then lowers GPIO25. Build it with
 PlatformIO before assembling its flash. This example requires all three GPIOs
 to be connected to distinct nets in the declared MCU:
 
+Its explicit pad initialization is diagnostic-only. The separate pulse
+fixture wrapper also has fixture-only initialization; neither changes the
+external production firmware. Reset output disable on GPIO25, 27 and 32 can
+show `Z` while a pull or register bits remain unknown. It is not a physical
+measurement.
+
 ```json
 {
   "id": "functional",
@@ -316,10 +322,18 @@ Feedback is a delayed, optionally inverted **digital** connection from an
 output to an input. It is not an analog, relay, or circuit simulation. The
 model supports direct GPIO input reads, not GPIO input matrix routing to
 peripherals. GPIO traces include modeled 0, 1, `Z` and `X`; reset and
-unmodeled events can make otherwise passing checks unknown. Empty observations
-do not establish quiet. Events cover `[0, end_ns)` and trace pages contain at
+unmodeled events can make otherwise passing checks unknown. Only the initial
+power-on marker is ignored. A second reset at time zero counts as a reset.
+An undriven checked output or feedback source with an active or unknown
+pull makes the result inconclusive, even if the pull predates the observation
+window. Empty observations do not establish quiet. Events cover `[0, end_ns)`
+and trace pages contain at
 most 512 events. UART events report untimed byte counts with an approximate
 associated trace timestamp, not serial bytes or timed UART activity.
+
+For experimental electrical feedback and recorded fault replay, see
+[the ESP32 lab guide](esp32-lab.md#scheduled-faults). These sampled,
+model-dependent checks do not qualify a board or establish physical behavior.
 
 ## Hosted limits
 

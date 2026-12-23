@@ -11,6 +11,7 @@ _MODELS = {
         "buck_efficiency", "buck_current_loop_gain", "buck_proportional_gain", "buck_integral_gain",
     )),
     "tps2116": ("TPS2116", ("mux_priority_hysteresis",)),
+    "tps3808g01": ("TPS3808G01", ()),
     "ap2112": ("AP2112K-3.3", ("ldo_current_limit",)),
     "ss110": ("SS110", ()),
     "smaj33a": ("SMAJ33A", ("tvs_dynamic_resistance",)),

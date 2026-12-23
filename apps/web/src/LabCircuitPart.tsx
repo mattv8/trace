@@ -10,7 +10,7 @@ import { CheckRows, LabDiagnostics } from './LabReview.tsx'
 import { LabCircuitModel } from './LabCircuitModel'
 import { LabResultList } from './LabResultList'
 import { cacheReport, firstResult, freshResults, matchRun } from './labCircuitState'
-import { checkWords, comparisonLine, previousResult, resultTitle, SOURCE_WORDS } from './labResults'
+import { checkWords, comparisonLine, faultReplayNotice, previousResult, resultTitle, SOURCE_WORDS } from './labResults'
 import { relativeTime } from './labRuns'
 import { readLabState, writeLabState } from './labPart'
 import { MetaRow } from './MetaRow'
@@ -318,6 +318,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const limitationsOpen = result?.limitationsOpen ?? (report?.status === 'unavailable')
   const runDescribedBy = [noBenches && 'lab-no-benches', staleRevision && 'lab-run-reason', !canWrite && 'lab-viewer-reason'].filter(Boolean).join(' ') || undefined
   const selectedSummary = list.find(item => item.id === displayedId)
+  const faultCase = !running && report ? (report.fault_case ?? selectedSummary?.fault_case) : undefined
   const comparison = selectedSummary && selectedSummary.revision === revision ? comparisonLine(previousResult(list, selectedSummary), selectedSummary) : ''
   const fresh = freshResults(list, seen, madeHere.current)
   const noSidebar = info?.profile === 'unsupported' && !list.length && !listLoading && !listError
@@ -355,10 +356,11 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
                 {madeRun && <span className="sr-only">{`Run complete: ${statusLabel}, ${checks.join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span>}
               </> : null}
             </div>
+            {faultCase && <div id="lab-fault-replay" className="banner" data-tone="warning">{faultReplayNotice(faultCase)}</div>}
             {hasLimitations && <div id="lab-limitations" className="lab-limitations" role="region"
               aria-labelledby="lab-limitations-title" hidden={!limitationsOpen}>
               <h3 id="lab-limitations-title" className="section-title">Limitations</h3>
-              <ul>{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul>
+              <ul id="lab-limitations-list">{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul>
             </div>}
             {comparison && <p id="lab-comparison" className="muted">{comparison}</p>}
             {!!differences?.length && <div className="banner" data-tone="info">Server adjusted: {differences.join(', ')}</div>}

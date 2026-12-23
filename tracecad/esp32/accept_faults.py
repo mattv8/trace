@@ -105,11 +105,21 @@ def _run_case(private: Path, case: FaultCase, prepared: accept.Prepared, *, runs
     marks = case_runs[0].decoded.faults if first_observed else []
     intervention = faults.intervention(fault, 0, image_sha256=prepared.subject.firmware_sha256,
                                        mark=marks[0] if marks else None)
+    description = f"{intervention.description} schedule={schedule}"
+    if len(marks) == 1 and marks[0].index == 0:
+        try:
+            faults._validate_mark(case_runs[0].decoded.trace, marks[0])
+        except ValueError:
+            pass
+        else:
+            description += (f" observed_fault_ns={marks[0].t_ns} fault_events_before={marks[0].events_before}"
+                            f" fault_events_inside={marks[0].events_inside}")
     return _CaseResult(
         scenario=faults.scenario(case.id, case.id, fault, case_runs),
         outcomes=[f"{case.id}:{run.status}" for run in case_runs],
         trace=case_runs[0].decoded.trace if first_observed else None,
-        intervention=intervention.model_copy(update={"id": f"{case.id}-{intervention.id}"}),
+        intervention=intervention.model_copy(update={"id": f"{case.id}-{intervention.id}",
+                                                      "description": description}),
     )
 
 

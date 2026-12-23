@@ -14,7 +14,7 @@ from tracecad.pcbway import _checklist, _firmware_reasons
 
 
 def test_clear_chips_pass_manufacturing_and_appear_safely(tmp_path, monkeypatch, clear_chip_library):
-    from test_pcbway import make_design, make_run, write_artifacts
+    from test_pcbway import make_design, passing_garage_runs, write_artifacts
 
     from tracecad.manufacturing import qualify
 
@@ -24,7 +24,7 @@ def test_clear_chips_pass_manufacturing_and_appear_safely(tmp_path, monkeypatch,
     revision = "a" * 32
     write_artifacts(tmp_path, design)
     report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
-              "passed": True, "blockers": [], "runs": [make_run()]}
+              "passed": True, "blockers": [], "runs": passing_garage_runs()}
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
     evaluation = evaluate(design, revision, {})
     trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
@@ -59,7 +59,7 @@ def test_catalog_metadata_does_not_stale_evaluation(tmp_path, clear_chip_library
 
 @pytest.mark.parametrize("statement", [False, True])
 def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypatch, statement):
-    from test_pcbway import make_design, make_run, write_artifacts
+    from test_pcbway import make_design, passing_garage_runs, write_artifacts
 
     from tracecad import worker
 
@@ -110,7 +110,7 @@ def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypat
     monkeypatch.setattr(worker._Job, "checks", lambda job: setattr(job, "board_filled", True))
     monkeypatch.setattr(worker._Job, "manufacturing", lambda job, layers: write_artifacts(job.artifacts, design))
     report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
-              "passed": True, "blockers": [], "runs": [make_run()]}
+              "passed": True, "blockers": [], "runs": passing_garage_runs()}
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
     jobs = Jobs(store)
     submitted = jobs.submit("project", revision, "manufacturing")
@@ -179,7 +179,7 @@ def test_non_mcu_does_not_require_firmware_evaluation():
 
 
 def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypatch):
-    from test_pcbway import make_design, make_run, write_artifacts
+    from test_pcbway import make_design, passing_garage_runs, write_artifacts
 
     from tracecad.manufacturing import qualify
 
@@ -189,7 +189,7 @@ def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypat
     revision = "a" * 32
     write_artifacts(tmp_path, design)
     report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
-              "passed": True, "blockers": [], "runs": [make_run()]}
+              "passed": True, "blockers": [], "runs": passing_garage_runs()}
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
     evaluation = evaluate(design, revision, {})
     trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
@@ -206,7 +206,7 @@ def test_lm358_classification_allows_full_manufacturing_gate(tmp_path, monkeypat
 
 
 def test_standalone_manufacturing_blocks_mcu_without_trusted_evaluation(tmp_path, monkeypatch):
-    from test_pcbway import make_design, make_run, write_artifacts
+    from test_pcbway import make_design, passing_garage_runs, write_artifacts
 
     from tracecad.manufacturing import qualify
     from tracecad.pcbway import prepare
@@ -218,7 +218,7 @@ def test_standalone_manufacturing_blocks_mcu_without_trusted_evaluation(tmp_path
     assert "firmware: trusted current qualification required" in prepare(tmp_path, design, revision, [])
     assert not (tmp_path / "pcbway-submission.zip").exists()
     report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
-              "passed": True, "blockers": [], "runs": [make_run()]}
+              "passed": True, "blockers": [], "runs": passing_garage_runs()}
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
     gate = qualify(tmp_path, design, revision, [])
     assert gate["status"] == "blocked"
@@ -255,7 +255,7 @@ def test_current_qualified_firmware_allows_gate(tmp_path, decision):
 
 @pytest.mark.parametrize("decision", ["pass", "exception"])
 def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_path, monkeypatch, decision):
-    from test_pcbway import make_design, make_run, write_artifacts
+    from test_pcbway import make_design, passing_garage_runs, write_artifacts
 
     from tracecad import worker
 
@@ -321,7 +321,7 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
     monkeypatch.setattr(worker._Job, "checks", lambda job: setattr(job, "board_filled", True))
     monkeypatch.setattr(worker._Job, "manufacturing", lambda job, layers: write_artifacts(job.artifacts, design))
     report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
-              "passed": True, "blockers": [], "runs": [make_run()]}
+              "passed": True, "blockers": [], "runs": passing_garage_runs()}
     monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
     jobs = Jobs(store)
     submitted = jobs.submit("project", revision, "manufacturing")

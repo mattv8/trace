@@ -26,14 +26,43 @@ def _validate(parameters: dict, bounds: dict[str, tuple[float, float]]) -> None:
             raise ValueError(f"invalid {name}")
 
 
+def _startup_ramp(index: int, ground: str, output: str, selected: str, voltage: str) -> tuple[list[str], str]:
+    """Return the v2 cold-start state and normalized voltage ceiling."""
+    ramp, enabled, supply = (f"mux{name}z{index}" for name in ("ramp", "enabled", "supply"))
+    state, on, vin = (f"v({node},{ground})" for node in (ramp, enabled, supply))
+    # SLVSFG1A §§6.6–6.7: interpolate typical 10–90% times at 1.8 / 3.3 / 5.0 V.
+    timing = (f"(0.9m+0.4m*min(max(({vin}-1.8)/1.5,0),1)"
+              f"+0.4m*min(max(({vin}-3.3)/1.7,0),1))")
+    warm = _gate(f"v({output},{ground})", 1.0)
+    return [
+        f"b{enabled} {enabled} {ground} v=min(max({selected},0),1)",
+        f"b{supply} {supply} {ground} v={voltage}",
+        f"c{ramp} {ramp} {ground} 1u",
+        # With neither input selected, an energized output retains the bypass for a hot transfer.
+        # Scale by 1 µF first: unscaled rates can overflow during DC Newton steps.
+        # The 5 µs charge and 10 µs reset paths give 0.2 and 0.1 S respectively.
+        (f"b{ramp} {ground} {ramp} i={on}*min((1-{state})*0.2,0.8u/{timing})"
+         f"+(1-{on})*({warm}-{state})*0.1"),
+        f"r{ramp} {ramp} {ground} 1g",
+    ], f"min(max({state},0),1)"
+
+
 class TPS2116:
     TERMINALS = ("gnd", "out1", "in1", "pr1", "mode", "in2", "out2")
     CURRENTS = ("primary", "secondary")
     FAULTS = ()
     DEFAULTS: ClassVar[dict[str, float]] = {"on_resistance": 0.04, "priority_reference": 1.0, "uvlo": 1.6}
-    LIMITATIONS: ClassVar[list[str]] = [
+    # v1 manifest text participates in the pinned historical digest.
+    V1_LIMITATIONS: ClassVar[list[str]] = [
         "Exploratory steady-state approximation, not a manufacturer model or measured validation.",
         "No switchover delay, soft start, hysteresis, current limit, thermal behavior, or ST output.",
+        "Reverse current is ideally blocked; operating outside rated limits is not modeled.",
+        "Switch thresholds are numerically smoothed; brief overlap can occur near transitions.",
+    ]
+    LIMITATIONS: ClassVar[list[str]] = [
+        "Exploratory behavioral approximation, not a manufacturer model or measured validation.",
+        "Cold-start slew uses typical datasheet 10–90% timings; propagation delay and startup current limiting are not modeled.",
+        "No switchover delay, hysteresis, thermal behavior, or ST output.",
         "Reverse current is ideally blocked; operating outside rated limits is not modeled.",
         "Switch thresholds are numerically smoothed; brief overlap can occur near transitions.",
     ]
@@ -54,24 +83,42 @@ class TPS2116:
         high = _gate(f"v({pr1},{gnd})", p["priority_reference"])
         valid1 = _gate(f"v({in1},{gnd})", p["uvlo"])
         valid2 = _gate(f"v({in2},{gnd})", p["uvlo"])
-        # TI SLVSFG1A §7.3.1 distinguishes a VIN1 net tie from an external MODE bias.
-        if mode == in1:
+        # Interpolate only between the specified low and high MODE levels.
+        mode_span = _MODE_HIGH_MIN_V - _MODE_LOW_MAX_V
+        mode_ramp = f"min(max((v({mode},{gnd})-{_MODE_LOW_MAX_V})/{mode_span},0),1)"
+        mode_high = f"({mode_ramp}^2*(3-2*{mode_ramp}))"
+        first_higher = _gate(f"v({in1},{in2})", 0)
+        select1 = f"{valid1}*({mode_high}*{high}+(1-{mode_high})*(1-{high})*{first_higher})"
+        select2 = f"{valid2}*(1-{high})*({mode_high}+(1-{mode_high})*(1-{first_higher}))"
+        if part.manifest.get("version") == "1" and mode == in1:
             select1 = f"{valid1}*(1-(1-{high})*{valid2})"
             select2 = f"{valid2}*(1-{high}*{valid1})"
-        else:
-            # Interpolate only between the specified low and high MODE levels.
-            mode_span = _MODE_HIGH_MIN_V - _MODE_LOW_MAX_V
-            mode_ramp = f"min(max((v({mode},{gnd})-{_MODE_LOW_MAX_V})/{mode_span},0),1)"
-            mode_high = f"({mode_ramp}^2*(3-2*{mode_ramp}))"
-            first_higher = _gate(f"v({in1},{in2})", 0)
-            select1 = f"{valid1}*({mode_high}*{high}+(1-{mode_high})*(1-{high})*{first_higher})"
-            select2 = f"{valid2}*(1-{high})*({mode_high}+(1-{mode_high})*(1-{first_higher}))"
         resistance = p["on_resistance"]
+        startup = []
+        headroom1, headroom2 = f"v(muxpz{index},{out1})", f"v(muxsz{index},{out1})"
+        if part.manifest.get("version") == "2":
+            # Evaluate each selector once for the ramp's enable and supply.
+            # Keep the current paths direct for powered DC convergence.
+            sel1_node, sel2_node = f"muxsel1z{index}", f"muxsel2z{index}"
+            startup = [
+                f"b{sel1_node} {sel1_node} {gnd} v={select1}",
+                f"b{sel2_node} {sel2_node} {gnd} v={select2}",
+            ]
+            weight1, weight2 = f"v({sel1_node},{gnd})", f"v({sel2_node},{gnd})"
+            selected = f"({weight1}+{weight2})"
+            supply = f"({weight1}*v({in1},{gnd})+{weight2}*v({in2},{gnd}))/({selected}+1n)"
+            ramp_lines, ramp = _startup_ramp(index, gnd, out1, selected, supply)
+            startup.extend(ramp_lines)
+            # The DC operating point describes settled supplies, not a startup event.
+            ramp_drop = f"u(time-1p)*(1-{ramp})"
+            headroom1 = f"({headroom1}-{ramp_drop}*v({in1},{gnd}))"
+            headroom2 = f"({headroom2}-{ramp_drop}*v({in2},{gnd}))"
         return [
+            *startup,
             f"vprimaryz{index} {in1} muxpz{index} 0",
             f"vsecondaryz{index} {in2} muxsz{index} 0",
-            f"bmuxpz{index} muxpz{index} {out1} i={select1}*max(0,v(muxpz{index},{out1})/{resistance:.17g})",
-            f"bmuxsz{index} muxsz{index} {out1} i={select2}*max(0,v(muxsz{index},{out1})/{resistance:.17g})",
+            f"bmuxpz{index} muxpz{index} {out1} i={select1}*max(0,{headroom1}/{resistance:.17g})",
+            f"bmuxsz{index} muxsz{index} {out1} i={select2}*max(0,{headroom2}/{resistance:.17g})",
             f"rmuxoutz{index} {out1} {out2} 1e-6" if out1 != out2 else f"rmuxleakz{index} {out1} {gnd} 1e12",
         ]
 

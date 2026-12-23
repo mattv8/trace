@@ -254,7 +254,7 @@ def test_lab_replays_revision_and_rejects_rewired_esp(bench):
     assert not refused["traces"]
     info = client.get(URL, params={"revision": original}).json()
     assert info["profile"] == "garage"
-    assert len(info["models"]) == 57
+    assert len(info["models"]) == 62
     result = client.post(URL, json={"revision": original, "settings": {"scenario": "lock"}}).json()
     assert result["revision"] == original
     assert result["status"] == "simulated"

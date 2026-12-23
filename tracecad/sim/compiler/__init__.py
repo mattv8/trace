@@ -4,11 +4,23 @@ import math
 from itertools import combinations
 
 from ..connectivity import Element, graph, resolve_elements
-from ..devices import DEVICES
+from ..devices import DEVICES, buck
 from .stimuli import emit
 
 
-def _device(part: Element, index: int, fault: str | None) -> list[str]:
+def _buck_output(part: Element, parts: list[Element], faults: dict) -> str | None:
+    switch = part.nodes[buck.TERMINALS.index("sw")]
+    outputs = []
+    for inductor in parts:
+        if inductor.kind != "inductor" or inductor.ref in faults:
+            continue
+        first, second = inductor.nodes
+        if first != second and switch in inductor.nodes:
+            outputs.append(second if first == switch else first)
+    return outputs[0] if len(outputs) == 1 else None
+
+
+def _device(part: Element, index: int, fault: str | None, *, output_node: str | None = None) -> list[str]:
     kind, pins, params = part.kind, part.nodes, part.parameters
     nodes = " ".join(pins)
     if "saturation_a" in part.manifest:
@@ -21,6 +33,8 @@ def _device(part: Element, index: int, fault: str | None) -> list[str]:
         device = DEVICES[kind]
         if fault and fault not in device.FAULTS:
             raise ValueError(f"FAULT: {part.ref}: unsupported device fault")
+        if device is buck:
+            return buck.emit(part, index, fault, output_node=output_node)
         return device.emit(part, index, fault)
     if fault:
         if len(pins) != 2 or fault not in ("open", "short"):
@@ -138,7 +152,8 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
-        lines.extend(_device(part, index, faults.get(part.ref)))
+        output_node = _buck_output(part, parts, faults) if DEVICES.get(part.kind) is buck else None
+        lines.extend(_device(part, index, faults.get(part.ref), output_node=output_node))
     if "temperature_c" in corner:
         lines.append(f".temp {corner['temperature_c']:.17g}")
     try:

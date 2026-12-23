@@ -142,6 +142,18 @@ def test_boot_reset_does_not_offset_following_reset(tmp_path):
     )
     events = Stream(folder(tmp_path), scenario, {4}).finish()
     assert [(e["at_ns"], e["detail"]) for e in events if e["kind"] == "reset"] == [(20, "SW")]
+    assert [e["scope"] for e in events if e["kind"] == "reset"] == ["pro-cpu"]
+
+
+def test_zero_time_non_origin_reset_is_retained(tmp_path):
+    scenario = fixture(tmp_path)
+    (tmp_path / "tap.txt").write_text(
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\nR 0 1 12 1\n"
+    )
+    events = Stream(folder(tmp_path), scenario, {4}).finish()
+    assert [(e["at_ns"], e["scope"], e["detail"]) for e in events if e["kind"] == "reset"] == [
+        (0, "pro-cpu", "SW_CPU")
+    ]
 
 
 def test_initial_pulls_are_required_in_gpio_order(tmp_path):
@@ -397,3 +409,54 @@ def test_partial_finish_accepts_truncated_power_on_record(tmp_path):
     with pytest.raises(ValueError):
         Stream(folder(tmp_path), scenario, {4}).finish()
     assert Stream(folder(tmp_path), scenario, {4}).finish(partial=True)
+
+
+@pytest.mark.parametrize("scope,mask,restarted", [("pro-cpu", "1", True), ("app-cpu", "2", False)])
+def test_zero_time_reset_blocks_checks_in_observation_window(tmp_path, scope, mask, restarted):
+    fixture(tmp_path)
+    scenario = Scenario(id="test", end_ns=100, checks=[
+        {"kind": "level", "gpio": 4}, {"kind": "serial", "contains": "READY"},
+    ])
+    (tmp_path / "tap.txt").write_text(
+        "trace-tap 1\n" + initial_pads(g4="H N") + f"R 0 f 1 1\nR 0 {mask} 12 12\n"
+    )
+    (tmp_path / "uart.log").write_bytes(b"READY")
+    stream = Stream(folder(tmp_path), scenario, {4})
+    events = stream.finish()
+    assert [event["scope"] for event in events if event["kind"] == "reset"] == [scope]
+    result = evaluate(scenario, events, serial=stream.serial)
+    assert [check["status"] for check in result["checks"]] == ["unknown", "unknown"]
+    assert stream.restarted is restarted
+
+
+@pytest.mark.parametrize("start_ns", [0, 20])
+@pytest.mark.parametrize("pull,status", [("N", "pass"), ("X", "unknown"), ("U", "unknown"), ("D", "unknown")])
+def test_undriven_output_pull_cannot_qualify_pulse(tmp_path, pull, status, start_ns):
+    fixture(tmp_path)
+    scenario = Scenario(id="test", end_ns=100, observe_from_ns=start_ns, pulls={"27": 1}, inputs=[
+        {"at_ns": 0, "gpio": 27, "level": 1},
+    ], checks=[{"kind": "pulse", "gpio": 25, "min_ns": 10, "max_ns": 30}])
+    (tmp_path / "tap.txt").write_text(
+        "trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n"
+        "P 0 27 Z X reset-oe c\n"
+        f"P 5 25 Z {pull} reset-oe c\n"
+        "P 10 25 L N gpio c\nP 40 25 H N gpio p\nP 60 25 L N gpio p\n"
+    )
+    (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 27 1\nI 0 27 1\n")
+    stream = Stream(folder(tmp_path), scenario, {25, 27})
+    events = stream.finish()
+    assert evaluate(scenario, events)["status"] == status
+
+
+def test_unmodeled_pull_on_feedback_source_blocks_scenario_pass(tmp_path):
+    fixture(tmp_path)
+    scenario = Scenario(id="test", end_ns=100, pulls={"27": 1}, feedback=[
+        {"output": 25, "input": 27, "delay_ns": 1, "inverted": False},
+    ], checks=[{"kind": "serial", "contains": "READY"}])
+    (tmp_path / "tap.txt").write_text(
+        "trace-tap 1\n" + initial_pads(g25="Z X") + "R 0 f 1 1\nP 10 25 H N gpio c\n"
+    )
+    (tmp_path / "lab.events").write_text("trace-lab 1\nI 0 27 1\nF 1 25 27 1\nF 11 25 27 1\n")
+    (tmp_path / "uart.log").write_bytes(b"READY")
+    stream = Stream(folder(tmp_path), scenario, {25, 27})
+    assert evaluate(scenario, stream.finish(), serial=stream.serial)["status"] == "unknown"

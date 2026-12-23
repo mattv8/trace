@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Wed, 23 Dec 2026 00:00:00 -0700
+Subject: [PATCH] accel/tcg: fence sibling execution while reset is pending
+
+In round-robin icount, a reset request stops the current CPU but leaves its
+siblings runnable until the main loop pauses the machine. Their instructions
+can advance virtual time before reset dispatch. Skip guest execution while the
+reset is unfinished, but continue processing CPU stop and work requests.
+---
+ accel/tcg/tcg-accel-ops-rr.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -27,6 +27,7 @@
+ #include "qemu/lockable.h"
+ #include "sysemu/tcg.h"
+ #include "sysemu/replay.h"
++#include "sysemu/runstate.h"
+ #include "sysemu/cpu-timers.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/notify.h"
+@@ -251,7 +252,16 @@
+             qemu_clock_enable(QEMU_CLOCK_VIRTUAL,
+                               (cpu->singlestep_enabled & SSTEP_NOTIMER) == 0);
+
+-            if (cpu_can_run(cpu)) {
++            /*
++             * A reset request stops its issuing CPU, not its siblings.
++             * Do not let them advance icount before the main loop applies it.
++             * Still visit each CPU so stop requests and queued work are handled.
++             * Playback follows its recorded instruction schedule, including
++             * older recordings made before this fence existed.
++             */
++            if (cpu_can_run(cpu) &&
++                !(icount_enabled() && replay_mode != REPLAY_MODE_PLAY &&
++                  qemu_reset_unfinished())) {
+                 int r;
+
+                 bql_unlock();

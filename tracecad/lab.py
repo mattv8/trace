@@ -1,5 +1,6 @@
 """Revision-bound workbench for declared testbenches and legacy circuits."""
 
+import hashlib
 import json
 import logging
 import re
@@ -63,6 +64,12 @@ def circuit_model(design: dict) -> CircuitModel | None:
     from .cli import example
 
     circuit = _circuit(design)
+    # Preserve the exact pre-supervisor circuit and its failing transfer evidence
+    # for saved projects. A changed part, value, package or connection is a new circuit.
+    if "U7" not in circuit and "MUX_PR1" in circuit.get("R12", (None, None, {}))[2].values():
+        digest = hashlib.sha256(json.dumps(circuit, sort_keys=True).encode()).hexdigest()
+        if digest == "ea815ff0847d72578fe7b1b827af24a98bf5d9cf5c34b694c6325d5956fc07a6":
+            return GARAGE
     return next((model for model in CIRCUIT_MODELS if circuit == _circuit(example(model.example))), None)
 
 
@@ -218,13 +225,48 @@ def _has_private_models(design: dict) -> bool:
     return False
 
 
+def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
+    from . import cosim
+    from .lab_garage import CHANNEL_GPIO, DRIVE_COMMAND_S
+
+    trace, declared, scenario = fault_stimulus
+    refused = {"kind": "pin-trace", "sha256": pintrace.digest(trace)}
+    normalized = {}
+    try:
+        if model_for(design) is not GARAGE:
+            raise ValueError("Recorded fault replay requires the built-in garage circuit model.")
+        if settings.get("scenario", "door") != "door" or settings.get("fault", "none") != "none":
+            raise ValueError("Recorded fault replay requires scenario door and fault none.")
+        normalized = GARAGE.settings.model_validate({**settings, "scenario": "door", "fault": "none"}).model_dump()
+        timeline = cosim.fault_timeline(trace, declared, scenario, command_s=DRIVE_COMMAND_S,
+                                        channels=CHANNEL_GPIO)
+        from .garage_fault_replay import run_fault
+
+        result = run_fault(design, normalized, timeline)
+        result["stimulus"] = refused if result["status"] == "unavailable" else timeline.identity
+        result["fault_case"] = timeline.scenario_id
+        result["limitations"].extend([
+            _SCHEMATIC,
+            "Experimental recorded fault replay is not physical validation or electrical qualification.",
+        ])
+        return {**result, "settings": normalized}
+    except Exception as error:  # noqa: BLE001 - fault-driven boundary must refuse failures
+        return {"status": "unavailable", "engine": "none", "settings": normalized, "axis": "s",
+                "x": [], "traces": [], "events": [], "checks": [], "limitations": [str(error)],
+                "fault_case": scenario.id, "stimulus": refused, "qualifying": False}
+
+
 def run_lab(store: Store, name: str, request: Run,
-            stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent") -> dict:
+            stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent",
+            fault_stimulus: tuple | None = None) -> dict:
     if not _SLOTS.acquire(blocking=False):
         raise RuntimeError("Lab busy")
     try:
         project = store.inspect(name, request.revision)
-        report = _analyze(project["design"], request.settings, stimulus)
+        if fault_stimulus is not None and stimulus is not None:
+            raise ValueError("Cannot combine recorded stimulus and fault replay.")
+        report = (_analyze_fault(project["design"], request.settings, fault_stimulus)
+                  if fault_stimulus is not None else _analyze(project["design"], request.settings, stimulus))
         body = json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":"))
         try:
             from . import lab_results

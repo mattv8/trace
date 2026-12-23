@@ -1,6 +1,10 @@
 #include <Arduino.h>
 #include <cstdio>
+#include "soc/gpio_reg.h"
+#include "soc/gpio_sig_map.h"
 #include "soc/gpio_struct.h"
+#include "soc/io_mux_reg.h"
+#include "soc/rtc_io_reg.h"
 
 // Emulator diagnostic only: not product firmware or physical hardware evidence.
 namespace {
@@ -31,10 +35,22 @@ bool waitForInput(unsigned pin, bool high, unsigned long timeout_ms) {
 }
 
 void setup() {
-  pinMode(27, INPUT);
-  pinMode(32, INPUT);
-  pinMode(25, OUTPUT);
-  digitalWrite(25, LOW);
+  // TOUCH_PAD7 RDE has a disputed reset value in the emulator model.
+  REG_SET_BIT(RTC_IO_TOUCH_PAD7_REG, RTC_IO_TOUCH_PAD7_RDE);
+  REG_CLR_BIT(RTC_IO_TOUCH_PAD7_REG, RTC_IO_TOUCH_PAD7_RDE);
+  REG_WRITE(GPIO_ENABLE_W1TC_REG, BIT(25) | BIT(27));
+  REG_WRITE(GPIO_ENABLE1_W1TC_REG, BIT(0));
+  REG_WRITE(GPIO_OUT_W1TC_REG, BIT(25) | BIT(27));
+  REG_WRITE(GPIO_OUT1_W1TC_REG, BIT(0));
+  REG_WRITE(GPIO_FUNC25_OUT_SEL_CFG_REG, SIG_GPIO_OUT_IDX | GPIO_FUNC25_OEN_SEL);
+  REG_WRITE(GPIO_FUNC27_OUT_SEL_CFG_REG, SIG_GPIO_OUT_IDX | GPIO_FUNC27_OEN_SEL);
+  REG_WRITE(GPIO_FUNC32_OUT_SEL_CFG_REG, SIG_GPIO_OUT_IDX | GPIO_FUNC32_OEN_SEL);
+  constexpr uint32_t kGpioInput = (2U << MCU_SEL_S) | FUN_IE | (2U << FUN_DRV_S);
+  REG_WRITE(IO_MUX_GPIO25_REG, kGpioInput);
+  REG_WRITE(IO_MUX_GPIO27_REG, kGpioInput);
+  REG_WRITE(IO_MUX_GPIO32_REG, kGpioInput);
+  REG_CLR_BIT(GPIO_PIN25_REG, GPIO_PIN25_PAD_DRIVER);
+  REG_WRITE(GPIO_ENABLE_W1TS_REG, BIT(25));
   delay(kInitialSettleMs);
   if (inputHigh(27) || inputHigh(32)) {
     marker("FAIL INITIAL_INPUT_HIGH");

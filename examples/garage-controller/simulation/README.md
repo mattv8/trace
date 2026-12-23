@@ -1,6 +1,6 @@
 # Exploratory garage-controller simulation
 
-Generate either fixture from the repository root. Both use all 57 components
+Generate either fixture from the repository root. Both use all 62 components
 of the seeded example. Use an empty local Trace store for these first imports:
 
 ```sh
@@ -30,16 +30,22 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
   bounds the reported duration, not how long a real contact can stay closed.
 - `slow-decay` drops 20 V to zero over 0.6 s. Its derated corner combines low
   supervisor and buck shutdown thresholds with maximum mux and winding
-  resistance. The stress project covers 12 and 30 V. A failure means EN
+  resistance. The stress project covers 12 and 30 V. The pre-cutoff check
+  requires a powered rail at 240 ms. A reset-latency failure means EN
   exceeded 0.6 V while the rail was below 3 V for more than the assumed
   1 ms allowance. This observes electrical levels, not CPU execution.
 - `usb-handover` checks the minimum during transfer separately from recovery.
-  The simulated rail dips below 3 V and the unloaded buck retains charge
-  beyond the assumed 1 V discharge target. The stress project also exercises
-  repeated transitions, USB-only service, CC pull-ups and VBUS sensing.
+  The simulated minimum is 3.296 V, but the unloaded buck retains more
+  than 3.2 V against the assumed 1 V discharge target. Repeated transitions
+  reach 3.280 V with the 6.6 Ω load. The packaged mux models cold-start
+  slew but omits the switching gap. Use the [built-in transfer scenarios](../../../docs/simulation.md)
+  to check dead time, MCU operation and command width.
 - Fuse I²t integrates the entire declared window. Comparing it with a typical
   melting integral is a screening calculation, not a trip prediction:
-  the model omits cooling. The 60 V disturbance through 100 Ω exercises
+  the model omits cooling. The 20 V slow decay yields about 0.037 A²s
+  against 0.0276 A²s. Repeated transitions also exceed the illustrative
+  2 A peak limit (about 21 A with the specified edges and source impedance).
+  The 60 V disturbance through 100 Ω exercises
   the TVS approximation, not a rated surge waveform.
 
 ## Assumptions and missing evidence
@@ -48,7 +54,10 @@ The MCU and USB bridge are boundary ports with assumed external sources, not
 firmware. The wall panel is an assumed differential 24 V / 2.4 kΩ fixture
 with a 1 GΩ simulation reference; it is not evidence of real panel behavior or isolation
 withstand. Relay drive resistance, rail load, source impedances and capacitor
-derating are assumptions. The slow-decay load is a 6.6 Ω approximation to
+derating are assumptions. The transfer and decay benches use fixed 3.3 V
+effective values of 88 µF each for C16/C25/C28 and 53 µF for C17.
+The derated and heavy stress cases use 80% of those estimates.
+The slow-decay load is a 6.6 Ω approximation to
 500 mA at 3.3 V that tapers with rail voltage, unlike the legacy sustained
 current load. Outside programming scenarios the power benches leave the
 bridge control lines high impedance. No actual accessory decay, contact load,

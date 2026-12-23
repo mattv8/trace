@@ -192,6 +192,8 @@ def decode(
     power_on_seen = False
     first_writes: dict[str, int] = {}
     sequence: list[str] = []
+    reset_pad_time: int | None = None
+    reset_pads: set[int] = set()
     for line_no, line in enumerate(lines[1:], 2):
         fields = line.split(" ")
         kind = fields[0]
@@ -200,6 +202,8 @@ def decode(
         if len(fields) != _FIELD_COUNTS[kind] or any(not field for field in fields):
             raise _error(line_no, "wrong field count")
         timestamp = _number(fields[1], line_no, limit=_MAX_TIME)
+        if kind not in ("P", "R") or timestamp != reset_pad_time:
+            reset_pad_time = None
         if timestamp < previous:
             raise _error(line_no, "timestamp lower than previous record")
         if timestamp >= duration_ns:
@@ -246,6 +250,13 @@ def decode(
             pull = _choice(fields[4], _PULLS, line_no, "pull")
             source = _token(fields[5], line_no)
             timed_by = _choice(fields[6], _TIMING, line_no, "timing")
+            if source == "reset-pad" and (
+                gpio not in _SEQUENCE_PADS or (drive, pull, timed_by) != ("hiz", "none", "cpu")
+                or (not initial_block and (timestamp != reset_pad_time or gpio in reset_pads))
+            ):
+                raise _error(line_no, "invalid reset-pad provenance")
+            if not initial_block and timestamp == reset_pad_time:
+                reset_pads.add(gpio)
             if initial_block and gpio in initial_gpios:
                 if gpio in pins:
                     raise _error(line_no, f"duplicate initial state for GPIO {gpio}")
@@ -278,6 +289,8 @@ def decode(
             mask = _number(fields[2], line_no, base=16)
             cause = _number(fields[3], line_no)
             app_cause = _number(fields[4], line_no)
+            reset_pad_time = timestamp if mask == _POWER_ON_MASK or (mask == 0x7 and cause == app_cause) else None
+            reset_pads.clear()
             if block_end and mask == _POWER_ON_MASK and timestamp == 0:
                 # The power-on record starts the run; it is the origin, not a reset event.
                 power_on_seen = True

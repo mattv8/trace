@@ -49,6 +49,6 @@ def test_garage_groups_cover_combined_design_once():
         components.extend(json.loads((EXAMPLE / filename).read_text())["components"])
     assert len(groups) in (9, 12)
     assert max(map(len, groups.values())) <= 10
-    assert len(refs) == len(set(refs)) == len(components) == 57
+    assert len(refs) == len(set(refs)) == len(components) == 62
     assert set(refs) == {component["ref"] for component in components}
     assert Design.model_validate(data).schematic_groups == groups

@@ -6,7 +6,7 @@ import pytest
 from test_evidence import record
 from test_lab import recorded_trace
 
-from tracecad import evidence, lab_garage, lab_results, pintrace
+from tracecad import evidence, lab_garage, lab_results, lab_stimulus, pintrace
 from tracecad.cli import example
 from tracecad.lab_evidence import RECORD_LIMIT
 from tracecad.lab_stimulus import stimulus_for
@@ -144,6 +144,92 @@ def test_lookup_builds_declaration_from_record(project):
     assert declared.method == "emulated-peripheral"
     assert declared.sha256 == sha
     assert [item.id for item in declared.interventions] == ["bench"]
+
+
+def test_fault_lookup_binds_trace_to_one_scenario_in_multi_case_record(project):
+    store, _ = project
+    trace, _ = recorded_trace()
+    sha = store_trace(store, trace)
+    data = record("emulated-peripheral", "fixture", ["A6-pro", "A7-dig"], "shape")
+    data["scenarios"][0]["pin_trace_sha256"] = sha
+    data["scenarios"][1]["pin_trace_sha256"] = "a" * 64
+    write_record(store, evidence.FirmwareEvidence.model_validate(data).model_dump_json(by_alias=True))
+    found, declared, scenario = lab_stimulus.fault_stimulus_for(store, PROJECT, sha)
+    assert pintrace.digest(found) == declared.sha256 == sha
+    assert scenario.id == "A6-pro"
+
+
+def test_fault_lookup_refuses_ambiguous_scenario_binding(project):
+    store, _ = project
+    trace, _ = recorded_trace()
+    sha = store_trace(store, trace)
+    data = record("emulated-peripheral", "fixture", ["A6-pro", "A7-dig"], "shape")
+    for scenario in data["scenarios"]:
+        scenario["pin_trace_sha256"] = sha
+    write_record(store, evidence.FirmwareEvidence.model_validate(data).model_dump_json(by_alias=True))
+    with pytest.raises(ValueError, match="ambiguous"):
+        lab_stimulus.fault_stimulus_for(store, PROJECT, sha)
+    _, _, scenario = lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A7-dig")
+    assert scenario.id == "A7-dig"
+    with pytest.raises(ValueError, match="missing"):
+        lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A8")
+
+
+def test_fault_lookup_selects_equivalent_single_and_multi_case_records(project):
+    store, _ = project
+    sha = store_trace(store, recorded_trace()[0])
+    selected = environment("A6-pro-fault-0-stall")
+    other = {**environment("A9-gpio-out-fault-0-poke"), "kind": "guest-state"}
+    common = environment("bench")
+    single = record("emulated-peripheral", "fixture", ["A6-pro"], "shape")
+    single["scenarios"][0]["pin_trace_sha256"] = sha
+    single["interventions"] = [common, selected]
+    multi = record("emulated-peripheral", "fixture", ["A6-pro", "A9-gpio-out"], "shape")
+    multi["scenarios"][0] = single["scenarios"][0]
+    multi["scenarios"][1]["pin_trace_sha256"] = "a" * 64
+    multi["interventions"] = [common, selected, other]
+    write_record(store, evidence.FirmwareEvidence.model_validate(multi).model_dump_json(by_alias=True))
+    _, multi_declared, _ = lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A6-pro")
+    assert not evidence.evaluate_stimulus("lab-stimulus", [multi_declared]).steered
+    write_record(store, evidence.FirmwareEvidence.model_validate(single).model_dump_json(by_alias=True))
+    _, declared, scenario = lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A6-pro")
+    assert scenario.id == "A6-pro"
+    assert [item.id for item in declared.interventions] == ["bench", "A6-pro-fault-0-stall"]
+    assert declared == multi_declared
+
+
+def test_fault_lookup_does_not_ignore_other_case_intervention_on_trace(project):
+    store, _ = project
+    trace = recorded_trace()[0]
+    other = environment("A7-dig-fault-0-reset")
+    trace.interventions.append(evidence.Intervention.model_validate(other))
+    sha = store_trace(store, trace)
+    single = record("emulated-peripheral", "fixture", ["A6-pro"], "shape")
+    single["scenarios"][0]["pin_trace_sha256"] = sha
+    multi = record("emulated-peripheral", "fixture", ["A6-pro", "A7-dig"], "shape")
+    multi["scenarios"][0] = single["scenarios"][0]
+    multi["interventions"] = [other]
+    for data in (single, multi):
+        write_record(store, evidence.FirmwareEvidence.model_validate(data).model_dump_json(by_alias=True))
+    with pytest.raises(ValueError, match="ambiguous"):
+        lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A6-pro")
+
+
+@pytest.mark.parametrize("changed", ["bench", "selected", "scenario"])
+def test_fault_lookup_rejects_real_selected_record_conflicts(project, changed):
+    store, _ = project
+    sha = store_trace(store, recorded_trace()[0])
+    data = record("emulated-peripheral", "fixture", ["A6-pro"], "shape")
+    data["scenarios"][0]["pin_trace_sha256"] = sha
+    data["interventions"] = [environment("bench"), environment("A6-pro-fault-0-stall")]
+    write_record(store, evidence.FirmwareEvidence.model_validate(data).model_dump_json(by_alias=True))
+    if changed == "scenario":
+        data["scenarios"][0]["passed"] = not data["scenarios"][0]["passed"]
+    else:
+        data["interventions"][0 if changed == "bench" else 1]["description"] = "different"
+    write_record(store, evidence.FirmwareEvidence.model_validate(data).model_dump_json(by_alias=True))
+    with pytest.raises(ValueError, match="ambiguous|different"):
+        lab_stimulus.fault_stimulus_for(store, PROJECT, sha, scenario_id="A6-pro")
 
 
 def test_identical_declarations_from_two_records_are_accepted(project):

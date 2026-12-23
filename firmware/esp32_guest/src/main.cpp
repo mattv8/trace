@@ -3,6 +3,11 @@
 #include "driver/rmt.h"
 #include "esp_timer.h"
 #include "relay_controller.h"
+#include "rom/rtc.h"
+#include "soc/gpio_reg.h"
+#include "soc/gpio_sig_map.h"
+#include "soc/io_mux_reg.h"
+#include "soc/rtc_io_reg.h"
 
 #ifdef TRACE_TIMER_RMT
 extern "C" bool trace_rmt_active(rmt_channel_t id);
@@ -41,6 +46,26 @@ void setup() {
 #endif
   std::fflush(stdout);
   mark("setup", true);
+  // Fixture-only setup, not product firmware. RDE is disputed at power-on;
+  // a digital reboot retains it and must not introduce a new pull transient.
+  if (rtc_get_reset_reason(0) == POWERON_RESET) {
+    REG_SET_BIT(RTC_IO_TOUCH_PAD7_REG, RTC_IO_TOUCH_PAD7_RDE);
+    REG_CLR_BIT(RTC_IO_TOUCH_PAD7_REG, RTC_IO_TOUCH_PAD7_RDE);
+  }
+#ifndef TRACE_TIMER_RMT
+  REG_WRITE(GPIO_ENABLE_W1TC_REG, BIT(25) | BIT(27));
+  REG_WRITE(GPIO_ENABLE1_W1TC_REG, BIT(0));
+  REG_WRITE(GPIO_OUT_W1TC_REG, BIT(25) | BIT(27));
+  REG_WRITE(GPIO_OUT1_W1TC_REG, BIT(0));
+  REG_WRITE(GPIO_FUNC25_OUT_SEL_CFG_REG, SIG_GPIO_OUT_IDX | GPIO_FUNC25_OEN_SEL);
+  REG_WRITE(GPIO_FUNC27_OUT_SEL_CFG_REG, SIG_GPIO_OUT_IDX | GPIO_FUNC27_OEN_SEL);
+  REG_WRITE(GPIO_FUNC32_OUT_SEL_CFG_REG, SIG_GPIO_OUT_IDX | GPIO_FUNC32_OEN_SEL);
+  constexpr uint32_t kGpioInput = (2U << MCU_SEL_S) | FUN_IE | (2U << FUN_DRV_S);
+  REG_WRITE(IO_MUX_GPIO25_REG, kGpioInput);
+  REG_WRITE(IO_MUX_GPIO27_REG, kGpioInput);
+  REG_WRITE(IO_MUX_GPIO32_REG, kGpioInput);
+  REG_CLR_BIT(GPIO_PIN25_REG, GPIO_PIN25_PAD_DRIVER);
+#endif
   if (!relay::begin()) {
     mark("initialized", false);
     return;

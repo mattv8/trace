@@ -13,6 +13,22 @@ def passive_design():
     return design
 
 
+@pytest.mark.parametrize("change", ["missing", "moved", "rerouted"])
+def test_qualification_cannot_reuse_extracted_resistance_on_another_layout(monkeypatch, change):
+    design = example("garage-controller")
+    if change == "missing":
+        design.pop("routing")
+    elif change == "moved":
+        next(part for part in design["components"] if part["ref"] == "C28")["x"] += 0.1
+    else:
+        next(s for s in design["routing"]["segments"] if s[0] == "3V3")[1] += 0.1
+    assert lab.circuit_model(design) is lab.GARAGE
+    monkeypatch.setattr(lab, "_analyze", lambda *_: pytest.fail("Should block before simulation"))
+    report = qualification.simulate(design, "revision")
+    assert not report["passed"]
+    assert any("layout" in blocker for blocker in report["blockers"])
+
+
 def test_garage_qualification_request_inventory(monkeypatch):
     requests = []
 
@@ -32,16 +48,19 @@ def test_garage_qualification_request_inventory(monkeypatch):
     expected = [
         *({"scenario": scenario} for scenario in (
             "startup", "door", "light", "lock", "brownout", "reset",
-            "sweep", "usb", "both", "crash", "decay", "handover",
+            "sweep", "usb", "both", "crash", "decay", "handover", "handover_command",
         )),
         {"scenario": "door", "fault": "open_led"},
         {"scenario": "door", "fault": "open_fuse"},
         {"scenario": "door", "voltage": 12},
         {"scenario": "door", "voltage": 30},
-        *({"scenario": scenario, "load_ma": 500} for scenario in ("lock", "usb", "brownout", "sweep")),
+        *({"scenario": scenario, "load_ma": 500}
+          for scenario in ("lock", "usb", "brownout", "sweep", "handover", "handover_command")),
+        *({"scenario": scenario, "load_ma": 500, "voltage": voltage}
+          for scenario in ("handover", "handover_command") for voltage in (12, 30)),
     ]
     assert requests == expected
-    assert len(report["runs"]) == 20
+    assert len(report["runs"]) == 27
     assert report["passed"]
     assert lab_garage.GarageSettings().model_dump() == {
         "scenario": "startup", "voltage": 20.0, "usb_voltage": 5.0,

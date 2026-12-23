@@ -220,18 +220,18 @@ class Jobs:
                 from .pcbway import _firmware_reasons
 
                 current = self._firmware(name, job["revision"])
-                firmware_stale = (gate.get("firmware_binding") != current
+                design = self.store.inspect(name, job["revision"])["design"]
+                evidence_stale = (gate.get("firmware_binding") != current
                                   or gate.get("firmware") != current.get("evaluation")
-                                  or bool(_firmware_reasons(
-                                      self.store.inspect(name, job["revision"])["design"],
-                                      job["revision"], current)))
+                                  or bool(_firmware_reasons(design, job["revision"], current)))
+                self._verify_garage_gate(directory, design, job["revision"], gate)
             except Exception:  # noqa: BLE001 - unavailable evidence must invalidate the package
-                firmware_stale = True
-            if newer or self.store.inspect(name)["revision"] != job["revision"] or firmware_stale:
+                evidence_stale = True
+            if newer or self.store.inspect(name)["revision"] != job["revision"] or evidence_stale:
                 gate.update(status="blocked", submission_files=[], blockers=[{
                     "step": "submission_package", "code": "stale",
-                    "message": ("Firmware qualification changed or is unavailable."
-                                if firmware_stale else
+                    "message": ("Qualification evidence changed or is unavailable."
+                                if evidence_stale else
                                 "A newer revision or manufacturing attempt supersedes this package."),
                 }])
                 job["files"] = [f for f in job["files"] if f != SUBMISSION]
@@ -311,6 +311,7 @@ class Jobs:
             with (_lock(directory.parent / ".queue.lock"),
                   self.store.release_read(name, revision) as design,
                   ledger.frozen(revision) as snapshot):
+                self._verify_garage_gate(directory, design, revision, gate)
                 newer = any(other.get("kind") == "manufacturing" and other.get("revision") == revision
                             and other["id"] != job_id and other["created_at"] >= job["created_at"]
                             for other in self._jobs(directory.parent))
@@ -337,6 +338,24 @@ class Jobs:
         except BaseException:
             handle.close()
             raise
+
+    def _verify_garage_gate(self, directory: Path, design: dict, revision: str, gate: dict) -> None:
+        from . import lab
+        from .pcbway import _read_json, _simulation_reasons
+
+        if design.get("simulation_spec") is not None:
+            return
+        report_path = directory / "files" / "simulation.json"
+        report = _read_json(report_path, reject_duplicates=True)
+        try:
+            model = lab.model_for(design)
+        except (KeyError, TypeError, ValueError):
+            model = None
+        if (model is None or model.id != "garage") and (report or {}).get("profile") != "garage":
+            return
+        if (not _regular_file(report_path) or gate.get("simulation_sha256") != _digest(report_path)
+                or _simulation_reasons(report_path.parent, design, revision)):
+            raise FileNotFoundError(SUBMISSION)
 
     def _verify_general_gate(self, name: str, job_id: str, job: dict, design: dict, gate: dict,
                              filename: str) -> None:

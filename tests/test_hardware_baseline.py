@@ -24,11 +24,11 @@ def test_baseline_inventory_and_provenance():
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="ngspice required")
-def test_baseline_runs_and_preserves_results_when_json_is_reordered(tmp_path):
+def test_baseline_runs_and_preserves_results_when_json_is_reordered(tmp_path, original_garage):
     original = json.loads(BASELINE.read_text())
     reordered = json.loads(json.dumps(original, sort_keys=True))
-    original_results = run_baseline(Store(tmp_path / "original"), original)
-    reordered_results = run_baseline(Store(tmp_path / "reordered"), reordered)
+    original_results = run_baseline(Store(tmp_path / "original"), original_garage, original)
+    reordered_results = run_baseline(Store(tmp_path / "reordered"), original_garage, reordered)
     assert len(original_results) == 16
     assert original_results == reordered_results
     assert not [
@@ -39,8 +39,8 @@ def test_baseline_runs_and_preserves_results_when_json_is_reordered(tmp_path):
     ]
 
 
-def run_baseline(store, spec):
-    saved = store.save(example("garage-controller"), None)
+def run_baseline(store, design, spec):
+    saved = store.save(design, None)
     revision = tools.testbench_apply(store, "garage-controller", saved["revision"], spec)["revision"]
     info = tools.inspect_design(store, "garage-controller", revision)
     results = {}

@@ -42,8 +42,8 @@ def test_mux_priority_handover(primary, secondary, priority, expected):
     assert abs(second if expected == 5 else first) < 1e-5
 
 
-@pytest.mark.parametrize(("mode_bias", "expected"), [(3.3, 0), (4, 0), (None, 4)])
-def test_mux_fallback_depends_on_mode_wiring(mode_bias, expected):
+@pytest.mark.parametrize(("mode_bias", "expected"), [(3.3, 0), (4, 0), (None, 0)])
+def test_mux_low_priority_does_not_select_unavailable_secondary(mode_bias, expected):
     mode_node = "in1" if mode_bias is None else "mode"
     mode_source = [] if mode_bias is None else [f"vm mode 0 {mode_bias}"]
     out, primary, secondary = solve(
@@ -77,20 +77,23 @@ def test_mux_blocks_reverse_current():
     assert second >= -1e-5
 
 
-def test_mux_transient_handover():
+@pytest.mark.parametrize("version", ["1", "2"])
+def test_mux_transient_handover(version):
     part = Element("U1", "device", ("0", "out", "in1", "pr", "mode", "in2", "out"),
-                   dict(TPS2116.DEFAULTS), {})
+                   dict(TPS2116.DEFAULTS), {"version": version})
     deck = "\n".join([
         "priority handover", *TPS2116.emit(part, 0, None),
         "v1 in1 0 5", "v2 in2 0 4", "vm mode 0 5",
         "vp pr 0 pwl(0 2 1m 2 1.01m 0 2m 0)", "rload out 0 100",
         ".control", "tran 1u 2m", "meas tran before find v(out) at=0.5m",
-        "meas tran after find v(out) at=1.5m", "quit", ".endc", ".end",
+        "meas tran early find v(out) at=1.06m", "meas tran after find v(out) at=1.5m",
+        "quit", ".endc", ".end",
     ])
     result = subprocess.run(["ngspice", "-b"], input=deck, text=True,
                             capture_output=True, check=True)
-    values = dict(re.findall(r"(?im)^\s*(before|after)\s*=\s*([-+0-9.e]+)", result.stdout))
+    values = dict(re.findall(r"(?im)^\s*(before|early|after)\s*=\s*([-+0-9.e]+)", result.stdout))
     assert float(values["before"]) == pytest.approx(5, abs=0.01)
+    assert float(values["early"]) == pytest.approx(4, abs=0.01)
     assert float(values["after"]) == pytest.approx(4, abs=0.01)
 
 
@@ -165,3 +168,36 @@ def test_parameter_validation(device):
     for value in (0, -1, math.nan, math.inf):
         with pytest.raises(ValueError):
             device.validate({**device.DEFAULTS, next(iter(device.DEFAULTS)): value})
+
+
+@pytest.mark.parametrize(("vin", "rise_ms"), [(1.8, 0.9), (3.3, 1.3), (5.0, 1.7)])
+def test_v2_mux_soft_start_matches_typical_output_rise(vin, rise_ms):
+    part = Element("U1", "device", ("0", "out", "in1", "pr", "mode", "in2", "out"),
+                   dict(TPS2116.DEFAULTS), {"version": "2"})
+    deck = "\n".join([
+        "mux cold start", *TPS2116.emit(part, 0, None),
+        f"v1 in1 0 pwl(0 0 1m 0 1.001m {vin})", "v2 in2 0 0", "vp pr 0 2", "vm mode 0 5",
+        "cout out 0 10u", "rload out 0 100",
+        ".control", "tran 1u 5m",
+        f"meas tran rise_time trig v(out) val={0.1 * vin} rise=1 targ v(out) val={0.9 * vin} rise=1",
+        "quit", ".endc", ".end",
+    ])
+    result = subprocess.run(["ngspice", "-b"], input=deck, text=True, capture_output=True, check=True)
+    rise = re.search(r"(?im)^rise_time\s*=\s*([-+0-9.e]+)", result.stdout)
+    assert rise and float(rise[1]) == pytest.approx(rise_ms / 1000, rel=0.05)
+
+
+def test_v2_mux_soft_start_limits_inrush_into_heavy_load():
+    part = Element("U1", "device", ("0", "out", "in1", "pr", "mode", "in2", "out"),
+                   dict(TPS2116.DEFAULTS), {"version": "2"})
+    deck = "\n".join([
+        "mux loaded cold start with settled source", *TPS2116.emit(part, 0, None),
+        "v1 src 0 3.3", "rsrc src in1 0.2", "cin in1 0 160u", "v2 in2 0 0", "vm mode 0 5",
+        "vp pr 0 pwl(0 0 1m 0 1.001m 2)", "cout out 0 110u", "rload out 0 6.6",
+        ".control", "tran 1u 5m", "meas tran peak_input max i(vprimaryz0)",
+        "meas tran settled find v(out) at=4m", "quit", ".endc", ".end",
+    ])
+    result = subprocess.run(["ngspice", "-b"], input=deck, text=True, capture_output=True, check=True)
+    values = dict(re.findall(r"(?im)^\s*(peak_input|settled)\s*=\s*([-+0-9.e]+)", result.stdout))
+    assert float(values["settled"]) >= 3.0
+    assert 0.5 < float(values["peak_input"]) < 1.0
