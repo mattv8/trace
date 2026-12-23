@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type KeyboardEventHandler, type ReactNode } from 'react'
 import { request } from '../accountApi'
 import './shared.css'
 
@@ -56,10 +56,10 @@ export function useAction() {
   return { busy, error, setError, run }
 }
 
-export function PageShell({ id, title, subtitle, controls, onClose, children }: {
-  id: string; title: string; subtitle?: ReactNode; controls?: ReactNode; onClose: () => void; children: ReactNode
+export function PageShell({ id, title, subtitle, controls, onClose, onKeyDownCapture, children }: {
+  id: string; title: string; subtitle?: ReactNode; controls?: ReactNode; onClose: () => void; onKeyDownCapture?: KeyboardEventHandler<HTMLElement>; children: ReactNode
 }) {
-  return <section className="page account-page" data-ground="desk" id={id} aria-labelledby={`${id}-title`}>
+  return <section className="page account-page" data-ground="desk" id={id} aria-labelledby={`${id}-title`} onKeyDownCapture={onKeyDownCapture}>
     <div className="page-header">
       <div>
         <h2 className="page-title" id={`${id}-title`} tabIndex={-1}>{title}</h2>
@@ -114,12 +114,9 @@ export function ConfirmAction({ label, confirmLabel, consequence, subject, disab
 }) {
   const [armed, setArmed] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
-  const cancelRef = useRef<HTMLButtonElement>(null)
   const restoreFocus = useRef(false)
-  const consequenceId = useId()
   useEffect(() => {
-    if (armed) cancelRef.current?.focus()
-    else if (restoreFocus.current) {
+    if (!armed && restoreFocus.current) {
       restoreFocus.current = false
       triggerRef.current?.focus()
     }
@@ -129,22 +126,32 @@ export function ConfirmAction({ label, confirmLabel, consequence, subject, disab
     restoreFocus.current = true
     setArmed(false)
   }
+  if (!armed) return <button ref={triggerRef} type="button" className="btn" data-variant="secondary" aria-label={subject ? `${label} ${subject}` : undefined} disabled={disabled} onClick={() => setArmed(true)}>{label}</button>
+  return <InlineConfirm confirmLabel={confirmLabel} consequence={consequence} subject={subject} disabled={disabled} onCancel={cancel} onConfirm={() => { setArmed(false); onConfirm() }} />
+}
+
+export function InlineConfirm({ id, confirmLabel, consequence, subject, disabled, onConfirm, onCancel }: {
+  id?: string; confirmLabel: string; consequence?: ReactNode; subject?: string; disabled: boolean
+  onConfirm: () => void; onCancel: () => void
+}) {
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  const consequenceId = useId()
+  useEffect(() => { cancelRef.current?.focus() }, [])
   function onKeyDown(event: KeyboardEvent<HTMLSpanElement>) {
     if (event.key !== 'Escape') return
     event.stopPropagation()
-    cancel()
+    onCancel()
   }
-  if (!armed) return <button ref={triggerRef} type="button" className="btn" data-variant="secondary" aria-label={subject ? `${label} ${subject}` : undefined} disabled={disabled} onClick={() => setArmed(true)}>{label}</button>
-  return <span className="confirm-action" data-armed="true" role="group" aria-describedby={consequence ? consequenceId : undefined} onKeyDown={onKeyDown}>
+  return <span id={id} className="confirm-action" data-armed="true" role="group" aria-describedby={consequence ? consequenceId : undefined} onKeyDown={onKeyDown}>
     {consequence && <span id={consequenceId} className="account-muted">{consequence}</span>}
     <span className="confirm-action-buttons">
-      <button type="button" className="btn account-destructive" data-variant="secondary" aria-label={subject ? `${confirmLabel} ${subject}` : undefined} disabled={disabled} aria-describedby={consequence ? consequenceId : undefined} onClick={() => { setArmed(false); onConfirm() }}>{confirmLabel}</button>
-      <button ref={cancelRef} type="button" className="btn" data-variant="ghost" onClick={cancel}>Cancel</button>
+      <button type="button" className="btn account-destructive" data-variant="secondary" aria-label={subject ? `${confirmLabel} ${subject}` : undefined} disabled={disabled} aria-describedby={consequence ? consequenceId : undefined} onClick={onConfirm}>{confirmLabel}</button>
+      <button ref={cancelRef} type="button" className="btn" data-variant="ghost" onClick={onCancel}>Cancel</button>
     </span>
   </span>
 }
 
-function CopyButton({ text, label = 'Copy', autoFocus = false }: { text: string; label?: string; autoFocus?: boolean }) {
+export function CopyButton({ id, text, label = 'Copy', idleText = 'Copy', autoFocus = false }: { id?: string; text: string; label?: string; idleText?: string; autoFocus?: boolean }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle')
   async function copy() {
     try {
@@ -155,7 +162,7 @@ function CopyButton({ text, label = 'Copy', autoFocus = false }: { text: string;
     }
   }
   return <>
-    <button type="button" className="btn" data-variant="secondary" aria-label={state === 'idle' ? label : undefined} autoFocus={autoFocus} onClick={() => void copy()}>{state === 'failed' ? 'Copy failed' : state === 'copied' ? 'Copied' : 'Copy'}</button>
+    <button id={id} type="button" className="btn" data-variant="secondary" aria-label={state === 'idle' ? label : undefined} autoFocus={autoFocus} onClick={() => void copy()}>{state === 'failed' ? 'Copy failed' : state === 'copied' ? 'Copied' : idleText}</button>
     <span className="sr-only" role="status">{state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed. Select the text and copy it.' : ''}</span>
   </>
 }

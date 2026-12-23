@@ -23,4 +23,17 @@ export interface ProjectPreview {
   file: 'iso.png' | 'schematic.svg' | null
   state: 'current' | 'outdated' | 'rendering' | 'failed' | 'missing'
 }
-export interface ProjectSummary { name: string; revision: string; role?: 'owner' | 'editor' | 'viewer'; modified_at?: string | null; preview?: ProjectPreview }
+export type GeneralAccess = 'private' | 'viewer' | 'editor'
+export type AccessSource = 'owner' | 'direct' | 'workspace'
+export interface ProjectSummary {
+  name: string
+  revision: string
+  role?: 'owner' | 'editor' | 'viewer'
+  direct_role?: 'editor' | 'viewer' | null
+  access_source?: AccessSource
+  general_access?: GeneralAccess
+  owner_name?: string
+  member_count?: number | null
+  modified_at?: string | null
+  preview?: ProjectPreview
+}

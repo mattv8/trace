@@ -13,13 +13,13 @@ export class RequestError extends Error {
   }
 }
 
-export async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
+export async function request<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
   const mutation = !['GET', 'HEAD'].includes(method.toUpperCase())
   const headers: Record<string, string> = {}
   if (mutation) headers['X-Trace-Request'] = '1'
   if (body !== undefined) headers['Content-Type'] = 'application/json'
   const response = await fetch(path, {
-    method, headers, credentials: 'same-origin',
+    method, headers, credentials: 'same-origin', signal,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   })
   if (!response.ok) {

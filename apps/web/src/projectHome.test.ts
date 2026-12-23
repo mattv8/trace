@@ -1,10 +1,34 @@
 import { describe, expect, it } from 'vitest'
-import { modifiedLabel, sortProjects, statusPills } from './projectHome'
+import { emptyFilterMessage, matchesProjectFilter, modifiedLabel, projectAccessLabel, projectFilterCounts, projectOwnerLabel, sortProjects, statusPills } from './projectHome'
 import type { ProjectSummary } from './types'
 
 const project = (name: string, modified_at?: string): ProjectSummary => ({ name, revision: 'r', modified_at })
 
 describe('project home helpers', () => {
+  it('filters projects and counts overlapping access', () => {
+    const owned: ProjectSummary = { ...project('owned'), role: 'owner', access_source: 'direct', general_access: 'viewer' }
+    const shared: ProjectSummary = { ...project('shared'), role: 'editor', access_source: 'direct', general_access: 'editor' }
+    const workspace: ProjectSummary = { ...project('workspace'), role: 'viewer', access_source: 'workspace', general_access: 'viewer' }
+    expect(projectFilterCounts([owned, shared, workspace, project('local')])).toEqual({ all: 4, mine: 1, shared: 1, workspace: 3 })
+    expect(matchesProjectFilter(owned, 'shared')).toBe(false)
+    expect(matchesProjectFilter(shared, 'shared')).toBe(true)
+    expect(matchesProjectFilter(workspace, 'mine')).toBe(false)
+    expect(matchesProjectFilter(project('local'), 'all')).toBe(true)
+  })
+  it('describes ownership, access, and empty filters', () => {
+    const base = project('board')
+    expect(projectOwnerLabel({ ...base, role: 'owner', owner_name: 'Sam' })).toBe('You')
+    expect(projectOwnerLabel({ ...base, owner_name: 'Sam' })).toBe('Sam')
+    expect(projectOwnerLabel(base)).toBe('')
+    expect(projectAccessLabel({ ...base, general_access: 'editor', member_count: 3 })).toBe('All members can edit')
+    expect(projectAccessLabel({ ...base, general_access: 'viewer' })).toBe('All members can view')
+    expect(projectAccessLabel({ ...base, member_count: 2 })).toBe('Shared with 2')
+    expect(projectAccessLabel({ ...base, member_count: 0 })).toBe('Private')
+    expect(projectAccessLabel(base)).toBe('Private')
+    expect(['all', 'mine', 'shared', 'workspace'].map(filter => emptyFilterMessage(filter as 'all' | 'mine' | 'shared' | 'workspace'))).toEqual([
+      'No projects available.', 'No owned projects yet.', 'No projects are shared with you yet.', 'No projects are open to all Trace members.',
+    ])
+  })
   it('sorts valid dates newest first, then names, without mutation', () => {
     const items = [project('z'), project('b', '2024-01-01'), project('a', '2024-01-01'), project('c', 'invalid')]
     expect(sortProjects(items).map(item => item.name)).toEqual(['a', 'b', 'c', 'z'])

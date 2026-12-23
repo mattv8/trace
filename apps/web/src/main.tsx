@@ -70,13 +70,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const hashLookup = useRef(0)
   const inaccessibleProject = useRef('')
   const shareClosedByPoll = useRef('')
+  const panelOpener = useRef<'menu' | 'share-trigger'>('menu')
   const [checkingProjects, setCheckingProjects] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
+  const [autoWelcome, setAutoWelcome] = useState(false)
   const [onboardingInfo, setOnboardingInfo] = useState<OnboardingInfo | null>(null)
   const [onboardingInfoStatus, setOnboardingInfoStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [onboardingRetry, setOnboardingRetry] = useState(0)
   const [name, setName] = useState(() => projectFromHash(window.location.hash))
   const [homeNotice, setHomeNotice] = useState('')
+  const [homeNoticeTone, setHomeNoticeTone] = useState<'warning' | 'info'>('warning')
   const [focusName, setFocusName] = useState('')
   const [focusHome, setFocusHome] = useState(false)
   const nameRef = useRef(name)
@@ -146,8 +149,11 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     }
     setError(err instanceof Error ? err.message : 'Request failed')
   }, [user])
-  const autoOnboarding = projectsStatus === 'ready' && projects.length === 0
+  const autoOnboarding = projectsStatus === 'ready' && (projects.length === 0 || autoWelcome)
   const showOnboarding = (onboardingOpen || autoOnboarding) && accountPanel !== 'archived'
+  useEffect(() => {
+    if (accountPanel === 'archived') setAutoWelcome(false)
+  }, [accountPanel, autoWelcome])
   const accessibleProjects = (items: ProjectSummary[]) => {
     const inaccessible = inaccessibleProject.current
     if (!inaccessible) return items
@@ -155,6 +161,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     return items.filter(item => item.name !== inaccessible)
   }
   const applyProjectName = useCallback((nextName: string, updateHash = false) => {
+    if (nextName) setAutoWelcome(false)
     if (nextName !== nameRef.current) {
       if (!nextName) { setFocusName(nameRef.current); setFocusHome(true) }
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
@@ -167,6 +174,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const missingProject = useCallback(() => {
     applyProjectName('')
     setOnboardingOpen(false)
+    setHomeNoticeTone('warning')
     setHomeNotice("That project doesn't exist or you no longer have access.")
     history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`)
   }, [applyProjectName])
@@ -185,11 +193,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       const response = await api.projects()
       if (seq !== projectsReqSeq.current) return
       const items = accessibleProjects(response)
-      if (autoOnboarding && items.length) {
-        setFocusName(sortProjects(items)[0].name)
-        setFocusHome(document.activeElement === document.body || !!document.activeElement?.closest('#onboarding-panel'))
-        setOnboardingOpen(false)
+      if (autoOnboarding) {
+        const personal = items.filter(item => item.access_source !== 'workspace')
+        if (personal.length > 0) {
+          setFocusName(sortProjects(personal)[0].name)
+          setFocusHome(document.activeElement === document.body || !!document.activeElement?.closest('#onboarding-panel'))
+          setAutoWelcome(false)
+          setOnboardingOpen(false)
+        }
       }
+      if (items.length === 0) setAutoWelcome(true)
       setUnreachable(false); projectsRef.current = items; setProjects(current => JSON.stringify(current) === JSON.stringify(items) ? current : items)
       if (items.length > 0) {
         const requested = projectFromHash(window.location.hash)
@@ -216,6 +229,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       setUnreachable(false)
       projectsRef.current = items
       setProjects(items)
+      setAutoWelcome(items.length === 0)
       setProjectsStatus('ready')
       const requested = projectFromHash(window.location.hash)
       if (isProjectHomeHash(window.location.hash)) applyProjectName('')
@@ -387,14 +401,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
-  const closeAccountPanel = () => { setAccountPanel(null); document.getElementById('menu-trigger')?.focus() }
+  const closeAccountPanel = () => { setAccountPanel(null); (panelOpener.current === 'share-trigger' ? document.getElementById('share-trigger') ?? document.getElementById('menu-trigger') : document.getElementById('menu-trigger'))?.focus() }
   const goHome = () => {
-    setOnboardingOpen(false); setAccountPanel(null); setMenuOpen(false); setHomeNotice('')
+    setOnboardingOpen(false); setAccountPanel(null); setMenuOpen(false); setHomeNotice(''); setHomeNoticeTone('warning')
+    if (projects.length > 0) setAutoWelcome(false)
     if (!name && (accountPanel || showOnboarding)) {
       requestAnimationFrame(() => document.querySelector<HTMLElement>(projects.length ? '#project-home .page-title' : '#onboarding-title')?.focus())
     }
   }
-  const openAccountPanel = (panel: 'account' | 'admin' | 'share') => {
+  const openAccountPanel = (panel: 'account' | 'admin' | 'share', opener: 'menu' | 'share-trigger' = 'menu') => {
+    panelOpener.current = opener
     shareClosedByPoll.current = ''
     setAccountPanel(panel); setMenuOpen(false)
     requestAnimationFrame(() => document.querySelector<HTMLElement>(`#${panel}-panel .page-title`)?.focus())
@@ -492,6 +508,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const renderEnabled = canWrite && !!project && !busy && !unreachable && !!currentRevision && !historicalRevision
   const renderInactive = !renderEnabled || state === 'queued' || state === 'running'
   const refreshData = () => setRefresh((value) => value + 1)
+  const leftProject = (projectName: string, remainingRole: 'viewer' | 'editor' | null) => {
+    if (remainingRole === null && (nameRef.current === projectName || shareClosedByPoll.current === projectName)) {
+      shareClosedByPoll.current = ''
+      projectsRef.current = projectsRef.current.filter(item => item.name !== projectName)
+      setProjects(projectsRef.current)
+      if (nameRef.current === projectName) { applyProjectName(''); history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`) }
+      setAccountPanel(null); setHomeNoticeTone('info'); setHomeNotice(`You left ${projectName}.`)
+    }
+    refreshData()
+  }
   const projectRestored = (projectName: string) => {
     if (inaccessibleProject.current === projectName) inaccessibleProject.current = ''
     refreshData()
@@ -542,6 +568,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   function chooseProject(value: string) {
     setOnboardingOpen(false)
     setHomeNotice('')
+    setHomeNoticeTone('warning')
     setAccountPanel(null)
     shareClosedByPoll.current = ''
     if (value === name) return
@@ -553,7 +580,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const removed = compareParts.filter((item) => !components.some((other) => other.ref === item.ref))
   const changed = components.filter((item) => { const other = compareParts.find((p) => p.ref === item.ref); return other && JSON.stringify(item) !== JSON.stringify(other) })
   const ownedProjects = projects.filter(item => item.role === 'owner')
-  const sharedProjects = projects.filter(item => item.role !== 'owner')
+  const sharedProjects = projects.filter(item => item.role !== 'owner' && item.access_source !== 'workspace')
+  const workspaceProjects = projects.filter(item => item.role !== 'owner' && item.access_source === 'workspace')
+  const currentProjectSummary = projects.find(item => item.name === name)
   const renderTitle = !canWrite ? 'Viewers cannot update renders' : historicalRevision ? 'Return to the latest revision to update renders' : undefined
 
   return <div id="trace-app">
@@ -580,7 +609,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             <div className="menu-separator" />
             <div className="menu-label">Account</div>
             <button className="menu-item" onClick={() => openAccountPanel('account')}>Account…</button>
-            {role === 'owner' && <button className="menu-item" onClick={() => openAccountPanel('share')}>Share project…</button>}
+            {name && <button className="menu-item" onClick={() => openAccountPanel('share', 'menu')}>Share project…</button>}
             {user.site_role === 'admin' && <button className="menu-item" onClick={() => openAccountPanel('admin')}>Administration…</button>}
             <button className="menu-item" onClick={() => { setMenuOpen(false); logout() }}>Sign out</button>
           </>}
@@ -594,13 +623,13 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </div>}
       </div>
       <a id="brand-home" className="brand" href="#/projects" aria-label="Trace, all projects" aria-current={!name ? 'page' : undefined} onClick={goHome}><LogoMark size={18} /><strong>Trace</strong></a>{name && <><span className="sr-only">{name} {tabLabel(tab)}</span><span className="separator" />
-      <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{user ? <>{ownedProjects.length > 0 && <optgroup label="My projects">{ownedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{sharedProjects.length > 0 && <optgroup label="Shared with me">{sharedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}</> : projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
+      <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{user ? <>{ownedProjects.length > 0 && <optgroup label="My projects">{ownedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{sharedProjects.length > 0 && <optgroup label="Shared with me">{sharedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{workspaceProjects.length > 0 && <optgroup label="Open to all members">{workspaceProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}</> : projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
       {user && (role === 'viewer' || role === 'editor') && <span className="badge" data-status="neutral">{role === 'viewer' ? 'Viewer' : 'Editor'}</span>}
       {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}</>}
       <div className="top-actions" data-home={!name}><span id="render-status" role="status">{(name || unreachable) && <RenderNotice {...noticeProps} />}</span>{name && <UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={renderTitle} onRun={() => void startJob('preview')} />}</div>
     </header>
     {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length}
-      addOpen={addOpen} inspectorOpen={inspectorOpen} onActivate={activateTab}
+      addOpen={addOpen} inspectorOpen={inspectorOpen} shareOpen={accountPanel === 'share'} generalAccess={currentProjectSummary?.general_access} onShare={user ? () => { if (accountPanel === 'share') closeAccountPanel(); else openAccountPanel('share', 'share-trigger') } : undefined} onActivate={activateTab}
       onClose={item => { setAccountPanel(null); setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
       onInspector={() => setInspectorOpen(!inspectorOpen)} />}
@@ -609,10 +638,10 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace">
       <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? accountPanelLabels[accountPanel] : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
-        {!name && projects.length > 0 && <ProjectHome projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} />}
+        {!name && projects.length > 0 && <ProjectHome accountMode={!!user} noticeTone={homeNoticeTone} projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} />}
         {accountPanel === 'account' && user && <AccountPanel email={user.email} onClose={closeAccountPanel} onProjectRestored={projectRestored} />}
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
-        {accountPanel === 'share' && name && <SharePanel name={name} onClose={closeAccountPanel} onChanged={refreshData} onArchived={archiveProject} />}
+        {accountPanel === 'share' && name && user && <SharePanel name={name} currentUserId={user.id} listRole={role} listDirectRole={currentProjectSummary?.direct_role} listAccessSource={currentProjectSummary?.access_source} listGeneralAccess={currentProjectSummary?.general_access} onClose={closeAccountPanel} onChanged={refreshData} onArchived={archiveProject} onLeft={leftProject} />}
         {accountPanel === 'archived' && <ArchivedPanel name={archivedProject} onClose={closeAccountPanel} onRestored={restoreArchivedProject} />}
         {!accountPanel && <>
         {canvasActive && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
@@ -622,7 +651,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {canvasActive && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
           onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
-        {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone="warning" role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} signInAvailable={!!user} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
+        {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone={homeNoticeTone} role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} signInAvailable={!!user} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={onboardingOpen && !autoOnboarding && projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}

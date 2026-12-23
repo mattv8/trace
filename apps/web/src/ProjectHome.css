@@ -8,6 +8,7 @@
 }
 #project-home[hidden] { display: none; }
 #project-home .page-title:focus { outline: none; }
+.project-filter { max-width: 100%; overflow-x: auto; }
 .project-card {
   position: relative;
   min-width: 0;
@@ -30,7 +31,12 @@
 .project-card-text a { color: var(--color-text-strong); text-decoration: none; outline: none; }
 .project-card-text a::after { content: ''; position: absolute; inset: 0; }
 .project-card-text time { color: var(--color-text-secondary); font-size: var(--text-sm); }
+.project-card-meta { margin-top: var(--space-1); color: var(--color-text-secondary); font-size: var(--text-xs); }
+.project-card-meta ~ time { display: block; margin-top: var(--space-1); }
 @media (max-width: 719px) {
+  .project-filter { display: flex; width: 100%; overflow: visible; }
+  .project-filter-btn { flex: 1 1 auto; justify-content: center; }
+  .project-filter-count { display: none; }
   #project-list { grid-template-columns: minmax(0, 1fr); }
   .project-card { display: grid; grid-template-columns: 124px minmax(0, 1fr); align-items: center; }
   .project-card-pills { position: static; grid-column: 1 / -1; grid-row: 1; justify-self: end; margin: var(--space-2) var(--space-2) 0; }
