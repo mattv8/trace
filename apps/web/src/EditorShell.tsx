@@ -75,7 +75,7 @@ export function ViewTabs(props: ViewTabsProps) {
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
   useLayoutEffect(() => {
     document.getElementById(`tab-${props.tab}`)?.closest('.tab-item')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [props.tab, props.openTabs])
+  }, [props.tab, props.openTabs, props.noteCount])
   useLayoutEffect(() => {
     if (!props.addOpen) return
     function positionMenu() {
