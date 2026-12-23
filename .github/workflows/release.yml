@@ -71,13 +71,9 @@ jobs:
       - name: Build the full release image
         if: env.IMAGE_DIGEST == ''
         run: |
-          mkdir -p "$DOCKER_CONFIG"
-          docker build --platform linux/amd64 -f docker/Dockerfile \
-            --build-arg TRACE_RELEASE="$SHA" \
-            --label "org.opencontainers.image.source=https://github.com/mattv8/trace" \
-            --label "org.opencontainers.image.revision=$SHA" \
-            --label "org.opencontainers.image.version=$TAG" \
-            -t "$IMAGE:$TAG" .
+          set -euo pipefail
+          digest="$(bash .github/scripts/build-image.sh --load)"
+          echo "BUILT_DIGEST=$digest" >> "$GITHUB_ENV"
       - name: Smoke test image
         shell: bash
         run: |
@@ -101,12 +97,13 @@ jobs:
           curl -fsS -H 'Host: localhost' http://127.0.0.1:18301/ > /dev/null
       - name: Publish image
         if: env.IMAGE_DIGEST == ''
-        shell: bash
         run: |
           set -euo pipefail
-          docker push "$IMAGE:$TAG" | tee "$RUNNER_TEMP/push.log"
-          digest="$(sed -nE 's/.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/push.log" | tail -1)"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          digest="$(bash .github/scripts/build-image.sh --push)"
+          if [ "$digest" != "$BUILT_DIGEST" ]; then
+            echo "::error::Published $digest, but tested $BUILT_DIGEST."
+            exit 1
+          fi
           echo "IMAGE_DIGEST=$IMAGE@$digest" >> "$GITHUB_ENV"
       - name: Sign image and manifest
         shell: bash
@@ -135,5 +132,6 @@ jobs:
           if [ -f "$RUNNER_TEMP/trace-smoke/docker-compose.yml" ]; then
             docker compose --project-directory "$RUNNER_TEMP/trace-smoke" down -v || true
           fi
+          docker buildx rm release || true
           rm -rf "$RUNNER_TEMP/trace-smoke"
           rm -rf "$DOCKER_CONFIG"
