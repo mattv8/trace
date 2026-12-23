@@ -76,7 +76,8 @@ def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> di
     prior = _read_json(previous / "design.json")
     if not isinstance(prior, dict):
         prior = {}
-    if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys() if key != "evidence"):
+    if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys()
+                             if key not in {"evidence", "notes"}):
         reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
             if (
