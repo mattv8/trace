@@ -93,7 +93,10 @@ def _design_value(value, kind):
 def _builtin(name):
     if name in DEVICES:
         data = describe(name)
-        return {**data, "digest": _digest(data)}
+        digest = _digest(data)
+        if versions(name)[data["version"]].get("digest", digest) != digest:
+            raise ValueError("released model manifest changed without a new version")
+        return {**data, "digest": digest}
     terminals, parameters = _BUILTINS[name]
     effects = ["digital"] if name == "digital" else ["op", "dc", "tran"]
     if name not in {"digital", "regulator", "comparator", "switch"}:

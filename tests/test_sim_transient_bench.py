@@ -7,7 +7,8 @@ import pytest
 from pydantic import ValidationError
 
 from tracecad.sim.contracts import Bench, SimulationSpec
-from tracecad.sim.service import run
+from tracecad.sim.qualification import _exploratory_reasons
+from tracecad.sim.service import DISPLAY_POINTS, run, solve
 
 
 def _design(components: dict, bench: dict) -> dict:
@@ -95,6 +96,72 @@ def test_recording_window_keeps_full_resolution_without_the_earlier_samples():
     assert max(traces["out"]) == pytest.approx(1.0, rel=1e-3)
 
 
+def test_solve_returns_every_sample_where_the_report_is_reduced():
+    bench = {"duration_s": 1e-2, "step_s": 1e-6, "probes": [VOLTAGE],
+             "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}]}
+    design = _design({"R1": ("resistor", "1k", "OUT", "GND")}, bench)
+    solution = solve(design, {})
+    assert len(solution.wave["x"]) >= 10_000
+    report = run(design, {})
+    assert len(report["x"]) == DISPLAY_POINTS
+    assert report["waveform_sha256"] == solution.waveform_sha256
+    assert report["compiled_sha256"] == solution.compiled_sha256
+
+
+def test_check_without_a_start_is_unknown_when_the_beginning_was_not_recorded():
+    bench = {"duration_s": 1e-2, "step_s": 1e-5, "probes": [VOLTAGE], "solver": {"record_from_s": 5e-3},
+             "sources": [{"id": "s", "net": "OUT", "kind": "pwl", "value": 0.0,
+                          "points": [[0.0, 0.0], [1e-3, 5.0], [1e-2, 5.0]]}],
+             "assertions": [{"id": "whole", "requirement": "r", "probe": "out", "metric": "min", "minimum": 4.0},
+                            {"id": "before", "requirement": "r", "probe": "out", "metric": "min", "minimum": 4.0,
+                             "start": 1e-3},
+                            {"id": "recorded", "requirement": "r", "probe": "out", "metric": "min", "minimum": 4.0,
+                             "start": 6e-3}]}
+    design = _design({"R1": ("resistor", "1k", "OUT", "GND")}, {"assertions": []} | bench | {"assertions": []})
+    design["simulation_spec"]["requirements"] = {"r": "test"}
+    design["simulation_spec"]["testbenches"][0]["assertions"] = bench["assertions"]
+    assert [check["status"] for check in run(design, {})["checks"]] == ["unknown", "unknown", "pass"]
+
+
+def test_a_single_recorded_sample_is_not_a_transient():
+    bench = {"duration_s": 1e-3, "step_s": 1e-4, "probes": [VOLTAGE], "solver": {"record_from_s": 9.999999e-4},
+             "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}]}
+    assert run(_design({"R1": ("resistor", "1k", "OUT", "GND")}, bench), {})["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("variation", [
+    {"bias": [[0.0, 1.0], [5.0, 0.01]]}, {"temperature": [[-40.0, 0.9], [85.0, 0.8]]}, {"esl_h": 1e-9}])
+@pytest.mark.parametrize("fault", [None, "open"])
+def test_a_variation_without_a_lowering_never_runs_as_nominal(variation, fault):
+    corner = {"id": "c", "temperature_c": 60.0, "variations": {"C1": variation}, "faults": {"C1": fault} if fault else {}}
+    bench = {"duration_s": 1e-3, "step_s": 1e-5, "probes": [VOLTAGE], "corners": [corner],
+             "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0, "resistance_ohm": 10.0}]}
+    circuit = {"C1": ("capacitor", "1uF", "OUT", "GND"), "R1": ("resistor", "1k", "OUT", "GND")}
+    assert run(_design(circuit, bench), {})["status"] == "unavailable"
+
+
+def test_a_pad_alone_connects_its_net():
+    pad = {"id": "gpio", "net": "OUT", "supply_net": "RAIL", "high_ohm": 100.0, "low_ohm": 100.0, "edge_s": 1e-9,
+           "states": [{"time_s": 0.0, "level": "1"}]}
+    design = _design({"R1": ("resistor", "10k", "RAIL", "GND")},
+                     {"duration_s": 1e-3, "step_s": 1e-5, "pads": [pad], "probes": [VOLTAGE],
+                      "sources": [{"id": "rail", "net": "RAIL", "kind": "dc", "value": 2.5}]})
+    design["components"].append({"ref": "J1", "value": "port", "pins": {"1": "OUT"}})
+    design["simulation_spec"]["bindings"]["J1"] = {"model": "port", "pin_map": {"p": "1"}}
+    assert solve(design, {}).wave["traces"][0]["values"][-1] == pytest.approx(2.5, rel=1e-6)
+
+
+def test_a_load_scaled_to_zero_does_not_hide_a_floating_net():
+    bench = {"duration_s": 1e-3, "step_s": 1e-5, "probes": [VOLTAGE],
+             "loads": [{"id": "only", "net": "OUT", "resistance_ohm": 100.0}],
+             "corners": [{"id": "off", "load_scale": {"only": 0.0}}],
+             "sources": [{"id": "rail", "net": "RAIL", "kind": "dc", "value": 2.5}]}
+    design = _design({"R1": ("resistor", "10k", "RAIL", "GND")}, bench)
+    design["components"].append({"ref": "J1", "value": "port", "pins": {"1": "OUT"}})
+    design["simulation_spec"]["bindings"]["J1"] = {"model": "port", "pin_map": {"p": "1"}}
+    assert run(design, {})["diagnostics"][-1]["code"] == "FLOATING"
+
+
 @pytest.mark.parametrize("at, code", [({"ref": "R1", "pad": "2"}, "UNKNOWN_PAD"), ({"ref": "R9", "pad": "1"}, "UNKNOWN_PAD")])
 def test_probe_at_a_pad_must_name_that_net(at, code):
     bench = {"duration_s": 1e-3, "step_s": 1e-5, "probes": [{**VOLTAGE, "at": at}],
@@ -124,10 +191,36 @@ def test_unset_options_leave_saved_benches_unchanged():
     ({"solver": {"max_step_s": 0.2}}, "largest solver step"),
     ({"solver": {"record_from_s": 1.0}}, "before the end"),
     ({"solver": {"max_step_s": 1e-6}}, "sample budget"),
+    ({"solver": {"max_step_s": 1e-12, "record_from_s": 0.99999999}}, "solver step budget"),
     ({"corners": [{"id": "c", "load_scale": {"missing": 2.0}}]}, "unknown corner load"),
+    ({"loads": [{"id": "c1", "net": "A", "capacitance_f": 1e-6}],
+      "corners": [{"id": "c", "load_scale": {"c1": 2.0}}]}, "nothing to scale"),
+    ({"analysis": "op", "loads": [{"net": "A", "current": {
+        "kind": "pwl", "value": 0.0, "knee_v": 1.0, "points": [[0.0, 0.0], [1.0, 1.0]]}}]}, "require a transient"),
+    ({"initial_v": {"A": 3.0}, "sources": [{"id": "s", "net": "A", "kind": "dc", "value": 5.0}]}, "ideal source"),
+    ({"pads": [{"id": "p", "net": "A", "supply_net": "B", "high_ohm": 1.0, "low_ohm": 1.0, "edge_s": 1e-30,
+                "states": [{"time_s": 0.0, "level": "1"}]}]}, "edge_s"),
     ({"pads": [{"id": "p", "net": "A", "supply_net": "B", "high_ohm": 1.0, "low_ohm": 1.0, "edge_s": 1e-9,
                 "states": [{"time_s": 0.1, "level": "1"}]}]}, "state at time zero"),
 ])
 def test_invalid_transient_settings_are_refused(change, message):
     with pytest.raises(ValidationError, match=message):
         Bench.model_validate({"id": "b", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1, **change})
+
+
+def test_ground_cannot_store_charge():
+    spec = {"version": 1, "ground": "GND", "testbenches": [
+        {"id": "b", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1, "initial_v": {"GND": 3.0}}]}
+    with pytest.raises(ValidationError, match="ground"):
+        SimulationSpec.model_validate(spec)
+
+
+def test_exploratory_bench_inputs_cannot_qualify_a_board():
+    pad = {"id": "p", "net": "A", "supply_net": "B", "high_ohm": 1.0, "low_ohm": 1.0, "edge_s": 1e-9,
+           "states": [{"time_s": 0.0, "level": "1"}]}
+    spec = SimulationSpec.model_validate({"version": 1, "ground": "GND", "testbenches": [
+        {"id": "cropped", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1, "solver": {"record_from_s": 0.5}},
+        {"id": "driven", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1, "pads": [pad]},
+        {"id": "plain", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1}]})
+    assert _exploratory_reasons(spec) == ["bench cropped does not record its whole transient",
+                                          "bench driven drives pins with an exploratory pad model"]

@@ -199,6 +199,7 @@ def _measure(assertion, x, y, reference, axis):
 def evaluate(bench: dict, wave: dict, effects: list[str]) -> list[dict]:
     """Evaluate all assertions, marking unavailable measurements unknown."""
     results = []
+    recorded_from = (bench.get("solver") or {}).get("record_from_s", 0)
     for assertion in bench.get("assertions", []):
         metric = assertion["metric"]
         result = {"name": assertion["id"], "requirement": assertion.get("requirement"),
@@ -240,6 +241,9 @@ def evaluate(bench: dict, wave: dict, effects: list[str]) -> list[dict]:
                 raise ValueError("invalid waveform")
             if any(a >= b for a, b in pairwise(x)):
                 raise ValueError("waveform axis not increasing")
+            first_needed = assertion.get("at") if metric == "at" else assertion.get("start")
+            if recorded_from and (first_needed is None or first_needed < recorded_from):
+                raise ValueError("the beginning of the checked window was not recorded")
             reference_trace = traces.get(assertion.get("reference"))
             reference = reference_trace["values"] if reference_trace is not None else None
             if assertion.get("reference"):

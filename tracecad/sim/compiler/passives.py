@@ -6,12 +6,9 @@ from ..connectivity import Element
 
 PASSIVES = ("resistor", "capacitor", "inductor")
 _PREFIX = {"resistor": "r", "capacitor": "c", "inductor": "l"}
-_UNSUPPORTED = ("esl_h", "bias_curve", "temperature_curve")
 
 
 def emit_passive(part: Element, index: int) -> list[str]:
-    if any(key in part.manifest for key in _UNSUPPORTED):
-        raise ValueError(f"UNSUPPORTED: {part.ref}: no lowering for this variation")
     nodes = " ".join(part.nodes)
     value = f"{part.parameters['value']:.17g}"
     esr = part.manifest.get("esr_ohm")

@@ -287,7 +287,7 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
             late = x[0] - start
             if late < -max(1e-15, stop * 1e-6) or late > max(1e-15, stop * 1e-6) + (step if start else 0):
                 raise ValueError("Incomplete transient")
-            if x[-1] < stop * (1 - 1e-6):
+            if len(x) < 2 or x[-1] < stop * (1 - 1e-6):
                 raise ValueError("Incomplete transient")
             if any(b - a > step * (1 + 1e-5) for a, b in pairwise(x)):
                 raise ValueError("Incomplete transient")

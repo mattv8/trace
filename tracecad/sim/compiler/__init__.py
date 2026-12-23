@@ -129,8 +129,8 @@ def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, d
 
 
 def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
-                   links: list[tuple[str, str]] = ()) -> None:
-    adjacent = {node: set() for node in (*nodes.values(), *sum(links, ()))}
+                   links: list[tuple[str, str]] = (), scales: dict | None = None) -> None:
+    adjacent = {node: set() for node in (*nodes.values(), *(node for link in links for node in link))}
     for a, b in links:
         adjacent[a].add(b)
         adjacent[b].add(a)
@@ -146,7 +146,10 @@ def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
             for a, b in combinations(group, 2):
                 adjacent[a].add(b)
                 adjacent[b].add(a)
-    for port in bench["sources"] + bench["loads"]:
+    # A resistive load scaled to zero is not emitted, so it connects nothing.
+    present = [load for load in bench["loads"] if load.get("capacitance_f") or load.get("current")
+               or (scales or {}).get(load.get("id"), 1)]
+    for port in bench["sources"] + present + bench.get("pads", []):
         a = nodes[port["net"]]
         b = nodes[port["return_net"]] if "return_net" in port else "0"
         adjacent[a].add(b)
@@ -179,7 +182,7 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
         bench, located = _attach(design, bench, nodes, wiring.pins)
         stimuli, names, directive = emit(bench, corner, located)
         if not bench.get("digital"):
-            _check_islands(parts, bench, located, faults, wiring.links)
+            _check_islands(parts, bench, located, faults, wiring.links, corner.get("load_scale"))
         probes, vectors = _probes(bench, located, names, parts, corner)
         pads = emit_pads(bench.get("pads", []), located)
     except KeyError as error:

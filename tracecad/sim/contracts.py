@@ -19,6 +19,7 @@ from .contract_base import (
 from .digital_contracts import DigitalSpec, FirmwareSpec
 
 MAX_SAMPLES = 100_000
+MAX_SOLVER_STEPS = 5_000_000
 
 
 class Binding(Contract):
@@ -152,7 +153,7 @@ class Pad(Contract):
     return_net: Name | None = None
     high_ohm: Positive
     low_ohm: Positive
-    edge_s: Positive
+    edge_s: Annotated[FiniteFloat, Field(ge=1e-12, le=1e-3)]
     at: PinRef | None = None
     states: list[PadState] = Field(min_length=1, max_length=4096)
 
@@ -307,11 +308,14 @@ class Bench(Contract):
             ids = [item.id for item in items]
             if len(ids) != len(set(ids)):
                 raise ValueError("duplicate identifier")
-        loads = {load.id for load in named_loads}
-        if any(not set(corner.load_scale or {}) <= loads for corner in self.corners):
-            raise ValueError("unknown corner load")
-        if self.analysis != "tran" and any((self.solver, self.initial_v, self.pads)):
-            raise ValueError("solver settings, stored charge and pads require a transient")
+        self._check_load_scales({load.id: load for load in named_loads})
+        timed_load = any(load.current and load.current.kind != "dc" for load in self.loads)
+        if self.analysis != "tran" and (timed_load or any((self.solver, self.initial_v, self.pads))):
+            raise ValueError("solver settings, stored charge, pads and timed loads require a transient")
+        held = {net for source in self.sources if source.kind != "current" and source.resistance_ohm is None
+                for net in (source.net, source.return_net)}
+        if held & set(self.initial_v or {}):
+            raise ValueError("a net held by an ideal source cannot store a different voltage")
         sources = {source.id for source in self.sources}
         probes = {probe.id for probe in self.probes}
         if any(probe.source and probe.source not in sources for probe in self.probes):
@@ -329,7 +333,10 @@ class Bench(Contract):
                 raise ValueError("the largest solver step cannot exceed the bench step")
             if solver.record_from_s is not None and solver.record_from_s >= self.duration_s:
                 raise ValueError("recording must start before the end of the transient")
-            if (self.duration_s - (solver.record_from_s or 0)) / (solver.max_step_s or self.step_s) > MAX_SAMPLES:
+            largest_step = solver.max_step_s or self.step_s
+            if self.duration_s / largest_step > MAX_SOLVER_STEPS:
+                raise ValueError("solver step budget exceeded")
+            if (self.duration_s - (solver.record_from_s or 0)) / largest_step > MAX_SAMPLES:
                 raise ValueError("transient sample budget exceeded")
         if self.analysis == "digital" and self.duration_s is None:
             raise ValueError("digital analysis requires duration")
@@ -343,6 +350,14 @@ class Bench(Contract):
             if self.analysis == "ac" and self.sweep.points < 3:
                 raise ValueError("ac sweep requires at least three points")
         return self
+
+
+    def _check_load_scales(self, loads: dict[str, Load]) -> None:
+        scaled = {name for corner in self.corners for name in corner.load_scale or {}}
+        if not scaled <= set(loads):
+            raise ValueError("unknown corner load")
+        if any(loads[name].resistance_ohm is None and loads[name].current is None for name in scaled):
+            raise ValueError("a purely capacitive load has nothing to scale")
 
 
 class SimulationSpec(Contract):
@@ -368,6 +383,8 @@ class SimulationSpec(Contract):
         if sum(max(1, len(bench.corners)) for bench in self.testbenches) > 32:
             raise ValueError("run budget exceeded")
         for bench in self.testbenches:
+            if self.ground in (bench.initial_v or {}):
+                raise ValueError("the ground net is the reference and stores no voltage")
             if any(a.requirement not in self.requirements for a in bench.assertions):
                 raise ValueError("unknown requirement")
             for corner in bench.corners:
