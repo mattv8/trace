@@ -32,6 +32,7 @@ function readTheme(container: HTMLElement) {
 export function LabSerial({ text, pieces, live, caption, note, allowed, resolvedTheme }: SerialProps) {
   const container = useRef<HTMLDivElement>(null)
   const layer = useRef<HTMLDivElement>(null)
+  const plain = useRef<HTMLPreElement>(null)
   const terminal = useRef<Terminal | null>(null)
   const current = useRef({ text, pieces, live })
   current.current = { text, pieces, live }
@@ -128,11 +129,11 @@ export function LabSerial({ text, pieces, live, caption, note, allowed, resolved
     <div className="lab-serial-head" data-serial-head>
       <h3 id="firmware-serial-title" className="section-title">Serial output</h3>
       <span className="muted">{caption}</span>
-      {allowed && <CopyButton target="serial" name="serial output" text={shown} source={container} idleLabel="Copy" />}
+      {allowed && <CopyButton target="serial" name="serial output" text={shown} source={plain} idleLabel="Copy" />}
     </div>
     {!allowed ? <p className="muted">Only owners and editors can read serial output, because firmware can print passwords.</p> : <>
       <div ref={container} className="lab-serial-terminal" role="log" aria-label="Serial output" aria-live="off" tabIndex={0} onKeyDown={scrollTerminal}>
-        <pre className="sr-only">{shown}</pre>
+        <pre ref={plain} className="sr-only">{shown}</pre>
         <div ref={layer} className="lab-serial-layer" data-serial-layer aria-hidden="true">
           {!loaded && <pre className="lab-serial-fallback mono">{shown}</pre>}
         </div>

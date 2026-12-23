@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
 import { relativeTime, runBadge, runTitle } from './labRuns'
 import { MetaRow } from './MetaRow'
@@ -8,7 +8,14 @@ type Props = { runs: FirmwareRun[]; older: FirmwareRun[]; times: Record<string, 
 
 export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: Props) {
   const [expanded, setExpanded] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
   const selectedRun = [...runs, ...older].find(run => run.id === selected)
+  // Closing the folded list hides the row that has the focus; `offsetParent` is null while the button itself is hidden.
+  function choose(id: string) {
+    setExpanded(false)
+    if (toggle.current?.offsetParent) toggle.current.focus()
+    onSelect(id)
+  }
   function heading(run: FirmwareRun) {
     const badge = runBadge(run)
     return <span className="lab-run-row-heading">
@@ -20,7 +27,7 @@ export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: 
   function row(run: FirmwareRun, isOlder: boolean) {
     const time = times[run.id]
     const age = relativeTime(time?.finished ?? time?.started ?? time?.submitted, now)
-    return <button key={run.id} type="button" className="list-row lab-run-row" data-firmware-run={run.id} aria-current={selected === run.id ? 'true' : undefined} onClick={() => { setExpanded(false); onSelect(run.id) }}>
+    return <button key={run.id} type="button" className="list-row lab-run-row" data-firmware-run={run.id} aria-current={selected === run.id ? 'true' : undefined} onClick={() => choose(run.id)}>
       {heading(run)}
       <MetaRow items={[<span className="mono">{run.ref}</span>, ...(isOlder ? [<span className="mono">{run.revision.slice(0, 12)}</span>] : []), ...(age ? [age] : [])]} />
     </button>
@@ -28,7 +35,7 @@ export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: 
   return <nav id="firmware-run-list" aria-label="Firmware runs">
     <div className="lab-run-list-toggle" data-run-list-toggle>
       {selectedRun ? heading(selectedRun) : !runs.length && !older.length ? <span>No runs yet.</span> : null}
-      <button type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({runs.length + older.length})</button>
+      <button ref={toggle} type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({runs.length + older.length})</button>
     </div>
     <div id="firmware-run-list-items" className="lab-run-list-items" data-expanded={expanded}>
     <h3 className="section-title">This revision</h3>

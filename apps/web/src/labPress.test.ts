@@ -33,8 +33,11 @@ describe('createPresser', () => {
     expect(send).toHaveBeenCalledTimes(1)
     expect(onError).toHaveBeenCalledTimes(1)
   })
-  it('releases an uncertain network press after the minimum hold', async () => {
-    const send = vi.fn().mockRejectedValueOnce(new Error('network')).mockResolvedValue(undefined)
+  it.each([
+    ['network failure', new Error('network')],
+    ['gateway error', new ApiError(502, 'Bad gateway')],
+  ])('releases a press after a %s, because the device may have got it', async (_name, failure) => {
+    const send = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(undefined)
     const wait = vi.fn(async () => {})
     const onError = vi.fn()
     const p = createPresser({ send, onChange: vi.fn(), onError, wait, now: () => 0 })

@@ -1,5 +1,5 @@
 import type { HumanIoPart } from './firmwareLive'
-import { ApiError } from './api'
+import { ApiError, isUnreachable } from './api'
 
 export const MIN_HOLD_MS = 250
 export type Presser = { press(part: HumanIoPart): void; release(ref: string): void; releaseAll(): void; dispose(): void }
@@ -48,7 +48,7 @@ export function createPresser(options: {
           await options.send(entry.gpio, entry.active)
           entry.answered = now()
         } catch (error) {
-          entry.failed = error instanceof ApiError
+          entry.failed = error instanceof ApiError && !isUnreachable(error)
           entry.answered = now()
           if (!entry.failed && held.get(part.ref) === entry) releaseHeld(part.ref)
           if (!disposed) {
