@@ -1383,5 +1383,66 @@
         "text": "A run is complete when every run ended and its tap was read in full (_complete_check). An observed unmodelled write fails the run's modelled check in any case (_modelled_check). A completed run is an observation of the model and the fixture; it is not a safety result. If this assumption is wrong, a run is read as a safety result, or as passing while its tap holds an unmodelled write, silently."
       }
     ]
+  },
+  {
+    "name": "trace-adc1",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "registers-held",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, components/soc/esp32/include/soc/sens_reg.h (offsets, fields and reset values); project assumption (sens_register in hw/misc/esp32_sens.c)",
+        "text": "The model holds SAR_READ_CTRL, SAR_MEAS_WAIT2, SAR_START_FORCE, SAR_ATTEN1 and SAR_MEAS_START1. Every other register of the SENS block reads zero and ignores writes, without a record: ADC2, touch, ULP, hall and temperature sensor. If this assumption is wrong, a firmware that uses one of those functions reads zeros or waits for ever, without a record."
+      },
+      {
+        "id": "software-start",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7, components/hal/esp32/include/hal/adc_ll.h (adc_ll_set_controller, adc_ll_rtc_start_convert, adc_ll_rtc_convert_is_done)",
+        "text": "A conversion starts when MEAS1_START_SAR goes from 0 to 1 while software controls the start and the channel selection and the digital controller does not hold ADC1. MEAS1_DONE_SAR then reads 1. A start by the ULP or the digital controller is not modelled: the done bit stays 0."
+      },
+      {
+        "id": "channel-pins",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7, components/soc/esp32/include/soc/adc_channel.h",
+        "text": "Channels 0 to 7 of ADC1 are GPIO 36, 37, 38, 39, 32, 33, 34 and 35."
+      },
+      {
+        "id": "instantaneous-conversion",
+        "basis": "assumed",
+        "reference": "none: project assumption (sens_convert in hw/misc/esp32_sens.c)",
+        "text": "A conversion takes no time and samples the voltage of that moment, without noise. SAR_CLK_DIV, the sample cycles and the power-up waits are stored and have no effect. If this assumption is wrong, a run hides a timing or noise problem of the real converter, silently."
+      },
+      {
+        "id": "voltage-to-code",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, components/esp_adc_cal/esp32/esp_adc_cal.c (adc1_vref_atten_scale, adc1_vref_atten_offset, lut_adc1_low, lut_adc1_high, esp_adc_cal_raw_to_voltage)",
+        "text": "The code is the highest one whose voltage, by Espressif's characterisation of ADC1 with a reference of 1100 mV, does not exceed the declared voltage. The emulated eFuse holds no calibration values, so a calibrated 12-bit reading of ESP-IDF with its look-up table (the default) returns the declared voltage inside the range of the attenuation. A real chip differs from the characterisation by its reference (1000 to 1200 mV) and its linearity. If this assumption is wrong, a threshold that passes here can fail on a board, silently."
+      },
+      {
+        "id": "inverted-data",
+        "basis": "documented",
+        "reference": "ESP-IDF v4.4.7, components/soc/esp32/include/soc/sens_reg.h (SENS_SAR1_DATA_INV); hal/esp32/include/hal/adc_ll.h (adc_ll_rtc_output_invert)",
+        "text": "The converter delivers the inverted code; SAR1_DATA_INV turns it upright. A width below 12 bits keeps the upper bits of the code."
+      },
+      {
+        "id": "unanswerable-conversion",
+        "basis": "assumed",
+        "reference": "none: project assumption (sens_sample in hw/misc/esp32_sens.c)",
+        "text": "A conversion gives code zero and a U record of block sens when the voltage of the pin is not known (none declared, or the Hall sensor powered for GPIO36 and GPIO39), when no channel or several are selected, when the sample width differs from the output width, or when the converter is stopped or forced off: once for each pin, and once for each other reason. Code zero reads as all ones while the data are inverted. If this assumption is wrong, the code differs from the chip's; the record makes the checks of the run unknown."
+      },
+      {
+        "id": "rtc-domain",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_soc_reset in hw/xtensa/esp32.c), as for RTC IO",
+        "text": "The block is reset with the RTC domain only. Declared voltages and the memory of written records are not state of the chip and no reset changes them. If this assumption is wrong, a register keeps a setting across a digital reset that the chip clears; ESP-IDF writes them before each read."
+      },
+      {
+        "id": "digital-level-of-analog-pins",
+        "basis": "assumed",
+        "reference": "none: project assumption (the GPIO_IN read in hw/gpio/esp32_gpio.c)",
+        "text": "A declared voltage has no effect on the digital input level of its pin, which reads as it does for an undriven pin. If this assumption is wrong, a firmware that also reads the pin as a digital input gets a level that does not follow the voltage, silently."
+      }
+    ]
   }
 ]

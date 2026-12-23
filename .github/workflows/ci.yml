@@ -201,7 +201,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- docker tools/esp32/qemu tracecad examples firmware/rmt_host tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tracecad examples firmware/rmt_host firmware/esp32_guest/lab_diagnostic firmware/esp32_guest/lab_analog tests/stack tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -214,6 +214,9 @@ jobs:
       - name: Set up Buildx
         if: steps.changes.outputs.changed == 'true'
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Show available disk space
+        if: steps.changes.outputs.changed == 'true'
+        run: df -h
       # The release build uses no cache, so that its signature covers only what it built itself.
       - name: Build release image
         if: steps.changes.outputs.changed == 'true'
@@ -231,6 +234,75 @@ jobs:
       - name: Smoke test release image and patched emulator
         if: steps.changes.outputs.changed == 'true'
         run: docker run --rm --network none trace:ci sh docker/scripts/smoke.sh
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: steps.changes.outputs.changed == 'true'
+        with:
+          python-version: "3.12"
+      - name: Check firmware source tree is clean
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          for project in firmware/esp32_guest/lab_*/; do
+            test ! -d "${project}.pio"
+          done
+      - name: Restore built firmware
+        if: steps.changes.outputs.changed == 'true'
+        id: firmware-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            firmware/esp32_guest/lab_*/.pio/build/*/bootloader.bin
+            firmware/esp32_guest/lab_*/.pio/build/*/partitions.bin
+            firmware/esp32_guest/lab_*/.pio/build/*/firmware.bin
+          key: firmware-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firmware/esp32_guest/lab_diagnostic/**', 'tests/stack/requirements.txt') }}-${{ hashFiles('firmware/esp32_guest/lab_*/**') }}
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        if: steps.changes.outputs.changed == 'true' && steps.firmware-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('firmware/esp32_guest/lab_*/platformio.ini', 'tests/stack/requirements.txt') }}
+          restore-keys: |
+            platformio-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build lab firmware
+        if: steps.changes.outputs.changed == 'true' && steps.firmware-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
+        run: |
+          for attempt in 1 2 3; do
+            echo "PlatformIO build attempt $attempt"
+            if python -m pip install --require-hashes -r tests/stack/requirements.txt; then
+              built=true
+              for config in firmware/esp32_guest/lab_*/platformio.ini; do
+                environments=()
+                while IFS= read -r environment; do
+                  environments+=(-e "$environment")
+                done < <(sed -n 's/^\[env:\([^]]*\)\]$/\1/p' "$config")
+                pio run -d "${config%/platformio.ini}" "${environments[@]}" || { built=false; break; }
+              done
+              if [ "$built" = true ]; then exit 0; fi
+            fi
+            sleep 10
+          done
+          exit 1
+      - name: Save built firmware
+        if: steps.changes.outputs.changed == 'true' && steps.firmware-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            firmware/esp32_guest/lab_*/.pio/build/*/bootloader.bin
+            firmware/esp32_guest/lab_*/.pio/build/*/partitions.bin
+            firmware/esp32_guest/lab_*/.pio/build/*/firmware.bin
+          key: ${{ steps.firmware-cache.outputs.cache-primary-key }}
+      - name: Exercise firmware through the release stack
+        if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 15
+        env:
+          TRACE_IMAGE: trace:ci
+        run: |
+          mkdir -p "$RUNNER_TEMP/lab-build"
+          for build in firmware/esp32_guest/lab_*/.pio/build/*/; do
+            destination="$RUNNER_TEMP/lab-build/$(basename "$build")"
+            mkdir -p "$destination"
+            cp "$build"/{bootloader,partitions,firmware}.bin "$destination/"
+          done
+          bash tests/stack/run.sh "$RUNNER_TEMP/lab-build"
       - name: Report unchanged image inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Image inputs unchanged; build not needed."
@@ -248,7 +320,7 @@ jobs:
           echo 'POSTGRES_PASSWORD=ci-dummy-password' >> "$RUNNER_TEMP/trace.env"
           docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml config --quiet
           docker compose -f docker/docker-compose.dev.yml config --quiet
-      - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh
+      - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh
 
   required:
     if: always()

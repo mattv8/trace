@@ -2,7 +2,8 @@ import pytest
 from esp32_fixtures import initial_pads
 from firmware_fakes import folder
 
-from tracecad.firmware.models import Scenario
+from tracecad.firmware.adapter import lab_events
+from tracecad.firmware.models import Scenario, evaluate
 from tracecad.firmware.stream import Stream
 
 
@@ -219,3 +220,151 @@ def test_wrong_feedback_near_cutoff_is_error(tmp_path):
     (tmp_path / "lab.events").write_text("trace-lab 1\nF 0 4 5 0\nF 96 4 5 0\n")
     with pytest.raises(ValueError):
         Stream(folder(tmp_path), scenario, {4}).finish()
+
+
+def test_uart_keeps_bytes_across_read_boundary(tmp_path):
+    scenario = fixture(tmp_path)
+    output = b"x" * (64 * 1024 - 2) + b"READY"
+    (tmp_path / "uart.log").write_bytes(output)
+    stream = Stream(folder(tmp_path), scenario, {4})
+    stream.poll()
+    stream.finish()
+    assert stream.serial == output
+    check = Scenario(id="test", end_ns=100, checks=[{"kind": "serial", "contains": "READY"}])
+    assert evaluate(check, [], serial=stream.serial)["status"] == "pass"
+
+
+@pytest.mark.parametrize("change", ["rewrite", "truncate", "replace"])
+def test_uart_change_after_poll_fails(tmp_path, change):
+    scenario = fixture(tmp_path)
+    stream = Stream(folder(tmp_path), scenario, {4})
+    stream.poll()
+    path = tmp_path / "uart.log"
+    if change == "rewrite":
+        path.write_bytes(b"x" * path.stat().st_size)
+    elif change == "truncate":
+        path.write_bytes(b"")
+    else:
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(path.read_bytes())
+        replacement.replace(path)
+    with pytest.raises(ValueError):
+        stream.finish()
+
+
+@pytest.mark.parametrize(("mask", "restarted"), [("2", False), ("7", True), ("1", True)])
+def test_restart_before_window_only_downgrades_serial(tmp_path, mask, restarted):
+    fixture(tmp_path)
+    scenario = Scenario.model_validate({
+        "id": "test", "end_ns": 2_000_000_000, "observe_from_ns": 1_000_000_000,
+        "checks": [{"kind": "serial", "contains": "READY"},
+                   {"kind": "pulse", "gpio": 4, "min_ns": 10, "max_ns": 30}],
+    })
+    (tmp_path / "tap.txt").write_text(
+        "trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f 1 1\n"
+        f"R 363000000 {mask} 3 3\n"
+        "P 500000000 4 L N gpio p\n"
+        "P 1100000000 4 H N gpio p\nP 1100000020 4 L N gpio p\n"
+    )
+    (tmp_path / "uart.log").write_bytes(b"READY")
+    stream = Stream(folder(tmp_path), scenario, {4})
+    events = stream.finish()
+    assert stream.restarted is restarted
+    result = evaluate(scenario, events, serial=stream.serial, restarted=stream.restarted)
+    assert [row["status"] for row in result["checks"]] == [
+        "unknown" if restarted else "pass", "pass",
+    ]
+
+
+def test_analog_event_parser():
+    assert lab_events("trace-lab 1\nI 0 4 0\nA 1 34 1500\nF 2 4 5 1\n", 100)[1] == {
+        "at_ns": 1, "kind": "analog", "pin": 34, "mv": 1500,
+    }
+
+
+@pytest.mark.parametrize("line", [
+    "A 1 34", "A 1 34 0 1", "A 01 34 0", "A 1 034 0", "A 1 34 00",
+    "A 1 31 0", "A 1 40 0", "A 1 34 3301", "A 1 34 -1",
+    "A 1 34 0\nI 0 4 0",
+])
+def test_invalid_analog_events(line):
+    with pytest.raises(ValueError):
+        lab_events(f"trace-lab 1\n{line}\n", 100)
+
+
+@pytest.mark.parametrize("records", [
+    "", "A 19 34 1000\n", "A 20 34 999\n",
+    "A 20 33 1000\n", "A 20 34 1000\nA 30 34 1000\n",
+    "A 20 34 2000\nA 30 34 1000\n",
+    "A 20 34 1000\nA 30 34 2000\nA 31 34 2000\n",
+])
+def test_invalid_analog_applications(tmp_path, records):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, analog=[
+        {"at_ns": 20, "gpio": 34, "mv": 1000}, {"at_ns": 30, "gpio": 34, "mv": 2000},
+    ])
+    (tmp_path / "lab.events").write_text("trace-lab 1\n" + records)
+    with pytest.raises(ValueError):
+        Stream(folder(tmp_path), model, {4, 34}).finish()
+
+
+def test_analog_poll_and_finish_among_digital_events(tmp_path):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, pulls={"4": 0},
+                     inputs=[{"at_ns": 40, "gpio": 4, "level": 1}],
+                     analog=[{"at_ns": 20, "gpio": 34, "mv": 1000}])
+    path = tmp_path / "lab.events"
+    path.write_text("trace-lab 1\nI 0 4 0\nA 20 34 1000\n")
+    stream = Stream(folder(tmp_path), model, {4, 34})
+    first = stream.poll()
+    with path.open("a") as file:
+        file.write("I 40 4 1\n")
+    second = stream.poll()
+    assert [e["kind"] for e in first + second if e["kind"] in ("input", "analog")] == [
+        "input", "analog", "input",
+    ]
+    assert [e["kind"] for e in stream.finish() if e["kind"] in ("input", "analog")] == [
+        "input", "analog", "input",
+    ]
+
+
+def test_analog_per_pin_order_and_filtering(tmp_path):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, analog=[
+        {"at_ns": 30, "gpio": 34, "mv": 2000},
+        {"at_ns": 10, "gpio": 33, "mv": 500},
+        {"at_ns": 20, "gpio": 34, "mv": 1000},
+    ])
+    (tmp_path / "lab.events").write_text(
+        "trace-lab 1\nA 10 33 500\nA 21 34 1000\nA 31 34 2000\n"
+    )
+    stream = Stream(folder(tmp_path), model, {4, 34})
+    assert [event["pin"] for event in stream.poll() if event["kind"] == "analog"] == [34, 34]
+    assert [event["mv"] for event in stream.finish() if event["kind"] == "analog"] == [1000, 2000]
+
+
+@pytest.mark.parametrize("records", [
+    "A 20 35 2000\nA 21 34 1000\n",
+    "A 20 35 2000\nA 20 34 1000\n",
+])
+def test_analog_rejects_cross_pin_reordering(tmp_path, records):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, analog=[
+        {"at_ns": 20, "gpio": 34, "mv": 1000},
+        {"at_ns": 20, "gpio": 35, "mv": 2000},
+    ])
+    (tmp_path / "lab.events").write_text("trace-lab 1\n" + records)
+    with pytest.raises(ValueError):
+        Stream(folder(tmp_path), model, {34, 35}).finish()
+
+
+def test_poll_after_finish_uses_verified_bytes(tmp_path):
+    scenario = fixture(tmp_path)
+    stream = Stream(folder(tmp_path), scenario, {4})
+    stream.finish()
+    with (tmp_path / "uart.log").open("ab") as output:
+        output.write(b"unverified")
+    events = stream.poll()
+    assert stream.serial == b"password=secret\n"
+    assert [event["detail"] for event in events if event["kind"] == "uart"] == ["16 bytes (untimed)"]
+    assert stream.poll() == []

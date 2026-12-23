@@ -1,5 +1,6 @@
 import hashlib
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 
@@ -300,3 +301,101 @@ def test_reclaim_preserves_qualification_and_active_images(tmp_path):
     assert ledger.get(qualification["id"])["status"] == "queued"
     assert (images / IMAGE).exists()
     assert not orphan.exists()
+
+
+@pytest.mark.parametrize(("content", "text", "total", "truncated"), [
+    (b"hello \xff", "hello \ufffd", 7, False),
+    (b"x" * 65536, "x" * 65536, 65536, False),
+    (b"x" * 65537, "x" * 65536, 65537, True),
+    (b"x" * 65535 + "é".encode(), "x" * 65535 + "\ufffd", 65537, True),
+    (b"", "", 0, False),
+])
+def test_serial_round_trip_and_byte_limit(tmp_path, content, text, total, truncated):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(run["id"], "pass", [], "engine", serial=content)
+    assert ledger.serial(run["id"]) == {"text": text, "bytes": total, "truncated": truncated}
+    with ledger._db() as db:
+        assert db.execute("SELECT 1 FROM serial WHERE run_id=?", (run["id"],)).fetchone()
+
+
+@pytest.mark.parametrize("mode", ["none", "error", "command"])
+def test_serial_is_not_stored_without_evaluation(tmp_path, mode):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    if mode == "command":
+        ledger.inject(run["id"], 2, 1)
+    ledger.finish(run["id"], "error" if mode == "error" else "pass", [], "engine",
+                  serial=None if mode == "none" else b"secret")
+    assert ledger.serial(run["id"]) == {"text": "", "bytes": 0, "truncated": False}
+    with ledger._db() as db:
+        assert db.execute("SELECT 1 FROM serial WHERE run_id=?", (run["id"],)).fetchone() is None
+    if mode == "command":
+        assert ledger.get(run["id"])["status"] == "error"
+    with pytest.raises(KeyError, match="run not found"):
+        ledger.serial("missing")
+
+
+def test_old_database_adds_serial_table(tmp_path):
+    ledger = prepared(tmp_path)
+    with ledger._db() as db:
+        db.execute("DROP TABLE serial")
+    ledger = Ledger(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(run["id"], "fail", [], "engine", serial=b"old db")
+    assert ledger.serial(run["id"])["text"] == "old db"
+
+
+def test_reclaim_removes_serial_and_counts_freed_space(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "experiment", "local")
+    ledger.claim("local")
+    ledger.finish(run["id"], "pass", [], "engine", serial=b"x" * 65536)
+    before = ledger.retained_bytes()
+    freed = ledger.reclaim(REVISION, 1)
+    assert freed > 0
+    assert freed == before - ledger.retained_bytes()
+    with ledger._db() as db:
+        assert db.execute("SELECT 1 FROM serial WHERE run_id=?", (run["id"],)).fetchone() is None
+    with pytest.raises(KeyError, match="run not found"):
+        ledger.serial(run["id"])
+
+
+def test_serial_content_is_not_in_other_views(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    ledger.claim("local")
+    ledger.finish(run["id"], "unknown", [], "engine", serial=b"private-serial-marker")
+    views = [ledger.get(run["id"]), ledger.recent(REVISION),
+             ledger.snapshot(REVISION), ledger.trace(run["id"])]
+    with ledger.frozen(REVISION) as frozen:
+        views.append(frozen)
+    assert "private-serial-marker" not in json.dumps(views)
+
+
+@pytest.mark.parametrize("value", ["text", bytearray(b"text"), 0, False])
+def test_serial_rejects_invalid_types_before_database_access(tmp_path, monkeypatch, value):
+    ledger = prepared(tmp_path)
+    def unexpected_db():
+        raise AssertionError("database accessed")
+    monkeypatch.setattr(ledger, "_db", unexpected_db)
+    with pytest.raises(ValueError):
+        ledger.finish("missing", "pass", [], "engine", serial=value)
+
+
+def test_serial_and_result_roll_back_together(tmp_path):
+    ledger = prepared(tmp_path)
+    run = ledger.enqueue(REVISION, DESIGN, "U1", "é", "qualification", "local")
+    ledger.claim("local")
+    with ledger._db() as db:
+        db.execute("""CREATE TRIGGER fail_finish BEFORE INSERT ON run_transitions
+                   WHEN NEW.transition='finish' BEGIN SELECT RAISE(ABORT, 'failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="failure"):
+        ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine", serial=b"secret")
+    assert ledger.get(run["id"])["status"] == "running"
+    assert ledger.get(run["id"])["checks"] == []
+    with ledger._db() as db:
+        assert db.execute("SELECT 1 FROM serial WHERE run_id=?", (run["id"],)).fetchone() is None

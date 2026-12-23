@@ -22,8 +22,17 @@ class Stream:
         self._identities = {}
         self._emitted = {"tap": 0, "lab": 0, "uart": 0}
         self._last_time = 0
-        self._uart_size = 0
+        self._restarted = False
+        self._finished_events = None
         self.inconclusive_feedback = False
+
+    @property
+    def restarted(self) -> bool:
+        return self._restarted
+
+    @property
+    def serial(self) -> bytes:
+        return bytes(self._data["uart.log"])
 
     def _read(self):
         for name, data in self._data.items():
@@ -34,15 +43,12 @@ class Stream:
                     if name in self._identities and self._identities[name] != identity:
                         raise ValueError("trace file replaced")
                     self._identities[name] = identity
-                    offset = self._uart_size if name == "uart.log" else len(data)
+                    offset = len(data)
                     if info.st_size < offset or info.st_size > _MAX_BYTES:
                         raise ValueError("trace file truncated or too large")
                     source.seek(offset)
                     chunk = source.read(min(_CHUNK, _MAX_BYTES + 1 - offset))
-                    if name == "uart.log":
-                        self._uart_size += len(chunk)
-                    else:
-                        data.extend(chunk)
+                    data.extend(chunk)
             except FileNotFoundError:
                 if name in self._identities:
                     raise ValueError("trace file disappeared") from None
@@ -102,6 +108,14 @@ class Stream:
                for event in remaining):
             raise ValueError("unexpected scripted input")
 
+        analog = [event for event in remaining if event["kind"] == "analog"]
+        expected_analog = sorted(self.scenario.analog or [], key=lambda value: (value.at_ns, value.gpio))
+        if len(analog) != len(expected_analog) or any(
+            event["pin"] != item.gpio or event["mv"] != item.mv or event["at_ns"] < item.at_ns
+            for event, item in zip(analog, expected_analog)
+        ):
+            raise ValueError("missing or invalid analog input")
+
         lines = bytes(self._data["lab.events"]).decode("ascii").splitlines()[1:]
         raw_feedback = [line.split(" ") for line in lines if line.startswith("F ")]
         inconclusive_feedback = False
@@ -142,7 +156,8 @@ class Stream:
         self.inconclusive_feedback = inconclusive_feedback
 
     def poll(self) -> list[dict]:
-        self._read()
+        if self._finished_events is None:
+            self._read()
         result = []
         for name, parser in (("tap", self._tap), ("lab", self._lab)):
             try:
@@ -150,13 +165,13 @@ class Stream:
             except (ValueError, UnicodeError):
                 continue
             if name == "lab":
-                events = [event for event in events if event["gpio"] in self.pins]
+                events = [event for event in events if event.get("gpio", event.get("pin")) in self.pins]
             if len(events) < self._emitted[name]:
                 raise ValueError("trace events lost")
             result.extend(events[self._emitted[name]:])
             self._emitted[name] = len(events)
         self._last_time = max(self._last_time, *(event["at_ns"] for event in result), 0)
-        count = self._uart_size
+        count = len(self._data["uart.log"])
         if count > self._emitted["uart"]:
             result.append({"at_ns": self._last_time,
                            "kind": "uart", "detail": f"{count - self._emitted['uart']} bytes (untimed)"})
@@ -164,14 +179,16 @@ class Stream:
         return result
 
     def finish(self) -> list[dict]:
+        if self._finished_events is not None:
+            return list(self._finished_events)
         while True:
-            sizes = (self._uart_size, *(len(data) for data in self._data.values()))
+            sizes = tuple(len(data) for data in self._data.values())
             self._read()
-            if sizes == (self._uart_size, *(len(data) for data in self._data.values())):
+            if sizes == tuple(len(data) for data in self._data.values()):
                 break
         if any(name not in self._identities for name in self._data):
             raise ValueError("missing trace file")
-        for name in ("tap.txt", "lab.events"):
+        for name in self._data:
             with self.folder.open(name) as source:
                 info = os.fstat(source.fileno())
                 if ((info.st_dev, info.st_ino) != self._identities[name]
@@ -185,9 +202,13 @@ class Stream:
         except UnicodeError as error:
             raise ValueError("invalid trace encoding") from error
         self._validate(tap, lab)
-        events = sorted(tap + [event for event in lab if event["gpio"] in self.pins],
+        records = (line.split(" ") for line in self._data["tap.txt"].decode("ascii").splitlines()[1:])
+        self._restarted = any(fields[0] == "R" and int(fields[1]) > 0 and int(fields[2], 16) & 1
+                              for fields in records)
+        events = sorted(tap + [event for event in lab if event.get("gpio", event.get("pin")) in self.pins],
                         key=lambda event: event["at_ns"])
-        if self._uart_size:
+        if self._data["uart.log"]:
             events.append({"at_ns": max((event["at_ns"] for event in events), default=0),
-                           "kind": "uart", "detail": f"{self._uart_size} bytes (untimed)"})
+                           "kind": "uart", "detail": f'{len(self._data["uart.log"])} bytes (untimed)'})
+        self._finished_events = list(events)
         return events

@@ -8,6 +8,7 @@
 runtime.env
 .trace/
 .venv/
+.pio/
 __pycache__/
 *.pyc
 .pytest_cache/

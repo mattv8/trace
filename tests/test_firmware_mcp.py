@@ -16,9 +16,35 @@ from tracecad.store import Store
 
 TOOLS = {
     "firmware_capabilities", "firmware_register", "firmware_build", "firmware_scenario",
-    "firmware_run", "firmware_status", "firmware_trace", "firmware_results",
+    "firmware_run", "firmware_status", "firmware_trace", "firmware_serial", "firmware_results",
     "firmware_qualification",
 }
+
+
+@pytest.mark.parametrize("name", ["firmware_register", "firmware_build"])
+def test_upload_tools_refuse_busy_slots_and_release_after_error(monkeypatch, name):
+    from tracecad.firmware import tools
+
+    registered = {}
+    def expose(function, *, threaded):
+        registered[function.__name__] = function
+        return function
+    tools.register_tools(expose, object(), hosted=True)
+    args = ("demo", "a" * 32, "U1", "eA==")
+    if name == "firmware_build":
+        args += ("eA==", "eA==")
+    with (tools.UPLOAD_SLOTS, tools.UPLOAD_SLOTS,
+          pytest.raises(RuntimeError, match="Too many uploads; try again")):
+        registered[name](*args)
+    def fail(*_args):
+        raise ValueError("test failure")
+    monkeypatch.setattr(tools.Lab, "register" if name == "firmware_register" else "build", fail)
+    with pytest.raises(ValueError, match="test failure"):
+        registered[name](*args)
+    assert tools.UPLOAD_SLOTS.acquire(blocking=False)
+    assert tools.UPLOAD_SLOTS.acquire(blocking=False)
+    tools.UPLOAD_SLOTS.release()
+    tools.UPLOAD_SLOTS.release()
 
 
 def call(server, tool_name, **arguments):
@@ -73,7 +99,8 @@ def test_firmware_capabilities_have_project_permissions():
     assert {name: HOSTED_TOOLS[name] for name in TOOLS} == {
         "firmware_capabilities": "read", "firmware_register": "write", "firmware_build": "write",
         "firmware_scenario": "write", "firmware_run": "run", "firmware_status": "read",
-        "firmware_trace": "read", "firmware_results": "read", "firmware_qualification": "read",
+        "firmware_trace": "read", "firmware_serial": "run", "firmware_results": "read",
+        "firmware_qualification": "read",
     }
 
 
@@ -140,6 +167,8 @@ def test_hosted_firmware_schemas_match_local(tmp_path):
 
 
 def test_real_firmware_workflow_over_mcp(tmp_path):
+    from tracecad.firmware.service import ledger_for
+
     class ProjectStore:
         revision = "a" * 32
 
@@ -178,3 +207,15 @@ def test_real_firmware_workflow_over_mcp(tmp_path):
     assert call(server, "firmware_status", name="test", run_id=run["id"])["id"] == run["id"]
     assert call(server, "firmware_results", name="test", run_id=run["id"])["status"] == "queued"
     assert call(server, "firmware_trace", name="test", run_id=run["id"])["events"] == []
+    ledger = ledger_for(store, "test")
+    ledger.claim("local")
+    ledger.finish(run["id"], "pass", [], "engine", serial=b"private marker")
+    assert call(server, "firmware_serial", name="test", run_id=run["id"]) == {
+        "text": "private marker", "bytes": 14, "truncated": False,
+    }
+    hosted = create_server(store, hosted=True)
+    assert call(hosted, "firmware_serial", name="test", run_id=run["id"])["text"] == "private marker"
+    for tool in ("firmware_status", "firmware_results", "firmware_trace"):
+        assert "private marker" not in json.dumps(call(server, tool, name="test", run_id=run["id"]))
+    for tool in ("firmware_capabilities", "firmware_qualification"):
+        assert "private marker" not in json.dumps(call(server, tool, name="test"))

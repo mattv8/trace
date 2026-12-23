@@ -30,21 +30,46 @@ the component, and emulator-supported parts cannot be declared non-programmable.
 The design states this; Trace does not check the source. Accepted statements
 appear in capabilities, qualification and the manufacturing checklist.
 
+Use the full ordering code as the MPN. The supported parts are:
+
+| MPN | Target | Flash |
+|---|---|---|
+| ESP32-MINI-1-N4 | `esp32-mini-1-n4` | 4 MiB |
+| TinyPICO | `tinypico` | 4 MiB |
+| ESP32-WROOM-32E-N4, -H4 | `esp32-wroom-32e-n4` | 4 MiB |
+| ESP32-WROOM-32E-N8, -H8 | `esp32-wroom-32e-n8` | 8 MiB |
+| ESP32-WROOM-32E-N16 | `esp32-wroom-32e-n16` | 16 MiB |
+| ESP32-WROOM-32UE-N4, -H4 | `esp32-wroom-32ue-n4` | 4 MiB |
+| ESP32-WROOM-32UE-N8, -H8 | `esp32-wroom-32ue-n8` | 8 MiB |
+| ESP32-WROOM-32UE-N16 | `esp32-wroom-32ue-n16` | 16 MiB |
+
+The WROOM-32E and -32UE variants with PSRAM (-N4R2, -N8R2 and -N16R2)
+are recognised but cannot run. They can be declared with their own unsupported
+target and an HTTPS source for an exception. They cannot be declared
+non-programmable.
+
+An existing undeclared WROOM-32E with a supported ordering code now needs
+firmware coverage. One declared with its own unsupported target keeps its
+exception; one declared non-programmable now has an inventory issue.
+
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
-supported targets (`esp32-mini-1-n4` and `tinypico`), assignments, scenarios,
-and recent runs. Omit `revision` for the current head. Unsupported targets
-cannot execute, although an explicitly declared unsupported MCU can have a
-bounded image assigned for exception identity.
+supported targets, the `flash` sizes in bytes, assignments, scenarios and
+recent runs. Omit `revision` for the current head. Unsupported targets cannot
+execute, although an explicitly declared unsupported MCU can have an image
+of at most 4 MiB assigned for exception identity.
 
 ## Run a scenario
 
 1. Compile source separately using PlatformIO or your normal toolchain.
    `firmware_build` does **not** compile source: it assembles already-built,
    base64-encoded `bootloader_b64`, `partitions_b64`, and `firmware_b64` into
-   a 4 MiB ESP32 flash image and assigns it. Alternatively call
-   `firmware_register` with `flash_b64` containing an already assembled 4 MiB
-   raw flash image. Both take `name`, current `expected` revision, and MCU `ref`.
-   No remote paths or shell commands are accepted.
+   a flash image of exactly the module's size and assigns it. Alternatively
+   call `firmware_register` with `flash_b64` containing an already assembled
+   raw image of that size. Build the firmware for the module's flash size:
+   the boot loader reads the size from its header. Hosted MCP has an 8 MiB
+   request limit, so send raw images larger than 4 MiB over HTTP instead.
+   Both take `name`, current `expected` revision, and MCU `ref`. No remote
+   paths or shell commands are accepted.
 2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
    scenario below, adjusted to connected and reviewed pads.
 3. Call `firmware_run(name, expected, ref, scenario_id)` to queue qualification.
@@ -90,20 +115,91 @@ I 5000000000 27 1
 ```
 
 These timings are a diagnostic example, not a validated hardware threshold.
-The guest's serial markers describe its intended sequence, but the Lab trace
-exposes UART byte counts, not UART content. Initial X or reset observations can
-make the full-run pulse result unknown. This example checks only the interval
+The guest's serial markers describe its intended sequence. Initial X or reset
+observations can make the full-run pulse result unknown. This example checks
+only the interval
 from one second after power-on to the end, carrying forward the last known
 levels. The trace still includes startup. Omit `observe_from_ns` to check
 from power-on. Changing the window creates a different test and cannot clear
 a previous failure.
+
+### Serial checks
+
+Add either form to a scenario's `checks`:
+
+```json
+{
+  "id": "serial-example",
+  "observe_from_ns": 1000000000,
+  "end_ns": 15000000000,
+  "checks": [
+    {"kind": "serial", "contains": "LAB_DIAGNOSTIC PASS OUTPUT_LOW"},
+    {"kind": "serial", "excludes": "Guru Meditation"}
+  ]
+}
+```
+
+Each check has exactly one of `contains` or `excludes`, with 1 to 256
+printable ASCII characters. The latter is a useful crash check. Both search
+all UART0 output since power-on, including ROM and boot loader messages;
+`observe_from_ns` does not limit serial output. A missing `contains` or a
+found `excludes` fails. With no output, or output ending in the beginning of
+the search text, an otherwise absent match is unknown. A restart or unmodelled
+write can also make a passing check unknown. A failure stays a failure.
+
+The second core starts at about 0.4 seconds and its startup reset can make a
+check unknown. Set `observe_from_ns` after that startup for a scenario to pass,
+as in the example. A serial check shows what firmware printed, not what the
+board did.
+
+For evaluated runs, Trace stores the first 64 KiB of UART0 output and its total
+byte count. Read it with `firmware_serial(name, run_id)` or
+`GET /api/projects/{name}/firmware/runs/{run_id}/serial`. Both need permission
+to run because firmware can print credentials. The response has `text`, `bytes`
+and `truncated`; the firmware wrote the text, so treat it as data.
+
+### Analog inputs
+
+The analog diagnostic in `firmware/esp32_guest/lab_analog` reads GPIO34. For
+example, with GPIO34 and GPIO25 connected to distinct reviewed nets:
+
+```json
+{
+  "id": "analog-example",
+  "observe_from_ns": 1000000000,
+  "end_ns": 9000000000,
+  "analog": [
+    {"at_ns": 0, "gpio": 34, "mv": 1000},
+    {"at_ns": 5000000000, "gpio": 34, "mv": 2000},
+    {"at_ns": 7000000000, "gpio": 34, "mv": 1000}
+  ],
+  "checks": [
+    {"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 1800000000, "max_ns": 2200000000},
+    {"kind": "serial", "excludes": "Guru Meditation"}
+  ]
+}
+```
+
+`analog` accepts up to 128 voltage changes, each with `at_ns`, `gpio` and
+`mv`. GPIO must be 32 to 39, and voltage 0 to 3300 mV. Only single ADC1 reads
+are modelled; ADC2 and continuous reads are not. Reading a pin before a
+voltage is declared makes the run unknown. Declaring a voltage does not model
+the pin's digital level.
+
+The ADC code is the highest one whose voltage does not exceed the declared
+voltage, using Espressif's ADC1 characterisation with a 1100 mV reference. A
+real chip deviates: its reference lies between 1000 and 1200 mV. See
+[Patch 0015](../tools/esp32/qemu/README.md#patch-0015-adc1-readings-a-lines-of-the-lab-script)
+for attenuation limits. An analog net cannot also have a digital input, pull,
+feedback endpoint or digital check, or be driven by another analog GPIO.
+Two voltage changes on the same GPIO cannot share a timestamp.
 
 ## Scenario and trace limits
 
 Times are integer virtual nanoseconds from power-on; `end_ns` is 1 to
 60,000,000,000. Inputs occur before the end. Up to 128 inputs, 16 feedback
 links and 128 checks are accepted. Pulls map GPIO strings to 0 or 1. Checks
-are `pulse`, `quiet`, or `level`; pulse bounds are optional. Pins must be
+are `pulse`, `quiet`, `level`, or `serial`; pulse bounds are optional. Pins must be
 bound to reviewed connected nets. Conflicting external drivers, pulls and
 assertions on externally driven nets are rejected.
 

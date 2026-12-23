@@ -6,11 +6,22 @@ from pydantic import ValidationError
 
 from tracecad.engine import NonProgrammable, source_url
 
+_WROOM_PADS = {
+    "36": "4", "39": "5", "34": "6", "35": "7", "32": "8", "33": "9", "25": "10",
+    "26": "11", "27": "12", "14": "13", "12": "14", "13": "16", "15": "23", "2": "24",
+    "0": "25", "4": "26", "16": "27", "17": "28", "5": "29", "18": "30", "19": "31",
+    "21": "33", "3": "34", "1": "35", "22": "36", "23": "37",
+}
+_WROOM_FAMILIES = ("ESP32-WROOM-32E", "ESP32-WROOM-32UE")
+_PSRAM_PARTS = {f"{family}-N{size}R2" for family in _WROOM_FAMILIES for size in (4, 8, 16)}
+
 EMULATOR_PARTS = {
     "ESP32-MINI-1-N4": {
         "target": "esp32-mini-1-n4",
         "emulator": "qemu-esp32",
         "chip": "esp32",
+        "flash_bytes": 4 * 1024 * 1024,
+        "package": "u4wdh",
         "pads": {
             "36": "4", "37": "5", "38": "6", "39": "7", "34": "9", "35": "10",
             "32": "11", "33": "12", "25": "13", "26": "14", "27": "15", "14": "16",
@@ -23,12 +34,37 @@ EMULATOR_PARTS = {
         "target": "tinypico",
         "emulator": "qemu-esp32",
         "chip": "esp32",
+        "flash_bytes": 4 * 1024 * 1024,
+        "package": "pico-d4",
         "pads": {gpio: f"GPIO{gpio}" for gpio in (
             "23", "19", "18", "5", "22", "21", "32", "33", "4", "14", "15", "27", "26", "25"
         )},
     },
+    **{
+        f"{family}-{grade}{size}": {
+            "target": f"{family.lower()}-n{size}",
+            "emulator": "qemu-esp32",
+            "chip": "esp32",
+            "flash_bytes": size * 1024 * 1024,
+            "package": "d0wd-v3",
+            "pads": _WROOM_PADS,
+        }
+        for family in _WROOM_FAMILIES
+        for grade, size in (("N", 4), ("H", 4), ("N", 8), ("H", 8), ("N", 16))
+    },
 }
-SUPPORTED_TARGETS = tuple(part["target"] for part in EMULATOR_PARTS.values())
+SUPPORTED_TARGETS = tuple(dict.fromkeys(part["target"] for part in EMULATOR_PARTS.values()))
+
+
+def target_module(target: str) -> dict | None:
+    """Return the flash size and eFuse package for a target."""
+    part = next((part for part in EMULATOR_PARTS.values() if part["target"] == target), None)
+    return {key: part[key] for key in ("flash_bytes", "package")} if part else None
+
+
+def _wroom_family(identity: str) -> str | None:
+    return next((family for family in _WROOM_FAMILIES
+                 if identity == family or identity.startswith(f"{family}-")), None)
 
 
 def _classification_issue(component: dict) -> str | None:
@@ -39,7 +75,8 @@ def _classification_issue(component: dict) -> str | None:
     mpn = component.get("mpn") or ""
     if not mpn.strip():
         return "Component MPN is required for non-programmable classification"
-    if mpn.strip().upper() in EMULATOR_PARTS:
+    identity = mpn.strip().upper()
+    if identity in EMULATOR_PARTS or _wroom_family(identity):
         return "Recognised microcontroller cannot be declared non-programmable"
     if statement.mpn.strip().upper() != mpn.strip().upper():
         return "Non-programmable classification MPN does not match component MPN"
@@ -67,6 +104,8 @@ def inventory(design: dict) -> list[dict]:
         identity = mpn.strip().upper()
         metadata = component.get("mcu")
         known_part = EMULATOR_PARTS.get(identity)
+        psram = identity in _PSRAM_PARTS
+        family = _wroom_family(identity)
         known_target = known_part["target"] if known_part else None
         classification = component.get("non_programmable")
         classification_issue = _classification_issue(component) if classification is not None else None
@@ -75,7 +114,8 @@ def inventory(design: dict) -> list[dict]:
         library = component.get("footprint", "").partition(":")[0]
         chip_package = (library.lower().startswith("package_")
                         and not re.fullmatch(r"[QD][0-9]+", ref.upper()))
-        if (classification is None and metadata is None and known_target is None and not ref.upper().startswith(("U", "IC"))
+        if (classification is None and metadata is None and known_target is None and not family
+                and not ref.upper().startswith(("U", "IC"))
                 and "module" not in library.lower() and not chip_package):
             continue
 
@@ -83,6 +123,10 @@ def inventory(design: dict) -> list[dict]:
         issues = []
         if classification_issue:
             issues.append(classification_issue)
+        elif metadata is None and psram:
+            issues.append("This module has PSRAM, which the emulator does not model")
+        elif metadata is None and family and known_part is None:
+            issues.append(f"Use the full ordering code, such as {family}-N8, so that flash and PSRAM are known")
         elif metadata is None and known_target is None:
             issues.append("Look up the part in the manufacturer's datasheet or a supplier or KiCad catalog, "
                           "then declare mcu or non_programmable with mpn, reason and source")
@@ -120,7 +164,7 @@ def inventory(design: dict) -> list[dict]:
                 pins[gpio] = net
             elif metadata is not None:
                 issues.append(f"GPIO {gpio} pad {pad} is not connected")
-        if not pins:
+        if not pins and not (family and known_part is None and metadata is None):
             issues.append("No reviewed GPIO pads are connected")
         required = set(metadata.get("required", [])) if metadata is not None else set()
         if not required:

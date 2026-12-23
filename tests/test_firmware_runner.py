@@ -12,6 +12,7 @@ from tracecad.firmware.adapter import lab_events, lab_script
 from tracecad.firmware.models import Scenario
 from tracecad.firmware.qualification import digest
 from tracecad.firmware.service import ledger_for
+from tracecad.firmware.stream import Stream
 
 
 def test_lab_script_orders_records_and_rejects_end_boundary():
@@ -65,7 +66,7 @@ class RunnerStore:
         return self.root / "evidence"
 
 
-def prepared_runner(tmp_path, kind):
+def prepared_runner(tmp_path, kind, checks=None, **changes):
     store = RunnerStore(tmp_path)
     ledger = ledger_for(store, "test")
     flash = b"x" * (4 * 1024 * 1024)
@@ -75,7 +76,8 @@ def prepared_runner(tmp_path, kind):
     scenario = Scenario.model_validate({
         "id": "functional", "end_ns": 100, "pulls": {"32": 1},
         "inputs": [{"at_ns": 10, "gpio": 25, "level": 1}],
-        "checks": [{"kind": "level", "gpio": 27, "level": 1}],
+        "checks": checks if checks is not None else [{"kind": "level", "gpio": 27, "level": 1}],
+        **changes,
     }).model_dump(mode="json", exclude_none=True)
     ledger.assign(store.revision, "U1", "esp32-mini-1-n4", image)
     ledger.save_scenario(store.revision, "U1", scenario)
@@ -125,6 +127,42 @@ def test_validation_failure_cleans_already_locked_staging(tmp_path, monkeypatch)
     assert not path.exists()
 
 
+def test_runner_rejects_wrong_sized_image(tmp_path, monkeypatch):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    monkeypatch.setattr(runner, "read_image", lambda *_: b"x" * (8 * 1024 * 1024))
+    assert runner.run_one(store, "test", "local", FakeBackend())
+    assert ledger.get(item["id"])["checks"] == [{"status": "error", "detail": "worker validation failed"}]
+
+
+@pytest.mark.parametrize(("target", "package", "size"), [
+    ("esp32-mini-1-n4", "u4wdh", 4),
+    ("tinypico", "pico-d4", 4),
+    ("esp32-wroom-32e-n8", "d0wd-v3", 8),
+    ("esp32-wroom-32ue-n16", "d0wd-v3", 16),
+])
+def test_runner_uses_target_package(tmp_path, monkeypatch, target, package, size):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    claim = ledger.claim
+    def claim_target(origin):
+        run = claim(origin)
+        run["target"] = target
+        return run
+    monkeypatch.setattr(runner, "ledger_for", lambda *_: ledger)
+    monkeypatch.setattr(ledger, "claim", claim_target)
+    monkeypatch.setattr(runner, "inventory", lambda _: [{
+        "ref": "U1", "target": target, "issues": [], "pins": {"32": "pull", "25": "script", "27": "output"},
+    }])
+    monkeypatch.setattr(runner, "read_image", lambda *_: b"x" * (size * 1024 * 1024))
+    packages = []
+    def efuse(_mac, value):
+        packages.append(value)
+        raise ValueError("stop after package check")
+    monkeypatch.setattr(runner, "efuse", efuse)
+    assert runner.run_one(store, "test", "local", FakeBackend())
+    assert packages == [package]
+    assert ledger.get(item["id"])["status"] == "error"
+
+
 def test_empty_queue_creates_no_staging_directory(tmp_path):
     store, ledger, item = prepared_runner(tmp_path, "experiment")
     ledger.claim("local")
@@ -171,8 +209,8 @@ def test_interruption_after_committed_finish_propagates(tmp_path, monkeypatch, i
     store, ledger, item = prepared_runner(tmp_path, "experiment")
     original_finish = ledger.finish
 
-    def finish_then_interrupt(*args):
-        original_finish(*args)
+    def finish_then_interrupt(*args, **kwargs):
+        original_finish(*args, **kwargs)
         raise interruption()
 
     def execute(root, image, end_ns, pump, *_identity):
@@ -211,6 +249,37 @@ def write_trace(root):
     )
     (root.path / "lab.events").write_text("trace-lab 1\nI 0 32 1\nI 10 25 1\n")
     (root.path / "uart.log").write_bytes(b"")
+
+
+@pytest.mark.parametrize(("needle", "status"), [("marker", "pass"), ("absent", "fail")])
+def test_runner_evaluates_and_retains_serial(tmp_path, caplog, needle, status):
+    store, ledger, item = prepared_runner(
+        tmp_path, "qualification", [{"kind": "serial", "contains": needle}]
+    )
+
+    def execute(root, image, end_ns, pump, *_identity):
+        write_trace(root)
+        (root.path / "uart.log").write_bytes(b"private marker")
+        return "engine"
+
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == status
+    assert ledger.serial(item["id"]) == {"text": "private marker", "bytes": 14, "truncated": False}
+    assert "private marker" not in str(ledger.get(item["id"]))
+    assert "private marker" not in str(ledger.trace(item["id"]))
+    assert "private marker" not in caplog.text
+
+
+def test_error_run_does_not_retain_serial(tmp_path):
+    store, ledger, item = prepared_runner(tmp_path, "qualification")
+
+    def execute(root, image, end_ns, pump, *_identity):
+        (root.path / "uart.log").write_bytes(b"private marker")
+        raise ValueError("error")
+
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "error"
+    assert ledger.serial(item["id"]) == {"text": "", "bytes": 0, "truncated": False}
 
 
 def test_runner_acknowledges_only_observed_live_commands(tmp_path, monkeypatch):
@@ -305,3 +374,98 @@ def test_staging_is_cleaned_after_execution_error(tmp_path, monkeypatch):
     runner.run_one(store, "test", "local", backend)
     assert ledger.get(item["id"])["status"] == "error"
     assert len(paths) == 1 and not paths[0].exists()
+
+
+def test_runner_restart_before_window_downgrades_serial(tmp_path):
+    store, ledger, item = prepared_runner(
+        tmp_path, "qualification", [{"kind": "serial", "contains": "READY"}], observe_from_ns=50,
+    )
+
+    def execute(root, image, end_ns, pump, *_identity):
+        write_trace(root)
+        with (root.path / "tap.txt").open("a") as output:
+            output.write("R 20 1 3 0\n")
+        (root.path / "uart.log").write_bytes(b"READY")
+        return "engine"
+
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "unknown"
+    assert ledger.serial(item["id"])["text"] == "READY"
+
+
+def test_runner_inconclusive_feedback_downgrades_serial(tmp_path):
+    store, ledger, item = prepared_runner(
+        tmp_path, "qualification", [{"kind": "serial", "contains": "READY"}],
+        feedback=[{"output": 27, "input": 32, "delay_ns": 0, "inverted": False}],
+    )
+
+    def execute(root, image, end_ns, pump, *_identity):
+        write_trace(root)
+        with (root.path / "tap.txt").open("a") as output:
+            output.write("P 93 27 L N gpio p\n")
+        (root.path / "lab.events").write_text("trace-lab 1\nI 0 32 1\nF 0 27 32 1\nI 10 25 1\n")
+        (root.path / "uart.log").write_bytes(b"READY")
+        return "engine"
+
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "unknown"
+
+
+def test_runner_detects_forbidden_serial_after_last_poll(tmp_path):
+    store, ledger, item = prepared_runner(
+        tmp_path, "qualification", [{"kind": "serial", "excludes": "ERROR"}],
+    )
+
+    def execute(root, image, end_ns, pump, *_identity):
+        write_trace(root)
+        (root.path / "uart.log").write_bytes(b"ready ")
+        pump()
+        with (root.path / "uart.log").open("ab") as output:
+            output.write(b"ERROR")
+        return "engine"
+
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "fail"
+    assert ledger.serial(item["id"])["text"] == "ready ERROR"
+
+
+def test_runner_uses_verified_serial_when_file_grows_after_finish(tmp_path, monkeypatch):
+    store, ledger, item = prepared_runner(
+        tmp_path, "qualification", [{"kind": "serial", "excludes": "ERROR"}],
+    )
+    finish = Stream.finish
+
+    def finish_then_grow(stream):
+        result = finish(stream)
+        with (stream.folder.path / "uart.log").open("ab") as output:
+            output.write(b"ERROR")
+        return result
+
+    monkeypatch.setattr(Stream, "finish", finish_then_grow)
+
+    def execute(root, image, end_ns, pump, *_identity):
+        write_trace(root)
+        (root.path / "uart.log").write_bytes(b"ready")
+        return "engine"
+
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "pass"
+    assert ledger.serial(item["id"]) == {"text": "ready", "bytes": 5, "truncated": False}
+
+
+@pytest.mark.parametrize(("size", "status"), [(8 * 1024 * 1024, "pass"), (8 * 1024 * 1024 + 1, "error")])
+def test_runner_uart_size_limit(tmp_path, size, status):
+    store, ledger, item = prepared_runner(
+        tmp_path, "qualification", [{"kind": "serial", "contains": "READY"}],
+    )
+
+    def execute(root, image, end_ns, pump, *_identity):
+        write_trace(root)
+        (root.path / "uart.log").write_bytes(b"READY" + b"x" * (size - 5))
+        return "engine"
+
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == status
+    serial = ledger.serial(item["id"])
+    assert serial["bytes"] == (size if status == "pass" else 0)
+    assert serial["truncated"] is (status == "pass")

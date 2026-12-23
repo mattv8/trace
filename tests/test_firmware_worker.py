@@ -76,6 +76,8 @@ def test_run_publishes_validated_stream_and_evaluates(tmp_path, monkeypatch):
 
     class Stream:
         inconclusive_feedback = False
+        restarted = False
+        serial = b""
 
         def __init__(self, root, scenario, pins):
             assert (root.path / "flash.bin").stat().st_size == 4 * 1024 * 1024
@@ -137,6 +139,8 @@ def test_interleaved_stream_and_lost_events(tmp_path, monkeypatch):
 
     class Stream:
         inconclusive_feedback = False
+        restarted = False
+        serial = b""
 
         def __init__(self, *args):
             self.batches = iter(batches)
@@ -170,6 +174,85 @@ def test_same_stream_tie_order_is_preserved():
     second = {"at_ns": 10, "kind": "gpio", "gpio": 32, "level": 1}
     assert runner._streams_match([first, second], [first, second])
     assert not runner._streams_match([first, second], [second, first])
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_run_publishes_analog_events_and_checks_final_stream(tmp_path, monkeypatch, changed):
+    store = Store(tmp_path)
+    lab = Lab(store, "local")
+    lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
+    lab.scenario("test", store.revision, "U1", {
+        "id": "functional", "end_ns": 100, "analog": [{"at_ns": 10, "gpio": 32, "mv": 1200}],
+        "checks": [{"kind": "serial", "contains": "ready"}],
+    })
+    run = lab.run("test", store.revision, "U1", "functional")
+    event = {"at_ns": 10, "kind": "analog", "pin": 32, "mv": 1200}
+
+    class Stream:
+        inconclusive_feedback = False
+        restarted = False
+        serial = b"ready"
+
+        def __init__(self, *_args):
+            self.batches = iter([[event], []])
+
+        def poll(self):
+            return next(self.batches)
+
+        def finish(self):
+            return [{**event, "mv": 1201}] if changed else [event]
+
+    monkeypatch.setitem(sys.modules, "tracecad.firmware.stream", SimpleNamespace(Stream=Stream))
+    assert runner.run_one(store, "test", "local", FakeBackend(lambda *_args: "engine"))
+    assert lab.status("test", run["id"])["status"] == ("error" if changed else "pass")
+    assert lab.trace("test", run["id"])["events"] == [event]
+
+
+def test_analog_net_rejects_experiment_injection_in_service_and_runner(tmp_path):
+    from tracecad.firmware.service import ledger_for
+
+    store = Store(tmp_path)
+    store.design["components"][0]["pins"]["12"] = "signal"
+    store.design["components"][0]["mcu"]["pads"]["33"] = "12"
+    lab = Lab(store, "local")
+    lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
+    lab.scenario("test", store.revision, "U1", {
+        "id": "functional", "end_ns": 100, "analog": [{"at_ns": 10, "gpio": 32, "mv": 1200}],
+    })
+    source = lab.run("test", store.revision, "U1", "functional")
+    ledger = ledger_for(store, "test")
+    ledger.claim("local")
+    ledger.finish(source["id"], "pass", [], "engine")
+    run = lab.run("test", store.revision, "U1", "functional", "experiment", source["id"])
+    assert 33 not in run["injectable"]
+    with pytest.raises(ValueError, match="GPIO"):
+        lab.inject("test", store.revision, run["id"], 33, 1)
+    def execute(_root, _image, _end_ns, pump, *_identity):
+        ledger.inject(run["id"], 33, 1)
+        pump()
+        return "engine"
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert lab.status("test", run["id"])["status"] == "error"
+
+
+def test_real_stream_analog_event_is_retained(tmp_path):
+    store = Store(tmp_path)
+    lab = Lab(store, "local")
+    lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
+    lab.scenario("test", store.revision, "U1", {
+        "id": "functional", "end_ns": 100, "analog": [{"at_ns": 10, "gpio": 32, "mv": 1200}],
+        "checks": [{"kind": "serial", "contains": "ready"}],
+    })
+    run = lab.run("test", store.revision, "U1", "functional")
+    def execute(root, _image, _end_ns, pump, *_identity):
+        (root.path / "tap.txt").write_text("trace-tap 1\n" + initial_pads() + "R 0 f 1 1\n")
+        (root.path / "lab.events").write_text("trace-lab 1\nA 10 32 1200\n")
+        (root.path / "uart.log").write_bytes(b"ready")
+        pump()
+        return "engine"
+    assert runner.run_one(store, "test", "local", FakeBackend(execute))
+    assert lab.status("test", run["id"])["status"] == "pass"
+    assert {"at_ns": 10, "kind": "analog", "pin": 32, "mv": 1200} in lab.trace("test", run["id"])["events"]
 
 
 def test_drain_large_completed_stream(tmp_path, monkeypatch):

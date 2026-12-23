@@ -79,6 +79,8 @@ def assemble(
     destination: Path, bootloader: Path, partitions: Path, firmware: Path,
     *, bootloader_sha256: str, partitions_sha256: str, firmware_sha256: str, size: int = FLASH_BYTES,
 ) -> FlashInputs:
+    if size not in {mib * 1024 * 1024 for mib in (2, 4, 8, 16)}:
+        raise ValueError("Unsupported flash size")
     paths = (bootloader, partitions, firmware)
     if any(destination.resolve() == path.resolve() or (
         destination.exists() and destination.samefile(path)
@@ -123,18 +125,19 @@ def _crc8(data: bytes) -> int:
     return crc
 
 
-def efuse(mac: bytes, package: Literal["pico-d4", "u4wdh"]) -> bytes:
+def efuse(mac: bytes, package: Literal["pico-d4", "u4wdh", "d0wd-v3"]) -> bytes:
     """Return synthetic, source-derived values, not a dump of any board.
 
     Package bits do not change emulated flash, PSRAM or pins.
     """
     if len(mac) != 6 or mac[0] & 3 != 2:
         raise ValueError("MAC must be a locally administered unicast address")
-    if package not in ("pico-d4", "u4wdh"):
+    package_codes = {"pico-d4": 5, "u4wdh": 4, "d0wd-v3": 1}
+    if package not in package_codes:
         raise ValueError("Unknown package")
     words = [0] * 31
     words[1] = int.from_bytes(mac[2:], "big")
     words[2] = (_crc8(mac) << 16) | int.from_bytes(mac[:2], "big")
-    words[3] = ((5 if package == "pico-d4" else 4) << 9) | (1 << 15)
-    words[5] = (1 << 20) if package == "u4wdh" else 0
+    words[3] = (package_codes[package] << 9) | (1 << 15)
+    words[5] = (1 << 20) if package != "pico-d4" else 0
     return struct.pack("<31I", *words)

@@ -1,11 +1,37 @@
 import pytest
 from pydantic import ValidationError
 
+from tracecad.firmware.adapter import lab_script
 from tracecad.firmware.models import Scenario, evaluate, validate_scenario
+from tracecad.firmware.qualification import digest
 
 
 def scenario(**changes):
     return Scenario.model_validate({"id": "functional", "end_ns": 100, **changes})
+
+
+def test_existing_scenario_digests():
+    diagnostic = Scenario.model_validate({
+        "id": "functional", "observe_from_ns": 1_000_000_000, "end_ns": 15_000_000_000,
+        "inputs": [{"at_ns": 5_000_000_000, "gpio": 27, "level": 1}],
+        "feedback": [{"output": 25, "input": 32, "delay_ns": 200_000_000, "inverted": False}],
+        "pulls": {"27": 0, "32": 0},
+        "checks": [{"kind": "pulse", "gpio": 25, "level": 1,
+                    "min_ns": 200_000_000, "max_ns": 230_000_000}],
+    })
+    quiet_level = scenario(checks=[{"kind": "quiet", "gpio": 1}, {"kind": "level", "gpio": 2, "level": 0}])
+    for model, expected in (
+        (diagnostic, "4d229647b1b192047a08cbd1ef0dca6400f5887f628a396f09001d997bc64439"),
+        (quiet_level, "431662c24f6f1dff3faf47f57ad2e64c6295eadb0cbc9dc04738d35b990f641d"),
+        (scenario(), "f5230df09affad033cbf95d5b8253cdd17abc45f31b55ada7f44eb1b34a2cf5b"),
+    ):
+        assert digest(model.model_dump(mode="json", exclude_none=True)) == expected
+
+
+def test_plain_json_dump_preserves_old_scenario_and_serial_roundtrip():
+    assert "analog" not in scenario().model_dump(mode="json")
+    serial = scenario(checks=[{"kind": "serial", "excludes": "ERROR"}])
+    assert Scenario.model_validate(serial.model_dump(mode="json")) == serial
 
 
 def test_strict_bounds_and_extra_fields():
@@ -300,3 +326,117 @@ def test_inconclusive_feedback_downgrades_only_passes():
     low = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0}]
     assert evaluate(check, high, inconclusive_feedback=True)["status"] == "unknown"
     assert evaluate(check, low, inconclusive_feedback=True)["status"] == "fail"
+
+
+@pytest.mark.parametrize(("key", "output", "status"), [
+    ("contains", b"READY", "pass"), ("contains", b"other", "fail"),
+    ("contains", b"", "unknown"), ("contains", b"other REA", "unknown"),
+    ("excludes", b"READY", "fail"),
+    ("excludes", b"other", "pass"), ("excludes", b"", "unknown"),
+    ("excludes", b"other REA", "unknown"),
+])
+def test_serial_checks(key, output, status):
+    check = scenario(observe_from_ns=50, checks=[{"kind": "serial", key: "READY"}])
+    row = evaluate(check, [], serial=output)["checks"][0]
+    assert row["status"] == status
+    assert row["kind"] == "serial" and row[key] == "READY"
+    assert '"READY"' in row["detail"]
+
+
+@pytest.mark.parametrize("event", [
+    {"at_ns": 60, "kind": "reset"},
+    {"at_ns": 10, "kind": "unknown", "detail": "unmodeled peripheral write"},
+])
+def test_serial_uncertainty_downgrades_pass_but_not_failure(event):
+    check = scenario(observe_from_ns=50, checks=[
+        {"kind": "serial", "contains": "READY"},
+        {"kind": "serial", "excludes": "READY"},
+    ])
+    assert [row["status"] for row in evaluate(check, [event], serial=b"READY")["checks"]] == [
+        "unknown", "fail",
+    ]
+
+
+@pytest.mark.parametrize("check", [
+    {"kind": "serial"},
+    {"kind": "serial", "contains": "A", "excludes": "B"},
+    {"kind": "serial", "contains": "A", "excludes": None},
+    {"kind": "serial", "contains": "A", "gpio": 1},
+    {"kind": "pulse", "gpio": 1, "contains": "A"},
+    {"kind": "serial", "contains": ""},
+    {"kind": "serial", "contains": "A\n"},
+    {"kind": "serial", "contains": "é"},
+    {"kind": "serial", "contains": "A" * 257},
+])
+def test_invalid_serial_checks(check):
+    with pytest.raises(ValidationError):
+        scenario(checks=[check])
+
+
+def test_serial_only_scenario_needs_no_pins():
+    check = scenario(checks=[{"kind": "serial", "contains": "READY"}])
+    assert Scenario.model_validate(check.model_dump()) == check
+    validate_scenario(check, {"pins": {}})
+    assert lab_script(check, {"pins": {}}) == ""
+
+
+def test_restarted_downgrades_only_serial_passes():
+    checks = scenario(checks=[
+        {"kind": "serial", "contains": "READY"},
+        {"kind": "serial", "excludes": "READY"},
+        {"kind": "level", "gpio": 1},
+    ])
+    events = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}]
+    rows = evaluate(checks, events, serial=b"READY", restarted=True)["checks"]
+    assert [row["status"] for row in rows] == ["unknown", "fail", "pass"]
+    assert rows[0]["detail"].endswith("; the firmware restarted during the run")
+
+
+def test_analog_round_trip_and_script():
+    analog = [{"at_ns": 20, "gpio": 34, "mv": 3300}, {"at_ns": 0, "gpio": 32, "mv": 0}]
+    model = scenario(analog=analog, inputs=[{"at_ns": 1, "gpio": 4, "level": 1}])
+    assert Scenario.model_validate(model.model_dump()) == model
+    assert "analog" not in scenario().model_dump()
+    assert "analog" not in scenario(analog=None).model_dump_json()
+    assert lab_script(model, {"pins": {"32": "A", "34": "B", "4": "C"}}) == (
+        "I 1 4 1\nA 0 32 0\nA 20 34 3300\n"
+    )
+
+
+@pytest.mark.parametrize("analog", [
+    [], [{"at_ns": 0, "gpio": 32, "mv": 0}] * 129,
+    *[[{"at_ns": 0, "gpio": gpio, "mv": 0}] for gpio in (31, 40, True, 1.5)],
+    *[[{"at_ns": 0, "gpio": 32, "mv": mv}] for mv in (-1, 3301, True, 1.5)],
+    [{"at_ns": 100, "gpio": 32, "mv": 0}],
+])
+def test_analog_bounds(analog):
+    with pytest.raises(ValidationError):
+        scenario(analog=analog)
+
+
+@pytest.mark.parametrize("changes", [
+    {"inputs": [{"at_ns": 0, "gpio": 4, "level": 1}]},
+    {"pulls": {"4": 0}},
+    {"feedback": [{"output": 5, "input": 4, "delay_ns": 1, "inverted": False}]},
+    {"feedback": [{"output": 4, "input": 5, "delay_ns": 1, "inverted": False}]},
+    {"checks": [{"kind": "level", "gpio": 4}]},
+    {"analog": [{"at_ns": 0, "gpio": 32, "mv": 0}, {"at_ns": 1, "gpio": 33, "mv": 1}]},
+    {"analog": [{"at_ns": 0, "gpio": 32, "mv": 0}, {"at_ns": 0, "gpio": 32, "mv": 1}]},
+])
+def test_analog_net_conflicts(changes):
+    data = {"analog": [{"at_ns": 0, "gpio": 32, "mv": 0}], **changes}
+    with pytest.raises(ValueError):
+        validate_scenario(scenario(**data), {"pins": {"32": "A", "33": "A", "4": "A", "5": "B"}})
+
+
+def test_analog_requires_connected_pin_and_does_not_affect_pulse():
+    model = scenario(analog=[{"at_ns": 0, "gpio": 34, "mv": 1000}],
+                     checks=[{"kind": "pulse", "gpio": 4}])
+    with pytest.raises(ValueError):
+        validate_scenario(model, {"pins": {"4": "B"}})
+    validate_scenario(model, {"pins": {"34": "A", "4": "B"}})
+    events = [{"at_ns": 0, "kind": "gpio", "gpio": 4, "level": 0},
+              {"at_ns": 1, "kind": "analog", "pin": 34, "mv": 1000},
+              {"at_ns": 2, "kind": "gpio", "gpio": 4, "level": 1},
+              {"at_ns": 3, "kind": "gpio", "gpio": 4, "level": 0}]
+    assert evaluate(model, events)["status"] == "pass"

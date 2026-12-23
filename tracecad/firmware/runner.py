@@ -7,11 +7,11 @@ import threading
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
-from tracecad.esp32.flash import FLASH_BYTES, efuse
+from tracecad.esp32.flash import efuse
 from tracecad.firmware import adapter, execution
 from tracecad.firmware.emulator_service import remove_entry
 from tracecad.firmware.execution import RunFolder, open_child, open_directory
-from tracecad.firmware.inventory import inventory
+from tracecad.firmware.inventory import inventory, target_module
 from tracecad.firmware.ledger import MAX_EVENTS
 from tracecad.firmware.models import Scenario, evaluate
 from tracecad.firmware.qualification import digest
@@ -74,13 +74,13 @@ def _locked_staging(root: Path, run_id: str):
 
 
 def _streams_match(published: list[dict], complete: list[dict]) -> bool:
-    for kinds in ({"gpio", "reset", "unknown"}, {"input", "feedback"}):
+    for kinds in ({"gpio", "reset", "unknown"}, {"input", "feedback", "analog"}):
         observed = sorted((event for event in published if event.get("kind") in kinds),
                           key=lambda event: event["at_ns"])
         final = [event for event in complete if event.get("kind") in kinds]
         if observed != final:
             return False
-    return all(event.get("kind") in {"gpio", "reset", "unknown", "input", "feedback", "uart"}
+    return all(event.get("kind") in {"gpio", "reset", "unknown", "input", "feedback", "analog", "uart"}
                for event in published + complete)
 
 
@@ -111,15 +111,15 @@ def run_one(store, name: str, origin: str, backend) -> bool:
             scenario = Scenario.model_validate(run["scenario"])
             script = adapter.lab_script(scenario, mcu)
             flash = read_image(ledger.root, run["image"])
-            if len(flash) != FLASH_BYTES:
+            part = target_module(run["target"])
+            if len(flash) != part["flash_bytes"]:
                 raise ValueError("invalid flash size")
             from tracecad.firmware.stream import Stream
 
             folder = stack.enter_context(backend.stage(run["id"], marker))
             phase = "staging"
             folder.create("flash.bin", flash)
-            package = "pico-d4" if run["target"] == "tinypico" else "u4wdh"
-            folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", package))
+            folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", part["package"]))
             folder.create("lab.script", script.encode("ascii"))
             stream = Stream(folder, scenario, {int(pin) for pin in mcu["pins"]})
             published = []
@@ -127,6 +127,7 @@ def run_one(store, name: str, origin: str, backend) -> bool:
             active = True
             driven_nets = {mcu["pins"][str(item.gpio)] for item in scenario.inputs}
             driven_nets.update(mcu["pins"][str(item.input)] for item in scenario.feedback)
+            driven_nets.update(mcu["pins"][str(item.gpio)] for item in scenario.analog or [])
             remaining_pulls = iter(sorted(map(int, scenario.pulls)))
             next_pull = next(remaining_pulls, None)
             scripted_pins = {item.gpio for item in scenario.inputs}
@@ -188,9 +189,10 @@ def run_one(store, name: str, origin: str, backend) -> bool:
             if not _streams_match(published, complete):
                 raise ValueError("stream changed after publication")
             phase = "evaluation"
-            result = evaluate(scenario, complete, inconclusive_feedback=stream.inconclusive_feedback)
+            result = evaluate(scenario, complete, serial=stream.serial,
+                              inconclusive_feedback=stream.inconclusive_feedback, restarted=stream.restarted)
             phase = "recording"
-            ledger.finish(run["id"], result["status"], result["checks"], engine)
+            ledger.finish(run["id"], result["status"], result["checks"], engine, serial=stream.serial)
     except (KeyboardInterrupt, SystemExit):
         if run is not None:
             with suppress(BaseException):

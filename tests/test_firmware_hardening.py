@@ -136,13 +136,14 @@ def test_a_flood_of_connections_cannot_hold_off_the_run_deadline(volume, stub):
                 pass
 
     floods = [threading.Thread(target=flood, daemon=True) for _ in range(3)]
-    for item in floods:
-        item.start()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
             connection.settimeout(8)
             connection.connect(str(volume / protocol.SOCKET))
             connection.sendall(protocol.encode(run_request()))
+            # Queue the run request first so the flood cannot fill the listen backlog before it connects.
+            for item in floods:
+                item.start()
             answer = protocol.decode(protocol.read_line(connection, 8))
             assert answer.get("accepted") is True, answer
             started = time.monotonic()

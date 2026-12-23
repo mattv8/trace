@@ -97,6 +97,12 @@ serve the seeded store on port 18300 and run
 `uv run --with playwright==1.66.0 python tests/browser_smoke.py` with matching
 Chromium and WebKit installations.
 
+To run the firmware stack test locally, set `TRACE_IMAGE` to a local image and
+run `TRACE_IMAGE=local-image tests/stack/run.sh FIRMWARE_DIRECTORY`. The
+directory must contain `lab-diagnostic`, `lab-analog` and `lab-analog-16mb`
+subdirectories with the built `bootloader.bin`, `partitions.bin` and
+`firmware.bin` files.
+
 Report which checks ran and distinguish simulated results from native tool and
 physical hardware evidence. See the [hosting reference](docs/hosting.md) for
 storage and deployment considerations.
