@@ -97,9 +97,18 @@ class TPS2116:
         startup = []
         headroom1, headroom2 = f"v(muxpz{index},{out1})", f"v(muxsz{index},{out1})"
         if part.manifest.get("version") == "2":
-            selected = f"({select1}+{select2})"
-            supply = f"(({select1})*v({in1},{gnd})+({select2})*v({in2},{gnd}))/({selected}+1n)"
-            startup, ramp = _startup_ramp(index, gnd, out1, selected, supply)
+            # Evaluate each selector once for the ramp's enable and supply.
+            # Keep the current paths direct for powered DC convergence.
+            sel1_node, sel2_node = f"muxsel1z{index}", f"muxsel2z{index}"
+            startup = [
+                f"b{sel1_node} {sel1_node} {gnd} v={select1}",
+                f"b{sel2_node} {sel2_node} {gnd} v={select2}",
+            ]
+            weight1, weight2 = f"v({sel1_node},{gnd})", f"v({sel2_node},{gnd})"
+            selected = f"({weight1}+{weight2})"
+            supply = f"({weight1}*v({in1},{gnd})+{weight2}*v({in2},{gnd}))/({selected}+1n)"
+            ramp_lines, ramp = _startup_ramp(index, gnd, out1, selected, supply)
+            startup.extend(ramp_lines)
             # The DC operating point describes settled supplies, not a startup event.
             ramp_drop = f"u(time-1p)*(1-{ramp})"
             headroom1 = f"({headroom1}-{ramp_drop}*v({in1},{gnd}))"
