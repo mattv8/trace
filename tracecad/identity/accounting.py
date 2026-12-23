@@ -20,6 +20,16 @@ OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
 FIRMWARE_BUDGET_BYTES = 512 * 1024 * 1024
 RUN_RESERVE_BYTES = 5 * 1024 * 1024
+AUDIT_CATEGORIES = {
+    "sign-ins": ["login", "logout", "logout-all", "session.revoke", "password.change",
+                 "recovery.request", "user.password_reset", "account.recover"],
+    "access": ["oauth.consent", "oauth.issue", "oauth.refresh", "oauth.revoke", "token.create", "token.revoke",
+               "invitation.create", "invitation.revoke", "invitation.accept", "user.status",
+               "user.reset", "account.bootstrap"],
+    "projects": ["project.adopt", "project.save", "project.restore", "project.archive",
+                 "project.unarchive", "project.member.grant", "project.member.revoke"],
+    "jobs": ["job.submit", "simulation.start", "simulation.finish", "firmware.run"],
+}
 
 
 def _files_size(root: Path) -> tuple[int, int]:
@@ -414,11 +424,22 @@ def install(app, store):
             ).fetchall()
 
     @app.get("/api/admin/audit")
-    def audit_events():
+    def audit_events(before: str | None = None, category: str | None = None, failures: bool = False):
         principal = require()
         with connect(principal.db) as conn:
             _admin(conn, principal)
+            if category is not None and category not in AUDIT_CATEGORIES:
+                raise HTTPException(status_code=422, detail="Unknown category")
             return conn.execute(
-                """SELECT a.id, a.created_at, a.action, u.email, a.source, a.outcome FROM audit_events a
-                   LEFT JOIN users u ON u.id = a.actor_user_id ORDER BY a.created_at DESC, a.id DESC LIMIT 100"""
+                """SELECT a.id, a.created_at, a.action, u.email, a.source, a.outcome,
+                          t.email AS target_email, p.slug AS project FROM audit_events a
+                   LEFT JOIN users u ON u.id = a.actor_user_id
+                   LEFT JOIN users t ON a.target_type = 'user' AND t.id = a.target_id
+                   LEFT JOIN projects p ON p.id = a.project_id
+                   WHERE (%(actions)s::text[] IS NULL OR a.action = ANY(%(actions)s))
+                     AND (NOT %(failures)s OR a.outcome <> 'success')
+                     AND (%(before)s::text IS NULL OR (a.created_at, a.id) <
+                          (SELECT created_at, id FROM audit_events WHERE id = %(before)s))
+                   ORDER BY a.created_at DESC, a.id DESC LIMIT 100""",
+                {"actions": AUDIT_CATEGORIES.get(category), "failures": failures, "before": before},
             ).fetchall()

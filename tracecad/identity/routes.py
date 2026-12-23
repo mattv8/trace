@@ -146,8 +146,10 @@ def install(app, db: str | None) -> None:
         with connect(db, write=True) as conn:
             user = conn.execute("SELECT password_hash FROM users WHERE id=%s AND status='active' FOR UPDATE",
                                 (principal.user_id,)).fetchone()
-            if not user or not verify_password(old_password, user["password_hash"]):
+            if not user:
                 raise HTTPException(status_code=401, detail="Invalid credentials")
+            if not verify_password(old_password, user["password_hash"]):
+                raise HTTPException(status_code=400, detail="Current password is incorrect")
             conn.execute("UPDATE users SET password_hash=%s,updated_at=%s WHERE id=%s",
                          (encoded, now(), principal.user_id))
             revoke_all(conn, principal.user_id)

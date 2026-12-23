@@ -48,6 +48,16 @@ def adopt(db: str, store, name: str, email: str) -> None:
 
 
 def install(app) -> None:
+    @app.get("/api/archived-projects")
+    def archived_projects():
+        principal = require()
+        with connect(principal.db) as conn:
+            return conn.execute(
+                """SELECT slug AS name, archived_at FROM projects
+                   WHERE owner_id = %s AND state = 'archived'
+                   ORDER BY archived_at DESC, id DESC""", (principal.user_id,),
+            ).fetchall()
+
     @app.get("/api/projects/{name}/members")
     def members(name: str):
         principal = require()
@@ -108,5 +118,22 @@ def install(app) -> None:
             conn.execute("UPDATE projects SET state = 'archived', updated_at = %s, archived_at = %s WHERE id = %s",
                          (timestamp, timestamp, project_id))
             audit(conn, principal.user_id, "project.archive", project_id=project_id,
+                  target_type="project", target_id=project_id, source=principal.source)
+        return {}
+
+    @app.post("/api/projects/{name}/unarchive")
+    def unarchive(name: str):
+        principal = require()
+        with connect(principal.db, write=True) as conn:
+            row = conn.execute(
+                """SELECT id FROM projects WHERE slug = %s AND owner_id = %s
+                   AND state = 'archived' FOR UPDATE""", (name, principal.user_id),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Archived project not found")
+            project_id = row["id"]
+            conn.execute("UPDATE projects SET state = 'active', archived_at = NULL, updated_at = %s WHERE id = %s",
+                         (now(), project_id))
+            audit(conn, principal.user_id, "project.unarchive", project_id=project_id,
                   target_type="project", target_id=project_id, source=principal.source)
         return {}
