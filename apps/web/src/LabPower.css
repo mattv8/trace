@@ -1,6 +1,9 @@
+/* The ground reaches past the content, so that the buttons stay in place when it appears. */
 .lab-power {
   min-height: var(--h-touch);
   min-width: 0;
+  margin-inline: calc(-1 * var(--space-3));
+  padding-inline: var(--space-3);
 }
 
 .lab-power[data-on="true"] {
