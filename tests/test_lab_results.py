@@ -1,0 +1,261 @@
+import hashlib
+import json
+import shutil
+import sys
+import zlib
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tracecad import cli, lab, lab_results
+from tracecad.api import create_app
+from tracecad.cli import example
+from tracecad.sim import tools
+from tracecad.store import Store
+
+
+def test_identical_reports_of_different_revisions_are_independently_readable(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    first = store.save(example("led-circuit"), None)["revision"]
+    second = "b" * 32
+    body = json.dumps({"x": [1]})
+    monkeypatch.setattr(lab_results.time, "time", lambda: 1000.0)
+    lab_results.remember(store, "led-circuit", first, "agent", body)
+    monkeypatch.setattr(lab_results.time, "time", lambda: 2000.0)
+    lab_results.remember(store, "led-circuit", second, "agent", body)
+    rows = lab_results.list_results(store, "led-circuit")
+    assert len(rows) == 2
+    assert rows[0]["id"] != rows[1]["id"]
+    for row in rows:
+        result = lab_results.get_result(store, "led-circuit", row["id"])
+        assert result["revision"] == row["revision"]
+        assert result["created"] == row["created"]
+        assert result["report"]["revision"] == row["revision"]
+
+
+def test_result_routes_and_simulation(tmp_path):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    client.headers["Authorization"] = "Bearer secret"
+    url = "/api/projects/led-circuit/lab/results"
+    assert client.get(url).json() == {"results": []}
+    assert not (store.evidence_dir("led-circuit").parent / "lab-results").exists()
+    result = lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={}))
+    summary = client.get(url).json()["results"][0]
+    assert summary["source"] == "agent"
+    assert client.get(f"{url}/{summary['id']}").json()["report"] == result
+    assert client.get(f"{url}/bad").status_code == 404
+
+
+def test_retention_deduplication_and_limit(tmp_path):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    name = "led-circuit"
+    for i in range(51):
+        lab_results.remember(store, name, revision, "cli", json.dumps({"x": [i]}))
+    rows = lab_results.list_results(store, name)
+    assert len(rows) == 50
+    assert rows[0]["id"] == hashlib.sha256(f"{revision}\n".encode() + b'{"x": [50]}').hexdigest()
+    lab_results.remember(store, name, revision, "page", json.dumps({"x": [1]}))
+    rows = lab_results.list_results(store, name)
+    assert len(rows) == 50
+    assert rows[0]["source"] == "page"
+    lab_results.remember(store, name, revision, "cli", "x" * (lab_results.MAX_REPORT + 1))
+    assert len(lab_results.list_results(store, name)) == 50
+
+
+def test_storage_failure_does_not_change_report(tmp_path, monkeypatch, caplog):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    request = lab.Run(revision=revision, settings={})
+    expected = lab.run_lab(store, "led-circuit", request)
+
+    def fail(*args):
+        raise OSError("sensitive path")
+
+    monkeypatch.setattr(lab_results, "remember", fail)
+    assert lab.run_lab(store, "led-circuit", request) == expected
+    assert [record.getMessage() for record in caplog.records] == ["Lab result storage: OSError"]
+
+
+def test_private_design_is_not_stored(tmp_path, monkeypatch, caplog):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    inspect = store.inspect
+
+    def private(*args):
+        project = inspect(*args)
+        project["design"]["simulation_spec"] = {"bindings": {"D1": {"model": "private-secret"}}}
+        return project
+
+    monkeypatch.setattr(store, "inspect", private)
+    monkeypatch.setattr(lab, "_analyze", lambda *args: {"status": "partial"})
+    assert lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={})) == {
+        "status": "partial", "revision": revision
+    }
+    assert not (store.evidence_dir("led-circuit").parent / "lab-results").exists()
+    assert not caplog.records
+
+
+def test_list_does_not_decompress_and_read_selects_one(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    bodies = [json.dumps({"x": [i]}) for i in range(6)]
+    for body in bodies:
+        lab_results.remember(store, "led-circuit", revision, "agent", body)
+    digest = hashlib.sha256(f"{revision}\n".encode() + bodies[0].encode()).hexdigest()
+    with monkeypatch.context() as patch:
+        def fail(*args):
+            raise AssertionError("listing decompressed a report")
+
+        patch.setattr(lab_results.zlib, "decompress", fail)
+        assert len(lab_results.list_results(store, "led-circuit")) == 6
+    assert lab_results.get_result(store, "led-circuit", digest)["report"] == {
+        **json.loads(bodies[0]), "revision": revision
+    }
+    with pytest.raises(FileNotFoundError):
+        lab_results.get_result(store, "led-circuit", "0" * 64)
+
+
+def test_summary_matches_led_report(tmp_path):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    report = lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={}))
+    summary = lab_results.list_results(store, "led-circuit")[0]
+    assert set(summary) == {"id", "revision", "created", "source", "status", "engine", "axis", "settings",
+                            "waveform_sha256", "checks", "check_status", "traces", "points"}
+    assert {key: summary[key] for key in ("status", "engine", "axis", "settings")} == {
+        key: report[key] for key in ("status", "engine", "axis", "settings")
+    }
+    assert summary["waveform_sha256"] == report.get("waveform_sha256")
+    assert summary["checks"] == {status: sum(c["status"] == status for c in report["checks"])
+                                  for status in ("pass", "fail", "unknown")}
+    assert summary["check_status"] == {c["name"]: c["status"] for c in report["checks"]}
+    assert summary["traces"] == [trace["name"] for trace in report["traces"]]
+    assert summary["points"] == len(report["x"])
+    assert summary["revision"] == revision
+    assert summary["source"] == "agent"
+
+
+def test_agent_result_identity_with_and_without_storage(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    store.save(example("led-circuit"), None)
+    monkeypatch.setattr(lab, "_analyze", lambda *args: {
+        "status": "simulated", "engine": "test", "axis": "s", "settings": {"bench": "dc"},
+        "x": [0], "traces": [], "checks": [],
+    })
+    first = tools.submit(store, "led-circuit", None, {"bench": "dc"})
+    record = {key: value for key, value in first.items() if key != "id"}
+    body = (json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    assert first["id"] == hashlib.sha256(body).hexdigest()
+
+    def fail(*args):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(lab_results, "remember", fail)
+    assert tools.submit(store, "led-circuit", None, {"bench": "dc"})["id"] == first["id"]
+
+
+@pytest.mark.parametrize("name,settings", [
+    ("led-circuit", {}),
+    ("amplifier", {"bench": "operating-point", "corner": "nominal"}),
+])
+def test_run_returns_analyzed_report_with_or_without_storage(tmp_path, monkeypatch, name, settings):
+    if name == "amplifier" and not shutil.which("ngspice"):
+        pytest.skip("requires ngspice")
+    design = (example(name) if name == "led-circuit" else
+              json.loads((Path(__file__).resolve().parents[1] / "examples/amplifier/design.json").read_text()))
+    store = Store(tmp_path)
+    revision = store.save(design, None)["revision"]
+    expected = {**lab._analyze(design, settings), "revision": revision}
+    request = lab.Run(revision=revision, settings=settings)
+    assert lab.run_lab(store, name, request) == expected
+
+    def fail(*args):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(lab_results, "remember", fail)
+    assert lab.run_lab(store, name, request) == expected
+
+
+def test_sources_through_public_entry_points(tmp_path, monkeypatch, capsys):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    request = lab.Run(revision=revision, settings={})
+    name = "led-circuit"
+    lab.run_lab(store, name, request)
+    assert lab_results.list_results(store, name)[0]["source"] == "agent"
+
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    response = client.post(f"/api/projects/{name}/lab", headers={"Authorization": "Bearer secret"},
+                           json={"revision": revision, "settings": {}})
+    assert response.status_code == 200
+    assert lab_results.list_results(store, name)[0]["source"] == "page"
+
+    monkeypatch.setenv("TRACE_HOME", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["tracecad", "lab", name, "--settings", "{}"])
+    cli.main()
+    assert json.loads(capsys.readouterr().out)["revision"] == revision
+    assert lab_results.list_results(store, name)[0]["source"] == "cli"
+
+
+def test_total_storage_limit_evicts_oldest(tmp_path, monkeypatch):
+    store = Store(tmp_path)
+    revision = store.save(example("led-circuit"), None)["revision"]
+    bodies = [json.dumps({"x": [i]}) for i in range(4)]
+    sizes = [len(zlib.compress(body.encode())) for body in bodies]
+    monkeypatch.setattr(lab_results, "MAX_REPORT", 100)
+    monkeypatch.setattr(lab_results, "MAX_TOTAL", max(sizes) * 2)
+    for body in bodies:
+        lab_results.remember(store, "led-circuit", revision, "agent", body)
+    rows = lab_results.list_results(store, "led-circuit")
+    assert [row["id"] for row in rows] == [hashlib.sha256(f"{revision}\n".encode() + body.encode()).hexdigest()
+                                           for body in reversed(bodies[-2:])]
+    assert sum(sizes[-2:]) <= lab_results.MAX_TOTAL
+    assert sum(sizes[-3:]) > lab_results.MAX_TOTAL
+
+
+def test_results_access_and_get_does_not_create_store(identity_db, tmp_path, monkeypatch):
+    from tracecad.identity.auth import bootstrap
+
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
+    password = "synthetic test passphrase"
+    bootstrap(identity_db, "owner@example.org", password, "Owner")
+    store = Store(tmp_path)
+    app = create_app(store, None, identity_db=identity_db)
+    clients = {role: TestClient(app, base_url="http://localhost", headers={"X-Trace-Request": "1"})
+               for role in ("owner", "viewer", "stranger")}
+    assert clients["owner"].post("/api/auth/login", json={
+        "email": "owner@example.org", "password": password,
+    }).status_code == 200
+    for role in ("viewer", "stranger"):
+        email = f"{role}@example.org"
+        invite = clients["owner"].post("/api/admin/invitations", json={"email": email}).json()
+        assert clients[role].post("/api/auth/accept", json={
+            "token": invite["token"], "password": password, "display_name": role,
+        }).status_code == 200
+        assert clients[role].post("/api/auth/login", json={"email": email, "password": password}).status_code == 200
+    saved = clients["owner"].post("/api/snapshots", json={"design": example("led-circuit"), "expected": None})
+    assert saved.status_code == 200
+    revision = saved.json()["revision"]
+    assert clients["owner"].post("/api/projects/led-circuit/members",
+                                 json={"email": "viewer@example.org", "role": "viewer"}).status_code == 200
+    url = "/api/projects/led-circuit/lab/results"
+    folder = store.evidence_dir("led-circuit").parent / "lab-results"
+    for role, status in (("owner", 200), ("viewer", 200), ("stranger", 404)):
+        assert clients[role].get(url).status_code == status
+        assert clients[role].get(f"{url}/{'0' * 64}").status_code == 404
+        assert not folder.exists()
+    response = clients["owner"].post("/api/projects/led-circuit/lab",
+                                     json={"revision": revision, "settings": {}})
+    assert response.status_code == 200, response.text
+    summary = clients["viewer"].get(url)
+    assert summary.status_code == 200
+    result_id = summary.json()["results"][0]["id"]
+    result = clients["viewer"].get(f"{url}/{result_id}")
+    assert result.status_code == 200
+    assert result.json()["report"] == response.json()
+    assert clients["stranger"].get(url).status_code == 404
+    assert clients["stranger"].get(f"{url}/{result_id}").status_code == 404

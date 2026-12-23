@@ -80,6 +80,11 @@ def is_recognised_module(component: dict) -> bool:
     return any(identity in EMULATOR_PARTS or _is_wroom(identity) for identity in identities)
 
 
+def is_microcontroller(component: dict) -> bool:
+    """Whether a component is a microcontroller: declared as one, or a recognised module."""
+    return component.get("mcu") is not None or is_recognised_module(component)
+
+
 def _classification_issue(component: dict) -> str | None:
     try:
         statement = NonProgrammable.model_validate(component["non_programmable"])

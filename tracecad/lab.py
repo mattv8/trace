@@ -1,6 +1,7 @@
 """Revision-bound workbench for declared testbenches and legacy circuits."""
 
 import json
+import logging
 import re
 import threading
 from collections.abc import Callable
@@ -23,6 +24,8 @@ from .lab_models import (
 from .lab_spice import run_passive, validate_network
 from .pintrace import PinTrace
 from .store import Store
+
+_LOG = logging.getLogger(__name__)
 
 _SLOTS = threading.BoundedSemaphore(2)
 _SCHEMATIC = "Schematic model only. Layout, routing and physical operation are not verified."
@@ -205,14 +208,30 @@ def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInp
     return {**result, "settings": normalized}
 
 
+def _has_private_models(design: dict) -> bool:
+    from .sim.tools import check_private
+
+    try:
+        check_private(design, True)
+    except ValueError:
+        return True
+    return False
+
+
 def run_lab(store: Store, name: str, request: Run,
-            stimulus: tuple[PinTrace, StimulusInput] | None = None) -> dict:
+            stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent") -> dict:
     if not _SLOTS.acquire(blocking=False):
         raise RuntimeError("Lab busy")
     try:
         project = store.inspect(name, request.revision)
         report = _analyze(project["design"], request.settings, stimulus)
-        json.dumps(report, allow_nan=False)
+        body = json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":"))
+        try:
+            from . import lab_results
+            if not _has_private_models(project["design"]):
+                lab_results.remember(store, name, project["revision"], source, body)
+        except Exception as error:  # noqa: BLE001 - storage cannot change simulation outcomes
+            _LOG.warning("Lab result storage: %s", type(error).__name__)
         return {**report, "revision": project["revision"]}
     finally:
         _SLOTS.release()

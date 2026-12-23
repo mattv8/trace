@@ -67,7 +67,7 @@
   .page[data-ground='desk'] .page-header { justify-content: flex-start; align-items: center; gap: var(--space-1) var(--space-3); min-height: var(--h-toolbar); padding: 0 var(--space-1); }
   .page[data-ground='desk'] .page-header > :first-child { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-3); min-width: 0; }
   .page[data-ground='desk'] .page-title { min-width: 0; overflow-wrap: anywhere; }
-  .page[data-ground='desk'] .page-header .page-subtitle { margin: 0; }
+  .page[data-ground='desk'] .page-header .page-subtitle { margin: 0; overflow-wrap: anywhere; }
   .page[data-ground='desk'] .page-header > .btn:last-child { margin-inline-start: auto; }
   .page-body { min-width: 0; }
   .page-header { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-3); flex-wrap: wrap; }

@@ -251,9 +251,24 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         if identity_db is not None:
             project_identity.authorize(name, "run")
             return accounting.run_simulation(
-                name, "lab", lambda: lab.run_lab(store, name, inputs.model_copy(update={"revision": selected}))
+                name, "lab", lambda: lab.run_lab(
+                    store, name, inputs.model_copy(update={"revision": selected}), source="page")
             )
-        return lab.run_lab(store, name, inputs.model_copy(update={"revision": selected}))
+        return lab.run_lab(store, name, inputs.model_copy(update={"revision": selected}), source="page")
+
+    @app.get("/api/projects/{name}/lab/results")
+    def lab_results_list(name: str):
+        from . import lab_results
+
+        return {"results": lab_results.list_results(store, name)}
+
+    @app.get("/api/projects/{name}/lab/results/{result_id}")
+    def lab_result(name: str, result_id: str):
+        from . import lab_results
+
+        if re.fullmatch(r"[0-9a-f]{64}", result_id) is None:
+            raise HTTPException(status_code=404, detail="Not found")
+        return lab_results.get_result(store, name, result_id)
 
     @app.get("/api/projects/{name}/lab/firmware")
     def firmware_evidence(name: str, revision: str | None = None):

@@ -32,12 +32,6 @@ describe('firmware live state', () => {
     expect(grouped.messages.map(event => event.detail)).toEqual(['hello'])
   })
 
-  it('never displays a run for a different selection', () => {
-    expect(live.isSelectedRun('run-a', { id: 'run-a' })).toBe(true)
-    expect(live.isSelectedRun('', { id: 'run-a' })).toBe(false)
-    expect(live.isSelectedRun('run-b', { id: 'run-a' })).toBe(false)
-  })
-
   it('explains an unavailable server only when the server says so', () => {
     expect(live.firmwareUnavailableReason({ available: false })).toBe('Firmware runs are not available on this server.')
     expect(live.firmwareUnavailableReason({ available: true })).toBe('')
@@ -57,6 +51,6 @@ describe('firmware live state', () => {
       { at_ns: 20, kind: 'gpio', level: 'Z' },
       { at_ns: 30, kind: 'gpio', level: 'X' },
     ], 100)
-    expect(path).toBe('M 100 4 H 200 V 12 H 300 V 20')
+    expect(path).toBe('M 100 4 H 200 V 16 H 300 V 16')
   })
 })

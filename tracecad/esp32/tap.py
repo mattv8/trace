@@ -110,6 +110,10 @@ def _error(line: int, reason: str) -> ValueError:
     return ValueError(f"line {line}: {reason}")
 
 
+class TapCapacity(ValueError):
+    pass
+
+
 def _number(text: str, line: int, *, base: int = 10, limit: int = 0xFFFFFFFF) -> int:
     pattern = r"[0-9]+" if base == 10 else r"[0-9a-fA-F]+"
     if not re.fullmatch(pattern, text, flags=re.ASCII):
@@ -254,7 +258,7 @@ def decode(
                     initial[str(gpio)] = PinState(drive=drive, pull=pull)
                 else:
                     if len(events) == MAX_EVENTS:
-                        raise _error(line_no, "more than 10000 events")
+                        raise TapCapacity(str(_error(line_no, "more than 10000 events")))
                     events.append(PinEvent(t_ns=timestamp, gpio=gpio, drive=drive, pull=pull,
                                            source=source, timed_by=timed_by))
                     if gpio in _SEQUENCE_PADS:
@@ -281,7 +285,7 @@ def decode(
             if mask == _POWER_ON_MASK and timestamp == 0:
                 raise _error(line_no, "power-on reset outside the start of the run")
             if len(resets) == MAX_RESETS:
-                raise _error(line_no, f"more than {MAX_RESETS} resets")
+                raise TapCapacity(str(_error(line_no, f"more than {MAX_RESETS} resets")))
             sequence.append(f"R {mask:x} {_cause(cause)} {_cause(app_cause)}")
             origin = injections.get(timestamp, "firmware")
             if active is not None:
@@ -301,7 +305,7 @@ def decode(
             offset = _number(fields[3], line_no, base=16)
             value = _number(fields[4], line_no, base=16)
             if len(unmodelled) == MAX_UNMODELLED:
-                raise _error(line_no, f"more than {MAX_UNMODELLED} unmodelled records")
+                raise TapCapacity(str(_error(line_no, f"more than {MAX_UNMODELLED} unmodelled records")))
             unmodelled.append(Unmodelled(t_ns=timestamp, block=block, offset=offset, value=value))
     if active is not None and not truncated:
         raise _error(fault_line, "fault pair is not closed")

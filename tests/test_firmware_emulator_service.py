@@ -1,5 +1,6 @@
 """The emulator service and the worker's service back end, with real processes and a stand-in QEMU."""
 
+import json
 import os
 import shutil
 import signal
@@ -692,3 +693,52 @@ def test_the_service_command_line_takes_only_check(monkeypatch, tmp_path):
         protocol.main(["--run-seconds", "1"])
     monkeypatch.setenv("TRACE_EMULATOR_DIR", str(tmp_path))
     assert protocol.main(["--check"]) == 1
+
+
+def test_realtime_parameter_is_optional_and_strict():
+    assert protocol._request(run_request()).realtime is False
+    assert protocol._request(run_request(params={'end_ns': 100, 'realtime': True})).realtime is True
+    assert protocol._request(run_request(params={'end_ns': 100, 'realtime': False})).realtime is False
+    for params in ({'end_ns': 100, 'realtime': 1}, {'end_ns': 100, 'other': True}):
+        with pytest.raises(protocol.ProtocolError):
+            protocol._request(run_request(params=params))
+
+
+def test_stop_service_run_reaps_and_returns_identity(volume, stub, service):
+    binary = stub('hang')
+    process = service('hang')
+    backend = backend_for(volume, binary)
+    calls = []
+    def pump():
+        while not all((volume / RUN / name).exists() for name in execution.OUTPUTS):
+            time.sleep(0.01)
+        calls.append(1)
+        return execution.STOP if len(calls) == 3 else []
+    with backend.stage(RUN, folder(volume)) as staged:
+        for name in ('flash.bin', 'efuse.bin', 'lab.script'):
+            staged.create(name, b'data')
+        started = time.monotonic()
+        assert backend.execute(RUN, staged, 100, pump, realtime=True) == 'emulator:' + protocol.digest_file(binary)
+        elapsed = time.monotonic() - started
+        print(f"service stop: {elapsed:.3f}s")
+        assert elapsed < 5
+        args = json.loads(Path(str(stub.pidfile) + ".args").read_text())
+        assert args[args.index("-icount") + 1] == "shift=3,align=off,sleep=on"
+        assert not alive(wait_for_pid(stub))
+        assert not backend._unconfirmed.exists()
+        assert len(calls) == 3
+    process.wait(timeout=10)
+    service('hang')
+    assert backend.ready()
+
+
+def test_service_stop_before_outputs_is_an_error(volume, stub, service):
+    binary = stub('no-output')
+    service('no-output')
+    backend = backend_for(volume, binary)
+    with backend.stage(RUN, folder(volume)) as staged:
+        for name in ('flash.bin', 'efuse.bin', 'lab.script'):
+            staged.create(name, b'data')
+        with pytest.raises(ValueError, match='missing QEMU output'):
+            backend.execute(RUN, staged, 100, lambda: execution.STOP)
+    assert not backend._unconfirmed.exists()

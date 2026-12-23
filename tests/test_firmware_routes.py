@@ -271,7 +271,7 @@ def test_real_project_firmware_workflow(tmp_path, monkeypatch):
     assert client.post(f"{base}/run", json={**target, "scenario_id": "pulses", "actor": "forged"}).status_code == 400
     stale = client.post(f"{base}/scenario", json={**target, "expected": "0" * 32, "scenario": scenario})
     assert stale.status_code == 409
-    assert "revision" not in stale.text
+    assert stale.json() == {"detail": "The design changed. Nothing was saved.", "code": "revision-conflict"}
     assert client.post(f"{base}/exception", json={}).status_code == 403
 
 

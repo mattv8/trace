@@ -1,0 +1,104 @@
+import { describe, expect, it } from 'vitest'
+import { changedChecks, checkWords, comparisonLine, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+
+describe('source words', () => {
+  it.each([
+    ['page', 'From this page'],
+    ['agent', 'From an agent'],
+    ['cli', 'From the command line'],
+  ])('%s', (source, expected) => {
+    expect(SOURCE_WORDS[source as 'page' | 'agent' | 'cli']).toBe(expected)
+  })
+})
+
+describe('check words', () => {
+  it.each([
+    [{ pass: 6, fail: 0, unknown: 0 }, ['0 fail', '0 not verified', '6 pass']],
+    [{ pass: 0, fail: 2, unknown: 1 }, ['2 fail', '1 not verified', '0 pass']],
+  ])('counts %j', (checks, expected) => {
+    expect(checkWords(checks)).toEqual(expected)
+  })
+})
+
+describe('result title', () => {
+  it.each([
+    ['a scenario', { scenario: 'boot' }, 'boot'],
+    ['a bench without a corner', { bench: 'rig-a' }, 'rig-a'],
+    ['a bench with a corner', { bench: 'rig-a', corner: 'slow' }, 'rig-a, slow'],
+    ['a mode', { mode: 'transient' }, 'transient'],
+    ['a scenario before a bench', { scenario: 'boot', bench: 'rig-a' }, 'boot'],
+    ['empty settings', {}, 'Analysis'],
+    ['null settings', null, 'Analysis'],
+  ])('for %s', (_label, settings, expected) => {
+    expect(resultTitle({ settings })).toBe(expected)
+  })
+})
+
+describe('result badges', () => {
+  const clean = { pass: 0, fail: 0, unknown: 0 }
+  it.each([
+    ['simulated', 'simulated', clean, [{ word: 'Simulated', tone: 'info' }]],
+    ['partial', 'partial', clean, [{ word: 'Partial', tone: 'warning' }]],
+    ['unavailable', 'unavailable', clean, [{ word: 'Unavailable', tone: 'neutral' }]],
+    ['other status text', 'ok', clean, [{ word: 'ok', tone: 'neutral' }]],
+    ['no status', null, clean, []],
+    ['a fail count', 'simulated', { pass: 4, fail: 2, unknown: 1 }, [{ word: 'Simulated', tone: 'info' }, { word: '2 fail', tone: 'fail' }]],
+    ['an unknown count', 'simulated', { pass: 4, fail: 0, unknown: 1 }, [{ word: 'Simulated', tone: 'info' }, { word: '1 not verified', tone: 'warning' }]],
+    ['a pass count', 'simulated', { pass: 4, fail: 0, unknown: 0 }, [{ word: 'Simulated', tone: 'info' }, { word: '4 pass', tone: 'pass' }]],
+    ['no count', 'simulated', clean, [{ word: 'Simulated', tone: 'info' }]],
+  ])('%s', (_label, status, checks, expected) => {
+    expect(resultBadges({ status, checks })).toEqual(expected)
+  })
+})
+
+describe('group results', () => {
+  it('splits by revision, keeping the given order', () => {
+    const results = [{ id: 'a', revision: 'r2' }, { id: 'b', revision: 'r1' }, { id: 'c', revision: 'r2' }]
+    expect(groupResults(results, 'r2')).toEqual({
+      current: [{ id: 'a', revision: 'r2' }, { id: 'c', revision: 'r2' }],
+      older: [{ id: 'b', revision: 'r1' }],
+    })
+  })
+})
+
+describe('previous result', () => {
+  const current = { id: 'now', revision: 'r1', created: '2026-12-23T12:00:00Z', settings: { scenario: 'boot', mode: 'fast' } }
+  const sameSettings = { id: 'old', revision: 'r1', created: '2026-12-22T12:00:00Z', settings: { mode: 'fast', scenario: 'boot' } }
+  it.each([
+    ['same settings in another key order', [sameSettings], sameSettings],
+    ['other revision', [{ ...sameSettings, revision: 'r0' }], undefined],
+    ['other settings', [{ ...sameSettings, settings: { scenario: 'boot' } }], undefined],
+    ['created after the current result', [{ ...sameSettings, created: '2026-12-24T12:00:00Z' }], undefined],
+    ['no earlier result', [], undefined],
+  ])('%s', (_label, results, expected) => {
+    expect(previousResult([...results, current], current)).toEqual(expected)
+  })
+
+  it('takes the newest of several matches before the current result', () => {
+    const older = { ...sameSettings, id: 'older', created: '2026-12-20T12:00:00Z' }
+    expect(previousResult([older, sameSettings, current], current)).toEqual(sameSettings)
+  })
+})
+
+describe('changed checks', () => {
+  it.each([
+    ['none', { a: 'pass' }, { a: 'pass' }, []],
+    ['one status change', { a: 'pass', b: 'fail' }, { a: 'pass', b: 'pass' }, ['b']],
+    ['one added and one removed', { a: 'pass' }, { b: 'pass' }, ['a', 'b']],
+    ['sorted', { 'Supply rail': 'pass', 'Reset sequencing': 'pass' }, { 'Supply rail': 'fail', 'Reset sequencing': 'fail' }, ['Reset sequencing', 'Supply rail']],
+  ])('%s', (_label, before, after, expected) => {
+    expect(changedChecks(before, after)).toEqual(expected)
+  })
+})
+
+describe('comparison line', () => {
+  const current = { check_status: { 'Supply rail': 'fail', 'Reset sequencing': 'pass', Clock: 'pass' } }
+  it.each([
+    ['no previous result', undefined, ''],
+    ['nothing changed', { check_status: { 'Supply rail': 'fail', 'Reset sequencing': 'pass', Clock: 'pass' } }, 'Previous result with these settings: no check changed.'],
+    ['one check changed', { check_status: { 'Supply rail': 'pass', 'Reset sequencing': 'pass', Clock: 'pass' } }, 'Previous result with these settings: 1 check changed (Supply rail).'],
+    ['two checks changed', { check_status: { 'Supply rail': 'pass', 'Reset sequencing': 'fail', Clock: 'pass' } }, 'Previous result with these settings: 2 checks changed (Reset sequencing, Supply rail).'],
+  ])('%s', (_label, previous, expected) => {
+    expect(comparisonLine(previous, current)).toBe(expected)
+  })
+})

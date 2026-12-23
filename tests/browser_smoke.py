@@ -3,10 +3,13 @@
 Run: uv run --with playwright==1.66.0 python tests/browser_smoke.py
 """
 
+import base64
 import os
 import re
+import time
 from functools import partial
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error, Page, expect, sync_playwright
 
@@ -45,6 +48,22 @@ def open_view(page: Page, name: str) -> None:
         page.locator("#add-view-menu").get_by_role("button", name=name, exact=True).click()
     else:
         button.click()
+
+
+def open_simulation(page: Page) -> None:
+    details = page.locator("#lab-new-simulation")
+    expect(details).to_be_visible()
+    if details.get_attribute("open") is None:
+        details.locator("summary").click()
+
+
+def expect_unique_ids(page: Page) -> None:
+    duplicates = page.evaluate("""() => {
+        const counts = new Map();
+        document.querySelectorAll('[id]').forEach(el => counts.set(el.id, (counts.get(el.id) || 0) + 1));
+        return [...counts].filter(([, count]) => count > 1);
+    }""")
+    assert not duplicates, f"Duplicate ids: {duplicates}"
 
 
 def open_inspector(page: Page) -> None:
@@ -276,24 +295,39 @@ def exercise_tables(page: Page) -> None:
 def exercise_lab(page: Page, label: str) -> None:
     page.goto(URL.replace("led-circuit", "garage-controller"))
     expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("garage-controller")
+    expect(page.get_by_role("tab", name="Lab", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Close Lab view")).to_have_count(0)
+    page.get_by_role("button", name="Add view").click()
+    expect(page.locator("#add-view-menu").get_by_role("button", name="Lab", exact=True)).to_have_count(0)
+    page.keyboard.press("Escape")
     open_view(page, "Lab")
     expect(page.locator("#inspector")).to_have_count(0)
+    parts = page.locator("#lab-part-switch")
+    circuit = parts.get_by_role("button", name=re.compile(r"^Circuit"))
+    circuit.click()
+    expect(circuit).to_have_attribute("aria-pressed", "true")
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    expect(circuit).to_have_attribute("aria-pressed", "true")
+    open_simulation(page)
+    expect_unique_ids(page)
     page.locator('[data-lab-field="scenario"] select').select_option("lock")
     supply = page.locator('[data-lab-field="voltage"] input')
     run = page.get_by_role("button", name="Run scenario")
     supply.fill("31")
     expect(run).to_be_disabled()
     supply.fill("19.5")
-    run.click()
+    with page.expect_request(lambda req: req.method == "POST" and req.url == "http://127.0.0.1:18300/api/projects/garage-controller/lab"):
+        run.click()
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
+    first_result = page.locator("#lab-result-list [data-lab-result]").first
+    expect(first_result).to_have_attribute("aria-current", "true")
     expect(page.locator('[data-check-name="Command pulse width"]')).to_contain_text("2200")
     chart = page.locator("#lab-scope svg[role=group]")
     chart.press("End")
     expect(page.locator("#lab-readout")).to_contain_text("2800 ms")
     expect(page.locator('[data-lab-trace="LOCK LED current"]')).to_have_count(1)
     expect(page.locator('[data-lab-trace="LOCK contact"]')).to_have_count(1)
-    expect(page.locator("#lab-firmware")).to_be_visible()
-    expect(page.locator("#lab-firmware-empty")).to_contain_text("No firmware evidence yet")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-lab.png"))
@@ -302,7 +336,7 @@ def exercise_lab(page: Page, label: str) -> None:
     open_view(page, "Lab")
     expect(page.locator("#lab-readout")).to_contain_text("2800 ms")
     supply.fill("18")
-    expect(page.locator("#lab-scope")).to_have_count(0)
+    expect(page.locator("#lab-scope")).to_be_visible()
 
 
 def exercise_late_response(page: Page) -> None:
@@ -332,6 +366,8 @@ def exercise_late_response(page: Page) -> None:
     page.route(f"{base}**", intercept)
     page.reload()
     open_view(page, "Lab")
+    page.locator("#lab-part-switch").get_by_role("button", name=re.compile(r"^Circuit")).click()
+    open_simulation(page)
     scenario = page.locator('[data-lab-field="scenario"] select')
     scenario.select_option("door")
     run = page.get_by_role("button", name="Run scenario")
@@ -341,6 +377,7 @@ def exercise_late_response(page: Page) -> None:
     for selected in (other, revision):
         selector.select_option(selected)
         expect(page.locator("#lab-panel")).to_contain_text(selected[:12])
+        open_simulation(page)
         if selected == revision:
             expect(run).to_be_enabled()
         else:
@@ -354,6 +391,218 @@ def exercise_late_response(page: Page) -> None:
         delayed.fulfill(response=delayed.fetch())
     page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     expect(check).to_contain_text("2200")
+
+
+class FirmwareFake:
+    def __init__(self, page: Page) -> None:
+        self.base = "http://127.0.0.1:18300/api/projects/garage-controller/firmware"
+        self.capabilities = page.request.get(f"{self.base}/capabilities").json()
+        self.capabilities.update(assignments={}, uploads={}, runs=[], times={})
+        self.revision = self.capabilities["revision"]
+        self.target = next(mcu["target"] for mcu in self.capabilities["mcus"] if mcu["ref"] == "U1")
+        self.image = "a" * 64
+        self.run = {
+            "id": "smoke-live", "revision": self.revision, "ref": "U1", "target": self.target,
+            "image": self.image, "kind": "live", "origin": "local", "status": "queued", "checks": [],
+            "scenario": {"id": "live", "end_ns": 60000000000, "inputs": [], "feedback": [], "pulls": {"0": 1}},
+        }
+        self.events = [{"at_ns": 100000000, "kind": "gpio", "gpio": 25, "level": 1},
+                       {"at_ns": 200000000, "kind": "input", "gpio": 0, "level": 1}]
+        self.text = 'serial marker <img src=x onerror="alert(1)"> \x1b]8;;https://example.com\x07link\x1b]8;;\x07'
+        self.polls = 0
+        self.session_polls = 0
+        self.stopped = False
+        self.requests: list[str] = []
+        self.injections: list[tuple[int, float]] = []
+        self.answered: list[float] = []
+        self.evidence = page.request.get(
+            f"http://127.0.0.1:18300/api/projects/garage-controller/lab/firmware?revision={self.revision}"
+        ).json()
+        self.evidence["records"] = [{
+            "sha256": "c" * 64, "method": "emulated-peripheral",
+            "subject": {"kind": "fixture", "target": "tinypico", "firmware_sha256": "d" * 64,
+                        "source_commit": "25a9146abcdef0123456789", "source_commit_verified": True,
+                        "controller_sources_sha256": {}, "toolchain": {}},
+            "emulator": {"base_commit": "fe9e6cc460eef0358d409614ceeebf67bf96846c",
+                         "patch_series_sha256": "f" * 64, "seed": 1},
+            "models": [], "scenarios": [], "interventions": [], "not_evidence_for": [],
+            "created_at": "2026-12-21T00:00:00+00:00", "gates": [], "faults": [],
+        }]
+
+    def evidence_route(self, route) -> None:
+        route.fulfill(json=self.evidence)
+
+    def handle(self, route) -> None:
+        request = route.request
+        path = urlsplit(request.url).path.removeprefix(urlsplit(self.base).path)
+        method = request.method
+        if method == "POST":
+            self.requests.append(path)
+        if path == "/capabilities":
+            route.fulfill(json=self.capabilities)
+        elif path == "/history":
+            route.fulfill(json={"revision": self.revision, "older": [], "times": {}, "reusable": {}})
+        elif path == "/build" and method == "POST":
+            self.capabilities["assignments"]["U1"] = {"target": self.target, "image": self.image}
+            route.fulfill(json={"revision": self.revision, "ref": "U1", "target": self.target, "image": self.image})
+        elif path == "/live" and method == "POST":
+            self.stopped = False
+            self.session_polls = 0
+            self.run = {**self.run, "id": f"smoke-live-{self.requests.count('/live')}", "status": "queued", "checks": []}
+            self.capabilities["runs"] = [self.run.copy(), *self.capabilities["runs"]]
+            route.fulfill(json=self.run)
+        elif path == "/stop" and method == "POST":
+            self.stopped = True
+            self.run["status"] = "unknown"
+            self.run["checks"] = [{"kind": "session", "status": "unknown", "detail": "stopped"}]
+            self.capabilities["runs"] = [self.run.copy(), *self.capabilities["runs"][1:]]
+            route.fulfill(json={"stopping": True})
+        elif path == "/inject" and method == "POST":
+            self.injections.append((request.post_data_json["level"], time.monotonic()))
+            if request.post_data_json["level"] == 0:
+                time.sleep(0.35)
+                self.answered.append(time.monotonic())
+            route.fulfill(json={"queued": True})
+        elif path.endswith("/live"):
+            self.polls += 1
+            self.session_polls += 1
+            phase = "off" if self.stopped else ("waiting" if self.session_polls == 1 else "starting" if self.session_polls == 2 else "on")
+            query = parse_qs(urlsplit(request.url).query)
+            event_after = int(query.get("events_after", ["0"])[0])
+            serial_after = int(query.get("serial_after", ["0"])[0])
+            data = self.text.encode()
+            sent_events = self.events[event_after:] if phase in ("on", "off") else []
+            serial = data[serial_after:] if phase in ("on", "off") else b""
+            route.fulfill(json={
+                "run": {**self.run, "status": "unknown" if self.stopped else "running" if phase in ("starting", "on") else "queued"},
+                "phase": phase,
+                "session": {"began": "2026-01-01T00:00:00Z" if phase in ("on", "off") else None,
+                            "elapsed_ms": 1200 if phase in ("on", "off") else None, "limit_ms": 60000,
+                            "stopping": False, "ended": None, "reason": None},
+                "events": sent_events, "next": event_after + len(sent_events), "more": False,
+                "serial": {"data": base64.b64encode(serial).decode(), "next": serial_after + len(serial),
+                           "bytes": len(data) if phase in ("on", "off") else 0, "truncated": False},
+                "serial_allowed": True, "injectable": [0] if phase == "on" else [],
+            })
+        elif path.endswith("/trace"):
+            route.fulfill(json={"events": self.events, "next": len(self.events), "more": False})
+        elif path.endswith("/serial"):
+            route.fulfill(json={"text": self.text, "bytes": len(self.text.encode()), "truncated": False})
+        elif "/runs/smoke-live-" in path:
+            route.fulfill(json=self.run)
+        else:
+            route.fallback()
+
+
+def exercise_firmware(page: Page, label: str) -> None:
+    fake = FirmwareFake(page)
+    page.route(f"{fake.base}/**", fake.handle)
+    evidence_url = "**/api/projects/garage-controller/lab/firmware?**"
+    page.route(evidence_url, fake.evidence_route)
+    page.evaluate("localStorage.removeItem('trace-lab:garage-controller')")
+    page.goto(URL.replace("led-circuit", "garage-controller"))
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    firmware = page.locator("#lab-part-switch").get_by_role("button", name=re.compile(r"^Firmware"))
+    expect(firmware).to_have_attribute("aria-pressed", "true")
+    expect(page.locator("#lab-firmware-evidence")).to_have_count(1)
+    expect(page.locator("#lab-firmware-records")).to_have_count(1)
+    expect_unique_ids(page)
+    device = page.locator('[data-mcu-ref="U1"]')
+    bar = page.locator('[data-power-for="U1"]')
+    power = bar.locator("[data-power-button]")
+    expect(bar.locator("[data-power-status]")).to_have_text("Upload firmware first.")
+    expect(power).to_have_attribute("aria-disabled", "true")
+    expect(power).to_have_attribute("data-variant", "secondary")
+    expect(device.get_by_role("button", name="Upload firmware")).to_have_attribute("data-variant", "primary")
+    device.get_by_role("button", name="Upload firmware").click()
+    upload = device.locator('[data-upload-for="U1"]')
+    upload.locator('input[type="file"]').set_input_files([
+        {"name": "bootloader.bin", "mimeType": "application/octet-stream", "buffer": b"\xe9\x00"},
+        {"name": "partitions.bin", "mimeType": "application/octet-stream", "buffer": b"\xaa\x50"},
+        {"name": "firmware.bin", "mimeType": "application/octet-stream", "buffer": b"\xe9" + bytes(28671)},
+    ])
+    for role in ("bootloader", "partitions", "firmware"):
+        expect(upload.locator(f'[data-upload-role="{role}"]')).to_have_count(1)
+    upload.get_by_role("button", name="Upload", exact=True).click()
+    expect(power).to_be_focused()
+    assert fake.requests.count("/build") == 1
+    expect(power).to_have_attribute("aria-disabled", "false")
+    bar.locator("[data-power-status]").evaluate("""el => {
+        window.smokePowerStates = [];
+        new MutationObserver(() => window.smokePowerStates.push(el.textContent)).observe(el, {childList: true, subtree: true, characterData: true});
+    }""")
+    power.click()
+    expect(bar.locator("[data-power-status]")).to_have_text("On")
+    states = page.evaluate("window.smokePowerStates")
+    assert [state for state in states if state in ("Waiting for the emulator…", "Starting…", "On")] == [
+        "Waiting for the emulator…", "Starting…", "On"
+    ], states
+    assert fake.requests.count("/live") == 1
+    expect(bar).to_contain_text(re.compile(r"0:0[1-9] of 1:00"))
+    expect(page.locator('[data-io-ref="K1"]')).to_have_attribute("data-io-state", "on")
+    page.locator("#lab-firmware-evidence > summary").click()
+    page.locator("#lab-panel").evaluate("el => { el.scrollTop = 400 }")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    position = page.evaluate("""() => {
+        const panel = document.querySelector('#lab-panel'), bar = document.querySelector('[data-power-for="U1"]');
+        return {scroll: panel.scrollTop, panel: panel.getBoundingClientRect().top, bar: bar.getBoundingClientRect().top};
+    }""")
+    assert position["scroll"] > 0 and abs(position["panel"] - position["bar"]) < 2, position
+    serial = page.locator("#firmware-serial")
+    expect(serial).to_contain_text("serial marker")
+    expect(serial).to_contain_text("<img src=x")
+    serial.scroll_into_view_if_needed()
+    expect(serial.locator("[data-serial-layer] .xterm-rows")).to_contain_text("serial marker")
+    expect(serial.locator("img, a")).to_have_count(0)
+    expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("K1")
+    expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("Closed")
+    boot = page.get_by_role("button", name="Press BOOT")
+    boot.scroll_into_view_if_needed()
+    box = boot.bounding_box()
+    assert box
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    page.mouse.up()
+    expect(boot).to_have_attribute("aria-pressed", "false")
+    boot.focus()
+    page.keyboard.down("Space")
+    page.keyboard.up("Space")
+    page.wait_for_timeout(1500)
+    assert [level for level, _ in fake.injections] == [0, 1, 0, 1], fake.injections
+    for index in range(2):
+        assert fake.injections[index * 2 + 1][1] - fake.injections[index * 2][1] >= 0.25
+        assert fake.injections[index * 2 + 1][1] >= fake.answered[index]
+    restart = page.get_by_role("button", name="Restart", exact=True)
+    restart.focus()
+    expect(restart).to_be_focused()
+    with page.expect_response(lambda response: response.url == f"{fake.base}/live" and response.request.method == "POST"):
+        restart.press("Enter")  # WebKit takes the focus from every button on a mouse click.
+    expect(bar.locator("[data-power-status]")).to_have_text("On")
+    expect(restart).to_be_focused()
+    assert fake.requests.count("/live") == 2
+    assert fake.requests.count("/stop") == 1
+    power.click()
+    toggle = page.locator("[data-run-list-toggle] button")
+    if toggle.is_visible():
+        toggle.click()
+    expect(page.locator('[data-firmware-run="smoke-live-2"]')).to_contain_text("Finished")
+    expect(page.locator("#firmware-gpio-lanes").get_by_role("button", name="Play")).to_be_visible()
+    slider = page.get_by_role("slider", name="Replay time")
+    before = slider.input_value()
+    page.locator("#firmware-gpio-lanes").get_by_role("button", name="Play").click()
+    page.wait_for_timeout(150)
+    assert slider.input_value() != before
+    polls = fake.polls
+    page.wait_for_timeout(1200)
+    assert fake.polls == polls
+    assert fake.requests.count("/stop") == 2
+    expect_unique_ids(page)
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-firmware.png"))
+    page.unroute(f"{fake.base}/**", fake.handle)
+    page.unroute(evidence_url, fake.evidence_route)
 
 
 def exercise_model_fallback(page: Page) -> None:
@@ -524,6 +773,7 @@ def main() -> None:
                                 exercise_saved_layers(page)
                             exercise_model_fallback(page)
                             exercise_lab(page, label)
+                            exercise_firmware(page, label)
                             if viewport_name == "desktop":
                                 exercise_late_response(page)
                                 exercise_appearance_switch(page)

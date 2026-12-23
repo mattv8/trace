@@ -1,0 +1,33 @@
+import type { LabResultSummary } from './lab'
+import { groupResults, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import { relativeTime } from './labRuns'
+import { MetaRow } from './MetaRow'
+
+type Props = {
+  results: LabResultSummary[]
+  revision: string
+  selected: string
+  fresh: Set<string>
+  loading: boolean
+  error: string
+  unsupported: boolean
+  onSelect: (id: string) => void
+  onRetry: () => void
+}
+
+export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, onSelect, onRetry }: Props) {
+  if (unsupported && !results.length && !loading && !error) return null
+  const groups = groupResults(results, revision)
+  const now = new Date()
+  const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)}>
+    <span>{resultTitle(result)}</span>
+    <span className="lab-result-badges">{resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}{fresh.has(result.id) && <span className="badge" data-status="info">New</span>}{older && <span className="badge mono" data-status="neutral">{result.revision.slice(0, 12)}</span>}</span>
+    <span className="muted"><MetaRow items={[SOURCE_WORDS[result.source], relativeTime(result.created, now)]} /></span>
+  </button>
+  return <nav id="lab-result-list" aria-label="Simulation results">
+    <h3 className="section-title">This revision</h3>
+    {error && <div role="alert">{error} <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
+    {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>No simulations yet. Run one here, or ask an agent.</div> : groups.current.map(item => row(item, false))}
+    {!!groups.older.length && <details id="lab-older-results" open={groups.older.some(item => item.id === selected)}><summary>Older revisions ({groups.older.length})</summary>{groups.older.map(item => row(item, true))}</details>}
+  </nav>
+}

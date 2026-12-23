@@ -6,7 +6,7 @@ import pytest
 from test_evidence import record
 from test_lab import recorded_trace
 
-from tracecad import evidence, lab_garage, pintrace
+from tracecad import evidence, lab_garage, lab_results, pintrace
 from tracecad.cli import example
 from tracecad.lab_evidence import RECORD_LIMIT
 from tracecad.lab_stimulus import stimulus_for
@@ -126,7 +126,10 @@ def test_pin_trace_drives_lab_and_names_record(project, solver, monkeypatch, cap
                                   "steered": False, "interventions": ["bench"]}
     assert "capture" not in report
     assert solver[0] is not None
-    assert sorted(path.relative_to(store.root) for path in store.root.rglob("*")) == before
+    results_dir = store.evidence_dir(PROJECT).parent / "lab-results"
+    assert sorted(path.relative_to(store.root) for path in store.root.rglob("*")
+                  if not path.is_relative_to(results_dir)) == before
+    assert lab_results.list_results(store, PROJECT)[0]["source"] == "cli"
 
 
 def test_lookup_builds_declaration_from_record(project):

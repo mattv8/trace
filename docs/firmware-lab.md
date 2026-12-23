@@ -119,7 +119,48 @@ codes, so an ordinary regulator can still need a statement. For example, a
 suffix such as `/NOPB` or a prefix such as `SN74` can keep a part from matching
 KiCad's name. Second, saving statements starts a new revision. Its pin and
 PCBWay reviews reopen, and it has no firmware assignments or test results yet.
-Confirm the chips before you assign firmware.
+Confirm the chips before you assign firmware. The Lab page can copy firmware and
+scenarios from the older revision (see [Use the Lab page](#use-the-lab-page));
+runs have to be repeated.
+
+## Use the Lab page
+
+The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
+**Firmware**. Each microcontroller on the design has a device record there.
+
+- **Upload firmware** takes `bootloader.bin`, `partitions.bin` and `firmware.bin`,
+  which PlatformIO writes into `.pio/build/<environment>/`. It also takes one raw
+  flash image of exactly the module's flash size. The page checks the files
+  before it sends them.
+- **Power on** starts a virtual device that runs the uploaded firmware in about
+  real time, for at most 60 seconds. One device per project runs at a time. Each
+  start is fresh: settings that the firmware saved are not kept. **Power off**
+  ends the session early. If the page stops asking for updates, for example
+  when it is closed, the device switches off after about 20 seconds. The page
+  shows the device about one second late.
+- **Record 10 s** runs the first 10 seconds of device time, faster than real
+  time. The finished run then has **Play**, **Pause** and a time slider.
+- **Serial output** shows what the firmware prints on UART0. Only owners and
+  editors can read it, because firmware can print passwords. **Copy** copies
+  the plain text. A running session shows its text as it arrives. A finished run
+  shows the complete text, not on the time axis.
+- **Pins** show digital levels and analog voltages on one time axis. A level that
+  is not known is drawn dashed.
+- **Lamps, relays and buttons** are found from the design. LEDs and buttons are
+  recognised by their KiCad footprint library (`LED_`, `Button_Switch_`). Relays
+  are recognised by their library (`Relay_`) or by a built-in photo-relay model.
+  Each part is traced to a pin directly or through one resistor. A part that
+  cannot be traced shows the reason. Its state follows the pin level, so a lamp
+  that is on does not show that the part works. While the device is on, buttons
+  can be pressed. Holding BOOT while powering on is not supported.
+- **Scenarios** are written by agents (see [Run a scenario](#run-a-scenario)).
+  The page runs them with **Run**. It does not write them.
+- **After a design change**, runs of older revisions stay in the list and are
+  marked. **Use firmware and N scenarios from** a revision copies that revision's
+  firmware and the scenarios that still fit the current design. Scenarios that
+  no longer fit are left out. Runs are not copied: run them again.
+- **What counts.** Only scenario runs are qualification evidence. Recorded starts
+  and powered-on sessions never are. Their summaries say so.
 
 ## Run a scenario
 
@@ -266,6 +307,11 @@ are `pulse`, `quiet`, `level`, or `serial`; pulse bounds are optional. Pins must
 bound to reviewed connected nets. Conflicting external drivers, pulls and
 assertions on externally driven nets are rejected.
 
+Run kinds are `qualification` and `experiment` for scenario runs, and `start`
+and `live` for recorded starts and powered-on sessions. `firmware_run` and the
+HTTP `run` route accept only the first two. Sessions are started from the page
+or with the HTTP `start` and `live` routes.
+
 Feedback is a delayed, optionally inverted **digital** connection from an
 output to an input. It is not an analog, relay, or circuit simulation. The
 model supports direct GPIO input reads, not GPIO input matrix routing to
@@ -283,8 +329,11 @@ and reserved run space reach the 512 MiB admission threshold across their
 projects, even when an editor makes the request. Exceptions, commands and
 bookkeeping can take usage slightly over that threshold.
 
-To make room, the project being written may discard old finished experiments
-and unused images. Qualification runs and their events, current assignments,
+To make room, the project being written may discard old finished experiments,
+finished recorded starts and sessions, and unused images. At most 50 finished
+recorded starts and sessions are kept per project; the oldest go first. While a
+device is on, its serial output is kept outside that budget: 256 KiB for each
+of the newest 20 sessions. Qualification runs and their events, current assignments,
 scenarios, exceptions, and queued or running runs are retained. Data in another
 project is not removed; write to that project to reduce its data.
 Images used only by older revisions may be removed; their run records and
@@ -324,12 +373,37 @@ there is no worker enrollment or attestation. Origin and engine are provenance,
 not proof of a particular machine. Protect the store and the worker's Docker
 access accordingly. Project permissions still apply to API and MCP operations.
 
-HTTP uses `/api/projects/{name}/firmware`: GET `capabilities` and
-`qualification` accept optional `revision`; GET `runs/{run_id}` and
-`runs/{run_id}/trace` return status and paged trace. POST `register`, `build`,
-`scenario`, `run`, `inject`, and `exception` take the corresponding fields
-above as JSON. Trace accepts `after` and `limit` query parameters. Qualification
-also returns `can_review`.
+HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON.
+
+- GET `capabilities` and `qualification` accept optional `revision`.
+  Qualification also returns `can_review`.
+- GET `history` accepts optional `revision`. It returns `older` (runs of other
+  revisions), `times` (ISO 8601 UTC times keyed by run ID) and `reusable`
+  (older firmware that fits the current revision, with its scenario IDs).
+- GET `runs/{run_id}` and `runs/{run_id}/trace` return status and paged trace.
+  The trace accepts `after` and `limit` query parameters.
+- GET `runs/{run_id}/serial` returns `text`, `bytes` and `truncated`. It needs
+  permission to run.
+- GET `runs/{run_id}/live` answers for a powered-on session (kind `live`). Its
+  query parameters are `events_after`, `serial_after` (a byte offset), `phase`
+  (the phase last seen; omit it on the first request) and `wait` (0 to 10
+  seconds). The answer has `run`, `phase`, `session`, `events`, `next`, `more`,
+  `serial` (base64 `data`, `next`, `bytes` and `truncated`), `serial_allowed`
+  and `injectable`. It returns early when events, serial bytes or the phase
+  change, and at the deadline otherwise. Phases are `waiting`, `starting`, `on`,
+  `stopping` and `off`.
+- POST `register`, `build`, `scenario`, `run`, `inject` and `exception` take the
+  corresponding fields above. `inject` also accepts live sessions.
+- POST `start` takes `expected` and `ref`, and records 10 s of device time. POST
+  `live` takes the same fields and powers a device on. Each returns the run.
+- POST `stop` takes `run_id` and returns `stopping`.
+- POST `reuse` takes `expected`, `ref` and `from_revision`. It needs permission
+  to write. It returns `revision`, `ref`, `target`, `image`, `scenarios` and
+  `skipped`.
+
+A refusal or conflict answers with `detail` and a stable `code`, for example
+`no-firmware` or `already-on`. MCP has no tools for live sessions, recorded
+starts, reuse or history.
 
 ## Exceptions and manufacturing
 

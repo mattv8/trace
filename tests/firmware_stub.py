@@ -11,10 +11,12 @@ from tracecad.firmware.emulator_service import check
 ROOT = Path(__file__).resolve().parents[1]
 
 STUB = """#!{python}
-import os, sys, time
+import json, os, sys, time
 MODE = {mode!r}
 PIDFILE = {pidfile!r}
 args = sys.argv[1:]
+with open(PIDFILE + ".args", "w") as handle:
+    json.dump(args, handle)
 def values(flag):
     return [args[i + 1] for i, a in enumerate(args) if a == flag]
 machine = values("-machine")[0]
@@ -25,6 +27,8 @@ events = next(c.split("path=")[1] for c in chardevs if "id=lab-events" in c)
 uart = values("-serial")[0].removeprefix("file:")
 with open(PIDFILE, "w") as handle:
     handle.write(str(os.getpid()))
+if MODE == "no-output":
+    time.sleep(600)
 for name in (tap, events, uart):
     open(name, "w").write("trace-tap 1\\n" if name == tap else "trace-lab 1\\n")
 if MODE == "oversize":

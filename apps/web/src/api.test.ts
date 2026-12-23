@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, isProjectHomeHash, matchesComponent, currentFindings, groupFindings, viewerProject } from './api'
+import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, isProjectHomeHash, matchesComponent, currentFindings, groupFindings, viewerProject, toBase64 } from './api'
 import type { Project } from './types'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
@@ -180,4 +180,92 @@ test('runs a lab simulation with revision and settings', async () => {
   const report = await createApi('secret').labRun('board', 'r1', { voltage: 3.3 })
   expect(report.status).toBe('simulated')
   expect(fetcher).toHaveBeenCalledWith('/api/projects/board/lab', expect.objectContaining({ method: 'POST', body: JSON.stringify({ revision: 'r1', settings: { voltage: 3.3 } }), headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+})
+
+test('decodes API error details and retains fallback messages', async () => {
+  for (const [body, statusText, message, code] of [
+    ['{"detail":"Demo sentence.","code":"demo"}', 'Bad Request', 'Demo sentence.', 'demo'],
+    ['plain text', 'Bad Request', 'plain text', undefined],
+    ['', 'Bad Request', 'Bad Request', undefined],
+    ['{"detail":42}', 'Bad Request', '{"detail":42}', undefined],
+  ]) {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, { status: 400, statusText })))
+    const error = await createApi('').projects().catch((caught: unknown) => caught)
+    expect(error).toBeInstanceOf(ApiError)
+    expect(error).toMatchObject({ status: 400, message, code })
+  }
+})
+
+test('encodes large byte arrays in base64', () => {
+  const bytes = Uint8Array.from({ length: 70_000 }, (_, index) => index % 256)
+  const encoded = toBase64(bytes)
+  const decoded = atob(encoded)
+  expect(encoded.length).toBe(4 * Math.ceil(bytes.length / 3))
+  expect(Uint8Array.from(decoded, char => char.charCodeAt(0))).toEqual(bytes)
+})
+
+test('new firmware and lab routes encode paths, bodies, and results', async () => {
+  const fetcher = vi.fn().mockImplementation(async () => new Response('{"results":[{"id":"result"}]}'))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('')
+  const name = 'a/b'
+  const base = '/api/projects/a%2Fb'
+  const bytes = new Uint8Array([0, 1, 255])
+  const cases: [() => Promise<unknown>, string, object][] = [
+    [() => api.firmwareRegister(name, { expected: 'r', ref: 'U1', flash: bytes }), '/firmware/register', { expected: 'r', ref: 'U1', flash_b64: 'AAH/' }],
+    [() => api.firmwareBuild(name, { expected: 'r', ref: 'U1', bootloader: bytes, partitions: bytes, firmware: bytes }), '/firmware/build', { expected: 'r', ref: 'U1', bootloader_b64: 'AAH/', partitions_b64: 'AAH/', firmware_b64: 'AAH/' }],
+    [() => api.firmwareRun(name, { expected: 'r', ref: 'U1', scenario_id: 's' }), '/firmware/run', { expected: 'r', ref: 'U1', scenario_id: 's' }],
+    [() => api.firmwareStart(name, { expected: 'r', ref: 'U1' }), '/firmware/start', { expected: 'r', ref: 'U1' }],
+    [() => api.firmwareReuse(name, { expected: 'r', ref: 'U1', from_revision: 'old' }), '/firmware/reuse', { expected: 'r', ref: 'U1', from_revision: 'old' }],
+    [() => api.firmwareLive(name, { expected: 'r', ref: 'U1' }), '/firmware/live', { expected: 'r', ref: 'U1' }],
+    [() => api.firmwareStop(name, 'run/1'), '/firmware/stop', { run_id: 'run/1' }],
+  ]
+  for (const [call, path, body] of cases) {
+    await call()
+    expect(fetcher).toHaveBeenLastCalledWith(base + path, expect.objectContaining({ method: 'POST', body: JSON.stringify(body) }))
+  }
+  const gets: [() => Promise<unknown>, string][] = [
+    [() => api.firmwareHistory(name, 'rev /1'), '/firmware/history?revision=rev%20%2F1'],
+    [() => api.firmwareSerial(name, 'run/1'), '/firmware/runs/run%2F1/serial'],
+    [() => api.firmwareLivePoll(name, 'run/1', { eventsAfter: 2, serialAfter: 3, phase: 'starting' }), '/firmware/runs/run%2F1/live?events_after=2&serial_after=3&phase=starting&wait=10'],
+    [() => api.firmwareLivePoll(name, 'run/1', { eventsAfter: 2, serialAfter: 3, phase: 'on&x=1' as 'on' }), '/firmware/runs/run%2F1/live?events_after=2&serial_after=3&phase=on%26x%3D1&wait=10'],
+    [() => api.labResults(name), '/lab/results'],
+    [() => api.labResult(name, 'id/1'), '/lab/results/id%2F1'],
+  ]
+  for (const [call, path] of gets) {
+    const result = await call()
+    expect(fetcher).toHaveBeenLastCalledWith(base + path, expect.not.objectContaining({ method: 'POST' }))
+    if (path === '/lab/results') expect(result).toEqual([{ id: 'result' }])
+  }
+  const viewer = createApi('', () => false)
+  const viewerPosts = [
+    () => viewer.firmwareRegister(name, { expected: 'r', ref: 'U1', flash: bytes }),
+    () => viewer.firmwareBuild(name, { expected: 'r', ref: 'U1', bootloader: bytes, partitions: bytes, firmware: bytes }),
+    () => viewer.firmwareRun(name, { expected: 'r', ref: 'U1', scenario_id: 's' }),
+    () => viewer.firmwareStart(name, { expected: 'r', ref: 'U1' }),
+    () => viewer.firmwareReuse(name, { expected: 'r', ref: 'U1', from_revision: 'old' }),
+    () => viewer.firmwareLive(name, { expected: 'r', ref: 'U1' }),
+    () => viewer.firmwareStop(name, 'run'),
+  ]
+  fetcher.mockClear()
+  for (const call of viewerPosts) await expect(call()).rejects.toMatchObject({ status: 403 })
+  expect(fetcher).not.toHaveBeenCalled()
+  await viewer.firmwareHistory(name, 'r')
+  await viewer.firmwareSerial(name, 'run')
+  await viewer.firmwareLivePoll(name, 'run', { eventsAfter: 0, serialAfter: 0, phase: 'on' })
+  await viewer.labResults(name)
+  await viewer.labResult(name, 'id')
+  expect(fetcher).toHaveBeenCalledTimes(5)
+})
+
+test('live poll forwards abort signals and preserves the abort error', async () => {
+  const controller = new AbortController()
+  const abortError = new DOMException('Aborted', 'AbortError')
+  const fetcher = vi.fn().mockImplementation(async (_path, init) => {
+    expect(init.signal).toBe(controller.signal)
+    controller.abort()
+    throw abortError
+  })
+  vi.stubGlobal('fetch', fetcher)
+  await expect(createApi('').firmwareLivePoll('board', 'run', { eventsAfter: 0, serialAfter: 0, phase: 'on' }, controller.signal)).rejects.toBe(abortError)
 })

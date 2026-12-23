@@ -290,7 +290,19 @@ firmware worker can reach the emulator.
 Firmware build and register requests allow up to 22,416,048 bytes (about
 22 MB). A reverse proxy in front of Trace may need a larger body limit.
 Stored serial output can contain anything the firmware prints, including
-credentials; protect the project store and its backups accordingly.
+credentials; protect the project store and its backups accordingly. Live
+serial output is stored in the project folder in the same way.
+
+A powered-on device is a live session on the same `emulator` service, which
+runs one firmware at a time. While a device is on, other runs wait for up to a
+minute. The live view asks for updates with requests that wait up to 10
+seconds, so a reverse proxy must allow longer than that. The usual 60-second
+read timeout (nginx's default) is enough.
+
+Simulation results are stored in the project folder, in `lab-results`, up to
+64 MiB per project. They are not part of the firmware budget. The backups in
+[Back up both volumes](#back-up-and-restore-both-volumes) archive the whole
+store, so they include the live serial output and the simulation results.
 
 Without the emulator, a run is refused with "Firmware runs are not available on
 this server." Everything else keeps working. A queued run that no worker takes

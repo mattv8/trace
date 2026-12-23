@@ -1,0 +1,7 @@
+.lab-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-5); align-items: start; min-width: 0; }
+@container (min-width: 960px) {
+  .lab-layout:not([data-single-column]) { grid-template-columns: 280px minmax(0, 1fr); }
+}
+.lab-circuit-sidebar { min-width: 0; display: grid; gap: var(--space-4); }
+.lab-result-row { width: 100%; display: grid; gap: var(--space-1); min-width: 0; text-align: start; }
+.lab-result-badges { display: flex; flex-wrap: wrap; gap: var(--space-1); }

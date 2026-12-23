@@ -5,7 +5,7 @@ import re
 from contextlib import contextmanager
 from typing import Annotated, Literal
 
-from anyio import CapacityLimiter, to_thread
+from anyio import CapacityLimiter, current_time, sleep, to_thread
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -18,6 +18,7 @@ from tracecad.esp32.flash import (
 )
 from tracecad.firmware.chips import MAX_REASON, MAX_STATEMENTS
 from tracecad.firmware.ledger import MAX_JSON_BYTES
+from tracecad.firmware.refusals import Conflict, Refusal
 from tracecad.firmware.service import (
     MAX_FLASH_BYTES,
     UPLOAD_SLOTS,
@@ -27,6 +28,7 @@ from tracecad.firmware.service import (
 from tracecad.identity.context import current
 from tracecad.identity.policy import authorize
 from tracecad.links import SOURCE_URL_LIMIT
+from tracecad.store import RevisionConflict
 
 
 def _encoded_limit(size: int) -> int:
@@ -49,6 +51,8 @@ MAX_DECLARE_BODY = (len(json.dumps({"expected": "0" * 32, "statements": {}}))
 _UPLOAD_WAITERS = CapacityLimiter(2)
 _MAX_INFLIGHT_UPLOADS = 16
 _inflight_uploads = 0
+_LIVE_READERS = CapacityLimiter(4)
+_live_waiters = {}
 
 
 class Payload(BaseModel):
@@ -78,6 +82,18 @@ class Run(Target):
     scenario_id: Identifier
     kind: Literal["qualification", "experiment"] = "qualification"
     source_run: Revision | None = None
+
+
+class Start(Target):
+    pass
+
+
+class Reuse(Target):
+    from_revision: Revision
+
+
+class Stop(Payload):
+    run_id: Revision
 
 
 class Inject(Payload):
@@ -167,7 +183,15 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
     def unavailable(_request: Request, error: FirmwareUnavailable) -> JSONResponse:
         return JSONResponse({"detail": str(error)}, status_code=503)
 
+    def refusal(_request: Request, error: Refusal) -> JSONResponse:
+        return JSONResponse({"detail": str(error), "code": error.code}, status_code=400)
+
+    def conflict(_request: Request, error: Conflict) -> JSONResponse:
+        return JSONResponse({"detail": str(error), "code": error.code}, status_code=409)
+
     app.add_exception_handler(FirmwareUnavailable, unavailable)
+    app.add_exception_handler(Refusal, refusal)
+    app.add_exception_handler(Conflict, conflict)
 
     @app.get(base + "/capabilities")
     def capabilities(name: str, revision: str | None = None):
@@ -194,6 +218,10 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
     def suppliers_method_not_allowed(name: str, ref: str):
         raise HTTPException(405, "Method Not Allowed", headers={"Allow": "POST"})
 
+    @app.get(base + "/history")
+    def history(name: str, revision: str | None = None):
+        return lab.history(name, revision)
+
     @app.get(base + "/qualification")
     def qualification(name: str, revision: str | None = None):
         return {**lab.qualification(name, revision), "can_review": _reviewer(name, hosted_identity) is not None}
@@ -208,6 +236,37 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         with _missing_run():
             return lab.trace(name, run_id, _cursor(after, 0, 2**63 - 1), _cursor(limit, 1, 512))
 
+    @app.get(base + "/runs/{run_id}/live")
+    async def watch(name: str, run_id: str, events_after: str = "0", serial_after: str = "0",
+                    phase: str = "", wait: str = "0"):
+        from tracecad.firmware.live_view import PHASES
+
+        events_cursor = _cursor(events_after, 0, 2**63 - 1)
+        serial_cursor = _cursor(serial_after, 0, 2**63 - 1)
+        seconds = _cursor(wait, 0, 10)
+        if phase and phase not in PHASES:
+            raise ValueError("invalid phase")
+        with _missing_run():
+            view = await to_thread.run_sync(lab.watch, name, run_id, limiter=_LIVE_READERS)
+            deadline = current_time() + seconds
+            reserved = False
+            try:
+                if seconds and _live_waiters.get(run_id, 0) < 4 and sum(_live_waiters.values()) < 16:
+                    _live_waiters[run_id] = _live_waiters.get(run_id, 0) + 1
+                    reserved = True
+                    while not await to_thread.run_sync(view.changed, events_cursor, serial_cursor, phase,
+                                                       limiter=_LIVE_READERS):
+                        remaining = deadline - current_time()
+                        if remaining <= 0:
+                            break
+                        await sleep(min(0.2, remaining))
+                return await to_thread.run_sync(view.answer, events_cursor, serial_cursor, limiter=_LIVE_READERS)
+            finally:
+                if reserved:
+                    _live_waiters[run_id] -= 1
+                    if not _live_waiters[run_id]:
+                        del _live_waiters[run_id]
+
     @app.get(base + "/runs/{run_id}/serial")
     def serial(name: str, run_id: str):
         with _missing_run():
@@ -218,7 +277,8 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         global _inflight_uploads
 
         models = {"register": Register, "build": Build, "scenario": ScenarioInput,
-                  "run": Run, "inject": Inject, "exception": ExceptionInput, "declare": Declare}
+                  "run": Run, "start": Start, "live": Start, "stop": Stop, "reuse": Reuse,
+                  "inject": Inject, "exception": ExceptionInput, "declare": Declare}
         model = models.get(operation)
         if model is None:
             raise HTTPException(404, "Not found")
@@ -238,6 +298,8 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
                 body = await _read_body(request, maximum)
                 return await to_thread.run_sync(_upload, body, model, getattr(lab, operation), name,
                                                 limiter=_UPLOAD_WAITERS)
+            except RevisionConflict:
+                raise Conflict("revision-conflict", "The design changed. Nothing was saved.") from None
             finally:
                 _inflight_uploads -= 1
         body = await _read_body(request, maximum)
@@ -245,4 +307,7 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
         if principal is not None:
             payload["actor"] = principal.user_id
         with _missing_run():
-            return await run_in_threadpool(getattr(lab, operation), name, **payload)
+            try:
+                return await run_in_threadpool(getattr(lab, operation), name, **payload)
+            except RevisionConflict:
+                raise Conflict("revision-conflict", "The design changed. Nothing was saved.") from None

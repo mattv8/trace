@@ -305,7 +305,7 @@ def main() -> None:
                 if args.settings is not None:
                     request = Run(revision=result["revision"], settings=json.loads(args.settings))
                     stimulus = None if args.pin_trace is None else stimulus_for(store, args.name, args.pin_trace)
-                    result = run_lab(store, args.name, request, stimulus)
+                    result = run_lab(store, args.name, request, stimulus, source="cli")
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))

@@ -11,6 +11,7 @@ from tracecad.firmware.inventory import (
     SUPPORTED_TARGETS,
     esp32_with_pins,
     inventory,
+    is_microcontroller,
     non_programmable,
     target_module,
 )
@@ -157,6 +158,18 @@ def test_unknown_chips_only_search_matching_index_buckets(tmp_path, monkeypatch)
     evaluate(design, "revision", {})
     assert len(counts) < 1000
 
+
+@pytest.mark.parametrize(("component", "expected"), [
+    ({"mcu": {}}, True),
+    ({"mpn": "ESP32-MINI-1-N4"}, True),
+    ({"value": "  esp32-wroom-32e-n8  "}, True),
+    ({"mpn": "ESP32-WROOM-32UE"}, True),
+    ({"mpn": "AMS1117-3.3"}, False),
+    ({}, False),
+    ({"mcu": None}, False),
+])
+def test_is_microcontroller(component, expected):
+    assert is_microcontroller(component) is expected
 
 WROOM_PADS = {
     "36": "4", "39": "5", "34": "6", "35": "7", "32": "8", "33": "9",
