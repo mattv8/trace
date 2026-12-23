@@ -48,7 +48,9 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#share-access-summary`, `#share-access-confirm`, `#share-copy-link`, `#share-member-picker`,
   `#share-member-options`, `#share-picker-status`, `#share-picked`, `#share-notify`, `#share-status`,
   `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter`,
-  `#project-list-empty`, `#account-github-choice`, `#account-github-result`,
+  `#project-list-empty`, `#project-facts`, `#project-compare`, `#project-runs`,
+  `#project-revisions`, `#project-revision-list`,
+  `#account-github-choice`, `#account-github-result`,
   `#admin-github-requests` and `#admin-github-request-list`.
 - Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
   `#lab-result-list`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
@@ -57,10 +59,9 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`.
 - Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
-  `#job-history`, `#job-files`, `#job-files-filter`, `[data-job-row]`, `[data-file-group]`,
-  `[data-info-tip]` (each (i) popover). `[data-job-list-toggle]` wraps the job picker button, and
-  `#job-list` is a native popover. `[data-job-id]` and `[data-job-kind]` identify the selected job's
-  `.history-record` detail container.
+  `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
+  `[data-file-group]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
+  names its source job.
 - Checks hooks: `#checks-findings-panel`, `#checks-rules`, `[data-rule-filter]`,
   `[data-rule-list-toggle]`.
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
@@ -68,7 +69,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
   (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
   `[data-archived-project]`, `[data-secret-for]`, `[data-access-level]`, `[data-member-option]`,
-  `[data-project-owner]`, `[data-project-access]` and others the browser tests name.
+  `[data-project-owner]`, `[data-project-access]`, `[data-run-id]` (each Inspect run row),
+  `[data-revision]` (each Inspect revision row) and others the browser tests name.
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
   `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
@@ -197,9 +199,13 @@ No fallback values inside `var()`.
 - Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
   beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
   `.icon-btn`. Only the lists scroll.
-- Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its `.pane-header`
-  scrolls (`scrollbar-gutter: stable`). Sections, in order: component, net, project, each under the
-  same `h2` heading.
+- Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its
+  `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections, in order: component, net, Project,
+  Revisions, each under the same `h2` heading. "Project" (`#project-details`) holds the facts
+  (`#project-facts`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
+  `[data-run-id]` rows for the viewed
+  revision. "Open Files" appears only off the Files tab. Revisions switches using the same handler as
+  the app bar's Revision select.
 - Inspect placement: 720px to 1023px docks it beside page views (Files, Checks, tables) with no
   shadow; canvas views still overlay. At 719px and below, opening a page view closes the sheet.
 - Header status: the right end of `#app-bar` holds one notice (`RenderNotice`, in `#render-status`);
@@ -219,7 +225,7 @@ No fallback values inside `var()`.
   `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom, Documentation.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
   `main.tsx`; do not add a second dismissal path in a view. Native `[popover]` elements (`.popover`,
-  `#job-list`, InfoTips) dismiss themselves on Escape, outside click and focus return; `main.tsx`
+  InfoTips) dismiss themselves on Escape, outside click and focus return; `main.tsx`
   returns early from its Escape handler while one is open, and no view writes dismissal code for
   them. Appearance is the last group of the app menu, and the menu stays open when the mode
   changes. The member picker list is not a `.menu`; its component closes it on Escape or blur.
@@ -273,8 +279,10 @@ button for its form.
 - Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
 - Files puts the numbered package path (`#package-path`: chips, firmware, checks, package files;
-  each a native `details`) beside the design files, whose job picker opens `#job-list` as a
-  popover. Its files stay grouped. Checks uses rule-family master-detail,
+  each a native `details`) beside the design files of the viewed revision, merged from its runs and
+  grouped by purpose. A group heading names a non-ready source status and a `submission` or
+  `review only` tag. There is no job picker. Each step has one fold and no nested disclosure.
+  A step body never restates its summary. Checks uses rule-family master-detail,
   a 78ch finding measure and a sibling `#design-notes` panel. Lab splits Firmware Bench and
   Instrument, and uses a sticky Circuit sidebar alongside a Scope/Events grid.
 - Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
@@ -291,7 +299,8 @@ button for its form.
 - Explanatory or reference text may sit behind an (i) `InfoTip`. Disabled reasons, consequences of
   an action, certification and review-only disclaimers, errors, field hints and empty states never
   do.
-  An (i) button never sits inside a `summary`.
+  A step's (i) button may sit in its `summary` after the title; its popover note stays outside the
+  `summary` and any collapsible body.
 - Keep existing live regions. Do not announce one change twice. Colour is never the only signal.
 
 ## Canvas

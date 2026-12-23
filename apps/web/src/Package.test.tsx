@@ -33,6 +33,17 @@ it('renders the ordered path, state, details and package information', () => {
   expect(html.indexOf('id="package-chips-status"')).toBeLessThan(html.indexOf('<details'))
   expect(html).toMatch(/id="package-about"[^>]*>[\s\S]*id="package-idle-note"[\s\S]*id="package-revision"/)
   expect(html).toMatch(/id="package-firmware-about"[^>]*>[\s\S]*Only signed-in project owners/)
+  const steps = [...html.matchAll(/<li data-path-step="([^"]+)"[\s\S]*?<\/details>(?:<div id="package-(?:chips|firmware)-about"[\s\S]*?<\/div>)?<\/li>/g)]
+  expect(steps).toHaveLength(4)
+  for (const [, id, markup] of steps.map(match => [match[0], match[1], match[0]])) {
+    const summary = markup.match(/<summary[\s\S]*?<\/summary>/)?.[0] ?? ''
+    expect((summary.match(/data-info-tip-button/g) ?? []).length).toBe(id === 'firmware' ? 1 : 0)
+    expect(markup).not.toMatch(/class="package-path-body">[\s\S]*<details/)
+    if (id === 'firmware') expect(markup).toMatch(/<\/details><div id="package-firmware-about"/)
+  }
+  const blocked = render({ ...view, state: 'blocked', blockers: [{ code: 'x', message: 'Blocked', step: 'checks' }] })
+  expect(blocked).toMatch(/<section id="package-blockers"><h5 class="package-panel-title">Blockers<\/h5>/)
+  expect(blocked.match(/<section id="package-blockers">[\s\S]*?<\/section>/)?.[0]).not.toContain('<summary')
   expect(html).not.toContain('id="package-chips-about"')
   expect(html).toMatch(/id="package-summary" class="sr-only" aria-live="polite"/)
   expect(render({ ...view, state: 'running' })).toMatch(/id="package-summary" class="muted" aria-live="polite"/)
@@ -44,6 +55,15 @@ it('renders the ordered path, state, details and package information', () => {
   const doneHtml = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={completedChips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
   expect(doneHtml).toMatch(/data-path-step="chips" data-path-state="done"><details>/)
   expect(doneHtml).toContain('>1 accepted</span>')
+  const openChip = { ref: 'U2', mpn: 'X', value: 'X', can_declare: false, found: null, statement: null, note: null }
+  const openChips = { ...chips, state: { ...chips.state, answer: { ...chips.state.answer!, open: [openChip] } } }
+  const tipHtml = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={openChips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  expect(tipHtml).toMatch(/id="package-chips-title"[^>]*>[^<]*<\/h4><button[^>]*data-info-tip-button/)
+  expect(tipHtml).toMatch(/<\/details><div id="package-chips-about"[^>]*>[\s\S]*id="package-chips-mcu-note"/)
+  for (const state of [{ ...firmware, qualification: null }, { ...firmware, error: 'Error' }]) {
+    const noTip = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={state} chips={chips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+    expect(noTip).not.toContain('id="package-firmware-about"')
+  }
 })
 
 describe('firmware exception authorization', () => {

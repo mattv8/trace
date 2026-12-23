@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Package } from './Package.tsx'
-import { copyLabel, defaultSelectedJobId, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView } from './package'
+import { copyLabel, filterRevisionGroups, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView, revisionFiles } from './package'
 import type { PackageView } from './package'
 import type { ChipsAnswer, ChipsState } from './chips'
 import type { FirmwareQualification } from './firmwareLive'
@@ -58,18 +58,6 @@ describe('job file groups', () => {
     expect(groupJobFiles([])).toEqual([])
     expect(groupJobFiles(['PCB.SVG']).map(group => group.id)).toEqual(['design'])
   })
-  it('selects current schematic, current files, older files, then first job', () => {
-    const empty = job({ id: 'empty', files: [] })
-    const old = job({ id: 'old', revision: older, files: ['schematic.svg'] })
-    const currentFiles = job({ id: 'current', files: ['pcb.svg'] })
-    const schematic = job({ id: 'schematic', files: ['schematic.svg'] })
-    expect(defaultSelectedJobId([empty, old, currentFiles, schematic], current)).toBe('current')
-    expect(defaultSelectedJobId([empty, old, currentFiles], current)).toBe('current')
-    expect(defaultSelectedJobId([empty, old], current)).toBe('old')
-    expect(defaultSelectedJobId([job({ id: 'queued', status: 'queued', files: [] }), old], current)).toBe('old')
-    expect(defaultSelectedJobId([empty], current)).toBe('empty')
-    expect(defaultSelectedJobId([], current)).toBe('')
-  })
   it('groups backend manufacturing outputs', () => {
     const files = ['position.csv', 'assembly.pdf', 'report.pdf', 'board.step', 'board-F_Cu.gtl', 'board-B_Cu.gbl', 'board.drl']
     expect(groupJobFiles(files)).toEqual([{ id: 'manufacturing', label: 'Manufacturing', files, defaultFolded: false }])
@@ -82,6 +70,76 @@ function project(jobs: Job[], selected = current): Project {
     design: { name: 'garage', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs,
   }
 }
+
+describe('revision files', () => {
+  it('merges newest files in run order, excludes submission files and computes source status', () => {
+    const jobs = [
+      job({ id: 'new', kind: 'preview', status: 'partial', files: ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'] }),
+      job({ id: 'old', kind: 'preview', status: 'failed', files: ['pcb.svg', 'board.glb', 'pcb-F_Cu.svg'] }),
+    ]
+    const result = revisionFiles(jobs, current, null)
+    expect(result).toEqual({ revision: current, fallback: false, pending: false, failedRuns: [], groups: [
+      { id: 'design', label: 'Design & 3D', defaultFolded: false, status: 'failed', files: [{ name: 'pcb.svg', jobId: 'new' }, { name: 'schematic.svg', jobId: 'new' }, { name: 'board.glb', jobId: 'old' }] },
+      { id: 'layers', label: 'PCB layers', defaultFolded: true, status: 'failed', files: [{ name: 'pcb-F_Cu.svg', jobId: 'old' }] },
+    ] })
+  })
+
+  it.each(['failed', 'partial', 'running', 'queued', 'ready'] as const)('orders severity with %s as worst', status => {
+    const order = ['failed', 'partial', 'running', 'queued', 'ready'] as const
+    const jobs = order.slice(order.indexOf(status)).map((value, i) => job({ id: value, status: value, files: [`file${i}.png`] }))
+    expect(revisionFiles(jobs, current, null).groups[0].status).toBe(status)
+  })
+
+  it('falls back to all runs of the newest revision with visible files while retaining pending', () => {
+    const jobs = [job({ status: 'running', files: ['pcbway-submission.zip'] }), job({ id: 'old1', revision: older, files: ['pcb.svg'] }), job({ id: 'old2', revision: older, files: ['schematic.svg'] })]
+    expect(revisionFiles(jobs, current, null)).toMatchObject({ revision: older, fallback: true, pending: true, groups: [{ files: [{ name: 'pcb.svg', jobId: 'old1' }, { name: 'schematic.svg', jobId: 'old2' }] }] })
+    expect(revisionFiles([job({ status: 'queued', files: [] })], current, null)).toEqual({ revision: current, fallback: false, pending: true, groups: [], failedRuns: [] })
+    expect(revisionFiles([], current, null)).toEqual({ revision: current, fallback: false, pending: false, groups: [], failedRuns: [] })
+    expect(revisionFiles([job({ status: 'ready', files: [] }), job({ status: 'running', files: [] })], current, null).pending).toBe(false)
+  })
+
+  it('tags only manufacturing sources and treats mixed manufacturing sources as review only', () => {
+    const eligible = { ...packageView(project([])), state: 'eligible' as const, jobId: 'one' }
+    const one = job({ id: 'one', files: ['board.gbr'] })
+    const two = job({ id: 'two', files: ['board.drl'] })
+    expect(revisionFiles([one], current, eligible).groups[0].tag).toBe('submission')
+    expect(revisionFiles([one, two], current, eligible).groups[0].tag).toBe('review only')
+    expect(revisionFiles([one], current, null).groups[0].tag).toBeUndefined()
+    expect(revisionFiles([{ ...one, kind: 'preview' }], current, eligible).groups[0].tag).toBeUndefined()
+  })
+
+  it('reports only newest failed runs of each kind that contribute no files', () => {
+    const failed = job({ id: 'failed', kind: 'preview', status: 'failed', files: [] })
+    const ready = job({ id: 'ready', kind: 'preview', files: ['pcb.svg'] })
+    const result = revisionFiles([failed, ready], current, null)
+    expect(result.failedRuns).toEqual(['preview'])
+    expect(result.groups[0]).toMatchObject({ status: 'ready', files: [{ name: 'pcb.svg', jobId: 'ready' }] })
+    expect(revisionFiles([{ ...failed, files: ['pcb.svg'] }, ready], current, null).failedRuns).toEqual([])
+    expect(revisionFiles([{ ...failed, kind: 'manufacturing' }, ready], current, null).failedRuns).toEqual(['manufacturing'])
+    expect(revisionFiles([{ ...failed, revision: older }, ready], current, null).failedRuns).toEqual([])
+    expect(revisionFiles([ready, failed], current, null).failedRuns).toEqual([])
+    expect(revisionFiles([failed, { ...failed, id: 'm', kind: 'manufacturing' }], current, null).failedRuns).toEqual(['preview', 'manufacturing'])
+  })
+
+  it('filters groups case-insensitively while preserving group metadata', () => {
+    const groups = revisionFiles([job({ kind: 'preview', files: ['pcb.svg', 'schematic.svg', 'pcb-F_Cu.svg', 'drc.json'] })], current, null).groups
+    const one = filterRevisionGroups(groups, ' SCHEMATIC ')
+    expect(one).toHaveLength(1)
+    expect(one[0].files.map(file => file.name)).toEqual(['schematic.svg'])
+    const across = filterRevisionGroups(groups, 'PCB')
+    expect(across.map(group => group.id)).toEqual(['design', 'layers'])
+    expect(across[1]).toMatchObject({ defaultFolded: true, status: 'ready', files: [{ name: 'pcb-F_Cu.svg' }] })
+    expect(filterRevisionGroups(groups, 'missing')).toEqual([])
+    expect(filterRevisionGroups(groups, '  ')).toBe(groups)
+    const tagged = [{ ...groups[0], tag: 'review only', status: 'partial' as const }]
+    expect(filterRevisionGroups(tagged, 'pcb')[0]).toMatchObject({ tag: 'review only', status: 'partial', defaultFolded: false })
+  })
+
+  it('uses a visible failed status for an unexpected source status', () => {
+    const unexpected = job({ status: 'unknown' as Job['status'], files: ['pcb.svg'] })
+    expect(revisionFiles([unexpected], current, null).groups[0].status).toBe('failed')
+  })
+})
 
 describe('package path', () => {
   const view = packageView(project([]))

@@ -3,12 +3,15 @@ import type { FormEvent } from 'react'
 import type { createApi } from './api'
 import type { FirmwareQualification } from './firmwareLive'
 import { currentRevision } from './package'
-import { InfoTip } from './InfoTip'
 import { openAncestorDetails } from './openDetails'
 import type { Project } from './types'
 
 type Row = FirmwareQualification['rows'][number]
 type Api = ReturnType<typeof createApi>
+
+export function FirmwarePolicyNote() {
+  return <p>Only signed-in project owners can record exceptions. Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p>
+}
 
 export function canExceptFirmware(qualification: FirmwareQualification, row: Row, current: boolean): boolean {
   return current && qualification.can_review && !!qualification.fingerprint && row.can_except
@@ -161,7 +164,6 @@ export function FirmwareExceptions({ project, api, requestedRevision, state, wai
       : !qualification ? <p className="empty-state" data-inline>Loading firmware qualification…</p>
         : <>
           {!shown.length && !waiting && <p className="empty-state" data-inline>No firmware qualification rows.</p>}
-          <InfoTip id="package-firmware-about" label="About firmware exceptions"><p>Only signed-in project owners can record exceptions. Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p></InfoTip>
           {shown.some(row => row.status === 'fail') && <p id="package-firmware-fail-note" className="muted">Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p>}
           <div id="package-firmware-rows" role="list">{waiting && <WaitingChipsRow count={waitingRefs?.length ?? 0} />}{groups.map(({ rows, key }) => {
             const row = rows[0]

@@ -1,7 +1,7 @@
 import { isValidElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ChipStatements, shouldFocus } from './ChipStatements.tsx'
+import { ChipStatements, chipTipContent, shouldFocus } from './ChipStatements.tsx'
 import { ApiError, NetworkError } from './api'
 import { chipsReducer, initialChipsState } from './chips'
 import type { CatalogMatch, ChipStatement, ChipsAction, ChipsAnswer, ChipsState, OpenChip, SupplierAnswer } from './chips'
@@ -140,6 +140,19 @@ function press(attribute: string, value: string, state: ChipsState, actions = fa
 
 afterEach(() => { vi.restoreAllMocks() })
 
+it('returns chip guidance only for loaded confirmable or open chips', () => {
+  expect(chipTipContent(initialChipsState)).toBeNull()
+  expect(chipTipContent(stateWith({ ...garageAnswer, open: [] }))).toBeNull()
+  const blocked = stateWith({ ...garageAnswer, open: [chip('U7', 'X', { can_declare: false })] })
+  const blockedTip = renderToStaticMarkup(<>{chipTipContent(blocked)}</>)
+  expect(blockedTip).toContain('id="package-chips-mcu-note"')
+  expect(blockedTip).not.toContain('id="package-chips-intro"')
+  const introOnly = { ...garage(), answer: { ...garageAnswer, open: [] } }
+  const introTip = renderToStaticMarkup(<>{chipTipContent(introOnly)}</>)
+  expect(introTip).toContain('id="package-chips-intro"')
+  expect(introTip).not.toContain('id="package-chips-mcu-note"')
+})
+
 describe('ChipStatements loading, error and empty states', () => {
   it('shows loading with its hook and text and no controls', () => {
     const html = render(initialChipsState)
@@ -165,7 +178,8 @@ describe('ChipStatements loading, error and empty states', () => {
   it('marks an empty section when nothing is open and keeps the accepted list', () => {
     const html = render(stateWith({ ...garageAnswer, open: [] }))
     expect(html).toContain('data-chips-state="empty"')
-    expect(textOf(html)).toContain('Every chip has a statement or firmware evidence.')
+    expect(html).not.toContain('id="package-chips-none"')
+    expect(html).not.toContain('<h5 class="package-panel-title">Accepted')
     expect(html).toContain('id="package-chips-accepted"')
     expect(html).not.toContain('id="package-chips-toolbar"')
   })
@@ -173,6 +187,7 @@ describe('ChipStatements loading, error and empty states', () => {
   it('says there are no chips besides microcontrollers when nothing is open or accepted', () => {
     const html = render(stateWith({ ...garageAnswer, open: [], accepted: [], stated: [] }))
     expect(textOf(html)).toContain('No chips besides microcontrollers.')
+    expect(html).toContain('id="package-chips-none"')
     expect(html).not.toContain('id="package-chips-accepted"')
     expect(html).not.toContain('id="package-chips-about"')
   })
@@ -207,10 +222,10 @@ describe('ChipStatements garage example', () => {
   it('shows the section, question, guidance and the prepared toolbar', () => {
     const html = render(garage())
     expect(html).toContain('data-chips-state="ready"')
-    expect(html).toContain('id="package-chips-about"')
-    expect(html).toMatch(/id="package-chips-about"[^>]*>[\s\S]*id="package-chips-intro"[\s\S]*id="package-chips-mcu-note"/)
-    expect(textOf(html)).toContain('Does the maker deliver this chip ready to use, or do you have to load a program into it?')
-    expect(textOf(html)).toContain('Microcontrollers are not listed here; they need firmware evidence below.')
+    const tip = renderToStaticMarkup(<>{chipTipContent(garage())}</>)
+    expect(tip).toMatch(/id="package-chips-intro"[\s\S]*id="package-chips-mcu-note"/)
+    expect(textOf(tip)).toContain('Does the maker deliver this chip ready to use, or do you have to load a program into it?')
+    expect(textOf(tip)).toContain('Microcontrollers are not listed here; they need firmware evidence below.')
     expect(textOf(html)).toContain('Select all prepared (2)')
   })
 
@@ -282,12 +297,10 @@ describe('ChipStatements garage example', () => {
     expect(attr(tagWith(html, 'id="package-chips-confirm"'), 'aria-describedby')).toContain('package-chips-firmware-warning')
   })
 
-  it('shows the accepted list folded, in ref order, with KiCad and stated rows', () => {
+  it('shows the accepted list in ref order, with KiCad and stated rows', () => {
     const html = render(garage())
-    const details = tagWith(html, 'id="package-chips-accepted"')
-    expect(details.startsWith('<details')).toBe(true)
-    expect(details).not.toMatch(/ open/)
-    expect(html).toContain('<summary class="section-title">Accepted <span class="badge" data-status="neutral" data-variant="count">3</span></summary>')
+    expect(tagWith(html, 'id="package-chips-accepted"').startsWith('<section')).toBe(true)
+    expect(html).toContain('<h5 class="package-panel-title">Accepted <span class="badge" data-status="neutral" data-variant="count">3</span></h5>')
     const order = ['C4', 'U2', 'U5'].map(ref => html.indexOf(`data-chip-accepted="${ref}"`))
     expect(order.every(position => position >= 0)).toBe(true)
     expect([...order].sort((a, b) => a - b)).toEqual(order)
@@ -618,9 +631,10 @@ describe('ChipStatements states and hooks', () => {
       { html: render(garage(toggled('ADUM1201'), { type: 'saving' })) },
       { html: render(garage(toggled('ADUM1201'), { type: 'saveFailed', error: new ApiError(409, 'x') })) },
       { html: render(stateWith({ ...garageAnswer, open: [] })) },
+      { html: render(stateWith({ ...garageAnswer, open: [], accepted: [], stated: [] })) },
       { html: render(stateWith({ ...garageAnswer, catalog: { label: 'KiCad', version: null, available: false }, open: [chip('K1', 'AQY212SX')] })) },
     ]
-    const all = states.map(item => item.html).join('\n')
+    const all = states.map(item => item.html).join('\n') + renderToStaticMarkup(<>{chipTipContent(garage())}</>)
     const hooks = [
       'data-chips-state="loading"', 'data-chips-state="error"', 'data-chips-state="empty"', 'data-chips-state="ready"',
       'id="package-chips-intro"', 'id="package-chips-mcu-note"', 'id="package-chips-loading"',

@@ -502,7 +502,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const worst = groupedFindings[0]?.finding.severity
-  const latest = project?.jobs[0]
   const firmware = useFirmwareQualification(project, api)
   const pkg = project ? revalidatePackageView(project, packageView(project), firmware.qualification) : null
   const currentRevision = project?.history[0]
@@ -683,9 +682,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`} /></div>}
       </section>
       {!!name && inspectorOpen && !accountPanel && tab !== 'Lab' && !showOnboarding && <Inspector project={project} part={part} selected={selected}
-        selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision} latest={latest}
+        selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
-        onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={() => activateTab('Files')} />}
+        onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision} />}
       {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>

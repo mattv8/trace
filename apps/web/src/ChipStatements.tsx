@@ -1,7 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { MetaRow } from './MetaRow'
-import { InfoTip } from './InfoTip'
 import { openAncestorDetails } from './openDetails'
 import { bestSupplierMatch, chipElementId, compareRefs, selectedChipCount, supplierButtonLabel } from './chips'
 import type {
@@ -86,6 +85,17 @@ export function ChipStatements({ state, actions, access, assignedFirmware }: Chi
   </section>
 }
 
+export function chipTipContent(state: ChipsState): ReactNode {
+  if (state.load !== 'ready' || !state.answer) return null
+  const confirmable = state.entries.some(entry => entry.kind !== 'blocked')
+  const open = state.answer.open.length > 0
+  if (!confirmable && !open) return null
+  return <>
+    {confirmable && <p id="package-chips-intro">{INTRO}</p>}
+    {open && <p id="package-chips-mcu-note" className="muted">{MCU_NOTE}</p>}
+  </>
+}
+
 function ChipLoadError({ retry }: { retry: () => void }) {
   return <div id="package-chips-error" role="alert">
     <span className="badge" data-status="fail">Error</span>{' Could not load the chips.'}
@@ -101,10 +111,6 @@ function ChipReady({ ctx, assignedFirmware }: { ctx: Ctx; assignedFirmware: stri
   const preparedChips = state.entries.filter(entry => entry.kind === 'prepared').reduce((count, entry) => count + entry.chips.length, 0)
   const nothingOpen = answer.open.length === 0
   return <>
-    {(confirmable || !nothingOpen) && <InfoTip id="package-chips-about" label="About chips without firmware">
-      {confirmable && <p id="package-chips-intro">{INTRO}</p>}
-      {!nothingOpen && <p id="package-chips-mcu-note" className="muted">{MCU_NOTE}</p>}
-    </InfoTip>}
     {!nothingOpen && !answer.catalog.available && <div id="package-chips-no-library" className="banner" data-tone="info">{NO_LIBRARY}</div>}
     {!writable && !nothingOpen && <p id="package-chips-read-only" className="muted">{access === 'older' ? OLDER_NOTE : VIEWER_NOTE}</p>}
     {writable && preparedChips > 0 && <div id="package-chips-toolbar">
@@ -113,11 +119,10 @@ function ChipReady({ ctx, assignedFirmware }: { ctx: Ctx; assignedFirmware: stri
     </div>}
     {state.entries.length > 0
       ? <div id="package-chips-open" role="list">{state.entries.map(entry => <ChipEntryRow key={entry.key} entry={entry} ctx={ctx} />)}</div>
-      : <p id="package-chips-none" className="empty-state" data-inline>{answer.stated.length === 0 && answer.accepted.length === 0
-        ? 'No chips besides microcontrollers.' : 'Every chip has a statement or firmware evidence.'}</p>}
+      : answer.stated.length === 0 && answer.accepted.length === 0 && <p id="package-chips-none" className="empty-state" data-inline>No chips besides microcontrollers.</p>}
     {writable && confirmable && <ChipActions ctx={ctx} assignedFirmware={assignedFirmware} />}
     {state.save.status === 'failed' && <SaveError save={state.save} actions={ctx.actions} />}
-    <ChipAccepted answer={answer} />
+    <ChipAccepted answer={answer} hasOpenEntries={state.entries.length > 0} />
   </>
 }
 
@@ -293,16 +298,16 @@ function SaveError({ save, actions }: { save: Extract<ChipSave, { status: 'faile
   </div>
 }
 
-function ChipAccepted({ answer }: { answer: ChipsAnswer }) {
+function ChipAccepted({ answer, hasOpenEntries }: { answer: ChipsAnswer; hasOpenEntries: boolean }) {
   const rows = [
     ...answer.accepted.map(chip => ({ ref: chip.ref, node: <KicadRow key={`kicad-${chip.ref}`} chip={chip} /> })),
     ...answer.stated.map(chip => ({ ref: chip.ref, node: <StatedRow key={`stated-${chip.ref}`} chip={chip} /> })),
   ].sort((a, b) => compareRefs(a.ref, b.ref))
   if (rows.length === 0) return null
-  return <details id="package-chips-accepted">
-    <summary className="section-title">Accepted <span className="badge" data-status="neutral" data-variant="count">{rows.length}</span></summary>
+  return <section id="package-chips-accepted">
+    {hasOpenEntries && <h5 className="package-panel-title">Accepted <span className="badge" data-status="neutral" data-variant="count">{rows.length}</span></h5>}
     <div id="package-chips-accepted-list" role="list">{rows.map(row => row.node)}</div>
-  </details>
+  </section>
 }
 
 function KicadRow({ chip }: { chip: AcceptedChip }) {

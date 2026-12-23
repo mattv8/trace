@@ -50,11 +50,49 @@ export function groupJobFiles(files: string[]): FileGroup[] {
   return groups.filter(group => group.files.length > 0)
 }
 
-export function defaultSelectedJobId(jobs: Job[], revision: string): string {
-  const candidates = jobs.map(job => ({ job, files: historyFiles(job) }))
-  return (candidates.find(({ job, files }) => job.revision === revision && (files.includes('schematic.svg') || files.includes('pcb.svg')))
-    ?? candidates.find(({ job, files }) => job.revision === revision && files.length > 0)
-    ?? candidates.find(({ files }) => files.length > 0))?.job.id ?? jobs[0]?.id ?? ''
+export interface RevisionFile { name: string; jobId: string }
+export interface RevisionFileGroup { id: FileGroupId; label: string; defaultFolded: boolean; files: RevisionFile[]; status: Job['status']; tag?: string }
+export interface RevisionFiles { revision: string; fallback: boolean; pending: boolean; groups: RevisionFileGroup[]; failedRuns: string[] }
+
+export function revisionFiles(jobs: Job[], revision: string, view: PackageView | null): RevisionFiles {
+  const requested = jobs.filter(job => job.revision === revision)
+  const pending = requested.length > 0 && isActive(requested[0])
+  const fallbackJob = requested.some(job => historyFiles(job).length) ? undefined : jobs.find(job => historyFiles(job).length)
+  const sourceRevision = fallbackJob?.revision ?? revision
+  const sources = jobs.filter(job => job.revision === sourceRevision)
+  const byName = new Map<string, Job>()
+  for (const job of sources) {
+    for (const name of historyFiles(job)) if (!byName.has(name)) byName.set(name, job)
+  }
+  const severity: Record<Job['status'], number> = { failed: 0, partial: 1, running: 2, queued: 3, ready: 4 }
+  const groups = groupJobFiles([...byName.keys()]).map(group => {
+    const entries = group.files.flatMap(name => {
+      const job = byName.get(name)
+      return job ? [{ name, job }] : []
+    })
+    const sourceJobs = entries.map(entry => entry.job)
+    const manufacturing = sourceJobs.filter(job => job.kind === 'manufacturing')
+    const tag = view && manufacturing.length ? manufacturing.every(job => jobTag(job, view) === 'submission') ? 'submission' : 'review only' : undefined
+    const status = sourceJobs.reduce<Job['status']>((worst, job) => {
+      const current = Object.prototype.hasOwnProperty.call(severity, job.status) ? job.status : 'failed'
+      return severity[current] < severity[worst] ? current : worst
+    }, 'ready')
+    return { ...group, files: entries.map(({ name, job }) => ({ name, jobId: job.id })), status, ...(tag ? { tag } : {}) }
+  })
+  const contributingIds = new Set(groups.flatMap(group => group.files.map(file => file.jobId)))
+  const seenKinds = new Set<string>()
+  const failedRuns = requested.flatMap(job => {
+    if (seenKinds.has(job.kind)) return []
+    seenKinds.add(job.kind)
+    return job.status === 'failed' && !contributingIds.has(job.id) ? [job.kind] : []
+  })
+  return { revision: sourceRevision, fallback: Boolean(fallbackJob), pending, groups, failedRuns }
+}
+
+export function filterRevisionGroups(groups: RevisionFileGroup[], query: string): RevisionFileGroup[] {
+  const term = query.trim().toLowerCase()
+  if (!term) return groups
+  return groups.map(group => ({ ...group, files: group.files.filter(file => file.name.toLowerCase().includes(term)) })).filter(group => group.files.length > 0)
 }
 
 export function packageStateBadge(state: PackageState): { tone: 'pass' | 'fail' | 'warning' | 'info' | 'neutral'; word: string } {

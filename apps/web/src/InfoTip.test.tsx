@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { InfoTip } from './InfoTip'
+import { InfoTip, InfoTipButton, InfoTipNote } from './InfoTip'
 
 describe('InfoTip', () => {
   it('connects the labelled button to its popover and renders its children', () => {
@@ -18,5 +18,6 @@ describe('InfoTip', () => {
     expect(popover).toMatch(/\baria-label="About this example"/)
     expect(popover).toMatch(/\bdata-info-tip\b/)
     expect(html).toContain('<p>Example details</p>')
+    expect(html).toBe(renderToStaticMarkup(<><InfoTipButton id="example-info" label="About this example" /><InfoTipNote id="example-info" label="About this example"><p>Example details</p></InfoTipNote></>))
   })
 })

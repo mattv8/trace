@@ -71,10 +71,17 @@
 .details-heading h2 { font-size: inherit; }
 .details-body { padding: var(--space-3); }
 .inspector-row { display: grid; grid-template-columns: minmax(max-content, 78px) minmax(0, 1fr); gap: 12px; width: calc(100% + 2px); margin-inline-start: -2px; padding-inline: 0; }
-#project-details summary { cursor: pointer; list-style: none; }
-#project-details summary::-webkit-details-marker { display: none; }
-#project-details summary svg { flex: none; stroke-width: 2; }
-#project-details:not([open]) summary svg { transform: rotate(-90deg); }
+.inspector-accordion summary { cursor: pointer; list-style: none; }
+.inspector-accordion summary::-webkit-details-marker { display: none; }
+.inspector-accordion summary svg { flex: none; stroke-width: 2; }
+.inspector-accordion:not([open]) summary svg { transform: rotate(-90deg); }
+.inspector-accordion summary h2 { margin-inline-end: auto; }
+.project-revision-list { max-block-size: min(40vh, 320px); overflow-y: auto; }
+.project-revision-row { display: flex; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+.project-revision-row .muted { margin-inline-start: auto; }
+.project-run-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); padding-block: var(--space-1); }
+.project-open-files { margin-top: var(--space-2); }
+.project-run-time { margin-inline-start: auto; }
 #auth-form label { display: flex; align-items: center; gap: var(--space-2); }
 
 @media (max-width: 1023px) {

@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { copyLabel, currentRevision, groupBlockers, packagePath, packageRunGuard, packageStateBadge, pathStepTone, statusWord } from './package'
 import { Icon } from './EditorShell'
-import { InfoTip } from './InfoTip'
+import { InfoTip, InfoTipButton, InfoTipNote } from './InfoTip'
 import type { CopyState, PackageView, PathStep as PathStepModel } from './package'
 import type { Project } from './types'
 import type { createApi } from './api'
-import { FirmwareExceptions, isLatestRevision, useFirmwareQualification } from './FirmwareExceptions'
-import { ChipStatements } from './ChipStatements'
+import { FirmwareExceptions, FirmwarePolicyNote, isLatestRevision, useFirmwareQualification } from './FirmwareExceptions'
+import { ChipStatements, chipTipContent } from './ChipStatements'
 import { firmwareRefs } from './chips'
 import type { ChipsState } from './chips'
 import type { useChips } from './useChips'
@@ -44,7 +44,7 @@ function stepBadge(status: PackageView['steps'][number]['status']) {
   return 'warning'
 }
 
-function PathStep({ step, number, titleId, children }: { step: PathStepModel; number: number; titleId?: string; children: ReactNode }) {
+function PathStep({ step, number, titleId, tip, children }: { step: PathStepModel; number: number; titleId?: string; tip?: { id: string; label: string; content: ReactNode }; children: ReactNode }) {
   const [initialOpen] = useState(step.open)
   const detailsRef = useRef<HTMLDetailsElement>(null)
   const settledOpen = useRef(step.open)
@@ -58,11 +58,13 @@ function PathStep({ step, number, titleId, children }: { step: PathStepModel; nu
     <details ref={detailsRef} open={initialOpen || undefined}>
       <summary className="package-path-summary"><span className="package-path-node" aria-hidden="true">{step.state === 'done' ? '✓' : step.state === 'none' ? '–' : number}</span>
         <h4 className="package-path-title" id={titleId} tabIndex={titleId ? -1 : undefined}>{step.label}</h4>
+        {tip && <InfoTipButton id={tip.id} label={tip.label} />}
         <span className="badge" data-status={pathStepTone(step.state)}>{step.word}</span>
         {step.count !== undefined && <span className="badge" data-status={pathStepTone(step.state)} data-variant="count">{step.count}</span>}
       </summary>
       <div className="package-path-body">{children}</div>
     </details>
+    {tip && <InfoTipNote id={tip.id} label={tip.label}>{tip.content}</InfoTipNote>}
   </li>
 }
 
@@ -83,6 +85,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
   const guard = packageRunGuard(project, requestedRevision, busy, view)
   const stateBadge = packageStateBadge(view.state)
   const path = packagePath(view, firmware, chips.state)
+  const chipsTip = chipTipContent(chips.state)
   const refsLinkable = view.state !== 'stale'
   const copyRevision = () => {
     const write = navigator.clipboard?.writeText(project.revision)
@@ -108,8 +111,8 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
     <span className="sr-only" aria-live="polite">{copy === 'idle' ? '' : copyLabel(copy)}</span>
     <span id="package-chips-status" className="sr-only" aria-live="polite">{chips.state.announcement}</span>
     <ol id="package-path" role="list">
-    <PathStep step={path[0]} number={1} titleId="package-chips-title"><ChipStatements state={chips.state} actions={chips.actions} access={chipsAccess(readOnly, project, requestedRevision)} assignedFirmware={firmwareRefs(firmware.qualification)} /></PathStep>
-    <PathStep step={path[1]} number={2}><FirmwareExceptions project={project} api={api} requestedRevision={requestedRevision} state={firmware} waitingRefs={waitingRefs} /></PathStep>
+    <PathStep step={path[0]} number={1} titleId="package-chips-title" tip={chipsTip ? { id: 'package-chips-about', label: 'About chips without firmware', content: chipsTip } : undefined}><ChipStatements state={chips.state} actions={chips.actions} access={chipsAccess(readOnly, project, requestedRevision)} assignedFirmware={firmwareRefs(firmware.qualification)} /></PathStep>
+    <PathStep step={path[1]} number={2} tip={firmware.qualification && !firmware.error ? { id: 'package-firmware-about', label: 'About firmware exceptions', content: <FirmwarePolicyNote /> } : undefined}><FirmwareExceptions project={project} api={api} requestedRevision={requestedRevision} state={firmware} waitingRefs={waitingRefs} /></PathStep>
     <PathStep step={path[2]} number={3}>
     {view.steps.length ? <ol id="package-steps" role="list">
       {view.steps.map((step) => <li className="package-step" data-gate-step={step.id} key={step.id}>
@@ -117,7 +120,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
         {step.detail && <span className="muted">{step.detail}</span>}
       </li>)}
     </ol> : <p id="package-path-run-empty" className="muted">Blockers from a run are listed here.</p>}
-    {!!view.blockers.length && <details id="package-blockers" open={view.blockers.length <= 5}><summary>Blockers <span className="badge" data-status="fail" data-variant="count">{view.blockers.length}</span></summary>
+    {!!view.blockers.length && <section id="package-blockers"><h5 className="package-panel-title">Blockers</h5>
       <div id="package-blocker-list" role="list">{groupBlockers(view.blockers).map(({ key, blocker, count }) => <div className="record-row" role="listitem" data-blocker-code={blocker.code} data-blocker-key={key} key={key}>
         <span className="badge" data-status="fail">Blocked</span>
         <div><strong className="mono">{blocker.code}</strong>{count > 1 && <span className="muted">{`× ${count}`}</span>}<p>{blocker.message}</p></div>
@@ -125,7 +128,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
           ? <button className="btn mono" data-variant="link" onClick={() => onSelectRef(blocker.ref!)} aria-label={`Show ${blocker.ref} on PCB`}>{blocker.ref} ↗</button>
           : <span className="muted">{blocker.ref}</span>)}
       </div>)}</div>
-    </details>}
+    </section>}
     </PathStep>
     <PathStep step={path[3]} number={4}>
     {view.state === 'eligible' && <section id="package-submission"><h5 className="package-panel-title">Submission files</h5>

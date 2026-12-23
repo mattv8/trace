@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { MetaRow } from './MetaRow'
-import type { Component, GeneralAccess, Job, Project } from './types'
+import { relativeTime } from './labRuns'
+import type { Component, GeneralAccess, Project } from './types'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks'] as const
@@ -37,6 +38,10 @@ export function Icon({ name }: { name: IconName }) {
 
 export function orderedTabs(openTabs: string[]) {
   return [...fixedTabs.slice(0, 2), ...openTabs.filter(item => ['Components', 'Nets', 'BOM'].includes(item)), ...fixedTabs.slice(2), ...openTabs.filter(item => !['Components', 'Nets', 'BOM'].includes(item))]
+}
+
+export function capitalizeWord(value: string): string {
+  return value ? value[0].toUpperCase() + value.slice(1) : value
 }
 
 export function jobBadgeTone(status: string) {
@@ -177,11 +182,12 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
   </div>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, latest, onClose, onClear, onNet, onSelect, onCompare, onFiles }: {
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
-  comparisonRevision: string; latest?: Job; onClose: () => void; onClear: () => void
-  onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles: () => void
+  comparisonRevision: string; onClose: () => void; onClear: () => void
+  onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
 }) {
+  const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
   return <aside id="inspector">
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
@@ -204,18 +210,39 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       <div className="details-heading"><h2><MetaRow items={[<>Net <span className="mono">{selectedNet}</span></>, `${nets.get(selectedNet)?.length ?? 0} pins`]} /></h2><button className="icon-btn" aria-label="Clear net" onClick={() => onNet('')}><Icon name="Close" /></button></div>
       <div className="details-body">{(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}</div>
     </section>}
-    {project && <details open={!selected} id="project-details">
-      <summary className="details-heading"><h2>Project details</h2><Icon name="Chevron" /></summary>
+    {project && <details open={!selected} id="project-details" className="inspector-accordion">
+      <summary className="details-heading"><h2>Project</h2><Icon name="Chevron" /></summary>
       <div className="details-body">
-      <strong>{project.name}</strong><p className="muted mono">{project.revision.slice(0, 12)}</p>
-      <dl className="kv"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd></dl>
+      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Revision</dt><dd className="mono">{project.revision.slice(0, 12)}</dd></dl>
+      <section id="project-compare">
       <h2 className="section-title">Compare</h2>
       <label><span className="sr-only">Compare</span><select value={comparisonRevision} onChange={event => onCompare(event.target.value)}>
         <option value="">None</option>
         {project.history.filter(item => item !== project.revision).map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
       </select></label>
-      <h2 className="section-title">Latest job</h2><p>{latest ? <>{latest.kind}: <span className="badge" data-status={jobBadgeTone(latest.status)}>{latest.status}</span></> : 'No jobs'}</p>
-      <button className="btn" data-variant="link" onClick={onFiles}>Open Files</button>
+      </section>
+      <section id="project-runs">
+      <h2 className="section-title">Runs</h2>
+      {runs.length ? <div role="list">{runs.map(job => {
+        const time = relativeTime(job.created_at, new Date())
+        return <div className="project-run-row" role="listitem" data-run-id={job.id} key={job.id}>
+          <span>{capitalizeWord(job.kind)}</span><span className="badge" data-status={jobBadgeTone(job.status)}>{capitalizeWord(job.status)}</span>
+          {time && <span className="muted project-run-time">{time}</span>}
+        </div>
+      })}</div> : <p className="muted" id="project-runs-empty">No runs for this revision.</p>}
+      {onFiles && <button className="btn project-open-files" data-variant="link" onClick={onFiles}>Open Files</button>}
+      </section>
+      </div>
+    </details>}
+    {project && onRevision && <details open={!selected} id="project-revisions" className="inspector-accordion">
+      <summary className="details-heading"><h2>Revisions</h2><span className="badge" data-status="neutral" data-variant="count">{project.history.length}</span><Icon name="Chevron" /></summary>
+      <div className="details-body">
+        <nav id="project-revision-list" className="project-revision-list" aria-label="Revisions">
+          {project.history.map(item => <button type="button" className="list-row project-revision-row" key={item} data-revision={item}
+            aria-current={item === project.revision ? 'true' : undefined}
+            aria-label={`Revision ${item.slice(0, 12)}${item === project.history[0] ? ', latest' : ''}${item === project.revision ? ', viewing' : ''}`}
+            onClick={() => onRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>)}
+        </nav>
       </div>
     </details>}
     </div>

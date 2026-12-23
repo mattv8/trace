@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { FilesPanel } from './FilesPanel'
+import { packageView } from './package'
 import type { createApi } from './api'
 import type { useFirmwareQualification } from './FirmwareExceptions'
 import type { useChips } from './useChips'
@@ -10,41 +11,73 @@ const revision = 'revision123456789'
 const job = (id: string, files: string[], jobRevision = revision): Job => ({
   id, revision: jobRevision, kind: 'render', status: 'ready', findings: [], files,
 })
-const render = (jobs: Job[]) => {
-  const project: Project = { name: 'board', revision, history: [revision], design: { name: 'board', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs }
-  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{} as ReturnType<typeof useFirmwareQualification>} chips={{} as ReturnType<typeof useChips>} pkg={null} requestedRevision={revision} busy={false} canWrite onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
+const render = (jobs: Job[], withPackage = false, history = [revision]) => {
+  const project: Project = { name: 'board', revision, history, design: { name: 'board', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs }
+  return renderToStaticMarkup(<FilesPanel project={project} api={{} as ReturnType<typeof createApi>} firmware={{ qualification: null, error: '', reload: () => {} } as ReturnType<typeof useFirmwareQualification>} chips={{ state: { load: 'loading', answer: null }, actions: {} } as ReturnType<typeof useChips>} pkg={withPackage ? packageView(project) : null} requestedRevision={revision} busy={false} canWrite onRunPackage={() => {}} onDownload={() => {}} onSelectRef={() => {}} />)
 }
 
 describe('FilesPanel', () => {
-  it('labels its heading and shows the default job and current rows without revision', () => {
-    const html = render([job('new-job-123456', ['pcb.svg']), job('old-job', ['schematic.svg'], 'older-revision')])
+  it('merges runs without picker and preserves heading and source hooks', () => {
+    const html = render([job('new', ['pcb.svg', 'pcb-F_Cu.svg']), job('old', ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'])])
     expect(html).toContain('aria-labelledby="files-title"')
     expect(html).toContain('id="files-title" class="page-title sr-only" tabindex="-1"')
-    expect(html).toContain('id="job-history-body"')
     expect(html).toContain('<h3>Design files</h3>')
-    expect(html).toMatch(/popovertarget="job-list"/i)
-    expect(html).toMatch(/<nav id="job-list"[^>]*popover="auto"/)
-    expect(html.match(/id="job-about"[\s\S]*?<\/div>/)?.[0]).toContain('new-job-1234')
-    expect(html).toContain('data-job-id="new-job-123456"')
-    expect(html).toContain('<dt>Job</dt><dd class="mono">new-job-1234</dd>')
-    const currentRow = html.match(/data-job-row="new-job-123456"[\s\S]*?<\/button>/)?.[0]
-    expect(currentRow).not.toContain(revision.slice(0, 12))
+    expect(html).toContain('id="job-history-body"')
+    expect(html).toContain('data-file-name="pcb.svg" data-job-id="new"')
+    expect(html).toContain('data-file-name="schematic.svg" data-job-id="old"')
+    expect(html.match(/data-file-name="pcb.svg"/g)).toHaveLength(1)
+    expect(html).not.toContain('pcbway-submission.zip')
+    for (const hook of ['popovertarget', 'id="job-list"', 'data-job-list-toggle', 'id="job-about"', 'data-job-row', 'data-job-kind']) expect(html).not.toContain(hook)
+    const design = html.match(/<section class="job-file-group" data-file-group="design">[\s\S]*?<\/section>/)?.[0] ?? ''
+    expect(design).toContain('schematic.svg')
+    expect(design).toContain('pcb.svg')
+    expect(design).not.toContain('>Ready</span>')
+    expect(html).toMatch(/<details class="job-file-fold" data-file-group="layers"><summary>/)
   })
 
-  it('shows the selected job revision in the picker only when it is not the requested revision', () => {
-    const olderRevision = 'older-revision123456'
-    const currentPicker = render([job('new-job-123456', ['pcb.svg'])]).match(/data-job-list-toggle[\s\S]*?<\/button>/)?.[0]
-    expect(currentPicker).not.toContain(`class="mono muted"`)
-    expect(currentPicker).not.toContain('revision ')
-
-    const olderPicker = render([job('old-job-123456', ['schematic.svg'], olderRevision)]).match(/data-job-list-toggle[\s\S]*?<\/button>/)?.[0]
-    expect(olderPicker).toContain(`<span class="mono muted">${olderRevision.slice(0, 12)}</span>`)
-    expect(olderPicker).toContain(`revision ${olderRevision.slice(0, 12)}`)
+  it('shows non-ready status and manufacturing tag in headings', () => {
+    const html = render([{ ...job('manufacture', ['board.gbr']), kind: 'manufacturing', status: 'partial' }], true)
+    const group = html.match(/<section class="job-file-group" data-file-group="manufacturing">[\s\S]*?<\/section>/)?.[0] ?? ''
+    expect(group).toContain('>Partial</span>')
+    expect(group).toContain('data-variant="tag">review only</span>')
   })
 
-  it('omits the picker and job information when there are no jobs', () => {
-    const html = render([])
-    expect(html).not.toContain('data-job-list-toggle')
-    expect(html).not.toContain('id="job-about"')
+  it('combines fallback and pending without suggesting another run', () => {
+    const html = render([{ ...job('pending', []), status: 'queued' }, job('old', ['pcb.svg'], 'older-revision123')])
+    expect(html).toContain('id="job-files-fallback"')
+    expect(html).toContain('<span class="mono">older-revisi</span>')
+    expect(html).toContain('Files for this revision appear when the job finishes.')
+    expect(html).not.toContain('id="job-files-pending"')
+    expect(html).not.toContain('Update renders to generate files for this revision.')
+    expect(html.indexOf('id="job-files-fallback"')).toBeLessThan(html.indexOf('data-file-name="pcb.svg"'))
+  })
+
+  it('keeps separate fallback-only and pending-only wording', () => {
+    const fallback = render([job('old', ['pcb.svg'], 'older-revision123')])
+    expect(fallback).toContain('id="job-files-fallback"')
+    expect(fallback).toContain('Update renders to generate files for this revision.')
+    expect(fallback).not.toContain('id="job-files-pending"')
+    const pending = render([{ ...job('pending', []), status: 'running' }, job('ready', ['pcb.svg'])])
+    expect(pending).toContain('id="job-files-pending"')
+    expect(pending).toContain('Files appear when the job finishes.')
+    expect(pending).not.toContain('id="job-files-fallback"')
+  })
+
+  it('shows failed runs without contributed files above available files', () => {
+    const failed = { ...job('failed', []), kind: 'preview', status: 'failed' } as Job
+    const html = render([failed, { ...job('ready', ['pcb.svg']), kind: 'preview' }])
+    expect(html).toContain('<p class="job-files-failed" data-failed-run="preview"><span class="badge" data-status="fail">Failed</span> The latest Preview run produced no files.</p>')
+    expect(html.indexOf('data-failed-run="preview"')).toBeLessThan(html.indexOf('data-file-name="pcb.svg"'))
+    expect(render([{ ...failed, files: ['pcb.svg'] }])).not.toContain('data-failed-run')
+    expect(render([failed])).toContain('data-failed-run="preview"')
+  })
+
+  it('shows the appropriate empty states', () => {
+    expect(render([])).toContain('No jobs yet. Update renders to generate files.')
+    expect(render([], false, ['newer-revision', revision])).toContain('No files were generated for this revision.')
+    expect(render([job('empty', [])])).toContain('No files available.')
+    const pending = render([{ ...job('pending', []), status: 'running' }])
+    expect(pending).toContain('Files appear when the job finishes.')
+    expect(pending).not.toContain('No files available.')
   })
 })

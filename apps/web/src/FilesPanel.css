@@ -6,15 +6,8 @@
 .job-filter-label { min-width: 0; margin-inline-start: auto; }
 .job-files-filter { width: min(100%, 180px); }
 .job-history-body { min-width: 0; min-height: 0; }
-#job-list:popover-open { min-inline-size: 240px; max-block-size: min(60vh, 420px); overflow-y: auto; padding: var(--space-1); }
-[data-job-list-toggle], [data-job-list-toggle] > .btn { min-width: 0; }
-.job-kind { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.job-list-label, #job-list summary { padding: var(--space-2) var(--space-3); color: var(--color-text-secondary); }
-.job-list-row { display: grid; gap: var(--space-1); }
-.job-list-heading { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
-.job-list-heading { justify-content: space-between; }
-.job-detail { padding: var(--space-3); overflow-y: auto; min-height: 0; display: grid; align-content: start; gap: var(--space-3); }
-#job-files { display: grid; gap: var(--space-3); min-width: 0; }
+#job-files { display: grid; gap: var(--space-3); min-width: 0; padding: var(--space-3); overflow-y: auto; min-height: 0; align-content: start; }
+.job-files-failed { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .job-file-group, .job-file-fold-body { display: grid; gap: var(--space-1); min-width: 0; }
 .job-file-group-title, .job-file-fold summary { display: flex; align-items: center; gap: var(--space-2); margin: 0 0 var(--space-1); }
 .job-file-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 184px), 1fr)); gap: var(--space-1); }
