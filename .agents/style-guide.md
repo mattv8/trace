@@ -47,14 +47,16 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
   `#lab-result-list`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
   `#firmware-older-runs`, `#firmware-run-detail`, `#lab-io`, `#lab-board`, `#firmware-serial`,
-  `#firmware-gpio-lanes`, `#lab-firmware-evidence`, `#lab-firmware-records`.
+  `#firmware-gpio-lanes`, `#firmware-readout`, `#firmware-run-list-items`,
+  `#lab-firmware-evidence`, `#lab-firmware-records`.
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
   (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
   `[data-archived-project]`, `[data-secret-for]`, `[data-access-level]`, `[data-member-option]`,
   `[data-project-owner]`, `[data-project-access]` and others the browser tests name.
-- Lab data hooks: `[data-mcu-ref]`, `[data-power-button]`, `[data-power-status]`,
+- Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
+  `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.

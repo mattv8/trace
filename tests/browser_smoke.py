@@ -410,6 +410,7 @@ class FirmwareFake:
                        {"at_ns": 200000000, "kind": "input", "gpio": 0, "level": 1}]
         self.text = 'serial marker <img src=x onerror="alert(1)"> \x1b]8;;https://example.com\x07link\x1b]8;;\x07'
         self.polls = 0
+        self.session_polls = 0
         self.stopped = False
         self.requests: list[str] = []
         self.injections: list[tuple[int, float]] = []
@@ -445,13 +446,16 @@ class FirmwareFake:
             self.capabilities["assignments"]["U1"] = {"target": self.target, "image": self.image}
             route.fulfill(json={"revision": self.revision, "ref": "U1", "target": self.target, "image": self.image})
         elif path == "/live" and method == "POST":
-            self.capabilities["runs"] = [self.run.copy()]
+            self.stopped = False
+            self.session_polls = 0
+            self.run = {**self.run, "id": f"smoke-live-{self.requests.count('/live')}", "status": "queued", "checks": []}
+            self.capabilities["runs"] = [self.run.copy(), *self.capabilities["runs"]]
             route.fulfill(json=self.run)
         elif path == "/stop" and method == "POST":
             self.stopped = True
             self.run["status"] = "unknown"
             self.run["checks"] = [{"kind": "session", "status": "unknown", "detail": "stopped"}]
-            self.capabilities["runs"] = [self.run.copy()]
+            self.capabilities["runs"] = [self.run.copy(), *self.capabilities["runs"][1:]]
             route.fulfill(json={"stopping": True})
         elif path == "/inject" and method == "POST":
             self.injections.append((request.post_data_json["level"], time.monotonic()))
@@ -461,7 +465,8 @@ class FirmwareFake:
             route.fulfill(json={"queued": True})
         elif path.endswith("/live"):
             self.polls += 1
-            phase = "off" if self.stopped else ("waiting" if self.polls == 1 else "starting" if self.polls == 2 else "on")
+            self.session_polls += 1
+            phase = "off" if self.stopped else ("waiting" if self.session_polls == 1 else "starting" if self.session_polls == 2 else "on")
             query = parse_qs(urlsplit(request.url).query)
             event_after = int(query.get("events_after", ["0"])[0])
             serial_after = int(query.get("serial_after", ["0"])[0])
@@ -483,7 +488,7 @@ class FirmwareFake:
             route.fulfill(json={"events": self.events, "next": len(self.events), "more": False})
         elif path.endswith("/serial"):
             route.fulfill(json={"text": self.text, "bytes": len(self.text.encode()), "truncated": False})
-        elif path.endswith("/runs/smoke-live"):
+        elif "/runs/smoke-live-" in path:
             route.fulfill(json=self.run)
         else:
             route.fallback()
@@ -504,9 +509,12 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(page.locator("#lab-firmware-records")).to_have_count(1)
     expect_unique_ids(page)
     device = page.locator('[data-mcu-ref="U1"]')
-    power = device.locator("[data-power-button]")
-    expect(device.locator("[data-power-status]")).to_have_text("Upload firmware first.")
+    bar = page.locator('[data-power-for="U1"]')
+    power = bar.locator("[data-power-button]")
+    expect(bar.locator("[data-power-status]")).to_have_text("Upload firmware first.")
     expect(power).to_have_attribute("aria-disabled", "true")
+    expect(power).to_have_attribute("data-variant", "secondary")
+    expect(device.get_by_role("button", name="Upload firmware")).to_have_attribute("data-variant", "primary")
     device.get_by_role("button", name="Upload firmware").click()
     upload = device.locator('[data-upload-for="U1"]')
     upload.locator('input[type="file"]').set_input_files([
@@ -520,23 +528,35 @@ def exercise_firmware(page: Page, label: str) -> None:
     expect(power).to_be_focused()
     assert fake.requests.count("/build") == 1
     expect(power).to_have_attribute("aria-disabled", "false")
-    device.locator("[data-power-status]").evaluate("""el => {
+    bar.locator("[data-power-status]").evaluate("""el => {
         window.smokePowerStates = [];
         new MutationObserver(() => window.smokePowerStates.push(el.textContent)).observe(el, {childList: true, subtree: true, characterData: true});
     }""")
     power.click()
-    expect(device.locator("[data-power-status]")).to_have_text("On")
+    expect(bar.locator("[data-power-status]")).to_have_text("On")
     states = page.evaluate("window.smokePowerStates")
     assert [state for state in states if state in ("Waiting for the emulator…", "Starting…", "On")] == [
         "Waiting for the emulator…", "Starting…", "On"
     ], states
     assert fake.requests.count("/live") == 1
-    expect(device.locator(".lab-device-power")).to_contain_text(re.compile(r"0:0[1-9] of 1:00"))
+    expect(bar).to_contain_text(re.compile(r"0:0[1-9] of 1:00"))
     expect(page.locator('[data-io-ref="K1"]')).to_have_attribute("data-io-state", "on")
+    page.locator("#lab-firmware-evidence > summary").click()
+    page.locator("#lab-panel").evaluate("el => { el.scrollTop = 400 }")
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    position = page.evaluate("""() => {
+        const panel = document.querySelector('#lab-panel'), bar = document.querySelector('[data-power-for="U1"]');
+        return {scroll: panel.scrollTop, panel: panel.getBoundingClientRect().top, bar: bar.getBoundingClientRect().top};
+    }""")
+    assert position["scroll"] > 0 and abs(position["panel"] - position["bar"]) < 2, position
     serial = page.locator("#firmware-serial")
     expect(serial).to_contain_text("serial marker")
     expect(serial).to_contain_text("<img src=x")
+    serial.scroll_into_view_if_needed()
+    expect(serial.locator("[data-serial-layer] .xterm-rows")).to_contain_text("serial marker")
     expect(serial.locator("img, a")).to_have_count(0)
+    expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("K1")
+    expect(page.locator('[data-firmware-gpio="25-gpio"]')).to_contain_text("Closed")
     boot = page.get_by_role("button", name="Press BOOT")
     boot.scroll_into_view_if_needed()
     box = boot.bounding_box()
@@ -545,7 +565,6 @@ def exercise_firmware(page: Page, label: str) -> None:
     page.mouse.down()
     page.mouse.up()
     expect(boot).to_have_attribute("aria-pressed", "false")
-    page.wait_for_function("() => true")
     boot.focus()
     page.keyboard.down("Space")
     page.keyboard.up("Space")
@@ -554,8 +573,20 @@ def exercise_firmware(page: Page, label: str) -> None:
     for index in range(2):
         assert fake.injections[index * 2 + 1][1] - fake.injections[index * 2][1] >= 0.25
         assert fake.injections[index * 2 + 1][1] >= fake.answered[index]
+    restart = page.get_by_role("button", name="Restart", exact=True)
+    restart.focus()
+    expect(restart).to_be_focused()
+    with page.expect_response(lambda response: response.url == f"{fake.base}/live" and response.request.method == "POST"):
+        restart.press("Enter")  # WebKit takes the focus from every button on a mouse click.
+    expect(bar.locator("[data-power-status]")).to_have_text("On")
+    expect(restart).to_be_focused()
+    assert fake.requests.count("/live") == 2
+    assert fake.requests.count("/stop") == 1
     power.click()
-    expect(page.locator('[data-firmware-run="smoke-live"]')).to_contain_text("Finished")
+    toggle = page.locator("[data-run-list-toggle] button")
+    if toggle.is_visible():
+        toggle.click()
+    expect(page.locator('[data-firmware-run="smoke-live-2"]')).to_contain_text("Finished")
     expect(page.locator("#firmware-gpio-lanes").get_by_role("button", name="Play")).to_be_visible()
     slider = page.get_by_role("slider", name="Replay time")
     before = slider.input_value()
@@ -565,7 +596,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     polls = fake.polls
     page.wait_for_timeout(1200)
     assert fake.polls == polls
-    assert fake.requests.count("/stop") == 1
+    assert fake.requests.count("/stop") == 2
     expect_unique_ids(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
