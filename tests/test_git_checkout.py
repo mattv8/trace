@@ -331,3 +331,24 @@ def test_init_refuses_index_only_output_in_unborn_repository(repo):
     with pytest.raises(ValueError, match="reserved"):
         initialize(repo, snapshot(), [])
     assert not path.exists()
+
+
+def test_checkout_attributes_preserve_snapshot_bytes_with_autocrlf(repo):
+    from tracecad.git_checkout import check, initialize, sync
+
+    data = snapshot()
+    contents = {name: f"{name}\nsecond line\n".encode() for name in SOURCE_FILES}
+    data["files"] = {name: base64.b64encode(content).decode() for name, content in contents.items()}
+    data["manifest"]["files"] = {name: hashlib.sha256(content).hexdigest() for name, content in contents.items()}
+    initialize(repo, data, [])
+    attributes = "".join(f"/hardware/{name} -text\n" for name in SOURCE_FILES) + "/trace.json text eol=lf\n"
+    (repo / ".gitattributes").write_text(attributes)
+    git(repo, "add", ".gitattributes", "trace.json", "hardware")
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "snapshot")
+    clone = repo / "fresh-checkout"
+    git(repo, "-c", "core.autocrlf=true", "clone", "--no-local", str(repo), str(clone))
+    assert all((clone / "hardware" / name).read_bytes() == content for name, content in contents.items())
+    assert b"\r\n" not in (clone / "trace.json").read_bytes()
+    assert check(clone)["revision"] == "a" * 32
+    assert sync(clone, snapshot("b" * 32))["revision"] == "b" * 32
+    assert check(clone)["revision"] == "b" * 32

@@ -11,10 +11,25 @@ Each checkout tracks one project. Git history preserves earlier versions at
 stable paths. The agent reviews, stages, commits and pushes with its own Git
 credentials. Trace never performs these actions or needs GitHub repository access.
 
+Before the first stage or commit of a snapshot, add these lines to the
+repository-root `.gitattributes`, preserving any existing attributes:
+
+```gitattributes
+/hardware/design.json -text
+/hardware/board.kicad_pro -text
+/hardware/board.kicad_sch -text
+/hardware/board.kicad_pcb -text
+/trace.json text eol=lf
+```
+
+The hardware entries preserve the exported bytes across checkouts, including
+on systems with Git's `core.autocrlf` enabled. The manifest uses LF line endings.
+Review existing attribute rules for conflicts rather than overwriting the file.
+
 ```sh
 tracecad git init garage-controller --revision REVISION_ID --firmware U1:firmware/U1:esp32
 tracecad git check
-git add trace.json hardware firmware/U1/README.md
+git add .gitattributes trace.json hardware firmware/U1/README.md
 ```
 
 ```text
@@ -41,7 +56,7 @@ root instead:
 
 ```sh
 tracecad git init garage-controller --revision REVISION_ID --firmware U1:.:tinypico
-git add trace.json hardware
+git add .gitattributes trace.json hardware
 ```
 
 The firmware target `tinypico` is an assertion, separate from the Trace board
