@@ -178,7 +178,7 @@ def arguments(plan: Plan) -> list[str]:
     machine = f"esp32,trace-end-ns={plan.end_ns}"
     return [
         "-machine", machine, "-smp", "2", "-display", "none", "-monitor", "none",
-        "-icount", ICOUNT, "-seed", str(plan.seed), "-rtc", RTC,
+        "-accel", emulator.ACCEL, "-icount", ICOUNT, "-seed", str(plan.seed), "-rtc", RTC,
         "-drive", f"file={EMU_MOUNT}/flash.bin,if=mtd,format=raw",
         "-drive", f"file={EMU_MOUNT}/efuse.bin,if=none,format=raw,id=efuse",
         "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse",

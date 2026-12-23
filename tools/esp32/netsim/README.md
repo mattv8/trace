@@ -98,7 +98,8 @@ apart from `PATH`, `HOME`, `DOCKER_HOST` and `DOCKER_CONTEXT` when they are set.
 
 The override sets the `command` of `emulator` to the emulator's binary and its arguments. The arguments
 set the machine to `esp32` with the scenario's bound (`trace-end-ns`), two CPUs, no display, no monitor,
-the instruction-count options `shift=3,align=off,sleep=on`, seed 1, and the RTC base
+a translated-code buffer of 128 MiB (`-accel tcg,tb-size=128`), the instruction-count options
+`shift=3,align=off,sleep=on`, seed 1, and the RTC base
 `2026-01-01T00:00:00` with `clock=vm`. The flash image and the eFuse image are drives under `/emu`. The
 serial port is a Unix socket at `/work/uart.sock`. The tap goes to `/emu/tap.txt`. The access point is
 `esp32_wifi` on channel 1, with its SSID and a passphrase file at `/run/netsim/wifi.pass`.
