@@ -416,7 +416,7 @@ def test_arguments_follow_section_13_exactly():
     args = netrun.arguments(plan(end_ns=40_000_000_000))
     assert args == [
         "-machine", "esp32,trace-end-ns=40000000000",
-        "-smp", "2", "-display", "none", "-monitor", "none",
+        "-smp", "2", "-display", "none", "-monitor", "none", "-accel", "tcg,tb-size=128",
         "-icount", "shift=3,align=off,sleep=on", "-seed", "1", "-rtc", "base=2026-01-01T00:00:00,clock=vm",
         "-drive", "file=/emu/flash.bin,if=mtd,format=raw",
         "-drive", "file=/emu/efuse.bin,if=none,format=raw,id=efuse",

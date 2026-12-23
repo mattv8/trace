@@ -29,7 +29,7 @@ def expected(root, *, end=42, seed=1, uart="log", tap=True, gdb=False):
     serial = (f"file:{root}/uart.log" if uart == "log"
               else f"unix:{root}/uart.sock,server=on,wait=off")
     args = ["-machine", machine, "-smp", "2", "-display", "none", "-monitor", "none",
-            "-icount", "shift=3,align=off,sleep=off", "-seed", str(seed),
+            "-accel", "tcg,tb-size=128", "-icount", "shift=3,align=off,sleep=off", "-seed", str(seed),
             "-rtc", "base=2026-01-01T00:00:00,clock=vm",
             "-drive", f"file={root}/flash.bin,if=mtd,format=raw",
             "-drive", f"file={root}/efuse.bin,if=none,format=raw,id=efuse",

@@ -326,7 +326,7 @@ def test_diagnostic_limit_is_enforced_while_qemu_is_still_running(tmp_path, monk
 
 def test_realtime_changes_only_icount():
     expected = ['-machine', 'esp32,trace-end-ns=100', '-smp', '2', '-display', 'none', '-monitor', 'none',
-                '-icount', 'shift=3,align=off,sleep=off', '-seed', '1', '-rtc',
+                '-accel', 'tcg,tb-size=128', '-icount', 'shift=3,align=off,sleep=off', '-seed', '1', '-rtc',
                 'base=2026-01-01T00:00:00,clock=vm', '-drive', 'file=/work/flash.bin,if=mtd,format=raw',
                 '-drive', 'file=/work/efuse.bin,if=none,format=raw,id=efuse', '-global',
                 'driver=nvram.esp32.efuse,property=drive,value=efuse', '-serial', 'file:/work/uart.log',

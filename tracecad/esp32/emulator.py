@@ -26,6 +26,9 @@ from tracecad.engine import Record
 from tracecad.esp32 import faults as fault_schedule
 
 _ICOUNT = "shift=3,align=off,sleep=off"
+# QEMU reserves up to 1 GiB for translated code and fills it during long or busy runs, more than the emulator's
+# containers may use (512 MiB in the stack, 1 GiB in networked runs). When this size is full it starts over.
+ACCEL = "tcg,tb-size=128"
 _RTC = "base=2026-01-01T00:00:00,clock=vm"
 _OUTPUTS = ("tap.txt", "uart.log", "uart.sock", "gdb.sock")
 ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT")
@@ -131,7 +134,7 @@ def arguments(launch: Launch, root: str) -> list[str]:
             else f"unix:{root}/uart.sock,server=on,wait=off")
     result = [
         "-machine", machine, "-smp", "2", "-display", "none", "-monitor", "none",
-        "-icount", _ICOUNT, "-seed", str(launch.seed), "-rtc", _RTC,
+        "-accel", ACCEL, "-icount", _ICOUNT, "-seed", str(launch.seed), "-rtc", _RTC,
         "-drive", f"file={root}/flash.bin,if=mtd,format=raw",
         "-drive", f"file={root}/efuse.bin,if=none,format=raw,id=efuse",
         "-global", "driver=nvram.esp32.efuse,property=drive,value=efuse", "-serial", uart,
