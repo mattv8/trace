@@ -286,7 +286,7 @@ describe('ChipStatements garage example', () => {
     const details = tagWith(html, 'id="package-chips-accepted"')
     expect(details.startsWith('<details')).toBe(true)
     expect(details).not.toMatch(/ open/)
-    expect(html).toContain('<summary class="section-title">Accepted <span class="badge" data-status="neutral">3</span></summary>')
+    expect(html).toContain('<summary class="section-title">Accepted <span class="badge" data-status="neutral" data-variant="count">3</span></summary>')
     const order = ['C4', 'U2', 'U5'].map(ref => html.indexOf(`data-chip-accepted="${ref}"`))
     expect(order.every(position => position >= 0)).toBe(true)
     expect([...order].sort((a, b) => a - b)).toEqual(order)

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Package } from './Package.tsx'
-import { copyLabel, groupBlockers, historyFiles, jobTag, packageRunGuard, packageView, revalidatePackageView } from './package'
+import { copyLabel, defaultSelectedJobId, groupBlockers, groupJobFiles, historyFiles, jobTag, packageRunGuard, packageView, revalidatePackageView } from './package'
 import type { PackageView } from './package'
 import type { Gate, GateStep, GateStepId, Job, Project } from './types'
 import { createApi } from './api'
@@ -43,6 +43,36 @@ function job(overrides: Partial<Job> = {}): Job {
     ...overrides,
   }
 }
+
+describe('job file groups', () => {
+  it('classifies files in group and input order, keeping pcb.svg in design', () => {
+    expect(groupJobFiles(['pcb-F_Cu.svg', 'pcb.svg', 'schematic.svg', 'drc.json', 'report.txt', 'manifest.json', 'gerber.gbr', 'parts-bom.csv', 'note.bin'])).toEqual([
+      { id: 'design', label: 'Design & 3D', files: ['pcb.svg', 'schematic.svg'], defaultFolded: false },
+      { id: 'reports', label: 'Checks & reports', files: ['drc.json', 'report.txt'], defaultFolded: false },
+      { id: 'manufacturing', label: 'Manufacturing', files: ['manifest.json', 'gerber.gbr', 'parts-bom.csv'], defaultFolded: false },
+      { id: 'layers', label: 'PCB layers', files: ['pcb-F_Cu.svg'], defaultFolded: true },
+      { id: 'other', label: 'Other', files: ['note.bin'], defaultFolded: false },
+    ])
+    expect(groupJobFiles([])).toEqual([])
+    expect(groupJobFiles(['PCB.SVG']).map(group => group.id)).toEqual(['design'])
+  })
+  it('selects current schematic, current files, older files, then first job', () => {
+    const empty = job({ id: 'empty', files: [] })
+    const old = job({ id: 'old', revision: older, files: ['schematic.svg'] })
+    const currentFiles = job({ id: 'current', files: ['pcb.svg'] })
+    const schematic = job({ id: 'schematic', files: ['schematic.svg'] })
+    expect(defaultSelectedJobId([empty, old, currentFiles, schematic], current)).toBe('current')
+    expect(defaultSelectedJobId([empty, old, currentFiles], current)).toBe('current')
+    expect(defaultSelectedJobId([empty, old], current)).toBe('old')
+    expect(defaultSelectedJobId([job({ id: 'queued', status: 'queued', files: [] }), old], current)).toBe('old')
+    expect(defaultSelectedJobId([empty], current)).toBe('empty')
+    expect(defaultSelectedJobId([], current)).toBe('')
+  })
+  it('groups backend manufacturing outputs', () => {
+    const files = ['position.csv', 'assembly.pdf', 'report.pdf', 'board.step', 'board-F_Cu.gtl', 'board-B_Cu.gbl', 'board.drl']
+    expect(groupJobFiles(files)).toEqual([{ id: 'manufacturing', label: 'Manufacturing', files, defaultFolded: false }])
+  })
+})
 
 function project(jobs: Job[], selected = current): Project {
   return {

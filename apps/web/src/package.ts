@@ -28,6 +28,40 @@ const statusWords: Record<GateStepStatus | 'missing' | 'exception', string> = {
 }
 
 export type PackageState = 'idle' | 'running' | 'blocked' | 'eligible' | 'stale'
+type FileGroupId = 'design' | 'reports' | 'manufacturing' | 'layers' | 'other'
+interface FileGroup { id: FileGroupId; label: string; files: string[]; defaultFolded: boolean }
+
+export function groupJobFiles(files: string[]): FileGroup[] {
+  const groups: FileGroup[] = [
+    { id: 'design', label: 'Design & 3D', files: [], defaultFolded: false },
+    { id: 'reports', label: 'Checks & reports', files: [], defaultFolded: false },
+    { id: 'manufacturing', label: 'Manufacturing', files: [], defaultFolded: false },
+    { id: 'layers', label: 'PCB layers', files: [], defaultFolded: true },
+    { id: 'other', label: 'Other', files: [], defaultFolded: false },
+  ]
+  for (const file of files) {
+    const id: FileGroupId = /^pcb-.+\.svg$/i.test(file) ? 'layers'
+      : /^(schematic\.svg|pcb\.svg|board\.glb|design\.json)$/i.test(file) || /\.(kicad_pcb|kicad_pro|kicad_sch|png|webp)$/i.test(file) ? 'design'
+      : /^(manifest\.json|position\.csv)$/i.test(file) || /\.(zip|step|stp|pdf|gbr|gtl|gbl|gts|gbs|gto|gbo|gtp|gbp|gm1|g1|g2|drl|pos)$/i.test(file) || /bom.*\.csv$/i.test(file) ? 'manufacturing'
+      : /^(drc|erc|parity|simulation)\.json$/i.test(file) || /report/i.test(file) || /^checks/i.test(file) || /\.(html|md)$/i.test(file) ? 'reports' : 'other'
+    groups.find(group => group.id === id)!.files.push(file)
+  }
+  return groups.filter(group => group.files.length > 0)
+}
+
+export function defaultSelectedJobId(jobs: Job[], revision: string): string {
+  const candidates = jobs.map(job => ({ job, files: historyFiles(job) }))
+  return (candidates.find(({ job, files }) => job.revision === revision && (files.includes('schematic.svg') || files.includes('pcb.svg')))
+    ?? candidates.find(({ job, files }) => job.revision === revision && files.length > 0)
+    ?? candidates.find(({ files }) => files.length > 0))?.job.id ?? jobs[0]?.id ?? ''
+}
+
+export function packageStateBadge(state: PackageState): { tone: 'pass' | 'fail' | 'warning' | 'info' | 'neutral'; word: string } {
+  const badges: Record<PackageState, { tone: 'pass' | 'fail' | 'warning' | 'info' | 'neutral'; word: string }> = {
+    eligible: { tone: 'pass', word: 'Eligible' }, blocked: { tone: 'fail', word: 'Blocked' }, stale: { tone: 'warning', word: 'Stale' }, running: { tone: 'info', word: 'Running' }, idle: { tone: 'neutral', word: 'Not run' },
+  }
+  return badges[state]
+}
 export type DisplayStepStatus = GateStepStatus | 'missing' | 'exception'
 export type CopyState = 'idle' | 'copied' | 'failed'
 

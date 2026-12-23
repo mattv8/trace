@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { copyLabel, groupBlockers, packageRunGuard, statusWord } from './package'
+import { copyLabel, groupBlockers, packageRunGuard, packageStateBadge, statusWord } from './package'
+import { Icon } from './EditorShell'
 import type { CopyState, PackageView } from './package'
 import type { Project } from './types'
 import type { createApi } from './api'
@@ -30,7 +31,7 @@ function runLabel(view: PackageView, busy: boolean) {
 }
 
 function FileList({ id, files, jobId, onDownload }: { id: string; files: string[]; jobId: string; onDownload: (jobId: string, file: string) => void }) {
-  return <ul id={id} className="package-files" role="list">{files.map((file) => <li key={file}><button className="list-row" data-file-name={file} aria-label={`Download ${file}`} onClick={() => onDownload(jobId, file)}><span className="mono">{file}</span><span>Download</span></button></li>)}</ul>
+  return <ul id={id} className="package-files job-file-grid" role="list">{files.map((file) => <li key={file}><button type="button" className="list-row job-file" data-file-name={file} aria-label={`Download ${file}`} title={file} onClick={() => onDownload(jobId, file)}><span className="mono job-file-name">{file}</span><Icon name="Download" /></button></li>)}</ul>
 }
 
 function stepBadge(status: PackageView['steps'][number]['status']) {
@@ -56,6 +57,7 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
   const [copy, setCopy] = useState<CopyState>('idle')
   const waitingRefs = openChipRefs(chips.state)
   const guard = packageRunGuard(project, requestedRevision, busy, view)
+  const stateBadge = packageStateBadge(view.state)
   const refsLinkable = view.state !== 'stale'
   const copyRevision = () => {
     const write = navigator.clipboard?.writeText(project.revision)
@@ -64,9 +66,10 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
   }
 
   return <section id="package-panel" data-package-state={view.state}>
-    <div className="page-header">
-      <div><h2 className="page-title">PCBWay package</h2><p id="package-summary" className="page-subtitle" aria-live="polite">{view.summary}</p></div>
-      <button id="package-run" className="btn" data-variant="primary" type="button" aria-disabled={!guard.enabled || readOnly} aria-describedby={[guard.reason && 'package-disabled-reason', readOnly && 'package-read-only'].filter(Boolean).join(' ') || undefined} onClick={() => { if (guard.enabled && !readOnly) onRun() }}>{runLabel(view, busy)}</button>
+    <div id="package-overview" className="panel">
+    <div className="panel-header">
+      <div><div className="package-overview-title"><h3>PCBWay package</h3><span className="badge" data-status={stateBadge.tone} data-variant="tag">{stateBadge.word}</span></div><p id="package-summary" className="muted" aria-live="polite">{view.summary}</p></div>
+      <button id="package-run" className="btn package-run" data-variant="primary" type="button" aria-disabled={!guard.enabled || readOnly} aria-describedby={[guard.reason && 'package-disabled-reason', readOnly && 'package-read-only'].filter(Boolean).join(' ') || undefined} onClick={() => { if (guard.enabled && !readOnly) onRun() }}>{runLabel(view, busy)}</button>
     </div>
     {guard.reason && <p id="package-disabled-reason" className="muted">{guard.reason}</p>}
     {readOnly && <p id="package-read-only" className="muted">Viewers cannot build packages.</p>}
@@ -77,15 +80,14 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
     </dl>
     <span className="sr-only" aria-live="polite">{copy === 'idle' ? '' : copyLabel(copy)}</span>
     {!!view.steps.length && <ol id="package-steps" role="list">
-      {view.steps.map((step) => <li className="record-row package-step" data-gate-step={step.id} key={step.id}>
-        <span className="badge" data-status={stepBadge(step.status)}>{statusWord(step.status)}</span>
-        <span>{step.label}</span>
-        <span className="muted">{step.detail}</span>
+      {view.steps.map((step) => <li className="package-step" data-gate-step={step.id} key={step.id}>
+        <div className="package-step-heading"><span>{step.label}</span><span className="badge" data-status={stepBadge(step.status)}>{statusWord(step.status)}</span></div>
+        {step.detail && <span className="muted">{step.detail}</span>}
       </li>)}
     </ol>}
-    <ChipStatements state={chips.state} actions={chips.actions} access={chipsAccess(readOnly, project, requestedRevision)} assignedFirmware={firmwareRefs(firmware.qualification)} />
-    <FirmwareExceptions project={project} api={api} requestedRevision={requestedRevision} state={firmware} waitingRefs={waitingRefs} />
-    {!!view.blockers.length && <details id="package-blockers" open={view.blockers.length <= 5}><summary className="section-title">Blockers <span className="badge" data-status="neutral">{view.blockers.length}</span></summary>
+    </div>
+    {!!view.blockers.length && <details id="package-blockers" className="details-panel" open={view.blockers.length <= 5}><summary>Blockers <span className="badge" data-status="fail" data-variant="count">{view.blockers.length}</span></summary>
+      <div className="details-panel-body">
       <div id="package-blocker-list" role="list">{groupBlockers(view.blockers).map(({ key, blocker, count }) => <div className="record-row" role="listitem" data-blocker-code={blocker.code} data-blocker-key={key} key={key}>
         <span className="badge" data-status="fail">Blocked</span>
         <div><strong className="mono">{blocker.code}</strong>{count > 1 && <span className="muted">{`× ${count}`}</span>}<p>{blocker.message}</p></div>
@@ -93,14 +95,17 @@ export function Package({ project, api, firmware, chips, view, requestedRevision
           ? <button className="btn mono" data-variant="link" onClick={() => onSelectRef(blocker.ref!)} aria-label={`Show ${blocker.ref} on PCB`}>{blocker.ref} ↗</button>
           : <span className="muted">{blocker.ref}</span>)}
       </div>)}</div>
+      </div>
     </details>}
-    {view.state === 'eligible' && <section id="package-submission"><h2 className="section-title">Submission files</h2>
+    {view.state === 'eligible' && <section id="package-submission" className="panel"><h3 className="package-panel-title">Submission files</h3>
       <p id="package-disclaimer" className="muted">Exports are not a certification. Independent engineering review is still required. No order is placed.</p>
       <FileList id="package-submission-files" files={view.submissionFiles} jobId={view.jobId} onDownload={onDownload} />
     </section>}
-    {!!view.reviewFiles.length && <section id="package-review"><h2 className="section-title">Review files</h2>
+    {!!view.reviewFiles.length && <section id="package-review" className="panel"><h3 className="package-panel-title">Review files</h3>
       <p className="muted">Review only. Not for ordering.{view.state === 'stale' && view.evidenceRevision && ` Made for ${view.evidenceRevision.slice(0, 12)}.`}</p>
       <FileList id="package-review-files" files={view.reviewFiles} jobId={view.jobId} onDownload={onDownload} />
     </section>}
+    <FirmwareExceptions project={project} api={api} requestedRevision={requestedRevision} state={firmware} waitingRefs={waitingRefs} />
+    <ChipStatements state={chips.state} actions={chips.actions} access={chipsAccess(readOnly, project, requestedRevision)} assignedFirmware={firmwareRefs(firmware.qualification)} />
   </section>
 }

@@ -150,12 +150,12 @@ export function FirmwareExceptions({ project, api, requestedRevision, state, wai
   const groups = groupFirmwareRows(shown)
   const reviewValid = !!review && !!qualification && isExceptionReviewCurrent(review, qualification, { current, project: project.name, revision })
   const form = review && <ExceptionForm key={JSON.stringify(review)} review={review} valid={reviewValid} revision={revision} project={project.name} api={api} onSaved={reload} />
-  return <section id="package-firmware-qualification">
-    <h2 className="section-title">Firmware qualification</h2>
+  return <section id="package-firmware-qualification" className="panel">
+    <h3 className="section-title">Firmware qualification</h3>
     {error ? <div role="alert"><p><span className="badge" data-status="fail">Error</span> {error}</p><button className="btn" data-variant="secondary" onClick={reload}>Retry</button></div>
       : !qualification ? <p className="empty-state" data-inline>Loading firmware qualification…</p>
         : <>
-          <p>Status: {qualification.status === 'exception' ? 'Eligible with exceptions' : qualification.status}</p>
+          <p><span className="badge" data-status={qualification.status === 'pass' ? 'pass' : qualification.status === 'not-applicable' ? 'neutral' : 'warning'}>{qualification.status === 'exception' ? 'Eligible with exceptions' : qualification.status === 'pass' ? 'Pass' : qualification.status === 'not-applicable' ? 'Not applicable' : 'Blocked'}</span></p>
           {!shown.length && !waiting && <p className="empty-state" data-inline>No firmware qualification rows.</p>}
           <p>Only signed-in project owners can record exceptions. Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p>
           <div id="package-firmware-rows" role="list">{waiting && <WaitingChipsRow count={waitingRefs?.length ?? 0} />}{groups.map(({ rows, key }) => {
@@ -167,12 +167,14 @@ export function FirmwareExceptions({ project, api, requestedRevision, state, wai
               if (existing) existing.count++
               else details.set(id, { row: item, count: 1 })
             }
-            return <div className="record-row" role="listitem" data-firmware-row={key} key={key}>
-              <div><strong className="mono">{row.ref}</strong> <span>{row.scenario}</span>
-                {row.image && <p className="mono">Firmware: {row.image}</p>}
+            return <div className="record-row package-firmware-row" role="listitem" data-firmware-row={key} key={key}>
+              <div><strong className="mono">{row.ref}</strong> <span className="muted">{row.scenario}</span>
+                {row.image && <p className="mono muted" title={row.image}>{row.image.slice(0, 12)}</p>}
+              </div>
+              <div>
                 {[...details.entries()].map(([id, detail]) => <div data-firmware-detail={id} key={id}>
-                  <span className="badge" data-status={detail.row.status === 'pass' ? 'pass' : detail.row.status === 'fail' ? 'fail' : 'warning'}>{detail.row.status === 'exception' ? 'Exception' : detail.row.status}</span>
-                  {detail.count > 1 && <span> × {detail.count}</span>}<p>{detail.row.detail}</p>
+                  <p><span className="badge" data-status={detail.row.status === 'pass' ? 'pass' : detail.row.status === 'fail' ? 'fail' : 'warning'}>{detail.row.status.charAt(0).toUpperCase() + detail.row.status.slice(1)}</span>
+                  {detail.count > 1 && <span> × {detail.count}</span>} {detail.row.detail}</p>
                   {detail.row.exception && <dl className="kv"><dt>Decision</dt><dd>{String(detail.row.exception.kind ?? 'Not recorded')}</dd><dt>Reason</dt><dd>{String(detail.row.exception.reason ?? 'Not recorded')}</dd><dt>Reviewer</dt><dd>{String(detail.row.exception.actor ?? 'Not recorded')}</dd><dt>Time</dt><dd>{String(detail.row.exception.created_at ?? detail.row.exception.timestamp ?? 'Not recorded')}</dd></dl>}
                   {canExceptFirmware(qualification, detail.row, current) && <button type="button" className="btn" data-variant="secondary" onClick={() => setReview({ row: detail.row, fingerprint: qualification.fingerprint, project: project.name, revision })}>Record exception…</button>}
                 </div>)}

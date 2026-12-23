@@ -72,9 +72,9 @@ function ChipFocus({ focusId, focused }: { focusId: string | null; focused: () =
 }
 
 export function ChipStatements({ state, actions, access, assignedFirmware }: ChipStatementsProps) {
-  return <section id="package-chips" data-chips-state={viewOf(state)}>
+  return <section id="package-chips" className="panel" data-chips-state={viewOf(state)}>
     <ChipFocus focusId={state.focusId} focused={actions.focused} />
-    <h2 id="package-chips-title" className="section-title" tabIndex={-1}>Chips without firmware</h2>
+    <h3 id="package-chips-title" className="section-title" tabIndex={-1}>Chips without firmware</h3>
     {state.load === 'loading' && <p id="package-chips-loading" className="empty-state" data-inline>Checking chips…</p>}
     {state.load === 'error' && <ChipLoadError retry={actions.retry} />}
     {state.load === 'ready' && state.answer && <ChipReady ctx={{ state, actions, answer: state.answer, access }} assignedFirmware={assignedFirmware} />}
@@ -294,7 +294,7 @@ function ChipAccepted({ answer }: { answer: ChipsAnswer }) {
   ].sort((a, b) => compareRefs(a.ref, b.ref))
   if (rows.length === 0) return null
   return <details id="package-chips-accepted">
-    <summary className="section-title">Accepted <span className="badge" data-status="neutral">{rows.length}</span></summary>
+    <summary className="section-title">Accepted <span className="badge" data-status="neutral" data-variant="count">{rows.length}</span></summary>
     <div id="package-chips-accepted-list" role="list">{rows.map(row => row.node)}</div>
   </details>
 }
@@ -302,7 +302,7 @@ function ChipAccepted({ answer }: { answer: ChipsAnswer }) {
 function KicadRow({ chip }: { chip: AcceptedChip }) {
   const version = chip.version ? ` ${chip.version}` : ''
   return <div className="record-row package-chip-accepted" role="listitem" data-chip-accepted={chip.ref}>
-    <span className="badge" data-status="pass">KiCad</span>
+    <span className="badge" data-status="pass" data-variant="tag">KiCad</span>
     <div>
       <MetaRow items={[<strong className="mono">{chip.ref}</strong>, <span className="mono">{chip.mpn}</span>, <span>{chip.category}</span>]} />
       <p className="muted">{`Accepted from ${chip.catalog}${version}, ${chip.category} (entry ${chip.entry})`}</p>
@@ -314,7 +314,7 @@ function KicadRow({ chip }: { chip: AcceptedChip }) {
 
 function StatedRow({ chip }: { chip: StatedChip }) {
   return <div className="record-row package-chip-accepted" role="listitem" data-chip-accepted={chip.ref}>
-    <span className="badge" data-status="pass">Stated</span>
+    <span className="badge" data-status="pass" data-variant="tag">Stated</span>
     <div>
       <MetaRow items={[<strong className="mono">{chip.ref}</strong>, <span className="mono">{chip.mpn}</span>]} />
       <p>{chip.reason}</p>

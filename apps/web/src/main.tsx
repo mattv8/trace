@@ -10,9 +10,9 @@ import { useLayoutView } from './useLayoutView'
 import { Checks } from './Checks'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
-import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, jobBadgeTone, orderedTabs, tabLabel } from './EditorShell'
+import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel } from './EditorShell'
 import { Lab } from './Lab.tsx'
-import { Package } from './Package.tsx'
+import { FilesPanel } from './FilesPanel'
 import { useFirmwareQualification } from './FirmwareExceptions'
 import { useChips } from './useChips'
 import { Onboarding } from './Onboarding.tsx'
@@ -22,7 +22,7 @@ import { LogoMark } from './LogoMark'
 import type { OnboardingInfo } from './onboarding'
 import { hasRenderNotice, RenderNotice, UpdateRendersButton } from './RenderStatus.tsx'
 import { renderState } from './renderStatus'
-import { historyFiles, jobTag, packageView, revalidatePackageView } from './package'
+import { packageView, revalidatePackageView } from './package'
 import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary } from './types'
 import type { User } from './accountApi'
@@ -630,11 +630,11 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       </div>
       <a id="brand-home" className="brand" href="#/projects" aria-label="Trace, all projects" aria-current={!name ? 'page' : undefined} onClick={goHome}><LogoMark size={18} /><strong>Trace</strong></a>{name && <><span className="sr-only">{name} {tabLabel(tab)}</span><span className="separator" />
       <label className="compact-label"><span className="sr-only">Project</span><select className="field-quiet" value={name} onChange={(e) => chooseProject(e.target.value)}>{!projects.length && <option value="">No projects</option>}{user ? <>{ownedProjects.length > 0 && <optgroup label="My projects">{ownedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{sharedProjects.length > 0 && <optgroup label="Shared with me">{sharedProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}{workspaceProjects.length > 0 && <optgroup label="Open to all members">{workspaceProjects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</optgroup>}</> : projects.map(item => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label>
-      {user && (role === 'viewer' || role === 'editor') && <span className="badge" data-status="neutral">{role === 'viewer' ? 'Viewer' : 'Editor'}</span>}
+      {user && (role === 'viewer' || role === 'editor') && <span className="badge" data-status="neutral" data-variant="tag">{role === 'viewer' ? 'Viewer' : 'Editor'}</span>}
       {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}</>}
       <div className="top-actions" data-home={!name}><span id="render-status" role="status">{(name || unreachable) && <RenderNotice {...noticeProps} />}</span>{name && <UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={renderTitle} onRun={() => void startJob('preview')} />}</div>
     </header>
-    {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length}
+    {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length} overlayActive={Boolean(accountPanel) || showOnboarding}
       addOpen={addOpen} inspectorOpen={inspectorOpen} shareOpen={accountPanel === 'share'} generalAccess={currentProjectSummary?.general_access} onShare={user ? () => { if (accountPanel === 'share') closeAccountPanel(); else openAccountPanel('share', 'share-trigger') } : undefined} onActivate={activateTab}
       onClose={item => { setAccountPanel(null); setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
@@ -676,12 +676,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             onPackage={() => activateTab('Files')}
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
           />}
-          {tab === 'Files' && <section id="files-panel" className="page"><div className="page-body">
-            {pkg && <Package project={project} api={api} firmware={firmware} chips={chips} view={pkg} requestedRevision={revision || project.revision} busy={busy} readOnly={!canWrite} onRun={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
-            <h2 className="section-title">Job history</h2><p className="muted">Generated artifacts by job.</p>
-            {project.jobs.length === 0 && <div className="empty-state" data-inline>No jobs yet. Update renders to generate files.</div>}
-            {project.jobs.map((job) => <JobHistory key={job.id} job={job} tag={pkg ? jobTag(job, pkg) : undefined} onDownload={(file) => void download(job.id, file)} />)}
-          </div></section>}
+          {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} onRunPackage={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`} /></div>}
@@ -693,11 +688,6 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>
-}
-
-function JobHistory({ job, tag, onDownload }: { job: Job; tag?: string; onDownload: (file: string) => void }) {
-  const files = historyFiles(job)
-  return <div className="history-record" data-job-id={job.id} data-job-kind={job.kind}><div className="history-heading"><strong>{job.kind}</strong><span className="badge" data-status={jobBadgeTone(job.status)}>{job.status}</span>{tag && <span className="muted">{tag}</span>}<span className="mono muted">{job.revision.slice(0, 12)}</span><span className="mono muted">{job.id}</span></div>{files.length ? files.map((file) => <button className="list-row" key={file} data-file-name={file} aria-label={`Download ${file}`} onClick={() => onDownload(file)}><span className="mono">{file}</span><span className="download-label">Download</span></button>) : <p className="muted">No files available.</p>}</div>
 }
 
 initTheme()
