@@ -35,13 +35,13 @@ The image contains the Espressif QEMU fork at commit `fe9e6cc460eef0358d409614ce
 Build the runtime image from the repository root. The build fetches the pinned archive, so it needs network access:
 
 ```sh
-docker build -t trace-esp32-qemu:local tools/esp32/qemu
+docker build -t trace-emulator:local tools/esp32/qemu
 ```
 
 Build the test stage, which runs the emulator's qtests and unit tests:
 
 ```sh
-docker build --target test -t trace-esp32-qemu:test tools/esp32/qemu
+docker build --target test -t trace-emulator:test tools/esp32/qemu
 ```
 
 The model rules are in `tools/esp32/qemu/models.json`. Each rule has an identifier, a basis and a text. The basis is `documented` when a vendor manual or the ESP-IDF source states the behaviour, and `assumed` when the project chose it. The text says what follows if the choice is wrong. An evidence record carries each model's name and version, and each rule's identifier and basis. It does not carry the texts, so read them in that file. The emulator's own README describes the patches and the models in detail: [tools/esp32/qemu/README.md](../tools/esp32/qemu/README.md).
@@ -84,7 +84,7 @@ uv run tracecad esp32 accept \
   --fixture-build <out-dir> \
   --fixture-sources <out-dir>/sources \
   --source-commit <40-character-lower-case-commit> \
-  --image trace-esp32-qemu:local
+  --image trace-emulator:local
 ```
 
 | Argument | Required | Meaning |
@@ -93,7 +93,7 @@ uv run tracecad esp32 accept \
 | `--fixture-build` | yes | The fixture build directory, with its `build.json`. See [the fixture build](#the-fixture-build). |
 | `--fixture-sources` | yes | The directory with the three controller sources, normally `<out-dir>/sources`. |
 | `--source-commit` | yes | The 40-character lower-case commit the fixture was built from. |
-| `--image` | yes | The emulator image, for example `trace-esp32-qemu:local`. |
+| `--image` | yes | The emulator image, for example `trace-emulator:local`. |
 | `--qemu` | no | The emulator source directory. Default `tools/esp32/qemu`. |
 | `--runs` | no | The number of runs. Default `3`. The command accepts 3 to 5. |
 
@@ -189,7 +189,7 @@ uv run tracecad esp32 accept-faults \
   --fixture-build <out-dir> \
   --fixture-sources <out-dir>/sources \
   --source-commit <40-character-lower-case-commit> \
-  --image trace-esp32-qemu:local
+  --image trace-emulator:local
 ```
 
 | Argument | Required | Meaning |
@@ -198,7 +198,7 @@ uv run tracecad esp32 accept-faults \
 | `--fixture-build` | yes | The fixture build directory, with its `build.json`. See [the fixture build](#the-fixture-build). |
 | `--fixture-sources` | yes | The directory with the three controller sources, normally `<out-dir>/sources`. |
 | `--source-commit` | yes | The 40-character lower-case commit the fixture was built from. |
-| `--image` | yes | The emulator image, for example `trace-esp32-qemu:local`. |
+| `--image` | yes | The emulator image, for example `trace-emulator:local`. |
 | `--qemu` | no | The emulator source directory. Default `tools/esp32/qemu`. |
 | `--runs` | no | The number of runs of each case. Default `3`. The command accepts 3 to 5. |
 | `--case ID` | no | Run only this case. Repeat the option for more cases. The record then lacks the other cases, and the gate is blocked for each missing case. Without it, all 17 cases run. |
@@ -420,13 +420,13 @@ The command needs a project in the store. Use `garage-controller`. [Getting a fi
 Build the emulator image from the repository root, as in [the emulator image](#the-emulator-image):
 
 ```sh
-docker build -t trace-esp32-qemu:local tools/esp32/qemu
+docker build -t trace-emulator:local tools/esp32/qemu
 ```
 
 Get the emulator image's ID. Then build the simulator images with Compose. The `firmware` profile needs `TRACE_ESP32_IMAGE` set to the emulator's image ID, even for a build. The build does not use that image:
 
 ```sh
-docker image inspect --format '{{.Id}}' trace-esp32-qemu:local
+docker image inspect --format '{{.Id}}' trace-emulator:local
 TRACE_ESP32_IMAGE=<emulator image ID> docker compose -f tools/esp32/netsim/compose.yml --profile firmware build init driver
 ```
 
@@ -458,7 +458,7 @@ uv run tracecad esp32 accept-network \
   --suite examples/garage-controller/network \
   --build <out-dir> \
   --source-commit <40-character-lower-case-commit> \
-  --image trace-esp32-qemu:local
+  --image trace-emulator:local
 ```
 
 | Argument | Required | Meaning |
@@ -467,13 +467,15 @@ uv run tracecad esp32 accept-network \
 | `--suite` | yes | The network suite's directory. See [the suite directory](#the-suite-directory). |
 | `--build` | yes | The production build directory, with its `build.json`. |
 | `--source-commit` | yes | The 40-character lower-case commit the firmware was built from. It must be the commit in `build.json`. |
-| `--image` | yes | The emulator image, for example `trace-esp32-qemu:local`. |
+| `--image` | yes | The emulator image, for example `trace-emulator:local`. |
 | `--scenario ID` | no | Run only this scenario of the suite. Repeat the option for more scenarios. Without it, every scenario runs. The gate is then blocked for each scenario that does not run. See [run a selection](#run-a-selection). |
 | `--runs` | no | The number of runs of each scenario. Default `3`. The command accepts 3 to 5. |
 | `--qemu` | no | The emulator source directory. Default `tools/esp32/qemu`. |
 | `--compose-file` | no | A changed copy of the simulator's Compose file, or the default `tools/esp32/netsim/compose.yml`. The file is trusted like the suite: the command runs the services it describes. |
 
 `uv run tracecad esp32 accept-network --help` lists the option names. Each scenario runs `--runs` times. Each run is a launch of its own, with a wall-clock limit. The limit is the scenario's virtual length divided by 0.6, plus 120 seconds, at most 1800 seconds. The suite sets the virtual length of each scenario in `end_ns`.
+
+Each launch's Compose project is named `trace-net-` followed by 8 random hexadecimal digits, and the launch's directory has the same name. Before a launch starts, the command asks the container engine for containers and volumes with that project's label. Any that exist, or a listing that gives no answer, refuses the launch before anything is started. In that case the command runs no teardown for that name, so another run's project is never touched. The run's `launch_id` stays the full UUID in the record.
 
 The command refuses its input before it launches anything. It refuses a test-key build, a build without its record, a scenario whose needs the build does not meet, and a selection with an id the suite does not have. It also refuses when the container engine cannot see the launch directory: each launch makes a private directory under `~/.cache/trace-esp32`, or under the directory named by `TRACE_ESP32_RUNS`, and the engine must be able to see it. The engine must also see the checkout directory that holds the Compose file, not only the launch directory: the services mount files from it, such as `emqx.conf`, and without that the engine reports a mount error. A refusal prints a message on standard error and exits with status 2.
 
@@ -519,7 +521,7 @@ uv run tracecad esp32 accept-network \
   --suite examples/garage-controller/network \
   --build <out-dir> \
   --source-commit <40-character-lower-case-commit> \
-  --image trace-esp32-qemu:local \
+  --image trace-emulator:local \
   --scenario provisioning --scenario silent-time-server
 ```
 
@@ -765,7 +767,7 @@ The scenario's check is `pass` only when every run passes it. A `fail` in any ru
 
 #### Teardown not confirmed
 
-Each launch removes its containers and its volumes when it ends. Compose can fail to do so. The runner then kills the project and tries the removal again. If the removal still cannot be confirmed, the command prints a message on standard error that begins with `Compose project <name> may still be running: its teardown was not confirmed`. The message names the project, which starts with `trace-esp32-net-`, and it lists these commands:
+Each launch removes its containers and its volumes when it ends. Compose can fail to do so. The runner then kills the project and tries the removal again. If the removal still cannot be confirmed, the command prints a message on standard error that begins with `Compose project <name> may still be running: its teardown was not confirmed`. The message names the project, which starts with `trace-net-`, and it lists these commands:
 
 ```sh
 docker ps -a --filter label=com.docker.compose.project=<project>

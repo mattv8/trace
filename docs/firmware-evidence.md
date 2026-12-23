@@ -220,7 +220,7 @@ This example is labelled as an example. It shows how to read one pulse record. T
 **The emulator.** The `emulator` block names the base commit, the hashes of the patch series and of the emulator binary, the options and the seed value. A reader can compare the binary hash with a hash computed the same way from the image:
 
 ```sh
-docker run --rm --pull never --network none --entrypoint sh trace-esp32-qemu:local -c 'sha256sum "$(command -v qemu-system-xtensa)"'
+docker run --rm --pull never --network none --entrypoint sh trace-emulator:local -c 'sha256sum "$(command -v qemu-system-xtensa)"'
 ```
 
 The seed value is the emulator's `-seed` option.

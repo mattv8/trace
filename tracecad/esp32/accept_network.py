@@ -72,7 +72,7 @@ def accept_network(
     if not SOURCE.fullmatch(source_commit):
         raise ValueError("source commit must be 40 lower-case hex digits")
     _require_project(store, project)
-    with tempfile.TemporaryDirectory(prefix="trace-esp32-network-") as private:
+    with tempfile.TemporaryDirectory(prefix="trace-network-") as private:
         loaded = _load_suite(suite_dir, Path(private))
         selected = _select(loaded.manifest, scenario_ids)
         try:

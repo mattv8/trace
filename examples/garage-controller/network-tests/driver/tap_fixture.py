@@ -1,7 +1,7 @@
 """Tap writer for the fixture producer only: it never serves a live run.
 
-The initial pad lines are the 40 `P 0` lines of a real provisioning join of this firmware on the emulator image
-`trace-esp32-qemu:l1a5b-run`, copied verbatim from its tap (run `j1-l1a5b`, emu/tap.txt). The reset records follow
+The initial pad lines are the 40 `P 0` lines of a real provisioning join of this firmware on an earlier emulator image
+(run `j1-l1a5b`), copied verbatim from its tap (emu/tap.txt). The reset records follow
 that same run's shape: the origin `R 0 f 1 1`; the APP reset of the start (mask 2, cause 12, 451 ms after the origin);
 then the configure group of three records (mask 1 cause 12 twice, then mask 2 cause 12, 325 us and 326 us after the
 first). Only the times are the writer's: the start and the configure group are placed on the fake world's boot

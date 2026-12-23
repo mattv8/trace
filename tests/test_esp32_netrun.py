@@ -232,6 +232,16 @@ if args[:1] == ["logs"]:
     if config["driver_logs"] is not None:
         sys.stderr.write(config["driver_logs"])
     sys.exit(0)
+if args[:2] == ["volume", "ls"]:
+    if config.get("volume_ls_exit", 0):
+        sys.exit(config["volume_ls_exit"])
+    sys.stdout.write(config.get("volume_ls_output", ""))
+    sys.exit(0)
+if "ps" in args and any(item.startswith("label=") for item in args):
+    if config.get("label_ps_exit", 0):
+        sys.exit(config["label_ps_exit"])
+    sys.stdout.write(config.get("label_ps_output", ""))
+    sys.exit(0)
 if "ps" in args:
     service = args[-1]
     if config["ps_exit"]:
@@ -465,13 +475,14 @@ def test_the_profile_environment_carries_the_image_and_arguments_not_secrets(sta
     configure(standin, observations=OBS)
     result = run(standin, tmp_path, the_plan=plan(ntp_silent=True))
     records = [json.loads(line) for line in (standin["dir"] / "calls.jsonl").read_text().splitlines()]
-    assert records[0]["args"][-2:] == ["--pull", "never"]
-    assert "TRACE_UNRELATED_SECRET" not in records[0]["env"]
-    assert "TRACE_ESP32_WORK" in records[0]["env"] and "TRACE_ESP32_IMAGE" in records[0]["env"]
-    assert records[0]["suite_host"] == "demo-sensor.local"
-    assert records[0]["suite_manifest"]["id"] == "demo-sensor"
-    assert records[0]["suite_modes"] == ["0o555", "0o444"]
-    assert records[0]["suite_dir"].startswith(str(tmp_path / "runs-root" / "trace-esp32-net-"))
+    up = next(record for record in records if "up" in record["args"])
+    assert up["args"][-2:] == ["--pull", "never"]
+    assert "TRACE_UNRELATED_SECRET" not in up["env"]
+    assert "TRACE_ESP32_WORK" in up["env"] and "TRACE_ESP32_IMAGE" in up["env"]
+    assert up["suite_host"] == "demo-sensor.local"
+    assert up["suite_manifest"]["id"] == "demo-sensor"
+    assert up["suite_modes"] == ["0o555", "0o444"]
+    assert up["suite_dir"].startswith(str(tmp_path / "runs-root" / "trace-net-"))
     assert all("NETSIM_SUITE_DIR" in record["env"] and "NETSIM_DEVICE_HOST" in record["env"] for record in records)
     assert result.status == "ended"
 
@@ -1150,7 +1161,7 @@ def test_item4_a_failed_container_lookup_is_unresolved_and_torn_down(standin, tm
 
 def test_item4_the_container_lookup_uses_the_same_project_files_and_profile_as_up(standin, tmp_path):
     run(standin, tmp_path)
-    lookups = call_args(standin, "ps")
+    lookups = [args for args in call_args(standin, "ps") if "--profile" in args]
     assert len(lookups) == 2
     for args in lookups:
         assert args[args.index("--profile") + 1] == netrun.PROFILE
@@ -1460,7 +1471,7 @@ def test_the_environment_names_where_the_run_directories_go(standin, tmp_path, m
 def test_a_refusal_for_a_directory_the_engine_cannot_see_says_so_and_names_the_setting(standin, tmp_path):
     configure(standin, up_exit=1, up_stderr=(
         'Error response from daemon: invalid mount config for type "bind": bind source path does not exist: '
-        "/var/folders/x/T/trace-esp32-net-abc/work"))
+        "/var/folders/x/T/trace-net-abc/work"))
     with pytest.raises(ValueError) as error:
         run(standin, tmp_path)
     message = str(error.value)
@@ -1836,7 +1847,7 @@ def test_a_request_published_after_the_last_serve_is_a_refusal_not_a_clean_end(s
         if not published:
             # The request is published after the last serve, between the states' exit and the final check.
             wait_for_services_to_exit(standin)
-            (control,) = (tmp_path / "runs-root").glob("trace-esp32-net-*/work/control")
+            (control,) = (tmp_path / "runs-root").glob("trace-net-*/work/control")
             (control / "1.request").write_text('{"action": "start-broker"}', encoding="utf-8")
             published.append(True)
         return real_state(docker, name, env, timeout)
@@ -1969,12 +1980,11 @@ def test_a_final_efuse_read_is_skipped_for_a_launch_that_proves_nothing(standin,
 # ---- the run's directory: identity first, and the first error is kept -------------------------------------------------
 
 def test_existing_run_directory_is_not_removed_when_acquisition_fails(standin, tmp_path, monkeypatch):
-    launch_id = "a" * 32
-    existing = tmp_path / "runs-root" / f"trace-esp32-net-{launch_id}"
+    existing = tmp_path / "runs-root" / "trace-net-1a2b3c4d"
     existing.mkdir()
     marker = existing / "marker"
     marker.write_text("keep", encoding="utf-8")
-    monkeypatch.setattr(netrun.uuid, "uuid4", lambda: types.SimpleNamespace(hex=launch_id))
+    monkeypatch.setattr(netrun.secrets, "token_hex", lambda size: "1a2b3c4d")
     with pytest.raises(FileExistsError):
         run(standin, tmp_path)
     assert marker.read_text(encoding="utf-8") == "keep"
@@ -2031,3 +2041,33 @@ def test_a_launch_whose_teardown_is_not_confirmed_contributes_nothing():
     assert netrun.contributes_nothing(SimpleNamespace(status="exited", teardown_ok=False)) is True
     assert netrun.contributes_nothing(SimpleNamespace(status="ended", teardown_ok=True)) is False
     assert netrun.contributes_nothing(SimpleNamespace(status="unresolved", teardown_ok=True)) is True
+
+
+# ---- the project's name: eight hexadecimal digits, and a name in use is refused before anything starts -----------------
+
+def started_verbs(standin):
+    """The calls that start, stop or remove anything: `up`, `kill` and `down`."""
+    return [args for args in calls(standin) if {"up", "kill", "down"} & set(args)]
+
+
+def test_the_project_is_named_after_its_launch_directory_with_eight_hexadecimal_digits(standin, tmp_path):
+    configure(standin, observations=OBS)
+    session = run(standin, tmp_path)
+    project = next(args[args.index("-p") + 1] for args in calls(standin) if "up" in args)
+    assert re.fullmatch(r"trace-net-[0-9a-f]{8}", project)
+    assert session.project == project
+    assert re.fullmatch(r"[0-9a-f]{32}", session.launch_id)
+
+
+@pytest.mark.parametrize("change", [
+    {"label_ps_output": "0123456789abcdef" * 4 + "\n"},
+    {"volume_ls_output": "trace-net-1a2b3c4d_default\n"},
+    {"label_ps_exit": 1},
+    {"volume_ls_exit": 1},
+])
+def test_a_project_name_in_use_or_unchecked_refuses_before_anything_starts(standin, tmp_path, change):
+    configure(standin, observations=OBS, **change)
+    with pytest.raises(netrun.SessionError):
+        run(standin, tmp_path)
+    assert started_verbs(standin) == []
+    assert not any("up" in args for args in calls(standin))

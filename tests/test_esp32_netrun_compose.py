@@ -147,7 +147,7 @@ def test_the_launchers_private_copy_renders_the_same_project_as_the_original(tmp
     with pytest.raises(netrun.SessionError):
         netrun._launch(the_plan, loaded, image=IMAGE, simulator_image=IMAGE, docker=DOCKER, compose=compose,
                        flash_dir=tmp_path, parent=parent, wall_timeout_s=2.0, launch_id="a" * 32,
-                       running_version="1.2.0")
+                       running_version="1.2.0", project="trace-net-1a2b3c4d")
     launched = commands[0][:-7]
     override = parent / netrun.OVERRIDE_NAME
     profile = ["--profile", netrun.PROFILE, "config", "--format", "json"]

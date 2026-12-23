@@ -53,14 +53,14 @@ sources or to the emulator image.
 Build the emulator image from the repository root:
 
 ```sh
-docker build -t trace-esp32-qemu:local tools/esp32/qemu
+docker build -t trace-emulator:local tools/esp32/qemu
 ```
 
 Get its image ID, then build the simulator images. The `firmware` profile needs `TRACE_ESP32_IMAGE` set,
 even for a build. The build does not use that image.
 
 ```sh
-docker image inspect --format '{{.Id}}' trace-esp32-qemu:local
+docker image inspect --format '{{.Id}}' trace-emulator:local
 TRACE_ESP32_IMAGE=<emulator image ID> docker compose -f tools/esp32/netsim/compose.yml --profile firmware build init driver
 ```
 
@@ -73,12 +73,15 @@ beside the copy. It then starts the project with the copy as the first `-f`, the
 and the directory of the supplied Compose file as the project directory:
 
 ```sh
-docker compose -p trace-esp32-net-<16 hex digits> --project-directory <directory of the file> \
+docker compose -p trace-net-<8 hex digits> --project-directory <directory of the file> \
   -f <launch>/compose.yml -f <launch>/override.yml --profile firmware up -d --no-build --pull never
 ```
 
-The project name is the prefix `trace-esp32-net-` and 16 random hexadecimal digits. Every Compose call of
-the launch uses the same files and project directory.
+The project name is the prefix `trace-net-` and 8 random hexadecimal digits. The launch's directory has the same name,
+so two launches cannot share one. Before `up`, the launcher asks the container engine for containers and volumes
+labelled `com.docker.compose.project=<project>`. Any that exist, or a listing without an answer, refuse the launch:
+nothing is started, and no teardown runs for that name. Every Compose call of the launch uses the same files and
+project directory. The containers are named `<project>-<service>-1`, so a driver is `trace-net-<8 hex>-driver-1`.
 
 The runner passes these environment variables to Compose. It passes no other variable from the host,
 apart from `PATH`, `HOME`, `DOCKER_HOST` and `DOCKER_CONTEXT` when they are set.

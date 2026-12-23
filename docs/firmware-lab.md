@@ -140,7 +140,7 @@ QEMU Docker image. Docker must be able to bind-mount directories under
 `TRACE_HOME`. Only a private, temporary run directory is mounted:
 
 ```sh
-python -m tracecad.firmware.worker --origin local --image trace-esp32-qemu:local
+python -m tracecad.firmware.worker --origin local --image trace-emulator:local
 ```
 
 Use `--origin hosted` for a hosted-origin queue and run it against that same

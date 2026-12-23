@@ -23,10 +23,10 @@ or IO_MUX model. An emulation result is not hardware evidence.
 ## Build and run
 
 ```sh
-docker build -t trace-esp32-qemu:local tools/esp32/qemu
-docker build --target test -t trace-esp32-qemu:test tools/esp32/qemu
-docker run --rm --network none trace-esp32-qemu:local qemu-system-xtensa --version
-docker run --rm --network none trace-esp32-qemu:local timeout 2 qemu-system-xtensa -machine esp32 -display none -serial none -monitor none
+docker build -t trace-emulator:local tools/esp32/qemu
+docker build --target test -t trace-emulator:test tools/esp32/qemu
+docker run --rm --network none trace-emulator:local qemu-system-xtensa --version
+docker run --rm --network none trace-emulator:local timeout 2 qemu-system-xtensa -machine esp32 -display none -serial none -monitor none
 ```
 
 The startup smoke check exits with status 124 when the machine remains running

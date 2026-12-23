@@ -176,7 +176,7 @@ jobs:
         if: steps.changes.outputs.changed == 'true'
         env:
           DOCKER_BUILDKIT: "1"
-        run: docker build --target test -t trace-esp32-qemu:test tools/esp32/qemu
+        run: docker build --target test -t trace-emulator:test tools/esp32/qemu
       - name: Report unchanged emulator inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Emulator inputs unchanged; build not needed."

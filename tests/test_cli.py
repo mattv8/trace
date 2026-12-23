@@ -108,7 +108,7 @@ def test_native_led_preview_and_fabrication(tmp_path):
 def accept_argv(directory, *extra):
     return ["tracecad", "esp32", "accept", "--project", "garage-controller",
             "--fixture-build", str(directory / "build"), "--fixture-sources", str(directory / "sources"),
-            "--source-commit", "a" * 40, "--image", "trace-esp32-qemu:local", *extra]
+            "--source-commit", "a" * 40, "--image", "trace-emulator:local", *extra]
 
 
 def fake_result(passed):
@@ -152,7 +152,7 @@ def test_esp32_accept_exit_codes_and_json(tmp_path, monkeypatch, capsys, passed,
     assert data["source_commit_verified"] is False and data["subject_kind"] == "fixture"
     assert data["outcomes"] == ["ended"] * 3 and data["not_evidence_for"] == ["startup"]
     assert seen["project"] == "garage-controller" and seen["runs"] == 3
-    assert seen["qemu"] == Path("tools/esp32/qemu") and seen["image"] == "trace-esp32-qemu:local"
+    assert seen["qemu"] == Path("tools/esp32/qemu") and seen["image"] == "trace-emulator:local"
     assert seen["fixture"].source_commit == "a" * 40
     assert seen["fixture"].build == tmp_path / "build" and seen["fixture"].sources == tmp_path / "sources"
 
@@ -207,7 +207,7 @@ def test_esp32_accept_runs_two_is_refused_before_any_work(tmp_path, monkeypatch,
 def network_argv(directory, *extra):
     return ["tracecad", "esp32", "accept-network", "--project", "garage-controller",
             "--build", str(directory / "build"), "--suite", str(directory / "suite"),
-            "--source-commit", "a" * 40, "--image", "trace-esp32-qemu:local", *extra]
+            "--source-commit", "a" * 40, "--image", "trace-emulator:local", *extra]
 
 
 def fake_network_result(passed):
@@ -356,7 +356,7 @@ def test_esp32_accept_network_has_no_replacement_build_option(tmp_path, monkeypa
 def faults_argv(directory, *extra):
     return ["tracecad", "esp32", "accept-faults", "--project", "garage-controller",
             "--fixture-build", str(directory / "build"), "--fixture-sources", str(directory / "sources"),
-            "--source-commit", "a" * 40, "--image", "trace-esp32-qemu:local", *extra]
+            "--source-commit", "a" * 40, "--image", "trace-emulator:local", *extra]
 
 
 def fake_faults_result(passed):

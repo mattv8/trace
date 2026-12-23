@@ -38,7 +38,9 @@ from tracecad.esp32.record import VERSION_PATTERN
 from tracecad.evidence import _json_loads
 
 PROFILE = "firmware"
-PROJECT_PREFIX = "trace-esp32-net-"
+PROJECT_PREFIX = "trace-net-"
+PROJECT_RANDOM_BYTES = 4
+PROJECT_LABEL = "com.docker.compose.project"
 MAX_END_NS = pintrace.MAX_DURATION_NS
 ICOUNT = "shift=3,align=off,sleep=on"
 RTC = "base=2026-01-01T00:00:00,clock=vm"
@@ -764,7 +766,10 @@ def run(plan: Plan, loaded: suite.Suite, *, image: str, simulator_image: str, do
     if wall_timeout_s is not None and not 0 < wall_timeout_s <= NETWORK_SESSION_LIMIT_S:
         raise ValueError("wall timeout must be above 0 and at most 1800 seconds")
     launch_id = uuid.uuid4().hex
-    parent = runs.root().resolve() / ("trace-esp32-net-" + launch_id)
+    # The directory is named after the Compose project. The exclusive mkdir makes a name in use a refusal that deletes
+    # nothing, and the eight random digits are checked against the runtime before anything is started.
+    project = PROJECT_PREFIX + secrets.token_hex(PROJECT_RANDOM_BYTES)
+    parent = runs.root().resolve() / project
     owned = False
     try:
         os.mkdir(parent, 0o700)
@@ -772,7 +777,7 @@ def run(plan: Plan, loaded: suite.Suite, *, image: str, simulator_image: str, do
         owned = True
         result = _launch(plan, loaded, image=image, simulator_image=simulator_image, docker=docker, compose=compose,
                          flash_dir=flash_dir, parent=parent, wall_timeout_s=wall_timeout_s,
-                         launch_id=launch_id, running_version=running_version)
+                         launch_id=launch_id, running_version=running_version, project=project)
     except BaseException as error:
         if owned:
             _discard(parent, error)
@@ -796,10 +801,19 @@ def _copy_suite(loaded: suite.Suite, parent: Path) -> Path:
     return destination
 
 
+def _refuse_used_project(docker: str, project: str, env: dict[str, str]) -> None:
+    """Refuse a project name that a container or a volume already carries, or whose listing gives no answer. Nothing is
+    started or torn down for it then: another run may own it."""
+    label = f"label={PROJECT_LABEL}={project}"
+    for command in ([docker, "ps", "-a", "-q", "--filter", label], [docker, "volume", "ls", "-q", "--filter", label]):
+        listed = _listing(command, env, ACTION_TIMEOUT_S)
+        if listed is None or listed.strip():
+            raise SessionError("the project name is in use or cannot be checked: nothing was started")
+
+
 def _launch(plan: Plan, loaded: suite.Suite, *, image: str, simulator_image: str, docker: str,
             compose: ComposeFile, flash_dir: Path, parent: Path, wall_timeout_s: float | None, launch_id: str,
-            running_version: str | None) -> Session:
-    project = PROJECT_PREFIX + secrets.token_hex(8)
+            running_version: str | None, project: str) -> Session:
     limit = float(wall_timeout_s if wall_timeout_s is not None else wall_limit_s(plan.end_ns))
     os.chmod(parent, PARENT_MODE)
     work, emu = _stage(plan, flash_dir, parent, loaded, running_version=running_version)
@@ -818,6 +832,8 @@ def _launch(plan: Plan, loaded: suite.Suite, *, image: str, simulator_image: str
     try:
         control = _ControlDir(work / "control")
         env = _environment(plan, image, work, emu, suite_dir)
+        # Checked before `compose_cmd` exists: a refusal here runs no teardown, which could touch another run's project.
+        _refuse_used_project(docker, project, env)
         # Every Compose call of the launch uses the same files and the same project directory.
         compose_cmd = [docker, "compose", "-p", project, "--project-directory", str(compose.directory),
                        "-f", str(private_compose), "-f", str(override)]

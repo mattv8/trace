@@ -19,7 +19,7 @@ from tracecad.lab_evidence import firmware_view
 from tracecad.store import Store
 
 PROJECT = "garage-controller"
-IMAGE = "trace-esp32-qemu:local"
+IMAGE = "trace-emulator:local"
 IMAGE_ID = "sha256:" + "e" * 64
 BINARY = "/usr/local/bin/qemu-system-xtensa"
 HASH_SCRIPT = 'sha256sum "$(command -v qemu-system-xtensa)"'

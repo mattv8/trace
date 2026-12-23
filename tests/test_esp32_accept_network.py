@@ -25,7 +25,7 @@ TESTS = Path(__file__).resolve().parent
 SUITE = TESTS / "data" / "network_suite"
 EXAMPLE_NETWORK = TESTS.parent / "examples" / "garage-controller" / "network"
 PROJECT = "garage-controller"
-IMAGE = "trace-esp32-qemu:local"
+IMAGE = "trace-emulator:local"
 IMAGE_ID = "sha256:" + "e" * 64
 SOURCE = "c" * 40
 NOW = datetime(2026, 12, 21, tzinfo=UTC)
@@ -423,7 +423,7 @@ def test_an_unconfirmed_teardown_is_reported_once_per_launch_and_stores_nothing(
     lines = [line for line in capsys.readouterr().err.splitlines() if "may still be running" in line]
     assert len(lines) == 3
     for line in lines:
-        project = re.search(r"Compose project (trace-esp32-net-[0-9a-f]{16})", line).group(1)
+        project = re.search(r"Compose project (trace-net-[0-9a-f]{8})", line).group(1)
         assert f"docker ps -a --filter label=com.docker.compose.project={project}" in line
         assert f"docker volume ls --filter label=com.docker.compose.project={project}" in line
         assert "docker rm -f" in line and "docker volume rm" in line
@@ -773,7 +773,7 @@ def test_a_start_that_fails_and_whose_teardown_fails_names_the_project_after_the
         accept(world)
     message = str(caught.value)
     assert message.startswith("the networked run could not be started")
-    project = re.search(r"trace-esp32-net-[0-9a-f]{16}", message).group(0)
+    project = re.search(r"trace-net-[0-9a-f]{8}", message).group(0)
     assert f"Compose project {project} may still be running" in message
     assert "docker rm -f" in message and "docker volume rm" in message
 
