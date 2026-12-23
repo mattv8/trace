@@ -54,7 +54,7 @@ def smtp_relay(home: str) -> Iterator[tuple[dict[str, str], queue.Queue[bytes]]]
 
     class Handler:
         async def handle_DATA(self, server, session, envelope):
-            assert envelope.rcpt_tos == [MEMBER]
+            assert envelope.rcpt_tos in ([MEMBER], [ADMIN])
             messages.put(envelope.content)
             return "250 OK"
 
@@ -746,6 +746,124 @@ def exercise_harness_menu(page: Page) -> None:
         expect(page.locator("#menu-trigger")).to_be_focused()
 
 
+def check_share_email(page: Page, messages: queue.Queue[bytes], url: str, project: str) -> None:
+    message = BytesParser(policy=policy.default).parsebytes(messages.get(timeout=10))
+    link = f"{url}/#/projects/{project}"
+    plain = message.get_body(preferencelist=("plain",))
+    html = message.get_body(preferencelist=("html",))
+    assert plain is not None and link in plain.get_content()
+    assert html is not None
+    blocked: list[str] = []
+    browser = page.context.browser
+    assert browser is not None
+    context = browser.new_context(service_workers="block")
+    context.route("**/*", lambda route: (blocked.append(route.request.url), route.abort()))
+    try:
+        email = context.new_page()
+        email.set_content(html.get_content(), wait_until="networkidle")
+        expect(email.get_by_role("link", name="Open project")).to_have_attribute("href", link)
+        assert not blocked
+    finally:
+        context.close()
+
+
+def exercise_general_access(admin: Page, member: Page) -> None:
+    trigger = admin.locator("#share-trigger")
+    expect(trigger).to_have_attribute("aria-label", "Share project, Private")
+    lock = trigger.locator("svg").inner_html()
+    trigger.click()
+    expect(trigger).to_have_attribute("aria-pressed", "true")
+    expect(admin.locator("#share-panel .page-title")).to_be_focused()
+    check_close_uncovered(admin, "#share-panel")
+    check_fit(admin, "#main-view .page:visible")
+    admin.locator("#share-panel").get_by_role("button", name="Close").click()
+    expect(trigger).to_have_attribute("aria-pressed", "false")
+    expect(trigger).to_be_focused()
+    trigger.click()
+    admin.keyboard.press("Escape")
+    expect(trigger).to_be_focused()
+    expect(trigger).to_have_attribute("aria-pressed", "false")
+    trigger.click()
+    levels = admin.locator("#share-access-level")
+    levels.locator('[data-access-level="viewer"]').click()
+    expect(trigger).to_have_attribute("aria-label", "Share project, All Trace members can view")
+    team = trigger.locator("svg").inner_html()
+    assert team != lock
+    levels.locator('[data-access-level="editor"]').click()
+    confirm = admin.locator("#share-access-confirm")
+    expect(confirm).to_be_visible()
+    confirm.get_by_role("button", name="Allow editing", exact=True).click()
+    expect(trigger).to_have_attribute("aria-label", "Share project, All Trace members can edit")
+    assert trigger.locator("svg").inner_html() == team
+    member.reload()
+    expect_project_home(member)
+    filters = member.locator("#project-filter")
+    for label in ("All", "Mine", "Shared with me", "All members"):
+        filters.get_by_role("button", name=re.compile(rf"^{re.escape(label)}(?:\s+\d+)?$")).click()
+        expect(filters.get_by_role("button", name=re.compile(rf"^{re.escape(label)}(?:\s+\d+)?$"))).to_have_attribute("aria-pressed", "true")
+        check_fit(member, "#project-home")
+    card = member.locator(f'[data-project-card="{PROJECT}"]')
+    expect(card.locator("[data-project-owner]")).to_be_visible()
+    expect(card.locator("[data-project-access]")).to_be_visible()
+    levels.locator('[data-access-level="private"]').click()
+    expect(trigger).to_have_attribute("aria-label", "Share project, Private")
+    assert trigger.locator("svg").inner_html() == lock
+
+
+def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue[bytes] | None, url: str) -> None:
+    admin.locator("#share-panel").get_by_role("button", name="Close").click()
+    admin.get_by_role("combobox", name="Project").select_option(OTHER_PROJECT)
+    admin.locator("#share-trigger").click()
+    form = admin.locator("#share-form")
+    form.locator("#share-member-picker").fill(MEMBER)
+    if messages is not None:
+        form.locator("#share-notify").uncheck()
+    form.get_by_role("button", name="Save access").click()
+    expect(admin.locator("#share-members .record").filter(has_text=MEMBER)).to_be_visible()
+    transfer = admin.locator("#share-transfer")
+    transfer.locator("#share-transfer-open").click()
+    transfer.get_by_role("button", name="Transfer to Smoke Viewer", exact=True).click()
+    expect(transfer.locator("#share-transfer-select")).to_be_disabled()
+    expect(transfer.get_by_role("button", name="Cancel", exact=True)).to_have_count(1)
+    admin.keyboard.press("Escape")
+    expect(transfer.get_by_role("button", name=f"Confirm transfer {MEMBER}")).to_have_count(0)
+    expect(admin.locator("#share-panel")).to_be_visible()
+    admin.keyboard.press("Escape")
+    expect(admin.locator("#share-panel")).to_have_count(0)
+    expect(admin.locator("#share-trigger")).to_be_focused()
+    admin.locator("#share-trigger").click()
+    transfer.locator("#share-transfer-open").click()
+    transfer.get_by_role("button", name="Transfer to Smoke Viewer", exact=True).click()
+    transfer.get_by_role("button", name=f"Confirm transfer {MEMBER}").click()
+    expect(admin.locator("#share-transfer")).to_have_count(0)
+    expect(admin.locator("#share-panel")).to_contain_text("You can edit")
+    if messages is not None:
+        check_share_email(admin, messages, url, OTHER_PROJECT)
+    member.goto(f"{url}/#/projects/{OTHER_PROJECT}")
+    expect(member.get_by_role("combobox", name="Project")).to_have_value(OTHER_PROJECT)
+    member.locator("#share-trigger").click()
+    transfer = member.locator("#share-transfer")
+    transfer.locator("#share-transfer-open").click()
+    transfer.get_by_role("button", name="Transfer to Smoke Admin", exact=True).click()
+    transfer.get_by_role("button", name=f"Confirm transfer {ADMIN}").click()
+    expect(member.locator("#share-transfer")).to_have_count(0)
+    expect(member.locator("#share-panel")).to_contain_text("You can edit")
+    expect(admin.locator("#share-transfer")).to_be_visible(timeout=15000)
+    expect(admin.locator("#share-panel")).to_contain_text("Owned by you.")
+    if messages is not None:
+        check_share_email(member, messages, url, OTHER_PROJECT)
+    expect(member.locator("#share-access-level")).to_have_count(0)
+    expect(member.locator("#share-access-summary")).to_contain_text("Only the people listed below can open this project.")
+    expect(member.locator("#share-copy-link")).to_be_visible()
+    member.get_by_role("button", name=f"Leave {OTHER_PROJECT}", exact=True).click()
+    member.get_by_role("button", name=f"Confirm leave {OTHER_PROJECT}").click()
+    expect_project_home(member)
+    expect(member.locator('#project-home [role="status"]')).to_have_text(f"You left {OTHER_PROJECT}.")
+    admin.locator("#share-panel").get_by_role("button", name="Close").click()
+    admin.get_by_role("combobox", name="Project").select_option(PROJECT)
+    admin.locator("#share-trigger").click()
+
+
 def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
@@ -790,15 +908,29 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     admin.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
     expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     exercise_harness_menu(admin)
-    menu(admin, "Share project…")
-    expect(admin.locator("#share-panel .page-title")).to_be_focused()
-    check_close_uncovered(admin, "#share-panel")
-    check_fit(admin, "#main-view .page:visible")
-    admin.locator("#share-form").get_by_label("Email").fill(MEMBER)
+    exercise_general_access(admin, member)
+    picker = admin.locator("#share-member-picker")
+    picker.fill("Smoke")
+    options = admin.locator("#share-member-options")
+    expect(options.locator("[data-member-option]").filter(has_text="Smoke Viewer")).to_be_visible()
+    expect(admin.get_by_role("combobox", name="Name or email", exact=True)).to_have_attribute("id", "share-member-picker")
+    admin.keyboard.press("Escape")
+    expect(options).to_have_count(0)
+    expect(picker).to_be_focused()
+    expect(admin.locator("#share-panel")).to_be_visible()
+    picker.fill("Smoke Viewer")
+    options.locator("[data-member-option]").filter(has_text="Smoke Viewer").click()
+    expect(admin.locator("#share-picked")).to_have_text(MEMBER)
+    expect(admin.get_by_role("combobox", name="Name or email", exact=True)).to_have_attribute("id", "share-member-picker")
     admin.locator("#share-form").get_by_label("Role").select_option("viewer")
     admin.get_by_role("button", name="Save access").click()
     row = admin.locator("#share-members .record").filter(has_text=MEMBER)
     expect(row).to_contain_text("Viewer")
+    if messages is not None:
+        check_share_email(admin, messages, url, PROJECT)
+    exercise_transfer_and_leave(admin, member, messages, url)
+    if messages is not None:
+        assert messages.empty()
     member.reload()
     member.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
     expect(member.get_by_role("combobox", name="Project")).to_have_value(PROJECT)

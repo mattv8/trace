@@ -30,12 +30,43 @@ spam folder and ask an administrator for a reset link.
 
 ## Share a project
 
-Projects start private. Select a project, open **Share project**, enter the
-member's account email, choose a role and select **Save access**.
+Projects start private. Owners, editors and viewers can open **Share** in the
+tab bar next to **Inspect**, or choose **Share project…** from the app menu.
+Only the owner can change access, transfer ownership or archive the project.
+
+Under **General access**, the owner can choose **Private**, **Can view** or
+**Can edit** for all active Trace members. **Copy link** copies a link ending
+in `#/projects/<slug>`; recipients still need access to open it. Disabling the
+owner pauses workspace-wide general access.
+
+**Can edit** lets every active member, including administrators and their MCP
+clients, save revisions and run jobs against the owner's firmware storage
+budget. Select **Allow editing** to confirm before enabling it.
+
+To add a person, the owner can search active Trace accounts by name or email
+after typing at least two characters, or enter an exact email. Choose a role
+and select **Save access**. Searching requires the owner's browser session.
+When SMTP is configured, the optional **Email them about this** checkbox sends
+an asynchronous notification for new grants and role changes submitted with
+the form. Changing a role directly in the member list does not send an email.
 
 - **Viewer:** inspect the design, revisions, job results and artifacts.
 - **Editor:** also save revisions, restore history and run jobs or simulations.
 - **Owner:** also change access, remove members and archive the project.
+
+Direct members can see the owner and active collaborators in Share. They can
+leave the project: if it is private, Trace returns them to Project Home; if
+general access is enabled, they stay with workspace access. Workspace-only
+viewers and editors see the owner's display name and General access, but not
+member emails.
+
+The owner can **Transfer ownership** to an existing active project member
+using a browser session. The previous owner becomes an Editor. When SMTP is
+configured, Trace automatically notifies the new owner.
+
+Project Home offers **All**, **Mine**, **Shared with me** and **All members**
+filters. Cards show owner and access labels. The project switcher groups broadly
+accessible projects under **Open to all members**.
 
 An administrator manages accounts and can review usage and activity. Activity
 shows project names, but the administrator role alone grants no access to designs.

@@ -29,18 +29,25 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - Names: "Project views" holds every tab and "Add view". Tabs: "Files", "Schematic", "Layout",
   "3D View", "Components", "Nets", "BOM", "Lab", "Checks…". Buttons "Inspector", "Objects", "View"
   and "Update renders" are fixed; no new control may take the exact name "View", "Objects" or
-  "Inspector".
+  "Inspector". The Share button's accessible name includes general access, for example
+  "Share project, Private"; `#share-trigger` omits the state until its summary loads.
 - Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#error-banner`, `#render-status`, `#render-status-banner`,
   `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
   `#flip-board`, `#measure-distance`, the `#package-*` ids, `#account-panel`, `#share-panel`,
-  `#admin-panel`, `#admin-views`, `#account-archived` and `#share-archived-state`.
-- Data hooks: `[data-project-card]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
+  `#admin-panel`, `#admin-views`, `#account-archived`, `#share-archived-state`,
+  `#view-tabs-actions`, `#share-trigger`, `#share-access`, `#share-access-level`,
+  `#share-access-summary`, `#share-access-confirm`, `#share-copy-link`, `#share-member-picker`,
+  `#share-member-options`, `#share-picker-status`, `#share-picked`, `#share-notify`, `#share-status`,
+  `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter` and
+  `#project-list-empty`.
+- Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
   (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
-  `[data-archived-project]`, `[data-secret-for]` and others the browser tests name.
+  `[data-archived-project]`, `[data-secret-for]`, `[data-access-level]`, `[data-member-option]`,
+  `[data-project-owner]`, `[data-project-access]` and others the browser tests name.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
@@ -129,7 +136,9 @@ No fallback values inside `var()`.
 - Project home: empty hash is replaced by `#/projects`; `#/projects` and `#/projects/` show home,
   and `#/projects/<name>` opens a project. Cards are flat, with status pills overlaid in the corner.
   Schematic previews use an editor-coloured sheet with a strong border and a small flat offset sheet
-  edge, not elevation.
+  edge, not elevation. Account mode adds the `#project-filter` segmented control (All, Mine,
+  Shared with me, All members) and owner/access `MetaRow` outside each card link. The project
+  switcher groups broadly accessible projects under "Open to all members".
 - Onboarding: `#onboarding-strip` groups the agent buttons in `#onboarding-clients`; selecting one
   opens `#onboarding-guide`. First login uses a centred welcome column, a flat
   `#onboarding-first-board` card and `#onboarding-listening`. The menu variant uses a page header
@@ -137,8 +146,9 @@ No fallback values inside `var()`.
   `#onboarding-sign-in-steps` first, with `#onboarding-token-config` collapsed, and never the
   transport switch; other servers show `#onboarding-transport` and the configuration directly.
   "Copy prompt" is the first-login page's one primary button.
-- Tab strip: icon tabs, centred in the bar at 720px and wider (`1fr auto 1fr`, with the inspector
-  toggle at the end). It may shrink and scroll. The active tab is `--color-active` with strong text
+- Tab strip: icon tabs, centred in the bar at 720px and wider (`1fr auto 1fr`).
+  `#view-tabs-actions` at the end holds `#share-trigger` on account servers, followed by
+  `#inspector-toggle`. It may shrink and scroll. The active tab is `--color-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
 - Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
   beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
@@ -159,13 +169,14 @@ No fallback values inside `var()`.
   On Layout the order is Fit, zoom out, zoom in, percent, Bottom, Measure.
 - Layout hint: `#layout-hint` is bottom centre. It exists only while a layer is focused or a
   measurement is running.
-- Escape closes the topmost thing only, in this order: open menus, measuring, layer focus, the panel
+- Escape closes an open combobox list first, then the topmost thing only, in this order: open menus, measuring, layer focus, the panel
   holding focus, net, selection, then drawers.
 - View drawer: presets (All, Copper, Top, Bottom), then the grouped layer list `#layer-list`, then
   `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom, Documentation.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
   `main.tsx`; do not add a second dismissal path in a view. Appearance is the last group of the app
-  menu, and the menu stays open when the mode changes.
+  menu, and the menu stays open when the mode changes. The member picker list is not a `.menu`;
+  its component closes it on Escape or blur.
 
 ## Primitives
 
@@ -174,6 +185,7 @@ No fallback values inside `var()`.
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
 `.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.record-list`, `.record` and
 `.record-actions`. Management pages use `.page[data-ground='desk']`.
+The member picker uses the local class `.share-picker`; the Share button uses `.share-trigger`.
 
 Never separate values with a text character such as `·`, `•` or `|`. Use `MetaRow` (`MetaRow.tsx`),
 which draws an element between items. Where HTML cannot go (SVG `<title>`, `aria-label`,
@@ -191,6 +203,8 @@ button for its form.
 ## Management pages
 
 - Account and Administration are account- or site-scoped; Share is project-scoped.
+- Share opens from `#share-trigger` or the app menu for every project role; only the owner
+  changes access, transfers ownership or archives.
 - Errors and one-time links appear in the panel that caused them.
 - Confirmations expand in place, state the consequence, and focus Cancel.
 - Escape cancels a confirmation first, is ignored inside a one-time link, and otherwise closes the
