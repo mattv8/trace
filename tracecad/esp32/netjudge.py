@@ -43,6 +43,7 @@ OUTCOME_DETAILS: dict[str, str] = {
 LAUNCH_ID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}")
 INADMISSIBLE = "A run was not admissible for this scenario."
 Verdict = tuple[str, str]
+OTHER_CPU = {"pro-cpu": "app-cpu", "app-cpu": "pro-cpu"}
 
 
 def _combine(name: str, verdicts: Sequence[Verdict]) -> evidence.Check:
@@ -136,16 +137,20 @@ def _resets(run: NetRun, boots: int) -> Verdict:
     position = 1
     for _ in range(1, boots):
         start = position
-        while position < len(shape) and shape[position][0] == "pro-cpu":
-            position += 1
-        if position == start:
+        if position == len(shape):
             return short, "no restart group after the boot"
-        if any(cause != "SW_CPU" for _, cause, _ in shape[start:position]):
+        # The CPU that calls the restart resets the other one first and itself last, so either CPU may come first.
+        first = shape[position][0]
+        if first not in OTHER_CPU:
+            return "fail", f"the restart starts with {shape[position]}, expected a CPU reset"
+        while position < len(shape) and shape[position][0] == first:
+            position += 1
+        if any(cause != "SW_CPU" for _, cause, _ in shape[start:position + 1]):
             return "fail", "a restart reset does not have cause SW_CPU"
         if position == len(shape):
-            return short, "no app-cpu start after the restart"
-        if shape[position] != boot:
-            return "fail", f"after the restart group the reset is {shape[position]}, expected {boot}"
+            return short, f"no {OTHER_CPU[first]} reset completes the restart"
+        if shape[position][0] != OTHER_CPU[first]:
+            return "fail", f"after the restart group the reset is {shape[position]}, expected {OTHER_CPU[first]}"
         position += 1
     if position != len(shape):
         return "fail", f"unexpected resets {shape[position:]}"

@@ -1,5 +1,6 @@
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -178,3 +179,40 @@ def test_first_missing_trace_is_not_replaced_by_later_run(loaded):
     result = netjudge.evaluate(loaded, "hello", [run(loaded, 1, decoded=None), run(loaded, 2), run(loaded, 3)],
                                driver_sha256=DRIVER)
     assert result.pin_trace_sha256 is None
+
+
+def restarts(*scopes):
+    return [pintrace.ResetEvent(t_ns=index, scope=scope, cause="SW_CPU", injected_by="firmware")
+            for index, scope in enumerate(scopes)]
+
+
+FROM_APP_CPU = ("pro-cpu", "pro-cpu", "app-cpu")
+FROM_PRO_CPU = ("app-cpu", "app-cpu", "pro-cpu")
+
+
+@pytest.mark.parametrize(("boots", "scopes", "status"), [
+    (2, FROM_APP_CPU, "pass"), (2, FROM_PRO_CPU, "pass"),
+    (3, FROM_APP_CPU + FROM_PRO_CPU, "pass"), (3, FROM_PRO_CPU + FROM_APP_CPU, "pass"),
+    (3, FROM_APP_CPU, "fail"), (2, FROM_APP_CPU + FROM_PRO_CPU, "fail"),
+    (2, ("app-cpu", "app-cpu"), "fail"), (2, ("pro-cpu", "pro-cpu"), "fail"),
+    (2, ("app-cpu", "digital"), "fail"), (1, (), "pass"),
+])
+def test_a_restart_may_start_on_either_cpu(boots, scopes, status):
+    verdict = netjudge._resets(SimpleNamespace(
+        observed=True, complete=True, decoded=decoded(restarts("app-cpu", *scopes))), boots)
+    assert verdict[0] == status
+
+
+@pytest.mark.parametrize("scopes", [(), ("pro-cpu", "pro-cpu"), ("app-cpu",)])
+def test_an_incomplete_run_leaves_a_missing_restart_unknown(scopes):
+    verdict = netjudge._resets(SimpleNamespace(
+        observed=True, complete=False, decoded=decoded(restarts("app-cpu", *scopes))), 2)
+    assert verdict[0] == "unknown"
+
+
+@pytest.mark.parametrize("scopes", [FROM_APP_CPU, FROM_PRO_CPU])
+def test_the_reset_that_completes_a_restart_needs_its_cause(scopes):
+    resets = restarts("app-cpu", *scopes)
+    resets[-1] = resets[-1].model_copy(update={"cause": "TG0WDT_CPU"})
+    verdict = netjudge._resets(SimpleNamespace(observed=True, complete=True, decoded=decoded(resets)), 2)
+    assert verdict == ("fail", "a restart reset does not have cause SW_CPU")
