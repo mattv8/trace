@@ -982,6 +982,298 @@ def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue
     admin.locator("#share-trigger").click()
 
 
+def exercise_note_conflict_discard(admin: Page, agent, base: str, note: dict, headers: dict) -> dict:
+    note_id = note["id"]
+    agent.locator(f"#note-edit-{note_id}").click()
+    field = admin.locator(f"#note-text-{note_id}")
+    field.fill("Keep my draft")
+    response = admin.request.post(
+        f"{base}/notes/{note_id}", data={"text": "Their new version", "version": note["version"]}, headers=headers
+    )
+    assert response.ok
+    expect(admin.get_by_text("Their version:")).to_be_visible(timeout=15000)
+    admin.get_by_role("button", name="Keep theirs").click()
+    expect(admin.get_by_text("Discard this note? Your text will be lost.")).to_be_visible()
+    admin.get_by_role("button", name="Keep writing").click()
+    expect(field).to_be_focused()
+    expect(field).to_have_value("Keep my draft")
+    admin.get_by_role("button", name="Keep theirs").click()
+    admin.get_by_role("button", name="Discard", exact=True).click()
+    expect(agent).to_contain_text("Their new version")
+    return response.json()
+
+
+def exercise_note_action_focus(admin: Page, agent, note_id: str, base: str) -> None:
+    edit = agent.locator(f"#note-edit-{note_id}")
+    remove = agent.locator(f"#note-remove-{note_id}")
+    edit.click()
+    admin.get_by_role("button", name="Cancel", exact=True).click()
+    expect(edit).to_be_focused()
+    remove.click()
+    agent.get_by_role("button", name="Cancel", exact=True).click()
+    expect(remove).to_be_focused()
+    remove.click()
+    path = f"{base}/notes/{note_id}*"
+    def fail_delete(route):
+        if route.request.method == "DELETE":
+            route.fulfill(status=500, json={"detail": "Removal failed"})
+        else:
+            route.continue_()
+
+    admin.route(path, fail_delete, times=1)
+    agent.get_by_role("button", name="Remove note", exact=True).click()
+    expect(remove).to_be_focused()
+    expect(agent).to_contain_text("Couldn't remove the note.")
+    edit.click()
+    expect(agent).not_to_contain_text("Couldn't remove the note.")
+    original_viewport = admin.viewport_size
+    for width in (1440, 390):
+        admin.set_viewport_size({"width": width, "height": 900})
+        form = agent.locator(f"#note-form-{note_id}")
+        assert form.evaluate("""el => {
+            const container = el.closest('.notes-record-content');
+            return Math.abs(el.getBoundingClientRect().width - container.getBoundingClientRect().width) < 2;
+        }""")
+        assert admin.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+        assert admin.locator("#notes-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
+    admin.set_viewport_size(original_viewport)
+    admin.get_by_role("button", name="Cancel", exact=True).click()
+    expect(edit).to_be_focused()
+
+
+def exercise_hidden_save_focus(admin: Page, base: str) -> None:
+    admin.locator("#notes-add").click()
+    admin.locator("#notes-new").fill("Saved after leaving Notes")
+    with hold_post(admin, f"{base}/notes") as held:
+        admin.get_by_role("button", name="Save note").click()
+        await_held(admin, held)
+        tab = admin.get_by_role("tab", name="Schematic", exact=True)
+        tab.click()
+        tab.focus()
+        release_held(held)
+        saved = admin.locator("[data-note-id]").filter(has_text="Saved after leaving Notes")
+        expect(saved).to_have_count(1)
+        expect(tab).to_be_focused()
+    admin.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    expect(saved).to_be_visible()
+    note_id = saved.get_attribute("data-note-id")
+    assert admin.request.delete(f"{base}/notes/{note_id}?version=1", headers={"X-Trace-Request": "1"}).ok
+    expect(saved).to_have_count(0, timeout=15000)
+
+
+def exercise_notes_touch(admin: Page, url: str, note_id: str) -> None:
+    browser = admin.context.browser
+    assert browser is not None
+    context = browser.new_context(
+        storage_state=admin.context.storage_state(),
+        viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True,
+    )
+    try:
+        page = context.new_page()
+        page.goto(f"{url}/#/projects/{PROJECT}")
+        page.get_by_role("tab", name=re.compile(r"^Notes")).click()
+        close = page.get_by_role("button", name="Close Notes view")
+        expect(close).to_be_in_viewport()
+        expect(page.locator("#tab-Notes .badge")).to_be_visible()
+        visibility = close.evaluate("""el => {
+            const r = el.getBoundingClientRect();
+            const points = [[r.left + 4, r.top + 4], [r.right - 4, r.top + 4],
+                [r.left + 4, r.bottom - 4], [r.right - 4, r.bottom - 4]];
+            const hits = points.map(([x, y]) => {
+                const hit = document.elementFromPoint(x, y);
+                return {inside: hit === el || el.contains(hit), id: hit?.id, tag: hit?.tagName};
+            });
+            return {left: r.left, right: r.right, width: r.width, viewport: innerWidth, hits};
+        }""")
+        assert visibility["width"] > 0 and visibility["left"] >= 0 and visibility["right"] <= visibility["viewport"], visibility
+        assert all(hit["inside"] for hit in visibility["hits"]), visibility
+        for action in ("edit", "remove"):
+            button = page.locator(f"#note-{action}-{note_id}")
+            expect(button).to_be_visible()
+            assert button.evaluate("el => el.getBoundingClientRect().height >= 44")
+    finally:
+        context.close()
+
+
+def exercise_revision_drafts(admin: Page, url: str) -> None:
+    base = f"{url}/api/projects/{OTHER_PROJECT}"
+    first_base = f"{url}/api/projects/{PROJECT}"
+    first_note = admin.request.post(
+        f"{first_base}/notes", data={"text": "First project note"}, headers={"X-Trace-Request": "1"}
+    )
+    assert first_note.ok
+    project = admin.request.get(base).json()
+    old = project["revision"]
+    design = project["design"]
+    design["notes"] = [*design.get("notes", []), "Revision for notes browser checks"]
+    response = admin.request.post(
+        f"{url}/api/snapshots", data={"design": design, "expected": old}, headers={"X-Trace-Request": "1"}
+    )
+    assert response.ok
+    latest = response.json()["revision"]
+    assert latest != old
+    admin.get_by_role("combobox", name="Project").select_option(OTHER_PROJECT)
+    admin.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    expect(admin.locator("#notes-empty")).to_contain_text("No notes yet")
+    note = admin.request.post(f"{base}/notes", data={"text": "Other project note"}, headers={"X-Trace-Request": "1"})
+    assert note.ok
+    note_id = note.json()["id"]
+    expect(admin.locator(f"#note-{note_id}")).to_be_visible(timeout=15000)
+    admin.locator("#notes-add").click()
+    admin.locator("#notes-new").fill("Revision draft")
+    admin.evaluate("""() => {
+        window.notesPageErrors = [];
+        window.notesPageObserver = new MutationObserver(() => {
+            if (!document.querySelector('#notes-view:not([hidden])')) return;
+            for (const element of document.querySelectorAll('#main-view .empty-state')) {
+                if (['Loading project…', 'Could not load projects'].some(text => element.textContent.includes(text)))
+                    window.notesPageErrors.push(element.textContent);
+            }
+        });
+        window.notesPageObserver.observe(document.querySelector('#main-view'), {childList: true, subtree: true, attributes: true});
+    }""")
+    revision = admin.get_by_role("combobox", name="Revision")
+    notes_gets: list[str] = []
+    def count_notes_get(request):
+        if request.method == "GET" and request.url == f"{base}/notes":
+            notes_gets.append(request.url)
+
+    admin.on("request", count_notes_get)
+    revision.select_option(old)
+    expect(admin.locator("#notes-new")).to_have_value("Revision draft")
+    expect(admin.locator("#notes-composer")).to_contain_text(f"This note is saved with the latest one, {latest[:12]}.")
+    expect(admin.get_by_text("Loading project…")).to_have_count(0)
+    expect(admin.get_by_text("Could not load projects")).to_have_count(0)
+    admin.get_by_role("tab", name="Schematic", exact=True).click()
+    revision.select_option(latest)
+    admin.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    expect(admin.locator("#notes-new")).to_have_value("Revision draft")
+    expect(admin.get_by_text("Loading project…")).to_have_count(0)
+    expect(admin.get_by_text("Could not load projects")).to_have_count(0)
+    revision.select_option(old)
+    admin.locator(f"#note-{note_id}").get_by_role("button", name=f"View revision {latest[:12]}").click()
+    expect(revision).to_have_value(latest)
+    expect(admin.locator("#notes-view")).to_be_visible()
+    expect(admin.locator("#notes-new")).to_have_value("Revision draft")
+    expect(admin.get_by_text("Loading project…")).to_have_count(0)
+    expect(admin.get_by_text("Could not load projects")).to_have_count(0)
+    assert admin.evaluate("() => { window.notesPageObserver.disconnect(); return window.notesPageErrors }") == []
+    admin.remove_listener("request", count_notes_get)
+    assert not notes_gets
+    admin.get_by_role("combobox", name="Project").select_option(PROJECT)
+    expect(admin.locator("#notes-new")).to_have_count(0)
+    expect(admin.locator("#notes-panel")).to_contain_text("First project note")
+    expect(admin.locator("#notes-panel")).not_to_contain_text("Other project note")
+    admin.get_by_role("combobox", name="Project").select_option(OTHER_PROJECT)
+    expect(admin.locator(f"#note-{note_id}")).to_contain_text("Other project note")
+    expect(admin.locator("#notes-new")).to_have_count(0)
+    assert admin.request.delete(f"{base}/notes/{note_id}?version=1", headers={"X-Trace-Request": "1"}).ok
+    assert admin.request.delete(
+        f'{first_base}/notes/{first_note.json()["id"]}?version=1', headers={"X-Trace-Request": "1"}
+    ).ok
+    admin.get_by_role("combobox", name="Project").select_option(PROJECT)
+    expect(admin.locator("#notes-panel")).not_to_contain_text("Other project note")
+
+
+def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
+    base = f"{url}/api/projects/{PROJECT}"
+    admin.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    expect(admin.locator("#notes-empty")).to_contain_text("No notes yet")
+    revision = admin.request.get(base).json()["revision"]
+    admin.locator("#notes-add").click()
+    admin.locator("#notes-new").fill("A **person** note")
+    admin.get_by_role("button", name="Save note").click()
+    person = admin.locator("[data-note-id]").first
+    expect(person).to_contain_text("You")
+    expect(person).to_contain_text(revision[:12])
+    expect(person).to_be_focused()
+    person_id = person.get_attribute("data-note-id")
+    person = admin.locator(f"#note-{person_id}")
+    expect(admin.locator("#tab-Notes")).to_contain_text("1")
+    assert admin.request.get(base).json()["revision"] == revision
+
+    token_response = admin.request.post(
+        f"{url}/api/auth/tokens", data={"name": "Notes smoke agent"}, headers={"X-Trace-Request": "1"}
+    )
+    assert token_response.ok
+    headers = {"Authorization": f"Bearer {token_response.json()['token']}", "Cookie": "", "X-Trace-Request": "1"}
+    admin.get_by_role("tab", name="Schematic", exact=True).click()
+    focus = admin.get_by_role("tab", name="Schematic", exact=True)
+    focus.focus()
+    long_note = "\n".join(f"Agent line {number}" for number in range(20))
+    response = admin.request.post(f"{base}/notes", data={"text": long_note}, headers=headers)
+    assert response.ok, f"Agent note request failed: {response.status}"
+    expect(admin.locator("#tab-Notes")).to_contain_text("2", timeout=15000)
+    expect(focus).to_be_focused()
+    admin.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    agent_note = response.json()
+    agent = admin.locator(f'#note-{agent_note["id"]}')
+    expect(agent).to_contain_text("Notes smoke agent", timeout=15000)
+    expect(agent).to_contain_text("Agent")
+    expect(agent.get_by_role("button", name="Show more")).to_be_visible()
+    assert admin.request.post(
+        f"{base}/notes/{person_id}", data={"text": "forbidden", "version": 1}, headers=headers
+    ).status == 403
+
+    member.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    expect(member.locator("#notes-read-only")).to_contain_text("Viewers cannot add or change notes.")
+    expect(member.locator("[data-note-id]")).to_have_count(2)
+    expect(member.locator("#notes-add")).to_have_count(0)
+    expect(member.locator('[id^="note-edit-"], [id^="note-remove-"]')).to_have_count(0)
+
+    agent.locator(f'#note-edit-{agent_note["id"]}').click()
+    admin.locator(f'#note-text-{agent_note["id"]}').fill("My replacement")
+    response = admin.request.post(
+        f'{base}/notes/{agent_note["id"]}', data={"text": "Their replacement", "version": 1}, headers=headers
+    )
+    assert response.ok
+    expect(admin.get_by_text("Their version:")).to_be_visible(timeout=15000)
+    expect(admin.get_by_text("Their replacement")).to_be_visible()
+    admin.get_by_role("button", name="Replace with mine").click()
+    expect(agent).to_contain_text("My replacement")
+    expect(agent).to_contain_text("Edited")
+    expect(agent).to_contain_text("by you")
+    updated = admin.request.get(f"{base}/notes").json()["notes"][0]
+    updated = exercise_note_conflict_discard(admin, agent, base, updated, headers)
+    exercise_note_action_focus(admin, agent, updated["id"], base)
+    exercise_hidden_save_focus(admin, base)
+
+    original_viewport = admin.viewport_size
+    admin.set_viewport_size({"width": 390, "height": 800})
+    admin.locator(f'#note-edit-{agent_note["id"]}').click()
+    admin.locator(f'#note-text-{agent_note["id"]}').fill(
+        "\n".join(f"Line {number}" for number in range(16)) + "\n" + "x" * 400 + " https://example.com/" + "y" * 400
+    )
+    admin.get_by_role("button", name="Save", exact=True).click()
+    expect(agent).to_be_focused()
+    show_more = agent.get_by_role("button", name="Show more")
+    expect(show_more).to_be_visible()
+    expect(person.get_by_role("button", name="Show more")).to_have_count(0)
+    show_more.click()
+    expect(agent.get_by_role("button", name="Show less")).to_be_visible()
+    assert admin.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+    assert admin.locator("#notes-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
+    admin.set_viewport_size({"width": 1440, "height": 900})
+    agent.get_by_role("button", name="Show less").click()
+    expect(agent.get_by_role("button", name="Show more")).to_be_visible()
+    expect(person.get_by_role("button", name="Show more")).to_have_count(0)
+    exercise_notes_touch(admin, url, agent_note["id"])
+    admin.set_viewport_size(original_viewport)
+    for note, next_focus in ((agent, person), (person, admin.locator("#notes-add"))):
+        note.get_by_role("button", name=re.compile(r"^Remove note by")).click()
+        expect(note.get_by_text("Remove this note for everyone, including agents?")).to_be_visible()
+        expect(note.locator(".record-actions")).to_contain_text("Remove this note for everyone, including agents?")
+        expect(note.get_by_role("button", name=re.compile(r"^Edit note by"))).to_have_count(0)
+        note.get_by_role("button", name="Remove note", exact=True).click()
+        expect(next_focus).to_be_focused()
+    expect(admin.locator("#notes-empty")).to_contain_text("No notes yet")
+    expect(admin.locator("#notes-add")).to_be_focused()
+    menu(admin, "Administration…")
+    admin.locator("#admin-views").get_by_role("button", name="Activity").click()
+    expect(admin.locator("#admin-audit-table")).to_contain_text("Removed project note")
+    admin.locator("#admin-panel").get_by_role("button", name="Close").click()
+
+
 def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
@@ -1055,6 +1347,10 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     expect(member.locator("#update-renders")).to_be_disabled()
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
     assert response.status == 200
+    admin.locator("#share-panel").get_by_role("button", name="Close").click()
+    exercise_project_notes(admin, member, url)
+    exercise_revision_drafts(admin, url)
+    admin.locator("#share-trigger").click()
     exercise_archive(admin, member, url)
     exercise_long_project(admin, url)
     exercise_archive_races(admin, url)

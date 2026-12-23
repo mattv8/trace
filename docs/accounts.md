@@ -77,10 +77,21 @@ an asynchronous notification for new grants and role changes submitted with
 the form. Changing a role directly in the member list does not send an email.
 
 - **Viewer:** inspect the design, revisions, job results, firmware runs, pins,
-  simulation results and artifacts. Viewers cannot read serial output or switch
-  a device on.
+  simulation results, artifacts and project notes. Viewers cannot read serial
+  output or switch a device on.
 - **Editor:** also save revisions, restore history and run jobs or simulations.
-- **Owner:** also change access, remove members and archive the project.
+  Editors add notes and can edit or remove any note.
+- **Owner:** also change access, remove members and archive the project. Owners
+  have the same note permissions as editors.
+
+Agents, meaning MCP clients and API tokens, act with their editor's or owner's
+project permissions, but they can change only the notes that agents wrote. They
+cannot edit or remove notes that people wrote. Everyone with access sees each
+note's writer: the account's display name and, for agents, the app or token
+name when it is known. Removing a note is permanent. On servers with accounts,
+the removal appears in Administration's activity. Without accounts Trace cannot
+check who is asking: it counts every MCP request as an agent's and every other
+request as a person's.
 
 Direct members can see the owner and active collaborators in Share. They can
 leave the project: if it is private, Trace returns them to Project Home; if

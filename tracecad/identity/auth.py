@@ -145,10 +145,11 @@ def authenticate(dsn: str, request: Request) -> Principal | None:
                 """UPDATE api_tokens AS t SET last_used_at=%s FROM users AS u
                    WHERE t.user_id=u.id AND t.token_hash=%s AND t.revoked_at IS NULL
                      AND (t.expires_at IS NULL OR t.expires_at>%s) AND u.status='active'
-                   RETURNING u.id, u.site_role""",
+                   RETURNING u.id, u.site_role, t.name AS client""",
                 (db.now(), digest(token.strip()), db.now()),
             ).fetchone()
-        return Principal(dsn, row["id"], row["site_role"], "mcp" if mcp else "api") if row else None
+        return Principal(dsn, row["id"], row["site_role"], "mcp" if mcp else "api",
+                         client=row["client"]) if row else None
     if mcp:
         return None
     token = request.cookies.get("trace_session")

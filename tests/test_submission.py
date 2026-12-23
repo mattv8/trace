@@ -74,6 +74,16 @@ def test_design_changes_reopen_approvals_but_evidence_edits_preserve_them(tmp_pa
     assert all(entry["status"] == "resolved" for entry in design["evidence"])
 
 
+def test_board_notes_edits_preserve_approvals(tmp_path):
+    store = Store(tmp_path)
+    original = store.save(passive_design(), None)
+    design = original["design"]
+    design["notes"] = ["A board note"]
+    changed = store.save(design, original["revision"])
+    assert changed["revision"] != original["revision"]
+    assert all(entry["status"] == "resolved" for entry in changed["design"]["evidence"])
+
+
 @pytest.mark.parametrize("route_field", ["segments", "vias"])
 def test_routed_evidence_edits_preserve_approvals_but_route_edits_reopen_them(tmp_path, route_field):
     design = passive_design()

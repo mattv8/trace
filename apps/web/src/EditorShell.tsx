@@ -4,10 +4,10 @@ import { relativeTime } from './labRuns'
 import type { Component, GeneralAccess, Project } from './types'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
-export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks'] as const
+export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Notes'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
-type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team' | 'Download' | 'Info'
+type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Notes' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team' | 'Download' | 'Info'
 
 export function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
@@ -23,6 +23,7 @@ export function Icon({ name }: { name: IconName }) {
     Nets: 'M4 5h5v5h6 M9 10v5H5 M3 4h2v2H3z M14 9h2v2h-2z M4 14h2v2H4z',
     BOM: 'M4 3h12v14H4z M7 7h6M7 10h6M7 13h6',
     Checks: 'M3 10l4 4L17 4 M11 14h6',
+    Notes: 'M4 3h12v9l-5 5H4z M11 17v-5h5 M7 7h6 M7 10h3',
     Lab: 'M7 2h6 M8 2v6l-5 8c-.5 1 0 2 1 2h12c1 0 1.5-1 1-2l-5-8V2 M6 13h8',
     Objects: 'M3 4h14v4H3z M3 10h14v6H3z M6 6h.1M6 13h.1',
     View: 'M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z M10 7a3 3 0 100 6 3 3 0 000-6z',
@@ -54,6 +55,7 @@ interface ViewTabsProps {
   openTabs: string[]
   worst?: string
   findingCount: number
+  noteCount?: number
   addOpen: boolean
   inspectorOpen: boolean
   shareOpen?: boolean
@@ -73,7 +75,7 @@ export function ViewTabs(props: ViewTabsProps) {
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
   useLayoutEffect(() => {
     document.getElementById(`tab-${props.tab}`)?.closest('.tab-item')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-  }, [props.tab, props.openTabs])
+  }, [props.tab, props.openTabs, props.noteCount])
   useLayoutEffect(() => {
     if (!props.addOpen) return
     function positionMenu() {
@@ -118,6 +120,7 @@ export function ViewTabs(props: ViewTabsProps) {
               onKeyDown={event => onTabKey(event, item)}>
               <Icon name={item as IconName} /> <span>{tabLabel(item)}</span>
               {item === 'Checks' && props.worst && <span className="badge" data-variant="count" data-status={props.worst === 'error' ? 'fail' : props.worst === 'warning' ? 'warning' : 'info'} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
+              {item === 'Notes' && !!props.noteCount && <span className="badge" data-variant="count" data-status="neutral" aria-label={`${props.noteCount} ${props.noteCount === 1 ? 'note' : 'notes'}`}>{props.noteCount}</span>}
             </button>
             {props.openTabs.includes(item) && <button className="icon-btn" aria-label={`Close ${item} view`} onClick={() => props.onClose(item)}><Icon name="Close" /></button>}
           </span>

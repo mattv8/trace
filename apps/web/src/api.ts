@@ -1,4 +1,4 @@
-import type { Component, Finding, Job, Project, ProjectSummary } from './types'
+import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary } from './types'
 import type { LabInfo, LabReport, LabResultSummary, LabSettings, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
@@ -95,6 +95,10 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
   }
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
   return {
+    notes: async (name: string): Promise<ProjectNote[]> => ((await (await request(`${projectPath(name)}/notes`)).json()) as { notes: ProjectNote[] }).notes,
+    addNote: async (name: string, text: string): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes`, { method: 'POST', body: JSON.stringify({ text }) })).json(),
+    editNote: async (name: string, id: string, text: string, version: number): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}`, { method: 'POST', body: JSON.stringify({ text, version }) })).json(),
+    removeNote: async (name: string, id: string, version: number): Promise<void> => { await request(`${projectPath(name)}/notes/${encodeURIComponent(id)}?version=${version}`, { method: 'DELETE' }) },
     onboarding: async (): Promise<OnboardingInfo> => (await request('/api/onboarding')).json(),
     projects: async (): Promise<ProjectSummary[]> => (await request('/api/projects')).json(),
     project: async (name: string, revision?: string): Promise<Project> => (await request(`${projectPath(name)}${revision ? `/revisions/${encodeURIComponent(revision)}` : ''}`)).json(),

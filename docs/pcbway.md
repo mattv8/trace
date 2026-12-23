@@ -30,7 +30,8 @@ findings before choosing any files.
    finding, not the review.
 4. Run the package job again after editing evidence. Each edit creates a new
    revision. Changes outside the evidence list reopen the engineering, pin
-   and PCBWay reviews. Recheck the edited design before resolving them.
+   and PCBWay reviews. Changes to the design's `notes` do not reopen them.
+   Recheck the edited design before resolving them.
    If a job fails before it can export files, inspect the job error.
    Otherwise, read `pcbway-checklist.md` and inspect `pcbway-review.zip`.
 5. Only a current, eligible job provides `pcbway-submission.zip` for independent
@@ -84,8 +85,9 @@ measurement of external load voltage/current against PhotoMOS ratings, limited
 to 48 V and 0.5 A), `led-drive` (calculation or datasheet), `component-values`
 (datasheet or decision), and `isolation` (decision). Design or generated-source
 changes reopen every required decision and overhang evidence, except
-measurement-only rules such as `contacts`. Evidence alone does not establish
-safety; verify the conclusions.
+measurement-only rules such as `contacts`. Changes to the design's `notes` do
+not reopen them. Evidence alone does not establish safety; verify the
+conclusions.
 
 ## Rules a design states for itself
 

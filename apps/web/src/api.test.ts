@@ -3,6 +3,26 @@ import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, isPr
 import type { Project } from './types'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
+test('uses the project notes endpoints with encoded names and mutation headers', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{"total":1,"notes":[{"id":"one"}]}')))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('secret')
+  await expect(api.notes('a/b')).resolves.toEqual([{ id: 'one' }])
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/notes', { headers: { Authorization: 'Bearer secret' } })
+  await api.addNote('a/b', 'hello')
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/notes', expect.objectContaining({
+    method: 'POST', body: '{"text":"hello"}', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json', 'X-Trace-Request': '1' },
+  }))
+  await api.editNote('a/b', 'x/y', 'changed', 2)
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/notes/x%2Fy', expect.objectContaining({
+    method: 'POST', body: '{"text":"changed","version":2}', headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json', 'X-Trace-Request': '1' },
+  }))
+  await expect(api.removeNote('a/b', 'x/y', 2)).resolves.toBeUndefined()
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/notes/x%2Fy?version=2', expect.objectContaining({
+    method: 'DELETE', headers: { Authorization: 'Bearer secret', 'X-Trace-Request': '1' },
+  }))
+})
+
 test('uses encoded chip routes and posts statements with mutation headers', async () => {
   const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{}')))
   vi.stubGlobal('fetch', fetcher)

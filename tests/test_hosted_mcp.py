@@ -64,6 +64,55 @@ def test_real_hosted_mcp(tmp_path, monkeypatch):
     anyio.run(run)
 
 
+def test_real_note_requests_use_channel_and_token_identity(identity_db, tmp_path, monkeypatch):
+    from tracecad.identity.auth import bootstrap
+
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
+    bootstrap(identity_db, "owner@example.com", "secure password", "Owner")
+    app = create_app(Store(tmp_path), None, identity_db=identity_db)
+    with TestClient(app, base_url="http://localhost") as browser:
+        headers = {"X-Trace-Request": "1"}
+        assert browser.post("/api/auth/login", json={"email": "owner@example.com", "password": "secure password"},
+                            headers=headers).status_code == 200
+        assert browser.post("/api/snapshots", json={"design": example("led-circuit"), "expected": None},
+                            headers=headers).status_code == 200
+        token = browser.post("/api/auth/tokens", json={"name": "Agent App"}, headers=headers).json()["token"]
+        base = "/api/projects/led-circuit/notes"
+        person = browser.post(base, json={"text": "person"}, headers=headers).json()
+        assert person["author"]["kind"] == "person"
+        assert person["author"]["client"] is None
+        agent = TestClient(app, base_url="http://localhost", headers={"Authorization": f"Bearer {token}"})
+        note = agent.post(base, json={"text": "HTTP agent"}).json()
+        assert note["author"]["kind"] == "agent"
+        assert note["author"]["client"] == "Agent App"
+        forbidden = agent.post(base + "/" + person["id"], json={"text": "no", "version": 1})
+        assert forbidden.status_code == 403
+        assert forbidden.json() == {"detail": "Forbidden"}
+        response = agent.post("/mcp", headers={"Accept": "application/json, text/event-stream"}, json={
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "project_note", "arguments": {"name": "led-circuit", "text": "MCP agent"}},
+        })
+        assert response.status_code == 200
+        assert not response.json()["result"].get("isError"), response.json()
+        result = json.loads(response.json()["result"]["content"][0]["text"])
+        assert result["author"]["kind"] == "agent"
+        assert result["author"]["client"] == "Agent App"
+    raw = Store(tmp_path / "shared")
+    raw.save(example("led-circuit"), None)
+    with TestClient(create_app(raw, "shared"), base_url="http://localhost",
+                    headers={"Authorization": "Bearer shared"}) as client:
+        person = client.post("/api/projects/led-circuit/notes", json={"text": "person"}).json()
+        assert person["author"]["kind"] == "person"
+        response = client.post("/mcp", headers={"Accept": "application/json, text/event-stream"}, json={
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "project_note", "arguments": {"name": "led-circuit", "text": "agent"}},
+        })
+        assert response.status_code == 200
+        assert not response.json()["result"].get("isError"), response.json()
+        result = json.loads(response.json()["result"]["content"][0]["text"])
+        assert result["author"]["kind"] == "agent"
+
+
 def test_hosted_firmware_upload_limits(tmp_path):
     class FirmwareStore:
         def inspect(self, name, revision=None):
@@ -170,6 +219,35 @@ def test_component_lookup_threads_keep_hosted_principal(tmp_path, monkeypatch):
     assert all(name != threading.current_thread().name for _, _, name in calls)
 
 
+@pytest.mark.parametrize("tool", ["project_inspect", "project_notes", "project_note", "project_note_remove"])
+def test_notes_tools_run_in_worker_with_principal(tmp_path, monkeypatch, tool):
+    import threading
+
+    from tracecad import mcp_server
+    from tracecad.identity.context import current
+
+    seen = []
+
+    def record(*args, **kwargs):
+        seen.append((threading.current_thread().name, current().user_id))
+        return {}
+
+    store = Store(tmp_path)
+    monkeypatch.setattr(store, "inspect", record)
+    monkeypatch.setattr(mcp_server.notes, "summary", record)
+    monkeypatch.setattr(mcp_server.notes, "read", record)
+    monkeypatch.setattr(mcp_server.notes, "add", record)
+    monkeypatch.setattr(mcp_server.notes, "remove", record)
+    server = create_server(store, hosted=True)
+    args = {"name": "demo"}
+    if tool == "project_note":
+        args["text"] = "note"
+    if tool == "project_note_remove":
+        args.update(id="a" * 32, version=1)
+    _call_as(server, "", "alice", tool, **args)
+    assert seen and all(user == "alice" and thread != threading.current_thread().name for thread, user in seen)
+
+
 def test_unlisted_hosted_tools_are_denied_by_default():
     with pytest.raises(PermissionError):
         authorize_call("remote_push", {"name": "demo"})
@@ -253,6 +331,44 @@ def test_viewer_reads_but_cannot_write(identity_db, tmp_path):
     with pytest.raises(Exception, match="insufficient project permissions"):
         _call_as(server, identity_db, viewer, "schematic_apply", name="beta", expected=revision,
                  upsert=[], remove=[])
+
+
+def test_notes_hosted_permissions_and_attribution(identity_db, tmp_path):
+    from tracecad.identity.db import connect, now
+
+    owner = _user(identity_db, "notes-owner@example.test")
+    viewer = _user(identity_db, "notes-viewer@example.test")
+    outsider = _user(identity_db, "notes-outsider@example.test")
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    name = "handoff-board"
+    _call_as(server, identity_db, owner, "project_create", design={**example("led-circuit"), "name": name})
+    with connect(identity_db, write=True) as conn:
+        project = conn.execute("SELECT id FROM projects WHERE slug = %s", (name,)).fetchone()
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, %s, 'viewer', %s, %s, %s)""",
+            (project["id"], viewer, owner, now(), now()),
+        )
+
+    async def add():
+        with bind(Principal(db=identity_db, user_id=owner, site_role="member", source="mcp", client="OpenCode")):
+            return await server.call_tool("project_note", {"name": name, "text": "handoff"})
+
+    result = anyio.run(add)
+    note = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+    note = note.get("result", note)
+    assert note["author"] == {"kind": "agent", "client": "OpenCode", "name": "notes-owner@example.test", "mine": True}
+    seen = _call_as(server, identity_db, viewer, "project_notes", name=name)["notes"][0]
+    assert seen["author"] == {**note["author"], "mine": False}
+    calls = (("project_notes", {}), ("project_note", {"text": "no"}),
+             ("project_note_remove", {"id": note["id"], "version": 1}))
+    for tool, args in calls[1:]:
+        with pytest.raises(Exception, match="insufficient project permissions"):
+            _call_as(server, identity_db, viewer, tool, name=name, **args)
+        assert _call_as(server, identity_db, viewer, "project_notes", name=name)["notes"] == [seen]
+    for tool, args in calls:
+        with pytest.raises(Exception, match=f": {name}$"):
+            _call_as(server, identity_db, outsider, tool, name=name, **args)
 
 
 def test_simulation_actions_are_metered_exactly_once(tmp_path, monkeypatch):

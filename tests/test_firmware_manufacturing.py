@@ -288,6 +288,9 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
         def evidence_dir(self, name):
             return self.root / "evidence" / name
 
+        def notes_dir(self, name):
+            return self.root / "notes" / name
+
         @contextmanager
         def release_read(self, name, rev):
             if rev != revision:

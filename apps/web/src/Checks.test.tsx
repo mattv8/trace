@@ -38,6 +38,20 @@ describe('Checks', () => {
     expect(html).toContain('Design and job findings for this revision. Identical findings share a row.')
     expect(html).toContain('class="finding" data-finding-code="open_decision" data-severity="warning"')
     expect(html).toContain('<details id="design-notes" class="details-panel">')
+    expect(html).toContain('<summary>Board notes <span')
+    expect(html).not.toContain('Design notes')
+  })
+
+  it('explains where the board notes were saved', () => {
+    const html = renderToStaticMarkup(<Checks groups={[]} notes={['A note']} revision="53985e49847babcdef" busy={false} running={false} onRun={() => {}} onPackage={() => {}} onSelect={() => {}} />)
+    expect(html).toContain('<p class="muted design-notes-intro">Facts about the board, saved with revision <span class="mono">53985e49847b</span>. They change only when the design changes.</p>')
+    expect(html.indexOf('Facts about the board')).toBeLessThan(html.indexOf('<ul class="design-notes-list">'))
+  })
+
+  it('explains board notes without a revision', () => {
+    const html = renderToStaticMarkup(<Checks groups={[]} notes={['A note']} busy={false} running={false} onRun={() => {}} onPackage={() => {}} onSelect={() => {}} />)
+    expect(html).toContain('<p class="muted design-notes-intro">Facts about the board, saved with each revision. They change only when the design changes.</p>')
+    expect(html).not.toContain('saved with revision')
   })
 
   it('omits the reports column when no findings repeat', () => {

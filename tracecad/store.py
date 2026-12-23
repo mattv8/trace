@@ -76,7 +76,8 @@ def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> di
     prior = _read_json(previous / "design.json")
     if not isinstance(prior, dict):
         prior = {}
-    if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys() if key != "evidence"):
+    if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys()
+                             if key not in {"evidence", "notes"}):
         reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
             if (
@@ -208,6 +209,15 @@ class Store:
     def evidence_dir(self, name: str) -> Path:
         self._head(name)
         return self._project(name) / "firmware-evidence"
+
+    def notes_dir(self, name: str) -> Path:
+        self._head(name)
+        return self._project(name) / "notes"
+
+    @contextmanager
+    def notes_write(self, name: str, *, removing: str | None = None):
+        head = self._head(name)
+        yield self._project(name) / "notes", head["revision"]
 
     def pin_trace_dir(self, name: str) -> Path:
         self._head(name)

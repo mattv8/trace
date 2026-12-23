@@ -48,7 +48,8 @@ firmware/
 source files, component parts, assigned firmware image digests at export
 time, and your firmware mappings. A new assignment can change the manifest
 even for the same board revision. Make design changes in Trace; manual edits
-to the KiCad copies do not flow back into the design.
+to the KiCad copies do not flow back into the design. Project notes are not
+part of the snapshot. Board notes (`design.notes`) are, inside `design.json`.
 
 Without a firmware mapping the checkout is board-only. To map an existing
 PlatformIO repository at `~/GitRepos/garage-door-opener`, run from its Git

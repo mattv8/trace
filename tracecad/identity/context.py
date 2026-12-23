@@ -12,6 +12,7 @@ class Principal:
     site_role: str
     source: str
     session_id: str | None = None
+    client: str | None = None
 
 
 _principal = ContextVar[Principal | None]("trace_principal", default=None)

@@ -11,6 +11,12 @@ from tracecad.api import create_app
 
 
 class StubStore:
+    def __init__(self, root=None):
+        self.root = root
+
+    def notes_dir(self, name):
+        return self.root / "notes"
+
     def list(self):
         return [{"name": "demo", "revision": "rev1", "modified_at": None}]
 
@@ -41,7 +47,7 @@ def client(monkeypatch, tmp_path):
             return artifact
 
     monkeypatch.setitem(sys.modules, "tracecad.jobs", types.SimpleNamespace(Jobs=StubJobs))
-    return TestClient(create_app(StubStore(), "secret"), base_url="http://localhost")
+    return TestClient(create_app(StubStore(tmp_path), "secret"), base_url="http://localhost")
 
 
 def test_api_requires_token_but_health_is_public(client):

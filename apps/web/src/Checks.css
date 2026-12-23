@@ -24,6 +24,7 @@
 .finding-message { max-width: 78ch; line-height: 1.5; overflow-wrap: anywhere; }
 .finding-reports { text-align: right; }
 .finding-ref { margin-inline-start: var(--space-2); white-space: nowrap; }
+.design-notes-intro { margin: 0; }
 .design-notes-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--space-2); list-style: none; margin: 0; padding: 0; }
 .design-note-card { background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); padding: var(--space-2) var(--space-3); line-height: 1.5; overflow-wrap: anywhere; }
 @container (min-width: 760px) {
