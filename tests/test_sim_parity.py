@@ -65,6 +65,94 @@ def test_no_connect_on_connected_net_is_rejected(tmp_path):
     assert board_parity(design(), path)
 
 
+def with_unlisted_pads(path, names, *net):
+    root = sexpdata.loads(path.read_text())
+    footprint = next(x for x in root if isinstance(x, list) and x and str(x[0]) == "footprint")
+    unconnected = [item for item in pads(root)[0]
+                   if not (isinstance(item, list) and item and str(item[0]) == "net")]
+    for name in names:
+        footprint.append([unconnected[0], name, *unconnected[2:], *([[sexpdata.Symbol("net"), *net]] if net else [])])
+    path.write_text(sexpdata.dumps(root))
+
+
+def test_unconnected_pads_that_the_design_does_not_list_are_named_and_are_no_mismatch(tmp_path):
+    path = board(tmp_path)
+    with_unlisted_pads(path, ["10", "MP", "9", "MP"])
+    assert board_parity(design(), path) == [{
+        "severity": "warning", "code": "unlisted_pads", "ref": "R1",
+        "message": "R1 has pads that the design does not list: 9, 10, MP. They are unconnected; "
+                   "give each an empty net if that is intended.",
+    }]
+
+
+def test_a_long_list_of_unlisted_pads_is_cut(tmp_path):
+    path = board(tmp_path)
+    with_unlisted_pads(path, [str(number) for number in range(3, 40)])
+    message = board_parity(design(), path)[0]["message"]
+    assert "3, 4, 5," in message and "31, 32, and 7 more. They are unconnected" in message
+
+
+def test_a_connected_pad_that_the_design_does_not_list_is_a_mismatch(tmp_path):
+    path = board(tmp_path)
+    ground = next(item for item in pads(sexpdata.loads(path.read_text()))[0]
+                  if isinstance(item, list) and item and str(item[0]) == "net")
+    with_unlisted_pads(path, ["MP"], *ground[1:])
+    with_unlisted_pads(path, ["MP"])
+    assert board_parity(design(), path) == [{
+        "severity": "error", "code": "simulation_parity_mismatch",
+        "message": "The PCB does not match the simulation design: R1.MP is on GND, but the design does not list it.",
+    }]
+
+
+@pytest.mark.parametrize("name_only", [False, True])
+def test_an_unlisted_pad_on_a_no_connect_net_is_a_mismatch(tmp_path, name_only):
+    path = board(tmp_path)
+    if name_only:
+        path.write_text(sexpdata.dumps(name_only_board(path)))
+    listed = design()
+    del listed["components"][0]["pins"]["2"]
+    assert board_parity(listed, path)[0]["message"] == (
+        "The PCB does not match the simulation design: R1.2 is on unconnected-(R1-Pad2), but the design does not list it.")
+
+
+def test_the_order_of_pads_on_the_board_does_not_change_the_finding(tmp_path):
+    found = []
+    for names in (["4", "04", "3"], ["3", "04", "4"]):
+        path = board(tmp_path)
+        with_unlisted_pads(path, names)
+        found.append(board_parity(design(), path))
+    assert found[0] == found[1]
+    assert "3, 04, 4." in found[0][0]["message"]
+
+
+def test_pads_that_share_a_number_are_one_difference(tmp_path):
+    changed = design()
+    changed["components"][0]["pins"]["MP"] = "VCC"
+    path = board(tmp_path)
+    with_unlisted_pads(path, ["MP", "MP", "MP"])
+    assert board_parity(changed, path)[0]["message"] == (
+        "The PCB does not match the simulation design: R1.MP is unconnected, not on VCC.")
+
+
+def test_a_long_list_of_missing_pads_is_cut(tmp_path):
+    changed = design()
+    changed["components"][0]["pins"] |= {str(number): "GND" for number in range(3, 40)}
+    assert board_parity(changed, board(tmp_path))[0]["message"].endswith("31, 32, and 7 more.")
+
+
+def test_the_message_names_the_first_differences_and_counts_the_rest(tmp_path):
+    path = board(tmp_path)
+    changed = design()
+    changed["components"][0]["pins"] = {"1": "VCC", "2": "OUT", "3": "GND", "4": "", "5": "A", "6": "B", "7": "C"}
+    changed["components"].append({**changed["components"][0], "ref": "R2"})
+    message = board_parity(changed, path)[0]["message"]
+    assert message == ("The PCB does not match the simulation design: R1 has no pad 3, 4, 5, 6, 7; R1.1 is on GND, not on VCC; "
+                       "R1.2 is unconnected, not on OUT; R2 is missing.")
+    many = design()
+    many["components"].extend({**design()["components"][0], "ref": f"R{number}"} for number in range(2, 12))
+    assert board_parity(many, path)[0]["message"].endswith("R4 is missing; and 5 more.")
+
+
 def name_only_board(path):
     root = sexpdata.loads(path.read_text())
     root[:] = [item for item in root if not (

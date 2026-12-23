@@ -862,10 +862,11 @@ def test_engineering_and_job_findings_block(ready):
     ]
 
 
-def test_generic_symbols_requires_resolved_pin_review(ready):
+@pytest.mark.parametrize("code", ["generic_symbols", "unlisted_pads"])
+def test_findings_about_pins_require_a_resolved_pin_review(ready, code):
     directory, design = ready
     finding = [
-        {"severity": "warning", "code": "generic_symbols", "message": "passive pins"}
+        {"severity": "warning", "code": code, "message": "passive pins"}
     ]
     assert prepare_qualified(directory, design, REVISION, finding) == []
     design = make_design(
@@ -873,8 +874,15 @@ def test_generic_symbols_requires_resolved_pin_review(ready):
     )
     write_simulation(directory, design)
     assert prepare_qualified(directory, design, REVISION, finding) == [
-        "finding generic_symbols: passive pins"
+        f"finding {code}: passive pins"
     ]
+
+
+@pytest.mark.parametrize("code", ["generic_symbols", "unlisted_pads"])
+def test_a_pin_review_does_not_accept_an_error(ready, code):
+    directory, design = ready
+    finding = [{"severity": "error", "code": code, "message": "wrong pin"}]
+    assert prepare_qualified(directory, design, REVISION, finding) == [f"finding {code}: wrong pin"]
 
 
 def test_unsourced_pin_review_does_not_acknowledge_generic_symbols(ready):
