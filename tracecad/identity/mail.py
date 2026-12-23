@@ -11,7 +11,7 @@ from email.headerregistry import Address
 from email.message import EmailMessage
 from pathlib import Path
 
-from tracecad.emails import Message, password_reset
+from tracecad.emails import Message, password_reset, project_shared, project_transferred
 from tracecad.identity.auth import RESET_LIFETIME
 
 
@@ -35,6 +35,10 @@ def _address(value: str) -> str:
     except (ValueError, IndexError, HeaderParseError):
         raise ValueError("Invalid email address") from None
     return address.addr_spec
+
+
+def validate_recipient(value: str) -> str:
+    return _address(value)
 
 
 def _password(path: str) -> str:
@@ -93,6 +97,18 @@ def settings() -> Settings | None:
 
 def send_reset(settings: Settings, recipient: str, url: str, expires_at: int) -> None:
     send_message(settings, recipient, password_reset(url, expires_at, RESET_LIFETIME // 60))
+
+
+def send_project_shared(
+    settings: Settings, recipient: str, project_name: str, role: str, actor_name: str, url: str,
+) -> None:
+    send_message(settings, recipient, project_shared(project_name, role, actor_name, url))
+
+
+def send_project_transferred(
+    settings: Settings, recipient: str, project_name: str, actor_name: str, url: str,
+) -> None:
+    send_message(settings, recipient, project_transferred(project_name, actor_name, url))
 
 
 def send_message(settings: Settings, recipient: str, rendered: Message) -> None:
