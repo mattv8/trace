@@ -1,6 +1,8 @@
 """Protocol boundary tests with a deterministic stand-in for the QEMU process."""
 
 import pytest
+from esp32_fixtures import initial_pads
+from firmware_fakes import FakeBackend
 
 from tracecad.sim.firmware import esp32
 
@@ -29,7 +31,7 @@ def firmware(execute=run):
 def test_qemu_boot_unknown_is_reported_until_configured_and_never_assumed_low():
     def boot(scenario):
         return [gpio(0, "X"), gpio(0, "X", 27), {"kind": "input", **scenario.inputs[0].model_dump()},
-                {"kind": "reset", "at_ns": 100, "detail": "SW_CPU"}, gpio(600, "Z", 27),
+                {"kind": "reset", "at_ns": 100, "detail": "SW_CPU", "scope": "app-cpu"}, gpio(600, "Z", 27),
                 gpio(650, "X"), gpio(700, 0)]
 
     guest = firmware(boot)
@@ -41,6 +43,34 @@ def test_qemu_boot_unknown_is_reported_until_configured_and_never_assumed_low():
     assert guest.boot_resets == [101]
     assert guest.step_until(2e-6, inputs()) == []
     assert guest.boot_resets == [101]
+
+
+@pytest.mark.parametrize("scope,prior_drive", [("app-cpu", False), ("pro-cpu", False), (None, False), ("app-cpu", True)])
+def test_only_initial_app_reset_on_undriven_pads_is_boot(scope, prior_drive):
+    def boot(scenario):
+        events = [gpio(0, "Z"), gpio(0, "Z", 27), {"kind": "input", **scenario.inputs[0].model_dump()}]
+        if prior_drive:
+            events.extend([gpio(10, 0), gpio(20, "Z")])
+        return [*events, {"kind": "reset", "at_ns": 100, "detail": "SW_CPU", "scope": scope}, gpio(700, 0)]
+
+    guest = firmware(boot)
+    guest.step_until(0, inputs())
+    if scope != "app-cpu" or prior_drive:
+        with pytest.raises(ValueError, match="reset"):
+            guest.step_until(1e-6, inputs())
+    else:
+        assert guest.step_until(1e-6, inputs()) == [{"pin": "25", "time_s": 7.01e-7, "level": 0}]
+
+
+def test_zero_time_pro_reset_is_rejected():
+    def boot(scenario):
+        return [gpio(0, "Z"), gpio(0, "Z", 27), {"kind": "input", **scenario.inputs[0].model_dump()},
+                {"kind": "reset", "at_ns": 0, "detail": "SW_CPU", "scope": "pro-cpu"}, gpio(700, 0)]
+
+    guest = firmware(boot)
+    guest.step_until(0, inputs())
+    with pytest.raises(ValueError, match="reset"):
+        guest.step_until(1e-6, inputs())
 
 
 def test_unknown_after_configuration_stops_replay():
@@ -55,7 +85,7 @@ def test_only_uniform_cpu_boot_skew_is_reportable(shift, extra):
     def boot(scenario):
         delta = shift if scenario.end_ns > 10000 else 0
         return [gpio(0, "X"), gpio(0, "X", 27), {"kind": "input", **scenario.inputs[0].model_dump()},
-                {"kind": "reset", "at_ns": 100 + delta, "detail": "SW_CPU"},
+                {"kind": "reset", "at_ns": 100 + delta, "detail": "SW_CPU", "scope": "app-cpu"},
                 gpio(600 + delta, "Z", 27), gpio(700 + delta + (extra if delta else 0), 0)]
 
     guest = firmware(boot)
@@ -117,3 +147,26 @@ def test_budget_invalid_feedback_and_subnanosecond_steps_fail_closed(monkeypatch
     guest.step_until(1e-6, inputs())
     with pytest.raises(ValueError, match="budget"):
         guest.step_until(2e-6, inputs())
+
+
+@pytest.mark.parametrize("output_pull", ["N", "X", "U", "D"])
+def test_qemu_adapter_refuses_pull_on_undriven_output(tmp_path, monkeypatch, output_pull):
+    def execute(folder, *_):
+        pads = initial_pads(g25=f"Z {output_pull}", g27="Z X").replace(
+            "Z X gpio p", "Z X reset-oe c"
+        )
+        tap = f"trace-tap 1\n{pads}R 0 f 1 1\nP 5 25 L N gpio c\n"
+        folder.create("tap.txt", tap.encode("ascii"))
+        folder.create("lab.events", b"trace-lab 1\nI 0 27 0\n")
+        folder.create("uart.log", b"")
+        return "same-engine"
+
+    monkeypatch.setattr(esp32, "DockerBackend", lambda *_: FakeBackend(execute))
+    flash = bytes(esp32.target_module("tinypico")["flash_bytes"])
+    guest = esp32.qemu_adapter(tmp_path, "unused", flash, target="tinypico", inputs={27}, outputs={25})
+    guest.step_until(0, inputs())
+    if output_pull == "N":
+        assert guest.step_until(1e-6, inputs()) == [{"pin": "25", "time_s": 6e-9, "level": 0}]
+    else:
+        with pytest.raises(ValueError):
+            guest.step_until(1e-6, inputs())

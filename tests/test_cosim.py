@@ -3,6 +3,7 @@ import hashlib
 import pytest
 
 from tracecad import cosim, evidence, lab_rmt, pintrace
+from tracecad.esp32 import tap
 from tracecad.lab_garage import CHANNEL_GPIO, TRACE_SCENARIOS, capture_identity
 
 
@@ -47,6 +48,55 @@ def fault_declaration(value, case="A6-pro", action_ns=1_125_000_000):
     scenario = evidence.Scenario(id=case, passed=True, checks=checks, pin_trace_sha256=declared.sha256,
                                  runs=3, reproducibility="shape")
     return declared, scenario
+
+
+def a6_watchdog_trace():
+    pads = [f"P 0 {gpio} Z N {'reset-pad' if gpio in (25, 27, 32) else 'gpio'} c"
+            for gpio in range(40)]
+    text = "\n".join(["trace-tap 1", *pads, "R 0 f 1 1", "P 1000000000 25 H N sig1 p",
+                      "F 1125000000 0 begin", "F 1125000000 0 end",
+                      "R 1500000000 7 8 8", "P 1500000000 25 Z N reset-pad c", ""])
+    return tap.decode(text, pins=[25, 27, 32], duration_ns=5_000_000_000,
+                      method="emulated-peripheral").trace
+
+
+def test_a6_watchdog_reset_pad_release_from_real_decoder():
+    value = a6_watchdog_trace()
+    declared, scenario = fault_declaration(value)
+    timeline = cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
+    assert timeline.resets[0].cause == "TG1WDT_SYS"
+    assert timeline.events[-1].source == "reset-pad"
+
+
+@pytest.mark.parametrize("change", [
+    "cause", "scope", "origin", "source", "drive", "pull", "timing", "duplicate", "early", "truncated",
+])
+def test_a6_watchdog_release_rejects_ambiguous_evidence(change):
+    value = a6_watchdog_trace()
+    reset_event, release = value.resets[0], value.events[-1]
+    if change == "cause":
+        reset_event.cause = "SW"
+    elif change == "scope":
+        reset_event.scope = "power-on"
+    elif change == "origin":
+        reset_event.injected_by = "test"
+    elif change == "source":
+        release.source = "gpio"
+    elif change == "drive":
+        release.drive = "low"
+    elif change == "pull":
+        release.pull = "up"
+    elif change == "timing":
+        release.timed_by = "peripheral"
+    elif change == "duplicate":
+        value.events.append(release.model_copy())
+    elif change == "early":
+        reset_event.t_ns = release.t_ns = 1_100_000_000
+    else:
+        value.limitations.append("tap truncated at end of run")
+    declared, scenario = fault_declaration(value)
+    with pytest.raises(ValueError):
+        cosim.fault_timeline(value, declared, scenario, command_s=0.5, channels=CHANNEL_GPIO)
 
 
 def test_fault_timeline_keeps_all_edges_states_and_observed_action():

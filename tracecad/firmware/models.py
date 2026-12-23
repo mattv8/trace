@@ -146,13 +146,19 @@ def validate_scenario(scenario: Scenario, mcu: dict) -> None:
         analog_times.add((item.gpio, item.at_ns))
 
 
+def _is_runtime_reset(event: dict) -> bool:
+    # A bare zero-time reset is the legacy power-on marker. Stream omits that
+    # marker and supplies provenance for real resets, including at time zero.
+    return event.get("kind") == "reset" and event != {"kind": "reset", "at_ns": 0}
+
+
 def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) -> dict:
     observations = []
     for event in events:
         kind = event.get("kind")
         if kind == "gpio" and event.get("gpio") == check.gpio:
             observations.append(event)
-        elif (kind == "reset" and event["at_ns"] != 0) or (
+        elif _is_runtime_reset(event) or (
             kind == "unknown" and event.get("gpio") in (None, check.gpio)
         ):
             observations.append({"at_ns": event["at_ns"], "level": "X"})
@@ -242,7 +248,7 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
     states: dict[int, dict] = {}
     feedback_states: dict[int, dict] = {}
     for event in preceding:
-        if event.get("kind") == "reset":
+        if _is_runtime_reset(event):
             states.clear()
         elif event.get("kind") == "gpio" and type(event.get("gpio")) is int:
             states[event["gpio"]] = event
@@ -270,10 +276,7 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
         (event.get("kind") == "unknown" and event.get("gpio") is None)
         or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown", "analog")
         for event in valid_events
-    ) or any(
-        event.get("kind") == "reset" and event["at_ns"] != 0
-        for event in window
-    ) or any(
+    ) or any(_is_runtime_reset(event) for event in window) or any(
         event.get("kind") == "feedback"
         and (type(event.get("level")) is not int or event["level"] not in (0, 1))
         for event in window

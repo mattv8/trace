@@ -46,9 +46,13 @@ docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test 
 
 The model rules are in `tools/esp32/qemu/models.json`. Each rule has an identifier, a basis and a text. The basis is `documented` when a vendor manual or the ESP-IDF source states the behaviour, and `assumed` when the project chose it. The text says what follows if the choice is wrong. An evidence record carries each model's name and version, and each rule's identifier and basis. It does not carry the texts, so read them in that file. The emulator's own README describes the patches and the models in detail: [tools/esp32/qemu/README.md](../tools/esp32/qemu/README.md).
 
+Patches 0016–0018 model reset output disable on selected pads and address two
+sources of virtual-time variation. Rebuild the image after changing the series.
+These changes do not turn an emulated run into a hardware measurement.
+
 ## The fixture build
 
-The pulse and fault acceptances run a fixture, not the production firmware. The fixture is the garage controller, linked unchanged into a separate Arduino application. It is a PlatformIO project in `firmware/esp32_guest`, built for the environment `native-rmt`. That environment prints `TRACE_TARGET native-rmt`, which the pulse acceptance checks. The production firmware does not print it, so a production build cannot be used for the pulse acceptance.
+The pulse and fault acceptances run a fixture, not the production firmware. The fixture links the external garage controller sources unchanged into a separate Arduino application. Its wrapper includes fixture-only pad setup; the diagnostic guest has its own setup. Neither changes the external production firmware. It is a PlatformIO project in `firmware/esp32_guest`, built for the environment `native-rmt`. That environment prints `TRACE_TARGET native-rmt`, which the pulse acceptance checks. The production firmware does not print it, so a production build cannot be used for the pulse acceptance.
 
 The fixture is described in [its README](../firmware/esp32_guest/README.md). Build it with the build tool's `build-fixture` command, from the repository root. The build has a fetch stage, which needs network access:
 
@@ -319,6 +323,12 @@ A `drive` is `high`, `low`, `hiz` (not driven) or `unknown`. A `pull` is `none`,
 
 An unknown level, written `X`, means the model cannot state the pad's state. The model reports `X` where the documentation disagrees, where the state depends on hardware it does not model, or where a pad is held. It never picks a level. Checks do not read `X` as a pass. The `idle-driven-low` check requires a low level, and the co-simulation refuses any window that contains an unknown level. Treat an `X` on a pin you care about as a question the emulator cannot answer.
 
+For GPIO25, 27 and 32, reset output-disable can establish high impedance
+without making unknown register bits or pulls known. `reset-pad` identifies a
+reset-owned high-impedance state with no pull; `reset-oe` can still have an
+unknown pull. The decoder validates reset-pad provenance, including matching
+causes for a digital reset.
+
 **The resets.** A reset record carries three things. The scope says which reset domains it reached. The cause is the decoder's name for the reset cause. `injected_by` names the source of the reset: `firmware`, `circuit` or `test`. The boot check requires the reset to be injected by `firmware`. The scopes are:
 
 | Scope | Meaning |
@@ -421,6 +431,13 @@ For example, the checked-in `A6-pro-0.tap.txt` capture has unknown relay
 states in that window. The diagnostic feedback example below does not make
 that recording replayable.
 
+For stall cases, the replay also accepts a later firmware watchdog digital reset
+with coincident reset-owned releases when its provenance and ordering satisfy
+the decoder's constraints. Other ambiguous reset and GPIO ordering is refused.
+Three new A6-pro captures in the investigated environment had identical raw
+tap bytes and passed that case's checks; this does not establish repeatability
+for every image, fault or environment, and does not repair older captures.
+
 Inspect **Recorded fault contacts** for unintended closures, reactivation,
 excessive duration or missing release. Without a detected failure the check
 remains unverified. A8 records an emulator action, not a rail waveform.
@@ -455,7 +472,8 @@ The adapter re-executes the guest from flash with the input history up to
 each sample. Power loss or asserted reset ends the current execution.
 The nominal circuit feeds back power, EN and pin state with up to one step
 of sampling latency plus emulator latency. The run allows at most 16 steps
-and requires `duration_s * steps <= 59`. Boot `X` is provisionally undriven;
+and requires `duration_s * steps <= 59`. An undriven output with an active
+or unknown pull stops replay. Where present, boot `X` is provisionally undriven;
 that assumption or observed boot jitter makes timing inconclusive. Replay
 rejects changed event order, changed relative pad timing, movement across
 sample boundaries or boot skew above 5 µs. Use the full electrical trace

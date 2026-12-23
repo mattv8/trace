@@ -419,6 +419,38 @@ def test_unset_and_pkg_sources_decode(source):
     assert result.trace.events[0].source == source
 
 
+def test_reset_pad_provenance_accepts_initial_and_ordered_digital_release():
+    pads = list(_INITIAL)
+    pads[25] = "P 0 25 Z N reset-pad c"
+    result = run("\n".join(["trace-tap 1", *pads, "R 0 f 1 1",
+                            "R 1 7 8 8", "P 1 25 Z N reset-pad c", ""]))
+    assert result.trace.events[0].source == "reset-pad"
+
+
+@pytest.mark.parametrize("records", [
+    "P 1 25 Z N reset-pad c\n",
+    "P 1 25 Z N reset-pad c\nR 1 7 8 8\n",
+    "R 1 1 8 8\nP 1 25 Z N reset-pad c\n",
+    "R 1 7 8 12\nP 1 25 Z N reset-pad c\n",
+    "R 1 7 8 8\nP 2 25 Z N reset-pad c\n",
+    "R 1 7 8 8\nW 1 25 out\nP 1 25 Z N reset-pad c\n",
+    "R 1 7 8 8\nP 1 25 H N reset-pad c\n",
+    "R 1 7 8 8\nP 1 25 Z U reset-pad c\n",
+    "R 1 7 8 8\nP 1 25 Z N reset-pad p\n",
+    "R 1 7 8 8\nP 1 26 Z N reset-pad c\n",
+    "R 1 7 8 8\nP 1 25 Z N reset-pad c\nP 1 25 Z N reset-pad c\n",
+    "R 1 7 8 8\nP 1 25 H N gpio c\nP 1 25 Z N reset-pad c\n",
+])
+def test_reset_pad_rejects_unproven_provenance(records):
+    with pytest.raises(ValueError, match="reset-pad"):
+        run(BASE + records)
+
+
+def test_different_cpu_only_reset_causes_remain_valid():
+    result = run(BASE + "R 1 1 12 8\n")
+    assert result.trace.resets[0].cause == "SW_CPU"
+
+
 # The window is half-open: no record is stamped at or after the bound, and the bound is at least 1 ns.
 
 def test_a_record_stamped_at_the_bound_is_refused():

@@ -2,22 +2,27 @@
 
 import os
 
-from tracecad.esp32.tap import RESET_CAUSES, TapCapacity, decode
+from tracecad.esp32.tap import TapCapacity, decode
 from tracecad.firmware.adapter import lab_events
 from tracecad.firmware.execution import OUTPUTS, RunFolder
-from tracecad.firmware.models import Scenario
+from tracecad.firmware.models import Check, Scenario
 
 _MAX_BYTES = 8 * 1024 * 1024
 _CHUNK = 64 * 1024
 _ICOUNT_ROUNDING_NS = 7
-_LEVEL = {"high": 1, "low": 0, "hiz": "Z", "unknown": "X"}
+_POWER_ON_MASK = 0xF
+_PRO_CPU_BIT = 1
+_LEVEL = {"H": 1, "L": 0, "Z": "Z", "X": "X"}
 
 
 class Stream:
-    def __init__(self, folder: RunFolder, scenario: Scenario, pins: set[int]):
+    def __init__(self, folder: RunFolder, scenario: Scenario, pins: set[int], *,
+                 output_pins: set[int] | frozenset[int] = frozenset()):
         self.folder = folder
         self.scenario = scenario
         self.pins = set(pins)
+        checked_outputs = {check.gpio for check in scenario.checks if isinstance(check, Check)}
+        self._outputs = output_pins | checked_outputs | {link.output for link in scenario.feedback}
         self._data = {name: bytearray() for name in OUTPUTS}
         self._identities = {}
         self._emitted = {"tap": 0, "lab": 0, "uart": 0}
@@ -68,6 +73,7 @@ class Stream:
         if decoded.truncated and not partial:
             raise ValueError("incomplete tap")
         events = []
+        resets = iter(decoded.trace.resets)
         initial = True
         for line in text.splitlines()[1:]:
             fields = line.split(" ")
@@ -76,17 +82,21 @@ class Stream:
                 raise ValueError("tap event outside run")
             if initial and (kind != "P" or time != 0):
                 initial = False
-                if kind == "R" and time == 0 and int(fields[2], 16) == 15:
+                if kind == "R" and time == 0 and int(fields[2], 16) == _POWER_ON_MASK:
                     continue
             if kind == "P" and int(fields[2]) in self.pins:
-                events.append({"at_ns": time, "kind": "gpio", "gpio": int(fields[2]),
-                               "level": _LEVEL[{"H": "high", "L": "low", "Z": "hiz",
-                                                "X": "unknown"}[fields[3]]]})
+                gpio = int(fields[2])
+                events.append({"at_ns": time, "kind": "gpio", "gpio": gpio,
+                               "level": _LEVEL[fields[3]]})
+                if gpio in self._outputs and fields[3] == "Z" and fields[4] != "N":
+                    # Keep drive and pull separate: a disabled output with a
+                    # pull is not evidence that the attached circuit is idle.
+                    events.append({"at_ns": time, "kind": "unknown",
+                                   "detail": f"unmodeled pull on undriven output GPIO{gpio}"})
             elif kind == "R":
-                if time:
-                    cause = int(fields[3] if int(fields[2], 16) & 1 else fields[4])
-                    events.append({"at_ns": time, "kind": "reset",
-                                   "detail": RESET_CAUSES.get(cause, f"UNKNOWN_{cause}")})
+                reset = next(resets)
+                events.append({"at_ns": time, "kind": "reset",
+                               "detail": reset.cause, "scope": reset.scope})
             elif kind == "U":
                 events.append({"at_ns": time, "kind": "unknown", "detail": "unmodeled peripheral write"})
         return events
@@ -221,9 +231,14 @@ class Stream:
         raw = bytes(self._data["tap.txt"])
         if partial:
             raw = raw[:raw.rfind(b"\n") + 1]
-        records = (line.split(" ") for line in raw.decode("ascii").splitlines()[1:])
-        self._restarted = any(fields[0] == "R" and int(fields[1]) > 0 and int(fields[2], 16) & 1
-                              for fields in records)
+        for line in raw.decode("ascii").splitlines()[1:]:
+            if not line.startswith("R "):
+                continue
+            _, timestamp, raw_mask, _, _ = line.split(" ")
+            mask = int(raw_mask, 16)
+            if mask & _PRO_CPU_BIT and (int(timestamp) != 0 or mask != _POWER_ON_MASK):
+                self._restarted = True
+                break
         events = sorted(tap + [event for event in lab if event.get("gpio", event.get("pin")) in self.pins],
                         key=lambda event: event["at_ns"])
         if self._data["uart.log"]:

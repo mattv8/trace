@@ -185,7 +185,18 @@ def fault_timeline(trace: PinTrace, declared: StimulusInput, scenario: evidence.
                  and all(action_event_index <= index < action_event_index + inside
                          and (event.gpio not in channels.values() or event.drive in ("low", "hiz"))
                          for index, event in coincident))
-        if not owned:
+        watchdog_owned = (
+            scenario.id in ("A6-pro", "A6-app", "A6-both") and isinstance(fault.action, faults.Stall)
+            and trace.producer.backend == "qemu-esp32" and not trace.limitations
+            and reset.t_ns > action_ns - start and reset.scope == "digital"
+            and reset.cause in ("TG0WDT_SYS", "TG1WDT_SYS", "RTCWDT_SYS")
+            and reset.injected_by == "firmware" and sum(item.t_ns == reset.t_ns for item in resets) == 1
+            and len({event.gpio for _, event in coincident}) == len(coincident)
+            and all(event.gpio in channels.values() and event.source == "reset-pad"
+                    and event.drive == "hiz" and event.pull == "none" and event.timed_by == "cpu"
+                    for _, event in coincident)
+        )
+        if not (owned or watchdog_owned):
             raise ValueError("Reset and GPIO event ordering is ambiguous at the same timestamp.")
     still_high = [name for name, gpio in channels.items()
                   if pintrace.state_at(trace, gpio, trace.duration_ns).drive == "high"]

@@ -155,8 +155,9 @@ class Esp32Adapter:
             if event["kind"] == "input":
                 continue
             if event["kind"] == "reset":
-                if (boot_reset or event.get("detail") != "SW_CPU" or levels.keys() != self.inputs | self.outputs
-                        or any(level != "X" for level in levels.values())):
+                if (boot_reset or event.get("detail") != "SW_CPU" or event.get("scope") != "app-cpu"
+                        or levels.keys() != self.inputs | self.outputs
+                        or any(drive["level"] in (0, 1) for drive in drives)):
                     raise ValueError("unexpected ESP32 reset")
                 boot_reset = True
                 continue
@@ -200,6 +201,6 @@ def qemu_adapter(root: Path, image: str, flash: bytes, *, target: str, inputs: s
             if engine is not None and engine != identity:
                 raise ValueError("ESP32 emulator changed during coupling")
             engine = identity
-            return Stream(folder, scenario, pins).finish()
+            return Stream(folder, scenario, pins, output_pins=outputs).finish()
 
     return Esp32Adapter(target, hashlib.sha256(flash).hexdigest(), inputs=inputs, outputs=outputs, execute=execute)
