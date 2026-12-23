@@ -3,6 +3,12 @@ import hashlib
 import pytest
 
 from tracecad import cosim, evidence, lab_rmt, pintrace
+from tracecad.lab_garage import CHANNEL_GPIO, TRACE_SCENARIOS, capture_identity
+
+
+def drive_from_trace(value, scenario, command_s, lead_out_s):
+    return cosim.drive_from_trace(value, scenario, command_s, lead_out_s,
+                                  channels=CHANNEL_GPIO, scenarios=TRACE_SCENARIOS)
 
 
 def event(gpio, t_ns, drive):
@@ -29,14 +35,14 @@ def pulse(gpio=25, start=1_000_000_000, end=1_250_000_000):
 def test_door_alignment_and_other_channels_clipped_to_window():
     events = pulse() + pulse(27, 1_100_000_000, 1_200_000_000)
     events += pulse(32, 2_000_000_000, 2_100_000_000)
-    drive = cosim.drive_from_trace(trace(events), "door", 0.5, 0.25)
+    drive = drive_from_trace(trace(events), "door", 0.5, 0.25)
     assert drive.intervals == {"door": [(0.5, 0.75)], "light": [(0.6, 0.7)], "lock": []}
     assert drive.pulse_ms == {"door": 250.0}
     assert drive.limitations == []
 
 
 def test_lock_pulse_width_exact():
-    drive = cosim.drive_from_trace(trace(pulse(32, 1_000_000_000, 3_200_000_000)), "lock", 0.5, 0.1)
+    drive = drive_from_trace(trace(pulse(32, 1_000_000_000, 3_200_000_000)), "lock", 0.5, 0.1)
     assert drive.pulse_ms == {"lock": 2200.0}
     assert drive.intervals["lock"] == [(0.5, 2.7)]
 
@@ -55,29 +61,29 @@ def test_lock_pulse_width_exact():
 ])
 def test_invalid_trace_conditions_raise(scenario, trace_value, command, lead, reason):
     with pytest.raises(ValueError, match=reason):
-        cosim.drive_from_trace(trace_value, scenario, command, lead)
+        drive_from_trace(trace_value, scenario, command, lead)
 
 
 def test_unknown_after_window_does_not_block():
     value = trace(pulse() + [event(27, 1_500_000_000, "unknown")])
-    assert cosim.drive_from_trace(value, "door", 0.5, 0.1).pulse_ms == {"door": 250.0}
+    assert drive_from_trace(value, "door", 0.5, 0.1).pulse_ms == {"door": 250.0}
 
 
 def test_low_in_window_adds_limitation():
     value = trace(pulse() + [event(27, 900_000_000, "low"), event(27, 1_100_000_000, "hiz")])
-    drive = cosim.drive_from_trace(value, "door", 0.5, 0.1)
+    drive = drive_from_trace(value, "door", 0.5, 0.1)
     assert "Driven-low intervals are modelled as high impedance with the pull-down." in drive.limitations
 
 
 def test_capture_identity_uses_file_bytes():
-    assert cosim.capture_identity() == {
+    assert capture_identity() == {
         "kind": "capture", "method": "calculation", "sha256": hashlib.sha256(lab_rmt.CAPTURE.read_bytes()).hexdigest(),
     }
 
 
 def test_capture_identity_accepts_exact_byte_snapshot():
     data = b"synthetic capture bytes"
-    assert cosim.capture_identity(data) == {
+    assert capture_identity(data) == {
         "kind": "capture", "method": "calculation", "sha256": hashlib.sha256(data).hexdigest(),
     }
 
@@ -107,18 +113,18 @@ def test_steered_trace_identity():
 
 def test_extreme_time_raises_value_error():
     with pytest.raises(ValueError, match="command_s"):
-        cosim.drive_from_trace(trace(pulse()), "door", 1e308, 0.1)
+        drive_from_trace(trace(pulse()), "door", 1e308, 0.1)
 
 
 def test_initial_high_is_not_a_rising_edge():
     value = trace([event(25, 250_000_000, "hiz")], initial={25: "high"})
     with pytest.raises(ValueError, match="rising edge"):
-        cosim.drive_from_trace(value, "door", 0.0, 0.1)
+        drive_from_trace(value, "door", 0.0, 0.1)
 
 
 def test_rising_event_at_zero_is_an_edge():
     value = trace([event(25, 0, "high"), event(25, 250_000_000, "hiz")])
-    assert cosim.drive_from_trace(value, "door", 0.0, 0.1).pulse_ms == {"door": 250.0}
+    assert drive_from_trace(value, "door", 0.0, 0.1).pulse_ms == {"door": 250.0}
 
 
 def test_undeclared_trace_intervention_is_rejected():
@@ -159,13 +165,13 @@ def test_trace_method_disagreement_is_rejected():
 ])
 def test_light_pulse_clipped_to_half_open_window(start, end, expected):
     value = trace(pulse() + pulse(27, start, end))
-    assert cosim.drive_from_trace(value, "door", 0.5, 0.25).intervals["light"] == expected
+    assert drive_from_trace(value, "door", 0.5, 0.25).intervals["light"] == expected
 
 
 def test_low_starting_before_window_is_reported():
     value = trace(pulse() + [event(27, 400_000_000, "low"), event(27, 600_000_000, "hiz")])
     assert "Driven-low intervals are modelled as high impedance with the pull-down." in (
-        cosim.drive_from_trace(value, "door", 0.5, 0.25).limitations
+        drive_from_trace(value, "door", 0.5, 0.25).limitations
     )
 
 
@@ -174,9 +180,9 @@ def test_reset_at_window_boundaries(time, blocked):
     value = trace(pulse(), resets=[{"t_ns": time, "cause": "reset", "scope": "digital", "injected_by": "test"}])
     if blocked:
         with pytest.raises(ValueError, match="reset"):
-            cosim.drive_from_trace(value, "door", 0.5, 0.25)
+            drive_from_trace(value, "door", 0.5, 0.25)
     else:
-        assert cosim.drive_from_trace(value, "door", 0.5, 0.25).pulse_ms == {"door": 250.0}
+        assert drive_from_trace(value, "door", 0.5, 0.25).pulse_ms == {"door": 250.0}
 
 
 def reset(t_ns, scope, injected_by="firmware"):
@@ -190,7 +196,7 @@ def cpu_limitations(drive):
 @pytest.mark.parametrize("scope", ["pro-cpu", "app-cpu", "cpus"])
 def test_cpu_reset_inside_window_is_accepted_with_limitation(scope):
     value = trace(pulse(), resets=[reset(500_000_000, scope)])
-    drive = cosim.drive_from_trace(value, "door", 0.5, 0.25)
+    drive = drive_from_trace(value, "door", 0.5, 0.25)
     assert drive.pulse_ms == {"door": 250.0}
     assert cpu_limitations(drive) == [
         (f"A CPU reset ({scope}) at 500000000 ns lies inside the window; "
@@ -201,18 +207,18 @@ def test_cpu_reset_inside_window_is_accepted_with_limitation(scope):
 def test_non_cpu_reset_inside_window_is_refused(scope):
     value = trace(pulse(), resets=[reset(500_000_000, scope)])
     with pytest.raises(ValueError, match="A reset occurs inside the window."):
-        cosim.drive_from_trace(value, "door", 0.5, 0.25)
+        drive_from_trace(value, "door", 0.5, 0.25)
 
 
 def test_cpu_reset_with_digital_reset_inside_window_is_refused():
     value = trace(pulse(), resets=[reset(500_000_000, "app-cpu"), reset(600_000_000, "digital")])
     with pytest.raises(ValueError, match="A reset occurs inside the window."):
-        cosim.drive_from_trace(value, "door", 0.5, 0.25)
+        drive_from_trace(value, "door", 0.5, 0.25)
 
 
 def test_two_cpu_resets_inside_window_share_one_limitation():
     value = trace(pulse(), resets=[reset(600_000_000, "app-cpu"), reset(500_000_000, "pro-cpu")])
-    drive = cosim.drive_from_trace(value, "door", 0.5, 0.25)
+    drive = drive_from_trace(value, "door", 0.5, 0.25)
     assert cpu_limitations(drive) == [
         ("CPU resets (pro-cpu at 500000000 ns, app-cpu at 600000000 ns) lie inside the window; "
          "CPU resets do not reset the pads in this model.")]
@@ -221,15 +227,15 @@ def test_two_cpu_resets_inside_window_share_one_limitation():
 @pytest.mark.parametrize("time", [1_500_000_000, 100_000_000])
 def test_cpu_reset_outside_window_adds_no_limitation(time):
     value = trace(pulse(), resets=[reset(time, "app-cpu")])
-    assert cpu_limitations(cosim.drive_from_trace(value, "door", 0.5, 0.25)) == []
+    assert cpu_limitations(drive_from_trace(value, "door", 0.5, 0.25)) == []
 
 
 def test_unknown_beginning_at_window_end_is_accepted():
     value = trace(pulse() + [event(27, 1_500_000_000, "unknown")])
-    assert cosim.drive_from_trace(value, "door", 0.5, 0.25).pulse_ms == {"door": 250.0}
+    assert drive_from_trace(value, "door", 0.5, 0.25).pulse_ms == {"door": 250.0}
 
 
 def test_unknown_spanning_window_start_is_rejected():
     value = trace(pulse() + [event(27, 400_000_000, "unknown"), event(27, 600_000_000, "hiz")])
     with pytest.raises(ValueError, match="unknown"):
-        cosim.drive_from_trace(value, "door", 0.5, 0.25)
+        drive_from_trace(value, "door", 0.5, 0.25)

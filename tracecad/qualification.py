@@ -6,12 +6,8 @@ import json
 import math
 import shutil
 
-from . import cosim, evidence, lab
+from . import evidence, lab
 
-_SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
-# Garage qualification also covers the stated accessory input range and the ESP32's required supply current.
-_INPUT_RANGE_V = (12, 30)
-_PEAK_LOAD_MA = 500
 _SETTINGS = {"supply", "output", "voltage", "duration_s", "min_v", "max_v"}
 _LIMITATION = "Simulation is not physical validation or a manufacturing safety certification."
 
@@ -179,14 +175,11 @@ def simulate(design: dict, revision: str) -> dict:
         report["profile"] = profile
         if not shutil.which("ngspice"):
             report["blockers"].append("ngspice is unavailable.")
-        if profile == "garage":
-            capture_sha256 = cosim.capture_identity()["sha256"]
-            requests = [{"scenario": scenario} for scenario in _SCENARIOS]
-            requests += [{"scenario": "door", "fault": fault} for fault in ("open_led", "open_fuse")]
-            requests += [{"scenario": "door", "voltage": voltage} for voltage in _INPUT_RANGE_V]
-            requests += [{"scenario": scenario, "load_ma": _PEAK_LOAD_MA} for scenario in ("lock", "usb", "brownout", "sweep")]
-        elif profile == "led":
-            requests = [{}]
+        capture_sha256 = None
+        model = lab.model_named(profile)
+        if model is not None:
+            capture_sha256 = model.capture_sha256() if model.capture_sha256 is not None else None
+            requests = [dict(request) for request in model.qualification]
         elif profile == "passive":
             try:
                 passive = _passive_settings(design)
@@ -198,13 +191,15 @@ def simulate(design: dict, revision: str) -> dict:
         else:
             report["blockers"].append(f"Unsupported profile: {reason}"[:500])
             return report
+        if not requests:
+            report["blockers"].append("No qualification runs are defined for this circuit model.")
         results = []
         for request in requests:
             run, result = _run(design, request, profile == "passive")
             # The validated settings record identifies each run, including default fault.
             if result and isinstance(result.get("settings"), dict):
                 run["settings"] = result["settings"]
-            if profile == "garage":
+            if capture_sha256 is not None:
                 try:
                     _qualify_stimulus(run, result, capture_sha256)
                 except Exception:  # noqa: BLE001 - every stimulus failure blocks this run

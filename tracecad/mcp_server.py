@@ -10,7 +10,7 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
-from . import engineering, remote
+from . import remote
 from .identity.accounting import run_simulation
 from .identity.context import current
 from .identity.scoped_store import ScopedStore
@@ -295,15 +295,16 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
 
     @expose
     def lab_run(name: str, revision: str, settings: dict) -> dict[str, object]:
-        """Run lab_inspect defaults or override scenario (startup/door/light/lock/reset/brownout/crash/usb/both/sweep/decay/handover),
-        voltage, usb_voltage, temperature_c, tolerance_pct, load_ma or fault (none/open_fuse/open_led).
-        RC settings: mode op/dc/tran, voltage, supply, output and duration_s. LED: voltage only.
+        """Run the Lab with settings for the circuit. Read lab_inspect's fields for the names, bounds and options
+        each setting accepts, and its defaults for the values used when a setting is omitted.
         """
         return run_simulation(name, "lab", lambda: lab_run_unmetered(name, revision, settings))
 
     @expose
     def simulation_run(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
-        """Run a declared bench, or its defaults. Legacy designs retain PhotoMOS and R/C analysis."""
+        """Run a declared bench. Without settings, run the Lab with its defaults. A design of resistors and capacitors
+        without simulation_spec also takes supply, output, voltage, mode (op, dc or tran) and, for tran, duration_s.
+        """
         from .simulation import analyze
 
         def run():
@@ -311,9 +312,9 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
                 return simulation.submit(store, name, revision, settings, hosted=hosted)
             project = store.inspect(name, revision)
             design = project["design"]
-            if design.get("simulation_spec") is not None:
+            if settings is None or design.get("simulation_spec") is not None:
                 return lab_run_unmetered(name, project["revision"], settings or {})
-            return engineering.simulate(design) if settings is None else analyze(design, settings)
+            return analyze(design, settings)
 
         return run_simulation(name, "simulation", run)
 

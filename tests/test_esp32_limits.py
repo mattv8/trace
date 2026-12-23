@@ -7,6 +7,7 @@ import pytest
 
 from tracecad import cosim, pintrace
 from tracecad.esp32 import emulator, faults, netrun, tap
+from tracecad.lab_garage import CHANNEL_GPIO, TRACE_SCENARIOS
 
 SECOND = 1_000_000_000
 NETWORK_LIMIT = 900 * SECOND
@@ -79,10 +80,10 @@ def test_tier_a_launch_keeps_its_60_second_bound(tmp_path):
 
 def test_co_simulation_refuses_a_trace_longer_than_60_seconds_with_a_clear_error():
     with pytest.raises(ValueError, match="60 s") as error:
-        cosim.drive_from_trace(trace_of(120 * SECOND), "door", 0.5, 0.1)
+        cosim.drive_from_trace(trace_of(120 * SECOND), "door", 0.5, 0.1, channels=CHANNEL_GPIO, scenarios=TRACE_SCENARIOS)
     assert "120" in str(error.value)
 
 
 def test_co_simulation_accepts_a_60_second_trace_and_reaches_the_pulse_check():
     with pytest.raises(ValueError, match="never goes high"):
-        cosim.drive_from_trace(trace_of(TIER_A_LIMIT), "door", 0.5, 0.1)
+        cosim.drive_from_trace(trace_of(TIER_A_LIMIT), "door", 0.5, 0.1, channels=CHANNEL_GPIO, scenarios=TRACE_SCENARIOS)
