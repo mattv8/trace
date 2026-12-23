@@ -298,7 +298,7 @@ Two cases write an unmodelled record by design:
 
 For these two scenarios `modelled` fails, so the `firmware-faults` gate is blocked for any record that holds one of them, with the blockers `Scenario A8 check modelled is fail.` and `Scenario A9-end-marker check modelled is fail.`. That is the gate working. It is not a failure of the firmware.
 
-The runs of one case do not always share a shape. It has been seen in `A7-mwdt1-cpu`, the APP CPU watchdog reset: one of three runs differed from the others. The `shape` and `sequence` checks then fail, and the gate names the case in its blockers (`Scenario A7-mwdt1-cpu check shape is fail.`). The gate reports the case; it does not pass it.
+If the runs of a case differ, the `shape` and `sequence` checks fail, and the gate names the case in its blockers (for example `Scenario A7-mwdt1-cpu check shape is fail.`). The gate reports the case; it does not pass it. With an emulator image built before patch 0014 this happens in `A6-app` and `A7-mwdt1-cpu`: about every second run held an extra reset by the boot watchdog, which came from the emulator and not from the firmware. Build the image again; see [the patch](../tools/esp32/qemu/README.md#patch-0014-no-time-skip-before-a-reset-is-applied).
 
 ## Reading a result
 

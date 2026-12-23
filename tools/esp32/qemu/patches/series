@@ -11,3 +11,4 @@
 0011-esp32-brownout-rtc-model.patch
 0012-esp32-scheduled-faults.patch
 0013-esp32-lab-inputs.patch
+0014-icount-no-warp-before-a-reset-is-applied.patch

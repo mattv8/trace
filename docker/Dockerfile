@@ -76,6 +76,9 @@ RUN --network=none set -e; if [ -f /unittests.txt ]; then \
           --print-errorlogs "$test"; \
       done < /unittests.txt; \
     fi
+# The tests above run no guest code; this one restarts the machine from small programs.
+COPY tools/esp32/qemu/reset-loop.py /
+RUN --network=none python3 /reset-loop.py /qemu-build/qemu-system-xtensa /qemu-source/pc-bios
 
 FROM emulator-base AS emulator
 COPY --from=emulator-build /qemu-build/qemu-system-xtensa /usr/local/bin/
