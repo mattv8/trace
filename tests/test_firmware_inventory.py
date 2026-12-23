@@ -258,8 +258,9 @@ def test_non_programmable_schema_validation():
 def test_existing_design_digest_is_unchanged():
     design = json.loads(Path("examples/garage-controller/design.json").read_text())
     design["components"][0].pop("mcu", None)
+    for part in design["components"]:
+        part.pop("non_programmable", None)
     normalized = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
-    assert all("non_programmable" not in part for part in normalized["components"])
     assert digest(normalized) == "17264c070302e3b842d3fd488bdf912e9ebc5adbef3ff01401d7c80955b48d9b"
 
 

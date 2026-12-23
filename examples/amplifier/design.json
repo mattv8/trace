@@ -5,13 +5,13 @@
   "layers": 2,
   "notes": [
     "Exploratory non-inverting amplifier simulation only, not a physical design or fabrication approval.",
-    "U1 uses a common five-pin SOT-23 op-amp pin arrangement: 1 output, 2 negative supply, 3 non-inverting input, 4 inverting input, 5 positive supply. Select a real part and verify its datasheet, package, input range, output swing, stability and decoupling before use.",
-    "The idealized model has no bandwidth limit, offset, noise, input common-mode restrictions or real output swing. Independent engineering review is required."
+    "U1 is a TI TLV9001IDBVR in SOT-23-5: 1 output, 2 negative supply, 3 non-inverting input, 4 inverting input, 5 positive supply (datasheet SBOS833R, figure 6-1). Its supply range is 1.8 to 5.5 V. Stability, output swing under load and decoupling are not checked, and the example has no decoupling capacitor.",
+    "The simulation still uses an idealized op-amp model, not a TLV9001 model. It has no bandwidth limit, offset, noise, input common-mode restrictions or real output swing. Independent engineering review is required."
   ],
   "components": [
     {"ref": "J1", "value": "Supply", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 5, "pins": {"1": "VCC", "2": "GND"}},
     {"ref": "J2", "value": "Signal", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical", "x": 4, "y": 16, "pins": {"1": "IN", "2": "OUT", "3": "GND"}},
-    {"ref": "U1", "value": "Ideal opamp", "footprint": "Package_TO_SOT_SMD:SOT-23-5", "x": 20, "y": 8, "pins": {"1": "OUT", "2": "GND", "3": "IN", "4": "FB", "5": "VCC"}},
+    {"ref": "U1", "value": "TLV9001", "mpn": "TLV9001IDBVR", "non_programmable": {"mpn": "TLV9001IDBVR", "reason": "Single operational amplifier. It runs no firmware.", "source": "https://www.ti.com/lit/ds/symlink/tlv9001.pdf"}, "footprint": "Package_TO_SOT_SMD:SOT-23-5", "x": 20, "y": 8, "pins": {"1": "OUT", "2": "GND", "3": "IN", "4": "FB", "5": "VCC"}},
     {"ref": "R1", "value": "1k", "footprint": "Resistor_SMD:R_0805_2012Metric", "x": 15, "y": 17, "pins": {"1": "FB", "2": "GND"}},
     {"ref": "R2", "value": "2k", "footprint": "Resistor_SMD:R_0805_2012Metric", "x": 25, "y": 17, "pins": {"1": "OUT", "2": "FB"}}
   ],

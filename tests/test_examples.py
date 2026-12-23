@@ -3,6 +3,10 @@ from pathlib import Path
 
 import pytest
 
+from tracecad.cli import EXAMPLE_FIXTURES, example
+from tracecad.engine import Design
+from tracecad.firmware.inventory import inventory, non_programmable
+
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
@@ -56,3 +60,17 @@ def test_led_fixture_is_series_connected_and_requests_autoroute():
     assert parts["J1"]["pins"]["1"] == parts["R1"]["pins"]["1"]
     assert parts["R1"]["pins"]["2"] == parts["D1"]["pins"]["2"]
     assert parts["D1"]["pins"]["1"] == parts["J1"]["pins"]["2"]
+
+
+@pytest.mark.parametrize("name", EXAMPLE_FIXTURES)
+def test_example_firmware_inventory_and_classifications(name):
+    expected = {
+        "garage-controller": {"K1", "K2", "K3", "U2", "U3", "U4", "U5", "U6"},
+        "amplifier": {"U1"},
+        "led-circuit": set(),
+    }
+    design = Design.model_validate(example(name)).model_dump(mode="json", exclude_none=True)
+    assert {item["ref"] for item in non_programmable(design)} == expected[name]
+    rows = inventory(design)
+    assert [row["ref"] for row in rows] == (["U1"] if name == "garage-controller" else [])
+    assert all(not row["issues"] for row in rows)
