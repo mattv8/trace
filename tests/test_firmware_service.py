@@ -99,6 +99,68 @@ def test_build_assembles_esp32_flash(tmp_path):
     assert image[0x10000:0x10004] == b"\xe9app"
 
 
+@pytest.mark.parametrize("size", [4, 8, 16])
+def test_target_flash_size_and_capabilities(tmp_path, size):
+    store = Store(tmp_path)
+    store.design["components"][0] = {
+        "ref": "U1", "mpn": f"ESP32-WROOM-32E-N{size}", "pins": {"8": "signal"},
+    }
+    lab = Lab(store, "local")
+    target = f"esp32-wroom-32e-n{size}"
+    assert lab.capabilities("test")["flash"][target] == size * 1024 * 1024
+    for image_size in (4, 8, 16):
+        encoded = base64.b64encode(b"x" * (image_size * 1024 * 1024)).decode()
+        if size == image_size:
+            lab.register("test", store.revision, "U1", encoded)
+        else:
+            with pytest.raises(ValueError, match=f"exactly {size} MiB for {target}"):
+                lab.register("test", store.revision, "U1", encoded)
+
+
+@pytest.mark.parametrize("size", [8, 16])
+def test_build_uses_entire_target_flash(tmp_path, size):
+    store = Store(tmp_path)
+    store.design["components"][0] = {
+        "ref": "U1", "mpn": f"ESP32-WROOM-32E-N{size}", "pins": {"8": "signal"},
+    }
+    lab = Lab(store, "local")
+    offset = size * 1024 * 1024 // 2
+    partition = struct.pack("<2sBBII16sI", b"\xaa\x50", 0, 0, offset, 0x10000, b"factory", 0)
+    encoded = [base64.b64encode(part).decode() for part in (b"boot", partition, b"\xe9app")]
+    result = lab.build("test", store.revision, "U1", *encoded)
+    image = read_image(tmp_path / "firmware-lab", result["image"])
+    assert len(image) == size * 1024 * 1024
+    assert image[offset:offset + 4] == b"\xe9app"
+
+
+def test_run_rejects_wrong_sized_stored_image(tmp_path):
+    store = Store(tmp_path)
+    lab = Lab(store, "local")
+    lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
+    lab.scenario("test", store.revision, "U1", {"id": "functional", "end_ns": 100})
+    ledger = ledger_for(store, "test")
+    data = b"x" * (8 * 1024 * 1024)
+    image = hashlib.sha256(data).hexdigest()
+    (ledger.root / "images" / image).write_bytes(data)
+    ledger.assign(store.revision, "U1", "esp32-mini-1-n4", image)
+    with pytest.raises(ValueError, match="invalid ESP32 flash"):
+        lab.run("test", store.revision, "U1", "functional")
+
+
+def test_admission_uses_image_size_before_write(tmp_path):
+    store = Store(tmp_path)
+    lab = Lab(store, "local")
+    ledger = ledger_for(store, "test")
+    class Account:
+        def admit_bytes(self, ledger, size):
+            assert size == 8 * 1024 * 1024
+            assert not list((ledger.root / "images").iterdir())
+    project = {"design": {"components": [{
+        "ref": "U1", "mpn": "ESP32-WROOM-32E-N8", "pins": {"8": "signal"},
+    }]}, "revision": store.revision, "account": Account()}
+    lab._assign(ledger, project, "U1", b"x" * (8 * 1024 * 1024))
+
+
 def test_trace_and_injection_are_experiment_only(tmp_path):
     store = Store(tmp_path)
     lab = Lab(store, "local")

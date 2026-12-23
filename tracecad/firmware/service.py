@@ -7,12 +7,24 @@ import json
 import re
 import sqlite3
 import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from tracecad.esp32.flash import FLASH_BYTES, assemble
+from tracecad.esp32.flash import (
+    BOOTLOADER_OFFSET,
+    PARTITION_TABLE_LIMIT,
+    PARTITIONS_OFFSET,
+    assemble,
+)
 from tracecad.firmware import presence
-from tracecad.firmware.inventory import SUPPORTED_TARGETS, inventory, non_programmable
+from tracecad.firmware.inventory import (
+    EMULATOR_PARTS,
+    SUPPORTED_TARGETS,
+    inventory,
+    non_programmable,
+    target_module,
+)
 from tracecad.firmware.ledger import MAX_JSON_BYTES, Ledger
 from tracecad.firmware.models import Scenario, validate_scenario
 from tracecad.firmware.qualification import (
@@ -23,6 +35,9 @@ from tracecad.firmware.qualification import (
 )
 
 TARGETS = SUPPORTED_TARGETS
+MAX_FLASH_BYTES = max(part["flash_bytes"] for part in EMULATOR_PARTS.values())
+MAX_UNSUPPORTED_FLASH_BYTES = 4 * 1024 * 1024
+UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 MAX_IMAGES = 64
 UNAVAILABLE_MESSAGE = "Firmware runs are not available on this server."
 
@@ -44,22 +59,22 @@ def read_image(root: Path, image: str) -> bytes:
     path = root / "images" / image
     try:
         with path.open("rb") as source:
-            data = source.read(FLASH_BYTES + 1)
+            data = source.read(MAX_FLASH_BYTES + 1)
     except OSError as error:
         raise ValueError("image unavailable") from error
-    if len(data) > FLASH_BYTES or hashlib.sha256(data).hexdigest() != image:
+    if len(data) > MAX_FLASH_BYTES or hashlib.sha256(data).hexdigest() != image:
         raise ValueError("invalid image content")
     return data
 
 
-def _decode(value: str) -> bytes:
-    if not isinstance(value, str) or len(value) > 4 * ((FLASH_BYTES + 2) // 3):
+def _decode(value: str, maximum: int = MAX_FLASH_BYTES) -> bytes:
+    if not isinstance(value, str) or len(value) > 4 * ((maximum + 2) // 3):
         raise ValueError("invalid or oversized image")
     try:
         data = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as error:
         raise ValueError("invalid base64 image") from error
-    if not data or len(data) > FLASH_BYTES:
+    if not data or len(data) > maximum:
         raise ValueError("invalid or oversized image")
     return data
 
@@ -126,6 +141,7 @@ class Lab:
         snapshot = ledger.snapshot(project["revision"])
         return {"revision": project["revision"], "origin": self.origin, "available": self.available(),
                 "mcus": inventory(project["design"]), "targets": list(TARGETS),
+                "flash": {target: target_module(target)["flash_bytes"] for target in TARGETS},
                 "non_programmable": non_programmable(project["design"]),
                 "runs": ledger.recent(project["revision"]),
                 "assignments": snapshot["assignments"], "scenarios": snapshot["scenarios"]}
@@ -138,8 +154,12 @@ class Lab:
             component = next(item for item in project["design"]["components"] if item["ref"] == ref)
             if not isinstance(component.get("mcu"), dict) or component["mcu"].get("target") != mcu["target"]:
                 raise ValueError("unsupported MCU must be explicitly declared")
-        if mcu["target"] in TARGETS and len(data) != FLASH_BYTES:
-            raise ValueError("ESP32 flash must be exactly 4 MiB")
+        part = target_module(mcu["target"])
+        if part and len(data) != part["flash_bytes"]:
+            raise ValueError(f"Flash image must be exactly {part['flash_bytes'] // (1024 * 1024)} MiB "
+                             f"for {mcu['target']}")
+        if not part and len(data) > MAX_UNSUPPORTED_FLASH_BYTES:
+            raise ValueError("invalid or oversized image")
         image = hashlib.sha256(data).hexdigest()
         directory = ledger.root / "images"
         directory.mkdir(parents=True, exist_ok=True)
@@ -147,7 +167,7 @@ class Lab:
         if destination.exists():
             read_image(ledger.root, image)
         else:
-            project["account"].admit_bytes(ledger, FLASH_BYTES)
+            project["account"].admit_bytes(ledger, len(data))
             if sum(1 for _ in directory.iterdir()) >= MAX_IMAGES:
                 raise ValueError("image archive capacity reached")
             with tempfile.NamedTemporaryFile(dir=directory) as temp:
@@ -167,16 +187,22 @@ class Lab:
             mcu = _mcu(project["design"], ref)
             if mcu["target"] not in TARGETS or mcu["issues"]:
                 raise ValueError("unsupported or invalid MCU")
-            parts = [_decode(value) for value in (bootloader_b64, partitions_b64, firmware_b64)]
             with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
                 root = Path(directory)
                 paths = [root / str(index) for index in range(3)]
-                for path, data in zip(paths, parts, strict=True):
+                hashes = []
+                for path, value, limit in zip(
+                    paths, (bootloader_b64, partitions_b64, firmware_b64),
+                    (PARTITIONS_OFFSET - BOOTLOADER_OFFSET, PARTITION_TABLE_LIMIT, MAX_FLASH_BYTES), strict=True,
+                ):
+                    data = _decode(value, limit)
                     path.write_bytes(data)
+                    hashes.append(hashlib.sha256(data).hexdigest())
+                    del data
                 image = root / "flash"
-                bootloader, partitions, firmware = (hashlib.sha256(data).hexdigest() for data in parts)
+                bootloader, partitions, firmware = hashes
                 assemble(image, *paths, bootloader_sha256=bootloader, partitions_sha256=partitions,
-                         firmware_sha256=firmware)
+                         firmware_sha256=firmware, size=target_module(mcu["target"])["flash_bytes"])
                 return self._assign(ledger, project, ref, image.read_bytes())
 
     def scenario(self, name: str, expected: str, ref: str, scenario: dict) -> dict:
@@ -219,7 +245,7 @@ class Lab:
                     raise ValueError("assignment or scenario missing")
                 image, scenario = assignment["image"], entry["scenario"]
             validate_scenario(Scenario.model_validate(scenario), mcu)
-            if len(read_image(ledger.root, image)) != FLASH_BYTES:
+            if len(read_image(ledger.root, image)) != target_module(mcu["target"])["flash_bytes"]:
                 raise ValueError("invalid ESP32 flash")
             project["account"].admit_run(ledger, source_run)
             with project["account"].publishing(ledger):

@@ -5,21 +5,42 @@ import re
 from contextlib import contextmanager
 from typing import Annotated, Literal
 
+from anyio import CapacityLimiter, to_thread
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from tracecad.esp32.flash import FLASH_BYTES
+from tracecad.esp32.flash import (
+    BOOTLOADER_OFFSET,
+    PARTITION_TABLE_LIMIT,
+    PARTITIONS_OFFSET,
+)
 from tracecad.firmware.ledger import MAX_JSON_BYTES
-from tracecad.firmware.service import FirmwareUnavailable, Lab
+from tracecad.firmware.service import (
+    MAX_FLASH_BYTES,
+    UPLOAD_SLOTS,
+    FirmwareUnavailable,
+    Lab,
+)
 from tracecad.identity.context import current
 from tracecad.identity.policy import authorize
 
+
+def _encoded_limit(size: int) -> int:
+    return 4 * ((size + 2) // 3)
+
+
 Revision = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
-Image = Annotated[str, Field(min_length=1, max_length=4 * ((FLASH_BYTES + 2) // 3))]
-MAX_IMAGE_BODY = 3 * (4 * ((FLASH_BYTES + 2) // 3)) + 4096
+Image = Annotated[str, Field(min_length=1, max_length=_encoded_limit(MAX_FLASH_BYTES))]
+Bootloader = Annotated[str, Field(min_length=1, max_length=_encoded_limit(PARTITIONS_OFFSET - BOOTLOADER_OFFSET))]
+Partitions = Annotated[str, Field(min_length=1, max_length=_encoded_limit(PARTITION_TABLE_LIMIT))]
+MAX_IMAGE_BODY = (_encoded_limit(MAX_FLASH_BYTES) + _encoded_limit(PARTITIONS_OFFSET - BOOTLOADER_OFFSET)
+                  + _encoded_limit(PARTITION_TABLE_LIMIT) + 4096)
+_UPLOAD_WAITERS = CapacityLimiter(2)
+_MAX_INFLIGHT_UPLOADS = 16
+_inflight_uploads = 0
 
 
 class Payload(BaseModel):
@@ -36,8 +57,8 @@ class Register(Target):
 
 
 class Build(Target):
-    bootloader_b64: Image
-    partitions_b64: Image
+    bootloader_b64: Bootloader
+    partitions_b64: Partitions
     firmware_b64: Image
 
 
@@ -76,14 +97,21 @@ def _reviewer(name: str, hosted_identity: bool):
     return principal
 
 
-async def _payload(request: Request, model: type[Payload], maximum: int) -> dict:
+async def _read_body(request: Request, maximum: int) -> bytearray:
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > maximum:
             raise HTTPException(413, "Request too large")
         body.extend(chunk)
+    return body
+
+
+def _parse_payload(body: bytearray, model: type[Payload]) -> dict:
     try:
-        data = json.loads(body)
+        try:
+            data = json.loads(body)
+        finally:
+            body.clear()
         return model.model_validate(data).model_dump()
     except (ValueError, UnicodeDecodeError, ValidationError, RecursionError):
         raise HTTPException(400, "Invalid request") from None
@@ -106,6 +134,13 @@ def _missing_run():
         if error.args != ("run not found",):
             raise
         raise HTTPException(404, "Not found") from None
+
+
+def _upload(body: bytearray, model: type[Payload], method, name: str):
+    with UPLOAD_SLOTS:
+        payload = _parse_payload(body, model)
+        with _missing_run():
+            return method(name, **payload)
 
 
 def install(app, store, origin: str, hosted_identity: bool) -> None:
@@ -137,6 +172,8 @@ def install(app, store, origin: str, hosted_identity: bool) -> None:
 
     @app.post(base + "/{operation}")
     async def write(name: str, operation: str, request: Request):
+        global _inflight_uploads
+
         models = {"register": Register, "build": Build, "scenario": ScenarioInput,
                   "run": Run, "inject": Inject, "exception": ExceptionInput}
         model = models.get(operation)
@@ -146,7 +183,21 @@ def install(app, store, origin: str, hosted_identity: bool) -> None:
         if operation == "exception" and principal is None:
             raise HTTPException(403, "Forbidden")
         maximum = MAX_IMAGE_BODY if operation in {"register", "build"} else MAX_JSON_BYTES
-        payload = await _payload(request, model, maximum)
+        upload = operation in {"register", "build"}
+        if upload and hosted_identity and current() is not None:
+            await run_in_threadpool(authorize, name, "write")
+        if upload:
+            if _inflight_uploads >= _MAX_INFLIGHT_UPLOADS:
+                raise HTTPException(429, "Too many uploads; try again.")
+            _inflight_uploads += 1
+            try:
+                body = await _read_body(request, maximum)
+                return await to_thread.run_sync(_upload, body, model, getattr(lab, operation), name,
+                                                limiter=_UPLOAD_WAITERS)
+            finally:
+                _inflight_uploads -= 1
+        body = await _read_body(request, maximum)
+        payload = _parse_payload(body, model)
         if principal is not None:
             payload["actor"] = principal.user_id
         with _missing_run():

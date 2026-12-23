@@ -7,11 +7,11 @@ import threading
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
-from tracecad.esp32.flash import FLASH_BYTES, efuse
+from tracecad.esp32.flash import efuse
 from tracecad.firmware import adapter, execution
 from tracecad.firmware.emulator_service import remove_entry
 from tracecad.firmware.execution import RunFolder, open_child, open_directory
-from tracecad.firmware.inventory import inventory
+from tracecad.firmware.inventory import inventory, target_module
 from tracecad.firmware.ledger import MAX_EVENTS
 from tracecad.firmware.models import Scenario, evaluate
 from tracecad.firmware.qualification import digest
@@ -111,15 +111,15 @@ def run_one(store, name: str, origin: str, backend) -> bool:
             scenario = Scenario.model_validate(run["scenario"])
             script = adapter.lab_script(scenario, mcu)
             flash = read_image(ledger.root, run["image"])
-            if len(flash) != FLASH_BYTES:
+            part = target_module(run["target"])
+            if len(flash) != part["flash_bytes"]:
                 raise ValueError("invalid flash size")
             from tracecad.firmware.stream import Stream
 
             folder = stack.enter_context(backend.stage(run["id"], marker))
             phase = "staging"
             folder.create("flash.bin", flash)
-            package = "pico-d4" if run["target"] == "tinypico" else "u4wdh"
-            folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", package))
+            folder.create("efuse.bin", efuse(b"\x02\x00\x00\x00\x00\x01", part["package"]))
             folder.create("lab.script", script.encode("ascii"))
             stream = Stream(folder, scenario, {int(pin) for pin in mcu["pins"]})
             published = []

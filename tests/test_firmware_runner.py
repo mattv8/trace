@@ -65,7 +65,7 @@ class RunnerStore:
         return self.root / "evidence"
 
 
-def prepared_runner(tmp_path, kind):
+def prepared_runner(tmp_path, kind, checks=None, **changes):
     store = RunnerStore(tmp_path)
     ledger = ledger_for(store, "test")
     flash = b"x" * (4 * 1024 * 1024)
@@ -75,7 +75,8 @@ def prepared_runner(tmp_path, kind):
     scenario = Scenario.model_validate({
         "id": "functional", "end_ns": 100, "pulls": {"32": 1},
         "inputs": [{"at_ns": 10, "gpio": 25, "level": 1}],
-        "checks": [{"kind": "level", "gpio": 27, "level": 1}],
+        "checks": checks if checks is not None else [{"kind": "level", "gpio": 27, "level": 1}],
+        **changes,
     }).model_dump(mode="json", exclude_none=True)
     ledger.assign(store.revision, "U1", "esp32-mini-1-n4", image)
     ledger.save_scenario(store.revision, "U1", scenario)
@@ -123,6 +124,42 @@ def test_validation_failure_cleans_already_locked_staging(tmp_path, monkeypatch)
     assert staged == [True]
     assert ledger.get(item["id"])["checks"] == [{"status": "error", "detail": "worker validation failed"}]
     assert not path.exists()
+
+
+def test_runner_rejects_wrong_sized_image(tmp_path, monkeypatch):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    monkeypatch.setattr(runner, "read_image", lambda *_: b"x" * (8 * 1024 * 1024))
+    assert runner.run_one(store, "test", "local", FakeBackend())
+    assert ledger.get(item["id"])["checks"] == [{"status": "error", "detail": "worker validation failed"}]
+
+
+@pytest.mark.parametrize(("target", "package", "size"), [
+    ("esp32-mini-1-n4", "u4wdh", 4),
+    ("tinypico", "pico-d4", 4),
+    ("esp32-wroom-32e-n8", "d0wd-v3", 8),
+    ("esp32-wroom-32ue-n16", "d0wd-v3", 16),
+])
+def test_runner_uses_target_package(tmp_path, monkeypatch, target, package, size):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    claim = ledger.claim
+    def claim_target(origin):
+        run = claim(origin)
+        run["target"] = target
+        return run
+    monkeypatch.setattr(runner, "ledger_for", lambda *_: ledger)
+    monkeypatch.setattr(ledger, "claim", claim_target)
+    monkeypatch.setattr(runner, "inventory", lambda _: [{
+        "ref": "U1", "target": target, "issues": [], "pins": {"32": "pull", "25": "script", "27": "output"},
+    }])
+    monkeypatch.setattr(runner, "read_image", lambda *_: b"x" * (size * 1024 * 1024))
+    packages = []
+    def efuse(_mac, value):
+        packages.append(value)
+        raise ValueError("stop after package check")
+    monkeypatch.setattr(runner, "efuse", efuse)
+    assert runner.run_one(store, "test", "local", FakeBackend())
+    assert packages == [package]
+    assert ledger.get(item["id"])["status"] == "error"
 
 
 def test_empty_queue_creates_no_staging_directory(tmp_path):

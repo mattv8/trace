@@ -125,6 +125,19 @@ def test_hosted_limits_chunked_requests_without_content_length(tmp_path):
     anyio.run(run)
 
 
+def test_hosted_mcp_rejects_eight_mib_raw_flash(tmp_path):
+    app = create_app(Store(tmp_path), "secret")
+    request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "firmware_register", "arguments": {
+                   "name": "demo", "expected": "a" * 32, "ref": "U1",
+                   "flash_b64": base64.b64encode(b"x" * (8 * 1024 * 1024)).decode()}}}
+    with TestClient(app, base_url="http://localhost") as client:
+        response = client.post("/mcp", json=request, headers={
+            "Accept": "application/json, text/event-stream", "Authorization": "Bearer secret",
+        })
+    assert response.status_code == 413
+
+
 def _tool_names(server) -> set[str]:
     return {tool.name for tool in anyio.run(server.list_tools)}
 

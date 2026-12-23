@@ -30,21 +30,46 @@ the component, and emulator-supported parts cannot be declared non-programmable.
 The design states this; Trace does not check the source. Accepted statements
 appear in capabilities, qualification and the manufacturing checklist.
 
+Use the full ordering code as the MPN. The supported parts are:
+
+| MPN | Target | Flash |
+|---|---|---|
+| ESP32-MINI-1-N4 | `esp32-mini-1-n4` | 4 MiB |
+| TinyPICO | `tinypico` | 4 MiB |
+| ESP32-WROOM-32E-N4, -H4 | `esp32-wroom-32e-n4` | 4 MiB |
+| ESP32-WROOM-32E-N8, -H8 | `esp32-wroom-32e-n8` | 8 MiB |
+| ESP32-WROOM-32E-N16 | `esp32-wroom-32e-n16` | 16 MiB |
+| ESP32-WROOM-32UE-N4, -H4 | `esp32-wroom-32ue-n4` | 4 MiB |
+| ESP32-WROOM-32UE-N8, -H8 | `esp32-wroom-32ue-n8` | 8 MiB |
+| ESP32-WROOM-32UE-N16 | `esp32-wroom-32ue-n16` | 16 MiB |
+
+The WROOM-32E and -32UE variants with PSRAM (-N4R2, -N8R2 and -N16R2)
+are recognised but cannot run. They can be declared with their own unsupported
+target and an HTTPS source for an exception. They cannot be declared
+non-programmable.
+
+An existing undeclared WROOM-32E with a supported ordering code now needs
+firmware coverage. One declared with its own unsupported target keeps its
+exception; one declared non-programmable now has an inventory issue.
+
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
-supported targets (`esp32-mini-1-n4` and `tinypico`), assignments, scenarios,
-and recent runs. Omit `revision` for the current head. Unsupported targets
-cannot execute, although an explicitly declared unsupported MCU can have a
-bounded image assigned for exception identity.
+supported targets, the `flash` sizes in bytes, assignments, scenarios and
+recent runs. Omit `revision` for the current head. Unsupported targets cannot
+execute, although an explicitly declared unsupported MCU can have an image
+of at most 4 MiB assigned for exception identity.
 
 ## Run a scenario
 
 1. Compile source separately using PlatformIO or your normal toolchain.
    `firmware_build` does **not** compile source: it assembles already-built,
    base64-encoded `bootloader_b64`, `partitions_b64`, and `firmware_b64` into
-   a 4 MiB ESP32 flash image and assigns it. Alternatively call
-   `firmware_register` with `flash_b64` containing an already assembled 4 MiB
-   raw flash image. Both take `name`, current `expected` revision, and MCU `ref`.
-   No remote paths or shell commands are accepted.
+   a flash image of exactly the module's size and assigns it. Alternatively
+   call `firmware_register` with `flash_b64` containing an already assembled
+   raw image of that size. Build the firmware for the module's flash size:
+   the boot loader reads the size from its header. Hosted MCP has an 8 MiB
+   request limit, so send raw images larger than 4 MiB over HTTP instead.
+   Both take `name`, current `expected` revision, and MCU `ref`. No remote
+   paths or shell commands are accepted.
 2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
    scenario below, adjusted to connected and reviewed pads.
 3. Call `firmware_run(name, expected, ref, scenario_id)` to queue qualification.

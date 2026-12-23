@@ -6,11 +6,123 @@ from pydantic import ValidationError
 
 from tracecad.cli import example
 from tracecad.engine import MCU, Design, NonProgrammable
-from tracecad.firmware.inventory import esp32_with_pins, inventory, non_programmable
+from tracecad.firmware.inventory import (
+    EMULATOR_PARTS,
+    SUPPORTED_TARGETS,
+    esp32_with_pins,
+    inventory,
+    non_programmable,
+    target_module,
+)
 from tracecad.firmware.ledger import Ledger
 from tracecad.firmware.qualification import circuit_digest, digest, evaluate
 
 STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
+
+WROOM_PADS = {
+    "36": "4", "39": "5", "34": "6", "35": "7", "32": "8", "33": "9",
+    "25": "10", "26": "11", "27": "12", "14": "13", "12": "14", "13": "16",
+    "15": "23", "2": "24", "0": "25", "4": "26", "16": "27", "17": "28",
+    "5": "29", "18": "30", "19": "31", "21": "33", "3": "34", "1": "35",
+    "22": "36", "23": "37",
+}
+
+
+@pytest.mark.parametrize("mpn", [
+    "ESP32-WROOM-32E", "esp32-wroom-32ue", "ESP32-WROOM-32E-", "ESP32-WROOM-32UE-UNKNOWN",
+])
+def test_incomplete_wroom_ordering_code(mpn):
+    part = {"ref": "X1", "mpn": mpn, "pins": {}}
+    row = inventory({"components": [part]})[0]
+    assert row["target"] == "unsupported"
+    assert len(row["issues"]) == 1
+    assert "full ordering code" in row["issues"][0]
+    part["non_programmable"] = {**STATEMENT, "mpn": mpn}
+    assert "Recognised microcontroller cannot be declared non-programmable" in inventory({"components": [part]})[0]["issues"]
+    del part["non_programmable"]
+    part["pins"] = {"4": "DATA"}
+    part["mcu"] = {"target": "custom", "pads": {"36": "4"}, "source": "https://example.com/mcu"}
+    assert inventory({"components": [part]}) == [{
+        "ref": "X1", "target": "custom", "mpn": mpn, "pins": {"36": "DATA"},
+        "required": ["functional"], "issues": [],
+    }]
+
+
+@pytest.mark.parametrize("mpn", ["ESP32-WROOM-32", "ESP32-WROOM-32D", "ESP32-WROOM-32EX"])
+def test_other_wroom_families_remain_unrecognised(mpn):
+    part = {"ref": "U1", "mpn": mpn, "pins": {}}
+    assert "datasheet" in inventory({"components": [part]})[0]["issues"][0]
+    part["non_programmable"] = {**STATEMENT, "mpn": mpn}
+    assert inventory({"components": [part]}) == []
+
+
+def test_wroom_n4_existing_design_transitions():
+    part = {"ref": "U1", "mpn": "ESP32-WROOM-32E-N4", "pins": {"8": "SIGNAL"}}
+    assert inventory({"components": [part]}) == [{
+        "ref": "U1", "target": "esp32-wroom-32e-n4", "mpn": "ESP32-WROOM-32E-N4",
+        "pins": {"32": "SIGNAL"}, "required": ["functional"], "issues": [],
+    }]
+    part["mcu"] = {"target": "own-target", "pads": {"32": "8"}, "source": "https://example.com/mcu"}
+    assert inventory({"components": [part]}) == [{
+        "ref": "U1", "target": "own-target", "mpn": "ESP32-WROOM-32E-N4",
+        "pins": {"32": "SIGNAL"}, "required": ["functional"], "issues": [],
+    }]
+    del part["mcu"]
+    part["non_programmable"] = {**STATEMENT, "mpn": part["mpn"]}
+    assert "Recognised microcontroller cannot be declared non-programmable" in inventory({"components": [part]})[0]["issues"]
+
+
+@pytest.mark.parametrize("family", ["32E", "32UE"])
+@pytest.mark.parametrize(("suffix", "size"), [("N4", 4), ("H4", 4), ("N8", 8), ("H8", 8), ("N16", 16)])
+def test_wroom_catalog(family, suffix, size):
+    mpn = f"ESP32-WROOM-{family}-{suffix}"
+    target = f"esp32-wroom-{family.lower()}-n{size}"
+    part = EMULATOR_PARTS[mpn]
+    assert part == {"target": target, "flash_bytes": size * 1024 * 1024, "package": "d0wd-v3",
+                    "emulator": "qemu-esp32", "chip": "esp32", "pads": WROOM_PADS}
+    assert target_module(target) == {key: part[key] for key in ("flash_bytes", "package")}
+    assert target_module("unknown") is None
+    assert not set(part["pads"]) & {str(n) for n in (*range(6, 12), 37, 38)}
+    assert not set(part["pads"].values()) & {str(n) for n in (1, 2, 3, 15, *range(17, 23), 32, 38, 39)}
+
+
+def test_supported_targets_and_original_parts():
+    assert SUPPORTED_TARGETS[:2] == ("esp32-mini-1-n4", "tinypico")
+    assert len(SUPPORTED_TARGETS) == len(set(SUPPORTED_TARGETS)) == 8
+    for mpn, package in [("ESP32-MINI-1-N4", "u4wdh"), ("TINYPICO", "pico-d4")]:
+        assert EMULATOR_PARTS[mpn]["flash_bytes"] == 4 * 1024 * 1024
+        assert EMULATOR_PARTS[mpn]["package"] == package
+
+
+def test_wroom_implicit_pads_and_explicit_wrong_pad():
+    component = {"ref": "U1", "mpn": "esp32-wroom-32e-n8", "pins": {"8": "DATA", "10": "OTHER"}}
+    row = inventory({"components": [component]})[0]
+    assert row["target"] == "esp32-wroom-32e-n8"
+    assert row["pins"] == {"32": "DATA", "25": "OTHER"}
+    assert row["issues"] == []
+    component["mcu"] = {"target": row["target"], "pads": {"32": "10"}}
+    assert any("not reviewed" in issue for issue in inventory({"components": [component]})[0]["issues"])
+
+
+@pytest.mark.parametrize("family", ["32E", "32UE"])
+@pytest.mark.parametrize("suffix", ["N4R2", "N8R2", "N16R2"])
+def test_psram_is_recognised_but_not_modelled(family, suffix):
+    mpn = f"ESP32-WROOM-{family}-{suffix}"
+    part = {"ref": "X1", "mpn": mpn.lower(), "pins": {}}
+    row = inventory({"components": [part]})[0]
+    assert row["target"] == "unsupported"
+    assert len(row["issues"]) == 1
+    assert "PSRAM" in row["issues"][0] and "does not model" in row["issues"][0]
+    part["non_programmable"] = {**STATEMENT, "mpn": mpn}
+    assert "Recognised microcontroller cannot be declared non-programmable" in inventory({"components": [part]})[0]["issues"]
+    del part["non_programmable"]
+    part["pins"] = {"4": "DATA"}
+    part["mcu"] = {"target": "custom-psram", "pads": {"36": "4"}, "source": "https://example.com/mcu"}
+    row = inventory({"components": [part]})[0]
+    assert row["issues"] == []
+    result = evaluate({"components": [part]}, "b" * 32,
+                      {"assignments": {"X1": {"target": "custom-psram", "image": "a" * 64}}})
+    assert result["rows"][0]["can_except"]
 
 
 def test_unclassified_stm32_requires_catalog_lookup():

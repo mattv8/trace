@@ -1,11 +1,184 @@
 import base64
 import struct
+import threading
 
+import anyio
+import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from tracecad.api import create_app
 from tracecad.cli import example
 from tracecad.store import Store
+
+
+@pytest.mark.parametrize("operation", ["build", "register"])
+def test_image_body_limit_rejects_before_json_parsing(tmp_path, monkeypatch, operation):
+    from tracecad.firmware import routes
+
+    client = TestClient(create_app(Store(tmp_path), None), base_url="http://localhost")
+    def unexpected(_body):
+        pytest.fail("oversized body was parsed")
+    monkeypatch.setattr(routes.json, "loads", unexpected)
+    response = client.post(f"/api/projects/test/firmware/{operation}",
+                           content=b" " * (routes.MAX_IMAGE_BODY + 1))
+    assert response.status_code == 413
+
+
+@pytest.mark.parametrize(("error", "status"), [(PermissionError, 403), (FileNotFoundError, 404)])
+@pytest.mark.parametrize("operation", ["build", "register"])
+def test_identity_upload_authorizes_before_reading(tmp_path, monkeypatch, error, status, operation):
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
+
+    from tracecad.firmware import routes
+
+    app = FastAPI()
+    async def denied(_request, _error):
+        return JSONResponse({}, status_code=status)
+    app.add_exception_handler(error, denied)
+    routes.install(app, Store(tmp_path), "hosted", hosted_identity=True)
+    monkeypatch.setattr(routes, "current", lambda: object())
+    def authorize(_name, capability):
+        assert capability == "write"
+        raise error()
+    monkeypatch.setattr(routes, "authorize", authorize)
+    async def unread(*_args):
+        pytest.fail("unauthorized body was read")
+    monkeypatch.setattr(routes, "_read_body", unread)
+    response = TestClient(app).post(f"/api/projects/test/firmware/{operation}", content=b"not read")
+    assert response.status_code == status
+
+
+def test_partial_upload_does_not_hold_processing_slot(tmp_path, monkeypatch):
+    from tracecad.firmware.service import Lab
+
+    barrier = threading.Barrier(2, timeout=3)
+    lock = threading.Lock()
+    calls = 0
+    def register(*_args, **_kwargs):
+        nonlocal calls
+        with lock:
+            calls += 1
+            first_pair = calls <= 2
+        if first_pair:
+            barrier.wait()
+        return {"ok": True}
+    monkeypatch.setattr(Lab, "register", register)
+    app = create_app(Store(tmp_path), None)
+    body = b'{"expected":"' + b"a" * 32 + b'","ref":"U1","flash_b64":"eA=="}'
+
+    async def exercise():
+        started, finish = anyio.Event(), anyio.Event()
+
+        async def chunks():
+            yield body[:len(body) // 2]
+            started.set()
+            await finish.wait()
+            yield body[len(body) // 2:]
+
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            async def slow():
+                assert (await client.post("/api/projects/test/firmware/register", content=chunks())).status_code == 200
+
+            async with anyio.create_task_group() as group:
+                group.start_soon(slow)
+                await started.wait()
+                with anyio.fail_after(5):
+                    responses = []
+                    async def upload():
+                        responses.append(await client.post("/api/projects/test/firmware/register", content=body))
+                    async with anyio.create_task_group() as uploads:
+                        uploads.start_soon(upload)
+                        uploads.start_soon(upload)
+                    assert [response.status_code for response in responses] == [200, 200]
+                finish.set()
+
+    anyio.run(exercise)
+
+
+def test_failed_uploads_release_processing_slots(tmp_path, monkeypatch):
+    from tracecad.firmware.service import Lab
+
+    monkeypatch.setattr(Lab, "register", lambda *_args, **_kwargs: {"ok": True})
+    client = TestClient(create_app(Store(tmp_path), None), base_url="http://localhost")
+    path = "/api/projects/test/firmware/register"
+    for _ in range(3):
+        assert client.post(path, content=b"{").status_code == 400
+    response = client.post(path, json={"expected": "a" * 32, "ref": "U1", "flash_b64": "eA=="})
+    assert response.status_code == 200
+
+
+def test_upload_parse_clears_raw_body():
+    from tracecad.firmware.routes import Register, _parse_payload
+
+    body = bytearray(b'{"expected":"' + b"a" * 32 + b'","ref":"U1","flash_b64":"eA=="}')
+    assert _parse_payload(body, Register)["flash_b64"] == "eA=="
+    assert not body
+
+
+def test_upload_inflight_limit_and_recovery(tmp_path, monkeypatch):
+    from tracecad.firmware import routes
+    from tracecad.firmware.service import Lab
+
+    monkeypatch.setattr(Lab, "register", lambda *_args, **_kwargs: {"ok": True})
+    app = create_app(Store(tmp_path), None)
+    body = b'{"expected":"' + b"a" * 32 + b'","ref":"U1","flash_b64":"eA=="}'
+
+    async def exercise():
+        arrived = [anyio.Event() for _ in range(16)]
+        release = [anyio.Event() for _ in range(16)]
+        done = anyio.Event()
+        reads = 0
+        original = routes._read_body
+        async def held(request, maximum):
+            nonlocal reads
+            index = reads
+            reads += 1
+            if index < 16:
+                arrived[index].set()
+                await release[index].wait()
+            return await original(request, maximum)
+        monkeypatch.setattr(routes, "_read_body", held)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost") as client:
+            async def upload(index):
+                response = await client.post("/api/projects/test/firmware/register", content=body)
+                assert response.status_code == 200
+                if index == 0:
+                    done.set()
+            async with anyio.create_task_group() as group:
+                for index in range(16):
+                    group.start_soon(upload, index)
+                with anyio.fail_after(5):
+                    for event in arrived:
+                        await event.wait()
+                    response = await client.post("/api/projects/test/firmware/register", content=body)
+                    assert response.status_code == 429
+                    assert response.json()["detail"] == "Too many uploads; try again."
+                    assert reads == 16
+                    release[0].set()
+                    await done.wait()
+                    assert (await client.post("/api/projects/test/firmware/register", content=body)).status_code == 200
+                    for event in release[1:]:
+                        event.set()
+    anyio.run(exercise)
+
+
+def test_disconnected_upload_releases_inflight_place(tmp_path, monkeypatch):
+    from starlette.requests import ClientDisconnect
+
+    from tracecad.firmware import routes
+
+    client = TestClient(create_app(Store(tmp_path), None), base_url="http://localhost")
+    async def disconnected(*_args):
+        raise ClientDisconnect()
+    original = routes._read_body
+    monkeypatch.setattr(routes, "_read_body", disconnected)
+    for _ in range(17):
+        with pytest.raises(ClientDisconnect):
+            client.post("/api/projects/test/firmware/register", content=b"")
+    monkeypatch.setattr(routes, "_read_body", original)
+    assert client.post("/api/projects/test/firmware/register", content=b"{").status_code == 400
 
 
 def firmware_design():

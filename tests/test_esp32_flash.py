@@ -157,6 +157,40 @@ def test_efuse_vector(package, digest):
     assert hashlib.sha256(data).hexdigest() == digest
 
 
+def test_efuse_d0wd_v3_words():
+    words = struct.unpack("<31I", flash.efuse(bytes.fromhex("020000000025"), "d0wd-v3"))
+    assert words[3] == 0x8200
+    assert words[5] == 0x100000
+
+
+@pytest.mark.parametrize("mib", [8, 16])
+def test_assemble_larger_flash_with_application_above_four_mib(tmp_path, mib):
+    paths, _ = inputs(tmp_path, partitions=table([("app", 0, 0, 0x500000, 0x10000)]))
+    output = tmp_path / "out"
+    result = assemble(output, *paths, size=mib * 1024 * 1024)
+    assert output.stat().st_size == mib * 1024 * 1024
+    assert result.app_offset == 0x500000
+    with output.open("rb") as stream:
+        stream.seek(result.app_offset)
+        assert stream.read(4) == b"\xe9app"
+    with pytest.raises(ValueError, match="outside flash"):
+        flash.parse_partitions(paths[1].read_bytes())
+
+
+@pytest.mark.parametrize("mib", [2, 4, 8, 16])
+def test_assemble_rejects_partition_past_flash(tmp_path, mib):
+    size = mib * 1024 * 1024
+    paths, _ = inputs(tmp_path, partitions=table([("app", 0, 0, size - 0x1000, 0x1001)]))
+    with pytest.raises(ValueError, match="outside flash"):
+        assemble(tmp_path / "out", *paths, size=size)
+
+
+def test_assemble_rejects_unknown_flash_size(tmp_path):
+    paths, _ = inputs(tmp_path)
+    with pytest.raises(ValueError, match="size"):
+        assemble(tmp_path / "out", *paths, size=5 * 1024 * 1024)
+
+
 def test_crc_reference():
     assert flash._crc8(bytes.fromhex("100100c40a24")) == 0xFE
 

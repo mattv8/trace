@@ -21,6 +21,32 @@ TOOLS = {
 }
 
 
+@pytest.mark.parametrize("name", ["firmware_register", "firmware_build"])
+def test_upload_tools_refuse_busy_slots_and_release_after_error(monkeypatch, name):
+    from tracecad.firmware import tools
+
+    registered = {}
+    def expose(function, *, threaded):
+        registered[function.__name__] = function
+        return function
+    tools.register_tools(expose, object(), hosted=True)
+    args = ("demo", "a" * 32, "U1", "eA==")
+    if name == "firmware_build":
+        args += ("eA==", "eA==")
+    with (tools.UPLOAD_SLOTS, tools.UPLOAD_SLOTS,
+          pytest.raises(RuntimeError, match="Too many uploads; try again")):
+        registered[name](*args)
+    def fail(*_args):
+        raise ValueError("test failure")
+    monkeypatch.setattr(tools.Lab, "register" if name == "firmware_register" else "build", fail)
+    with pytest.raises(ValueError, match="test failure"):
+        registered[name](*args)
+    assert tools.UPLOAD_SLOTS.acquire(blocking=False)
+    assert tools.UPLOAD_SLOTS.acquire(blocking=False)
+    tools.UPLOAD_SLOTS.release()
+    tools.UPLOAD_SLOTS.release()
+
+
 def call(server, tool_name, **arguments):
     result = anyio.run(server.call_tool, tool_name, arguments)
     if isinstance(result, tuple):
