@@ -177,7 +177,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     @app.get("/api/projects")
     def projects():
         result = []
-        for project in store.list():
+        for project in store.list_with_sharing() if hasattr(store, "list_with_sharing") else store.list():
             try:
                 preview = summary_jobs.preview_summary(project["name"], project["revision"])
             except (FileNotFoundError, PermissionError):

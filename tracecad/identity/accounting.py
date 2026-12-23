@@ -29,7 +29,8 @@ AUDIT_CATEGORIES = {
                "invitation.create", "invitation.revoke", "invitation.accept", "user.status",
                "user.reset", "account.bootstrap"],
     "projects": ["project.adopt", "project.save", "project.restore", "project.archive",
-                 "project.unarchive", "project.member.grant", "project.member.revoke"],
+                 "project.unarchive", "project.member.grant", "project.member.revoke",
+                 "project.access.update", "project.member.leave", "project.owner.transfer"],
     "jobs": ["job.submit", "simulation.start", "simulation.finish", "firmware.run"],
 }
 

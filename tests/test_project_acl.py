@@ -172,3 +172,49 @@ def test_inspect_recovers_initial_publication_after_commit_failure(identity_db, 
         assert conn.execute(
             "SELECT user_id FROM revision_authors WHERE revision_id = %s", (recovered["revision"],)
         ).fetchone()["user_id"] == "owner"
+
+
+def test_workspace_access_and_direct_precedence(identity_db, tmp_path):
+    for user in ("owner", "direct", "workspace"):
+        _user(identity_db, user)
+    store = ScopedStore(Store(tmp_path))
+    with bind(Principal(identity_db, "owner", "member", "web")):
+        store.save(example("led-circuit"), None)
+    with connect(identity_db, write=True) as conn:
+        project_id = conn.execute(
+            "UPDATE projects SET general_access = 'viewer' WHERE slug = 'led-circuit' RETURNING id"
+        ).fetchone()["id"]
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, 'direct', 'viewer', 'owner', %s, %s)""",
+            (project_id, now(), now()),
+        )
+    workspace = Principal(identity_db, "workspace", "member", "web")
+    with bind(workspace):
+        assert authorize("led-circuit", "read") == "viewer"
+        for capability in ("write", "run", "share"):
+            with pytest.raises(PermissionError):
+                authorize("led-circuit", capability)
+        item = store.list()[0]
+        assert not {"owner_name", "owner_email", "general_access", "access_source"} & item.keys()
+    with connect(identity_db, write=True) as conn:
+        conn.execute("UPDATE projects SET general_access = 'editor' WHERE id = %s", (project_id,))
+    with bind(workspace):
+        for capability in ("read", "write", "run"):
+            assert authorize("led-circuit", capability) == "editor"
+        with pytest.raises(PermissionError):
+            authorize("led-circuit", "share")
+    with bind(Principal(identity_db, "direct", "member", "web")):
+        item = store.list_with_sharing()[0]
+        assert (item["role"], item["direct_role"], item["access_source"]) == ("editor", "viewer", "direct")
+    with connect(identity_db, write=True) as conn:
+        conn.execute("UPDATE users SET status = 'disabled' WHERE id = 'owner'")
+    with bind(workspace), pytest.raises(FileNotFoundError):
+        authorize("led-circuit", "read")
+    with bind(Principal(identity_db, "direct", "member", "web")):
+        assert authorize("led-circuit", "read") == "viewer"
+        assert store.list_with_sharing()[0]["general_access"] == "private"
+    with connect(identity_db, write=True) as conn:
+        conn.execute("UPDATE projects SET state = 'archived' WHERE id = %s", (project_id,))
+    with bind(Principal(identity_db, "direct", "member", "web")), pytest.raises(FileNotFoundError):
+        authorize("led-circuit", "read")
