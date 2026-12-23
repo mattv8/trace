@@ -1,15 +1,19 @@
-"""Deterministic four-layer routing on a 0.1 mm grid with conservative spacing.
+"""Deterministic two- and four-layer routing on a 0.1 mm grid with conservative spacing.
 
-Copper layers are F.Cu, In1.Cu, In2.Cu and B.Cu. Only GND may use In1.Cu.
-Spacing includes copper radii, clearance and a guard band.
+Copper layers are F.Cu, In1.Cu, In2.Cu and B.Cu. Only GND may use In1.Cu, and a
+two-layer board uses F.Cu and B.Cu. Spacing includes copper radii, clearance and
+a guard band.
 """
 
 import heapq
 import itertools
 import math
 import re
+from dataclasses import dataclass
 
 import shapely
+
+from .routing import CLEARANCE, TRACE_WIDTH
 
 GRID_MM = 0.1
 SIGNAL_WIDTH_MM = 0.20
@@ -33,26 +37,49 @@ STEPS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 VIA_RADIUS_MM = 0.30
 VIA_DRILL_MM = 0.30
 HOLE_CLEARANCE_MM = 0.25
-VIA_MARGIN_MM = VIA_RADIUS_MM + CLEARANCE_MM + GUARD_MM
-TRACK_VIA_RADIUS = math.ceil((VIA_MARGIN_MM + POWER_WIDTH_MM / 2) / GRID_MM)
-VIA_VIA_RADIUS = math.floor((VIA_MARGIN_MM + VIA_RADIUS_MM) / GRID_MM)
-OBSTACLE_MARGIN_MM = POWER_WIDTH_MM / 2 + CLEARANCE_MM + GUARD_MM
-SIGNAL_MARGIN_MM = SIGNAL_WIDTH_MM / 2 + CLEARANCE_MM + GUARD_MM
 EDGE_MARGIN_MM = EDGE_CLEARANCE_MM + POWER_WIDTH_MM / 2
 VIA_EDGE_MARGIN_MM = EDGE_CLEARANCE_MM + VIA_RADIUS_MM
 POWER_NET = re.compile(r"^(?:GND|VCC|VDD|VBUS|VBAT|VIN|VSYS|V\d|\+|3V3|ACC_|BUCK_(?:SW|3V3)|USB_(?:3V3|5V))", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class Stackup:
+    """Copper layers a board may use, with the track width and clearance its design rules ask for."""
+
+    layers: tuple[int, ...]
+    signal_width: float
+    clearance: float
+
+    def track_width(self, net):
+        return POWER_WIDTH_MM if _is_power(net) else self.signal_width
+
+    def margin(self, radius):
+        """Distance from the centre of copper with this radius to foreign copper."""
+        return radius + self.clearance + GUARD_MM
+
+    @property
+    def track_via_radius(self):
+        return math.ceil((self.margin(VIA_RADIUS_MM) + POWER_WIDTH_MM / 2) / GRID_MM)
+
+    @property
+    def via_via_radius(self):
+        return round((2 * VIA_RADIUS_MM + self.clearance) / GRID_MM, 6)
+
+
+TWO_LAYERS = Stackup((FRONT, BACK), TRACE_WIDTH, CLEARANCE)
+FOUR_LAYERS = Stackup(ALL_LAYERS, SIGNAL_WIDTH_MM, CLEARANCE_MM)
 
 
 class _BudgetExceeded(Exception):
     pass
 
 
-def route_multilayer(pads, keepouts, width, height):
+def route_multilayer(pads, keepouts, width, height, stackup=FOUR_LAYERS):
     """Return (segments, vias, findings) for every net with two or more pads."""
     if width > MAX_BOARD_MM or height > MAX_BOARD_MM or len(pads) > MAX_PADS:
         return [], [], [_finding("route_limit", f"Routing supports up to {MAX_BOARD_MM:g} mm "
                                  f"boards with {MAX_PADS} pads.")]
-    router = _Router(pads, keepouts, width, height)
+    router = _Router(pads, keepouts, width, height, stackup)
     nets = {}
     for pad in pads:
         if pad["net"]:
@@ -173,7 +200,8 @@ def _copper(net, path, width):
 
 
 class _Router:
-    def __init__(self, pads, keepouts, width, height):
+    def __init__(self, pads, keepouts, width, height, stackup=FOUR_LAYERS):
+        self.stackup = stackup
         self.x_range = _edge_range(width, EDGE_MARGIN_MM)
         self.y_range = _edge_range(height, EDGE_MARGIN_MM)
         self.via_x_range = _edge_range(width, VIA_EDGE_MARGIN_MM)
@@ -185,14 +213,14 @@ class _Router:
         self.expansions = 0
         self.deferred = []
         for keepout in keepouts:
-            self.keepout.update(_cells_within(keepout, OBSTACLE_MARGIN_MM))
-            self.via_blocked.update(_cells_within(keepout, VIA_MARGIN_MM))
+            self.keepout.update(_cells_within(keepout, stackup.margin(POWER_WIDTH_MM / 2)))
+            self.via_blocked.update(_cells_within(keepout, stackup.margin(VIA_RADIUS_MM)))
         for pad in pads:
             self._add_pad(pad)
 
     def route_net(self, net, pads):
         """Connect pads into a tree; return (segments, vias, unconnected_count)."""
-        width = POWER_WIDTH_MM if _is_power(net) else SIGNAL_WIDTH_MM
+        width = self.stackup.track_width(net)
         anchors = [self._anchors(net, pad) for pad in pads]
         routable = [index for index, states in enumerate(anchors) if states]
         if not routable:
@@ -219,7 +247,7 @@ class _Router:
     def recover(self, segments, vias):
         """Connect remaining pads where possible without disturbing existing routes."""
         for net, anchors, remaining in self.deferred:
-            width = POWER_WIDTH_MM if _is_power(net) else SIGNAL_WIDTH_MM
+            width = self.stackup.track_width(net)
             for _ in range(MAX_DISCONNECTED_TREES):
                 if len(remaining) < 2:
                     break
@@ -239,17 +267,17 @@ class _Router:
                     remaining.remove(index)
 
     def _add_pad(self, pad):
-        cells = _cells_within(pad["shape"], SIGNAL_MARGIN_MM)
-        power_cells = _cells_within(pad["shape"], OBSTACLE_MARGIN_MM)
+        cells = _cells_within(pad["shape"], self.stackup.margin(self.stackup.signal_width / 2))
+        power_cells = _cells_within(pad["shape"], self.stackup.margin(POWER_WIDTH_MM / 2))
         for layer in _pad_layers(pad):
             self._block(layer, cells, pad["net"])
             for cell in power_cells:
                 self.power_halo[layer].setdefault(cell, set()).add(pad["net"])
-        self.via_blocked.update(_cells_within(pad["shape"], VIA_MARGIN_MM))
+        self.via_blocked.update(_cells_within(pad["shape"], self.stackup.margin(VIA_RADIUS_MM)))
         self.via_blocked.add(_point_cell(pad["center"]))
 
     def _anchors(self, net, pad):
-        layers = [layer for layer in _pad_layers(pad) if _allowed(net, layer)]
+        layers = _pad_layers(pad)
         center = shapely.Point(pad["center"])
         radius = min(GRID_MM, center.distance(pad["shape"].boundary))
         return [(layer, i, j) for i, j in _cells_within(pad["shape"], 0)
@@ -262,19 +290,19 @@ class _Router:
             halo.setdefault(cell, set()).add(key)
 
     def _commit(self, net, path):
-        width = POWER_WIDTH_MM if _is_power(net) else SIGNAL_WIDTH_MM
-        signal_radius = (width / 2 + SIGNAL_WIDTH_MM / 2 + CLEARANCE_MM + GUARD_MM) / GRID_MM
-        power_radius = (width / 2 + POWER_WIDTH_MM / 2 + CLEARANCE_MM + GUARD_MM) / GRID_MM
+        width = self.stackup.track_width(net)
+        signal_radius = self.stackup.margin(width / 2 + self.stackup.signal_width / 2) / GRID_MM
+        power_radius = self.stackup.margin(width / 2 + POWER_WIDTH_MM / 2) / GRID_MM
         for layer, x, y in path:
             self._block(layer, self._neighbourhood(x, y, signal_radius), net)
             for cell in self._neighbourhood(x, y, power_radius):
                 self.power_halo[layer].setdefault(cell, set()).add(net)
-            self.via_blocked.update(self._neighbourhood(x, y, TRACK_VIA_RADIUS))
+            self.via_blocked.update(self._neighbourhood(x, y, self.stackup.track_via_radius))
         for (from_layer, x, y), (to_layer, _, _) in itertools.pairwise(path):
             if from_layer != to_layer:
-                self.via_blocked.update(self._neighbourhood(x, y, VIA_VIA_RADIUS))
+                self.via_blocked.update(self._neighbourhood(x, y, self.stackup.via_via_radius))
                 for layer in ALL_LAYERS:
-                    self._block(layer, self._neighbourhood(x, y, TRACK_VIA_RADIUS), net)
+                    self._block(layer, self._neighbourhood(x, y, self.stackup.track_via_radius), net)
 
     @staticmethod
     def _neighbourhood(x, y, radius):
@@ -297,7 +325,7 @@ class _Router:
 
     def _passable(self, net, layer, x, y):
         return (self._on_board(x, y) and (x, y) not in self.keepout
-                and _allowed(net, layer) and self._clear(layer, x, y, net))
+                and layer in self.stackup.layers and _allowed(net, layer) and self._clear(layer, x, y, net))
 
     def _via_ok(self, net, x, y):
         if not self._within(self.via_x_range, self.via_y_range, x, y) or (x, y) in self.via_blocked:
@@ -310,7 +338,7 @@ class _Router:
             if self._passable(net, layer, x + dx, y + dy):
                 yield (layer, x + dx, y + dy), 1
         if self._via_ok(net, x, y):
-            for other in ALL_LAYERS:
+            for other in self.stackup.layers:
                 if other != layer and self._passable(net, other, x, y):
                     extra = INNER_LAYER_COST if other in INNER_LAYERS else 0
                     yield (other, x, y), VIA_COST + extra

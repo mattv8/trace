@@ -344,9 +344,11 @@ See [PCBWay package requirements](docs/pcbway.md) for the operator review.
 ## Engineering limits
 
 Generated schematic pins are passive, so ERC cannot establish correct pin
-types. Two-layer routing handles simple two-pad front-layer nets. Four-layer
-routing can connect multiple pads with through vias, but does not design
-reference planes or impedance-controlled pairs. Inspect unrouted nets and
+types. Two- and four-layer routing can connect nets with more than two pads
+and use through vias, on boards up to 60 mm wide and high with at most 300
+pads. Dense boards can keep open nets. On larger two-layer boards it handles
+only simple two-pad front-layer nets. Routing does not design reference planes or impedance-controlled pairs, and a
+two-layer board gets no ground plane. Inspect unrouted nets and
 run DRC after manual layout changes. Verify footprints, pin mappings,
 electrical ratings, layout and manufacturing outputs independently. Previews,
 simulations and exports are not safety certification.
