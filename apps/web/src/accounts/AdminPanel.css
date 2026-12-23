@@ -1,0 +1,20 @@
+.admin-view:not([hidden]) { display: grid; gap: var(--gap-panel); min-width: 0; }
+.admin-member { --record-columns: minmax(0, 1fr) 64px 76px 168px 176px; }
+.admin-invitation { --record-columns: minmax(0, 1fr) 76px 150px 112px; }
+.admin-member .record-actions, .admin-invitation .record-actions { justify-content: flex-start; }
+.admin-sub { display: block; color: var(--color-text-secondary); overflow-wrap: anywhere; }
+.admin-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
+.admin-filters .segmented { max-width: 100%; overflow-x: auto; }
+.admin-failures { display: inline-flex; align-items: center; gap: var(--space-1); min-height: var(--h-control); }
+@media (pointer: coarse) {
+  .admin-failures { min-height: var(--h-touch); }
+}
+@media (max-width: 719px) {
+  .admin-member, .admin-invitation { display: flex; flex-wrap: wrap; }
+  .admin-member > :first-child, .admin-invitation > :first-child { flex: 1 0 100%; }
+  .admin-member .record-actions, .admin-invitation .record-actions { flex: 1 0 100%; }
+  .admin-usage-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .admin-audit-event { grid-column: 1; grid-row: 1; }
+  .admin-audit-outcome { grid-column: 2; grid-row: 1; justify-self: end; }
+  .admin-audit-outcome::before { display: none; }
+}
