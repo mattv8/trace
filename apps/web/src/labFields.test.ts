@@ -2,66 +2,115 @@ import { describe, expect, test } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { LabFields } from './LabFields.tsx'
-import type { LabInfo, LabSettings } from './lab'
+import type { LabField, LabInfo, LabSettings } from './lab'
 import { generalError, retainGeneralSettings, validSettings } from './labFields'
 
-const info = (profile: LabInfo['profile']): LabInfo => ({ revision: 'r', profile, models: [], backends: [], defaults: {} })
+// The rows the server sends for each circuit model, written from the values the page used before.
+const garageFields: LabField[] = [
+  { key: 'scenario', label: 'Scenario', kind: 'select', options: [
+    ['startup', 'Startup'], ['door', 'Door pulse'], ['light', 'Light pulse'], ['lock', 'Lock pulse'],
+    ['brownout', 'Brownout'], ['decay', 'Slow power-down'], ['reset', 'Reset'], ['sweep', 'Supply sweep'], ['usb', 'USB only'],
+    ['both', 'USB + supply'], ['handover', 'Accessory loss with USB'], ['crash', 'Crash/recovery'],
+  ] },
+  { key: 'voltage', label: 'Supply voltage', kind: 'number', min: 0, max: 30, step: 0.1, unit: 'V', when: { key: 'scenario', not_in: ['usb'] } },
+  { key: 'usb_voltage', label: 'USB voltage', kind: 'number', min: 0, max: 5.25, step: 0.05, unit: 'V', when: { key: 'scenario', in: ['usb', 'both'] } },
+  { key: 'load_ma', label: 'Load', kind: 'number', min: 0, max: 1000, step: 10, unit: 'mA' },
+  { key: 'tolerance_pct', label: 'Tolerance', kind: 'number', min: 0, max: 20, step: 0.5, unit: '%' },
+  { key: 'temperature_c', label: 'Temperature', kind: 'number', min: -20, max: 80, step: 1, unit: '°C' },
+  { key: 'fault', label: 'Fault', kind: 'select', options: [['none', 'None'], ['open_led', 'Open LED'], ['open_fuse', 'Open fuse']] },
+]
+const passiveFields: LabField[] = [
+  { key: 'mode', label: 'Mode', kind: 'select', options: [['op', 'Operating point'], ['dc', 'DC sweep'], ['tran', 'Transient']] },
+  { key: 'supply', label: 'Supply', kind: 'net' },
+  { key: 'output', label: 'Output', kind: 'net' },
+  { key: 'voltage', label: 'Supply voltage', kind: 'number', min: 0.001, max: 1000, step: 0.001, unit: 'V' },
+  { key: 'duration_s', label: 'Duration', kind: 'number', min: 1e-9, max: 1000, step: 1e-9, unit: 's', when: { key: 'mode', in: ['tran'] } },
+]
+const ledFields: LabField[] = [{ key: 'voltage', label: 'Supply voltage', kind: 'number', min: 0, max: 12, step: 0.1, unit: 'V' }]
+
+const info = (profile: LabInfo['profile'], fields: LabField[] = []): LabInfo => ({ revision: 'r', label: profile, profile, fields, models: [], backends: [], defaults: {} })
+const garageInfo = info('garage', garageFields)
+const passiveInfo = info('passive', passiveFields)
+const ledInfo = info('led', ledFields)
 const garage: LabSettings = { scenario: 'startup', voltage: 20, usb_voltage: 5, load_ma: 100, tolerance_pct: 5, temperature_c: 25, fault: 'none' }
 const passive: LabSettings = { mode: 'dc', supply: 'VIN', output: 'OUT', voltage: 3.3, duration_s: 0.01 }
+
+const render = (lab: LabInfo, settings: LabSettings, nets: string[] = ['VIN', 'OUT']) => renderToStaticMarkup(createElement(LabFields, { info: lab, settings, nets, onChange: () => {} }))
+const shownKeys = (html: string) => [...html.matchAll(/data-lab-field="([^"]+)"/g)].map(match => match[1])
 
 describe('lab settings validation', () => {
   test.each([
     ['voltage', 0, 30], ['usb_voltage', 0, 5.25], ['load_ma', 0, 1000],
     ['tolerance_pct', 0, 20], ['temperature_c', -20, 80],
   ])('checks garage %s bounds', (key, min, max) => {
-    expect(validSettings(info('garage'), { ...garage, [key]: min }, [])).toBe(true)
-    expect(validSettings(info('garage'), { ...garage, [key]: max }, [])).toBe(true)
-    expect(validSettings(info('garage'), { ...garage, [key]: min - 0.001 }, [])).toBe(false)
-    expect(validSettings(info('garage'), { ...garage, [key]: max + 0.001 }, [])).toBe(false)
-    expect(validSettings(info('garage'), { ...garage, [key]: '' }, [])).toBe(false)
+    expect(validSettings(garageInfo, { ...garage, [key]: min }, [])).toBe(true)
+    expect(validSettings(garageInfo, { ...garage, [key]: max }, [])).toBe(true)
+    expect(validSettings(garageInfo, { ...garage, [key]: min - 0.001 }, [])).toBe(false)
+    expect(validSettings(garageInfo, { ...garage, [key]: max + 0.001 }, [])).toBe(false)
+    expect(validSettings(garageInfo, { ...garage, [key]: '' }, [])).toBe(false)
   })
   test('rejects invalid enum and non-finite values including hidden values', () => {
-    expect(validSettings(info('garage'), { ...garage, scenario: 'usb', voltage: Infinity }, [])).toBe(false)
-    expect(validSettings(info('garage'), { ...garage, fault: 'bad' }, [])).toBe(false)
-    expect(validSettings(info('garage'), { ...garage, scenario: 'bad' }, [])).toBe(false)
+    expect(validSettings(garageInfo, { ...garage, scenario: 'usb', voltage: Infinity }, [])).toBe(false)
+    expect(validSettings(garageInfo, { ...garage, fault: 'bad' }, [])).toBe(false)
+    expect(validSettings(garageInfo, { ...garage, scenario: 'bad' }, [])).toBe(false)
   })
   test('checks passive bounds and net choices', () => {
     const nets = ['VIN', 'OUT']
-    expect(validSettings(info('passive'), passive, nets)).toBe(true)
-    for (const voltage of [0.001, 1000]) expect(validSettings(info('passive'), { ...passive, voltage }, nets)).toBe(true)
-    for (const duration_s of [1e-9, 1000]) expect(validSettings(info('passive'), { ...passive, duration_s }, nets)).toBe(true)
-    expect(validSettings(info('passive'), { ...passive, voltage: 0 }, nets)).toBe(false)
-    expect(validSettings(info('passive'), { ...passive, duration_s: 0 }, nets)).toBe(false)
-    expect(validSettings(info('passive'), { ...passive, output: 'MISSING' }, nets)).toBe(false)
-    expect(validSettings(info('passive'), { ...passive, mode: 'bad' }, nets)).toBe(false)
+    expect(validSettings(passiveInfo, passive, nets)).toBe(true)
+    for (const voltage of [0.001, 1000]) expect(validSettings(passiveInfo, { ...passive, voltage }, nets)).toBe(true)
+    for (const duration_s of [1e-9, 1000]) expect(validSettings(passiveInfo, { ...passive, duration_s }, nets)).toBe(true)
+    expect(validSettings(passiveInfo, { ...passive, voltage: 0 }, nets)).toBe(false)
+    expect(validSettings(passiveInfo, { ...passive, duration_s: 0 }, nets)).toBe(false)
+    expect(validSettings(passiveInfo, { ...passive, output: 'MISSING' }, nets)).toBe(false)
+    expect(validSettings(passiveInfo, { ...passive, mode: 'bad' }, nets)).toBe(false)
   })
   test('rejects ground as supply but permits it as output', () => {
     const nets = ['VIN', 'OUT', 'GND']
-    expect(validSettings(info('passive'), { ...passive, supply: 'GND' }, nets)).toBe(false)
-    expect(validSettings(info('passive'), { ...passive, output: 'GND' }, nets)).toBe(true)
-    const html = renderToStaticMarkup(createElement(LabFields, { info: info('passive'), settings: { ...passive, supply: 'GND', output: 'GND' }, nets, onChange: () => {} }))
+    expect(validSettings(passiveInfo, { ...passive, supply: 'GND' }, nets)).toBe(false)
+    expect(validSettings(passiveInfo, { ...passive, output: 'GND' }, nets)).toBe(true)
+    const html = render(passiveInfo, { ...passive, supply: 'GND', output: 'GND' }, nets)
     expect(html).toMatch(/data-lab-field="supply"[\s\S]*?aria-invalid="true"/)
     expect(html).toContain('Supply cannot be GND.')
     expect(html).toMatch(/data-lab-field="output"[\s\S]*?aria-invalid="false"/)
   })
   test('validates LED and unsupported profiles', () => {
-    expect(validSettings(info('led'), { voltage: 0 }, [])).toBe(true)
-    expect(validSettings(info('led'), { voltage: 12 }, [])).toBe(true)
-    expect(validSettings(info('led'), { voltage: 12.1 }, [])).toBe(false)
+    expect(validSettings(ledInfo, { voltage: 0 }, [])).toBe(true)
+    expect(validSettings(ledInfo, { voltage: 12 }, [])).toBe(true)
+    expect(validSettings(ledInfo, { voltage: 12.1 }, [])).toBe(false)
     expect(validSettings(info('unsupported'), {}, [])).toBe(false)
   })
   test('renders scenario and mode dependent fields with inline errors', () => {
-    const render = (profile: LabInfo['profile'], settings: LabSettings) => renderToStaticMarkup(createElement(LabFields, { info: info(profile), settings, nets: ['VIN', 'OUT'], onChange: () => {} }))
-    const usb = render('garage', { ...garage, scenario: 'usb' })
+    const usb = render(garageInfo, { ...garage, scenario: 'usb' })
     expect(usb).toContain('data-lab-field="usb_voltage"')
     expect(usb).not.toContain('data-lab-field="voltage"')
-    expect(render('garage', garage)).not.toContain('data-lab-field="usb_voltage"')
-    expect(render('passive', passive)).not.toContain('data-lab-field="duration_s"')
-    expect(render('passive', { ...passive, mode: 'tran' })).toContain('data-lab-field="duration_s"')
-    const invalid = render('garage', { ...garage, scenario: 'usb', voltage: -1 })
+    expect(render(garageInfo, garage)).not.toContain('data-lab-field="usb_voltage"')
+    expect(render(passiveInfo, passive)).not.toContain('data-lab-field="duration_s"')
+    expect(render(passiveInfo, { ...passive, mode: 'tran' })).toContain('data-lab-field="duration_s"')
+    const invalid = render(garageInfo, { ...garage, scenario: 'usb', voltage: -1 })
     expect(invalid).toContain('data-lab-field="voltage"')
     expect(invalid).toContain('aria-invalid="true"')
     expect(invalid).toContain('0–30 V')
+  })
+  test('shows a row whose condition is not met only when its own value is invalid', () => {
+    expect(shownKeys(render(garageInfo, { ...garage, scenario: 'startup', usb_voltage: 5 }))).not.toContain('usb_voltage')
+    expect(shownKeys(render(garageInfo, { ...garage, scenario: 'startup', usb_voltage: 9 }))).toContain('usb_voltage')
+  })
+  test('shows rows in the server order', () => {
+    expect(shownKeys(render(passiveInfo, passive))).toEqual(['mode', 'supply', 'output', 'voltage'])
+    expect(shownKeys(render(passiveInfo, { ...passive, mode: 'tran' }))).toEqual(['mode', 'supply', 'output', 'voltage', 'duration_s'])
+  })
+  test('ignores a row of an unknown kind without failing', () => {
+    const lab = info('led', [{ key: 'gain', label: 'Gain', kind: 'slider' } as unknown as LabField, ...ledFields])
+    expect(shownKeys(render(lab, { voltage: 3, gain: 1 }))).toEqual(['voltage'])
+    expect(validSettings(lab, { voltage: 3 }, [])).toBe(true)
+  })
+  test('takes bounds, labels and units from the rows of any project', () => {
+    const gain: LabField[] = [{ key: 'gain', label: 'Gain', kind: 'number', min: 1, max: 10, step: 1, unit: 'x' }]
+    const lab = info('led', gain)
+    expect(validSettings(lab, { gain: 10 }, [])).toBe(true)
+    expect(validSettings(lab, { gain: 11 }, [])).toBe(false)
+    expect(render(lab, { gain: 11 })).toContain('1–10 x')
+    expect(render(lab, { gain: 2 })).toContain('Gain <span class="lab-field-unit">(x)</span>')
   })
 })
 

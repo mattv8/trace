@@ -27,16 +27,15 @@ export type LabFirmwareProps = {
 
 // Read-only. Nothing here starts, re-runs, deletes, copies or uploads evidence.
 export function LabFirmware({ load, api, projectName, onError, onRetry, openTrace, openCount, onShowTrace, onCloseTrace }: LabFirmwareProps) {
-  // The endpoint answers null for a project that is not the garage controller: no section at all.
-  if (load?.status === 'loaded' && load.view === null) return null
-  const view = load?.status === 'loaded' ? load.view : null
+  // No section while the request is in flight, and none for a project without firmware evidence.
+  if (!load || (load.status === 'loaded' && load.view === null)) return null
+  const view = load.status === 'loaded' ? load.view : null
   return <section id="lab-firmware" aria-labelledby="lab-firmware-title">
     <h2 id="lab-firmware-title" className="section-title">
       Firmware evidence{' '}
-      {view && <span className="muted"><MetaRow items={[`${view.records.length} ${view.records.length === 1 ? 'record' : 'records'}`]} /></span>}
+      {!!view?.records.length && <span className="muted"><MetaRow items={[`${view.records.length} ${view.records.length === 1 ? 'record' : 'records'}`]} /></span>}
     </h2>
-    {!load && <div className="empty-state" data-inline>Loading firmware evidence…</div>}
-    {load?.status === 'error' && <FirmwareFailure message={load.message} onRetry={onRetry} />}
+    {load.status === 'error' && <FirmwareFailure message={load.message} onRetry={onRetry} />}
     {view && <FirmwareBoundary resetKey={load} onRetry={onRetry}>
       <FirmwareBody view={view} api={api} projectName={projectName} onError={onError} openTrace={openTrace} openCount={openCount} onShowTrace={onShowTrace} onCloseTrace={onCloseTrace} />
     </FirmwareBoundary>}
@@ -45,7 +44,7 @@ export function LabFirmware({ load, api, projectName, onError, onRetry, openTrac
 
 export function FirmwareFailure({ message, onRetry }: { message?: string; onRetry: () => void }) {
   return <div id="lab-firmware-error" className="banner" data-tone="error" role="alert">
-    Couldn't load firmware evidence.{message ? ` ${message}` : ''} <button className="btn" data-variant="ghost" type="button" onClick={onRetry}>Retry</button>
+    Couldn't check for firmware evidence.{message ? ` ${message}` : ''} <button className="btn" data-variant="ghost" type="button" onClick={onRetry}>Retry</button>
   </div>
 }
 
@@ -76,10 +75,18 @@ function emptyTitle(view: FirmwareEvidenceView): string {
   return 'No firmware evidence yet'
 }
 
+function NoRecords({ view }: { view: FirmwareEvidenceView }) {
+  return <div id="lab-firmware-empty" className="empty-state" data-inline>
+    <p className="empty-state-title">{emptyTitle(view)}</p>
+    {view.record_command !== null && <p>Records are made on your computer with <span className="mono">{view.record_command}</span> and appear here when it finishes. The browser cannot run firmware.</p>}
+  </div>
+}
+
 function FirmwareBody({ view, api, projectName, onError, openTrace, openCount, onShowTrace, onCloseTrace }: FirmwareBodyProps) {
   const physicalIds = new Set(view.physical_items.map((item) => item.id))
   const hiddenCount = view.unreadable.length + view.unrecognized.length
   const current = view.current_firmware
+  if (!view.records.length && !view.physical_items.length && !hiddenCount) return <NoRecords view={view} />
   return <>
     <p id="lab-firmware-intro" className="muted">Stored records of firmware run in an emulator, a mock or a calculation. They describe the firmware in a model of the ESP32, not this board. The page shows what each record states and does not check who wrote it.</p>
     <dl id="lab-firmware-current" className="kv">
@@ -111,10 +118,7 @@ function FirmwareBody({ view, api, projectName, onError, openTrace, openCount, o
       ? <div id="lab-firmware-records">
         {view.records.map((record) => <EvidenceRecord key={record.sha256} record={record} physicalIds={physicalIds} onShowTrace={onShowTrace} />)}
       </div>
-      : <div id="lab-firmware-empty" className="empty-state" data-inline>
-        <p className="empty-state-title">{emptyTitle(view)}</p>
-        <p>Records are made on your computer with <span className="mono">{view.record_command}</span> and appear here when it finishes. The browser cannot run firmware.</p>
-      </div>}
+      : <NoRecords view={view} />}
     {openTrace && <LabPinTrace key={openTrace.sha256} api={api} projectName={projectName} revision={view.revision} onError={onError}
       sha256={openTrace.sha256} scenario={openTrace.scenario} method={openTrace.record.method} steered={isSteered(openTrace.record)}
       openCount={openCount} onClose={onCloseTrace} />}

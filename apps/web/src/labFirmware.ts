@@ -102,7 +102,8 @@ export type FirmwareEvidenceView = {
   revision: string
   // Always null in this version: there is no source for "the current build", so no staleness is shown.
   current_firmware: { sha256: string; source: string } | null
-  record_command: string
+  // Null when no command would accept this project.
+  record_command: string | null
   physical_items: PhysicalDesignItem[]
   records: FirmwareEvidenceRecordView[]
   // Files the server could not read; the server gives the reason.

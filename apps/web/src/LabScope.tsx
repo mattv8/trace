@@ -16,7 +16,7 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
   const display = (value: number, unit: string) => si && SI_UNITS.includes(unit) ? formatSi(value, unit) : `${format(value)} ${unit}`
   const { groups, omitted } = useMemo(() => groupTraces(x, traces), [x, traces])
   const validTraces = useMemo(() => groups.flatMap(group => group.traces), [groups])
-  const [visible, setVisible] = useState(() => initialTraceNames(validTraces, report.settings.scenario, general))
+  const [visible, setVisible] = useState(() => initialTraceNames(validTraces, report.featured, general))
   const [cursor, setCursor] = useState(0)
   const [pinned, setPinned] = useState(false)
   const scope = useRef<HTMLElement>(null)
@@ -29,7 +29,7 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
   }, [])
 
   useEffect(() => {
-    setVisible(initialTraceNames(validTraces, report.settings.scenario, general))
+    setVisible(initialTraceNames(validTraces, report.featured, general))
     setCursor(0)
     setPinned(false)
   }, [report, validTraces, general])

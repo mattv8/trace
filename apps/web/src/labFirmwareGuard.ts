@@ -40,7 +40,7 @@ function isUnreadable(value: unknown): boolean {
 function isTopLevel(value: Json): boolean {
   const current = value.current_firmware
   return isString(value.revision)
-    && isString(value.record_command)
+    && isNullable(value.record_command, isString)
     && isListOf(value.physical_items, isPhysicalItem)
     && Array.isArray(value.records)
     && isListOf(value.unreadable, isUnreadable)
@@ -172,7 +172,7 @@ export function parseFirmwareEvidence(value: unknown): FirmwareEvidenceView | nu
   return {
     revision: value.revision as string,
     current_firmware: value.current_firmware as FirmwareEvidenceView['current_firmware'],
-    record_command: value.record_command as string,
+    record_command: value.record_command as string | null,
     physical_items: value.physical_items as FirmwareEvidenceView['physical_items'],
     records: records.filter(understoodRecord),
     unreadable: value.unreadable as FirmwareEvidenceView['unreadable'],
