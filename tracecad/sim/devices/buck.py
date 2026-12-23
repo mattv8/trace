@@ -23,7 +23,8 @@ DEFAULTS = {
 }
 LIMITATIONS = [
     "Averaged behavioural approximation; not measured, qualified, or suitable for ripple or loop stability.",
-    "Set feedback_ratio to match the external divider; feedforward estimates output from FB and does not dynamically track divider variation.",
+    ("Output feedforward uses the opposite terminal of a unique inductor at SW when resolved. "
+     "Otherwise set feedback_ratio to match the static external divider; that fallback does not track divider dynamics."),
     "EN threshold and auxiliary pin behavior are approximations; PG, VCC and BOOT functionality is not modelled.",
 ]
 _BOUNDS = {
@@ -58,7 +59,7 @@ def _smooth(first: str, second: str, sign: str) -> str:
     return f"(0.5*(({first})+({second}){sign}sqrt((({first})-({second}))^2+1e-4)))"
 
 
-def emit(part: Element, index: int, fault: str | None) -> list[str]:
+def emit(part: Element, index: int, fault: str | None, *, output_node: str | None = None) -> list[str]:
     if fault is not None:
         raise ValueError("unsupported buck fault")
     validate(part.parameters)
@@ -70,18 +71,31 @@ def emit(part: Element, index: int, fault: str | None) -> list[str]:
     uvv, ssv, eav = (f"v({node},{ground})" for node in (uv, ss, ea))
     centre = (p["uvlo_falling"] + p["uvlo_rising"]) / 2
     half = (p["uvlo_rising"] - p["uvlo_falling"]) / 2
+    legacy = part.manifest.get("version") == "1"
+    uv_high, uv_target, uv_model = (f"{name}z{index}" for name in ("uvhigh", "uvtarget", "uvmodel"))
     enable = f"({uvv}*0.5*(1+tanh(({env}-1.2)/0.05)))"
     error = f"({p['reference']:.17g}*{ssv}-{fbv})"
     command = _smooth(_smooth(f"{eav}+{p['kp']:.17g}*{error}", "0", "+"), str(p["current_limit"]), "-")
+    output_estimate = (f"v({output_node},{ground})" if output_node is not None and not legacy
+                       else f"{p['feedback_ratio']:.17g}*{fbv}")
     output = _smooth(_smooth(
-        f"{p['feedback_ratio']:.17g}*{fbv}+{p['loop_r']:.17g}*(v({ic},{ground})-i(vsensez{index}))",
+        f"{output_estimate}+{p['loop_r']:.17g}*(v({ic},{ground})-i(vsensez{index}))",
         "0", "+"), f"{p['maximum_duty']:.17g}*{vinv}", "-")
     power = _smooth(f"v({swi},{ground})*i(vsensez{index})", "0", "+")
+    uv_lines = ([
+        (f"b{uv} {ground} {uv} i=0.0002*(0.5*(1+tanh({8 / half:.17g}"
+         f"*({vinv}-{centre:.17g}+{half:.17g}*(2*{uvv}-1))))-{uvv})"),
+    ] if legacy else [
+        f"v{uv_high} {uv_high} {ground} 1",
+        f"s{uv} {uv_high} {uv_target} {inp} {ground} {uv_model}",
+        f".model {uv_model} sw(ron=1 roff=1e12 vt={centre:.17g} vh={half:.17g})",
+        f"r{uv_target} {uv_target} {ground} 1meg",
+        f"b{uv} {ground} {uv} i=0.0002*(v({uv_target},{ground})-{uvv})",
+    ])
     return [
         f"vinputz{index} {vin} {inp} 0",
         f"c{uv} {uv} {ground} 1n",
-        (f"b{uv} {ground} {uv} i=0.0002*(0.5*(1+tanh({8 / half:.17g}"
-         f"*({vinv}-{centre:.17g}+{half:.17g}*(2*{uvv}-1))))-{uvv})"),
+        *uv_lines,
         f"r{uv} {uv} {ground} 1g",
         f"c{ss} {ss} {ground} 1u",
         (f"b{ss} {ground} {ss} i=1u*({enable}*min(max((1-{ssv})*100,-1),1)/{p['soft_start']:.17g}"

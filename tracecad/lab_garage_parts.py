@@ -35,6 +35,8 @@ _SMAJ = "Bourns SMAJ series REV. 09/20, https://www.bourns.com/docs/Product-Data
 _CP = "Silicon Labs CP2102N datasheet Rev. 1.5, https://www.silabs.com/documents/public/data-sheets/cp2102n-datasheet.pdf"
 _SRP = "Bourns SRP7028A REV. 11/26, https://www.bourns.com/docs/Product-Datasheets/SRP7028A.pdf"
 _SUP = "TI TLV803E datasheet SLVSES2J, https://www.ti.com/lit/ds/symlink/tlv803e.pdf"
+_SENSE = "TI TPS3808G01 sections 6.5–6.6, https://www.ti.com/lit/ds/symlink/tps3808.pdf"
+_SHUNT = "Nexperia PMZ290UNE static characteristics, https://assets.nexperia.com/documents/data-sheet/PMZ290UNE.pdf"
 _RC = "Yageo RC_L series datasheet V.14, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf"
 _FUSE = "Littelfuse 466 series datasheet rev. 06/21/23, https://www.littelfuse.com/assetdocs/fuse-466-datasheet?assetguid=dbe9bcd7-6072-4adf-bf5b-d33e52a6b90f"
 
@@ -64,6 +66,19 @@ PARTS: dict[str, dict[str, Limit]] = {
         "output_current": Limit(None, None, 1.0, "A", f"{_LMR} section 6.3"),
         "maximum_duty": Limit(None, 0.98, None, "ratio", f"{_LMR} section 6.8"),
         "quiescent_current": Limit(None, 26e-6, 36e-6, "A", f"{_LMR} section 6.5"),
+    },
+    "PMZ290UNE": {
+        "threshold": Limit(0.5, 0.75, 0.95, "V", _SHUNT),
+        "on_resistance": Limit(None, 0.420, 0.620, "ohm", f"{_SHUNT}, VGS = 2.5 V"),
+    },
+    "TPS3808G01": {
+        "power_on_reset": Limit(None, None, 0.8, "V", _SENSE),
+        "threshold": Limit(0.405 * 0.98, 0.405, 0.405 * 1.02, "V", _SENSE),
+        "hysteresis": Limit(None, 0.015, 0.03, "ratio", _SENSE),
+        "release_delay": Limit(0.012, 0.020, 0.028, "s", _SENSE),
+        "assert_delay": Limit(None, 20e-6, None, "s", _SENSE),
+        "supply_voltage": Limit(1.7, None, 6.5, "V", _SENSE),
+        "sink_resistance": Limit(None, None, 400, "ohm", f"{_SENSE}, 0.4 V at 1 mA"),
     },
     "TPS2116": {
         "priority_reference": Limit(0.92, 1.0, 1.08, "V", f"{_TPS} section 6.5"),
@@ -115,6 +130,11 @@ PARTS: dict[str, dict[str, Limit]] = {
         "power_on_reset_voltage": Limit(None, None, 0.7, "V", f"{_SUP} section 7.5"),
         "output_low_resistance": Limit(None, None, 150.0, "ohm", f"{_SUP} section 7.5 (0.3 V at 2 mA)"),
     },
+    "RT0402": {
+        "temperature_coefficient": Limit(None, None, 25e-6, "1/K",
+            "Yageo RT0402BRD, https://yageogroup.com/component-documentation/download/specsheet/RT0402BRD07100KL"
+            " and https://yageogroup.com/component-documentation/download/specsheet/RT0402BRD0742K2L"),
+    },
     "RC0402": {
         "temperature_coefficient": Limit(None, None, 100e-6, "1/K", _RC),
     },
@@ -133,7 +153,7 @@ ASSUMPTIONS: dict[str, Assumption] = {
     "buck_current_loop_gain": Assumption(2.0, 2.0, 2.0, "ohm", "Averaged current-mode model constant, not a TI value."),
     "buck_proportional_gain": Assumption(6.9, 6.9, 6.9, "A/V", "Averaged loop crossover near 5 kHz; loop stability is not assessed."),
     "buck_integral_gain": Assumption(21.6e3, 21.6e3, 21.6e3, "A/(V s)", "Averaged loop zero near 500 Hz; loop stability is not assessed."),
-    "ceramic_bias_derating": Assumption(0.5, 0.7, 1.0, "ratio", "DC-bias curves of the 10 V and 16 V capacitors were not obtained."),
+    "ceramic_bias_derating": Assumption(0.5, 0.7, 1.0, "ratio", "Effective capacitance under bias is assumed where no part-specific estimate is available."),
     "input_ceramic_bias_derating": Assumption(0.4, 0.6, 1.0, "ratio", "DC-bias curves of the 100 V input capacitors were not obtained."),
     "mux_priority_hysteresis": Assumption(0.004, 0.004, 0.004, "V", "TI confirms PR1 has no hysteresis; 4 mV is the smallest the solver handles reliably."),
     "ldo_current_limit": Assumption(0.6, 0.6, 0.6, "A", "Only the guaranteed output current is tabulated; foldback is not modelled."),
@@ -147,6 +167,18 @@ ASSUMPTIONS: dict[str, Assumption] = {
 }
 
 
+# Murata Electrical Characteristics Data, fig. 4, 120 Hz / 0.5 Vrms.
+# Approximate the 3.3 V point, then apply the marked ±20% as a sensitivity
+# range. These are typical DC-bias curves, not guaranteed transient limits.
+_MURATA = "https://pim.murata.com/en-us/pim/details?partNum="
+_BULK_220 = Assumption(0.32, 0.40, 0.48, "ratio", _MURATA + "GRM31CR60J227ME11L")
+_BULK_100 = Assumption(0.424, 0.53, 0.636, "ratio", _MURATA + "GRM31CR61A107MEA8L")
+BULK_STORAGE = {"C16": _BULK_220, "C17": _BULK_100, "C25": _BULK_220, "C28": _BULK_220}
+FEEDFORWARD = Assumption(0.9, 1.0, 1.1, "ratio", "C27 ±10%; assume negligible bias loss at 2.3 V.")
+ROUTED_FEED = Assumption(0.11325, 0.0906, 0.07248, "ohm",
+                         "U3.7–U1.3 DC estimate at 35 µm copper, 25 µm plating; +25% / −20% spread assumed.")
+
+
 def part_row(ref: str) -> dict:
     parts = {
         "U1": ("MCU reset and RMT replay", "behavioral", "ESP32-MINI-1"),
@@ -155,6 +187,8 @@ def part_row(ref: str) -> dict:
         "U4": ("Supply current only", "behavioral", "CP2102N"),
         "U5": ("Linear regulator", "behavioral", "AP2112K-3.3"),
         "U6": ("Reset supervisor", "behavioral", "TLV803EA29"),
+        "U7": ("Accessory supervisor", "behavioral", "TPS3808G01"),
+        "Q3": ("USB-controlled divider shunt", "spice", "PMZ290UNE"),
         "D10": ("Schottky diode", "spice", "SS110"),
         "D11": ("TVS diode", "spice", "SMAJ33A"),
         "F1": ("Fuse resistance", "spice", "0466.750NR"),
@@ -173,8 +207,14 @@ def part_row(ref: str) -> dict:
     elif re.fullmatch(r"C\d+", ref):
         model, fidelity = "Capacitor at its marked value with assumed DC-bias derating", "spice"
         source = "Marked value; " + ASSUMPTIONS["ceramic_bias_derating"].rationale
+        if ref in BULK_STORAGE:
+            source = f"Supervised board: typical bias curve at 3.3 V, {BULK_STORAGE[ref].rationale}. Original: assumed."
+        elif ref == "C27":
+            source = FEEDFORWARD.rationale
     elif ref == "SW1":
         model, fidelity, source = "Ideal reset switch", "behavioral", "Ideal switch"
     if part:
         source = next(iter(PARTS[part].values())).source
+    if ref in {"R10", "R11"}:
+        source = f"RT-series feedback pair: {PARTS['RT0402']['temperature_coefficient'].source}. Original RC pair: {_RC}"
     return {"ref": ref, "model": model, "fidelity": fidelity, "source": source}

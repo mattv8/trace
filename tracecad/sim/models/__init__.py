@@ -110,6 +110,28 @@ def _builtin(name):
     return data
 
 
+_LEGACY_DIGESTS = {
+    "lmr36510a": "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
+    "tps2116": "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e",
+}
+
+
+def _legacy_builtin(name):
+    data = describe(name)
+    data["version"] = "1"
+    if name == "tps2116":
+        data["limitations"] = list(DEVICES[name].V1_LIMITATIONS)
+    if name == "lmr36510a":
+        data["limitations"][1] = (
+            "Set feedback_ratio to match the external divider; feedforward estimates output from FB "
+            "and does not dynamically track divider variation."
+        )
+    digest = _digest(data)
+    if digest != _LEGACY_DIGESTS[name]:
+        raise ValueError("historical model manifest digest mismatch")
+    return {**data, "digest": digest}
+
+
 def _registry():
     directory = os.environ.get("TRACE_MODEL_DIR")
     if not directory or not Path(directory).is_absolute() or not Path(directory).is_dir():
@@ -308,7 +330,10 @@ def resolve(component: dict, binding: dict) -> dict:
     if not isinstance(name, str):
         raise ValueError("model is required")  # noqa: TRY004
     if name in _BUILTINS or name in DEVICES:
-        manifest = _builtin(name)
+        if name in _LEGACY_DIGESTS and binding.get("digest") == _LEGACY_DIGESTS[name]:
+            manifest = _legacy_builtin(name)
+        else:
+            manifest = _builtin(name)
     else:
         payload, digest = _load(name)
         manifest = _manifest(payload, digest, include_spice=True)

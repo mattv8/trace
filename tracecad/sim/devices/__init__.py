@@ -1,6 +1,6 @@
 """Fixed component emitters and manufacturer package pinouts."""
 
-from . import buck, photomos, supervisor
+from . import buck, photomos, supervisor, tps3808
 from .power_path import AP2112, TPS2116
 from .protection import FUSE0466, SMAJ33A, SS110
 
@@ -15,6 +15,7 @@ _PACKAGES = {
     "tps2116": (TPS2116, "TPS2116DRLR", "1234567", "Texas Instruments", "Package_TO_SOT_SMD:SOT-583-8"),
     "ap2112": (AP2112, "AP2112K-3.3TRG1", "1235", "Diodes Incorporated", "Package_TO_SOT_SMD:SOT-23-5"),
     "tlv803ea29": (supervisor, "TLV803EA29DBZR", "123", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23"),
+    "tps3808g01": (tps3808, "TPS3808G01DBVR", "12356", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23-6"),
 }
 DEVICES = {name: package[0] for name, package in _PACKAGES.items()}
 
@@ -24,7 +25,8 @@ def describe(name: str) -> dict:
 
     device, mpn, pads, manufacturer, footprint = _PACKAGES[name]
     return {
-        "id": name, "kind": name, "mpn": mpn, "version": "1",
+        "id": name, "kind": name, "mpn": mpn,
+        "version": "2" if name in {"lmr36510a", "tps2116"} else "1",
         "manufacturer": manufacturer, "footprint": footprint,
         "pin_map": dict(zip(device.TERMINALS, pads, strict=True)),
         "terminals": list(device.TERMINALS), "parameters": dict(device.DEFAULTS),

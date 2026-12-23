@@ -7,6 +7,52 @@ from tracecad.sim.connectivity import Element
 from tracecad.sim.devices import supervisor
 
 
+def test_tps3808_package_and_transient(tmp_path):
+    from tracecad.sim.devices import describe, tps3808
+
+    assert describe("tps3808g01")["pin_map"] == {
+        "reset": "1", "gnd": "2", "mr": "3", "sense": "5", "vdd": "6",
+    }
+    part = Element("U7", "tps3808g01", ("reset", "0", "supply", "sense", "supply"), {}, {})
+    deck = [
+        "TPS3808 transient", *tps3808.emit(part, 0, None),
+        "Vdd supply 0 3.3",
+        "Vs sense 0 PWL(0 0 1u 0.42 0.03 0.42 0.030001 0.4 0.031 0.4)",
+        "Rpull supply reset 56k",
+        ".control", "tran 1u 0.031", "wrdata result.txt v(reset)", "quit", ".endc", ".end",
+    ]
+    (tmp_path / "test.cir").write_text("\n".join(deck))
+    result = subprocess.run(["ngspice", "-b", "test.cir"], cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    samples = [tuple(map(float, line.split())) for line in (tmp_path / "result.txt").read_text().splitlines()]
+    def at(time):
+        return min(samples, key=lambda sample: abs(sample[0] - time))[1]
+    assert at(0.01) < 0.1
+    assert at(0.019) < 0.1
+    assert at(0.022) > 3
+    assert at(0.03001) > 2
+    assert at(0.0301) < 0.1
+
+
+def test_tps3808_rejects_manual_reset_not_tied_to_supply():
+    from tracecad.sim.devices import tps3808
+
+    part = Element("U7", "tps3808g01", ("reset", "0", "mr", "sense", "supply"), {}, {})
+    with pytest.raises(ValueError, match="MR"):
+        tps3808.emit(part, 0, None)
+
+
+def test_tps3808_rejects_connected_ct():
+    from tracecad.sim import models
+
+    manifest = models.inspect("tps3808g01")
+    component = {"mpn": manifest["mpn"], "footprint": manifest["footprint"],
+                 "pins": {"1": "reset", "2": "GND", "3": "vdd",
+                          "4": "ct", "5": "sense", "6": "vdd"}}
+    with pytest.raises(ValueError, match="connected pads"):
+        models.resolve(component, {"model": "tps3808g01", "pin_map": manifest["pin_map"]})
+
+
 def test_supervisor_rejects_invalid_parameters():
     for value in (0, -1, math.inf, math.nan, 1000):
         with pytest.raises(ValueError):
