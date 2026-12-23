@@ -1,0 +1,89 @@
+type Tone = 'pass' | 'fail' | 'warning' | 'info' | 'neutral'
+type Checks = { pass: number; fail: number; unknown: number }
+type Settings = Record<string, string | number> | null
+
+export const SOURCE_WORDS: Record<'page' | 'agent' | 'cli', string> = {
+  page: 'From this page',
+  agent: 'From an agent',
+  cli: 'From the command line',
+}
+
+export function checkWords(checks: Checks): string[] {
+  return [`${checks.fail} fail`, `${checks.unknown} not verified`, `${checks.pass} pass`]
+}
+
+export function resultTitle(summary: { settings: Settings }): string {
+  const settings = summary.settings
+  if (!settings) return 'Analysis'
+  if (hasValue(settings.scenario)) return String(settings.scenario)
+  if (hasValue(settings.bench)) return hasValue(settings.corner) ? `${settings.bench}, ${settings.corner}` : String(settings.bench)
+  if (hasValue(settings.mode)) return String(settings.mode)
+  return 'Analysis'
+}
+
+function hasValue(value: string | number | undefined): value is string | number {
+  return value !== undefined && value !== ''
+}
+
+const STATUS_BADGES: Record<string, { word: string; tone: Tone }> = {
+  simulated: { word: 'Simulated', tone: 'info' },
+  partial: { word: 'Partial', tone: 'warning' },
+  unavailable: { word: 'Unavailable', tone: 'neutral' },
+}
+
+export function resultBadges(summary: { status: string | null; checks: Checks }): { word: string; tone: Tone }[] {
+  const badges: { word: string; tone: Tone }[] = []
+  if (summary.status) badges.push(STATUS_BADGES[summary.status] ?? { word: summary.status, tone: 'neutral' })
+  const count = countBadge(summary.checks)
+  if (count) badges.push(count)
+  return badges
+}
+
+function countBadge(checks: Checks): { word: string; tone: Tone } | undefined {
+  if (checks.fail > 0) return { word: `${checks.fail} fail`, tone: 'fail' }
+  if (checks.unknown > 0) return { word: `${checks.unknown} not verified`, tone: 'warning' }
+  if (checks.pass > 0) return { word: `${checks.pass} pass`, tone: 'pass' }
+  return undefined
+}
+
+export function groupResults<T extends { revision: string }>(results: T[], revision: string): { current: T[]; older: T[] } {
+  return {
+    current: results.filter((result) => result.revision === revision),
+    older: results.filter((result) => result.revision !== revision),
+  }
+}
+
+export function previousResult<T extends { id: string; revision: string; created: string; settings: unknown }>(results: T[], current: T): T | undefined {
+  const currentTime = Date.parse(current.created)
+  const key = canonicalJson(current.settings)
+  return results
+    .filter((result) => result.revision === current.revision && Date.parse(result.created) < currentTime && canonicalJson(result.settings) === key)
+    .reduce<T | undefined>((newest, result) => (!newest || Date.parse(result.created) > Date.parse(newest.created) ? result : newest), undefined)
+}
+
+// Key order does not change the key, so settings that differ only in order compare equal.
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) => (isPlainObject(item) ? sortKeys(item) : item))
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function sortKeys(object: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.keys(object).sort().map((key) => [key, object[key]]))
+}
+
+export function changedChecks(before: Record<string, string>, after: Record<string, string>): string[] {
+  const names = new Set([...Object.keys(before), ...Object.keys(after)])
+  return [...names].filter((name) => before[name] !== after[name]).sort()
+}
+
+export function comparisonLine(previous: { check_status: Record<string, string> } | undefined, current: { check_status: Record<string, string> }): string {
+  if (!previous) return ''
+  const changed = changedChecks(previous.check_status, current.check_status)
+  const prefix = 'Previous result with these settings:'
+  if (changed.length === 0) return `${prefix} no check changed.`
+  const noun = changed.length === 1 ? 'check' : 'checks'
+  return `${prefix} ${changed.length} ${noun} changed (${changed.join(', ')}).`
+}

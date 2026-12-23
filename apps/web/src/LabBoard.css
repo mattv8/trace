@@ -1,0 +1,40 @@
+.lab-board {
+  margin: 0;
+  min-width: 0;
+}
+
+.lab-board-picture {
+  display: block;
+  width: 100%;
+  max-height: 420px;
+}
+
+.lab-board-mark {
+  color: var(--color-text-strong);
+}
+
+.lab-board-mark[role='button'] {
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.lab-board-ring {
+  fill: transparent;
+  stroke: var(--overlay-mark);
+  stroke-opacity: 0.7;
+  stroke-width: 1px;
+}
+
+.lab-board-mark[data-io-state='on'] .lab-board-ring { fill: var(--color-text-strong); fill-opacity: 0.4 }
+.lab-board-mark[data-io-state='unknown'] .lab-board-ring,
+.lab-board-mark[data-io-state='untraced'] .lab-board-ring { stroke-dasharray: 4 3 }
+
+.lab-board-label {
+  fill: var(--color-text-strong);
+  pointer-events: none;
+}
+
+.lab-board-label-chip { fill: var(--color-widget); stroke: var(--color-border); stroke-width: 1px }
+.lab-board figcaption { margin-top: var(--space-2) }

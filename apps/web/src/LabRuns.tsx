@@ -1,0 +1,42 @@
+import { useState } from 'react'
+import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
+import { relativeTime, runBadge, runTitle } from './labRuns'
+import { MetaRow } from './MetaRow'
+import './LabRuns.css'
+
+type Props = { runs: FirmwareRun[]; older: FirmwareRun[]; times: Record<string, FirmwareTimes>; selected: string; fresh: ReadonlySet<string>; now: Date; onSelect(id: string): void }
+
+export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: Props) {
+  const [expanded, setExpanded] = useState(false)
+  const selectedRun = [...runs, ...older].find(run => run.id === selected)
+  function heading(run: FirmwareRun) {
+    const badge = runBadge(run)
+    return <span className="lab-run-row-heading">
+      <span className={run.kind === 'qualification' ? 'mono' : undefined}>{runTitle(run)}</span>
+      <span className="badge" data-status={badge.tone}>{badge.word}</span>
+      {fresh.has(run.id) && <span className="badge" data-status="info">New</span>}
+    </span>
+  }
+  function row(run: FirmwareRun, isOlder: boolean) {
+    const time = times[run.id]
+    const age = relativeTime(time?.finished ?? time?.started ?? time?.submitted, now)
+    return <button key={run.id} type="button" className="list-row lab-run-row" data-firmware-run={run.id} aria-current={selected === run.id ? 'true' : undefined} onClick={() => { setExpanded(false); onSelect(run.id) }}>
+      {heading(run)}
+      <MetaRow items={[<span className="mono">{run.ref}</span>, ...(isOlder ? [<span className="mono">{run.revision.slice(0, 12)}</span>] : []), ...(age ? [age] : [])]} />
+    </button>
+  }
+  return <nav id="firmware-run-list" aria-label="Firmware runs">
+    <div className="lab-run-list-toggle" data-run-list-toggle>
+      {selectedRun ? heading(selectedRun) : !runs.length && !older.length ? <span>No runs yet.</span> : null}
+      <button type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({runs.length + older.length})</button>
+    </div>
+    <div id="firmware-run-list-items" className="lab-run-list-items" data-expanded={expanded}>
+    <h3 className="section-title">This revision</h3>
+    {runs.length ? runs.map(run => row(run, false)) : <p className="empty-state" data-inline>No runs yet.</p>}
+    {!!older.length && <details id="firmware-older-runs" open={older.some(run => run.id === selected) || undefined}>
+      <summary>Older revisions ({older.length})</summary>
+      {older.map(run => row(run, true))}
+    </details>}
+    </div>
+  </nav>
+}

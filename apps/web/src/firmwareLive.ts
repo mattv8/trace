@@ -15,10 +15,21 @@ export type FirmwareQualification = {
   can_review: boolean
 }
 
-export type FirmwareEvent = { at_ns: number; kind: string; gpio?: number; level?: number | 'Z' | 'X'; detail?: string }
+export type FirmwareEvent = { at_ns: number; kind: string; gpio?: number; pin?: number; mv?: number; level?: number | 'Z' | 'X'; detail?: string }
 export type FirmwareScenario = { id: string; end_ns: number; inputs: { at_ns: number; gpio: number; level: number }[]; feedback: { output: number; input: number; delay_ns: number; inverted: boolean }[]; pulls: Record<string, number> }
-export type FirmwareRun = { id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; kind: 'qualification' | 'experiment'; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string }[]; injectable?: number[] }
-export type FirmwareCapabilities = { revision: string; origin: 'hosted' | 'local'; available?: boolean; mcus: { ref: string; target: string; pins: Record<string, string>; issues: string[] }[]; runs: FirmwareRun[] }
+export type FirmwareRunKind = 'qualification' | 'experiment' | 'start' | 'live'
+export type FirmwareRun = { id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; digest?: string; kind: FirmwareRunKind; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string; kind?: string; elapsed_ms?: number }[]; injectable?: number[] }
+export type FirmwareUpload = { image: string; uploaded: string | null; from_revision: string | null }
+export type FirmwareTimes = { submitted: string | null; started: string | null; finished: string | null }
+export type FirmwareAssignment = { image: string; target: string; ref: string; revision: string }
+export type FirmwareSerial = { text: string; bytes: number; truncated: boolean }
+export type FirmwareHistory = { revision: string; older: FirmwareRun[]; times: Record<string, FirmwareTimes>; reusable: Record<string, { revision: string; image: string; uploaded: string | null; scenarios: string[] }> }
+export type FirmwareReuse = { revision: string; ref: string; target: string; image: string; scenarios: string[]; skipped: { id: string; code: string }[] }
+export type HumanIoPart = { ref: string; kind: 'led' | 'relay' | 'button' | 'reset'; label: string; mcu: string | null; gpio: number | null; net: string | null; active: 0 | 1 | null; released: 0 | 1 | null; pull: boolean | null; via: string | null; strap: boolean; traced: boolean; reason: string | null }
+export type LiveSessionState = { began: string | null; elapsed_ms: number | null; limit_ms: number; stopping: boolean; ended: string | null; reason: string | null }
+export type SessionPhase = 'off' | 'waiting' | 'starting' | 'on' | 'stopping'
+export type FirmwareLiveAnswer = { run: Pick<FirmwareRun, 'id' | 'revision' | 'ref' | 'kind' | 'status' | 'checks'>; phase: SessionPhase; session: LiveSessionState | null; events: FirmwareEvent[]; next: number; more: boolean; serial: { data: string; next: number; bytes: number; truncated: boolean } | null; serial_allowed: boolean; injectable: number[] }
+export type FirmwareCapabilities = { revision: string; origin: 'hosted' | 'local'; available?: boolean; mcus: { ref: string; target: string; mpn?: string; pins: Record<string, string>; issues: string[] }[]; runs: FirmwareRun[]; targets?: string[]; flash?: Record<string, number>; assignments?: Record<string, { target: string; image: string }>; scenarios?: Record<string, Record<string, { digest: string; scenario: FirmwareScenario }>>; devices?: string[]; uploads?: Record<string, FirmwareUpload>; times?: Record<string, FirmwareTimes>; limits?: { start_ns: number; live_seconds: number; serial_bytes: number }; human_io?: HumanIoPart[] }
 
 export const FIRMWARE_UNAVAILABLE = 'Firmware runs are not available on this server.'
 
@@ -29,10 +40,6 @@ export type FirmwareTrace = { events: FirmwareEvent[]; next: number; more: boole
 
 export function isCurrentLabRevision(requested: string, loaded: string, history: string[]): boolean {
   return !!history[0] && requested === history[0] && loaded === history[0]
-}
-
-export function isSelectedRun(selected: string, run: { id: string } | null): boolean {
-  return !!selected && run?.id === selected
 }
 
 export function injectablePins(run: { kind: FirmwareRun['kind']; injectable?: number[] }): number[] {
@@ -58,7 +65,7 @@ export function groupVisibleEvents(events: FirmwareEvent[], until: number) {
 export function waveformPath(events: FirmwareEvent[], endNs: number): string {
   return events.map((event, index) => {
     const x = Math.max(0, Math.min(1000, 1000 * event.at_ns / Math.max(1, endNs)))
-    const y = event.level === 1 ? 4 : event.level === 0 ? 28 : event.level === 'Z' ? 12 : 20
+    const y = event.level === 1 ? 4 : event.level === 0 ? 28 : 16
     return index ? `H ${x} V ${y}` : `M ${x} ${y}`
   }).join(' ')
 }

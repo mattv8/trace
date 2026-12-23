@@ -1,0 +1,38 @@
+.lab-device {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-3);
+  background: var(--color-panel);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-control);
+}
+
+.lab-device-head,
+.lab-device-scenario,
+.lab-device-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.lab-device-head {
+  justify-content: space-between;
+}
+
+.lab-device-heading {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lab-device .section-title {
+  margin: 0;
+}
+
+.lab-device-reuse {
+  align-self: start;
+}

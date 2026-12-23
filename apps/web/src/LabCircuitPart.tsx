@@ -1,0 +1,356 @@
+import { useEffect, useRef, useState } from 'react'
+import type { FormEvent } from 'react'
+import { ApiError } from './api'
+import type { createApi } from './api'
+import { LabFields } from './LabFields.tsx'
+import { numberRows, retainGeneralSettings, validSettings } from './labFields'
+import { LabScope } from './LabScope.tsx'
+import { LabStimulusLine, stimulusSummary } from './LabFirmware.tsx'
+import { CheckRows, LabDiagnostics } from './LabReview.tsx'
+import { LabCircuitModel } from './LabCircuitModel'
+import { LabResultList } from './LabResultList'
+import { cacheReport, firstResult, freshResults, matchRun } from './labCircuitState'
+import { checkWords, comparisonLine, previousResult, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import { relativeTime } from './labRuns'
+import { readLabState, writeLabState } from './labPart'
+import { MetaRow } from './MetaRow'
+import type { LabInfo, LabReport, LabResultSummary, LabSettings, LabStoredResult } from './lab'
+import type { FirmwareLoad, OpenTrace } from './labFirmware'
+import { classifyStimulus } from './labFirmwareGuard'
+import { isCurrentLabRevision } from './firmwareLive'
+import type { Project } from './types'
+import './LabCircuitPart.css'
+
+type LabCircuitPartProps = {
+  project: Project
+  api: ReturnType<typeof createApi>
+  onError: (error: unknown) => void
+  revision: string
+  canWrite: boolean
+  firmware: FirmwareLoad | null
+  onShowTrace: (trace: OpenTrace, opener: HTMLElement) => void
+  onLabel: (label: string) => void
+  storageKey: string
+  onCount: (count: number) => void
+}
+
+function retainedSettings(info: LabInfo, previous: LabSettings): LabSettings {
+  return Object.fromEntries(Object.entries(info.defaults).map(([key, fallback]) => {
+    let value = previous[key] ?? fallback
+    const range = numberRows(info).find((field) => field.key === key)
+    if (range && String(value).trim() && Number.isFinite(Number(value))) {
+      value = Math.min(range.max, Math.max(range.min, Number(value)))
+    }
+    return [key, value]
+  }))
+}
+
+const modelFidelities = ['spice', 'analytical', 'behavioral', 'unsupported']
+const modelCountLabels: Record<string, string> = { spice: 'SPICE', analytical: 'analytical', behavioral: 'behavioral', unsupported: 'not modeled' }
+const statusLabels: Record<string, string> = { partial: 'Partial', simulated: 'Simulated', unavailable: 'Unavailable' }
+
+function modelCounts(models: LabInfo['models']) {
+  const unknown = [...new Set(models.map((model) => model.fidelity as string).filter((fidelity) => !modelFidelities.includes(fidelity)))]
+  return [...modelFidelities, ...unknown].map((fidelity) => ({
+    fidelity,
+    count: models.filter((model) => model.fidelity === fidelity).length,
+    label: modelCountLabels[fidelity] ?? fidelity,
+  }))
+}
+
+export function LabCircuitPart({ project, api, onError, revision, canWrite, firmware, onShowTrace, onLabel, storageKey, onCount }: LabCircuitPartProps) {
+  const identity = `${project.name}\0${revision}`
+  const current = useRef(identity)
+  const epoch = useRef(0)
+  if (current.current !== identity) {
+    current.current = identity
+    epoch.current++
+  }
+  const previous = useRef<{ profile: LabInfo['profile']; settings: LabSettings } | null>(null)
+  const [infoState, setInfoState] = useState<{ identity: string; info: LabInfo } | null>(null)
+  const [settings, setSettings] = useState<LabSettings>({})
+  const [resultState, setResultState] = useState<{ identity: string; report: LabReport; sent: LabSettings } | null>(null)
+  const [noticeState, setNoticeState] = useState<{ identity: string; text: string } | null>(null)
+  const [inspectError, setInspectError] = useState('')
+  const [runError, setRunError] = useState('')
+  const [running, setRunning] = useState(false)
+  const [retry, setRetry] = useState(0)
+  const [list, setList] = useState<LabResultSummary[]>([])
+  const [listLoading, setListLoading] = useState(true)
+  const [listError, setListError] = useState('')
+  const [listRetry, setListRetry] = useState(0)
+  const [selected, setSelected] = useState('')
+  const [displayedId, setDisplayedId] = useState('')
+  const [detailBusy, setDetailBusy] = useState(false)
+  const [detailError, setDetailError] = useState('')
+  const [detailRetry, setDetailRetry] = useState(0)
+  const [madeRun, setMadeRun] = useState(false)
+  const [formOpen, setFormOpen] = useState<boolean | null>(null)
+  const [seen] = useState(() => readLabState(storageKey).seenCircuit)
+  const madeHere = useRef(new Set<string>())
+  const cache = useRef(new Map<string, LabStoredResult>())
+  const pendingRun = useRef<{ settings: LabSettings; report: LabReport } | null>(null)
+  const justRunId = useRef('')
+  const initialized = useRef(false)
+  const listEpoch = useRef(0)
+  const detailEpoch = useRef(0)
+  const rootRef = useRef<HTMLDivElement>(null)
+  const resultsRef = useRef<HTMLDivElement>(null)
+  const focusAfterRun = useRef<HTMLElement | null>(null)
+  const info = infoState?.identity === identity ? infoState.info : null
+  const result = resultState?.identity === identity ? resultState : null
+
+  useEffect(() => {
+    writeLabState(storageKey, { seenCircuit: new Date().toISOString() })
+  }, [storageKey])
+
+  useEffect(() => {
+    setList([])
+    setListLoading(true)
+    setListError('')
+    setSelected('')
+    setDisplayedId('')
+    setFormOpen(null)
+    initialized.current = false
+    pendingRun.current = null
+    justRunId.current = ''
+    cache.current = new Map()
+    madeHere.current = new Set()
+  }, [identity])
+
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let visibleBefore = false
+    async function refresh() {
+      if (!active || document.hidden || rootRef.current?.closest('[hidden]')) return
+      const request = ++listEpoch.current
+      try {
+        const next = await api.labResults(project.name)
+        if (!active || request !== listEpoch.current) return
+        setList(next)
+        setListError('')
+        setListLoading(false)
+        onCount(next.filter(item => item.revision === revision).length)
+        setFormOpen(current => current === null ? !next.some(item => item.revision === revision) : current)
+        if (pendingRun.current) {
+          const found = matchRun(next, revision, pendingRun.current.settings)
+          if (found) {
+            cache.current = cacheReport(cache.current, found.id, { id: found.id, revision: found.revision, created: found.created, source: found.source, report: pendingRun.current.report })
+            justRunId.current = found.id
+            setDisplayedId(found.id)
+          }
+          pendingRun.current = null
+          if (found) madeHere.current.add(found.id)
+          initialized.current = true
+          setSelected(found?.id ?? '')
+        } else if (!initialized.current) {
+          initialized.current = true
+          setSelected(firstResult(next, revision) ?? '')
+        }
+      } catch (error) {
+        if (!active || request !== listEpoch.current) return
+        setListLoading(false)
+        setListError(error instanceof Error ? error.message : 'Request failed')
+        setFormOpen(current => current ?? true)
+      }
+    }
+    function checkVisibility() {
+      const visible = !document.hidden && !!rootRef.current && !rootRef.current.closest('[hidden]')
+      if (visible && !visibleBefore) void refresh()
+      visibleBefore = visible
+    }
+    function tick() {
+      if (!active) return
+      if (!document.hidden && !rootRef.current?.closest('[hidden]')) void refresh()
+      timer = setTimeout(tick, 10000)
+    }
+    const observer = new MutationObserver(checkVisibility)
+    let node: HTMLElement | null = rootRef.current
+    while (node) { observer.observe(node, { attributes: true, attributeFilter: ['hidden'] }); node = node.parentElement }
+    document.addEventListener('visibilitychange', checkVisibility)
+    checkVisibility()
+    timer = setTimeout(tick, 10000)
+    return () => {
+      active = false
+      listEpoch.current++
+      observer.disconnect()
+      document.removeEventListener('visibilitychange', checkVisibility)
+      if (timer) clearTimeout(timer)
+    }
+  }, [api, project.name, revision, identity, onCount, listRetry])
+
+  useEffect(() => {
+    const request = ++detailEpoch.current
+    setDetailError('')
+    if (!selected) { setDetailBusy(false); return }
+    if (selected === justRunId.current) {
+      justRunId.current = ''
+      setDetailBusy(false)
+      return
+    }
+    const cached = cache.current.get(selected)
+    if (cached) {
+      cache.current = cacheReport(cache.current, selected, cached)
+      setResultState({ identity, report: cached.report, sent: cached.report.settings })
+      setDisplayedId(selected)
+      setDetailBusy(false)
+      return
+    }
+    setDetailBusy(true)
+    api.labResult(project.name, selected).then(stored => {
+      if (request !== detailEpoch.current || current.current !== identity) return
+      cache.current = cacheReport(cache.current, selected, stored)
+      setResultState({ identity, report: stored.report, sent: stored.report.settings })
+      setDisplayedId(selected)
+    }).catch((error: unknown) => {
+      if (request !== detailEpoch.current || current.current !== identity) return
+      setDetailError(error instanceof ApiError && error.status === 404 ? 'This result is no longer stored.' : error instanceof Error ? error.message : 'Request failed')
+    }).finally(() => {
+      if (request === detailEpoch.current && current.current === identity) setDetailBusy(false)
+    })
+    return () => { detailEpoch.current++ }
+  }, [api, project.name, identity, selected, detailRetry])
+
+  useEffect(() => {
+    let active = true
+    current.current = identity
+    setInfoState(null)
+    setInspectError('')
+    setRunError('')
+    setRunning(false)
+    api.labInspect(project.name, revision).then((next) => {
+      if (!active || current.current !== identity) return
+      if (next.revision !== revision) throw new Error('Lab models returned for a different revision.')
+      let nextSettings: LabSettings = { ...next.defaults }
+      let nextNotice = ''
+      if (next.profile === 'general') {
+        const retained = retainGeneralSettings(next, previous.current?.profile === next.profile ? previous.current.settings : {})
+        nextSettings = retained.settings
+        nextNotice = retained.notice ?? ''
+      } else if (previous.current?.profile === next.profile) {
+        nextSettings = retainedSettings(next, previous.current.settings)
+      }
+      previous.current = { profile: next.profile, settings: nextSettings }
+      setSettings(nextSettings)
+      setNoticeState(nextNotice ? { identity, text: nextNotice } : null)
+      setInfoState({ identity, info: next })
+      onLabel(next.label)
+    }).catch((error: unknown) => {
+      if (!active || current.current !== identity) return
+      if (error instanceof ApiError && error.status === 401) onError(error)
+      else setInspectError(error instanceof Error ? error.message : 'Request failed')
+    })
+    return () => {
+      active = false
+      if (current.current === identity) { current.current = ''; epoch.current++ }
+    }
+  }, [api, project.name, revision, identity, onError, retry, onLabel])
+
+  useEffect(() => {
+    if (running || !focusAfterRun.current) return
+    const target = focusAfterRun.current
+    focusAfterRun.current = null
+    if (target.isConnected && !target.closest('[hidden]')) target.focus({ preventScroll: true })
+  }, [running])
+
+  const nets = [...new Set(project.design.components.flatMap((component) => Object.values(component.pins ?? {})))].sort()
+  const updateSettings = (next: LabSettings) => {
+    setSettings(next)
+    setNoticeState(null)
+    setRunError('')
+    if (info) previous.current = { profile: info.profile, settings: next }
+  }
+
+  async function run(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!canWrite || !info || running || !isCurrentLabRevision(revision, project.revision, project.history) || !validSettings(info, settings, nets)) return
+    const sent = { ...settings }
+    numberRows(info).forEach(({ key }) => { sent[key] = Number(sent[key]) })
+    const requestIdentity = identity
+    const requestEpoch = ++epoch.current
+    const isCurrent = () => current.current === requestIdentity && epoch.current === requestEpoch
+    focusAfterRun.current = event.currentTarget.contains(document.activeElement) ? document.activeElement as HTMLElement : null
+    setRunning(true)
+    setRunError('')
+    try {
+      const report = await api.labRun(project.name, revision, sent)
+      if (!isCurrent()) return
+      if (report.revision !== revision) throw new Error('Lab result returned for a different revision.')
+      setResultState({ identity: requestIdentity, report, sent })
+      setDisplayedId('')
+      detailEpoch.current++
+      setSelected('')
+      setMadeRun(true)
+      pendingRun.current = { settings: report.settings, report }
+      setListRetry(value => value + 1)
+      if (window.matchMedia('(max-width: 719px)').matches && !resultsRef.current?.closest('[hidden]')) resultsRef.current?.scrollIntoView({ block: 'start' })
+    } catch (error) {
+      if (!isCurrent()) return
+      if (error instanceof ApiError && error.status === 401) onError(error)
+      else setRunError(error instanceof Error ? error.message : 'Request failed')
+    } finally {
+      if (isCurrent()) setRunning(false)
+    }
+  }
+
+  const report = result?.report
+  const stimulus = report ? classifyStimulus(report.stimulus, report.status) : null
+  const differences = result && Object.entries(report!.settings)
+    .filter(([key, value]) => result.sent[key] !== value)
+    .map(([key, value]) => `${key} ${result.sent[key]} → ${value}`)
+  const general = info?.profile === 'general'
+  const noBenches = general && !info.benches?.length
+  const staleRevision = !isCurrentLabRevision(revision, project.revision, project.history)
+  const notice = noticeState?.identity === identity ? noticeState.text : ''
+  const coverage = report?.coverage ?? info?.coverage
+  const unverifiedCount = Array.isArray(coverage?.unverified) ? coverage.unverified.length : 0
+  const unverifiedModels = !!info?.models.some(model => model.verified === false) || unverifiedCount > 0
+  const statusLabel = report && (report.status === 'simulated' && general && unverifiedModels ? 'Simulated (unverified models)' : statusLabels[report.status] ?? report.status)
+  const statusTone = report && (report.status === 'simulated' ? (general ? 'warning' : 'pass') : report.status === 'partial' ? 'warning' : 'neutral')
+  const shown = (key: string) => String(report?.settings[key] ?? result?.sent[key] ?? '—')
+  const diagnostics = (running ? info?.diagnostics : (report?.diagnostics ?? info?.diagnostics ?? [])) ?? []
+  const shownDiagnostics = diagnostics.filter(item => !(noBenches && item.code === 'NO_BENCH'))
+  const shownLimitations = !report ? [] : general && report.status === 'unavailable' ? report.limitations.filter(item => !shownDiagnostics.some(diagnostic => diagnostic.message === item)) : report.limitations
+  const runDescribedBy = [noBenches && 'lab-no-benches', staleRevision && 'lab-run-reason', !canWrite && 'lab-viewer-reason'].filter(Boolean).join(' ') || undefined
+  const selectedSummary = list.find(item => item.id === displayedId)
+  const comparison = selectedSummary && selectedSummary.revision === revision ? comparisonLine(previousResult(list, selectedSummary), selectedSummary) : ''
+  const fresh = freshResults(list, seen, madeHere.current)
+  const noSidebar = info?.profile === 'unsupported' && !list.length && !listLoading && !listError
+  const checks = checkWords((report?.checks ?? []).reduce((counts, check) => {
+    counts[check.status]++
+    return counts
+  }, { fail: 0, unknown: 0, pass: 0 }))
+
+  return <div ref={rootRef}>
+    {!info && <div id="lab-run-summary" aria-live="polite" />}
+    {inspectError ? <div role="alert" className="banner lab-error" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
+      <div id="lab-layout" className="lab-layout" data-single-column={noSidebar || undefined}>
+        {!noSidebar && <div className="lab-circuit-sidebar">
+        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary>New simulation</summary><form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}</fieldset><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || running || staleRevision || !validSettings(info, settings, nets)} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}</form></details>}
+        <LabResultList results={list} revision={revision} selected={selected} fresh={fresh} loading={listLoading} error={listError} unsupported={info.profile === 'unsupported'} onSelect={id => { pendingRun.current = null; initialized.current = true; setMadeRun(false); setSelected(id) }} onRetry={() => setListRetry(value => value + 1)} />
+        </div>}
+        <div id="lab-results" ref={resultsRef} aria-busy={running || detailBusy}>
+          <div id="lab-run-summary" aria-live="polite">
+            {running ? 'Running…' : report ? <><div className="toolbar">{selectedSummary && <><strong>{resultTitle(selectedSummary)}</strong>{resultBadges(selectedSummary).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}<span>{SOURCE_WORDS[selectedSummary.source]}</span><span>{relativeTime(selectedSummary.created, new Date())}</span></>}{!selectedSummary && <span className="badge" data-status={statusTone}>{statusLabel}</span>}<span>{report.engine}{report.version ? ` ${report.version}` : ''}</span>{general && <><span>bench <span className="mono">{shown('bench')}</span></span><span data-lab-meta="corner" className="lab-meta-corner">corner <span className="mono">{shown('corner')}</span></span></>}<span className="mono">{report.revision.slice(0, 12)}</span>{report.waveform_sha256 && <span>wave <span className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, 12)}</span></span>}{checks.map(count => <span key={count}>{count}</span>)}</div>{report.revision === revision && <><div className="toolbar muted"><span>Models:</span>{modelCounts(info.models).map(({ fidelity, count, label }) => <span key={fidelity} className={fidelity === 'unsupported' && count ? 'lab-warning' : undefined}>{count} {label}</span>)}</div>{!!differences?.length && <div className="toolbar muted"><span>Server adjusted:</span>{differences.map(difference => <span key={difference}>{difference}</span>)}</div>}</>}{madeRun && <span className="sr-only">{`Run complete: ${statusLabel}, ${checks.join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span>}</> : null}
+          </div>
+          {comparison && <p id="lab-comparison" className="muted">{comparison}</p>}
+          {report && report.revision !== revision && <div className="banner" data-tone="info">This result used revision {report.revision.slice(0, 12)}, before the latest design change. It may not hold now.</div>}
+          {detailError && <div role="alert" className="banner lab-error" data-tone="error">{detailError} <button className="btn" data-variant="link" type="button" onClick={() => setDetailRetry(value => value + 1)}>Retry</button></div>}
+          {runError && <div role="alert" className="banner lab-error" data-tone="error">{runError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRunError('')}>Dismiss</button></div>}
+          <LabDiagnostics diagnostics={shownDiagnostics} />
+          <div id="lab-result-content" className={running ? 'lab-previous' : undefined}>
+            {report ? <>
+              {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
+              {!!shownLimitations.length && <section id="lab-limitations"><h2 className="section-title">Limitations</h2><ul>{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></section>}
+              {stimulus && <LabStimulusLine stimulus={stimulus} load={firmware} onShowTrace={onShowTrace} />}
+              {report.status !== 'unavailable' && <LabScope report={report} general={general} />}
+              <section id="lab-checks"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
+            </> : <div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div>}
+            <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} />
+          </div>
+        </div>
+      </div>
+    </>}
+  </div>
+}

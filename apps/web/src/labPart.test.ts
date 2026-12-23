@@ -1,0 +1,50 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { defaultPart, readLabState, writeLabState } from './labPart'
+
+const values = new Map<string, string>()
+
+beforeEach(() => {
+  values.clear()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  })
+})
+
+describe('defaultPart', () => {
+  it.each([
+    ['firmware', false, 'firmware'],
+    ['circuit', true, 'circuit'],
+    [undefined, true, 'firmware'],
+    [undefined, false, 'circuit'],
+  ] as const)('chooses %s with microcontroller %s', (stored, hasMicrocontroller, expected) => {
+    expect(defaultPart(stored, hasMicrocontroller)).toBe(expected)
+  })
+})
+
+describe('Lab state', () => {
+  it('reads missing or broken state as empty', () => {
+    expect(readLabState('project')).toEqual({})
+    values.set('trace-lab:project', '{')
+    expect(readLabState('project')).toEqual({})
+  })
+
+  it('drops invalid fields while retaining valid values', () => {
+    values.set('trace-lab:project', JSON.stringify({ part: 'other', seenFirmware: 'one', seenCircuit: 4 }))
+    expect(readLabState('project')).toEqual({ seenFirmware: 'one' })
+    values.set('trace-lab:project', JSON.stringify({ part: 'circuit', seenFirmware: 'one', seenCircuit: 'two' }))
+    expect(readLabState('project')).toEqual({ part: 'circuit', seenFirmware: 'one', seenCircuit: 'two' })
+  })
+
+  it('merges changes into stored state', () => {
+    values.set('trace-lab:project', JSON.stringify({ part: 'firmware', seenFirmware: 'one', seenCircuit: 'two' }))
+    writeLabState('project', { part: 'circuit' })
+    expect(readLabState('project')).toEqual({ part: 'circuit', seenFirmware: 'one', seenCircuit: 'two' })
+  })
+
+  it('tolerates inaccessible storage', () => {
+    vi.stubGlobal('localStorage', { getItem: () => { throw new Error('denied') }, setItem: () => { throw new Error('denied') } })
+    expect(readLabState('project')).toEqual({})
+    expect(() => writeLabState('project', { part: 'firmware' })).not.toThrow()
+  })
+})

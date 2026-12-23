@@ -2,8 +2,8 @@ import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { MetaRow } from './MetaRow'
 import type { Component, GeneralAccess, Job, Project } from './types'
 
-export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D'] as const
-export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Lab'] as const
+export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
+export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
 type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team'

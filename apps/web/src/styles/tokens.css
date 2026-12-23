@@ -33,6 +33,18 @@
   --scope-3: light-dark(#af00db, #c586c0);
   --scope-4: light-dark(#2e7d32, #89d185);
   --scope-lane: var(--color-panel);
+  --term-background: var(--color-canvas);
+  --term-foreground: var(--color-text);
+  --term-black: light-dark(#1f1f1f, #8a8a8a);
+  --term-red: light-dark(#a8270d, #f48771);
+  --term-green: light-dark(#1e6b24, #89d185);
+  --term-yellow: light-dark(#7a5200, #f2cc60);
+  --term-blue: light-dark(#005fb8, #4fc1ff);
+  --term-magenta: light-dark(#af00db, #c586c0);
+  --term-cyan: light-dark(#0b6e75, #4ec9b0);
+  --term-white: light-dark(#616161, #cccccc);
+  --term-bright-black: light-dark(#616161, #9d9d9d);
+  --term-bright-white: light-dark(#1f1f1f, #ffffff);
   --scrollbar-size: 10px;
   --scrollbar-thumb: color-mix(in srgb, var(--color-text-secondary) 70%, transparent);
   --scrollbar-thumb-hover: color-mix(in srgb, var(--color-text-secondary) 90%, transparent);

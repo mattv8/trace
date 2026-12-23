@@ -1,0 +1,20 @@
+.lab-firmware-part {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.lab-firmware-part-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-5);
+  align-items: start;
+  min-width: 0;
+}
+
+@container (min-width: 960px) {
+  .lab-firmware-part-columns:has(#firmware-run-detail) {
+    grid-template-columns: 270px minmax(0, 1fr);
+  }
+}
