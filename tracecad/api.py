@@ -40,6 +40,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     from tracecad.hosted_mcp import create_hosted_mcp
     from tracecad.identity import routes
     from tracecad.jobs import Jobs
+    from tracecad.parts import create_lookup
 
     raw_store = store
     if identity_db is not None:
@@ -51,7 +52,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         store = ScopedStore(raw_store)
     jobs = Jobs(store)
     summary_jobs = Jobs(raw_store)
-    mcp, mcp_app = create_hosted_mcp(store)
+    lookup = create_lookup()
+    mcp, mcp_app = create_hosted_mcp(store, lookup=lookup)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -337,7 +339,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     from tracecad.firmware.routes import install as install_firmware
 
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
-                     identity_db is not None)
+                     identity_db is not None, lookup=lookup)
     if identity_db is not None:
         project_identity.install(app)
         accounting.install(app, raw_store)

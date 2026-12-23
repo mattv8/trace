@@ -117,11 +117,13 @@ class Lookup:
                            for source in sources]
         self._slots = [threading.BoundedSemaphore(SOURCE_JOB_LIMIT) for source in sources]
 
-    def _collect_sources(self, query: str, limit: int, user: str) -> list[_SourceResult]:
+    def _collect_sources(self, query: str, limit: int, user: str, *, online_only: bool = False) -> list[_SourceResult]:
         deadline = time.monotonic() + SOURCE_TIMEOUT_SECONDS
         results = [_SourceResult(source) for source in self.sources]
         online_allowed = None
         for item, executor, slots in zip(results, self._executors, self._slots, strict=True):
+            if online_only and not item.source.online:
+                continue
             configured = _invoke(item.source, lambda source=item.source: (source.configured(), "ok", None))
             value, item.status, item.message = configured
             if item.status != "ok":
@@ -147,7 +149,25 @@ class Lookup:
                 slots.release()
                 raise
         _collect_futures(results, deadline)
-        return results
+        return [item for item in results if not online_only or item.source.online]
+
+    def supplier_labels(self) -> list[str]:
+        return [source.label for source in self.sources if source.online
+                and _invoke(source, lambda source=source: (source.configured(), "ok", None))[0]]
+
+    def suppliers(self, part: str, user: str = "local") -> dict:
+        query = _validate_query(part, 5)
+        results = self._collect_sources(query, 5, user, online_only=True)
+        matches = []
+        for result in results:
+            for item in result.parts or []:
+                if item.match in {"exact", "pattern", "base"}:
+                    matches.append({"catalog": result.source.label, "name": item.name, "match": item.match,
+                                    "manufacturer": item.manufacturer, "category": item.category,
+                                    "description": item.description, "link": next(iter(item.citable), None)})
+        return {"mpn": query, "matches": matches,
+                "sources": [{"label": item.source.label, "status": item.status, "message": item.message}
+                            for item in results]}
 
     def find(self, part: str, limit: int = 5, user: str = "local") -> dict:
         query = _validate_query(part, limit)
