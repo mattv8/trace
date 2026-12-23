@@ -1,14 +1,17 @@
 # ESP32 QEMU
 
-This image builds the Espressif QEMU fork at commit
-`fe9e6cc460eef0358d409614ceeebf67bf96846c`, the head of unmerged
-[Espressif PR 214](https://github.com/espressif/qemu/pull/214). The archive is
-addressed by commit, not a moving branch or PR ref, but the fork and its
-unmerged commit could still disappear. `source.lock` records the source and
-Meson subproject URLs, commits and SHA-256 hashes. The Debian base image is
-digest-pinned and packages come from the 2026-12-01 Debian snapshot.
-Only the classic `esp32` machine is supported by this image, even if other
-machines appear in QEMU's machine list.
+The recipe in `docker/Dockerfile` (its `emulator-*` stages) builds the Espressif
+QEMU fork at commit `fe9e6cc460eef0358d409614ceeebf67bf96846c`, the head of
+unmerged [Espressif PR 214](https://github.com/espressif/qemu/pull/214). The
+archive is addressed by commit, not a moving branch or PR ref, but the fork and
+its unmerged commit could still disappear. `source.lock` records the source and
+Meson subproject URLs, commits and SHA-256 hashes; for the QEMU archive, the
+release copy `emulator-source-1` of this repository is tried first and the fork
+second. The Debian base image is digest-pinned and packages come from the
+2026-12-01 Debian snapshot. The product image copies the patched binary, its ROM
+files and its licence and source notice from this recipe.
+Runs use the `esp32` machine; the `esp32s3` machine is built in too, but no test
+of this project covers it.
 
 For the revision-bound Firmware Lab worker, digital feedback and its limits,
 see [Firmware Lab](../../../docs/firmware-lab.md). Its direct GPIO input model
@@ -22,9 +25,11 @@ or IO_MUX model. An emulation result is not hardware evidence.
 
 ## Build and run
 
+Run these from the repository root:
+
 ```sh
-docker build -t trace-emulator:local tools/esp32/qemu
-docker build --target test -t trace-emulator:test tools/esp32/qemu
+docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .
+docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test .
 docker run --rm --network none trace-emulator:local qemu-system-xtensa --version
 docker run --rm --network none trace-emulator:local timeout 2 qemu-system-xtensa -machine esp32 -display none -serial none -monitor none
 ```
@@ -32,7 +37,7 @@ docker run --rm --network none trace-emulator:local timeout 2 qemu-system-xtensa
 The startup smoke check exits with status 124 when the machine remains running
 until the timeout.
 
-The runtime base installs packages from the snapshot, and the source stage
+The emulator-base stage installs packages from the snapshot, and the source stage
 downloads and verifies inputs. All subsequent build and test commands use
 BuildKit `RUN --network=none`; the runtime can be run
 with `--network none`. `qtests.txt` lists the qtests that the test stage builds

@@ -53,7 +53,7 @@ sources or to the emulator image.
 Build the emulator image from the repository root:
 
 ```sh
-docker build -t trace-emulator:local tools/esp32/qemu
+docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .
 ```
 
 Get its image ID, then build the simulator images. The `firmware` profile needs `TRACE_ESP32_IMAGE` set,

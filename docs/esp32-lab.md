@@ -35,13 +35,13 @@ The image contains the Espressif QEMU fork at commit `fe9e6cc460eef0358d409614ce
 Build the runtime image from the repository root. The build fetches the pinned archive, so it needs network access:
 
 ```sh
-docker build -t trace-emulator:local tools/esp32/qemu
+docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .
 ```
 
 Build the test stage, which runs the emulator's qtests and unit tests:
 
 ```sh
-docker build --target test -t trace-emulator:test tools/esp32/qemu
+docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test .
 ```
 
 The model rules are in `tools/esp32/qemu/models.json`. Each rule has an identifier, a basis and a text. The basis is `documented` when a vendor manual or the ESP-IDF source states the behaviour, and `assumed` when the project chose it. The text says what follows if the choice is wrong. An evidence record carries each model's name and version, and each rule's identifier and basis. It does not carry the texts, so read them in that file. The emulator's own README describes the patches and the models in detail: [tools/esp32/qemu/README.md](../tools/esp32/qemu/README.md).
@@ -420,7 +420,7 @@ The command needs a project in the store. Use `garage-controller`. [Getting a fi
 Build the emulator image from the repository root, as in [the emulator image](#the-emulator-image):
 
 ```sh
-docker build -t trace-emulator:local tools/esp32/qemu
+docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .
 ```
 
 Get the emulator image's ID. Then build the simulator images with Compose. The `firmware` profile needs `TRACE_ESP32_IMAGE` set to the emulator's image ID, even for a build. The build does not use that image:

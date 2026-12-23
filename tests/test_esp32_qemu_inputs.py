@@ -54,8 +54,20 @@ def test_source_lock_has_full_commits_and_sha256():
         assert re.fullmatch(r"[0-9a-f]{40}", source["commit"])
         assert archive_pins_commit(source["url"], source["commit"]), source["url"]
         assert re.fullmatch(r"[0-9a-f]{64}", source["sha256"])
-    dockerfile = (ROOT / "Dockerfile").read_text()
-    assert 'json.load(open("/source.lock"))["qemu"]["url"]' in dockerfile
+    dockerfile = (ROOT.parents[2] / "docker" / "Dockerfile").read_text()
+    assert 'print(q["mirror"]); print(q["url"])' in dockerfile
+
+
+def test_qemu_mirror_is_the_release_copy_of_the_pinned_archive():
+    qemu = json.loads((ROOT / "source.lock").read_text())["qemu"]
+    name = urlsplit(qemu["url"]).path.rsplit("/", 1)[-1]
+    expected = (
+        "https://github.com/mattv8/trace/releases/download/emulator-source-1/"
+        f"esp_qemu-{qemu['commit']}.tar.gz"
+    )
+    assert qemu["mirror"] == expected
+    assert name == f"{qemu['commit']}.tar.gz"
+    assert re.fullmatch(r"[0-9a-f]{64}", qemu["sha256"])
 
 
 def test_archive_urls_must_pin_commit_in_path():

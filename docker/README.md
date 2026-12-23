@@ -3,14 +3,21 @@
 The release image runs as UID/GID 10001. `/data` is its writable application
 directory; the image contains no user firmware, credentials, or Docker client
 or socket. Native emulators execute trusted inputs only and are not a security
-sandbox. Run the worker without networking and with resource limits.
+sandbox. Run the worker and the emulator without networking and with resource limits.
 
 Tools on `PATH` include `tracecad`, `kicad-cli`, `ngspice`, `node`, `c++`,
-`renode` (`/opt/renode/renode`), and Espressif's QEMU
-`/opt/qemu/bin/qemu-system-xtensa`. The MCU Node adapters are under
-`/app/tools/mcu`, the native Renode adapter is `/app/tools/renode/adapter.py`,
-and the local RMT host harness is `/app/firmware/rmt_host`. The harness needs
-separately supplied trusted firmware source; it is not included in the image.
+`renode` (`/opt/renode/renode`), and the patched QEMU
+`/opt/qemu/bin/qemu-system-xtensa`. The patched QEMU provides the `esp32` and
+`esp32s3` machines; its ROM files are in `/opt/qemu/share/qemu`. It replaces
+Espressif's stock build, which the image no longer contains. The MCU Node
+adapters are under `/app/tools/mcu`, the native Renode adapter is
+`/app/tools/renode/adapter.py`, and the local RMT host harness is
+`/app/firmware/rmt_host`. The harness needs separately supplied trusted firmware
+source; it is not included in the image.
+
+The `emulator` service of `docker-compose.yml` runs this same image with
+`python -m tracecad.firmware.emulator_service`. It shares only the `firmware-runs`
+volume with `worker`.
 
 KiCad footprints and stock 3D models are installed at
 `/usr/share/kicad/footprints` and `/usr/share/kicad/3dmodels` respectively,
@@ -25,25 +32,44 @@ https://gitlab.com/kicad/libraries/kicad-symbols. The stamp file
 `trace-library.json` in that directory is Trace's own; it records the library
 version and build date and is not part of KiCad.
 
-Emulator releases are pinned by SHA-256 in the Dockerfile to the upstream
-Renode 1.16.1 and Espressif QEMU esp-develop-9.2.2-20261109 archives for both
-amd64 and arm64. Renode's notices are in `/opt/renode/licenses`, QEMU's GPL
-and LGPL texts in `/opt/qemu-licenses`, system package notices in
+The patched QEMU is built from the recipe in this Dockerfile's `emulator-*`
+stages, from the Espressif QEMU fork at commit
+`fe9e6cc460eef0358d409614ceeebf67bf96846c` with the patches in
+`tools/esp32/qemu/patches`. The archive is fetched from a copy published in
+this repository's release `emulator-source-1` and checked against the SHA-256
+in `tools/esp32/qemu/source.lock`; the original fork is the fallback. The build
+stages are on the Debian bookworm base; the binary runs on the Ubuntu 24.04
+image, as the smoke test checks.
+
+Renode 1.16.1 is pinned by SHA-256 to its upstream archives for both amd64 and
+arm64; its notices are in `/opt/renode/licenses`. The patched QEMU's GPL and LGPL
+texts are in `/opt/qemu-licenses`, next to `source.lock` and the `patches`
+directory that describe its source. System package notices are in
 `/usr/share/doc`, and Node dependency notices in the respective
 `/app/tools/mcu/node_modules` packages. Trace's license is `/app/LICENSE`.
 Upstream source: https://github.com/renode/renode/tree/v1.16.1 and
-https://github.com/espressif/qemu/tree/esp-develop-9.2.2-20261109.
+https://github.com/fipsi7/esp_qemu (commit above, the Espressif fork).
 
-Build locally and check the image without network access:
+Build locally from the repository root and check the image without network access:
 
 ```sh
 docker build -f docker/Dockerfile -t trace:local .
 docker run --rm --network none --entrypoint sh trace:local /app/docker/scripts/smoke.sh
 ```
 
-This is a presence and startup check, not a firmware or circuit validation.
+The smoke test starts the patched emulator for a few seconds on a blank flash
+image. It checks the ROM banner and the invalid-header line that the ROM prints
+with no firmware, and that the bound ended the run. This is a presence and
+startup check, not a firmware or circuit validation.
 
-To run the emulator directly without networking:
+To build only the emulator, with its device and unit tests:
+
+```sh
+docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .
+docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test .
+```
+
+To run Renode directly without networking:
 
 ```sh
 docker run --rm --network none --read-only --tmpfs /tmp:size=1g --cap-drop ALL \

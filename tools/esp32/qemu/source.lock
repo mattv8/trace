@@ -1,5 +1,6 @@
 {
   "qemu": {
+    "mirror": "https://github.com/mattv8/trace/releases/download/emulator-source-1/esp_qemu-fe9e6cc460eef0358d409614ceeebf67bf96846c.tar.gz",
     "url": "https://github.com/fipsi7/esp_qemu/archive/fe9e6cc460eef0358d409614ceeebf67bf96846c.tar.gz",
     "commit": "fe9e6cc460eef0358d409614ceeebf67bf96846c",
     "sha256": "080de80af239751a09ee55689214b59d0927bf7dadcbc6aced75676b6081ab52"

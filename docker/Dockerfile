@@ -1,3 +1,90 @@
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+# Build from the repository root. Targets: emulator (patched QEMU alone), emulator-test
+# (its device and unit tests), and the default release image (last stage).
+
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS emulator-base
+# The dated archive also pins transitive package versions.
+RUN printf '%s\n' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261201T000000Z bookworm main' 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261201T000000Z bookworm-security main' > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/* \
+    && printf 'Package: *\nPin: release n=bookworm\nPin-Priority: 1001\n\nPackage: *\nPin: release n=bookworm-security\nPin-Priority: 1001\n' > /etc/apt/preferences \
+    && apt-get update \
+    && apt-get install -y --allow-downgrades --no-install-recommends libpixman-1-0 libgcrypt20 libfdt1 libglib2.0-0 libslirp0 zlib1g \
+    && dpkg-query -W -f='${Package} ${Version}\n' > /usr/local/share/qemu-packages.txt \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM emulator-base AS emulator-source
+RUN apt-get update \
+    && apt-get install -y --allow-downgrades --no-install-recommends build-essential ninja-build pkg-config python3 python3-venv libglib2.0-dev libpixman-1-dev libfdt-dev libslirp-dev libgcrypt20-dev ca-certificates curl patch \
+    && rm -rf /var/lib/apt/lists/*
+COPY tools/esp32/qemu/source.lock /source.lock
+# QEMU_ARCHIVE, when given, replaces the URLs in source.lock. Otherwise the mirror is tried first and the original URL second; both must match the pinned SHA-256.
+ARG QEMU_ARCHIVE
+RUN set -e; mkdir /downloads; \
+    if [ -n "${QEMU_ARCHIVE:-}" ]; then printf '%s\n' "$QEMU_ARCHIVE" > /downloads/qemu-urls; \
+    else python3 -c 'import json; q=json.load(open("/source.lock"))["qemu"]; print(q["mirror"]); print(q["url"])' > /downloads/qemu-urls; fi; \
+    fetched=0; while read -r url; do \
+      if curl -fL "$url" -o /downloads/qemu.tar.gz; then fetched=1; break; fi; \
+      echo "qemu archive is not available from $url; trying the next URL" >&2; \
+    done < /downloads/qemu-urls; \
+    [ "$fetched" = 1 ]; \
+    python3 -c 'import hashlib,json,pathlib; p=pathlib.Path("/downloads/qemu.tar.gz"); assert hashlib.sha256(p.read_bytes()).hexdigest()==json.load(open("/source.lock"))["qemu"]["sha256"]' \
+    && mkdir /qemu-source && tar -xf /downloads/qemu.tar.gz --strip-components=1 -C /qemu-source
+RUN set -e; python3 -c 'import json; d=json.load(open("/source.lock")); [print(n, v["url"], v["sha256"]) for n,v in d.items() if n!="qemu"]' > /downloads/subprojects \
+    && while read -r name url hash; do \
+         curl -fL "$url" -o "/downloads/$name.tar.gz"; \
+         echo "$hash  /downloads/$name.tar.gz" | sha256sum -c -; \
+         mkdir "/qemu-source/subprojects/$name"; \
+         tar -xf "/downloads/$name.tar.gz" --strip-components=1 -C "/qemu-source/subprojects/$name"; \
+         if [ -d "/qemu-source/subprojects/packagefiles/$name" ]; then cp -a "/qemu-source/subprojects/packagefiles/$name/." "/qemu-source/subprojects/$name/"; fi; \
+       done < /downloads/subprojects
+COPY tools/esp32/qemu/patches /patches
+COPY tools/esp32/qemu/apply-series.sh /apply-series.sh
+WORKDIR /qemu-source
+RUN --network=none sh /apply-series.sh /patches
+
+FROM emulator-source AS emulator-build
+WORKDIR /qemu-build
+RUN --network=none /qemu-source/configure --target-list=xtensa-softmmu --enable-slirp --enable-gcrypt --disable-docs --disable-werror --disable-gtk --disable-sdl --disable-vnc \
+    && ninja -j 10 qemu-system-xtensa
+
+FROM emulator-build AS emulator-test
+# unittests.txt is optional: a missing or empty file runs no unit tests
+COPY tools/esp32/qemu/qtests.txt tools/esp32/qemu/unittests.txt* /
+RUN --network=none set -e; limit=600; while read -r test; do \
+      [ -z "$test" ] && continue; \
+      ninja "tests/qtest/$test"; \
+      QTEST_QEMU_BINARY=/qemu-build/qemu-system-xtensa \
+        timeout -k 10 "$limit" "tests/qtest/$test" || { \
+          status=$?; \
+          if [ "$status" -eq 124 ]; then \
+            echo "qtest $test ran longer than $limit s (status $status)" >&2; \
+          elif [ "$status" -eq 137 ]; then \
+            echo "qtest $test was killed (status $status) after running longer than $limit s, or by the system" >&2; \
+          else \
+            echo "qtest $test failed (status $status)" >&2; \
+          fi; \
+          exit 1; \
+        }; \
+    done < /qtests.txt
+# Unit tests run through the build's own meson, with no network: the build
+# directory is already configured, and --no-rebuild runs what ninja built.
+RUN --network=none set -e; if [ -f /unittests.txt ]; then \
+      while read -r test; do \
+        [ -z "$test" ] && continue; \
+        ninja "tests/unit/$test"; \
+        /qemu-build/pyvenv/bin/meson test -C /qemu-build --no-rebuild \
+          --print-errorlogs "$test"; \
+      done < /unittests.txt; \
+    fi
+
+FROM emulator-base AS emulator
+COPY --from=emulator-build /qemu-build/qemu-system-xtensa /usr/local/bin/
+COPY --from=emulator-build /qemu-source/pc-bios/esp32-v3-rom*.bin /usr/local/share/qemu/
+COPY --from=emulator-build /qemu-source/COPYING* /usr/local/share/licenses/qemu/
+USER 65534:65534
+ENV HOME=/tmp
+CMD ["qemu-system-xtensa"]
+
 FROM node:22-bookworm-slim AS web
 WORKDIR /app/apps/web
 COPY apps/web/package*.json ./
@@ -19,24 +106,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     case "$TARGETARCH" in \
-      amd64) renode=renode-1.16.1.linux-portable-dotnet.tar.gz; renode_sha=00e113cdbd0f5354cf2f64bbe3f5a070d8958409542fca66e45ac97d982938c0; qemu_arch=x86_64; qemu_sha=fbc3bffa9fa71192847969a627a584aabe2e86d85bed4902a096ff06c2b8a815 ;; \
-      arm64) renode=renode-1.16.1.linux-arm64-portable-dotnet.tar.gz; renode_sha=fff3a098c96ed0a4ffbdff3f028c9c5fde432db09587c7bd7c99406180f90007; qemu_arch=aarch64; qemu_sha=dad4a8f44b5649b1f110963d479a77edb0ad2484cde79403e3a19c50efdd5281 ;; \
+      amd64) renode=renode-1.16.1.linux-portable-dotnet.tar.gz; renode_sha=00e113cdbd0f5354cf2f64bbe3f5a070d8958409542fca66e45ac97d982938c0 ;; \
+      arm64) renode=renode-1.16.1.linux-arm64-portable-dotnet.tar.gz; renode_sha=fff3a098c96ed0a4ffbdff3f028c9c5fde432db09587c7bd7c99406180f90007 ;; \
       *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    qemu="qemu-xtensa-softmmu-esp_develop_9.2.2_20261109-${qemu_arch}-linux-gnu.tar.xz"; \
     curl -fsSL --retry 3 "https://github.com/renode/renode/releases/download/v1.16.1/$renode" -o /tmp/renode.tar.gz; \
     echo "$renode_sha  /tmp/renode.tar.gz" | sha256sum -c -; \
-    curl -fsSL --retry 3 "https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20261109/$qemu" -o /tmp/qemu.tar.xz; \
-    echo "$qemu_sha  /tmp/qemu.tar.xz" | sha256sum -c -; \
-    mkdir -p /opt/renode /opt/qemu /opt/qemu-licenses; \
+    mkdir -p /opt/renode; \
     tar xzf /tmp/renode.tar.gz -C /opt/renode --strip-components=1; \
-    tar xJf /tmp/qemu.tar.xz -C /opt/qemu --strip-components=1; \
-    for file in COPYING COPYING.LIB; do \
-      curl -fsSL --retry 3 "https://raw.githubusercontent.com/espressif/qemu/esp-develop-9.2.2-20261109/$file" -o "/opt/qemu-licenses/$file"; \
-    done; \
-    echo '6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100  /opt/qemu-licenses/COPYING' | sha256sum -c -; \
-    echo 'dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551  /opt/qemu-licenses/COPYING.LIB' | sha256sum -c -; \
-    rm /tmp/renode.tar.gz /tmp/qemu.tar.xz
+    rm /tmp/renode.tar.gz
 
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -54,7 +132,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get update && apt-get install -y --no-install-recommends \
     kicad kicad-footprints kicad-packages3d kicad-symbols ngspice python3 python3-venv \
     g++ libglib2.0-0 libpixman-1-0 libgcrypt20 libslirp0 libfdt1 \
-    libsdl2-2.0-0 libicu74 \
+    libicu74 \
     && v="$(dpkg-query -W -f '${Version}' kicad-symbols)" \
     && v="${v#*:}" && v="${v%%\~*}" && v="${v%%-*}" \
     && printf '%s\n' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
@@ -67,7 +145,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && mkdir /data && chown trace:trace /data
 COPY --from=uv /uv /usr/local/bin/uv
 COPY --from=web /usr/local/bin/node /usr/local/bin/node
-COPY --from=emulators /opt/ /opt/
+COPY --from=emulators /opt/renode/ /opt/renode/
+COPY --from=emulator-build /qemu-build/qemu-system-xtensa /opt/qemu/bin/qemu-system-xtensa
+COPY --from=emulator-build /qemu-source/pc-bios/esp32-v3-rom*.bin /opt/qemu/share/qemu/
+COPY --from=emulator-build /qemu-source/COPYING* /opt/qemu-licenses/
+COPY --from=emulator-build /source.lock /opt/qemu-licenses/source.lock
+COPY --from=emulator-build /patches /opt/qemu-licenses/patches
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 COPY tracecad/ tracecad/

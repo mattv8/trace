@@ -162,7 +162,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- tools/esp32/qemu)
+              changes=$(git diff --name-only HEAD^1 HEAD -- tools/esp32/qemu docker/Dockerfile)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -176,10 +176,64 @@ jobs:
         if: steps.changes.outputs.changed == 'true'
         env:
           DOCKER_BUILDKIT: "1"
-        run: docker build --target test -t trace-emulator:test tools/esp32/qemu
+        run: docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test .
       - name: Report unchanged emulator inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Emulator inputs unchanged; build not needed."
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check image inputs
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            parents=$(git rev-list --parents -n 1 HEAD)
+            read -r -a parent_list <<< "$parents"
+            if [ "${#parent_list[@]}" -ne 3 ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              changes=$(git diff --name-only HEAD^1 HEAD -- docker tools/esp32/qemu tracecad examples firmware/rmt_host tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              if [ -n "$changes" ]; then
+                echo "changed=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "changed=false" >> "$GITHUB_OUTPUT"
+              fi
+            fi
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up Buildx
+        if: steps.changes.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      # The release build uses no cache, so that its signature covers only what it built itself.
+      - name: Build release image
+        if: steps.changes.outputs.changed == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          push: false
+          provenance: false
+          tags: trace:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test release image and patched emulator
+        if: steps.changes.outputs.changed == 'true'
+        run: docker run --rm --network none trace:ci sh docker/scripts/smoke.sh
+      - name: Report unchanged image inputs
+        if: steps.changes.outputs.changed == 'false'
+        run: echo "Image inputs unchanged; build not needed."
 
   stack:
     runs-on: ubuntu-latest
@@ -198,7 +252,7 @@ jobs:
 
   required:
     if: always()
-    needs: [backend, web, mcu, renode, netsim, esp32-emulator, stack]
+    needs: [backend, web, mcu, renode, netsim, esp32-emulator, image, stack]
     runs-on: ubuntu-latest
     steps:
       - name: Require all CI jobs
