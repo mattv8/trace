@@ -68,6 +68,99 @@ def wait_for(path, predicate, timeout=150):
     raise RuntimeError(f"Timed out waiting for {path}")
 
 
+class SessionWatch:
+    def __init__(self, base, run_id):
+        self.base = base
+        self.run_id = run_id
+        self.events = []
+        self.serial = b""
+        self.events_after = 0
+        self.serial_after = 0
+        self.phase = ""
+        self.answer = None
+
+    def path(self):
+        return (f"{self.base}/runs/{self.run_id}/live?events_after={self.events_after}"
+                f"&serial_after={self.serial_after}&phase={self.phase}&wait=10")
+
+    def poll(self):
+        answer = request(self.path())
+        self.events.extend(answer["events"])
+        self.events_after = answer["next"]
+        self.phase = answer["phase"]
+        self.answer = answer
+        if answer["serial"] is not None:
+            self.serial += base64.b64decode(answer["serial"]["data"])
+            self.serial_after = answer["serial"]["next"]
+
+    def until(self, predicate, description, timeout=30):
+        deadline = time.monotonic() + timeout
+        while not predicate(self):
+            if self.phase == "off":
+                raise RuntimeError(f"{self.run_id}: session ended before {description}: {self.answer['session']}")
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"{self.run_id}: timed out waiting for {description}")
+            self.poll()
+
+
+def run_sessions(name):
+    base = f"/api/projects/{name}/firmware"
+    revision = request(f"/api/projects/{name}")["revision"]
+    target = {"expected": revision, "ref": "U1"}
+    before = request(base + "/qualification")
+
+    recorded = request(base + "/start", target)
+    if recorded["kind"] != "start":
+        raise RuntimeError(f"{name}: expected start run: {recorded}")
+    status = wait_for(base + "/runs/" + recorded["id"],
+                      lambda value: value["status"] not in ("queued", "running"))
+    if status["status"] != "unknown" or status["checks"] != []:
+        raise RuntimeError(f"{name}: unexpected start result: {status}")
+    serial = request(base + "/runs/" + recorded["id"] + "/serial")
+    if "LAB_DIAGNOSTIC" not in serial["text"]:
+        raise RuntimeError(f"{name}: start serial missing LAB_DIAGNOSTIC")
+    print(f"{name}: recorded start: pass", flush=True)
+
+    for turn in range(2):
+        run = request(base + "/live", target)
+        if run["kind"] != "live":
+            raise RuntimeError(f"{name}: expected live run: {run}")
+        watch = SessionWatch(base, run["id"])
+        watch.until(lambda value: value.phase == "on", "phase on", timeout=120)
+        if turn == 0:
+            refusal = request(base + "/live", target, 409)
+            if refusal.get("code") != "already-on":
+                raise RuntimeError(f"{name}: unexpected duplicate live refusal: {refusal}")
+            watch.until(lambda value: b"LAB_DIAGNOSTIC READY" in value.serial, "LAB_DIAGNOSTIC READY")
+            command = {"expected": revision, "run_id": run["id"], "level": 1}
+            request(base + "/inject", {**command, "gpio": 27})
+            watch.until(lambda value: any(event.get("kind") == "gpio" and event.get("gpio") == 25
+                                          and event.get("level") == 1 for event in value.events),
+                        "GPIO25 high")
+            request(base + "/inject", {**command, "gpio": 32})
+            watch.until(lambda value: b"LAB_DIAGNOSTIC PASS OUTPUT_LOW" in value.serial,
+                        "LAB_DIAGNOSTIC PASS OUTPUT_LOW")
+            print(f"{name}: live pin commands: pass", flush=True)
+        request(base + "/stop", {"run_id": run["id"]})
+        watch.until(lambda value: value.phase == "off", "phase off")
+        if watch.answer["session"] is None or watch.answer["session"]["reason"] != "stopped":
+            raise RuntimeError(f"{name}: unexpected live stop: {watch.answer}")
+        status = request(base + "/runs/" + run["id"])
+        elapsed = watch.answer["session"]["elapsed_ms"]
+        checks = [{"kind": "session", "status": "unknown", "detail": "stopped", "elapsed_ms": elapsed}]
+        if (type(elapsed) is not int or not 0 <= elapsed <= 60000
+                or status["status"] != "unknown" or status["checks"] != checks):
+            raise RuntimeError(f"{name}: unexpected live result: {status}")
+        stored = request(base + "/runs/" + run["id"] + "/serial")
+        if stored["text"] != watch.serial.decode("utf-8", errors="replace"):
+            raise RuntimeError(f"{name}: live and stored serial differ")
+        print(f"{name}: live session {turn + 1}: pass", flush=True)
+
+    if request(base + "/qualification") != before:
+        raise RuntimeError(f"{name}: qualification changed after sessions")
+    print(f"{name}: qualification unchanged: pass", flush=True)
+
+
 def run_scenario(row):
     name = row["project"]
     print(f"{name}: starting", flush=True)
@@ -136,6 +229,7 @@ request("/api/auth/login", {"email": "stack@example.test", "password": PASSWORD}
 if sys.argv[2] == "run":
     for scenario in SCENARIOS:
         run_scenario(scenario)
+    run_sessions(SCENARIOS[0]["project"])
 elif sys.argv[2] == "old":
     row = next(scenario for scenario in SCENARIOS if scenario.get("old_compose"))
     base = f"/api/projects/{row['project']}/firmware"
