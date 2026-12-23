@@ -52,6 +52,11 @@ def test_rejects_missing_feedback_capability():
         couple(Firmware(), electrical, scenario())
 
 
+def test_exact_decimal_endpoint_is_sampled_once():
+    result = couple(Firmware(), Electrical(), {**scenario(), "duration_s": 0.07, "step_s": 0.01})
+    assert [sample["time_s"] for sample in result["samples"]] == pytest.approx([i / 100 for i in range(8)])
+
+
 @pytest.mark.parametrize("change", ["identity", "late", "negative", "unknown_pin", "missing_state", "time"])
 def test_rejects_invalid_adapter_behavior(change):
     fw, electrical, settings = Firmware(), Electrical(), scenario()

@@ -169,7 +169,9 @@ def _couple(firmware: FirmwareAdapter, electrical: ElectricalAdapter, scenario: 
     ]}
     previous = -1.0
     for index in range(math.ceil(duration / step) + 1):
-        current = min(index * step, duration)
+        current = index * step
+        if current >= duration or abs(current - duration) <= math.ulp(duration):
+            current = duration
         if current <= previous:
             raise ValueError("Nonmonotonic synchronization time")
         events = _events(firmware.step_until(current, deepcopy(inputs)), pins, previous, current)
@@ -179,5 +181,7 @@ def _couple(firmware: FirmwareAdapter, electrical: ElectricalAdapter, scenario: 
         inputs = _inputs(feedback, pins, timed=True, time_s=current)
         result["events"].extend(events)
         result["samples"].append({"time_s": current, **deepcopy(inputs)})
+        if current == duration:
+            break
         previous = current
     return result
