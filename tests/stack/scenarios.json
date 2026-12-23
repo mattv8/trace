@@ -1,0 +1,111 @@
+[
+  {
+    "project": "firmware-pass",
+    "status": "pass",
+    "old_compose": true,
+    "trace_pulse_gpio": 25,
+    "expected_checks": [{"kind": "pulse", "gpio": 25, "status": "pass"}],
+    "scenario": {
+      "id": "functional",
+      "observe_from_ns": 1000000000,
+      "end_ns": 15000000000,
+      "inputs": [{"at_ns": 5000000000, "gpio": 27, "level": 1}],
+      "feedback": [{"output": 25, "input": 32, "delay_ns": 200000000, "inverted": false}],
+      "pulls": {"27": 0, "32": 0},
+      "checks": [{"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 200000000, "max_ns": 230000000}]
+    }
+  },
+  {
+    "project": "firmware-fail",
+    "status": "fail",
+    "expected_checks": [{"kind": "pulse", "gpio": 25, "status": "fail", "detail": "pulse width outside bounds"}],
+    "scenario": {
+      "id": "too-short",
+      "observe_from_ns": 1000000000,
+      "end_ns": 15000000000,
+      "inputs": [{"at_ns": 5000000000, "gpio": 27, "level": 1}],
+      "feedback": [{"output": 25, "input": 32, "delay_ns": 200000000, "inverted": false}],
+      "pulls": {"27": 0, "32": 0},
+      "checks": [{"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 1000000000}]
+    }
+  },
+  {
+    "project": "firmware-serial",
+    "status": "pass",
+    "serial_contains": "LAB_DIAGNOSTIC PASS OUTPUT_LOW",
+    "expected_checks": [
+      {"kind": "pulse", "gpio": 25, "status": "pass"},
+      {"kind": "serial", "contains": "LAB_DIAGNOSTIC PASS OUTPUT_LOW", "status": "pass"},
+      {"kind": "serial", "excludes": "Guru Meditation", "status": "pass"}
+    ],
+    "scenario": {
+      "id": "functional",
+      "observe_from_ns": 1000000000,
+      "end_ns": 15000000000,
+      "inputs": [{"at_ns": 5000000000, "gpio": 27, "level": 1}],
+      "feedback": [{"output": 25, "input": 32, "delay_ns": 200000000, "inverted": false}],
+      "pulls": {"27": 0, "32": 0},
+      "checks": [
+        {"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 200000000, "max_ns": 230000000},
+        {"kind": "serial", "contains": "LAB_DIAGNOSTIC PASS OUTPUT_LOW"},
+        {"kind": "serial", "excludes": "Guru Meditation"}
+      ]
+    }
+  },
+  {
+    "project": "analog-mini",
+    "firmware_dir": "lab-analog",
+    "status": "pass",
+    "component": {"pins": {"9": "sense", "13": "output"}, "mcu": {"pads": {"34": "9", "25": "13"}}},
+    "expected_checks": [
+      {"kind": "pulse", "gpio": 25, "status": "pass"},
+      {"kind": "serial", "contains": "LAB_ANALOG 1000 mV LOW", "status": "pass"},
+      {"kind": "serial", "contains": "LAB_ANALOG 2000 mV HIGH", "status": "pass"},
+      {"kind": "serial", "excludes": "Guru Meditation", "status": "pass"}
+    ],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000,
+      "analog": [{"at_ns": 0, "gpio": 34, "mv": 1000}, {"at_ns": 5000000000, "gpio": 34, "mv": 2000},
+                 {"at_ns": 7000000000, "gpio": 34, "mv": 1000}],
+      "checks": [{"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 1800000000, "max_ns": 2200000000},
+                 {"kind": "serial", "contains": "LAB_ANALOG 1000 mV LOW"},
+                 {"kind": "serial", "contains": "LAB_ANALOG 2000 mV HIGH"},
+                 {"kind": "serial", "excludes": "Guru Meditation"}]
+    }
+  },
+  {
+    "project": "analog-large",
+    "firmware_dir": "lab-analog-16mb",
+    "flash_bytes": 16777216,
+    "target": "esp32-wroom-32e-n16",
+    "status": "pass",
+    "component": {"mpn": "ESP32-WROOM-32E-N16", "footprint": "RF_Module:ESP32-WROOM-32E",
+                  "pins": {"6": "sense", "10": "output"}, "mcu": null},
+    "expected_checks": [
+      {"kind": "pulse", "gpio": 25, "status": "pass"},
+      {"kind": "serial", "contains": "LAB_ANALOG 1000 mV LOW", "status": "pass"},
+      {"kind": "serial", "contains": "LAB_ANALOG 2000 mV HIGH", "status": "pass"},
+      {"kind": "serial", "excludes": "Guru Meditation", "status": "pass"}
+    ],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000,
+      "analog": [{"at_ns": 0, "gpio": 34, "mv": 1000}, {"at_ns": 5000000000, "gpio": 34, "mv": 2000},
+                 {"at_ns": 7000000000, "gpio": 34, "mv": 1000}],
+      "checks": [{"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 1800000000, "max_ns": 2200000000},
+                 {"kind": "serial", "contains": "LAB_ANALOG 1000 mV LOW"},
+                 {"kind": "serial", "contains": "LAB_ANALOG 2000 mV HIGH"},
+                 {"kind": "serial", "excludes": "Guru Meditation"}]
+    }
+  },
+  {
+    "project": "analog-undeclared",
+    "firmware_dir": "lab-analog",
+    "status": "unknown",
+    "component": {"pins": {"9": "sense", "13": "output"}, "mcu": {"pads": {"34": "9", "25": "13"}}},
+    "expected_checks": [{"kind": "serial", "excludes": "Guru Meditation", "status": "unknown"}],
+    "scenario": {
+      "id": "functional", "observe_from_ns": 1000000000, "end_ns": 9000000000,
+      "checks": [{"kind": "serial", "excludes": "Guru Meditation"}]
+    }
+  }
+]
