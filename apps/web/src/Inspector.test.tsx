@@ -71,7 +71,7 @@ describe('Inspector', () => {
     expect(html.indexOf(`data-revision="${revision}"`)).toBeLessThan(html.indexOf('data-revision="older"'))
     expect(html).toContain('<span class="mono">revision1234</span>')
     expect(html.match(/>Latest</g)).toHaveLength(1)
-    expect(html).toContain('aria-label="Revision revision1234, latest, viewing"')
+    expect(html).toContain('aria-label="Revision revision1234, latest"')
     expect(html).toContain('aria-label="Revision older"')
     expect(html.match(/aria-current="true"/g)).toHaveLength(1)
   })
@@ -79,7 +79,7 @@ describe('Inspector', () => {
   it('marks an older viewed revision and folds revisions when a component is selected', () => {
     const html = render([], { revisions: true, viewed: 'older', selected: true })
     expect(html).toContain('aria-label="Revision revision1234, latest"')
-    expect(html).toContain('aria-label="Revision older, viewing"')
+    expect(html).toContain('aria-label="Revision older"')
     expect(html.match(/<button[^>]*data-revision="older"[^>]*>/)?.[0]).toContain('aria-current="true"')
     expect(html.match(/aria-current="true"/g)).toHaveLength(1)
     expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')

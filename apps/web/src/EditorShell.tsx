@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { MetaRow } from './MetaRow'
 import { relativeTime } from './labRuns'
 import type { Component, GeneralAccess, Project } from './types'
@@ -188,6 +188,19 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
 }) {
   const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
+  const revisionToFocus = useRef('')
+  const viewedRevision = project?.revision ?? ''
+  useEffect(() => {
+    // Switching revision reloads the project and remounts the list; put focus back on the chosen row.
+    if (!viewedRevision || viewedRevision !== revisionToFocus.current) return
+    revisionToFocus.current = ''
+    document.querySelector<HTMLElement>(`#project-revision-list [data-revision="${CSS.escape(viewedRevision)}"]`)?.focus()
+  }, [viewedRevision])
+  const switchRevision = (revision: string) => {
+    if (!onRevision || revision === viewedRevision) return
+    revisionToFocus.current = revision
+    onRevision(revision)
+  }
   return <aside id="inspector">
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
@@ -240,8 +253,8 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
         <nav id="project-revision-list" className="project-revision-list" aria-label="Revisions">
           {project.history.map(item => <button type="button" className="list-row project-revision-row" key={item} data-revision={item}
             aria-current={item === project.revision ? 'true' : undefined}
-            aria-label={`Revision ${item.slice(0, 12)}${item === project.history[0] ? ', latest' : ''}${item === project.revision ? ', viewing' : ''}`}
-            onClick={() => onRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>)}
+            aria-label={`Revision ${item.slice(0, 12)}${item === project.history[0] ? ', latest' : ''}`}
+            onClick={() => switchRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>)}
         </nav>
       </div>
     </details>}
