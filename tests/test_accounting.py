@@ -780,6 +780,146 @@ def test_simulation_finish_locks_project_before_usage(account, monkeypatch):
         pass
 
 
+def test_firmware_admission_rejects_changed_owner(firmware_projects, account, monkeypatch):
+    from contextlib import contextmanager
+
+    from tracecad.identity import accounting
+    from tracecad.identity.context import bind
+
+    original = accounting.connect
+
+    class ChangedOwner:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, query, *args, **kwargs):
+            if query == "SELECT owner_id FROM projects WHERE id = %s":
+                return self.conn.execute("SELECT 'changed-owner' AS owner_id")
+            return self.conn.execute(query, *args, **kwargs)
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        with original(*args, **kwargs) as conn:
+            yield ChangedOwner(conn)
+
+    monkeypatch.setattr(accounting, "connect", connect)
+    with (bind(account), pytest.raises(RuntimeError, match="project owner changed; retry"),
+          accounting.firmware_admission(firmware_projects, "project", "a" * 32, "write")):
+        pass
+
+
+def test_firmware_admission_waits_for_transfer_and_rejects_stale_owner(firmware_projects, account, monkeypatch):
+    import time
+    from contextlib import contextmanager
+    from dataclasses import replace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from tracecad.identity import accounting, projects
+    from tracecad.identity.context import bind
+    from tracecad.identity.db import connect, now
+
+    with connect(account.db, write=True) as conn:
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES ('project-id', 'editor', 'editor', 'user', %s, %s)""", (now(), now()),
+        )
+    owner_read, resume_admission = threading.Event(), threading.Event()
+    transfer_updated, commit_transfer = threading.Event(), threading.Event()
+    admission_done = threading.Event()
+    errors, admission_errors, backend_pid = [], [], []
+    original_accounting, original_projects = accounting.connect, projects.connect
+
+    class AdmissionConnection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, query, *args, **kwargs):
+            result = self.conn.execute(query, *args, **kwargs)
+            if query == "SELECT owner_id FROM projects WHERE slug = %s":
+                backend_pid.append(self.conn.info.backend_pid)
+                owner_read.set()
+                assert resume_admission.wait(5)
+            return result
+
+    class TransferConnection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        def execute(self, query, *args, **kwargs):
+            result = self.conn.execute(query, *args, **kwargs)
+            if query.startswith("UPDATE projects SET owner_id"):
+                transfer_updated.set()
+                assert commit_transfer.wait(5)
+            return result
+
+    @contextmanager
+    def admission_connect(*args, **kwargs):
+        with original_accounting(*args, **kwargs) as conn:
+            yield AdmissionConnection(conn)
+
+    @contextmanager
+    def transfer_connect(*args, **kwargs):
+        with original_projects(*args, **kwargs) as conn:
+            yield TransferConnection(conn)
+
+    monkeypatch.setattr(accounting, "connect", admission_connect)
+    monkeypatch.setattr(projects, "connect", transfer_connect)
+    monkeypatch.setattr(projects.notifications, "queue_project_transferred", lambda *args, **kwargs: "skipped")
+    app = FastAPI()
+    projects.install(app)
+
+    def admission():
+        try:
+            with bind(account), accounting.firmware_admission(firmware_projects, "project", "a" * 32, "write"):
+                admission_errors.append("admitted")
+        except Exception as error:  # noqa: BLE001 - report worker outcome
+            admission_errors.append(error)
+        finally:
+            admission_done.set()
+
+    def transfer():
+        try:
+            with bind(replace(account, session_id="interactive")), TestClient(app) as client:
+                response = client.post("/api/projects/project/transfer", json={"user_id": "editor"})
+                assert response.status_code == 200
+        except Exception as error:  # noqa: BLE001 - report worker failure
+            errors.append(error)
+
+    admission_thread = threading.Thread(target=admission)
+    transfer_thread = threading.Thread(target=transfer)
+    admission_thread.start()
+    try:
+        assert owner_read.wait(5)
+        transfer_thread.start()
+        assert transfer_updated.wait(5)
+        resume_admission.set()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with connect(account.db) as conn:
+                waiting = conn.execute(
+                    "SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid=%s", (backend_pid[0],),
+                ).fetchone()
+            if waiting and waiting["wait_event_type"] == "Lock" and waiting["wait_event"] == "advisory":
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("admission did not wait on the transfer advisory lock")
+        assert not admission_done.is_set()
+    finally:
+        resume_admission.set()
+        commit_transfer.set()
+        admission_thread.join(10)
+        if transfer_thread.ident is not None:
+            transfer_thread.join(10)
+    assert not admission_thread.is_alive() and not transfer_thread.is_alive()
+    assert not errors
+    assert len(admission_errors) == 1
+    assert isinstance(admission_errors[0], RuntimeError)
+    assert str(admission_errors[0]) == "project owner changed; retry"
+
+
 def test_paused_publisher_keeps_old_missing_usage_queued(firmware_projects, account, monkeypatch):
     from tracecad.firmware.ledger import Ledger
     from tracecad.firmware.service import Lab
