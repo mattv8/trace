@@ -1,10 +1,12 @@
 import { useRef, useState, type FormEvent } from 'react'
 import { request, type User } from '../accountApi'
+import { MetaRow } from '../MetaRow'
 import { AdminActivity } from './AdminActivity'
 import { ConfirmAction, ErrorBanner, PageShell, Panel, ResourceStatus, SecretBanner, formatDate, formatTime, useAction, useResource, type Secret } from './shared'
 import './AdminPanel.css'
 
 interface Invitation { id: string; email_normalized: string; expires_at: number; accepted_at: number | null; revoked_at: number | null }
+interface GithubRequest { id: string; github_id: string; login: string; email: string; created_at: number }
 interface Usage { user_id: string; email: string; projects: number; revisions: number; jobs: number; duration_ms: number; total_bytes: number; failed_jobs: number; last_active_at: number | null }
 type InvitationState = 'pending' | 'accepted' | 'revoked' | 'expired'
 type View = 'members' | 'usage' | 'activity'
@@ -42,6 +44,8 @@ const invitationStatus: Record<InvitationState, { label: string; status: string 
 }
 
 function Members({ currentUserId }: { currentUserId?: string }) {
+  const requests = useResource<GithubRequest[]>('/api/admin/github-requests')
+  const requestsAction = useAction()
   const users = useResource<User[]>('/api/admin/users')
   const invitations = useResource<Invitation[]>('/api/admin/invitations')
   const usersAction = useAction()
@@ -60,11 +64,17 @@ function Members({ currentUserId }: { currentUserId?: string }) {
     document.getElementById('admin-users-title')?.focus()
   }
 
+  async function decideRequest(item: GithubRequest, decision: 'approve' | 'reject') {
+    const result = await requestsAction.run(() => request(`/api/admin/github-requests/${encodeURIComponent(item.id)}`, 'POST', { decision }))
+    if (result) { requests.reload(); users.reload() }
+    document.getElementById('admin-github-requests-title')?.focus()
+  }
+
   async function issueReset(user: User, button: HTMLButtonElement) {
     const issued = await usersAction.run(() => request<{ token: string }>(`/api/admin/users/${encodeURIComponent(user.id)}/reset`, 'POST', {}))
     if (issued) {
       resetButton.current = button
-      setUserSecret({ title: `Reset link for ${user.email}`, value: accountLink('reset', issued.token), hint: 'Works once. Share it only with this member.' })
+      setUserSecret({ title: `Reset link for ${user.email}`, value: accountLink('reset', issued.token), hint: user.github_login ? 'Works once. Share it only with this member. Redeeming it unlinks GitHub.' : 'Works once. Share it only with this member.' })
     }
   }
 
@@ -101,11 +111,25 @@ function Members({ currentUserId }: { currentUserId?: string }) {
   const now = Math.floor(Date.now() / 1000)
   const visibleInvitations = invitations.data?.filter(item => filter === 'all' || invitationState(item, now) === 'pending')
   return <>
+    <Panel id="admin-github-requests" title="Access requests" description="People signing in with GitHub need approval before joining as members." error={requestsAction.error} onDismissError={() => requestsAction.setError(null)} action={<button type="button" className="btn" data-variant="secondary" disabled={requests.loading} onClick={requests.reload}>Refresh requests</button>}>
+      <ResourceStatus resource={requests} label="access requests" />
+      {requests.data?.length === 0 && <div className="empty-state" data-inline>No pending access requests.</div>}
+      <div id="admin-github-request-list" className="record-list">{requests.data?.map(item => <div className="record" data-request-id={item.id} key={item.id}>
+        <div><strong>@{item.login}</strong> <span className="badge" data-status="neutral">Waiting</span><span className="admin-sub">{item.email}</span><MetaRow items={[`GitHub ID ${item.github_id}`, `Requested ${formatDate(item.created_at)}`]} /></div>
+        <div className="record-actions">
+          <ConfirmAction label="Approve as member" confirmLabel="Confirm approval" subject={item.login} consequence="Creates a member account." disabled={requestsAction.busy} onConfirm={() => void decideRequest(item, 'approve')} />
+          <ConfirmAction label="Reject" confirmLabel="Confirm rejection" subject={item.login} consequence="This access request will be rejected." disabled={requestsAction.busy} onConfirm={() => void decideRequest(item, 'reject')} />
+        </div>
+      </div>)}</div>
+    </Panel>
     <Panel error={usersAction.error} onDismissError={() => usersAction.setError(null)} id="admin-users" title="Members">
       {userSecret && <SecretBanner secret={userSecret} secretFor="reset" copyLabel="Copy reset link" onDismiss={() => { setUserSecret(null); resetButton.current?.focus() }} />}
       <ResourceStatus resource={users} label="members" />
       {users.data && <div id="admin-user-table" className="record-list">{users.data.map(user => <div className="record admin-member" key={user.id} data-user-id={user.id}>
-        <div><strong>{user.display_name}</strong>{user.id === currentUserId && <> <span className="badge" data-status="neutral">You</span></>}<span className="admin-sub">{user.email}</span></div>
+        <div><strong>{user.display_name}</strong>{user.id === currentUserId && <> <span className="badge" data-status="neutral">You</span></>}<span className="admin-sub">{user.email}</span>
+          <span className="admin-sub">{user.github_login ? `${user.has_password === false ? 'GitHub only' : 'Password and GitHub'} (@${user.github_login})` : user.has_password === false ? 'No sign-in method' : 'Password only'}</span>
+          {user.github_login && user.status === 'active' && <span className="admin-sub">Redeeming a reset link unlinks GitHub.</span>}
+        </div>
         <span>{user.site_role === 'admin' ? 'Admin' : 'Member'}</span>
         <span className="badge" data-status={user.status === 'active' ? 'pass' : 'warning'}>{user.status === 'active' ? 'Active' : 'Disabled'}</span>
         <span className="account-muted">{formatTime(user.last_login_at)}</span>

@@ -1,7 +1,8 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { AccountPanel, PasswordPanel, tokenExpiryState } from './AccountPanel'
+import { SignInMethods, verificationIsFresh } from './SignInMethods'
 
 const mockState = vi.hoisted(() => ({
   error: null as string | null,
@@ -21,6 +22,57 @@ beforeEach(() => {
   mockState.error = null
   mockState.resources = {}
 })
+afterEach(() => vi.unstubAllGlobals())
+
+test.each(['conflict', 'error'])('shows an alert for authenticated GitHub %s callbacks', result => {
+  vi.stubGlobal('window', { location: { search: `?github=${result}` } })
+  mockState.resources['/api/auth/me'] = { mode: 'accounts', github_enabled: true, user: { github_login: null, has_password: true } }
+  const html = renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
+  const panel = html.split('id="account-signin-methods"')[1].split('</section>')[0]
+  expect(panel).toContain('role="alert"')
+  expect(panel).toContain('id="account-github-error"')
+})
+
+test('linked callback announces success within sign-in methods', () => {
+  vi.stubGlobal('window', { location: { search: '?github=linked' } })
+  mockState.resources['/api/auth/me'] = { mode: 'accounts', github_enabled: true, user: { github_login: 'octocat', has_password: true } }
+  const html = renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
+  const panel = html.split('id="account-signin-methods"')[1].split('</section>')[0]
+  expect(panel).toContain('role="status"')
+})
+
+test('verification expires at ten minutes and never accepts future timestamps', () => {
+  expect(verificationIsFresh(1000, 1000)).toBe(true)
+  expect(verificationIsFresh(1000, 600999)).toBe(true)
+  expect(verificationIsFresh(1000, 601000)).toBe(false)
+  expect(verificationIsFresh(1000, 999)).toBe(false)
+  expect(verificationIsFresh(null, 1000)).toBe(false)
+})
+
+test('verified callback opens password entry only while verification is fresh', () => {
+  vi.spyOn(Date, 'now').mockReturnValue(1000)
+  const render = (verifiedAt: number | null) => renderToStaticMarkup(createElement(SignInMethods, { login: 'octocat', hasPassword: false, verifiedAt, onChanged: () => {} }))
+  expect(render(1000)).toContain('id="signin-method-password"')
+  expect(render(-600000)).not.toContain('id="signin-method-password"')
+  vi.restoreAllMocks()
+})
+
+test('verified callback requires a fresh server deadline before password entry', () => {
+  vi.stubGlobal('window', { location: { search: '?github=verified' } })
+  vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
+  const render = (deadline?: number, serverTime?: number) => {
+    mockState.resources['/api/auth/me'] = { mode: 'accounts', github_enabled: true, github_verified_until: deadline, server_time: serverTime, user: { github_login: 'octocat', has_password: false } }
+    return renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
+  }
+  expect(render()).not.toContain('id="signin-method-password"')
+  expect(render()).toContain('id="signin-method-verify"')
+  expect(render(501)).toContain('id="signin-method-verify"')
+  expect(render(500, 500)).toContain('id="signin-method-verify"')
+  expect(render(499, 500)).not.toContain('id="signin-method-password"')
+  expect(render(500.5, 500)).not.toContain('id="signin-method-password"')
+  expect(render(501, 500)).toContain('id="signin-method-password"')
+  vi.restoreAllMocks()
+})
 
 test('account shows its sections and keeps password folded by default', () => {
   const html = renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
@@ -30,6 +82,27 @@ test('account shows its sections and keeps password folded by default', () => {
   expect(html).not.toContain('id="account-password-form"')
   expect(html).toContain('maxLength="256"')
   expect(html).not.toMatch(/role="(menu|menuitem)"/)
+})
+
+test('passwordless accounts do not offer the change-password panel', () => {
+  mockState.resources['/api/auth/me'] = { mode: 'accounts', github_enabled: true, user: { github_login: 'octocat', has_password: false } }
+  const html = renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
+  expect(html).not.toContain('id="account-password"')
+  expect(html).toContain('@octocat')
+  expect(html).toContain('Set password')
+})
+
+test('GitHub actions follow provider and linked identity state', () => {
+  const render = () => renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
+  mockState.resources['/api/auth/me'] = { mode: 'accounts', github_enabled: false, user: { github_login: null, has_password: true } }
+  expect(render()).not.toContain('id="account-signin-methods"')
+  mockState.resources['/api/auth/me'] = { mode: 'accounts', github_enabled: true, user: { github_login: null, has_password: true } }
+  expect(render()).toContain('Link GitHub account')
+  expect(render()).not.toContain('Unlink GitHub account')
+  mockState.resources['/api/auth/me'] = { mode: 'accounts', github_enabled: true, user: { github_login: 'octocat', has_password: true } }
+  expect(render()).toContain('Unlink GitHub account')
+  expect(render()).toContain('Switch to GitHub only')
+  expect(render()).not.toContain('Link GitHub account')
 })
 
 test('open password form retains its hooks and constraints', () => {

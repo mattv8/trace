@@ -14,6 +14,19 @@ test('activity labels distinguish unsuccessful sign-ins and preserve unknown act
   expect(activityLabel('unrecognized', 'success')).toBe('unrecognized')
 })
 
+test('GitHub activity has readable labels and distinguishes failures', () => {
+  const actions = [
+    'github.login', 'github.verify', 'github.password', 'github.request', 'github.link',
+    'github.unlink', 'github.password.remove', 'github.password.set',
+    'github.request.approve', 'github.request.reject',
+  ]
+  for (const action of actions) {
+    const success = activityLabel(action, 'success')
+    expect(success).not.toBe(action)
+    expect(activityLabel(action, 'failure')).not.toBe(success)
+  }
+})
+
 test('activity query encodes filters and cursors', () => {
   expect(activityQuery('', false)).toBe('/api/admin/audit')
   expect(activityQuery('sign-ins', true, 'a/b')).toBe('/api/admin/audit?category=sign-ins&failures=true&before=a%2Fb')

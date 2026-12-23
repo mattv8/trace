@@ -123,6 +123,7 @@ def authorize_client(page: Page, url: str) -> None:
         "resource": f"{url}/mcp",
     }
     page.goto(f"{url}/authorize?{urlencode(parameters)}")
+    expect(page.get_by_role("button", name="Continue with GitHub")).to_have_count(0)
     sign_in(page, ADMIN)
     expect(page.get_by_role("heading", name="Allow Trace smoke to use your Trace account?")).to_be_visible()
     with page.expect_response(lambda r: r.url == f"{url}/authorize" and r.request.method == "POST") as decision:
@@ -723,6 +724,118 @@ def redeem_email(member: Page, url: str, html: str, reset_link: str) -> None:
         context.close()
 
 
+def exercise_github(admin: Page, applicant: Page, url: str) -> None:
+    def authorize(page: Page, code: str) -> None:
+        def redirect(route: Route) -> None:
+            params = parse_qs(urlsplit(route.request.url).query)
+            assert params["client_id"] == ["synthetic-client"]
+            assert params["redirect_uri"] == [f"{url}/api/auth/github/callback"]
+            route.fulfill(status=302, headers={
+                "Location": f"{params['redirect_uri'][0]}?{urlencode({'state': params['state'][0], 'code': code})}",
+            })
+
+        page.route("https://github.com/login/oauth/authorize?*", redirect)
+
+    authorize(applicant, "applicant")
+    applicant.goto(url)
+    applicant.get_by_role("button", name="Continue with GitHub").click()
+    expect(applicant.locator("#account-github-result")).to_have_attribute("role", "status")
+    assert applicant.request.get(f"{url}/api/auth/me").json()["user"] is None
+
+    admin.goto(url)
+    admin.get_by_role("button", name="Use email and password").click()
+    expect(admin.get_by_label("Email", exact=True)).to_be_focused()
+    sign_in(admin, ADMIN)
+    expect_project_home(admin)
+    menu(admin, "Administration…")
+    request = admin.locator("#admin-github-request-list [data-request-id]").filter(has_text="@octo")
+    expect(request).to_contain_text("octo@example.org")
+    expect(request).to_contain_text("123")
+    request.get_by_role("button", name="Approve as member octo").click()
+    request.get_by_role("button", name="Confirm approval octo").click()
+    expect(request).to_have_count(0)
+
+    applicant.get_by_role("button", name="Back to sign in").click()
+    applicant.get_by_role("button", name="Continue with GitHub").click()
+    expect(applicant.locator("#app-bar")).to_be_visible()
+    user = applicant.request.get(f"{url}/api/auth/me").json()["user"]
+    assert user["email"] == "octo@example.org" and user["site_role"] == "member"
+    assert user["github_login"] == "octo" and user["has_password"] is False
+
+    authorize(admin, "admin")
+    admin.locator("#admin-panel").get_by_role("button", name="Close").click()
+    menu(admin, "Account…")
+    methods = admin.locator("#account-signin-methods")
+    methods.get_by_role("button", name="Link GitHub account").click()
+    form = admin.locator("#account-signin-method-form")
+    form.get_by_label("Current password").fill(PASSWORD)
+    form.get_by_role("button", name="Link GitHub account").click()
+    expect(methods).to_contain_text("@admin-octo")
+    assert admin.request.get(f"{url}/api/auth/me").json()["user"]["github_login"] == "admin-octo"
+    methods.get_by_role("button", name="Switch to GitHub only").click()
+    form.get_by_role("button", name="Verify GitHub account").click()
+    expect(form.get_by_label("Current password")).to_be_visible()
+    form.get_by_label("Current password").fill(PASSWORD)
+    with admin.expect_response(lambda response: response.url == f"{url}/api/auth/github/remove-password") as removal:
+        form.get_by_role("button", name="Switch to GitHub only").click()
+    assert removal.value.status == 409
+    assert removal.value.json()["detail"] == "A password administrator is required"
+    expect(methods.get_by_role("alert")).to_be_visible()
+    assert admin.request.get(f"{url}/api/auth/me").json()["user"]["has_password"] is True
+
+
+def run_github_browser(home: str, env: dict[str, str], playwright) -> None:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    url = f"http://127.0.0.1:{port}"
+    secret = Path(home) / "synthetic-github-secret"
+    secret.write_text("synthetic-secret")
+    github_env = {**env, "TRACE_PUBLIC_URL": url, "TRACE_GITHUB_CLIENT_ID": "synthetic-client",
+                  "TRACE_GITHUB_CLIENT_SECRET_FILE": str(secret)}
+    script = """
+from tracecad.identity import github
+from tracecad.cli import main
+identities = {
+    'applicant': github.Identity('123', 'octo', 'octo@example.org'),
+    'admin': github.Identity('456', 'admin-octo', 'admin-octo@example.org'),
+}
+github.exchange = lambda code, verifier: identities[code]
+main()
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", script, "serve", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=ROOT, env=github_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as server:
+        try:
+            for _ in range(100):
+                if server.poll() is not None:
+                    raise RuntimeError("GitHub accounts server exited before becoming ready")
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                        break
+                except OSError:
+                    time.sleep(0.1)
+            else:
+                raise RuntimeError("GitHub accounts server did not become ready")
+            browser = playwright.chromium.launch(
+                executable_path=os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH")
+            )
+            try:
+                admin = browser.new_context()
+                applicant = browser.new_context()
+                try:
+                    exercise_github(admin.new_page(), applicant.new_page(), url)
+                finally:
+                    admin.close()
+                    applicant.close()
+            finally:
+                browser.close()
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+
+
 def check_agent_setup(page: Page, label: str) -> None:
     for client in ("opencode", "chatgpt"):
         page.locator(f'#onboarding-clients [data-client="{client}"]').click()
@@ -1088,6 +1201,8 @@ def main() -> None:
                 env.pop("TRACE_TOKEN", None)
                 env.pop("TRACE_TOKEN_FILE", None)
                 env.pop("TRACE_IDENTITY_DB_FILE", None)
+                env.pop("TRACE_GITHUB_CLIENT_ID", None)
+                env.pop("TRACE_GITHUB_CLIENT_SECRET_FILE", None)
                 for name in tuple(env):
                     if name.startswith("TRACE_SMTP_"):
                         env.pop(name)
@@ -1121,6 +1236,7 @@ def main() -> None:
                                     member.close()
                             finally:
                                 browser.close()
+                            run_github_browser(home, env, playwright)
                         print("PASS accounts browser smoke")
                     finally:
                         server.terminate()

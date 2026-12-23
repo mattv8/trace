@@ -1,16 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { RequestError, request } from '../accountApi'
+import { RequestError, request, startGithub } from '../accountApi'
 import type { User } from '../accountApi'
+import { GitHubMark } from '../GitHubMark'
 import { formatCountdown, isStatusTimingUncertain, remainingSeconds } from './resetClock'
 import type { ResetClock } from './resetClock'
 import { LogoMark } from '../LogoMark.tsx'
 import './AccountGate.css'
 
-type AuthState = { mode: 'local' } | { mode: 'accounts'; user: User | null; password_recovery?: boolean }
+type AuthState = { mode: 'local' } | { mode: 'accounts'; user: User | null; password_recovery?: boolean; github_enabled?: boolean }
 type Link = { kind: 'invite' | 'reset'; token: string } | null
 type View = 'sign-in' | 'forgot' | 'sent'
 type Page = View | 'invite' | 'reset'
+type GithubCallback = 'waiting' | 'rejected' | 'conflict' | 'error'
+
+export function githubCallbackState(search: string): GithubCallback | null {
+  const value = new URLSearchParams(search).get('github')
+  return value === 'waiting' || value === 'rejected' || value === 'conflict' || value === 'error' ? value : null
+}
+
+export function githubAccountReturn(search: string): boolean {
+  const value = new URLSearchParams(search).get('github')
+  return value === 'linked' || value === 'verified' || value === 'conflict' || value === 'error'
+}
+
+const githubMessages: Record<GithubCallback, string> = {
+  waiting: 'Your access request is waiting for an administrator to review it.',
+  rejected: 'Your access request was rejected. Contact an administrator for help.',
+  conflict: 'This GitHub account cannot be used here. Sign in with your existing account and link it from Account.',
+  error: 'GitHub sign-in could not be completed. Please try again.',
+}
 
 const pageCopy: Record<Page, { title: string; subtitle: string | null }> = {
   'sign-in': { title: 'Sign in', subtitle: 'Sign in to your account. Accounts are invitation only.' },
@@ -18,6 +37,10 @@ const pageCopy: Record<Page, { title: string; subtitle: string | null }> = {
   sent: { title: 'Check your email', subtitle: null },
   invite: { title: 'Accept invitation', subtitle: 'Set your account details to continue.' },
   reset: { title: 'Reset password', subtitle: 'Choose a new password before the link expires.' },
+}
+
+export function signInSubtitle(githubEnabled: boolean): string {
+  return githubEnabled ? 'Sign in to your account. New accounts need administrator approval.' : pageCopy['sign-in'].subtitle!
 }
 
 type ResetState = { token: string; status: 'checking' | 'error' | 'active' | 'expired' | 'invalid'; clock?: ResetClock }
@@ -45,10 +68,14 @@ export function AccountGate({ children }: { children: (user: User | null, logout
   const [error, setError] = useState('')
   const [link, setLink] = useState<Link>(() => authLink(window.location.hash))
   const [busy, setBusy] = useState(false)
+  const [githubOpening, setGithubOpening] = useState(false)
   const [view, setView] = useState<View>('sign-in')
   const [email, setEmail] = useState('')
+  const [emailOpen, setEmailOpen] = useState(false)
+  const [githubState, setGithubState] = useState(() => githubCallbackState(window.location.search))
   const titleRef = useRef<HTMLHeadingElement>(null)
   const formRef = useRef<HTMLFormElement>(null)
+  const emailRef = useRef<HTMLInputElement>(null)
   const page = link?.kind ?? view
   const previousPage = useRef<string>(page)
   const generation = useRef(0)
@@ -61,7 +88,7 @@ export function AccountGate({ children }: { children: (user: User | null, logout
   const resetSubmit = useRef<symbol | null>(null)
   const resetToken = link?.kind === 'reset' ? link.token : null
   const resetStatus = reset?.token === resetToken ? reset.status : 'checking'
-  const focusPage = page === 'reset' ? `${page}:${resetStatus}` : page
+  const focusPage = githubState && !link ? `github:${githubState}` : page === 'reset' ? `${page}:${resetStatus}` : page
 
   useEffect(() => {
     if (previousPage.current !== focusPage && titleRef.current) {
@@ -138,7 +165,7 @@ export function AccountGate({ children }: { children: (user: User | null, logout
       if (current !== generation.current) return
       if (result.mode === 'accounts' && result.user) setEmail('')
       const pending = new URLSearchParams(window.location.search).get('authorize')
-      if (pending && result.mode === 'accounts' && result.user) {
+      if (pending && result.mode === 'accounts' && result.user && !githubAccountReturn(window.location.search)) {
         const consent = new URL('/authorize', window.location.origin)
         consent.search = pending
         window.location.replace(consent)
@@ -158,6 +185,7 @@ export function AccountGate({ children }: { children: (user: User | null, logout
       resetSubmit.current = null
       setReset(null)
       setBusy(false)
+      setGithubOpening(false)
       if (recoveryRequest.current) {
         recoveryRequest.current = null
         setBusy(false)
@@ -185,6 +213,30 @@ export function AccountGate({ children }: { children: (user: User | null, logout
   function switchView(next: View) {
     setError('')
     setView(next)
+  }
+
+  function backToSignIn() {
+    const url = new URL(window.location.href)
+    url.searchParams.delete('github')
+    history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`)
+    setGithubState(null)
+    setEmailOpen(false)
+    switchView('sign-in')
+  }
+
+  async function signInWithGithub() {
+    setBusy(true)
+    setGithubOpening(true)
+    setError('')
+    try {
+      const authorize = new URLSearchParams(window.location.search).get('authorize')
+      const result = await startGithub('login', authorize ? { authorize } : {})
+      window.location.assign(result.url)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Unable to start GitHub sign-in')
+      setGithubOpening(false)
+      setBusy(false)
+    }
   }
 
   async function submitRecovery(event: FormEvent<HTMLFormElement>) {
@@ -273,15 +325,25 @@ export function AccountGate({ children }: { children: (user: User | null, logout
   if (auth.user && !link && view === 'sign-in') return <>{children(auth.user, logout)}</>
 
   const copy = pageCopy[page]
-  const title = page === 'reset' && resetStatus === 'expired' ? 'Reset link expired'
+  const showGithubState = !link && view === 'sign-in' && githubState
+  const showGithubChoice = !link && view === 'sign-in' && auth.github_enabled === true && !showGithubState
+  const showEmailForm = !showGithubChoice || emailOpen
+  const title = showGithubState ? (githubState === 'waiting' ? 'Request awaiting approval' : githubState === 'rejected' ? 'Request rejected' : 'GitHub sign-in') : page === 'reset' && resetStatus === 'expired' ? 'Reset link expired'
     : page === 'reset' && resetStatus === 'invalid' ? "Reset link can't be used" : copy.title
-  const subtitle = page === 'reset' && resetStatus !== 'active' ? null : copy.subtitle
+  const subtitle = showGithubState || (page === 'reset' && resetStatus !== 'active') ? null
+    : page === 'sign-in' ? signInSubtitle(auth.github_enabled === true) : copy.subtitle
   return <main id="account-gate" className="account-gate">
     <section id="account-sign-in" className="account-card" aria-labelledby="account-title">
       <p className="account-brand"><LogoMark size={24} />Trace</p>
       <h2 id="account-title" className="page-title" tabIndex={-1} ref={titleRef} aria-describedby={page === 'reset' && (resetStatus === 'expired' || resetStatus === 'invalid') ? `account-reset-${resetStatus}` : undefined}>{title}</h2>
       {subtitle && <p className="page-subtitle">{subtitle}</p>}
       {error && !(page === 'reset' && (resetStatus === 'expired' || resetStatus === 'invalid')) && <div className="banner" data-tone="error" role="alert">{error}</div>}
+      {showGithubState && <><div id="account-github-result" className="banner" data-tone={githubState === 'waiting' ? 'info' : 'error'} role={githubState === 'waiting' ? 'status' : 'alert'}>{githubMessages[githubState]}</div><button type="button" className="btn" data-variant="secondary" onClick={backToSignIn}>Back to sign in</button></>}
+      {showGithubChoice && <div id="account-github-choice" className="sign-in-form">
+        <button type="button" className="btn account-github-button" data-variant="primary" aria-label="Continue with GitHub" disabled={busy} onClick={() => void signInWithGithub()}><GitHubMark /> {githubOpening ? <span role="status">Opening GitHub…</span> : 'Continue with GitHub'}</button>
+        {!emailOpen && <button type="button" className="btn" data-variant="secondary" disabled={busy} onClick={() => { setEmailOpen(true); requestAnimationFrame(() => emailRef.current?.focus()) }}>Use email and password</button>}
+        <p className="account-hint">Already have an account? Sign in with email and password, then link GitHub in Account.</p>
+      </div>}
       {page === 'reset' && <span id="account-reset-announcer" className="sr-only" role="status">{resetStatus === 'active' ? announcement : ''}</span>}
       {page === 'reset' && resetStatus === 'checking' && <p role="status">Checking reset link…</p>}
       {page === 'reset' && resetStatus === 'active' && remaining === 0 && busy && <p role="status">Submitting new password…</p>}
@@ -301,24 +363,24 @@ export function AccountGate({ children }: { children: (user: User | null, logout
           switchView('forgot')
         }}>Request a new link</button>
         : <p className="account-hint">Ask an administrator for a new reset link.</p>)}
-      {!link && view === 'forgot' ? <form id="account-forgot-form" className="sign-in-form" onSubmit={submitRecovery}>
+      {!showGithubState && (!link && view === 'forgot' ? <form id="account-forgot-form" className="sign-in-form" onSubmit={submitRecovery}>
         <label className="field-label">Email<input className="field-control" name="email" type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} readOnly={busy} required /></label>
         <button className="btn" data-variant="primary" type="submit" disabled={busy}>{busy ? 'Please wait…' : 'Send reset link'}</button>
       </form> : !link && view === 'sent' ? <>
         <div id="account-recovery-sent" className="banner" data-tone="info" role="status">If an active account uses <strong>{email}</strong>, a reset link is on its way. It expires in 30 minutes.</div>
         <p className="account-hint">Didn't get it? Check spam, try again in a few minutes, or ask an administrator.</p>
-      </> : (page !== 'reset' || (resetStatus === 'active' && (remaining > 0 || busy))) && <form id="account-form" className="sign-in-form" onSubmit={submit} ref={formRef}>
-        {!link && <label className="field-label">Email<input className="field-control" name="email" type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} required /></label>}
+      </> : showEmailForm && (page !== 'reset' || (resetStatus === 'active' && (remaining > 0 || busy))) && <form id="account-form" className="sign-in-form" onSubmit={submit} ref={formRef}>
+        {!link && <label className="field-label">Email<input ref={emailRef} className="field-control" name="email" type="email" autoComplete="username" value={email} onChange={(event) => setEmail(event.target.value)} required /></label>}
         {link?.kind === 'invite' && <label className="field-label">Display name<input className="field-control" name="display_name" autoComplete="name" minLength={1} maxLength={80} required /></label>}
         <label className="field-label">{link ? 'New password' : 'Password'}<input className="field-control" name="password" type="password" autoComplete={link ? 'new-password' : 'current-password'} minLength={link ? 12 : undefined} maxLength={256} disabled={page === 'reset' && busy && remaining === 0} required /></label>
         {link && <p className="account-hint">Use 12–256 characters.</p>}
-        <button className="btn" data-variant="primary" type="submit" disabled={busy}>{busy ? 'Please wait…' : title}</button>
-      </form>}
-      {!link && (view !== 'sign-in'
+        <button className="btn" data-variant={showGithubChoice ? 'secondary' : 'primary'} type="submit" disabled={busy}>{busy ? 'Please wait…' : title}</button>
+      </form>)}
+      {!showGithubState && !link && (view !== 'sign-in'
         ? <button className="btn" data-variant="link" type="button" disabled={busy} onClick={() => switchView('sign-in')}>Back to sign in</button>
-        : auth.password_recovery === true
+        : showEmailForm && (auth.password_recovery === true
           ? <button id="account-forgot-link" className="btn" data-variant="link" type="button" disabled={busy} onClick={() => switchView('forgot')}>Forgot password?</button>
-          : <p className="account-hint">Forgot your password? Ask an administrator for a reset link.</p>)}
+          : <p className="account-hint">Forgot your password? Ask an administrator for a reset link.</p>))}
       {link && <a className="btn" data-variant="link" href="#">Back to sign in</a>}
     </section>
   </main>

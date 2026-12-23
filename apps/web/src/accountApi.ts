@@ -5,6 +5,24 @@ export interface User {
   site_role: 'admin' | 'member'
   status: 'active' | 'disabled'
   last_login_at: number | null
+  github_login?: string | null
+  has_password?: boolean
+}
+
+export function startGithub(intent: 'login' | 'link' | 'verify', options: { password?: string; authorize?: string } = {}) {
+  return request<{ url: string }>('/api/auth/github/start', 'POST', { intent, ...options })
+}
+
+export function unlinkGithub(password: string) {
+  return request<Record<string, never>>('/api/auth/github/unlink', 'POST', { password })
+}
+
+export function removeGithubPassword(password: string) {
+  return request<Record<string, never>>('/api/auth/github/remove-password', 'POST', { password })
+}
+
+export function setGithubPassword(password: string) {
+  return request<Record<string, never>>('/api/auth/github/set-password', 'POST', { password })
 }
 
 export class RequestError extends Error {
@@ -24,7 +42,8 @@ export async function request<T>(path: string, method = 'GET', body?: unknown, s
   })
   if (!response.ok) {
     const publicAuth = ['/api/auth/me', '/api/auth/login', '/api/auth/accept', '/api/auth/reset', '/api/auth/reset-status', '/api/auth/forgot-password']
-    if (response.status === 401 && !publicAuth.includes(path) && typeof window !== 'undefined') {
+    const publicGithubLogin = path === '/api/auth/github/start' && typeof body === 'object' && body !== null && 'intent' in body && body.intent === 'login'
+    if (response.status === 401 && !publicAuth.includes(path) && !publicGithubLogin && typeof window !== 'undefined') {
       window.dispatchEvent(new Event('trace:unauthorized'))
     }
     const error = await response.json().catch(() => null) as { detail?: unknown } | null
