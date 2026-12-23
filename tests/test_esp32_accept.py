@@ -557,6 +557,33 @@ def test_no_observed_digest_stores_nothing(world, monkeypatch):
     assert not world.evidence_dir().exists() and not world.pin_trace_dir().exists()
 
 
+def esp32_board(name="esp32-board"):
+    design = example(PROJECT)
+    design["name"] = name
+    design["components"] = [part for part in design["components"] if part["ref"] != "R6"]
+    return design
+
+
+def test_a_project_that_is_not_the_garage_is_accepted_on_its_esp32_pins(world):
+    world.store.save(esp32_board(), None)
+    result = run_accept(world, project="esp32-board")
+    assert result.gate.passed and result.stored
+
+
+def test_a_project_without_an_esp32_is_refused_with_the_pins_it_needs(world):
+    world.store.save(example("led-circuit"), None)
+    with pytest.raises(ValueError, match="the project needs one supported ESP32 with GPIO 25, 27 and 32 connected"):
+        run_accept(world, project="led-circuit")
+
+
+def test_a_project_whose_esp32_has_issues_is_refused(world):
+    design = esp32_board()
+    next(part for part in design["components"] if part["ref"] == "U1")["mcu"] = {"target": "esp32-mini-1-n4"}
+    world.store.save(design, None)
+    with pytest.raises(ValueError, match="the project needs one supported ESP32"):
+        run_accept(world, project="esp32-board")
+
+
 def test_corrupt_project_is_not_reported_as_unknown(world):
     (world.home / "projects" / PROJECT / "head.json").write_text("{not json", encoding="utf-8")
     with pytest.raises(ValueError, match="project cannot be read"):
@@ -712,7 +739,7 @@ def test_query_cleanup_covers_reader_lifetime(monkeypatch, phase):
 
 
 @pytest.mark.parametrize("change", [
-    "unknown-project", "not-garage", "fixture-missing", "models-missing", "hash-malformed",
+    "unknown-project", "no-esp32", "fixture-missing", "models-missing", "hash-malformed",
     "hash-uppercase", "hash-relative-path", "image-id-malformed", "commit-invalid",
     "runs-two", "runs-six", "image-option", "docker-empty",
 ])
@@ -720,7 +747,7 @@ def test_refusals_launch_nothing(world, change):
     project, fixture, image, docker, runs = PROJECT, world.fixture, IMAGE, None, 3
     if change == "unknown-project":
         project = "missing-project"
-    elif change == "not-garage":
+    elif change == "no-esp32":
         project = world.store.save(example("led-circuit"), None)["name"]
     elif change == "fixture-missing":
         (world.build / "firmware.bin").unlink()

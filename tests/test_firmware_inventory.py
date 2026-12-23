@@ -4,8 +4,9 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from tracecad.cli import example
 from tracecad.engine import MCU, Design, NonProgrammable
-from tracecad.firmware.inventory import inventory, non_programmable
+from tracecad.firmware.inventory import esp32_with_pins, inventory, non_programmable
 from tracecad.firmware.ledger import Ledger
 from tracecad.firmware.qualification import circuit_digest, digest, evaluate
 
@@ -384,3 +385,37 @@ def test_only_module_library_with_nonstandard_reference_is_inventoried():
     assert inventory({"components": [component]})[0]["issues"]
     component = {"ref": "X3", "value": "module", "footprint": "MCU_Generic:Package", "pins": {"1": "GND"}}
     assert inventory({"components": [component]}) == []
+
+
+def _esp32(design):
+    return next(part for part in design["components"] if part["ref"] == "U1")
+
+
+def test_esp32_with_pins_names_the_only_supported_esp32_with_those_gpios():
+    design = example("garage-controller")
+    row = esp32_with_pins(design, (25, 27, 32))
+    assert row["ref"] == "U1" and row["target"] == "esp32-mini-1-n4"
+    assert esp32_with_pins(design, (26,)) is None
+    assert esp32_with_pins(design, ()) is not None
+
+
+def test_any_project_with_a_supported_esp32_and_the_pins_qualifies():
+    design = example("garage-controller")
+    design["name"] = "other-board"
+    design["components"] = [part for part in design["components"] if part["ref"] != "R6"]
+    assert esp32_with_pins(design, (25, 27, 32))["ref"] == "U1"
+
+
+def test_esp32_with_pins_refuses_a_second_supported_esp32_and_an_esp32_with_issues():
+    design = example("garage-controller")
+    second = {**_esp32(design), "ref": "U8"}
+    design["components"].append(second)
+    assert esp32_with_pins(design, (25,)) is None
+    design = example("garage-controller")
+    _esp32(design)["mcu"] = {"target": "esp32-mini-1-n4"}
+    assert esp32_with_pins(design, (25,)) is None
+
+
+def test_esp32_with_pins_is_none_without_an_esp32():
+    design = example("led-circuit")
+    assert esp32_with_pins(design, ()) is None

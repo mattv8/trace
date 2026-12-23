@@ -9,7 +9,9 @@ from bisect import insort
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import evidence, lab, pintrace
+from . import evidence, pintrace
+from .engineering import measurement_only_ids
+from .firmware.inventory import esp32_with_pins
 from .store import Store
 
 SCENARIO_TITLES = {
@@ -254,19 +256,16 @@ def stored_records(store: Store, name: str) -> list[evidence.FirmwareEvidence]:
 def firmware_view(store: Store, name: str, revision: str | None = None) -> dict | None:
     project = store.inspect(name, revision)
     design = project["design"]
-    is_garage = lab._profile(design)[0] == "garage"
     candidates, unreadable = _scan_records(store, name)
-    if not is_garage:
-        candidates = [item for item in candidates
-                      if evidence.parse(item[2].decode("utf-8")).method == "emulated-system"]
-        if not candidates and not unreadable:
-            return None
+    if not candidates and not unreadable and esp32_with_pins(design, ()) is None:
+        return None
     physical = []
     seen_physical = set()
+    measured = measurement_only_ids(design)
     items = design.get("evidence", [])
     for item in items if isinstance(items, list) else []:
         if (isinstance(item, dict) and isinstance(item.get("id"), str)
-                and item["id"] in evidence.PHYSICAL_ONLY
+                and item["id"] in measured
                 and item["id"] not in seen_physical
                 and all(isinstance(item.get(key), str) for key in ("text", "status", "category"))):
             end = re.search(r"[.!?](?=\s|$)", item["text"])
@@ -279,10 +278,11 @@ def firmware_view(store: Store, name: str, revision: str | None = None) -> dict 
                 continue
             physical.append(row)
             seen_physical.add(item["id"])
-            if len(seen_physical) == len(evidence.PHYSICAL_ONLY):
+            if len(seen_physical) == len(measured):
                 break
+    accepts = esp32_with_pins(design, evidence.FAULT_RELAY_PINS) is not None
     view = {"revision": project["revision"], "current_firmware": None,
-            "record_command": f'tracecad esp32 accept --project {project["name"]}',
+            "record_command": f'tracecad esp32 accept --project {project["name"]}' if accepts else None,
             "physical_items": physical, "records": [], "unreadable": []}
     view["unreadable"].extend(unreadable)
     candidates.sort(key=lambda item: item[1])
@@ -343,8 +343,7 @@ def _trace_at(fd: int, sha256: str) -> pintrace.PinTrace:
 def pin_trace_view(store: Store, name: str, sha256: str, revision: str | None = None) -> dict:
     if not is_digest(sha256):
         raise ValueError("invalid sha256")
-    if lab._profile(store.inspect(name, revision)["design"])[0] != "garage":
-        raise FileNotFoundError
+    store.inspect(name, revision)
     trace = read_pin_trace(store, name, sha256)
     value = trace.model_dump(mode="json", by_alias=True)
     result = {"sha256": sha256, **{key: value[key] for key in (

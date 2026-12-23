@@ -205,7 +205,7 @@ def test_firmware_gate_happy_paths(gate, method, kind, scenarios, repro):
         data = fault_policy_record()
     result = evidence.evaluate(gate, data)
     assert result.passed, result.blockers
-    assert set(evidence.PHYSICAL_ONLY).issubset(result.not_evidence_for)
+    assert {"startup", "stuck-contact", "contacts", "supply", "slow-power-down"}.issubset(result.not_evidence_for)
     assert "other" in result.not_evidence_for
 
 

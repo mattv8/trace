@@ -159,10 +159,10 @@ def test_esp32_accept_exit_codes_and_json(tmp_path, monkeypatch, capsys, passed,
 
 def test_esp32_accept_refusal_exits_two_with_message(tmp_path, monkeypatch, capsys):
     def refuse(*args, **kwargs):
-        raise ValueError("project is not a garage project")
+        raise ValueError("the project needs one supported ESP32 with GPIO 25, 27 and 32 connected")
 
     assert run_accept_command(monkeypatch, tmp_path, accept_argv(tmp_path), refuse) == 2
-    assert "project is not a garage project" in capsys.readouterr().err
+    assert "the project needs one supported ESP32 with GPIO 25, 27 and 32 connected" in capsys.readouterr().err
 
 
 def test_esp32_accept_passes_runs_flag(tmp_path, monkeypatch):

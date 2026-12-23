@@ -80,11 +80,9 @@ A passing `firmware-network` gate says that every check of that suite passed in 
 
 ### What only a measurement can close
 
-The code names the design items that an emulated record cannot close. The names are:
+A design's rules name the items that an emulated record cannot close: each evidence rule whose only category is `measurement`. The garage example names `startup`, `stuck-contact`, `contacts`, `supply` and `slow-power-down`. A record never closes these, and the Lab lists the project's measurement-only items as items no record can close.
 
-- `startup`, `stuck-contact`, `contacts`, `supply` and `slow-power-down`. A record never closes these. The Lab lists them as items no record can close.
-
-The fixed list of things no firmware record is evidence for has eleven entries. The five design items above are one part of it. The other six are:
+The fixed list of things no firmware record is evidence for has eleven entries. Its first five are the design items above, whatever the design states. The other six are:
 
 - physical pin timing, drive strength and power-up glitches;
 - RF, range and antenna;

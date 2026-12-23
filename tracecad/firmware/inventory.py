@@ -130,3 +130,12 @@ def inventory(design: dict) -> list[dict]:
             "required": sorted(required), "issues": issues,
         })
     return sorted(rows, key=lambda row: row["ref"])
+
+
+def esp32_with_pins(design: dict, gpios) -> dict | None:
+    """The design's only supported ESP32, without issues, when every GPIO in `gpios` is connected to it."""
+    supported = [row for row in inventory(design) if row["target"] in SUPPORTED_TARGETS]
+    if len(supported) != 1 or supported[0]["issues"]:
+        return None
+    row = supported[0]
+    return row if all(str(gpio) in row["pins"] for gpio in gpios) else None

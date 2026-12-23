@@ -8,7 +8,7 @@ This guide covers the ESP32 firmware path: running a firmware build in an offlin
 - Python tooling for the project, run with `uv` from the repository root.
 - The emulator image, built from the emulator's source. See [the emulator image](#the-emulator-image).
 - A fixture build of the garage controller, made by the build tool. See [the fixture build](#the-fixture-build).
-- A garage project in the store. [Getting a first result](#getting-a-first-result) shows how to make one.
+- A project in the store with one supported ESP32 whose GPIO 25, 27 and 32 are connected. The garage example is one; [Getting a first result](#getting-a-first-result) shows how to make it.
 - For a networked run: a production build of the firmware, a network suite, and the simulator images. See [networked runs](#networked-runs).
 
 Firmware runs only from the local command line. The HTTP interface and the MCP interface never run firmware.
@@ -24,7 +24,7 @@ Follow these steps in order, from the repository root.
 5. Run the pulse acceptance on `garage-controller`, with the fixture build, its sources and the commit. See [pulse acceptance](#pulse-acceptance).
 6. Run the fault acceptance on the same project and fixture. See [fault acceptance](#fault-acceptance).
 7. Start the server with `uv run tracecad serve`. It listens on `127.0.0.1:8300` by default.
-8. In the web app, open the `garage-controller` project and select the Lab tab. The firmware evidence part of the page lists the stored records. For a garage project it lists the pulse, fault and network records.
+8. In the web app, open the `garage-controller` project and select the Lab tab. The firmware evidence part of the page lists the stored records. It lists the records of every project, whatever their method: pulse, fault and network records.
 
 Building the emulator image, the fixture and the production firmware image needs network access for their fetch stages. The acceptance runs with no network.
 
@@ -89,7 +89,7 @@ uv run tracecad esp32 accept \
 
 | Argument | Required | Meaning |
 |---|---|---|
-| `--project` | yes | The project. It must be a garage project, or the command refuses. |
+| `--project` | yes | The project. It needs one supported ESP32 with GPIO 25, 27 and 32 connected, or the command refuses with `the project needs one supported ESP32 with GPIO 25, 27 and 32 connected`. |
 | `--fixture-build` | yes | The fixture build directory, with its `build.json`. See [the fixture build](#the-fixture-build). |
 | `--fixture-sources` | yes | The directory with the three controller sources, normally `<out-dir>/sources`. |
 | `--source-commit` | yes | The 40-character lower-case commit the fixture was built from. |
@@ -194,7 +194,7 @@ uv run tracecad esp32 accept-faults \
 
 | Argument | Required | Meaning |
 |---|---|---|
-| `--project` | yes | The project. It must be a garage project, or the command refuses. |
+| `--project` | yes | The project. It needs one supported ESP32 with GPIO 25, 27 and 32 connected, or the command refuses with `the project needs one supported ESP32 with GPIO 25, 27 and 32 connected`. |
 | `--fixture-build` | yes | The fixture build directory, with its `build.json`. See [the fixture build](#the-fixture-build). |
 | `--fixture-sources` | yes | The directory with the three controller sources, normally `<out-dir>/sources`. |
 | `--source-commit` | yes | The 40-character lower-case commit the fixture was built from. |
@@ -336,10 +336,10 @@ The cause is the PRO CPU's cause when the PRO CPU bit is set, and the APP CPU's 
 
 ## The Lab view
 
-The Lab page shows firmware evidence in a section of the page. For a garage project the section lists pulse, fault and network records, with their pin traces. For any other project it lists the network records only. The view is read-only. The browser cannot run firmware; it reads what the command stored. The server answers two requests:
+The Lab page shows firmware evidence in a section of the page. The section lists the pulse, fault and network records of every project, with their pin traces. The view is read-only. The browser cannot run firmware; it reads what the command stored. The server answers two requests:
 
 - `GET /api/projects/{name}/lab/firmware` lists the records, newest first, with their gates, scenarios, interventions and the reasons some files are hidden;
-- `GET /api/projects/{name}/lab/pin-traces/{sha256}` returns one pin trace for the chart. It is answered for garage projects only.
+- `GET /api/projects/{name}/lab/pin-traces/{sha256}` returns one pin trace for the chart. It answers for any project.
 
 For each record, the view shows:
 
@@ -377,7 +377,7 @@ uv run tracecad lab garage-controller --settings '{"scenario": "door"}' --pin-tr
 The trace path has these conditions. Each refusal names its reason:
 
 - The trace must be named by a stored firmware record, and that record must declare the trace with its method and its interventions. A trace that two records declare differently is refused.
-- The project must be a garage project. A pin trace needs the garage profile.
+- The project's circuit must have a circuit model that can replay pin traces. The garage circuit has one. Any other circuit is refused with `Recorded pin traces need a circuit model that can replay them.`
 - The trace must be at most 60 seconds long. A longer trace is refused, not cut.
 - The scenario is `door` (GPIO25), `light` (GPIO27) or `lock` (GPIO32). The trace must list GPIO25, 27 and 32, and the scenario's pad must rise inside the trace. A pad that is already high at time zero is refused.
 - The window runs from 0.5 s before the pad's rising edge to 0.1 s after its falling edge. The two values are `DRIVE_COMMAND_S` and `DRIVE_LEAD_OUT_S` in `tracecad/lab_garage.py`.
