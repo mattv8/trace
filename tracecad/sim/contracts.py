@@ -1,27 +1,24 @@
 """Validated, bounded input contract for general simulation."""
 
+from itertools import pairwise
 from typing import Annotated, Literal
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    FiniteFloat,
-    field_validator,
-    model_validator,
-)
+from pydantic import Field, FiniteFloat, field_validator, model_validator
 
+from .contract_base import (
+    Contract,
+    Identifier,
+    Name,
+    Nonnegative,
+    Number,
+    Pair,
+    PinRef,
+    Positive,
+    increasing,
+)
 from .digital_contracts import DigitalSpec, FirmwareSpec
 
-Identifier = Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")]
-Name = Annotated[str, Field(min_length=1, max_length=128)]
-Number = FiniteFloat
-Positive = Annotated[FiniteFloat, Field(gt=0)]
-Nonnegative = Annotated[FiniteFloat, Field(ge=0)]
-
-
-class Contract(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+MAX_SAMPLES = 100_000
 
 
 class Binding(Contract):
@@ -29,6 +26,24 @@ class Binding(Contract):
     pin_map: dict[Name, Name] = Field(default_factory=dict, max_length=128)
     parameters: dict[Identifier, Number] = Field(default_factory=dict, max_length=128)
     digest: Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$")] | None = None
+
+
+class Contact(Contract):
+    """A series contact that opens and closes on a schedule: insertion, removal or bounce."""
+
+    closed_s: list[Pair] = Field(min_length=1, max_length=256)
+    closed_ohm: Positive
+    open_ohm: Positive
+    transition_s: Positive
+
+    @model_validator(mode="after")
+    def validate_schedule(self):
+        if self.closed_ohm >= self.open_ohm:
+            raise ValueError("a closed contact must conduct better than an open one")
+        edges = [edge for interval in self.closed_s for edge in interval]
+        if edges[0] < 0 or any(later - earlier < self.transition_s for earlier, later in pairwise(edges)):
+            raise ValueError("contact intervals must be ordered, disjoint and longer than the transition")
+        return self
 
 
 class Source(Contract):
@@ -48,9 +63,16 @@ class Source(Contract):
     points: list[Annotated[list[Number], Field(min_length=2, max_length=2)]] | None = Field(default=None, max_length=4096)
     ac: Number | None = None
     resistance_ohm: Positive | None = None
+    inductance_h: Positive | None = None
+    damping_ohm: Positive | None = None
+    contact: Contact | None = None
 
     @model_validator(mode="after")
     def validate_shape(self):
+        if self.kind == "current" and any(value is not None for value in (self.inductance_h, self.contact)):
+            raise ValueError("a current source has no series lead")
+        if self.damping_ohm is not None and self.inductance_h is None:
+            raise ValueError("damping requires a lead inductance")
         if self.kind == "pwl":
             if not self.points or len(self.points) < 2:
                 raise ValueError("pwl requires at least two points")
@@ -68,16 +90,78 @@ class Source(Contract):
         return self
 
 
+class LoadCurrent(Contract):
+    """Current demand that fades to zero below knee_v, so it never drives its net negative."""
+
+    kind: Literal["dc", "pulse", "pwl"]
+    value: Nonnegative
+    knee_v: Positive
+    low: Nonnegative | None = None
+    delay_s: Nonnegative | None = None
+    rise_s: Positive | None = None
+    fall_s: Positive | None = None
+    width_s: Positive | None = None
+    period_s: Positive | None = None
+    points: list[Pair] | None = Field(default=None, min_length=2, max_length=4096)
+
+    @model_validator(mode="after")
+    def validate_shape(self):
+        pulse = (self.low, self.rise_s, self.fall_s, self.width_s, self.period_s)
+        if self.kind == "pulse":
+            if any(value is None for value in pulse):
+                raise ValueError("a pulsed load requires low, rise, fall, width and period")
+            if self.rise_s + self.width_s + self.fall_s > self.period_s:
+                raise ValueError("pulse exceeds its period")
+        elif any(value is not None for value in (*pulse, self.delay_s)):
+            raise ValueError("pulse timing requires a pulsed load")
+        if (self.points is not None) != (self.kind == "pwl"):
+            raise ValueError("points belong to a pwl load")
+        if self.points and (self.points[0][0] < 0 or not increasing(self.points)
+                            or any(current < 0 for _, current in self.points)):
+            raise ValueError("load points need increasing times and nonnegative currents")
+        return self
+
+
 class Load(Contract):
     net: Name
     return_net: Name | None = None
     resistance_ohm: Positive | None = None
     capacitance_f: Positive | None = None
+    id: Identifier | None = None
+    current: LoadCurrent | None = None
+    at: PinRef | None = None
 
     @model_validator(mode="after")
     def has_element(self):
-        if self.resistance_ohm is None and self.capacitance_f is None:
-            raise ValueError("load requires resistance or capacitance")
+        if self.resistance_ohm is None and self.capacitance_f is None and self.current is None:
+            raise ValueError("load requires resistance, capacitance or current")
+        return self
+
+
+class PadState(Contract):
+    time_s: Nonnegative
+    level: Literal["0", "1", "Z"]
+
+
+class Pad(Contract):
+    """A timed push-pull pin that follows its supply rail, or floats."""
+
+    id: Identifier
+    net: Name
+    supply_net: Name
+    return_net: Name | None = None
+    high_ohm: Positive
+    low_ohm: Positive
+    edge_s: Positive
+    at: PinRef | None = None
+    states: list[PadState] = Field(min_length=1, max_length=4096)
+
+    @model_validator(mode="after")
+    def validate_states(self):
+        if self.states[0].time_s != 0:
+            raise ValueError("a pad requires its state at time zero")
+        if any(later.time_s - earlier.time_s <= self.edge_s for earlier, later in pairwise(self.states)):
+            raise ValueError("pad states must be further apart than the edge")
         return self
 
 
@@ -89,6 +173,7 @@ class Probe(Contract):
     return_net: Name | None = None
     ref: Name | None = None
     observable: Identifier | None = None
+    at: PinRef | None = None
 
     @model_validator(mode="after")
     def has_target(self):
@@ -98,6 +183,8 @@ class Probe(Contract):
             raise ValueError("probe requires source")
         if self.kind == "device_current" and (not self.ref or not self.observable):
             raise ValueError("device current probe requires ref and observable")
+        if self.at is not None and self.kind != "voltage":
+            raise ValueError("only a voltage probe attaches at a pad")
         return self
 
 
@@ -117,9 +204,23 @@ class Sweep(Contract):
 class Variation(Contract):
     tolerance_pct: Annotated[FiniteFloat, Field(gt=-100)] | None = None
     derating: Annotated[FiniteFloat, Field(gt=0, le=1)] | None = None
-    tempco_ppm: Nonnegative | None = None
+    tempco_ppm: Number | None = None
     esr_ohm: Positive | None = None
     saturation_a: Positive | None = None
+    esl_h: Positive | None = None
+    bias: list[Pair] | None = Field(default=None, min_length=2, max_length=64)
+    temperature: list[Pair] | None = Field(default=None, min_length=2, max_length=64)
+
+    @model_validator(mode="after")
+    def validate_curves(self):
+        for curve in (self.bias, self.temperature):
+            if curve and (not increasing(curve) or any(ratio <= 0 for _, ratio in curve)):
+                raise ValueError("curves need increasing conditions and positive ratios")
+        if self.bias and self.bias[0][0] != 0:
+            raise ValueError("a bias curve starts at zero volts")
+        if self.temperature and self.tempco_ppm is not None:
+            raise ValueError("use a temperature curve or a linear coefficient, not both")
+        return self
 
 
 class Corner(Contract):
@@ -129,6 +230,8 @@ class Corner(Contract):
     source_resistance_ohm: dict[Identifier, Positive] = Field(default_factory=dict, max_length=128)
     parameters: dict[Name, dict[Identifier, Number]] = Field(default_factory=dict, max_length=128)
     variations: dict[Name, Variation] = Field(default_factory=dict, max_length=128)
+    source_inductance_h: dict[Identifier, Positive] | None = Field(default=None, max_length=128)
+    load_scale: dict[Identifier, Nonnegative] | None = Field(default=None, max_length=128)
     faults: dict[Name, Literal["open", "short", "led_open", "contact_short", "contact_open"]] = Field(default_factory=dict, max_length=128)
 
 
@@ -170,6 +273,17 @@ class Assertion(Contract):
         return self
 
 
+class Solver(Contract):
+    """Numerical settings; omitted values keep the ngspice defaults."""
+
+    method: Literal["trap", "gear"] | None = None
+    reltol: Annotated[FiniteFloat, Field(ge=1e-7, le=1e-2)] | None = None
+    abstol_a: Annotated[FiniteFloat, Field(ge=1e-15, le=1e-6)] | None = None
+    vntol_v: Annotated[FiniteFloat, Field(ge=1e-9, le=1e-3)] | None = None
+    max_step_s: Positive | None = None
+    record_from_s: Nonnegative | None = None
+
+
 class Bench(Contract):
     id: Identifier
     analysis: Literal["op", "dc", "tran", "ac", "digital"]
@@ -182,25 +296,40 @@ class Bench(Contract):
     corners: list[Corner] = Field(default_factory=list, max_length=32)
     assertions: list[Assertion] = Field(default_factory=list, max_length=128)
     digital: DigitalSpec | None = None
+    solver: Solver | None = None
+    initial_v: dict[Name, Number] | None = Field(default=None, min_length=1, max_length=128)
+    pads: list[Pad] | None = Field(default=None, min_length=1, max_length=128)
 
     @model_validator(mode="after")
     def validate_links(self):
-        for items in (self.sources, self.probes, self.corners, self.assertions):
+        named_loads = [load for load in self.loads if load.id is not None]
+        for items in (self.sources, self.probes, self.corners, self.assertions, named_loads, self.pads or []):
             ids = [item.id for item in items]
             if len(ids) != len(set(ids)):
                 raise ValueError("duplicate identifier")
+        loads = {load.id for load in named_loads}
+        if any(not set(corner.load_scale or {}) <= loads for corner in self.corners):
+            raise ValueError("unknown corner load")
+        if self.analysis != "tran" and any((self.solver, self.initial_v, self.pads)):
+            raise ValueError("solver settings, stored charge and pads require a transient")
         sources = {source.id for source in self.sources}
         probes = {probe.id for probe in self.probes}
         if any(probe.source and probe.source not in sources for probe in self.probes):
             raise ValueError("unknown probe source")
         if any(a.probe not in probes or (a.reference and a.reference not in probes) for a in self.assertions):
             raise ValueError("unknown assertion probe")
-        if any(not (set(c.sources) | set(c.source_resistance_ohm)) <= sources for c in self.corners):
+        if any(not (set(c.sources) | set(c.source_resistance_ohm) | set(c.source_inductance_h or {})) <= sources
+               for c in self.corners):
             raise ValueError("unknown corner source")
         if self.analysis == "tran":
             if self.duration_s is None or self.step_s is None or self.step_s > self.duration_s:
                 raise ValueError("transient requires duration and step")
-            if self.duration_s / self.step_s > 100000:
+            solver = self.solver or Solver()
+            if solver.max_step_s is not None and solver.max_step_s > self.step_s:
+                raise ValueError("the largest solver step cannot exceed the bench step")
+            if solver.record_from_s is not None and solver.record_from_s >= self.duration_s:
+                raise ValueError("recording must start before the end of the transient")
+            if (self.duration_s - (solver.record_from_s or 0)) / (solver.max_step_s or self.step_s) > MAX_SAMPLES:
                 raise ValueError("transient sample budget exceeded")
         if self.analysis == "digital" and self.duration_s is None:
             raise ValueError("digital analysis requires duration")

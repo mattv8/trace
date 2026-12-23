@@ -281,9 +281,14 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
             raise ValueError("Invalid simulation axis")
         if analysis == "tran":
             stop = float(bench["duration_s"])
-            if abs(x[0]) > max(1e-15, stop * 1e-6) or x[-1] < stop * (1 - 1e-6):
+            solver = bench.get("solver") or {}
+            step = float(solver.get("max_step_s", bench["step_s"]))
+            start = float(solver.get("record_from_s", 0))
+            late = x[0] - start
+            if late < -max(1e-15, stop * 1e-6) or late > max(1e-15, stop * 1e-6) + (step if start else 0):
                 raise ValueError("Incomplete transient")
-            step = float(bench["step_s"])
+            if x[-1] < stop * (1 - 1e-6):
+                raise ValueError("Incomplete transient")
             if any(b - a > step * (1 + 1e-5) for a, b in pairwise(x)):
                 raise ValueError("Incomplete transient")
         elif analysis in ("dc", "ac"):

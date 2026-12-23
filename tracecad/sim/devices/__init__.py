@@ -20,18 +20,27 @@ _PACKAGES = {
 DEVICES = {name: package[0] for name, package in _PACKAGES.items()}
 
 
-def describe(name: str) -> dict:
+def versions(name: str) -> dict[str, dict]:
+    """Released versions, oldest first, as changes from the current manifest."""
+    return getattr(DEVICES[name], "VERSIONS", {"1": {}})
+
+
+def describe(name: str, version: str | None = None) -> dict:
     from ..characterization import lookup
 
     device, mpn, pads, manufacturer, footprint = _PACKAGES[name]
+    released = versions(name)
+    version = version or list(released)[-1]
+    changes = {key: value for key, value in released[version].items() if key != "digest"}
     return {
-        "id": name, "kind": name, "mpn": mpn,
-        "version": "2" if name in {"lmr36510a", "tps2116"} else "1",
+        "id": name, "kind": name, "mpn": mpn, "version": version,
         "manufacturer": manufacturer, "footprint": footprint,
-        "pin_map": dict(zip(device.TERMINALS, pads, strict=True)),
+        "pin_map": dict(zip(device.TERMINALS, pads, strict=True)) if pads else {},
         "terminals": list(device.TERMINALS), "parameters": dict(device.DEFAULTS),
         "currents": list(device.CURRENTS), "faults": list(device.FAULTS),
         "source": "Built-in behavioral approximation", "license": "project",
-        "characterization": lookup(name), "limitations": list(device.LIMITATIONS),
+        "characterization": lookup(name) if "characterization" not in changes else {},
+        "limitations": list(device.LIMITATIONS),
         "effects": ["op", "tran"], "verified": False, "private": False, "qualification_eligible": False,
+        **changes,
     }

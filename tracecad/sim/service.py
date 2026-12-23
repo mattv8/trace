@@ -3,6 +3,7 @@
 import hashlib
 import json
 import shutil
+from dataclasses import dataclass
 from functools import lru_cache
 
 from . import models
@@ -175,10 +176,30 @@ def _display(wave: dict) -> dict:
             "limitations": [*wave["limitations"], "Display samples reduced; checks use full solver data."]}
 
 
-def run(design: dict, settings: dict) -> dict:
-    info = inspect_design(design)
+@dataclass(frozen=True)
+class Solution:
+    """One solved bench with every solver sample, for analysis beyond the stored report."""
+
+    bench: dict
+    corner: dict
+    compiled: dict
+    wave: dict
+    waveform_sha256: str
+
+    @property
+    def compiled_sha256(self) -> str:
+        return _hash(self.compiled)
+
+    def checks(self) -> list[dict]:
+        scopes = [set(m["effects"]) for m in self.compiled["models"].values() if m["kind"] != "port"]
+        effects = set.intersection(*scopes) if scopes else set()
+        return evaluate(self.bench, self.wave, sorted(effects & {self.bench["analysis"]}))
+
+
+def solve(design: dict, settings: dict) -> Solution:
+    """Solve the selected bench and corner, or raise ValueError with the reason it cannot run."""
+    bench, corner, compiled = _compile(design, settings)
     try:
-        bench, corner, compiled = _compile(design, settings)
         if bench["analysis"] == "digital":
             from .backends import digital
 
@@ -191,20 +212,26 @@ def run(design: dict, settings: dict) -> dict:
             from .backends import ngspice
 
             wave = ngspice.run(compiled, bench)
-        digest = _hash(wave)
-    except (ValueError, ArithmeticError) as error:
-        return _blocked(ValueError(str(error)), info)
-    manifests = compiled["models"].values()
-    scopes = [set(m["effects"]) for m in manifests if m["kind"] != "port"]
-    effects = set.intersection(*scopes) if scopes else set()
-    checks = evaluate(bench, wave, sorted(effects & {bench["analysis"]}))
+        return Solution(bench, corner, compiled, wave, _hash(wave))
+    except ArithmeticError as error:
+        raise ValueError(str(error)) from error
+
+
+def run(design: dict, settings: dict) -> dict:
+    info = inspect_design(design)
+    try:
+        solution = solve(design, settings)
+    except ValueError as error:
+        return _blocked(error, info)
+    compiled, wave = solution.compiled, solution.wave
     limitations = [LIMIT, *compiled.get("limitations", []), *wave["limitations"]]
-    limitations.extend(note for m in manifests for note in m["limitations"])
+    limitations.extend(note for m in compiled["models"].values() for note in m["limitations"])
     if design["simulation_spec"].get("firmware"):
         limitations.append("Recorded GPIO replay, not live firmware execution or feedback.")
     if info["coverage"]["unverified"]:
         limitations.append("Unverified models: results apply to the declared approximations only.")
-    return _display({**wave, "status": "simulated", "waveform_sha256": digest, "compiled_sha256": _hash(compiled),
-                     "checks": checks, "limitations": list(dict.fromkeys(limitations)),
-                     "settings": {"bench": bench["id"], "corner": corner["id"]},
+    return _display({**wave, "status": "simulated", "waveform_sha256": solution.waveform_sha256,
+                     "compiled_sha256": solution.compiled_sha256,
+                     "checks": solution.checks(), "limitations": list(dict.fromkeys(limitations)),
+                     "settings": {"bench": solution.bench["id"], "corner": solution.corner["id"]},
                      "coverage": info["coverage"], "diagnostics": info["diagnostics"]})

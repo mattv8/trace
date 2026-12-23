@@ -27,6 +27,18 @@ LIMITATIONS = [
      "Otherwise set feedback_ratio to match the static external divider; that fallback does not track divider dynamics."),
     "EN threshold and auxiliary pin behavior are approximations; PG, VCC and BOOT functionality is not modelled.",
 ]
+VERSIONS = {
+    "1": {
+        "digest": "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
+        "limitations": [
+            LIMITATIONS[0],
+            ("Set feedback_ratio to match the external divider; feedforward estimates output from FB "
+             "and does not dynamically track divider variation."),
+            LIMITATIONS[2],
+        ],
+    },
+    "2": {"digest": "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0"},
+}
 _BOUNDS = {
     "uvlo_rising": (0.1, 65),
     "uvlo_falling": (0.1, 65),
@@ -53,6 +65,19 @@ def validate(parameters: dict) -> None:
     p = DEFAULTS | parameters
     if p["uvlo_falling"] >= p["uvlo_rising"]:
         raise ValueError("buck falling UVLO must be below rising UVLO")
+
+
+def context(part: Element, parts: list[Element], corner: dict) -> dict:
+    """The far end of the only unfaulted inductor at SW, or None when it is ambiguous."""
+    switch = part.nodes[TERMINALS.index("sw")]
+    outputs = []
+    for inductor in parts:
+        if inductor.kind != "inductor" or inductor.ref in corner.get("faults", {}):
+            continue
+        first, second = inductor.nodes
+        if first != second and switch in inductor.nodes:
+            outputs.append(second if first == switch else first)
+    return {"output_node": outputs[0] if len(outputs) == 1 else None}
 
 
 def _smooth(first: str, second: str, sign: str) -> str:

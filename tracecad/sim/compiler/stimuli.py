@@ -85,16 +85,37 @@ def _source_expression(source, value):
     return expression
 
 
+_SOLVER_OPTIONS = {"method": "method", "reltol": "reltol", "abstol_a": "abstol", "vntol_v": "vntol"}
+
+
+def _transient(bench):
+    step, duration = _positive(bench["step_s"]), _positive(bench["duration_s"])
+    if bench["step_s"] > bench["duration_s"]:
+        raise ValueError("invalid transient interval")
+    solver = bench.get("solver", {})
+    largest_step = _positive(solver.get("max_step_s", bench["step_s"]))
+    options = " ".join(f"{option}={solver[key]}" for key, option in _SOLVER_OPTIONS.items() if key in solver)
+    directive = f".tran {step} {duration} {_number(solver.get('record_from_s', 0))} {largest_step}"
+    return f".options {options}\n{directive}" if options else directive
+
+
+def _demand(index, load, nodes, scale):
+    """A current demand that fades out smoothly below the load's knee voltage."""
+    profile = load["current"]
+    positive, negative = _terminals(load, nodes)
+    voltage = f"v({positive},{negative})"
+    share = f"min(max({voltage}/{_positive(profile['knee_v'])},0),1)"
+    waveform = {key: value for key, value in profile.items() if key != "knee_v"}
+    return [f"vdemand{index} demand{index} 0 {_source_expression(waveform, profile['value'])}",
+            f"bdemand{index} {positive} {negative} i={_number(scale)}*v(demand{index})*{share}^2*(3-2*{share})"]
+
+
 def _analysis(bench, names):
     analysis = bench["analysis"]
     if analysis == "op":
         return ".op"
     if analysis == "tran":
-        step = _positive(bench["step_s"])
-        duration = _positive(bench["duration_s"])
-        if bench["step_s"] > bench["duration_s"]:
-            raise ValueError("invalid transient interval")
-        return f".tran {step} {duration} 0 {step}"
+        return _transient(bench)
     if analysis in ("dc", "ac"):
         sweep = bench["sweep"]
         start, stop, points = sweep["start"], sweep["stop"], sweep["points"]
@@ -126,7 +147,11 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
 
     overrides = corner.get("sources", {})
     resistances = corner.get("source_resistance_ohm", {})
+    scales = corner.get("load_scale", {})
     sources = bench.get("sources", [])
+    if corner.get("source_inductance_h") or any(
+            source.get(key) is not None for source in sources for key in ("inductance_h", "contact")):
+        raise ValueError("UNSUPPORTED: source lead inductance and contacts have no lowering")
     ids = [source["id"] for source in sources]
     if len(set(ids)) != len(ids) or not (set(overrides) | set(resistances)) <= set(ids):
         raise ValueError("invalid source identifiers")
@@ -155,12 +180,19 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
     for index, load in enumerate(bench.get("loads", []), 1):
         positive, negative = _terminals(load, nodes)
         resistance, capacitance = load.get("resistance_ohm"), load.get("capacitance_f")
-        if resistance is None and capacitance is None:
+        scale = scales.get(load.get("id"), 1)
+        if resistance is None and capacitance is None and load.get("current") is None:
             raise ValueError("empty load")
-        if resistance is not None:
-            lines.append(f"rload{index} {positive} {negative} {_positive(resistance)}")
+        if resistance is not None and scale:
+            lines.append(f"rload{index} {positive} {negative} {_positive(resistance / scale)}")
         if capacitance is not None:
             lines.append(f"cload{index} {positive} {negative} {_positive(capacitance)}")
+        if load.get("current") is not None:
+            lines.extend(_demand(index, load, nodes, scale))
+    charged = " ".join(f"v({_node(net, nodes)})={_number(value)}"
+                       for net, value in sorted(bench.get("initial_v", {}).items()))
+    if charged:
+        lines.append(f".ic {charged}")
     try:
         directive = _analysis(bench, names)
     except (KeyError, TypeError, OverflowError, ZeroDivisionError):

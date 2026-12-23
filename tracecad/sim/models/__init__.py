@@ -8,7 +8,7 @@ import re
 import stat
 from pathlib import Path
 
-from ..devices import DEVICES, describe
+from ..devices import DEVICES, describe, versions
 
 _BUILTINS = {
     "resistor": (["p", "n"], {"value": 1000.0}),
@@ -110,26 +110,18 @@ def _builtin(name):
     return data
 
 
-_LEGACY_DIGESTS = {
-    "lmr36510a": "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
-    "tps2116": "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e",
-}
-
-
-def _legacy_builtin(name):
-    data = describe(name)
-    data["version"] = "1"
-    if name == "tps2116":
-        data["limitations"] = list(DEVICES[name].V1_LIMITATIONS)
-    if name == "lmr36510a":
-        data["limitations"][1] = (
-            "Set feedback_ratio to match the external divider; feedforward estimates output from FB "
-            "and does not dynamically track divider variation."
-        )
-    digest = _digest(data)
-    if digest != _LEGACY_DIGESTS[name]:
-        raise ValueError("historical model manifest digest mismatch")
-    return {**data, "digest": digest}
+def _released(name: str, digest: str | None) -> dict | None:
+    """The released device manifest with this digest, or None for an unknown digest."""
+    if digest is None or name not in DEVICES:
+        return None
+    for version, changes in versions(name).items():
+        if changes.get("digest") != digest:
+            continue
+        data = describe(name, version)
+        if _digest(data) != digest:
+            raise ValueError("historical model manifest digest mismatch")
+        return {**data, "digest": digest}
+    return None
 
 
 def _registry():
@@ -330,10 +322,7 @@ def resolve(component: dict, binding: dict) -> dict:
     if not isinstance(name, str):
         raise ValueError("model is required")  # noqa: TRY004
     if name in _BUILTINS or name in DEVICES:
-        if name in _LEGACY_DIGESTS and binding.get("digest") == _LEGACY_DIGESTS[name]:
-            manifest = _legacy_builtin(name)
-        else:
-            manifest = _builtin(name)
+        manifest = _released(name, binding.get("digest")) or _builtin(name)
     else:
         payload, digest = _load(name)
         manifest = _manifest(payload, digest, include_spice=True)
@@ -358,7 +347,7 @@ def resolve(component: dict, binding: dict) -> dict:
         manifest["terminals"] = sorted(mapping)
     elif set(mapping) != set(manifest["terminals"]):
         raise ValueError("pin mapping must cover model terminals exactly")
-    if name in DEVICES:
+    if name in DEVICES and manifest["mpn"]:
         if component.get("mpn") != manifest["mpn"]:
             raise ValueError("device MPN does not match model")
         if component.get("footprint") != manifest["footprint"]:

@@ -52,13 +52,6 @@ class TPS2116:
     CURRENTS = ("primary", "secondary")
     FAULTS = ()
     DEFAULTS: ClassVar[dict[str, float]] = {"on_resistance": 0.04, "priority_reference": 1.0, "uvlo": 1.6}
-    # v1 manifest text participates in the pinned historical digest.
-    V1_LIMITATIONS: ClassVar[list[str]] = [
-        "Exploratory steady-state approximation, not a manufacturer model or measured validation.",
-        "No switchover delay, soft start, hysteresis, current limit, thermal behavior, or ST output.",
-        "Reverse current is ideally blocked; operating outside rated limits is not modeled.",
-        "Switch thresholds are numerically smoothed; brief overlap can occur near transitions.",
-    ]
     LIMITATIONS: ClassVar[list[str]] = [
         "Exploratory behavioral approximation, not a manufacturer model or measured validation.",
         "Cold-start slew uses typical datasheet 10–90% timings; propagation delay and startup current limiting are not modeled.",
@@ -66,6 +59,19 @@ class TPS2116:
         "Reverse current is ideally blocked; operating outside rated limits is not modeled.",
         "Switch thresholds are numerically smoothed; brief overlap can occur near transitions.",
     ]
+    # Manifest text participates in the pinned digests.
+    VERSIONS: ClassVar[dict[str, dict]] = {
+        "1": {
+            "digest": "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e",
+            "limitations": [
+                "Exploratory steady-state approximation, not a manufacturer model or measured validation.",
+                "No switchover delay, soft start, hysteresis, current limit, thermal behavior, or ST output.",
+                "Reverse current is ideally blocked; operating outside rated limits is not modeled.",
+                "Switch thresholds are numerically smoothed; brief overlap can occur near transitions.",
+            ],
+        },
+        "2": {"digest": "6cce08bc9ca4fad9a754f6ac75f6fcaa29a6e27d610fdd9a96fdee29625799ec"},
+    }
     _BOUNDS: ClassVar[dict[str, tuple[float, float]]] = {"on_resistance": (0.001, 10), "priority_reference": (0.1, 5.5),
                "uvlo": (0.1, 5.5)}
 

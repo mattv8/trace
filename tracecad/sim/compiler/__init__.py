@@ -3,50 +3,32 @@
 import math
 from itertools import combinations
 
-from ..connectivity import Element, graph, resolve_elements
-from ..devices import DEVICES, buck
+from ..connectivity import Element, Wiring, graph, resolve_elements
+from ..devices import DEVICES
+from .pads import emit_pads
+from .passives import PASSIVES, check_series, emit_passive
 from .stimuli import emit
 
 
-def _buck_output(part: Element, parts: list[Element], faults: dict) -> str | None:
-    switch = part.nodes[buck.TERMINALS.index("sw")]
-    outputs = []
-    for inductor in parts:
-        if inductor.kind != "inductor" or inductor.ref in faults:
-            continue
-        first, second = inductor.nodes
-        if first != second and switch in inductor.nodes:
-            outputs.append(second if first == switch else first)
-    return outputs[0] if len(outputs) == 1 else None
-
-
-def _device(part: Element, index: int, fault: str | None, *, output_node: str | None = None) -> list[str]:
+def _device(part: Element, index: int, fault: str | None, **context) -> list[str]:
     kind, pins, params = part.kind, part.nodes, part.parameters
     nodes = " ".join(pins)
     if "saturation_a" in part.manifest:
         raise ValueError(f"SATURATION: {part.ref}: saturation is not modeled")
-    esr = part.manifest.get("esr_ohm")
-    if esr is not None and (kind not in ("capacitor", "inductor") or
-                            not isinstance(esr, (int, float)) or not math.isfinite(esr) or esr <= 0):
-        raise ValueError(f"ESR: {part.ref}: unsupported or invalid series resistance")
+    check_series(part)
     if kind in DEVICES:
         device = DEVICES[kind]
         if fault and fault not in device.FAULTS:
             raise ValueError(f"FAULT: {part.ref}: unsupported device fault")
-        if device is buck:
-            return buck.emit(part, index, fault, output_node=output_node)
-        return device.emit(part, index, fault)
+        return device.emit(part, index, fault, **context)
     if fault:
         if len(pins) != 2 or fault not in ("open", "short"):
             raise ValueError(f"FAULT: {part.ref}: expected a two-terminal device")
         return [] if fault == "open" else [f"rf{index} {nodes} 1e-6"]
     if kind in ("port", "digital"):
         return []
-    if kind in ("resistor", "capacitor", "inductor"):
-        if esr is not None:
-            return [f"resr{index} {pins[0]} esr{index} {esr:.17g}",
-                    f"{'l' if kind == 'inductor' else kind[0]}x{index} esr{index} {pins[1]} {params['value']:.17g}"]
-        return [f"{'l' if kind == 'inductor' else kind[0]}x{index} {nodes} {params['value']:.17g}"]
+    if kind in PASSIVES:
+        return emit_passive(part, index)
     if kind == "subckt":
         # Only the declaration owns the instance name. Pins may also be called tracepart.
         definition = part.manifest["spice"].splitlines()
@@ -70,6 +52,12 @@ def _device(part: Element, index: int, fault: str | None, *, output_node: str | 
         nodes += f" {pins[-1]}"  # Three-terminal MOSFET: bulk tied to source.
     options = " ".join(f"{key}={val:.17g}" for key, val in sorted(params.items()))
     return [f".model md{index} {model}({options})", f"{prefix}x{index} {nodes} md{index}"]
+
+
+def _context(part: Element, parts: list[Element], corner: dict) -> dict:
+    """What a device derives from its neighbours and the corner, as extra emitter arguments."""
+    derive = getattr(DEVICES.get(part.kind), "context", None)
+    return derive(part, parts, corner) if derive else {}
 
 
 def _probes(bench: dict, nodes: dict, names: dict, parts: list[Element], corner: dict) -> tuple[list, list]:
@@ -114,8 +102,38 @@ def _probes(bench: dict, nodes: dict, names: dict, parts: list[Element], corner:
     return lines, vectors
 
 
-def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict) -> None:
-    adjacent = {node: set() for node in nodes.values()}
+def _wire(design: dict, parts: list[Element], nodes: dict) -> Wiring:
+    if not design["simulation_spec"].get("interconnect"):
+        return Wiring(parts, [], {}, [], [])
+    from .interconnect import apply
+
+    return apply(design, parts, nodes)
+
+
+def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, dict]:
+    """Move bench items that name a component pad from their net to that pad's node."""
+    pads = {component["ref"]: component["pins"] for component in design["components"]}
+    located = dict(nodes)
+
+    def at_pad(item: dict) -> dict:
+        if "at" not in item:
+            return item
+        pin = (item["at"]["ref"], item["at"]["pad"])
+        if pads.get(pin[0], {}).get(pin[1]) != item["net"]:
+            raise ValueError(f"UNKNOWN_PAD: {pin[0]}.{pin[1]} is not on {item['net']}")
+        located[pin] = pins.get(pin, nodes[item["net"]])
+        return {**item, "net": pin}
+
+    moved = {kind: [at_pad(item) for item in bench[kind]] for kind in ("loads", "probes", "pads") if kind in bench}
+    return {**bench, **moved}, located
+
+
+def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
+                   links: list[tuple[str, str]] = ()) -> None:
+    adjacent = {node: set() for node in (*nodes.values(), *sum(links, ()))}
+    for a, b in links:
+        adjacent[a].add(b)
+        adjacent[b].add(a)
     for part in parts:
         fault = faults.get(part.ref)
         if part.kind == "port" or fault == "open":
@@ -138,34 +156,38 @@ def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict)
         node = todo.pop()
         seen.add(node)
         todo.extend(adjacent[node] - seen)
-    missing = sorted(net for net, node in nodes.items() if node not in seen)
+    missing = sorted(str(net) for net, node in nodes.items() if node not in seen)
     if missing:
         raise ValueError(f"FLOATING: no reference path for {missing[0]}")
 
 
 def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     nodes = graph(design)["nodes"]
-    parts = resolve_elements(design, corner)
+    wiring = _wire(design, resolve_elements(design, corner), nodes)
+    parts = wiring.parts
     faults = corner.get("faults", {})
     models = {part.ref: part.manifest for part in parts}
     lines = ["Trace electrical analysis"]
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
-        output_node = _buck_output(part, parts, faults) if DEVICES.get(part.kind) is buck else None
-        lines.extend(_device(part, index, faults.get(part.ref), output_node=output_node))
+        lines.extend(_device(part, index, faults.get(part.ref), **_context(part, parts, corner)))
+    lines.extend(wiring.lines)
     if "temperature_c" in corner:
         lines.append(f".temp {corner['temperature_c']:.17g}")
     try:
-        stimuli, names, directive = emit(bench, corner, nodes)
+        bench, located = _attach(design, bench, nodes, wiring.pins)
+        stimuli, names, directive = emit(bench, corner, located)
         if not bench.get("digital"):
-            _check_islands(parts, bench, nodes, faults)
-        probes, vectors = _probes(bench, nodes, names, parts, corner)
+            _check_islands(parts, bench, located, faults, wiring.links)
+        probes, vectors = _probes(bench, located, names, parts, corner)
+        pads = emit_pads(bench.get("pads", []), located)
     except KeyError as error:
         raise ValueError(f"UNKNOWN_NET: {error.args[0]}") from None
-    deck = "\n".join([*lines, *stimuli, *probes, directive])
+    deck = "\n".join([*lines, *stimuli, *pads, *probes, directive])
     if len(deck) > 1_048_576 or any(not math.isfinite(v) for p in parts for v in p.parameters.values()):
         raise ValueError("BUDGET: invalid or excessive deck")
+    limitations = [*wiring.limitations, *(["Short faults use 1 µΩ."] if "short" in faults.values() else [])]
     return {"deck": deck, "vectors": vectors, "models": models, "nodes": nodes,
             "private": any(m["private"] for m in models.values()),
-            "limitations": ["Short faults use 1 µΩ."] if "short" in faults.values() else []}
+            "limitations": limitations}
