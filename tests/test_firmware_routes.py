@@ -49,7 +49,10 @@ def test_missing_run_returns_not_found_for_all_run_operations(tmp_path):
         assert response.json() == {"detail": "Not found"}
 
 
-def test_real_project_firmware_workflow(tmp_path):
+def test_real_project_firmware_workflow(tmp_path, monkeypatch):
+    from tracecad.firmware import presence
+
+    monkeypatch.setattr(presence, "available", lambda root, origin: True)
     store = Store(tmp_path)
     revision = store.save(firmware_design(), None)["revision"]
     client = TestClient(create_app(store, "secret"), base_url="http://localhost",

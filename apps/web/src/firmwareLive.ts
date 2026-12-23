@@ -18,7 +18,13 @@ export type FirmwareQualification = {
 export type FirmwareEvent = { at_ns: number; kind: string; gpio?: number; level?: number | 'Z' | 'X'; detail?: string }
 export type FirmwareScenario = { id: string; end_ns: number; inputs: { at_ns: number; gpio: number; level: number }[]; feedback: { output: number; input: number; delay_ns: number; inverted: boolean }[]; pulls: Record<string, number> }
 export type FirmwareRun = { id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; kind: 'qualification' | 'experiment'; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string }[]; injectable?: number[] }
-export type FirmwareCapabilities = { revision: string; origin: 'hosted' | 'local'; mcus: { ref: string; target: string; pins: Record<string, string>; issues: string[] }[]; runs: FirmwareRun[] }
+export type FirmwareCapabilities = { revision: string; origin: 'hosted' | 'local'; available?: boolean; mcus: { ref: string; target: string; pins: Record<string, string>; issues: string[] }[]; runs: FirmwareRun[] }
+
+export const FIRMWARE_UNAVAILABLE = 'Firmware runs are not available on this server.'
+
+export function firmwareUnavailableReason(capabilities: Pick<FirmwareCapabilities, 'available'> | null): string {
+  return capabilities?.available === false ? FIRMWARE_UNAVAILABLE : ''
+}
 export type FirmwareTrace = { events: FirmwareEvent[]; next: number; more: boolean }
 
 export function isCurrentLabRevision(requested: string, loaded: string, history: string[]): boolean {

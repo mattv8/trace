@@ -6,12 +6,13 @@ from contextlib import contextmanager
 from typing import Annotated, Literal
 
 from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 from tracecad.esp32.flash import FLASH_BYTES
 from tracecad.firmware.ledger import MAX_JSON_BYTES
-from tracecad.firmware.service import Lab
+from tracecad.firmware.service import FirmwareUnavailable, Lab
 from tracecad.identity.context import current
 from tracecad.identity.policy import authorize
 
@@ -110,6 +111,11 @@ def _missing_run():
 def install(app, store, origin: str, hosted_identity: bool) -> None:
     lab = Lab(store, origin)
     base = "/api/projects/{name}/firmware"
+
+    def unavailable(_request: Request, error: FirmwareUnavailable) -> JSONResponse:
+        return JSONResponse({"detail": str(error)}, status_code=503)
+
+    app.add_exception_handler(FirmwareUnavailable, unavailable)
 
     @app.get(base + "/capabilities")
     def capabilities(name: str, revision: str | None = None):
