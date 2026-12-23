@@ -18,6 +18,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 
 - `apps/web/src/styles/` (`fonts.css`, `tokens.css`, `base.css`, `primitives.css`) and
   `apps/web/public/fonts/` (font files and licence texts).
+- `apps/web/src/styles/tokens.css`: `--term-*` colours for the firmware serial terminal.
 - `apps/web/src/theme.ts`, `apps/web/index.html`, `apps/web/src/kicadColors.ts`: appearance
   preference, first-paint script, `adaptSvgForLightGround()`.
 - `apps/web/src/main.tsx`, `apps/web/src/style.css`: style import order, shortcuts, shell layout.
@@ -31,6 +32,7 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   and "Update renders" are fixed; no new control may take the exact name "View", "Objects" or
   "Inspector". The Share button's accessible name includes general access, for example
   "Share project, Private"; `#share-trigger` omits the state until its summary loads.
+- "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
 - Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#error-banner`, `#render-status`, `#render-status-banner`,
@@ -42,17 +44,23 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#share-member-options`, `#share-picker-status`, `#share-picked`, `#share-notify`, `#share-status`,
   `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter` and
   `#project-list-empty`.
+- Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
+  `#lab-result-list`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
+  `#firmware-older-runs`, `#firmware-run-detail`, `#lab-io`, `#lab-board`, `#firmware-serial`,
+  `#firmware-gpio-lanes`, `#lab-firmware-evidence`, `#lab-firmware-records`.
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
   (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
   `[data-archived-project]`, `[data-secret-for]`, `[data-access-level]`, `[data-member-option]`,
   `[data-project-owner]`, `[data-project-access]` and others the browser tests name.
+- Lab data hooks: `[data-mcu-ref]`, `[data-power-button]`, `[data-power-status]`,
+  `[data-firmware-run]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
 - Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
-  `trace-layout-view:<project>`, `trace-theme`.
+  `trace-layout-view:<project>`, `trace-lab:<project>`, `trace-theme`.
 
 Enforced by `tests/browser_smoke.py` (both colour schemes), `tests/browser_accounts.py` and the
 vitest suites in `apps/web/src`.
