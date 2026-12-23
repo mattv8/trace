@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -16,6 +15,7 @@ from pydantic import (
 )
 
 from . import engineering
+from .links import source_url
 from .multilayer import (
     CLEARANCE_MM,
     EDGE_CLEARANCE_MM,
@@ -39,19 +39,6 @@ Reference = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}$
 
 class Record(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
-
-
-def source_url(value: str) -> str:
-    try:
-        url = urlsplit(value)
-        _ = url.port
-        if (url.scheme != "https" or not url.hostname or url.username is not None
-                or url.password is not None or not value.isprintable()
-                or any(c.isspace() or c in '<>"`\\' for c in value)):
-            raise ValueError("invalid URL")
-    except ValueError as exc:
-        raise ValueError("source must be an HTTPS datasheet or catalog URL with a host") from exc
-    return value
 
 
 class MCU(Record):
