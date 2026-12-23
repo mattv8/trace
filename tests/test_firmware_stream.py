@@ -2,6 +2,7 @@ import pytest
 from esp32_fixtures import initial_pads
 from firmware_fakes import folder
 
+from tracecad.firmware.adapter import lab_events
 from tracecad.firmware.models import Scenario, evaluate
 from tracecad.firmware.stream import Stream
 
@@ -273,6 +274,88 @@ def test_restart_before_window_only_downgrades_serial(tmp_path, mask, restarted)
     assert [row["status"] for row in result["checks"]] == [
         "unknown" if restarted else "pass", "pass",
     ]
+
+
+def test_analog_event_parser():
+    assert lab_events("trace-lab 1\nI 0 4 0\nA 1 34 1500\nF 2 4 5 1\n", 100)[1] == {
+        "at_ns": 1, "kind": "analog", "pin": 34, "mv": 1500,
+    }
+
+
+@pytest.mark.parametrize("line", [
+    "A 1 34", "A 1 34 0 1", "A 01 34 0", "A 1 034 0", "A 1 34 00",
+    "A 1 31 0", "A 1 40 0", "A 1 34 3301", "A 1 34 -1",
+    "A 1 34 0\nI 0 4 0",
+])
+def test_invalid_analog_events(line):
+    with pytest.raises(ValueError):
+        lab_events(f"trace-lab 1\n{line}\n", 100)
+
+
+@pytest.mark.parametrize("records", [
+    "", "A 19 34 1000\n", "A 20 34 999\n",
+    "A 20 33 1000\n", "A 20 34 1000\nA 30 34 1000\n",
+    "A 20 34 2000\nA 30 34 1000\n",
+    "A 20 34 1000\nA 30 34 2000\nA 31 34 2000\n",
+])
+def test_invalid_analog_applications(tmp_path, records):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, analog=[
+        {"at_ns": 20, "gpio": 34, "mv": 1000}, {"at_ns": 30, "gpio": 34, "mv": 2000},
+    ])
+    (tmp_path / "lab.events").write_text("trace-lab 1\n" + records)
+    with pytest.raises(ValueError):
+        Stream(folder(tmp_path), model, {4, 34}).finish()
+
+
+def test_analog_poll_and_finish_among_digital_events(tmp_path):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, pulls={"4": 0},
+                     inputs=[{"at_ns": 40, "gpio": 4, "level": 1}],
+                     analog=[{"at_ns": 20, "gpio": 34, "mv": 1000}])
+    path = tmp_path / "lab.events"
+    path.write_text("trace-lab 1\nI 0 4 0\nA 20 34 1000\n")
+    stream = Stream(folder(tmp_path), model, {4, 34})
+    first = stream.poll()
+    with path.open("a") as file:
+        file.write("I 40 4 1\n")
+    second = stream.poll()
+    assert [e["kind"] for e in first + second if e["kind"] in ("input", "analog")] == [
+        "input", "analog", "input",
+    ]
+    assert [e["kind"] for e in stream.finish() if e["kind"] in ("input", "analog")] == [
+        "input", "analog", "input",
+    ]
+
+
+def test_analog_per_pin_order_and_filtering(tmp_path):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, analog=[
+        {"at_ns": 30, "gpio": 34, "mv": 2000},
+        {"at_ns": 10, "gpio": 33, "mv": 500},
+        {"at_ns": 20, "gpio": 34, "mv": 1000},
+    ])
+    (tmp_path / "lab.events").write_text(
+        "trace-lab 1\nA 10 33 500\nA 21 34 1000\nA 31 34 2000\n"
+    )
+    stream = Stream(folder(tmp_path), model, {4, 34})
+    assert [event["pin"] for event in stream.poll() if event["kind"] == "analog"] == [34, 34]
+    assert [event["mv"] for event in stream.finish() if event["kind"] == "analog"] == [1000, 2000]
+
+
+@pytest.mark.parametrize("records", [
+    "A 20 35 2000\nA 21 34 1000\n",
+    "A 20 35 2000\nA 20 34 1000\n",
+])
+def test_analog_rejects_cross_pin_reordering(tmp_path, records):
+    fixture(tmp_path)
+    model = Scenario(id="test", end_ns=100, analog=[
+        {"at_ns": 20, "gpio": 34, "mv": 1000},
+        {"at_ns": 20, "gpio": 35, "mv": 2000},
+    ])
+    (tmp_path / "lab.events").write_text("trace-lab 1\n" + records)
+    with pytest.raises(ValueError):
+        Stream(folder(tmp_path), model, {34, 35}).finish()
 
 
 def test_poll_after_finish_uses_verified_bytes(tmp_path):

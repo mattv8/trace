@@ -28,6 +28,12 @@ def test_existing_scenario_digests():
         assert digest(model.model_dump(mode="json", exclude_none=True)) == expected
 
 
+def test_plain_json_dump_preserves_old_scenario_and_serial_roundtrip():
+    assert "analog" not in scenario().model_dump(mode="json")
+    serial = scenario(checks=[{"kind": "serial", "excludes": "ERROR"}])
+    assert Scenario.model_validate(serial.model_dump(mode="json")) == serial
+
+
 def test_strict_bounds_and_extra_fields():
     for changes in (
         {"end_ns": 60_000_000_001},
@@ -384,3 +390,53 @@ def test_restarted_downgrades_only_serial_passes():
     rows = evaluate(checks, events, serial=b"READY", restarted=True)["checks"]
     assert [row["status"] for row in rows] == ["unknown", "fail", "pass"]
     assert rows[0]["detail"].endswith("; the firmware restarted during the run")
+
+
+def test_analog_round_trip_and_script():
+    analog = [{"at_ns": 20, "gpio": 34, "mv": 3300}, {"at_ns": 0, "gpio": 32, "mv": 0}]
+    model = scenario(analog=analog, inputs=[{"at_ns": 1, "gpio": 4, "level": 1}])
+    assert Scenario.model_validate(model.model_dump()) == model
+    assert "analog" not in scenario().model_dump()
+    assert "analog" not in scenario(analog=None).model_dump_json()
+    assert lab_script(model, {"pins": {"32": "A", "34": "B", "4": "C"}}) == (
+        "I 1 4 1\nA 0 32 0\nA 20 34 3300\n"
+    )
+
+
+@pytest.mark.parametrize("analog", [
+    [], [{"at_ns": 0, "gpio": 32, "mv": 0}] * 129,
+    *[[{"at_ns": 0, "gpio": gpio, "mv": 0}] for gpio in (31, 40, True, 1.5)],
+    *[[{"at_ns": 0, "gpio": 32, "mv": mv}] for mv in (-1, 3301, True, 1.5)],
+    [{"at_ns": 100, "gpio": 32, "mv": 0}],
+])
+def test_analog_bounds(analog):
+    with pytest.raises(ValidationError):
+        scenario(analog=analog)
+
+
+@pytest.mark.parametrize("changes", [
+    {"inputs": [{"at_ns": 0, "gpio": 4, "level": 1}]},
+    {"pulls": {"4": 0}},
+    {"feedback": [{"output": 5, "input": 4, "delay_ns": 1, "inverted": False}]},
+    {"feedback": [{"output": 4, "input": 5, "delay_ns": 1, "inverted": False}]},
+    {"checks": [{"kind": "level", "gpio": 4}]},
+    {"analog": [{"at_ns": 0, "gpio": 32, "mv": 0}, {"at_ns": 1, "gpio": 33, "mv": 1}]},
+    {"analog": [{"at_ns": 0, "gpio": 32, "mv": 0}, {"at_ns": 0, "gpio": 32, "mv": 1}]},
+])
+def test_analog_net_conflicts(changes):
+    data = {"analog": [{"at_ns": 0, "gpio": 32, "mv": 0}], **changes}
+    with pytest.raises(ValueError):
+        validate_scenario(scenario(**data), {"pins": {"32": "A", "33": "A", "4": "A", "5": "B"}})
+
+
+def test_analog_requires_connected_pin_and_does_not_affect_pulse():
+    model = scenario(analog=[{"at_ns": 0, "gpio": 34, "mv": 1000}],
+                     checks=[{"kind": "pulse", "gpio": 4}])
+    with pytest.raises(ValueError):
+        validate_scenario(model, {"pins": {"4": "B"}})
+    validate_scenario(model, {"pins": {"34": "A", "4": "B"}})
+    events = [{"at_ns": 0, "kind": "gpio", "gpio": 4, "level": 0},
+              {"at_ns": 1, "kind": "analog", "pin": 34, "mv": 1000},
+              {"at_ns": 2, "kind": "gpio", "gpio": 4, "level": 1},
+              {"at_ns": 3, "kind": "gpio", "gpio": 4, "level": 0}]
+    assert evaluate(model, events)["status"] == "pass"

@@ -16,6 +16,7 @@ def lab_script(scenario: Scenario, mcu: dict) -> str:
     }
     used |= {int(pin) for pin in scenario.pulls}
     used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
+    used |= {item.gpio for item in scenario.analog or []}
     if not used <= _GPIO or any(link.output >= 34 for link in scenario.feedback):
         raise ValueError("unsupported physical GPIO")
     inputs = sorted(scenario.inputs, key=lambda item: (item.at_ns, item.gpio))
@@ -30,6 +31,8 @@ def lab_script(scenario: Scenario, mcu: dict) -> str:
     lines += [f"F {link.output} {link.input} {link.delay_ns} {int(link.inverted)}"
               for link in sorted(scenario.feedback, key=lambda item: item.input)]
     lines += [f"I {item.at_ns} {item.gpio} {item.level}" for item in inputs]
+    lines += [f"A {item.at_ns} {item.gpio} {item.mv}"
+              for item in sorted(scenario.analog or [], key=lambda item: (item.at_ns, item.gpio))]
     return "".join(f"{line}\n" for line in lines)
 
 
@@ -44,9 +47,18 @@ def lab_events(text: str, end_ns: int) -> list[dict]:
     previous = 0
     for line in lines[1:]:
         fields = line.split(" ")
-        if (not fields or fields[0] not in ("I", "F")
-                or len(fields) != (4 if fields[0] == "I" else 5)):
+        if (not fields or fields[0] not in ("I", "F", "A")
+                or len(fields) != (5 if fields[0] == "F" else 4)):
             raise ValueError("invalid lab event")
+        if fields[0] == "A":
+            if any(not _NUMBER.fullmatch(value) for value in fields[1:]):
+                raise ValueError("invalid lab event number")
+            timestamp, pin, mv = map(int, fields[1:])
+            if timestamp < previous or timestamp >= end_ns or not 32 <= pin <= 39 or mv > 3300:
+                raise ValueError("invalid lab event value")
+            previous = timestamp
+            events.append({"at_ns": timestamp, "kind": "analog", "pin": pin, "mv": mv})
+            continue
         if any(not _NUMBER.fullmatch(value) for value in fields[1:-1]):
             raise ValueError("invalid lab event number")
         numbers = [int(value) for value in fields[1:-1]]

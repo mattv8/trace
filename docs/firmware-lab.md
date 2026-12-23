@@ -158,6 +158,42 @@ byte count. Read it with `firmware_serial(name, run_id)` or
 to run because firmware can print credentials. The response has `text`, `bytes`
 and `truncated`; the firmware wrote the text, so treat it as data.
 
+### Analog inputs
+
+The analog diagnostic in `firmware/esp32_guest/lab_analog` reads GPIO34. For
+example, with GPIO34 and GPIO25 connected to distinct reviewed nets:
+
+```json
+{
+  "id": "analog-example",
+  "observe_from_ns": 1000000000,
+  "end_ns": 9000000000,
+  "analog": [
+    {"at_ns": 0, "gpio": 34, "mv": 1000},
+    {"at_ns": 5000000000, "gpio": 34, "mv": 2000},
+    {"at_ns": 7000000000, "gpio": 34, "mv": 1000}
+  ],
+  "checks": [
+    {"kind": "pulse", "gpio": 25, "level": 1, "min_ns": 1800000000, "max_ns": 2200000000},
+    {"kind": "serial", "excludes": "Guru Meditation"}
+  ]
+}
+```
+
+`analog` accepts up to 128 voltage changes, each with `at_ns`, `gpio` and
+`mv`. GPIO must be 32 to 39, and voltage 0 to 3300 mV. Only single ADC1 reads
+are modelled; ADC2 and continuous reads are not. Reading a pin before a
+voltage is declared makes the run unknown. Declaring a voltage does not model
+the pin's digital level.
+
+The ADC code is the highest one whose voltage does not exceed the declared
+voltage, using Espressif's ADC1 characterisation with a 1100 mV reference. A
+real chip deviates: its reference lies between 1000 and 1200 mV. See
+[Patch 0015](../tools/esp32/qemu/README.md#patch-0015-adc1-readings-a-lines-of-the-lab-script)
+for attenuation limits. An analog net cannot also have a digital input, pull,
+feedback endpoint or digital check, or be driven by another analog GPIO.
+Two voltage changes on the same GPIO cannot share a timestamp.
+
 ## Scenario and trace limits
 
 Times are integer virtual nanoseconds from power-on; `end_ns` is 1 to

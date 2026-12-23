@@ -90,6 +90,7 @@ def _injectable(ledger: Ledger, run: dict, mcu: dict) -> list[int]:
     pins = mcu["pins"]
     scenario = run["scenario"]
     owned = {pins[str(item["gpio"])] for item in scenario["inputs"]}
+    owned.update(pins[str(item["gpio"])] for item in scenario.get("analog") or [])
     owned.update(pins[str(item["gpio"])] for item in scenario["checks"] if "gpio" in item)
     for link in scenario["feedback"]:
         owned.update((pins[str(link["input"])], pins[str(link["output"])]))

@@ -74,13 +74,13 @@ def _locked_staging(root: Path, run_id: str):
 
 
 def _streams_match(published: list[dict], complete: list[dict]) -> bool:
-    for kinds in ({"gpio", "reset", "unknown"}, {"input", "feedback"}):
+    for kinds in ({"gpio", "reset", "unknown"}, {"input", "feedback", "analog"}):
         observed = sorted((event for event in published if event.get("kind") in kinds),
                           key=lambda event: event["at_ns"])
         final = [event for event in complete if event.get("kind") in kinds]
         if observed != final:
             return False
-    return all(event.get("kind") in {"gpio", "reset", "unknown", "input", "feedback", "uart"}
+    return all(event.get("kind") in {"gpio", "reset", "unknown", "input", "feedback", "analog", "uart"}
                for event in published + complete)
 
 
@@ -127,6 +127,7 @@ def run_one(store, name: str, origin: str, backend) -> bool:
             active = True
             driven_nets = {mcu["pins"][str(item.gpio)] for item in scenario.inputs}
             driven_nets.update(mcu["pins"][str(item.input)] for item in scenario.feedback)
+            driven_nets.update(mcu["pins"][str(item.gpio)] for item in scenario.analog or [])
             remaining_pulls = iter(sorted(map(int, scenario.pulls)))
             next_pull = next(remaining_pulls, None)
             scripted_pins = {item.gpio for item in scenario.inputs}

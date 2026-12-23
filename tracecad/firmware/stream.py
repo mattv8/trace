@@ -108,6 +108,14 @@ class Stream:
                for event in remaining):
             raise ValueError("unexpected scripted input")
 
+        analog = [event for event in remaining if event["kind"] == "analog"]
+        expected_analog = sorted(self.scenario.analog or [], key=lambda value: (value.at_ns, value.gpio))
+        if len(analog) != len(expected_analog) or any(
+            event["pin"] != item.gpio or event["mv"] != item.mv or event["at_ns"] < item.at_ns
+            for event, item in zip(analog, expected_analog)
+        ):
+            raise ValueError("missing or invalid analog input")
+
         lines = bytes(self._data["lab.events"]).decode("ascii").splitlines()[1:]
         raw_feedback = [line.split(" ") for line in lines if line.startswith("F ")]
         inconclusive_feedback = False
@@ -157,7 +165,7 @@ class Stream:
             except (ValueError, UnicodeError):
                 continue
             if name == "lab":
-                events = [event for event in events if event["gpio"] in self.pins]
+                events = [event for event in events if event.get("gpio", event.get("pin")) in self.pins]
             if len(events) < self._emitted[name]:
                 raise ValueError("trace events lost")
             result.extend(events[self._emitted[name]:])
@@ -197,7 +205,7 @@ class Stream:
         records = (line.split(" ") for line in self._data["tap.txt"].decode("ascii").splitlines()[1:])
         self._restarted = any(fields[0] == "R" and int(fields[1]) > 0 and int(fields[2], 16) & 1
                               for fields in records)
-        events = sorted(tap + [event for event in lab if event["gpio"] in self.pins],
+        events = sorted(tap + [event for event in lab if event.get("gpio", event.get("pin")) in self.pins],
                         key=lambda event: event["at_ns"])
         if self._data["uart.log"]:
             events.append({"at_ns": max((event["at_ns"] for event in events), default=0),

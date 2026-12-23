@@ -22,6 +22,12 @@ class Input(StrictModel):
     level: Level
 
 
+class Analog(StrictModel):
+    at_ns: Time
+    gpio: Annotated[int, Field(strict=True, ge=32, le=39)]
+    mv: Annotated[int, Field(strict=True, ge=0, le=3300)]
+
+
 class Feedback(StrictModel):
     output: GPIO
     input: GPIO
@@ -69,6 +75,9 @@ class Scenario(StrictModel):
     pulls: dict[str, Level] = Field(default_factory=dict)
     checks: Annotated[list[Annotated[Check | SerialCheck, Field(discriminator="kind")]],
                       Field(max_length=128)] = Field(default_factory=list)
+    analog: Annotated[list[Analog], Field(min_length=1, max_length=128)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_times(self):
@@ -76,6 +85,8 @@ class Scenario(StrictModel):
             raise ValueError("observation window must start before scenario end")
         if any(item.at_ns >= self.end_ns for item in self.inputs):
             raise ValueError("input occurs at or after scenario end")
+        if any(item.at_ns >= self.end_ns for item in self.analog or []):
+            raise ValueError("analog input occurs at or after scenario end")
         if any(item.delay_ns > self.end_ns for item in self.feedback):
             raise ValueError("feedback delay exceeds scenario duration")
         if any(not key.isascii() or not key.isdecimal() or str(int(key)) != key for key in self.pulls):
@@ -85,11 +96,12 @@ class Scenario(StrictModel):
 
 def validate_scenario(scenario: Scenario, mcu: dict) -> None:
     pins = mcu.get("pins", {})
-    used = {item.gpio for item in scenario.inputs} | {
+    digital_pins = {item.gpio for item in scenario.inputs} | {
         item.gpio for item in scenario.checks if isinstance(item, Check)
     }
-    used |= {int(key) for key in scenario.pulls}
-    used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
+    digital_pins |= {int(key) for key in scenario.pulls}
+    digital_pins |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
+    used = digital_pins | {item.gpio for item in scenario.analog or []}
     if any(str(pin) not in pins or not pins[str(pin)] for pin in used):
         raise ValueError("scenario refers to an unbound GPIO")
 
@@ -121,6 +133,17 @@ def validate_scenario(scenario: Scenario, mcu: dict) -> None:
         if net in pull_values and pull_values[net] != value:
             raise ValueError("conflicting pulls on one net")
         pull_values[net] = value
+    analog_nets: dict[str, int] = {}
+    analog_times: set[tuple[int, int]] = set()
+    digital_nets = {pins[str(pin)] for pin in digital_pins}
+    for item in scenario.analog or []:
+        net = pins[str(item.gpio)]
+        if net in digital_nets or (net in analog_nets and analog_nets[net] != item.gpio):
+            raise ValueError("conflicting analog net")
+        if (item.gpio, item.at_ns) in analog_times:
+            raise ValueError("duplicate simultaneous analog inputs")
+        analog_nets[net] = item.gpio
+        analog_times.add((item.gpio, item.at_ns))
 
 
 def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) -> dict:
@@ -245,7 +268,7 @@ def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
     window = initial + window
     uncertain = inconclusive_feedback or missing_feedback or len(valid_events) != len(events) or any(
         (event.get("kind") == "unknown" and event.get("gpio") is None)
-        or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown")
+        or event.get("kind") not in ("gpio", "input", "feedback", "reset", "uart", "unknown", "analog")
         for event in valid_events
     ) or any(
         event.get("kind") == "reset" and event["at_ns"] != 0

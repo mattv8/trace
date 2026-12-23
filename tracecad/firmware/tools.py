@@ -51,7 +51,8 @@ def register_tools(expose, store, *, hosted: bool) -> None:
         """Save a scenario: id, end_ns, inputs [{at_ns,gpio,level}], feedback
         [{output,input,delay_ns,inverted}], pulls {gpio:level}, and checks
         [{kind: pulse|quiet|level,gpio,level,min_ns?,max_ns?},
-        {kind: serial,contains|excludes: text}]. Times are virtual ns."""
+        {kind: serial,contains|excludes: text}]. analog [{at_ns,gpio,mv}] drives
+        ADC1 GPIO 32–39 at 0–3300 mV. Times are virtual ns."""
         return lab.scenario(name, expected, ref, scenario)
 
     @expose_firmware
