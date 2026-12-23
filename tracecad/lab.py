@@ -218,13 +218,48 @@ def _has_private_models(design: dict) -> bool:
     return False
 
 
+def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
+    from . import cosim
+    from .lab_garage import CHANNEL_GPIO, DRIVE_COMMAND_S
+
+    trace, declared, scenario = fault_stimulus
+    refused = {"kind": "pin-trace", "sha256": pintrace.digest(trace)}
+    normalized = {}
+    try:
+        if model_for(design) is not GARAGE:
+            raise ValueError("Recorded fault replay requires the built-in garage circuit model.")
+        if settings.get("scenario", "door") != "door" or settings.get("fault", "none") != "none":
+            raise ValueError("Recorded fault replay requires scenario door and fault none.")
+        normalized = GARAGE.settings.model_validate({**settings, "scenario": "door", "fault": "none"}).model_dump()
+        timeline = cosim.fault_timeline(trace, declared, scenario, command_s=DRIVE_COMMAND_S,
+                                        channels=CHANNEL_GPIO)
+        from .garage_fault_replay import run_fault
+
+        result = run_fault(design, normalized, timeline)
+        result["stimulus"] = refused if result["status"] == "unavailable" else timeline.identity
+        result["fault_case"] = timeline.scenario_id
+        result["limitations"].extend([
+            _SCHEMATIC,
+            "Experimental recorded fault replay is not physical validation or electrical qualification.",
+        ])
+        return {**result, "settings": normalized}
+    except Exception as error:  # noqa: BLE001 - fault-driven boundary must refuse failures
+        return {"status": "unavailable", "engine": "none", "settings": normalized, "axis": "s",
+                "x": [], "traces": [], "events": [], "checks": [], "limitations": [str(error)],
+                "fault_case": scenario.id, "stimulus": refused, "qualifying": False}
+
+
 def run_lab(store: Store, name: str, request: Run,
-            stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent") -> dict:
+            stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent",
+            fault_stimulus: tuple | None = None) -> dict:
     if not _SLOTS.acquire(blocking=False):
         raise RuntimeError("Lab busy")
     try:
         project = store.inspect(name, request.revision)
-        report = _analyze(project["design"], request.settings, stimulus)
+        if fault_stimulus is not None and stimulus is not None:
+            raise ValueError("Cannot combine recorded stimulus and fault replay.")
+        report = (_analyze_fault(project["design"], request.settings, fault_stimulus)
+                  if fault_stimulus is not None else _analyze(project["design"], request.settings, stimulus))
         body = json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":"))
         try:
             from . import lab_results

@@ -343,13 +343,17 @@ def _controller_lines(p: dict, stimulus: dict) -> list[str]:
     ]
 
 
-def _output_lines(p: dict, stimulus: dict, name: str, open_led: bool) -> list[str]:
+def _output_lines(p: dict, stimulus: dict, name: str, open_led: bool,
+                  pad: list[tuple[float, int | str]] | None = None) -> list[str]:
     led, contact = f"{name.upper()}_LED", name.upper()
     on_tau, off_tau = p["turn_on"] / math.log(2), p["turn_off"] / math.log(2)
-    return [
+    driver = [
         f"Vcmd_{name} cmd_{name} 0 {_pwl(stimulus[name])}",
         f"Bdrv_{name} drv_{name} 0 V = v(cmd_{name})*v(run)*(1 - v(killed))",
         f"Bg_{name} 3V3 gpio_{name} I = v(3V3, gpio_{name})*(v(drv_{name})/{p['gpio_r']:.9g} + 1n)",
+    ] if pad is None else _pad_driver(p, name, pad)
+    return [
+        *driver,
         f"Rs_{name} gpio_{name} {led} {p['r'][_SERIES[name]]:.9g}",
         f"Rpd_{name} gpio_{name} 0 {p['r'][_PULLDOWN[name]]:.9g}",
         f"Vled_{name} {led} lk_{name} 0",
@@ -366,6 +370,25 @@ def _output_lines(p: dict, stimulus: dict, name: str, open_led: bool) -> list[st
         f"Vloop_{name} {contact}_B pb_{name} 0",
         f"Rflt_{name} pb_{name} 0 1g",
     ]
+
+
+def _pad_driver(p: dict, name: str, pad: list[tuple[float, int | str]]) -> list[str]:
+    """Observed pad states supersede the behavioral MCU, including after a reset."""
+    lines = []
+    for side, active, rail in (("hi", 1, "3V3"), ("lo", 0, "0")):
+        node = f"{side}_{name}"
+        level = int(pad[0][1] == active)
+        points = [f"0 {level}"]
+        for t, state in pad[1:]:
+            new = int(state == active)
+            if new != level:
+                # A 1 ns numerical edge starts at the observation, never before it.
+                points.extend((f"{t:.16g} {level}", f"{t + 1e-9:.16g} {new}"))
+                level = new
+        waveform = f"PWL({' '.join(points)})" if len(points) > 1 else str(level)
+        lines.append(f"V{node} {node} 0 {waveform}")
+        lines.append(f"B{node} {rail} gpio_{name} I = v({rail},gpio_{name})*v({node})/{p['gpio_r']:.9g}")
+    return lines
 
 
 def _drive_points(intervals: list[tuple[float, float]], stop: float) -> list[tuple[float, float]]:
@@ -459,19 +482,54 @@ def netlist(design: dict, settings: dict, pulses: dict[str, float], corner: str,
     stop = _duration(settings["scenario"], channel, pulses) if drive is None else _drive_stop(settings["scenario"], drive)
     p = _parameters(design, settings, corner)
     stimulus = _stimulus(settings, pulses, stop, drive=drive)
+    return _deck(settings, p, stimulus, stop), stop
+
+
+def _deck(settings: dict, p: dict, stimulus: dict, stop: float, pads: dict | None = None) -> str:
+    channel = _channel(settings["scenario"])
     lines = ["Trace garage controller", *_supply_lines(p, stimulus), *_mux_lines(p, stimulus),
              *_controller_lines(p, stimulus)]
     for name in _CHANNELS:
-        lines += _output_lines(p, stimulus, name, settings["fault"] == "open_led" and name == channel)
+        lines += _output_lines(p, stimulus, name, settings["fault"] == "open_led" and name == channel,
+                               pads[str(PINS[name])] if pads is not None else None)
     step = _SWEEP_STEP_S if settings["scenario"] == "sweep" else 5e-4
+    precision = 16 if pads is not None else 9
     lines += [
         f".model dled D(Is={p['led_is']:.9g} N={p['led_n']:.9g})",
         f".options reltol=1e-3 abstol=1e-9 vntol=1e-6 chgtol=1e-14 itl4=50 {_INTEGRATION[0]}",
-        ".control", "set noaskquit", "set wr_singlescale", "set wr_vecnames", "set numdgt=9", "version",
-        f"tran {step / 10:.9g} {stop:.9g} 0 {step:.9g} uic",
+        ".control", "set noaskquit", "set wr_singlescale", "set wr_vecnames", f"set numdgt={precision}", "version",
+        f"tran {step / 10:.9g} {stop:.{precision}g} 0 {step:.9g} uic",
         "wrdata out.txt " + " ".join(_VECTORS), "quit", ".endc", ".end",
     ]
-    return "\n".join(lines) + "\n", stop
+    return "\n".join(lines) + "\n"
+
+
+def solve_pads(design: dict, settings: dict, corner: str, events: list[dict], stop: float) -> dict:
+    """Solve a bounded full pad history with the scenario's actual power sources."""
+    settings = GarageSettings.model_validate(settings).model_dump()
+    if (corner not in CORNERS or settings["scenario"] in ("sweep", "crash") or settings["fault"] != "none"
+            or type(stop) not in (float, int) or not 0 < stop <= _MAX_DURATION_S
+            or not isinstance(events, list) or len(events) > 4096):
+        raise ValueError("Unsupported pad scenario, corner or observation budget.")
+    pads = {str(pin): [] for pin in PINS.values()}
+    previous = 0
+    for event in events:
+        if not isinstance(event, dict) or event.keys() != {"pin", "time_s", "level"}:
+            raise ValueError("Invalid pad event.")
+        pin, t, level = event["pin"], event["time_s"], event["level"]
+        if (not isinstance(pin, str) or pin not in pads or type(t) not in (int, float)
+                or not previous <= t <= stop or not (level == "Z" or type(level) is int and level in (0, 1))):
+            raise ValueError("Invalid pad level, time or pin.")
+        history = pads[pin]
+        if (not history and t != 0) or (history and t - history[-1][0] <= 1e-9):
+            raise ValueError("Missing initial pad state or unresolved transitions.")
+        history.append((t, level))
+        previous = t
+    if not all(pads.values()):
+        raise ValueError("Every relay pad needs an initial state.")
+    p = _parameters(design, settings, corner)
+    deck = _deck(settings, p, _stimulus(settings, {}, stop), stop, pads)
+    return _solve_robustly(deck, stop, time.monotonic() + _TIMEOUT_S)
 
 
 

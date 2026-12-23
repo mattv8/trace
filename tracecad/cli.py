@@ -201,6 +201,15 @@ def seed(store: Store) -> None:
         print(name, result["revision"], "preview", job["id"])
 
 
+def _unique_settings(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate settings key: {key}")
+        result[key] = value
+    return result
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="tracecad")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -228,6 +237,7 @@ def main() -> None:
     bench.add_argument("--revision", help="Defaults to the current revision")
     bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
     bench.add_argument("--pin-trace", metavar="SHA256", help="Drive the run from a stored pin trace; needs --settings")
+    bench.add_argument("--fault-case", metavar="ID", help="Experimental recorded fault case; needs --pin-trace and --settings")
     esp32 = commands.add_parser("esp32", help="Firmware emulation evidence")
     esp32_commands = esp32.add_subparsers(dest="esp32_command", required=True)
     accept_parser = esp32_commands.add_parser("accept", help="Run the emulator 3 to 5 times (default 3) and store pulse evidence")
@@ -330,14 +340,24 @@ def main() -> None:
             from .lab import Run, inspect_lab, run_lab
             from .lab_stimulus import stimulus_for
 
+            if args.fault_case is not None and (args.pin_trace is None or args.settings is None):
+                parser.error("--fault-case requires --pin-trace and --settings")
             if args.pin_trace is not None and args.settings is None:
                 parser.error("--pin-trace requires --settings")
             try:
                 result = inspect_lab(store, args.name, args.revision)
                 if args.settings is not None:
-                    request = Run(revision=result["revision"], settings=json.loads(args.settings))
-                    stimulus = None if args.pin_trace is None else stimulus_for(store, args.name, args.pin_trace)
-                    result = run_lab(store, args.name, request, stimulus, source="cli")
+                    settings = (json.loads(args.settings, object_pairs_hook=_unique_settings)
+                                if args.fault_case is not None else json.loads(args.settings))
+                    request = Run(revision=result["revision"], settings=settings)
+                    if args.fault_case is not None:
+                        from .lab_stimulus import fault_stimulus_for
+
+                        fault = fault_stimulus_for(store, args.name, args.pin_trace, scenario_id=args.fault_case)
+                        result = run_lab(store, args.name, request, source="cli", fault_stimulus=fault)
+                    else:
+                        stimulus = None if args.pin_trace is None else stimulus_for(store, args.name, args.pin_trace)
+                        result = run_lab(store, args.name, request, stimulus, source="cli")
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))

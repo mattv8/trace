@@ -17,12 +17,36 @@ from tracecad.lab_garage import (
     GarageSettings,
     netlist,
     run_garage,
+    solve_pads,
 )
 from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
 from tracecad.lab_rmt import pulses
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+
+
+def test_observed_pads_preserve_reactivation_after_handover():
+    events = [{"pin": pin, "time_s": 0, "level": "Z"} for pin in ("25", "27", "32")]
+    events += [{"pin": "25", "time_s": t, "level": level}
+               for t, level in [(0.5, 1), (0.61, 0), (1.02, 1), (1.06, "Z")]]
+    data = solve_pads(example("garage-controller"), GarageSettings(scenario="handover").model_dump(),
+                      "nominal", events, 1.1)
+    assert min(v for t, v in zip(data["time"], data["v(3V3)"], strict=True) if t > 0.5) < 3
+    for t, current in zip(data["time"], data["i(Vloop_door)"], strict=True):
+        if 0.55 < t < 0.58 or 1.04 < t < 1.05:
+            assert current > 0.001
+        if 0.8 < t < 1 or t > 1.09:
+            assert current < 0.00001
+
+
+@pytest.mark.parametrize("pin,t,level", [("25", 0, 1), ("25", 0.2, "X"), ("1", 0.2, 0),
+                                         ("25", math.nan, 1), ("25", 1.1, "Z"), ("25", 0.1, True)])
+def test_pad_solver_rejects_ambiguous_events(pin, t, level):
+    events = [{"pin": gpio, "time_s": 0, "level": "Z"} for gpio in ("25", "27", "32")]
+    events.append({"pin": pin, "time_s": t, "level": level})
+    with pytest.raises(ValueError):
+        solve_pads(example("garage-controller"), GarageSettings().model_dump(), "nominal", events, 1)
 
 
 # Fixed deck hashes reflect delay calibration, current probes, and version reporting.
