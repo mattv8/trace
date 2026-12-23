@@ -9,6 +9,7 @@ import pytest
 
 from tracecad.garage_characterization import Point, Series
 from tracecad.sim import service
+from tracecad.sim.connectivity import resolve_elements
 
 SIMULATION_DIR = Path(__file__).resolve().parents[1] / "examples/garage-controller/simulation"
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -34,7 +35,16 @@ def test_decay_uses_low_device_thresholds_and_distinct_loads(design):
             assert bench["corners"][0]["parameters"]["U6"]["threshold"] == 2.871
             assert bench["corners"][0]["parameters"]["U2"]["uvlo_falling"] == 3.1
             points = next(source for source in bench["sources"] if source["id"] == "accessory")["points"]
-            assert points[1:3] == [[0.25, voltage], [0.85, 0.0]]
+            assert points == [[0.0, 0.0], [0.011, voltage], [0.25, voltage], [0.85, 0.0], [1.0, 0.0]]
+
+
+@pytest.mark.parametrize(("load", "expected_uf"), [
+    ("light", [88, 53, 88, 88]), ("heavy", [70.4, 42.4, 70.4, 70.4]),
+])
+def test_usb_transition_resolves_effective_storage_capacitance(design, load, expected_uf):
+    bench = next(item for item in design["simulation_spec"]["testbenches"] if item["id"] == f"usb-transitions-{load}")
+    parts = {part.ref: part for part in resolve_elements(design, bench["corners"][0])}
+    assert [parts[ref].parameters["value"] * 1e6 for ref in ("C16", "C17", "C25", "C28")] == pytest.approx(expected_uf)
 
 
 @pytest.mark.parametrize("bench", ["decay-12v", "decay-30v", "usb-transitions"])
@@ -46,10 +56,11 @@ def test_stress_runs_report_known_check_results(design, bench, load):
     assert checks
     assert all(check["status"] in {"pass", "fail"} for check in checks.values()), checks
     if bench == "usb-transitions":
-        assert checks["handover-minimum"]["status"] == "fail"
+        assert checks["handover-minimum"]["status"] == "pass", checks["handover-minimum"]
         assert checks["fuse-peak"]["status"] == "fail"
     else:
-        assert checks["below-minimum-enabled"]["status"] == ("fail" if load == "heavy" else "pass")
+        assert checks["rail-before-cutoff"]["status"] == "pass", checks["rail-before-cutoff"]
+        assert checks["below-minimum-enabled"]["status"] == "pass", checks["below-minimum-enabled"]
 
 
 @pytest.mark.parametrize(
@@ -133,7 +144,7 @@ def test_efficiency_and_multiple_capacitors_vary_one_at_a_time(design):
                 "input_v", {"output_v": 3.3, "load_a": 0.1, "temperature_c": 25.0},
                 (Point(20.0, 0.8, 0.1),)),
          {"input_v": 20.0, "output_v": 3.3, "load_a": 0.1, "temperature_c": 25.0}),
-        (Series("capacitance_ratio", "C25", "GRM31CR71A226KE15L", "ratio", "estimate",
+        (Series("capacitance_ratio", "C25", "GRM31CR60J227ME11L", "ratio", "estimate",
                 "illustrative test", "bias_v", {"temperature_c": 25.0},
                 (Point(3.3, 0.6, 0.1),)),
          {"bias_v": 3.3, "temperature_c": 25.0}),

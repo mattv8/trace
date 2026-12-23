@@ -7,6 +7,7 @@ import math
 import shutil
 
 from . import evidence, lab
+from .engine import Design
 
 _SETTINGS = {"supply", "output", "voltage", "duration_s", "min_v", "max_v"}
 _LIMITATION = "Simulation is not physical validation or a manufacturing safety certification."
@@ -160,6 +161,23 @@ def design_digest(design: dict) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def garage_layout_matches(design: dict) -> bool:
+    """Only the supervised board uses extracted feed and reservoir resistances."""
+    if not any(part["ref"] == "U7" for part in design["components"]):
+        return True
+    board = Design.model_validate(design)
+    if board.routing is None:
+        return False
+    # The router fingerprint describes pads and obstacles, not the copper itself.
+    geometry = [
+        board.width, board.height, board.layers, board.autoroute, board.constraints.model_dump(mode="json"),
+        sorted((part.ref, part.x, part.y, part.rotation, part.footprint) for part in board.components),
+        board.routing.model_dump(mode="json"),
+    ]
+    digest = hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
+    return digest == "b2d67a4a627173e2e697aaba8e7582f9d5ea013b89043a53228644df521c23bb"
+
+
 def simulate(design: dict, revision: str) -> dict:
     """Run qualifying lab analyses, keeping the returned report bounded."""
     if isinstance(design, dict) and design.get("simulation_spec") is not None:
@@ -173,6 +191,9 @@ def simulate(design: dict, revision: str) -> dict:
         report["design_sha256"] = design_digest(design)
         profile, _, reason = lab._profile(design)
         report["profile"] = profile
+        if profile == "garage" and not garage_layout_matches(design):
+            report["blockers"].append("Garage layout differs from the board used for copper resistance extraction.")
+            return report
         if not shutil.which("ngspice"):
             report["blockers"].append("ngspice is unavailable.")
         capture_sha256 = None

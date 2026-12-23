@@ -379,10 +379,10 @@ def test_bad_rules_are_refused_by_the_schema(rules, message):
 
 
 def test_a_design_without_rules_keeps_its_dump_and_digest():
-    # Digests taken from the commit before rules existed: the dumps must not change.
+    # Freeze the no-rules dumps independently of the rules in each example.
     expected = {
         "led-circuit": "daffa4e879e7e0a49578e4d63ac670f07f2c433d1ac936e3d337b28bc33dd949",
-        "garage-controller": "964477d9fef0a6cdb9a220571a4fe45458f4a8a35bf4a5cdf88acd8c9c868c9b",
+        "garage-controller": "dea156253d0b47d31c3ce327d8dd918b33567a124988a5b85c913dc1d98f2e83",
     }
     for name, digest in expected.items():
         data = example(name)

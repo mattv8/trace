@@ -1,5 +1,6 @@
 """Revision-bound workbench for declared testbenches and legacy circuits."""
 
+import hashlib
 import json
 import logging
 import re
@@ -63,6 +64,12 @@ def circuit_model(design: dict) -> CircuitModel | None:
     from .cli import example
 
     circuit = _circuit(design)
+    # Preserve the exact pre-supervisor circuit and its failing transfer evidence
+    # for saved projects. A changed part, value, package or connection is a new circuit.
+    if "U7" not in circuit and "MUX_PR1" in circuit.get("R12", (None, None, {}))[2].values():
+        digest = hashlib.sha256(json.dumps(circuit, sort_keys=True).encode()).hexdigest()
+        if digest == "ea815ff0847d72578fe7b1b827af24a98bf5d9cf5c34b694c6325d5956fc07a6":
+            return GARAGE
     return next((model for model in CIRCUIT_MODELS if circuit == _circuit(example(model.example))), None)
 
 

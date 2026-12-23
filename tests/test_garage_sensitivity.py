@@ -78,6 +78,23 @@ def test_rejects_unrelated_capacitor_bias():
         predict(design, GarageSettings().model_dump(), pulses(), [item])
 
 
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize(("ref", "bias", "aggregate"), [
+    ("C19", 3.3, "output_c"), ("C27", 2.3, "feedforward_c"), ("C28", 3.3, "bank_c"),
+])
+def test_supervisor_bypass_and_feedback_bias(ref, bias, aggregate):
+    design = example("garage-controller")
+    mpn = next(part["mpn"] for part in design["components"] if part["ref"] == ref)
+    item = Input(Series("capacitance_ratio", ref, mpn, "ratio", "estimate", "test",
+                        "bias_v", {"temperature_c": 25.0}, (Point(bias, 0.7, 0.1),)),
+                 {"bias_v": bias, "temperature_c": 25.0})
+    result = predict(design, GarageSettings().model_dump(), pulses(), [item])
+    nominal, low, high = [json.loads(run.parameters_json)[aggregate] for run in result.runs]
+    assert low < nominal < high
+    if ref == "C28":
+        assert nominal == pytest.approx(220e-6 * 0.7)
+
+
 def test_command_handover_uses_usb_input_bias():
     design = example("garage-controller")
     mpn = next(part["mpn"] for part in design["components"] if part["ref"] == "C20")

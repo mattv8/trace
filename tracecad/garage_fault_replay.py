@@ -134,7 +134,7 @@ def run_fault(design: dict, settings: dict, timeline: FaultTimeline) -> dict:
                       "interventions": [item.model_dump() for item in timeline.interventions],
                       "resets": [reset.model_dump() for reset in timeline.resets],
                       "still_high": timeline.still_high},
-            "limitations": garage._limitations(settings) + timeline.limitations + [
+            "limitations": garage._limitations(settings, nominal.p) + timeline.limitations + [
                 "Experimental open-loop replay; the emulator did not respond to the circuit. Not qualification.",
                 "MCU running and reset sequencing describe the supply model, not the guest's recorded resets.",
                 "Pad edges take 1 ns numerically. Driven low uses the same estimated resistance as driven high.",

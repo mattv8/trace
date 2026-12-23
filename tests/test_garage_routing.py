@@ -18,7 +18,7 @@ pytestmark = pytest.mark.skipif(
     reason="requires native KiCad and footprint libraries",
 )
 
-GARAGE_FOOTPRINTS = 57
+GARAGE_FOOTPRINTS = 62
 CONTACT_NETS = ["DOOR_A", "DOOR_B", "LIGHT_A", "LIGHT_B", "LOCK_A", "LOCK_B"]
 
 

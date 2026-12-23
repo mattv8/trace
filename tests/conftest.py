@@ -1,12 +1,36 @@
 """PostgreSQL integration tests use a fresh schema, never the application DSN."""
 
 import os
+from copy import deepcopy
 from uuid import uuid4
 
 import psycopg
 import pytest
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+
+
+@pytest.fixture
+def original_garage():
+    """Electrical fixture from 08c26cf, before the accessory supervisor."""
+    from tracecad.cli import example
+
+    design = example("garage-controller")
+    design.pop("routing", None)
+    design.pop("schematic_groups", None)
+    parts = {part["ref"]: part for part in design["components"]
+             if part["ref"] not in {"U7", "Q3", "R14", "R15", "C27", "C28"}}
+    parts["C13"] = dict(deepcopy(parts["C16"]), ref="C13", x=20.8, y=13.2, rotation=0)
+    for ref in ("C13", "C16", "C17", "C25"):
+        parts[ref].update(value="22uF 10V", mpn="GRM31CR71A226KE15L")
+    parts["R10"].update(value="100k", mpn="RC0402FR-07100KL")
+    parts["R11"].update(value="43.2k", mpn="RC0402FR-0743K2L")
+    parts["R12"].update(value="180k", mpn="RC0402FR-07180KL", pins={"1": "BUCK_3V3", "2": "MUX_PR1"})
+    parts["R13"].update(value="100k", mpn="RC0402FR-07100KL", pins={"1": "MUX_PR1", "2": "GND"})
+    parts["C19"].update(value="100nF 50V", mpn="CL10B104KB8NNNC", pins={"1": "MUX_PR1", "2": "GND"},
+                        footprint="Capacitor_SMD:C_0603_1608Metric")
+    design["components"] = list(parts.values())
+    return design
 
 
 @pytest.fixture(autouse=True)

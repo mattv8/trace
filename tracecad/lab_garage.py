@@ -26,7 +26,15 @@ from . import cosim
 from .cosim import Drive
 from .engine import Record
 from .evidence import StimulusInput
-from .lab_garage_parts import ASSUMPTIONS, PARTS, Limit, part_row
+from .lab_garage_parts import (
+    ASSUMPTIONS,
+    BULK_STORAGE,
+    FEEDFORWARD,
+    PARTS,
+    ROUTED_FEED,
+    Limit,
+    part_row,
+)
 from .lab_models import CircuitModel, number, select
 from .lab_rmt import CAPTURE, PINS, validate
 from .pintrace import PinTrace
@@ -129,12 +137,33 @@ def _channel(scenario: str) -> str | None:
 def _parameters(design: dict, settings: dict, corner: str) -> dict:
     parts = {part["ref"]: part for part in design["components"]}
     sign = {"nominal": 0, "low": 1, "high": -1}[corner]
-    drift = PARTS["RC0402"]["temperature_coefficient"].max * abs(settings["temperature_c"] - 25)
+    delta_c = abs(settings["temperature_c"] - 25)
+    drift = PARTS["RC0402"]["temperature_coefficient"].max * delta_c
     tolerance = settings["tolerance_pct"] / 100 + drift
     values = {ref: _value(part["value"]) for ref, part in parts.items() if re.fullmatch(r"[RCL]\d+", ref)}
+    supervised = "U7" in parts
     for ref, weakening in _WEAKENING.items():
-        values[ref] *= 1 + sign * weakening * tolerance
+        # A wider-than-stock tolerance study adds the requested excess to
+        # both resistor grades; the precision pair starts at 0.1%, not 1%.
+        spread = tolerance
+        if supervised and ref in ("R10", "R11"):
+            study = settings["tolerance_pct"]
+            spread = ((min(study, 1) * 0.1 + max(study - 1, 0)) / 100
+                      + PARTS["RT0402"]["temperature_coefficient"].max * delta_c)
+        if supervised and ref in ("R12", "R13"):
+            # Pair the latest trip (small top, large parallel bottom) with
+            # the least hold-up. The historical PR1 divider did the reverse.
+            weakening = -weakening
+        values[ref] *= 1 + sign * weakening * spread
+    if supervised:
+        for ref in ("R14", "R15"):
+            values[ref] *= 1 + sign * tolerance
     ceramic, input_ceramic = _assumed("ceramic_bias_derating", corner), _assumed("input_ceramic_bias_derating", corner)
+    output_c = (values["C16"] + values["C17"]) * ceramic
+    rail_c = values["C25"] * ceramic
+    if supervised:
+        output_c = sum(values[ref] * getattr(BULK_STORAGE[ref], corner) for ref in ("C16", "C17"))
+        rail_c = values["C25"] * getattr(BULK_STORAGE["C25"], corner)
     relay, buck, mux, ldo, mcu = (PARTS[key] for key in ("AQY212S", "LMR36510A", "TPS2116", "AP2112K-3.3", "ESP32-MINI-1"))
     supervisor, quasi_static = PARTS["TLV803EA29"], settings["scenario"] == "sweep"
     regulation = {"nominal": 0.0, "low": buck["output_regulation"].min, "high": buck["output_regulation"].max}[corner]
@@ -157,14 +186,14 @@ def _parameters(design: dict, settings: dict, corner: str) -> dict:
         "kp": _assumed("buck_proportional_gain", corner), "ki": _assumed("buck_integral_gain", corner),
         "inductance": values["L1"] * (1 - sign * PARTS["SRP7028A-220M"]["inductance_tolerance"].typ),
         "inductor_r": _corner(PARTS["SRP7028A-220M"]["dc_resistance"], corner),
-        "output_c": (values["C13"] + values["C16"] + values["C17"]) * ceramic,
+        "output_c": output_c + values["C19" if supervised else "C13"] * ceramic,
         "mux_reference": _corner(mux["priority_reference"], corner),
         "mux_hysteresis": _assumed("mux_priority_hysteresis", corner),
         "mux_r": _corner(mux["on_resistance"], corner), "mux_soft_start": mux["soft_start_time"].typ,
         "mux_switchover": mux["switchover_time"].typ, "mux_blocking": mux["reverse_blocking_threshold"].typ,
         "mux_valid": mux["input_voltage"].min,
         "mux_c": values["C15"] * ceramic,
-        "rail_c": (values["C25"] + values["C26"] + values["C22"] + values["C23"]) * ceramic,
+        "rail_c": rail_c + (values["C26"] + values["C22"] + values["C23"]) * ceramic,
         "bridge_current": _corner(PARTS["CP2102N"]["supply_current"], corner),
         "load": settings["load_ma"] / 1000,
         "ldo_v": _corner(ldo["output_voltage"], corner, weak="min"),
@@ -180,7 +209,8 @@ def _parameters(design: dict, settings: dict, corner: str) -> dict:
         "supervisor_delay": 1e-3 if quasi_static else _corner(supervisor["release_delay"], corner),
         "supervisor_valid": supervisor["power_on_reset_voltage"].max,
         "supervisor_r": supervisor["output_low_resistance"].max,
-        "priority_c": values["C19"] * ceramic, "feed_r": _assumed("rail_trace_resistance", corner),
+        "feed_r": getattr(ROUTED_FEED, corner) if supervised else _assumed("rail_trace_resistance", corner),
+        **_priority_parameters(values, corner, supervised),
         "enable_c": values["C24"] * ceramic,
         "gpio_r": _assumed("gpio_output_resistance", corner),
         "led_n": slope / thermal_voltage,
@@ -225,6 +255,57 @@ def _schmitt(name: str, expression: str, low: float, high: float) -> list[str]:
     ]
 
 
+def _priority_parameters(values: dict, corner: str, supervised: bool) -> dict:
+    if not supervised:
+        return {"priority_c": values["C19"] * _assumed("ceramic_bias_derating", corner)}
+    sense = PARTS["TPS3808G01"]
+    return {
+        "feedforward_c": values["C27"] * getattr(FEEDFORWARD, corner),
+        "bank_c": values["C28"] * getattr(BULK_STORAGE["C28"], corner),
+        "sense_threshold": _corner(sense["threshold"], corner, weak="min"),
+        "sense_hysteresis": sense["hysteresis"].typ,
+        "sense_release": _corner(sense["release_delay"], corner),
+        "sense_assert": sense["assert_delay"].typ,
+        "shunt_threshold": _corner(PARTS["PMZ290UNE"]["threshold"], corner),
+    }
+
+
+def _priority_lines(p: dict) -> list[str]:
+    r = p["r"]
+    if "priority_c" in p:
+        return [f"R12 BUCK_3V3 MUX_PR1 {r['R12']:.9g}", f"R13 MUX_PR1 0 {r['R13']:.9g}",
+                f"C19 MUX_PR1 0 {p['priority_c']:.9g}"]
+    sense = PARTS["TPS3808G01"]
+    threshold = p["sense_threshold"]
+    vdd = _limit(sense["supply_voltage"].min)
+    # MR is tied to VDD, CT open. A falling sense input bypasses the long
+    # release timer. Only a powered USB rail switches R15 across R13.
+    # Fit a level-1 switch at 2.5 V gate bias; R15 dominates its on resistance.
+    shunt = PARTS["PMZ290UNE"]
+    gain = 1 / (_limit(shunt["on_resistance"].typ) * (2.5 - _limit(shunt["threshold"].typ)))
+    return [
+        f"C27 BUCK_3V3 BUCK_FB {p['feedforward_c']:.9g}",
+        f"R12 ACC_PROTECTED ACC_SENSE {r['R12']:.9g}",
+        f"R13 ACC_SENSE 0 {r['R13']:.9g}",
+        f"R14 BUCK_3V3 MUX_PR1 {r['R14']:.9g}",
+        f"R15 SENSE_SHUNT ACC_SENSE {r['R15']:.9g}",
+        "M3 SENSE_SHUNT USB_3V3 0 0 nsw",
+        f".model nsw NMOS(VTO={p['shunt_threshold']:.9g} KP={gain:.9g})",
+        *_schmitt("valids", "v(ACC_SENSE)", threshold, threshold * (1 + p["sense_hysteresis"])),
+        *_schmitt("validv", "v(BUCK_3V3)", vdd - 0.1, vdd),
+        "Cdelay delay 0 1u",
+        (f"Bdelay 0 delay I = 1u*(v(valids)*v(validv)*(1-v(delay))/{p['sense_release'] / math.log(2):.9g}"
+         "-(1-v(valids)*v(validv))*v(delay)/1e-5)"),
+        *_schmitt("ready", "v(delay)", 0.4, 0.5),
+        "Bprop readyx 0 V = v(valids)*v(validv)*v(ready)",
+        "Rprop readyx pp 1k",
+        f"Cprop pp 0 {p['sense_assert'] / (1000 * math.log(2)):.9g}",
+        (f"Bsup7 MUX_PR1 0 I = v(MUX_PR1)*(1n+0.5*(1-tanh((v(pp)-0.5)/0.02))"
+         f"/{_limit(sense['sink_resistance'].max):.9g})"),
+        "Cpr MUX_PR1 0 20p",
+    ]
+
+
 def _supply_lines(p: dict, stimulus: dict) -> list[str]:
     r = p["r"]
     diode = PARTS["SS110"]
@@ -260,9 +341,7 @@ def _supply_lines(p: dict, stimulus: dict) -> list[str]:
         "Resr coutx 0 5m",
         f"R10 BUCK_3V3 BUCK_FB {r['R10']:.9g}",
         f"R11 BUCK_FB 0 {r['R11']:.9g}",
-        f"R12 BUCK_3V3 MUX_PR1 {r['R12']:.9g}",
-        f"R13 MUX_PR1 0 {r['R13']:.9g}",
-        f"C19 MUX_PR1 0 {p['priority_c']:.9g}",
+        *_priority_lines(p),
         "Vbuckin ACC_PROTECTED buckin 0",
         "Bin buckin 0 I = v(uven)*" + _smooth_max("v(swi)*i(Vl1)", "0")
         + f"/({p['efficiency']:.9g}*" + _smooth_max("v(ACC_PROTECTED)", "1") + f") + {p['quiescent']:.9g}*v(uven)",
@@ -278,10 +357,19 @@ def _mux_lines(p: dict, stimulus: dict) -> list[str]:
     gate = "min(max(({}) * 2.5, 0), 1)"
     blocked = "0.5*(1 + tanh((v({}, muxo) + " + f"{p['mux_blocking']:.9g})/0.005))"
     conduct = "I = v({0}, muxo)/" + f"{p['mux_r']:.9g}" + "*v(mss)^3*{1}*{2}"
+    # Buffer the decision node: loading its 1 nF state capacitor with the
+    # delay network otherwise changes the comparator dynamics. An exponential
+    # traverses the nonconducting 0.6–0.4 band in RC * ln(1.5).
+    delay = ["Esel selbuf 0 sel 0 1", "Rseld selbuf seld 1k",
+             f"Cseld seld 0 {p['mux_switchover'] / (1e3 * math.log(1.5)):.9g}"]
+    if "priority_c" in p:
+        delay = ["Rseld sel seld 1k", f"Cseld seld 0 {p['mux_switchover'] / 1e3:.9g}"]
+    # Separate branch at the mux output: 28.4 mΩ extracted copper plus
+    # an assumed 1.6 mΩ ceramic ESR.
+    bank = [f"C28 bank 0 {p['bank_c']:.9g}", "Rbank bank muxo 0.03"] if "bank_c" in p else []
     return [
         *_schmitt("sel", "v(MUX_PR1)", p["mux_reference"] - p["mux_hysteresis"], p["mux_reference"]),
-        "Rseld sel seld 1k",
-        f"Cseld seld 0 {p['mux_switchover'] / 1e3:.9g}",
+        *delay,
         "Cmss mss 0 1u",
         ("Bvalid valid 0 V = 0.5*(1 + tanh((v(sel)*v(BUCK_3V3) + (1 - v(sel))*v(USB_3V3)"
         f" - {p['mux_valid']:.9g})/0.05))"),
@@ -292,6 +380,7 @@ def _mux_lines(p: dict, stimulus: dict) -> list[str]:
         "Bm1 mux1 muxo " + conduct.format("mux1", gate.format("v(seld) - 0.6"), blocked.format("mux1")),
         "Bm2 mux2 muxo " + conduct.format("mux2", gate.format("0.4 - v(seld)"), blocked.format("mux2")),
         f"Cmuxo muxo 0 {p['mux_c']:.9g}",
+        *bank,
         "Rmuxo muxo 0 1meg",
         f"Rfeed muxo 3V3 {p['feed_r']:.9g}",
         f"Crail 3V3 0 {p['rail_c']:.9g}",
@@ -493,10 +582,13 @@ def _deck(settings: dict, p: dict, stimulus: dict, stop: float, pads: dict | Non
         lines += _output_lines(p, stimulus, name, settings["fault"] == "open_led" and name == channel,
                                pads[str(PINS[name])] if pads is not None else None)
     step = _SWEEP_STEP_S if settings["scenario"] == "sweep" else 5e-4
-    precision = 16 if pads is not None else 9
+    precision = 16 if pads is not None or "feedforward_c" in p else 9
+    # The loose historical tolerance can stall the USB-only operating
+    # point before accessory insertion, or introduce mV-scale rail errors.
+    reltol = "1e-5" if "feedforward_c" in p else "1e-3"
     lines += [
         f".model dled D(Is={p['led_is']:.9g} N={p['led_n']:.9g})",
-        f".options reltol=1e-3 abstol=1e-9 vntol=1e-6 chgtol=1e-14 itl4=50 {_INTEGRATION[0]}",
+        f".options reltol={reltol} abstol=1e-9 vntol=1e-6 chgtol=1e-14 itl4=50 {_INTEGRATION[0]}",
         ".control", "set noaskquit", "set wr_singlescale", "set wr_vecnames", f"set numdgt={precision}", "version",
         f"tran {step / 10:.9g} {stop:.{precision}g} 0 {step:.9g} uic",
         "wrdata out.txt " + " ".join(_VECTORS), "quit", ".endc", ".end",
@@ -1155,18 +1247,31 @@ def _events(run: _Run) -> list[dict]:
     return sorted(events, key=lambda event: event["time_ms"])
 
 
-def _limitations(settings: dict) -> list[str]:
-    assumed = "; ".join(f"{name.replace('_', ' ')} {entry.nominal:g} {entry.unit}" for name, entry in ASSUMPTIONS.items())
+def _limitations(settings: dict, parameters: dict) -> list[str]:
+    assumptions = dict(ASSUMPTIONS)
+    supervised = "sense_threshold" in parameters
+    if supervised:
+        assumptions["rail_trace_resistance"] = ROUTED_FEED
+    assumed = "; ".join(f"{name.replace('_', ' ')} {entry.nominal:g} {entry.unit}" for name, entry in assumptions.items())
     limitations = [
-        "Simulation is not physical validation. Thermal behaviour, layout parasitics, RF, ESD, surge and the real wall panel are not modelled.",
+        "Simulation is not physical validation. Thermal behaviour, distributed parasitics, RF, ESD, surge and the real wall panel are not modelled.",
         "The buck converter is an averaged current-mode model: no switching ripple, EMI or loop-stability result. TI's switching model does not run in ngspice (docs/buck-model.md).",
         "The power mux, LDO, ESP32 reset logic and PhotoMOS outputs are behavioural models built from datasheet limits, not vendor SPICE models.",
         f"Assumed values not given by any datasheet: {assumed}.",
-        (f"Corners use datasheet minimum and maximum values with {settings['tolerance_pct']:g} % resistor tolerance."
-        f" Temperature ({settings['temperature_c']:g} C) only widens resistor tolerance by the thick-film"
-        " temperature coefficient; semiconductor limits are used as published and are not temperature-fitted."),
+        (f"Corners use {settings['tolerance_pct']:g} % base resistor tolerance. Temperature"
+         f" ({settings['temperature_c']:g} C) widens resistor tolerances only; semiconductor limits are not temperature-fitted."),
         "Contacts drive an assumed test load. Contact voltage, current and transients at the real wall panel require measurement.",
     ]
+    if supervised:
+        limitations.extend([
+            ("U7 monitors the protected accessory input. The model assumes 20 µs typical assertion, 12–28 ms release, "
+             "a USB-controlled divider shunt and 6.2 µs typical mux dead time. Neither typical delay is a worst-case bound."),
+            "R10/R11 use 0.1% at the 1% setting and 25 ppm/°C drift. Studies above 1% add the excess to both grades.",
+            ("C16/C25/C28 and C17 use fixed Murata 3.3 V bias estimates (40% and 53% respectively, each varied ±20%). "
+             "C27 uses ±10%. The 90.6 mΩ feed and 30 mΩ C28 branch model the example layout, not arbitrary reroutes."),
+        ])
+    else:
+        limitations.append("Historical buck-divider priority circuit: C19 delays transfer. Source recovery can include a reset.")
     if settings["scenario"] == "crash":
         limitations.append("A crash is modelled as an MCU reset. A firmware hang that holds a GPIO high is not detected by this hardware.")
     if settings["scenario"] in ("brownout", "decay", "handover", "handover_command"):
@@ -1219,7 +1324,7 @@ def run_garage(design: dict, settings: dict, pulses: dict[str, float], *, drive:
         "traces": _traces(nominal, indexes),
         "checks": _checks(runs, settings, pulses),
         "events": [] if sweep else _events(nominal),
-        "limitations": _limitations(settings) + [
+        "limitations": _limitations(settings, nominal.p) + [
             "Solver by corner: " + "; ".join(
                 f"{run.corner}: {getattr(run.data, 'version', 'unknown')}, "
                 f"{getattr(run.data, 'method', 'unknown')}" for run in runs
@@ -1317,7 +1422,10 @@ GARAGE_QUALIFICATION = (
     {"scenario": "door", "fault": "open_led"},
     {"scenario": "door", "fault": "open_fuse"},
     *({"scenario": "door", "voltage": voltage} for voltage in _INPUT_RANGE_V),
-    *({"scenario": scenario, "load_ma": _PEAK_LOAD_MA} for scenario in ("lock", "usb", "brownout", "sweep")),
+    *({"scenario": scenario, "load_ma": _PEAK_LOAD_MA}
+      for scenario in ("lock", "usb", "brownout", "sweep", "handover", "handover_command")),
+    *({"scenario": scenario, "load_ma": _PEAK_LOAD_MA, "voltage": voltage}
+      for scenario in ("handover", "handover_command") for voltage in _INPUT_RANGE_V),
 )
 
 GARAGE = CircuitModel(

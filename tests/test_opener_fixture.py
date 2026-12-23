@@ -56,5 +56,5 @@ def test_fixture_exposes_independent_commands_faults_and_supply_scenarios():
                    for probe in bench.probes) for bench in benches.values())
     slow = benches["slow-decay"]
     accessory = next(source for source in slow.sources if source.id == "accessory")
-    assert accessory.points[2][0] - accessory.points[1][0] == pytest.approx(0.6)
+    assert accessory.points[-2][0] - accessory.points[-3][0] == pytest.approx(0.6)
     assert any(load.net == "3V3" and load.resistance_ohm == pytest.approx(6.6) for load in slow.loads)

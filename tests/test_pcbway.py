@@ -585,11 +585,10 @@ def test_export_gate_exception_removes_archive_and_writes_checklist(ready, monke
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
-def test_real_seeded_garage_report_blocks_export_on_handover_continuity(tmp_path):
-    from tracecad.cli import example
+def test_original_garage_report_blocks_export_on_handover_continuity(tmp_path, original_garage):
     from tracecad.qualification import simulate
 
-    design = example("garage-controller")
+    design = original_garage
     report = simulate(design, REVISION)
     assert not report["passed"]
     failing = [index for index, run in enumerate(report["runs"], start=1) if not run["passed"]]
@@ -604,6 +603,18 @@ def test_real_seeded_garage_report_blocks_export_on_handover_continuity(tmp_path
     reasons = pcbway._simulation_reasons(tmp_path, design, REVISION)
     for index in handover:
         assert f"simulation: run {index} has failed or unknown checks" in reasons
+
+
+def test_export_rechecks_layout_even_with_matching_report_digest(tmp_path):
+    from tracecad.cli import example
+
+    design = example("garage-controller")
+    design.pop("routing")
+    report = {"revision": REVISION, "design_sha256": pcbway.design_digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": passing_garage_runs()}
+    (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report))
+    reasons = pcbway._simulation_reasons(tmp_path, design, REVISION)
+    assert any("layout" in reason for reason in reasons)
 
 
 def test_garage_policy_requires_current_inventory_and_named_checks():

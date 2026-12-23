@@ -79,23 +79,21 @@ def test_garage_runs_scenarios_and_faults():
     from tracecad.qualification import simulate
 
     report = simulate(example("garage-controller"), "revision")
-    # The seeded garage model really fails handover continuity: the qualification must block, not pass.
-    assert not report["passed"] and report["blockers"]
+    assert report["passed"] and not report["blockers"], report["blockers"]
     assert len(report["runs"]) == garage_run_count()
     assert all(run["stimulus"] == capture_identity() for run in report["runs"])
     assert all(run["status"] == "simulated" and run["engine"] == "ngspice" for run in report["runs"])
     scenarios = {run["settings"]["scenario"] for run in report["runs"]}
     assert REQUIRED_GARAGE_SCENARIOS <= scenarios
     assert {run["settings"]["fault"] for run in report["runs"]} == {"none", "open_led", "open_fuse"}
-    assert all(run["settings"]["load_ma"] == 100 for run in report["runs"]
-               if run["settings"]["scenario"] in {"decay", "handover"})
     handover = [run for run in report["runs"] if run["settings"]["scenario"] in {"handover", "handover_command"}]
-    assert handover
+    assert {(run["settings"]["voltage"], run["settings"]["load_ma"]) for run in handover
+            if run["settings"]["scenario"] == "handover_command"} == {(20, 100), (12, 500), (20, 500), (30, 500)}
     for run in handover:
         statuses = check_statuses(run)
         assert statuses.get("Source handover") == "pass"
-        assert statuses.get("Handover continuity") == "fail"
-        assert not run["passed"]
+        assert statuses.get("Handover continuity") == "pass"
+        assert run["passed"]
     assert all(run["passed"] for run in report["runs"] if run not in handover)
 
 

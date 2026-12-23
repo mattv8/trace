@@ -5,7 +5,14 @@ import math
 import sys
 from copy import deepcopy
 
-from loader import apply_winding_resistance, power_bench, relay_bench, source
+from loader import (
+    accessory_startup,
+    apply_winding_resistance,
+    bulk_storage_derating,
+    power_bench,
+    relay_bench,
+    source,
+)
 from loader import load_design as core_design
 
 from tracecad.garage_characterization import (
@@ -53,11 +60,11 @@ def load_design() -> dict:
     off = [[0.0, 0.0], [1.0, 0.0]]
     stresses = []
     for voltage in (12, 30):
-        accessory = [[0.0, voltage], [0.25, voltage], [0.85, 0.0], [1.0, 0.0]]
+        accessory = [*accessory_startup(voltage), [0.25, voltage], [0.85, 0.0], [1.0, 0.0]]
         stresses.append((f"decay-{voltage}v", accessory, off))
     stresses.append((
         "usb-transitions",
-        [[0.0, 20.0], [0.35, 20.0], [0.350001, 0.0], [0.5, 0.0],
+        [*accessory_startup(20.0), [0.35, 20.0], [0.350001, 0.0], [0.5, 0.0],
          [0.500001, 20.0], [0.8, 20.0]],
         [[0.0, 0.0], [0.22, 0.0], [0.220001, 5.0], [0.3, 5.0],
          [0.300001, 0.0], [0.32, 0.0], [0.320001, 5.0], [0.65, 5.0],
@@ -77,6 +84,7 @@ def load_design() -> dict:
                 "parameters": {"U6": {"threshold": 2.871},
                                "U2": {"uvlo_rising": 3.6, "uvlo_falling": 3.1}},
                 "source_resistance_ohm": {"accessory": 0.5, "usb": 0.5},
+                "variations": bulk_storage_derating("low" if load == "heavy" else "nominal"),
             }]
             bench["assertions"].append({
                 "id": "fuse-peak", "requirement": "stress-fuse", "probe": "fuse",
@@ -86,6 +94,12 @@ def load_design() -> dict:
                 bench["assertions"].append({
                     "id": "handover-minimum", "requirement": "stress-handover", "probe": "rail",
                     "metric": "min", "start": 0.2, "minimum": 3.0,
+                })
+            else:
+                # An unpowered board would spend zero time below minimum with EN high.
+                bench["assertions"].append({
+                    "id": "rail-before-cutoff", "requirement": "supply", "probe": "rail",
+                    "metric": "at", "at": 0.24, "minimum": 3.0, "maximum": 3.6,
                 })
             benches.append(bench)
     usb_only = power_bench("usb-only", [[0, 0], [0.4, 0]], [[0, 0], [0.002, 5], [0.4, 5]])
@@ -188,7 +202,7 @@ def sensitivity_design(inputs: list[tuple[Series, dict[str, float]]]) -> dict:
     resistance = next(load["resistance_ohm"] for load in bench["loads"] if load["net"] == "3V3")
     cap_bias = {
         "C10": accessory, "C18": accessory, "C20": sources["usb"]["value"], "C14": 0.0, "C21": 0.0,
-        **dict.fromkeys(("C13", "C16", "C17", "C15", "C25", "C26", "C22", "C23",
+        **dict.fromkeys(("C16", "C17", "C15", "C25", "C26", "C22", "C23",
                          "C24"), 3.3),
     }
     resolved = {}

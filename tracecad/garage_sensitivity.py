@@ -22,13 +22,13 @@ from .lab_garage import (
     netlist,
     solve,
 )
-from .lab_garage_parts import ASSUMPTIONS
+from .lab_garage_parts import ASSUMPTIONS, BULK_STORAGE, FEEDFORWARD
 
 _CAPS = {
     "input_c": ("C10", "C18"), "output_c": ("C13", "C16", "C17"),
     "mux_c": ("C15",), "rail_c": ("C25", "C26", "C22", "C23"),
-    "usb_c": ("C20",), "ldo_c": ("C14", "C21"), "priority_c": ("C19",),
-    "enable_c": ("C24",),
+    "usb_c": ("C20",), "ldo_c": ("C14", "C21"), "feedforward_c": ("C27",),
+    "enable_c": ("C24",), "bank_c": ("C28",),
 }
 _REFS = {"efficiency": "U2", "mux_hysteresis": "U3", "gpio_r": "U1", "feed_r": "U1"}
 _LIMITATION = ("Exploratory simulation, not qualification or physical measurement. "
@@ -65,6 +65,15 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+def _capacitor_group(ref: str, parameters: dict) -> str:
+    if ref == "C19":
+        return "priority_c" if "priority_c" in parameters else "output_c"
+    for name, refs in _CAPS.items():
+        if ref in refs and ref in parameters["r"]:
+            return name
+    raise ValueError("capacitor not represented by this model")
+
+
 def _check_conditions(item: Input, settings: dict, parameters: dict) -> None:
     condition = item.conditions
     parameter, ref = item.series.parameter, item.series.ref
@@ -80,7 +89,7 @@ def _check_conditions(item: Input, settings: dict, parameters: dict) -> None:
             raise ValueError(f"{parameter} requires a powered supply condition")
         expected["supply_v"] = 3.3
     elif parameter == "capacitance_ratio":
-        aggregate = next(name for name, refs in _CAPS.items() if ref in refs)
+        aggregate = _capacitor_group(ref, parameters)
         if aggregate == "input_c":
             bias = settings["voltage"] if buck_powered else 0.0
         elif aggregate == "usb_c":
@@ -88,6 +97,8 @@ def _check_conditions(item: Input, settings: dict, parameters: dict) -> None:
         elif aggregate == "priority_c":
             r = parameters["r"]
             bias = 3.3 * r["R13"] / (r["R12"] + r["R13"]) if buck_powered else 0.0
+        elif aggregate == "feedforward_c":
+            bias = 3.3 - parameters["reference"] if buck_powered else 0.0
         elif aggregate == "output_c":
             bias = 3.3 if buck_powered else 0.0
         elif aggregate == "ldo_c":
@@ -119,10 +130,7 @@ def predict(design: dict, settings: dict, pulses: dict[str, float], inputs: list
         key = f"{series.parameter}:{series.ref}"
         if key in resolved:
             raise ValueError("duplicate characterization")
-        if series.parameter == "capacitance_ratio":
-            if not any(series.ref in refs for refs in _CAPS.values()):
-                raise ValueError("capacitor not represented by this model")
-        elif _REFS.get(series.parameter) != series.ref:
+        if series.parameter != "capacitance_ratio" and _REFS.get(series.parameter) != series.ref:
             raise ValueError("part is not represented by this model parameter")
         _check_conditions(item, settings, base)
         resolved[key] = resolve(series, design, item.conditions)
@@ -140,9 +148,12 @@ def predict(design: dict, settings: dict, pulses: dict[str, float], inputs: list
         for key, value in values.items():
             parameter, ref = key.split(":")
             if parameter == "capacitance_ratio":
-                aggregate = next(name for name, refs in _CAPS.items() if ref in refs)
+                aggregate = _capacitor_group(ref, params)
                 assumption = "input_ceramic_bias_derating" if aggregate == "input_c" else "ceramic_bias_derating"
-                params[aggregate] += params["r"][ref] * (value - getattr(ASSUMPTIONS[assumption], corner))
+                baseline = ASSUMPTIONS[assumption]
+                if "bank_c" in params:
+                    baseline = FEEDFORWARD if ref == "C27" else BULK_STORAGE.get(ref, baseline)
+                params[aggregate] += params["r"][ref] * (value - getattr(baseline, corner))
             else:
                 params[parameter] = value
         params["mux_hysteresis"], note = solver_hysteresis(params["mux_hysteresis"], HYSTERESIS_FLOOR_V)

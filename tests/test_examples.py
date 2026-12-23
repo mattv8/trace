@@ -65,7 +65,7 @@ def test_led_fixture_is_series_connected_and_requests_autoroute():
 @pytest.mark.parametrize("name", EXAMPLE_FIXTURES)
 def test_example_firmware_inventory_and_classifications(name):
     expected = {
-        "garage-controller": {"K1", "K2", "K3", "U2", "U3", "U4", "U5", "U6"},
+        "garage-controller": {"K1", "K2", "K3", "U2", "U3", "U4", "U5", "U6", "U7"},
         "amplifier": {"U1"},
         "led-circuit": set(),
     }

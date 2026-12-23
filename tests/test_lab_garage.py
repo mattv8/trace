@@ -26,11 +26,11 @@ pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ng
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
 
 
-def test_observed_pads_preserve_reactivation_after_handover():
+def test_observed_pads_preserve_reactivation_after_handover(original_garage):
     events = [{"pin": pin, "time_s": 0, "level": "Z"} for pin in ("25", "27", "32")]
     events += [{"pin": "25", "time_s": t, "level": level}
                for t, level in [(0.5, 1), (0.61, 0), (1.02, 1), (1.06, "Z")]]
-    data = solve_pads(example("garage-controller"), GarageSettings(scenario="handover").model_dump(),
+    data = solve_pads(original_garage, GarageSettings(scenario="handover").model_dump(),
                       "nominal", events, 1.1)
     assert min(v for t, v in zip(data["time"], data["v(3V3)"], strict=True) if t > 0.5) < 3
     for t, current in zip(data["time"], data["i(Vloop_door)"], strict=True):
@@ -92,8 +92,8 @@ BASELINE_DECKS = {
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
 @pytest.mark.parametrize("corner", CORNERS)
-def test_no_drive_deck_matches_pre_change_baseline(scenario, corner):
-    design = example("garage-controller")
+def test_no_drive_deck_matches_pre_change_baseline(scenario, corner, original_garage):
+    design = original_garage
     settings = GarageSettings(scenario=scenario).model_dump()
     deck, stop = netlist(design, settings, pulses(), corner)
     assert (hashlib.sha256(deck.encode()).hexdigest(), stop) == BASELINE_DECKS[(scenario, corner)]
@@ -250,10 +250,9 @@ def test_scenarios_produce_bounded_finite_reports(reports, scenario):
     assert all(a < b for a, b in zip(report["x"], report["x"][1:]))
     assert all(len(t["values"]) == len(report["x"]) for t in report["traces"])
     assert all(math.isfinite(value) for t in report["traces"] for value in t["values"])
-    assert report["checks"] and all(c["status"] == "pass" for c in report["checks"]
-                                    if c["name"] != "Handover continuity")
+    assert report["checks"] and all(c["status"] == "pass" for c in report["checks"]), report["checks"]
     if scenario == "handover":
-        assert check(report, "Handover continuity") == "fail"
+        assert check(report, "Handover continuity") == "pass"
     expected = {"Supply rail", "Inactive outputs", "Component stress"}
     if scenario != "sweep":
         expected.add("Reset sequencing")
@@ -446,13 +445,68 @@ def test_full_resolution_vectors_include_contact_and_converter_currents():
         assert len(data[key]) == len(data["time"])
 
 
-def test_handover_command_exercises_door_during_transfer():
-    report = run(scenario="handover_command")
+@pytest.mark.parametrize("voltage,load_ma", [(20, 100), (12, 500), (20, 500), (30, 500)])
+def test_handover_command_exercises_door_during_transfer(voltage, load_ma):
+    report = run(scenario="handover_command", voltage=voltage, load_ma=load_ma)
     assert report["status"] == "simulated"
-    assert check(report, "Handover continuity") == "fail"
+    assert check(report, "Source handover") == "pass"
+    assert check(report, "Supply rail") == "pass"
+    assert check(report, "Handover continuity") == "pass"
     assert any(event["message"] == "DOOR contact on" and event["time_ms"] < 600 for event in report["events"])
     assert any(event["message"] == "DOOR contact off" and event["time_ms"] >= 600 for event in report["events"])
-    assert check(report, "Command pulse width") == "fail"
+    assert check(report, "Command pulse width") == "pass"
+
+
+@pytest.mark.parametrize("corner,trip", [("low", 4.08484), ("nominal", 4.24423), ("high", 4.40823)])
+def test_usb_trip_extremes_include_late_trip_on_weak_rail(corner, trip):
+    import tracecad.lab_garage as garage
+
+    parameters = garage._parameters(example("garage-controller"), GarageSettings().model_dump(), corner)
+    r = parameters["r"]
+    threshold = parameters["sense_threshold"] * (1 + r["R12"] / r["R13"] + r["R12"] / r["R15"])
+    assert threshold == pytest.approx(trip, abs=1e-5)
+
+
+@pytest.mark.parametrize("load_ma", [100, 500])
+def test_gradual_accessory_loss_during_command(load_ma):
+    import tracecad.lab_garage as garage
+
+    settings = GarageSettings(scenario="handover_command", voltage=12, load_ma=load_ma).model_dump()
+    drive = pulses()
+    stop = garage._duration("handover_command", "door", drive)
+    stimulus = garage._stimulus(settings, drive, stop)
+    stimulus["accessory"][3] = (0.75, 0.0)  # 150 ms ramp instead of an abrupt disconnect.
+    for corner in CORNERS:
+        parameters = garage._parameters(example("garage-controller"), settings, corner)
+        data = garage.solve(garage._deck(settings, parameters, stimulus, stop), stop)
+        checks = garage._checks([garage._Run(corner, data, parameters)], settings, drive)
+        assert all(item["status"] == "pass" for item in checks), checks
+
+
+@pytest.mark.parametrize("returning", [False, True], ids=["loss", "usb-first-return"])
+def test_heavy_command_at_twice_typical_switching_time(returning):
+    import tracecad.lab_garage as garage
+
+    settings = GarageSettings(scenario="handover_command", voltage=30, load_ma=500).model_dump()
+    drive = pulses()
+    stop = garage._duration("handover_command", "door", drive)
+    stimulus = garage._stimulus(settings, drive, stop)
+    if returning:
+        stimulus["accessory"] = [(0, 0), (0.6, 0), (0.600001, 30), (stop + 1, 30)]
+    parameters = garage._parameters(example("garage-controller"), settings, "low")
+    parameters["mux_switchover"] *= 2
+    data = garage.solve(garage._deck(settings, parameters, stimulus, stop), stop)
+    run = garage._Run("low", data, parameters)
+    checks = {item["name"]: item for item in garage._checks([run], settings, drive)}
+    for name in ("Supply rail", "Handover continuity", "Command pulse width", "Component stress"):
+        assert checks[name]["status"] == "pass", checks[name]
+    if returning:
+        transitions = garage._crossings(run.time, data["v(sel)"], 0.5)
+        assert len(transitions) == 1 and transitions[0][0] > 0.6 and transitions[0][1]
+        assert data["i(Vmux1)"][-1] > 0.49
+        assert abs(data["i(Vmux2)"][-1]) < garage._MUX_LEAK_A
+    else:
+        assert checks["Source handover"]["status"] == "pass"
 
 
 def test_report_records_actual_solver_per_corner_and_scenario_limits():
@@ -826,11 +880,8 @@ def test_handover_rejects_insufficient_measured_load(power_transition, window):
 def test_handover_real_solver_passes_with_load(load_ma):
     report = run(scenario="handover", load_ma=load_ma)
     assert report["status"] == "simulated"
-    if load_ma == 0:
-        assert check(report, "Source handover") == "pass"
-    else:
-        assert all(item["status"] == "pass" for item in report["checks"]
-                   if item["name"] != "Handover continuity"), report["checks"]
+    assert check(report, "Source handover") == "pass"
+    assert all(item["status"] == "pass" for item in report["checks"]), report["checks"]
 
 
 def test_brief_enable_pulse_after_rail_rise_fails_sequencing(brownout):

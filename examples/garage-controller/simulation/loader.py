@@ -8,13 +8,13 @@ import json
 from copy import deepcopy
 
 from tracecad.cli import example
-from tracecad.lab_garage_parts import PARTS
+from tracecad.lab_garage_parts import BULK_STORAGE, PARTS
 from tracecad.sim import models
 from tracecad.sim.contracts import SimulationSpec
 
 DEVICE_MODELS = {"K1": "aqy212sx", "K2": "aqy212sx", "K3": "aqy212sx", "F1": "fuse0466",
                  "D10": "ss110", "D11": "smaj33a", "U2": "lmr36510a", "U3": "tps2116",
-                 "U5": "ap2112", "U6": "tlv803ea29"}
+                 "U5": "ap2112", "U6": "tlv803ea29", "U7": "tps3808g01"}
 PORTS = {"D1", "J1", "J2", "J3", "SW1", "SW2", "U1", "U4"}
 CHANNELS = {"door": ("GPIO25", "DOOR_A", "DOOR_B", "K1"),
             "light": ("GPIO27", "LIGHT_A", "LIGHT_B", "K2"),
@@ -25,6 +25,7 @@ def bindings(components: list[dict]) -> dict:
     result = {}
     for part in components:
         ref = part["ref"]
+        parameters = {}
         if ref in DEVICE_MODELS:
             kind = DEVICE_MODELS[ref]
             pins = models.inspect(kind)["pin_map"]
@@ -36,9 +37,14 @@ def bindings(components: list[dict]) -> dict:
             pins = {"p": "1", "n": "2"}
         elif ref in {"Q1", "Q2"}:
             kind, pins = "npn", {"b": "1", "e": "2", "c": "3"}
+        elif ref == "Q3":
+            kind, pins = "nmos", {"d": "3", "g": "1", "s": "2"}
+            parameters = {"vto": 0.75, "kp": 1.36}
         else:
             raise ValueError(f"No simulation binding for {ref}")
         result[ref] = {"model": kind, "pin_map": pins, "digest": models.inspect(kind)["digest"]}
+        if parameters:
+            result[ref]["parameters"] = parameters
     return result
 
 
@@ -143,6 +149,16 @@ def relay_bench(name: str, mode: str) -> dict:
             "assertions": assertions}
 
 
+def accessory_startup(voltage: float) -> list[list[float]]:
+    """Ramp from a discharged circuit before observing powered transfer or decay."""
+    return [[0.0, 0.0], [0.011, voltage]]
+
+
+def bulk_storage_derating(corner: str) -> dict:
+    """Use the same fixed 3.3 V bias points as the Lab transfer model."""
+    return {ref: {"derating": getattr(bias, corner)} for ref, bias in BULK_STORAGE.items()}
+
+
 def power_bench(name: str, accessory: list[list[float]], usb: list[list[float]]) -> dict:
     sources = common_sources()
     if name != "auto-reset":
@@ -162,11 +178,12 @@ def power_bench(name: str, accessory: list[list[float]], usb: list[list[float]])
                                      ("buck", "BUCK_3V3"))]
         + [{"id": "fuse", "kind": "device_current", "ref": "F1", "observable": "fuse"}]
         + [probe for probe in relay_probes() if probe["observable"] == "contact"],
-        "corners": [{"id": "nominal"},
-                    {"id": "derated", "variations": {"C10": {"derating": 0.4},
+        "corners": [{"id": "nominal", "variations": bulk_storage_derating("nominal")},
+                    {"id": "derated", "variations": {**bulk_storage_derating("low"),
+                                                       "C10": {"derating": 0.4},
                                                        "C24": {"derating": 0.5},
-                                                       "R10": {"tolerance_pct": -1.0},
-                                                       "R11": {"tolerance_pct": 1.0}}}],
+                                                       "R10": {"tolerance_pct": -0.1},
+                                                       "R11": {"tolerance_pct": 0.1}}}],
         "assertions": [
             {"id": "supply-maximum", "requirement": "supply", "probe": "rail",
              "metric": "max", "maximum": 3.6},
@@ -193,7 +210,7 @@ def load_design() -> dict:
     """Return the full example with an opt-in exploratory specification."""
     design = example("garage-controller")
     design["name"] = "garage-simulation-full"
-    steady = [[0.0, 20.0], [0.4, 20.0]]
+    steady = [*accessory_startup(20.0), [0.4, 20.0]]
     off = [[0.0, 0.0], [0.4, 0.0]]
     usb_on = [[0.0, 0.0], [0.002, 5.0], [0.4, 5.0]]
     benches = [relay_bench(name, "command") for name in CHANNELS]
@@ -202,9 +219,9 @@ def load_design() -> dict:
         power_bench("input-reverse", [[0.0, -30.0], [0.4, -30.0]], off),
         power_bench("input-inrush", [[0.0, 0.0], [0.001, 0.0], [0.001001, 20.0], [0.4, 20.0]], off),
         power_bench("startup", [[0.0, 0.0], [0.001, 0.0], [0.011, 20.0], [0.4, 20.0]], off),
-        power_bench("usb-handover", [[0.0, 20.0], [0.25, 20.0], [0.250001, 0.0], [0.4, 0.0]], usb_on),
-        power_bench("brownout", [[0.0, 20.0], [0.25, 20.0], [0.250001, 0.0], [0.4, 0.0]], off),
-        power_bench("slow-decay", [[0.0, 20.0], [0.25, 20.0], [0.85, 0.0], [1.0, 0.0]],
+        power_bench("usb-handover", [*accessory_startup(20.0), [0.25, 20.0], [0.250001, 0.0], [0.4, 0.0]], usb_on),
+        power_bench("brownout", [*accessory_startup(20.0), [0.25, 20.0], [0.250001, 0.0], [0.4, 0.0]], off),
+        power_bench("slow-decay", [*accessory_startup(20.0), [0.25, 20.0], [0.85, 0.0], [1.0, 0.0]],
                     [[0.0, 0.0], [1.0, 0.0]]),
         power_bench("auto-reset", steady, usb_on),
     ]
@@ -255,10 +272,6 @@ def load_design() -> dict:
          "maximum": 1.0},
     ])
     apply_winding_resistance(benches)
-    for bench in benches:
-        for corner in bench["corners"]:
-            if "R10" in corner["variations"]:
-                corner.setdefault("parameters", {}).setdefault("U2", {})["feedback_ratio"] = 1 + 99 / (43.2 * 1.01)
     requirements = {
         "relay-drive": "AQY212S maximum specified operate current is 3 mA; GPIO drive is assumed.",
         "relay-contact": "Illustrative 24 V, 2.4 kilohm wall-panel fixture; panel is unmeasured.",

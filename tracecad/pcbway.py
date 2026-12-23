@@ -14,7 +14,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
 from . import evidence, lab
-from .qualification import design_digest
+from .qualification import design_digest, garage_layout_matches
 from .sim.parity import UNLISTED_PADS
 
 SIMULATION = "simulation.json"
@@ -271,6 +271,8 @@ def _simulation_reasons(
         design_model = None
     if design_model is not None and design_model.id == "garage" and profile != "garage":
         reasons.append("simulation: profile does not match the garage circuit")
+    if design_model is lab.GARAGE and not garage_layout_matches(design):
+        reasons.append("simulation: garage layout does not match extracted copper")
     if not isinstance(result.get("blockers"), list) or result["blockers"]:
         reasons.append("simulation: blockers present")
     capture_sha256 = None
