@@ -29,6 +29,7 @@ _RUN_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _STORE_LABEL = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _COMMAND = re.compile(rb"I (?:0|[1-9][0-9]?) [01]\n", re.ASCII)
 OUTPUTS = ("tap.txt", "lab.events", "uart.log")
+STOP = object()
 INPUTS = ("flash.bin", "efuse.bin", "lab.script")
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -45,9 +46,11 @@ def valid_command(command: object) -> bool:
             and int(command.split()[1]) <= 39)
 
 
-def qemu_arguments(root: str, end_ns: int) -> list[str]:
+def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False) -> list[str]:
     """QEMU arguments for a run whose files are under `root`, as the process sees them."""
     qemu = arguments(Launch(workdir=Path(root), end_ns=end_ns), root)
+    if realtime:
+        qemu[qemu.index("-icount") + 1] = "shift=3,align=off,sleep=on"
     return qemu + [
         "-global", "driver=esp32.gpio,property=lab-script,value=" + f"{root}/lab.script",
         "-chardev", f"file,id=lab-events,path={root}/lab.events",
@@ -188,7 +191,7 @@ class _Commands:
                          daemon=True).start()
         self.requests.put_nowait(None)
 
-    def take(self) -> list[bytes]:
+    def take(self):
         """Return the commands ready now, or an empty list; raises when the pump failed."""
         try:
             commands, error = self.responses.get_nowait()
@@ -196,6 +199,8 @@ class _Commands:
             return []
         if error is not None:
             raise ValueError("control pump failed") from error
+        if commands is STOP:
+            return STOP
         if not isinstance(commands, list):
             raise ValueError("invalid control commands")  # noqa: TRY004 - public error contract
         self.requests.put_nowait(None)
@@ -236,7 +241,10 @@ def _supervise_loop(process, stage, diagnostics, deadline, pending, commands):
             if pending:
                 raise ValueError("control stream disconnected")
             return status
-        _checked(commands.take(), pending)
+        ready = commands.take()
+        if ready is STOP:
+            return STOP
+        _checked(ready, pending)
         if pending:
             try:
                 count = os.write(process.stdin.fileno(), pending)
@@ -255,7 +263,8 @@ def _check_diagnostics(diagnostics) -> None:
         raise ValueError("diagnostic output limit exceeded")
 
 
-def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path) -> list[str]:
+def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
+             *, realtime: bool = False) -> list[str]:
     return [
         "docker", "run", "-i", "--pull", "never", "--cidfile", str(cidfile), "--name", container_name(run_id),
         "--label", "trace.firmware.run=" + run_id, "--label", "trace.firmware.store=" + store_label,
@@ -266,7 +275,7 @@ def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str,
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--mount", f"type=bind,src={root},dst=/work", "--entrypoint", "timeout",
         image, "--foreground", "-k", "5", str(_WALL_SECONDS + 10), "qemu-system-xtensa",
-        *qemu_arguments("/work", end_ns),
+        *qemu_arguments("/work", end_ns, realtime=realtime),
     ]
 
 
@@ -301,7 +310,8 @@ class DockerBackend:
         """Docker reads and writes the marker folder itself, so it is the run's stage."""
         yield marker
 
-    def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]]) -> str:
+    def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
+                *, realtime: bool = False) -> str:
         """Run one QEMU process and return its immutable Docker image ID on completion."""
         _check_parameters(run_id, end_ns, pump)
         _validate_stage(stage)
@@ -314,16 +324,16 @@ class DockerBackend:
             try:
                 try:
                     process = subprocess.Popen(
-                        _command(stage.path, identity, end_ns, run_id, self.store_label, cidfile),
+                        _command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime),
                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=diagnostics, env=env,
                     )
                     status = _supervise(process, stage, diagnostics, pump)
-                    if status:
+                    if status is not STOP and status:
                         raise ValueError("QEMU exited unsuccessfully")
                     _check_outputs(stage)
                     _check_diagnostics(diagnostics)
                     diagnostics.seek(0)
-                    if (end_marker(end_ns).encode()
+                    if (status is not STOP and end_marker(end_ns).encode()
                             not in diagnostics.read().split(b"\n")[:-1]):
                         raise ValueError("missing QEMU end marker")
                     if not all(_is_regular(stage, name) for name in OUTPUTS):
@@ -335,6 +345,10 @@ class DockerBackend:
                         raise ContainerCleanupError(cleanup_error)
             except (OSError, subprocess.SubprocessError) as error:
                 raise ValueError("QEMU execution failed") from error
+            if status is STOP:
+                _check_outputs(stage)
+                if not all(_is_regular(stage, name) for name in OUTPUTS):
+                    raise ValueError("missing QEMU output")
         return identity
 
     def _cleanup(self, process, cidfile: Path, run_id: str, env: dict[str, str]) -> str | None:
@@ -531,7 +545,10 @@ def _service_run(connection: socket.socket, stage: RunFolder, pump: Callable[[],
             if time.monotonic() >= deadline:
                 raise ValueError("QEMU wall timeout")
             _check_outputs(stage)
-            _checked(commands.take(), pending)
+            ready = commands.take()
+            if ready is STOP:
+                return STOP
+            _checked(ready, pending)
             if pending:
                 try:
                     del pending[:connection.send(pending)]
@@ -693,9 +710,12 @@ class ServiceBackend:
                 emulator_service.remove_entry(root, staging)
                 emulator_service.remove_entry(root, run_id)
 
-    def _accepted(self, run_id: str, end_ns: int, digest: str, state: _Exchange) -> bytearray:
+    def _accepted(self, run_id: str, end_ns: int, digest: str, state: _Exchange,
+                  *, realtime: bool = False) -> bytearray:
         request = {"schema": emulator_service.SCHEMA, "run": run_id, "emulator": emulator_service.EMULATOR,
                    "chip": emulator_service.CHIP, "params": {"end_ns": end_ns}}
+        if realtime:
+            request["params"]["realtime"] = True
         deadline = time.monotonic() + _BUSY_SECONDS
         while True:
             connection = self._connect(_CONNECT_SECONDS)
@@ -714,7 +734,8 @@ class ServiceBackend:
                 continue
             raise ValueError("emulator refused the run")
 
-    def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]]) -> str:
+    def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
+                *, realtime: bool = False) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
         _check_parameters(run_id, end_ns, pump)
         if not isinstance(stage, _Staged):
@@ -727,7 +748,7 @@ class ServiceBackend:
         state = _Exchange()
         try:
             stage.publish()
-            buffer = self._accepted(run_id, end_ns, digest, state)
+            buffer = self._accepted(run_id, end_ns, digest, state, realtime=realtime)
             answer = _service_run(state.connection, stage, pump, buffer)
         except SystemExit:
             self._settle(state, _TERM_DRAIN_SECONDS)
@@ -739,6 +760,13 @@ class ServiceBackend:
             self._settle(state, _DRAIN_SECONDS)
             raise
         self._settle(state, _DRAIN_SECONDS)
+        if answer is STOP:
+            if self._unconfirmed.exists():
+                raise ValueError("QEMU cleanup not confirmed")
+            _check_outputs(stage)
+            if not all(_is_regular(stage, name) for name in OUTPUTS):
+                raise ValueError("missing QEMU output")
+            return "emulator:" + digest
         if set(answer) != {"exit", "ended"} or type(answer["exit"]) is not int or answer["exit"] != 0:
             raise ValueError("QEMU exited unsuccessfully")
         if answer["ended"] != "complete":

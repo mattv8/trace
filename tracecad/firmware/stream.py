@@ -2,7 +2,7 @@
 
 import os
 
-from tracecad.esp32.tap import RESET_CAUSES, decode
+from tracecad.esp32.tap import RESET_CAUSES, TapCapacity, decode
 from tracecad.firmware.adapter import lab_events
 from tracecad.firmware.execution import OUTPUTS, RunFolder
 from tracecad.firmware.models import Scenario
@@ -24,7 +24,9 @@ class Stream:
         self._last_time = 0
         self._restarted = False
         self._finished_events = None
+        self._polled_sizes = None
         self.inconclusive_feedback = False
+        self.overflowed = False
 
     @property
     def restarted(self) -> bool:
@@ -33,6 +35,9 @@ class Stream:
     @property
     def serial(self) -> bytes:
         return bytes(self._data["uart.log"])
+
+    def sizes(self) -> dict[str, int]:
+        return {name: len(data) for name, data in self._data.items()}
 
     def _read(self):
         for name, data in self._data.items():
@@ -53,13 +58,14 @@ class Stream:
                 if name in self._identities:
                     raise ValueError("trace file disappeared") from None
 
-    def _tap(self, final):
-        text = bytes(self._data["tap.txt"]).decode("ascii")
+    def _tap(self, final, partial=False):
+        raw = bytes(self._data["tap.txt"])
         if not final:
-            text = text[:text.rfind("\n") + 1]
-        decoded = decode(text, pins=sorted(self.pins), duration_ns=self.scenario.end_ns,
+            raw = raw[:raw.rfind(b"\n") + 1]
+        text = raw.decode("ascii")
+        decoded = decode(text + ("partial" if partial else ""), pins=sorted(self.pins), duration_ns=self.scenario.end_ns,
                          method="emulated-peripheral")
-        if decoded.truncated:
+        if decoded.truncated and not partial:
             raise ValueError("incomplete tap")
         events = []
         initial = True
@@ -91,7 +97,7 @@ class Stream:
             raw = raw[:raw.rfind(b"\n") + 1]
         return lab_events(raw.decode("ascii"), self.scenario.end_ns)
 
-    def _validate(self, tap, lab):
+    def _validate(self, tap, lab, partial=False):
         pulls = sorted(map(int, self.scenario.pulls))
         for index, gpio in enumerate(pulls):
             if (index >= len(lab) or lab[index]["kind"] != "input"
@@ -116,7 +122,10 @@ class Stream:
         ):
             raise ValueError("missing or invalid analog input")
 
-        lines = bytes(self._data["lab.events"]).decode("ascii").splitlines()[1:]
+        raw = bytes(self._data["lab.events"])
+        if partial:
+            raw = raw[:raw.rfind(b"\n") + 1]
+        lines = raw.decode("ascii").splitlines()[1:]
         raw_feedback = [line.split(" ") for line in lines if line.startswith("F ")]
         inconclusive_feedback = False
         for link in self.scenario.feedback:
@@ -158,10 +167,17 @@ class Stream:
     def poll(self) -> list[dict]:
         if self._finished_events is None:
             self._read()
+        sizes = self.sizes()
+        if sizes == self._polled_sizes:
+            return []
+        self._polled_sizes = sizes
         result = []
         for name, parser in (("tap", self._tap), ("lab", self._lab)):
             try:
                 events = parser(False)
+            except TapCapacity:
+                self.overflowed = True
+                continue
             except (ValueError, UnicodeError):
                 continue
             if name == "lab":
@@ -178,7 +194,7 @@ class Stream:
             self._emitted["uart"] = count
         return result
 
-    def finish(self) -> list[dict]:
+    def finish(self, partial: bool = False) -> list[dict]:
         if self._finished_events is not None:
             return list(self._finished_events)
         while True:
@@ -198,11 +214,14 @@ class Stream:
                     if source.read(_CHUNK) != self._data[name][offset:offset + _CHUNK]:
                         raise ValueError("trace file changed")
         try:
-            tap, lab = self._tap(True), self._lab(True)
+            tap, lab = self._tap(not partial, partial=partial), self._lab(not partial)
         except UnicodeError as error:
             raise ValueError("invalid trace encoding") from error
-        self._validate(tap, lab)
-        records = (line.split(" ") for line in self._data["tap.txt"].decode("ascii").splitlines()[1:])
+        self._validate(tap, lab, partial=partial)
+        raw = bytes(self._data["tap.txt"])
+        if partial:
+            raw = raw[:raw.rfind(b"\n") + 1]
+        records = (line.split(" ") for line in raw.decode("ascii").splitlines()[1:])
         self._restarted = any(fields[0] == "R" and int(fields[1]) > 0 and int(fields[2], 16) & 1
                               for fields in records)
         events = sorted(tap + [event for event in lab if event.get("gpio", event.get("pin")) in self.pins],

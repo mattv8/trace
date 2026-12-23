@@ -9,6 +9,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from tracecad.firmware.refusals import Refusal
+
 MAX_RUNS = 10000
 MAX_EVENTS = 10000
 MAX_TRACE_BYTES = 2 * 1024 * 1024
@@ -20,6 +22,17 @@ MAX_SCENARIOS = 64
 MAX_EXCEPTIONS = 1024
 STALE_SECONDS = 900
 QUEUED_LIMIT_SECONDS = 24 * 60 * 60
+SESSION_KINDS = ("start", "live")
+INTERACTIVE = ("experiment", "live")
+MAX_SESSIONS = 50
+
+
+def interactive(kind: str) -> bool:
+    return kind in INTERACTIVE
+
+
+class CapacityReached(ValueError):
+    pass
 
 
 def _json(value: object) -> str:
@@ -45,6 +58,9 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS assignments (
                     revision TEXT NOT NULL, ref TEXT NOT NULL, target TEXT NOT NULL,
                     image TEXT NOT NULL, PRIMARY KEY(revision, ref));
+                CREATE TABLE IF NOT EXISTS uploads (
+                    revision TEXT NOT NULL, ref TEXT NOT NULL, image TEXT NOT NULL,
+                    uploaded REAL NOT NULL, from_revision TEXT, PRIMARY KEY(revision, ref));
                 CREATE TABLE IF NOT EXISTS scenarios (
                     revision TEXT NOT NULL, ref TEXT NOT NULL, id TEXT NOT NULL,
                     digest TEXT NOT NULL, scenario TEXT NOT NULL,
@@ -121,45 +137,75 @@ class Ledger:
         run["checks"] = json.loads(run["checks"])
         return run
 
-    def assign(self, revision: str, ref: str, target: str, image: str) -> None:
+    def assign(self, revision: str, ref: str, target: str, image: str, *,
+               from_revision: str | None = None) -> None:
+        with self._db() as db:
+            self._assign(db, revision, ref, target, image, from_revision)
+
+    @staticmethod
+    def _assign(db, revision, ref, target, image, from_revision):
         _hex(revision, 32)
         _hex(image, 64)
+        if from_revision is not None:
+            _hex(from_revision, 32)
         if not ref or not target:
             raise ValueError("ref and target are required")
+        db.execute("INSERT OR REPLACE INTO assignments VALUES (?, ?, ?, ?)", (revision, ref, target, image))
+        db.execute("INSERT OR REPLACE INTO uploads VALUES (?, ?, ?, ?, ?)",
+                   (revision, ref, image, time.time(), from_revision))
+
+    def adopt(self, revision, ref, target, image, scenarios: list[dict], *, from_revision) -> None:
         with self._db() as db:
-            db.execute(
-                "INSERT OR REPLACE INTO assignments VALUES (?, ?, ?, ?)",
-                (revision, ref, target, image),
-            )
+            self._assign(db, revision, ref, target, image, from_revision)
+            for scenario in scenarios:
+                self._save_scenario(db, revision, ref, scenario)
+
+    def uploads_of(self, revision: str) -> dict[str, dict]:
+        _hex(revision, 32)
+        with self._db() as db:
+            return {row["ref"]: {"image": row["image"], "uploaded": row["uploaded"],
+                                 "from_revision": row["from_revision"]}
+                    for row in db.execute("SELECT * FROM uploads WHERE revision=?", (revision,))}
+
+    def assignments(self) -> list[dict]:
+        with self._db() as db:
+            return [dict(row) for row in db.execute("SELECT * FROM assignments")]
 
     def save_scenario(self, revision: str, ref: str, scenario: dict) -> str:
+        with self._db() as db:
+            return self._save_scenario(db, revision, ref, scenario)
+
+    @staticmethod
+    def _save_scenario(db, revision, ref, scenario):
         _hex(revision, 32)
         if not ref or not isinstance(scenario, dict) or not isinstance(scenario.get("id"), str) or not scenario["id"]:
             raise ValueError("scenario id and ref are required")
         text = _json(scenario)
         digest = hashlib.sha256(text.encode()).hexdigest()
-        with self._db() as db:
-            existing = db.execute(
-                "SELECT 1 FROM scenarios WHERE revision=? AND ref=? AND id=?",
-                (revision, ref, scenario["id"]),
-            ).fetchone()
-            count = db.execute(
-                "SELECT count(*) FROM scenarios WHERE revision=? AND ref=?", (revision, ref)
-            ).fetchone()[0]
-            if existing is None and count >= MAX_SCENARIOS:
-                raise ValueError("scenario capacity reached")
-            db.execute(
-                "INSERT OR REPLACE INTO scenarios VALUES (?, ?, ?, ?, ?)",
-                (revision, ref, scenario["id"], digest, text),
-            )
+        existing = db.execute("SELECT 1 FROM scenarios WHERE revision=? AND ref=? AND id=?",
+                              (revision, ref, scenario["id"])).fetchone()
+        count = db.execute("SELECT count(*) FROM scenarios WHERE revision=? AND ref=?", (revision, ref)).fetchone()[0]
+        if existing is None and count >= MAX_SCENARIOS:
+            raise ValueError("scenario capacity reached")
+        db.execute("INSERT OR REPLACE INTO scenarios VALUES (?, ?, ?, ?, ?)",
+                   (revision, ref, scenario["id"], digest, text))
         return digest
+
+    def scenario_ids(self, revision: str) -> dict[str, list[str]]:
+        _hex(revision, 32)
+        with self._db() as db:
+            rows = db.execute("SELECT ref,id FROM scenarios WHERE revision=? ORDER BY ref,id", (revision,))
+            result = {}
+            for row in rows:
+                result.setdefault(row["ref"], []).append(row["id"])
+            return result
 
     @staticmethod
     def _check_run_capacity(db) -> None:
         if db.execute("SELECT count(*) FROM runs").fetchone()[0] >= MAX_RUNS:
-            raise ValueError("run capacity reached")
+            raise Refusal("runs-full", "run capacity reached")
         if db.execute("SELECT count(*) FROM runs WHERE status IN ('queued','running')").fetchone()[0] >= MAX_PENDING:
-            raise ValueError("pending run capacity reached")
+            raise Refusal("queue-full", "pending run capacity reached")
 
     def check_run_capacity(self) -> None:
         """Refuse a run the queue cannot take, before anything is reclaimed for it."""
@@ -213,15 +259,86 @@ class Ledger:
             )
             return self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
 
+    def enqueue_session(self, revision: str, design_sha256: str, ref: str, scenario: dict,
+                        kind: str, origin: str, *, circuit_sha256: str | None = None,
+                        run_id: str | None = None) -> dict:
+        _hex(revision, 32)
+        _hex(design_sha256, 64)
+        if circuit_sha256 is not None:
+            _hex(circuit_sha256, 64)
+        if run_id is not None:
+            _hex(run_id, 32)
+        if kind not in SESSION_KINDS or origin not in ("hosted", "local"):
+            raise ValueError("invalid run kind or origin")
+        if not ref or not isinstance(scenario, dict) or not isinstance(scenario.get("id"), str) or not scenario["id"]:
+            raise ValueError("scenario id and ref are required")
+        text = _json(scenario)
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        with self._db() as db:
+            self._check_run_capacity(db)
+            assignment = db.execute("SELECT * FROM assignments WHERE revision=? AND ref=?", (revision, ref)).fetchone()
+            if assignment is None:
+                raise ValueError("assignment missing")
+            rows = db.execute(
+                "SELECT id FROM runs WHERE kind IN ('start','live') AND status NOT IN ('queued','running') "
+                "ORDER BY seq"
+            ).fetchall()
+            for row in rows[:max(0, len(rows) - MAX_SESSIONS + 1)]:
+                self._delete_run(db, row["id"])
+            run_id = run_id or uuid.uuid4().hex
+            db.execute(
+                """INSERT INTO runs (id,revision,design_sha256,ref,target,image,scenario,digest,
+                   kind,origin,status,checks,engine,circuit_sha256,submitted)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,'queued','[]','',?,?)""",
+                (run_id, revision, design_sha256, ref, assignment["target"], assignment["image"],
+                 text, digest, kind, origin, circuit_sha256, time.time()),
+            )
+            return self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+
     def get(self, run_id: str) -> dict:
         with self._db() as db:
             return self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+
+    def active(self, kind: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM runs WHERE kind=? AND status IN ('queued','running') ORDER BY seq", (kind,))
+            return [self._run(row) for row in rows]
+
+    def cancel_queued(self, run_id: str, checks: list[dict]) -> bool:
+        with self._db() as db:
+            result = db.execute(
+                "UPDATE runs SET status='unknown', checks=?, finished=? "
+                "WHERE id=? AND kind='live' AND status='queued'",
+                (_json(checks), time.time(), run_id),
+            )
+            return bool(result.rowcount)
 
     def recent(self, revision: str) -> list[dict]:
         _hex(revision, 32)
         with self._db() as db:
             rows = db.execute("SELECT * FROM runs WHERE revision=? ORDER BY seq DESC LIMIT 100", (revision,))
             return [self._run(row) for row in rows]
+
+    def older(self, revision: str, limit: int = 30) -> list[dict]:
+        _hex(revision, 32)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid limit")
+        with self._db() as db:
+            rows = db.execute("SELECT * FROM runs WHERE revision!=? ORDER BY seq DESC LIMIT ?", (revision, limit))
+            return [self._run(row) for row in rows]
+
+    def run_times(self, run_ids) -> dict[str, dict]:
+        if len(run_ids) > 200:
+            raise ValueError("too many run ids")
+        if not run_ids:
+            return {}
+        placeholders = ",".join("?" for _ in run_ids)
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT id,submitted,claimed,finished FROM runs WHERE id IN ({placeholders})", tuple(run_ids)
+            )
+            return {row["id"]: {"submitted": row["submitted"], "started": row["claimed"],
+                                "finished": row["finished"]} for row in rows}
 
     def claim(self, origin: str) -> dict | None:
         if origin not in ("hosted", "local"):
@@ -243,7 +360,8 @@ class Ledger:
             if row is None:
                 return None
             db.execute("UPDATE runs SET status='running', claimed=? WHERE id=?", (time.time(), row["id"]))
-            db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'start')", (row["id"],))
+            if row["kind"] not in SESSION_KINDS:
+                db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'start')", (row["id"],))
             return self._run(db.execute("SELECT * FROM runs WHERE id=?", (row["id"],)).fetchone())
 
     def expire(self, live: set[str]) -> None:
@@ -267,10 +385,10 @@ class Ledger:
                 raise ValueError("run is not running")
             count = db.execute("SELECT count(*) FROM events WHERE run_id=?", (run_id,)).fetchone()[0]
             if count + len(texts) > MAX_EVENTS:
-                raise ValueError("event capacity reached")
+                raise CapacityReached("event capacity reached")
             size = sum(len(text.encode()) for text in texts)
             if row["trace_bytes"] + size > MAX_TRACE_BYTES:
-                raise ValueError("trace capacity reached")
+                raise CapacityReached("trace capacity reached")
             db.executemany("INSERT INTO events VALUES (?, ?, ?)",
                            [(run_id, count + i + 1, text) for i, text in enumerate(texts)])
             db.execute("UPDATE runs SET trace_bytes=trace_bytes+? WHERE id=?", (size, run_id))
@@ -308,19 +426,23 @@ class Ledger:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
             if run["status"] != "running":
                 raise ValueError("run is not running")
-            if run["kind"] == "experiment" and (
-                db.execute("SELECT 1 FROM commands WHERE run_id=? LIMIT 1", (run_id,)).fetchone()
+            if interactive(run["kind"]) and (
+                (run["kind"] == "experiment"
+                 and db.execute("SELECT 1 FROM commands WHERE run_id=? LIMIT 1", (run_id,)).fetchone())
                 or db.execute("SELECT 1 FROM command_faults WHERE run_id=?", (run_id,)).fetchone()
             ):
                 status = "error"
                 checks = [{"status": "error", "detail": "Unobserved interactive commands"}]
+            if run["kind"] == "live":
+                db.execute("DELETE FROM commands WHERE run_id=?", (run_id,))
             text = _json(checks)
             db.execute("UPDATE runs SET status=?, checks=?, engine=?, finished=? WHERE id=?",
                        (status, text, engine, time.time(), run_id))
             if serial is not None and status != "error":
                 db.execute("INSERT INTO serial VALUES (?, ?, ?)",
                            (run_id, serial[:MAX_SERIAL_BYTES], len(serial)))
-            db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'finish')", (run_id,))
+            if run["kind"] not in SESSION_KINDS:
+                db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'finish')", (run_id,))
 
     @staticmethod
     def _abandon(db, run_id: str, detail: str, now: float, status: str = "running") -> None:
@@ -328,7 +450,7 @@ class Ledger:
             "UPDATE runs SET status='error', checks=?, engine=?, finished=? WHERE id=? AND status=?",
             (_json([{"status": "error", "detail": detail}]), detail, now, run_id, status),
         ).rowcount
-        if updated:
+        if updated and db.execute("SELECT kind FROM runs WHERE id=?", (run_id,)).fetchone()["kind"] not in SESSION_KINDS:
             db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'finish')", (run_id,))
 
     def abandon(self, run_id: str) -> None:
@@ -380,6 +502,12 @@ class Ledger:
         with self._db() as db:
             return self._retained_bytes(db)
 
+    @staticmethod
+    def _delete_run(db, run_id: str) -> None:
+        for table in ("events", "commands", "command_faults", "run_transitions", "serial"):
+            db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
+        db.execute("DELETE FROM runs WHERE id=?", (run_id,))
+
     def reclaim(self, revision: str, needed: int) -> int:
         """Remove only reclaimable data, so image errors leave a safe partial result without evidence loss."""
         _hex(revision, 32)
@@ -395,21 +523,16 @@ class Ledger:
                         stat = path.stat()
                         files.append((stat.st_mtime, path.name, stat.st_size, path))
             rows = db.execute(
-                "SELECT id FROM runs WHERE kind='experiment' AND status NOT IN ('queued','running') "
+                "SELECT id FROM runs WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
                 "ORDER BY coalesce(finished, claimed, 0), seq"
             ).fetchall()
-
-            def delete_experiment(run_id):
-                for table in ("events", "commands", "command_faults", "run_transitions", "serial"):
-                    db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
-                db.execute("DELETE FROM runs WHERE id=?", (run_id,))
 
             runs = []
             freed = 0
             db.execute("SAVEPOINT reclaim")
             for row in rows:
                 runs.append(row["id"])
-                delete_experiment(row["id"])
+                self._delete_run(db, row["id"])
                 freed = database_before - self._database_bytes(db)
                 if freed >= needed:
                     break
@@ -428,7 +551,7 @@ class Ledger:
             if freed < needed:
                 return 0
             for run_id in runs:
-                delete_experiment(run_id)
+                self._delete_run(db, run_id)
             freed = database_before - self._database_bytes(db)
         for path, size in selected:
             try:
@@ -447,7 +570,7 @@ class Ledger:
             raise ValueError("invalid GPIO command")
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
-            if run["kind"] != "experiment" or run["status"] != "running":
+            if not interactive(run["kind"]) or run["status"] != "running":
                 raise ValueError("run is not a running experiment")
             count = db.execute("SELECT count(*) FROM commands WHERE run_id=?", (run_id,)).fetchone()[0]
             if count >= MAX_COMMANDS:
@@ -458,7 +581,7 @@ class Ledger:
     def commands(self, run_id: str) -> list[dict]:
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
-            if run["kind"] != "experiment" or run["status"] != "running":
+            if not interactive(run["kind"]) or run["status"] != "running":
                 raise ValueError("run is not a running experiment")
             rows = db.execute("SELECT command FROM commands WHERE run_id=? AND dispatched=0 ORDER BY seq",
                               (run_id,)).fetchall()
@@ -470,7 +593,7 @@ class Ledger:
         matched = False
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
-            if run["kind"] != "experiment" or run["status"] != "running":
+            if not interactive(run["kind"]) or run["status"] != "running":
                 raise ValueError("run is not a running experiment")
             row = db.execute(
                 "SELECT seq,command FROM commands WHERE run_id=? AND dispatched=1 ORDER BY seq LIMIT 1",
@@ -539,3 +662,50 @@ class Ledger:
         if count >= MAX_EXCEPTIONS:
             raise ValueError("exception capacity reached")
         db.execute("INSERT INTO exceptions (revision,record) VALUES (?,?)", (record["revision"], _json(record)))
+
+
+class Reader:
+    def __init__(self, root: Path):
+        self.path = Path(root) / "ledger.sqlite3"
+
+    @contextmanager
+    def _db(self):
+        try:
+            db = sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=rw", uri=True, timeout=5)
+        except sqlite3.OperationalError:
+            if not self.path.exists():
+                raise KeyError("run not found") from None
+            raise
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("BEGIN")
+            yield db
+        finally:
+            db.close()
+
+    def run(self, run_id) -> dict:
+        with self._db() as db:
+            return Ledger._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+
+    def events(self, run_id, after: int = 0, limit: int = 512) -> dict:
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 512:
+            raise ValueError("invalid trace cursor or limit")
+        with self._db() as db:
+            Ledger._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+            rows = db.execute(
+                "SELECT seq,event FROM events WHERE run_id=? AND seq>? ORDER BY seq LIMIT ?",
+                (run_id, after, limit + 1),
+            ).fetchall()
+            page = rows[:limit]
+            return {"events": [json.loads(row["event"]) for row in page],
+                    "next": page[-1]["seq"] if page else after, "more": len(rows) > limit}
+
+    def levels(self, run_id) -> dict[int, object]:
+        with self._db() as db:
+            Ledger._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+            levels = {}
+            for row in db.execute("SELECT event FROM events WHERE run_id=? ORDER BY seq", (run_id,)):
+                event = json.loads(row["event"])
+                if event.get("kind") == "gpio":
+                    levels[event["gpio"]] = event["level"]
+            return levels

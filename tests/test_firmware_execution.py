@@ -2,7 +2,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from firmware_fakes import folder
+from firmware_fakes import FakeBackend, folder
 
 from tracecad.firmware import execution
 from tracecad.firmware.execution import DockerBackend
@@ -322,3 +322,60 @@ def test_diagnostic_limit_is_enforced_while_qemu_is_still_running(tmp_path, monk
     monkeypatch.setattr(execution.subprocess, "Popen", Chatty)
     with pytest.raises(ValueError, match="diagnostic output limit"):
         backend().execute(RUN, workdir(tmp_path), 100, list)
+
+
+def test_realtime_changes_only_icount():
+    expected = ['-machine', 'esp32,trace-end-ns=100', '-smp', '2', '-display', 'none', '-monitor', 'none',
+                '-icount', 'shift=3,align=off,sleep=off', '-seed', '1', '-rtc',
+                'base=2026-01-01T00:00:00,clock=vm', '-drive', 'file=/work/flash.bin,if=mtd,format=raw',
+                '-drive', 'file=/work/efuse.bin,if=none,format=raw,id=efuse', '-global',
+                'driver=nvram.esp32.efuse,property=drive,value=efuse', '-serial', 'file:/work/uart.log',
+                '-chardev', 'file,id=tap,path=/work/tap.txt', '-global', 'driver=esp32.gpio,property=tap,value=tap',
+                '-nic', 'none', '-global', 'driver=esp32.gpio,property=lab-script,value=/work/lab.script',
+                '-chardev', 'file,id=lab-events,path=/work/lab.events', '-global',
+                'driver=esp32.gpio,property=lab-events,value=lab-events', '-chardev',
+                'stdio,id=lab-control,signal=off', '-global', 'driver=esp32.gpio,property=lab-control,value=lab-control']
+    assert execution.qemu_arguments('/work', 100) == expected
+    expected[expected.index('-icount') + 1] = 'shift=3,align=off,sleep=on'
+    assert execution.qemu_arguments('/work', 100, realtime=True) == expected
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_stop_cleans_docker_and_requires_outputs(tmp_path, monkeypatch, missing):
+    removed = []
+    instances = []
+
+    class Running(Process):
+        def __init__(self, command, **kwargs):
+            super().__init__(command, **kwargs)
+            self.killed = False
+            instances.append(self)
+            if missing:
+                (tmp_path / 'tap.txt').unlink()
+        def poll(self):
+            return -9 if self.killed else None
+        def kill(self):
+            self.killed = True
+        def wait(self, timeout):
+            return self.poll()
+
+    monkeypatch.setattr(execution.subprocess, 'run', _docker([], removed))
+    monkeypatch.setattr(execution.subprocess, 'Popen', Running)
+    calls = []
+    def pump():
+        calls.append(1)
+        return execution.STOP
+    if missing:
+        with pytest.raises(ValueError, match='missing'):
+            backend().execute(RUN, workdir(tmp_path), 100, pump)
+    else:
+        assert backend().execute(RUN, workdir(tmp_path), 100, pump, realtime=True) == IMAGE_ID
+        command = instances[0].command
+        assert command[command.index("-icount") + 1] == "shift=3,align=off,sleep=on"
+    assert instances[0].killed and removed == [CONTAINER] and len(calls) == 1
+
+
+def test_fake_backend_records_options(tmp_path):
+    fake = FakeBackend(lambda *args: "identity")
+    assert fake.execute(RUN, folder(tmp_path), 100, list, realtime=True) == "identity"
+    assert fake.options == [{"realtime": True}]

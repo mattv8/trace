@@ -17,6 +17,10 @@ SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\Z")
 IDENTIFIER = re.compile(r"[0-9a-f]{32}\Z")
 
 
+class RevisionConflict(RuntimeError):
+    """The expected revision is not the project's head."""
+
+
 def _slug(value):
     if not isinstance(value, str) or not SLUG.fullmatch(value):
         raise ValueError("invalid project name")
@@ -189,7 +193,7 @@ class Store:
             raise ValueError("invalid firmware capability")
         with self._lock(name):
             if self._head(name)["revision"] != expected:
-                raise RuntimeError("revision conflict")
+                raise RevisionConflict("revision conflict")
             directory, _ = self._revision(name, expected)
             yield _read_json(directory / "design.json")
 
@@ -197,7 +201,7 @@ class Store:
     def release_read(self, name: str, revision: str):
         with self._lock(name):
             if self._head(name)["revision"] != revision:
-                raise RuntimeError("revision conflict")
+                raise RevisionConflict("revision conflict")
             directory, _ = self._revision(name, revision)
             yield _read_json(directory / "design.json")
 
@@ -223,7 +227,7 @@ class Store:
                 head = None
             if head is not None:
                 if expected != head["revision"]:
-                    raise RuntimeError("revision conflict")
+                    raise RevisionConflict("revision conflict")
                 if validate_current:
                     self._revision(name, head["revision"])
             elif expected is not None:

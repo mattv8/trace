@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 from tracecad.esp32.flash import (
@@ -17,17 +18,27 @@ from tracecad.esp32.flash import (
     PARTITIONS_OFFSET,
     assemble,
 )
-from tracecad.firmware import presence
+from tracecad.firmware import human_io, presence
 from tracecad.firmware.chips import chip_overview, with_statements
 from tracecad.firmware.inventory import (
     EMULATOR_PARTS,
     SUPPORTED_TARGETS,
     chips_to_qualify,
     inventory,
+    is_microcontroller,
     non_programmable,
     target_module,
 )
-from tracecad.firmware.ledger import MAX_JSON_BYTES, Ledger
+from tracecad.firmware.ledger import (
+    MAX_JSON_BYTES,
+    MAX_SCENARIOS,
+    MAX_SERIAL_BYTES,
+    Ledger,
+    Reader,
+    interactive,
+)
+from tracecad.firmware.live import LIVE_SECONDS, LiveStore, session_check
+from tracecad.firmware.live_view import LiveView
 from tracecad.firmware.models import Scenario, validate_scenario
 from tracecad.firmware.qualification import (
     circuit_digest,
@@ -35,13 +46,31 @@ from tracecad.firmware.qualification import (
     evaluate,
     record_exception,
 )
+from tracecad.firmware.refusals import Conflict, Refusal
+from tracecad.store import RevisionConflict
 
 TARGETS = SUPPORTED_TARGETS
 MAX_FLASH_BYTES = max(part["flash_bytes"] for part in EMULATOR_PARTS.values())
 MAX_UNSUPPORTED_FLASH_BYTES = 4 * 1024 * 1024
 UPLOAD_SLOTS = threading.BoundedSemaphore(2)
 MAX_IMAGES = 64
+START_NS = 10_000_000_000
+LIVE_NS = LIVE_SECONDS * 1_000_000_000
 UNAVAILABLE_MESSAGE = "Firmware runs are not available on this server."
+_BUILD_ERRORS = {
+    "No application partition": ("build-no-app-partition", "The partition table has no application partition."),
+    "Invalid firmware magic": ("build-firmware-magic", "The application file is not an ESP32 application image."),
+    **dict.fromkeys(
+        ("partition table is too large", "Incomplete partition entry", "Invalid partition magic",
+         "Partition outside flash", "Overlapping partitions", "Invalid partition name",
+         "Partition overlaps partition table"),
+        ("build-partition-table", "The partition table is not valid for this module's flash size."),
+    ),
+    **dict.fromkeys(
+        ("Invalid image size", "input is too large"),
+        ("build-too-large", "A file is larger than the space the partition table gives it."),
+    ),
+}
 
 
 class FirmwareUnavailable(Exception):
@@ -71,43 +100,45 @@ def read_image(root: Path, image: str) -> bytes:
 
 def _decode(value: str, maximum: int = MAX_FLASH_BYTES) -> bytes:
     if not isinstance(value, str) or len(value) > 4 * ((maximum + 2) // 3):
-        raise ValueError("invalid or oversized image")
+        raise Refusal("image-invalid", "invalid or oversized image")
     try:
         data = base64.b64decode(value, validate=True)
     except (binascii.Error, ValueError) as error:
-        raise ValueError("invalid base64 image") from error
+        raise Refusal("image-invalid", "invalid base64 image") from error
     if not data or len(data) > maximum:
-        raise ValueError("invalid or oversized image")
+        raise Refusal("image-invalid", "invalid or oversized image")
     return data
 
 
 def _mcu(design: dict, ref: str) -> dict:
     rows = [row for row in inventory(design) if row["ref"] == ref]
     if len(rows) != 1:
-        raise ValueError("MCU not found or ambiguous")
+        raise Refusal("no-mcu", "MCU not found or ambiguous")
     return rows[0]
 
 
-def _injectable(ledger: Ledger, run: dict, mcu: dict) -> list[int]:
-    pins = mcu["pins"]
+def _iso(value: float | None) -> str | None:
+    return None if value is None else datetime.fromtimestamp(value, UTC).isoformat().replace("+00:00", "Z")
+
+
+def _injectable(root: Path, run: dict, pins: dict) -> list[int]:
     scenario = run["scenario"]
-    owned = {pins[str(item["gpio"])] for item in scenario["inputs"]}
+    owned = {pins[str(item["gpio"])] for item in scenario.get("inputs", [])}
     owned.update(pins[str(item["gpio"])] for item in scenario.get("analog") or [])
-    owned.update(pins[str(item["gpio"])] for item in scenario["checks"] if "gpio" in item)
-    for link in scenario["feedback"]:
+    owned.update(pins[str(item["gpio"])] for item in scenario.get("checks", []) if "gpio" in item)
+    for link in scenario.get("feedback", []):
         owned.update((pins[str(link["input"])], pins[str(link["output"])]))
-    latest = {}
-    cursor = 0
-    while True:
-        page = ledger.trace(run["id"], cursor)
-        for event in page["events"]:
-            if event.get("kind") == "gpio" and str(event.get("gpio")) in pins:
-                latest[event["gpio"]] = event.get("level")
-        if not page["more"]:
-            break
-        cursor = page["next"]
-    owned.update(pins[str(gpio)] for gpio, level in latest.items() if level != "Z")
+    latest = Reader(root).levels(run["id"])
+    owned.update(pins[str(gpio)] for gpio, level in latest.items() if str(gpio) in pins and level != "Z")
     return sorted(int(gpio) for gpio, net in pins.items() if net not in owned)
+
+
+def _validate_scenario(scenario: dict, mcu: dict) -> dict:
+    if not isinstance(scenario, dict) or len(json.dumps(scenario, allow_nan=False).encode()) > MAX_JSON_BYTES:
+        raise ValueError("invalid or oversized scenario")
+    model = Scenario.model_validate(scenario)
+    validate_scenario(model, mcu)
+    return model.model_dump(mode="json", exclude_none=True)
 
 
 class Lab:
@@ -116,6 +147,8 @@ class Lab:
             raise ValueError("invalid origin")
         self.store = store
         self.origin = origin
+        self._watch_pins = {}
+        self._watch_lock = threading.Lock()
 
     def available(self) -> bool:
         return self.origin == "local" or presence.available(self.store.root, self.origin)
@@ -125,11 +158,12 @@ class Lab:
         from tracecad.identity.accounting import _FirmwareAccount, firmware_admission
         from tracecad.identity.context import current
 
+        root = self.store.evidence_dir(name).parent / "firmware-lab"
         try:
-            ledger = ledger_for(self.store, name)
+            ledger = Ledger(root)
         except (sqlite3.Error, OSError) as error:
             if self.origin == "hosted" and current() is not None:
-                raise RuntimeError("firmware storage unavailable") from error
+                raise Conflict("storage-unavailable", "firmware storage unavailable") from error
             raise
         if self.origin == "local":
             with self.store.firmware_write(name, expected, capability) as design:
@@ -142,12 +176,24 @@ class Lab:
         project = self.store.inspect(name, revision)
         ledger = ledger_for(self.store, name)
         snapshot = ledger.snapshot(project["revision"])
+        rows = chips_to_qualify(project["design"])
+        components = {component["ref"]: component for component in project["design"].get("components", [])}
+        runs = ledger.recent(project["revision"])
+        uploads = ledger.uploads_of(project["revision"])
+        times = ledger.run_times([run["id"] for run in runs])
         return {"revision": project["revision"], "origin": self.origin, "available": self.available(),
-                "mcus": chips_to_qualify(project["design"]), "targets": list(TARGETS),
+                "mcus": rows, "targets": list(TARGETS),
                 "flash": {target: target_module(target)["flash_bytes"] for target in TARGETS},
                 "non_programmable": non_programmable(project["design"]),
-                "runs": ledger.recent(project["revision"]),
-                "assignments": snapshot["assignments"], "scenarios": snapshot["scenarios"]}
+                "runs": runs, "assignments": snapshot["assignments"], "scenarios": snapshot["scenarios"],
+                "devices": [row["ref"] for row in rows if is_microcontroller(components[row["ref"]])],
+                "uploads": {ref: {**upload, "uploaded": _iso(upload["uploaded"])}
+                            for ref, upload in uploads.items()
+                            if snapshot["assignments"].get(ref, {}).get("image") == upload["image"]},
+                "times": {run_id: {key: _iso(value) for key, value in values.items()}
+                          for run_id, values in times.items()},
+                "limits": {"start_ns": START_NS, "live_seconds": LIVE_SECONDS, "serial_bytes": MAX_SERIAL_BYTES},
+                "human_io": human_io.parts(project["design"], rows)}
 
     def chips(self, name: str, revision: str | None = None) -> dict:
         project = self.store.inspect(name, revision)
@@ -156,24 +202,25 @@ class Lab:
     def declare(self, name: str, expected: str, statements: dict) -> dict:
         project = self.store.inspect(name)
         if project["revision"] != expected:
-            raise RuntimeError("revision conflict")
+            raise RevisionConflict("revision conflict")
         saved = self.store.save(with_statements(project["design"], statements), expected)
         return {"revision": saved["revision"], "findings": saved["findings"]}
 
-    def _assign(self, ledger: Ledger, project: dict, ref: str, data: bytes) -> dict:
+    def _assign(self, ledger: Ledger, project: dict, ref: str, data: bytes, *,
+                from_revision: str | None = None, scenarios: list[dict] | None = None) -> dict:
         mcu = _mcu(project["design"], ref)
         if mcu["issues"]:
-            raise ValueError("MCU inventory has unresolved issues")
+            raise Refusal("mcu-issues", "MCU inventory has unresolved issues")
         if mcu["target"] not in TARGETS:
             component = next(item for item in project["design"]["components"] if item["ref"] == ref)
             if not isinstance(component.get("mcu"), dict) or component["mcu"].get("target") != mcu["target"]:
-                raise ValueError("unsupported MCU must be explicitly declared")
+                raise Refusal("mcu-unsupported", "unsupported MCU must be explicitly declared")
         part = target_module(mcu["target"])
         if part and len(data) != part["flash_bytes"]:
-            raise ValueError(f"Flash image must be exactly {part['flash_bytes'] // (1024 * 1024)} MiB "
-                             f"for {mcu['target']}")
+            raise Refusal("flash-size", f"Flash image must be exactly {part['flash_bytes'] // (1024 * 1024)} MiB "
+                          f"for {mcu['target']}")
         if not part and len(data) > MAX_UNSUPPORTED_FLASH_BYTES:
-            raise ValueError("invalid or oversized image")
+            raise Refusal("image-invalid", "invalid or oversized image")
         image = hashlib.sha256(data).hexdigest()
         directory = ledger.root / "images"
         directory.mkdir(parents=True, exist_ok=True)
@@ -183,12 +230,15 @@ class Lab:
         else:
             project["account"].admit_bytes(ledger, len(data))
             if sum(1 for _ in directory.iterdir()) >= MAX_IMAGES:
-                raise ValueError("image archive capacity reached")
+                raise Refusal("archive-full", "image archive capacity reached")
             with tempfile.NamedTemporaryFile(dir=directory) as temp:
                 temp.write(data)
                 temp.flush()
                 Path(temp.name).replace(destination)
-        ledger.assign(project["revision"], ref, mcu["target"], image)
+        if scenarios is None:
+            ledger.assign(project["revision"], ref, mcu["target"], image, from_revision=from_revision)
+        else:
+            ledger.adopt(project["revision"], ref, mcu["target"], image, scenarios, from_revision=from_revision)
         return {"image": image, "target": mcu["target"], "ref": ref, "revision": project["revision"]}
 
     def register(self, name: str, expected: str, ref: str, flash_b64: str) -> dict:
@@ -200,7 +250,8 @@ class Lab:
         with self._write(name, expected, "write") as (project, ledger):
             mcu = _mcu(project["design"], ref)
             if mcu["target"] not in TARGETS or mcu["issues"]:
-                raise ValueError("unsupported or invalid MCU")
+                code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
+                raise Refusal(code, "unsupported or invalid MCU")
             with tempfile.TemporaryDirectory(dir=ledger.root) as directory:
                 root = Path(directory)
                 paths = [root / str(index) for index in range(3)]
@@ -215,8 +266,14 @@ class Lab:
                     del data
                 image = root / "flash"
                 bootloader, partitions, firmware = hashes
-                assemble(image, *paths, bootloader_sha256=bootloader, partitions_sha256=partitions,
-                         firmware_sha256=firmware, size=target_module(mcu["target"])["flash_bytes"])
+                try:
+                    assemble(image, *paths, bootloader_sha256=bootloader, partitions_sha256=partitions,
+                             firmware_sha256=firmware, size=target_module(mcu["target"])["flash_bytes"])
+                except ValueError as error:
+                    code, message = _BUILD_ERRORS.get(
+                        str(error), ("build-failed", "The files could not be assembled into a flash image."),
+                    )
+                    raise Refusal(code, message) from error
                 return self._assign(ledger, project, ref, image.read_bytes())
 
     def scenario(self, name: str, expected: str, ref: str, scenario: dict) -> dict:
@@ -224,14 +281,175 @@ class Lab:
             mcu = _mcu(project["design"], ref)
             if mcu["issues"] or mcu["target"] not in TARGETS:
                 raise ValueError("unsupported or invalid MCU")
-            if not isinstance(scenario, dict) or len(json.dumps(scenario, allow_nan=False).encode()) > MAX_JSON_BYTES:
-                raise ValueError("invalid or oversized scenario")
-            model = Scenario.model_validate(scenario)
-            validate_scenario(model, mcu)
-            data = model.model_dump(mode="json", exclude_none=True)
+            data = _validate_scenario(scenario, mcu)
             project["account"].admit_bytes(ledger, len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024)
             value = ledger.save_scenario(expected, ref, data)
             return {"digest": value, "scenario": data}
+
+    def history(self, name: str, revision: str | None = None) -> dict:
+        project = self.store.inspect(name, revision)
+        revision = project["revision"]
+        ledger = ledger_for(self.store, name)
+        older = ledger.older(revision)
+        times = ledger.run_times([run["id"] for run in older])
+        reusable = {}
+        if revision == project["history"][0]:
+            assignments = ledger.assignments()
+            by_revision = {}
+            metadata = {}
+            for assignment in assignments:
+                by_revision.setdefault(assignment["revision"], {})[assignment["ref"]] = assignment
+            for row in inventory(project["design"]):
+                ref = row["ref"]
+                if row["target"] not in TARGETS or row["issues"] or ref in by_revision.get(revision, {}):
+                    continue
+                for previous in project["history"][1:]:
+                    assignment = by_revision.get(previous, {}).get(ref)
+                    if assignment is None:
+                        continue
+                    if (assignment["target"] == row["target"]
+                            and (ledger.root / "images" / assignment["image"]).is_file()):
+                        if previous not in metadata:
+                            metadata[previous] = (ledger.uploads_of(previous), ledger.scenario_ids(previous))
+                        uploads, scenario_ids = metadata[previous]
+                        upload = uploads.get(ref)
+                        reusable[ref] = {"revision": previous, "image": assignment["image"],
+                                         "uploaded": _iso(upload["uploaded"]) if upload else None,
+                                         "scenarios": scenario_ids.get(ref, [])}
+                    break
+        return {"revision": revision, "older": older,
+                "times": {run_id: {key: _iso(value) for key, value in values.items()}
+                          for run_id, values in times.items()}, "reusable": reusable}
+
+    def reuse(self, name: str, expected: str, ref: str, from_revision: str) -> dict:
+        with self._write(name, expected, "write") as (project, ledger):
+            mcu = _mcu(project["design"], ref)
+            current = ledger.snapshot(expected)
+            if ref in current["assignments"]:
+                raise Refusal("already-assigned", "firmware is already assigned")
+            previous = ledger.snapshot(from_revision)
+            assignment = previous["assignments"].get(ref)
+            if assignment is None:
+                raise Refusal("nothing-to-reuse", "no firmware to reuse")
+            if assignment["target"] != mcu["target"]:
+                raise Refusal("target-changed", "module changed")
+            try:
+                image = read_image(ledger.root, assignment["image"])
+            except ValueError as error:
+                raise Refusal("image-gone", "firmware image is no longer stored") from error
+            existing = current["scenarios"].get(ref, {})
+            copied, skipped = [], []
+            for scenario_id, entry in sorted(previous["scenarios"].get(ref, {}).items()):
+                data = entry["scenario"]
+                if scenario_id in existing:
+                    skipped.append({"id": scenario_id, "code": "exists"})
+                    continue
+                try:
+                    data = _validate_scenario(data, mcu)
+                except (ValueError, TypeError):
+                    skipped.append({"id": scenario_id, "code": "invalid"})
+                    continue
+                if len(existing) + len(copied) >= MAX_SCENARIOS:
+                    skipped.append({"id": scenario_id, "code": "full"})
+                    continue
+                copied.append((scenario_id, data))
+            if copied:
+                size = sum(len(json.dumps(data, allow_nan=False).encode()) + 16 * 1024 for _, data in copied)
+                project["account"].admit_bytes(ledger, size)
+            result = self._assign(ledger, project, ref, image, from_revision=from_revision,
+                                  scenarios=[data for _, data in copied])
+            return {**result, "scenarios": [scenario_id for scenario_id, _ in copied], "skipped": skipped}
+
+    def start(self, name: str, expected: str, ref: str) -> dict:
+        return self._session(name, expected, ref, "start",
+                             lambda _design, _mcu: Scenario(id="power-on", end_ns=START_NS).model_dump(
+                                 mode="json", exclude_none=True))
+
+    def live(self, name: str, expected: str, ref: str) -> dict:
+        def scenario_for(design, _mcu):
+            pulls = {str(row["gpio"]): row["released"] for row in human_io.parts(design, inventory(design))
+                     if row["kind"] == "button" and row["traced"] and row["mcu"] == ref}
+            return Scenario(id="live", end_ns=LIVE_NS, pulls=pulls).model_dump(mode="json", exclude_none=True)
+
+        return self._session(name, expected, ref, "live", scenario_for)
+
+    def _session(self, name: str, expected: str, ref: str, kind: str, scenario_for) -> dict:
+        if not self.available():
+            raise FirmwareUnavailable()
+        with self._write(name, expected, "run") as (project, ledger):
+            design = project["design"]
+            mcu = _mcu(design, ref)
+            if mcu["issues"] or mcu["target"] not in TARGETS:
+                code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
+                raise Refusal(code, "unsupported or invalid MCU")
+            assignment = ledger.snapshot(expected)["assignments"].get(ref)
+            if not assignment or assignment["target"] != mcu["target"]:
+                raise Refusal("no-firmware", "assignment missing")
+            if len(read_image(ledger.root, assignment["image"])) != target_module(mcu["target"])["flash_bytes"]:
+                raise Refusal("flash-size", "invalid ESP32 flash")
+            if kind == "live" and ledger.active("live"):
+                raise Conflict("already-on", "a device is already on")
+            scenario = scenario_for(design, mcu)
+            account = project["account"]
+            account.admit_run(ledger)
+            with account.publishing(ledger):
+                run_id = account.prepare_run(kind)
+                live_store = LiveStore(ledger.root) if kind == "live" else None
+                if live_store is not None:
+                    live_store.create(run_id)
+                run = ledger.enqueue_session(expected, digest(design), ref, scenario, kind, self.origin,
+                                             circuit_sha256=circuit_digest(design), run_id=run_id)
+                account.enqueued()
+                if live_store is not None:
+                    live_store.prune()
+            return run
+
+    def stop(self, name: str, run_id: str) -> dict:
+        from tracecad.identity.context import current
+        from tracecad.identity.policy import authorize
+
+        if current() is not None:
+            authorize(name, "run")
+        ledger = ledger_for(self.store, name)
+        run = ledger.get(run_id)
+        if run["kind"] != "live":
+            raise Refusal("not-live", "run is not a live session")
+        if run["status"] not in ("queued", "running"):
+            return {"stopping": False}
+        live_store = LiveStore(ledger.root)
+        live_store.create(run_id)
+        live_store.request_stop(run_id)
+        if ledger.cancel_queued(run_id, [session_check("stopped")]):
+            live_store.end_best_effort(run_id, "stopped")
+            return {"stopping": False}
+        return {"stopping": True}
+
+    def watch(self, name: str, run_id: str) -> LiveView:
+        from tracecad.identity.context import current
+        from tracecad.identity.policy import authorize
+
+        root = self.store.evidence_dir(name).parent / "firmware-lab"
+        may_run = True
+        if current() is not None:
+            try:
+                authorize(name, "run")
+            except PermissionError:
+                may_run = False
+        run = Reader(root).run(run_id)
+        if run["kind"] != "live":
+            raise Refusal("not-live", "run is not a live session")
+        live_store = LiveStore.existing(root)
+        if may_run and run["status"] in ("queued", "running") and live_store:
+            live_store.seen(run_id)
+        key = (run["revision"], run["ref"])
+        with self._watch_lock:
+            if key not in self._watch_pins:
+                design = self.store.inspect(name, run["revision"])["design"]
+                if len(self._watch_pins) >= 128:
+                    self._watch_pins.pop(next(iter(self._watch_pins)))
+                self._watch_pins[key] = _mcu(design, run["ref"])["pins"]
+            pins = self._watch_pins[key]
+        return LiveView(root, run_id, may_run, pins)
 
     def run(self, name: str, expected: str, ref: str, scenario_id: str,
             kind: str = "qualification", source_run: str | None = None) -> dict:
@@ -240,7 +458,8 @@ class Lab:
         with self._write(name, expected, "run") as (project, ledger):
             mcu = _mcu(project["design"], ref)
             if mcu["issues"] or mcu["target"] not in TARGETS:
-                raise ValueError("unsupported or invalid MCU")
+                code = "mcu-unsupported" if mcu["target"] not in TARGETS else "mcu-issues"
+                raise Refusal(code, "unsupported or invalid MCU")
             if kind not in ("qualification", "experiment") or (kind == "experiment") != (source_run is not None):
                 raise ValueError("experiment requires a source run")
             design_hash = digest(project["design"])
@@ -256,11 +475,12 @@ class Lab:
                 assignment = snapshot["assignments"].get(ref)
                 entry = snapshot["scenarios"].get(ref, {}).get(scenario_id)
                 if not assignment or assignment["target"] != mcu["target"] or not entry:
-                    raise ValueError("assignment or scenario missing")
+                    code = "no-firmware" if not assignment or assignment["target"] != mcu["target"] else "no-scenario"
+                    raise Refusal(code, "assignment or scenario missing")
                 image, scenario = assignment["image"], entry["scenario"]
             validate_scenario(Scenario.model_validate(scenario), mcu)
             if len(read_image(ledger.root, image)) != target_module(mcu["target"])["flash_bytes"]:
-                raise ValueError("invalid ESP32 flash")
+                raise Refusal("flash-size", "invalid ESP32 flash")
             project["account"].admit_run(ledger, source_run)
             with project["account"].publishing(ledger):
                 run_id = project["account"].prepare_run(kind)
@@ -269,19 +489,19 @@ class Lab:
                                      run_id=run_id)
                 project["account"].enqueued()
             if source_run is not None:
-                run["injectable"] = _injectable(ledger, run, mcu)
+                run["injectable"] = _injectable(ledger.root, run, mcu["pins"])
             return run
 
     def status(self, name: str, run_id: str) -> dict:
         ledger = ledger_for(self.store, name)
         run = ledger.get(run_id)
-        if run["kind"] == "experiment":
+        if interactive(run["kind"]):
             project = self.store.inspect(name, run["revision"])
             mcu = _mcu(project["design"], run["ref"])
             if (digest(project["design"]) != run["design_sha256"]
                     or mcu["issues"] or mcu["target"] != run["target"]):
                 raise ValueError("run configuration mismatch")
-            run["injectable"] = _injectable(ledger, run, mcu)
+            run["injectable"] = _injectable(ledger.root, run, mcu["pins"])
         return run
 
     def trace(self, name: str, run_id: str, after: int = 0, limit: int = 512) -> dict:
@@ -304,9 +524,10 @@ class Lab:
             mcu = _mcu(project["design"], run["ref"])
             if (run["revision"] != expected or run["design_sha256"] != digest(project["design"])
                     or mcu["issues"] or mcu["target"] != run["target"]
-                    or run["kind"] != "experiment" or type(gpio) is not int
-                    or gpio not in _injectable(ledger, run, mcu)):
+                    or not interactive(run["kind"]) or type(gpio) is not int):
                 raise ValueError("run or GPIO configuration mismatch")
+            if gpio not in _injectable(ledger.root, run, mcu["pins"]):
+                raise Refusal("not-injectable", "GPIO cannot be driven now")
             ledger.inject(run_id, gpio, level)
             return {"queued": True}
 

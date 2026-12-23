@@ -13,6 +13,7 @@ from pathlib import Path
 from fastapi import HTTPException
 
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS
+from tracecad.firmware.refusals import Conflict
 
 from .context import current, require
 from .db import audit, connect, now, uid
@@ -191,9 +192,9 @@ class _FirmwareAccount:
             if missing > 0 and not preserve_source:
                 missing -= ledger.reclaim(self.revision, missing)
         except (sqlite3.Error, OSError) as error:
-            raise RuntimeError("firmware storage unavailable") from error
+            raise Conflict("storage-unavailable", "firmware storage unavailable") from error
         if missing > 0:
-            raise RuntimeError("firmware storage budget reached")
+            raise Conflict("storage-full", "firmware storage budget reached")
 
     def admit_run(self, ledger, source_run=None):
         if self.conn is None:
@@ -205,7 +206,7 @@ class _FirmwareAccount:
             (self.principal.user_id,),
         ).fetchone()["n"]
         if pending >= 2:
-            raise RuntimeError("too many pending firmware runs")
+            raise Conflict("too-many-runs", "too many pending firmware runs")
         ledger.check_run_capacity()
         self.admit_bytes(ledger, RUN_RESERVE_BYTES, preserve_source=source_run is not None)
 

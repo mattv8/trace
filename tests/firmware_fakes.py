@@ -24,6 +24,7 @@ class FakeBackend:
         self._reap = reap
         self.reaped = []
         self.orphan_calls = []
+        self.options = []
 
     def ready(self) -> bool:
         return self._ready
@@ -32,7 +33,8 @@ class FakeBackend:
     def stage(self, run_id, marker):
         yield marker
 
-    def execute(self, run_id, stage, end_ns, pump):
+    def execute(self, run_id, stage, end_ns, pump, **options):
+        self.options.append(options)
         return self.function(stage, "image", end_ns, pump, run_id, "label")
 
     def reap(self, run_id) -> bool:

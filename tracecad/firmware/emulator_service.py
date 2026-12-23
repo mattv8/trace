@@ -82,6 +82,7 @@ class Request:
     run: str
     end_ns: int
     part: Part
+    realtime: bool = False
 
 
 def _execution():
@@ -176,12 +177,14 @@ def _request(message: dict) -> Request:
     if (emulator, chip) not in PARTS:
         raise Refused("unsupported")
     part = PARTS[(emulator, chip)]
-    if type(params) is not dict or set(params) != set(part.params):
+    if (type(params) is not dict or not set(part.params) <= set(params)
+            or set(params) - set(part.params) - {"realtime"}
+            or type(params.get("realtime", False)) is not bool):
         raise ProtocolError("invalid parameters")
     end_ns = params["end_ns"]
     if type(end_ns) is not int or not 1 <= end_ns <= END_NS_LIMIT:
         raise ProtocolError("invalid end_ns")
-    return Request(run=run, end_ns=end_ns, part=part)
+    return Request(run=run, end_ns=end_ns, part=part, realtime=params.get("realtime", False))
 
 
 def digest_file(path: Path) -> str:
@@ -500,7 +503,7 @@ class Service:
             {"emulator": emulator, "chip": chip, "sha256": self.digest} for emulator, chip in PARTS]}
 
     def _start(self, request: Request):
-        qemu = _execution().qemu_arguments(str(self.volume / request.run), request.end_ns)
+        qemu = _execution().qemu_arguments(str(self.volume / request.run), request.end_ns, realtime=request.realtime)
         stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed by the caller
         try:
             process = subprocess.Popen(

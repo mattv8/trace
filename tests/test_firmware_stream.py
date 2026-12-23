@@ -368,3 +368,32 @@ def test_poll_after_finish_uses_verified_bytes(tmp_path):
     assert stream.serial == b"password=secret\n"
     assert [event["detail"] for event in events if event["kind"] == "uart"] == ["16 bytes (untimed)"]
     assert stream.poll() == []
+
+
+def test_poll_unchanged_skips_decoding_and_reports_sizes(tmp_path, monkeypatch):
+    scenario = fixture(tmp_path)
+    stream = Stream(folder(tmp_path), scenario, {4})
+    stream.poll()
+    monkeypatch.setattr(stream, '_tap', lambda *_: pytest.fail('decoded unchanged tap'))
+    monkeypatch.setattr(stream, '_lab', lambda *_: pytest.fail('decoded unchanged lab'))
+    assert stream.poll() == []
+    assert stream.sizes() == {name: (tmp_path / name).stat().st_size for name in ('tap.txt', 'lab.events', 'uart.log')}
+
+
+def test_partial_finish_ignores_incomplete_lines(tmp_path):
+    scenario = fixture(tmp_path)
+    with (tmp_path / 'tap.txt').open('a') as target:
+        target.write('P 20 4')
+    with (tmp_path / 'lab.events').open('a') as target:
+        target.write('I 20 4')
+    with pytest.raises(ValueError):
+        Stream(folder(tmp_path), scenario, {4}).finish()
+    assert Stream(folder(tmp_path), scenario, {4}).finish(partial=True)
+
+
+def test_partial_finish_accepts_truncated_power_on_record(tmp_path):
+    scenario = fixture(tmp_path)
+    (tmp_path / "tap.txt").write_text("trace-tap 1\n" + initial_pads(g4="L N") + "R 0 f")
+    with pytest.raises(ValueError):
+        Stream(folder(tmp_path), scenario, {4}).finish()
+    assert Stream(folder(tmp_path), scenario, {4}).finish(partial=True)

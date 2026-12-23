@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tracecad.store import Store
+from tracecad.store import RevisionConflict, Store
 
 
 @pytest.fixture
@@ -19,6 +19,13 @@ def store(tmp_path, monkeypatch):
 
     monkeypatch.setitem(sys.modules, "tracecad.engine", types.SimpleNamespace(generate=generate))
     return Store(tmp_path)
+
+
+def test_stale_save_raises_revision_conflict(store):
+    store.save({"name": "board"}, None)
+    with pytest.raises(RevisionConflict, match="^revision conflict$") as error:
+        store.save({"name": "board"}, "0" * 32)
+    assert isinstance(error.value, RuntimeError)
 
 
 def test_firmware_write_rejects_superseded_or_damaged_design(store):
