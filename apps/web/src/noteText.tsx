@@ -1,4 +1,4 @@
-import { Fragment } from 'react'
+import { Fragment, memo } from 'react'
 import type { ReactElement, ReactNode } from 'react'
 
 type Block =
@@ -17,9 +17,9 @@ const LINK = /\[([^[\]]+)\]\(([^\s()[\]]+)\)/y
 const AUTOLINK = /https?:\/\/\S*?(?=https?:\/\/|\s|$)/iy
 const TRAILING_PUNCTUATION = '.,;:!?'
 
-export function NoteText({ text }: { text: string }) {
+export const NoteText = memo(function NoteText({ text }: { text: string }) {
   return <>{parseBlocks(text).map(renderBlock)}</>
-}
+})
 
 function parseBlocks(text: string): Block[] {
   const blocks: Block[] = []

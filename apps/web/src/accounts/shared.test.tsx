@@ -65,4 +65,9 @@ test('copy and inline confirmation expose customizable controls', () => {
   expect(confirm).toContain('Access ends.')
   expect(confirm).toContain('aria-label="Remove Sam"')
   expect(confirm).toContain('>Cancel</button>')
+  const custom = renderToStaticMarkup(createElement(InlineConfirm, {
+    confirmLabel: 'Discard', cancelLabel: 'Keep writing', disabled: false, onConfirm: () => {}, onCancel: () => {},
+  }))
+  expect(custom).toContain('>Keep writing</button>')
+  expect(custom).not.toContain('>Cancel</button>')
 })

@@ -33,6 +33,10 @@ function find(node: ReactNode, predicate: (props: Props, type: unknown) => boole
   }
   if (!isValidElement<Props>(node)) return undefined
   if (predicate(node.props, node.type)) return node.props
+  const component: unknown = node.type
+  if (typeof component === 'object' && component && 'type' in component && typeof component.type === 'function') {
+    return find((component.type as (props: Props) => ReactNode)(node.props), predicate)
+  }
   if (typeof node.type === 'function') {
     if (['NoteBody', 'InlineConfirm'].includes(node.type.name)) return undefined
     return find((node.type as (props: Props) => ReactNode)(node.props), predicate)
@@ -43,7 +47,7 @@ function fakeStore(): NotesStore {
   return {
     getState: vi.fn(), subscribe: vi.fn(), load: vi.fn(), retry: vi.fn(), search: vi.fn(),
     openAdd: vi.fn(), openEdit: vi.fn(), type: vi.fn(), close: vi.fn(), keepWriting: vi.fn(),
-    discard: vi.fn(), save: vi.fn(), askRemove: vi.fn(), keepNote: vi.fn(), remove: vi.fn(), focused: vi.fn(),
+    discard: vi.fn(), dismissError: vi.fn(), save: vi.fn(), askRemove: vi.fn(), keepNote: vi.fn(), remove: vi.fn(), focused: vi.fn(),
   } as unknown as NotesStore
 }
 function state(overrides: Partial<NotesState> = {}): NotesState {
@@ -222,17 +226,17 @@ describe('Notes interactions', () => {
     expect(byId(error, 'notes-new')['aria-describedby']).toContain('notes-composer-error')
     const banner = find(error, props => props.id === 'notes-composer-error')!
     ;(banner.onDismiss as () => void)()
-    expect(store.type).toHaveBeenCalledWith('Draft')
+    expect(store.dismissError).toHaveBeenCalledOnce()
     const html = renderToStaticMarkup(error)
     expect(html).toContain("Couldn&#x27;t save the note. Offline")
     expect(html).toContain('Dismiss')
-    const failed = tree(state({ removal: { id: 'abc', status: 'failed', error: "Couldn't remove the note. Offline" } }), store)
+    const failed = tree(state({ removal: { id: 'abc', version: 1, status: 'failed', error: "Couldn't remove the note. Offline" } }), store)
     expect(renderToStaticMarkup(failed)).toContain("Couldn&#x27;t remove the note. Offline")
     expect(renderToStaticMarkup(failed)).toContain('Dismiss')
   })
   it('replaces removal buttons with confirmation and wires both actions', () => {
     const store = fakeStore()
-    const view = tree(state({ removal: { id: 'abc', status: 'asking', error: null } }), store)
+    const view = tree(state({ removal: { id: 'abc', version: 1, status: 'asking', error: null } }), store)
     expect(find(view, props => props.id === 'note-remove-abc')).toBeUndefined()
     const confirm = find(view, props => props.confirmLabel === 'Remove note')!
     ;(confirm.onConfirm as () => void)()
@@ -251,7 +255,7 @@ describe('Notes interactions', () => {
       expect(byText(view, save).disabled).toBe(false)
       ;(byId(view, 'note-form-abc').onSubmit as (event: { preventDefault: () => void }) => void)({ preventDefault: vi.fn() })
     }
-    expect(store.discard).toHaveBeenCalledTimes(2)
+    expect(store.close).toHaveBeenCalledTimes(2)
     expect(store.save).toHaveBeenCalledTimes(2)
     const near = tree(state({ form: { ...form, text: 'x'.repeat(7880) } }), store)
     expect(renderToStaticMarkup(near)).toContain('120 characters left')
@@ -289,6 +293,77 @@ describe('Notes interactions', () => {
       expect(focus).toHaveBeenCalledOnce()
     } finally {
       vi.unstubAllGlobals()
+    }
+  })
+  it('keeps Remove disabled during a draft', () => {
+    const store = fakeStore()
+    const button = byId(tree(state({ form }), store), 'note-remove-abc')
+    expect(button['aria-disabled']).toBe(true)
+    expect(button.title).toBe('Finish the open note first.')
+    ;(button.onClick as () => void)()
+    expect(store.askRemove).not.toHaveBeenCalled()
+  })
+  it('ignores Safari composition keyCode 229', () => {
+    const store = fakeStore()
+    const handler = byId(tree(state({ form }), store), 'notes-composer').onKeyDown as (event: unknown) => void
+    handler({ ...keyEvent('Enter', { ctrlKey: true }), nativeEvent: { isComposing: false, keyCode: 229 } })
+    expect(store.save).not.toHaveBeenCalled()
+  })
+  it.each([true, false])('asks before discarding a changed conflict (latest exists: %s)', async exists => {
+    let notes = [note]
+    const store = createNotesStore('board', { notes: async () => notes } as unknown as NotesApi)
+    await store.load()
+    store.openEdit(note.id)
+    store.type('My draft')
+    notes = exists ? [{ ...note, version: 2, text: 'Their text' }] : []
+    await store.load()
+    ;(byText(tree(store.getState(), store), exists ? 'Keep theirs' : 'Discard').onClick as () => void)()
+    expect(store.getState().form?.status).toBe('discarding')
+    expect(store.getState().form?.text).toBe('My draft')
+    const confirm = find(tree(store.getState(), store), props => props.confirmLabel === 'Discard')!
+    expect(confirm.cancelLabel).toBe('Keep writing')
+    ;(confirm.onCancel as () => void)()
+    expect(store.getState().form?.text).toBe('My draft')
+  })
+  it('renders rows, older-revision hint, state hooks and DOM reading order', () => {
+    const store = fakeStore()
+    const current = state({ form })
+    const view = NotesView({ state: current, store, history: ['newrevision12345'], viewed: 'old', canWrite: true, onRevision: vi.fn(), now })
+    expect(byId(view, 'notes-new').rows).toBe(4)
+    expect(byId(view, 'notes-new')['aria-describedby']).toContain('notes-new-older')
+    expect(renderToStaticMarkup(view)).toContain('You&#x27;re viewing an older revision.')
+    const edit = tree(state({ form: { ...form, note: { ...note, text: 'x\n'.repeat(20) } } }), store)
+    expect(byId(edit, 'note-text-abc').rows).toBe(12)
+    const shortEdit = tree(state({ form: { ...form, note: { ...note, text: 'one\ntwo\nthree' } } }), store)
+    expect(byId(shortEdit, 'note-text-abc').rows).toBe(5)
+    const html = renderToStaticMarkup(tree(state(), store))
+    expect(html.indexOf('notes-record-content')).toBeLessThan(html.indexOf('notes-record-actions'))
+    expect(renderToStaticMarkup(tree(state({ notes: null }), store))).toContain('id="notes-loading"')
+    expect(renderToStaticMarkup(tree(state({ notes: null, loadFailed: true }), store))).toContain('id="notes-load-error"')
+    expect(renderToStaticMarkup(tree(state({ search: 'missing' }), store))).toContain('id="notes-no-match"')
+  })
+  it('uses the revised removal copy and lowercase edited yesterday', () => {
+    const store = fakeStore()
+    const removal = tree(state({ removal: { id: 'abc', version: 1, status: 'asking', error: null } }), store)
+    expect(renderToStaticMarkup(removal)).toContain('This can&#x27;t be undone.')
+    const edited = { ...note, edited: '2026-12-22T12:00:00Z' }
+    expect(renderToStaticMarkup(tree(state({ notes: [edited] }), store))).toContain('>yesterday</time>')
+  })
+  it('gives an untouched record the same props while another note is typed or the project refreshes', () => {
+    const store = fakeStore()
+    const onRevision = vi.fn()
+    const recordProps = (form: NotesState['form'], history: string[], seconds: number) => {
+      const view = NotesView({ state: state({ form }), store, history, canWrite: true, onRevision, now: new Date(now.getTime() + seconds * 1000) })
+      let type: unknown
+      const props = find(view, (candidate, candidateType) => { type = candidateType; return candidate.note === note })
+      expect(type).toMatchObject({ $$typeof: Symbol.for('react.memo') })
+      return Object.entries(props ?? {})
+    }
+    const first = recordProps(form, [note.revision], 0)
+    expect(first.length).toBeGreaterThan(0)
+    // A new history array and a later second stand for the refresh every five seconds.
+    for (const [key, value] of [...recordProps({ ...form, text: 'More text' }, [note.revision], 0), ...recordProps(form, [note.revision], 5)]) {
+      expect(Object.fromEntries(first)[key], key).toBe(value)
     }
   })
   it('connects only rendered field descriptions and alerts conflicts', () => {

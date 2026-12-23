@@ -684,7 +684,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`} /></div>}
-        {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} canWrite={canWrite} api={api} onRevision={chooseRevision} /></div>}
+        {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} /></div>}
       </section>
       {!!name && inspectorOpen && !accountPanel && tab !== 'Lab' && !showOnboarding && <Inspector project={project} part={part} selected={selected}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}

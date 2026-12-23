@@ -70,7 +70,9 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#notes-search`, `#notes-count`, `#notes-add`, `#notes-read-only`, `#notes-composer`, `#notes-new`,
   `#notes-composer-error`, `#notes-list-panel`, `#notes-list`, `#notes-empty`. Each note is
   `[data-note-id]` with `[data-author-kind]` and `id="note-<id>"`; its Edit button is
-  `id="note-edit-<id>"` and its edit field `id="note-text-<id>"`.
+  `id="note-edit-<id>"` and its edit field `id="note-text-<id>"`. Its Remove button is `id="note-remove-<id>"`.
+  The loading, error and no-match states are
+  `#notes-loading`, `#notes-load-error` and `#notes-no-match`.
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`

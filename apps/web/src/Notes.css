@@ -18,12 +18,18 @@
 .notes-list { margin: 0; padding: 0; list-style: none; }
 .notes-form { display: grid; gap: var(--space-2); }
 .notes-form-actions { display: flex; gap: var(--space-2); }
-.notes-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; color: var(--color-text-secondary); font-size: var(--text-sm); }
+.notes-form > .confirm-action { justify-content: flex-start; }
+.notes-form > .confirm-action > .account-muted { flex: 0 1 auto; }
+.notes-record { grid-template-areas: "meta actions" "content content"; }
+.notes-record[data-removal='asking'] { grid-template-areas: "meta meta" "actions actions" "content content"; }
+.notes-record[data-removal='failed'] { grid-template-areas: "meta actions" "error error" "content content"; }
+.notes-record:not(:has(> .notes-record-actions)) { grid-template-areas: "meta meta" "content content"; }
+.notes-meta { grid-area: meta; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); min-width: 0; color: var(--color-text-secondary); font-size: var(--text-sm); }
 .notes-writer { display: inline-flex; align-items: center; gap: var(--space-1); }
 .notes-writer strong { color: var(--color-text-strong); font-size: var(--text-base); }
-.notes-record-actions { align-self: start; }
-.notes-removal-error { grid-column: 1 / -1; }
-.notes-record-content { grid-column: 1 / -1; min-width: 0; }
+.notes-record-actions { grid-area: actions; align-self: start; }
+.notes-removal-error { grid-area: error; }
+.notes-record-content { grid-area: content; min-width: 0; }
 .notes-body { max-width: 78ch; line-height: 1.5; overflow-wrap: anywhere; }
 .notes-body[data-collapsed] { max-height: 12em; overflow: hidden; mask-image: linear-gradient(to bottom, currentColor 75%, transparent); }
 .notes-body p, .notes-body ul, .notes-body ol { margin: 0 0 var(--space-2); }
@@ -36,9 +42,9 @@
 .notes-their-version { max-height: 12em; overflow: auto; }
 
 @container (max-width: 700px) {
-  .notes-record { --record-columns: minmax(0, 1fr); --record-columns-phone: minmax(0, 1fr); }
-  .notes-record-content { grid-row: 2; }
-  .notes-record-actions { grid-row: 3; justify-self: end; }
-  .notes-removal-error { grid-row: 4; }
+  .notes-record, .notes-record[data-removal='asking'] { --record-columns: minmax(0, 1fr); --record-columns-phone: minmax(0, 1fr); grid-template-areas: "meta" "content" "actions"; }
+  .notes-record[data-removal='failed'] { --record-columns: minmax(0, 1fr); --record-columns-phone: minmax(0, 1fr); grid-template-areas: "meta" "content" "actions" "error"; }
+  .notes-record:not(:has(> .notes-record-actions)) { grid-template-areas: "meta" "content"; }
+  .notes-record-actions { justify-self: end; padding-top: var(--space-2); }
   .notes-toolbar > .field-control { width: 100%; }
 }

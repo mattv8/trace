@@ -130,8 +130,8 @@ export function ConfirmAction({ label, confirmLabel, consequence, subject, disab
   return <InlineConfirm confirmLabel={confirmLabel} consequence={consequence} subject={subject} disabled={disabled} onCancel={cancel} onConfirm={() => { setArmed(false); onConfirm() }} />
 }
 
-export function InlineConfirm({ id, confirmLabel, consequence, subject, disabled, onConfirm, onCancel }: {
-  id?: string; confirmLabel: string; consequence?: ReactNode; subject?: string; disabled: boolean
+export function InlineConfirm({ id, confirmLabel, cancelLabel = 'Cancel', consequence, subject, disabled, onConfirm, onCancel }: {
+  id?: string; confirmLabel: string; cancelLabel?: string; consequence?: ReactNode; subject?: string; disabled: boolean
   onConfirm: () => void; onCancel: () => void
 }) {
   const cancelRef = useRef<HTMLButtonElement>(null)
@@ -146,7 +146,7 @@ export function InlineConfirm({ id, confirmLabel, consequence, subject, disabled
     {consequence && <span id={consequenceId} className="account-muted">{consequence}</span>}
     <span className="confirm-action-buttons">
       <button type="button" className="btn account-destructive" data-variant="secondary" aria-label={subject ? `${confirmLabel} ${subject}` : undefined} disabled={disabled} aria-describedby={consequence ? consequenceId : undefined} onClick={onConfirm}>{confirmLabel}</button>
-      <button ref={cancelRef} type="button" className="btn" data-variant="ghost" onClick={onCancel}>Cancel</button>
+      <button ref={cancelRef} type="button" className="btn" data-variant="ghost" onClick={onCancel}>{cancelLabel}</button>
     </span>
   </span>
 }

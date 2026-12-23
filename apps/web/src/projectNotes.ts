@@ -15,6 +15,7 @@ export interface NoteForm {
 
 export interface NoteRemoval {
   id: string
+  version: number
   status: 'asking' | 'removing' | 'failed'
   error: string | null
 }
@@ -38,6 +39,7 @@ export interface NotesStore {
   openAdd(): void
   openEdit(id: string): void
   type(text: string): void
+  dismissError(): void
   close(): void
   keepWriting(): void
   discard(): void
@@ -104,15 +106,19 @@ export function lengthHint(text: string): string | null {
 
 export function countLabel(state: NotesState): string {
   const total = state.notes?.length ?? 0
-  const count = state.search.trim() ? `${visibleNotes(state).length} of ${total}` : `${total}`
+  const count = state.search.trim() ? `${matchingCount(state)} of ${total}` : `${total}`
   return `${count} ${total === 1 ? 'note' : 'notes'}`
 }
 
 export function statusMessage(state: NotesState): string {
   if (state.message) return state.message
   if (!state.search.trim()) return ''
-  const count = visibleNotes(state).length
+  const count = matchingCount(state)
   return count === 0 ? 'No notes match' : count === 1 ? '1 note matches' : `${count} notes match`
+}
+
+function matchingCount(state: NotesState): number {
+  return (state.notes ?? []).filter(note => matches(note, state.search)).length
 }
 
 function errorText(error: unknown): string {
@@ -160,6 +166,13 @@ export function createNotesStore(name: string, api: NotesApi): NotesStore {
       return false
     }
   }
+  function withoutSettledRemoval(): Partial<NotesState> {
+    return state.removal && state.removal.status !== 'removing' ? { removal: null } : {}
+  }
+  // The person may have opened a form while the request ran; the focus then stays there.
+  function removalFocusTarget(focusId: string): Partial<NotesState> {
+    return state.form ? {} : { focusId }
+  }
   function discard() {
     const form = state.form
     if (!form || form.status === 'saving') return
@@ -186,7 +199,8 @@ export function createNotesStore(name: string, api: NotesApi): NotesStore {
       const reload = form.note && error instanceof ApiError && ((error.status === 409 && error.code === 'note-changed') || error.status === 404)
       if (reload) await load()
       const conflictFound = !!reload && formConflict(state) !== null
-      update({ form: { ...form, status: 'open', error: conflictFound ? null : `Couldn't save the note. ${errorText(error)}` } })
+      update({ form: { ...form, status: 'open', error: conflictFound ? null : `Couldn't save the note. ${errorText(error)}` },
+        focusId: form.note ? `note-text-${form.note.id}` : 'notes-new' })
     }
   }
   async function remove() {
@@ -197,22 +211,26 @@ export function createNotesStore(name: string, api: NotesApi): NotesStore {
     const focusId = removalFocus(state, note.id)
     update({ removal: { ...removal, status: 'removing', error: null } })
     try {
-      await api.removeNote(name, note.id, note.version)
+      await api.removeNote(name, note.id, removal.version)
     } catch (error) {
-      if (!(error instanceof ApiError && error.status === 404)) {
-        if (error instanceof ApiError && error.status === 409) {
-          const loaded = await load()
-          if (!loaded || state.notes?.some(item => item.id === note.id)) {
-            update({ removal: { id: note.id, status: 'failed', error: "This note changed, so it wasn't removed. Read the new version first." } })
-            return
-          }
-        } else update({ removal: { id: note.id, status: 'failed', error: `Couldn't remove the note. ${errorText(error)}` } })
-        if (!(error instanceof ApiError && error.status === 409)) return
+      const missing = error instanceof ApiError && error.status === 404
+      const changed = error instanceof ApiError && error.status === 409
+      if (changed) {
+        const loaded = await load()
+        if (!loaded || state.notes?.some(item => item.id === note.id)) {
+          update({ removal: { ...removal, status: 'failed', error: "This note changed, so it wasn't removed. Read the new version first." },
+            ...removalFocusTarget(`note-remove-${note.id}`) })
+          return
+        }
+      } else if (!missing) {
+        update({ removal: { ...removal, status: 'failed', error: `Couldn't remove the note. ${errorText(error)}` },
+          ...removalFocusTarget(`note-remove-${note.id}`) })
+        return
       }
     }
     writeSequence++
     update({ notes: (state.notes ?? []).filter(item => item.id !== note.id), removal: null,
-      message: 'Note removed.', focusId })
+      message: 'Note removed.', ...removalFocusTarget(focusId) })
   }
   return {
     getState: () => state,
@@ -220,16 +238,17 @@ export function createNotesStore(name: string, api: NotesApi): NotesStore {
     load: async () => { await load() },
     retry: async () => { update({ loadFailed: false }); await load() },
     search: search => update({ search, message: '' }),
-    openAdd: () => { if (!state.form) update({ form: { note: null, text: '', status: 'open', error: null }, focusId: 'notes-new', message: '' }) },
+    openAdd: () => { if (!state.form) update({ form: { note: null, text: '', status: 'open', error: null }, focusId: 'notes-new', message: '', ...withoutSettledRemoval() }) },
     openEdit: id => {
       const note = state.notes?.find(item => item.id === id)
-      if (!state.form && note) update({ form: { note, text: note.text, status: 'open', error: null }, focusId: `note-text-${id}`, message: '' })
+      if (!state.form && note) update({ form: { note, text: note.text, status: 'open', error: null }, focusId: `note-text-${id}`, message: '', ...withoutSettledRemoval() })
     },
     type: text => { if (state.form && state.form.status !== 'saving') update({ form: { ...state.form, status: 'open', text, error: null } }) },
+    dismissError: () => { if (state.form?.error) update({ form: { ...state.form, error: null } }) },
     close: () => {
       const form = state.form
       if (!form || form.status !== 'open') return
-      if (form.note ? form.text === form.note.text : !form.text.trim()) discard()
+      if (form.note ? form.text.trim() === form.note.text.trim() : !form.text.trim()) discard()
       else update({ form: { ...form, status: 'discarding' } })
     },
     keepWriting: () => {
@@ -239,8 +258,9 @@ export function createNotesStore(name: string, api: NotesApi): NotesStore {
     discard,
     save,
     askRemove: id => {
-      if (state.form?.note?.id === id || state.removal?.status === 'removing' || !state.notes?.some(note => note.id === id)) return
-      update({ removal: { id, status: 'asking', error: null }, message: '' })
+      const note = state.notes?.find(item => item.id === id)
+      if (state.form || state.removal?.status === 'removing' || !note) return
+      update({ removal: { id, version: note.version, status: 'asking', error: null }, message: '' })
     },
     keepNote: () => { if (state.removal && state.removal.status !== 'removing') update({ focusId: `note-remove-${state.removal.id}`, removal: null }) },
     remove,
