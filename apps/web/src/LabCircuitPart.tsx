@@ -14,6 +14,7 @@ import { checkWords, comparisonLine, previousResult, resultTitle, SOURCE_WORDS }
 import { relativeTime } from './labRuns'
 import { readLabState, writeLabState } from './labPart'
 import { MetaRow } from './MetaRow'
+import { Icon } from './EditorShell'
 import type { LabInfo, LabReport, LabResultSummary, LabSettings, LabStoredResult } from './lab'
 import type { FirmwareLoad, OpenTrace } from './labFirmware'
 import { classifyStimulus } from './labFirmwareGuard'
@@ -69,7 +70,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const previous = useRef<{ profile: LabInfo['profile']; settings: LabSettings } | null>(null)
   const [infoState, setInfoState] = useState<{ identity: string; info: LabInfo } | null>(null)
   const [settings, setSettings] = useState<LabSettings>({})
-  const [resultState, setResultState] = useState<{ identity: string; report: LabReport; sent: LabSettings } | null>(null)
+  const [resultState, setResultState] = useState<{ identity: string; report: LabReport; sent: LabSettings; limitationsOpen?: boolean } | null>(null)
   const [noticeState, setNoticeState] = useState<{ identity: string; text: string } | null>(null)
   const [inspectError, setInspectError] = useState('')
   const [runError, setRunError] = useState('')
@@ -313,6 +314,8 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const diagnostics = (running ? info?.diagnostics : (report?.diagnostics ?? info?.diagnostics ?? [])) ?? []
   const shownDiagnostics = diagnostics.filter(item => !(noBenches && item.code === 'NO_BENCH'))
   const shownLimitations = !report ? [] : general && report.status === 'unavailable' ? report.limitations.filter(item => !shownDiagnostics.some(diagnostic => diagnostic.message === item)) : report.limitations
+  const hasLimitations = !running && shownLimitations.length > 0
+  const limitationsOpen = result?.limitationsOpen ?? (report?.status === 'unavailable')
   const runDescribedBy = [noBenches && 'lab-no-benches', staleRevision && 'lab-run-reason', !canWrite && 'lab-viewer-reason'].filter(Boolean).join(' ') || undefined
   const selectedSummary = list.find(item => item.id === displayedId)
   const comparison = selectedSummary && selectedSummary.revision === revision ? comparisonLine(previousResult(list, selectedSummary), selectedSummary) : ''
@@ -335,12 +338,28 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
           <section id="lab-result-header" className="panel" hidden={!running && !report && !comparison}>
             <div id="lab-run-summary" aria-live="polite">
               {running ? 'Running…' : report ? <>
-                <div className="panel-header"><strong>{selectedSummary ? resultTitle(selectedSummary) : 'Simulation result'}</strong><span className="badge" data-status={statusTone} data-variant="tag">{statusLabel}</span>{selectedSummary && <span className="muted"><MetaRow items={[SOURCE_WORDS[selectedSummary.source], relativeTime(selectedSummary.created, new Date())]} /></span>}</div>
+                <div className="panel-header">
+                  <strong>{selectedSummary ? resultTitle(selectedSummary) : 'Simulation result'}</strong>
+                  <span className="lab-status">
+                    <span className="badge" data-status={statusTone} data-variant="tag">{statusLabel}</span>
+                    {hasLimitations && <button id="lab-limitations-toggle" type="button" className="icon-btn"
+                      aria-label="Simulation limitations" aria-expanded={limitationsOpen} aria-controls="lab-limitations"
+                      title="Simulation limitations" onClick={() => setResultState(current =>
+                        current && current === result ? { ...current, limitationsOpen: !limitationsOpen } : current
+                      )}><Icon name="Info" /></button>}
+                  </span>
+                  {selectedSummary && <span className="muted"><MetaRow items={[SOURCE_WORDS[selectedSummary.source], relativeTime(selectedSummary.created, new Date())]} /></span>}
+                </div>
                 <div className="lab-summary-facts"><span><span className="muted">Engine</span> {report.engine}{report.version ? ` ${report.version}` : ''}</span>{general && <><span><span className="muted">Bench</span> <span className="mono">{shown('bench')}</span></span><span data-lab-meta="corner" className="lab-meta-corner"><span className="muted">Corner</span> <span className="mono">{shown('corner')}</span></span></>}<span><span className="muted">Revision</span> <span className="mono">{report.revision.slice(0, 12)}</span></span>{report.waveform_sha256 && <span><span className="muted">Waveform</span> <span className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, 12)}</span></span>}</div>
                 <div className="lab-summary-counts">{checks.map(count => <span key={count}>{count}</span>)}{report.revision === revision && <><span className="muted">Models</span>{modelCounts(info.models).map(({ fidelity, count, label }) => <span key={fidelity} className={fidelity === 'unsupported' && count ? 'lab-warning' : undefined}>{count} {label}</span>)}</>}</div>
                 {madeRun && <span className="sr-only">{`Run complete: ${statusLabel}, ${checks.join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span>}
               </> : null}
             </div>
+            {hasLimitations && <div id="lab-limitations" className="lab-limitations" role="region"
+              aria-labelledby="lab-limitations-title" hidden={!limitationsOpen}>
+              <h3 id="lab-limitations-title" className="section-title">Limitations</h3>
+              <ul>{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul>
+            </div>}
             {comparison && <p id="lab-comparison" className="muted">{comparison}</p>}
             {!!differences?.length && <div className="banner" data-tone="info">Server adjusted: {differences.join(', ')}</div>}
             {stimulus && <LabStimulusLine stimulus={stimulus} load={firmware} onShowTrace={onShowTrace} />}
@@ -352,7 +371,6 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
           <div id="lab-result-content" className={running ? 'lab-previous' : undefined}>
             {report ? <>
               {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
-              {!!shownLimitations.length && <section id="lab-limitations" className="panel"><h2 className="section-title">Limitations</h2><ul>{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></section>}
               {report.status !== 'unavailable' && <LabScope report={report} general={general} />}
               <section id="lab-checks" className="panel"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
             </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}

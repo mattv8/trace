@@ -339,7 +339,7 @@ export function LabStimulusLine({ stimulus, load, onShowTrace }: {
       <span>Pin trace</span>
       {stimulus.sha256 !== null && <span className="mono muted">{shortHash(stimulus.sha256, 8)}</span>}
       <span className="badge" data-status="warning">Refused</span>
-      <span className="muted">Not used for this run. See Limitations for the reason.</span>
+      <span className="muted">Not used for this run.</span>
     </p>
   }
   if (stimulus.kind === 'unknown') {

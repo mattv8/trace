@@ -344,9 +344,17 @@ def exercise_lab(page: Page, label: str) -> None:
     supply.fill("31")
     expect(run).to_be_disabled()
     supply.fill("19.5")
-    with page.expect_request(lambda req: req.method == "POST" and req.url == "http://127.0.0.1:18300/api/projects/garage-controller/lab"):
+    with page.expect_response(lambda res: res.request.method == "POST" and res.url == "http://127.0.0.1:18300/api/projects/garage-controller/lab") as simulation:
         run.click()
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
+    limitations = page.locator("#lab-limitations")
+    expect(limitations).to_be_hidden()
+    info = page.get_by_role("button", name="Simulation limitations")
+    info.press("Enter")
+    expect(limitations).to_be_visible()
+    expect(limitations.get_by_role("listitem")).to_have_text(simulation.value.json()["limitations"])
+    info.click()
+    expect(limitations).to_be_hidden()
     first_result = page.locator("#lab-result-list [data-lab-result]").first
     expect(first_result).to_have_attribute("aria-current", "true")
     expect(page.locator('[data-check-name="Command pulse width"]')).to_contain_text("2200")
@@ -364,6 +372,18 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(page.locator("#lab-readout")).to_contain_text("2800 ms")
     supply.fill("18")
     expect(page.locator("#lab-scope")).to_be_visible()
+
+    info.click()
+    expect(limitations).to_be_visible()
+    previous_id = first_result.get_attribute("data-lab-result")
+    page.locator('[data-lab-field="scenario"] select').select_option("sweep")
+    supply.fill("0")
+    run.click()
+    expect(page.locator("#lab-run-summary")).to_contain_text("Unavailable")
+    expect(limitations).to_be_visible()
+    page.locator(f'[data-lab-result="{previous_id}"]').click()
+    expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
+    expect(limitations).to_be_hidden()
 
 
 def exercise_late_response(page: Page) -> None:
