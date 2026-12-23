@@ -90,9 +90,11 @@ services:
     command: ["tracecad", "worker"]
     environment:
       TRACE_DEBUG: ${TRACE_DEBUG:-}
+      TRACE_EMULATOR_DIR: /run/trace-emulator
     network_mode: none
     volumes:
       - trace-data:/data
+      - firmware-runs:/run/trace-emulator
       - ../tracecad:/app/tracecad:ro
       - ../examples:/app/examples:ro
     read_only: true
@@ -113,6 +115,48 @@ services:
           path: ../tracecad
         - action: restart
           path: ../examples
+        - action: rebuild
+          path: ../pyproject.toml
+        - action: rebuild
+          path: ../uv.lock
+
+  emulator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        TRACE_RELEASE: local
+    image: trace:local
+    # The service ends after each run on purpose, so every run gets a fresh container.
+    restart: unless-stopped
+    command: ["python", "-m", "tracecad.firmware.emulator_service"]
+    network_mode: none
+    environment:
+      TRACE_EMULATOR_DIR: /run/trace-emulator
+    volumes:
+      - firmware-runs:/run/trace-emulator
+      - ../tracecad:/app/tracecad:ro
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    cpus: 2
+    pids_limit: 128
+    ulimits:
+      fsize: 16777216
+    healthcheck:
+      test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    develop:
+      watch:
+        - action: restart
+          path: ../tracecad
         - action: rebuild
           path: ../pyproject.toml
         - action: rebuild
@@ -142,6 +186,12 @@ volumes:
   trace-data:
   identity-data:
   ui-node-modules:
+  firmware-runs:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
 
 networks:
   identity:

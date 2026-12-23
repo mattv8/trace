@@ -53,7 +53,9 @@ The blocks below are generated from [`.env.example`](.env.example) and
    # -----------------------------------------------------------------------------
    # Image
    # -----------------------------------------------------------------------------
-   # Stay on one release instead of following the latest.
+   # Stay on one release instead of following the latest. The docker-compose.yml that
+   # comes with a release needs that release or a later one: older images have no
+   # emulator service, so `docker compose up -d --wait` fails with them.
    # TRACE_IMAGE=hub.docker.visnovsky.us/library/trace:vX.Y.Z
 
    # -----------------------------------------------------------------------------
@@ -106,6 +108,7 @@ The blocks below are generated from [`.env.example`](.env.example) and
    #   2. docker compose up -d --wait
    #   3. docker compose exec web tracecad accounts bootstrap you@example.com
    #   4. Open http://localhost:8300
+   # This file needs a Trace release that has the emulator service.
 
    services:
      identity-db:
@@ -188,10 +191,12 @@ The blocks below are generated from [`.env.example`](.env.example) and
        command: ["tracecad", "worker"]
        environment:
          TRACE_DEBUG: ${TRACE_DEBUG:-}
+         TRACE_EMULATOR_DIR: /run/trace-emulator
        # Workers execute project tools without network access.
        network_mode: none
        volumes:
          - trace-data:/data
+         - firmware-runs:/run/trace-emulator
        read_only: true
        tmpfs:
          - /tmp:size=1g
@@ -208,9 +213,44 @@ The blocks below are generated from [`.env.example`](.env.example) and
          retries: 12
          start_period: 5s
 
+     emulator:
+       image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
+       # The service ends after each run on purpose, so every run gets a fresh container.
+       restart: unless-stopped
+       # Runs firmware in the patched emulator. No network, no project data, one run at a time.
+       command: ["python", "-m", "tracecad.firmware.emulator_service"]
+       network_mode: none
+       environment:
+         TRACE_EMULATOR_DIR: /run/trace-emulator
+       volumes:
+         - firmware-runs:/run/trace-emulator
+       read_only: true
+       tmpfs:
+         - /tmp:size=16m,noexec,nosuid
+       cap_drop: [ALL]
+       security_opt:
+         - no-new-privileges:true
+       mem_limit: 512m
+       cpus: 2
+       pids_limit: 128
+       ulimits:
+         fsize: 16777216
+       healthcheck:
+         test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
+         interval: 5s
+         timeout: 5s
+         retries: 12
+         start_period: 5s
+
    volumes:
      trace-data:
      identity-data:
+     firmware-runs:
+       driver: local
+       driver_opts:
+         type: tmpfs
+         device: tmpfs
+         o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
 
    networks:
      identity:
@@ -245,13 +285,19 @@ To open Trace from other devices, set up an HTTPS proxy as described in
 
 ### Updating
 
-[Back up both volumes](docs/hosting.md#back-up-and-restore-both-volumes) first,
-then pull and start the new image:
+[Back up both volumes](docs/hosting.md#back-up-and-restore-both-volumes) first.
+Replace `docker-compose.yml` with the one from the release you install, keep
+`.env`, then pull and start the new image:
 
 ```bash
 docker compose pull
 docker compose up -d --wait
 ```
+
+The firmware emulator is a service of its own, so updating only the image does
+not add it. Without the new `docker-compose.yml`, the other services keep working
+and firmware runs are refused. The new file needs the first release that includes
+the emulator service or a later one; `TRACE_IMAGE` in `.env` must name such a release.
 
 ## Work with a design
 
