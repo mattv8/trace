@@ -145,4 +145,12 @@
     .icon-btn, .icon-btn[data-size='lg'] { min-width: var(--h-touch); height: var(--h-touch); }
     .segmented > button, .menu-item, .list-row { min-height: var(--h-touch); }
   }
+
+  .popover { background: var(--color-widget); color: var(--color-text); border: 1px solid var(--color-border-strong); border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); padding: var(--space-3); inline-size: max-content; max-inline-size: min(34ch, calc(100vw - 2 * var(--gutter))); overflow-wrap: anywhere; font-weight: 400; font-size: var(--text-base); }
+  @supports (position-area: block-end) {
+    /* The second fallback list wins where it parses; it adds centred placements for an anchor in mid-screen. */
+    .popover { position-area: block-end span-inline-end; margin: var(--space-1) 0; inset: auto; position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline; position-try-fallbacks: flip-inline, flip-block, flip-block flip-inline, block-end span-all, block-start span-all; }
+  }
+  .info-tip:popover-open { display: grid; gap: var(--space-2); }
+  .info-tip > p { margin: 0; }
 }

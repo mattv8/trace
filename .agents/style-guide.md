@@ -56,9 +56,11 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#firmware-gpio-lanes`, `#firmware-readout`, `#firmware-run-list-items`,
   `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`.
-- Files hooks: `#package-overview`, `#job-history`, `#job-list`, `#job-files`,
-  `#job-files-filter`, `[data-job-row]`, `[data-job-list-toggle]`, `[data-file-group]`.
-  `[data-job-id]` and `[data-job-kind]` identify the selected job's `.history-record` detail container.
+- Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
+  `#job-history`, `#job-files`, `#job-files-filter`, `[data-job-row]`, `[data-file-group]`,
+  `[data-info-tip]` (each (i) popover). `[data-job-list-toggle]` wraps the job picker button, and
+  `#job-list` is a native popover. `[data-job-id]` and `[data-job-kind]` identify the selected job's
+  `.history-record` detail container.
 - Checks hooks: `#checks-findings-panel`, `#checks-rules`, `[data-rule-filter]`,
   `[data-rule-list-toggle]`.
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
@@ -216,20 +218,25 @@ No fallback values inside `var()`.
 - View drawer: presets (All, Copper, Top, Bottom), then the grouped layer list `#layer-list`, then
   `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom, Documentation.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
-  `main.tsx`; do not add a second dismissal path in a view. Appearance is the last group of the app
-  menu, and the menu stays open when the mode changes. The member picker list is not a `.menu`;
-  its component closes it on Escape or blur.
+  `main.tsx`; do not add a second dismissal path in a view. Native `[popover]` elements (`.popover`,
+  `#job-list`, InfoTips) dismiss themselves on Escape, outside click and focus return; `main.tsx`
+  returns early from its Escape handler while one is open, and no view writes dismissal code for
+  them. Appearance is the last group of the app menu, and the menu stays open when the mode
+  changes. The member picker list is not a `.menu`; its component closes it on Escape or blur.
 
 ## Primitives
 
 `styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
-`.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record` and
-`.record-actions`. A `.details-panel` is a native `details` with a direct `summary` and a
-`.details-panel-body`. Its summary draws a trailing rotating chevron that respects
-`prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
+`.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
+`.record-actions`, `.popover` and `.info-tip`. A `.details-panel` is a native `details` with a
+direct `summary` and a `.details-panel-body`. Its summary draws a trailing rotating chevron that
+respects `prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
 The member picker uses the local class `.share-picker`; the Share button uses `.share-trigger`.
+`InfoTip` (`InfoTip.tsx`) is an `.icon-btn` with the `Info` icon that opens a native `[popover]`
+note. `.popover` is the surface for any native popover and anchors to its invoker where
+`position-area` is supported.
 
 Never separate values with a text character such as `·`, `•` or `|`. Use `MetaRow` (`MetaRow.tsx`),
 which draws an element between items. Where HTML cannot go (SVG `<title>`, `aria-label`,
@@ -265,7 +272,9 @@ button for its form.
 - Sort: a `summary` in its `th`, labelled `Sort <Column>`, with an arrow on the sorted column.
 - Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
-- Files uses a job master-detail layout and grouped files. Checks uses rule-family master-detail,
+- Files puts the numbered package path (`#package-path`: chips, firmware, checks, package files;
+  each a native `details`) beside the design files, whose job picker opens `#job-list` as a
+  popover. Its files stay grouped. Checks uses rule-family master-detail,
   a 78ch finding measure and a sibling `#design-notes` panel. Lab splits Firmware Bench and
   Instrument, and uses a sticky Circuit sidebar alongside a Scope/Events grid.
 - Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
@@ -279,6 +288,10 @@ button for its form.
   `.empty-state` (`data-inline` inside a page or drawer). Error with no data: a title, a hint and a
   secondary Retry that calls the refresh action.
 - Workspace and panel banners have an 8px radius and a tinted 1px outline, with no stripe.
+- Explanatory or reference text may sit behind an (i) `InfoTip`. Disabled reasons, consequences of
+  an action, certification and review-only disclaimers, errors, field hints and empty states never
+  do.
+  An (i) button never sits inside a `summary`.
 - Keep existing live regions. Do not announce one change twice. Colour is never the only signal.
 
 ## Canvas

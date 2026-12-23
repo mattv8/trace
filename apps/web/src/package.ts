@@ -1,5 +1,6 @@
 import type { Finding, Gate, GateBlocker, GateStep, GateStepId, GateStepStatus, Job, Project } from './types'
 import type { FirmwareQualification } from './firmwareLive'
+import type { ChipsState } from './chips'
 
 const submissionFileName = 'pcbway-submission.zip'
 const reviewFileName = 'pcbway-review.zip'
@@ -77,6 +78,50 @@ export interface PackageView {
   blockers: GateBlocker[]
   submissionFiles: string[]
   reviewFiles: string[]
+}
+
+export type PathStepId = 'chips' | 'firmware' | 'run' | 'files'
+export type PathStepState = 'done' | 'none' | 'attention' | 'fail' | 'running' | 'todo' | 'locked'
+export interface PathStep { id: PathStepId; label: string; state: PathStepState; word: string; count?: number; open: boolean }
+
+export function packagePath(view: PackageView, firmware: { qualification: FirmwareQualification | null; error: string }, chips: Pick<ChipsState, 'load' | 'answer'>): PathStep[] {
+  const answer = chips.answer
+  const accepted = answer ? answer.accepted.length + answer.stated.length : 0
+  const chipStatus: Pick<PathStep, 'state' | 'word' | 'count'> = chips.load === 'error' ? { state: 'fail', word: 'Error' }
+    : chips.load === 'loading' || !answer ? { state: 'todo', word: 'Checking…' }
+      : answer.open.length > 0 ? { state: 'attention', word: `${answer.open.length} open` }
+        : accepted > 0 ? { state: 'done', word: `${accepted} accepted` } : { state: 'none', word: 'None' }
+  const status = firmware.qualification?.status
+  const firmwareStatus: Pick<PathStep, 'state' | 'word'> = firmware.error ? { state: 'fail', word: 'Error' }
+    : !firmware.qualification ? { state: 'todo', word: 'Loading…' }
+      : status === 'pass' ? { state: 'done', word: 'Pass' }
+        : status === 'not-applicable' ? { state: 'none', word: 'Not applicable' }
+          : status === 'exception' ? { state: 'attention', word: 'Eligible with exceptions' } : { state: 'attention', word: 'Blocked' }
+  const runStatus: Record<PackageState, Pick<PathStep, 'state' | 'word' | 'count'>> = {
+    idle: { state: 'todo', word: 'Not run' },
+    running: { state: 'running', word: 'Running…' },
+    blocked: { state: 'fail', word: 'Blocked', ...(view.blockers.length > 0 ? { count: view.blockers.length } : {}) },
+    stale: { state: 'attention', word: 'Stale' },
+    eligible: { state: 'done', word: 'Pass' },
+  }
+  const fileStatus: Pick<PathStep, 'state' | 'word' | 'count'> = view.submissionFiles.length > 0
+    ? { state: 'done', word: 'Ready', count: view.submissionFiles.length + view.reviewFiles.length }
+    : view.reviewFiles.length > 0 ? { state: 'attention', word: 'Review only', count: view.reviewFiles.length }
+      : { state: 'locked', word: 'Not built' }
+  const steps: Omit<PathStep, 'open'>[] = [
+    { id: 'chips', label: 'Chips without firmware', ...chipStatus },
+    { id: 'firmware', label: 'Firmware qualification', ...firmwareStatus },
+    { id: 'run', label: 'Checks', ...runStatus[view.state] },
+    { id: 'files', label: 'Package files', ...fileStatus },
+  ]
+  return steps.map(step => ({ ...step, open: step.state === 'attention' || step.state === 'fail' || step.state === 'running' || (step.id === 'files' && step.count !== undefined) }))
+}
+
+export function pathStepTone(state: PathStepState): 'pass' | 'fail' | 'warning' | 'info' | 'neutral' {
+  const tones: Record<PathStepState, 'pass' | 'fail' | 'warning' | 'info' | 'neutral'> = {
+    done: 'pass', none: 'neutral', attention: 'warning', fail: 'fail', running: 'info', todo: 'neutral', locked: 'neutral',
+  }
+  return tones[state]
 }
 
 export interface RunGuard { enabled: boolean; reason?: string }

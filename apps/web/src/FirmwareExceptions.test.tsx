@@ -75,6 +75,12 @@ describe('FirmwareExceptions waiting chips row', () => {
     expect(html).not.toContain('id="package-firmware-chips-waiting"')
     expect(html).toContain('U3 unsupported')
   })
+
+  it('shows the failure policy only when a shown row failed', () => {
+    const render = (items: Row[]) => renderToStaticMarkup(<FirmwareExceptions project={project} api={api} requestedRevision="r2" state={{ ...state, qualification: { ...qualification, rows: items } }} waitingRefs={['U3']} />)
+    expect(render([row('U3', 'fail')])).toContain('<p id="package-firmware-fail-note" class="muted">Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p>')
+    expect(render([row('U3', 'unsupported')])).not.toContain('id="package-firmware-fail-note"')
+  })
 })
 
 describe('firmware rows and the chips list', () => {

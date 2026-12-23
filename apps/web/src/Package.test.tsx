@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { canExceptFirmware, groupFirmwareRows, isExceptionReviewCurrent, pollFirmware } from './FirmwareExceptions'
 import type { FirmwareQualification } from './firmwareLive'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { Package } from './Package.tsx'
+import { packageView } from './package'
+import { initialChipsState } from './chips'
+import type { useChips } from './useChips'
+import type { createApi } from './api'
+import type { Project } from './types'
 
 const row: FirmwareQualification['rows'][number] = {
   ref: 'U1', scenario: 'functional', image: 'image', status: 'missing',
@@ -9,6 +16,35 @@ const row: FirmwareQualification['rows'][number] = {
 const qualification: FirmwareQualification = {
   status: 'blocked', rows: [row], blockers: [], fingerprint: 'fingerprint', can_review: true,
 }
+
+it('renders the ordered path, state, details and package information', () => {
+  const project = { name: 'board', revision: 'r', history: ['r'], jobs: [], design: { components: [] } } as unknown as Project
+  const view = packageView(project)
+  const chips = { state: { ...initialChipsState, announcement: 'Saved', load: 'ready', answer: { revision: 'r', catalog: { label: '', version: null, available: true }, suppliers: [], stated: [], accepted: [], open: [] } }, actions: {} } as unknown as ReturnType<typeof useChips>
+  const firmware = { qualification, error: '', reload: () => undefined }
+  const render = (state: typeof view) => renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={chips} view={state} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  const html = render(view)
+  expect([...html.matchAll(/data-path-step="([^"]+)" data-path-state="([^"]+)"/g)].map(match => [match[1], match[2]])).toEqual([['chips', 'none'], ['firmware', 'attention'], ['run', 'todo'], ['files', 'locked']])
+  expect(html).toMatch(/data-path-step="chips" data-path-state="none"><details>/)
+  expect(html).toMatch(/class="package-path-node" aria-hidden="true">–<\/span>[\s\S]*?data-status="neutral">None<\/span>/)
+  expect(html).toMatch(/data-path-step="firmware" data-path-state="attention"><details open=""/)
+  expect(html).toMatch(/id="package-chips-title" tabindex="-1"/)
+  expect(html).toContain('<span id="package-chips-status" class="sr-only" aria-live="polite">Saved</span>')
+  expect(html.indexOf('id="package-chips-status"')).toBeLessThan(html.indexOf('<details'))
+  expect(html).toMatch(/id="package-about"[^>]*>[\s\S]*id="package-idle-note"[\s\S]*id="package-revision"/)
+  expect(html).toMatch(/id="package-firmware-about"[^>]*>[\s\S]*Only signed-in project owners/)
+  expect(html).not.toContain('id="package-chips-about"')
+  expect(html).toMatch(/id="package-summary" class="sr-only" aria-live="polite"/)
+  expect(render({ ...view, state: 'running' })).toMatch(/id="package-summary" class="muted" aria-live="polite"/)
+  const older = { ...project, history: ['new', 'r'] }
+  const olderHtml = renderToStaticMarkup(<Package project={older} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={chips} view={{ ...view, summary: 'Viewing an older revision. Current is new' }} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  expect(olderHtml).toContain('id="package-summary" class="muted" aria-live="polite">Viewing an older revision.')
+  const accepted = { ref: 'U1', mpn: '', catalog: '', version: null, category: '', entry: '', description: null, source: '' }
+  const completedChips = { ...chips, state: { ...chips.state, answer: { ...chips.state.answer!, accepted: [accepted] } } }
+  const doneHtml = renderToStaticMarkup(<Package project={project} api={{} as ReturnType<typeof createApi>} firmware={firmware} chips={completedChips} view={view} requestedRevision="r" busy={false} onRun={() => undefined} onDownload={() => undefined} onSelectRef={() => undefined} />)
+  expect(doneHtml).toMatch(/data-path-step="chips" data-path-state="done"><details>/)
+  expect(doneHtml).toContain('>1 accepted</span>')
+})
 
 describe('firmware exception authorization', () => {
   it('requires reviewer access, the current revision, a fingerprint and an eligible non-failed row', () => {

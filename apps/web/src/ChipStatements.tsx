@@ -1,6 +1,8 @@
 import { useEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { MetaRow } from './MetaRow'
+import { InfoTip } from './InfoTip'
+import { openAncestorDetails } from './openDetails'
 import { bestSupplierMatch, chipElementId, compareRefs, selectedChipCount, supplierButtonLabel } from './chips'
 import type {
   AcceptedChip, CatalogMatch, ChipDraft, ChipEntry, ChipFieldErrors, ChipKind, ChipSave, ChipsAnswer,
@@ -65,20 +67,22 @@ function ChipFocus({ focusId, focused }: { focusId: string | null; focused: () =
     const firstRun = !mounted.current
     mounted.current = true
     if (!focusId) return
-    if (shouldFocus(focusId, firstRun)) document.getElementById(focusId)?.focus()
+    if (shouldFocus(focusId, firstRun)) {
+      const target = document.getElementById(focusId)
+      openAncestorDetails(target)
+      target?.focus()
+    }
     focused()
   }, [focusId, focused])
   return null
 }
 
 export function ChipStatements({ state, actions, access, assignedFirmware }: ChipStatementsProps) {
-  return <section id="package-chips" className="panel" data-chips-state={viewOf(state)}>
+  return <section id="package-chips" data-chips-state={viewOf(state)}>
     <ChipFocus focusId={state.focusId} focused={actions.focused} />
-    <h3 id="package-chips-title" className="section-title" tabIndex={-1}>Chips without firmware</h3>
     {state.load === 'loading' && <p id="package-chips-loading" className="empty-state" data-inline>Checking chips…</p>}
     {state.load === 'error' && <ChipLoadError retry={actions.retry} />}
     {state.load === 'ready' && state.answer && <ChipReady ctx={{ state, actions, answer: state.answer, access }} assignedFirmware={assignedFirmware} />}
-    <span id="package-chips-status" className="sr-only" aria-live="polite">{state.announcement}</span>
   </section>
 }
 
@@ -97,8 +101,10 @@ function ChipReady({ ctx, assignedFirmware }: { ctx: Ctx; assignedFirmware: stri
   const preparedChips = state.entries.filter(entry => entry.kind === 'prepared').reduce((count, entry) => count + entry.chips.length, 0)
   const nothingOpen = answer.open.length === 0
   return <>
-    {confirmable && <p id="package-chips-intro">{INTRO}</p>}
-    {!nothingOpen && <p id="package-chips-mcu-note" className="muted">{MCU_NOTE}</p>}
+    {(confirmable || !nothingOpen) && <InfoTip id="package-chips-about" label="About chips without firmware">
+      {confirmable && <p id="package-chips-intro">{INTRO}</p>}
+      {!nothingOpen && <p id="package-chips-mcu-note" className="muted">{MCU_NOTE}</p>}
+    </InfoTip>}
     {!nothingOpen && !answer.catalog.available && <div id="package-chips-no-library" className="banner" data-tone="info">{NO_LIBRARY}</div>}
     {!writable && !nothingOpen && <p id="package-chips-read-only" className="muted">{access === 'older' ? OLDER_NOTE : VIEWER_NOTE}</p>}
     {writable && preparedChips > 0 && <div id="package-chips-toolbar">

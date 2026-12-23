@@ -439,6 +439,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null
       if (event.key === 'Escape') {
+        if (CSS.supports('selector(:popover-open)') && document.querySelector(':popover-open')) return
         if (addOpen) { setAddOpen(false); document.getElementById('add-view-trigger')?.focus() }
         else if (menuOpen) { setMenuOpen(false); document.getElementById('menu-trigger')?.focus() }
         else if (accountPanel) {

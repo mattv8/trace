@@ -96,7 +96,7 @@ function attr(tag: string, name: string): string {
 /** The markup of one entry, up to the next entry or the next section block. */
 function entryOf(html: string, key: string): string {
   const start = html.indexOf(`data-chip-entry="${key}"`)
-  const stops = ['data-chip-entry="', 'id="package-chips-actions"', 'id="package-chips-accepted"', 'id="package-chips-status"']
+  const stops = ['data-chip-entry="', 'id="package-chips-actions"', 'id="package-chips-accepted"']
     .map(stop => html.indexOf(stop, start + 1)).filter(index => index > 0)
   return html.slice(start, stops.length ? Math.min(...stops) : undefined)
 }
@@ -174,6 +174,7 @@ describe('ChipStatements loading, error and empty states', () => {
     const html = render(stateWith({ ...garageAnswer, open: [], accepted: [], stated: [] }))
     expect(textOf(html)).toContain('No chips besides microcontrollers.')
     expect(html).not.toContain('id="package-chips-accepted"')
+    expect(html).not.toContain('id="package-chips-about"')
   })
 
   it('shows only the entries and their notes when every open chip is blocked', () => {
@@ -206,8 +207,8 @@ describe('ChipStatements garage example', () => {
   it('shows the section, question, guidance and the prepared toolbar', () => {
     const html = render(garage())
     expect(html).toContain('data-chips-state="ready"')
-    expect(attr(tagWith(html, 'id="package-chips-title"'), 'tabindex')).toBe('-1')
-    expect(textOf(html)).toContain('Chips without firmware')
+    expect(html).toContain('id="package-chips-about"')
+    expect(html).toMatch(/id="package-chips-about"[^>]*>[\s\S]*id="package-chips-intro"[\s\S]*id="package-chips-mcu-note"/)
     expect(textOf(html)).toContain('Does the maker deliver this chip ready to use, or do you have to load a program into it?')
     expect(textOf(html)).toContain('Microcontrollers are not listed here; they need firmware evidence below.')
     expect(textOf(html)).toContain('Select all prepared (2)')
@@ -571,12 +572,6 @@ describe('ChipStatements saving and its errors', () => {
     expect(entryOf(html, 'ADUM1201')).toContain('id="package-chip-U6-source-error"')
   })
 
-  it('announces the reducer text in a polite live region at the end of the section', () => {
-    const state = garage()
-    const html = render(state)
-    expect(attr(tagWith(html, 'id="package-chips-status"'), 'aria-live')).toBe('polite')
-    expect(textOf(html)).toContain(state.announcement)
-  })
 })
 
 describe('ChipStatements presses', () => {
@@ -628,7 +623,7 @@ describe('ChipStatements states and hooks', () => {
     const all = states.map(item => item.html).join('\n')
     const hooks = [
       'data-chips-state="loading"', 'data-chips-state="error"', 'data-chips-state="empty"', 'data-chips-state="ready"',
-      'id="package-chips-title"', 'id="package-chips-intro"', 'id="package-chips-mcu-note"', 'id="package-chips-loading"',
+      'id="package-chips-intro"', 'id="package-chips-mcu-note"', 'id="package-chips-loading"',
       'id="package-chips-error"', 'id="package-chips-retry"', 'id="package-chips-no-library"', 'id="package-chips-read-only"',
       'id="package-chips-toolbar"', 'id="package-chips-select-prepared"', 'id="package-chips-open"',
       'data-chip-kind="prepared"', 'data-chip-kind="missing"', 'data-chip-kind="blocked"', 'data-chip-select="AQY212SX"',
@@ -639,7 +634,7 @@ describe('ChipStatements states and hooks', () => {
       'data-chip-field="reason"', 'id="package-chip-U6-reason-hint"', 'data-chip-field="source"', 'id="package-chip-U6-reason-error"', 'id="package-chip-U6-source-error"', 'package-chip-links',
       'id="package-chips-actions"', 'id="package-chips-consequence"', 'id="package-chips-firmware-warning"',
       'id="package-chips-confirm"', 'id="package-chips-confirm-hint"', 'id="package-chips-save-error"', 'id="package-chips-reload"',
-      'id="package-chips-status"', 'id="package-chips-none"', 'id="package-chips-accepted"', 'id="package-chips-accepted-list"',
+      'id="package-chips-none"', 'id="package-chips-accepted"', 'id="package-chips-accepted-list"',
       'data-chip-accepted="C4"',
     ]
     for (const hook of hooks) expect(all, hook).toContain(hook)

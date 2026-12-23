@@ -3,6 +3,8 @@ import type { FormEvent } from 'react'
 import type { createApi } from './api'
 import type { FirmwareQualification } from './firmwareLive'
 import { currentRevision } from './package'
+import { InfoTip } from './InfoTip'
+import { openAncestorDetails } from './openDetails'
 import type { Project } from './types'
 
 type Row = FirmwareQualification['rows'][number]
@@ -134,7 +136,11 @@ function WaitingChipsRow({ count }: { count: number }) {
     <span className="badge" data-status="warning">Waiting</span>
     <span>{`${count} ${count === 1 ? 'chip waits' : 'chips wait'} for a statement in Chips without firmware.`}</span>
     <button id="package-firmware-chips-goto" type="button" className="btn" data-variant="link"
-      onClick={() => document.getElementById('package-chips-title')?.focus()}>Go to chips</button>
+      onClick={() => {
+        const target = document.getElementById('package-chips-title')
+        openAncestorDetails(target)
+        target?.focus()
+      }}>Go to chips</button>
   </div>
 }
 
@@ -150,14 +156,13 @@ export function FirmwareExceptions({ project, api, requestedRevision, state, wai
   const groups = groupFirmwareRows(shown)
   const reviewValid = !!review && !!qualification && isExceptionReviewCurrent(review, qualification, { current, project: project.name, revision })
   const form = review && <ExceptionForm key={JSON.stringify(review)} review={review} valid={reviewValid} revision={revision} project={project.name} api={api} onSaved={reload} />
-  return <section id="package-firmware-qualification" className="panel">
-    <h3 className="section-title">Firmware qualification</h3>
+  return <section id="package-firmware-qualification">
     {error ? <div role="alert"><p><span className="badge" data-status="fail">Error</span> {error}</p><button className="btn" data-variant="secondary" onClick={reload}>Retry</button></div>
       : !qualification ? <p className="empty-state" data-inline>Loading firmware qualification…</p>
         : <>
-          <p><span className="badge" data-status={qualification.status === 'pass' ? 'pass' : qualification.status === 'not-applicable' ? 'neutral' : 'warning'}>{qualification.status === 'exception' ? 'Eligible with exceptions' : qualification.status === 'pass' ? 'Pass' : qualification.status === 'not-applicable' ? 'Not applicable' : 'Blocked'}</span></p>
           {!shown.length && !waiting && <p className="empty-state" data-inline>No firmware qualification rows.</p>}
-          <p>Only signed-in project owners can record exceptions. Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p>
+          <InfoTip id="package-firmware-about" label="About firmware exceptions"><p>Only signed-in project owners can record exceptions. Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p></InfoTip>
+          {shown.some(row => row.status === 'fail') && <p id="package-firmware-fail-note" className="muted">Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p>}
           <div id="package-firmware-rows" role="list">{waiting && <WaitingChipsRow count={waitingRefs?.length ?? 0} />}{groups.map(({ rows, key }) => {
             const row = rows[0]
             const details = new Map<string, { row: Row; count: number }>()
