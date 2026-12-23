@@ -9,8 +9,6 @@
 # Upgrading from the old identity-db service requires the matching new Trace release
 # and the migration procedure in the hosting guide; do not start both databases.
 
-x-trace-image: &trace-image hub.docker.visnovsky.us/library/trace:latest
-
 services:
   db:
     image: postgres:16
@@ -33,7 +31,7 @@ services:
       retries: 12
 
   web:
-    image: *trace-image
+    image: hub.docker.visnovsky.us/library/trace:latest
     restart: unless-stopped
     # Applies pending account migrations, so an update is only pull and up.
     command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
@@ -86,7 +84,7 @@ services:
       start_period: 5s
 
   worker:
-    image: *trace-image
+    image: hub.docker.visnovsky.us/library/trace:latest
     restart: unless-stopped
     command: ["tracecad", "worker"]
     environment:
@@ -114,7 +112,7 @@ services:
       start_period: 5s
 
   emulator:
-    image: *trace-image
+    image: hub.docker.visnovsky.us/library/trace:latest
     # The service ends after each run on purpose, so every run gets a fresh container.
     restart: unless-stopped
     # Runs firmware in the patched emulator. No network, no project data, one run at a time.

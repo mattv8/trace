@@ -101,8 +101,6 @@ The blocks below are generated from [`.env.example`](.env.example) and
    # Upgrading from the old identity-db service requires the matching new Trace release
    # and the migration procedure in the hosting guide; do not start both databases.
 
-   x-trace-image: &trace-image hub.docker.visnovsky.us/library/trace:latest
-
    services:
      db:
        image: postgres:16
@@ -125,7 +123,7 @@ The blocks below are generated from [`.env.example`](.env.example) and
          retries: 12
 
      web:
-       image: *trace-image
+       image: hub.docker.visnovsky.us/library/trace:latest
        restart: unless-stopped
        # Applies pending account migrations, so an update is only pull and up.
        command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
@@ -178,7 +176,7 @@ The blocks below are generated from [`.env.example`](.env.example) and
          start_period: 5s
 
      worker:
-       image: *trace-image
+       image: hub.docker.visnovsky.us/library/trace:latest
        restart: unless-stopped
        command: ["tracecad", "worker"]
        environment:
@@ -206,7 +204,7 @@ The blocks below are generated from [`.env.example`](.env.example) and
          start_period: 5s
 
      emulator:
-       image: *trace-image
+       image: hub.docker.visnovsky.us/library/trace:latest
        # The service ends after each run on purpose, so every run gets a fresh container.
        restart: unless-stopped
        # Runs firmware in the patched emulator. No network, no project data, one run at a time.
@@ -280,8 +278,9 @@ To open Trace from other devices, set up an HTTPS proxy as described in
 [Back up both volumes](docs/hosting.md#back-up-and-restore-both-volumes) first.
 Follow the [upgrade instructions](docs/hosting.md#update), including the
 one-time database service transition when upgrading an older Compose file.
-Use the image matching the new Compose file; replacing that file also replaces
-any image pin. Keep the old file, image and backup together for rollback.
+The Compose file follows the latest release, so take the Compose file from the
+newest release, replace yours with it, and then pull. Keep the old file, image
+and backup together for rollback.
 
 ## Work with a design
 
