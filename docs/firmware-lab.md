@@ -119,7 +119,9 @@ codes, so an ordinary regulator can still need a statement. For example, a
 suffix such as `/NOPB` or a prefix such as `SN74` can keep a part from matching
 KiCad's name. Second, saving statements starts a new revision. Its pin and
 PCBWay reviews reopen, and it has no firmware assignments or test results yet.
-Confirm the chips before you assign firmware.
+Confirm the chips before you assign firmware. The Lab page can copy firmware and
+scenarios from the older revision (see [Use the Lab page](#use-the-lab-page));
+runs have to be repeated.
 
 ## Use the Lab page
 

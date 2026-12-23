@@ -60,8 +60,10 @@ ticked chips in one new revision, or none of them.
 
 Saving starts a new revision. Its pin and PCBWay reviews reopen, and firmware
 assignments and test results do not carry over. Confirm chips before you assign
-firmware. For a chip that has no statement yet, the page can also ask the
-suppliers that have keys, one press per chip. See
+firmware. The **Lab** tab can copy firmware and scenarios from the older
+revision; see [Use the Lab page](firmware-lab.md#use-the-lab-page). For a chip
+that has no statement yet, the page can also ask the suppliers that have keys,
+one press per chip. See
 [Connect part suppliers](hosting.md#connect-part-suppliers).
 
 The folded list **Accepted** shows the chips that need nothing: those with a
