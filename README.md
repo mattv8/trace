@@ -75,6 +75,17 @@ The blocks below are generated from [`.env.example`](.env.example) and
    # TRACE_SMTP_AUTHENTICATION=auto
    # TRACE_SMTP_USERNAME=no-reply@example.org
    # TRACE_SMTP_PASSWORD_FILE=/etc/trace/smtp-password
+
+   # -----------------------------------------------------------------------------
+   # Part suppliers (optional)
+   # -----------------------------------------------------------------------------
+   # Trace finds parts in KiCad's libraries without any key. A supplier is used as
+   # soon as its keys are set. See docs/hosting.md#connect-part-suppliers.
+   # Digi-Key needs both the client ID and the secret.
+   # TRACE_DIGIKEY_CLIENT_ID=
+   # TRACE_DIGIKEY_CLIENT_SECRET=
+   # TRACE_DIGIKEY_ACCOUNT_ID=
+   # TRACE_MOUSER_API_KEY=
    ```
    </details>
 
@@ -136,6 +147,11 @@ The blocks below are generated from [`.env.example`](.env.example) and
          TRACE_SMTP_AUTHENTICATION: ${TRACE_SMTP_AUTHENTICATION:-auto}
          TRACE_SMTP_USERNAME: ${TRACE_SMTP_USERNAME:-}
          TRACE_SMTP_PASSWORD_FILE: ${TRACE_SMTP_PASSWORD_FILE:+/run/secrets/smtp-password}
+         # Optional part suppliers; leave unset to use KiCad's libraries only.
+         TRACE_DIGIKEY_CLIENT_ID: ${TRACE_DIGIKEY_CLIENT_ID:-}
+         TRACE_DIGIKEY_CLIENT_SECRET: ${TRACE_DIGIKEY_CLIENT_SECRET:-}
+         TRACE_DIGIKEY_ACCOUNT_ID: ${TRACE_DIGIKEY_ACCOUNT_ID:-}
+         TRACE_MOUSER_API_KEY: ${TRACE_MOUSER_API_KEY:-}
        ports:
          - "${TRACE_BIND_IP:-127.0.0.1}:${TRACE_PORT:-8300}:8300"
        networks: [default, identity]
