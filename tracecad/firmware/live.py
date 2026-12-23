@@ -95,6 +95,18 @@ class LiveStore:
                 SELECT run_id FROM sessions ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?)""",
                        (MAX_SESSIONS,))
 
+    def prune_best_effort(self) -> None:
+        try:
+            self.prune()
+        except (sqlite3.Error, OSError) as error:
+            _LOG.warning("Live session prune failed: %s", type(error).__name__)
+
+    def discard(self, run_id: str) -> None:
+        _validate_run(run_id)
+        with self._db() as db:
+            if db is not None:
+                db.execute("DELETE FROM sessions WHERE run_id=?", (run_id,))
+
     def session(self, run_id: str) -> dict | None:
         _validate_run(run_id)
         with self._db(read=True) as db:

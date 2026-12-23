@@ -8,7 +8,7 @@ import re
 import sqlite3
 import tempfile
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -395,13 +395,19 @@ class Lab:
             with account.publishing(ledger):
                 run_id = account.prepare_run(kind)
                 live_store = LiveStore(ledger.root) if kind == "live" else None
-                if live_store is not None:
-                    live_store.create(run_id)
-                run = ledger.enqueue_session(expected, digest(design), ref, scenario, kind, self.origin,
-                                             circuit_sha256=circuit_digest(design), run_id=run_id)
+                try:
+                    if live_store is not None:
+                        live_store.create(run_id)
+                    run = ledger.enqueue_session(expected, digest(design), ref, scenario, kind, self.origin,
+                                                 circuit_sha256=circuit_digest(design), run_id=run_id)
+                except BaseException:
+                    if live_store is not None:
+                        with suppress(BaseException):
+                            live_store.discard(run_id)
+                    raise
                 account.enqueued()
                 if live_store is not None:
-                    live_store.prune()
+                    live_store.prune_best_effort()
             return run
 
     def stop(self, name: str, run_id: str) -> dict:

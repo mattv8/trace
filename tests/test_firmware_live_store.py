@@ -145,3 +145,15 @@ def test_existing_does_not_recreate_deleted_file(tmp_path):
     assert not store.request_stop(RUN)
     store.end(RUN, "stopped")
     assert not store.path.exists()
+
+
+def test_discard_removes_only_the_requested_session(store):
+    store.create(UNKNOWN)
+    store.append(RUN, b"serial")
+    store.discard(RUN)
+    assert store.session(RUN) is None
+    assert store.read(RUN, 0)["data"] == b""
+    assert store.session(UNKNOWN) is not None
+    store.discard(RUN)
+    with pytest.raises(ValueError, match="^invalid run$"):
+        store.discard("invalid")

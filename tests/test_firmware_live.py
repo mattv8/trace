@@ -174,13 +174,54 @@ def test_refused_live_does_not_prune_existing_sessions(setup):
     scenario = {"id": "pending", "end_ns": 100}
     for _ in range(8):
         ledger.enqueue_session(revision, digest(design), "U1", scenario, "start", "local")
-    response = live(client, revision)
-    assert response.status_code == 400 and response.json()["code"] == "queue-full"
+    for _ in range(3):
+        response = live(client, revision)
+        assert response.status_code == 400 and response.json()["code"] == "queue-full"
     assert all(state.read(run_id, 0)["data"] == b"old" for run_id in old)
     claimed = ledger.claim("local")
     ledger.finish(claimed["id"], "unknown", [], "")
-    assert live(client, revision).status_code == 200
+    accepted = live(client, revision)
+    assert accepted.status_code == 200
     assert state.session(old[0]) is None
+    assert sum(state.read(run_id, 0)["data"] == b"old" for run_id in old) == 19
+    assert state.session(accepted.json()["id"]) is not None
+    with sqlite3.connect(state.path) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone()[0] == 20
+
+
+def test_prune_failure_does_not_refuse_admitted_run(setup, monkeypatch, caplog):
+    store, _, revision, client = setup
+    register(client, revision)
+
+    def fail(*_args):
+        raise sqlite3.OperationalError("private detail")
+
+    monkeypatch.setattr(LiveStore, "prune", fail)
+    response = live(client, revision)
+    assert response.status_code == 200
+    assert response.json()["status"] == "queued"
+    assert ledger_for(store, NAME).get(response.json()["id"])["status"] == "queued"
+    assert len(caplog.records) == 1
+    assert "OperationalError" in caplog.text and "private detail" not in caplog.text
+
+
+def test_discard_failure_does_not_hide_queue_refusal(setup, monkeypatch):
+    store, design, revision, client = setup
+    register(client, revision)
+    ledger = ledger_for(store, NAME)
+    for _ in range(8):
+        ledger.enqueue_session(revision, digest(design), "U1", {"id": "pending", "end_ns": 100}, "start", "local")
+
+    calls = []
+
+    def fail(*_args):
+        calls.append(True)
+        raise sqlite3.OperationalError("private detail")
+
+    monkeypatch.setattr(LiveStore, "discard", fail, raising=False)
+    response = live(client, revision)
+    assert response.status_code == 400 and response.json()["code"] == "queue-full"
+    assert calls == [True]
 
 
 def test_hosted_live_permissions(identity_db, tmp_path, monkeypatch):
