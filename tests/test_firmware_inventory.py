@@ -260,6 +260,7 @@ def test_existing_design_digest_is_unchanged():
     design["components"][0].pop("mcu", None)
     for part in design["components"]:
         part.pop("non_programmable", None)
+    design.pop("rules", None)
     normalized = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
     assert digest(normalized) == "17264c070302e3b842d3fd488bdf912e9ebc5adbef3ff01401d7c80955b48d9b"
 

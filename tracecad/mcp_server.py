@@ -143,6 +143,11 @@ def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
         return store.save(design, expected)
 
     @expose
+    def project_rules(name: str, expected: str, rules: dict | None) -> dict:
+        """Replace the rules the design states for itself; null removes them. See design_schema."""
+        return store.save({**design_at(name, expected), "rules": rules}, expected)
+
+    @expose
     def project_inspect(name: str, revision: str | None = None) -> dict:
         return store.inspect(name, revision)
 

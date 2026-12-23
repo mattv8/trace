@@ -1,3 +1,5 @@
+import copy
+import json
 import os
 import shutil
 
@@ -156,7 +158,9 @@ def test_garage_unused_module_pad(tmp_path, net, invalid):
     design["autoroute"] = False
     next(c for c in design["components"] if c["ref"] == "U1")["pins"]["14"] = net
     project = Store(tmp_path).save(design, None)
-    assert any(f["code"] == "firmware_pin" for f in project["findings"]) is invalid
+    wiring = [f["message"] for f in project["findings"] if f["code"] == "wiring_rule"]
+    assert bool(wiring) is invalid
+    assert wiring == (["U1.14 must be unconnected; it is on 3V3."] if invalid else [])
     assert _profile(project["design"])[0] == ("unsupported" if invalid else "garage")
 
 
@@ -169,7 +173,10 @@ def test_garage_assumptions_remain_blocking():
 
 
 def test_garage_assumptions_require_sourced_evidence():
-    design = {"name": "garage-controller", "components": [], "evidence": []}
+    from tracecad.cli import example
+
+    design = example("garage-controller")
+    design["evidence"] = []
 
     def message():
         return next((f["message"] for f in engineering.validate(design)
@@ -207,6 +214,13 @@ def test_assumption_reviews_reopen_on_design_or_generated_source_change(tmp_path
     from tracecad.store import _reopen_reviews
 
     design = passive_design()
+    design["rules"] = {"evidence": [
+        {"id": "led-drive", "about": "LED drive", "categories": ["calculation", "datasheet"]},
+        {"id": "component-values", "about": "values", "categories": ["datasheet", "decision"]},
+        {"id": "isolation", "about": "isolation", "categories": ["decision"]},
+        {"id": "contacts", "about": "contacts", "categories": ["measurement"],
+         "max_voltage_v": 48, "max_current_a": 0.5},
+    ]}
     design["evidence"].extend(
         {"id": identifier, "category": category, "text": "Reviewed",
          "source": "Source", "status": "resolved"}
@@ -265,3 +279,84 @@ def test_real_passive_submission_http_and_staleness(tmp_path):
     assert result["gate"]["status"] == "blocked"
     assert "pcbway-submission.zip" not in result["files"]
     assert any("pcbway-footprints" in str(reason) for reason in result["gate"]["blockers"])
+
+
+def _unverified(project):
+    return next((f["message"] for f in project["findings"] if f["code"] == "unverified_assumptions"), "")
+
+
+def test_a_raised_contacts_limit_saved_with_a_230_volt_measurement_is_still_refused(tmp_path):
+    from tracecad.cli import example
+
+    design = example("garage-controller")
+    next(rule for rule in design["rules"]["evidence"] if rule["id"] == "contacts")["max_voltage_v"] = 1000
+    for entry in design["evidence"]:
+        if entry["id"] == "contacts":
+            entry.update(category="measurement", status="resolved", source="panel", text="230 V, 0.2 A")
+    project = Store(tmp_path).save(design, None)
+    assert "48 V voltage limit exceeded" in _unverified(project)
+
+
+def test_removing_a_rule_then_moving_a_relay_reopens_its_review(tmp_path):
+    from tracecad.cli import example
+
+    store = Store(tmp_path)
+    first = store.save(example("garage-controller"), None)
+    removed = copy.deepcopy(first["design"])
+    removed["rules"]["evidence"] = [rule for rule in removed["rules"]["evidence"] if rule["id"] != "isolation"]
+    removed["evidence"] = [entry for entry in removed["evidence"] if entry["id"] != "isolation"]
+    second = store.save(removed, first["revision"])
+    moved = copy.deepcopy(second["design"])
+    next(part for part in moved["components"] if part["ref"] == "K1")["x"] += 1
+    moved["evidence"].append({"id": "isolation", "category": "decision", "status": "resolved",
+                              "text": "Confirmed for the old layout", "source": "Datasheet"})
+    third = store.save(moved, second["revision"])
+    isolation = next(entry for entry in third["design"]["evidence"] if entry["id"] == "isolation")
+    assert isolation["status"] == "open"
+    assert "physical isolation between logic and contact circuits (isolation)" in _unverified(third)
+
+
+def test_an_evidence_only_edit_of_an_old_project_reopens_nothing(tmp_path):
+    from tracecad.cli import example
+
+    design = example("garage-controller")
+    design.pop("rules")
+    store = Store(tmp_path)
+    first = store.save(design, None)
+    edited = copy.deepcopy(first["design"])
+    next(entry for entry in edited["evidence"] if entry["id"] == "supply")["text"] += " Read on the bench."
+    second = store.save(edited, first["revision"])
+    statuses = {entry["id"]: entry["status"] for entry in first["design"]["evidence"]}
+    assert {entry["id"]: entry["status"] for entry in second["design"]["evidence"]} == statuses
+
+
+@pytest.mark.parametrize("previous", [
+    "[]",
+    '{"name": "relay"}',
+    '{"name": "x", "components": "bad", "rules": {"evidence": [3]}, "evidence": []}',
+    '{"components": [{"ref": "U1"}], "rules": {"nets": 5}}',
+])
+def test_a_malformed_previous_design_does_not_break_reopening(tmp_path, previous):
+    from tracecad.store import _reopen_reviews
+
+    revision = tmp_path / "revision"
+    revision.mkdir()
+    (revision / "design.json").write_text(previous, encoding="utf-8")
+    design = passive_design()
+    design["evidence"] = [{"id": "engineering-review", "category": "decision", "status": "resolved",
+                           "text": "Confirmed", "source": "Source"}]
+    reopened = _reopen_reviews(design, revision)
+    assert reopened["evidence"][0]["status"] == "open"
+
+
+def test_an_unreadable_rule_of_the_previous_design_does_not_hide_the_others(tmp_path):
+    from tracecad.store import _reopen_reviews
+
+    revision = tmp_path / "revision"
+    revision.mkdir()
+    rules = [{"about": "no ID"}, 3, {"id": "isolation", "about": "isolation", "categories": ["decision"]}]
+    (revision / "design.json").write_text(json.dumps({"components": [{"pins": []}], "rules": {"evidence": rules}}))
+    design = passive_design()
+    design["evidence"] = [{"id": "isolation", "category": "decision", "status": "resolved",
+                           "text": "Confirmed", "source": "Source"}]
+    assert _reopen_reviews(design, revision)["evidence"][0]["status"] == "open"

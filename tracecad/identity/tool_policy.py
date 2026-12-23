@@ -17,6 +17,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "design_schema": None,
     "project_create": None,
     "project_evidence": "write",
+    "project_rules": "write",
     "project_inspect": "read",
     "project_snapshot": "read",
     "project_diff": "read",

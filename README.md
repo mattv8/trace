@@ -307,8 +307,9 @@ token. [Hosted accounts](docs/accounts.md) are invitation-only. New projects
 are private until the owner shares them. Use `design_schema` before `project_create`.
 Edits require the current revision ID as `expected`; on conflict, inspect the
 new head and reapply the intended change. `project_restore` creates a new head
-from an earlier revision, and `project_evidence` records decisions, sources
-and unresolved questions. For client configurations, read-only connection
+from an earlier revision, `project_evidence` records decisions, sources and
+unresolved questions, and `project_rules` replaces the [rules a design states
+for itself](docs/pcbway.md#rules-a-design-states-for-itself). For client configurations, read-only connection
 checks, and the difference between local `TRACE_HOME` and hosted `/mcp` setup,
 see [Connect an AI harness](docs/byoh.md).
 

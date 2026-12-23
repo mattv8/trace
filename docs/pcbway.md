@@ -11,8 +11,8 @@ findings before choosing any files.
    string on the relevant pad.
 2. Inspect `simulation.json` for the design digest, settings, checks and
    limitations. The worker runs the models itself. Missing, partial, failed
-   or unsupported simulations block the submission ZIP. The garage controller
-   has a three-corner ngspice qualification; see [buck-model.md](buck-model.md)
+   or unsupported simulations block the submission ZIP. The garage controller's
+   circuit model has a three-corner ngspice qualification; see [buck-model.md](buck-model.md)
    for its limits. The LED example currently has a partial model.
 3. Compare the BOM, manufacturer part numbers, fitted quantities and placement
    against the assembly drawing. Confirm the stackup, copper weights, finish,
@@ -35,19 +35,61 @@ findings before choosing any files.
    All three use the top-left board origin in millimetres, positive Y upward.
    Confirm rotation and polarity with the assembler. Trace places no order.
 
-## Evidence for intentional overhangs and garage assumptions
+## Evidence for intentional overhangs and design rules
 
 A courtyard overhang warning can be accepted with a resolved `decision` named
 `overhang-<ref>` (lowercase ref, such as `overhang-u1`), with nonblank text
 and source. The software checks only those fields; a human reviewer must check
 the source. Errors and findings without a reference still block.
 
-The garage controller also requires sourced, resolved evidence for `contacts`
-(a measurement of external load voltage/current against PhotoMOS ratings),
-`led-drive` (calculation or datasheet), `component-values` (datasheet or
-decision), and `isolation` (decision). Design or generated-source changes
-reopen these decisions and overhang evidence, except the external `contacts`
-measurement. Evidence alone does not establish safety; verify the conclusions.
+The garage example states its requirements as `rules.evidence`: `contacts` (a
+measurement of external load voltage/current against PhotoMOS ratings, limited
+to 48 V and 0.5 A), `led-drive` (calculation or datasheet), `component-values`
+(datasheet or decision), and `isolation` (decision). Design or generated-source
+changes reopen every required decision and overhang evidence, except
+measurement-only rules such as `contacts`. Evidence alone does not establish
+safety; verify the conclusions.
+
+## Rules a design states for itself
+
+A design can state its own rules in `design.json`, under `rules`. Any design
+may use them, whatever its name. They are checked on every save:
+
+- `nets`: each net lists the exact pads on it. `[]` means the net must not be
+  used.
+- `pads`: each pad is on the named net, or `""` for no connection. A pad is
+  written `REF.PIN`, such as `U1.13`.
+- `values`: each part has the given value. Resistances compare as numbers, so
+  `10k`, `10000` and `10kΩ` agree; `m` is milli and `M` is mega. Other values
+  compare as text, without case.
+- `evidence`: each entry names an evidence ID and what must be known, and lists
+  the categories that may resolve it. A rule with only the `measurement`
+  category may also set `max_voltage_v` and `max_current_a`, which the measured
+  text must stay within. With `"required": false` the entry may be missing, but
+  only the listed categories resolve it.
+
+A rule can name a part that does not exist; the design then gets a finding,
+unless the rule only asks for no connection.
+Rules only add findings, and each such finding blocks the manufacturing
+package. A design whose circuit is one of the Lab's circuit models gets the
+evidence rules of that model's example too, with or without rules of its own.
+Call `design_schema` for the exact fields. In an existing project, the MCP tool
+`project_rules` replaces all rules at once.
+
+For example, a timer that must keep its spare output unused and whose rail is
+measured:
+
+```json
+"rules": {
+  "nets": {"PWR_EN": ["R9.1", "U7.2"], "SPARE": []},
+  "pads": {"U7.3": ""},
+  "values": {"R9": "10k"},
+  "evidence": [
+    {"id": "rail", "about": "rail voltage and current", "categories": ["measurement"],
+     "max_voltage_v": 5, "max_current_a": 1}
+  ]
+}
+```
 
 ## Passive circuit targets
 
