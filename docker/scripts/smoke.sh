@@ -31,6 +31,14 @@ env -u TRACE_DIGIKEY_CLIENT_ID -u TRACE_DIGIKEY_CLIENT_SECRET -u TRACE_DIGIKEY_A
 result = create_lookup().find("STM32F103C8T6")
 assert result["status"] == "found", result["status"]
 assert result["matches"][0]["version"] is not None'
+python -c 'from tracecad.parts.fixed_function import fixed_function
+from tracecad.parts.kicad import KICAD
+library = KICAD.library()
+for part in ("AP2112K-3.3TRG1", "LM358DR", "74HC595D"):
+    assert fixed_function(library, part), part
+for part in ("STM32F103C8T6", "CP2102N-A02-GQFN24", "TPS2116DRLR",
+             "NBM7100ABQX", "LTC3886EUKG", "MCP16502-EMC"):
+    assert not fixed_function(library, part), part'
 test -f /app/tools/mcu/cli.js
 test -d /app/tools/mcu/node_modules/avr8js
 test -d /app/tools/mcu/node_modules/rp2040js

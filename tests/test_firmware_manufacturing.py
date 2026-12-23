@@ -13,6 +13,131 @@ from tracecad.jobs import Jobs
 from tracecad.pcbway import _checklist, _firmware_reasons
 
 
+def test_clear_chips_pass_manufacturing_and_appear_safely(tmp_path, monkeypatch, clear_chip_library):
+    from test_pcbway import make_design, make_run, write_artifacts
+
+    from tracecad.manufacturing import qualify
+
+    design = make_design()
+    design["components"][0].update(value="LM358", mpn="LM358", footprint="Package_SO:SOIC-8")
+    design["components"][0].pop("mcu")
+    revision = "a" * 32
+    write_artifacts(tmp_path, design)
+    report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": [make_run()]}
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
+    evaluation = evaluate(design, revision, {})
+    trusted = {"revision": revision, "design_sha256": digest(design), "evaluation": evaluation}
+    gate = qualify(tmp_path, design, revision, [], trusted)
+    assert gate["status"] == "eligible", gate["blockers"]
+    checklist = (tmp_path / "pcbway-checklist.md").read_text()
+    assert "## Chips accepted from KiCad's library" in checklist
+    assert "Amplifier&#95;Operational" in checklist
+    assert "https&#58;&#47;&#47;example&#46;com" in checklist
+    assert "## Chips accepted from KiCad" not in _checklist({"components": []}, revision, [])
+
+
+def test_catalog_metadata_does_not_stale_evaluation(tmp_path, clear_chip_library, monkeypatch):
+    design = {"components": [{"ref": "U1", "mpn": "LM358", "value": "LM358", "pins": {}}]}
+    before = evaluate(design, "revision", {})
+    other = tmp_path / "new-symbols"
+    other.mkdir()
+    (other / "Amplifier_Operational.kicad_sym").write_text(
+        '(kicad_symbol_lib\n\t(symbol "LM358"\n'
+        '\t\t(property "Description" "changed")\n'
+        '\t\t(property "Datasheet" "https://example.com/changed")\n'
+        '\t\t(symbol "unit" (pin input line (name "VCC")))\n\t)\n)\n')
+    (other / "trace-library.json").write_text('{"version":"10.1.0","date":"2026-12-11"}')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(other))
+    assert evaluate(design, "revision", {}) == before
+    missing = tmp_path / "missing-symbols"
+    missing.mkdir()
+    (missing / "Memory_Test.kicad_sym").write_text('(kicad_symbol_lib\n\t(symbol "LM358"\n\t)\n)')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(missing))
+    assert evaluate(design, "revision", {}) != before
+
+
+@pytest.mark.parametrize("statement", [False, True])
+def test_catalog_gate_download_stability(tmp_path, clear_chip_library, monkeypatch, statement):
+    from test_pcbway import make_design, make_run, write_artifacts
+
+    from tracecad import worker
+
+    design = make_design()
+    design["components"][0].update(value="LM358", mpn="LM358", footprint="Package_SO:SOIC-8")
+    design["components"][0].pop("mcu")
+    if statement:
+        design["components"][0]["non_programmable"] = {
+            "mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358"}
+    revision = "a" * 32
+
+    class Store:
+        def __init__(self):
+            self.root = tmp_path
+            self.source_dir = tmp_path / "source"
+            self.source_dir.mkdir()
+            (self.source_dir / "design.json").write_text(json.dumps(design))
+            for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+                (self.source_dir / name).write_text("fixture")
+
+        def inspect(self, name, rev=None):
+            root = self.root / "jobs" / name
+            saved = [json.loads(path.read_text()) for path in root.glob("*/job.json")]
+            return {"name": name, "revision": revision, "design": design, "findings": [], "jobs": saved}
+
+        def source(self, name, rev):
+            return self.source_dir
+
+        def job_dir(self, name, job_id):
+            return self.root / "jobs" / name / job_id
+
+        def evidence_dir(self, name):
+            return self.root / "evidence" / name
+
+        @contextmanager
+        def release_read(self, name, rev):
+            yield design
+
+        def list(self):
+            return [{"name": "project"}]
+
+    if statement:
+        monkeypatch.delenv("KICAD10_SYMBOL_DIR")
+    store = Store()
+    monkeypatch.setattr(worker.shutil, "which", lambda _: "/bin/true")
+    monkeypatch.setattr(worker, "prepare_libraries", lambda _: None)
+    monkeypatch.setattr(worker, "_ground_plane_findings", lambda *args: [])
+    monkeypatch.setattr(worker._Job, "checks", lambda job: setattr(job, "board_filled", True))
+    monkeypatch.setattr(worker._Job, "manufacturing", lambda job, layers: write_artifacts(job.artifacts, design))
+    report = {"revision": revision, "design_sha256": digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": [make_run()]}
+    monkeypatch.setattr("tracecad.qualification.simulate", lambda *args: report)
+    jobs = Jobs(store)
+    submitted = jobs.submit("project", revision, "manufacturing")
+    assert jobs.run_once()
+    assert jobs.get("project", submitted["id"])["gate"]["status"] == "eligible"
+    assert jobs.file("project", submitted["id"], "pcbway-submission.zip").is_file()
+    other = tmp_path / "new-symbols"
+    other.mkdir()
+    (other / "Amplifier_Operational.kicad_sym").write_text(
+        '(kicad_symbol_lib\n\t(symbol "LM358"\n'
+        '\t\t(property "Description" "changed")\n'
+        '\t\t(property "Datasheet" "https://example.com/changed")\n'
+        '\t\t(symbol "unit" (pin input line (name "VCC")))\n\t)\n)\n')
+    (other / "trace-library.json").write_text('{"version":"10.1.0","date":"2026-12-11"}')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(other))
+    assert jobs.file("project", submitted["id"], "pcbway-submission.zip").is_file()
+    missing = tmp_path / "missing-symbols"
+    missing.mkdir()
+    (missing / "Memory_Test.kicad_sym").write_text('(kicad_symbol_lib\n\t(symbol "LM358"\n\t)\n)')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(missing))
+    if statement:
+        assert jobs.file("project", submitted["id"], "pcbway-submission.zip").is_file()
+    else:
+        with pytest.raises(FileNotFoundError):
+            jobs.file("project", submitted["id"], "pcbway-submission.zip")
+
+
 def test_checklist_renders_reason_as_literal_text():
     reason = "# title | `code` [link](https://example.com) <tag>"
     design = {"components": [{"ref": "U1", "mpn": "LM358", "value": "LM358",

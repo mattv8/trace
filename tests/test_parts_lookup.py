@@ -46,6 +46,12 @@ class FakeSource:
         return list(self.parts)[:limit]
 
 
+def test_kicad_class_remains_importable_from_parts():
+    from tracecad.parts import KiCad as exported
+
+    assert exported is KiCad
+
+
 def part(source, name="ABCDE", **kwargs):
     return Part(source, name, "exact", Processor("unknown", "unknown"), **kwargs)
 
@@ -55,7 +61,8 @@ def write_library(path, names):
         f'\t(symbol "{name}"\n\t\t(property "Description" "Invented device")\n'
         '\t\t(property "Datasheet" "http://example.com/data")\n'
         '\t\t(property "ki_keywords" "fantasy chip")\n'
-        '\t\t(property "Footprint" "Package:Test")\n\t)\n' for name in names
+        '\t\t(property "Footprint" "Package:Test")\n'
+        '\t\t(symbol "unit" (pin input line (name "VCC")))\n\t)\n' for name in names
     ) + ')\n')
 
 

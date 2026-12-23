@@ -4,9 +4,11 @@ import json
 import os
 import re
 import threading
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
+from types import MappingProxyType
 
 from tracecad.parts.models import (
     MATCH_ORDER,
@@ -28,57 +30,87 @@ _FIELDS = {"Footprint", "Datasheet", "Description", "ki_keywords"}
 _UNAVAILABLE = "KiCad symbol libraries are unavailable."
 _MAX_ORDERING_SUFFIX = 4
 _MIN_PATTERN_LITERALS = 5
+FIXED_FUNCTION_LIBRARIES: frozenset[str] = frozenset((
+    "4xxx", "4xxx_IEEE", "74xGxx", "74xx", "74xx_IEEE", "Amplifier_Buffer", "Amplifier_Current",
+    "Amplifier_Difference", "Amplifier_Instrumentation", "Amplifier_Operational", "Amplifier_Video",
+    "Analog_Switch", "Buffer", "Comparator", "Converter_ACDC", "Converter_DCDC", "Converter_DCDC_Isolated",
+    "Diode", "Diode_Bridge", "Driver_FET", "Isolator", "Isolator_Analog", "Logic_LevelTranslator",
+    "Power_Protection", "Power_Supervisor", "Reference_Current", "Reference_Voltage", "Regulator_Current",
+    "Regulator_Linear", "Regulator_SwitchedCapacitor", "Regulator_Switching", "Relay", "Relay_SolidState",
+    "Transistor_Array", "Transistor_BJT", "Transistor_FET", "Transistor_FET_Other", "Transistor_IGBT",
+    "Triac_Thyristor",
+))
+_PIN = re.compile(r'\(name\s+"((?:[^"\\]|\\.)*)"')
+_EXTENDS = re.compile(r'\(extends\s+"((?:[^"\\]|\\.)*)"')
+_BUS = frozenset((
+    "SDA", "SCL", "SCLK", "SCK", "MOSI", "MISO", "SDI", "SDO", "SDIO", "SMBCLK", "SMBDAT", "SMBALERT",
+    "TXD", "RXD", "SWDIO", "SWCLK", "SWIM", "TCK", "TMS", "TDI", "TDO", "UPDI", "DIO",
+    "COPI", "CIPO", "PICO", "POCI", "UART", "SPI", "I2C", "I²C",
+))
+_STORED = re.compile(r'\b(?:firmware|eeprom|non-?volatile|one-time programmable)\b', re.IGNORECASE)
 
 
-@dataclass
-class _RankedMatch:
+@dataclass(frozen=True)
+class Symbol:
     library: str
     name: str
-    properties: dict[str, str]
+    properties: Mapping[str, str]
+    marked: bool = False
+
+
+@dataclass(frozen=True)
+class _RankedMatch:
+    symbol: Symbol
     kind: Match
 
 
 def _sort_key(match: _RankedMatch) -> tuple:
+    name = match.symbol.name
     detail = 0
     if match.kind == "pattern":
-        detail = -sum(char != "x" for char in match.name)
+        detail = -sum(char != "x" for char in name)
     elif match.kind == "base":
-        detail = -len(match.name)
+        detail = -len(name)
     elif match.kind == "prefix":
-        detail = len(match.name)
-    return MATCH_ORDER[match.kind], detail, match.name.casefold(), match.name, match.library
+        detail = len(name)
+    return MATCH_ORDER[match.kind], detail, name.casefold(), name, match.symbol.library
 
 
-def _rank(query: str, entries: list) -> list[_RankedMatch]:
+def _number_kind(query: str, name: str) -> Match:
+    kind = compare_number(query, name)
+    return "pattern" if kind != "exact" and _pattern(query, name) else kind
+
+
+def _rank(query: str, entries: list, suppress_base: bool = True) -> list[_RankedMatch]:
     ranked = []
     words = query.casefold().split()
-    for library, name, properties in entries:
-        kind = compare_number(query, name)
-        if kind != "exact" and _pattern(query, name):
-            kind = "pattern"
+    for symbol in entries:
+        library, name, properties = symbol.library, symbol.name, symbol.properties
+        kind = _number_kind(query, name)
         if kind == "text":
             text = " ".join((name, library, properties.get("Description", ""), properties.get("ki_keywords", "")))
             if not all(word in text.casefold() for word in words):
                 continue
-        ranked.append(_RankedMatch(library, name, properties, kind))
+        ranked.append(_RankedMatch(symbol, kind))
     ranked.sort(key=_sort_key)
-    if ranked and ranked[0].kind == "exact":
+    if suppress_base and ranked and ranked[0].kind == "exact":
         ranked = [match for match in ranked if match.kind != "base"]
     return ranked
 
 
 def _make_part(match: _RankedMatch, version: str | None, as_of: str | None) -> Part:
+    library, name, properties = match.symbol.library, match.symbol.name, match.symbol.properties
     url = None
-    if version and _SAFE_NAME.fullmatch(match.library) and _SAFE_NAME.fullmatch(match.name):
+    if version and _SAFE_NAME.fullmatch(library) and _SAFE_NAME.fullmatch(name):
         url = clean_link(f"https://gitlab.com/kicad/libraries/kicad-symbols/-/blob/{version}/"
-                         f"{match.library}.kicad_symdir/{match.name}.kicad_sym")
-    category = clean_text(match.library)
+                         f"{library}.kicad_symdir/{name}.kicad_sym")
+    category = clean_text(library)
     return Part(
-        source="kicad", name=clean_text(match.name, NAME_LIMIT) or "", match=match.kind,
+        source="kicad", name=clean_text(name, NAME_LIMIT) or "", match=match.kind,
         processor=processor_hint(category, "KiCad"), version=version, as_of=as_of,
-        category=category, description=clean_text(match.properties.get("Description")),
-        datasheet=clean_link(match.properties.get("Datasheet")),
-        footprint=clean_text(match.properties.get("Footprint")), source_url=url,
+        category=category, description=clean_text(properties.get("Description")),
+        datasheet=clean_link(properties.get("Datasheet")),
+        footprint=clean_text(properties.get("Footprint")), source_url=url,
     )
 
 
@@ -113,6 +145,124 @@ def _pattern(query: str, name: str) -> bool:
     return used
 
 
+@dataclass(frozen=True, eq=False)
+class Library:
+    symbols: tuple[Symbol, ...]
+    version: str | None
+    as_of: str | None
+    index: Mapping[str, tuple[Symbol, ...]]
+    wild: tuple[Symbol, ...]
+
+    def candidates(self, number: str) -> tuple[Symbol, ...]:
+        if len(number) < 3:
+            return self.index.get(number.casefold(), ())
+        entries = (*self.index.get(number[:3].casefold(), ()), *self.wild)
+        return tuple({id(entry): entry for entry in entries}.values())
+
+    def matches(self, number: str) -> list[_RankedMatch]:
+        matches = (_RankedMatch(symbol, _number_kind(number, symbol.name))
+                   for symbol in self.candidates(number))
+        return sorted((match for match in matches if match.kind in ("exact", "pattern", "base")), key=_sort_key)
+
+    def covering(self, number: str) -> list[Part]:
+        """Return all catalog entries that cover the exact number."""
+        return [self.part(match) for match in self.matches(number)]
+
+    def prefixes(self, number: str) -> list[_RankedMatch]:
+        return [match for match in _rank(number, self.candidates(number), suppress_base=False)
+                if match.kind in ("exact", "prefix")]
+
+    def part(self, match: _RankedMatch) -> Part:
+        return _make_part(match, self.version, self.as_of)
+
+
+def _properties(body: str) -> Mapping[str, str]:
+    return MappingProxyType({_unescape(prop.group(1)): _unescape(prop.group(2))
+                             for prop in _PROPERTY.finditer(body) if _unescape(prop.group(1)) in _FIELDS})
+
+
+def _interface_pins(body: str) -> bool:
+    pins = (_unescape(pin.group(1)) for pin in _PIN.finditer(body))
+    return any(_BUS.intersection(re.split(r"[\W_]+", pin.upper())) for pin in pins)
+
+
+@dataclass(frozen=True)
+class _ParsedSymbol:
+    symbol: Symbol
+    parent: str | None
+    has_pins: bool
+    interface: bool
+    complete: bool
+
+
+def _unknown_or_interface(entry: _ParsedSymbol, entries: dict[str, _ParsedSymbol]) -> bool:
+    seen = set()
+    while True:
+        name = entry.symbol.name
+        if name in seen or not entry.complete or entry.interface:
+            return True
+        seen.add(name)
+        if not entry.parent:
+            return not entry.has_pins
+        if entry.parent not in entries:
+            return True
+        entry = entries[entry.parent]
+
+
+def _read_file(library: str, path: Path) -> list[_ParsedSymbol]:
+    content = path.read_text(encoding="utf-8")
+    found = list(_SYMBOL.finditer(content))
+    entries = []
+    complete = content.rstrip()[-2:] == "\n)"
+    for index, match in enumerate(found):
+        name = _unescape(match.group(1))
+        end = found[index + 1].start() if index + 1 < len(found) else len(content)
+        body = content[match.end():end]
+        properties = _properties(body)
+        marked = False
+        parent = None
+        pins = False
+        interface = False
+        if library in FIXED_FUNCTION_LIBRARIES:
+            match_parent = _EXTENDS.search(body)
+            parent = _unescape(match_parent.group(1)) if match_parent else None
+            pins = bool(_PIN.search(body))
+            interface = _interface_pins(body)
+            marked = bool(_STORED.search(" ".join((name, properties.get("Description", ""),
+                                                   properties.get("ki_keywords", "")))))
+        entries.append(_ParsedSymbol(Symbol(library, name, properties, marked), parent, pins, interface, complete))
+    return entries
+
+
+def _mark_symbols(entries: list[_ParsedSymbol]) -> tuple[Symbol, ...]:
+    by_library = {}
+    for entry in entries:
+        named = by_library.setdefault(entry.symbol.library, {})
+        # Which of two symbols with one name a derived symbol means is unknown, so neither can vouch for its pins.
+        named[entry.symbol.name] = replace(entry, complete=False) if entry.symbol.name in named else entry
+    return tuple(replace(entry.symbol, marked=entry.symbol.marked or (
+        entry.symbol.library in FIXED_FUNCTION_LIBRARIES
+        and _unknown_or_interface(entry, by_library[entry.symbol.library]))) for entry in entries)
+
+
+def _load(directory: Path) -> Library:
+    try:
+        files = [(path.stem, path) for path in directory.glob("*.kicad_sym")]
+        files += [(path.parent.stem, path) for path in directory.glob("*.kicad_symdir/*.kicad_sym")]
+        if not directory.is_dir() or not files:
+            raise OSError
+        entries = [entry for library, path in sorted(files) for entry in _read_file(library, path)]
+        symbols = _mark_symbols(entries)
+        index = {}
+        for entry in symbols:
+            index.setdefault(entry.name[:3].casefold(), []).append(entry)
+        version, as_of = _stamp(directory)
+        return Library(symbols, version, as_of, MappingProxyType({k: tuple(v) for k, v in index.items()}),
+                       tuple(entry for entry in symbols if "x" in entry.name[:3]))
+    except (OSError, UnicodeError):
+        raise SourceError("unavailable", _UNAVAILABLE) from None
+
+
 class KiCad:
     id = "kicad"
     label = "KiCad"
@@ -121,43 +271,26 @@ class KiCad:
     def __init__(self):
         self._lock = threading.Lock()
         self._directory = None
-        self._entries = None
+        self._library = None
 
     def configured(self) -> bool:
         return True
 
-    def _load(self, directory: Path):
-        try:
-            files = [(path.stem, path) for path in directory.glob("*.kicad_sym")]
-            files += [(path.parent.stem, path) for path in directory.glob("*.kicad_symdir/*.kicad_sym")]
-            if not directory.is_dir() or not files:
-                raise OSError
-            version, as_of = _stamp(directory)
-            entries = []
-            for library, path in sorted(files):
-                content = path.read_text(encoding="utf-8")
-                symbols = list(_SYMBOL.finditer(content))
-                for index, symbol in enumerate(symbols):
-                    name = _unescape(symbol.group(1))
-                    end = symbols[index + 1].start() if index + 1 < len(symbols) else len(content)
-                    properties = {}
-                    for prop in _PROPERTY.finditer(content, symbol.end(), end):
-                        key = _unescape(prop.group(1))
-                        if key in _FIELDS:
-                            properties[key] = _unescape(prop.group(2))
-                    entries.append((library, name, properties))
-            return entries, version, as_of
-        except (OSError, UnicodeError):
-            raise SourceError("unavailable", _UNAVAILABLE) from None
-
-    def search(self, part: str, limit: int) -> list[Part]:
+    def library(self) -> Library:
+        """Return one immutable snapshot of the configured symbol library."""
         raw_directory = os.environ.get("KICAD10_SYMBOL_DIR", "").strip()
         if not raw_directory:
             raise SourceError("unavailable", _UNAVAILABLE)
         directory = Path(raw_directory)
         with self._lock:
-            if self._entries is None or self._directory != directory:
-                self._entries = self._load(directory)
+            if self._library is None or self._directory != directory:
+                self._library = _load(directory)
                 self._directory = directory
-            entries, version, as_of = self._entries
-        return [_make_part(match, version, as_of) for match in _rank(part, entries)[:limit]]
+            return self._library
+
+    def search(self, part: str, limit: int) -> list[Part]:
+        library = self.library()
+        return [library.part(match) for match in _rank(part, library.symbols)[:limit]]
+
+
+KICAD = KiCad()

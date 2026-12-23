@@ -19,6 +19,145 @@ from tracecad.firmware.qualification import circuit_digest, digest, evaluate
 
 STATEMENT = {"mpn": "LM358", "reason": "Analog amplifier", "source": "https://example.com/lm358.pdf"}
 
+
+@pytest.mark.parametrize(("value", "accepted"), [
+    ("PIC16F18855-I/SO", False), ("STM32F103C8T6 (main controller)", False),
+    ("RP2040", False), ("ESP32", False), ("ATtiny", False), ("Z80", False), ("MCU", False),
+    ("8051", False), ("80C51", False),
+    ("LM358DR/STM32F103C8T6", False), ("LM358DR-PIC16F18855-I/SO", False), ("LM358DR:RP2040", False),
+    ("LM358", True), ("LM358DR", True), ("lm358", True), ("Dual op-amp", True),
+    ("3.3V LDO", True), ("3V3", True), ("", True),
+])
+def test_catalog_chip_value_contradictions(clear_chip_library, value, accepted):
+    from tracecad.firmware.inventory import accepted_chips
+
+    design = {"components": [{"ref": "U1", "mpn": "LM358DR", "value": value, "pins": {}}]}
+    assert bool(accepted_chips(design)) is accepted
+
+
+def test_unavailable_library_is_loaded_once_per_inventory_call(tmp_path, monkeypatch):
+    from tracecad.firmware.inventory import accepted_chips
+    from tracecad.parts import kicad
+
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    original = kicad._load
+    calls = []
+    def counted(path):
+        calls.append(path)
+        return original(path)
+    monkeypatch.setattr(kicad, "_load", counted)
+    design = {"components": [{"ref": f"U{i}", "mpn": f"TEST{i:04}", "pins": {}} for i in range(10)]}
+    assert accepted_chips(design) == []
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(("component", "expected"), [
+    ({"mpn": " ESP32-MINI-1-N4 "}, True),
+    ({"value": "esp32-s3-wroom-1"}, True),
+    ({"mpn": "LM358", "value": "LM358"}, False),
+])
+def test_recognised_module(component, expected):
+    from tracecad.firmware.inventory import is_recognised_module
+
+    assert is_recognised_module(component) is expected
+
+
+def test_accepted_chips_require_an_unclassified_inventory_chip(clear_chip_library):
+    from tracecad.firmware.inventory import accepted_chips, chips_to_qualify
+
+    component = {"ref": "U1", "mpn": "LM358", "value": "LM358", "pins": {}}
+    design = {"components": [component]}
+    assert accepted_chips(design) == [{
+        "ref": "U1", "mpn": "LM358", "catalog": "KiCad", "version": None,
+        "category": "Amplifier_Operational", "entry": "LM358",
+        "description": "Amplifier <catalog>", "source": "https://example.com/lm358",
+    }]
+    assert chips_to_qualify(design) == []
+    for change in (
+        {"mpn": ""}, {"mcu": {}}, {"non_programmable": {}},
+        {"non_programmable": {**STATEMENT, "mpn": "OTHER"}},
+        {"footprint": "My_Module:Package"}, {"value": "STM32F103"},
+        {"value": "ESP32-WROOM-32E-N4"}, {"value": "ESP32-WROOM-32D"},
+        {"mpn": "ESP32-MINI-1-N4"},
+    ):
+        assert accepted_chips({"components": [{**component, **change}]}) == []
+    for ref in ("Q1", "K1"):
+        assert accepted_chips({"components": [{**component, "ref": ref}]}) == []
+
+
+def test_evaluation_preserves_legacy_and_excludes_accepted(clear_chip_library, monkeypatch):
+    from tracecad.firmware.inventory import accepted_chips
+
+    unknown = {"components": [{"ref": "U1", "mpn": "MYSTERY", "value": "MYSTERY", "pins": {}}]}
+    detail = ("Target is not supported; Look up the part in the manufacturer's datasheet or a supplier "
+              "or KiCad catalog, then declare mcu or non_programmable with mpn, reason and source; "
+              "No reviewed GPIO pads are connected")
+    expected = {
+        "status": "blocked",
+        "rows": [{"ref": "U1", "scenario": "functional", "image": "", "status": "unsupported",
+                  "detail": detail, "exception": None, "can_except": False}],
+        "blockers": [f"U1: functional: {detail}"],
+        "fingerprint": "032d40fa6972430b6415af5ecf04727d2945438cb527dfb008f3245d864a3042",
+        "non_programmable": [],
+    }
+    assert evaluate(unknown, "revision", {}) == expected
+    design = {"components": [{"ref": "U2", "mpn": "LM358", "value": "LM358", "pins": {}}]}
+    with_library = evaluate(design, "revision", {})
+    assert with_library["rows"] == []
+    assert with_library["non_programmable"] == [
+        {"ref": "U2", "mpn": "LM358", "basis": "catalog", "catalog": "KiCad",
+         "category": "Amplifier_Operational", "entry": "LM358"}]
+    assert len(accepted_chips(design)) == 1
+    monkeypatch.delenv("KICAD10_SYMBOL_DIR")
+    assert evaluate(unknown, "revision", {}) == expected
+    assert evaluate(design, "revision", {})["fingerprint"] == with_library["fingerprint"]
+
+
+def test_recorded_exception_survives_loading_catalog(tmp_path, clear_chip_library, monkeypatch):
+    from tracecad.firmware.qualification import record_exception
+
+    design = {"components": [
+        {"ref": "U1", "mpn": "ESP32-MINI-1-N4", "pins": {"11": "SIGNAL"},
+         "mcu": {"target": "esp32-mini-1-n4", "pads": {"32": "11"},
+                 "source": "https://example.com/mcu"}},
+        {"ref": "U2", "mpn": "LM358", "value": "LM358", "pins": {}},
+    ]}
+    ledger = Ledger(tmp_path / "ledger")
+    revision = "a" * 32
+    ledger.assign(revision, "U1", "esp32-mini-1-n4", "b" * 64)
+    monkeypatch.delenv("KICAD10_SYMBOL_DIR")
+    before = evaluate(design, revision, ledger.snapshot(revision))
+    recorded = record_exception(ledger, design, revision, "U1", "functional", "risk",
+                                "reviewed", "owner", before["fingerprint"])
+    assert next(row for row in recorded["rows"] if row["ref"] == "U1")["status"] == "exception"
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(clear_chip_library))
+    after = evaluate(design, revision, ledger.snapshot(revision))
+    assert after["fingerprint"] == before["fingerprint"]
+    assert next(row for row in after["rows"] if row["ref"] == "U1")["status"] == "exception"
+
+
+def test_unknown_chips_only_search_matching_index_buckets(tmp_path, monkeypatch):
+    from tracecad.parts import kicad
+
+    (tmp_path / "Test.kicad_sym").write_text(
+        '(kicad_symbol_lib\n' + ''.join(
+            f'\t(symbol "ABC{i:05}"\n\t)\n' for i in range(1000)) + ')\n')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(tmp_path))
+    kicad.KICAD.library()
+    original = kicad.compare_number
+    counts = []
+
+    def counted(query, number):
+        counts.append(number)
+        return original(query, number)
+
+    monkeypatch.setattr(kicad, "compare_number", counted)
+    design = {"components": [{"ref": f"U{i}", "mpn": f"UNKNOWN{i:04}", "pins": {}}
+                             for i in range(256)]}
+    evaluate(design, "revision", {})
+    assert len(counts) < 1000
+
+
 WROOM_PADS = {
     "36": "4", "39": "5", "34": "6", "35": "7", "32": "8", "33": "9",
     "25": "10", "26": "11", "27": "12", "14": "13", "12": "14", "13": "16",

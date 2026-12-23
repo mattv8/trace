@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 
 from tracecad.firmware.inventory import (
     SUPPORTED_TARGETS,
+    accepted_chips,
     inventory,
     non_programmable,
 )
@@ -66,6 +67,8 @@ def _unresolved_failures(runs: list[dict], assignments: dict) -> list[dict]:
 def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
     """Evaluate all required coverage, retaining unresolved failed tuples."""
     mcus = inventory(design)
+    accepted = accepted_chips(design)
+    accepted_refs = {part["ref"] for part in accepted}
     design_hash = digest(design)
     circuit_hash = circuit_digest(design)
     assignments = snapshot.get("assignments", {})
@@ -81,6 +84,8 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
     failures = _unresolved_failures(history, assignments)
     for mcu in mcus:
         ref = mcu["ref"]
+        if ref in accepted_refs:
+            continue
         assignment = assignments.get(ref, {})
         image = assignment.get("image", "")
         for scenario_id in mcu["required"]:
@@ -164,8 +169,10 @@ def evaluate(design: dict, revision: str, snapshot: dict) -> dict:
                 for row in rows if row["status"] not in ("pass", "exception")]
     status = ("blocked" if blockers else "not-applicable" if not rows else
               "exception" if any(row["status"] == "exception" for row in rows) else "pass")
+    catalog_rows = [{"ref": part["ref"], "mpn": part["mpn"], "basis": "catalog", "catalog": "KiCad",
+                     "category": part["category"], "entry": part["entry"]} for part in accepted]
     return {"status": status, "rows": rows, "blockers": blockers, "fingerprint": fingerprint,
-            "non_programmable": non_programmable(design)}
+            "non_programmable": sorted(non_programmable(design) + catalog_rows, key=lambda part: part["ref"])}
 
 
 def record_exception(ledger: Ledger, design: dict, revision: str, ref: str, scenario: str,
