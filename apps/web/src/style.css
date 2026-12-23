@@ -5,7 +5,7 @@
 .separator { height: 22px; width: 1px; background: var(--color-border); }
 .compact-label { min-width: 0; }
 .revision-label { display: flex; align-items: center; gap: var(--space-2); color: var(--color-text-secondary); }
-.top-actions { display: flex; align-items: center; gap: var(--space-2); margin-left: auto; min-width: 0; }
+.top-actions { display: flex; align-items: center; gap: var(--space-2); margin-left: auto; flex: none; }
 .status-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; }
 .status-dot.error { background: var(--color-error); }
 .render-notice { display: inline-flex; align-items: center; gap: var(--space-2); white-space: nowrap; color: var(--color-text-secondary); }
