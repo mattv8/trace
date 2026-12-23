@@ -37,6 +37,7 @@ services:
       TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@identity-db/trace
       TRACE_HOST: ${TRACE_HOST:-localhost}
       TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${TRACE_PORT:-8300}}
+      TRACE_DEBUG: ${TRACE_DEBUG:-}
       # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
       TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
       TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
@@ -80,6 +81,8 @@ services:
     image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
     restart: unless-stopped
     command: ["tracecad", "worker"]
+    environment:
+      TRACE_DEBUG: ${TRACE_DEBUG:-}
     # Workers execute project tools without network access.
     network_mode: none
     volumes:

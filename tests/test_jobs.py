@@ -1,4 +1,5 @@
 import json
+import logging
 import threading
 from contextlib import contextmanager
 
@@ -175,6 +176,60 @@ def test_worker_exception_becomes_failed_job(tmp_path, monkeypatch):
     monkeypatch.setattr("tracecad.jobs.run_job", fail)
     assert jobs.run_once()
     assert jobs.get("project", job["id"])["status"] == "failed"
+
+
+@pytest.mark.parametrize(("status", "level"), [
+    ("ready", logging.INFO), ("partial", logging.WARNING), ("failed", logging.ERROR),
+])
+def test_job_logs_start_and_persisted_finish(tmp_path, monkeypatch, caplog, status, level):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "checks")
+    monkeypatch.setattr("tracecad.jobs.run_job", lambda *args: {
+        "status": status, "findings": [{"message": "private finding"}],
+    })
+    logger = logging.getLogger("tracecad.jobs")
+    caplog.set_level(logging.INFO, logger=logger.name)
+    persisted = []
+
+    class CheckPersisted(logging.Handler):
+        def emit(self, record):
+            if "finished" in record.getMessage():
+                persisted.append(json.loads((store.job_dir("project", job["id"]) / "job.json").read_text()))
+
+    handler = CheckPersisted()
+    logger.addHandler(handler)
+    try:
+        assert jobs.run_once()
+    finally:
+        logger.removeHandler(handler)
+    records = [record for record in caplog.records if record.name == logger.name]
+    assert len(records) == 2
+    assert records[0].levelno == logging.INFO
+    assert records[0].getMessage() == f"Job {job['id']} started: project=project kind=checks"
+    assert records[1].levelno == level
+    assert f"Job {job['id']} finished" in records[1].getMessage()
+    assert f"status={status}" in records[1].getMessage()
+    assert f"duration_ms={persisted[0]['duration_ms']}" in records[1].getMessage()
+    assert persisted[0]["status"] == status
+    assert "private finding" not in caplog.text
+
+
+def test_job_logs_exception_type_without_diagnostics(tmp_path, monkeypatch, caplog):
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    job = jobs.submit("project", store.revision, "checks")
+
+    def fail(*args):
+        raise RuntimeError("secret diagnostics")
+
+    monkeypatch.setattr("tracecad.jobs.run_job", fail)
+    caplog.set_level(logging.INFO, logger="tracecad.jobs")
+    assert jobs.run_once()
+    assert jobs.get("project", job["id"])["findings"][0]["message"] == "secret diagnostics"
+    assert "RuntimeError" in caplog.text
+    assert "secret diagnostics" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 def test_worker_cannot_replace_revision_sources(tmp_path, monkeypatch):

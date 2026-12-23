@@ -1,6 +1,7 @@
 import base64
 import fcntl
 import hashlib
+import logging
 import multiprocessing
 import os
 import signal
@@ -287,7 +288,7 @@ def test_reconcile_killed_owner_preserves_live_staging(tmp_path, monkeypatch):
             child.join(5)
 
 
-def test_poll_isolates_project_errors(tmp_path, monkeypatch, capsys):
+def test_poll_isolates_project_errors(tmp_path, monkeypatch, caplog):
     class Projects:
         def list(self):
             return [{"name": "a"}, {"name": "b"}]
@@ -308,13 +309,15 @@ def test_poll_isolates_project_errors(tmp_path, monkeypatch, capsys):
         return True
 
     monkeypatch.setattr(worker, "run_one", run_one)
+    caplog.set_level(logging.WARNING, logger="tracecad.firmware.worker")
     assert worker.poll(Projects(), "local", "qemu")
     assert visited == ["a", "b"]
-    assert capsys.readouterr().err.strip() == "a: ValueError"
+    assert caplog.messages == ["a: ValueError"]
 
 
 @pytest.mark.parametrize("operation", ["poll", "reconcile"])
-def test_unreadable_project_head_does_not_stop_other_projects(tmp_path, monkeypatch, capsys, operation):
+def test_unreadable_project_head_does_not_stop_other_projects(tmp_path, monkeypatch, caplog, operation):
+    caplog.set_level(logging.WARNING, logger="tracecad.firmware.worker")
     store = RealStore(tmp_path)
     projects = tmp_path / "projects"
     for name in ("a", "b"):
@@ -334,7 +337,7 @@ def test_unreadable_project_head_does_not_stop_other_projects(tmp_path, monkeypa
         directory.mkdir()
         worker.reconcile(store)
         assert not directory.exists()
-    assert "a: JSONDecodeError" in capsys.readouterr().err
+    assert "a: JSONDecodeError" in caplog.messages
 
 
 def test_reconcile_expires_only_unlocked_stale_runs_without_docker(tmp_path, monkeypatch):
@@ -477,7 +480,9 @@ def test_reconcile_keeps_staging_when_abandon_fails(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["guard", "directory"])
-def test_reconcile_isolates_unopenable_project_staging(tmp_path, monkeypatch, capsys, failure):
+def test_reconcile_isolates_unopenable_project_staging(tmp_path, monkeypatch, caplog, failure):
+    caplog.set_level(logging.WARNING, logger="tracecad.firmware.worker")
+
     class Projects:
         root = tmp_path
 
@@ -516,9 +521,9 @@ def test_reconcile_isolates_unopenable_project_staging(tmp_path, monkeypatch, ca
     assert paths[0].exists()
     assert not paths[1].exists()
     assert ledgers[1].get(runs[1]["id"])["status"] == "error"
-    assert capsys.readouterr().err.strip() == (
+    assert caplog.messages == [(
         "a: IsADirectoryError" if failure == "guard" else "a: PermissionError"
-    )
+    )]
 
 
 def test_reconcile_removes_only_listed_orphan(tmp_path, monkeypatch):
@@ -579,6 +584,8 @@ def test_reconcile_waits_until_staging_directory_is_locked(tmp_path, monkeypatch
 
 
 def test_sigterm_worker_main_cleans_and_records_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker, "configure_logging", lambda: None)
+
     class Projects(Store):
         def list(self):
             return [{"name": "test"}]
