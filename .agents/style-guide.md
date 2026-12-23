@@ -32,11 +32,13 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 ## Fixed hooks
 
 - Names: "Project views" holds every tab and "Add view". Tabs: "Files", "Schematic", "Layout",
-  "3D View", "Components", "Nets", "BOM", "Lab", "Checks…". Buttons "Inspector", "Objects", "View"
+  "3D View", "Components", "Nets", "BOM", "Lab", "Checks…", "Notes…". Buttons "Inspector", "Objects", "View"
   and "Update renders" are fixed; no new control may take the exact name "View", "Objects" or
   "Inspector". The Share button's accessible name includes general access, for example
   "Share project, Private"; `#share-trigger` omits the state until its summary loads.
 - "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
+- "Checks…" and "Notes…" carry their counts after the name. Checks and Notes are open by default,
+  closable and offered in "Add view".
 - Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#lab-title`, `#files-title`, `#checks-title`, `#checks-master-detail`,
@@ -64,6 +66,11 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   names its source job.
 - Checks hooks: `#checks-findings-panel`, `#checks-rules`, `[data-rule-filter]`,
   `[data-rule-list-toggle]`.
+- Notes hooks: `#notes-view`, `#notes-panel`, `#notes-title`, `#notes-status`, `#notes-toolbar`,
+  `#notes-search`, `#notes-count`, `#notes-add`, `#notes-read-only`, `#notes-composer`, `#notes-new`,
+  `#notes-composer-error`, `#notes-list-panel`, `#notes-list`, `#notes-empty`. Each note is
+  `[data-note-id]` with `[data-author-kind]` and `id="note-<id>"`; its Edit button is
+  `id="note-edit-<id>"` and its edit field `id="note-text-<id>"`.
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
@@ -97,7 +104,7 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | Token | Role |
 |---|---|
 | `--color-chrome`, `--color-panel` | app bar and rail; docked panes, section panels, drawers and Inspect |
-| `--color-desk` | ground of `#trace-app`, `#workspace`, ProjectHome, Onboarding, Files, Checks, Lab and management pages |
+| `--color-desk` | ground of `#trace-app`, `#workspace`, ProjectHome, Onboarding, Files, Checks, Notes, Lab and management pages |
 | `--color-editor` | DesignTable pages, `#checks-scroll` table surface and `--scope-lane` |
 | `--color-tray`, `--color-tray-hover`, `--color-tab-active` | tab rail and actions tray; hovered chip; active inset chip |
 | `--color-widget` | menus, zoom bar, inspector peek, overlays, records inside a panel |
@@ -149,7 +156,7 @@ No fallback values inside `var()`.
 - Droid Sans (`--font-ui`) ships as 400 and 700 only; 600 and up render as Bold. Fira Code
   (`--font-mono`) ships as 400 and 500. Both are bundled in `apps/web/public/fonts`.
 - Scale: `--text-xs` 11px, `--text-sm` 12px, `--text-base` 13px, `--text-lg` 16px.
-- One `h2.page-title` per view: `sr-only` for tabbed Files, Checks, Components, Nets, BOM, Lab and
+- One `h2.page-title` per view: `sr-only` for tabbed Files, Checks, Notes, Components, Nets, BOM, Lab and
   ProjectHome, preserving `tabIndex={-1}` focus targets and `aria-labelledby`; visible 13px
   (`--text-base`) for Account, Share, Admin and menu Onboarding; visible 16px (`--text-lg`) for
   AccountGate, first-login Welcome to Trace and server-rendered OAuth pages. Mono (`.mono`,
@@ -163,7 +170,7 @@ No fallback values inside `var()`.
   and normal text (fail text uses `--color-error`), without border or fill. Use in rows, lists,
   tables, steps, checks and inline alerts.
 - `.badge[data-status][data-variant='tag']` is an 18px-high, borderless 4px-radius tag with 14%
-  tonal fill. Use for categories (KiCad, Stated, submission, review only, Viewer, Editor, New,
+  tonal fill. Use for categories (KiCad, Stated, submission, review only, Viewer, Editor, Agent, New,
   Private, Unverified) and at most one headline status per panel header.
 - `.badge[data-variant='count']` is a 16px-high 999px pill with tabular figures and 18% tonal fill,
   for numbers only. Never wrap revisions or hashes in `.badge`.
@@ -221,6 +228,7 @@ No fallback values inside `var()`.
   measurement is running.
 - Escape closes an open combobox list first, then the topmost thing only, in this order: open menus, measuring, layer focus, the panel
   holding focus, net, selection, then drawers.
+- An open note form handles Escape itself, before that order: it closes when unchanged and asks when changed.
 - View drawer: presets (All, Copper, Top, Bottom), then the grouped layer list `#layer-list`, then
   `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom, Documentation.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
@@ -242,7 +250,8 @@ respects `prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
 The member picker uses the local class `.share-picker`; the Share button uses `.share-trigger`.
 `InfoTip` (`InfoTip.tsx`) is an `.icon-btn` with the `Info` icon that opens a native `[popover]`
 note. `.popover` is the surface for any native popover and anchors to its invoker where
-`position-area` is supported.
+`position-area` is supported. `.field-control[data-multiline]` is the multiline text field; Notes uses it for
+its composer and its edit field.
 
 Never separate values with a text character such as `·`, `•` or `|`. Use `MetaRow` (`MetaRow.tsx`),
 which draws an element between items. Where HTML cannot go (SVG `<title>`, `aria-label`,
@@ -267,6 +276,8 @@ button for its form.
 - Escape cancels a confirmation first, is ignored inside a one-time link, and otherwise closes the
   page.
 - Rarely used forms stay folded.
+- `InlineConfirm` and `ErrorBanner` from `accounts/shared.tsx` are also used outside the management
+  pages: Notes uses them.
 - Desk pages inherit the workspace's 9px inset. Set `--record-columns` and, where needed,
   `--record-columns-phone` for record layouts.
 
@@ -283,7 +294,10 @@ button for its form.
   grouped by purpose. A group heading names a non-ready source status and a `submission` or
   `review only` tag. There is no job picker. Each step has one fold and no nested disclosure.
   A step body never restates its summary. Checks uses rule-family master-detail,
-  a 78ch finding measure and a sibling `#design-notes` panel. Lab splits Firmware Bench and
+  a 78ch finding measure and a sibling `#design-notes` panel labelled "Board notes". Notes has a
+  toolbar panel, a composer panel while adding, and a list panel of `.record` notes with a 78ch
+  measure. Notes are a small part of Markdown, rendered as elements and never as HTML; the page
+  stays mounted while hidden, so a draft survives. Lab splits Firmware Bench and
   Instrument, and uses a sticky Circuit sidebar alongside a Scope/Events grid.
 - Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge.

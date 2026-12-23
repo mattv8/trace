@@ -361,6 +361,9 @@ Simulation results are stored in the project folder, in `lab-results`, up to
 [Back up both volumes](#back-up-and-restore-both-volumes) archive the whole
 store, so they include the live serial output and the simulation results.
 
+Project notes are stored in the project folder, in `notes`: up to 500 notes per
+project, each of at most 8,000 characters. The backups include them.
+
 Without the emulator, a run is refused with "Firmware runs are not available on
 this server." Everything else keeps working. A queued run that no worker takes
 ends as an error after 24 hours.

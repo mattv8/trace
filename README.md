@@ -306,9 +306,13 @@ Edits require the current revision ID as `expected`; on conflict, inspect the
 new head and reapply the intended change. `project_restore` creates a new head
 from an earlier revision, `project_evidence` records decisions, sources and
 unresolved questions, and `project_rules` replaces the [rules a design states
-for itself](docs/pcbway.md#rules-a-design-states-for-itself). For client configurations, read-only connection
-checks, and the difference between local `TRACE_HOME` and hosted `/mcp` setup,
-see [Connect an AI harness](docs/byoh.md).
+for itself](docs/pcbway.md#rules-a-design-states-for-itself). `project_notes`
+reads and `project_note` writes the project's notes: hand-offs, failed attempts
+and their reasons, shared by agents and people in the **Notes** tab. Notes do
+not change the design or save a revision. Facts about the board itself belong
+in the design's `notes`, shown as **Board notes** on Checks. For client
+configurations, read-only connection checks, and the difference between local
+`TRACE_HOME` and hosted `/mcp` setup, see [Connect an AI harness](docs/byoh.md).
 
 Download the `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` files together to open
 the project in KiCad. Work on a copy: Trace regenerates from `design.json` and
