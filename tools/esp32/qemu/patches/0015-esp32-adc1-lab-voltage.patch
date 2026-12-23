@@ -1,0 +1,1268 @@
+From 0bd465c01fe7978a118a47ba333ac77ea2273ad8 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Tue, 22 Dec 2026 22:10:31 -0700
+Subject: [PATCH] esp32: ADC1 single reads with voltages from the lab script
+
+The SENS block was an unimplemented region that reads zero, so a firmware that reads ADC1
+waited for the done bit inside a critical section until the interrupt watchdog reset it.
+
+A device now holds the five registers a single read under software control uses:
+SAR_READ_CTRL, SAR_MEAS_WAIT2, SAR_START_FORCE, SAR_ATTEN1 and SAR_MEAS_START1. Every other
+register of the block keeps reading zero and ignoring writes, without a record. A conversion is
+instantaneous. Its code is the highest one whose voltage, by the characterisation of ESP-IDF
+v4.4.7 for ADC1 and a reference of 1100 mV, does not exceed the declared voltage. The data
+polarity and the width of 9 to 12 bits follow the registers.
+
+The lab script of patch 0013 gets a line "A <time_ns> <gpio> <millivolts>" for GPIO32 to
+GPIO39, and the event stream reports it when it is applied. A pin with a voltage takes no
+digital input, pull or feedback.
+
+A conversion the model cannot answer completes with code zero, so that the firmware goes on,
+and writes a U record of block "sens" to the pin tap: a pin whose voltage is not known (once
+for each pin), a selection that is not exactly one channel, a sample width that differs from
+the output width, or a converter that is stopped or forced off (once for each reason). The
+voltage of GPIO36 and GPIO39 is not known while the Hall sensor is powered, so the GPIO model
+now holds RTC_IO_HALL_SENS, which read zero before.
+
+The block belongs to the RTC domain. Declared voltages are the outside world's: no reset
+changes them.
+---
+ hw/gpio/esp32_gpio.c                |  76 +++-
+ hw/misc/esp32_sens.c                | 333 ++++++++++++++++
+ hw/misc/meson.build                 |   1 +
+ hw/xtensa/esp32.c                   |  10 +
+ include/hw/gpio/esp32_gpio.h        |   8 +
+ include/hw/misc/esp32_sens.h        |  33 ++
+ include/hw/xtensa/esp32.h           |   2 +
+ tests/qtest/meson.build             |   1 +
+ tests/qtest/trace-esp32-sens-test.c | 562 ++++++++++++++++++++++++++++
+ 9 files changed, 1022 insertions(+), 4 deletions(-)
+ create mode 100644 hw/misc/esp32_sens.c
+ create mode 100644 include/hw/misc/esp32_sens.h
+ create mode 100644 tests/qtest/trace-esp32-sens-test.c
+
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index eb4b605..246594f 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -440,6 +440,11 @@ static char esp32_gpio_matrix_drive(Esp32GpioState *s, unsigned pad,
+  * output pad has an ADC route. Every route bit is known at reset and no write
+  * can make one unknown, so a route is never unknown.
+  */
++/* RTC_IO_HALL_SENS_REG and its fields (SDK, rtc_io_reg.h) */
++#define RTCIO_HALL_SENS 0x78
++#define RTCIO_XPD_HALL BIT(31)
++#define RTCIO_HALL_PHASE BIT(30)
++
+ #define RTCIO_SENSOR_PADS 0
+ #define RTCIO_ADC_PAD 1
+ #define RTCIO_PAD_DAC1 2
+@@ -1771,6 +1776,7 @@ void esp32_gpio_reset_rtc_io(Esp32GpioState *s)
+     s->rtc_gpio_out = 0;
+     s->rtc_gpio_enable = 0;
+     s->sar_i2c_io = 0;
++    s->hall_sens = 0;
+ }
+ 
+ static uint64_t esp32_gpio_rtcio_read(void *opaque, hwaddr addr,
+@@ -1787,6 +1793,9 @@ static uint64_t esp32_gpio_rtcio_read(void *opaque, hwaddr addr,
+     if (word == ESP32_RTCIO_DIG_PAD_HOLD) {
+         return s->dig_pad_hold >> shift;
+     }
++    if (word == RTCIO_HALL_SENS) {
++        return s->hall_sens >> shift;
++    }
+     idx = esp32_gpio_rtcio_index(word);
+     return idx < 0 ? 0 : s->rtc_io[idx] >> shift;
+ }
+@@ -1830,6 +1839,11 @@ static void esp32_gpio_rtcio_write(void *opaque, hwaddr addr, uint64_t value,
+         esp32_gpio_sar_i2c_write(s, shift, size, value);
+         return;
+     }
++    if (word == RTCIO_HALL_SENS) {
++        s->hall_sens = deposit32(s->hall_sens, shift, size * 8, value) &
++                       (RTCIO_XPD_HALL | RTCIO_HALL_PHASE);
++        return;
++    }
+     idx = esp32_gpio_rtcio_index(word);
+     if (idx < 0) {
+         return;
+@@ -1891,14 +1905,21 @@ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+     }
+ }
+ 
++/* ADC1 is on GPIO32 to GPIO39; a pad takes no more than its supply */
++#define LAB_FIRST_ANALOG_PIN 32
++#define LAB_MAX_MV 3300
++
+ /* Digital contact harness. External levels never modify the output tap. */
+ typedef struct {
+     int64_t deadline;
+     int source;
+     unsigned pin;
+-    char level;
++    char level;             /* LAB_ANALOG: the edge sets a voltage */
++    unsigned mv;
+ } LabEdge;
+ 
++#define LAB_ANALOG 'A'
++
+ typedef struct {
+     int source;
+     int64_t delay;
+@@ -1906,6 +1927,9 @@ typedef struct {
+     char previous;
+     char pull;
+     bool scripted;
++    bool analog;            /* the script declares voltages for the pin */
++    bool has_voltage;       /* one of them has been applied */
++    unsigned mv;
+ } LabInput;
+ 
+ typedef struct Esp32Lab {
+@@ -1933,12 +1957,43 @@ static void lab_emit(Esp32GpioState *s, const char *text)
+     }
+ }
+ 
++static void lab_apply_voltage(Esp32GpioState *s, LabEdge edge, int64_t now)
++{
++    LabInput *input = &s->lab->inputs[edge.pin];
++    char line[80];
++
++    input->has_voltage = true;
++    input->mv = edge.mv;
++    snprintf(line, sizeof(line), "A %" PRId64 " %u %u\n", now, edge.pin,
++             edge.mv);
++    lab_emit(s, line);
++}
++
++bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv)
++{
++    Esp32GpioState *s = opaque;
++
++    if (!s->lab || !s->lab->inputs[gpio].has_voltage) {
++        return false;
++    }
++    /* The Hall sensor, while powered, adds its unknown voltage to these pins */
++    if ((s->hall_sens & RTCIO_XPD_HALL) && (gpio == 36 || gpio == 39)) {
++        return false;
++    }
++    *mv = s->lab->inputs[gpio].mv;
++    return true;
++}
++
+ static void lab_apply(Esp32GpioState *s, LabEdge edge, int64_t now)
+ {
+     uint64_t bit = BIT_ULL(edge.pin);
+     char level = edge.level;
+     char line[80];
+ 
++    if (level == LAB_ANALOG) {
++        lab_apply_voltage(s, edge, now);
++        return;
++    }
+     if (level == 'Z' && s->lab->inputs[edge.pin].pull) {
+         level = s->lab->inputs[edge.pin].pull;
+     }
+@@ -2053,7 +2108,7 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+     if (!live && count == 3 && !strcmp(fields[0], "P")) {
+         pin = lab_pin(fields[1]);
+         input = &s->lab->inputs[pin];
+-        if (input->pull) {
++        if (input->pull || input->analog) {
+             lab_invalid();
+         }
+         input->pull = '0' + lab_number(fields[2], 1);
+@@ -2064,7 +2119,7 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+         pin = lab_pin(fields[2]);
+         input = &s->lab->inputs[pin];
+         if (source >= 34 || source == pin || input->source >= 0 ||
+-            input->scripted) {
++            input->scripted || input->analog) {
+             lab_invalid();
+         }
+         input->source = source;
+@@ -2077,11 +2132,24 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+ 
+         pin = lab_pin(fields[count - 2]);
+         input = &s->lab->inputs[pin];
+-        if (input->source >= 0 || (live && input->scripted)) {
++        if (input->source >= 0 || input->analog ||
++            (live && input->scripted)) {
+             lab_invalid();
+         }
+         input->scripted = !live;
+         lab_schedule(s, (LabEdge){ when, -1, pin, level });
++    } else if (!live && count == 4 && !strcmp(fields[0], "A")) {
++        int64_t when = lab_number(fields[1], 60000000000ULL);
++
++        pin = lab_pin(fields[2]);
++        input = &s->lab->inputs[pin];
++        if (pin < LAB_FIRST_ANALOG_PIN || input->source >= 0 ||
++            input->pull || input->scripted) {
++            lab_invalid();
++        }
++        input->analog = true;
++        lab_schedule(s, (LabEdge){ when, -1, pin, LAB_ANALOG,
++                                   lab_number(fields[3], LAB_MAX_MV) });
+     } else {
+         lab_invalid();
+     }
+diff --git a/hw/misc/esp32_sens.c b/hw/misc/esp32_sens.c
+new file mode 100644
+index 0000000..7ab0618
+--- /dev/null
++++ b/hw/misc/esp32_sens.c
+@@ -0,0 +1,333 @@
++/*
++ * ESP32 SENS block: single reads of ADC1 (TRM chapter 29).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The block holds the registers an ADC1 single read under software control
++ * uses. Every other register of the block reads zero and ignores writes, as the
++ * placeholder below this overlay does: ADC2, touch, ULP, hall and temperature
++ * sensor are not modelled, and neither are conversions that the ULP or the
++ * digital controller starts.
++ *
++ * A conversion is instantaneous. Its input is the voltage a test declares for
++ * the pin. A conversion whose result the model cannot state completes with code
++ * zero (all ones in the register while the data are inverted, as after a reset),
++ * so that the firmware does not wait for ever, and writes a U record of block
++ * "sens" to the pin tap: once for each pin without a known voltage, and once for
++ * each other reason.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/host-utils.h"
++#include "qemu/log.h"
++#include "hw/misc/esp32_sens.h"
++#include "hw/misc/esp32_trace.h"
++#include "hw/resettable.h"
++
++#define ESP32_SENS_NAME "esp32.sens"
++#define ESP32_SENS_SIZE 0x400
++
++/* Register offsets, fields and reset values: ESP-IDF v4.4.7, sens_reg.h */
++#define SENS_SAR_READ_CTRL 0x000
++#define SENS_SAR_MEAS_WAIT2 0x00c
++#define SENS_SAR_START_FORCE 0x02c
++#define SENS_SAR_ATTEN1 0x034
++#define SENS_SAR_MEAS_START1 0x054
++
++#define READ_CTRL_RESET 0x00070902
++#define MEAS_WAIT2_RESET 0x0020000a
++#define START_FORCE_RESET 0x0000000f
++#define ATTEN1_RESET 0xffffffff
++#define MEAS_START1_RESET 0
++
++#define SAR1_DATA_INV BIT(28)
++#define SAR1_DIG_FORCE BIT(27)
++#define SAR1_SAMPLE_BIT_SHIFT 16
++#define SAR1_BIT_WIDTH_SHIFT 0
++#define SAR1_STOP BIT(23)
++#define BIT_WIDTH_LENGTH 2
++#define FORCE_XPD_SAR_SHIFT 18
++#define FORCE_XPD_SAR_LENGTH 2
++#define FORCE_XPD_SAR_OFF 2
++
++#define SAR1_EN_PAD_FORCE BIT(31)
++#define SAR1_EN_PAD_SHIFT 19
++#define SAR1_EN_PAD_LENGTH 12
++#define MEAS1_START_FORCE BIT(18)
++#define MEAS1_START_SAR BIT(17)
++#define MEAS1_DONE_SAR BIT(16)
++#define MEAS1_DATA_MASK 0xffff
++
++#define ADC1_CHANNELS 8
++#define ADC1_MIN_BITS 9
++#define ADC1_MAX_CODE 4095
++#define ADC1_ATTEN_11DB 3
++
++/* Bits of Esp32SensState.reported: 0 to 7 are channels without a known voltage */
++#define REPORT_CHANNEL_SELECT 8
++#define REPORT_WIDTH 9
++#define REPORT_POWER 10
++#define REPORT_STOPPED 11
++
++static const uint8_t adc1_gpio[ADC1_CHANNELS] = {
++    36, 37, 38, 39, 32, 33, 34, 35
++};
++
++/*
++ * The voltage that Espressif's characterisation gives for a 12-bit code, with
++ * the default reference of 1100 mV (the emulated eFuse holds no calibration).
++ * The numbers are those of ESP-IDF v4.4.7, esp_adc_cal.c, for ADC1: a line per
++ * attenuation, and for 11 dB two curves, for references of 1000 and 1200 mV,
++ * from code 2880 on. 1100 mV is their middle.
++ */
++#define VREF_MV 1100
++#define CURVE_FIRST_CODE 2880
++#define CURVE_STEP 64
++#define CURVE_POINTS 20
++
++static const uint32_t adc1_scale[4] = { 57431, 76236, 105481, 196602 };
++static const uint32_t adc1_offset_mv[4] = { 75, 78, 107, 142 };
++
++static const uint16_t adc1_curve_1000mv[CURVE_POINTS] = {
++    2240, 2297, 2352, 2405, 2457, 2512, 2564, 2616, 2664, 2709,
++    2754, 2795, 2832, 2868, 2903, 2937, 2969, 3000, 3030, 3060
++};
++static const uint16_t adc1_curve_1200mv[CURVE_POINTS] = {
++    2667, 2706, 2745, 2780, 2813, 2844, 2873, 2901, 2928, 2956,
++    2982, 3006, 3032, 3059, 3084, 3110, 3135, 3160, 3184, 3209
++};
++
++static uint32_t adc1_curve_sum(unsigned point)
++{
++    return adc1_curve_1000mv[point] + adc1_curve_1200mv[point];
++}
++
++static uint32_t adc1_millivolts(unsigned atten, uint32_t code)
++{
++    uint32_t slope = VREF_MV * adc1_scale[atten] / (ADC1_MAX_CODE + 1);
++    uint32_t line = (slope * code + 32768) / 65536 + adc1_offset_mv[atten];
++    uint32_t point, past, curve;
++
++    if (atten != ADC1_ATTEN_11DB || code < CURVE_FIRST_CODE) {
++        return line;
++    }
++    point = (code - CURVE_FIRST_CODE) / CURVE_STEP;
++    past = (code - CURVE_FIRST_CODE) % CURVE_STEP;
++    curve = (adc1_curve_sum(point) * (CURVE_STEP - past) +
++             adc1_curve_sum(point + 1) * past + CURVE_STEP) / (2 * CURVE_STEP);
++    if (code > CURVE_FIRST_CODE + CURVE_STEP) {
++        return curve;
++    }
++    /* The first step leads from the line to the curve */
++    past = code - CURVE_FIRST_CODE;
++    return (line * (CURVE_STEP - past) + curve * past + CURVE_STEP / 2) /
++           CURVE_STEP;
++}
++
++/* The highest code whose voltage does not exceed mv; the voltage never falls */
++static uint32_t adc1_code(unsigned atten, uint32_t mv)
++{
++    uint32_t low = 0;
++    uint32_t high = ADC1_MAX_CODE;
++
++    while (low < high) {
++        uint32_t middle = (low + high + 1) / 2;
++
++        if (adc1_millivolts(atten, middle) <= mv) {
++            low = middle;
++        } else {
++            high = middle - 1;
++        }
++    }
++    return low;
++}
++
++static void sens_report(Esp32SensState *s, unsigned reason)
++{
++    if (s->reported & BIT(reason)) {
++        return;
++    }
++    s->reported |= BIT(reason);
++    esp32_trace_unmodelled("sens", SENS_SAR_MEAS_START1, s->meas_start1);
++}
++
++/* The 12-bit code of the selected channel, or zero and a report */
++static uint32_t sens_sample(Esp32SensState *s)
++{
++    uint32_t channels = extract32(s->meas_start1, SAR1_EN_PAD_SHIFT,
++                                  SAR1_EN_PAD_LENGTH);
++    unsigned channel;
++    unsigned mv;
++
++    if (extract32(s->meas_wait2, FORCE_XPD_SAR_SHIFT, FORCE_XPD_SAR_LENGTH) ==
++        FORCE_XPD_SAR_OFF) {
++        sens_report(s, REPORT_POWER);
++        return 0;
++    }
++    if (s->start_force & SAR1_STOP) {
++        sens_report(s, REPORT_STOPPED);
++        return 0;
++    }
++    if (extract32(s->read_ctrl, SAR1_SAMPLE_BIT_SHIFT, BIT_WIDTH_LENGTH) !=
++        extract32(s->start_force, SAR1_BIT_WIDTH_SHIFT, BIT_WIDTH_LENGTH)) {
++        sens_report(s, REPORT_WIDTH);
++        return 0;
++    }
++    if (!is_power_of_2(channels) || channels >= BIT(ADC1_CHANNELS)) {
++        sens_report(s, REPORT_CHANNEL_SELECT);
++        return 0;
++    }
++    channel = ctz32(channels);
++    if (!s->voltage ||
++        !s->voltage(s->voltage_opaque, adc1_gpio[channel], &mv)) {
++        sens_report(s, channel);
++        return 0;
++    }
++    return adc1_code(extract32(s->atten1, channel * 2, 2), mv);
++}
++
++static void sens_convert(Esp32SensState *s)
++{
++    unsigned bits = ADC1_MIN_BITS + extract32(s->start_force,
++                                              SAR1_BIT_WIDTH_SHIFT,
++                                              BIT_WIDTH_LENGTH);
++    uint32_t data = sens_sample(s) >> (12 - bits);
++
++    /* The converter delivers the inverted code; the bit turns it upright */
++    if (!(s->read_ctrl & SAR1_DATA_INV)) {
++        data ^= MAKE_64BIT_MASK(0, bits);
++    }
++    s->meas_start1 = (s->meas_start1 & ~MEAS1_DATA_MASK) | data |
++                     MEAS1_DONE_SAR;
++}
++
++static void sens_write_meas_start1(Esp32SensState *s, uint32_t value)
++{
++    const uint32_t read_only = MEAS1_DONE_SAR | MEAS1_DATA_MASK;
++    const uint32_t software = SAR1_EN_PAD_FORCE | MEAS1_START_FORCE;
++    bool started = s->meas_start1 & MEAS1_START_SAR;
++
++    s->meas_start1 = (value & ~read_only) | (s->meas_start1 & read_only);
++    if (!(value & MEAS1_START_SAR)) {
++        s->meas_start1 &= ~MEAS1_DONE_SAR;
++    } else if (!started && (value & software) == software &&
++               !(s->read_ctrl & SAR1_DIG_FORCE)) {
++        sens_convert(s);
++    }
++}
++
++/* The register at a word offset, or NULL for one the model does not hold */
++static uint32_t *sens_register(Esp32SensState *s, hwaddr word)
++{
++    switch (word) {
++    case SENS_SAR_READ_CTRL:
++        return &s->read_ctrl;
++    case SENS_SAR_MEAS_WAIT2:
++        return &s->meas_wait2;
++    case SENS_SAR_START_FORCE:
++        return &s->start_force;
++    case SENS_SAR_ATTEN1:
++        return &s->atten1;
++    case SENS_SAR_MEAS_START1:
++        return &s->meas_start1;
++    default:
++        return NULL;
++    }
++}
++
++static uint64_t esp32_sens_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Esp32SensState *s = ESP32_SENS(opaque);
++    uint32_t *reg = sens_register(s, offset & ~(hwaddr)3);
++
++    if (!reg) {
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented device read  "
++                      "(size %d, offset 0x%03" HWADDR_PRIx ")\n",
++                      ESP32_SENS_NAME, size, offset);
++        return 0;
++    }
++    return extract32(*reg, (offset & 3) * 8, size * 8);
++}
++
++static void esp32_sens_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    Esp32SensState *s = ESP32_SENS(opaque);
++    uint32_t *reg = sens_register(s, offset & ~(hwaddr)3);
++    uint32_t merged;
++
++    if (!reg) {
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented device write "
++                      "(size %d, offset 0x%03" HWADDR_PRIx
++                      ", value 0x%0*" PRIx64 ")\n",
++                      ESP32_SENS_NAME, size, offset, size << 1, value);
++        return;
++    }
++    merged = deposit32(*reg, (offset & 3) * 8, size * 8, value);
++    if (reg == &s->meas_start1) {
++        sens_write_meas_start1(s, merged);
++    } else {
++        *reg = merged;
++    }
++}
++
++static const MemoryRegionOps esp32_sens_ops = {
++    .read = esp32_sens_read,
++    .write = esp32_sens_write,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 4,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
++void esp32_sens_set_voltage_source(Esp32SensState *s, Esp32SensVoltageFn fn,
++                                   void *opaque)
++{
++    s->voltage = fn;
++    s->voltage_opaque = opaque;
++}
++
++static void esp32_sens_realize(DeviceState *dev, Error **errp)
++{
++    Esp32SensState *s = ESP32_SENS(dev);
++
++    memory_region_init_io(&s->iomem, OBJECT(s), &esp32_sens_ops, s,
++                          ESP32_SENS_NAME, ESP32_SENS_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
++}
++
++/* Declared voltages belong to the outside world: no reset changes them */
++static void esp32_sens_reset_hold(Object *obj, ResetType type)
++{
++    Esp32SensState *s = ESP32_SENS(obj);
++
++    s->read_ctrl = READ_CTRL_RESET;
++    s->meas_wait2 = MEAS_WAIT2_RESET;
++    s->start_force = START_FORCE_RESET;
++    s->atten1 = ATTEN1_RESET;
++    s->meas_start1 = MEAS_START1_RESET;
++}
++
++static void esp32_sens_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = esp32_sens_realize;
++    rc->phases.hold = esp32_sens_reset_hold;
++}
++
++static const TypeInfo esp32_sens_info = {
++    .name = TYPE_ESP32_SENS,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32SensState),
++    .class_init = esp32_sens_class_init,
++};
++
++static void esp32_sens_register_types(void)
++{
++    type_register_static(&esp32_sens_info);
++}
++
++type_init(esp32_sens_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 23e8d1a..77b2965 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -146,6 +146,7 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files(
+   'esp32_ledc.c',
+   'esp32_rmt.c',
+   'esp32_apb_ctrl.c',
++  'esp32_sens.c',
+   'esp32_flash_enc.c',
+   'ssi_psram.c'
+ ))
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index 874556f..316df0c 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -12,6 +12,7 @@
+ #include "qemu/log.h"
+ #include "hw/qdev-clock.h"
+ #include "hw/misc/esp32_apb_ctrl.h"
++#include "hw/misc/esp32_sens.h"
+ #include "qemu/error-report.h"
+ #include "qemu/units.h"
+ #include "qapi/error.h"
+@@ -288,6 +289,8 @@ static void esp32_soc_reset(DeviceState *dev)
+          * not resolve the pads: the GPIO device reset below does, once.
+          */
+         esp32_gpio_reset_rtc_io(&s->gpio);
++        /* The SENS block (ADC1) is in the RTC domain too */
++        device_cold_reset(DEVICE(&s->sens));
+     }
+     if (s->requested_reset & ESP32_SOC_RESET_PERIPH) {
+         device_cold_reset(DEVICE(&s->dport));
+@@ -597,6 +600,11 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+     esp32_soc_add_periph_region(sys_mem, &s->gpio, 1, DR_REG_IO_MUX_BASE, 1);
+     esp32_soc_add_periph_region(sys_mem, &s->gpio, 2, DR_REG_RTCIO_BASE, 1);
+ 
++    qdev_realize(DEVICE(&s->sens), &s->rtc_bus, &error_fatal);
++    /* ADC1: overlays the stub; the lab script declares the voltages */
++    esp32_soc_add_periph_region(sys_mem, &s->sens, 0, DR_REG_SENS_BASE, 1);
++    esp32_sens_set_voltage_source(&s->sens, esp32_gpio_lab_voltage, &s->gpio);
++
+     qdev_realize(DEVICE(&s->rmt), &s->periph_bus, &error_fatal);
+     esp32_soc_add_periph_device(sys_mem, &s->rmt, DR_REG_RMT_BASE);
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->rmt), 0,
+@@ -840,6 +848,8 @@ static void esp32_soc_init(Object *obj)
+     object_initialize_child(obj, "rmt", &s->rmt, TYPE_ESP32_RMT);
+     object_initialize_child(obj, "apbctrl", &s->apbctrl, TYPE_ESP32_APB_CTRL);
+ 
++    object_initialize_child(obj, "sens", &s->sens, TYPE_ESP32_SENS);
++
+     object_initialize_child(obj, "dport", &s->dport, TYPE_ESP32_DPORT);
+ 
+     object_initialize_child(obj, "intmatrix", &s->intmatrix, TYPE_ESP32_INTMATRIX);
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 3b8e216..e774603 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -132,6 +132,8 @@ typedef struct Esp32GpioState {
+     uint32_t rtc_gpio_enable;
+     /* SAR_I2C_IO as last written: its modelled fields only */
+     uint32_t sar_i2c_io;
++    /* RTC_IO_HALL_SENS as last written */
++    uint32_t hall_sens;
+     /* The pin tap (trace-tap 1 records), attached by the tap property */
+     CharBackend tap;
+ 
+@@ -155,6 +157,12 @@ void esp32_gpio_reset_rtc_io(Esp32GpioState *s);
+ void esp32_gpio_set_pad_high_notify(Esp32GpioState *s, Esp32GpioPadHighFn fn,
+                                     void *opaque);
+ 
++/*
++ * The voltage the lab script has declared for a pin, in millivolts; false when
++ * there is none, or when the Hall sensor changes it. opaque is the Esp32GpioState (an Esp32SensVoltageFn).
++ */
++bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv);
++
+ /* Releases (or restores) every pad, as EN low does; a model rule, see the .c file */
+ 
+ typedef struct Esp32GpioClass {
+diff --git a/include/hw/misc/esp32_sens.h b/include/hw/misc/esp32_sens.h
+new file mode 100644
+index 0000000..6ea2212
+--- /dev/null
++++ b/include/hw/misc/esp32_sens.h
+@@ -0,0 +1,33 @@
++/*
++ * ESP32 SENS block: single reads of ADC1 (TRM chapter 29).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++
++#define TYPE_ESP32_SENS "misc.esp32.sens"
++#define ESP32_SENS(obj) OBJECT_CHECK(Esp32SensState, (obj), TYPE_ESP32_SENS)
++
++/* The voltage at a pin, in millivolts; false when it is not known */
++typedef bool (*Esp32SensVoltageFn)(void *opaque, unsigned gpio, unsigned *mv);
++
++typedef struct Esp32SensState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++
++    uint32_t read_ctrl;
++    uint32_t meas_wait2;
++    uint32_t start_force;
++    uint32_t atten1;
++    uint32_t meas_start1;
++
++    /* What the run has already reported as unmodelled; no reset clears it */
++    uint32_t reported;
++
++    Esp32SensVoltageFn voltage;
++    void *voltage_opaque;
++} Esp32SensState;
++
++void esp32_sens_set_voltage_source(Esp32SensState *s, Esp32SensVoltageFn fn,
++                                   void *opaque);
+diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
+index 43fcdcb..17dbff1 100644
+--- a/include/hw/xtensa/esp32.h
++++ b/include/hw/xtensa/esp32.h
+@@ -14,6 +14,7 @@
+ #include "hw/misc/esp32_ledc.h"
+ #include "hw/misc/esp32_rmt.h"
+ #include "hw/misc/esp32_apb_ctrl.h"
++#include "hw/misc/esp32_sens.h"
+ #include "hw/misc/esp32_rsa.h"
+ #include "hw/timer/esp32_frc_timer.h"
+ #include "hw/timer/esp32_timg.h"
+@@ -54,6 +55,7 @@ typedef struct Esp32SocState {
+     Esp32LEDCState ledc;
+     Esp32RmtState rmt;
+     Esp32ApbCtrlState apbctrl;
++    Esp32SensState sens;
+     Esp32EfuseState efuse;
+     Esp32FlashEncryptionState flash_enc;
+     ESPRgbState rgb;
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 2a750bb..53fda72 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -281,6 +281,7 @@ qtests_xtensa = \
+     'esp32-faults-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-rmt-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-clock-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-sens-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
+diff --git a/tests/qtest/trace-esp32-sens-test.c b/tests/qtest/trace-esp32-sens-test.c
+new file mode 100644
+index 0000000..13be561
+--- /dev/null
++++ b/tests/qtest/trace-esp32-sens-test.c
+@@ -0,0 +1,562 @@
++/*
++ * ESP32 ADC1 single reads through the SENS block, with voltages from the lab
++ * script. The register sequence is the one of ESP-IDF v4.4.7 (adc_ll.h).
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "libqtest.h"
++#include "esp32-tap.h"
++
++#define SENS_BASE 0x3ff48800
++#define SENS_APB_BASE 0x60008800
++#define READ_CTRL 0x00
++#define MEAS_WAIT2 0x0c
++#define START_FORCE 0x2c
++#define ATTEN1 0x34
++#define SLAVE_ADDR1 0x3c
++#define MEAS_START1 0x54
++#define SENS_END 0x400
++
++#define HALL_SENS 0x3ff48478
++#define XPD_HALL BIT(31)
++#define HALL_PHASE BIT(30)
++
++#define SAR1_STOP BIT(23)
++#define DATA_INV BIT(28)
++#define DIG_FORCE BIT(27)
++#define EN_PAD_FORCE BIT(31)
++#define EN_PAD(mask) ((uint32_t)(mask) << 19)
++#define START_FORCED BIT(18)
++#define START BIT(17)
++#define DONE BIT(16)
++
++#define DEFAULT_ATTEN 3
++#define WIDTH_12 3
++
++static Esp32TapFile tap;
++
++/* Starts the machine with a tap and a lab script; its events go to a file */
++static QTestState *start(const char *script, char **events)
++{
++    g_autofree char *script_path = NULL;
++    g_autofree char *extra = NULL;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    script_path = g_build_filename(tap.dir, "script", NULL);
++    *events = g_build_filename(tap.dir, "events", NULL);
++    g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
++    extra = g_strdup_printf(
++        "-global driver=esp32.gpio,property=lab-script,value=%s "
++        "-chardev file,id=events,path=%s "
++        "-global driver=esp32.gpio,property=lab-events,value=events "
++        "-chardev null,id=control "
++        "-global driver=esp32.gpio,property=lab-control,value=control",
++        script_path, *events);
++    qts = esp32_tap_start_args(&tap, "esp32", extra);
++    g_unlink(script_path);
++    return qts;
++}
++
++static void stop(QTestState *qts, char *events)
++{
++    qtest_quit(qts);
++    g_unlink(events);
++    g_free(events);
++    esp32_tap_close(&tap);
++}
++
++/* The number of "U <ns> sens <offset> <value>" records so far */
++static unsigned reports(void)
++{
++    g_autofree char *text = NULL;
++    g_auto(GStrv) lines = NULL;
++    unsigned count = 0;
++
++    g_assert_true(g_file_get_contents(tap.path, &text, NULL, NULL));
++    lines = g_strsplit(text, "\n", -1);
++    for (char **line = lines; *line; line++) {
++        g_auto(GStrv) fields = g_strsplit(*line, " ", -1);
++
++        if (g_strv_length(fields) == 5 && !strcmp(fields[0], "U") &&
++            !strcmp(fields[2], "sens")) {
++            g_assert_cmpstr(fields[3], ==, "54");
++            count++;
++        }
++    }
++    return count;
++}
++
++static uint32_t get(QTestState *qts, unsigned reg)
++{
++    return qtest_readl(qts, SENS_BASE + reg);
++}
++
++static void put(QTestState *qts, unsigned reg, uint32_t value)
++{
++    qtest_writel(qts, SENS_BASE + reg, value);
++}
++
++static void change(QTestState *qts, unsigned reg, uint32_t clear, uint32_t set)
++{
++    put(qts, reg, (get(qts, reg) & ~clear) | set);
++}
++
++/* adc1_config_width and the parts of adc1_config_channel_atten */
++static void configure(QTestState *qts, unsigned channel, unsigned atten,
++                      unsigned width)
++{
++    change(qts, START_FORCE, 3, width);
++    change(qts, READ_CTRL, 3 << 16, width << 16);
++    change(qts, READ_CTRL, 0, DATA_INV);
++    change(qts, ATTEN1, 3u << (channel * 2), atten << (channel * 2));
++}
++
++/* adc1_get_raw: power on, software control, one channel, start, wait, power off */
++static unsigned convert(QTestState *qts, unsigned channel)
++{
++    uint32_t value;
++
++    change(qts, MEAS_WAIT2, 3 << 18, 3 << 18);
++    change(qts, READ_CTRL, DIG_FORCE, 0);
++    change(qts, MEAS_START1, 0, START_FORCED);
++    change(qts, MEAS_START1, 0, EN_PAD_FORCE);
++    change(qts, MEAS_START1, EN_PAD(0xfff), EN_PAD(1u << channel));
++    g_assert_cmphex(get(qts, SLAVE_ADDR1), ==, 0);
++    change(qts, MEAS_START1, START, 0);
++    g_assert_cmphex(get(qts, MEAS_START1) & DONE, ==, 0);
++    change(qts, MEAS_START1, 0, START);
++    value = get(qts, MEAS_START1);
++    g_assert_cmphex(value & DONE, ==, DONE);
++    change(qts, MEAS_WAIT2, 3 << 18, 2 << 18);
++    return value & 0xffff;
++}
++
++static unsigned sample(QTestState *qts, unsigned channel, unsigned atten)
++{
++    configure(qts, channel, atten, WIDTH_12);
++    return convert(qts, channel);
++}
++
++static void test_reset_values(void)
++{
++    char *events;
++    QTestState *qts = start("", &events);
++
++    g_assert_cmphex(get(qts, READ_CTRL), ==, 0x00070902);
++    g_assert_cmphex(get(qts, MEAS_WAIT2), ==, 0x0020000a);
++    g_assert_cmphex(get(qts, START_FORCE), ==, 0x0000000f);
++    g_assert_cmphex(get(qts, ATTEN1), ==, 0xffffffff);
++    g_assert_cmphex(get(qts, MEAS_START1), ==, 0);
++    stop(qts, events);
++}
++
++/* Registers the model does not hold read zero after a write, without a record */
++static void test_other_registers(void)
++{
++    char *events;
++    QTestState *qts = start("", &events);
++
++    for (unsigned reg = 0; reg < SENS_END; reg += 4) {
++        if (reg == READ_CTRL || reg == MEAS_WAIT2 || reg == START_FORCE ||
++            reg == ATTEN1 || reg == MEAS_START1) {
++            continue;
++        }
++        put(qts, reg, 0xffffffff);
++        g_assert_cmphex(get(qts, reg), ==, 0);
++    }
++    g_assert_cmpuint(reports(), ==, 0);
++    stop(qts, events);
++}
++
++/* Narrow accesses, and the block's second address */
++static void test_access(void)
++{
++    char *events;
++    QTestState *qts = start("A 0 36 1000\n", &events);
++
++    qtest_writeb(qts, SENS_BASE + ATTEN1 + 1, 0x12);
++    g_assert_cmphex(get(qts, ATTEN1), ==, 0xffff12ff);
++    g_assert_cmphex(qtest_readw(qts, SENS_BASE + ATTEN1), ==, 0x12ff);
++    g_assert_cmphex(qtest_readl(qts, SENS_APB_BASE + ATTEN1), ==, 0xffff12ff);
++    /* DONE and DATA are read-only */
++    put(qts, MEAS_START1, DONE | 0x1234);
++    g_assert_cmphex(get(qts, MEAS_START1), ==, 0);
++    stop(qts, events);
++}
++
++static void test_channels(void)
++{
++    static const unsigned gpio[8] = { 36, 37, 38, 39, 32, 33, 34, 35 };
++    /* 11 dB: the codes of 500, 600 ... 1200 mV */
++    static const unsigned code[8] = {
++        444, 569, 693, 817, 941, 1065, 1189, 1313
++    };
++    g_autoptr(GString) script = g_string_new(NULL);
++    char *events;
++    QTestState *qts;
++
++    for (unsigned i = 0; i < 8; i++) {
++        g_string_append_printf(script, "A 0 %u %u\n", gpio[i], 500 + 100 * i);
++    }
++    qts = start(script->str, &events);
++    for (unsigned i = 0; i < 8; i++) {
++        g_assert_cmpuint(sample(qts, i, DEFAULT_ATTEN), ==, code[i]);
++    }
++    g_assert_cmpuint(reports(), ==, 0);
++    stop(qts, events);
++}
++
++/* Codes from an independent transcription of esp_adc_cal.c (Vref 1100 mV) */
++static void test_attenuations(void)
++{
++    static const struct {
++        unsigned mv;
++        unsigned code[4];
++    } rows[] = {
++        { 0, { 0, 0, 0, 0 } },
++        { 200, { 533, 392, 216, 72 } },
++        { 500, { 1808, 1352, 910, 444 } },
++        { 1000, { 3932, 2953, 2067, 1065 } },
++        { 2000, { 4095, 4095, 4095, 2306 } },
++        { 3000, { 4095, 4095, 4095, 3790 } },
++        { 3300, { 4095, 4095, 4095, 4095 } },
++    };
++
++    for (unsigned i = 0; i < G_N_ELEMENTS(rows); i++) {
++        g_autofree char *script = g_strdup_printf("A 0 34 %u\n", rows[i].mv);
++        char *events;
++        QTestState *qts = start(script, &events);
++
++        for (unsigned atten = 0; atten < 4; atten++) {
++            g_assert_cmpuint(sample(qts, 6, atten), ==, rows[i].code[atten]);
++        }
++        g_assert_cmpuint(reports(), ==, 0);
++        stop(qts, events);
++    }
++}
++
++/* Each channel has its own attenuation */
++static void test_attenuation_fields(void)
++{
++    static const unsigned code[4] = { 3932, 2953, 2067, 1065 };
++    char *events;
++    QTestState *qts = start("A 0 36 1000\nA 0 37 1000\nA 0 34 1000\n"
++                            "A 0 35 1000\n", &events);
++
++    configure(qts, 0, 0, WIDTH_12);
++    configure(qts, 1, 1, WIDTH_12);
++    configure(qts, 6, 2, WIDTH_12);
++    configure(qts, 7, 3, WIDTH_12);
++    g_assert_cmpuint(convert(qts, 0), ==, code[0]);
++    g_assert_cmpuint(convert(qts, 1), ==, code[1]);
++    g_assert_cmpuint(convert(qts, 6), ==, code[2]);
++    g_assert_cmpuint(convert(qts, 7), ==, code[3]);
++    stop(qts, events);
++}
++
++/* 11 dB around code 2880, where the line gives way to the curve, and the top */
++static void test_curve(void)
++{
++    static const struct {
++        unsigned mv;
++        unsigned code;
++    } rows[] = {
++        { 141, 0 },
++        { 142, 0 },
++        { 143, 1 },
++        { 2461, 2879 },
++        { 2462, 2880 },
++        { 2470, 2892 },
++        { 2480, 2907 },
++        { 2501, 2943 },
++        { 2502, 2945 },
++        { 2503, 2946 },
++        { 2600, 3084 },
++        { 3133, 4093 },
++        { 3134, 4095 },
++    };
++
++    for (unsigned i = 0; i < G_N_ELEMENTS(rows); i++) {
++        g_autofree char *script = g_strdup_printf("A 0 34 %u\n", rows[i].mv);
++        char *events;
++        QTestState *qts = start(script, &events);
++
++        g_assert_cmpuint(sample(qts, 6, 3), ==, rows[i].code);
++        stop(qts, events);
++    }
++}
++
++static void test_format(void)
++{
++    char *events;
++    QTestState *qts = start("A 0 34 1000\n", &events);
++
++    for (unsigned width = 0; width < 4; width++) {
++        unsigned upright = 1065 >> (3 - width);
++        unsigned full = (512u << width) - 1;
++
++        configure(qts, 6, DEFAULT_ATTEN, width);
++        g_assert_cmpuint(convert(qts, 6), ==, upright);
++        change(qts, READ_CTRL, DATA_INV, 0);
++        g_assert_cmpuint(convert(qts, 6), ==, full - upright);
++    }
++    g_assert_cmpuint(reports(), ==, 0);
++    stop(qts, events);
++}
++
++/* Voltages change at their times, and the event file says when */
++static void test_schedule(void)
++{
++    g_autofree char *text = NULL;
++    char *events;
++    QTestState *qts = start("A 1000 34 1000\nA 3000 34 2000\nI 2000 27 1\n",
++                            &events);
++
++    g_assert_cmpuint(sample(qts, 6, DEFAULT_ATTEN), ==, 0);
++    g_assert_cmpuint(reports(), ==, 1);
++    qtest_clock_step(qts, 1000);
++    g_assert_cmpuint(sample(qts, 6, DEFAULT_ATTEN), ==, 1065);
++    qtest_clock_step(qts, 1000);
++    qtest_clock_step(qts, 1000);
++    g_assert_cmpuint(sample(qts, 6, DEFAULT_ATTEN), ==, 2306);
++    g_assert_cmpuint(reports(), ==, 1);
++    g_assert_true(g_file_get_contents(events, &text, NULL, NULL));
++    g_assert_cmpstr(text, ==, "trace-lab 1\nA 1000 34 1000\nI 2000 27 1\n"
++                    "A 3000 34 2000\n");
++    stop(qts, events);
++}
++
++/* A pin without a voltage: code zero, one record for each pin */
++static void test_no_voltage(void)
++{
++    char *events;
++    QTestState *qts = start("", &events);
++
++    for (unsigned i = 0; i < 3; i++) {
++        g_assert_cmpuint(sample(qts, 6, DEFAULT_ATTEN), ==, 0);
++        g_assert_cmpuint(reports(), ==, 1);
++    }
++    g_assert_cmpuint(sample(qts, 0, DEFAULT_ATTEN), ==, 0);
++    g_assert_cmpuint(reports(), ==, 2);
++    stop(qts, events);
++}
++
++/* The same with the polarity after a reset: the register holds all ones */
++static void test_no_voltage_inverted(void)
++{
++    char *events;
++    QTestState *qts = start("", &events);
++
++    configure(qts, 6, DEFAULT_ATTEN, WIDTH_12);
++    change(qts, READ_CTRL, DATA_INV, 0);
++    g_assert_cmpuint(convert(qts, 6), ==, 4095);
++    g_assert_cmpuint(reports(), ==, 1);
++    stop(qts, events);
++}
++
++/* hall_sensor_read: GPIO36 and GPIO39 have no known voltage meanwhile */
++static void test_hall_sensor(void)
++{
++    char *events;
++    QTestState *qts = start("A 0 36 1000\nA 0 39 1200\nA 0 34 1000\n",
++                            &events);
++
++    g_assert_cmpuint(sample(qts, 0, DEFAULT_ATTEN), ==, 1065);
++    g_assert_cmpuint(sample(qts, 3, DEFAULT_ATTEN), ==, 1313);
++    qtest_writel(qts, HALL_SENS, XPD_HALL);
++    qtest_writel(qts, HALL_SENS, qtest_readl(qts, HALL_SENS) | HALL_PHASE);
++    g_assert_cmphex(qtest_readl(qts, HALL_SENS), ==, XPD_HALL | HALL_PHASE);
++    g_assert_cmpuint(sample(qts, 6, DEFAULT_ATTEN), ==, 1065);
++    g_assert_cmpuint(reports(), ==, 0);
++    g_assert_cmpuint(sample(qts, 0, DEFAULT_ATTEN), ==, 0);
++    g_assert_cmpuint(reports(), ==, 1);
++    g_assert_cmpuint(sample(qts, 3, DEFAULT_ATTEN), ==, 0);
++    g_assert_cmpuint(reports(), ==, 2);
++    qtest_writel(qts, HALL_SENS, 0);
++    g_assert_cmpuint(sample(qts, 0, DEFAULT_ATTEN), ==, 1065);
++    stop(qts, events);
++}
++
++static void restart_conversion(QTestState *qts)
++{
++    change(qts, MEAS_START1, START, 0);
++    change(qts, MEAS_START1, 0, START);
++}
++
++/* What the model cannot answer: code zero, one record for each reason */
++static void test_unknown_settings(void)
++{
++    char *events;
++    QTestState *qts = start("A 0 34 1000\nA 0 35 1000\n", &events);
++
++    g_assert_cmpuint(sample(qts, 6, DEFAULT_ATTEN), ==, 1065);
++
++    /* convert() ends with the power off */
++    for (unsigned i = 0; i < 2; i++) {
++        restart_conversion(qts);
++        g_assert_cmphex(get(qts, MEAS_START1) & (DONE | 0xffff), ==, DONE);
++        g_assert_cmpuint(reports(), ==, 1);
++    }
++    /* Power under the state machine's control is enough */
++    change(qts, MEAS_WAIT2, 3 << 18, 0);
++    restart_conversion(qts);
++    g_assert_cmphex(get(qts, MEAS_START1) & 0xffff, ==, 1065);
++    g_assert_cmpuint(reports(), ==, 1);
++
++    static const unsigned masks[] = { 0, 0x0c0, 0x100 };
++
++    for (unsigned i = 0; i < G_N_ELEMENTS(masks); i++) {
++        change(qts, MEAS_START1, EN_PAD(0xfff), EN_PAD(masks[i]));
++        restart_conversion(qts);
++        g_assert_cmphex(get(qts, MEAS_START1) & (DONE | 0xffff), ==, DONE);
++        g_assert_cmpuint(reports(), ==, 2);
++    }
++    change(qts, MEAS_START1, EN_PAD(0xfff), EN_PAD(0x40));
++    change(qts, START_FORCE, 3, 1);
++    restart_conversion(qts);
++    g_assert_cmphex(get(qts, MEAS_START1) & (DONE | 0xffff), ==, DONE);
++    g_assert_cmpuint(reports(), ==, 3);
++    change(qts, START_FORCE, 3, 3 | SAR1_STOP);
++    restart_conversion(qts);
++    g_assert_cmphex(get(qts, MEAS_START1) & (DONE | 0xffff), ==, DONE);
++    g_assert_cmpuint(reports(), ==, 4);
++    change(qts, START_FORCE, SAR1_STOP, 0);
++    restart_conversion(qts);
++    g_assert_cmphex(get(qts, MEAS_START1) & 0xffff, ==, 1065);
++    stop(qts, events);
++}
++
++/* Starts of the ULP and of the digital controller do nothing, as before */
++static void test_other_controllers(void)
++{
++    static const struct {
++        uint32_t clear;
++        uint32_t read_ctrl;
++    } rows[] = {
++        { START_FORCED, 0 },
++        { EN_PAD_FORCE, 0 },
++        { 0, DIG_FORCE },
++    };
++    char *events;
++    QTestState *qts = start("A 0 34 1000\n", &events);
++
++    for (unsigned i = 0; i < G_N_ELEMENTS(rows); i++) {
++        sample(qts, 6, DEFAULT_ATTEN);
++        change(qts, MEAS_START1, START | rows[i].clear, 0);
++        change(qts, READ_CTRL, 0, rows[i].read_ctrl);
++        change(qts, MEAS_START1, 0, START);
++        g_assert_cmphex(get(qts, MEAS_START1) & DONE, ==, 0);
++        change(qts, READ_CTRL, DIG_FORCE, 0);
++    }
++    g_assert_cmpuint(reports(), ==, 0);
++    stop(qts, events);
++}
++
++static void pulse(QTestState *qts, const char *name, int index)
++{
++    qtest_set_irq_in(qts, "/machine/soc", name, index, 1);
++    qtest_set_irq_in(qts, "/machine/soc", name, index, 0);
++}
++
++/* The block is in the RTC domain; voltages and reports belong to no domain */
++static void test_resets(void)
++{
++    char *events;
++    QTestState *qts = start("A 0 34 1000\n", &events);
++
++    sample(qts, 0, 1);
++    g_assert_cmpuint(sample(qts, 6, 1), ==, 2953);
++    g_assert_cmpuint(reports(), ==, 1);
++
++    qtest_writel(qts, HALL_SENS, XPD_HALL | HALL_PHASE);
++    pulse(qts, "dig-reset", 0);
++    qtest_qmp_eventwait(qts, "RESET");
++    g_assert_cmphex(get(qts, ATTEN1), ==, 0xffffdffd);
++    g_assert_cmphex(qtest_readl(qts, HALL_SENS), ==, XPD_HALL | HALL_PHASE);
++
++    qtest_qmp_assert_success(qts, "{ 'execute': 'system_reset' }");
++    qtest_qmp_eventwait(qts, "RESET");
++    g_assert_cmphex(get(qts, ATTEN1), ==, 0xffffffff);
++    g_assert_cmphex(get(qts, MEAS_START1), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, HALL_SENS), ==, 0);
++    g_assert_cmpuint(sample(qts, 6, 1), ==, 2953);
++    sample(qts, 0, 1);
++    g_assert_cmpuint(reports(), ==, 1);
++    stop(qts, events);
++}
++
++/* Scripts that contradict themselves stop the start with status 1 */
++static void test_refused_scripts(void)
++{
++    static const char *const scripts[] = {
++        "A 0 31 1000\n",
++        "A 0 40 1000\n",
++        "A 0 34 3301\n",
++        "A 0 34 -1\n",
++        "A 60000000001 34 1\n",
++        "A 0 34\n",
++        "A 0 34 1000 1\n",
++        "A 0 34 1000\nP 34 1\n",
++        "P 34 1\nA 0 34 1000\n",
++        "A 0 34 1000\nI 5 34 1\n",
++        "I 5 34 1\nA 0 34 1000\n",
++        "A 0 34 1000\nF 25 34 0 0\n",
++        "F 25 34 0 0\nA 0 34 1000\n",
++    };
++
++    for (unsigned i = 0; i < G_N_ELEMENTS(scripts); i++) {
++        g_autofree char *dir = g_dir_make_tmp("esp32-sens-XXXXXX", NULL);
++        g_autofree char *path = g_build_filename(dir, "script", NULL);
++        g_autofree char *property = NULL;
++        g_autofree char *output = NULL;
++        const char *binary = g_getenv("QTEST_QEMU_BINARY");
++        int status;
++
++        g_assert_true(g_file_set_contents(path, scripts[i], -1, NULL));
++        property = g_strdup_printf(
++            "driver=esp32.gpio,property=lab-script,value=%s", path);
++        const char *argv[] = {
++            binary, "-machine", "esp32", "-smp", "2", "-display", "none",
++            "-global", property,
++            "-chardev", "null,id=events", "-global",
++            "driver=esp32.gpio,property=lab-events,value=events",
++            "-chardev", "null,id=control", "-global",
++            "driver=esp32.gpio,property=lab-control,value=control", NULL
++        };
++
++        g_assert_true(g_spawn_sync(NULL, (char **)argv, NULL, 0, NULL, NULL,
++                                   NULL, &output, &status, NULL));
++        g_assert_true(WIFEXITED(status));
++        g_assert_cmpint(WEXITSTATUS(status), ==, 1);
++        g_assert_nonnull(strstr(output, "ESP32 lab stream"));
++        g_unlink(path);
++        g_rmdir(dir);
++    }
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/trace/esp32/sens/reset-values", test_reset_values);
++    qtest_add_func("/trace/esp32/sens/other-registers", test_other_registers);
++    qtest_add_func("/trace/esp32/sens/access", test_access);
++    qtest_add_func("/trace/esp32/sens/channels", test_channels);
++    qtest_add_func("/trace/esp32/sens/attenuations", test_attenuations);
++    qtest_add_func("/trace/esp32/sens/attenuation-fields",
++                   test_attenuation_fields);
++    qtest_add_func("/trace/esp32/sens/curve", test_curve);
++    qtest_add_func("/trace/esp32/sens/format", test_format);
++    qtest_add_func("/trace/esp32/sens/schedule", test_schedule);
++    qtest_add_func("/trace/esp32/sens/no-voltage", test_no_voltage);
++    qtest_add_func("/trace/esp32/sens/no-voltage-inverted",
++                   test_no_voltage_inverted);
++    qtest_add_func("/trace/esp32/sens/hall-sensor", test_hall_sensor);
++    qtest_add_func("/trace/esp32/sens/unknown-settings", test_unknown_settings);
++    qtest_add_func("/trace/esp32/sens/other-controllers",
++                   test_other_controllers);
++    qtest_add_func("/trace/esp32/sens/resets", test_resets);
++    qtest_add_func("/trace/esp32/sens/refused-scripts", test_refused_scripts);
++    return g_test_run();
++}

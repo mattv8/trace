@@ -856,6 +856,60 @@ Test. The qtests run no guest code and do not see this. `reset-loop.py` runs in 
 small programs through the ROM, one that lets a watchdog expire and one that asks for a software reset, and checks the
 cause and the delay of every reset. Without the patch both fail.
 
+## Patch 0015: ADC1 readings (`A` lines of the lab script)
+
+Before this patch the SENS block (`0x3ff48800`) read zero. ESP-IDF waits for the done
+bit of an ADC1 conversion inside a critical section, so a firmware that read ADC1
+waited until the interrupt watchdog reset it.
+
+The patch adds a device for the block (`hw/misc/esp32_sens.c`). It holds the five
+registers that a single read under software control uses: SAR_READ_CTRL,
+SAR_MEAS_WAIT2, SAR_START_FORCE, SAR_ATTEN1 and SAR_MEAS_START1, with the reset values
+of ESP-IDF v4.4.7. Every other register of the block still reads zero and ignores
+writes, without a record. ADC2, continuous (DMA) reads, the ULP, touch, hall and
+temperature sensors are not modelled.
+
+Voltages come from the lab script of patch 0013:
+
+```text
+A <time_ns> <gpio> <millivolts>
+```
+
+`gpio` is 32 to 39 and `millivolts` 0 to 3300. The line is not accepted on the live
+control stream. A pin with an `A` line cannot have a `P`, `F` (as input) or `I` line; a
+script that contradicts itself stops the start. When the voltage is applied, the event
+stream gets the same line with the time of that moment. No reset changes a declared
+voltage.
+
+The code is the highest one whose voltage does not exceed the declared one, by
+Espressif's characterisation of ADC1 with a reference of 1100 mV. The emulated eFuse
+holds no calibration, so `esp_adc_cal` and Arduino's `analogReadMilliVolts` return the
+declared voltage inside the range of the attenuation: up to 1039 mV at 0 dB, 1357 mV at
+2.5 dB, 1877 mV at 6 dB and 3134 mV at 11 dB. Below 75, 78, 107 and 142 mV the code is
+0, and these functions return that lower limit. This holds for 12-bit reads and for a
+firmware built with Espressif's look-up table for 11 dB (`CONFIG_ADC_CAL_LUT_ENABLE`,
+on by default). A narrower read loses its lower bits, and without the table the firmware
+reports other values above 2462 mV, for example 3195 mV for 3000 mV. A real chip
+deviates; its reference lies between 1000 and 1200 mV.
+
+A conversion the model cannot answer completes with code 0, so that the firmware goes
+on, and writes a `U` record of block `sens`. The converter delivers the inverted code, so
+the register then holds 0 if the firmware has set SAR1_DATA_INV, as ESP-IDF does, and all
+ones if not. The reasons are:
+
+- the voltage of the pin is not known: none is declared yet, or the Hall sensor is
+  powered, which adds its own voltage to GPIO36 and GPIO39 (once for each pin);
+- not exactly one of the channels 0 to 7 is selected, the sample width differs from the
+  output width, or the converter is stopped or forced off (once for each reason).
+
+For this the patch also holds the two fields of RTC_IO_HALL_SENS in RTC IO, which read
+zero before.
+
+A declared voltage does not change the digital level of its pin: `GPIO_IN` reads what it
+read before this patch.
+
+The tests are in `tests/qtest/trace-esp32-sens-test.c`, under `/xtensa/trace/esp32/sens/`.
+
 ## Model rules
 
 `tools/esp32/qemu/models.json` lists each model with its rules, and each rule
