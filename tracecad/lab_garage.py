@@ -475,12 +475,12 @@ def _drive_stop(scenario: str, drive: Drive) -> float:
 
 
 def netlist(design: dict, settings: dict, pulses: dict[str, float], corner: str, *,
-            drive: Drive | None = None) -> tuple[str, float]:
+            drive: Drive | None = None, parameters: dict | None = None) -> tuple[str, float]:
     """Return the ngspice deck and its stop time in seconds for one corner."""
     _validate_drive(settings, drive)
     channel = _channel(settings["scenario"])
     stop = _duration(settings["scenario"], channel, pulses) if drive is None else _drive_stop(settings["scenario"], drive)
-    p = _parameters(design, settings, corner)
+    p = _parameters(design, settings, corner) if parameters is None else parameters
     stimulus = _stimulus(settings, pulses, stop, drive=drive)
     return _deck(settings, p, stimulus, stop), stop
 

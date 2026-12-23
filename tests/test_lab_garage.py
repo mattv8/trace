@@ -406,6 +406,17 @@ def test_handover_continuity_rejects_any_invalid_sample(vector, value):
     assert garage._check_handover_continuity([run])["status"] == "fail"
 
 
+def test_netlist_accepts_resolved_parameters():
+    import tracecad.lab_garage as garage
+
+    design = example("garage-controller")
+    settings = GarageSettings().model_dump()
+    parameters = garage._parameters(design, settings, "nominal")
+    parameters["source_r"] = 123
+    deck, _ = netlist(design, settings, pulses(), "nominal", parameters=parameters)
+    assert "Racc acc_src ACC_IN 123" in deck
+
+
 def test_delays_use_the_actual_rising_schmitt_threshold():
     import re
 

@@ -1,12 +1,22 @@
 """Supplemental exploratory stresses, not physical or manufacturing validation."""
 
 import json
+import math
 import sys
+from copy import deepcopy
 
 from loader import apply_winding_resistance, power_bench, relay_bench, source
 from loader import load_design as core_design
 
+from tracecad.garage_characterization import (
+    Point,
+    Series,
+    independent_variants,
+    resolve,
+)
+from tracecad.lab_garage_parts import ASSUMPTIONS
 from tracecad.sim.contracts import SimulationSpec
+from tracecad.sim.devices import buck
 
 
 def remove_idle_relay_observations(bench: dict) -> None:
@@ -144,6 +154,106 @@ def load_design() -> dict:
     spec["testbenches"] = benches
     design["name"] = "garage-simulation-stress"
     design["simulation_spec"] = SimulationSpec.model_validate(spec).model_dump(exclude_none=True)
+    return design
+
+
+def example_inputs() -> list[tuple[Series, dict[str, float]]]:
+    """Illustrative single-point estimates, not component measurements or curves."""
+    cap = ASSUMPTIONS["ceramic_bias_derating"]
+    gpio = ASSUMPTIONS["gpio_output_resistance"]
+    return [
+        (Series("capacitance_ratio", "C24", "CL10B105KO8NNNC", "ratio", "estimate",
+                cap.rationale, "bias_v", {"temperature_c": 25.0},
+                (Point(3.3, cap.nominal, cap.nominal - cap.low),)),
+         {"bias_v": 3.3, "temperature_c": 25.0}),
+        (Series("gpio_r", "U1", "ESP32-MINI-1-N4", "ohm", "estimate",
+                gpio.rationale, "supply_v", {"current_a": 0.04, "temperature_c": 25.0,
+                                             "drive_strength": 0.0},
+                (Point(3.3, gpio.nominal, gpio.low - gpio.nominal),), quantity="source_resistance"),
+         {"supply_v": 3.3, "current_a": 0.04, "temperature_c": 25.0, "drive_strength": 0.0}),
+    ]
+
+
+def sensitivity_design(inputs: list[tuple[Series, dict[str, float]]]) -> dict:
+    """Add one-at-a-time input bounds to the existing door stress bench.
+
+    Conditions describe the supplied point, not the entire transient. All runs
+    remain exploratory; changing conditions can invalidate a constant parameter.
+    """
+    design = load_design()
+    bench = next(b for b in design["simulation_spec"]["testbenches"] if b["id"] == "door-stress")
+    sources = {source["id"]: source for source in bench["sources"]}
+    accessory = sources["accessory"]["value"]
+    gpio_supply = max(value for _, value in sources["gpio-door"]["points"])
+    resistance = next(load["resistance_ohm"] for load in bench["loads"] if load["net"] == "3V3")
+    cap_bias = {
+        "C10": accessory, "C18": accessory, "C20": sources["usb"]["value"], "C14": 0.0, "C21": 0.0,
+        **dict.fromkeys(("C13", "C16", "C17", "C15", "C25", "C26", "C22", "C23",
+                         "C24"), 3.3),
+    }
+    resolved = {}
+    for series, conditions in inputs:
+        if series.parameter not in {"capacitance_ratio", "efficiency", "gpio_r"}:
+            raise ValueError(f"unsupported sensitivity parameter: {series.parameter}")
+        if series.parameter == "efficiency" and series.ref != "U2":
+            raise ValueError("efficiency requires U2")
+        if series.parameter == "gpio_r" and series.ref != "U1":
+            raise ValueError("GPIO resistance requires U1")
+        if series.parameter == "capacitance_ratio" and (
+            design["simulation_spec"]["bindings"].get(series.ref, {}).get("model") != "capacitor"
+        ):
+            raise ValueError("capacitor has no capacitor model binding")
+        expected = {"temperature_c": 25.0}
+        if series.parameter == "capacitance_ratio":
+            if series.ref not in cap_bias:
+                raise ValueError("unsupported capacitor operating condition")
+            expected["bias_v"] = cap_bias[series.ref]
+        elif series.parameter == "efficiency":
+            if accessory <= 0:
+                raise ValueError("efficiency requires a powered input condition")
+            expected.update(input_v=accessory, output_v=3.3, load_a=3.3 / resistance)
+        else:
+            expected["supply_v"] = gpio_supply
+        if any(not isinstance(conditions.get(key), (int, float)) or
+               not math.isclose(conditions[key], value, rel_tol=1e-9, abs_tol=1e-12)
+               for key, value in expected.items()):
+            raise ValueError(f"{series.ref} operating condition does not match the stress bench")
+        item = resolve(series, design, conditions)
+        key = series.ref if series.parameter == "capacitance_ratio" else f"{series.ref}-{series.parameter}"
+        if key in resolved:
+            raise ValueError("duplicate sensitivity parameter")
+        resolved[key] = item
+    if not resolved:
+        raise ValueError("at least one sensitivity input required")
+    nominal = {key: item.value for key, item in resolved.items()}
+    variants = [("sensitivity-nominal", nominal), *independent_variants(resolved, nominal)]
+    base = bench["corners"][0]
+    for name, values in variants:
+        corner = deepcopy(base)
+        corner["id"] = name
+        corner["temperature_c"] = 25.0
+        for key, value in values.items():
+            item = resolved[key]
+            if item.parameter == "capacitance_ratio":
+                corner.setdefault("variations", {})[item.ref] = {"derating": value}
+            elif item.parameter == "efficiency":
+                buck.validate({"efficiency": value})
+                corner.setdefault("parameters", {}).setdefault("U2", {})["efficiency"] = value
+            else:
+                corner.setdefault("source_resistance_ohm", {})["gpio-door"] = value
+        bench["corners"].append(corner)
+    design.setdefault("notes", []).append(
+        "Sensitivity estimates are constant over the transient, not qualification or measurements; "
+        "operating conditions may change. GPIO current and drive strength are supplied declarations, "
+        "not controlled by this bench. Inputs: " + "; ".join(
+            f"{key}: {item.value:g} ± {item.uncertainty:g} {item.unit}, "
+            f"{item.provenance}, {item.source}, conditions={item.conditions}"
+            for key, item in resolved.items()
+        )
+    )
+    design["simulation_spec"] = SimulationSpec.model_validate(
+        design["simulation_spec"]
+    ).model_dump(exclude_none=True)
     return design
 
 
