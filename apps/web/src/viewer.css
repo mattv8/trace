@@ -1,8 +1,8 @@
-.trace-viewer { position: relative; display: flex; flex-direction: column; min-height: 0; height: 100%; background: var(--color-canvas); color: var(--color-text); }
+.trace-viewer { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; height: 100%; background: var(--color-canvas); color: var(--color-text); border: 1px solid var(--color-border); border-radius: var(--radius-pane); overflow: hidden; }
 .viewer-options { display: flex; flex-direction: column; gap: var(--space-3); font-size: var(--text-sm); }
 .viewer-source { color: var(--color-text-secondary); }
 .viewer-options label { display: flex; align-items: center; gap: var(--space-2); }
-.viewer-actions { position: absolute; bottom: var(--space-3); left: var(--space-3); z-index: 1; display: flex; align-items: center; gap: var(--space-1); height: var(--h-zoombar); max-width: calc(100% - 72px); padding: var(--space-1); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); box-shadow: var(--shadow-overlay); font-size: var(--text-sm); }
+.viewer-actions { position: absolute; bottom: var(--gutter); left: var(--gutter); z-index: 1; display: flex; align-items: center; gap: var(--space-1); height: var(--h-zoombar); max-width: calc(100% - 72px); padding: var(--space-1); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); box-shadow: var(--shadow-overlay); font-size: var(--text-sm); }
 .viewer-actions span { padding: 0 var(--space-1); color: var(--color-text-secondary); }
 .viewer-canvas { position: relative; flex: 1; min-height: 0; overflow: hidden; touch-action: none; cursor: grab; }
 .viewer-canvas:active { cursor: grabbing; }
@@ -18,9 +18,9 @@
 .viewer-component.selected circle, .viewer-component:focus circle { fill: color-mix(in srgb, var(--color-accent) 55%, transparent); stroke: var(--overlay-mark); stroke-width: .3; }
 .viewer-component text { fill: var(--color-text); text-anchor: middle; font-size: 1.3px; paint-order: stroke; stroke: var(--color-canvas); stroke-width: .25px; }
 .viewer-loading { position: absolute; inset: 0; pointer-events: none; }
-.viewer-canvas-source { position: absolute; top: var(--space-2); right: var(--space-3); padding: 0 var(--space-1); border-radius: var(--radius-control); background: color-mix(in srgb, var(--color-canvas) 85%, transparent); color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
-.viewer-notice { position: absolute; bottom: calc(var(--h-zoombar) + var(--space-3) * 2); left: var(--space-3); right: var(--space-3); margin: 0; color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
-.trace-viewer #layout-hint { position: absolute; margin-bottom: var(--space-3); transform: translateX(-50%); z-index: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--space-2); width: max-content; padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); box-shadow: var(--shadow-overlay); font-size: var(--text-sm); }
+.viewer-canvas-source { position: absolute; top: var(--gutter); right: var(--gutter); padding: 0 var(--space-1); border-radius: var(--radius-control); background: color-mix(in srgb, var(--color-canvas) 85%, transparent); color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
+.viewer-notice { position: absolute; bottom: calc(var(--h-zoombar) + var(--gutter) * 2); left: var(--gutter); right: var(--gutter); margin: 0; color: var(--color-text-secondary); font-size: var(--text-sm); pointer-events: none; }
+.trace-viewer #layout-hint { position: absolute; margin-bottom: var(--gutter); transform: translateX(-50%); z-index: 1; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 var(--space-2); width: max-content; padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); box-shadow: var(--shadow-overlay); font-size: var(--text-sm); }
 .trace-viewer #layout-hint kbd { color: var(--color-text-secondary); }
 @media (max-width: 719px) {
   .trace-viewer { flex: 1; height: auto; }

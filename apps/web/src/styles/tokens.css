@@ -8,6 +8,9 @@
   --color-editor: light-dark(#ffffff, #1f1f1f);
   --color-widget: light-dark(#ffffff, #202020);
   --color-canvas: light-dark(#ffffff, #111111);
+  --color-tray: light-dark(#ececec, #181818);
+  --color-tray-hover: light-dark(#e4e4e4, #2a2d2e);
+  --color-tab-active: light-dark(#ffffff, #313131);
   --color-hover: light-dark(#ececec, #2a2d2e);
   --color-active: light-dark(#e4e4e4, #313131);
   --color-input-bg: light-dark(#ffffff, #181818);
@@ -32,7 +35,7 @@
   --scope-2: light-dark(#7a5200, #f2cc60);
   --scope-3: light-dark(#af00db, #c586c0);
   --scope-4: light-dark(#2e7d32, #89d185);
-  --scope-lane: var(--color-panel);
+  --scope-lane: var(--color-editor);
   --term-background: var(--color-canvas);
   --term-foreground: var(--color-text);
   --term-black: light-dark(#1f1f1f, #8a8a8a);
@@ -51,10 +54,12 @@
   --shadow-overlay: 0 12px 28px light-dark(rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.32));
   --radius-control: 4px;
   --radius-pane: 8px;
-  --gap-panel: 12px;
+  --gutter: 9px;
+  --gap-panel: 9px;
   --h-titlebar: 35px;
   --h-toolbar: 32px;
   --h-control: 28px;
+  --h-tab: var(--h-control);
   --h-touch: 44px;
   --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px; --space-6: 32px;
   --font-ui: 'Droid Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
@@ -66,4 +71,4 @@
 }
 :root[data-theme='light'] { color-scheme: light; }
 :root[data-theme='dark'] { color-scheme: dark; }
-@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --w-rail: 48px; } }
+@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-tab: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --w-rail: 48px; } }

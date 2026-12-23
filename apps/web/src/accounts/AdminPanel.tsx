@@ -126,7 +126,7 @@ function Members({ currentUserId }: { currentUserId?: string }) {
       {userSecret && <SecretBanner secret={userSecret} secretFor="reset" copyLabel="Copy reset link" onDismiss={() => { setUserSecret(null); resetButton.current?.focus() }} />}
       <ResourceStatus resource={users} label="members" />
       {users.data && <div id="admin-user-table" className="record-list">{users.data.map(user => <div className="record admin-member" key={user.id} data-user-id={user.id}>
-        <div><strong>{user.display_name}</strong>{user.id === currentUserId && <> <span className="badge" data-status="neutral">You</span></>}<span className="admin-sub">{user.email}</span>
+        <div><strong>{user.display_name}</strong>{user.id === currentUserId && <> <span className="badge" data-status="neutral" data-variant="tag">You</span></>}<span className="admin-sub">{user.email}</span>
           <span className="admin-sub">{user.github_login ? `${user.has_password === false ? 'GitHub only' : 'Password and GitHub'} (@${user.github_login})` : user.has_password === false ? 'No sign-in method' : 'Password only'}</span>
           {user.github_login && user.status === 'active' && <span className="admin-sub">Redeeming a reset link unlinks GitHub.</span>}
         </div>

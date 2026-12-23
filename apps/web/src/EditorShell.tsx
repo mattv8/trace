@@ -6,10 +6,11 @@ export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
-type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team'
+type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team' | 'Download'
 
 export function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
+    Download: 'M10 3v10m0 0l-3.5-3.5M10 13l3.5-3.5M4 16.5h12',
     Lock: 'M5 9h10v8H5z M7 9V6.5a3 3 0 016 0V9',
     Team: 'M7.5 9.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z M3 16c0-2.5 2-4 4.5-4s4.5 1.5 4.5 4 M13.5 10a2 2 0 100-4 M13 12.2c2 .3 3.8 1.6 3.8 3.8',
     Files: 'M4 2h7l4 4v12H4z M11 2v4h4',
@@ -43,6 +44,7 @@ export function jobBadgeTone(status: string) {
 
 interface ViewTabsProps {
   tab: string
+  overlayActive?: boolean
   openTabs: string[]
   worst?: string
   findingCount: number
@@ -64,7 +66,7 @@ export function ViewTabs(props: ViewTabsProps) {
   const menuRef = useRef<HTMLDivElement>(null)
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
   useLayoutEffect(() => {
-    document.getElementById(`tab-${props.tab}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    document.getElementById(`tab-${props.tab}`)?.closest('.tab-item')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [props.tab, props.openTabs])
   useLayoutEffect(() => {
     if (!props.addOpen) return
@@ -100,7 +102,7 @@ export function ViewTabs(props: ViewTabsProps) {
     }
   }
   return (
-    <nav id="view-tabs" aria-label="Project views">
+    <nav id="view-tabs" aria-label="Project views" data-overlay-page={props.overlayActive || undefined}>
       <div className="tab-group scroll-quiet" role="tablist" aria-label="Project views">
         {tabs.map(item => (
           <span className="tab-item" key={item}>
@@ -109,7 +111,7 @@ export function ViewTabs(props: ViewTabsProps) {
               title={tabLabel(item)} onClick={() => props.onActivate(item)}
               onKeyDown={event => onTabKey(event, item)}>
               <Icon name={item as IconName} /> <span>{tabLabel(item)}</span>
-              {item === 'Checks' && props.worst && <span className="badge" data-status={props.worst === 'error' ? 'fail' : props.worst === 'warning' ? 'warning' : 'info'} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
+              {item === 'Checks' && props.worst && <span className="badge" data-variant="count" data-status={props.worst === 'error' ? 'fail' : props.worst === 'warning' ? 'warning' : 'info'} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
             </button>
             {props.openTabs.includes(item) && <button className="icon-btn" aria-label={`Close ${item} view`} onClick={() => props.onClose(item)}><Icon name="Close" /></button>}
           </span>
@@ -153,7 +155,7 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
   if (!objectsOpen && !viewOpen) return null
   return <div id="drawers">
     {objectsOpen && <section id="objects-panel">
-      <div className="pane-header"><h2>Objects <span>{components.length}</span></h2><button className="icon-btn" aria-label="Close Objects" onClick={onCloseObjects}><Icon name="Close" /></button></div>
+      <div className="pane-header"><h2>Objects <span className="badge" data-status="neutral" data-variant="count">{components.length}</span></h2><button className="icon-btn" aria-label="Close Objects" onClick={onCloseObjects}><Icon name="Close" /></button></div>
       <label className="search">
         <span className="sr-only">Search components</span>
         <input placeholder="Search components…" value={search} onChange={event => onSearch(event.target.value)} />
