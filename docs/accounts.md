@@ -50,7 +50,9 @@ When SMTP is configured, the optional **Email them about this** checkbox sends
 an asynchronous notification for new grants and role changes submitted with
 the form. Changing a role directly in the member list does not send an email.
 
-- **Viewer:** inspect the design, revisions, job results and artifacts.
+- **Viewer:** inspect the design, revisions, job results, firmware runs, pins,
+  simulation results and artifacts. Viewers cannot read serial output or switch
+  a device on.
 - **Editor:** also save revisions, restore history and run jobs or simulations.
 - **Owner:** also change access, remove members and archive the project.
 

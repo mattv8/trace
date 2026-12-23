@@ -302,9 +302,11 @@ the project in KiCad. Work on a copy: Trace regenerates from `design.json` and
 does not import manual KiCad edits. Back up the entire store with writers
 stopped.
 
-For a new active circuit, declare `simulation_spec` in the design. **Lab**
-shows model coverage, testbenches, operating corners, waveforms and checks.
-Try the [amplifier example and simulation workflow](docs/simulation.md).
+For a new active circuit, declare `simulation_spec` in the design. The **Lab**
+tab has two parts. **Circuit** shows model coverage, testbenches, operating
+corners, waveforms and checks; try the [amplifier example and simulation
+workflow](docs/simulation.md). **Firmware** runs uploaded firmware on a virtual
+device and shows its serial output, pins and lamps; see [Firmware Lab](docs/firmware-lab.md).
 
 The included Garage Controller runs **Lab** scenarios with an ngspice circuit
 model at three corners. Lab results are approximations, not hardware measurements. Local

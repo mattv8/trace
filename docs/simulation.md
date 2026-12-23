@@ -25,12 +25,25 @@ resistor and 1 kΩ resistor to a non-inverting amplifier. The ideal gain is
 asks for 6 V from a 5 V supply. The output clips at 5 V and the 2.95–3.05 V
 check fails. Both runs complete. Neither verifies an actual op-amp.
 
-In **Lab**, choose a testbench and corner. Inspect the model list and
+On the **Lab** tab's **Circuit** part, choose a testbench and corner. Inspect the model list and
 diagnostics first. `resolved` counts bound parts, not verified parts.
 `unlocked` means the design does not pin the model digest. Requirement
 coverage counts requirements with assertions, including failing assertions.
 An unavailable run has no usable measurements. Checks use the full solver
 waveform; the chart may show fewer points.
+
+## Stored results
+
+Each Lab run is stored with its report. The run may come from the **Circuit**
+part of the page, from the agent tools `lab_run`, `simulation_submit` and
+`simulation_run`, or from `tracecad lab` with `--settings`. The newest 50 results per project are kept, at most 8 MiB each
+and 64 MiB in all. A report over 8 MiB is not stored. An identical report for
+the same revision renews the stored time instead of adding a row. If storage
+fails, the simulation still returns its result. Designs with private model
+bindings are not stored. Anyone who can read the project can open its stored
+results. Each result records its revision, so the page marks results from an
+older revision. The legacy resistor-capacitor analysis that `simulation_run`
+uses for a design without `simulation_spec` is not stored.
 
 ## Agent workflow
 
