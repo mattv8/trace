@@ -37,6 +37,7 @@ MEDIA_TYPES = {
 
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
+    from tracecad import project_notes
     from tracecad.hosted_mcp import create_hosted_mcp
     from tracecad.identity import routes
     from tracecad.identity.oauth import public_origin
@@ -228,6 +229,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     def inspected_project(name: str, revision: str | None = None) -> dict:
         project_data = store.inspect(name, revision)
+        project_data["project_notes"] = project_notes.summary(store, name)
         project_data["jobs"] = [
             jobs.get(name, job["id"]) if job.get("kind") == "manufacturing" else job
             for job in project_data.get("jobs", [])
@@ -359,6 +361,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     from tracecad.git_tracking import install as install_git_tracking
 
     install_git_tracking(app, store)
+    project_notes.install(app, store)
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:

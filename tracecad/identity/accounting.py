@@ -33,7 +33,7 @@ AUDIT_CATEGORIES = {
                "github.password.remove", "github.password.set", "github.request.approve", "github.request.reject"],
     "projects": ["project.adopt", "project.save", "project.restore", "project.archive",
                  "project.unarchive", "project.member.grant", "project.member.revoke",
-                 "project.access.update", "project.member.leave", "project.owner.transfer"],
+                 "project.access.update", "project.member.leave", "project.owner.transfer", "project.note.remove"],
     "jobs": ["job.submit", "simulation.start", "simulation.finish", "firmware.run"],
 }
 

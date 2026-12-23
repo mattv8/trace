@@ -580,9 +580,10 @@ def authenticate(db: str, request: Request) -> Principal | None:
         return None
     with connect(db) as conn:
         row = conn.execute(
-            """SELECT g.user_id, g.resource, g.revoked_at, a.expires_at, u.site_role, u.status
+            """SELECT g.user_id, g.resource, g.revoked_at, a.expires_at, u.site_role, u.status, c.client_name
                FROM oauth_access_tokens a
                JOIN oauth_grants g ON g.id = a.grant_id
+               JOIN oauth_clients c ON c.id = g.client_id
                JOIN users u ON u.id = g.user_id
                WHERE a.token_hash = %s""",
             (_sha(header[7:].strip()),),
@@ -595,7 +596,8 @@ def authenticate(db: str, request: Request) -> Principal | None:
         or row["resource"] != _resource()
     ):
         return None
-    return Principal(db=db, user_id=row["user_id"], site_role=row["site_role"], source="mcp")
+    return Principal(db=db, user_id=row["user_id"], site_role=row["site_role"], source="mcp",
+                     client=row["client_name"])
 
 
 def challenge(request: Request) -> str:

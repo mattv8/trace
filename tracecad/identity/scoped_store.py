@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import contextmanager
 from pathlib import Path
+
+import psycopg
 
 from tracecad.store import _identifier, _slug
 
 from .context import require
 from .db import audit, connect, now, uid
 from .policy import access_source, effective_role, project_access
+
+_LOG = logging.getLogger(__name__)
 
 
 def _project_rows(conn, user_id):
@@ -119,6 +124,31 @@ class ScopedStore:
 
         authorize(name, "read")
         return self._store.evidence_dir(name)
+
+    def notes_dir(self, name: str) -> Path:
+        from .policy import authorize
+
+        authorize(name, "read")
+        return self._store.notes_dir(name)
+
+    @contextmanager
+    def notes_write(self, name: str, *, removing: str | None = None):
+        principal = require()
+        finished = False
+        try:
+            with connect(principal.db, write=True) as conn:
+                project_id, _ = project_access(conn, name, principal.user_id, "write", lock=True)
+                if removing is not None:
+                    audit(conn, principal.user_id, "project.note.remove", project_id=project_id,
+                          target_type="note", target_id=removing, source=principal.source)
+                with self._store.notes_write(name, removing=removing) as location:
+                    yield location
+                finished = True
+        except psycopg.Error as error:
+            if not finished or removing is not None:
+                raise
+            # The note is committed and this transaction only held the project lock.
+            _LOG.warning("Project notes identity transaction for %s: %s", name, type(error).__name__)
 
     def pin_trace_dir(self, name: str) -> Path:
         from .policy import authorize

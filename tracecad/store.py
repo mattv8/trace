@@ -210,6 +210,15 @@ class Store:
         self._head(name)
         return self._project(name) / "firmware-evidence"
 
+    def notes_dir(self, name: str) -> Path:
+        self._head(name)
+        return self._project(name) / "notes"
+
+    @contextmanager
+    def notes_write(self, name: str, *, removing: str | None = None):
+        head = self._head(name)
+        yield self._project(name) / "notes", head["revision"]
+
     def pin_trace_dir(self, name: str) -> Path:
         self._head(name)
         return self._project(name) / "pin-traces"
