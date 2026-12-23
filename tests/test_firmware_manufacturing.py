@@ -181,7 +181,7 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
     if decision == "pass":
         run = ledger.enqueue(revision, digest(design), "U1", "functional", "qualification", "local")
         ledger.claim("local")
-        ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine")
+        ledger.finish(run["id"], "pass", [{"status": "pass"}], "engine", serial=b"private marker")
     else:
         current = lab.qualification("project", revision)
         record_exception(ledger, design, revision, "U1", "functional", "hardware",
@@ -206,6 +206,8 @@ def test_job_archives_real_lab_decision_and_invalidates_changed_evidence(tmp_pat
     review = jobs.file("project", submitted["id"], "pcbway-review.zip")
     for archive_path in (submission, review):
         with zipfile.ZipFile(archive_path) as archive:
+            assert all(b"private marker" not in archive.read(name) for name in archive.namelist()
+                       if not name.endswith("/"))
             saved = json.loads(archive.read("firmware-qualification.json"))
             assert saved["evaluation"] == lab.qualification("project", revision)
             if decision == "exception":

@@ -67,6 +67,37 @@ def test_experiment_pins_source_after_assignment_changes(tmp_path):
     assert experiment["digest"] == source["digest"]
 
 
+def test_serial_only_scenario_allows_experiment_injection(tmp_path):
+    store = Store(tmp_path)
+    lab = Lab(store, "local")
+    lab.register("test", store.revision, "U1", base64.b64encode(b"x" * (4 * 1024 * 1024)).decode())
+    lab.scenario("test", store.revision, "U1", {
+        "id": "functional", "end_ns": 100, "checks": [{"kind": "serial", "contains": "ready"}],
+    })
+    source = lab.run("test", store.revision, "U1", "functional")
+    experiment = lab.run("test", store.revision, "U1", "functional", "experiment", source["id"])
+    assert experiment["injectable"] == [32]
+    assert lab.status("test", experiment["id"])["injectable"] == [32]
+
+
+def test_serial_checks_run_permission_even_with_unscoped_store(tmp_path, monkeypatch):
+    from tracecad.identity import policy
+    from tracecad.identity.context import Principal, bind
+
+    store = Store(tmp_path)
+    lab = Lab(store, "hosted")
+    calls = []
+
+    def authorize(name, capability):
+        calls.append((name, capability))
+        raise PermissionError("insufficient project permissions")
+
+    monkeypatch.setattr(policy, "authorize", authorize)
+    with bind(Principal("unused", "viewer", "member", "web")), pytest.raises(PermissionError):
+        lab.serial("test", "a" * 32)
+    assert calls == [("test", "run")]
+
+
 def test_invalid_images_are_rejected(tmp_path):
     store = Store(tmp_path)
     lab = Lab(store, "local")

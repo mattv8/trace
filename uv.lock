@@ -1236,7 +1236,7 @@ requires-dist = [
     { name = "jinja2", specifier = ">=3.1.6,<4" },
     { name = "mcp", specifier = ">=1.20,<2" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2,<4" },
-    { name = "pydantic", specifier = ">=2.10,<3" },
+    { name = "pydantic", specifier = ">=2.12,<3" },
     { name = "pypdf", specifier = ">=5,<7" },
     { name = "sexpdata", specifier = ">=1.0.2,<2" },
     { name = "shapely", specifier = ">=2.0,<3" },

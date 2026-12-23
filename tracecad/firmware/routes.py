@@ -170,6 +170,11 @@ def install(app, store, origin: str, hosted_identity: bool) -> None:
         with _missing_run():
             return lab.trace(name, run_id, _cursor(after, 0, 2**63 - 1), _cursor(limit, 1, 512))
 
+    @app.get(base + "/runs/{run_id}/serial")
+    def serial(name: str, run_id: str):
+        with _missing_run():
+            return lab.serial(name, run_id)
+
     @app.post(base + "/{operation}")
     async def write(name: str, operation: str, request: Request):
         global _inflight_uploads

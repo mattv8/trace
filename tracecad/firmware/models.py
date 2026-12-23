@@ -9,6 +9,7 @@ MAX_DURATION_NS = 60_000_000_000
 GPIO = Annotated[int, Field(strict=True, ge=0, le=39)]
 Level = Annotated[int, Field(strict=True, ge=0, le=1)]
 Time = Annotated[int, Field(strict=True, ge=0, le=MAX_DURATION_NS)]
+SerialText = Annotated[str, Field(min_length=1, max_length=256, pattern=r"^[\x20-\x7e]+$")]
 
 
 class StrictModel(BaseModel):
@@ -44,6 +45,21 @@ class Check(StrictModel):
         return self
 
 
+class SerialCheck(StrictModel):
+    """Check all UART bytes since power-on, regardless of observe_from_ns."""
+
+    kind: Literal["serial"]
+    contains: SerialText | None = Field(default=None, exclude_if=lambda value: value is None)
+    excludes: SerialText | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def validate_text(self):
+        if (len(self.model_fields_set & {"contains", "excludes"}) != 1
+                or (self.contains is None and self.excludes is None)):
+            raise ValueError("exactly one serial text is required")
+        return self
+
+
 class Scenario(StrictModel):
     id: Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.-]+$")]
     end_ns: Annotated[int, Field(strict=True, ge=1, le=MAX_DURATION_NS)]
@@ -51,7 +67,8 @@ class Scenario(StrictModel):
     inputs: Annotated[list[Input], Field(max_length=128)] = Field(default_factory=list)
     feedback: Annotated[list[Feedback], Field(max_length=16)] = Field(default_factory=list)
     pulls: dict[str, Level] = Field(default_factory=dict)
-    checks: Annotated[list[Check], Field(max_length=128)] = Field(default_factory=list)
+    checks: Annotated[list[Annotated[Check | SerialCheck, Field(discriminator="kind")]],
+                      Field(max_length=128)] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_times(self):
@@ -68,7 +85,9 @@ class Scenario(StrictModel):
 
 def validate_scenario(scenario: Scenario, mcu: dict) -> None:
     pins = mcu.get("pins", {})
-    used = {item.gpio for item in scenario.inputs} | {item.gpio for item in scenario.checks}
+    used = {item.gpio for item in scenario.inputs} | {
+        item.gpio for item in scenario.checks if isinstance(item, Check)
+    }
     used |= {int(key) for key in scenario.pulls}
     used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
     if any(str(pin) not in pins or not pins[str(pin)] for pin in used):
@@ -94,7 +113,7 @@ def validate_scenario(scenario: Scenario, mcu: dict) -> None:
         input_levels[key] = item.level
     if any(len(gpios) > 1 for gpios in input_pins_by_net.values()):
         raise ValueError("multiple scripted drivers on one net")
-    if any(pins[str(check.gpio)] in drivers for check in scenario.checks):
+    if any(pins[str(check.gpio)] in drivers for check in scenario.checks if isinstance(check, Check)):
         raise ValueError("cannot assert firmware output on an externally driven net")
     pull_values: dict[str, int] = {}
     for gpio, value in scenario.pulls.items():
@@ -172,7 +191,23 @@ def _check_result(check: Check, events: list[dict], start_ns: int, end_ns: int) 
     return {"kind": check.kind, "gpio": check.gpio, "status": status, "detail": detail}
 
 
-def evaluate(scenario: Scenario, events: list[dict], *, inconclusive_feedback: bool = False) -> dict:
+def _serial_result(check: SerialCheck, serial: bytes) -> dict:
+    key = "contains" if check.contains is not None else "excludes"
+    text = check.contains if check.contains is not None else check.excludes
+    encoded = text.encode("ascii")
+    if encoded in serial:
+        status = "pass" if key == "contains" else "fail"
+        detail = f'"{text}" found in serial output'
+    elif not serial or any(serial.endswith(encoded[:length]) for length in range(1, len(encoded))):
+        status, detail = "unknown", f'"{text}" may be incomplete in serial output'
+    else:
+        status = "fail" if key == "contains" else "pass"
+        detail = f'"{text}" not found in serial output'
+    return {"kind": "serial", key: text, "status": status, "detail": detail}
+
+
+def evaluate(scenario: Scenario, events: list[dict], *, serial: bytes = b"",
+             inconclusive_feedback: bool = False, restarted: bool = False) -> dict:
     valid_events = [
         event for event in events
         if type(event.get("at_ns")) is int and 0 <= event["at_ns"] < scenario.end_ns
@@ -220,9 +255,15 @@ def evaluate(scenario: Scenario, events: list[dict], *, inconclusive_feedback: b
         and (type(event.get("level")) is not int or event["level"] not in (0, 1))
         for event in window
     )
-    checks = [_check_result(check, window, start_ns, scenario.end_ns) for check in scenario.checks]
+    checks = [
+        _check_result(check, window, start_ns, scenario.end_ns) if isinstance(check, Check)
+        else _serial_result(check, serial)
+        for check in scenario.checks
+    ]
     for check in checks:
-        if check["status"] == "pass" and any(
+        if restarted and check["kind"] == "serial" and check["status"] == "pass":
+            check.update(status="unknown", detail=f'{check["detail"]}; the firmware restarted during the run')
+        if check["status"] == "pass" and "gpio" in check and any(
             event.get("kind") == "unknown" and event.get("gpio") == check["gpio"]
             for event in window
         ):
@@ -230,7 +271,10 @@ def evaluate(scenario: Scenario, events: list[dict], *, inconclusive_feedback: b
     if uncertain:
         for check in checks:
             if check["status"] == "pass":
-                check.update(status="unknown", detail="unmodeled or incomplete observations")
+                detail = "unmodeled or incomplete observations"
+                if check["kind"] == "serial":
+                    detail = f'{check["detail"]}; {detail}'
+                check.update(status="unknown", detail=detail)
     statuses = {check["status"] for check in checks}
     status = "fail" if "fail" in statuses else "unknown" if not checks or "unknown" in statuses else "pass"
     return {"status": status, "checks": checks}

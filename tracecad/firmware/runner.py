@@ -188,9 +188,10 @@ def run_one(store, name: str, origin: str, backend) -> bool:
             if not _streams_match(published, complete):
                 raise ValueError("stream changed after publication")
             phase = "evaluation"
-            result = evaluate(scenario, complete, inconclusive_feedback=stream.inconclusive_feedback)
+            result = evaluate(scenario, complete, serial=stream.serial,
+                              inconclusive_feedback=stream.inconclusive_feedback, restarted=stream.restarted)
             phase = "recording"
-            ledger.finish(run["id"], result["status"], result["checks"], engine)
+            ledger.finish(run["id"], result["status"], result["checks"], engine, serial=stream.serial)
     except (KeyboardInterrupt, SystemExit):
         if run is not None:
             with suppress(BaseException):

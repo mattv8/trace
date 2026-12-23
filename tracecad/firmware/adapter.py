@@ -2,7 +2,7 @@
 
 import re
 
-from tracecad.firmware.models import Scenario, validate_scenario
+from tracecad.firmware.models import Check, Scenario, validate_scenario
 
 _GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
 _NUMBER = re.compile(r"0|[1-9][0-9]*", re.ASCII)
@@ -11,7 +11,9 @@ _NUMBER = re.compile(r"0|[1-9][0-9]*", re.ASCII)
 def lab_script(scenario: Scenario, mcu: dict) -> str:
     """Serialize a validated scenario without inventing GPIO drivers."""
     validate_scenario(scenario, mcu)
-    used = {item.gpio for item in scenario.inputs} | {item.gpio for item in scenario.checks}
+    used = {item.gpio for item in scenario.inputs} | {
+        item.gpio for item in scenario.checks if isinstance(item, Check)
+    }
     used |= {int(pin) for pin in scenario.pulls}
     used |= {pin for link in scenario.feedback for pin in (link.input, link.output)}
     if not used <= _GPIO or any(link.output >= 34 for link in scenario.feedback):

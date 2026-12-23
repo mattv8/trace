@@ -1,11 +1,31 @@
 import pytest
 from pydantic import ValidationError
 
+from tracecad.firmware.adapter import lab_script
 from tracecad.firmware.models import Scenario, evaluate, validate_scenario
+from tracecad.firmware.qualification import digest
 
 
 def scenario(**changes):
     return Scenario.model_validate({"id": "functional", "end_ns": 100, **changes})
+
+
+def test_existing_scenario_digests():
+    diagnostic = Scenario.model_validate({
+        "id": "functional", "observe_from_ns": 1_000_000_000, "end_ns": 15_000_000_000,
+        "inputs": [{"at_ns": 5_000_000_000, "gpio": 27, "level": 1}],
+        "feedback": [{"output": 25, "input": 32, "delay_ns": 200_000_000, "inverted": False}],
+        "pulls": {"27": 0, "32": 0},
+        "checks": [{"kind": "pulse", "gpio": 25, "level": 1,
+                    "min_ns": 200_000_000, "max_ns": 230_000_000}],
+    })
+    quiet_level = scenario(checks=[{"kind": "quiet", "gpio": 1}, {"kind": "level", "gpio": 2, "level": 0}])
+    for model, expected in (
+        (diagnostic, "4d229647b1b192047a08cbd1ef0dca6400f5887f628a396f09001d997bc64439"),
+        (quiet_level, "431662c24f6f1dff3faf47f57ad2e64c6295eadb0cbc9dc04738d35b990f641d"),
+        (scenario(), "f5230df09affad033cbf95d5b8253cdd17abc45f31b55ada7f44eb1b34a2cf5b"),
+    ):
+        assert digest(model.model_dump(mode="json", exclude_none=True)) == expected
 
 
 def test_strict_bounds_and_extra_fields():
@@ -300,3 +320,67 @@ def test_inconclusive_feedback_downgrades_only_passes():
     low = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 0}]
     assert evaluate(check, high, inconclusive_feedback=True)["status"] == "unknown"
     assert evaluate(check, low, inconclusive_feedback=True)["status"] == "fail"
+
+
+@pytest.mark.parametrize(("key", "output", "status"), [
+    ("contains", b"READY", "pass"), ("contains", b"other", "fail"),
+    ("contains", b"", "unknown"), ("contains", b"other REA", "unknown"),
+    ("excludes", b"READY", "fail"),
+    ("excludes", b"other", "pass"), ("excludes", b"", "unknown"),
+    ("excludes", b"other REA", "unknown"),
+])
+def test_serial_checks(key, output, status):
+    check = scenario(observe_from_ns=50, checks=[{"kind": "serial", key: "READY"}])
+    row = evaluate(check, [], serial=output)["checks"][0]
+    assert row["status"] == status
+    assert row["kind"] == "serial" and row[key] == "READY"
+    assert '"READY"' in row["detail"]
+
+
+@pytest.mark.parametrize("event", [
+    {"at_ns": 60, "kind": "reset"},
+    {"at_ns": 10, "kind": "unknown", "detail": "unmodeled peripheral write"},
+])
+def test_serial_uncertainty_downgrades_pass_but_not_failure(event):
+    check = scenario(observe_from_ns=50, checks=[
+        {"kind": "serial", "contains": "READY"},
+        {"kind": "serial", "excludes": "READY"},
+    ])
+    assert [row["status"] for row in evaluate(check, [event], serial=b"READY")["checks"]] == [
+        "unknown", "fail",
+    ]
+
+
+@pytest.mark.parametrize("check", [
+    {"kind": "serial"},
+    {"kind": "serial", "contains": "A", "excludes": "B"},
+    {"kind": "serial", "contains": "A", "excludes": None},
+    {"kind": "serial", "contains": "A", "gpio": 1},
+    {"kind": "pulse", "gpio": 1, "contains": "A"},
+    {"kind": "serial", "contains": ""},
+    {"kind": "serial", "contains": "A\n"},
+    {"kind": "serial", "contains": "é"},
+    {"kind": "serial", "contains": "A" * 257},
+])
+def test_invalid_serial_checks(check):
+    with pytest.raises(ValidationError):
+        scenario(checks=[check])
+
+
+def test_serial_only_scenario_needs_no_pins():
+    check = scenario(checks=[{"kind": "serial", "contains": "READY"}])
+    assert Scenario.model_validate(check.model_dump()) == check
+    validate_scenario(check, {"pins": {}})
+    assert lab_script(check, {"pins": {}}) == ""
+
+
+def test_restarted_downgrades_only_serial_passes():
+    checks = scenario(checks=[
+        {"kind": "serial", "contains": "READY"},
+        {"kind": "serial", "excludes": "READY"},
+        {"kind": "level", "gpio": 1},
+    ])
+    events = [{"at_ns": 0, "kind": "gpio", "gpio": 1, "level": 1}]
+    rows = evaluate(checks, events, serial=b"READY", restarted=True)["checks"]
+    assert [row["status"] for row in rows] == ["unknown", "fail", "pass"]
+    assert rows[0]["detail"].endswith("; the firmware restarted during the run")

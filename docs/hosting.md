@@ -220,6 +220,8 @@ firmware worker can reach the emulator.
 
 Firmware build and register requests allow up to 22,416,048 bytes (about
 22 MB). A reverse proxy in front of Trace may need a larger body limit.
+Stored serial output can contain anything the firmware prints, including
+credentials; protect the project store and its backups accordingly.
 
 Without the emulator, a run is refused with "Firmware runs are not available on
 this server." Everything else keeps working. A queued run that no worker takes

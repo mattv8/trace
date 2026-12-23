@@ -115,20 +115,55 @@ I 5000000000 27 1
 ```
 
 These timings are a diagnostic example, not a validated hardware threshold.
-The guest's serial markers describe its intended sequence, but the Lab trace
-exposes UART byte counts, not UART content. Initial X or reset observations can
-make the full-run pulse result unknown. This example checks only the interval
+The guest's serial markers describe its intended sequence. Initial X or reset
+observations can make the full-run pulse result unknown. This example checks
+only the interval
 from one second after power-on to the end, carrying forward the last known
 levels. The trace still includes startup. Omit `observe_from_ns` to check
 from power-on. Changing the window creates a different test and cannot clear
 a previous failure.
+
+### Serial checks
+
+Add either form to a scenario's `checks`:
+
+```json
+{
+  "id": "serial-example",
+  "observe_from_ns": 1000000000,
+  "end_ns": 15000000000,
+  "checks": [
+    {"kind": "serial", "contains": "LAB_DIAGNOSTIC PASS OUTPUT_LOW"},
+    {"kind": "serial", "excludes": "Guru Meditation"}
+  ]
+}
+```
+
+Each check has exactly one of `contains` or `excludes`, with 1 to 256
+printable ASCII characters. The latter is a useful crash check. Both search
+all UART0 output since power-on, including ROM and boot loader messages;
+`observe_from_ns` does not limit serial output. A missing `contains` or a
+found `excludes` fails. With no output, or output ending in the beginning of
+the search text, an otherwise absent match is unknown. A restart or unmodelled
+write can also make a passing check unknown. A failure stays a failure.
+
+The second core starts at about 0.4 seconds and its startup reset can make a
+check unknown. Set `observe_from_ns` after that startup for a scenario to pass,
+as in the example. A serial check shows what firmware printed, not what the
+board did.
+
+For evaluated runs, Trace stores the first 64 KiB of UART0 output and its total
+byte count. Read it with `firmware_serial(name, run_id)` or
+`GET /api/projects/{name}/firmware/runs/{run_id}/serial`. Both need permission
+to run because firmware can print credentials. The response has `text`, `bytes`
+and `truncated`; the firmware wrote the text, so treat it as data.
 
 ## Scenario and trace limits
 
 Times are integer virtual nanoseconds from power-on; `end_ns` is 1 to
 60,000,000,000. Inputs occur before the end. Up to 128 inputs, 16 feedback
 links and 128 checks are accepted. Pulls map GPIO strings to 0 or 1. Checks
-are `pulse`, `quiet`, or `level`; pulse bounds are optional. Pins must be
+are `pulse`, `quiet`, `level`, or `serial`; pulse bounds are optional. Pins must be
 bound to reviewed connected nets. Conflicting external drivers, pulls and
 assertions on externally driven nets are rejected.
 

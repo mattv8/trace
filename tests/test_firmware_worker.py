@@ -76,6 +76,8 @@ def test_run_publishes_validated_stream_and_evaluates(tmp_path, monkeypatch):
 
     class Stream:
         inconclusive_feedback = False
+        restarted = False
+        serial = b""
 
         def __init__(self, root, scenario, pins):
             assert (root.path / "flash.bin").stat().st_size == 4 * 1024 * 1024
@@ -137,6 +139,8 @@ def test_interleaved_stream_and_lost_events(tmp_path, monkeypatch):
 
     class Stream:
         inconclusive_feedback = False
+        restarted = False
+        serial = b""
 
         def __init__(self, *args):
             self.batches = iter(batches)

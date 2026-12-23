@@ -12,6 +12,7 @@ from pathlib import Path
 MAX_RUNS = 10000
 MAX_EVENTS = 10000
 MAX_TRACE_BYTES = 2 * 1024 * 1024
+MAX_SERIAL_BYTES = 64 * 1024
 MAX_COMMANDS = 1024
 MAX_JSON_BYTES = 262144
 MAX_PENDING = 8
@@ -58,6 +59,8 @@ class Ledger:
                 CREATE TABLE IF NOT EXISTS events (
                     run_id TEXT NOT NULL, seq INTEGER NOT NULL, event TEXT NOT NULL,
                     PRIMARY KEY(run_id, seq));
+                CREATE TABLE IF NOT EXISTS serial (
+                    run_id TEXT PRIMARY KEY, content BLOB NOT NULL, bytes INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS commands (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
                     command TEXT NOT NULL);
@@ -285,9 +288,22 @@ class Ledger:
             return {"events": [json.loads(row["event"]) for row in page],
                     "next": page[-1]["seq"] if page else after, "more": len(rows) > limit}
 
-    def finish(self, run_id: str, status: str, checks: list[dict], engine: str) -> None:
+    def serial(self, run_id: str) -> dict:
+        with self._db() as db:
+            self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+            row = db.execute("SELECT content,bytes FROM serial WHERE run_id=?", (run_id,)).fetchone()
+            if row is None:
+                return {"text": "", "bytes": 0, "truncated": False}
+            content = row["content"]
+            return {"text": content.decode("utf-8", errors="replace"), "bytes": row["bytes"],
+                    "truncated": row["bytes"] > len(content)}
+
+    def finish(self, run_id: str, status: str, checks: list[dict], engine: str,
+               serial: bytes | None = None) -> None:
         if status not in ("pass", "fail", "unknown", "error") or not isinstance(checks, list) or not isinstance(engine, str):
             raise ValueError("invalid result")
+        if serial is not None and not isinstance(serial, bytes):
+            raise ValueError("invalid serial")
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
             if run["status"] != "running":
@@ -301,6 +317,9 @@ class Ledger:
             text = _json(checks)
             db.execute("UPDATE runs SET status=?, checks=?, engine=?, finished=? WHERE id=?",
                        (status, text, engine, time.time(), run_id))
+            if serial is not None and status != "error":
+                db.execute("INSERT INTO serial VALUES (?, ?, ?)",
+                           (run_id, serial[:MAX_SERIAL_BYTES], len(serial)))
             db.execute("INSERT INTO run_transitions (run_id,transition) VALUES (?,'finish')", (run_id,))
 
     @staticmethod
@@ -381,7 +400,7 @@ class Ledger:
             ).fetchall()
 
             def delete_experiment(run_id):
-                for table in ("events", "commands", "command_faults", "run_transitions"):
+                for table in ("events", "commands", "command_faults", "run_transitions", "serial"):
                     db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
                 db.execute("DELETE FROM runs WHERE id=?", (run_id,))
 

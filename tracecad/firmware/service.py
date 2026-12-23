@@ -90,7 +90,7 @@ def _injectable(ledger: Ledger, run: dict, mcu: dict) -> list[int]:
     pins = mcu["pins"]
     scenario = run["scenario"]
     owned = {pins[str(item["gpio"])] for item in scenario["inputs"]}
-    owned.update(pins[str(item["gpio"])] for item in scenario["checks"])
+    owned.update(pins[str(item["gpio"])] for item in scenario["checks"] if "gpio" in item)
     for link in scenario["feedback"]:
         owned.update((pins[str(link["input"])], pins[str(link["output"])]))
     latest = {}
@@ -272,6 +272,14 @@ class Lab:
 
     def trace(self, name: str, run_id: str, after: int = 0, limit: int = 512) -> dict:
         return ledger_for(self.store, name).trace(run_id, after, limit)
+
+    def serial(self, name: str, run_id: str) -> dict:
+        from tracecad.identity.context import current
+        from tracecad.identity.policy import authorize
+
+        if current() is not None:
+            authorize(name, "run")
+        return ledger_for(self.store, name).serial(run_id)
 
     def results(self, name: str, run_id: str) -> dict:
         return self.status(name, run_id)
