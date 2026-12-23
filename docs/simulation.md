@@ -185,8 +185,96 @@ timestamped events including each initial level. Transient benches replay
 driven voltages only. Trace does not authenticate the capture or run uploaded
 firmware. The trusted in-process [adapter protocol](../tracecad/sim/firmware/protocol.py)
 accepts stateful firmware and electrical adapters with bounded virtual-time
-steps and up to one step of feedback latency. No live ESP32 adapter is
-registered. [ESP32 smoke testing](esp32-lab.md) remains separate.
+steps and up to one step of feedback latency. The local garage adapter can
+[replay stored faults or couple a trusted ESP32 guest](esp32-lab.md#scheduled-faults).
+
+## Garage supply transfer
+
+Run the built-in garage model with ngspice and the saved example project:
+
+```sh
+uv run tracecad lab garage-controller --settings '{"scenario":"handover"}'
+uv run tracecad lab garage-controller --settings '{"scenario":"handover_command"}'
+```
+
+**Source handover** checks that USB takes over and the MCU recovers.
+**Handover continuity** requires 3.0–3.6 V, valid EN and uninterrupted MCU
+operation from accessory loss to the end of the run. The command case also
+checks that the door pulse lasts its specified width. Checks use native
+solver samples at all three corners. The plot displays fewer samples. The
+report records each corner's ngspice version and integration method.
+
+The supplied model recovers but fails continuity. Both scenarios count
+toward qualification. An interrupted door pulse or a failed continuity
+check blocks PCBWay submission. An older package without the required runs
+and checks cannot establish eligibility. In Lab, open **Simulation limitations**
+beside the status for assumptions specific to the run.
+
+### Explore a characterized input
+
+Use `tracecad.garage_characterization.Series` for external measurements,
+datasheet points, estimates or calculations. Declare the exact part and
+reference, quantity, unit, source, one varying condition, fixed conditions
+and absolute uncertainty per point. The resolver interpolates only inside
+the supplied range. It checks nominal operating conditions; a constant
+point cannot track load, bias or temperature throughout a transient.
+
+Supported inputs include capacitor bias derating, buck efficiency, GPIO
+source resistance, PR1 hysteresis and 3V3 feed resistance. The solver uses
+a 4 mV minimum hysteresis for numerical stability and reports substitutions.
+The [opener stress bench](../examples/garage-controller/simulation/stress.py)
+also accepts the first three through `sensitivity_design`.
+
+For a routed feed estimate, supply `board` as the generated KiCad PCB
+`Path` and `stack` as a [Stackup](../tracecad/sim/route_resistance.py).
+Specify each copper layer's depth and thickness in mm, resistivity in Ω·m
+at the stated temperature, via plating in mm and relative uncertainty.
+
+```python
+from tracecad.cli import example
+from tracecad.garage_sensitivity import Input, predict
+from tracecad.lab_garage import GarageSettings
+from tracecad.lab_rmt import pulses
+from tracecad.sim.route_resistance import feed_resistance
+
+design = example("garage-controller")
+settings = GarageSettings(scenario="handover", temperature_c=stack.temperature_c).model_dump()
+feed = feed_resistance(design, board, ("U3", "7"), ("U1", "3"), stack)
+inputs = [Input(feed, {"temperature_c": stack.temperature_c})]
+for run in predict(design, settings, pulses(), inputs).runs:
+    print(run.name, run.deck_sha256, run.solver_version, run.numerical_note)
+```
+
+The calculation uses ideal pads, track centerlines and plated via barrels.
+It rejects unsupported geometry such as a connected 3V3 plane or ambiguous
+intersections. The result depends on the declared stack and uncertainty.
+`predict` changes one input at a time and retains the deck, parameters,
+sources and full-resolution vectors. This does not change qualification.
+
+### Compare against independent captures
+
+Before examining holdout measurements, choose channel mappings, limits,
+timing offsets and separate calibration and holdout acquisition IDs.
+Use `solver_prediction(design, settings, pulses(), inputs, channels, board=board)`
+from [garage_predictions](../tracecad/sim/garage_predictions.py) to bind
+native vectors to the model, operating conditions and exact PCB bytes.
+The board check verifies pad/net parity and the presence of routed copper;
+it does not establish routing completeness or DRC compliance. Calculated
+feed resistance must come from this PCB's U3.7 to U1.3 path.
+
+Create a [GaragePlan](../tracecad/sim/garage_correlation.py) with a
+`CaptureDeclaration` for each acquisition and preserve its digest separately.
+Import the instrument CSVs with `tracecad.sim.measurements.import_csv`.
+Call `compare_frozen(plan, captures, predictions_by_id, saved_digest)`.
+Each CSV starts with `time_s` followed by the mapped channel columns.
+Synthetic captures cannot serve as holdouts.
+
+The comparison interpolates within the prediction interval only. Read
+`sample_coverage` before interpreting a pass: it applies only at the sampled
+instants and can miss an entire transfer. `buck_input_branch_current`
+excludes high-side diode current; `buck_inductor_current` is not the load
+current. Digests detect changes but cannot verify acquisition origin,
+independence or physical operation. No comparison grants manufacturing approval.
 
 ## Import a local model
 
