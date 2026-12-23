@@ -221,7 +221,7 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
 |---|---|
 | `401 Unauthorized` on `http://127.0.0.1:8300/mcp`, while the web UI loads without a token | Use local stdio, or configure authentication on the loopback server. |
 | `401 Unauthorized` on hosted `/mcp` | `TRACE_MCP_TOKEN` is missing from the client's process environment, or the config uses the wrong interpolation syntax for that client. |
-| `400 {"detail": "Invalid host"}` | The `Host` header does not match `TRACE_HOST`. Check `TRACE_HOST`, and confirm the reverse proxy preserves `Host`. |
+| `400 {"detail": "Invalid host"}` | The `Host` header does not match the hostname in `TRACE_PUBLIC_URL`. Check that URL and confirm the reverse proxy preserves `Host`. |
 | `403 {"detail": "Cross-origin request denied"}` | `TRACE_PUBLIC_URL` does not match the address you open, or the request sends an unexpected `Origin` header. |
 | `project_create` succeeds in the agent, but the browser shows no projects | The agent resolved a relative `.trace` from another working directory. Pin the same absolute `TRACE_HOME` in every process. |
 | Jobs stay `queued` | No `tracecad worker`, or the Docker `worker` service, runs against the same store. |

@@ -51,10 +51,10 @@ def test_identity_database_reads_secret_file(tmp_path, monkeypatch):
     from tracecad.cli import identity_database
 
     secret = tmp_path / "dsn"
-    secret.write_text("postgresql://trace:secret@identity-db/trace\n")
+    secret.write_text("postgresql://trace:secret@db/trace\n")
     monkeypatch.delenv("TRACE_IDENTITY_DB", raising=False)
     monkeypatch.setenv("TRACE_IDENTITY_DB_FILE", str(secret))
-    assert identity_database(argparse.ArgumentParser()) == "postgresql://trace:secret@identity-db/trace"
+    assert identity_database(argparse.ArgumentParser()) == "postgresql://trace:secret@db/trace"
 
 
 def test_identity_database_rejects_both_sources(tmp_path, monkeypatch):

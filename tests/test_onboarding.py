@@ -18,7 +18,7 @@ from tracecad.store import Store
 
 @pytest.fixture(autouse=True)
 def clean_environment(monkeypatch):
-    for name in ("KICAD_CLI", "TRACE_PUBLIC_URL", "TRACE_URL", "TRACE_HOST"):
+    for name in ("KICAD_CLI", "TRACE_PUBLIC_URL", "TRACE_URL"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: "/private/bin/kicad-cli" if name == "kicad-cli" else None)
 
@@ -165,7 +165,6 @@ def test_rootless_store_and_stdio_url(monkeypatch):
 
 
 def test_hosted_onboarding_workflow(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRACE_HOST", "trace.example")
     monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
     app = create_app(Store(tmp_path), "secret-token-value")
 

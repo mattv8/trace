@@ -6,10 +6,13 @@
 #   2. docker compose up -d --wait
 #   3. docker compose exec web tracecad accounts bootstrap you@example.com
 #   4. Open http://localhost:8300
-# This file needs a Trace release that has the emulator service.
+# Upgrading from the old identity-db service requires the matching new Trace release
+# and the migration procedure in the hosting guide; do not start both databases.
+
+x-trace-image: &trace-image hub.docker.visnovsky.us/library/trace:latest
 
 services:
-  identity-db:
+  db:
     image: postgres:16
     restart: unless-stopped
     environment:
@@ -19,10 +22,10 @@ services:
     volumes:
       - identity-data:/var/lib/postgresql/data
     configs:
-      - source: identity-init
-        target: /docker-entrypoint-initdb.d/identity.sql
+      - source: trace-init
+        target: /docker-entrypoint-initdb.d/trace.sql
         mode: 0444
-    networks: [identity]
+    networks: [trace]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trace -d trace"]
       interval: 5s
@@ -30,15 +33,14 @@ services:
       retries: 12
 
   web:
-    image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
+    image: *trace-image
     restart: unless-stopped
     # Applies pending account migrations, so an update is only pull and up.
     command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
     environment:
-      TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@identity-db/trace
-      TRACE_HOST: ${TRACE_HOST:-localhost}
-      TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${TRACE_PORT:-8300}}
-      TRACE_DEBUG: ${TRACE_DEBUG:-}
+      TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@db/trace
+      TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${PORT:-8300}}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
       TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
       TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
@@ -54,10 +56,10 @@ services:
       TRACE_DIGIKEY_ACCOUNT_ID: ${TRACE_DIGIKEY_ACCOUNT_ID:-}
       TRACE_MOUSER_API_KEY: ${TRACE_MOUSER_API_KEY:-}
     ports:
-      - "${TRACE_BIND_IP:-127.0.0.1}:${TRACE_PORT:-8300}:8300"
-    networks: [default, identity]
+      - "${TRACE_BIND_IP:-0.0.0.0}:${PORT:-8300}:8300"
+    networks: [default, trace]
     depends_on:
-      identity-db:
+      db:
         condition: service_healthy
     volumes:
       - trace-data:/data
@@ -84,11 +86,11 @@ services:
       start_period: 5s
 
   worker:
-    image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
+    image: *trace-image
     restart: unless-stopped
     command: ["tracecad", "worker"]
     environment:
-      TRACE_DEBUG: ${TRACE_DEBUG:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TRACE_EMULATOR_DIR: /run/trace-emulator
     # Workers execute project tools without network access.
     network_mode: none
@@ -112,7 +114,7 @@ services:
       start_period: 5s
 
   emulator:
-    image: ${TRACE_IMAGE:-hub.docker.visnovsky.us/library/trace:latest}
+    image: *trace-image
     # The service ends after each run on purpose, so every run gets a fresh container.
     restart: unless-stopped
     # Runs firmware in the patched emulator. No network, no project data, one run at a time.
@@ -151,11 +153,11 @@ volumes:
       o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
 
 networks:
-  identity:
+  trace:
     internal: true
 
 configs:
-  identity-init:
+  trace-init:
     content: |
       -- Only the dedicated application role needs password access over the network.
       \getenv app_password POSTGRES_PASSWORD

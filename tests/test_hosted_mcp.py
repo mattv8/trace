@@ -19,7 +19,6 @@ from tracecad.store import Store
 
 
 def test_hosted_boundaries_and_readiness(tmp_path, monkeypatch):
-    monkeypatch.setenv("TRACE_HOST", "trace.example")
     monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
     monkeypatch.setenv("TRACE_RELEASE", "abc")
     with TestClient(create_app(Store(tmp_path), "secret"), base_url="http://trace.example") as client:
@@ -38,7 +37,6 @@ def test_hosted_boundaries_and_readiness(tmp_path, monkeypatch):
 
 def test_real_hosted_mcp(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_REMOTE_URL", "https://remote.example")
-    monkeypatch.setenv("TRACE_HOST", "trace.example")
     monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
     store = Store(tmp_path)
     store.save(example("led-circuit"), None)

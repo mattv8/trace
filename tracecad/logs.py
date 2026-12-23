@@ -83,10 +83,18 @@ class UvicornAccessFilter(logging.Filter):
 
 
 def configure_logging(stream: TextIO | None = None) -> None:
-    debug = os.getenv("TRACE_DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
+    levels = {
+        "DEBUG": logging.DEBUG,
+        "INFO": logging.INFO,
+        "WARNING": logging.WARNING,
+        "ERROR": logging.ERROR,
+        "CRITICAL": logging.CRITICAL,
+    }
+    level = levels.get(os.getenv("LOG_LEVEL", "").strip().upper(), logging.INFO)
     handler = logging.StreamHandler(stream if stream is not None else sys.stdout)
+    handler.setLevel(level)
     handler.setFormatter(ColoredFormatter())
-    logging.basicConfig(level=logging.DEBUG if debug else logging.INFO, handlers=[handler], force=True)
+    logging.basicConfig(level=level, handlers=[handler], force=True)
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
         logger = logging.getLogger(name)
         logger.handlers = []
@@ -94,7 +102,7 @@ def configure_logging(stream: TextIO | None = None) -> None:
         logger.setLevel(logging.NOTSET)
     access = logging.getLogger("uvicorn.access")
     access.filters = [item for item in access.filters if not isinstance(item, UvicornAccessFilter)]
-    access.addFilter(UvicornAccessFilter(debug))
+    access.addFilter(UvicornAccessFilter(level == logging.DEBUG))
     for name in ("httpx", "httpcore", "urllib3", "sse_starlette", "python_multipart"):
         logging.getLogger(name).setLevel(logging.WARNING)
     logging.getLogger("mcp").setLevel(logging.INFO)

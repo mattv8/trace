@@ -68,6 +68,7 @@ def public_origin() -> str:
         or not host
         or parts.username
         or parts.password
+        or port == 0
         or parts.path not in {"", "/"}
         or parts.query
         or parts.fragment

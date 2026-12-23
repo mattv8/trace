@@ -8,7 +8,7 @@
 name: trace-dev
 
 services:
-  identity-db:
+  db:
     image: postgres:16
     restart: unless-stopped
     environment:
@@ -18,10 +18,10 @@ services:
     volumes:
       - identity-data:/var/lib/postgresql/data
     configs:
-      - source: identity-init
-        target: /docker-entrypoint-initdb.d/identity.sql
+      - source: trace-init
+        target: /docker-entrypoint-initdb.d/trace.sql
         mode: 0444
-    networks: [identity]
+    networks: [trace]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U trace -d trace"]
       interval: 5s
@@ -38,19 +38,18 @@ services:
     restart: unless-stopped
     command: ["sh", "-c", "tracecad accounts migrate && exec tracecad serve --host 0.0.0.0 --port 8300"]
     environment:
-      TRACE_IDENTITY_DB: postgresql://trace:trace_dev@identity-db/trace
-      TRACE_HOST: localhost
-      TRACE_PUBLIC_URL: http://localhost:${TRACE_PORT:-8300}
+      TRACE_IDENTITY_DB: postgresql://trace:trace_dev@db/trace
+      TRACE_PUBLIC_URL: http://localhost:${PORT:-8300}
       TRACE_RELEASE: local
-      TRACE_DEBUG: ${TRACE_DEBUG:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       # Optional part suppliers; leave unset to use KiCad's libraries only.
       TRACE_DIGIKEY_CLIENT_ID: ${TRACE_DIGIKEY_CLIENT_ID:-}
       TRACE_DIGIKEY_CLIENT_SECRET: ${TRACE_DIGIKEY_CLIENT_SECRET:-}
       TRACE_DIGIKEY_ACCOUNT_ID: ${TRACE_DIGIKEY_ACCOUNT_ID:-}
       TRACE_MOUSER_API_KEY: ${TRACE_MOUSER_API_KEY:-}
-    networks: [default, identity]
+    networks: [default, trace]
     depends_on:
-      identity-db:
+      db:
         condition: service_healthy
     volumes:
       - trace-data:/data
@@ -89,7 +88,7 @@ services:
     restart: unless-stopped
     command: ["tracecad", "worker"]
     environment:
-      TRACE_DEBUG: ${TRACE_DEBUG:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
       TRACE_EMULATOR_DIR: /run/trace-emulator
     network_mode: none
     volumes:
@@ -170,7 +169,7 @@ services:
       TRACE_DEV_API_TARGET: http://web:8300
       TRACE_DEV_HOST: 0.0.0.0
     ports:
-      - "127.0.0.1:${TRACE_PORT:-8300}:8300"
+      - "127.0.0.1:${PORT:-8300}:8300"
     volumes:
       - ../apps/web:/app/apps/web
       - ui-node-modules:/app/apps/web/node_modules
@@ -194,11 +193,11 @@ volumes:
       o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
 
 networks:
-  identity:
+  trace:
     internal: true
 
 configs:
-  identity-init:
+  trace-init:
     content: |
       -- Only the dedicated application role needs password access over the network.
       \getenv app_password POSTGRES_PASSWORD

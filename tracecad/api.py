@@ -39,6 +39,7 @@ MEDIA_TYPES = {
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
     from tracecad.hosted_mcp import create_hosted_mcp
     from tracecad.identity import routes
+    from tracecad.identity.oauth import public_origin
     from tracecad.jobs import Jobs
     from tracecad.parts import create_lookup
 
@@ -62,9 +63,13 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     allowed_hosts = {"localhost", "127.0.0.1", "::1"}
-    configured_host = os.environ.get("TRACE_HOST")
-    if configured_host:
-        allowed_hosts.add(configured_host.strip("[]").lower())
+    try:
+        configured_origin = public_origin()
+    except RuntimeError:
+        configured_origin = None
+    configured_host = urlsplit(configured_origin).hostname if configured_origin else None
+    if configured_host is not None:
+        allowed_hosts.add(configured_host)
 
     @app.middleware("http")
     async def protect(request: Request, call_next):
@@ -92,8 +97,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         is_mcp = request.url.path == "/mcp" or request.url.path.startswith("/mcp/")
         if is_mcp or request.method not in {"GET", "HEAD", "OPTIONS"}:
             origin = request.headers.get("origin")
-            public_url = os.environ.get("TRACE_PUBLIC_URL")
-            expected = public_url.rstrip("/") if public_url and parsed.hostname == configured_host else f"{request.url.scheme}://{host}"
+            expected = configured_origin if parsed.hostname == configured_host else f"{request.url.scheme}://{host}"
             if (origin and origin != expected) or request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"detail": "Cross-origin request denied"}, status_code=403)
 
