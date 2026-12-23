@@ -47,6 +47,11 @@ def call(server, tool_name, **arguments):
     return anyio.run(invoke)
 
 
+def test_every_tool_says_what_it_does(server):
+    tools = anyio.run(server.list_tools)
+    assert [tool.name for tool in tools if not (tool.description or "").strip()] == []
+
+
 def test_project_and_schematic_cas(server):
     design = {"name": "test", "components": [{"ref": "R1", "pins": {"1": "GND"}}]}
     created = call(server, "project_create", design=design)

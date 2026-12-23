@@ -40,7 +40,9 @@ ONBOARDING_GUIDANCE = (
     "Call design_schema before project_create or full component replacement. "
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
     "poll job_status through completion, and call preview_open for the browser URL. "
-    "Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability."
+    "Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability. "
+    "Try test firmware and deliberate failures in a project of their own, not in the user's. "
+    "In reports, name the revision and say what was simulated or emulated; neither is a measurement on hardware."
 )
 SERVER_INSTRUCTIONS = f"{ONBOARDING_GUIDANCE}\n\n{LAYOUT_GUIDANCE}"
 
@@ -101,6 +103,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_list() -> list[dict]:
+        """List the projects you can open, each with its current head revision."""
         return store.list()
 
     @expose
@@ -150,10 +153,13 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_inspect(name: str, revision: str | None = None) -> dict:
+        """Read a revision (default: the head) with its design, findings, history and recent jobs. The returned revision
+        is the `expected` value for the next change."""
         return store.inspect(name, revision)
 
     @expose
     def project_snapshot(name: str) -> str:
+        """Return only the head revision, the `expected` value for the next change."""
         return store.inspect(name)["revision"]
 
     @expose
@@ -173,16 +179,22 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_diff(name: str, before: str, after: str) -> str:
+        """Compare the designs of two revisions as a unified diff. Use it to confirm that a change did only what you meant."""
         left = (json.dumps(design_at(name, before), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)
         right = (json.dumps(design_at(name, after), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)
         return "".join(difflib.unified_diff(left, right, fromfile=before, tofile=after))
 
     @expose
     def project_restore(name: str, revision: str, expected: str) -> dict:
+        """Make an earlier revision current again by saving it as a new head; no history is lost. Firmware assignments
+        and scenarios belong to their revision and do not carry over; a failed firmware run of the same circuit still
+        blocks."""
         return store.restore(name, revision, expected)
 
     @expose
     def project_record(name: str, expected: str, note: str) -> dict:
+        """Append a note to the design and save a revision. Notes cannot be edited here; for tasks and decisions that
+        change, use project_evidence."""
         if not note.strip():
             raise ValueError("note must not be empty")
         design = design_at(name, expected)
@@ -191,10 +203,20 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def schematic_read(name: str, revision: str | None = None) -> dict:
+        """Read the design: components with pins, nets and part numbers, constraints, simulation_spec, notes and
+        evidence. Start here before editing a component."""
         return design_at(name, revision)
 
     @expose
     def schematic_apply(name: str, expected: str, upsert: list[dict], remove: list[str]) -> dict:
+        """Add, replace or remove components by reference and save one revision.
+
+        Each upsert entry replaces the whole component: read it with schematic_read, change the field and send it back
+        complete, or its mpn, pins, position and statements are lost. To give a generic part ("ideal op amp") a real
+        one, compare its pin numbers with the datasheet's pin table, then set value, mpn, footprint and, for a chip
+        without firmware, non_programmable {mpn, reason, source} in the same entry. The simulation keeps its models:
+        an ideal model stays ideal. A new part in a design with a simulation_spec needs model_bind.
+        """
         design = design_at(name, expected)
         refs = [component.get("ref") for component in upsert]
         if any(not isinstance(ref, str) or not ref for ref in refs) or len(set(refs)) != len(refs):
@@ -214,6 +236,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def schematic_trace_net(name: str, net: str, revision: str | None = None) -> list[dict]:
+        """List every component pin on one net."""
         return [
             {"ref": component["ref"], "pin": pin}
             for component in design_at(name, revision).get("components", [])
@@ -222,6 +245,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def schematic_validate(name: str, revision: str | None = None) -> dict:
+        """Queue the native ERC, DRC and parity checks; the same job as pcb_validate. Follow job_status."""
         return submit(name, revision, "checks")
 
     @expose
@@ -231,10 +255,13 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_read(name: str, revision: str | None = None) -> dict:
+        """Read the design, as schematic_read does: board size, layers, placement, keepouts and routing settings."""
         return design_at(name, revision)
 
     @expose
     def pcb_place(name: str, expected: str, ref: str, x: float, y: float, rotation: float) -> dict:
+        """Move one component and save a revision. x and y place the footprint's origin, not always its centre, in mm from
+        the board's top-left corner, y down; rotation is 0, 90, 180 or 270. A routed board is routed again on save, so check the findings."""
         design = design_at(name, expected)
         component = next((item for item in design.get("components", []) if item["ref"] == ref), None)
         if component is None:
@@ -244,8 +271,13 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def pcb_route(name: str, expected: str) -> dict:
-        """Attempt routing. Inspect findings, then pcb_validate and job_status. Change placement or
-        routing inputs before retrying blocked nets; identical inputs yield the same route."""
+        """Route the whole board, keep automatic routing on for later changes, and save a revision.
+
+        Works on two or four layers up to 60 x 60 mm with 300 pads; a larger two-layer board gets only nets with two
+        front pads. Open nets appear as route_ findings, and identical inputs yield the same route: move parts with
+        pcb_place to make room before trying again. Two-layer boards get no ground plane. Then run
+        pcb_validate and follow job_status.
+        """
         design = design_at(name, expected)
         design["autoroute"] = True
         return store.save(design, expected)
@@ -273,7 +305,10 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @partial(expose, threaded=True)
     def component_lookup(part: str, limit: int = 5) -> dict:
-        """Look up a part in available catalogs; limit is per source. Each match retains its source.
+        """Look up a part in KiCad's library and the configured suppliers; limit is per source.
+
+        A KiCad match gives a footprint and symbol, a supplier match the maker's datasheet and package. KiCad names
+        parts without packing codes: if ABC123T-I/XY finds only suppliers, ask again for ABC123-XY or ABC123.
 
         Match kinds: exact is the same number, pattern uses catalog wildcards, base omits an ordering
         suffix, prefix starts with the query, and text matches descriptive text. Processor unknown is
@@ -346,7 +381,8 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def simulation_inspect(name: str, revision: str | None = None) -> dict:
-        """Show benches, corners and model coverage for a revision's simulation_spec."""
+        """Show benches, corners and model coverage for a revision's simulation_spec. Parts without a bound model appear
+        as missing; bind them with model_bind before trusting a result."""
         return simulation.inspect_design(store, name, revision, hosted=hosted)
 
     @expose
@@ -361,12 +397,17 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def model_bind(name: str, expected: str, ref: str, binding: dict) -> dict:
-        """Bind a component reference to a model with pin_map and parameters. Pins the resolved digest."""
+        """Bind a component to a model with pin_map {model terminal: component pin} and parameters, and save a revision.
+        Needed for every part of a simulated design: add the part with schematic_apply, then bind it. pin_map must
+        cover the part's connected pins. Read model_inspect for terminals and parameters; compare the pin numbers with
+        the datasheet."""
         return simulation.model_bind(store, name, expected, ref, binding, hosted=hosted)
 
     @expose
     def testbench_apply(name: str, expected: str, spec: dict) -> dict:
-        """Replace the revision's simulation_spec. Follow with simulation_inspect."""
+        """Replace the whole simulation_spec: read the current one with schematic_read and send it back changed, or its
+        bindings are lost. A bench's assertions apply to all its corners, so a condition with another expected result,
+        such as a deliberate overload, needs its own bench. Follow with simulation_inspect."""
         return simulation.testbench_apply(store, name, expected, spec, hosted=hosted)
 
     @expose
@@ -414,6 +455,7 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def preview_open(name: str) -> str:
+        """Return the browser link of a project to give to the user."""
         store.inspect(name)
         raw_base = os.environ.get("TRACE_PUBLIC_URL") if hosted else os.environ.get("TRACE_URL")
         base = sanitize_base_url(raw_base) or "http://127.0.0.1:8300"
