@@ -58,6 +58,17 @@ def test_colored_formatter_preserves_record_and_colors_each_traceback_line():
     assert formatter.format(logging.LogRecord("test", logging.WARNING, "", 0, "warning", (), None)).startswith(YELLOW)
 
 
+def test_github_redirect_credentials_never_reach_access_log():
+    stream = io.StringIO()
+    configure_logging(stream)
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "client", "GET",
+        "/api/auth/github/callback?code=temporary&state=private", "1.1", 303,
+    )
+    assert "/api/auth/github/callback " in stream.getvalue()
+    assert "temporary" not in stream.getvalue() and "private" not in stream.getvalue()
+
+
 def test_setup_is_idempotent_and_quiets_payload_loggers(monkeypatch):
     monkeypatch.setenv("LOG_LEVEL", "DEBUG")
     stream = io.StringIO()

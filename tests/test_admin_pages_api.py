@@ -230,3 +230,31 @@ def test_audit_access_failures_with_cursor(identity_db, accounts):
     params = {"category": "access", "failures": "true"}
     assert [row["id"] for row in owner.get("/api/admin/audit", params=params).json()] == ["4", "1"]
     assert [row["id"] for row in owner.get("/api/admin/audit", params={**params, "before": "4"}).json()] == ["1"]
+
+
+def test_github_audit_categories_and_failures(identity_db, accounts):
+    owner, _ = accounts
+    categories = {
+        "sign-ins": ("github.login", "github.verify", "github.password"),
+        "access": ("github.request", "github.link", "github.unlink", "github.password.remove",
+                   "github.password.set", "github.request.approve", "github.request.reject"),
+    }
+    with connect(identity_db, write=True) as conn:
+        conn.execute("DELETE FROM audit_events")
+        for actions in categories.values():
+            for action in actions:
+                for outcome in ("success", "failure"):
+                    conn.execute(
+                        """INSERT INTO audit_events (id,action,source,outcome,created_at)
+                           VALUES (%s,%s,'web',%s,100)""",
+                        (f"{action}-{outcome}", action, outcome),
+                    )
+    for category, actions in categories.items():
+        rows = owner.get("/api/admin/audit", params={"category": category}).json()
+        assert {(row["action"], row["outcome"]) for row in rows} == {
+            (action, outcome) for action in actions for outcome in ("success", "failure")
+        }
+        failures = owner.get("/api/admin/audit", params={"category": category, "failures": "true"}).json()
+        assert {(row["action"], row["outcome"]) for row in failures} == {
+            (action, "failure") for action in actions
+        }
