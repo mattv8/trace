@@ -1,0 +1,9 @@
+#share-invite { display: grid; gap: var(--space-2); }
+.share-form > .field-label:first-child { flex: 1 1 220px; }
+.share-member { --record-columns: minmax(0, 1fr) 120px 88px; }
+.share-member-role, .share-form-role { min-width: 0; width: 120px; }
+@media (max-width: 719px) {
+  .share-member { --record-columns-phone: minmax(0, 1fr) auto; }
+  .share-member-identity { grid-column: 1 / -1; }
+  .share-member-role, .share-form-role { width: 100%; }
+}

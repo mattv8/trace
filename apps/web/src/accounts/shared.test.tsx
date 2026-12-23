@@ -1,0 +1,51 @@
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { expect, test } from 'vitest'
+import { ConfirmAction, PageShell, Panel, ResourceStatus, SecretBanner, formatDate, formatTime } from './shared'
+
+test('page and panel expose labelled, focusable headings and panel errors', () => {
+  const html = renderToStaticMarkup(createElement(PageShell, {
+    id: 'account-panel', title: 'Account', onClose: () => {}, children:
+      createElement(Panel, { id: 'password', title: 'Password', error: 'Failed', children: 'Content' }),
+  }))
+  expect(html).toContain('data-ground="desk"')
+  expect(html).toContain('id="account-panel-title" tabindex="-1"')
+  expect(html).toContain('id="password-title" tabindex="-1"')
+  expect(html).toContain('id="password-error"')
+})
+
+test('reload errors remain visible with older data', () => {
+  const html = renderToStaticMarkup(createElement(ResourceStatus, {
+    label: 'members', resource: { data: [], error: 'Offline', loading: false, reload: () => {} },
+  }))
+  expect(html).toContain('Offline')
+  expect(html).toContain('Retry')
+})
+
+test('secret and confirmation expose their initial controls', () => {
+  const secret = renderToStaticMarkup(createElement(SecretBanner, {
+    secret: { title: 'Token', value: 'example', hint: 'Copy now' },
+    secretFor: 'token', copyLabel: 'Copy token', onDismiss: () => {},
+  }))
+  expect(secret).toContain('data-secret-for="token"')
+  expect(secret).toContain('role="group"')
+  expect(secret).toContain('aria-label="Token"')
+  expect(secret).toContain('aria-label="Copy token"')
+  expect(secret).toContain('role="status"')
+  expect(secret).toContain('autofocus=""')
+  const confirmation = renderToStaticMarkup(createElement(ConfirmAction, {
+    label: 'Remove', confirmLabel: 'Confirm remove', consequence: 'Access ends.', subject: 'sam@example.com',
+    disabled: false, onConfirm: () => {},
+  }))
+  expect(confirmation).toContain('aria-label="Remove sam@example.com"')
+  expect(confirmation).toContain('>Remove</button>')
+  expect(confirmation).not.toContain('Access ends.')
+})
+
+test('dates use localized short dates and times without seconds', () => {
+  const seconds = 1_800_000_000
+  const date = new Date(seconds * 1000)
+  expect(formatTime(null)).toBe('Never')
+  expect(formatDate(seconds)).toBe(new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }).format(date))
+  expect(formatTime(seconds)).toBe(new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(date))
+})

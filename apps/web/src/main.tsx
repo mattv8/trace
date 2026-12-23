@@ -26,10 +26,14 @@ import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash,
 import type { Job, Project, ProjectSummary } from './types'
 import type { User } from './accountApi'
 import { AccountGate } from './accounts/AccountGate'
-import { AccountPanel, AdminPanel, SharePanel } from './accounts/Panels'
+import { AccountPanel } from './accounts/AccountPanel'
+import { AdminPanel } from './accounts/AdminPanel'
+import { SharePanel } from './accounts/SharePanel'
+import { ArchivedPanel } from './accounts/ArchivedPanel'
 import './style.css'
 
 const REFRESH_INTERVAL_MS = 5000
+const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration' }
 type ViewState = { tab: string; openTabs: string[] }
 const defaultViews: ViewState = { tab: 'Schematic', openTabs: ['Checks'] }
 
@@ -65,6 +69,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const projectsInFlight = useRef(false)
   const hashLookup = useRef(0)
   const inaccessibleProject = useRef('')
+  const shareClosedByPoll = useRef('')
   const [checkingProjects, setCheckingProjects] = useState(false)
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [onboardingInfo, setOnboardingInfo] = useState<OnboardingInfo | null>(null)
@@ -99,7 +104,12 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   })
   const [addOpen, setAddOpen] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
-  const [accountPanel, setAccountPanel] = useState<'account' | 'admin' | 'share' | null>(null)
+  const [accountPanel, setAccountPanel] = useState<keyof typeof accountPanelLabels | null>(null)
+  const [archivedProject, setArchivedProject] = useState('')
+  const accountPanelRef = useRef(accountPanel)
+  accountPanelRef.current = accountPanel
+  const archivedProjectRef = useRef(archivedProject)
+  archivedProjectRef.current = archivedProject
   const [search, setSearch] = useState('')
   const [error, setError] = useState('')
   const [unreachable, setUnreachable] = useState(false)
@@ -137,7 +147,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     setError(err instanceof Error ? err.message : 'Request failed')
   }, [user])
   const autoOnboarding = projectsStatus === 'ready' && projects.length === 0
-  const showOnboarding = onboardingOpen || autoOnboarding
+  const showOnboarding = (onboardingOpen || autoOnboarding) && accountPanel !== 'archived'
   const accessibleProjects = (items: ProjectSummary[]) => {
     const inaccessible = inaccessibleProject.current
     if (!inaccessible) return items
@@ -260,12 +270,15 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           if (err instanceof ApiError && err.status === 404 && headMissing) {
             active = false
             inaccessibleProject.current = name
+            if (accountPanelRef.current === 'share') shareClosedByPoll.current = name
             projectsRef.current = projectsRef.current.filter(item => item.name !== name)
             setProjects(projectsRef.current)
             setComparison(null)
             setViews(current => { const next = { ...current }; delete next[name]; return next })
             setLoading(false)
-            missingProject()
+            const requested = projectFromHash(window.location.hash)
+            if (requested && requested !== name) applyProjectName('')
+            else missingProject()
           } else {
             if (initial) setProject(null)
             handleError(err)
@@ -281,12 +294,13 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     const onVisibility = () => { if (document.visibilityState === 'visible') void update() }
     document.addEventListener('visibilitychange', onVisibility)
     return () => { active = false; window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisibility) }
-  }, [api, name, revision, refresh, handleError, missingProject])
+  }, [api, name, revision, refresh, handleError, applyProjectName, missingProject])
 
   useEffect(() => {
     const onHashChange = async () => {
       setAccountPanel(null)
       setHomeNotice('')
+      shareClosedByPoll.current = ''
       const requested = projectFromHash(window.location.hash)
       hashLookup.current = 0
       if (requested) {
@@ -375,8 +389,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
   const closeAccountPanel = () => { setAccountPanel(null); document.getElementById('menu-trigger')?.focus() }
   const openAccountPanel = (panel: 'account' | 'admin' | 'share') => {
+    shareClosedByPoll.current = ''
     setAccountPanel(panel); setMenuOpen(false)
-    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(`#${panel}-panel .page-header button`)?.focus())
+    requestAnimationFrame(() => document.querySelector<HTMLElement>(`#${panel}-panel .page-title`)?.focus())
   }
   // Drawers and Inspect are both bottom sheets on phones, so opening a drawer replaces Inspect.
   const clearPhoneSheet = () => { if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false) }
@@ -471,6 +486,34 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const renderEnabled = canWrite && !!project && !busy && !unreachable && !!currentRevision && !historicalRevision
   const renderInactive = !renderEnabled || state === 'queued' || state === 'running'
   const refreshData = () => setRefresh((value) => value + 1)
+  const projectRestored = (projectName: string) => {
+    if (inaccessibleProject.current === projectName) inaccessibleProject.current = ''
+    refreshData()
+  }
+  const archiveProject = (projectName: string) => {
+    const sharing = accountPanelRef.current === 'share' && nameRef.current === projectName
+    const showArchived = sharing || (accountPanelRef.current === null && shareClosedByPoll.current === projectName)
+    shareClosedByPoll.current = ''
+    if (nameRef.current === projectName) {
+      applyProjectName('')
+      if (projectFromHash(window.location.hash) === projectName) history.replaceState(null, '', `${window.location.pathname}${window.location.search}#/projects`)
+    }
+    if (showArchived) {
+      setHomeNotice('')
+      setArchivedProject(projectName)
+      setAccountPanel('archived')
+    }
+    refreshData()
+  }
+  const restoreArchivedProject = (projectName: string) => {
+    if (accountPanelRef.current === 'archived' && archivedProjectRef.current === projectName) {
+      setAccountPanel(null)
+      // Drop any list requested before the restore. pushState fires no hashchange, so only the refresh below looks the project up.
+      projectsReqSeq.current++
+      history.pushState(null, '', `#/projects/${encodeURIComponent(projectName)}`)
+    }
+    projectRestored(projectName)
+  }
   const dismissAuth = () => { setAuthRequired(false); document.getElementById('menu-trigger')?.focus() }
   async function startJob(kind: string) {
     if (!canWrite || !project || (kind === 'preview' && (!currentRevision || historicalRevision || project.revision !== currentRevision))) return
@@ -493,8 +536,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   function chooseProject(value: string) {
     setOnboardingOpen(false)
     setHomeNotice('')
-    if (value === name) return
     setAccountPanel(null)
+    shareClosedByPoll.current = ''
+    if (value === name) return
     applyProjectName(value, true)
   }
   function chooseRevision(value: string) { setRevision(value === currentRevision ? '' : value); if (tab !== 'Lab') setProject(null) }
@@ -558,11 +602,12 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     {!!name && <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>}
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
     <main id="workspace">
-      <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? 'Account settings' : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
+      <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? accountPanelLabels[accountPanel] : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
         {!name && projects.length > 0 && <ProjectHome projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} />}
-        {accountPanel === 'account' && <AccountPanel onClose={closeAccountPanel} />}
+        {accountPanel === 'account' && user && <AccountPanel email={user.email} onClose={closeAccountPanel} onProjectRestored={projectRestored} />}
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
-        {accountPanel === 'share' && name && <SharePanel name={name} onClose={closeAccountPanel} onChanged={refreshData} />}
+        {accountPanel === 'share' && name && <SharePanel name={name} onClose={closeAccountPanel} onChanged={refreshData} onArchived={archiveProject} />}
+        {accountPanel === 'archived' && <ArchivedPanel name={archivedProject} onClose={closeAccountPanel} onRestored={restoreArchivedProject} />}
         {!accountPanel && <>
         {canvasActive && <ToolRail objectsOpen={objectsOpen} viewOpen={viewOpen}
           onObjects={() => { setObjectsOpen(!objectsOpen); clearPhoneSheet(); if (!objectsOpen) requestAnimationFrame(() => document.querySelector<HTMLInputElement>('#objects-panel input')?.focus()) }}

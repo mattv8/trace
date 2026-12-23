@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 import psycopg
-from playwright.sync_api import Page, Route, expect, sync_playwright
+from playwright.sync_api import APIResponse, Page, Route, expect, sync_playwright
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
@@ -42,6 +42,8 @@ MEMBER = "viewer@example.test"
 PASSWORD = "synthetic smoke password"
 NEW_PASSWORD = "another synthetic smoke password"
 PROJECT = "led-circuit"
+OTHER_PROJECT = "other-circuit"
+LONG_PROJECT = "m" * 64
 
 
 @contextmanager
@@ -96,6 +98,18 @@ def sign_in(page: Page, email: str, password: str = PASSWORD) -> None:
     page.locator("#account-form").get_by_role("button", name="Sign in").click()
 
 
+def expect_project_home(page: Page) -> None:
+    expect(page.locator("#project-home")).to_be_visible()
+    expect(page.get_by_role("combobox", name="Project")).to_have_count(0)
+    expect(page.locator("#view-tabs")).to_have_count(0)
+    assert page.evaluate("location.hash") == "#/projects"
+
+
+def open_home_project(page: Page, name: str) -> None:
+    page.locator("#project-home").get_by_role("link", name=name, exact=True).click()
+    expect(page.get_by_role("combobox", name="Project")).to_have_value(name)
+
+
 def authorize_client(page: Page, url: str) -> None:
     redirect = f"{url}/"
     client = page.request.post(f"{url}/register", data={
@@ -129,9 +143,456 @@ def authorize_client(page: Page, url: str) -> None:
     menu(page, "Account…")
     grant = page.locator("#account-grants").get_by_text("Trace smoke", exact=True)
     expect(grant).to_be_visible()
-    page.locator("#account-grants").get_by_role("button", name="Revoke").click()
-    page.locator("#account-grants").get_by_role("button", name="Confirm revoke").click()
+    expect(page.locator("#account-panel .page-title")).to_be_focused()
+    trigger = page.locator("#account-grants").get_by_role("button", name="Disconnect Trace smoke", exact=True)
+    trigger.click()
+    page.keyboard.press("Escape")
+    expect(trigger).to_be_focused()
+    trigger.click()
+    page.locator("#account-grants").get_by_role("button", name="Confirm disconnect Trace smoke").click()
     expect(grant).to_have_count(0)
+
+
+def check_fit(page: Page, selector: str) -> None:
+    for width in (390, 1280):
+        page.set_viewport_size({"width": width, "height": 800})
+        for scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=scheme)
+            page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+            overflow = page.evaluate("""() => ({
+                scroll: document.documentElement.scrollWidth,
+                client: document.documentElement.clientWidth,
+                elements: [...document.querySelectorAll('*')]
+                    .filter(element => element.getBoundingClientRect().right > document.documentElement.clientWidth)
+                    .slice(0, 12).map(element => [element.tagName, element.id, element.className,
+                        Math.round(element.getBoundingClientRect().right)])
+            })""")
+            assert overflow["scroll"] <= overflow["client"], (width, scheme, overflow)
+            assert page.locator(selector).evaluate("element => element.scrollWidth <= element.clientWidth")
+
+
+def check_close_uncovered(page: Page, selector: str) -> None:
+    page.set_viewport_size({"width": 390, "height": 800})
+    close = page.locator(selector).get_by_role("button", name="Close", exact=True)
+    expect(close).to_be_visible()
+    assert close.evaluate("""button => {
+        const box = button.getBoundingClientRect()
+        return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight
+            && document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2) === button
+    }""")
+
+
+def exercise_password_and_escape(page: Page, url: str) -> None:
+    menu(page, "Account…")
+    expect(page.locator("#account-panel .page-title")).to_be_focused()
+    check_fit(page, "#main-view .page:visible")
+    page.locator("#account-password").get_by_role("button", name="Change password").click()
+    form = page.locator("#account-password-form")
+    expect(form.get_by_label("Current password")).to_be_focused()
+    form.get_by_label("Current password").fill("wrong password")
+    form.get_by_label("New password").fill(NEW_PASSWORD)
+    form.get_by_role("button", name="Change password").click()
+    expect(page.locator("#account-password-error-field")).to_contain_text("Current password is incorrect")
+    expect(form).to_be_visible()
+    expect(form.get_by_label("Current password")).to_have_value("wrong password")
+    expect(form.get_by_label("New password")).to_have_value(NEW_PASSWORD)
+    assert page.request.get(f"{url}/api/projects").ok
+    page.keyboard.press("Escape")
+    expect(page.locator("#account-panel")).to_be_visible()
+    page.locator("#account-panel .page-title").focus()
+    page.keyboard.press("Escape")
+    expect(page.locator("#account-panel")).to_have_count(0)
+    expect(page.locator("#menu-trigger")).to_be_focused()
+
+
+def exercise_admin_views(page: Page) -> None:
+    requests: list[str] = []
+    audits: list[str] = []
+    page.on("request", lambda request: requests.append(request.url) if "/api/admin/usage" in request.url else None)
+    page.on("request", lambda request: audits.append(request.url) if "/api/admin/audit" in request.url else None)
+    menu(page, "Administration…")
+    expect(page.locator("#admin-panel .page-title")).to_be_focused()
+    expect(page.locator("#admin-users [data-user-id]").first).to_be_visible()
+    assert not requests
+    check_close_uncovered(page, "#admin-panel")
+    check_fit(page, "#main-view .page:visible")
+    page.locator("#admin-views").get_by_role("button", name="Usage").click()
+    expect(page.locator("#admin-usage-table")).to_be_visible()
+    assert requests
+    check_fit(page, "#main-view .page:visible")
+    page.locator("#admin-views").get_by_role("button", name="Activity").click()
+    rows = page.locator("#admin-audit-table [data-audit-id]")
+    expect(rows).to_have_count(25)
+    assert len(audits) == 1 and "before=" not in audits[0]
+    more = page.get_by_role("button", name="Show older")
+    for count in (50, 75, 100):
+        more.click()
+        expect(rows).to_have_count(count)
+        assert len(audits) == 1
+    with page.expect_response(lambda response: "/api/admin/audit" in response.url and "before=" in response.url):
+        more.click()
+    expect(rows).to_have_count(125)
+    assert len(audits) == 2 and "before=" in audits[1]
+    check_fit(page, "#main-view .page:visible")
+    filters = page.locator("#admin-audit-filters")
+    with page.expect_response(lambda response: "/api/admin/audit?" in response.url) as response:
+        filters.get_by_role("button", name="Projects").click()
+    assert "category=projects" in response.value.url
+    expect(page.locator("#admin-audit-table [data-audit-id]").first).to_be_visible()
+    assert all(
+        action.startswith("project.")
+        for action in page.locator("#admin-audit-table [data-audit-id] strong").evaluate_all(
+            "elements => elements.map(element => element.title)"
+        )
+    )
+    with page.expect_response(lambda response: "/api/admin/audit?" in response.url) as response:
+        filters.get_by_label("Failures only").check()
+    assert "failures=true" in response.value.url
+    expect(page.get_by_text("No matching activity.")).to_be_visible()
+    filters.get_by_label("Failures only").uncheck()
+    expect(page.locator("#admin-audit-table [data-audit-id]").first).to_be_visible()
+    exercise_activity_race(page)
+    exercise_activity_retry(page)
+    page.locator("#admin-views").get_by_role("button", name="Members").click()
+
+
+def exercise_activity_retry(page: Page) -> None:
+    pattern = "**/api/admin/audit?*"
+    page.route(pattern, lambda route: route.fulfill(
+        status=500, content_type="application/json", json={"detail": "Synthetic audit failure"},
+    ), times=2)
+    page.locator("#admin-audit-filters").get_by_role("button", name="Access").click()
+    error = page.locator("#admin-audit-error")
+    expect(error).to_be_visible()
+    retry = error.get_by_role("button", name="Retry")
+    expect(retry).to_have_attribute("aria-disabled", "false")
+    with page.expect_response(lambda response: "/api/admin/audit?" in response.url and response.status == 500):
+        retry.click()
+    expect(error).to_be_visible()
+    expect(retry).to_be_focused()
+    expect(retry).to_have_attribute("aria-disabled", "false")
+    retry.click()
+    expect(error).to_have_count(0)
+    expect(page.locator("#admin-audit :focus")).to_have_count(1)
+    assert page.evaluate("document.activeElement !== document.body")
+
+
+def exercise_activity_race(page: Page) -> None:
+    held: list[tuple[Route, object]] = []
+
+    def delay_first(route: Route) -> None:
+        if "category=sign-ins" in route.request.url:
+            held.append((route, route.fetch()))
+        else:
+            route.continue_()
+
+    page.route("**/api/admin/audit?*", delay_first)
+    try:
+        filters = page.locator("#admin-audit-filters")
+        filters.get_by_role("button", name="Sign-ins").click()
+        expect(page.get_by_text("Loading activity…")).to_be_visible()
+        deadline = time.monotonic() + 5
+        while not held and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        assert len(held) == 1
+        with page.expect_response(lambda response: "category=jobs" in response.url):
+            filters.get_by_role("button", name="Jobs").click()
+        rows = page.locator("#admin-audit-table [data-audit-id] strong")
+        expect(rows.first).to_have_attribute("title", "job.submit")
+        route, response = held.pop()
+        with page.expect_response(lambda result: "category=sign-ins" in result.url) as released:
+            route.fulfill(response=response)
+        assert released.value.finished() is None
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(page.get_by_role("button", name="Jobs", exact=True)).to_have_attribute("aria-pressed", "true")
+        expect(rows.first).to_have_attribute("title", "job.submit")
+        assert all(action == "job.submit" for action in rows.evaluate_all(
+            "elements => elements.map(element => element.title)"
+        ))
+    finally:
+        page.unroute("**/api/admin/audit?*", delay_first)
+
+
+def exercise_invitation_filter(page: Page) -> None:
+    email = "revoked@example.test"
+    page.locator("#admin-invite-form").get_by_label("Email").fill(email)
+    page.get_by_role("button", name="Create invitation").click()
+    banner = page.locator('[data-secret-for="invite"]')
+    expect(banner).to_be_visible()
+    banner.get_by_role("button", name="Copy invitation link").focus()
+    page.keyboard.press("Escape")
+    expect(banner).to_be_visible()
+    expect(page.locator("#admin-panel")).to_be_visible()
+    banner.get_by_role("button", name="Dismiss").click()
+    expect(page.locator("#admin-invite-form").get_by_label("Email")).to_be_focused()
+    row = page.locator("#admin-invitation-table [data-invitation-id]").filter(has_text=email)
+    row.get_by_role("button", name=f"Revoke {email}", exact=True).click()
+    row.get_by_role("button", name=f"Confirm revoke {email}").click()
+    expect(row).to_have_count(0)
+    page.locator("#admin-invitation-filter").get_by_role("button", name="All").click()
+    expect(row).to_contain_text("Revoked")
+    row.get_by_role("button", name=f"Invite again {email}").click()
+    expect(banner).to_be_visible()
+    banner.get_by_role("button", name="Dismiss").click()
+    page.locator("#admin-invitation-filter").get_by_role("button", name="Pending").click()
+
+
+def exercise_archive(admin: Page, member: Page, url: str) -> None:
+    archive = admin.locator("#share-archive")
+    archive.get_by_role("button", name=f"Archive project {PROJECT}", exact=True).click()
+    archive.get_by_role("button", name=f"Confirm archive {PROJECT}").click()
+    screen = admin.locator("#share-archived-state")
+    expect(screen.locator(".page-title")).to_be_focused()
+    expect(admin.get_by_role("combobox", name="Project")).to_have_count(0)
+    assert admin.evaluate("location.hash") == "#/projects"
+    check_fit(admin, "#main-view .page:visible")
+    admin.wait_for_timeout(6500)
+    expect(screen).to_be_visible()
+    assert member.request.get(f"{url}/api/projects/{PROJECT}").status == 404
+    screen.get_by_role("button", name="Restore").click()
+    expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
+    assert member.request.get(f"{url}/api/projects/{PROJECT}").status == 200
+
+    menu(admin, "Share project…")
+    archive.get_by_role("button", name=f"Archive project {PROJECT}", exact=True).click()
+    archive.get_by_role("button", name=f"Confirm archive {PROJECT}").click()
+    expect(screen).to_be_visible()
+    admin.locator("#brand-home").click()
+    expect(screen).to_have_count(0)
+    expect_project_home(admin)
+    open_home_project(admin, OTHER_PROJECT)
+    menu(admin, "Account…")
+    expect(admin.locator("#account-panel .page-title")).to_be_focused()
+    admin.locator("#account-archived [data-archived-project]").filter(has_text=PROJECT).get_by_role("button", name="Restore").click()
+    expect(admin.locator("#account-archived [data-archived-project]").filter(has_text=PROJECT)).to_have_count(0)
+    expect(admin.locator("#account-panel")).to_be_visible()
+    expect(admin.get_by_role("combobox", name="Project")).to_have_value(OTHER_PROJECT)
+    expect(admin.locator("#account-archived [role=status]")).to_have_text(f"{PROJECT} is back in your projects.")
+    assert member.request.get(f"{url}/api/projects/{PROJECT}").status == 200
+    admin.locator("#account-panel").get_by_role("button", name="Close").click()
+    admin.get_by_role("combobox", name="Project").select_option(PROJECT)
+    menu(admin, "Share project…")
+    archive.get_by_role("button", name=f"Archive project {PROJECT}", exact=True).click()
+    archive.get_by_role("button", name=f"Confirm archive {PROJECT}").click()
+    screen.get_by_role("button", name="Close").click()
+    expect_project_home(admin)
+    expect(admin.locator(f'#project-home [data-project-card="{PROJECT}"]')).to_have_count(0)
+    expect(admin.locator("#main-view")).not_to_contain_text("That project doesn't exist or you no longer have access.")
+    menu(admin, "Account…")
+    admin.locator("#account-archived [data-archived-project]").filter(has_text=PROJECT).get_by_role("button", name=f"Restore {PROJECT}").click()
+    expect(admin.locator("#account-archived [data-archived-project]").filter(has_text=PROJECT)).to_have_count(0)
+    expect(admin.locator("#account-panel")).to_be_visible()
+    expect(admin.get_by_role("combobox", name="Project")).to_have_count(0)
+    assert admin.evaluate("location.hash") == "#/projects"
+    expect(admin.locator("#account-archived [role=status]")).to_have_text(f"{PROJECT} is back in your projects.")
+    assert member.request.get(f"{url}/api/projects/{PROJECT}").status == 200
+    admin.locator("#account-panel").get_by_role("button", name="Close").click()
+    expect_project_home(admin)
+    open_home_project(admin, PROJECT)
+    menu(admin, "Share project…")
+
+
+@contextmanager
+def hold_post(page: Page, url: str) -> Iterator[list[tuple[Route, APIResponse]]]:
+    held: list[tuple[Route, APIResponse]] = []
+
+    def intercept(route: Route) -> None:
+        if route.request.method == "POST":
+            response = route.fetch()
+            assert response.ok
+            held.append((route, response))
+        else:
+            route.continue_()
+
+    page.route(url, intercept)
+    try:
+        yield held
+    finally:
+        for route, response in held:
+            route.fulfill(response=response)
+        page.unroute(url, intercept)
+
+
+@contextmanager
+def hold_one_get(page: Page, url: str) -> Iterator[list[tuple[Route, APIResponse]]]:
+    held: list[tuple[Route, APIResponse]] = []
+    captured = False
+
+    def intercept(route: Route) -> None:
+        nonlocal captured
+        if route.request.method == "GET" and not captured:
+            captured = True
+            held.append((route, route.fetch()))
+        else:
+            route.continue_()
+
+    page.route(url, intercept)
+    try:
+        yield held
+    finally:
+        for route, response in held:
+            route.fulfill(response=response)
+        page.unroute(url, intercept)
+
+
+def await_held(page: Page, held: list[tuple[Route, APIResponse]]) -> None:
+    deadline = time.monotonic() + 10
+    while not held and time.monotonic() < deadline:
+        page.wait_for_timeout(50)
+    assert len(held) == 1
+
+
+def release_held(held: list[tuple[Route, APIResponse]]) -> None:
+    route, response = held.pop()
+    route.fulfill(response=response)
+
+
+def confirm_archive(page: Page, name: str) -> None:
+    archive = page.locator("#share-archive")
+    archive.get_by_role("button", name=f"Archive project {name}", exact=True).click()
+    archive.get_by_role("button", name=f"Confirm archive {name}", exact=True).click()
+
+
+def exercise_archive_races(page: Page, url: str) -> None:
+    picker = page.get_by_role("combobox", name="Project")
+    screen = page.locator("#share-archived-state")
+    archive_url = f"{url}/api/projects/{PROJECT}/archive"
+    restore_url = f"{url}/api/projects/{PROJECT}/unarchive"
+    project_url = f"{url}/api/projects/{PROJECT}"
+    pending_project: list[Route] = []
+    page.route(project_url, pending_project.append)
+    try:
+        with hold_post(page, archive_url) as held:
+            confirm_archive(page, PROJECT)
+            await_held(page, held)
+            picker.select_option(OTHER_PROJECT)
+            with page.expect_response(lambda response: response.url == f"{url}/api/projects"
+                                      and response.request.method == "GET"):
+                release_held(held)
+            expect(picker.locator(f'option[value="{PROJECT}"]')).to_have_count(0)
+            expect(screen).to_have_count(0)
+            expect(picker).to_have_value(OTHER_PROJECT)
+    finally:
+        for route in pending_project:
+            route.continue_()
+        page.unroute(project_url, pending_project.append)
+    menu(page, "Account…")
+    page.locator("#account-archived").get_by_role("button", name=f"Restore {PROJECT}").click()
+    expect(page.locator("#account-archived [data-archived-project]").filter(has_text=PROJECT)).to_have_count(0)
+    page.locator("#account-panel").get_by_role("button", name="Close").click()
+    expect(picker.locator(f'option[value="{PROJECT}"]')).to_have_count(1, timeout=15000)
+    picker.select_option(PROJECT)
+    menu(page, "Share project…")
+
+    confirm_archive(page, PROJECT)
+    expect(screen).to_be_visible()
+    expect(picker).to_have_count(0)
+    with hold_post(page, restore_url) as held:
+        screen.get_by_role("button", name="Restore").click()
+        await_held(page, held)
+        page.locator("#brand-home").click()
+        expect_project_home(page)
+        expect(page.locator(f'#project-home [data-project-card="{PROJECT}"]')).to_have_count(0)
+        open_home_project(page, OTHER_PROJECT)
+        expected_hash = page.evaluate("location.hash")
+        assert expected_hash == f"#/projects/{OTHER_PROJECT}"
+        release_held(held)
+        expect(picker.locator(f'option[value="{PROJECT}"]')).to_have_count(1)
+        expect(picker).to_have_value(OTHER_PROJECT)
+        assert page.evaluate("location.hash") == expected_hash
+    picker.select_option(PROJECT)
+    menu(page, "Share project…")
+    poll_404: list[str] = []
+    page.on("response", lambda response: poll_404.append(response.url)
+            if response.url == f"{url}/api/projects/{PROJECT}" and response.status == 404 else None)
+    with hold_post(page, archive_url) as held:
+        confirm_archive(page, PROJECT)
+        await_held(page, held)
+        expect(page.locator("#share-panel")).to_have_count(0, timeout=15000)
+        assert poll_404
+        expect_project_home(page)
+        expect(page.locator("#main-view")).to_contain_text("That project doesn't exist or you no longer have access.")
+        release_held(held)
+        expect(screen).to_be_visible()
+        expect(screen.locator(".page-title")).to_be_focused()
+    screen.get_by_role("button", name="Restore").click()
+    expect(picker).to_have_value(PROJECT)
+    menu(page, "Share project…")
+    exercise_stale_list_restore(page, url)
+    exercise_hash_lookup_archive(page, url)
+
+
+def exercise_stale_list_restore(page: Page, url: str) -> None:
+    confirm_archive(page, PROJECT)
+    screen = page.locator("#share-archived-state")
+    expect(screen).to_be_visible()
+    with hold_one_get(page, f"{url}/api/projects") as held:
+        await_held(page, held)
+        assert PROJECT not in [item["name"] for item in held[0][1].json()]
+        screen.get_by_role("button", name="Restore").click()
+        expect(page.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
+        with page.expect_response(lambda response: response.url == f"{url}/api/projects") as released:
+            release_held(held)
+        assert released.value.finished() is None
+        page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        expect(page.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
+        assert page.evaluate("location.hash") == f"#/projects/{PROJECT}"
+        expect(page.locator("#main-view")).not_to_contain_text("That project doesn't exist or you no longer have access.")
+    menu(page, "Share project…")
+
+
+def exercise_hash_lookup_archive(page: Page, url: str) -> None:
+    page.locator("#share-panel").get_by_role("button", name="Close").click()
+    projects_url = f"{url}/api/projects"
+
+    def omit_other(route: Route) -> None:
+        response = route.fetch()
+        route.fulfill(response=response, json=[item for item in response.json() if item["name"] != OTHER_PROJECT])
+
+    page.route(projects_url, omit_other, times=1)
+    page.reload()
+    picker = page.get_by_role("combobox", name="Project")
+    expect(picker).to_have_value(PROJECT)
+    expect(picker.locator(f'option[value="{OTHER_PROJECT}"]')).to_have_count(0)
+    menu(page, "Share project…")
+    with hold_post(page, f"{url}/api/projects/{PROJECT}/archive") as archived:
+        confirm_archive(page, PROJECT)
+        await_held(page, archived)
+        with hold_one_get(page, projects_url) as lookup:
+            page.evaluate("(name) => { location.hash = '/projects/' + name }", OTHER_PROJECT)
+            await_held(page, lookup)
+            assert OTHER_PROJECT in [item["name"] for item in lookup[0][1].json()]
+            release_held(archived)
+            with page.expect_response(lambda response: response.url == projects_url) as released:
+                release_held(lookup)
+            assert released.value.finished() is None
+            expect(picker).to_have_value(OTHER_PROJECT)
+            assert page.evaluate("location.hash") == f"#/projects/{OTHER_PROJECT}"
+            expect(page.locator("#share-archived-state")).to_have_count(0)
+    menu(page, "Account…")
+    page.locator("#account-archived").get_by_role("button", name=f"Restore {PROJECT}").click()
+    expect(page.locator("#account-archived [data-archived-project]").filter(has_text=PROJECT)).to_have_count(0)
+    page.locator("#account-panel").get_by_role("button", name="Close").click()
+    expect(picker.locator(f'option[value="{PROJECT}"]')).to_have_count(1)
+    picker.select_option(PROJECT)
+    menu(page, "Share project…")
+
+
+def exercise_long_project(page: Page) -> None:
+    page.locator("#share-panel").get_by_role("button", name="Close").click()
+    picker = page.get_by_role("combobox", name="Project")
+    picker.select_option(LONG_PROJECT)
+    menu(page, "Share project…")
+    check_close_uncovered(page, "#share-panel")
+    check_fit(page, "#main-view .page:visible")
+    confirm_archive(page, LONG_PROJECT)
+    expect(page.locator("#share-archived-state")).to_be_visible()
+    check_close_uncovered(page, "#share-archived-state")
+    check_fit(page, "#main-view .page:visible")
+    page.locator("#share-archived-state").get_by_role("button", name="Restore").click()
+    expect(picker).to_have_value(LONG_PROJECT)
+    picker.select_option(PROJECT)
+    menu(page, "Share project…")
 
 
 def exercise_reset_expiration(member: Page, url: str) -> None:
@@ -285,8 +746,10 @@ def exercise_harness_menu(page: Page) -> None:
 def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
-    expect(admin.locator("#project-home")).to_be_visible()
-    menu(admin, "Administration…")
+    expect_project_home(admin)
+    exercise_password_and_escape(admin, url)
+    exercise_admin_views(admin)
+    exercise_invitation_filter(admin)
     admin.locator("#admin-invite-form").get_by_label("Email").fill(MEMBER)
     admin.get_by_role("button", name="Create invitation").click()
     secret = admin.locator("#admin-panel .secret-value")
@@ -309,15 +772,29 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     expect(member.locator("#onboarding-first-board")).to_be_visible()
     check_agent_setup(member, "first-login")
 
+    admin.reload()
+    menu(admin, "Administration…")
+    admin.get_by_role("button", name=f"Create reset link for {MEMBER}").click()
+    reset = admin.locator('[data-secret-for="reset"]')
+    expect(reset.locator(".secret-value")).to_be_visible()
+    reset.get_by_role("button", name="Copy reset link").focus()
+    admin.keyboard.press("Escape")
+    expect(reset).to_be_visible()
+    expect(admin.locator("#admin-panel")).to_be_visible()
+    reset.get_by_role("button", name="Dismiss").click()
+    expect(admin.get_by_role("button", name=f"Create reset link for {MEMBER}")).to_be_focused()
     admin.locator("#admin-panel").get_by_role("button", name="Close").click()
     admin.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
     expect(admin.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     exercise_harness_menu(admin)
     menu(admin, "Share project…")
+    expect(admin.locator("#share-panel .page-title")).to_be_focused()
+    check_close_uncovered(admin, "#share-panel")
+    check_fit(admin, "#main-view .page:visible")
     admin.locator("#share-form").get_by_label("Email").fill(MEMBER)
     admin.locator("#share-form").get_by_label("Role").select_option("viewer")
     admin.get_by_role("button", name="Save access").click()
-    row = admin.locator("#share-members tr").filter(has_text=MEMBER)
+    row = admin.locator("#share-members .record").filter(has_text=MEMBER)
     expect(row).to_contain_text("Viewer")
     member.reload()
     member.locator("#project-home").get_by_role("link", name=PROJECT, exact=True).click()
@@ -325,14 +802,25 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     expect(member.locator("#update-renders")).to_be_disabled()
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
     assert response.status == 200
+    exercise_archive(admin, member, url)
+    exercise_long_project(admin)
+    exercise_archive_races(admin, url)
+    row = admin.locator("#share-members .record").filter(has_text=MEMBER)
 
+    member.goto(f"{url}/#/projects/{PROJECT}")
+    expect(member.get_by_role("combobox", name="Project")).to_have_value(PROJECT)
     # Hold the open project's request, so that the project list reports the lost access first.
     project_url = f"{url}/api/projects/{PROJECT}"
     held: list[Route] = []
     member.route(project_url, held.append)
-    row.get_by_role("button", name="Remove", exact=True).click()
-    row.get_by_role("button", name="Confirm remove").click()
+    deadline = time.monotonic() + 15
+    while not held and time.monotonic() < deadline:
+        member.wait_for_timeout(50)
+    assert held
+    row.get_by_role("button", name=f"Remove {MEMBER}", exact=True).click()
+    row.get_by_role("button", name=f"Confirm remove {MEMBER}").click()
     expect(row).to_have_count(0)
+    expect(admin.locator("#share-members-title")).to_be_focused()
     menu(admin, "Account…")
     menu(admin, "All projects")
     expect(admin.locator(f'[data-project-card="{PROJECT}"] a')).to_be_focused()
@@ -352,8 +840,13 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     expect(token_name).to_have_value("smoke token")
     member.get_by_role("button", name="Create token").click()
     expect(member.locator("#account-tokens .account-secret")).to_be_visible()
+    member.get_by_role("button", name="Copy API token").focus()
+    member.keyboard.press("Escape")
+    expect(member.locator("#account-tokens .account-secret")).to_be_visible()
+    expect(member.locator("#account-panel")).to_be_visible()
     expect(member.locator("#account-tokens [data-token-id]").filter(has_text="smoke token")).to_be_visible()
     member.locator("#account-tokens .account-secret").get_by_role("button", name="Dismiss").click()
+    expect(member.get_by_label("Token name")).to_be_focused()
     member.locator("#account-panel").get_by_role("button", name="Close").click()
     expect(member.locator("#main-view")).to_contain_text("That project doesn't exist or you no longer have access.")
     menu(member, "Sign out")
@@ -425,6 +918,13 @@ def main() -> None:
             isolated = make_conninfo(dsn, options=f"-csearch_path={schema}")
             migrate(isolated)
             bootstrap(isolated, ADMIN, PASSWORD, "Smoke Admin")
+            with psycopg.connect(isolated) as seed:
+                for index in range(125):
+                    seed.execute(
+                        """INSERT INTO audit_events (id, action, source, outcome, created_at)
+                           VALUES (%s, 'job.submit', 'web', 'success', 1)""",
+                        (f"browser-seed-{index:03}",),
+                    )
             with tempfile.TemporaryDirectory(prefix="trace-accounts-smoke-") as home, ExitStack() as stack:
                 smtp_env, messages = ({}, None)
                 if os.environ.get("TRACE_TEST_SMTP") == "1":
@@ -432,6 +932,14 @@ def main() -> None:
                 store = Store(Path(home))
                 store.save(example(PROJECT), None)
                 adopt(isolated, store, PROJECT, ADMIN)
+                other = example(PROJECT)
+                other["name"] = OTHER_PROJECT
+                store.save(other, None)
+                adopt(isolated, store, OTHER_PROJECT, ADMIN)
+                long_project = example(PROJECT)
+                long_project["name"] = LONG_PROJECT
+                store.save(long_project, None)
+                adopt(isolated, store, LONG_PROJECT, ADMIN)
                 with socket.socket() as sock:
                     sock.bind(("127.0.0.1", 0))
                     port = sock.getsockname()[1]

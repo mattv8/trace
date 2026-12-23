@@ -21,6 +21,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - `apps/web/src/theme.ts`, `apps/web/index.html`, `apps/web/src/kicadColors.ts`: appearance
   preference, first-paint script, `adaptSvgForLightGround()`.
 - `apps/web/src/main.tsx`, `apps/web/src/style.css`: style import order, shortcuts, shell layout.
+- `apps/web/src/accounts/`: sign-in gate, shared management parts (`shared.tsx`), and the Account,
+  Share and Administration pages.
 
 ## Fixed hooks
 
@@ -32,18 +34,21 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
   `#finding-list`, `#lab-panel`, `#error-banner`, `#render-status`, `#render-status-banner`,
   `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
-  `#flip-board`, `#measure-distance`, and the `#package-*` ids.
+  `#flip-board`, `#measure-distance`, the `#package-*` ids, `#account-panel`, `#share-panel`,
+  `#admin-panel`, `#admin-views`, `#account-archived` and `#share-archived-state`.
 - Data hooks: `[data-project-card]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
-  (each layer row), `[data-layer-group]` (each group), and others the smoke test names.
+  (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
+  `[data-archived-project]`, `[data-secret-for]` and others the browser tests name.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
 - Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
   `trace-layout-view:<project>`, `trace-theme`.
 
-Enforced by `tests/browser_smoke.py` (both colour schemes) and the vitest suites in `apps/web/src`.
+Enforced by `tests/browser_smoke.py` (both colour schemes), `tests/browser_accounts.py` and the
+vitest suites in `apps/web/src`.
 Each new boundary gets a stable `id`, or a semantic `data-*` hook if the id is not unique. Never
 use an index, a random value or a class name as the hook.
 
@@ -58,9 +63,10 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 
 | Token | Role |
 |---|---|
-| `--color-chrome`, `--color-panel` | bars and rail; drawers, Inspect, Lab settings |
+| `--color-chrome`, `--color-panel` | bars and rail; drawers, Inspect, Lab settings, management panels |
+| `--color-desk` | ground of management pages |
 | `--color-editor` | Files, Checks, Lab and table pages |
-| `--color-widget` | menus, zoom bar, inspector peek, overlays |
+| `--color-widget` | menus, zoom bar, inspector peek, overlays, records inside a panel |
 | `--color-canvas` | Schematic, Layout and 3D ground |
 | `--color-hover`, `--color-active` | hover fill; pressed or selected fill |
 | `--color-input-bg`, `--color-border`, `--color-border-strong` | field fill; 1px dividers; control outlines |
@@ -92,8 +98,9 @@ No fallback values inside `var()`.
 ## Dimensions
 
 - Heights: title bar 35px (`--h-titlebar`), toolbar 32px, control 28px, touch 44px (`--h-touch`).
-- Radii: 4px controls (`--radius-control`); 8px floating groups and flat project cards (`--radius-pane`). Docked
-  panes are square and flush. Spacing is a 4px grid (`--space-1` to `--space-6`).
+- Radii: 4px controls (`--radius-control`); 8px (`--radius-pane`) for floating groups, flat project
+  cards, management panels and their records. Docked panes stay square and flush. Management panels
+  sit 12px apart (`--gap-panel`), inset 8px. Spacing is a 4px grid (`--space-1` to `--space-6`).
 - Widths: rail 40px (`--w-rail`), drawers 274px (`--w-drawer`), Inspect 275px (`--w-inspector`),
   zoom bar `--h-zoombar` (36px). Z-index: rail 5, drawer 4, overlay 6, menu 15, all as tokens.
   Views size bars and offsets from tokens, never from literals.
@@ -109,7 +116,9 @@ No fallback values inside `var()`.
 
 - Accent marks interaction only; it is never status. Status uses `.badge[data-status]` or
   `.banner[data-tone]`, each with a word.
-- Depth is a 1px `--color-border` divider. `--shadow-overlay` is for menus, overlay drawers and
+- Docked shell depth is a 1px `--color-border` divider. Management pages show depth by tone, desk
+  then panel then record, each with a 1px outline and no shadow. Don't draw divider lines between
+  their sections or rows. `--shadow-overlay` is for menus, overlay drawers and
   floating canvas groups only. Planes: chrome (bars, rail), panel (drawers, Inspect), editor (page
   views), widget (menus, floating overlays), canvas (render ground).
 
@@ -163,21 +172,38 @@ No fallback values inside `var()`.
 `styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
-`.empty-state` and `.spinner`.
+`.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.record-list`, `.record` and
+`.record-actions`. Management pages use `.page[data-ground='desk']`.
 
 Never separate values with a text character such as `·`, `•` or `|`. Use `MetaRow` (`MetaRow.tsx`),
 which draws an element between items. Where HTML cannot go (SVG `<title>`, `aria-label`,
 screen-reader text), use words or normal punctuation.
+Inside records, MetaRow items are spaced by a gap and draw no separator.
 
 A page may place one primary `.btn` in its `.page-header`, besides the global "Update renders". Add a
 primitive when two or more views need a pattern; until then use a clearly named local class and
 report the gap. Never style `button`, `input`, `select`, `table`, `th` or `td` by element or
 id in a view.
 
+Never nest a panel in a panel or a record in a record. A management panel may hold one primary
+button for its form.
+
+## Management pages
+
+- Account and Administration are account- or site-scoped; Share is project-scoped.
+- Errors and one-time links appear in the panel that caused them.
+- Confirmations expand in place, state the consequence, and focus Cancel.
+- Escape cancels a confirmation first, is ignored inside a one-time link, and otherwise closes the
+  page.
+- Rarely used forms stay folded.
+- Desk pages keep an 8px inset at every width. Set `--record-columns` and, where needed,
+  `--record-columns-phone` for record layouts.
+
 ## Tables, lists and filters
 
 - Tables: `.data-table` on a `<table>` inside a wrapper that scrolls sideways. Sticky headers are
-  opaque (`--color-editor`).
+  opaque (`--color-editor`). The `data-reflow='cards'` variant becomes cards on phones and its
+  header may use `--color-widget`. Give each cell after the first a `data-label` for its card label.
 - Sort: a `summary` in its `th`, labelled `Sort <Column>`, with an arrow on the sorted column.
 - Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
@@ -191,6 +217,7 @@ id in a view.
 - Banners: a ghost Dismiss on errors; inline actions are link buttons. Loading and empty states use
   `.empty-state` (`data-inline` inside a page or drawer). Error with no data: a title, a hint and a
   secondary Retry that calls the refresh action.
+- Banners inside management panels have an 8px radius and a tinted 1px outline, with no stripe.
 - Keep existing live regions. Do not announce one change twice. Colour is never the only signal.
 
 ## Canvas
@@ -243,6 +270,8 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 - 719px and below: drawers become a bottom sheet, at most 55% high, above the zoom bar, so the board
   stays visible. Both drawer panels scroll inside it.
 - 719px and below: `.page` padding 16px; filters full width; in project views "Update renders" stays in view.
+- Management panel grids become one column at 719px and below. Simple records keep their action at
+  the row's end; records with several fields wrap actions to their own row.
 - Coarse pointers: controls reach 44px through tokens; fields use 16px text. Layer rows
   (`[data-layer]`) are 44px.
 
@@ -274,6 +303,7 @@ One theme, VS Code "Modern", with two modes, dark and light. Never call the mode
 - Light hover is `#ececec` and light active is `#e4e4e4`. Modern's `#f3f3f3` disappears on the
   `#f8f8f8` panel.
 - Muted text equals secondary, because Modern's muted fails AA on hover surfaces.
+- Management pages take Modern's desk, panel and record planes. The docked editor shell doesn't.
 
 ## Checklist
 
@@ -288,5 +318,6 @@ Mark each item Pass, Fail or N/A. Cite `path:line` for each failure.
 - Canvas uses `--color-canvas`; Schematic inverts in dark only; PCB recolour is labelled.
 - No scrollbar property outside `base.css`; focus is a visible 2px ring; AA in both modes.
 - The page never scrolls sideways at 390px; touch targets reach 44px.
+- Management pages use desk, panel and record tones, with no section dividers and no nested panels.
 - Wording says "light mode" or "dark mode", never "theme", for the two modes.
 - Checked in dark and light, and with Auto through the Appearance control.

@@ -1,0 +1,15 @@
+.account-page { display: grid; grid-template-rows: max-content auto; align-content: start; gap: var(--gap-panel); }
+.account-page .page-body { display: grid; gap: var(--gap-panel); }
+.account-muted { color: var(--color-text-secondary); }
+.account-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); }
+.account-destructive { color: var(--color-error); }
+.confirm-action { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-2); width: 100%; }
+.panel > div > .confirm-action { width: fit-content; justify-content: flex-start; }
+.confirm-action > .account-muted { flex: 1 1 180px; }
+.confirm-action-buttons { display: flex; gap: var(--space-1); }
+.account-secret { align-items: flex-start; }
+.account-secret-body { display: grid; gap: var(--space-1); min-width: 0; }
+.account-secret-actions { display: flex; gap: var(--space-2); }
+.secret-value { overflow-wrap: anywhere; user-select: all; }
+.table-scroll { overflow-x: auto; max-width: 100%; }
+@media (max-width: 719px) { .account-form > * { flex: 1 1 100%; } }

@@ -3,6 +3,7 @@
 :root {
   color-scheme: light dark;
   --color-chrome: light-dark(#f8f8f8, #181818);
+  --color-desk: light-dark(#f3f3f3, #252526);
   --color-panel: light-dark(#f8f8f8, #181818);
   --color-editor: light-dark(#ffffff, #1f1f1f);
   --color-widget: light-dark(#ffffff, #202020);
@@ -38,6 +39,7 @@
   --shadow-overlay: 0 12px 28px light-dark(rgba(0, 0, 0, 0.12), rgba(0, 0, 0, 0.32));
   --radius-control: 4px;
   --radius-pane: 8px;
+  --gap-panel: 12px;
   --h-titlebar: 35px;
   --h-toolbar: 32px;
   --h-control: 28px;
