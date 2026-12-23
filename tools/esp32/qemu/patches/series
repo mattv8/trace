@@ -13,3 +13,6 @@
 0013-esp32-lab-inputs.patch
 0014-icount-no-warp-before-a-reset-is-applied.patch
 0015-esp32-adc1-lab-voltage.patch
+0016-esp32-reset-pads.patch
+0017-icount-fence-pending-reset.patch
+0018-xtensa-compare-epoch.patch

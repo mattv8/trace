@@ -45,7 +45,7 @@ and runs, one name per line; a failing qtest fails the build. `unittests.txt`
 lists the QEMU unit tests the test stage builds with `ninja` and runs with the
 build's own `meson test`, one name per line, in the same format. The file is
 optional: a missing or empty `unittests.txt` runs no unit tests. The stage ends
-with `reset-loop.py`, which restarts the machine from two small programs.
+with `reset-loop.py`, which checks watchdog, software and APP CPU reset programs.
 A qtest binary that runs longer than ten minutes fails the stage.
 On the arm64 build, the configure, compilation and both qtests completed in
 those network-disabled steps. A whole-build `docker build --network none`
@@ -289,7 +289,8 @@ RTC-routed pad, and the RTC bits alone. The TRM gives the IO_MUX bits for a
 digital pad, but the ESP-IDF driver writes the RTC bits for these pads. So after
 the driver sets a pull on a digital-routed RTC pad, the pull reads `X`. GPIO 27's
 RDE reset bit is unknown, because the TRM and the SDK header disagree, so its pull
-stays `X` until the firmware sets its pull-down. Function 0 reads `X` with source `iomux0`,
+stays `X` until the firmware sets its pull-down. Outside the reset output-disable
+case described in patch 0016, function 0 reads `X` with source `iomux0`,
 even where the table names a GPIO, because neither source says function 0 reaches
 the matrix. The DAC power bits (XPD_DAC and DAC_XPD_FORCE on GPIO 25 and 26), the crystal
 power bit (XPD_XTAL_32K on GPIO 32 and 33), and the XPD and START bits of each
@@ -484,6 +485,28 @@ The `trace-test` property is for the qtests only. Outside the qtest accelerator 
 is refused at start-up with `trace-test is only for qtest`, and the emulator does
 not start. Its arguments are parsed exactly: a signal is 0 to 255, and a fault
 index is 0 to 255.
+
+## Patches 0016–0018: reset pads and virtual-time repeatability
+
+Patch 0016 models reset output-disable for GPIO25, 27 and 32. It reports
+high impedance while reset ownership holds, without declaring unknown matrix
+bits or pulls known. `reset-pad` marks a reset-owned state with no pull;
+`reset-oe` can retain an unknown pull. Configuration, routing or hold conditions
+can invalidate that ownership. The decoder accepts reset-pad provenance only
+for the selected pads and validates subsequent reset records; a digital reset
+must have matching CPU causes.
+
+Patch 0017 fences sibling guest execution during a pending reset in round-robin
+icount, while continuing CPU stop and work processing. Replay playback retains
+its recorded instruction schedule. Patch 0018 schedules Xtensa CCOMPARE using
+the CCOUNT clock epoch and fractional tick phase rather than shifting the
+deadline on rearming. The native test stage includes `test-xtensa-ccompare`;
+`reset-loop.py` also exercises APP CPU reset.
+
+In one investigated A6-pro fixture case, three new runs produced identical raw
+tap bytes and matching decoded shapes. This is bounded emulator repeatability,
+not a guarantee for other runs or physical timing. Unknown states and ambiguous
+ordering remain grounds for refusing replay; older captures are not rewritten.
 
 ## Patch 0008: RMT transmit model
 
