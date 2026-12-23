@@ -441,6 +441,14 @@ for every image, fault or environment, and does not repair older captures.
 Inspect **Recorded fault contacts** for unintended closures, reactivation,
 excessive duration or missing release. Without a detected failure the check
 remains unverified. A8 records an emulator action, not a rail waveform.
+
+The fault gate checks that the intervention and its effects were recorded
+consistently. It does not require the contacts to stay open. For example,
+in a verified A6-pro fixture run, the watchdog reset the guest 1.524 s into
+the replay. Its `setup()` ran the door, light and lock test sequence again.
+The nominal contact model reported closures starting at 3.326, 5.626 and
+7.926 s. The recording passed A6-pro, but the contact check failed. This
+sequence belongs to the fixture, not the production boot policy.
 These experimental runs cannot qualify a board for export.
 
 ### Run the diagnostic guest with electrical feedback

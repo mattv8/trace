@@ -133,7 +133,8 @@ digest also covers the emitted circuit, including overrides.
 | `ss110`, `smaj33a` | `junction` | Forward junction and approximate reverse behavior |
 | `fuse0466` | `fuse` | Cold resistance, forced open/short; no melting model |
 | `lmr36510a` | `input` | Averaged converter with external inductor and divider; set `feedback_ratio` to VOUT/VFB |
-| `tps2116` | `primary`, `secondary` | Supply selection and idealized reverse blocking |
+| `tps2116` | `primary`, `secondary` | Supply selection, cold-start slew and idealized reverse blocking |
+| `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD |
 | `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
 | `tlv803ea29` | `sink` | Reset threshold, hysteresis and delayed release |
 
@@ -141,6 +142,14 @@ For example, `{"id":"button","kind":"device_current","ref":"K1","observable":"co
 measures current entering terminal `a`. A contact circuit needs its own
 return and reference path. Relay isolation does not establish dielectric
 withstand. The buck model cannot establish ripple, loop stability or EMI.
+
+New `lmr36510a` and `tps2116` bindings use version 2. The buck senses
+the far end of a single unfaulted inductor at SW, falling back to the
+divider estimate if that node is ambiguous. The mux uses the MODE voltage
+and PR1 decision even when VIN2 is absent. Its cold-start ramp uses typical
+10–90% rise times. It does not model the break between sources. Saved
+version 1 digests select the original emitters; regenerate a fixture to
+adopt the new models.
 
 Rated passives such as `4.7uF 100V` and `220Ω 1%` use their nominal value.
 Ratings do not create limits or automatic corners. For example, a corner
@@ -204,11 +213,48 @@ checks that the door pulse lasts its specified width. Checks use native
 solver samples at all three corners. The plot displays fewer samples. The
 report records each corner's ngspice version and integration method.
 
-The supplied model recovers but fails continuity. Both scenarios count
-toward qualification. An interrupted door pulse or a failed continuity
-check blocks PCBWay submission. An older package without the required runs
-and checks cannot establish eligibility. In Lab, open **Simulation limitations**
-beside the status for assumptions specific to the run.
+Both scenarios count toward the 27-run suite at 20 V / 100 mA and at
+12, 20 and 30 V / 500 mA. An interrupted pulse or failed continuity check
+blocks PCBWay submission. Older packages without the required runs and
+checks cannot establish eligibility. The original buck-divider circuit
+still fails: its delayed PR1 decision lets the rail fall to about 1.3 V
+and cuts the nominal 250 ms command to about 101 ms of contact closure.
+
+The revised board monitors the protected accessory input with U7. USB
+turns on Q3, changing the nominal falling threshold from 3.45 to 4.24 V.
+This requests transfer before the buck output collapses. Without USB the
+lower threshold allows accessory startup. A low PR1 with VIN2 absent
+[can turn both paths off](https://e2e.ti.com/support/power-management-group/power-management/f/power-management-forum/1437587/tps2116-priority-when-vin2-is-absent).
+On a very slow rise, selection can retry before the MCU boots. Operation
+below the buck's 4.2 V rated input is an extrapolation.
+
+The Lab deck uses a 20 µs typical supervisor response and models the
+6.2 µs typical mux interval as time with both paths off. The fixed 3.3 V
+capacitance estimates come from Murata's typical bias plots:
+[C16, C25 and C28](https://pim.murata.com/en-us/pim/details?partNum=GRM31CR60J227ME11L)
+retain about 88 µF each, and
+[C17](https://pim.murata.com/en-us/pim/details?partNum=GRM31CR61A107MEA8L)
+about 53 µF. The corners vary these estimates by ±20%. The example's
+calculated feed resistance is 90.6 mΩ. The separate C28 branch uses
+28.4 mΩ of copper plus an assumed 1.6 mΩ ESR.
+Changing the layout leaves the electrical model available for exploration,
+but blocks qualification with those extracted resistances.
+
+In a separate ngspice 47 study, the 250 ms door command ran through abrupt
+loss, a 150 ms ramp down and accessory return with USB already powering the
+board. The 108 cases covered 12, 20 and 30 V, 100 and 500 mA, three component
+corners and two mux delays. The minimum rail was 3.088 V at 6.2 µs and
+3.044 V at 12.4 µs. Both minima occurred on abrupt loss at 12 V and 500 mA.
+EN stayed valid and the MCU kept running. The command is open-loop replay;
+turn-on and release delays yielded 249.19–249.83 ms of contact closure.
+Doubling a typical delay tests sensitivity, not a guaranteed worst case.
+
+With USB absent, a separate 20 V, 150 ms shutdown at zero programmed MCU
+load left the MCU running below 3 V for up to 2.94 ms, beyond the 1 ms
+allowance. At 100 and 500 mA the longest exposures were 0.50 and 0.27 ms.
+See the [packaged stress cases](../examples/garage-controller/simulation/README.md)
+for fuse and unloaded-buck findings. In Lab, open **Simulation limitations**
+for run-specific assumptions.
 
 ### Explore a characterized input
 
