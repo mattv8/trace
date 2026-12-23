@@ -197,6 +197,22 @@ def make_run(**overrides):
     return run
 
 
+GARAGE_CHECK_NAMES = ("Source handover", "Handover continuity", "Command pulse width")
+
+
+def passing_garage_runs():
+    """One passing run per GARAGE_QUALIFICATION request, each with its own checks."""
+    from tracecad.lab_garage import GARAGE_QUALIFICATION, GarageSettings
+
+    return [
+        make_run(
+            settings=GarageSettings.model_validate(request).model_dump(),
+            checks=[{"name": name, "status": "pass"} for name in GARAGE_CHECK_NAMES],
+        )
+        for request in GARAGE_QUALIFICATION
+    ]
+
+
 def write_simulation(directory, design, revision=REVISION, **overrides):
     report = {
         "revision": revision,
@@ -204,7 +220,7 @@ def write_simulation(directory, design, revision=REVISION, **overrides):
         "profile": "garage",
         "passed": True,
         "blockers": [],
-        "runs": [make_run(), make_run(settings={"scenario": "door"})],
+        "runs": passing_garage_runs(),
         "limitations": [
             "Simulation is not physical validation or a manufacturing safety certification."
         ],
@@ -467,9 +483,9 @@ def test_malformed_failed_or_stale_run_blocks(ready, run, problem):
 
 def test_missing_stimulus_is_stale_and_in_checklist(ready):
     directory, design = ready
-    run = make_run()
-    del run["stimulus"]
-    write_simulation(directory, design, runs=[make_run(), run])
+    runs = passing_garage_runs()
+    del runs[1]["stimulus"]
+    write_simulation(directory, design, runs=runs)
     reason = "simulation: run 2 is stale: no stimulus recorded; rerun qualification"
     reasons = prepare_qualified(directory, design, REVISION, [])
     assert reasons == [reason]
@@ -488,7 +504,9 @@ def test_missing_stimulus_is_stale_and_in_checklist(ready):
 ])
 def test_noncanonical_stimulus_blocks_archive(ready, stimulus):
     directory, design = ready
-    write_simulation(directory, design, runs=[make_run(), make_run(stimulus=stimulus)])
+    runs = passing_garage_runs()
+    runs[1]["stimulus"] = stimulus
+    write_simulation(directory, design, runs=runs)
     assert prepare_qualified(directory, design, REVISION, []) == [
         "simulation: run 2 was not driven by the pinned calculation"
     ]
@@ -524,10 +542,9 @@ def test_export_gate_is_enforced_for_canonical_stimulus(ready, monkeypatch):
 
     directory, design = ready
     monkeypatch.setattr(evidence, "evaluate_stimulus", lambda *args, **kwargs: SimpleNamespace(passed=False))
-    assert prepare_qualified(directory, design, REVISION, []) == [
-        "simulation: run 1 was not driven by the pinned calculation",
-        "simulation: run 2 was not driven by the pinned calculation",
-    ]
+    reasons = prepare_qualified(directory, design, REVISION, [])
+    assert reasons == [f"simulation: run {index} was not driven by the pinned calculation"
+                       for index, _ in enumerate(passing_garage_runs(), 1)]
     assert not (directory / pcbway.SUBMISSION).exists()
 
 
@@ -559,10 +576,8 @@ def test_export_gate_exception_removes_archive_and_writes_checklist(ready, monke
 
     monkeypatch.setattr(evidence, "evaluate_stimulus", fail)
     reasons = prepare_qualified(directory, design, REVISION, [])
-    assert reasons == [
-        "simulation: run 1 was not driven by the pinned calculation",
-        "simulation: run 2 was not driven by the pinned calculation",
-    ]
+    assert reasons == [f"simulation: run {index} was not driven by the pinned calculation"
+                       for index, _ in enumerate(passing_garage_runs(), 1)]
     checklist = (directory / pcbway.CHECKLIST).read_text()
     assert all(reason in checklist for reason in reasons)
     assert "private gate detail" not in checklist and "private gate detail" not in str(reasons)
@@ -570,15 +585,46 @@ def test_export_gate_exception_removes_archive_and_writes_checklist(ready, monke
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
-def test_real_garage_qualification_report_passes_simulation_gate(tmp_path):
+def test_real_seeded_garage_report_blocks_export_on_handover_continuity(tmp_path):
     from tracecad.cli import example
     from tracecad.qualification import simulate
 
     design = example("garage-controller")
     report = simulate(design, REVISION)
-    assert report["passed"], report["blockers"]
+    assert not report["passed"]
+    failing = [index for index, run in enumerate(report["runs"], start=1) if not run["passed"]]
+    handover = [index for index, run in enumerate(report["runs"], start=1)
+                if run["settings"]["scenario"] in {"handover", "handover_command"}]
+    assert handover and failing == handover
+    for index in handover:
+        statuses = {check.get("name"): check.get("status") for check in report["runs"][index - 1]["checks"]}
+        assert statuses.get("Source handover") == "pass"
+        assert statuses.get("Handover continuity") == "fail"
     (tmp_path / pcbway.SIMULATION).write_text(json.dumps(report, allow_nan=False, indent=2))
-    assert pcbway._simulation_reasons(tmp_path, design, REVISION) == []
+    reasons = pcbway._simulation_reasons(tmp_path, design, REVISION)
+    for index in handover:
+        assert f"simulation: run {index} has failed or unknown checks" in reasons
+
+
+def test_garage_policy_requires_current_inventory_and_named_checks():
+    runs = passing_garage_runs()
+    assert pcbway._garage_policy_reasons(runs) == []
+    assert pcbway._garage_policy_reasons(runs[:-1])
+    command = next(run for run in runs if run["settings"]["scenario"] == "handover_command")
+    command["checks"] = [check for check in command["checks"] if check["name"] != "Command pulse width"]
+    assert pcbway._garage_policy_reasons(runs)
+
+
+def test_failed_handover_continuity_check_blocks_archive(ready):
+    directory, design = ready
+    runs = passing_garage_runs()
+    index = next(i for i, run in enumerate(runs) if run["settings"]["scenario"] == "handover")
+    check = next(check for check in runs[index]["checks"] if check["name"] == "Handover continuity")
+    check["status"] = "fail"
+    write_simulation(directory, design, runs=runs)
+    reasons = prepare_qualified(directory, design, REVISION, [])
+    assert f"simulation: run {index + 1} has failed or unknown checks" in reasons
+    assert not (directory / pcbway.SUBMISSION).exists()
 
 
 def test_missing_simulation_blocks(ready):

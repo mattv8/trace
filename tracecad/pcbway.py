@@ -265,6 +265,12 @@ def _simulation_reasons(
     profile = result.get("profile")
     if not _nonempty_text(profile) or profile == UNSUPPORTED_PROFILE:
         reasons.append("simulation: profile missing or unsupported")
+    try:
+        design_model = lab.model_for(design)
+    except (KeyError, TypeError, ValueError):
+        design_model = None
+    if design_model is not None and design_model.id == "garage" and profile != "garage":
+        reasons.append("simulation: profile does not match the garage circuit")
     if not isinstance(result.get("blockers"), list) or result["blockers"]:
         reasons.append("simulation: blockers present")
     capture_sha256 = None
@@ -275,6 +281,8 @@ def _simulation_reasons(
         except Exception:  # noqa: BLE001 - unreadable capture must block export
             reasons.append("simulation: pinned capture unreadable")
     runs = result.get("runs")
+    if profile == "garage":
+        reasons.extend(_garage_policy_reasons(runs))
     if not isinstance(runs, list) or not runs:
         reasons.append("simulation: no runs")
     else:
@@ -296,6 +304,32 @@ def _simulation_reasons(
                     accepted = False
                 if not accepted:
                     reasons.append(f"simulation: run {index} was not driven by the pinned calculation")
+    return reasons
+
+
+def _garage_policy_reasons(runs: object) -> list[str]:
+    from .lab_garage import GARAGE_QUALIFICATION, GarageSettings
+
+    expected = [GarageSettings.model_validate(request).model_dump() for request in GARAGE_QUALIFICATION]
+    if not isinstance(runs, list) or any(not isinstance(run, dict) for run in runs):
+        return ["simulation: garage run inventory does not match current policy"]
+    if [run.get("settings") for run in runs] != expected:
+        return ["simulation: garage run inventory does not match current policy"]
+    reasons = []
+    for index, run in enumerate(runs, 1):
+        scenario = run["settings"]["scenario"]
+        required = {"Source handover", "Handover continuity"} if scenario in {
+            "handover", "handover_command"
+        } else set()
+        if scenario == "handover_command":
+            required.add("Command pulse width")
+        checks = run.get("checks")
+        if required and (not isinstance(checks, list) or any(
+            sum(isinstance(check, dict) and check.get("name") == name
+                and check.get("status") == "pass" for check in checks) != 1
+            for name in required
+        )):
+            reasons.append(f"simulation: run {index} missing required garage policy checks")
     return reasons
 
 

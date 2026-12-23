@@ -142,6 +142,62 @@ def test_submission_download_requires_current_complete_evidence(tmp_path, monkey
         jobs.file("project", job["id"], archive.name)
 
 
+def test_legacy_garage_submission_rechecks_current_policy(tmp_path, monkeypatch):
+    import hashlib
+
+    from tracecad import lab, lab_garage
+    from tracecad.qualification import design_digest
+
+    store = Store(tmp_path)
+    jobs = Jobs(store)
+    design = {"components": []}
+    inspect = store.inspect
+    monkeypatch.setattr(store, "inspect", lambda name, revision=None: {
+        **inspect(name, revision), "design": design,
+    })
+    firmware = jobs._firmware("project", store.revision)
+    monkeypatch.setattr(jobs, "_firmware", lambda name, revision: firmware)
+    monkeypatch.setattr(lab, "model_for", lambda design: lab_garage.GARAGE)
+    job = jobs.submit("project", store.revision, "manufacturing")
+    folder = store.job_dir("project", job["id"])
+    files = folder / "files"
+    files.mkdir()
+    archive = files / "pcbway-submission.zip"
+    archive.write_bytes(b"fixture")
+    checks = [{"name": name, "status": "pass"} for name in
+              ("Source handover", "Handover continuity", "Command pulse width")]
+    runs = [{"settings": lab_garage.GarageSettings.model_validate(request).model_dump(),
+             "status": "simulated", "engine": "ngspice", "checks": checks,
+             "blockers": [], "passed": True, "stimulus": lab_garage.capture_identity()}
+            for request in lab_garage.GARAGE_QUALIFICATION]
+    report = {"revision": store.revision, "design_sha256": design_digest(design), "profile": "garage",
+              "passed": True, "blockers": [], "runs": runs}
+    path = files / "simulation.json"
+    steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
+    gate = {"job_id": job["id"], "status": "eligible", "revision": store.revision,
+            "steps": [{"id": key, "status": "pass", "revision": store.revision} for key in steps],
+            "blockers": [], "submission_files": [archive.name],
+            "submission_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+            "firmware": firmware["evaluation"], "firmware_binding": firmware}
+    job.update(status="ready", files=[archive.name], gate=gate)
+    metadata = folder / "job.json"
+
+    def save():
+        path.write_text(json.dumps(report))
+        gate["simulation_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        metadata.write_text(json.dumps(job))
+
+    save()
+    assert jobs.get("project", job["id"])["gate"]["status"] == "eligible"
+    with jobs.open_submission("project", job["id"]) as handle:
+        assert handle.read() == b"fixture"
+    report["runs"] = [run for run in runs if run["settings"]["scenario"] != "handover_command"]
+    save()
+    assert jobs.get("project", job["id"])["gate"]["status"] == "blocked"
+    with pytest.raises(FileNotFoundError):
+        jobs.open_submission("project", job["id"])
+
+
 def test_pending_limit_validation_and_recovery(tmp_path, monkeypatch):
     store = Store(tmp_path)
     jobs = Jobs(store)
