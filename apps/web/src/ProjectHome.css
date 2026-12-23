@@ -4,8 +4,9 @@
   gap: var(--gap-panel);
   list-style: none;
   padding: 0;
-  margin: var(--gap-panel) 0 0;
+  margin-block: var(--gap-panel) 0;
 }
+#project-home > * { width: 100%; max-width: 1152px; margin-inline: auto; }
 #project-home[hidden] { display: none; }
 #project-home .page-title:focus { outline: none; }
 .project-filter { max-width: 100%; overflow-x: auto; }
@@ -46,4 +47,8 @@
   .project-preview { margin: var(--space-1) 0; }
   .project-card-text { padding: var(--space-3); }
   .project-preview-empty { font-size: var(--text-xs); }
+}
+@media (min-width: 720px) {
+  #project-home .page-header:has(.project-filter) > .project-filter { order: -1; }
+  #project-home .page-header:has(.project-filter) > :first-child { margin-inline-start: auto; }
 }

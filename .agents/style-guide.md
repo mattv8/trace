@@ -178,7 +178,9 @@ No fallback values inside `var()`.
   Schematic previews use an editor-coloured sheet with a strong border and a small flat offset sheet
   edge, not elevation. Account mode adds the `#project-filter` segmented control (All, Mine,
   Shared with me, All members) and owner/access `MetaRow` outside each card link. The project
-  switcher groups broadly accessible projects under "Open to all members".
+  switcher groups broadly accessible projects under "Open to all members". Header, notice, cards
+  and empty-filter message share a centred column at most 1152px wide; from 720px the filter sits
+  at the column's left edge and the project count at its right edge.
 - Onboarding: `#onboarding-strip` groups the agent buttons in `#onboarding-clients`; selecting one
   opens `#onboarding-guide`. First login uses a centred welcome column, a flat
   `#onboarding-first-board` card and `#onboarding-listening`. The menu variant uses a page header
