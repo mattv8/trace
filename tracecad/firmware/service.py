@@ -18,9 +18,11 @@ from tracecad.esp32.flash import (
     assemble,
 )
 from tracecad.firmware import presence
+from tracecad.firmware.chips import chip_overview, with_statements
 from tracecad.firmware.inventory import (
     EMULATOR_PARTS,
     SUPPORTED_TARGETS,
+    chips_to_qualify,
     inventory,
     non_programmable,
     target_module,
@@ -141,11 +143,22 @@ class Lab:
         ledger = ledger_for(self.store, name)
         snapshot = ledger.snapshot(project["revision"])
         return {"revision": project["revision"], "origin": self.origin, "available": self.available(),
-                "mcus": inventory(project["design"]), "targets": list(TARGETS),
+                "mcus": chips_to_qualify(project["design"]), "targets": list(TARGETS),
                 "flash": {target: target_module(target)["flash_bytes"] for target in TARGETS},
                 "non_programmable": non_programmable(project["design"]),
                 "runs": ledger.recent(project["revision"]),
                 "assignments": snapshot["assignments"], "scenarios": snapshot["scenarios"]}
+
+    def chips(self, name: str, revision: str | None = None) -> dict:
+        project = self.store.inspect(name, revision)
+        return {"revision": project["revision"], **chip_overview(project["design"])}
+
+    def declare(self, name: str, expected: str, statements: dict) -> dict:
+        project = self.store.inspect(name)
+        if project["revision"] != expected:
+            raise RuntimeError("revision conflict")
+        saved = self.store.save(with_statements(project["design"], statements), expected)
+        return {"revision": saved["revision"], "findings": saved["findings"]}
 
     def _assign(self, ledger: Ledger, project: dict, ref: str, data: bytes) -> dict:
         mcu = _mcu(project["design"], ref)

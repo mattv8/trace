@@ -113,12 +113,41 @@ export function useFirmwareQualification(project: Project | null, api: Api) {
 
 type QualificationState = ReturnType<typeof useFirmwareQualification>
 
-export function FirmwareExceptions({ project, api, requestedRevision, state }: { project: Project; api: Api; requestedRevision: string; state: QualificationState }) {
+/** The requested revision is the project's latest one; only then may a statement, exception or chip be changed. */
+export function isLatestRevision(project: Project, requestedRevision: string): boolean {
+  return requestedRevision === project.revision && project.revision === currentRevision(project)
+}
+
+/**
+ * Rows of chips that wait for a statement leave the list, except failures, recorded exceptions and the row of an open exception form.
+ * `waitingRefs` null (chips not loaded yet) leaves every row.
+ */
+export function firmwareRowsShown(rows: Row[], waitingRefs: string[] | null, keep: Row | null = null): Row[] {
+  if (!waitingRefs) return rows
+  const waiting = new Set(waitingRefs)
+  const kept = keep ? JSON.stringify(keep) : null
+  return rows.filter(item => !waiting.has(item.ref) || item.status === 'fail' || !!item.exception || JSON.stringify(item) === kept)
+}
+
+function WaitingChipsRow({ count }: { count: number }) {
+  return <div className="record-row" role="listitem" id="package-firmware-chips-waiting">
+    <span className="badge" data-status="warning">Waiting</span>
+    <span>{`${count} ${count === 1 ? 'chip waits' : 'chips wait'} for a statement in Chips without firmware.`}</span>
+    <button id="package-firmware-chips-goto" type="button" className="btn" data-variant="link"
+      onClick={() => document.getElementById('package-chips-title')?.focus()}>Go to chips</button>
+  </div>
+}
+
+export function FirmwareExceptions({ project, api, requestedRevision, state, waitingRefs }: {
+  project: Project; api: Api; requestedRevision: string; state: QualificationState; waitingRefs: string[] | null
+}) {
   const { qualification, error, reload } = state
   const [review, setReview] = useState<Review | null>(null)
   const revision = project.revision
-  const current = requestedRevision === revision && revision === currentRevision(project)
-  const groups = groupFirmwareRows(qualification?.rows ?? [])
+  const current = isLatestRevision(project, requestedRevision)
+  const shown = firmwareRowsShown(qualification?.rows ?? [], waitingRefs, review?.row ?? null)
+  const waiting = (waitingRefs?.length ?? 0) > 0
+  const groups = groupFirmwareRows(shown)
   const reviewValid = !!review && !!qualification && isExceptionReviewCurrent(review, qualification, { current, project: project.name, revision })
   const form = review && <ExceptionForm key={JSON.stringify(review)} review={review} valid={reviewValid} revision={revision} project={project.name} api={api} onSaved={reload} />
   return <section id="package-firmware-qualification">
@@ -127,9 +156,9 @@ export function FirmwareExceptions({ project, api, requestedRevision, state }: {
       : !qualification ? <p className="empty-state" data-inline>Loading firmware qualification…</p>
         : <>
           <p>Status: {qualification.status === 'exception' ? 'Eligible with exceptions' : qualification.status}</p>
-          {!qualification.rows.length && <p className="empty-state" data-inline>No firmware qualification rows.</p>}
+          {!shown.length && !waiting && <p className="empty-state" data-inline>No firmware qualification rows.</p>}
           <p>Only signed-in project owners can record exceptions. Failed tests cannot be excepted; an identical passing test is required to clear a failure.</p>
-          <div id="package-firmware-rows" role="list">{groups.map(({ rows, key }) => {
+          <div id="package-firmware-rows" role="list">{waiting && <WaitingChipsRow count={waitingRefs?.length ?? 0} />}{groups.map(({ rows, key }) => {
             const row = rows[0]
             const details = new Map<string, { row: Row; count: number }>()
             for (const item of rows) {

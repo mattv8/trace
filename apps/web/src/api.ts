@@ -4,6 +4,7 @@ import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
 import type { OnboardingInfo } from './onboarding'
 import type { FirmwareCapabilities, FirmwareExceptionRequest, FirmwareQualification, FirmwareRun, FirmwareTrace } from './firmwareLive'
+import type { ChipsAnswer, DeclareChipsAnswer, DeclareChipsRequest, SupplierAnswer } from './chips'
 
 export function projectFromHash(hash: string): string {
   const match = /^#\/projects\/([^/]+)\/?$/.exec(hash)
@@ -54,10 +55,10 @@ export function isUnreachable(error: unknown): boolean {
 }
 
 export function createApi(token: string, canWrite: (path: string) => boolean = () => true, notifyUnauthorized = true) {
-  async function request(path: string, init: RequestInit = {}): Promise<Response> {
+  async function request(path: string, init: RequestInit = {}, viewerAllowed = false): Promise<Response> {
     const headers: Record<string, string> = {}
     const mutation = !['GET', 'HEAD'].includes((init.method ?? 'GET').toUpperCase())
-    if (mutation && !canWrite(path)) throw new ApiError(403, 'This project is read-only')
+    if (mutation && !viewerAllowed && !canWrite(path)) throw new ApiError(403, 'This project is read-only')
     if (token) headers.Authorization = `Bearer ${token}`
     if (init.body) headers['Content-Type'] = 'application/json'
     if (mutation) headers['X-Trace-Request'] = '1'
@@ -83,6 +84,9 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     labFirmware: async (name: string, revision: string): Promise<FirmwareEvidenceView | null> => parseFirmwareEvidence(await (await request(`${projectPath(name)}/lab/firmware?revision=${encodeURIComponent(revision)}`)).json()),
     labPinTrace: async (name: string, sha256: string, revision?: string): Promise<PinTraceView> => parsePinTrace(await (await request(`${projectPath(name)}/lab/pin-traces/${encodeURIComponent(sha256)}${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`)).json()),
     firmwareQualification: async (name: string, revision: string): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/qualification?revision=${encodeURIComponent(revision)}`)).json(),
+    firmwareChips: async (name: string, revision: string): Promise<ChipsAnswer> => (await request(`${projectPath(name)}/firmware/chips?revision=${encodeURIComponent(revision)}`)).json(),
+    firmwareDeclare: async (name: string, body: DeclareChipsRequest): Promise<DeclareChipsAnswer> => (await request(`${projectPath(name)}/firmware/declare`, { method: 'POST', body: JSON.stringify(body) })).json(),
+    firmwareChipSuppliers: async (name: string, ref: string, revision: string): Promise<SupplierAnswer> => (await request(`${projectPath(name)}/firmware/chips/${encodeURIComponent(ref)}/suppliers?revision=${encodeURIComponent(revision)}`, { method: 'POST' }, true)).json(),
     firmwareException: async (name: string, body: FirmwareExceptionRequest): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/exception`, { method: 'POST', body: JSON.stringify(body) })).json(),
     firmwareCapabilities: async (name: string, revision: string): Promise<FirmwareCapabilities> => (await request(`${projectPath(name)}/firmware/capabilities?revision=${encodeURIComponent(revision)}`)).json(),
     firmwareRunStatus: async (name: string, id: string): Promise<FirmwareRun> => (await request(`${projectPath(name)}/firmware/runs/${encodeURIComponent(id)}`)).json(),

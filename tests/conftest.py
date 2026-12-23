@@ -9,6 +9,28 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 
+@pytest.fixture(autouse=True)
+def no_machine_kicad(monkeypatch):
+    """Keep tests independent of any library installed on the machine."""
+    monkeypatch.delenv("KICAD10_SYMBOL_DIR", raising=False)
+
+
+@pytest.fixture
+def clear_chip_library(tmp_path, monkeypatch):
+    directory = tmp_path / "symbols"
+    directory.mkdir()
+    (directory / "Amplifier_Operational.kicad_sym").write_text(
+        '(kicad_symbol_lib\n\t(symbol "LM358"\n'
+        '\t\t(property "Description" "Amplifier <catalog>")\n'
+        '\t\t(property "Datasheet" "https://example.com/lm358")\n'
+        '\t\t(symbol "unit" (pin input line (name "VCC")))\n\t)\n)\n')
+    (directory / "MCU_Test.kicad_sym").write_text(
+        '(kicad_symbol_lib\n\t(symbol "STM32F103C8"\n\t)\n'
+        '\t(symbol "ESP32-WROOM"\n\t)\n\t(symbol "ATtiny85"\n\t)\n\t(symbol "Z80CPU"\n\t)\n)\n')
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(directory))
+    return directory
+
+
 @pytest.fixture
 def empty_identity_db():
     dsn = os.getenv("TRACE_TEST_DATABASE_URL")

@@ -24,11 +24,42 @@ The default required scenario is `functional`. Name each behaviour the
 board must show in `required`; a scenario's name says nothing about its checks,
 so the reviewer must read the scenario.
 
-For an ordinary IC, declare `non_programmable` with the exact `mpn`, a `reason`
-and an HTTPS datasheet or catalog `source` that shows it. The MPN must match
-the component, and emulator-supported parts cannot be declared non-programmable.
-The design states this; Trace does not check the source. Accepted statements
-appear in capabilities, qualification and the manufacturing checklist.
+An IC that Trace does not recognise needs firmware evidence, a statement, or
+acceptance by Trace. The classification rules above decide which parts are
+checked. Transistors and diodes, with `Q` or `D` references, generally are not.
+
+Trace accepts a chip with no statement when KiCad's library files its part
+number under a fixed-function family. The families are KiCad libraries such as
+`Regulator_Linear`, `Amplifier_Operational`, the logic libraries, `Relay` and
+`Transistor_Array`; the full list is `FIXED_FUNCTION_LIBRARIES` in
+`tracecad/parts/kicad.py`. The number needs an entry in such a library, either
+exactly or through an entry with a wildcard or without its ordering suffix.
+Trace does not accept the chip when:
+
+- another KiCad entry for the number lies outside those families, or an entry
+  for it has a pin named for a digital interface, such as `SDA`, `SCL`, `MOSI`
+  or `TXD`, or pins that cannot be read, or its name, description or keywords
+  mention firmware, EEPROM, non-volatile memory or one-time programming;
+- the component's `value` names another part or might do so: `ESP32` does, and
+  `3.3V LDO` or the beginning of the part number does not;
+- its footprint comes from a library with `Module` in its name;
+- the design already has an `mcu` or `non_programmable` for it. The design
+  always wins.
+
+Trace writes nothing into the design. The package's checklist lists every
+accepted chip with KiCad's version and link; see
+[PCBWay package](pcbway.md#chips-without-firmware). Acceptance says what KiCad
+files under the number. It does not check the part. Without a KiCad library,
+nothing is accepted.
+
+A statement says that the chip needs no program: the design loads nothing into
+it. The maker's own firmware inside the chip, as in a USB bridge, is fine.
+Declare it with `non_programmable`, the exact `mpn`, a `reason` and an HTTPS
+datasheet or catalog `source` that shows it. The MPN must match the component,
+and emulator-supported parts cannot be declared non-programmable. The design
+states this; Trace does not check the source. Stated chips appear in the
+`non_programmable` list of capabilities. Qualification and the checklist also
+list the accepted chips.
 
 Use the full ordering code as the MPN. The supported parts are:
 
@@ -54,9 +85,41 @@ exception; one declared non-programmable now has an inventory issue.
 
 Call `firmware_capabilities(name, revision)` to inspect inventory, issues,
 supported targets, the `flash` sizes in bytes, assignments, scenarios and
-recent runs. Omit `revision` for the current head. Unsupported targets cannot
-execute, although an explicitly declared unsupported MCU can have an image
-of at most 4 MiB assigned for exception identity.
+recent runs. Omit `revision` for the current head. Its `mcus` list leaves out
+the chips that Trace accepts. Unsupported targets cannot execute, although an
+explicitly declared unsupported MCU can have an image of at most 4 MiB assigned
+for exception identity.
+
+Call `firmware_chips(name, revision)` to see the chips of a revision. It returns
+`stated`, `accepted` and `open` lists. An open chip has a `statement` prepared
+from KiCad's entry, when there is one, and a `note` when the design needs a
+change first. A prepared statement is only a proposal. Read the datasheet
+before you declare it.
+
+Call `firmware_declare(name, expected, statements)` to save the statements you
+confirmed. Pass one entry for each reference, with a `reason` and a `source`.
+Only an open chip with a part number, which KiCad does not call a processor,
+can be declared. This example is invented, and its link is a placeholder:
+
+```json
+{"U4": {"reason": "USB to UART bridge. This design loads no program into it.",
+        "source": "https://www.example.com/datasheet.pdf"}}
+```
+
+Send from 1 to 256 statements. The save is all or nothing: one ineligible
+reference saves nothing, and the error names it. A reason is one line of
+printable text, at most 256 characters.
+
+Over HTTP, the same overview is at
+`GET /api/projects/{name}/firmware/chips`, and the save is
+`POST /api/projects/{name}/firmware/declare` with `expected` and `statements`.
+
+Two limits. First, KiCad names many parts differently from their ordering
+codes, so an ordinary regulator can still need a statement. For example, a
+suffix such as `/NOPB` or a prefix such as `SN74` can keep a part from matching
+KiCad's name. Second, saving statements starts a new revision. Its pin and
+PCBWay reviews reopen, and it has no firmware assignments or test results yet.
+Confirm the chips before you assign firmware.
 
 ## Run a scenario
 
@@ -283,5 +346,5 @@ Firmware qualification is independent of the PCB package's other checks:
 passing or excepting firmware coverage does not waive KiCad, simulation, or
 other manufacturing gates. Inspect the package gate and checklist separately.
 Neither emulation nor an exception is physical hardware proof.
-Packages made before this version must be made again because the stored firmware
+Packages made before v0.10.0 must be made again because the stored firmware
 qualification has a new shape.

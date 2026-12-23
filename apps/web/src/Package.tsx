@@ -3,13 +3,18 @@ import { copyLabel, groupBlockers, packageRunGuard, statusWord } from './package
 import type { CopyState, PackageView } from './package'
 import type { Project } from './types'
 import type { createApi } from './api'
-import { FirmwareExceptions, useFirmwareQualification } from './FirmwareExceptions'
+import { FirmwareExceptions, isLatestRevision, useFirmwareQualification } from './FirmwareExceptions'
+import { ChipStatements } from './ChipStatements'
+import { firmwareRefs } from './chips'
+import type { ChipsState } from './chips'
+import type { useChips } from './useChips'
 import './Package.css'
 
 type PackageProps = {
   project: Project
   api: ReturnType<typeof createApi>
   firmware: ReturnType<typeof useFirmwareQualification>
+  chips: ReturnType<typeof useChips>
   view: PackageView
   requestedRevision: string
   busy: boolean
@@ -36,8 +41,20 @@ function stepBadge(status: PackageView['steps'][number]['status']) {
   return 'warning'
 }
 
-export function Package({ project, api, firmware, view, requestedRevision, busy, readOnly = false, onRun, onDownload, onSelectRef }: PackageProps) {
+/** Refs of the open chips, but only from a loaded list; an older answer must not hide rows of a new revision. */
+export function openChipRefs(state: ChipsState): string[] | null {
+  return state.load === 'ready' && state.answer ? state.answer.open.map(chip => chip.ref) : null
+}
+
+/** Who may change chip statements: viewers never, an older revision only through the latest one. */
+export function chipsAccess(readOnly: boolean, project: Project, requestedRevision: string): 'write' | 'viewer' | 'older' {
+  if (readOnly) return 'viewer'
+  return isLatestRevision(project, requestedRevision) ? 'write' : 'older'
+}
+
+export function Package({ project, api, firmware, chips, view, requestedRevision, busy, readOnly = false, onRun, onDownload, onSelectRef }: PackageProps) {
   const [copy, setCopy] = useState<CopyState>('idle')
+  const waitingRefs = openChipRefs(chips.state)
   const guard = packageRunGuard(project, requestedRevision, busy, view)
   const refsLinkable = view.state !== 'stale'
   const copyRevision = () => {
@@ -66,7 +83,8 @@ export function Package({ project, api, firmware, view, requestedRevision, busy,
         <span className="muted">{step.detail}</span>
       </li>)}
     </ol>}
-    <FirmwareExceptions project={project} api={api} requestedRevision={requestedRevision} state={firmware} />
+    <ChipStatements state={chips.state} actions={chips.actions} access={chipsAccess(readOnly, project, requestedRevision)} assignedFirmware={firmwareRefs(firmware.qualification)} />
+    <FirmwareExceptions project={project} api={api} requestedRevision={requestedRevision} state={firmware} waitingRefs={waitingRefs} />
     {!!view.blockers.length && <details id="package-blockers" open={view.blockers.length <= 5}><summary className="section-title">Blockers <span className="badge" data-status="neutral">{view.blockers.length}</span></summary>
       <div id="package-blocker-list" role="list">{groupBlockers(view.blockers).map(({ key, blocker, count }) => <div className="record-row" role="listitem" data-blocker-code={blocker.code} data-blocker-key={key} key={key}>
         <span className="badge" data-status="fail">Blocked</span>

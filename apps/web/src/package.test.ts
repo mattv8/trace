@@ -6,6 +6,8 @@ import { copyLabel, groupBlockers, historyFiles, jobTag, packageRunGuard, packag
 import type { PackageView } from './package'
 import type { Gate, GateStep, GateStepId, Job, Project } from './types'
 import { createApi } from './api'
+import { initialChipsState } from './chips'
+import type { ChipsActions } from './useChips'
 
 // Realistic API shape: history is newest-first, history[0] is current, project.revision is the selected one.
 const current = 'a'.repeat(40)
@@ -51,7 +53,8 @@ function project(jobs: Job[], selected = current): Project {
 
 function render(data: Project, view: PackageView = packageView(data), requestedRevision = data.revision) {
   return renderToStaticMarkup(createElement(Package, {
-    project: data, api: createApi(''), firmware: { qualification: null, error: '', reload: () => {} }, view, requestedRevision, busy: false, onRun: () => {}, onDownload: () => {}, onSelectRef: () => {},
+    project: data, api: createApi(''), firmware: { qualification: null, error: '', reload: () => {} },
+    chips: { state: initialChipsState, actions: {} as ChipsActions }, view, requestedRevision, busy: false, onRun: () => {}, onDownload: () => {}, onSelectRef: () => {},
   }))
 }
 

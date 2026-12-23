@@ -14,6 +14,7 @@ import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, job
 import { Lab } from './Lab.tsx'
 import { Package } from './Package.tsx'
 import { useFirmwareQualification } from './FirmwareExceptions'
+import { useChips } from './useChips'
 import { Onboarding } from './Onboarding.tsx'
 import { ProjectHome } from './ProjectHome.tsx'
 import { sortProjects } from './projectHome'
@@ -96,6 +97,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     return { ...current, [name]: { ...state, openTabs: typeof next === 'function' ? next(state.openTabs) : next } }
   })
   const [labVisited, setLabVisited] = useState(false)
+  const [packageVisited, setPackageVisited] = useState(false)
   const [selected, setSelected] = useState('')
   const [selectedNet, setSelectedNet] = useState('')
   const [objectsOpen, setObjectsOpen] = useState(false)
@@ -167,7 +169,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setLabVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setLabVisited(false); setPackageVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -398,7 +400,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
-  const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true) }
+  const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Files') setPackageVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
   const closeAccountPanel = () => { setAccountPanel(null); (panelOpener.current === 'share-trigger' ? document.getElementById('share-trigger') ?? document.getElementById('menu-trigger') : document.getElementById('menu-trigger'))?.focus() }
@@ -419,6 +421,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const clearPhoneSheet = () => { if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false) }
   useEffect(() => { sessionStorage.setItem(viewsKey, JSON.stringify(views)) }, [views, viewsKey])
   useEffect(() => { if (tab === 'Lab') setLabVisited(true) }, [tab, name])
+  useEffect(() => { if (tab === 'Files') setPackageVisited(true) }, [tab, name])
   useEffect(() => {
     if (window.matchMedia('(min-width: 1024px)').matches) {
       localStorage.setItem(inspectorKey, inspectorOpen ? 'open' : 'closed')
@@ -508,6 +511,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const renderEnabled = canWrite && !!project && !busy && !unreachable && !!currentRevision && !historicalRevision
   const renderInactive = !renderEnabled || state === 'queued' || state === 'running'
   const refreshData = () => setRefresh((value) => value + 1)
+  // Drops a chosen revision and follows the head; the package page and the chip drafts stay mounted.
+  const showLatest = () => { setRevision(''); refreshData() }
+  const chips = useChips(project, api, packageVisited, showLatest)
   const leftProject = (projectName: string, remainingRole: 'viewer' | 'editor' | null) => {
     if (remainingRole === null && (nameRef.current === projectName || shareClosedByPoll.current === projectName)) {
       shareClosedByPoll.current = ''
@@ -671,7 +677,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
             onSelect={ref => { selectRef(ref); setTab('PCB') }}
           />}
           {tab === 'Files' && <section id="files-panel" className="page"><div className="page-body">
-            {pkg && <Package project={project} api={api} firmware={firmware} view={pkg} requestedRevision={revision || project.revision} busy={busy} readOnly={!canWrite} onRun={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
+            {pkg && <Package project={project} api={api} firmware={firmware} chips={chips} view={pkg} requestedRevision={revision || project.revision} busy={busy} readOnly={!canWrite} onRun={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
             <h2 className="section-title">Job history</h2><p className="muted">Generated artifacts by job.</p>
             {project.jobs.length === 0 && <div className="empty-state" data-inline>No jobs yet. Update renders to generate files.</div>}
             {project.jobs.map((job) => <JobHistory key={job.id} job={job} tag={pkg ? jobTag(job, pkg) : undefined} onDownload={(file) => void download(job.id, file)} />)}

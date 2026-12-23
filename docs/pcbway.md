@@ -39,6 +39,37 @@ findings before choosing any files.
    All three use the top-left board origin in millimetres, positive Y upward.
    Confirm rotation and polarity with the assembler. Trace places no order.
 
+## Chips without firmware
+
+The **Firmware qualification** step blocks the package until each chip has a
+statement or firmware evidence. A chip that Trace accepts from KiCad, or that
+has a statement, does not count. Microcontrollers need firmware evidence.
+
+The package page section **Chips without firmware** lists the chips of the
+revision that still wait for a decision. Microcontrollers are not listed there.
+For each chip, the section shows the reference, the part number, and KiCad's
+entry with a prepared statement when KiCad has one. The prepared statement is a
+proposal. Read it and change it if needed. A chip with
+no part number, or one that KiCad files as a processor, cannot be confirmed
+here. Its note says what to change.
+
+Nothing is ticked when the section opens. Tick each chip that the design uses
+as delivered, or use the link button that ticks every prepared chip. Then press
+the confirm button, which names the number of ticked chips. Trace saves all
+ticked chips in one new revision, or none of them.
+
+Saving starts a new revision. Its pin and PCBWay reviews reopen, and firmware
+assignments and test results do not carry over. Confirm chips before you assign
+firmware. For a chip that has no statement yet, the page can also ask the
+suppliers that have keys, one press per chip. See
+[Connect part suppliers](hosting.md#connect-part-suppliers).
+
+The folded list **Accepted** shows the chips that need nothing: those with a
+statement and those that Trace accepts from KiCad's library. For the latter,
+the checklist, `pcbway-checklist.md`, has a section **Chips accepted from
+KiCad's library**. Each line gives the reference, KiCad's version when known,
+the entry, the category and the link. Trace does not check the link.
+
 ## Evidence for intentional overhangs and design rules
 
 A courtyard overhang warning can be accepted with a resolved `decision` named

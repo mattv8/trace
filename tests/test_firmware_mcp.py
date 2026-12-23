@@ -17,7 +17,7 @@ from tracecad.store import Store
 TOOLS = {
     "firmware_capabilities", "firmware_register", "firmware_build", "firmware_scenario",
     "firmware_run", "firmware_status", "firmware_trace", "firmware_serial", "firmware_results",
-    "firmware_qualification",
+    "firmware_qualification", "firmware_chips", "firmware_declare",
 }
 
 
@@ -100,7 +100,7 @@ def test_firmware_capabilities_have_project_permissions():
         "firmware_capabilities": "read", "firmware_register": "write", "firmware_build": "write",
         "firmware_scenario": "write", "firmware_run": "run", "firmware_status": "read",
         "firmware_trace": "read", "firmware_serial": "run", "firmware_results": "read",
-        "firmware_qualification": "read",
+        "firmware_qualification": "read", "firmware_chips": "read", "firmware_declare": "write",
     }
 
 

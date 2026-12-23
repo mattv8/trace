@@ -74,8 +74,8 @@ class FirmwareUploadLimit:
         await self.app(scope, replay, send)
 
 
-def create_hosted_mcp(store: Store):
-    server = create_server(store, hosted=True)
+def create_hosted_mcp(store: Store, *, lookup=None):
+    server = create_server(store, hosted=True, lookup=lookup)
     server.settings.max_request_body_size = UPLOAD_LIMIT
     app = server.streamable_http_app()
     server.session_manager.asgi_app = FirmwareUploadLimit(server.session_manager.asgi_app)

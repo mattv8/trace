@@ -100,17 +100,17 @@ def prepare(
 
 
 def _firmware_reasons(design: dict, revision: str, firmware: dict | None) -> list[str]:
-    from .firmware.inventory import inventory
+    from .firmware.inventory import chips_to_qualify
     from .firmware.qualification import digest
 
-    if firmware is None and not inventory(design):
+    if firmware is None and not chips_to_qualify(design):
         return []
     if (not isinstance(firmware, dict) or firmware.get("revision") != revision
             or firmware.get("design_sha256") != digest(design)
             or not isinstance(firmware.get("evaluation"), dict)):
         return ["firmware: trusted current qualification required"]
     evaluation = firmware["evaluation"]
-    applicable = bool(inventory(design))
+    applicable = bool(chips_to_qualify(design))
     allowed = {"pass", "exception"} if applicable else {"not-applicable"}
     if (evaluation.get("status") not in allowed
             or evaluation.get("blockers") != []
@@ -645,7 +645,7 @@ def _csv_bytes(fieldnames: list[str], rows: list[dict]) -> bytes:
 
 
 def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
-    from .firmware.inventory import non_programmable
+    from .firmware.inventory import accepted_chips, non_programmable
 
     eligible = not reasons
     declarations = [
@@ -653,6 +653,18 @@ def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
         f'{_markdown_text(part["reason"])}. Source: {_markdown_text(part["source"])} (not checked by Trace).'
         for part in non_programmable(design)
     ]
+    accepted = accepted_chips(design)
+    catalog_lines = []
+    if accepted:
+        catalog_lines = ["## Chips accepted from KiCad's library", ""]
+        for part in accepted:
+            version = f' {_markdown_text(part["version"])}' if part["version"] else ""
+            catalog_lines.append(
+                f'- {_markdown_text(part["ref"])}: KiCad{version} files {_markdown_text(part["mpn"])} '
+                f'under {_markdown_text(part["category"])} (entry {_markdown_text(part["entry"])}). '
+                f'Accepted without a statement. Source: {_markdown_text(part["source"])} (not checked by Trace).'
+            )
+        catalog_lines.append("")
     lines = [
         "# PCBWay readiness checklist",
         "",
@@ -673,6 +685,7 @@ def _checklist(design: dict, revision: str, reasons: list[str]) -> str:
         "",
         *(declarations or ["- None."]),
         "",
+        *catalog_lines,
         "## Coordinates",
         "",
         "Gerber, drill and placement (CPL) files share one frame.",

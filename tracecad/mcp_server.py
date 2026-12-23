@@ -40,7 +40,7 @@ ONBOARDING_GUIDANCE = (
     "Call design_schema before project_create or full component replacement. "
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
     "poll job_status through completion, and call preview_open for the browser URL. "
-    "Use component_lookup to find part documentation before declaring programmability."
+    "Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability."
 )
 SERVER_INSTRUCTIONS = f"{ONBOARDING_GUIDANCE}\n\n{LAYOUT_GUIDANCE}"
 
@@ -61,14 +61,15 @@ def _job_feedback(job: dict) -> dict:
     return job
 
 
-def create_server(store: Store, *, hosted: bool = False) -> FastMCP:
+def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP:
     from .jobs import Jobs
 
     security = TransportSecuritySettings(enable_dns_rebinding_protection=False) if hosted else None
     server = FastMCP("Trace", instructions=SERVER_INSTRUCTIONS, stateless_http=hosted,
                      json_response=hosted, transport_security=security)
     jobs = Jobs(store)
-    lookup = create_lookup()
+    if lookup is None:
+        lookup = create_lookup()
     enforced = isinstance(store, ScopedStore)
 
     def expose(function, *, threaded: bool = False):

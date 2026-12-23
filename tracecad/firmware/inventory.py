@@ -5,6 +5,9 @@ import re
 from pydantic import ValidationError
 
 from tracecad.engine import NonProgrammable, source_url
+from tracecad.parts.fixed_function import fixed_function, names_other_part
+from tracecad.parts.kicad import KICAD, Library
+from tracecad.parts.models import SourceError
 
 _WROOM_PADS = {
     "36": "4", "39": "5", "34": "6", "35": "7", "32": "8", "33": "9", "25": "10",
@@ -65,6 +68,16 @@ def target_module(target: str) -> dict | None:
 def _wroom_family(identity: str) -> str | None:
     return next((family for family in _WROOM_FAMILIES
                  if identity == family or identity.startswith(f"{family}-")), None)
+
+
+def _is_wroom(identity: str) -> bool:
+    return bool(re.match(r"ESP32(?:-[A-Z0-9]+)?-WROOM(?:-|$)", identity))
+
+
+def is_recognised_module(component: dict) -> bool:
+    """Whether either identity names a recognised emulator part or WROOM module."""
+    identities = ((component.get(key) or "").strip().upper() for key in ("mpn", "value"))
+    return any(identity in EMULATOR_PARTS or _is_wroom(identity) for identity in identities)
 
 
 def _classification_issue(component: dict) -> str | None:
@@ -174,6 +187,53 @@ def inventory(design: dict) -> list[dict]:
             "required": sorted(required), "issues": issues,
         })
     return sorted(rows, key=lambda row: row["ref"])
+
+
+def installed_library() -> Library | None:
+    """Return the installed catalog, or None when it is unavailable."""
+    try:
+        return KICAD.library()
+    except SourceError:
+        return None
+
+
+def accepted_chips(design: dict, library: Library | None = None) -> list[dict]:
+    """Return unclassified inventory chips established by the offline catalog."""
+    return _accepted_chips(design, inventory(design), library)
+
+
+def _accepted_chips(design: dict, rows: list[dict], library: Library | None = None) -> list[dict]:
+    if not rows:
+        return []
+    library = library or installed_library()
+    if library is None:
+        return []
+    refs = {row["ref"] for row in rows}
+    accepted = []
+    for component in design.get("components", []):
+        ref = component.get("ref", "")
+        mpn = (component.get("mpn") or "").strip()
+        value = (component.get("value") or "").strip()
+        footprint_library = component.get("footprint", "").partition(":")[0]
+        if (ref not in refs or not mpn or component.get("mcu") is not None
+                or component.get("non_programmable") is not None
+                or is_recognised_module(component)
+                or "module" in footprint_library.lower()):
+            continue
+        part = fixed_function(library, mpn)
+        if not part or names_other_part(library, value, part):
+            continue
+        accepted.append({"ref": ref, "mpn": mpn, "catalog": "KiCad", "version": part.version,
+                         "category": part.category, "entry": part.entry,
+                         "description": part.description, "source": part.source})
+    return sorted(accepted, key=lambda part: part["ref"])
+
+
+def chips_to_qualify(design: dict) -> list[dict]:
+    """Return the inventory excluding automatically accepted chips."""
+    rows = inventory(design)
+    accepted = {part["ref"] for part in _accepted_chips(design, rows)}
+    return [row for row in rows if row["ref"] not in accepted]
 
 
 def esp32_with_pins(design: dict, gpios) -> dict | None:
