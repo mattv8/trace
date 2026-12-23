@@ -383,6 +383,31 @@ def test_supplier_lookup_filters_weak_matches_and_non_citable_links():
     }], "sources": [{"label": "Supplier", "status": "ok", "message": None}]}
 
 
+def test_the_best_supplier_match_comes_first_whoever_has_it():
+    from tracecad.parts.lookup import Lookup
+    from tracecad.parts.models import Part, Processor
+
+    class Limiter:
+        def acquire(self, user):
+            return True
+
+    class Source:
+        online = True
+
+        def __init__(self, label, *kinds):
+            self.id, self.label, self.kinds = label.lower(), label, kinds
+
+        def configured(self):
+            return True
+
+        def search(self, query, limit):
+            return [Part(self.id, f"{self.label}-{kind}", kind, Processor("unknown", "")) for kind in self.kinds]
+
+    sources = [Source("First", "base"), Source("Second", "exact", "base"), Source("Third", "pattern")]
+    matches = Lookup(sources, Limiter()).suppliers("PART123")["matches"]
+    assert [match["name"] for match in matches] == ["Second-exact", "Third-pattern", "First-base", "Second-base"]
+
+
 def test_hosted_chip_access_and_attribution(identity_db, tmp_path):
     from test_project_acl import _user
 

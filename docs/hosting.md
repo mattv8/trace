@@ -359,13 +359,14 @@ Trace finds parts in KiCad's symbol libraries without any key. That lookup runs
 offline, so it works on a fresh install. To add Digi-Key and Mouser results,
 get keys and put them in the protected `.env`:
 
-- Digi-Key: at https://developer.digikey.com, create an organization and a
-  production app subscribed to Product Information V4. Copy the client ID and
+- Digi-Key: at https://developer.digikey.com, create an organization and in it a
+  production app. Enter `https://localhost` as the OAuth callback, which Trace
+  doesn't use, and select only ProductInformation V4. Copy the client ID and
   client secret into `TRACE_DIGIKEY_CLIENT_ID` and `TRACE_DIGIKEY_CLIENT_SECRET`;
-  both are needed. Digi-Key's documentation disagrees on whether apps like this
-  need an account ID. If lookups report DigiKey as `unavailable` or `rejected`
-  although the keys are right, set `TRACE_DIGIKEY_ACCOUNT_ID` as well.
-- Mouser: create a Search API key at https://www.mouser.com/api-hub/ and set
+  both are needed. This works without an account ID. If lookups still report
+  DigiKey as `unavailable` or `rejected`, set `TRACE_DIGIKEY_ACCOUNT_ID` as well.
+- Mouser: sign up for the Search API at https://www.mouser.com/api-search/. The
+  form asks what your application does. Set the key you get as
   `TRACE_MOUSER_API_KEY`.
 
 Then run `docker compose up -d`. A supplier is used as soon as its keys are set.
@@ -399,6 +400,4 @@ its content.
 
 To stop, remove the keys from `.env` and run `docker compose up -d` again.
 
-The supplier connections were built from the published API descriptions and
-haven't been checked with real keys. For how to use the lookup tool, see
-[component-lookup.md](component-lookup.md).
+For how to use the lookup tool, see [component-lookup.md](component-lookup.md).

@@ -85,6 +85,7 @@ def test_phase_timeouts_fit_wall_budget():
         timeout = request.extensions["timeout"]
         assert all(timeout[phase] > 0 for phase in ("connect", "write", "pool", "read"))
         assert sum(timeout.values()) <= 8
+        assert timeout["read"] >= 4, "suppliers were seen to take 1.8 seconds, so 2 is too short"
         return httpx.Response(200, json={})
     assert client(handler).request("GET", "/") == {}
 
