@@ -165,6 +165,48 @@ def test_mixed_net_pad_and_name_only_zone(tmp_path):
     assert feed_resistance(design, path, ("J1", "1"), ("U1", "1"), STACK).points
 
 
+@pytest.mark.parametrize("assignment", ['', '(net 0) (net_name "")'])
+def test_rule_area_does_not_contribute_copper(tmp_path, assignment):
+    zone = (f'(zone {assignment} (layer "F.Cu") (keepout (copperpour not_allowed)) '
+            '(polygon (pts (xy 3 -1) (xy 7 -1) (xy 7 1) (xy 3 1))))')
+    path = board(tmp_path, segment("0 0", "10 0"), zone)
+    result = feed_resistance(DESIGN, path, ("J1", "1"), ("U1", "1"), STACK)
+    assert result.points[0].value == pytest.approx(0.024)
+
+
+@pytest.mark.parametrize("zone", [
+    '(zone (layer "F.Cu"))',
+    '(zone (net 0) (layer "F.Cu"))',
+    '(zone (net 0) (net_name "3V3") (keepout (copperpour not_allowed)))',
+    '(zone (net 0) (keepout) (layer "F.Cu"))',
+    '(zone (net 0) (keepout (copperpour not_allowed)) (keepout (tracks allowed)))',
+    '(zone (net 0) (keepout (copperpour not_allowed)) (fill yes))',
+    '(zone (net 0) (keepout (copperpour not_allowed)) (filled_polygon (layer "F.Cu")))',
+    '(zone (net 0) (keepout (copperpour not_allowed)) (fill_segments (layer "F.Cu")))',
+    '(zone (net 2) (net_name "3V3") (layer "F.Cu"))',
+    '(zone (net 2) (keepout (copperpour not_allowed)))',
+])
+def test_refuses_ambiguous_zone_copper(tmp_path, zone):
+    path = board(tmp_path, segment("0 0", "10 0"), zone)
+    text = path.read_text().replace('(net 1 "3V3")\n', '(net 1 "3V3") (net 0 "") (net 2 "GND")\n', 1)
+    path.write_text(text)
+    with pytest.raises(ValueError):
+        feed_resistance(DESIGN, path, ("J1", "1"), ("U1", "1"), STACK)
+
+
+def test_name_only_segment_uses_parity_checked_net_names(tmp_path):
+    path = board(tmp_path, segment("0 0", "10 0"))
+    text = path.read_text().replace('(net 1 "3V3")\n', '', 1).replace('(net 1 "3V3")', '(net "3V3")')
+    text = text.replace('(net 1)', '(net "3V3")')
+    path.write_text(text)
+    result = feed_resistance(DESIGN, path, ("J1", "1"), ("U1", "1"), STACK)
+    assert result.points[0].value == pytest.approx(0.024)
+    unknown_track = segment("0 5", "10 5").replace('(net 1)', '(net "unknown")')
+    path.write_text(text[:-1] + unknown_track + ")")
+    with pytest.raises(ValueError, match="invalid routed net"):
+        feed_resistance(DESIGN, path, ("J1", "1"), ("U1", "1"), STACK)
+
+
 def test_pad_parity_mismatch_refused(tmp_path):
     path = board(tmp_path, segment("0 0", "10 0"))
     path.write_text(path.read_text().replace('(pad "1" smd circle', '(pad "2" smd circle', 1))
@@ -186,6 +228,7 @@ def test_unlisted_unconnected_pad_warning_is_retained(tmp_path):
                     reason="requires native KiCad and footprint libraries")
 def test_optional_native_garage_board_extraction(tmp_path):
     from tracecad.cli import example
+    from tracecad.jobs import Jobs
     from tracecad.store import Store
 
     design = example("garage-controller")
@@ -195,6 +238,17 @@ def test_optional_native_garage_board_extraction(tmp_path):
     path = store.source(project["name"], project["revision"]) / "board.kicad_pcb"
     source, destination = ("U3", "7"), ("U1", "3")
     stack = Stackup({"F.Cu": (0, 0.035), "In1.Cu": (0.5, 0.035), "In2.Cu": (1.0, 0.035),
-                     "B.Cu": (1.6, 0.035)}, 1.68e-8, 25, 0.025, 0.1)
+                     "B.Cu": (1.6, 0.035)}, 1.72e-8, 25, 0.025, 0.1)
     result = feed_resistance(design, path, source, destination, stack)
     assert resolve(result, design, {"temperature_c": 25}).value > 0
+
+    jobs = Jobs(store)
+    queued = jobs.submit(project["name"], project["revision"], "checks")
+    assert jobs.run_once()
+    key = project["name"], queued["id"]
+    checked = jobs.get(*key)
+    assert checked["status"] == "ready", checked["findings"]
+    native_path = jobs.file(*key, "board.kicad_pcb")
+    native = feed_resistance(design, native_path, source, destination, stack)
+    assert native.route.board_sha256 == hashlib.sha256(native_path.read_bytes()).hexdigest()
+    assert resolve(native, design, {"temperature_c": 25}).value == pytest.approx(result.points[0].value)

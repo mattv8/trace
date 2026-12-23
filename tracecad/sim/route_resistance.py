@@ -149,13 +149,48 @@ def _reject_copper_artwork(container, prefix):
 
 def _net(node, nets):
     item = _one(node, "net")
-    if len(item) != 2:
-        raise ValueError("invalid routed net")
-    if item[1] in nets:
-        return nets[item[1]]
-    if isinstance(item[1], str) and item[1] in nets.values():
-        return item[1]
+    if len(item) == 2:
+        assignment = item[1]
+        if type(assignment) is int and assignment > 0 and nets.get(assignment):
+            return nets[assignment]
+        if isinstance(assignment, str) and assignment and assignment in nets.values():
+            return assignment
     raise ValueError("invalid routed net")
+
+
+def _check_keepout(zone):
+    # KiCad 10 omits the net on rule areas; older files write net 0.
+    if _children(zone, "net"):
+        assignment = _one(zone, "net")
+        if len(assignment) != 2 or type(assignment[1]) is not int or assignment[1] != 0:
+            raise ValueError("keepout has a net assignment")
+    rules = _one(zone, "keepout")[1:]
+    allowed_rules = {"tracks", "vias", "pads", "copperpour", "footprints"}
+    seen = set()
+    for rule in rules:
+        if (not isinstance(rule, list) or len(rule) != 2 or str(rule[0]) not in allowed_rules
+                or str(rule[0]) in seen or str(rule[1]) not in {"allowed", "not_allowed"}):
+            raise ValueError("invalid keepout rule")
+        seen.add(str(rule[0]))
+    if not seen:
+        raise ValueError("missing keepout rules")
+    if _children(zone, "filled_polygon") or _children(zone, "fill_segments"):
+        raise ValueError("keepout contains filled copper")
+    if _children(zone, "fill") and any(not isinstance(field, list) for field in _one(zone, "fill")[1:]):
+        raise ValueError("keepout enables copper fill")
+
+
+def _check_zones(container, nets):
+    for zone in _children(container, "zone"):
+        if _children(zone, "keepout"):
+            _check_keepout(zone)
+            net = ""
+        else:
+            net = _net(zone, nets)
+        if _children(zone, "net_name") and _one(zone, "net_name")[1:] != [net]:
+            raise ValueError("inconsistent zone net name")
+        if net == "3V3":
+            raise ValueError("unsupported arc or plane")
 
 
 def _distance(point, a, b):
@@ -310,9 +345,12 @@ def feed_resistance(design: dict, board: Path, source: tuple[str, str],
     _board_stack(root, layers)
     _reject_copper_artwork(root, "gr_")
     nets = _net_table(root)
+    # KiCad 10 writes named routes without a table and may name disconnected pads separately.
+    routed_nets = nets or {net: net for part in parts.values() for net in part["pins"].values() if net}
     pads = {}
     for footprint in _children(root, "footprint"):
         _reject_copper_artwork(footprint, "fp_")
+        _check_zones(footprint, routed_nets)
         ref = _reference(footprint)
         for pad in _children(footprint, "pad"):
             if _pad_net(pad, nets) != "3V3":
@@ -343,13 +381,13 @@ def feed_resistance(design: dict, board: Path, source: tuple[str, str],
             pads[key] = (center, copper[0], _pad_shape(pad, center, pad_angle, *size[1:]))
     if source not in pads or destination not in pads:
         raise ValueError("missing endpoints")
-    for kind in ("arc", "zone"):
-        for item in _children(root, kind):
-            if _net(item, nets) == "3V3":
-                raise ValueError("unsupported arc or plane")
+    _check_zones(root, routed_nets)
+    for item in _children(root, "arc"):
+        if _net(item, routed_nets) == "3V3":
+            raise ValueError("unsupported arc or plane")
     segments, edges, vias = [], [], []
     for item in _children(root, "segment"):
-        if _net(item, nets) != "3V3":
+        if _net(item, routed_nets) != "3V3":
             continue
         a, b, layer = _xy(item, "start"), _xy(item, "end"), _layer(item)
         width = _number(_one(item, "width")[1])
@@ -373,7 +411,7 @@ def feed_resistance(design: dict, board: Path, source: tuple[str, str],
         length = math.dist(a, b)
         edges.append((nodes[a, layer], nodes[b, layer], rho * length * 1000 / (width * layers[layer][1])))
     for item in _children(root, "via"):
-        if _net(item, nets) != "3V3":
+        if _net(item, routed_nets) != "3V3":
             continue
         at = _xy(item, "at")
         ends = _one(item, "layers")[1:]
