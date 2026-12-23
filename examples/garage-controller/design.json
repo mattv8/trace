@@ -35,6 +35,33 @@
     {"id":"slow-power-down","category":"question","status":"open","text":"The lab model shows the MCU running below its 3.0 V supply minimum for longer than the 1 ms the lab allows when the accessory supply falls slowly while the board draws a sustained 500 mA: 2.4 ms with 20 V falling over 0.6 s, 4.5 ms from 12 V and 1.8 ms from 30 V, in the component corner with the lowest supervisor and regulator-shutdown thresholds, down to 2.35 V. U2's enable pin is tied to its input, so the converter follows a slowly falling input in dropout until the 2.87 to 2.99 V supervisor resets the MCU. No contact closes in any of these runs. The allowance is also exceeded at the other extreme, when the modelled MCU load is set to zero and only the board's own 10 to 14 mA discharges the rail: 1.45 ms on losing accessory power with USB attached and 1.23 ms for a 0.15 s decay. From 10 mA upward the exposure stays within 0.84 ms for a sudden loss or a 0.15 s decay; at 100 mA it stays within 0.34 ms for decays up to 0.6 s, and at 500 mA within 0.82 ms for a 0.15 s decay. Qualification covers only the 100 mA cases. Decide once the accessory supply is measured (see supply): accept this as a stated limit, or add an enable divider on U2 that switches the converter off above its dropout voltage, which needs the lowest working accessory voltage to choose the threshold and raises the start-up voltage. The divider addresses the slow-decay case only; the light-load case follows from the gap between the 3.0 V minimum and the supervisor threshold."},
     {"id":"overhang-j3","category":"decision","status":"resolved","text":"The J3 courtyard crosses the left board edge by 0.5 mm by design. The HRO drawing places the connector front edge 2.60 mm ahead of the front shell pegs, which puts the receptacle face flush with the board edge. Check plug overmold reach against the enclosure wall.","source":"HRO TYPE-C-31-M-12 drawing rev A (2015-05-13), https://electronilab.co/wp-content/uploads/2021/05/ConectorUSB_C_Korean-Hroparts-Elec-TYPE-C-31-M-12.pdf"}
   ],
+  "rules": {
+    "nets": {
+      "DOOR_A": ["J2.1", "K1.3"], "DOOR_B": ["J2.2", "K1.4"], "DOOR_LED": ["K1.1", "R1.2"],
+      "LIGHT_A": ["J2.3", "K2.3"], "LIGHT_B": ["J2.4", "K2.4"], "LIGHT_LED": ["K2.1", "R2.2"],
+      "LOCK_A": ["J2.5", "K3.3"], "LOCK_B": ["J2.6", "K3.4"], "LOCK_LED": ["K3.1", "R3.2"],
+      "GPIO25": ["R1.1", "R4.1", "U1.13"], "GPIO27": ["R2.1", "R5.1", "U1.15"], "GPIO32": ["R3.1", "R6.1", "U1.11"],
+      "GPIO26": []
+    },
+    "pads": {
+      "K1.2": "GND", "K2.2": "GND", "K3.2": "GND", "R4.2": "GND", "R5.2": "GND", "R6.2": "GND",
+      "U1.11": "GPIO32", "U1.13": "GPIO25", "U1.14": "", "U1.15": "GPIO27"
+    },
+    "values": {
+      "K1": "AQY212S", "K2": "AQY212S", "K3": "AQY212S",
+      "R1": "220", "R2": "220", "R3": "220", "R4": "10k", "R5": "10k", "R6": "10k"
+    },
+    "evidence": [
+      {"id": "contacts", "about": "external load voltage/current versus PhotoMOS output ratings", "categories": ["measurement"], "max_voltage_v": 48, "max_current_a": 0.5},
+      {"id": "led-drive", "about": "LED forward voltage and GPIO drive capability", "categories": ["calculation", "datasheet"]},
+      {"id": "component-values", "about": "component values and ratings", "categories": ["datasheet", "decision"]},
+      {"id": "isolation", "about": "physical isolation between logic and contact circuits", "categories": ["decision"]},
+      {"id": "startup", "about": "outputs during reset, brownout and USB insertion", "categories": ["measurement"], "required": false},
+      {"id": "stuck-contact", "about": "longest closure after a firmware hang or a failed PhotoMOS", "categories": ["measurement"], "required": false},
+      {"id": "supply", "about": "accessory supply voltage and current under load", "categories": ["measurement"], "required": false},
+      {"id": "slow-power-down", "about": "MCU supply during a slow power-down", "categories": ["measurement"], "required": false}
+    ]
+  },
   "notes": [
     "Engineering draft. It passes native DRC, ERC, schematic parity and the lab qualification, but it has not been built or measured. Do not connect it to an opener until the open measurements under evidence are recorded.",
     "J1 target: 20 V nominal, 12-30 V DC accessory supply. The actual range, source impedance, transients and polarity are unmeasured (evidence: supply).",

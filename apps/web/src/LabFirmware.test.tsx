@@ -127,6 +127,18 @@ describe('firmware evidence section', () => {
     expect(all(root, (item) => item.attrs['data-evidence-sha256'] !== undefined)).toHaveLength(0)
   })
 
+  it('shows nothing but the empty state while a project has neither records nor items to measure', () => {
+    const section = byId(render({ load: { status: 'loaded', view: view({ physical_items: [] }) } }), 'lab-firmware')
+    expect(section.children.map((item) => item.attrs.id)).toEqual(['lab-firmware-title', 'lab-firmware-empty'])
+    expect(textOf(byId(section, 'lab-firmware-title')).trim()).toBe('Firmware evidence')
+    expect(textOf(byId(section, 'lab-firmware-empty'))).toContain('No firmware evidence yet')
+  })
+
+  it('still names the files it cannot show when there is nothing else', () => {
+    const root = render({ load: { status: 'loaded', view: view({ physical_items: [], unrecognized: [{ sha256: DIGEST_RECORD }] }) } })
+    expect(textOf(byId(root, 'lab-firmware-unreadable'))).toContain('1 record uses values this version of the app does not recognize')
+  })
+
   it('does not call the records empty when every file was unreadable', () => {
     const root = render({ load: { status: 'loaded', view: view({ unreadable: [{ file: 'a.json', reason: 'invalid record' }] }) } })
     const empty = byId(root, 'lab-firmware-empty')
@@ -139,8 +151,23 @@ describe('firmware evidence section', () => {
     expect(all(root, (item) => item.attrs.id === 'lab-firmware')).toHaveLength(0)
   })
 
-  it('shows loading and error states with a retry that is only about this section', () => {
-    expect(textOf(render({ load: null }))).toContain('Loading firmware evidence')
+  it('renders no section while the request is in flight', () => {
+    expect(all(render({ load: null }), (item) => item.attrs.id === 'lab-firmware')).toHaveLength(0)
+  })
+
+  it('leaves out the command and its sentence when no command would accept the project', () => {
+    const root = render({ load: { status: 'loaded', view: view({ record_command: null }) } })
+    expect(textOf(byId(root, 'lab-firmware-empty'))).toContain('No firmware evidence yet')
+    expect(textOf(byId(root, 'lab-firmware-empty'))).not.toContain('Records are made')
+  })
+
+  it('shows evidence for a project with any name', () => {
+    const root = render({ projectName: 'tinypico-board', load: { status: 'loaded', view: view({ records: [record()] }) } })
+    expect(byId(root, 'lab-firmware').tag).toBe('section')
+    expect(all(root, (item) => item.attrs['data-evidence-sha256'] !== undefined)).toHaveLength(1)
+  })
+
+  it('shows an error state with a retry that is only about this section', () => {
     const failed = render({ load: { status: 'error', message: 'Gateway down.' } })
     const error = byId(failed, 'lab-firmware-error')
     expect(error.attrs.role).toBe('alert')
@@ -155,7 +182,7 @@ describe('firmware evidence section', () => {
   })
 
   it('explains an empty physical block instead of showing a heading over nothing', () => {
-    const root = render({ load: { status: 'loaded', view: view({ physical_items: [] }) } })
+    const root = loaded([record()], { physical_items: [] })
     expect(textOf(byId(root, 'lab-firmware-physical'))).toContain(
       "This revision's design lists none of the items that only a measurement can resolve. Each record's \"Not evidence for\" list still applies.")
   })
@@ -597,7 +624,7 @@ describe('zero-length pin trace (deferred minor)', () => {
 describe('section failure fallback (V7 backstop)', () => {
   it('renders the section error state with a retry', () => {
     const root = parse(renderToStaticMarkup(createElement(FirmwareFailure, { onRetry: () => undefined })))
-    expect(textOf(root)).toContain("Couldn't load firmware evidence.")
+    expect(textOf(root)).toContain("Couldn't check for firmware evidence.")
     expect(buttons(root, 'Retry')).toHaveLength(1)
   })
 })

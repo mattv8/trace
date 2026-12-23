@@ -17,10 +17,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from tracecad import evidence, lab, pintrace
+from tracecad import evidence, pintrace
 from tracecad.engine import Record
 from tracecad.esp32 import emulator, flash, runs, scenarios, tap
 from tracecad.esp32 import record as records
+from tracecad.firmware.inventory import esp32_with_pins
 from tracecad.store import Store
 
 CONTROLLER_SOURCES = records.CONTROLLER_SOURCES
@@ -122,7 +123,7 @@ class Prepared(NamedTuple):
 def prepare(store: Store, project: str, fixture: Fixture, *, image: str, qemu: Path, docker: str, end_ns: int,
             seed: int, wall_timeout_s: float, query_timeout_s: float) -> Prepared:
     given = runtime_for(image, docker)
-    require_garage(store, project)
+    require_esp32(store, project)
     template = launch_template(end_ns, seed, wall_timeout_s)
     try:
         record = records.read_build_record(fixture.build, fixture.source_commit)
@@ -141,7 +142,7 @@ def prepare(store: Store, project: str, fixture: Fixture, *, image: str, qemu: P
     return Prepared(template=template, runtime=runtime, subject=subject, models=models, facts=facts,
                     options=options, record=record)
 
-def require_garage(store: Store, project: str) -> None:
+def require_esp32(store: Store, project: str) -> None:
     try:
         design = store.inspect(project)["design"]
     except FileNotFoundError:
@@ -149,11 +150,13 @@ def require_garage(store: Store, project: str) -> None:
     except (OSError, ValueError, KeyError, TypeError):
         raise ValueError("project cannot be read") from None
     try:
-        profile = lab._profile(design)[0]
+        supported = esp32_with_pins(design, evidence.FAULT_RELAY_PINS)
     except (KeyError, TypeError, ValueError):
         raise ValueError("project cannot be read") from None
-    if profile != "garage":
-        raise ValueError("project is not a garage project")
+    if supported is None:
+        pins = ", ".join(str(gpio) for gpio in evidence.FAULT_RELAY_PINS[:-1])
+        raise ValueError(f"the project needs one supported ESP32 with GPIO {pins} and "
+                         f"{evidence.FAULT_RELAY_PINS[-1]} connected")
 
 
 def runtime_for(image: str, docker: str) -> emulator.Runtime:

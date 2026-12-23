@@ -16,6 +16,12 @@ describe('firmware evidence boundary', () => {
     expect(() => parseFirmwareEvidence({ ...view(), current_firmware: 'abc' })).toThrow('Unexpected firmware evidence response.')
   })
 
+  it('accepts a null record command and keeps the rest of the view', () => {
+    const parsed = parseFirmwareEvidence({ ...view(), record_command: null })
+    expect(parsed?.record_command).toBeNull()
+    expect(() => parseFirmwareEvidence({ ...view(), record_command: 7 })).toThrow('Unexpected firmware evidence response.')
+  })
+
   it('keeps a readable record and lists a record with an unknown method as not recognized, never rendering it', () => {
     const unknownMethod = { ...record(), method: 'emulated-future' }
     const parsed = parseFirmwareEvidence(view({ records: [record(), unknownMethod as never] }))

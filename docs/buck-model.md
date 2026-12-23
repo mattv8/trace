@@ -2,7 +2,7 @@
 
 ## Averaged model used by the lab
 
-The garage lab uses an averaged current-mode buck model to simulate the supply
+The built-in garage circuit model uses an averaged current-mode buck model to simulate the supply
 and startup across component corners. It does not show switching ripple, EMI,
 or loop stability. TI's switching model did not run in the ngspice probe below.
 

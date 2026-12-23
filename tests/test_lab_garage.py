@@ -10,8 +10,14 @@ import pytest
 
 from tracecad.cli import example
 from tracecad.cosim import Drive
-from tracecad.lab import GarageSettings
-from tracecad.lab_garage import _CHANNELS, _INTEGRATION, CORNERS, netlist, run_garage
+from tracecad.lab_garage import (
+    _CHANNELS,
+    _INTEGRATION,
+    CORNERS,
+    GarageSettings,
+    netlist,
+    run_garage,
+)
 from tracecad.lab_garage_parts import ASSUMPTIONS, PARTS
 from tracecad.lab_rmt import pulses
 

@@ -28,12 +28,17 @@ describe('scope data', () => {
     expect(tracePoints([0, 1], [3, 3], [0, 1], [3, 3])).not.toMatch(/NaN|Infinity/)
   })
 
-  it('selects useful garage signals when there are many traces', () => {
+  it('ranks 3V3, GPIO and contact signals first when there are many traces', () => {
     const traces = ['aux 1', 'aux 2', 'aux 3', 'aux 4', 'aux 5', 'aux 6', 'aux 7', 'aux 8',
       '3V3', 'DOOR GPIO', 'DOOR contact'].map(name => ({ name, unit: 'V', values: [0] }))
     const selected = initialTraceNames(traces)
     expect(selected.length).toBeLessThan(traces.length)
     expect(selected).toEqual(expect.arrayContaining(['3V3', 'DOOR GPIO', 'DOOR contact']))
+  })
+
+  it('shows the featured traces that exist, in the report order', () => {
+    const traces = ['3V3', 'DOOR GPIO', 'aux 1'].map(name => ({ name, unit: 'V', values: [0] }))
+    expect(initialTraceNames(traces, ['DOOR GPIO', 'missing', '3V3'])).toEqual(['DOOR GPIO', '3V3'])
   })
 })
 

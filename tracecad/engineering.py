@@ -1,54 +1,61 @@
-"""Conservative checks and evidence for the garage controller example."""
+"""Checks the rules a design states for itself, and the evidence those rules require."""
 
 import re
-import shutil
-import subprocess
 import unicodedata
-from collections import Counter
+from collections.abc import Iterator
+from fractions import Fraction
 
-_CHANNELS = (("K1", "DOOR", "GPIO25"), ("K2", "LIGHT", "GPIO27"), ("K3", "LOCK", "GPIO32"))
-_SUPPLY_V = 3.3
-_FORWARD_V = 1.2
-_RESISTANCE_OHM = 220
-CONTACTS_EVIDENCE_ID = "contacts"
-# Panasonic catalog ASCTB136E 202306, pp. 1–2: AQY212S load ratings.
-CONTACTS_MAX_VOLTAGE_V = 48
-CONTACTS_MAX_CURRENT_A = 0.5
-ASSUMPTION_EVIDENCE = {
-    CONTACTS_EVIDENCE_ID: ("external load voltage/current versus PhotoMOS output ratings", {"measurement"}),
-    "led-drive": ("LED forward voltage and GPIO drive capability", {"calculation", "datasheet"}),
-    "component-values": ("component values and ratings", {"datasheet", "decision"}),
-    "isolation": ("physical isolation between logic and contact circuits", {"decision"}),
-}
-
-
-_CONTACT_READING = re.compile(
-    r"""(?<!\w)(?P<number>\S*?\d\S*?|[\(\[\{"'“‘/;:,]*[+-]?(?i:nan|infinity|inf))\s*"""
+_UNIT = (
     r"(?P<unit>(?i:[kmgmunpµμ]?[va](?:dc|ac|rms|pk|pp|peak)?|volts?|amps?|amperes?|"
     r"(?:milli|kilo|micro|mega)(?:volt|amp)\w*))(?!\w)"
 )
-_CONTACT_DECIMAL = re.compile(r"\d+(?:\.\d+)?")
-_CONTACT_GROUP_PREFIX = re.compile(r"(?<!\S)\d+\s+$")
-_CONTACT_THOUSANDS_COMMA = re.compile(r"\d,\s*$")
-_CONTACT_THREE_DIGIT_INTEGER = re.compile(r"\d{3}(?:\.\d+)?")
-_CONTACT_OPENING = """([{"'“‘/;:,"""
-_CONTACT_FORMAT_ISSUE = "measurement must state voltage and current as plain decimal numbers in V, mA or A"
+_UNIT_IN_WORD = re.compile(_UNIT)
+_UNIT_AFTER_SPACE = re.compile(r"\s*" + _UNIT)
+_NOT_A_NUMBER = re.compile(r"(?<!\w)(?i:nan|infinity|inf)\s*" + _UNIT)
+_WORD = re.compile(r"\S+")
+_DIGIT = re.compile(r"\d")
+_DECIMAL = re.compile(r"\d+(?:\.\d+)?")
+_DIGITS = re.compile(r"\d+")
+_THREE_DIGIT_INTEGER = re.compile(r"\d{3}(?:\.\d+)?")
+_THOUSANDS_COMMA = re.compile(r"\d,$")
+_OPENING = """([{"'“‘/;:,"""
+_READING_FORMAT_ISSUE = "measurement must state voltage and current as plain decimal numbers in V, mA or A"
+
+_RESISTANCE = re.compile(r"(\d+(?:\.\d+)?)([rRkKmM]?)(?:(?i:ohms?)|Ω)?")
+_OHM_PREFIX = {"": 1, "r": 1, "R": 1, "k": 1000, "K": 1000, "m": Fraction(1, 1000), "M": 1_000_000}
 
 
-def _is_split_thousands(number: str, before: str) -> bool:
-    """A 3-digit integer part after `digit,` is a thousands group split by a space."""
-    return bool(_CONTACT_THREE_DIGIT_INTEGER.fullmatch(number) and _CONTACT_THOUSANDS_COMMA.search(before))
+def _readings(text: str) -> Iterator[tuple[str, str, str]]:
+    """Each number, its unit and the word before it, in one pass: users write the text, and it can be long."""
+    previous, position = "", 0
+    while word := _WORD.search(text, position):
+        start, end = word.span()
+        digit = _DIGIT.search(text, start, end)
+        inside = _UNIT_IN_WORD.search(text, digit.end(), end) if digit else None
+        reading = inside or (_UNIT_AFTER_SPACE.match(text, end) if digit else None)
+        if reading:
+            number = text[start:inside.start() if inside else end]
+            yield number.lstrip(_OPENING), reading["unit"], previous
+            previous, position = "", reading.end() + 1
+        else:
+            # What follows a reading without a space is no word of its own, so keep the character between them.
+            previous, position = text[max(start - 1, 0):end].lstrip(), end
 
 
-def _contacts_measurement_issue(text: str) -> str | None:
+def _is_split_thousands(number: str, previous: str) -> bool:
+    """A space splits a thousands group: `1 200`, or `1, 200` with a 3-digit integer part after `digit,`."""
+    return bool(_DIGITS.fullmatch(previous)
+                or (_THREE_DIGIT_INTEGER.fullmatch(number) and _THOUSANDS_COMMA.search(previous)))
+
+
+def _measurement_issue(text: str, max_voltage_v: float, max_current_a: float) -> str | None:
     text = unicodedata.normalize("NFKC", text)
+    if _NOT_A_NUMBER.search(text):
+        return _READING_FORMAT_ISSUE
     voltages, currents = [], []
-    for match in _CONTACT_READING.finditer(text):
-        number, unit = match["number"].lstrip(_CONTACT_OPENING), match["unit"]
-        before = text[:match.start()]
-        if (unit not in {"V", "mA", "A"} or not _CONTACT_DECIMAL.fullmatch(number)
-                or _CONTACT_GROUP_PREFIX.search(before) or _is_split_thousands(number, before)):
-            return _CONTACT_FORMAT_ISSUE
+    for number, unit, previous in _readings(text):
+        if unit not in {"V", "mA", "A"} or not _DECIMAL.fullmatch(number) or _is_split_thousands(number, previous):
+            return _READING_FORMAT_ISSUE
         value = float(number)
         if unit == "V":
             voltages.append(value)
@@ -57,19 +64,16 @@ def _contacts_measurement_issue(text: str) -> str | None:
     if not voltages or not currents:
         return "measurement must state voltage and current"
     exceeded = []
-    if max(voltages) > CONTACTS_MAX_VOLTAGE_V:
-        exceeded.append(f"{CONTACTS_MAX_VOLTAGE_V} V voltage limit exceeded")
-    if max(currents) > CONTACTS_MAX_CURRENT_A:
-        exceeded.append(f"{CONTACTS_MAX_CURRENT_A} A current limit exceeded")
+    if max(voltages) > max_voltage_v:
+        exceeded.append(f"{max_voltage_v:g} V voltage limit exceeded")
+    if max(currents) > max_current_a:
+        exceeded.append(f"{max_current_a:g} A current limit exceeded")
     return "; ".join(exceeded) or None
 
 
-def _ohms(value: object) -> float | None:
-    text = str(value).strip().casefold().replace("Ω", "ohm").replace(" ", "")
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)(r|k|m)?(?:ohms?)?", text)
-    if not match:
-        return None
-    return float(match[1]) * {None: 1, "r": 1, "k": 1000, "m": 1000000}[match[2]]
+def _ohms(value: object) -> Fraction | None:
+    match = _RESISTANCE.fullmatch("".join(str(value).split()))
+    return Fraction(match[1]) * _OHM_PREFIX[match[2]] if match else None
 
 
 def _connections(components: list[dict], net: str) -> list[tuple[str, str]]:
@@ -79,46 +83,6 @@ def _connections(components: list[dict], net: str) -> list[tuple[str, str]]:
         for pin, connected in component.get("pins", {}).items()
         if connected == net
     ]
-
-
-def _resistors_between(components: list[dict], net_a: str, net_b: str, ohms: float) -> list[dict]:
-    return [
-        component for component in components
-        if str(component.get("ref", "")).upper().startswith("R")
-        and _ohms(component.get("value")) == ohms
-        and len(component.get("pins", {})) == 2
-        and Counter(component["pins"].values()) == Counter((net_a, net_b))
-    ]
-
-
-def _channel_errors(components: list[dict], ref: str, name: str, gpio: str) -> list[str]:
-    relays = [component for component in components if component.get("ref") == ref]
-    if len(relays) != 1:
-        return ["relay must occur exactly once"]
-    relay = relays[0]
-    if "AQY212S" not in (str(relay.get("mpn", "")).upper(), str(relay.get("value", "")).upper()):
-        return ["relay must be an AQY212S"]
-    pins = relay.get("pins", {})
-    errors = []
-    if pins.get("2") != "GND":
-        errors.append("pin 2 must connect to GND")
-    for pin, suffix in (("3", "A"), ("4", "B")):
-        net = f"{name}_{suffix}"
-        if pins.get(pin) != net:
-            errors.append(f"pin {pin} must connect to {net}")
-        connections = _connections(components, net)
-        connector_pins = [connection for connection in connections if connection[0] == "J2"]
-        if len(connections) != 2 or (ref, pin) not in connections or len(connector_pins) != 1:
-            errors.append(f"{net} must connect only to {ref} pin {pin} and one J2 pin")
-    led = pins.get("1")
-    series = _resistors_between(components, led, gpio, _RESISTANCE_OHM) if led and led != gpio else []
-    if len(series) != 1:
-        errors.append(f"pin 1 requires one 220 ohm series resistor to {gpio}")
-    elif Counter(_connections(components, led)) != Counter(((ref, "1"), (series[0]["ref"], next(pin for pin, net in series[0]["pins"].items() if net == led)))):
-        errors.append("relay LED node must connect only to the relay and series resistor")
-    if len(_resistors_between(components, gpio, "GND", 10000)) != 1:
-        errors.append(f"{gpio} requires one 10k pulldown to GND")
-    return errors
 
 
 ENGINEERING_REVIEW_ID = "engineering-review"
@@ -135,124 +99,182 @@ def engineering_review_valid(design: dict) -> bool:
     )
 
 
-def validate(design: dict) -> list[dict]:
-    """Check the specified example's connectivity without asserting load safety."""
-    if design.get("name") != "garage-controller":
-        if design.get("simulation_spec") is not None:
-            # The general spec is qualified by its gate, which separately requires operator policy.
-            if engineering_review_valid(design):
-                return []
-            return [{"severity": "warning", "code": "no_validation_profile", "message": "No engineering validation profile is available for this design."}]
-        from .engine import SimulationTarget
-        from .lab import _profile
-        from .lab_spice import validate_network
+def _listed(value: object) -> list:
+    return value if isinstance(value, list) else []
 
-        try:
-            target = SimulationTarget.model_validate(design.get("simulation")).model_dump()
-            profile, _, _ = _profile(design)
-            validate_network(design, {**target, "mode": "tran"})
-            if profile == "passive" and engineering_review_valid(design):
-                return []
-        except (ValueError, TypeError, KeyError):
-            pass
-        return [{"severity": "warning", "code": "no_validation_profile", "message": "No engineering validation profile is available for this design."}]
-    from .evidence import PHYSICAL_ONLY
 
-    components = design.get("components", [])
-    findings = [
-        {"severity": "error", "code": "channel_wiring", "ref": ref, "message": error}
-        for ref, name, gpio in _CHANNELS
-        for error in _channel_errors(components, ref, name, gpio)
-    ]
-    findings.extend(
+def _evidence_rows(rules: object) -> list[dict]:
+    """The evidence rules with an ID. A design that another release stored can hold rows this one cannot read."""
+    rows = _listed(rules.get("evidence")) if isinstance(rules, dict) else []
+    return [row for row in rows if isinstance(row, dict) and isinstance(row.get("id"), str)]
+
+
+def _section(rules: object, key: str) -> dict:
+    value = rules.get(key) if isinstance(rules, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _model_evidence(design: dict) -> list[dict]:
+    """The evidence rules of the circuit model the design matches; none for other designs."""
+    from .cli import example
+    from .lab import circuit_model
+
+    try:
+        model = circuit_model(design)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return []
+    return _evidence_rows(example(model.example).get("rules")) if model is not None else []
+
+
+def evidence_rules(design: dict) -> list[dict]:
+    """The evidence rules in force: the design's own, and its circuit model's. Both apply."""
+    return [*_evidence_rows(design.get("rules")), *_model_evidence(design)]
+
+
+def _measurement_only(rules: list[dict]) -> list[str]:
+    return sorted({rule["id"] for rule in rules if rule.get("categories") == ["measurement"]})
+
+
+def measurement_only_ids(design: dict) -> list[str]:
+    """Evidence IDs that only a measurement on the built board resolves."""
+    return _measurement_only(evidence_rules(design))
+
+
+def reopened_ids(design: dict) -> set[str]:
+    """Evidence IDs that a change to the design reopens: every rule in force except measurement-only ones."""
+    return {rule["id"] for rule in evidence_rules(design) if rule.get("categories") != ["measurement"]}
+
+
+def _text(value: object) -> str:
+    return "".join(str(value).split()).casefold()
+
+
+def _same_value(actual: object, expected: str) -> bool:
+    resistances = _ohms(actual), _ohms(expected)
+    if None in resistances:
+        return _text(actual) == _text(expected)
+    return resistances[0] == resistances[1]
+
+
+def _join(items: list[str]) -> str:
+    if not items:
+        return "nothing"
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} and {items[-1]}"
+
+
+def _component(components: list[dict], ref: str) -> dict | None:
+    return next((component for component in components if component.get("ref") == ref), None)
+
+
+def _wiring_findings(components: list[dict], rules: object) -> list[dict]:
+    findings = []
+
+    def wiring(message: str, ref: str | None = None) -> None:
+        finding = {"severity": "error", "code": "wiring_rule", "message": message}
+        if ref is not None:
+            finding["ref"] = ref
+        findings.append(finding)
+
+    for net, pads in _section(rules, "nets").items():
+        expected = sorted(set(_listed(pads)))
+        actual = sorted(f"{ref}.{pin}" for ref, pin in _connections(components, net))
+        if not expected and actual:
+            wiring(f"{net} must stay unused; it connects {_join(actual)}.")
+        elif expected and actual != expected:
+            wiring(f"{net} must connect exactly {_join(expected)}; it connects {_join(actual)}.")
+    for pad, net in _section(rules, "pads").items():
+        ref, _, pin = pad.partition(".")
+        component = _component(components, ref)
+        if component is None:
+            if net:
+                wiring(f"{ref} is missing.", ref)
+            continue
+        actual = component.get("pins", {}).get(pin) or ""
+        if actual == net:
+            continue
+        if not net:
+            wiring(f"{pad} must be unconnected; it is on {actual}.", ref)
+        else:
+            where = f"on {actual}" if actual else "unconnected"
+            wiring(f"{pad} must be on {net}; it is {where}.", ref)
+    for ref, value in _section(rules, "values").items():
+        component = _component(components, ref)
+        if component is None:
+            wiring(f"{ref} is missing.", ref)
+        elif not _same_value(component.get("value"), value):
+            wiring(f"{ref} must be {value}; it is {component.get('value')}.", ref)
+    return findings
+
+
+def _physical_findings(evidence_items: list[dict], identifiers: list[str]) -> list[dict]:
+    return [
         {
             "severity": "error", "code": "physical_only_evidence", "ref": identifier,
             "message": f"{identifier} can be resolved only by a measurement on the built board; "
                        "simulation, emulation, calculation and decisions do not resolve it.",
         }
-        for identifier in sorted(PHYSICAL_ONLY)
-        for entry in design.get("evidence", [])
+        for identifier in identifiers
+        for entry in evidence_items
         if entry.get("id") == identifier and entry.get("status") == "resolved"
         and entry.get("category") != "measurement"
-    )
-    if _connections(components, "GPIO26"):
-        findings.append({"severity": "error", "code": "gpio26_used", "message": "GPIO26 must remain unused."})
-    unverified = [
-        f"{description} ({identifier})"
-        for identifier, (description, categories) in ASSUMPTION_EVIDENCE.items()
-        if not any(
-            entry.get("id") == identifier and isinstance(entry.get("category"), str)
-            and entry.get("category") in categories
-            and entry.get("status") == "resolved"
-            and isinstance(entry.get("source"), str) and entry["source"].strip()
-            for entry in design.get("evidence", [])
-        )
     ]
-    contacts = next((
-        entry for entry in design.get("evidence", [])
-        if entry.get("id") == CONTACTS_EVIDENCE_ID and entry.get("category") == "measurement"
-        and entry.get("status") == "resolved"
-        and isinstance(entry.get("source"), str) and entry["source"].strip()
-    ), None)
-    if contacts is not None:
-        issue = _contacts_measurement_issue(str(contacts.get("text") or ""))
-        if issue:
-            unverified.append(f"{ASSUMPTION_EVIDENCE[CONTACTS_EVIDENCE_ID][0]} (contacts): {issue}")
+
+
+def _assumption_findings(evidence_items: list[dict], rules: list[dict]) -> list[str]:
+    pending, issues = [], []
+    for rule in rules:
+        identifier, categories = rule["id"], _listed(rule.get("categories"))
+        settled = [entry for entry in evidence_items if entry.get("id") == identifier and entry.get("status") == "resolved"]
+        resolved = next((
+            entry for entry in settled
+            if entry.get("category") in categories
+            and isinstance(entry.get("source"), str) and entry["source"].strip()
+        ), None)
+        if resolved is None:
+            # An error already names an entry that only a measurement may resolve.
+            if rule.get("required", True) or (settled and categories != ["measurement"]):
+                pending.append(f"{rule.get('about')} ({identifier})")
+        elif rule.get("max_voltage_v") is not None:
+            issue = _measurement_issue(str(resolved.get("text") or ""), rule["max_voltage_v"], rule["max_current_a"])
+            if issue:
+                issues.append(f"{rule.get('about')} ({identifier}): {issue}")
+    return list(dict.fromkeys([*pending, *issues]))
+
+
+def _profile_available(design: dict, has_model_rules: bool) -> bool:
+    if design.get("simulation_spec") is not None:
+        # The general spec is qualified by its gate, which separately requires operator policy.
+        return engineering_review_valid(design)
+    from .engine import SimulationTarget
+    from .lab import _profile
+    from .lab_spice import validate_network
+
+    try:
+        target = SimulationTarget.model_validate(design.get("simulation")).model_dump()
+        profile, _, _ = _profile(design)
+        validate_network(design, {**target, "mode": "tran"})
+        if profile == "passive" and engineering_review_valid(design):
+            return True
+    except (ValueError, TypeError, KeyError):
+        pass
+    return has_model_rules
+
+
+def validate(design: dict) -> list[dict]:
+    """Check the design's own rules and the rules of its circuit model, without asserting load safety."""
+    components = _listed(design.get("components"))
+    evidence_items = _listed(design.get("evidence"))
+    model_rules = _model_evidence(design)
+    rules = [*_evidence_rows(design.get("rules")), *model_rules]
+    findings = _wiring_findings(components, design.get("rules"))
+    findings.extend(_physical_findings(evidence_items, _measurement_only(rules)))
+    unverified = _assumption_findings(evidence_items, rules)
     if unverified:
         findings.append({
             "severity": "warning", "code": "unverified_assumptions",
             "message": f"Unverified assumptions: {', '.join(unverified)}; connectivity alone does not establish safety.",
         })
+    if not _profile_available(design, bool(model_rules)):
+        findings.append({"severity": "warning", "code": "no_validation_profile",
+                         "message": "No engineering validation profile is available for this design."})
     return findings
-
-
-def _simulate_currents(count: int) -> list[float] | None:
-    executable = shutil.which("ngspice")
-    if not executable:
-        return None
-    lines = ["Trace fixed LED-drive approximation"]
-    for index in range(1, count + 1):
-        lines.extend((f"V{index} {index} 0 {_SUPPLY_V - _FORWARD_V}", f"R{index} {index} 0 {_RESISTANCE_OHM}"))
-    lines.extend((".control", "op", *(f"print i(v{index})" for index in range(1, count + 1)), "quit", ".endc", ".end"))
-    try:
-        result = subprocess.run(
-            [executable, "-b"], input="\n".join(lines) + "\n", text=True,
-            capture_output=True, timeout=5, check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    currents = []
-    for index in range(1, count + 1):
-        match = re.search(rf"(?im)^\s*i\(v{index}\)\s*=\s*([-+0-9.eE]+)", result.stdout)
-        if not match:
-            return None
-        try:
-            current = abs(float(match[1]))
-        except ValueError:
-            return None
-        if not 0 <= current < 1:
-            return None
-        currents.append(current)
-    return currents
-
-
-def simulate(design: dict) -> dict:
-    """Calculate or simulate only channels whose expected topology is verified."""
-    components = design.get("components", [])
-    verified = [
-        ref for ref, name, gpio in _CHANNELS
-        if design.get("name") == "garage-controller" and not _channel_errors(components, ref, name, gpio)
-    ]
-    currents = _simulate_currents(len(verified)) if verified else None
-    return {
-        "status": "simulated" if currents is not None else "calculated" if verified else "unavailable",
-        "channels": [
-            {"ref": ref, "current_a": currents[index] if currents is not None else (_SUPPLY_V - _FORWARD_V) / _RESISTANCE_OHM}
-            for index, ref in enumerate(verified)
-        ],
-        "assumptions": {
-            "supply_voltage_v": _SUPPLY_V, "led_forward_voltage_v": _FORWARD_V,
-            "series_resistance_ohm": _RESISTANCE_OHM,
-            "note": "Ideal fixed-voltage LED approximation; actual LED, GPIO and load characteristics are unknown.",
-        },
-    }

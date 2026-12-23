@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Tue, 22 Dec 2026 23:40:00 -0700
+Subject: [PATCH] accel/tcg: icount: do not skip time before a reset is applied
+
+With icount and sleep=off the virtual clock skips to the next timer when
+every CPU is idle. A CPU that is stopped counts as idle, and so does one
+that sleeps while a reset is pending. The main loop applies a reset some
+time after its request, so the clock could skip ahead at two moments:
+
+- Between the request and the pause. On the ESP32 a software reset came
+  only when the next timer expired, for example a watchdog that firmware
+  starts before it restarts, and that watchdog's reset could take its
+  place. A watchdog's reset came only when its next stage expired.
+- During the reset: a device that arms a timer starts a warp if the
+  round-robin thread has turned the clock on again on its way to the
+  pause. The boot watchdog that the ESP32's reset arms expired before the
+  ROM had run its first instruction, and the chip reset a second time.
+
+Which thread came first decided it, so the same run could give different
+results. Do not start a warp from the request of a reset until the main
+loop has resumed the CPUs.
+---
+ accel/tcg/icount-common.c | 8 ++++++++
+ include/sysemu/runstate.h | 2 ++
+ system/runstate.c         | 8 ++++++++
+ 3 files changed, 18 insertions(+)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -303,6 +303,14 @@
+         return;
+     }
+ 
++    /*
++     * CPUs that wait for a reset do not wait for a timer: no skip to the next
++     * deadline before the reset is applied and the CPUs run again.
++     */
++    if (qemu_reset_unfinished()) {
++        return;
++    }
++
+     if (replay_mode != REPLAY_MODE_PLAY) {
+         if (!all_cpu_threads_idle()) {
+             return;
+diff --git a/include/sysemu/runstate.h b/include/sysemu/runstate.h
+--- a/include/sysemu/runstate.h
++++ b/include/sysemu/runstate.h
+@@ -101,6 +101,8 @@
+ bool qemu_vmstop_requested(RunState *r);
+ ShutdownCause qemu_shutdown_requested_get(void);
+ ShutdownCause qemu_reset_requested_get(void);
++/* True from the request of a reset until the main loop has resumed the CPUs. */
++bool qemu_reset_unfinished(void);
+ void qemu_system_killed(int signal, pid_t pid);
+ void qemu_system_reset(ShutdownCause reason);
+ void qemu_system_guest_panicked(GuestPanicInformation *info);
+diff --git a/system/runstate.c b/system/runstate.c
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -409,6 +409,7 @@
+ }
+ 
+ static ShutdownCause reset_requested;
++static bool reset_applying;
+ static ShutdownCause shutdown_requested;
+ static int shutdown_exit_code = EXIT_SUCCESS;
+ static int shutdown_signal;
+@@ -437,6 +438,11 @@
+     return reset_requested;
+ }
+ 
++bool qemu_reset_unfinished(void)
++{
++    return reset_requested || reset_applying;
++}
++
+ static int qemu_shutdown_requested(void)
+ {
+     return qatomic_xchg(&shutdown_requested, SHUTDOWN_CAUSE_NONE);
+@@ -797,9 +803,11 @@
+     }
+     request = qemu_reset_requested();
+     if (request) {
++        reset_applying = true;
+         pause_all_vcpus();
+         qemu_system_reset(request);
+         resume_all_vcpus();
++        reset_applying = false;
+         /*
+          * runstate can change in pause_all_vcpus()
+          * as iothread mutex is unlocked

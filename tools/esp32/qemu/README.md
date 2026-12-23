@@ -44,7 +44,8 @@ with `--network none`. `qtests.txt` lists the qtests that the test stage builds
 and runs, one name per line; a failing qtest fails the build. `unittests.txt`
 lists the QEMU unit tests the test stage builds with `ninja` and runs with the
 build's own `meson test`, one name per line, in the same format. The file is
-optional: a missing or empty `unittests.txt` runs no unit tests.
+optional: a missing or empty `unittests.txt` runs no unit tests. The stage ends
+with `reset-loop.py`, which restarts the machine from two small programs.
 A qtest binary that runs longer than ten minutes fails the stage.
 On the arm64 build, the configure, compilation and both qtests completed in
 those network-disabled steps. A whole-build `docker build --network none`
@@ -833,6 +834,27 @@ Tests. The names below are registered in `tests/qtest/esp32-faults-test.c`, unde
 registered names of this patch; the brown-out and RTC names are listed under Patch 0011.
 
 `refusals`, `refused-comma`, `icount-required`, `dig-input-records-sw-reset-cause`, `reset-kinds`, `reset-pad-inside-pair`, `pad-trigger-first`, `pad-trigger-occurrence`, `pad-trigger-never`, `poke-gpio-out`, `poke-gpio-enable`, `poke-gpio-out-sel`, `poke-gpio26-only`, `rise-after-select-no-refire`, `pad-deadline-at-bound-not-armed`, `schedule-limit-accepted`, `property-after-start-refused`, `poke-rmt-idle-level`, `poke-rmt-idle-enable`, `poke-rmt-end-marker-aborts-idle`, `poke-rmt-end-marker-continues`, `stall-lines-app-only`, `stall-lines-pro-only`, `stall-survives-other-cpu-reset`, `stall-released-by-own-cpu-reset`, `stall-both-dig-reset-releases-pro`, `stall-both-pro-reset-releases-pro-only`, `pad-rise-at-zero-does-not-fire`, `poke-out-sel-keeps-other-fields`, `poke-out-sel-input-only-refused`, `failure-and-bound-one-drain`, `rmt-idle-poke-keeps-cursor`, `failed-entry-then-bound-no-certificate`, `reset-dig-keeps-rtc-clears-gpio`, `rmt-idle-poke-sets-no-strobe`, `poke-rmt-end-marker-upper-half`, `rmt-end-marker-no-marker-ahead-refused`, `poke-rmt-gated-refused`, `poke-rmt-reset-held-refused`, `entry-due-at-bound-does-not-fire`, `rmt-end-marker-after-wrap`, `reset-poweron-whole-chip`, `nothing-fires-after-tap-failed`, `refused-second-entry`, `reset-refused-when-watchdog-requested`, `watchdog-request-after-entry-taken`, `bound-without-tap-after-refused-poke`, `bound-with-tap-refusal-at-edge`, `icount-auto-refused` and `poke-out-sel-keeps-unknown-neighbours`
+
+## Patch 0014: no time skip before a reset is applied
+
+This patch changes QEMU's instruction-counting clock (`accel/tcg/icount-common.c`, `system/runstate.c`), not an ESP32
+device. With `-icount sleep=off`, as the launcher sets it, the virtual clock skips to the next timer when every CPU is
+idle. The guest or a watchdog requests a reset, and QEMU's main loop applies it a little later. QEMU counted the CPUs as
+idle in that time too, so the clock could skip ahead. Which of QEMU's threads came first decided whether it did, and runs
+of one image could differ:
+
+- A reset came late, at the next timer's deadline instead of its own time. The reset of a watchdog could take the place
+  of one that firmware had asked for.
+- The boot watchdog that a digital reset arms (timer group 0) could expire before the ROM ran its first instruction, so
+  the chip reset a second time, 325 ms later.
+
+With the patch the clock does not skip from the request until the CPUs run again. It still advances with the instructions
+of a CPU that is running at the request, until the main loop pauses it, so the time of an `R` record can still differ
+slightly between runs.
+
+Test. The qtests run no guest code and do not see this. `reset-loop.py` runs in the test stage after them. It boots two
+small programs through the ROM, one that lets a watchdog expire and one that asks for a software reset, and checks the
+cause and the delay of every reset. Without the patch both fail.
 
 ## Model rules
 

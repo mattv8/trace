@@ -4,6 +4,7 @@ Datasheet limits live in PARTS; values no datasheet gives live in ASSUMPTIONS.
 A missing limit is None and must make any check that depends on it unknown.
 """
 
+import re
 from typing import NamedTuple
 
 
@@ -144,3 +145,36 @@ ASSUMPTIONS: dict[str, Assumption] = {
     "reset_latency_limit": Assumption(1e-3, 1e-3, 1e-3, "s", "Longest the MCU may run below 3.0 V while a supply collapses: supervisor propagation plus EN capacitor discharge with margin."),
     "tvs_dynamic_resistance": Assumption(1.95, 1.95, 1.95, "ohm", "Derived from the breakdown and 10/1000 us clamp points."),
 }
+
+
+def part_row(ref: str) -> dict:
+    parts = {
+        "U1": ("MCU reset and RMT replay", "behavioral", "ESP32-MINI-1"),
+        "U2": ("Averaged buck regulator", "behavioral", "LMR36510A"),
+        "U3": ("Power mux", "behavioral", "TPS2116"),
+        "U4": ("Supply current only", "behavioral", "CP2102N"),
+        "U5": ("Linear regulator", "behavioral", "AP2112K-3.3"),
+        "U6": ("Reset supervisor", "behavioral", "TLV803EA29"),
+        "D10": ("Schottky diode", "spice", "SS110"),
+        "D11": ("TVS diode", "spice", "SMAJ33A"),
+        "F1": ("Fuse resistance", "spice", "0466.750NR"),
+        "L1": ("Inductor", "spice", "SRP7028A-220M"),
+    }
+    absent = {"R20", "R21", "R24", "R25", "R26", "C11", "C12"}
+    model, fidelity, part, source = "Not simulated", "unsupported", None, "No model"
+    if ref in {"K1", "K2", "K3"}:
+        model, fidelity, part = "PhotoMOS LED and contact", "behavioral", "AQY212S"
+    elif ref in parts:
+        model, fidelity, part = parts[ref]
+    elif ref in absent:
+        part = None
+    elif re.fullmatch(r"R\d+", ref):
+        model, fidelity, part = "Resistor", "spice", "RC0402"
+    elif re.fullmatch(r"C\d+", ref):
+        model, fidelity = "Capacitor at its marked value with assumed DC-bias derating", "spice"
+        source = "Marked value; " + ASSUMPTIONS["ceramic_bias_derating"].rationale
+    elif ref == "SW1":
+        model, fidelity, source = "Ideal reset switch", "behavioral", "Ideal switch"
+    if part:
+        source = next(iter(PARTS[part].values())).source
+    return {"ref": ref, "model": model, "fidelity": fidelity, "source": source}

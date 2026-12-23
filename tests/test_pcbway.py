@@ -496,14 +496,14 @@ def test_noncanonical_stimulus_blocks_archive(ready, stimulus):
 
 
 def test_unreadable_capture_blocks_archive(ready, monkeypatch):
-    from tracecad import cosim
+    from tracecad import lab_garage
 
     directory, design = ready
 
     def fail():
         raise OSError("private detail")
 
-    monkeypatch.setattr(cosim, "capture_identity", fail)
+    monkeypatch.setattr(lab_garage, "capture_identity", fail)
     assert prepare_qualified(directory, design, REVISION, []) == ["simulation: pinned capture unreadable"]
     assert not (directory / pcbway.SUBMISSION).exists()
 

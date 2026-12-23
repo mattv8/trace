@@ -1,6 +1,6 @@
 import { useId } from 'react'
-import type { LabInfo, LabSettings } from './lab'
-import { fault, garageNumbers, generalError, ledNumbers, mode, netError, netFields, numberError, passiveNumbers, scenario, selectError } from './labFields'
+import type { LabField, LabInfo, LabNetField, LabNumberField, LabSelectField, LabSettings } from './lab'
+import { generalError, netError, numberError, selectError, visibleFields } from './labFields'
 import './LabFields.css'
 
 type Props = { info: LabInfo; settings: LabSettings; nets: string[]; onChange: (settings: LabSettings) => void }
@@ -8,7 +8,7 @@ type Props = { info: LabInfo; settings: LabSettings; nets: string[]; onChange: (
 export function LabFields({ info, settings, nets, onChange }: Props) {
   const id = useId()
   const update = (key: string, value: string) => onChange({ ...settings, [key]: value })
-  const select = (field: typeof scenario) => {
+  const select = (field: LabSelectField) => {
     const error = selectError(field, settings[field.key])
     return <label key={field.key} data-lab-field={field.key}>
       <span>{field.label}</span>
@@ -19,7 +19,7 @@ export function LabFields({ info, settings, nets, onChange }: Props) {
       {error && <span className="lab-field-error" id={`${id}-${field.key}-error`}>{error}</span>}
     </label>
   }
-  const number = (field: typeof garageNumbers[number]) => {
+  const number = (field: LabNumberField) => {
     const error = numberError(field, settings[field.key])
     return <label key={field.key} data-lab-field={field.key}>
       <span>{field.label} <span className="lab-field-unit">({field.unit})</span></span>
@@ -27,13 +27,19 @@ export function LabFields({ info, settings, nets, onChange }: Props) {
       {error && <span className="lab-field-error" id={`${id}-${field.key}-error`}>{error}</span>}
     </label>
   }
-  const net = (field: typeof netFields[number]) => {
+  const net = (field: LabNetField) => {
     const error = netError(settings[field.key], nets, field.key)
     return <label key={field.key} data-lab-field={field.key}>
       <span>{field.label}</span>
       <input list={`${id}-nets`} value={settings[field.key] ?? ''} onChange={event => update(field.key, event.target.value)} aria-invalid={!!error} aria-describedby={error ? `${id}-${field.key}-error` : undefined} />
       {error && <span className="lab-field-error" id={`${id}-${field.key}-error`}>{error}</span>}
     </label>
+  }
+  const row = (field: LabField) => {
+    if (field.kind === 'select') return select(field)
+    if (field.kind === 'number') return number(field)
+    if (field.kind === 'net') return net(field)
+    return null
   }
   const benches = info.benches ?? []
   const bench = benches.find(item => item.id === settings.bench)
@@ -67,24 +73,10 @@ export function LabFields({ info, settings, nets, onChange }: Props) {
     </>
   }
   if (info.profile === 'unsupported') return null
+  const rows = visibleFields(info.fields, settings, nets)
   return <div className="lab-fields" data-lab-fields={info.profile}>
-    {info.profile === 'garage' && <>
-      {select(scenario)}
-      {garageNumbers.filter(field => {
-        if (numberError(field, settings[field.key])) return true
-        if (field.key === 'voltage') return settings.scenario !== 'usb'
-        if (field.key === 'usb_voltage') return settings.scenario === 'usb' || settings.scenario === 'both'
-        return true
-      }).map(number)}
-      {select(fault)}
-    </>}
-    {info.profile === 'passive' && <>
-      {select(mode)}
-      {netFields.map(net)}
-      <datalist id={`${id}-nets`}>{nets.map(value => <option key={value} value={value} />)}</datalist>
-      {passiveNumbers.filter(field => field.key !== 'duration_s' || settings.mode === 'tran' || numberError(field, settings[field.key])).map(number)}
-    </>}
-    {info.profile === 'led' && ledNumbers.map(number)}
+    {rows.map(row)}
+    {rows.some(field => field.kind === 'net') && <datalist id={`${id}-nets`}>{nets.map(value => <option key={value} value={value} />)}</datalist>}
     {info.profile === 'general' && (info.benches?.length ?? 0) > 0 && benchFields()}
   </div>
 }

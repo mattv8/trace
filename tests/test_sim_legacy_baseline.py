@@ -1,6 +1,6 @@
 import pytest
 
-from tracecad import cosim, lab, lab_garage, qualification
+from tracecad import lab, lab_garage, qualification
 from tracecad.cli import example
 
 
@@ -20,8 +20,8 @@ def test_garage_qualification_request_inventory(monkeypatch):
         requests.append(settings.copy())
         return {
             "status": "simulated", "engine": "ngspice",
-            "stimulus": cosim.capture_identity(),
-            "settings": lab.GarageSettings.model_validate(settings).model_dump(),
+            "stimulus": lab_garage.capture_identity(),
+            "settings": lab_garage.GarageSettings.model_validate(settings).model_dump(),
             "x": [0.0], "traces": [{"values": [0.0]}],
             "checks": [{"name": "test", "status": "pass"}], "limitations": [],
         }
@@ -43,12 +43,12 @@ def test_garage_qualification_request_inventory(monkeypatch):
     assert requests == expected
     assert len(report["runs"]) == 20
     assert report["passed"]
-    assert lab.GarageSettings().model_dump() == {
+    assert lab_garage.GarageSettings().model_dump() == {
         "scenario": "startup", "voltage": 20.0, "usb_voltage": 5.0,
         "load_ma": 100.0, "tolerance_pct": 1.0, "temperature_c": 25.0, "fault": "none",
     }
     assert [entry["settings"] for entry in report["runs"]] == [
-        lab.GarageSettings.model_validate(request).model_dump() for request in expected
+        lab_garage.GarageSettings.model_validate(request).model_dump() for request in expected
     ]
 
 
@@ -70,7 +70,7 @@ def test_garage_run_evaluates_each_corner(monkeypatch):
     monkeypatch.setattr(lab_garage, "_traces", lambda *_: [])
     monkeypatch.setattr(lab_garage, "_events", lambda _: [])
     monkeypatch.setattr(lab_garage, "_checks", checks)
-    result = lab_garage.run_garage({}, lab.GarageSettings().model_dump(), {})
+    result = lab_garage.run_garage({}, lab_garage.GarageSettings().model_dump(), {})
     assert result["status"] == "simulated"
     assert generated == evaluated == ["nominal", "low", "high"]
 
@@ -90,8 +90,9 @@ def test_declared_incomplete_spec_never_uses_legacy_routing(profile, monkeypatch
     def forbidden(*_args, **_kwargs):
         pytest.fail("legacy route was called for an explicit simulation spec")
 
-    for name in ("_circuit", "_led", "run_passive", "run_garage"):
+    for name in ("_circuit", "_led", "run_passive"):
         monkeypatch.setattr(lab, name, forbidden)
+    monkeypatch.setattr(lab_garage, "run_garage", forbidden)
     assert lab._profile(design)[0] == "general"
     result = lab._analyze(design, {"bench": "incomplete"})
     assert result["status"] == "unavailable"

@@ -3,32 +3,30 @@
 import json
 import re
 import threading
+from collections.abc import Callable
 from typing import Literal
 
 from pydantic import Field
 
-from . import cosim, pintrace
+from . import pintrace
 from .engine import Net, Record
 from .evidence import StimulusInput
-from .lab_garage import DRIVE_COMMAND_S, DRIVE_LEAD_OUT_S, run_garage
-from .lab_garage_parts import ASSUMPTIONS, PARTS
-from .lab_rmt import CAPTURE, validate
+from .lab_garage import GARAGE
+from .lab_models import (
+    LED_FIELDS,
+    LED_PART,
+    PASSIVE_FIELDS,
+    PASSIVE_LABEL,
+    PASSIVE_PART,
+    CircuitModel,
+)
 from .lab_spice import run_passive, validate_network
 from .pintrace import PinTrace
 from .store import Store
 
 _SLOTS = threading.BoundedSemaphore(2)
-
-
-class GarageSettings(Record):
-    scenario: Literal["startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash",
-                      "decay", "handover"] = "startup"
-    voltage: float = Field(default=20, ge=0, le=30)
-    usb_voltage: float = Field(default=5, ge=0, le=5.25)
-    load_ma: float = Field(default=100, ge=0, le=1000)
-    tolerance_pct: float = Field(default=1, ge=0, le=20)
-    temperature_c: float = Field(default=25, ge=-20, le=80)
-    fault: Literal["none", "open_led", "open_fuse"] = "none"
+_SCHEMATIC = "Schematic model only. Layout, routing and physical operation are not verified."
+_UNSUPPORTED_LABEL = "Unsupported"
 
 
 class PassiveSettings(Record):
@@ -57,18 +55,32 @@ def _circuit(design: dict) -> dict:
     return circuit
 
 
-def _profile(design: dict) -> tuple[str, dict, str]:
+def circuit_model(design: dict) -> CircuitModel | None:
+    """The model of this circuit, whatever the design is called and however it is simulated."""
     from .cli import example
 
+    circuit = _circuit(design)
+    return next((model for model in CIRCUIT_MODELS if circuit == _circuit(example(model.example))), None)
+
+
+def model_for(design: dict) -> CircuitModel | None:
+    """The circuit model that simulates the design; a simulation_spec takes its place."""
+    return None if design.get("simulation_spec") is not None else circuit_model(design)
+
+
+def model_named(profile: str) -> CircuitModel | None:
+    return next((model for model in CIRCUIT_MODELS if model.id == profile), None)
+
+
+def _profile(design: dict) -> tuple[str, dict, str]:
     if design.get("simulation_spec") is not None:
         from .sim.service import inspect_design
 
         return "general", inspect_design(design)["defaults"], ""
+    model = model_for(design)
+    if model is not None:
+        return model.id, model.settings().model_dump(), ""
     circuit = _circuit(design)
-    if circuit == _circuit(example("garage-controller")):
-        return "garage", GarageSettings().model_dump(), ""
-    if circuit == _circuit(example("led-circuit")):
-        return "led", LedSettings().model_dump(), ""
     nets = {net for part in design["components"] for net in part["pins"].values() if net}
     if ("GND" in nets and len(nets) > 1 and len(circuit) <= 64
             and all(re.fullmatch(r"[RC]\d+", ref) for ref in circuit)):
@@ -90,48 +102,17 @@ def _profile(design: dict) -> tuple[str, dict, str]:
     return "unsupported", {}, "No matching electrical model. Inspect part values and connectivity."
 
 
-def _model(profile: str, ref: str) -> dict:
-    model, fidelity = "Not simulated", "unsupported"
-    source = "No model"
+def _unsupported_part(ref: str) -> dict:
+    return {"ref": ref, "model": "Not simulated", "fidelity": "unsupported", "source": "No model"}
+
+
+def _presentation(profile: str) -> tuple[str, tuple[dict, ...], Callable[[str], dict]]:
     if profile == "passive":
-        model, fidelity = "Ideal R/C network", "analytical"
-    elif profile == "led":
-        model, fidelity = "Fixed-drop LED circuit", "analytical"
-    elif profile == "garage":
-        parts = {
-            "U1": ("MCU reset and RMT replay", "behavioral", "ESP32-MINI-1"),
-            "U2": ("Averaged buck regulator", "behavioral", "LMR36510A"),
-            "U3": ("Power mux", "behavioral", "TPS2116"),
-            "U4": ("Supply current only", "behavioral", "CP2102N"),
-            "U5": ("Linear regulator", "behavioral", "AP2112K-3.3"),
-            "U6": ("Reset supervisor", "behavioral", "TLV803EA29"),
-            "D10": ("Schottky diode", "spice", "SS110"),
-            "D11": ("TVS diode", "spice", "SMAJ33A"),
-            "F1": ("Fuse resistance", "spice", "0466.750NR"),
-            "L1": ("Inductor", "spice", "SRP7028A-220M"),
-        }
-        absent = {"R20", "R21", "R24", "R25", "R26", "C11", "C12"}
-        if ref in {"K1", "K2", "K3"}:
-            model, fidelity, part = "PhotoMOS LED and contact", "behavioral", "AQY212S"
-        elif ref in parts:
-            model, fidelity, part = parts[ref]
-        elif ref in absent:
-            part = None
-        elif re.fullmatch(r"R\d+", ref):
-            model, fidelity, part = "Resistor", "spice", "RC0402"
-        elif re.fullmatch(r"C\d+", ref):
-            model, fidelity, part = "Capacitor at its marked value with assumed DC-bias derating", "spice", None
-            source = "Marked value; " + ASSUMPTIONS["ceramic_bias_derating"].rationale
-        elif ref == "SW1":
-            model, fidelity, part, source = "Ideal reset switch", "behavioral", None, "Ideal switch"
-        else:
-            part = None
-        if part:
-            source = next(iter(PARTS[part].values())).source
-    if profile != "garage" and fidelity != "unsupported":
-        source = "Trace Lab v1"
-    return {"ref": ref, "model": model, "fidelity": fidelity,
-            "source": source}
+        return PASSIVE_LABEL, PASSIVE_FIELDS, PASSIVE_PART
+    model = model_named(profile)
+    if model is not None:
+        return model.label, model.fields, model.part
+    return _UNSUPPORTED_LABEL, (), _unsupported_part
 
 
 def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
@@ -141,14 +122,16 @@ def inspect_lab(store: Store, name: str, revision: str | None = None) -> dict:
     if project["design"].get("simulation_spec") is not None:
         from .sim.service import inspect_design
 
-        return {**inspect_design(project["design"]), "revision": project["revision"]}
+        return {**inspect_design(project["design"]), "revision": project["revision"],
+                "label": "General", "fields": []}
     profile, defaults, reason = _profile(project["design"])
-    models = [_model(profile, c["ref"]) for c in project["design"]["components"]]
+    label, fields, part = _presentation(profile)
+    models = [part(c["ref"]) for c in project["design"]["components"]]
     if reason:
         affected = next((m for m in models if reason.startswith(m["ref"] + ":")), models[0])
         affected["model"] = reason
-    return {"revision": project["revision"], "profile": profile, "defaults": defaults,
-            "models": models, "backends": backends()}
+    return {"revision": project["revision"], "profile": profile, "label": label, "fields": list(fields),
+            "defaults": defaults, "models": models, "backends": backends()}
 
 
 def _led(voltage: float) -> dict:
@@ -167,30 +150,38 @@ def _led(voltage: float) -> dict:
     }
 
 
+def _run_led(design: dict, settings: dict) -> dict:
+    return _led(settings["voltage"])
+
+
+LED = CircuitModel(
+    id="led", label="LED", example="led-circuit", settings=LedSettings, fields=LED_FIELDS, part=LED_PART,
+    run=_run_led, qualification=({},),
+)
+CIRCUIT_MODELS = (GARAGE, LED)
+
+
 def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None) -> dict:
     if design.get("simulation_spec") is not None and stimulus is None:
         from .sim.service import run
 
         return run(design, settings)
     profile, defaults, reason = _profile(design)
+    model = model_for(design)
     if stimulus is not None:
         refused = {"kind": "pin-trace", "sha256": None}
         normalized = {}
         try:
             trace, declared = stimulus
             refused["sha256"] = pintrace.digest(trace)
-            if profile != "garage":
-                raise ValueError("Recorded pin traces require the garage profile.")
-            normalized = GarageSettings.model_validate(settings).model_dump()
-            identity = cosim.trace_identity(trace, declared)
-            drive = cosim.drive_from_trace(trace, normalized["scenario"], DRIVE_COMMAND_S, DRIVE_LEAD_OUT_S)
-            result = run_garage(design, normalized, {}, drive=drive)
+            if model is None or model.replay is None:
+                raise ValueError("Recorded pin traces need a circuit model that can replay them.")
+            normalized = model.settings.model_validate(settings).model_dump()
+            result = model.replay(design, normalized, trace, declared)
             if result["status"] == "unavailable":
                 result["stimulus"] = refused
                 return result
-            result["stimulus"] = identity
-            result["limitations"].append("GPIO timing replays a recorded pin trace; the emulator did not respond to this circuit.")
-            result["limitations"].append("Schematic model only. Layout, routing and physical operation are not verified.")
+            result["limitations"].append(_SCHEMATIC)
             return {**result, "settings": normalized}
         except Exception as error:  # noqa: BLE001 - driven boundary must refuse failures
             try:
@@ -200,25 +191,17 @@ def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInp
             return {"status": "unavailable", "engine": "none", "settings": normalized, "axis": "s",
                     "x": [], "traces": [], "events": [], "checks": [],
                     "limitations": [reason], "stimulus": refused}
-    if profile == "garage":
-        normalized = GarageSettings.model_validate(settings).model_dump()
-        capture_bytes = CAPTURE.read_bytes()
-        capture = json.loads(capture_bytes)
-        result = run_garage(design, normalized, validate(capture))
-        result["capture"] = capture
-        result["stimulus"] = cosim.capture_identity(capture_bytes)
-        result["limitations"].append("GPIO timing replays the pinned host RMT capture, not live firmware.")
+    if model is not None:
+        normalized = model.settings.model_validate(settings).model_dump()
+        result = model.run(design, normalized)
     elif profile == "passive":
         normalized = PassiveSettings.model_validate({**defaults, **settings}).model_dump()
         result = run_passive(design, normalized)
-    elif profile == "led":
-        normalized = LedSettings.model_validate(settings).model_dump()
-        result = _led(normalized["voltage"])
     else:
         return {"status": "unavailable", "engine": "none", "settings": {}, "axis": "s",
                 "x": [], "traces": [], "events": [], "checks": [],
                 "limitations": [reason]}
-    result["limitations"].append("Schematic model only. Layout, routing and physical operation are not verified.")
+    result["limitations"].append(_SCHEMATIC)
     return {**result, "settings": normalized}
 
 

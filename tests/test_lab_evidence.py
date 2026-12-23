@@ -39,7 +39,8 @@ def test_empty_view_and_paths(project):
     assert view["revision"] == head["revision"] and view["current_firmware"] is None
     assert view["record_command"] == "tracecad esp32 accept --project garage-controller"
     assert view["records"] == view["unreadable"] == []
-    physical = [item for item in head["design"]["evidence"] if item["id"] in evidence.PHYSICAL_ONLY]
+    measured = {"startup", "stuck-contact", "contacts", "supply", "slow-power-down"}
+    physical = [item for item in head["design"]["evidence"] if item["id"] in measured]
     assert [item["id"] for item in view["physical_items"]] == [item["id"] for item in physical]
     assert all(set(item) == {"id", "summary", "status", "category"} and len(item["summary"]) <= 240
                for item in view["physical_items"])
@@ -322,7 +323,7 @@ def test_routes_pin_trace_and_statuses(project):
     assert response.status_code == 422 and response.json() == {"detail": "Unreadable pin trace"}
 
 
-def test_pin_trace_uses_selected_revision_profile(project):
+def test_pin_trace_is_read_at_the_selected_revision_for_any_circuit(project):
     store, garage = project
     trace = pintrace.PinTrace.model_validate(trace_data())
     sha = pintrace.digest(trace)
@@ -334,8 +335,8 @@ def test_pin_trace_uses_selected_revision_profile(project):
     current = store.save(led, garage["revision"])
     client = TestClient(create_app(store, None), base_url="http://localhost")
     url = f"/api/projects/garage-controller/lab/pin-traces/{sha}"
-    assert client.get(url).status_code == 404
-    assert client.get(url, params={"revision": current["revision"]}).status_code == 404
+    assert client.get(url).json()["sha256"] == sha
+    assert client.get(url, params={"revision": current["revision"]}).json()["sha256"] == sha
     assert client.get(url, params={"revision": garage["revision"]}).json()["sha256"] == sha
     assert client.get(url, params={"revision": "0" * 32}).status_code == 404
 
@@ -358,6 +359,48 @@ def test_firmware_view_resolves_trace_directory_once(project, monkeypatch):
     monkeypatch.setattr(store, "pin_trace_dir", resolve)
     assert len(firmware_view(store, "garage-controller")["records"]) == 2
     assert calls == ["garage-controller"]
+
+
+def esp32_board(name="esp32-board", *, issues=False):
+    design = example("garage-controller")
+    design["name"] = name
+    design["components"] = [part for part in design["components"] if part["ref"] != "R6"]
+    if issues:
+        next(part for part in design["components"] if part["ref"] == "U1")["mcu"] = {"target": "esp32-mini-1-n4"}
+    return design
+
+
+def test_a_project_with_a_supported_esp32_lists_its_firmware_and_the_accept_command(tmp_path):
+    from tracecad.lab_evidence import firmware_view
+
+    store = Store(tmp_path)
+    store.save(esp32_board(), None)
+    view = firmware_view(store, "esp32-board")
+    assert view["record_command"] == "tracecad esp32 accept --project esp32-board"
+    assert view["records"] == view["unreadable"] == []
+
+
+def test_a_stored_pin_trace_of_any_project_is_read(tmp_path):
+    from tracecad.lab_evidence import pin_trace_view
+
+    store = Store(tmp_path)
+    store.save(esp32_board(), None)
+    trace = pintrace.PinTrace.model_validate(trace_data())
+    sha = pintrace.digest(trace)
+    store.pin_trace_dir("esp32-board").mkdir()
+    (store.pin_trace_dir("esp32-board") / f"{sha}.json").write_text(trace.model_dump_json(by_alias=True))
+    assert pin_trace_view(store, "esp32-board", sha)["sha256"] == sha
+
+
+def test_an_esp32_with_issues_has_no_view_until_a_record_exists_and_no_command(tmp_path):
+    from tracecad.lab_evidence import firmware_view
+
+    store = Store(tmp_path)
+    store.save(esp32_board("garage-controller", issues=True), None)
+    assert firmware_view(store, "garage-controller") is None
+    save_record(store, record(*GATE_CASES[0][1:]))
+    view = firmware_view(store, "garage-controller")
+    assert view["record_command"] is None and len(view["records"]) == 1
 
 
 def test_non_garage_has_no_firmware_view(tmp_path):
@@ -577,7 +620,7 @@ def test_order_uses_parsed_instant_and_invalid_last(project):
     assert [item["sha256"] for item in firmware_view(store, "garage-controller")["records"]] == hashes
 
 
-def test_led_project_trace_is_not_exposed(project):
+def test_a_stored_trace_is_read_for_any_project(project):
     store, _ = project
     store.save(example("led-circuit"), None)
     trace = pintrace.PinTrace.model_validate(trace_data())
@@ -587,7 +630,7 @@ def test_led_project_trace_is_not_exposed(project):
     (directory / f"{sha}.json").write_text(trace.model_dump_json(by_alias=True))
     response = TestClient(create_app(store, None), base_url="http://localhost").get(
         f"/api/projects/led-circuit/lab/pin-traces/{sha}")
-    assert response.status_code == 404
+    assert response.status_code == 200 and response.json()["sha256"] == sha
 
 
 def test_unserializable_stored_physical_row_is_skipped(project):

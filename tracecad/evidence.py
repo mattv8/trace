@@ -256,7 +256,6 @@ class GateResult(Record):
     closures: list[dict] = Field(default_factory=list)
 
 
-PHYSICAL_ONLY = frozenset({"startup", "stuck-contact", "contacts", "supply", "slow-power-down"})
 FIXED_NOT_EVIDENCE_FOR = (
     "startup", "stuck-contact", "contacts", "supply", "slow-power-down",
     "physical pin timing, drive strength and power-up glitches", "RF, range and antenna",

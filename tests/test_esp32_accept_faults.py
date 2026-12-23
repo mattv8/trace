@@ -7,11 +7,13 @@ from test_esp32_accept import (
     PROJECT,
     UART,
     build_world,
+    esp32_board,
     read_record,
     write_fixture_record,
 )
 
 from tracecad import evidence, lab_evidence
+from tracecad.cli import example
 from tracecad.esp32 import accept, accept_faults, emulator, faults
 
 
@@ -75,10 +77,10 @@ def clean_taps(world):
     world.write_config()
 
 
-def run_faults(world, *, cases=None, runs=3, wall_timeout_s=30.0):
+def run_faults(world, *, cases=None, runs=3, wall_timeout_s=30.0, project=PROJECT):
     world.write_config()
     return accept_faults.accept_faults(
-        world.store, PROJECT, world.fixture, image=IMAGE, qemu=world.qemu, docker=str(world.docker),
+        world.store, project, world.fixture, image=IMAGE, qemu=world.qemu, docker=str(world.docker),
         runs=runs, cases=cases, wall_timeout_s=wall_timeout_s, query_timeout_s=30.0, now=lambda: NOW,
     )
 
@@ -336,6 +338,19 @@ def test_an_undecodable_tap_is_a_failing_check_not_an_exception(world):
     scenario = next(item for item in result.scenarios if item.id == "A9-gpio-out")
     assert not scenario.passed and scenario.pin_trace_sha256 is None
     assert result.stored
+
+
+def test_the_fault_command_accepts_a_project_on_its_esp32_pins(world):
+    world.store.save(esp32_board(), None)
+    clean_taps(world)
+    assert run_faults(world, cases=["A8"], project="esp32-board").stored
+
+
+def test_the_fault_command_refuses_a_project_without_an_esp32_before_launching(world):
+    world.store.save(example("led-circuit"), None)
+    with pytest.raises(ValueError, match="the project needs one supported ESP32 with GPIO 25, 27 and 32 connected"):
+        run_faults(world, cases=["A8"], project="led-circuit")
+    assert world.calls() == []
 
 
 def test_only_the_named_cases_run_and_the_gate_is_blocked_for_each_missing_one(world):

@@ -2,9 +2,11 @@
 
 Use `simulation_spec` to describe electrical behavior separately from board
 placement. It takes precedence over legacy `simulation` targets and the
-Garage, LED and passive Lab profiles. An incomplete specification is useful
-while building a design: Trace reports missing bindings rather than guessing
-models or falling back to a different circuit.
+legacy Lab circuits: the built-in garage and LED circuit models and the
+passive R/C profile. `lab_inspect` names the circuit in `label` and lists the
+settings it accepts in `fields`. An incomplete specification is useful while
+building a design: Trace reports missing bindings rather than guessing models
+or falling back to a different circuit.
 
 ## Try the amplifier
 
@@ -203,7 +205,7 @@ General designs are blocked by default. Independent engineering review is
 required for the **specific mathematical scope** of the circuit, model
 approximations and requirements. Qualification cannot verify omitted physics.
 Private models, digital or mixed benches, and firmware replay are exploratory.
-The Garage three-corner suite remains separate; the general drive comparison
+The built-in garage model's three-corner suite remains separate; the general drive comparison
 in the regression tests covers only a powered LED input.
 
 The worker and service read `TRACE_SIM_APPROVALS`, an absolute operator-owned

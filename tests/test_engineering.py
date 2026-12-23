@@ -1,103 +1,194 @@
-import copy
+import hashlib
 import json
-import subprocess
-from pathlib import Path
+import time
 
+import anyio
 import pytest
+from pydantic import ValidationError
 
-from tracecad.engineering import _contacts_measurement_issue, simulate, validate
-from tracecad.evidence import PHYSICAL_ONLY
+from tracecad.cli import example
+from tracecad.engine import Design
+from tracecad.engineering import _measurement_issue, evidence_rules, validate
+from tracecad.mcp_server import create_server
+from tracecad.store import Store
+
+PHYSICAL_IDS = ["contacts", "slow-power-down", "startup", "stuck-contact", "supply"]
+GARAGE_OPEN_WARNING = "Unverified assumptions: external load voltage/current versus PhotoMOS output ratings (contacts); connectivity alone does not establish safety."
 
 
-@pytest.fixture
 def garage():
-    components = [{"ref": "J2", "value": "connector", "pins": {}}]
-    for index, (name, gpio) in enumerate(
-        (("DOOR", "GPIO25"), ("LIGHT", "GPIO27"), ("LOCK", "GPIO32")), 1
-    ):
-        led = f"{name}_LED"
-        components += [
-            {"ref": f"K{index}", "value": "AQY212S", "pins": {
-                "1": led, "2": "GND", "3": f"{name}_A", "4": f"{name}_B"
-            }},
-            {"ref": f"R{index}", "value": "220R", "pins": {"1": gpio, "2": led}},
-            {"ref": f"R{index + 3}", "value": "10k", "pins": {"1": gpio, "2": "GND"}},
-        ]
-        components[0]["pins"].update({str(index * 2 - 1): f"{name}_A", str(index * 2): f"{name}_B"})
-    return {"name": "garage-controller", "components": components}
+    return example("garage-controller")
 
 
-def test_valid_design_warns_about_unverified_load(garage):
-    findings = validate(garage)
-    assert not [f for f in findings if f["severity"] == "error"]
-    assert any(f["severity"] == "warning" and "load" in f["message"].lower() for f in findings)
+def messages(design, code):
+    return [finding["message"] for finding in validate(design) if finding["code"] == code]
 
 
-PHYSICAL_IDS = {"startup", "stuck-contact", "contacts", "supply", "slow-power-down"}
+def unverified(design):
+    return next((f["message"] for f in validate(design) if f["code"] == "unverified_assumptions"), "")
 
 
 def physical_findings(design):
     return [finding for finding in validate(design) if finding["code"] == "physical_only_evidence"]
 
 
-def test_physical_only_ids_and_unmodified_example():
-    assert set(PHYSICAL_ONLY) == PHYSICAL_IDS
-    design = json.loads((Path(__file__).resolve().parents[1] /
-                         "examples/garage-controller/design.json").read_text())
-    assert physical_findings(design) == []
+def test_example_states_its_rules_and_only_the_contacts_warning_remains():
+    design = garage()
+    assert [rule["id"] for rule in design["rules"]["evidence"]] == [
+        "contacts", "led-drive", "component-values", "isolation",
+        "startup", "stuck-contact", "supply", "slow-power-down",
+    ]
+    assert validate(design) == [{"severity": "warning", "code": "unverified_assumptions", "message": GARAGE_OPEN_WARNING}]
 
 
-@pytest.mark.parametrize("identifier", sorted(PHYSICAL_IDS))
+def test_the_rules_in_force_are_the_design_own_and_its_circuit_models():
+    design = garage()
+    assert [rule["id"] for rule in evidence_rules(design)] == [
+        rule["id"] for rule in design["rules"]["evidence"]] * 2
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    (lambda d: _part(d, "K2").__setitem__("pins", {**_part(d, "K2")["pins"], "4": "DOOR_A"}),
+     "DOOR_A must connect exactly J2.1 and K1.3; it connects J2.1, K1.3 and K2.4."),
+    (lambda d: _part(d, "R2").__setitem__("pins", {"1": "GPIO26", "2": "LIGHT_LED"}),
+     "GPIO26 must stay unused; it connects R2.1."),
+    (lambda d: d["components"].append({"ref": "U9", "value": "x", "footprint": "Package_DIP:DIP-8_W7.62mm",
+                                       "x": 1, "y": 1, "pins": {"1": "GPIO26"}}),
+     "GPIO26 must stay unused; it connects U9.1."),
+    (lambda d: d["components"].append({"ref": "U9", "value": "x", "footprint": "Package_DIP:DIP-8_W7.62mm",
+                                       "x": 1, "y": 1, "pins": {"1": "DOOR_A"}}),
+     "DOOR_A must connect exactly J2.1 and K1.3; it connects J2.1, K1.3 and U9.1."),
+    (lambda d: _part(d, "R4").__setitem__("value", "100k"), "R4 must be 10k; it is 100k."),
+    (lambda d: d["components"].remove(_part(d, "K1")), "K1 is missing."),
+    (lambda d: _part(d, "U1")["pins"].__setitem__("14", "3V3"), "U1.14 must be unconnected; it is on 3V3."),
+    (lambda d: _part(d, "K3")["pins"].__setitem__("2", "NOT_GND"), "K3.2 must be on GND; it is on NOT_GND."),
+])
+def test_wrong_wiring_is_an_error_with_the_rule_message(change, expected):
+    design = garage()
+    change(design)
+    errors = [f for f in validate(design) if f["severity"] == "error" and f["code"] == "wiring_rule"]
+    assert expected in [f["message"] for f in errors]
+
+
+def _part(design, ref):
+    return next(part for part in design["components"] if part["ref"] == ref)
+
+
+def test_resistor_and_value_aliases_are_accepted():
+    design = garage()
+    _part(design, "R1")["value"] = "220ohm"
+    _part(design, "R2")["value"] = "220"
+    _part(design, "K1")["value"] = " aqy212s "
+    assert messages(design, "wiring_rule") == []
+
+
+@pytest.mark.parametrize(("actual", "required", "same"), [
+    ("220\u03a9", "220", True), ("0.22k\u03a9", "220", True), ("4.7 kohm", "4700", True), ("1M", "1000k", True),
+    ("10m", "10M", False), ("10m\u03a9", "0.01", True), ("1" * 40 + "0", "1" * 40 + "1", False),
+    ("4.7k", "4.70k", True), ("47k", "4.7k", False), ("aqy212s", "AQY212S", True), ("100nF", "100n", False),
+])
+def test_resistances_compare_as_numbers_and_other_values_as_text(actual, required, same):
+    design = {"components": [{"ref": "R1", "value": actual, "pins": {}}], "rules": {"values": {"R1": required}}}
+    assert (messages(design, "wiring_rule") == []) is same
+
+
+def test_one_wrong_channel_names_only_its_own_rule():
+    design = garage()
+    _part(design, "R6")["pins"]["2"] = "NOT_GND"
+    assert messages(design, "wiring_rule") == ["R6.2 must be on GND; it is on NOT_GND."]
+
+
+def test_a_copy_of_the_garage_circuit_under_another_name_keeps_its_contacts_rule():
+    design = garage()
+    design["name"] = "copy-board"
+    design["rules"] = {"nets": {"UNUSED": []}}
+    assert "(contacts)" in unverified(design)
+    design["evidence"] = [{"id": "contacts", "category": "measurement", "status": "resolved",
+                           "source": "panel", "text": "230 V, 0.2 A"}]
+    assert "48 V voltage limit exceeded" in unverified(design)
+
+
+def test_an_old_garage_project_without_rules_keeps_its_contacts_rule():
+    design = garage()
+    del design["rules"]
+    assert unverified(design).startswith("Unverified assumptions: external load voltage/current versus PhotoMOS")
+    design["evidence"] = [{"id": "contacts", "category": "measurement", "status": "resolved",
+                           "source": "panel", "text": "230 V, 0.2 A"}]
+    assert "48 V voltage limit exceeded" in unverified(design)
+
+
+def test_a_general_simulation_does_not_lift_the_rules_of_the_circuits_model():
+    design = garage()
+    del design["rules"]
+    design["simulation_spec"] = {"benches": []}
+    design["evidence"] = [
+        {"id": "engineering-review", "category": "decision", "status": "resolved", "source": "review", "text": "Done"},
+        {"id": "contacts", "category": "decision", "status": "resolved", "source": "panel", "text": "Looks fine"},
+    ]
+    assert [finding["ref"] for finding in physical_findings(design)] == ["contacts"]
+    assert "(contacts)" in unverified(design)
+
+
+def test_own_contacts_limit_raised_to_1000_volts_does_not_lift_the_garage_limit():
+    design = garage()
+    contacts = next(rule for rule in design["rules"]["evidence"] if rule["id"] == "contacts")
+    contacts.update(max_voltage_v=1000)
+    design["evidence"] = [{"id": "contacts", "category": "measurement", "status": "resolved",
+                           "source": "panel", "text": "230 V, 0.2 A"}]
+    assert unverified(design).endswith("(contacts): 48 V voltage limit exceeded; connectivity alone does not establish safety.")
+
+
+@pytest.mark.parametrize("identifier", PHYSICAL_IDS)
 @pytest.mark.parametrize(("category", "status", "error"), [
     ("calculation", "resolved", True),
     ("measurement", "resolved", False),
     ("calculation", "open", False),
 ])
-def test_physical_only_evidence(garage, identifier, category, status, error):
-    garage["evidence"] = [{"id": identifier, "category": category, "status": status,
+def test_physical_only_evidence(identifier, category, status, error):
+    design = garage()
+    design["evidence"] = [{"id": identifier, "category": category, "status": status,
                            "source": "test record"}]
     expected = [{
         "severity": "error", "code": "physical_only_evidence", "ref": identifier,
         "message": f"{identifier} can be resolved only by a measurement on the built board; "
                    "simulation, emulation, calculation and decisions do not resolve it.",
     }] if error else []
-    assert physical_findings(garage) == expected
+    assert physical_findings(design) == expected
 
 
 @pytest.mark.parametrize("category", ["task", "requirement", "decision", "question", "datasheet"])
-def test_other_nonmeasurement_categories_are_rejected(garage, category):
-    garage["evidence"] = [{"id": "startup", "category": category, "status": "resolved"}]
-    assert [item["ref"] for item in physical_findings(garage)] == ["startup"]
+def test_other_nonmeasurement_categories_are_rejected(category):
+    design = garage()
+    design["evidence"] = [{"id": "startup", "category": category, "status": "resolved"}]
+    assert [item["ref"] for item in physical_findings(design)] == ["startup"]
 
 
-def test_unrelated_evidence_and_non_garage_are_not_restricted(garage):
-    entry = {"id": "other", "category": "calculation", "status": "resolved"}
-    garage["evidence"] = [entry]
-    assert physical_findings(garage) == []
-    garage["name"] = "other"
-    entry["id"] = "startup"
-    assert physical_findings(garage) == []
+def test_a_design_without_rules_is_not_restricted():
+    design = {"name": "other", "components": [], "evidence": [
+        {"id": "startup", "category": "calculation", "status": "resolved", "source": "x"}]}
+    assert physical_findings(design) == []
+    assert [f["code"] for f in validate(design)] == ["no_validation_profile"]
 
 
 @pytest.mark.parametrize(("field", "value"), [
     ("id", []), ("category", []), ("status", []),
 ])
-def test_malformed_evidence_fields_do_not_raise(garage, field, value):
+def test_malformed_evidence_fields_do_not_raise(field, value):
+    design = garage()
     entry = {"id": "contacts", "category": "calculation", "status": "resolved"}
     entry[field] = value
-    garage["evidence"] = [entry]
-    findings = physical_findings(garage)
+    design["evidence"] = [entry]
+    findings = physical_findings(design)
     assert len(findings) == (field == "category")
 
 
-def test_physical_findings_are_sorted_and_include_each_matching_entry(garage):
-    garage["evidence"] = [
+def test_physical_findings_are_sorted_and_include_each_matching_entry():
+    design = garage()
+    design["evidence"] = [
         {"id": identifier, "category": "decision", "status": "resolved"}
         for identifier in ("supply", "contacts", "contacts", "startup")
     ]
-    assert [f["ref"] for f in physical_findings(garage)] == [
-        "contacts", "contacts", "startup", "supply"
-    ]
+    assert [f["ref"] for f in physical_findings(design)] == ["contacts", "contacts", "startup", "supply"]
 
 
 @pytest.mark.parametrize(("text", "expected"), [
@@ -119,10 +210,11 @@ def test_physical_findings_are_sorted_and_include_each_matching_entry(garage):
     ("24 V, 8 mA, NaNmA", "plain decimal numbers"),
     ("24 V, 8 mA, ±55V", "plain decimal numbers"),
 ])
-def test_contacts_require_measured_values_within_ratings(garage, text, expected):
-    garage["evidence"] = [{"id": "contacts", "category": "measurement", "status": "resolved",
+def test_contacts_require_measured_values_within_ratings(text, expected):
+    design = garage()
+    design["evidence"] = [{"id": "contacts", "category": "measurement", "status": "resolved",
                            "source": "measurement record", "text": text}]
-    message = next(f["message"] for f in validate(garage) if f["code"] == "unverified_assumptions")
+    message = unverified(design)
     if expected is None:
         assert "(contacts)" not in message
     else:
@@ -156,7 +248,7 @@ def test_contacts_require_measured_values_within_ratings(garage, text, expected)
     ("24 V", "state voltage and current"), ("8 mA", "state voltage and current"),
     ("no numbers", "state voltage and current"),
     ("60 V, 8 mA", "48 V"), ("24 V, 600 mA", "0.5 A"),
-    ("24 V 0.6 A", "0.5 A"), ("１２００ mA 24 V", "0.5 A"),
+    ("24 V 0.6 A", "0.5 A"), ("\uff11\uff12\uff10\uff10 mA 24 V", "0.5 A"),
     ("24 V, 8 mA, 600\u202fmA", "0.5 A"),
     ("Fluke 87V: 24 V open circuit, 8 mA closed", "48 V"),
     ("24 V; 1, 200 mA", "plain decimal numbers in V, mA or A"),
@@ -165,83 +257,149 @@ def test_contacts_require_measured_values_within_ratings(garage, text, expected)
     ("24 V 1, 200.5 mA", "plain decimal numbers in V, mA or A"),
     ("Measured 2026-12-01, 24 V and 8 mA", None),
     ("channel 1, 24 V; channel 2, 8 mA", None),
-    ("24 V, 250 mA", None),
+    ("24 V, 250 mA", None), ("12V,25 0.2 A", None), ("12V 25 0.2 A", "plain decimal numbers in V, mA or A"),
+    ("12V/1, 200 mA", "plain decimal numbers in V, mA or A"),
 ])
-def test_contacts_measurement_parsing(text, expected):
-    issue = _contacts_measurement_issue(text)
+def test_measurement_parsing(text, expected):
+    issue = _measurement_issue(text, 48, 0.5)
     if expected is None:
         assert issue is None
     else:
         assert issue is not None and expected in issue
 
 
-@pytest.mark.parametrize("change", ["short", "wrong_gpio", "gpio26", "wrong_pull", "extra_output"])
-def test_rejects_unsafe_or_wrong_wiring(garage, change):
-    components = garage["components"]
-    if change == "short":
-        components[1]["pins"]["4"] = "DOOR_A"
-    elif change == "wrong_gpio":
-        components[2]["pins"]["1"] = "GPIO26"
-    elif change == "gpio26":
-        components.append({"ref": "U9", "value": "x", "pins": {"1": "GPIO26"}})
-    elif change == "wrong_pull":
-        components[3]["value"] = "100k"
-    else:
-        components.append({"ref": "U9", "value": "x", "pins": {"1": "DOOR_A"}})
-    assert any(f["severity"] == "error" for f in validate(garage))
+@pytest.mark.parametrize("text", [
+    "1" * 20_000, "(" * 20_000, "1V " * 7_000, "1V/1A," * 4_000, "1 " * 10_000, "inf " * 5_000, "1millivolt" * 2_000,
+])
+def test_the_time_to_read_a_measurement_grows_with_its_length_only(text):
+    began = time.perf_counter()
+    _measurement_issue(text, 48, 0.5)
+    assert time.perf_counter() - began < 1
 
 
-def test_resistor_aliases_and_independent_channels(garage):
-    garage["components"][2]["value"] = "220"
-    garage["components"][5]["value"] = "220ohm"
-    garage["components"][8]["pins"]["2"] = "NOT_GND"
-    errors = [f for f in validate(garage) if f["severity"] == "error"]
-    assert errors and all(f.get("ref") == "K3" for f in errors)
+def board():
+    footprint = "Resistor_SMD:R_0402_1005Metric"
+    return {
+        "name": "relay-timer", "width": 40, "height": 30, "layers": 2,
+        "components": [
+            {"ref": "U7", "value": "ATTINY", "footprint": "Package_DIP:DIP-8_W7.62mm", "x": 10, "y": 10,
+             "pins": {"1": "VBAT", "2": "PWR_EN", "3": ""}},
+            {"ref": "R9", "value": "4.7k", "footprint": footprint, "x": 20, "y": 10,
+             "pins": {"1": "PWR_EN", "2": "GND"}},
+            {"ref": "R8", "value": "1k", "footprint": footprint, "x": 25, "y": 10,
+             "pins": {"1": "SPARE", "2": "GND"}},
+        ],
+        "evidence": [
+            {"id": "bench", "category": "calculation", "status": "resolved", "text": "Estimated", "source": "sheet"},
+            {"id": "rail", "category": "measurement", "status": "resolved", "text": "6 V, 0.5 A", "source": "bench"},
+            {"id": "optional", "category": "question", "status": "open", "text": "Optional"},
+        ],
+        "rules": {
+            "nets": {"PWR_EN": ["R9.1", "U7.2"], "SPARE": []},
+            "pads": {"U7.3": "", "U7.9": "GND"},
+            "values": {"R9": "10k", "R10": "1k"},
+            "evidence": [
+                {"id": "bench", "about": "bench measurement of the timer", "categories": ["measurement"]},
+                {"id": "rail", "about": "rail voltage and current", "categories": ["measurement"],
+                 "max_voltage_v": 5, "max_current_a": 1},
+                {"id": "logic-check", "about": "timer logic confirmed", "categories": ["decision"]},
+                {"id": "optional", "about": "optional note", "categories": ["question"], "required": False},
+            ],
+        },
+    }
 
 
-def test_simulation_calculation_is_not_reported_as_simulated_when_unavailable(garage, monkeypatch):
-    monkeypatch.setattr("tracecad.engineering.shutil.which", lambda _: None)
-    result = simulate(garage)
-    assert result["status"] == "calculated"
-    assert len(result["channels"]) == 3
-    assert result["channels"][0]["current_a"] == pytest.approx((3.3 - 1.2) / 220)
-    assert result["assumptions"]["led_forward_voltage_v"] == 1.2
+def test_a_design_with_every_kind_of_rule_gets_its_findings():
+    design = Design.model_validate(board()).model_dump(mode="json", exclude_none=True)
+    assert [(f["severity"], f["code"], f["message"]) for f in validate(design)] == [
+        ("error", "wiring_rule", "SPARE must stay unused; it connects R8.1."),
+        ("error", "wiring_rule", "U7.9 must be on GND; it is unconnected."),
+        ("error", "wiring_rule", "R9 must be 10k; it is 4.7k."),
+        ("error", "wiring_rule", "R10 is missing."),
+        ("error", "physical_only_evidence", (
+            "bench can be resolved only by a measurement on the built board; "
+            "simulation, emulation, calculation and decisions do not resolve it.")),
+        ("warning", "unverified_assumptions", (
+            "Unverified assumptions: bench measurement of the timer (bench), timer logic confirmed (logic-check), "
+            "rail voltage and current (rail): 5 V voltage limit exceeded; "
+            "connectivity alone does not establish safety.")),
+        ("warning", "no_validation_profile", "No engineering validation profile is available for this design."),
+    ]
 
 
-def test_simulation_excludes_unverified_channels(garage, monkeypatch):
-    monkeypatch.setattr("tracecad.engineering.shutil.which", lambda _: None)
-    garage["components"][2]["pins"]["1"] = "GPIO26"
-    assert {channel["ref"] for channel in simulate(garage)["channels"]} == {"K2", "K3"}
+@pytest.mark.parametrize(("entry", "accepted"), [
+    (None, True),
+    ({"category": "question", "status": "open"}, True),
+    ({"category": "datasheet", "status": "resolved"}, True),
+    ({"category": "decision", "status": "resolved"}, False),
+])
+def test_an_optional_rule_still_limits_what_resolves_its_evidence(entry, accepted):
+    design = {"components": [], "evidence": [], "rules": {"evidence": [
+        {"id": "stackup", "about": "layer stack", "categories": ["datasheet"], "required": False},
+    ]}}
+    if entry:
+        design["evidence"].append({"id": "stackup", "text": "Checked", "source": "Fab", **entry})
+    assert ("layer stack (stackup)" in unverified(design)) is not accepted
 
 
-def test_ngspice_failure_does_not_claim_simulation(garage, monkeypatch):
-    monkeypatch.setattr("tracecad.engineering.shutil.which", lambda _: "/usr/bin/ngspice")
-    def timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
-    monkeypatch.setattr("tracecad.engineering.subprocess.run", timeout)
-    assert simulate(garage)["status"] == "calculated"
+def test_each_wiring_finding_names_its_component_where_there_is_one():
+    design = Design.model_validate(board()).model_dump(mode="json", exclude_none=True)
+    refs = {f["message"]: f.get("ref") for f in validate(design) if f["code"] == "wiring_rule"}
+    assert refs == {
+        "SPARE must stay unused; it connects R8.1.": None,
+        "U7.9 must be on GND; it is unconnected.": "U7",
+        "R9 must be 10k; it is 4.7k.": "R9",
+        "R10 is missing.": "R10",
+    }
 
 
-def test_ngspice_result_uses_fixed_netlist_and_numeric_output(garage, monkeypatch):
-    monkeypatch.setattr("tracecad.engineering.shutil.which", lambda _: "/usr/bin/ngspice")
-    garage["components"].append({"ref": "R999\nquit", "value": "x", "pins": {}})
+@pytest.mark.parametrize(("rules", "message"), [
+    ({"evidence": [{"id": "a", "about": "x", "categories": ["decision"], "max_voltage_v": 5, "max_current_a": 1}]},
+     "voltage and current limits need the measurement category only"),
+    ({"evidence": [{"id": "a", "about": "x", "categories": ["measurement"], "max_voltage_v": 5}]},
+     "state both voltage and current limits, or neither"),
+    ({"evidence": [{"id": "a", "about": "x", "categories": ["measurement"], "max_voltage_v": 0, "max_current_a": 1}]},
+     "greater than 0"),
+    ({"pads": {"K1": "GND"}}, "String should match pattern"),
+    ({"nets": {"GND": ["K1"]}}, "String should match pattern"),
+    ({}, "rules must state at least one net, pad, value or evidence rule"),
+    ({"evidence": [{"id": "a", "about": "two\nlines", "categories": ["decision"]}]},
+     "about must be one line of printable text"),
+    ({"evidence": [{"id": "a", "about": "x", "categories": ["decision"]},
+                   {"id": "a", "about": "y", "categories": ["decision"]}]}, "duplicate evidence rule ID"),
+    ({"evidence": [{"id": "a", "about": "x", "categories": ["decision", "decision"]}]}, "categories must be unique"),
+    ({"evidence": [{"id": "a", "about": "x", "categories": ["decision"], "checked": True}]}, "Extra inputs"),
+    ({"values": {"R1": "1k"}, "unknown": {}}, "Extra inputs"),
+])
+def test_bad_rules_are_refused_by_the_schema(rules, message):
+    design = board()
+    design["rules"] = rules
+    with pytest.raises(ValidationError, match=message):
+        Design.model_validate(design)
 
-    def run(command, **kwargs):
-        assert command == ["/usr/bin/ngspice", "-b"]
-        assert kwargs["timeout"] == 5
-        assert "R999" not in kwargs["input"]
-        return subprocess.CompletedProcess(command, 0, stdout="\n".join(
-            f"i(v{index}) = -9.54545e-3" for index in range(1, 4)
-        ))
 
-    monkeypatch.setattr("tracecad.engineering.subprocess.run", run)
-    result = simulate(garage)
-    assert result["status"] == "simulated"
-    assert result["channels"][0]["current_a"] == pytest.approx(0.00954545)
+def test_a_design_without_rules_keeps_its_dump_and_digest():
+    # Digests taken from the commit before rules existed: the dumps must not change.
+    expected = {
+        "led-circuit": "daffa4e879e7e0a49578e4d63ac670f07f2c433d1ac936e3d337b28bc33dd949",
+        "garage-controller": "964477d9fef0a6cdb9a220571a4fe45458f4a8a35bf4a5cdf88acd8c9c868c9b",
+    }
+    for name, digest in expected.items():
+        data = example(name)
+        data.pop("rules", None)
+        dump = Design.model_validate(data).model_dump(mode="json", exclude_none=True)
+        assert "rules" not in dump
+        assert hashlib.sha256(json.dumps(dump, sort_keys=True).encode()).hexdigest() == digest
 
 
-def test_does_not_simulate_unrelated_design(garage, monkeypatch):
-    monkeypatch.setattr("tracecad.engineering.shutil.which", lambda _: None)
-    other = copy.deepcopy(garage)
-    other["name"] = "other"
-    assert simulate(other)["channels"] == []
+def test_the_rules_are_in_the_design_schema_that_design_schema_returns():
+    schema = Design.model_json_schema()
+    assert "rules" in schema["properties"]
+    assert {"EvidenceRule", "Rules"} <= set(schema["$defs"])
+
+
+def test_design_schema_over_mcp_shows_the_rules_field(tmp_path):
+    result = anyio.run(create_server(Store(tmp_path)).call_tool, "design_schema", {})
+    schema = result[1].get("result", result[1]) if isinstance(result, tuple) else json.loads(result[0].text)
+    assert schema["properties"]["rules"]["anyOf"][0]["$ref"].endswith("/Rules")
+    assert {"EvidenceRule", "Rules"} <= set(schema["$defs"])

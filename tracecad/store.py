@@ -66,15 +66,18 @@ def _modified_at(directory):
 
 def _reopen_reviews(design: dict, previous: Path, *, source_changed=False) -> dict:
     from .engine import Design
-    from .engineering import ASSUMPTION_EVIDENCE, CONTACTS_EVIDENCE_ID
+    from .engineering import reopened_ids
 
     current = Design.model_validate(design).model_dump(mode="json", exclude_none=True)
     prior = _read_json(previous / "design.json")
+    if not isinstance(prior, dict):
+        prior = {}
     if source_changed or any(current.get(key) != prior.get(key) for key in current.keys() | prior.keys() if key != "evidence"):
+        reopened = reopened_ids(current) | reopened_ids(prior)
         for entry in current["evidence"]:
             if (
                 entry["id"] in {"engineering-review", "pin-review"}
-                or (entry["id"] in ASSUMPTION_EVIDENCE and entry["id"] != CONTACTS_EVIDENCE_ID)
+                or entry["id"] in reopened
                 or entry["id"].startswith(("pcbway-", "overhang-"))
             ):
                 entry["status"] = "open"

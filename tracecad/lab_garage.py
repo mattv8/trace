@@ -6,7 +6,9 @@ not physical validation; see the report limitations.
 """
 
 import bisect
+import hashlib
 import itertools
+import json
 import math
 import os
 import re
@@ -15,9 +17,19 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from types import MappingProxyType
+from typing import Literal
 
+from pydantic import Field
+
+from . import cosim
 from .cosim import Drive
-from .lab_garage_parts import ASSUMPTIONS, PARTS, Limit
+from .engine import Record
+from .evidence import StimulusInput
+from .lab_garage_parts import ASSUMPTIONS, PARTS, Limit, part_row
+from .lab_models import CircuitModel, number, select
+from .lab_rmt import CAPTURE, PINS, validate
+from .pintrace import PinTrace
 
 CORNERS = ("nominal", "low", "high")
 _CHANNELS = ("door", "light", "lock")
@@ -1089,3 +1101,100 @@ def run_garage(design: dict, settings: dict, pulses: dict[str, float], *, drive:
         "events": [] if sweep else _events(nominal),
         "limitations": _limitations(settings) + (drive.limitations if drive is not None else []),
     }
+
+
+class GarageSettings(Record):
+    scenario: Literal["startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash",
+                      "decay", "handover"] = "startup"
+    voltage: float = Field(default=20, ge=0, le=30)
+    usb_voltage: float = Field(default=5, ge=0, le=5.25)
+    load_ma: float = Field(default=100, ge=0, le=1000)
+    tolerance_pct: float = Field(default=1, ge=0, le=20)
+    temperature_c: float = Field(default=25, ge=-20, le=80)
+    fault: Literal["none", "open_led", "open_fuse"] = "none"
+
+
+CHANNEL_GPIO = MappingProxyType(dict(PINS))
+TRACE_SCENARIOS = ("door", "light", "lock")
+_REPLAY_LIMITATION = "GPIO timing replays a recorded pin trace; the emulator did not respond to this circuit."
+_CAPTURE_LIMITATION = "GPIO timing replays the pinned host RMT capture, not live firmware."
+_FEATURED_LIMIT = 8
+
+
+def capture_identity(data: bytes | None = None) -> dict:
+    if data is None:
+        data = CAPTURE.read_bytes()
+    return {"kind": "capture", "method": "calculation", "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def featured_traces(traces: list[dict], scenario: str) -> list[str]:
+    names = [trace["name"] for trace in traces]
+    if len(names) <= _FEATURED_LIMIT:
+        return names
+    channel = scenario.upper() if scenario in ("lock", "light") else "DOOR"
+    wanted = ["3V3", "MCU running", f"{channel} GPIO", f"{channel} LED current", f"{channel} contact"]
+    if scenario in ("startup", "usb", "both", "sweep"):
+        wanted[2:5] = ["BUCK_3V3", "USB_3V3", "BUCK selected", "Load current demand"]
+    return [name for name in wanted if name in names]
+
+
+def _featured(result: dict, settings: dict) -> dict:
+    result["featured"] = featured_traces(result.get("traces", []), settings["scenario"])
+    return result
+
+
+def run_model(design: dict, settings: dict) -> dict:
+    capture_bytes = CAPTURE.read_bytes()
+    capture = json.loads(capture_bytes)
+    result = run_garage(design, settings, validate(capture))
+    result["capture"] = capture
+    result["stimulus"] = capture_identity(capture_bytes)
+    result["limitations"].append(_CAPTURE_LIMITATION)
+    return _featured(result, settings)
+
+
+def replay_model(design: dict, settings: dict, trace: PinTrace, declared: StimulusInput) -> dict:
+    identity = cosim.trace_identity(trace, declared)
+    drive = cosim.drive_from_trace(trace, settings["scenario"], DRIVE_COMMAND_S, DRIVE_LEAD_OUT_S,
+                                   channels=CHANNEL_GPIO, scenarios=TRACE_SCENARIOS)
+    result = run_garage(design, settings, {}, drive=drive)
+    if result["status"] != "unavailable":
+        result["stimulus"] = identity
+        result["limitations"].append(_REPLAY_LIMITATION)
+    return _featured(result, settings)
+
+
+def _capture_sha256() -> str:
+    return capture_identity()["sha256"]
+
+
+GARAGE_FIELDS = (
+    select("scenario", "Scenario", [
+        ("startup", "Startup"), ("door", "Door pulse"), ("light", "Light pulse"), ("lock", "Lock pulse"),
+        ("brownout", "Brownout"), ("decay", "Slow power-down"), ("reset", "Reset"), ("sweep", "Supply sweep"),
+        ("usb", "USB only"), ("both", "USB + supply"), ("handover", "Accessory loss with USB"), ("crash", "Crash/recovery"),
+    ]),
+    number("voltage", "Supply voltage", 0, 30, 0.1, "V", {"key": "scenario", "not_in": ["usb"]}),
+    number("usb_voltage", "USB voltage", 0, 5.25, 0.05, "V", {"key": "scenario", "in": ["usb", "both"]}),
+    number("load_ma", "Load", 0, 1000, 10, "mA"),
+    number("tolerance_pct", "Tolerance", 0, 20, 0.5, "%"),
+    number("temperature_c", "Temperature", -20, 80, 1, "°C"),
+    select("fault", "Fault", [("none", "None"), ("open_led", "Open LED"), ("open_fuse", "Open fuse")]),
+)
+_SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+# Garage qualification also covers the stated accessory input range and the ESP32's required supply current.
+_INPUT_RANGE_V = (12, 30)
+_PEAK_LOAD_MA = 500
+GARAGE_QUALIFICATION = (
+    *({"scenario": scenario} for scenario in _SCENARIOS),
+    {"scenario": "door", "fault": "open_led"},
+    {"scenario": "door", "fault": "open_fuse"},
+    *({"scenario": "door", "voltage": voltage} for voltage in _INPUT_RANGE_V),
+    *({"scenario": scenario, "load_ma": _PEAK_LOAD_MA} for scenario in ("lock", "usb", "brownout", "sweep")),
+)
+
+GARAGE = CircuitModel(
+    id="garage", label="Garage", example="garage-controller", settings=GarageSettings, fields=GARAGE_FIELDS,
+    part=part_row, run=run_model, qualification=GARAGE_QUALIFICATION, replay=replay_model,
+    capture_sha256=_capture_sha256,
+)

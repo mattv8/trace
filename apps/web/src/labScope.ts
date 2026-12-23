@@ -38,17 +38,10 @@ export function formatSi(value: number, unit: string): string {
   return `${Number((value / scale).toPrecision(4))}\u00a0${prefix}${unit}`
 }
 
-export function initialTraceNames(traces: ScopeTrace[], scenario?: string | number, ordered = false): string[] {
+export function initialTraceNames(traces: ScopeTrace[], featured?: string[], ordered = false): string[] {
+  if (featured) return featured.filter(name => traces.some(trace => trace.name === name))
   if (ordered) return traces.slice(0, 8).map(trace => trace.name)
   if (traces.length <= 8) return traces.map(trace => trace.name)
-  if (scenario) {
-    const channel = scenario === 'lock' || scenario === 'light' ? scenario.toUpperCase() : 'DOOR'
-    const names = ['3V3', 'MCU running', `${channel} GPIO`, `${channel} LED current`, `${channel} contact`]
-    if (['startup', 'usb', 'both', 'sweep'].includes(String(scenario))) {
-      names.splice(2, 3, 'BUCK_3V3', 'USB_3V3', 'BUCK selected', 'Load current demand')
-    }
-    return names.filter(name => traces.some(trace => trace.name === name))
-  }
   const ranked = [...traces].sort((a, b) => Number(/3v3|gpio|contact/i.test(b.name)) - Number(/3v3|gpio|contact/i.test(a.name)))
   return ranked.slice(0, 8).map(trace => trace.name)
 }

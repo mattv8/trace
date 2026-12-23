@@ -13,7 +13,7 @@ from pathlib import Path
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
-from . import cosim, evidence
+from . import evidence, lab
 from .qualification import design_digest
 
 SIMULATION = "simulation.json"
@@ -267,9 +267,10 @@ def _simulation_reasons(
     if not isinstance(result.get("blockers"), list) or result["blockers"]:
         reasons.append("simulation: blockers present")
     capture_sha256 = None
-    if profile == "garage":
+    model = lab.model_named(profile) if isinstance(profile, str) else None
+    if model is not None and model.capture_sha256 is not None:
         try:
-            capture_sha256 = cosim.capture_identity()["sha256"]
+            capture_sha256 = model.capture_sha256()
         except Exception:  # noqa: BLE001 - unreadable capture must block export
             reasons.append("simulation: pinned capture unreadable")
     runs = result.get("runs")
@@ -278,7 +279,7 @@ def _simulation_reasons(
     else:
         for index, run in enumerate(runs, start=1):
             reasons.extend(f"simulation: run {index} {problem}" for problem in _run_problems(run))
-            if profile == "garage" and capture_sha256 is not None and isinstance(run, dict):
+            if capture_sha256 is not None and isinstance(run, dict):
                 if "stimulus" not in run:
                     reasons.append(f"simulation: run {index} is stale: no stimulus recorded; rerun qualification")
                     continue

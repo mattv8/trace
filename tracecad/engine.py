@@ -35,6 +35,8 @@ Label = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_µΩ][a-zA-Z0-9_�
 Pin = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_.-]{1,12}$")]
 Net = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_+./~-]{1,64}$")]
 Reference = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}$")]
+Pad = Annotated[str, StringConstraints(pattern=r"^[A-Za-z]{1,8}[0-9]{1,6}\.[A-Za-z0-9_.-]{1,12}$")]
+Category = Literal["task", "requirement", "decision", "question", "datasheet", "calculation", "measurement"]
 
 
 class Record(BaseModel):
@@ -106,9 +108,49 @@ class Constraints(Record):
     autoroute: bool = Field(default=False, exclude=True, description="Legacy input; top-level autoroute takes precedence.")
 
 
+class EvidenceRule(Record):
+    id: str = Field(pattern=r"^[a-z0-9-]{1,64}$", description="The evidence ID this rule resolves.")
+    about: str = Field(min_length=1, max_length=256, description="What must be known, in one printable line.")
+    categories: list[Category] = Field(min_length=1, max_length=7, description="Only these categories resolve it.")
+    required: bool = Field(default=True, description="False: the evidence may be missing, but only these categories resolve it.")
+    max_voltage_v: float | None = Field(default=None, gt=0, description="Measured voltage limit; measurement only.")
+    max_current_a: float | None = Field(default=None, gt=0, description="Measured current limit; measurement only.")
+
+    @model_validator(mode="after")
+    def validate_rule(self):
+        if not self.about.isprintable():
+            raise ValueError("about must be one line of printable text")
+        if len(set(self.categories)) != len(self.categories):
+            raise ValueError("categories must be unique")
+        limits = (self.max_voltage_v, self.max_current_a)
+        if any(limit is not None for limit in limits):
+            if self.categories != ["measurement"]:
+                raise ValueError("voltage and current limits need the measurement category only")
+            if None in limits:
+                raise ValueError("state both voltage and current limits, or neither")
+        return self
+
+
+class Rules(Record):
+    nets: dict[Net, Annotated[list[Pad], Field(max_length=256)]] = Field(default_factory=dict, max_length=256,
+                                              description="Net to the exact pads on it; an empty list means the net must not be used.")
+    pads: dict[Pad, Net | Literal[""]] = Field(default_factory=dict, max_length=256,
+                                               description="Pad to the net it must be on; an empty string means unconnected.")
+    values: dict[Reference, Label] = Field(default_factory=dict, max_length=256, description="Component to its required value.")
+    evidence: list[EvidenceRule] = Field(default_factory=list, max_length=128, description="Evidence this design requires.")
+
+    @model_validator(mode="after")
+    def validate_rules(self):
+        if not (self.nets or self.pads or self.values or self.evidence):
+            raise ValueError("rules must state at least one net, pad, value or evidence rule")
+        if len({rule.id for rule in self.evidence}) != len(self.evidence):
+            raise ValueError("duplicate evidence rule ID")
+        return self
+
+
 class Evidence(Record):
     id: str = Field(pattern=r"^[a-z0-9-]{1,64}$")
-    category: Literal["task", "requirement", "decision", "question", "datasheet", "calculation", "measurement"]
+    category: Category
     text: str = Field(min_length=1, max_length=2048)
     status: Literal["open", "resolved"]
     source: str | None = Field(default=None, max_length=1024)
@@ -170,6 +212,7 @@ class Design(Record):
     routing: Routing | None = None
     notes: list[Annotated[str, Field(max_length=4096)]] = Field(default_factory=list, max_length=256)
     evidence: list[Evidence] = Field(default_factory=list, max_length=128)
+    rules: Rules | None = Field(default=None, description="Electrical and evidence rules this design states for itself; they only add findings.")
 
     @model_validator(mode="after")
     def check_components(self):
@@ -226,13 +269,6 @@ def generate(design: dict, dest: Path) -> list[dict]:
     generate_schematic(data, dest / "board.kicad_sch")
     findings = generate_pcb(data, dest / "board.kicad_pcb")
     findings.extend(review_findings(data))
-    if data["name"] == "garage-controller":
-        components = {c["ref"]: c for c in data["components"]}
-        pins = components.get("U1", {}).get("pins", {})
-        for pad, expected in {"13": "GPIO25", "15": "GPIO27", "11": "GPIO32", "14": None}.items():
-            if (pins.get(pad) or None) != expected:
-                findings.append({"severity": "error", "code": "firmware_pin", "ref": "U1",
-                                 "message": f"Module pad {pad} must be {expected or 'unconnected'}."})
     findings.append({"severity": "warning", "code": "generic_symbols",
                      "message": "Generated pins are passive. Verify pin types and package mappings against datasheets."})
     return findings

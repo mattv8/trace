@@ -6,6 +6,7 @@ import anyio
 import pytest
 
 import tracecad.firmware.tools  # noqa: F401
+from tracecad.cli import example
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
@@ -59,6 +60,37 @@ def test_project_and_schematic_cas(server):
         call(server, "pcb_route", name="test", expected=revision)
     restored = call(server, "project_restore", name="test", revision=revision, expected=changed["revision"])
     assert restored["design"] == design
+
+
+def test_project_rules_replaces_and_removes_the_rules_of_a_design(tmp_path):
+    server = create_server(Store(tmp_path))
+    created = call(server, "project_create", design=example("led-circuit"))
+
+    def broken(saved):
+        return [finding["ref"] for finding in saved["findings"] if finding["code"] == "wiring_rule"]
+
+    ruled = call(server, "project_rules", name="led-circuit", expected=created["revision"],
+                 rules={"values": {"R1": "47k"}, "pads": {"D1.1": "VCC"}})
+    assert broken(ruled) == ["D1", "R1"]
+    replaced = call(server, "project_rules", name="led-circuit", expected=ruled["revision"],
+                    rules={"pads": {"D1.1": "VCC"}})
+    assert replaced["design"]["rules"] == {"nets": {}, "pads": {"D1.1": "VCC"}, "values": {}, "evidence": []}
+    assert broken(replaced) == ["D1"]
+    removed = call(server, "project_rules", name="led-circuit", expected=replaced["revision"], rules=None)
+    assert "rules" not in removed["design"]
+    assert broken(removed) == []
+
+
+def test_project_rules_refuses_invalid_rules_and_stale_revisions(tmp_path):
+    server = create_server(Store(tmp_path))
+    first = call(server, "project_create", design=example("led-circuit"))["revision"]
+    for rules, message in (({}, "at least one"), ({"pads": {"R1": "GND"}}, "pattern"), ({"nots": {}}, "Extra inputs")):
+        with pytest.raises(Exception, match=message):
+            call(server, "project_rules", name="led-circuit", expected=first, rules=rules)
+    assert call(server, "project_snapshot", name="led-circuit") == first
+    call(server, "project_record", name="led-circuit", expected=first, note="A later change")
+    with pytest.raises(Exception, match="conflict"):
+        call(server, "project_rules", name="led-circuit", expected=first, rules={"values": {"R1": "47k"}})
 
 
 def test_tools_jobs_and_catalog(server):

@@ -2,7 +2,8 @@ import type { EvidenceMethod } from './labFirmware'
 
 export type LabSettings = Record<string, string | number>
 
-export type LabProfile = 'garage' | 'passive' | 'led' | 'general' | 'unsupported'
+// The page reads only `general` and `unsupported`; any other name is a circuit model's, and its rows come from `fields`.
+export type LabProfile = 'general' | 'unsupported' | (string & {})
 
 export type LabModel = {
   ref: string
@@ -33,9 +34,20 @@ export type LabDiagnostic = {
 
 export type LabCoverage = Record<string, number | string | boolean | string[] | { covered: number; total: number }>
 
+// A row is shown only while its condition holds, or while its own value is invalid.
+export type LabCondition = { key: string; in: (string | number)[] } | { key: string; not_in: (string | number)[] }
+
+type LabFieldBase = { key: string; label: string; when?: LabCondition }
+export type LabNumberField = LabFieldBase & { kind: 'number'; min: number; max: number; step: number; unit: string }
+export type LabSelectField = LabFieldBase & { kind: 'select'; options: [string, string][] }
+export type LabNetField = LabFieldBase & { kind: 'net' }
+export type LabField = LabNumberField | LabSelectField | LabNetField
+
 export type LabInfo = {
   revision: string
   profile: LabProfile
+  label: string
+  fields: LabField[]
   models: LabModel[]
   backends: LabBackend[]
   defaults: LabSettings
@@ -83,6 +95,7 @@ export type LabReport = {
   checks: LabCheck[]
   limitations: string[]
   events: LabEvent[]
+  featured?: string[]
   stimulus?: LabStimulus
   diagnostics?: LabDiagnostic[]
   coverage?: LabCoverage
