@@ -46,14 +46,21 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/tmp \
     KICAD10_FOOTPRINT_DIR=/usr/share/kicad/footprints \
     KICAD10_3DMODEL_DIR=/usr/share/kicad/3dmodels \
+    KICAD10_SYMBOL_DIR=/usr/share/kicad/symbols \
     PATH=/app/.venv/bin:/opt/renode:/opt/qemu/bin:$PATH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates software-properties-common \
     && add-apt-repository -y ppa:kicad/kicad-10.0-releases \
     && apt-get update && apt-get install -y --no-install-recommends \
-    kicad kicad-footprints kicad-packages3d ngspice python3 python3-venv \
+    kicad kicad-footprints kicad-packages3d kicad-symbols ngspice python3 python3-venv \
     g++ libglib2.0-0 libpixman-1-0 libgcrypt20 libslirp0 libfdt1 \
     libsdl2-2.0-0 libicu74 \
+    && v="$(dpkg-query -W -f '${Version}' kicad-symbols)" \
+    && v="${v#*:}" && v="${v%%\~*}" && v="${v%%-*}" \
+    && printf '%s\n' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+    && d="$(date -u -r "$KICAD10_SYMBOL_DIR/Device.kicad_sym" +%F)" \
+    && printf '{"version": "%s", "date": "%s"}\n' "$v" "$d" > "$KICAD10_SYMBOL_DIR/trace-library.json" \
+    && chmod 0644 "$KICAD10_SYMBOL_DIR/trace-library.json" \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 trace \
     && useradd --uid 10001 --gid trace --no-create-home trace \

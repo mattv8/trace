@@ -226,4 +226,5 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
 | `project_create` succeeds in the agent, but the browser shows no projects | The agent resolved a relative `.trace` from another working directory. Pin the same absolute `TRACE_HOME` in every process. |
 | Jobs stay `queued` | No `tracecad worker`, or the Docker `worker` service, runs against the same store. |
 | Preview finishes `partial`, or pads look generic | `KICAD_CLI` or `KICAD10_FOOTPRINT_DIR` was missing when the revision was saved. Configure the libraries, then save a new revision. |
+| `component_lookup` says KiCad is unavailable | Set `KICAD10_SYMBOL_DIR` to a readable KiCad symbol library directory in the MCP server environment. See [Component lookup](component-lookup.md). |
 | Client tries legacy SSE and fails | Select a Streamable HTTP type: `remote`, `http`, `streamableHttp`, or `streamable-http`, depending on the client. |

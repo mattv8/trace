@@ -228,3 +228,44 @@ and sign-in with the new password. The confirmation screen doesn't establish
 delivery. Trace schedules up to three emails per address and 100 site-wide in 15
 minutes; requests over a limit show the same confirmation. If web restarts during delivery, request a new link. Check web logs
 for `Password recovery email delivery failed` if messages don't arrive.
+
+## Connect part suppliers
+
+Trace finds parts in KiCad's symbol libraries without any key. That lookup runs
+offline, so it works on a fresh install. To add Digi-Key and Mouser results,
+get keys and put them in the protected `.env`:
+
+- Digi-Key: at https://developer.digikey.com, create an organization and a
+  production app subscribed to Product Information V4. Copy the client ID and
+  client secret into `TRACE_DIGIKEY_CLIENT_ID` and `TRACE_DIGIKEY_CLIENT_SECRET`;
+  both are needed. Digi-Key's documentation disagrees on whether apps like this
+  need an account ID. If lookups report DigiKey as `unavailable` or `rejected`
+  although the keys are right, set `TRACE_DIGIKEY_ACCOUNT_ID` as well.
+- Mouser: create a Search API key at https://www.mouser.com/api-hub/ and set
+  `TRACE_MOUSER_API_KEY`.
+
+Then run `docker compose up -d`. A supplier is used as soon as its keys are set.
+
+When someone looks up a part, only the text they or their agent typed, plus the
+key, goes over HTTPS from the `web` service to api.digikey.com or api.mouser.com.
+The `worker` stays offline and never receives the keys. Every signed-in account
+can use the lookup, but none can see the keys. Anyone with Docker access can
+read them, the same as the database password.
+
+With suppliers set, each account gets 10 lookups a minute and 100 a day, and
+each supplier gets 900 requests a day. These counters live in memory, so a
+restart resets them. A server that uses one shared token instead of accounts has
+one shared allowance. Trace doesn't cache supplier results, but a part number or
+link saved in a design stays there.
+
+The operator accepts each supplier's terms and is responsible for whether they
+allow this use. Digi-Key's [API user agreement](https://developer.digikey.com/api-user-agreement)
+limits use to public sites and internal purchasing tools and bars building a
+database. Mouser's [API terms](https://www.mouser.com/en/apiterms) bar storing
+its content.
+
+To stop, remove the keys from `.env` and run `docker compose up -d` again.
+
+The supplier connections were built from the published API descriptions and
+haven't been checked with real keys. For how to use the lookup tool, see
+[component-lookup.md](component-lookup.md).

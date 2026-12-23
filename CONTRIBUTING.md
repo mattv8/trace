@@ -56,8 +56,10 @@ uv run tracecad worker
 In another terminal run `uv run tracecad serve`. The default local store is
 `.trace`; set `TRACE_HOME` consistently for all processes to use another
 store. The demo skips projects already present in the store.
-For custom KiCad installations set `KICAD_CLI`, `KICAD10_FOOTPRINT_DIR` and
-`KICAD10_3DMODEL_DIR` as needed. Missing footprints produce approximate review
+For custom KiCad installations set `KICAD_CLI`, `KICAD10_FOOTPRINT_DIR`,
+`KICAD10_3DMODEL_DIR` and `KICAD10_SYMBOL_DIR` as needed. The symbol directory
+lets offline part lookup read KiCad's symbol libraries; without it, lookup finds
+no KiCad parts. Missing footprints produce approximate review
 pads; installing libraries later requires a new revision. After running the demo,
 open http://127.0.0.1:8300/#/projects/led-circuit, wait for the preview, and
 inspect **PCB**, **Checks** and **Files**. A partial job can contain useful

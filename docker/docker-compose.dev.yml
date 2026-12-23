@@ -43,6 +43,11 @@ services:
       TRACE_PUBLIC_URL: http://localhost:${TRACE_PORT:-8300}
       TRACE_RELEASE: local
       TRACE_DEBUG: ${TRACE_DEBUG:-}
+      # Optional part suppliers; leave unset to use KiCad's libraries only.
+      TRACE_DIGIKEY_CLIENT_ID: ${TRACE_DIGIKEY_CLIENT_ID:-}
+      TRACE_DIGIKEY_CLIENT_SECRET: ${TRACE_DIGIKEY_CLIENT_SECRET:-}
+      TRACE_DIGIKEY_ACCOUNT_ID: ${TRACE_DIGIKEY_ACCOUNT_ID:-}
+      TRACE_MOUSER_API_KEY: ${TRACE_MOUSER_API_KEY:-}
     networks: [default, identity]
     depends_on:
       identity-db:

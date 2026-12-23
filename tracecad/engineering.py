@@ -6,12 +6,6 @@ import subprocess
 import unicodedata
 from collections import Counter
 
-_CATALOG = (
-    {"mpn": "ESP32-MINI-1-N4", "manufacturer": "Espressif", "source": "Espressif", "description": "Wi-Fi and Bluetooth module"},
-    {"mpn": "AQY212S", "manufacturer": "Panasonic", "source": "Panasonic", "description": "PhotoMOS relay"},
-    {"mpn": "LMR36510", "manufacturer": "Texas Instruments", "source": "Texas Instruments", "description": "Buck converter"},
-    {"mpn": "CP2102N", "manufacturer": "Silicon Labs", "source": "Silicon Labs", "description": "USB to UART bridge"},
-)
 _CHANNELS = (("K1", "DOOR", "GPIO25"), ("K2", "LIGHT", "GPIO27"), ("K3", "LOCK", "GPIO32"))
 _SUPPLY_V = 3.3
 _FORWARD_V = 1.2
@@ -68,12 +62,6 @@ def _contacts_measurement_issue(text: str) -> str | None:
     if max(currents) > CONTACTS_MAX_CURRENT_A:
         exceeded.append(f"{CONTACTS_MAX_CURRENT_A} A current limit exceeded")
     return "; ".join(exceeded) or None
-
-
-def search(query: str) -> list[dict]:
-    """Search the embedded illustrative catalog, not live stock or pricing."""
-    needle = query.casefold()
-    return [dict(item) for item in _CATALOG if any(needle in value.casefold() for value in item.values())]
 
 
 def _ohms(value: object) -> float | None:
