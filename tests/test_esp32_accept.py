@@ -2,9 +2,11 @@ import ast
 import hashlib
 import io
 import json
+import signal
 import struct
 import subprocess
 import sys
+import time as clock
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -478,26 +480,46 @@ def test_outcome_environment_mismatch_in_run_one_stores_nothing(world, monkeypat
     assert not world.evidence_dir().exists() and not world.pin_trace_dir().exists()
 
 
-@pytest.mark.parametrize(("variant", "faulty", "wall", "blocker"), [
-    ("no-completion", 2, 30.0, "Scenario A1 check complete is fail."),
-    ("no-completion", 3, 30.0, "Scenario A1 check complete is fail."),
-    ("truncated", 2, 30.0, "Scenario A1 check complete is fail."),
-    ("width", 2, 30.0, "Scenario A2 check width is fail."),
-    ("missing-tap", 2, 30.0, "Scenario A1 check complete is fail."),
-    ("garbage", 2, 30.0, "Scenario A1 check complete is fail."),
-    ("hang", 2, 1.0, "Scenario A1 check complete is fail."),
-    ("bad-uart", 2, 30.0, "Scenario A1 check target is fail."),
-    ("oversized-tap", 2, 30.0, "Scenario A1 check complete is fail."),
-    ("symlink-tap", 2, 30.0, "Scenario A1 check complete is fail."),
-    ("symlink-uart", 2, 30.0, "Scenario A1 check target is fail."),
-    ("oversized-uart", 2, 30.0, "Scenario A1 check target is fail."),
+@pytest.mark.parametrize(("variant", "faulty", "blocker"), [
+    ("no-completion", 2, "Scenario A1 check complete is fail."),
+    ("no-completion", 3, "Scenario A1 check complete is fail."),
+    ("truncated", 2, "Scenario A1 check complete is fail."),
+    ("width", 2, "Scenario A2 check width is fail."),
+    ("missing-tap", 2, "Scenario A1 check complete is fail."),
+    ("garbage", 2, "Scenario A1 check complete is fail."),
+    ("bad-uart", 2, "Scenario A1 check target is fail."),
+    ("oversized-tap", 2, "Scenario A1 check complete is fail."),
+    ("symlink-tap", 2, "Scenario A1 check complete is fail."),
+    ("symlink-uart", 2, "Scenario A1 check target is fail."),
+    ("oversized-uart", 2, "Scenario A1 check target is fail."),
 ])
-def test_later_unobserved_run_is_blocked_by_the_named_check_and_still_stored(world, variant, faulty, wall,
-                                                                             blocker):
+def test_later_unobserved_run_is_blocked_by_the_named_check_and_still_stored(world, variant, faulty, blocker):
     world.config["variants"] = {str(faulty): variant}
-    result = run_accept(world, wall_timeout_s=wall)
+    result = run_accept(world)
     assert not result.gate.passed
     assert blocker in result.gate.blockers
+    assert result.stored
+    assert len(list(world.pin_trace_dir().iterdir())) == 1
+
+
+def test_later_timed_out_run_is_blocked_and_still_stored(world, monkeypatch):
+    real_run = accept.emulator.run
+    limits = []
+
+    def run(launch, runtime):
+        hangs = len(limits) == 1
+        limits.append(1.0 if hangs else launch.wall_timeout_s)
+        # A killed launch may not log, so selecting variants by logged launch count is unsafe.
+        world.config["default"] = "hang" if hangs else "good"
+        world.write_config()
+        return real_run(launch.model_copy(update={"wall_timeout_s": limits[-1]}), runtime)
+
+    monkeypatch.setattr(accept.emulator, "run", run)
+    result = run_accept(world)
+    assert limits == [30.0, 1.0, 30.0]
+    assert result.outcomes == ["ended", "timed-out", "ended"]
+    assert not result.gate.passed
+    assert "Scenario A1 check complete is fail." in result.gate.blockers
     assert result.stored
     assert len(list(world.pin_trace_dir().iterdir())) == 1
 
@@ -558,10 +580,33 @@ def test_timed_out_image_query_refuses(world):
     assert world.launches() == []
 
 
-def test_timed_out_hash_query_removes_its_container_by_name(world):
+def test_timed_out_hash_query_removes_its_container_by_name(world, monkeypatch):
     world.config["hash_hang"] = True
+    hung = []
+
+    class WaitForHashLog(subprocess.Popen):
+        def wait(self, timeout=None):
+            if accept.HASH_SCRIPT not in self.args or hung:
+                return super().wait(timeout=timeout)
+            hung.append((self, timeout))
+            deadline = clock.monotonic() + 30.0
+            log = world.standin_dir / "calls.jsonl"
+            while True:
+                text = log.read_text(encoding="utf-8") if log.exists() else ""
+                complete_lines = text.split("\n")[:-1]
+                if any("sha256sum" in line for line in complete_lines):
+                    break
+                assert self.poll() is None and clock.monotonic() < deadline, "the hash query never started"
+                clock.sleep(0.01)
+            return super().wait(timeout=0.01)
+
+    monkeypatch.setattr(accept.subprocess, "Popen", WaitForHashLog)
     with pytest.raises(ValueError, match="timed out"):
-        run_accept(world, query_timeout_s=1.0)
+        run_accept(world, query_timeout_s=30.0)
+    assert len(hung) == 1
+    process, limit = hung[0]
+    assert limit == 30.0
+    assert process.returncode == -signal.SIGKILL
     hash_call = next(call["args"] for call in world.calls()
                      if any("sha256sum" in argument for argument in call["args"]))
     name = hash_call[hash_call.index("--name") + 1]
