@@ -38,3 +38,25 @@ def password_reset(url: str, expires_at: int, expires_minutes: int) -> Message:
         deadline=datetime.fromtimestamp(expires_at, UTC).strftime("%d %b %Y, %H:%M:%S UTC"),
         expires_minutes=expires_minutes,
     )
+
+
+def project_shared(project_name: str, role: str, actor_name: str, url: str) -> Message:
+    roles = {
+        "viewer": ("Viewer", "inspect designs, revisions, job results, and artifacts"),
+        "editor": ("Editor", "inspect designs, save revisions, and run jobs or simulations"),
+    }
+    if role not in roles:
+        raise ValueError("Invalid role")
+    label, description = roles[role]
+    subject = f"Trace project shared: {project_name}".replace("\r", "").replace("\n", "")
+    return render_message(
+        "project_shared", subject, project_name=project_name, actor_name=actor_name,
+        role_label=label, role_description=description, url=url,
+    )
+
+
+def project_transferred(project_name: str, actor_name: str, url: str) -> Message:
+    subject = f"Trace project ownership transferred: {project_name}".replace("\r", "").replace("\n", "")
+    return render_message(
+        "project_transferred", subject, project_name=project_name, actor_name=actor_name, url=url,
+    )

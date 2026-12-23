@@ -1,5 +1,7 @@
 """Fail-closed project store for authenticated hosted requests."""
 
+from __future__ import annotations
+
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -8,7 +10,25 @@ from tracecad.store import _identifier, _slug
 
 from .context import require
 from .db import audit, connect, now, uid
-from .policy import project_access
+from .policy import access_source, effective_role, project_access
+
+
+def _project_rows(conn, user_id):
+    return conn.execute(
+        """SELECT p.slug, p.owner_id, owner.display_name AS owner_name,
+                  owner.status AS owner_status, p.general_access, m.role AS direct_role,
+                  (SELECT count(*) FROM project_members pm
+                   JOIN users mu ON mu.id = pm.user_id
+                   WHERE pm.project_id = p.id
+                     AND (p.owner_id = %s OR mu.status = 'active')) AS member_count
+           FROM projects p
+           JOIN users owner ON owner.id = p.owner_id
+           LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = %s
+           WHERE p.state = 'active'
+             AND (p.owner_id = %s OR m.user_id IS NOT NULL
+                  OR (p.general_access <> 'private' AND owner.status = 'active'))""",
+        (user_id, user_id, user_id),
+    ).fetchall()
 
 
 class ScopedStore:
@@ -19,15 +39,44 @@ class ScopedStore:
     def list(self) -> list[dict]:
         principal = require()
         with connect(principal.db) as conn:
-            rows = conn.execute(
-                """SELECT p.slug, p.owner_id, m.role
-                   FROM projects p LEFT JOIN project_members m
-                     ON m.project_id = p.id AND m.user_id = %s
-                   WHERE p.state = 'active' AND (p.owner_id = %s OR m.user_id IS NOT NULL)""",
-                (principal.user_id, principal.user_id),
-            ).fetchall()
-        roles = {row["slug"]: "owner" if row["owner_id"] == principal.user_id else row["role"] for row in rows}
-        return [{**item, "role": roles[item["name"]]} for item in self._store.list() if item["name"] in roles]
+            rows = _project_rows(conn, principal.user_id)
+        roles = {
+            row["slug"]: effective_role(
+                row["owner_id"], principal.user_id, row["direct_role"], row["general_access"],
+                owner_active=row["owner_status"] == "active",
+            )
+            for row in rows
+        }
+        return [
+            {**item, "role": roles[item["name"]]}
+            for item in self._store.list() if item["name"] in roles and roles[item["name"]] is not None
+        ]
+
+    def list_with_sharing(self) -> list[dict]:
+        principal = require()
+        with connect(principal.db) as conn:
+            rows = _project_rows(conn, principal.user_id)
+        rows_by_slug = {row["slug"]: row for row in rows}
+        result = []
+        for item in self._store.list():
+            if item["name"] not in rows_by_slug:
+                continue
+            row = rows_by_slug[item["name"]]
+            owner_active = row["owner_status"] == "active"
+            role = effective_role(
+                row["owner_id"], principal.user_id, row["direct_role"], row["general_access"],
+                owner_active=owner_active,
+            )
+            if role is None:
+                continue
+            source = access_source(row["owner_id"], principal.user_id, row["direct_role"])
+            result.append({
+                **item, "role": role, "direct_role": row["direct_role"], "access_source": source,
+                "general_access": row["general_access"] if owner_active else "private",
+                "owner_name": row["owner_name"],
+                "member_count": int(row["member_count"]) if source in {"owner", "direct"} else None,
+            })
+        return result
 
     def inspect(self, name: str, revision: str | None = None) -> dict:
         principal = require()

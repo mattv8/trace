@@ -37,6 +37,11 @@ doesn't become healthy, run `docker compose logs web`. Compose doesn't roll
 back automatically. Going back to an older release means restoring the backup
 made before the upgrade, with that release's image and Compose file.
 
+Identity migration `003_project_sharing.sql` adds `projects.general_access`.
+Once applied, older Trace images refuse to start against that database because
+they strictly validate migration versions and checksums. To roll back, restore
+the backup made before the upgrade with its matching image and Compose file.
+
 ### Upgrade to a release with firmware runs
 
 Firmware runs need the `emulator` service, which an image update alone does not
@@ -255,7 +260,11 @@ color codes remain in the output.
 Run `docker compose exec web tracecad accounts recover owner@example.org` in a
 private terminal. Open the printed single-use reset link within 30 minutes.
 
-## Enable password reset emails
+## Enable email notifications
+
+SMTP delivers password recovery emails and optional project-sharing
+notifications. Ownership transfers automatically notify the new owner when
+SMTP is configured.
 
 Set `TRACE_SMTP_HOST` and `TRACE_SMTP_FROM` in the protected `.env`. Use a bare
 sender address approved by the relay. Trace uses STARTTLS on port 587 by default;

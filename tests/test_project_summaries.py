@@ -255,6 +255,29 @@ def test_accounts_list_excludes_other_users(identity_db, tmp_path, monkeypatch):
     assert seen == ["alice-board", "viewer-board"]
     assert len(queries) == 1
     assert [item["name"] for item in projects] == seen
+    assert {key: projects[0][key] for key in (
+        "owner_name", "general_access", "access_source", "direct_role", "member_count"
+    )} == {
+        "owner_name": "alice", "general_access": "private", "access_source": "direct",
+        "direct_role": "viewer", "member_count": 1,
+    }
+    assert projects[1]["access_source"] == "owner"
+    assert isinstance(projects[1]["member_count"], int)
+    assert all("owner_email" not in item for item in projects)
+    with connect(identity_db, write=True) as conn:
+        conn.execute("UPDATE projects SET general_access = 'editor' WHERE id = %s", (project_id,))
+    with bind(Principal(identity_db, "bob", "member", "web")):
+        workspace_projects = endpoint()
+    shared = next(item for item in workspace_projects if item["name"] == "alice-board")
+    assert (shared["access_source"], shared["direct_role"], shared["member_count"]) == ("workspace", None, None)
+    assert shared["general_access"] == "editor"
+    assert "owner_email" not in shared
+    with connect(identity_db, write=True) as conn:
+        conn.execute("UPDATE users SET status = 'disabled' WHERE id = 'alice'")
+    with bind(Principal(identity_db, "bob", "member", "web")):
+        assert [item["name"] for item in endpoint()] == ["bob-board"]
+    with bind(viewer):
+        assert endpoint()[0]["general_access"] == "private"
     with connect(identity_db, write=True) as conn:
         conn.execute("DELETE FROM project_members WHERE project_id = %s AND user_id = 'viewer'", (project_id,))
     seen.clear()

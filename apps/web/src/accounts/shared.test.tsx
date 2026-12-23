@@ -1,7 +1,7 @@
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { expect, test } from 'vitest'
-import { ConfirmAction, PageShell, Panel, ResourceStatus, SecretBanner, formatDate, formatTime } from './shared'
+import { ConfirmAction, CopyButton, InlineConfirm, PageShell, Panel, ResourceStatus, SecretBanner, formatDate, formatTime } from './shared'
 
 test('page and panel expose labelled, focusable headings and panel errors', () => {
   const html = renderToStaticMarkup(createElement(PageShell, {
@@ -48,4 +48,21 @@ test('dates use localized short dates and times without seconds', () => {
   expect(formatTime(null)).toBe('Never')
   expect(formatDate(seconds)).toBe(new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' }).format(date))
   expect(formatTime(seconds)).toBe(new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(date))
+})
+
+test('copy and inline confirmation expose customizable controls', () => {
+  const copy = renderToStaticMarkup(createElement(CopyButton, { id: 'copy-link', text: 'link', label: 'Copy link', idleText: 'Copy URL' }))
+  expect(copy).toContain('id="copy-link"')
+  expect(copy).toContain('aria-label="Copy link"')
+  expect(copy).toContain('>Copy URL</button>')
+  expect(copy).toContain('role="status"')
+  const confirm = renderToStaticMarkup(createElement(InlineConfirm, {
+    id: 'confirm-remove', confirmLabel: 'Remove', consequence: 'Access ends.',
+    subject: 'Sam', disabled: false, onConfirm: () => {}, onCancel: () => {},
+  }))
+  expect(confirm).toContain('id="confirm-remove" class="confirm-action"')
+  expect(confirm).toContain('data-armed="true" role="group" aria-describedby=')
+  expect(confirm).toContain('Access ends.')
+  expect(confirm).toContain('aria-label="Remove Sam"')
+  expect(confirm).toContain('>Cancel</button>')
 })

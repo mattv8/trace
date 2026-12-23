@@ -1,13 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { LogoMark } from './LogoMark'
-import { modifiedLabel, sortProjects, statusPills } from './projectHome'
+import { MetaRow } from './MetaRow'
+import { emptyFilterMessage, matchesProjectFilter, modifiedLabel, projectAccessLabel, projectFilterCounts, projectOwnerLabel, sortProjects, statusPills, type ProjectFilter } from './projectHome'
 import { useTheme } from './theme'
 import type { ProjectPreview, ProjectSummary } from './types'
 import './ProjectHome.css'
 
 type PreviewFile = NonNullable<ProjectPreview['file']>
 type LoadPreview = (name: string, jobId: string, file: PreviewFile) => Promise<Blob>
-interface Props { projects: ProjectSummary[]; load: LoadPreview; focusName: string; focusOnMount?: boolean; onFocusConsumed?: () => void; notice?: string; hidden?: boolean }
+interface Props { projects: ProjectSummary[]; load: LoadPreview; focusName: string; focusOnMount?: boolean; onFocusConsumed?: () => void; notice?: string; noticeTone?: 'warning' | 'info'; hidden?: boolean; accountMode?: boolean }
+
+const filters: { key: ProjectFilter; label: string }[] = [
+  { key: 'all', label: 'All' }, { key: 'mine', label: 'Mine' },
+  { key: 'shared', label: 'Shared with me' }, { key: 'workspace', label: 'All members' },
+]
 
 class PreviewQueue {
   private active = 0
@@ -33,7 +39,7 @@ class PreviewQueue {
   }
 }
 
-function ProjectCard({ project, load, queue }: { project: ProjectSummary; load: React.RefObject<LoadPreview>; queue: PreviewQueue }) {
+function ProjectCard({ project, load, queue, accountMode }: { project: ProjectSummary; load: React.RefObject<LoadPreview>; queue: PreviewQueue; accountMode?: boolean }) {
   const card = useRef<HTMLLIElement>(null)
   const [near, setNear] = useState(false)
   const [image, setImage] = useState<{ key: string; url: string | null } | null>(null)
@@ -87,6 +93,8 @@ function ProjectCard({ project, load, queue }: { project: ProjectSummary; load: 
         : !file || !jobId ? 'No preview yet' : ''
   const validDate = project.modified_at && Number.isFinite(Date.parse(project.modified_at))
   const pills = statusPills(project)
+  const ownerLabel = projectOwnerLabel(project)
+  const accessLabel = projectAccessLabel(project)
   return <li className="project-card" data-project-card={project.name} ref={card}>
     <div className="project-preview" data-project-preview={project.name}>
       {currentImage?.url ? (file === 'schematic.svg'
@@ -96,6 +104,10 @@ function ProjectCard({ project, load, queue }: { project: ProjectSummary; load: 
     </div>
     <div className="project-card-text">
       <h3><a href={'#/projects/' + encodeURIComponent(project.name)}>{project.name}</a></h3>
+      {accountMode && <div className="project-card-meta" data-project-meta={project.name}><MetaRow items={[
+        ownerLabel && <span key="owner" data-project-owner>{ownerLabel}</span>,
+        <span key="access" data-project-access>{accessLabel}</span>,
+      ].filter(Boolean)} /></div>}
       {file === 'schematic.svg' && !pills.some(pill => pill.text === 'Schematic') && <span className="sr-only">Schematic preview</span>}
       {validDate && <time dateTime={project.modified_at!} title={new Date(project.modified_at!).toLocaleString()}>{modifiedLabel(project.modified_at)}</time>}
     </div>
@@ -105,15 +117,21 @@ function ProjectCard({ project, load, queue }: { project: ProjectSummary; load: 
   </li>
 }
 
-export function ProjectHome({ projects, load, focusName, focusOnMount = true, onFocusConsumed, notice, hidden }: Props) {
+export function ProjectHome({ projects, load, focusName, focusOnMount = true, onFocusConsumed, notice, noticeTone = 'warning', hidden, accountMode = false }: Props) {
   const title = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLUListElement>(null)
+  const hasShown = useRef(false)
   const loadRef = useRef(load)
   loadRef.current = load
   const queue = useRef(new PreviewQueue()).current
   const { resolved } = useTheme()
+  const [filter, setFilter] = useState<ProjectFilter>('all')
+  const counts = projectFilterCounts(projects)
+  const visible = sortProjects(accountMode ? projects.filter(project => matchesProjectFilter(project, filter)) : projects)
 
   useEffect(() => {
+    if (hidden || hasShown.current) return
+    hasShown.current = true
     if (focusOnMount) {
       const target = Array.from(list.current?.querySelectorAll<HTMLLIElement>('[data-project-card]') ?? [])
         .find(card => card.dataset.projectCard === focusName)?.querySelector('a')
@@ -121,19 +139,22 @@ export function ProjectHome({ projects, load, focusName, focusOnMount = true, on
       else title.current?.focus()
     }
     onFocusConsumed?.()
-  // Focus only on entry, not when the project list refreshes.
-  }, [])
+  }, [hidden, focusOnMount, focusName, onFocusConsumed])
 
   return <section id="project-home" className="page" data-resolved-theme={resolved} hidden={hidden}>
     <header className="page-header">
       <div>
         <h2 className="page-title" tabIndex={-1} ref={title}>Projects</h2>
-        <p className="page-subtitle">{projects.length} {projects.length === 1 ? 'project' : 'projects'}, most recently modified first</p>
+        <p className="page-subtitle">{visible.length} {visible.length === 1 ? 'project' : 'projects'}, most recently modified first</p>
       </div>
+      {accountMode && <div id="project-filter" className="segmented project-filter" role="group" aria-label="Show projects">
+        {filters.map(({ key, label }) => <button key={key} className="project-filter-btn" type="button" aria-pressed={filter === key} onClick={() => setFilter(key)}>{label} <span className="num project-filter-count">{counts[key]}</span></button>)}
+      </div>}
     </header>
-    {notice && <div className="banner" data-tone="warning" role="status">{notice}</div>}
+    {notice && <div className="banner" data-tone={noticeTone} role="status">{notice}</div>}
+    {accountMode && visible.length === 0 ? <div id="project-list-empty" className="empty-state" data-inline>{emptyFilterMessage(filter)}</div> :
     <ul id="project-list" ref={list} role="list">
-      {sortProjects(projects).map(project => <ProjectCard key={project.name} project={project} load={loadRef} queue={queue} />)}
-    </ul>
+      {visible.map(project => <ProjectCard key={project.name} project={project} load={loadRef} queue={queue} accountMode={accountMode} />)}
+    </ul>}
   </section>
 }

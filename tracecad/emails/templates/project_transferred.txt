@@ -1,0 +1,10 @@
+Project ownership transferred
+
+{{ actor_name }} transferred ownership of {{ project_name }} to you.
+
+Open project:
+{{ url }}
+
+--
+Automated email from Trace.
+You received this because ownership of a Trace project was transferred to your account.

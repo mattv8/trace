@@ -108,6 +108,17 @@ def test_mcp_uses_caller_permissions_on_every_request(identity_db, tmp_path, mon
         assert owner.delete(f"{path}/{account['id']}").status_code == 200
         assert tool(second)
         assert member.get("/api/onboarding").json()["project_count"] == 0
+        assert owner.post(f"/api/projects/{name}/access", json={"general_access": "viewer"}).is_success
+        assert not tool(second)
+        result = transport.post("/mcp", headers={
+            "Authorization": f"Bearer {second}", "Accept": "application/json, text/event-stream"
+        }, json={"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "project_list", "arguments": {}}})
+        assert result.status_code == 200
+        body = result.json()["result"]
+        assert not body["isError"]
+        assert name in str(body)
+        assert "owner_name" not in str(body) and "owner_email" not in str(body)
 
 
 def test_reset_during_token_request_invalidates_issuing_session(identity_db, tmp_path, monkeypatch):

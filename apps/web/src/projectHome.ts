@@ -2,6 +2,46 @@ import type { ProjectSummary } from './types'
 
 export interface StatusPill { text: string; tone: 'neutral' | 'warning' | 'info' | 'fail' }
 
+export type ProjectFilter = 'all' | 'mine' | 'shared' | 'workspace'
+
+export function matchesProjectFilter(project: ProjectSummary, filter: ProjectFilter): boolean {
+  switch (filter) {
+    case 'all': return true
+    case 'mine': return project.role === 'owner'
+    case 'shared': return project.role !== 'owner' && project.access_source === 'direct'
+    case 'workspace': return project.general_access === 'viewer' || project.general_access === 'editor'
+  }
+}
+
+export function projectFilterCounts(projects: ProjectSummary[]): Record<ProjectFilter, number> {
+  return {
+    all: projects.length,
+    mine: projects.filter(project => matchesProjectFilter(project, 'mine')).length,
+    shared: projects.filter(project => matchesProjectFilter(project, 'shared')).length,
+    workspace: projects.filter(project => matchesProjectFilter(project, 'workspace')).length,
+  }
+}
+
+export function projectOwnerLabel(project: ProjectSummary): string {
+  return project.role === 'owner' ? 'You' : project.owner_name ?? ''
+}
+
+export function projectAccessLabel(project: ProjectSummary): string {
+  if (project.general_access === 'editor') return 'All members can edit'
+  if (project.general_access === 'viewer') return 'All members can view'
+  if (typeof project.member_count === 'number' && project.member_count > 0) return `Shared with ${project.member_count}`
+  return 'Private'
+}
+
+export function emptyFilterMessage(filter: ProjectFilter): string {
+  switch (filter) {
+    case 'mine': return 'No owned projects yet.'
+    case 'shared': return 'No projects are shared with you yet.'
+    case 'workspace': return 'No projects are open to all Trace members.'
+    case 'all': return 'No projects available.'
+  }
+}
+
 export function sortProjects(projects: ProjectSummary[]): ProjectSummary[] {
   const timestamp = (value?: string | null) => {
     const parsed = value ? Date.parse(value) : NaN

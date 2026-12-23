@@ -7,3 +7,14 @@
   .share-member-identity { grid-column: 1 / -1; }
   .share-member-role, .share-form-role { width: 100%; }
 }
+.share-picker { position: relative; min-width: 0; }
+.share-picker-list { position: absolute; left: 0; right: 0; z-index: var(--z-menu); margin: 0; padding: var(--space-1); max-height: min(320px, 50vh); overflow-y: auto; list-style: none; background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-control); box-shadow: var(--shadow-overlay); }
+.share-picker-option, .share-picker-empty { display: grid; gap: var(--space-1); padding: var(--space-2); overflow-wrap: anywhere; }
+.share-picker-option[data-active='true'], .share-picker-option:not([aria-disabled='true']):hover { background: var(--color-hover); }
+.share-picker-option[aria-disabled='true'] { color: var(--color-text-secondary); cursor: default; }
+.share-notify-label, .share-transfer-form { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.share-member-identity { min-width: 0; overflow-wrap: anywhere; }
+@media (pointer: coarse) {
+  .share-picker-option, .share-notify-label { min-height: var(--h-touch); }
+  .share-notify-checkbox { width: 20px; height: 20px; }
+}

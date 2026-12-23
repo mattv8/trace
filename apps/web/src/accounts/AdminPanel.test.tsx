@@ -8,7 +8,7 @@ import { AdminActivity } from './AdminActivity'
 
 const renderAdmin = () => renderToStaticMarkup(createElement(AdminPanel, { onClose: () => {} }))
 const renderAccount = () => renderToStaticMarkup(createElement(AccountPanel, { email: 'a@example.com', onClose: () => {}, onProjectRestored: () => {} }))
-const renderShare = () => renderToStaticMarkup(createElement(SharePanel, { name: 'bench', onClose: () => {}, onChanged: () => {}, onArchived: () => {} }))
+const renderShare = () => renderToStaticMarkup(createElement(SharePanel, { name: 'bench', currentUserId: 'u1', onClose: () => {}, onChanged: () => {}, onArchived: () => {}, onLeft: () => {} }))
 
 test('admin panel starts on members without opening expensive views', () => {
   const html = renderAdmin()

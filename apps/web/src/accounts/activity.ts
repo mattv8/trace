@@ -47,6 +47,10 @@ const labels: Record<string, string> = {
   'project.save': 'Saved revision', 'project.restore': 'Restored revision',
   'project.archive': 'Archived project', 'project.unarchive': 'Restored archived project',
   'project.member.grant': 'Shared project', 'project.member.revoke': 'Removed project access',
+  'project.access.update': 'Changed project general access',
+  'project.member.leave': 'Left shared project',
+  'project.owner.transfer': 'Transferred project ownership',
+  'project.notification.queue': 'Queued share email',
   'job.submit': 'Started job', 'simulation.start': 'Started simulation',
   'simulation.finish': 'Finished simulation', 'firmware.run': 'Ran firmware',
 }

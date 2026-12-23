@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% from "components/heading.html" import heading %}
+{% from "components/paragraph.html" import paragraph %}
+{% from "components/button.html" import button %}
+{% from "components/link_fallback.html" import link_fallback %}
+{% from "components/footer.html" import footer %}
+{% block preheader %}A Trace project was shared with you.{% endblock %}
+{% block content %}
+{{ heading("A project was shared with you") }}
+{{ paragraph(actor_name ~ " shared " ~ project_name ~ " with you.") }}
+{{ paragraph("Your role is " ~ role_label ~ ": you can " ~ role_description ~ ".") }}
+{{ button(url, "Open project") }}
+{{ link_fallback(url, "If the button doesn't work, copy this link into your browser:") }}
+{% endblock %}
+{% block email_footer %}{{ footer("You received this because a Trace project was shared with your account.") }}{% endblock %}

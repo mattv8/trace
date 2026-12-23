@@ -1,0 +1,12 @@
+A project was shared with you
+
+{{ actor_name }} shared {{ project_name }} with you.
+
+Your role is {{ role_label }}: you can {{ role_description }}.
+
+Open project:
+{{ url }}
+
+--
+Automated email from Trace.
+You received this because a Trace project was shared with your account.

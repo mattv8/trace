@@ -1,15 +1,17 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { MetaRow } from './MetaRow'
-import type { Component, Job, Project } from './types'
+import type { Component, GeneralAccess, Job, Project } from './types'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks', 'Lab'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
-type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron'
+type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team'
 
 export function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
+    Lock: 'M5 9h10v8H5z M7 9V6.5a3 3 0 016 0V9',
+    Team: 'M7.5 9.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z M3 16c0-2.5 2-4 4.5-4s4.5 1.5 4.5 4 M13.5 10a2 2 0 100-4 M13 12.2c2 .3 3.8 1.6 3.8 3.8',
     Files: 'M4 2h7l4 4v12H4z M11 2v4h4',
     Schematic: 'M2 10h4m8 0h4M6 6v8l8-4z',
     PCB: 'M3 3h14v14H3z M6 3v4h4V3 M10 17v-4h4v4 M3 10h3m8 0h3',
@@ -46,6 +48,9 @@ interface ViewTabsProps {
   findingCount: number
   addOpen: boolean
   inspectorOpen: boolean
+  shareOpen?: boolean
+  generalAccess?: GeneralAccess
+  onShare?: () => void
   onActivate: (tab: string) => void
   onClose: (tab: string) => void
   onAddOpen: (open: boolean) => void
@@ -53,6 +58,7 @@ interface ViewTabsProps {
 }
 
 export function ViewTabs(props: ViewTabsProps) {
+  const accessState = props.generalAccess === 'editor' ? 'All Trace members can edit' : props.generalAccess === 'viewer' ? 'All Trace members can view' : 'Private'
   const tabs = orderedTabs(props.openTabs)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
@@ -118,7 +124,10 @@ export function ViewTabs(props: ViewTabsProps) {
           ))}</div>}
         </span>
       </div>
+      <div id="view-tabs-actions">
+      {props.onShare && <button id="share-trigger" type="button" className="icon-btn share-trigger" aria-controls="share-panel" aria-pressed={!!props.shareOpen} aria-label={props.generalAccess === undefined ? 'Share project' : `Share project, ${accessState}`} title={props.generalAccess === undefined ? 'Share project' : props.generalAccess === 'editor' ? 'All Trace members can edit' : props.generalAccess === 'viewer' ? 'All Trace members can view' : 'Private: invited people only'} onClick={props.onShare}><Icon name={props.generalAccess === 'viewer' || props.generalAccess === 'editor' ? 'Team' : 'Lock'} /> <span>Share</span></button>}
       <button id="inspector-toggle" className="icon-btn" aria-label="Inspector" aria-controls="inspector" aria-expanded={props.inspectorOpen} disabled={props.tab === 'Lab'} title={props.tab === 'Lab' ? 'Inspector is not available in Lab' : undefined} onClick={props.onInspector}><Icon name="Inspect" /> <span>Inspect</span></button>
+      </div>
     </nav>
   )
 }
