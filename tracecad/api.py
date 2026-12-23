@@ -356,7 +356,9 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     routes.install(app, identity_db)
     from tracecad.firmware.routes import install as install_firmware
+    from tracecad.git_tracking import install as install_git_tracking
 
+    install_git_tracking(app, store)
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:

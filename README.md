@@ -332,6 +332,9 @@ For revision-bound MCU qualification, see [Firmware Lab](docs/firmware-lab.md).
 It needs a separate firmware worker and records modeled digital evidence, not
 physical hardware proof.
 
+To commit a pinned board revision alongside firmware sources, see
+[Tracking a Trace revision in Git](docs/git-tracking.md).
+
 In **Files → PCBWay package**, select **Run checks and build package**. Agents
 can call `manufacturing_export` and inspect `job_status.gate`. The worker runs
 KiCad and simulation on the selected revision. A blocked result lists the

@@ -81,7 +81,15 @@ class FirmwareUnavailable(Exception):
 
 
 def ledger_for(store, name: str) -> Ledger:
-    return Ledger(store.evidence_dir(name).parent / "firmware-lab")
+    return Ledger(_ledger_root(store, name))
+
+
+def _ledger_root(store, name: str) -> Path:
+    return store.evidence_dir(name).parent / "firmware-lab"
+
+
+def assignment_digests(store, name: str, revision: str) -> dict[str, str]:
+    return Ledger.read_assignments(_ledger_root(store, name), revision)
 
 
 def read_image(root: Path, image: str) -> bytes:

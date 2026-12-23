@@ -52,6 +52,9 @@ def test_project_and_schematic_cas(server):
     created = call(server, "project_create", design=design)
     revision = created["revision"]
     assert call(server, "project_snapshot", name="test") == revision
+    result = call(server, "project_git_snapshot", name="test", revision=revision)
+    assert result["manifest"]["revision"] == revision
+    assert "files" not in result
     changed = call(server, "schematic_apply", name="test", expected=revision,
                    upsert=[{"ref": "R1", "pins": {"2": "VCC"}}], remove=[])
     assert changed["design"]["components"] == [{"ref": "R1", "pins": {"2": "VCC"}}]
@@ -87,6 +90,7 @@ def test_project_rules_refuses_invalid_rules_and_stale_revisions(tmp_path):
     for rules, message in (({}, "at least one"), ({"pads": {"R1": "GND"}}, "pattern"), ({"nots": {}}, "Extra inputs")):
         with pytest.raises(Exception, match=message):
             call(server, "project_rules", name="led-circuit", expected=first, rules=rules)
+    assert call(server, "project_git_snapshot", name="led-circuit", revision=first)["manifest"]["revision"] == first
     assert call(server, "project_snapshot", name="led-circuit") == first
     call(server, "project_record", name="led-circuit", expected=first, note="A later change")
     with pytest.raises(Exception, match="conflict"):
