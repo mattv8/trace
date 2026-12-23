@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { changedChecks, checkWords, comparisonLine, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResults, previousResult, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
 
 describe('source words', () => {
   it.each([
@@ -32,6 +32,17 @@ describe('result title', () => {
   ])('for %s', (_label, settings, expected) => {
     expect(resultTitle({ settings })).toBe(expected)
   })
+
+  it('names a fault replay by its case after the settings title', () => {
+    expect(resultTitle({ settings: { scenario: 'door' }, fault_case: 'A7-dig' })).toBe('door, fault A7-dig')
+    expect(resultTitle({ settings: null, fault_case: 'A7-dig' })).toBe('Analysis, fault A7-dig')
+  })
+})
+
+describe('fault replay notice', () => {
+  it('says the replay is experimental and cannot qualify a board, with its case', () => {
+    expect(faultReplayNotice('A7-dig')).toBe('Experimental fault replay, case A7-dig. No physical validation. Cannot qualify a board for export.')
+  })
 })
 
 describe('result badges', () => {
@@ -48,6 +59,13 @@ describe('result badges', () => {
     ['no count', 'simulated', clean, [{ word: 'Simulated', tone: 'info' }]],
   ])('%s', (_label, status, checks, expected) => {
     expect(resultBadges({ status, checks })).toEqual(expected)
+  })
+
+  it('adds an experimental warning tag to a fault replay, after its status', () => {
+    expect(resultBadges({ status: 'partial', checks: { pass: 0, fail: 0, unknown: 0 }, fault_case: 'A7-dig' })).toEqual([
+      { word: 'Partial', tone: 'warning' },
+      { word: 'Experimental', tone: 'warning', variant: 'tag' },
+    ])
   })
 })
 
@@ -78,6 +96,30 @@ describe('previous result', () => {
     const older = { ...sameSettings, id: 'older', created: '2026-12-20T12:00:00Z' }
     expect(previousResult([older, sameSettings, current], current)).toEqual(sameSettings)
   })
+
+  describe('fault replays', () => {
+    const digest = 'a'.repeat(64)
+    const fault = { ...current, fault_case: 'A7-dig', stimulus_sha256: digest }
+    const earlier = { ...sameSettings, fault_case: 'A7-dig', stimulus_sha256: digest }
+    it.each([
+      ['same case, trace and settings', [earlier], earlier],
+      ['another case', [{ ...earlier, fault_case: 'A6-float' }], undefined],
+      ['another trace', [{ ...earlier, stimulus_sha256: 'b'.repeat(64) }], undefined],
+      ['an ordinary run with the same settings', [sameSettings], undefined],
+      ['a fault with no trace digest', [{ ...earlier, stimulus_sha256: null }], undefined],
+    ])('%s', (_label, results, expected) => {
+      expect(previousResult([...results, fault], fault)).toEqual(expected)
+    })
+
+    it('never compares a current fault that has no trace digest', () => {
+      const undigested = { ...fault, stimulus_sha256: null }
+      expect(previousResult([{ ...earlier, stimulus_sha256: null }, undigested], undigested)).toBeUndefined()
+    })
+
+    it('does not compare an ordinary run with an earlier fault replay', () => {
+      expect(previousResult([earlier, current], current)).toBeUndefined()
+    })
+  })
 })
 
 describe('changed checks', () => {
@@ -100,5 +142,12 @@ describe('comparison line', () => {
     ['two checks changed', { check_status: { 'Supply rail': 'pass', 'Reset sequencing': 'fail', Clock: 'pass' } }, 'Previous result with these settings: 2 checks changed (Reset sequencing, Supply rail).'],
   ])('%s', (_label, previous, expected) => {
     expect(comparisonLine(previous, current)).toBe(expected)
+  })
+
+  it('names the fault case, trace and settings for a fault replay', () => {
+    const previous = { check_status: { 'Supply rail': 'pass', 'Reset sequencing': 'pass', Clock: 'pass' } }
+    expect(comparisonLine(previous, { ...current, fault_case: 'A7-dig' })).toBe(
+      'Previous fault replay of case A7-dig with this trace and these settings: 1 check changed (Supply rail).',
+    )
   })
 })

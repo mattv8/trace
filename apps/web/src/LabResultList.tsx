@@ -21,7 +21,11 @@ export function LabResultList({ results, revision, selected, fresh, loading, err
   const now = new Date()
   const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)}>
     <span>{resultTitle(result)}</span>
-    <span className="lab-result-badges">{resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}{fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}{older && <span className="mono muted">{result.revision.slice(0, 12)}</span>}</span>
+    <span className="lab-result-badges">
+      {resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone} data-variant={badge.variant}>{badge.word}</span>)}
+      {fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}
+      {older && <span className="mono muted">{result.revision.slice(0, 12)}</span>}
+    </span>
     <span className="muted"><MetaRow items={[SOURCE_WORDS[result.source], relativeTime(result.created, now)]} /></span>
   </button>
   return <nav id="lab-result-list" className="panel lab-result-panel" aria-label="Simulation results">

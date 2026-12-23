@@ -89,6 +89,7 @@ export type LabReport = {
   engine: string
   version?: string
   waveform_sha256?: string
+  fault_case?: string
   axis: 'ms' | 's' | 'V' | 'A' | 'Hz'
   x: number[]
   traces: LabTrace[]
@@ -101,5 +102,5 @@ export type LabReport = {
   coverage?: LabCoverage
 }
 
-export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null }
+export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null }
 export type LabStoredResult = { id: string; revision: string; created: string; source: LabResultSummary['source']; report: LabReport }
