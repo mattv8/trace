@@ -581,12 +581,17 @@ def exercise_hash_lookup_archive(page: Page, url: str) -> None:
     menu(page, "Share project…")
 
 
-def exercise_long_project(page: Page) -> None:
+def exercise_long_project(page: Page, url: str) -> None:
     page.locator("#share-panel").get_by_role("button", name="Close").click()
     picker = page.get_by_role("combobox", name="Project")
     picker.select_option(LONG_PROJECT)
-    menu(page, "Share project…")
-    check_close_uncovered(page, "#share-panel")
+    with hold_one_get(page, f"{url}/api/projects/{LONG_PROJECT}/sharing") as sharing:
+        menu(page, "Share project…")
+        await_held(page, sharing)
+        check_close_uncovered(page, "#share-panel")
+        check_fit(page, "#main-view .page:visible")
+        release_held(sharing)
+    expect(page.locator("#share-members")).to_be_visible()
     check_fit(page, "#main-view .page:visible")
     confirm_archive(page, LONG_PROJECT)
     expect(page.locator("#share-archived-state")).to_be_visible()
@@ -938,7 +943,7 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
     assert response.status == 200
     exercise_archive(admin, member, url)
-    exercise_long_project(admin)
+    exercise_long_project(admin, url)
     exercise_archive_races(admin, url)
     row = admin.locator("#share-members .record").filter(has_text=MEMBER)
 
