@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from tracecad.engineering import _contacts_measurement_issue, search, simulate, validate
+from tracecad.engineering import _contacts_measurement_issue, simulate, validate
 from tracecad.evidence import PHYSICAL_ONLY
 
 
@@ -25,18 +25,6 @@ def garage():
         ]
         components[0]["pins"].update({str(index * 2 - 1): f"{name}_A", str(index * 2): f"{name}_B"})
     return {"name": "garage-controller", "components": components}
-
-
-def test_search_is_casefolded_and_catalog_is_copied():
-    found = search("eSp32-mini")
-    assert found[0]["mpn"] == "ESP32-MINI-1-N4"
-    assert {"manufacturer", "source", "description"} <= found[0].keys()
-    found[0]["mpn"] = "changed"
-    assert search("ESP32-MINI")[0]["mpn"] == "ESP32-MINI-1-N4"
-    assert search("no such part") == []
-    assert {item["mpn"] for item in search("")} >= {
-        "ESP32-MINI-1-N4", "AQY212S", "LMR36510", "CP2102N"
-    }
 
 
 def test_valid_design_warns_about_unverified_load(garage):

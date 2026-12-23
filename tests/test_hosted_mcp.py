@@ -135,6 +135,30 @@ def test_hosted_exposes_exactly_the_registered_capability_map(tmp_path):
     assert not {"remote_push", "remote_inspect"} & names
 
 
+def test_component_lookup_threads_keep_hosted_principal(tmp_path, monkeypatch):
+    import threading
+
+    from tracecad import mcp_server
+    from tracecad.identity.context import current
+
+    calls = []
+
+    class FakeLookup:
+        def find(self, part, limit, user):
+            calls.append((user, current().user_id, threading.current_thread().name))
+            return {"matches": [], "status": "not_found"}
+
+    monkeypatch.setattr(mcp_server, "create_lookup", FakeLookup)
+    server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
+    with pytest.raises(Exception, match="Sign in required"):
+        _call_as(server, "", None, "component_lookup", part="TEST123")
+    for user in ("alice", "bob"):
+        result = _call_as(server, "", user, "component_lookup", part="TEST123")
+        assert user not in json.dumps(result)
+    assert [(user, principal) for user, principal, _ in calls] == [("alice", "alice"), ("bob", "bob")]
+    assert all(name != threading.current_thread().name for _, _, name in calls)
+
+
 def test_unlisted_hosted_tools_are_denied_by_default():
     with pytest.raises(PermissionError):
         authorize_call("remote_push", {"name": "demo"})

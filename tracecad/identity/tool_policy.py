@@ -31,6 +31,7 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "pcb_place": "write",
     "pcb_route": "write",
     "pcb_arrange": "write",
+    "component_lookup": None,
     "component_search": None,
     "component_inspect": None,
     "component_verify": None,

@@ -5,11 +5,25 @@ import types
 import anyio
 import pytest
 
+import tracecad.firmware.tools  # noqa: F401
+from tracecad.mcp_server import create_server
 from tracecad.store import Store
 
 
 @pytest.fixture
 def server(tmp_path, monkeypatch):
+    for key in ("TRACE_DIGIKEY_CLIENT_ID", "TRACE_DIGIKEY_CLIENT_SECRET",
+                "TRACE_DIGIKEY_ACCOUNT_ID", "TRACE_MOUSER_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    symbols = tmp_path / "symbols"
+    symbols.mkdir()
+    (symbols / "Test.kicad_sym").write_text(
+        '(kicad_symbol_lib\n\t(symbol "TEST123"\n'
+        ' (property "Description" "A test component")\n'
+        ' (property "Datasheet" "https://example.test/datasheet"))\n)'
+    )
+    monkeypatch.setenv("KICAD10_SYMBOL_DIR", str(symbols))
+
     def generate(design, destination):
         (destination / "design.json").write_text(json.dumps(design))
         for name in ("board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
@@ -17,8 +31,6 @@ def server(tmp_path, monkeypatch):
         return []
 
     monkeypatch.setitem(sys.modules, "tracecad.engine", types.SimpleNamespace(generate=generate))
-    from tracecad.mcp_server import create_server
-
     return create_server(Store(tmp_path))
 
 
@@ -54,7 +66,7 @@ def test_tools_jobs_and_catalog(server):
     job = call(server, "schematic_validate", name="demo", revision=result["revision"])
     assert job["kind"] == "checks"
     assert call(server, "job_status", name="demo", id=job["id"])["status"] == "queued"
-    assert call(server, "component_inspect", mpn="AQY212S")["mpn"] == "AQY212S"
+    assert call(server, "component_inspect", mpn="TEST123")["name"] == "TEST123"
     assert call(server, "preview_open", name="demo") == "http://127.0.0.1:8300/#/projects/demo"
 
 
@@ -110,8 +122,26 @@ def test_jobs_and_component_evidence(server):
     revision = project["revision"]
     for tool, kind in (("pcb_validate", "checks"), ("preview_generate", "preview"), ("manufacturing_export", "manufacturing")):
         assert call(server, tool, name="demo", revision=revision)["kind"] == kind
-    assert call(server, "component_search", query="AQY212S")[0]["mpn"] == "AQY212S"
-    assert call(server, "component_verify", mpn="AQY212S")["verified"] is False
+    assert call(server, "component_search", query="TEST123")[0]["name"] == "TEST123"
+    assert call(server, "component_verify", mpn="TEST123")["verified"] is False
     with pytest.raises(Exception, match="not found"):
         call(server, "component_inspect", mpn="not-a-part")
     assert isinstance(call(server, "simulation_run", name="demo"), dict)
+
+
+def test_lookup_and_legacy_wrappers(server, monkeypatch):
+    result = call(server, "component_lookup", part="TEST123", limit=1)
+    assert result["status"] == "found"
+    match = result["matches"][0]
+    assert match["source"] == "kicad" and match["match"] == "exact"
+    assert {"mpn", "manufacturer", "source", "description", "name", "datasheet", "source_url"} <= match.keys()
+    assert match["citable"] == ["https://example.test/datasheet"]
+    assert call(server, "component_inspect", mpn="TEST123") == match
+    for limit in (0, 11):
+        with pytest.raises(Exception, match="Limit"):
+            call(server, "component_lookup", part="TEST123", limit=limit)
+    with pytest.raises(Exception, match="component not found"):
+        call(server, "component_verify", mpn="missing")
+    monkeypatch.delenv("KICAD10_SYMBOL_DIR")
+    with pytest.raises(Exception, match="lookup was incomplete"):
+        call(server, "component_inspect", mpn="missing")
