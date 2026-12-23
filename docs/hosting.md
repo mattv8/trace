@@ -317,6 +317,15 @@ restart resets them. A server that uses one shared token instead of accounts has
 one shared allowance. Trace doesn't cache supplier results, but a part number or
 link saved in a design stays there.
 
+The package page has a button for one chip that has no statement yet. It is
+shown to people who can change the project, and only for suppliers with keys.
+The button sends the chip's part number from the design, not typed text. It
+counts against the same limits as a lookup. Trace shows the supplier's text
+with the supplier's name and does not save it. The person writes the reason. A
+supplier's link can fill the datasheet field, and the design keeps that link
+only when the person confirms the chips. See
+[Chips without firmware](pcbway.md#chips-without-firmware).
+
 The operator accepts each supplier's terms and is responsible for whether they
 allow this use. Digi-Key's [API user agreement](https://developer.digikey.com/api-user-agreement)
 limits use to public sites and internal purchasing tools and bars building a
