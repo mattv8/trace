@@ -6,6 +6,7 @@ import anyio
 import pytest
 
 import tracecad.firmware.tools  # noqa: F401
+from tracecad import project_notes as notes
 from tracecad.cli import example
 from tracecad.mcp_server import create_server
 from tracecad.store import Store
@@ -50,6 +51,44 @@ def call(server, tool_name, **arguments):
 def test_every_tool_says_what_it_does(server):
     tools = anyio.run(server.list_tools)
     assert [tool.name for tool in tools if not (tool.description or "").strip()] == []
+
+
+def test_project_notes_tools_preserve_design_and_enforce_versions(tmp_path):
+    store = Store(tmp_path)
+    server = create_server(store)
+    created = call(server, "project_create", design=example("led-circuit"))
+    before = store.inspect("led-circuit")
+    note = call(server, "project_note", name="led-circuit", text="First hand-off")
+    assert note["author"]["kind"] == "agent"
+    assert call(server, "project_notes", name="led-circuit")["notes"] == [note]
+    assert call(server, "project_inspect", name="led-circuit")["project_notes"]["count"] == 1
+    after = store.inspect("led-circuit")
+    assert after["revision"] == created["revision"] == before["revision"]
+    assert after["history"] == before["history"]
+    updated = call(server, "project_note", name="led-circuit", text="Updated", id=note["id"], version=1)
+    assert updated["version"] == 2
+    with pytest.raises(Exception, match="The note changed"):
+        call(server, "project_note", name="led-circuit", text="Stale", id=note["id"], version=1)
+    for args in ({"id": note["id"]}, {"version": 2}):
+        with pytest.raises(Exception, match="pass both id and version"):
+            call(server, "project_note", name="led-circuit", text="Bad", **args)
+    person = notes.add(store, "led-circuit", "Person's message", agent=False)
+    assert call(server, "project_notes", name="led-circuit", search="Person")["notes"] == [person]
+    limited = call(server, "project_notes", name="led-circuit", limit=1)
+    assert limited["total"] == 2 and len(limited["notes"]) == 1
+    for tool, args in (("project_note", {"text": "No"}), ("project_note_remove", {})):
+        with pytest.raises(Exception, match="Agents can't change notes that people wrote"):
+            call(server, tool, name="led-circuit", id=person["id"], version=1, **args)
+    assert call(server, "project_note_remove", name="led-circuit", id=note["id"], version=2) == {"removed": note["id"]}
+
+
+def test_project_notes_guidance_and_schema(tmp_path):
+    server = create_server(Store(tmp_path))
+    assert "read project_notes" in server.instructions
+    assert "leave a project_note" in server.instructions
+    description = call(server, "design_schema")["properties"]["notes"]["description"]
+    assert "Facts about the board itself" in description
+    assert "project_note" in description
 
 
 def test_project_and_schematic_cas(server):

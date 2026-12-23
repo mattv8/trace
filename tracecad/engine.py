@@ -210,7 +210,11 @@ class Design(Record):
     constraints: Constraints = Field(default_factory=Constraints)
     autoroute: bool | None = None
     routing: Routing | None = None
-    notes: list[Annotated[str, Field(max_length=4096)]] = Field(default_factory=list, max_length=256)
+    notes: list[Annotated[str, Field(max_length=4096)]] = Field(
+        default_factory=list, max_length=256,
+        description="Facts about the board itself, saved with each revision. Hand-offs, failed attempts and reasons "
+                    "belong in project_note, which does not change the design.",
+    )
     evidence: list[Evidence] = Field(default_factory=list, max_length=128)
     rules: Rules | None = Field(default=None, description="Electrical and evidence rules this design states for itself; they only add findings.")
 
