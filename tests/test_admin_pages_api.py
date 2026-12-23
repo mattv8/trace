@@ -1,5 +1,6 @@
 """Account management and administrative activity API contracts."""
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from starlette.requests import Request
@@ -35,6 +36,28 @@ def add_user(db, app, name, role="member"):
     client = TestClient(app, base_url="https://localhost", headers=HEADERS)
     assert client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).is_success
     return client
+
+
+@pytest.mark.parametrize(("method", "suffix"), [
+    ("GET", ""), ("GET", "/members"), ("POST", "/archive"), ("POST", "/unarchive"),
+])
+def test_nul_project_name_is_not_found(accounts, method, suffix):
+    owner, _ = accounts
+    response = owner.request(method, f"/api/projects/bad%00name{suffix}")
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Not found"}
+
+
+def test_identity_outage_returns_service_unavailable(accounts, monkeypatch):
+    owner, _ = accounts
+
+    def unavailable(*args):
+        raise psycopg.OperationalError("database unavailable")
+
+    monkeypatch.setattr(auth, "authenticate", unavailable)
+    response = owner.get("/api/projects")
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Identity service unavailable"}
 
 
 def test_wrong_password_preserves_credentials(identity_db, accounts):
