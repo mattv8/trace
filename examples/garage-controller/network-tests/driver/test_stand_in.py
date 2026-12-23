@@ -1,17 +1,16 @@
+import json
 import socket
 import threading
 from http.server import HTTPServer
 from types import SimpleNamespace
 
 import pytest
-from netsim import pki, secrets, selftest, standin
-from netsim.driver import (
-    OTA_SLOT_BYTES,
-    Fault,
-    OtaUploader,
-    UploadResult,
-    validate_discovery,
-)
+from driver import selftest, standin
+from driver.entities import validate_discovery
+from driver.standin import STANDIN_TARGET
+from driver.updater import OTA_SLOT_BYTES, Fault, OtaUploader, UploadResult
+from netsim import pki, secrets
+from netsim.peer import Message
 
 
 def test_discovery_matches_driver_contract():
@@ -26,14 +25,14 @@ def test_manifest_and_authentication(tmp_path):
     uploader = OtaUploader("garage-controller.local", "127.0.0.1", state.device_cert,
                            state.ota_token, state.signing_key)
     image = b"synthetic image"
-    valid = uploader._prepare(image, "2.0.0", None)
+    valid = uploader._prepare(image, "2.0.0", None, STANDIN_TARGET)
     status = standin._check_upload(valid.headers, image, state)
     assert status == 200
     for fault in (Fault.WRONG_TOKEN, Fault.BAD_SIGNATURE, Fault.DIGEST_MISMATCH, Fault.SIZE_MISMATCH):
-        request = uploader._prepare(image, "2.0.0", fault)
+        request = uploader._prepare(image, "2.0.0", fault, STANDIN_TARGET)
         status = standin._check_upload(request.headers, image, state)
         assert status == (401 if fault == Fault.WRONG_TOKEN else 400)
-    old = uploader._prepare(image, "0.0.1", None)
+    old = uploader._prepare(image, "0.0.1", None, STANDIN_TARGET)
     status = standin._check_upload(old.headers, image, state)
     assert status == 400
     status = standin._check_upload(valid.headers, image[:-1], state)
@@ -45,7 +44,7 @@ def test_oversize_signature_precedes_slot_check(tmp_path, monkeypatch):
     state = secrets.load(tmp_path)
     uploader = OtaUploader("device", "device", state.device_cert, state.ota_token, state.signing_key)
     oversize = bytes(OTA_SLOT_BYTES + 1)
-    request = uploader._prepare(oversize, "2.0.0", Fault.OVERSIZE)
+    request = uploader._prepare(oversize, "2.0.0", Fault.OVERSIZE, STANDIN_TARGET)
     assert int(request.headers["Content-Length"]) == OTA_SLOT_BYTES + 1
     real_load = standin.serialization.load_pem_public_key
     attempted, verified = [], []
@@ -66,7 +65,7 @@ def test_oversize_signature_precedes_slot_check(tmp_path, monkeypatch):
     assert verified == [True]
     attempted.clear()
     verified.clear()
-    mismatch = uploader._prepare(b"small", "2.0.0", Fault.SIZE_MISMATCH)
+    mismatch = uploader._prepare(b"small", "2.0.0", Fault.SIZE_MISMATCH, STANDIN_TARGET)
     assert int(mismatch.headers["Content-Length"]) == 5
     status = standin._check_headers(mismatch.headers, state)
     assert status == 400
@@ -94,7 +93,7 @@ def test_selftest_ota_rejects_wrong_cut_error(monkeypatch):
         def __init__(self, *args):
             pass
 
-        def upload(self, image, version, *, fault=None):
+        def upload(self, image, version, *, fault=None, target):
             if fault == Fault.CUT_UPLOAD:
                 return UploadResult(None, "", "connection failed")
             if version == "0.0.1" or fault:
@@ -115,7 +114,7 @@ def test_http_handler_rejects_incomplete_body(tmp_path):
     state = secrets.load(tmp_path)
     uploader = OtaUploader("device", "device", state.device_cert, state.ota_token, state.signing_key)
     image = b"synthetic image"
-    prepared = uploader._prepare(image, "2.0.0", None)
+    prepared = uploader._prepare(image, "2.0.0", None, STANDIN_TARGET)
     with HTTPServer(("127.0.0.1", 0), standin._handler(state)) as server:
         thread = threading.Thread(target=server.handle_request)
         thread.start()
@@ -151,6 +150,8 @@ def test_update_discovery_published_qos_one():
 
 def test_birth_requires_fresh_discovery(monkeypatch):
     class RetainedOnly:
+        """The retained configurations are there, but nothing is published again after the birth."""
+
         def __init__(self, *args, **kwargs):
             pass
 
@@ -160,16 +161,17 @@ def test_birth_requires_fresh_discovery(monkeypatch):
         def __exit__(self, *args):
             pass
 
-        def discovery(self, timeout):
-            return standin._discovery_configs("2.0.0")
+        def wait_messages(self, predicate, timeout):
+            return [Message(topic, json.dumps(config).encode(), 0, True)
+                    for topic, config in standin._discovery_configs("2.0.0").items()]
 
         def messages(self, topic):
             return []
 
-        def birth(self):
+        def publish(self, topic, payload, **kwargs):
             pass
 
-    monkeypatch.setattr(selftest, "HomeAssistant", RetainedOnly)
+    monkeypatch.setattr(selftest, "BrokerPeer", lambda *args, **kwargs: RetainedOnly())
     monkeypatch.setattr(selftest.time, "sleep", lambda _: None)
     with pytest.raises(AssertionError):
         selftest._discovery(SimpleNamespace(ca=None, ha=None))

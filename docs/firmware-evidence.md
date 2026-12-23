@@ -21,7 +21,7 @@ A record's `method` says what produced it. The table lists each label the code d
 | `calculation` | The host's encoded RMT ticks, captured on the host. No chip was emulated. | The `lab-stimulus` and `export-stimulus` gates: a circuit input, from a known capture. | Any firmware gate. The Lab's copy says: "Encoded RMT ticks captured on the host. No chip was emulated." |
 | `mock` | Not written by any code in this version. | Nothing. No gate lists `mock`. | Everything. The Lab's copy says: "A mock result cannot meet a firmware gate." |
 | `emulated-peripheral` | The pulse acceptance and the fault acceptance. Both run fixture firmware with the real IDF driver on the patched emulator, with no network. | The `firmware-pulses` gate, which the pulse acceptance produces; the `firmware-faults` gate, which the fault acceptance produces; and the `lab-stimulus` gate by its list. | Physical pin timing, drive strength and power-up glitches, and any board other than the subject target. |
-| `emulated-system` | A firmware run on a simulated network. | The `firmware-network`, `firmware-ota` and `lab-stimulus` gates, as their allow-lists state. | A real Home Assistant, GitHub-initiated updates, RF, range and antenna, and the WPA2 handshake and encryption, as the fixed exclusions list them. |
+| `emulated-system` | The network command, `tracecad esp32 accept-network`. It runs a production image in the emulator, on a simulated network, against a network suite. | The `firmware-network` gate, which the network command produces, and the `lab-stimulus` gate by its list. | A real Home Assistant, GitHub-initiated updates, RF, range and antenna, and the WPA2 handshake and encryption, as the fixed exclusions list them. |
 
 A fault record meets the `firmware-faults` gate only when every fault scenario passes all its checks and the record has no blocker. A record of a run in which the model reports a case it does not implement does not meet it. See [what to expect from a real run](esp32-lab.md#what-to-expect-from-a-real-run).
 
@@ -33,8 +33,8 @@ An intervention is any change made to the system under test, or to its emulator,
 
 The three kinds the code defines:
 
-- `environment`: a condition of the emulator, such as the seed, the instruction-count options, the RTC base, a synthetic eFuse, the flash image or the image that ran. The firmware ran unchanged under it. The pulse acceptance records six of these. Both acceptance commands also record the fixture's build record as an environment intervention with the id `build-record`, and the record's digest is in its description. The fault acceptance adds one environment intervention for each case whose action is not a poke: its id is the case id, then `fault-0-`, then the action's name, as in `A7-dig-fault-0-reset`.
-- `guest-state`: a write made into the running image from outside, such as a memory or register write. The firmware then runs in a state the real image would not reach by itself. The gate requires the intervention's `image_sha256` to match the subject's firmware, a positive `count`, and a non-empty `confirmed_by`. A record with a `guest-state` intervention carries the label "unmodified image, steered execution". The pulse acceptance writes none. The fault acceptance writes one for each poke case: `A9-gpio-out`, `A9-gpio-enable`, `A9-gpio-out-sel`, `A9-idle-level` and `A9-end-marker`. Each records the image's SHA-256, a `count` of 1 when the poke's pair holds the write, and the write that confirms it in `confirmed_by`. A poke whose pair holds no write has a `count` of 0 and no confirmation, and the gate blocks it.
+- `environment`: a condition of the emulator, such as the seed, the instruction-count options, the RTC base, a synthetic eFuse, the flash image or the image that ran. The firmware ran unchanged under it. The pulse acceptance records six of these. Both acceptance commands also record the fixture's build record as an environment intervention with the id `build-record`, and the record's digest is in its description. The fault acceptance adds one environment intervention for each case whose action is not a poke: its id is the case id, then `fault-0-`, then the action's name, as in `A7-dig-fault-0-reset`. The network command records its own environment interventions, listed in [the network record](#the-network-record).
+- `guest-state`: a write made into the running image from outside, such as a memory or register write. The firmware then runs in a state the real image would not reach by itself. The gate requires the intervention's `image_sha256` to match the subject's firmware, a positive `count`, and a non-empty `confirmed_by`. A record with a `guest-state` intervention carries the label "unmodified image, steered execution". The pulse acceptance writes none. The fault acceptance writes one for each poke case: `A9-gpio-out`, `A9-gpio-enable`, `A9-gpio-out-sel`, `A9-idle-level` and `A9-end-marker`. Each records the image's SHA-256, a `count` of 1 when the poke's pair holds the write, and the write that confirms it in `confirmed_by`. A poke whose pair holds no write has a `count` of 0 and no confirmation, and the gate blocks it. The network command writes none.
 - `guest-image`: an image that differs from the release build. The gates allow it, but no code in this version writes a record with this kind. A result that uses it applies to that image only.
 
 ## The subject
@@ -52,7 +52,9 @@ A record's subject has a kind and a target. The acceptance commands take both fr
 
 **The target** is the build profile's name, as the record states it in `profile`. It is a name, not a board. The build tool ships the profiles `tinypico`, `mini` and `fixture-native-rmt`, and a record of a derived profile names that profile. The page shows the name as given. A name must match `^[a-z0-9][a-z0-9._-]{0,63}$` (`TARGET_PATTERN` in `tracecad/evidence.py`).
 
-**A build directory without a build record** is refused by `tracecad esp32 accept` and `tracecad esp32 accept-faults`. The message is "build record is required", and the command exits with status 2 and writes no record. A record that is present but does not match its outputs, or names another source commit, is refused with its own message in the same way.
+**A build directory without a build record** is refused by `tracecad esp32 accept`, `tracecad esp32 accept-faults` and `tracecad esp32 accept-network`. The message is "build record is required", and the command exits with status 2 and writes no record. A record that is present but does not match its outputs, or names another source commit, is refused with its own message in the same way.
+
+`tracecad esp32 accept-network` refuses a test-key build before anything is launched, with the message "a test-key image is not covered in this version: the accepted update is not run". No record this version writes is a `test-key-image` record.
 
 ## The gates
 
@@ -62,14 +64,19 @@ A gate is a named claim about a record. The code's allow-lists decide what the g
 |---|---|---|---|---|---|---|
 | `firmware-pulses` | The controller source, through the real IDF RMT driver, programs the modelled RMT and GPIO matrix so GPIO25/27 are high 250 ms and GPIO32 2200 ms, and GPIO26 is never configured | `emulated-peripheral` | `A1`, `A2`, `A3`, `A4`, `A5`, each exactly once | `fixture` | `environment`, `guest-image` | shape |
 | `firmware-faults` | Named faults were injected and the modelled closure durations were recorded | `emulated-peripheral` | the 17 cases `A6-pro`, `A6-app`, `A6-both`, `A7-dig`, `A7-mwdt0-sys`, `A7-mwdt1-sys`, `A7-mwdt0-cpu`, `A7-mwdt1-cpu`, `A7-rtcwdt-sys`, `A7-rtcwdt-rtc`, `A7-poweron`, `A8`, `A9-gpio-out`, `A9-gpio-enable`, `A9-gpio-out-sel`, `A9-idle-level`, `A9-end-marker`, each exactly once, with closures | `fixture` | `environment`, `guest-state`, `guest-image` | shape |
-| `firmware-network` | The firmware image exhibited the specified provisioning, network, relay-command and manual-upload refusal outcomes in emulation | `emulated-system` | `B1` to `B8`, each exactly once | `production-image`, `profile-image` | `environment`, `guest-state` | outcome |
-| `firmware-ota` | The test-key image exhibited the specified manual-upload refusals and accepted, booted and confirmed the replacement in emulation | `emulated-system` | `B8`, exactly once | `test-key-image` | `environment`, `guest-state`, `guest-image` | outcome |
+| `firmware-network` | The firmware image passed every scenario of the named network suite in emulation | `emulated-system` | every scenario that the record's `network_suite` names, each exactly once | `production-image`, `profile-image` | `environment`, `guest-state` | outcome |
 | `lab-stimulus` | This pin trace may drive Lab co-simulation | `calculation`, `emulated-peripheral`, `emulated-system` | none; it reads a stimulus, not scenarios | any | `environment`, `guest-state`, `guest-image` | none |
 | `export-stimulus` | This stimulus may feed PCB export qualification | `calculation` | none | none | none | none |
 
 Every result of the `firmware-faults` gate carries the label "reports closure durations and answers no safety question" (`_result` in `tracecad/evidence.py`). A fault record is a statement about what the model recorded in each case. It is not a statement that the event is safe.
 
-Networked scenarios are not part of this version: the `firmware-network` and `firmware-ota` gates are defined here and are blocked, because no command in this version writes the records they need.
+### What `firmware-network` reads
+
+The network gate has no scenario list of its own. It reads the record's `network_suite` block, which names the suite and lists its scenarios. The gate requires each scenario of that block exactly once. It requires the scenarios in the block's order, and each scenario's checks to be the seven common checks followed by the suite's own checks.
+
+So the gate tests a record against the suite the record names. It does not know which suite you meant to run. Compare `network_suite.id` and `network_suite.sha256` with the suite you mean to test. The Lab's label shows the id and the first 12 digits of the digest.
+
+A passing `firmware-network` gate says that every check of that suite passed in every run. It does not say that the suite checks what its author intended. See [what a network record cannot show](#what-a-network-record-cannot-show).
 
 ### What only a measurement can close
 
@@ -86,7 +93,7 @@ The fixed list of things no firmware record is evidence for has eleven entries. 
 - GitHub-initiated updates;
 - any board other than the subject target.
 
-Every record carries this list in `not_evidence_for`, with any limitations the record adds. The pulse record adds none.
+Every record carries this list in `not_evidence_for`, with any limitations the record adds. The pulse record adds none. A network record adds its own limitations, as described in [the network record](#the-network-record).
 
 ### Why a gate refuses a record
 
@@ -123,38 +130,71 @@ A gate refuses a record for any of the reasons below. Each reason appears in the
 | has a scenario with no closures | `Scenario <id> requires closures.` |
 | does not have exactly one fault intervention for a scenario, with the id `<id>-fault-0-<action>` and the kind `guest-state` for a poke and `environment` for the others | `Scenario <id> requires exactly one <id>-fault-0-<action> intervention of kind <kind>.` |
 
-**The two networked gates, `firmware-network` and `firmware-ota`**
+**The network gate, `firmware-network`**
 
 | The record | What `blockers` says |
 |---|---|
-| has no contract marker `tierb-v2` | `Record has no tierb-v2 contract marker.` |
-| has a scenario whose checks are not the exact check names of that scenario for its subject kind, in order | `Scenario <id> checks are not the contract checks for this subject kind.` |
-| has a scenario with no launch identities | `Scenario <id> has no launch identities.` |
-| has a scenario that repeats a launch identity | `Scenario <id> repeats a launch identity.` |
-| has a scenario with fewer than three distinct launch identities | `Scenario <id> needs at least three distinct launch identities.` |
+| has no network suite | `Record has no network suite.` |
+| lacks a scenario of its network suite, or repeats one | `Scenario <id> must appear exactly once.` |
+| has a scenario that its network suite does not name | `Scenario <id> is not in the network suite.` |
+| lists its scenarios in an order other than the suite's | `Scenarios are not in network suite order.` |
+| has a scenario whose checks are not the seven common checks followed by the suite's checks for it | `Scenario <id> checks are not the network suite checks.` |
+| repeats a launch identity across its scenarios | `Record repeats a launch identity.` |
 
-One check can never pass. It is `ap-outage-not-covered`, the one check of scenario `B5`, the access point outage. A record that carries it as `pass` is blocked with `Scenario B5 check ap-outage-not-covered cannot pass: B5 is not covered.`
+The scenario rules of the table above apply to a network record too. The reproducibility rule is `Scenario <id> requires outcome reproducibility.`
 
 ## Repeatability
 
 The code defines two kinds. Each claims a different thing.
 
 - `shape`: the scenario ran at least three times, and the pin-trace shape was the same in every run. The record stores the shape digest and the pin-trace digest, and the largest difference in virtual time between runs, as `cpu_time_spread_ns`. The spread is taken for each position in the event lists, which must have the same length in every run. The claim is that the pulses repeat in shape. CPU-timed edges can differ between runs, and three runs do not cover every timing.
-- `outcome`: the scenario ran at least three times, and the same checks passed in each run. No shape digest is stored. The claim is that the result repeats.
+- `outcome`: the scenario ran at least three times, and every check passed in every run. The network scenarios use this kind. No shape digest is stored. Each run gives a verdict on each check, and the scenario's verdict combines them: any run that fails a check makes it `fail`; otherwise any run that gives it `unknown` makes it `unknown`; the check passes only when every run passes it.
 
 The fault scenarios use `shape` and also two checks that compare the runs beyond the shape:
 
 - `sequence`: every run's fault sequence must equal the first run's, in order. The sequence holds the `F` begin and end records, each reset record with its mask and causes, and each change of a relay pad (GPIO25, 27 or 32), in the tap's own order. It holds no times, so it shows where a reset lies among the relay changes, which the shape does not show.
 - `closures-agree`: every run must give a closure list, and every list must match the first run's in length and, at each position, in fault name, pin, and whether the closure ended. Closure times are not compared. A CPU-timed closure is not reproducible to the nanosecond, so the times are not part of this check. The stored closure times are the first run's.
 
+## The network record
+
+A network record has the method `emulated-system`, and it names a network suite. The network command writes it. The record holds only the scenarios the command launched.
+
+- `subject.toolchain`: the toolchain the build record states, as name and version pairs. It is empty when the record states none.
+- `network_suite`: the suite's `id`, `title`, `sha256` and `driver_sha256`, and its `scenarios`, each with its `id`, `title` and `checks`. The `sha256` is the SHA-256 of the suite's files: their relative paths and contents, sorted, with each part preceded by its length. The `driver_sha256` is the same over the files under `driver/`, taken from the start line of the first accepted run. When no run was accepted it is 64 zeros, and such a record is not stored.
+- each scenario's `checks`: the seven common checks, `runs`, `complete`, `tap`, `controls`, `resets`, `driver-identity` and `ap-handshake`, followed by the suite's own checks.
+- each scenario's `observations_sha256`: one digest per run, in run order. It is the SHA-256 of the run's canonical observation file. A run whose observation file was missing or rejected has the digest of empty content, `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, and no file is stored for it.
+- each scenario's `launch_ids`: one per run, in run order. Each is an identity the runner issued at the start of that run: 32 lower-case hexadecimal digits, the form of a version-4 UUID without hyphens.
+- `interventions`, all of kind `environment`:
+  - the six interventions that every emulator launch records: `synthetic-efuse`, `rng-seed`, `icount`, `rtc-base`, `flash-image` and `emulator-image`. The `flash-image` description names the production flash image, assembled from the build's files.
+  - `simulator-image`: the simulator's image ID.
+  - `broker-digest`: the broker image's digest, from the Compose file.
+  - `access-point`: the emulated access point's SSID and channel.
+  - `passphrase-file`: the access point's passphrase is read from a file.
+  - `compose-file`: the SHA-256 of the Compose file the command read.
+  - `build-record`: the build record, with the flags it states.
+  - `network-suite`: the suite's id and digest.
+  - `driver`: the driver's digest, when one run was accepted.
+  - for each scenario: `override-<id>` (the SHA-256 of its override text), `bound-<id>` (its `trace-end-ns`), `ntp-silent-<id>` when its time server is silent, and `control-<id>-<run>` for each run that performed control actions. Its description lists the actions in order, each with its exit code, such as `stop-broker (exit 0), start-broker (exit 0)`.
+- `not_evidence_for`: the fixed list, then the common limitation, the driver limitation and each launched scenario's own limitation from the suite, in that order. The common limitation reads: "The message broker, time server and update client are simulated, and these results do not establish behavior on physical hardware." The driver limitation reads: "The evaluation relies on the simulator's driver, whose image and digests are recorded, having written the observation file."
+
+### What a network record cannot show
+
+A network record shows what the suite declared and what the runs produced. It does not show the following.
+
+- **The suite's coverage.** The record shows the checks the suite declared and how they came out. It does not show that those checks test what the device must do. The suite's author decides what is tested.
+- **The driver.** The evaluation relies on the simulator's driver having written the observation file. The record names the driver by its digest and the simulator by its image. It does not prove that the driver behaved as its source says.
+- **Times.** The times in observation rows are the host's clock, counted from the start of the observer. They are not the emulated device's clock. The pin tap's times are the emulator's virtual time.
+- **The network.** The broker, the time server and the access point are simulated. The credentials and keys are synthetic. A passing result says nothing about the release key or about a real network.
+
 ## Storage
 
-Records and pin traces are stored as JSON files in the project's store directory:
+Records, pin traces and network observation files are stored as JSON or JSON Lines files in the project's store directory:
 
 - the record, at `projects/<project>/firmware-evidence/<sha256>.json`;
-- a pin trace, at `projects/<project>/pin-traces/<sha256>.json`.
+- a pin trace, at `projects/<project>/pin-traces/<sha256>.json`;
+- a network observation file, at `projects/<project>/firmware-observations/<sha256>.jsonl`.
 
-The store directory is `$TRACE_HOME`, or `.trace` in the current directory. A file's name is the SHA-256 digest of its canonical content: the JSON with sorted keys and no spaces. A record's name and its digest are the same value, so a record can be checked by computing its digest. The project name must be lower-case letters and digits, with single hyphens between them.
+The store directory is `$TRACE_HOME`, or `.trace` in the current directory. A file's name is the SHA-256 digest of its canonical content: the JSON with sorted keys and no spaces. A record's name and its digest are the same value, so a record can be checked by computing its digest. An observation file's name is the digest of its canonical bytes, which are its rows in sorted-key form. The project name must be lower-case letters and digits, with single hyphens between them.
 
 The writer does not overwrite a file. If a file with the same name already exists and differs, the write fails. A pin trace is written before the record that refers to it.
 
@@ -180,7 +220,7 @@ This example is labelled as an example. It shows how to read one pulse record. T
 **The emulator.** The `emulator` block names the base commit, the hashes of the patch series and of the emulator binary, the options and the seed value. A reader can compare the binary hash with a hash computed the same way from the image:
 
 ```sh
-docker run --rm --pull never --network none --entrypoint sh trace-esp32-qemu:local -c 'sha256sum "$(command -v qemu-system-xtensa)"'
+docker run --rm --pull never --network none --entrypoint sh trace-emulator:local -c 'sha256sum "$(command -v qemu-system-xtensa)"'
 ```
 
 The seed value is the emulator's `-seed` option.

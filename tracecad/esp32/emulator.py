@@ -30,7 +30,7 @@ _RTC = "base=2026-01-01T00:00:00,clock=vm"
 _OUTPUTS = ("tap.txt", "uart.log", "uart.sock", "gdb.sock")
 ENVIRONMENT = ("PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT")
 _REMOVE_TIMEOUT_S = 10.0
-# The virtual-time limit of one pulse run (the Tier A acceptance).
+# The virtual-time limit of one pulse run (the Tier A acceptance). Networked runs have their own bounds in netrun.py.
 PULSE_RUN_LIMIT_NS = 60_000_000_000
 
 

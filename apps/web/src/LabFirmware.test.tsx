@@ -104,6 +104,21 @@ function loaded(records: FirmwareEvidenceRecordView[], overrides: Partial<Firmwa
   return render({ load: { status: 'loaded', view: view({ records, ...overrides }) } })
 }
 
+it('names the network suite beside its gate and nowhere on other records', () => {
+  const suite = { id: 'demo-suite', title: 'Demo suite', sha256: 'a'.repeat(64), driver_sha256: 'b'.repeat(64),
+    scenarios: [{ id: 'hello', title: 'Hello', checks: ['observed'] }] }
+  const network = record({ method: 'emulated-system', network_suite: suite,
+    gates: [gate({ gate: 'firmware-network' })] })
+  const root = loaded([network])
+  const fields = all(root, (item) => item.attrs['data-lab-field'] === 'network-suite')
+  expect(fields).toHaveLength(1)
+  expect(textOf(fields[0])).toContain('Suite Demo suite')
+  expect(textOf(fields[0])).toContain('demo-suite')
+  expect(textOf(fields[0])).toContain('aaaaaaaaaaaa')
+  expect(hasAncestor(fields[0], (item) => item.attrs['data-gate-id'] === 'firmware-network')).toBe(true)
+  expect(all(loaded([record()]), (item) => item.attrs['data-lab-field'] === 'network-suite')).toHaveLength(0)
+})
+
 describe('firmware evidence section', () => {
   it('renders the empty state with the record command when there are no records', () => {
     const root = render()

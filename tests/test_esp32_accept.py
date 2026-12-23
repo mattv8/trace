@@ -19,13 +19,14 @@ from tracecad.lab_evidence import firmware_view
 from tracecad.store import Store
 
 PROJECT = "garage-controller"
-IMAGE = "trace-esp32-qemu:local"
+IMAGE = "trace-emulator:local"
 IMAGE_ID = "sha256:" + "e" * 64
 BINARY = "/usr/local/bin/qemu-system-xtensa"
 HASH_SCRIPT = 'sha256sum "$(command -v qemu-system-xtensa)"'
 SOURCE = "c" * 40
 # Modules that run or evaluate firmware; the HTTP and MCP servers may import none of them.
-FIRMWARE_MODULES = frozenset({"tracecad.esp32.accept", "tracecad.esp32.emulator"})
+FIRMWARE_MODULES = frozenset({"tracecad.esp32.accept", "tracecad.esp32.emulator", "tracecad.esp32.netrun",
+                              "tracecad.esp32.accept_network"})
 END_NS = 9_000_000_000
 HASH = "a" * 64
 NOW = datetime(2026, 12, 21, tzinfo=UTC)

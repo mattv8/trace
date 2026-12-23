@@ -5,6 +5,7 @@ import getpass
 import json
 import os
 import re
+import signal
 import sys
 from pathlib import Path
 
@@ -62,13 +63,32 @@ def _source_commit(value: str) -> str:
     return value
 
 
+TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def _exit_on_termination(signum: int, frame) -> None:
+    """A termination signal becomes SystemExit, so the launcher's teardown runs before the process ends."""
+    raise SystemExit(128 + signum)
+
+
 def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
     """Run a local firmware acceptance command; exit 0 when the gate passed, 1 when blocked, 2 for a refusal."""
     from .esp32 import accept as firmware
     from .esp32 import accept_faults as fault_cases
+    from .esp32 import accept_network as network
 
     try:
-        if args.esp32_command == "accept-faults":
+        if args.esp32_command == "accept-network":
+            previous = {signum: signal.signal(signum, _exit_on_termination) for signum in TERMINATION_SIGNALS}
+            try:
+                result = network.accept_network(
+                    store, args.project, suite_dir=args.suite, build=args.build, scenario_ids=args.scenarios,
+                    image=args.image, qemu=args.qemu, source_commit=args.source_commit, runs=args.runs,
+                    compose_file=args.compose_file)
+            finally:
+                for signum, handler in previous.items():
+                    signal.signal(signum, handler)
+        elif args.esp32_command == "accept-faults":
             fixture = firmware.Fixture(build=args.fixture_build, sources=args.fixture_sources,
                                        source_commit=args.source_commit)
             result = fault_cases.accept_faults(store, args.project, fixture, image=args.image, qemu=args.qemu,
@@ -94,6 +114,9 @@ def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespa
         # Beside the claim: a verified fixture is never read as the production image at its commit.
         "subject_kind": result.subject_kind,
     }
+    if args.esp32_command == "accept-network":
+        summary["observations"] = result.observations
+        summary["gate"]["label"] = result.gate.label
     if args.esp32_command == "accept-faults":
         summary["gate"]["closures"] = result.gate.closures
     print(json.dumps(summary, allow_nan=False))
@@ -147,6 +170,19 @@ def main() -> None:
     accept_parser.add_argument("--image", required=True)
     accept_parser.add_argument("--qemu", type=Path, default=Path("tools/esp32/qemu"))
     accept_parser.add_argument("--runs", type=int, default=3)
+    network = esp32_commands.add_parser("accept-network", help="Run a network suite's scenarios on the simulated network: production firmware, three runs each by default")
+    network.add_argument("--project", required=True)
+    network.add_argument("--suite", type=Path, required=True, metavar="DIR", help="The network suite's directory")
+    network.add_argument("--build", type=Path, required=True)
+    network.add_argument("--source-commit", type=_source_commit, required=True)
+    network.add_argument("--image", required=True)
+    network.add_argument("--scenario", action="append", metavar="ID", dest="scenarios",
+                         help="Run only this scenario of the suite; repeatable. Without it every scenario runs. "
+                              "The gate is then blocked for each missing scenario.")
+    network.add_argument("--qemu", type=Path, default=Path("tools/esp32/qemu"))
+    network.add_argument("--compose-file", type=Path, default=Path("tools/esp32/netsim/compose.yml"),
+                         help="The simulator's Compose file; a changed copy is trusted like the suite")
+    network.add_argument("--runs", type=int, default=3)
     faults_parser = esp32_commands.add_parser(
         "accept-faults", help="Run the fault cases on the fixture: one scenario per case, three runs each by default")
     faults_parser.add_argument("--project", required=True)

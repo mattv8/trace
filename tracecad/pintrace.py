@@ -13,7 +13,7 @@ from .evidence import digest as evidence_digest
 Drive = Literal["high", "low", "hiz", "unknown"]
 Pull = Literal["none", "up", "down", "unknown"]
 Gpio = Annotated[int, Field(ge=0, le=39)]
-# The virtual-time bound of a pin trace and of a Tier B launch. Tier A's launch and
+# The virtual-time bound of a pin trace and of a networked run. Tier A's launch and
 # co-simulation keep their own 60 s limits.
 MAX_DURATION_NS = 900_000_000_000
 MAX_EVENTS = 10000

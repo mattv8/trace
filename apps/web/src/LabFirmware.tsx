@@ -243,6 +243,9 @@ function GateRow({ gate, record }: { gate: FirmwareGateView; record: FirmwareEvi
     <div>
       <strong>{GATE_NAMES[gate.gate]}</strong>
       <p>{gate.claim}</p>
+      {gate.gate === 'firmware-network' && record.network_suite && <p data-lab-field="network-suite">
+        Suite {record.network_suite.title} (<span className="mono">{record.network_suite.id}</span>), digest <span className="mono" title={record.network_suite.sha256}>{shortHash(record.network_suite.sha256)}</span>
+      </p>}
       {reasons.length > 0 && <ul className="lab-evidence-blockers">{reasons.map((reason) => <li key={`${gate.gate}|${reason}`}>{reason}</li>)}</ul>}
       {gate.gate === 'firmware-faults' && <p className="muted">No pass or fail on safety. See the closure durations below.</p>}
     </div>

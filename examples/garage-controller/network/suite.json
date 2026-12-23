@@ -1,0 +1,51 @@
+{
+  "schema": "trace.network-suite/1",
+  "id": "garage-controller",
+  "title": "Garage controller network suite",
+  "device_host": "garage-controller.local",
+  "pins": [25, 26, 27, 32],
+  "scenarios": [
+    {
+      "id": "provisioning",
+      "title": "Provisioning",
+      "end_ns": 90000000000,
+      "ntp_silent": false,
+      "controls": [],
+      "boots": 2,
+      "checks": ["invalid-replies", "provisioned", "rebooted", "joined"],
+      "limitation": "The emulated UART and status testimony show the provisioning sequence, not the stored credential bytes, storage security, hardware UART behavior or the absence of later Wi-Fi failures."
+    },
+    {
+      "id": "broker-restart",
+      "title": "Broker restart",
+      "end_ns": 240000000000,
+      "ntp_silent": false,
+      "controls": ["stop-broker", "start-broker"],
+      "boots": 2,
+      "needs": ["firmware_version"],
+      "checks": ["disconnect-seen", "guest-mqtt-outage", "reconnect-after-start", "guest-mqtt-recovered", "discovery-republished", "online-republished", "state-republished", "no-press-observed-after-reconnect"],
+      "limitation": "Broker controls use host time. Status is sampled and topic order is observer receipt order. No firmware retry cadence, exact guest guard delay, or replay during a subscriber blind interval is established. Results apply to the simulator's verified clean-restart broker profile, not retained-state recovery on a persistent broker. Whether the observer's receipts after the restart were fresh is not judged: the broker's clean-restart profile is not verified for the launch. A press reported before the broker's stop is not judged by this scenario."
+    },
+    {
+      "id": "silent-time-server",
+      "title": "Silent time server",
+      "end_ns": 600000000000,
+      "ntp_silent": true,
+      "controls": [],
+      "boots": 2,
+      "checks": ["ntp-silent", "no-session-without-time"],
+      "limitation": "NTP silence is a declared simulator intervention. This check does not measure SNTP retries, rule out TCP connection attempts, identify why MQTT stayed down, or test recovery after NTP or certificate validity. Status was sampled only between the two steps of the observation window; from then to the emulator's end only the observer's subscription watched. A publication on a topic the driver does not know is recorded as `other` and is not counted as firmware traffic."
+    },
+    {
+      "id": "update-refusals",
+      "title": "Update refusals",
+      "end_ns": 120000000000,
+      "ntp_silent": false,
+      "controls": [],
+      "boots": 2,
+      "needs": ["firmware_version", "manifest_target"],
+      "checks": ["wrong-token", "missing-headers", "foreign-signature", "no-reboot"],
+      "limitation": "These production-image cases show the observed HTTP responses to three classified upload stimuli. A generic 400 does not identify the firmware's internal rejection branch. No production positive install, test-key case, rollback, GitHub update or physical-device result is established."
+    }
+  ]
+}

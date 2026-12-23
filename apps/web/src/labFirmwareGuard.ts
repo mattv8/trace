@@ -70,8 +70,9 @@ function isObservationsField(value: unknown, method: string): boolean {
 }
 
 function isScenario(value: unknown, method: string): boolean {
-  return isObject(value) && isString(value.id) && isString(value.title) && isBoolean(value.passed)
-    && isListOf(value.checks, isCheck) && isRunCount(value.runs, 0)
+  return isObject(value) && isString(value.id) && Array.from(value.id).length <= SCENARIO_ID_LIMIT
+    && isString(value.title) && Array.from(value.title).length <= SCENARIO_TITLE_LIMIT && isBoolean(value.passed)
+    && isListUpTo(value.checks, SCENARIO_CHECKS_LIMIT, isCheck) && isRunCount(value.runs, 0)
     && isOneOf(REPRODUCIBILITY, value.reproducibility)
     && isNullable(value.pin_trace_sha256, isString) && isBoolean(value.pin_trace_available)
     && isObservationsField(value.observations_sha256, method)
@@ -85,7 +86,8 @@ function isGate(value: unknown): boolean {
 }
 
 function isIntervention(value: unknown): boolean {
-  return isObject(value) && isString(value.id) && isOneOf(Object.keys(INTERVENTION_KIND_WORDS), value.kind)
+  return isObject(value) && isString(value.id) && Array.from(value.id).length <= INTERVENTION_ID_LIMIT
+    && isOneOf(Object.keys(INTERVENTION_KIND_WORDS), value.kind)
     && isString(value.description) && isNullable(value.image_sha256, isString)
     && isNullable(value.count, isNumber) && isNullable(value.confirmed_by, isString)
 }
@@ -99,6 +101,15 @@ function isFault(value: unknown): boolean {
 const NOT_EVIDENCE_FOR_LIMIT = 64
 const TOOLCHAIN_LIMIT = 16
 const CONTROLLER_SOURCES_LIMIT = 16
+// Mirrored from evidence.py.
+export const NETWORK_SCENARIOS_LIMIT = 16
+export const SCENARIO_ID_LIMIT = 64
+export const SCENARIO_TITLE_LIMIT = 128
+export const SCENARIO_CHECKS_LIMIT = 64
+export const NETWORK_SUITE_CHECKS_LIMIT = 32
+export const INTERVENTIONS_LIMIT = 160
+export const INTERVENTION_ID_LIMIT = 100
+const NETWORK_COMMON_CHECKS = new Set(['runs', 'complete', 'tap', 'controls', 'resets', 'driver-identity', 'ap-handshake'])
 
 function isSubject(value: unknown): boolean {
   return isObject(value) && isOneOf(Object.keys(SUBJECT_KIND_WORDS), value.kind) && isString(value.target) && TARGET_NAME.test(value.target)
@@ -111,12 +122,40 @@ function isEmulator(value: unknown): boolean {
   return isObject(value) && isString(value.base_commit) && isString(value.patch_series_sha256) && isNumber(value.seed)
 }
 
+const NETWORK_ID = /^[a-z0-9][a-z0-9-]{0,63}$/
+const NETWORK_DIGEST = /^[0-9a-f]{64}$/
+const isNetworkId = (value: unknown): value is string => isString(value) && NETWORK_ID.test(value)
+const isTitle = (value: unknown): boolean => {
+  if (!isString(value)) return false
+  const characters = Array.from(value)
+  return characters.length >= 1 && characters.length <= SCENARIO_TITLE_LIMIT
+    && characters.every((character) => character === ' ' || !/[\p{C}\p{Z}]/u.test(character))
+}
+
+function isNetworkSuite(value: unknown): boolean {
+  if (!isObject(value) || !isNetworkId(value.id) || !isTitle(value.title)
+    || !isString(value.sha256) || !NETWORK_DIGEST.test(value.sha256)
+    || !isString(value.driver_sha256) || !NETWORK_DIGEST.test(value.driver_sha256)
+    || !Array.isArray(value.scenarios) || value.scenarios.length < 1 || value.scenarios.length > NETWORK_SCENARIOS_LIMIT) return false
+  const ids = new Set<string>()
+  return value.scenarios.every((scenario: unknown) => {
+    if (!isObject(scenario) || !isNetworkId(scenario.id) || ids.has(scenario.id) || !isTitle(scenario.title)
+      || !Array.isArray(scenario.checks) || scenario.checks.length < 1 || scenario.checks.length > NETWORK_SUITE_CHECKS_LIMIT
+      || !scenario.checks.every((check: unknown) => isNetworkId(check) && !NETWORK_COMMON_CHECKS.has(check))
+      || new Set(scenario.checks).size !== scenario.checks.length) return false
+    ids.add(scenario.id)
+    return true
+  })
+}
+
 // A record this version cannot show in full is refused whole, never rendered in part.
 export function understoodRecord(value: unknown): value is FirmwareEvidenceRecordView {
   return isObject(value) && isString(value.sha256) && isOneOf(Object.keys(METHOD_COPY), value.method)
+    && (value.method === 'emulated-system' ? isNetworkSuite(value.network_suite) : value.network_suite === undefined)
     && isSubject(value.subject) && isEmulator(value.emulator)
-    && isListOf(value.models, isModel) && isListOf(value.scenarios, (item) => isScenario(item, String(value.method)))
-    && isListOf(value.interventions, isIntervention) && isStringListUpTo(value.not_evidence_for, NOT_EVIDENCE_FOR_LIMIT)
+    && isListOf(value.models, isModel) && isListUpTo(value.scenarios, value.method === 'emulated-system' ? NETWORK_SCENARIOS_LIMIT : 32, (item) => isScenario(item, String(value.method)))
+    && isListUpTo(value.interventions, INTERVENTIONS_LIMIT, isIntervention)
+    && isStringListUpTo(value.not_evidence_for, NOT_EVIDENCE_FOR_LIMIT + (isObject(value.network_suite) && Array.isArray(value.network_suite.scenarios) ? value.network_suite.scenarios.length : 0))
     && isString(value.created_at) && isListOf(value.gates, isGate) && isListOf(value.faults, isFault)
 }
 

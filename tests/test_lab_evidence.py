@@ -100,6 +100,58 @@ def test_record_projection_gates_faults_and_steering(project):
                                  "gpio": 25, "closure_ns": None, "window_ns": 10}
 
 
+def test_network_record_is_shown_on_non_garage_project_with_suite_titles(project, monkeypatch):
+    from tracecad import lab, lab_evidence
+
+    store, _ = project
+    data = record(*GATE_CASES[2][1:])
+    data["network_suite"]["scenarios"][0]["title"] = "Hello device"
+    sha = save_record(store, data)
+    monkeypatch.setattr(lab, "_profile", lambda design: ("other", None))
+    view = lab_evidence.firmware_view(store, "garage-controller")
+    item = view["records"][0]
+    assert item["sha256"] == sha
+    assert item["scenarios"][0]["title"] == "Hello device"
+    assert item["network_suite"]["id"] == "demo-suite"
+    assert item["network_suite"]["title"] == "Demo suite"
+    assert item["network_suite"]["sha256"] == "a" * 64
+    assert item["gates"][0]["gate"] == "firmware-network"
+    assert item["gates"][0]["passed"] and item["gates"][0]["runs"] == 3
+
+
+def test_long_network_scenario_id_is_within_record_bounds(project):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record("emulated-system", "production-image", ["silent-time-server"], "outcome")
+    sha = save_record(store, data)
+    assert firmware_view(store, "garage-controller")["records"][0]["sha256"] == sha
+
+
+def test_network_limitations_allow_one_extra_per_suite_scenario():
+    from tracecad.lab_evidence import check_record_bounds
+
+    data = record(*GATE_CASES[2][1:])
+    data["not_evidence_for"] = [*evidence.FIXED_NOT_EVIDENCE_FOR]
+    data["not_evidence_for"] += [f"limit {i}" for i in range(66 - len(data["not_evidence_for"]))]
+    check_record_bounds(evidence.FirmwareEvidence.model_validate(data))
+    data["not_evidence_for"].append("one too many")
+    with pytest.raises(ValueError, match="too large"):
+        check_record_bounds(evidence.FirmwareEvidence.model_validate(data))
+
+
+def test_unknown_network_scenario_uses_its_id(project):
+    from tracecad.lab_evidence import firmware_view
+
+    store, _ = project
+    data = record(*GATE_CASES[2][1:])
+    data["scenarios"][0]["id"] = "other"
+    save_record(store, data)
+    item = firmware_view(store, "garage-controller")["records"][0]
+    assert item["scenarios"][0]["title"] == "other"
+    assert not item["gates"][0]["passed"]
+
+
 def test_passing_record_gate_and_trace_availability(project):
     from tracecad.lab_evidence import firmware_view
 
@@ -582,8 +634,8 @@ def _set_bound(data, field, size):
 
 
 @pytest.mark.parametrize(("field", "limit"), [
-    ("scenarios", 32), ("scenario-id", 16), ("checks", 64), ("closures", 256),
-    ("interventions", 64), ("intervention-id", 64), ("models", 16), ("rules", 64),
+    ("scenarios", 32), ("scenario-id", 64), ("checks", 64), ("closures", 256),
+    ("interventions", 160), ("intervention-id", 100), ("models", 16), ("rules", 64),
 ])
 @pytest.mark.parametrize("over", [False, True], ids=["at-limit", "over-limit"])
 def test_structural_limits_before_gate(project, monkeypatch, field, limit, over):
@@ -617,11 +669,11 @@ def test_amplifying_gate_blockers_rejected_before_evaluation(project, monkeypatc
     store, _ = project
     data = record(*GATE_CASES[0][1:])
     data["scenarios"] = [copy.deepcopy(data["scenarios"][0]) for _ in range(4)]
-    for scenario, name in zip(data["scenarios"], ("A1", "A6", "B1", "B8")):
+    for scenario, name in zip(data["scenarios"], ("A1", "A6", "hello", "again")):
         scenario["id"] = name
     data["interventions"] = [{"id": "x" * 2500, "kind": "guest-state", "description": "x",
                               "image_sha256": "invalid", "count": 0, "confirmed_by": ""}
-                             for _ in range(65)]
+                             for _ in range(161)]
     sha = save_record(store, data)
     assert (store.evidence_dir("garage-controller") / f"{sha}.json").stat().st_size < 1024 * 1024
     calls = []

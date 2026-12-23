@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path("/run/netsim")
+EMULATOR_ROOT = Path("/run/netsim-emulator")
 
 
 @dataclass(frozen=True)

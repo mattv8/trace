@@ -10,8 +10,8 @@ def test_load_requires_ready(tmp_path):
 def test_load_generated_secrets(tmp_path):
     pki.generate(tmp_path, "TraceNet")
     result = secrets.load(tmp_path)
-    assert result.board.user == "garage_board"
-    assert result.ha.user == "garage_ha"
+    assert result.board.user == "device"
+    assert result.ha.user == "observer"
     if result.provision["mqtt"]["password"] != result.board.password:
         pytest.fail("provisioned MQTT password differs from board account", pytrace=False)
     if "password=" in repr(result.board):

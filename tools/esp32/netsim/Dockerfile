@@ -4,7 +4,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY netsim ./netsim
-COPY emqx ./emqx
+COPY emqx/emqx.conf ./emqx/emqx.conf
 COPY tests ./tests
 USER 10001:1000
 ENTRYPOINT ["python", "-m", "netsim"]

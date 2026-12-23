@@ -1,9 +1,16 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "1m"
+    max-file: "1"
 services:
   init:
+    logging: *logging
     image: trace-netsim:local
     build: .
     environment:
       - NETSIM_WIFI_SSID
+      - NETSIM_DEVICE_HOST=${NETSIM_DEVICE_HOST:-device.netsim.test}
     read_only: true
     tmpfs:
       - /tmp
@@ -13,6 +20,13 @@ services:
     pids_limit: 128
     volumes:
       - netsim-secrets:/run/netsim
+      - netsim-emulator-secrets:/run/netsim-emulator
+      - type: bind
+        source: ${NETSIM_SUITE_DIR:-/nonexistent-suite}
+        target: /suite
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [netsim]
     healthcheck:
       test: ["CMD", "test", "-f", "/run/netsim/ready"]
@@ -20,6 +34,7 @@ services:
       timeout: 2s
       retries: 15
   broker:
+    logging: *logging
     image: emqx:5.8.8@sha256:450fb37e7b14ee233f4eb9fb450b53519fa306bf62bd1b28e65d5b7d234fabb9
     environment:
       EMQX_NODE_NAME: emqx@127.0.0.1
@@ -50,8 +65,11 @@ services:
       retries: 30
       start_period: 20s
   ntp:
+    logging: *logging
     image: trace-netsim:local
     command: ["ntp"]
+    environment:
+      NETSIM_NTP_SILENT: ${NETSIM_NTP_SILENT:-0}
     depends_on:
       broker:
         condition: service_healthy
@@ -67,14 +85,19 @@ services:
       netsim:
         aliases: [ntp.netsim.test]
     healthcheck:
-      test: ["CMD", "python", "-c", "import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.sendto(b'\\x23'+bytes(47),('127.0.0.1',123));assert len(s.recv(512))==48"]
+      # A silent responder never answers, so its health is that the socket is bound (/proc/net/udp,
+      # local port 123 = 0x007B); an answering responder must return a 48-byte reply.
+      test: ["CMD", "python", "-c", "import os,socket,sys\nif os.environ.get('NETSIM_NTP_SILENT')=='1':\n    sys.exit(0 if any(line.split()[1].endswith(':007B') for line in open('/proc/net/udp').readlines()[1:]) else 1)\ns=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.sendto(b'\\x23'+bytes(47),('127.0.0.1',123));assert len(s.recv(512))==48"]
       interval: 2s
       timeout: 3s
       retries: 15
   device-standin:
+    logging: *logging
     image: trace-netsim:local
     profiles: [selftest]
     command: ["standin"]
+    environment:
+      - NETSIM_DEVICE_HOST=${NETSIM_DEVICE_HOST:-device.netsim.test}
     depends_on:
       broker:
         condition: service_healthy
@@ -88,18 +111,113 @@ services:
     pids_limit: 128
     volumes:
       - netsim-secrets:/run/netsim:ro
+      - type: bind
+        source: ${NETSIM_SUITE_DIR:-/nonexistent-suite}
+        target: /suite
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       netsim:
-        aliases: [garage-controller.local]
+        aliases: ["${NETSIM_DEVICE_HOST:-device.netsim.test}"]
     healthcheck:
       test: ["CMD", "python", "-c", "import socket;s=socket.create_connection(('127.0.0.1',443),1);s.close()"]
       interval: 2s
       timeout: 3s
       retries: 15
+  emulator:
+    logging: *logging
+    image: ${TRACE_ESP32_IMAGE:-}
+    profiles: [firmware]
+    # The runner supplies the argument list as `command`; with none, this fails instead of exiting 0.
+    # Standard error goes to /emu/emulator.stderr (the emulator's own directory, which the driver cannot reach).
+    entrypoint: ["/bin/sh", "-c", "test $# -gt 0 || exit 2; exec \"$@\" 2>/emu/emulator.stderr", "emulator"]
+    user: "10001:1000"
+    depends_on:
+      init:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+      ntp:
+        condition: service_healthy
+    ulimits:
+      fsize:
+        soft: 67108864
+        hard: 67108864
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 0
+    mem_limit: 1g
+    pids_limit: 256
+    working_dir: /work
+    volumes:
+      # The emulator mounts only its own volume (the Wi-Fi passphrase), never the shared secrets.
+      - netsim-emulator-secrets:/run/netsim:ro
+      # Revision 2026-12-22g: the emulator's own directory (drives, tap, standard error), reached by the
+      # emulator alone; and the work directory (serial socket, scenario, observations, control).
+      - type: bind
+        source: ${TRACE_ESP32_EMU:-/nonexistent-trace-emu}
+        target: /emu
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRACE_ESP32_WORK:-/nonexistent-trace-work}
+        target: /work
+        bind:
+          create_host_path: false
+    networks:
+      netsim:
+        aliases: ["${NETSIM_DEVICE_HOST:-device.netsim.test}"]
+  driver:
+    logging: *logging
+    image: trace-netsim:local
+    build: .
+    profiles: [firmware]
+    user: "10001:1000"
+    command: ["network"]
+    environment:
+      - NETSIM_DEVICE_HOST=${NETSIM_DEVICE_HOST:-device.netsim.test}
+    depends_on:
+      init:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+      ntp:
+        condition: service_healthy
+    ulimits:
+      fsize:
+        soft: 16777216
+        hard: 16777216
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 256
+    volumes:
+      - netsim-secrets:/run/netsim:ro
+      - type: bind
+        source: ${NETSIM_SUITE_DIR:-/nonexistent-suite}
+        target: /suite
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRACE_ESP32_WORK:-/nonexistent-trace-work}
+        target: /work
+        bind:
+          create_host_path: false
+    networks: [netsim]
   selftest:
+    logging: *logging
     image: trace-netsim:local
     profiles: [selftest]
     command: ["selftest"]
+    environment:
+      - NETSIM_DEVICE_HOST=${NETSIM_DEVICE_HOST:-device.netsim.test}
     depends_on:
       broker:
         condition: service_healthy
@@ -115,6 +233,12 @@ services:
     pids_limit: 128
     volumes:
       - netsim-secrets:/run/netsim:ro
+      - type: bind
+        source: ${NETSIM_SUITE_DIR:-/nonexistent-suite}
+        target: /suite
+        read_only: true
+        bind:
+          create_host_path: false
     networks: [netsim]
 networks:
   netsim:
@@ -125,3 +249,8 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: "uid=10001,gid=1000,mode=0770"
+  netsim-emulator-secrets:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=10001,gid=1000,mode=0750"

@@ -1,17 +1,33 @@
 import copy
 import hashlib
 import json
+import uuid
 
 import pytest
 from pydantic import BaseModel, ValidationError, model_serializer
 
 from tracecad import evidence
 
+
+def test_network_suite_accepts_generic_scenarios():
+    suite = evidence.NetworkSuite.model_validate({
+        "id": "sensor-suite", "title": "Sensor suite", "sha256": "a" * 64,
+        "driver_sha256": "b" * 64,
+        "scenarios": [{"id": "connect", "title": "Connect sensor", "checks": ["connected"]}],
+    })
+    assert suite.scenarios[0].title == "Connect sensor"
+
+
+@pytest.mark.parametrize("name", evidence.COMMON_CHECKS)
+def test_suite_refuses_common_check_names(name):
+    with pytest.raises(ValueError, match="common"):
+        evidence.NetworkSuiteScenario(id="hello", title="Hello", checks=[name])
+
+
 GATE_CASES = [
     ("firmware-pulses", "emulated-peripheral", "fixture", ["A1", "A2", "A3", "A4", "A5"], "shape"),
     ("firmware-faults", "emulated-peripheral", "fixture", ["A6-pro", "A6-app", "A6-both", "A7-dig", "A7-mwdt0-sys", "A7-mwdt1-sys", "A7-mwdt0-cpu", "A7-mwdt1-cpu", "A7-rtcwdt-sys", "A7-rtcwdt-rtc", "A7-poweron", "A8", "A9-gpio-out", "A9-gpio-enable", "A9-gpio-out-sel", "A9-idle-level", "A9-end-marker"], "shape"),
-    ("firmware-network", "emulated-system", "production-image", ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"], "outcome"),
-    ("firmware-ota", "emulated-system", "test-key-image", ["B8"], "outcome"),
+    ("firmware-network", "emulated-system", "production-image", ["hello", "again"], "outcome"),
 ]
 
 
@@ -22,7 +38,7 @@ def record(method, kind, scenarios, repro, *, policy_checks=True):
     def names(scenario):
         return evidence.PULSE_CHECKS.get(scenario, ("check",)) if policy_checks else ("check",)
 
-    return {
+    data = {
         "schema": "trace.firmware-evidence/1", "method": method,
         "subject": {
             "kind": kind, "target": "tinypico", "silicon_variant": "emulated-esp32-dual-core",
@@ -38,16 +54,153 @@ def record(method, kind, scenarios, repro, *, policy_checks=True):
                        "detail": "ok"} for name in names(scenario)], "pin_trace_sha256": "2" * 64, "shape_sha256": "3" * 64,
                        "cpu_time_spread_ns": 0, "runs": 3, "reproducibility": repro,
                        "closures": [{"fault": "reset", "gpio": 25, "closure_ns": 5, "window_ns": 10}],
-                       "observations_sha256": observations}
+                       "observations_sha256": list(observations) if observations else None}
                       for scenario in scenarios],
         "interventions": [], "not_evidence_for": ["other"], "created_at": "2026-12-21T00:00:00+00:00",
     }
+    if method == "emulated-system":
+        data["network_suite"] = {
+            "id": "demo-suite", "title": "Demo suite", "sha256": "a" * 64,
+            "driver_sha256": "b" * 64,
+            "scenarios": [{"id": scenario, "title": scenario.title(), "checks": ["observed"]}
+                          for scenario in scenarios],
+        }
+        for index, item in enumerate(data["scenarios"]):
+            item["checks"] = [{"name": name, "status": "pass", "detail": "ok"}
+                              for name in (*evidence.COMMON_CHECKS, "observed")]
+            item["launch_ids"] = [uuid.UUID(int=index * 3 + n + 1, version=4).hex for n in range(3)]
+    return data
 
 
-@pytest.mark.parametrize("gate,method,kind,scenarios,repro", [c for c in GATE_CASES if c[0] != "firmware-network"])
+def test_generic_network_suite_gate_passes_and_names_missing_scenario():
+    data = record("emulated-system", "production-image", ["connect"], "outcome")
+    data["network_suite"] = {
+        "id": "sensor-suite", "title": "Sensor suite", "sha256": "a" * 64,
+        "driver_sha256": "b" * 64,
+        "scenarios": [{"id": "connect", "title": "Connect sensor", "checks": ["connected"]}],
+    }
+    data["scenarios"][0]["checks"] = [
+        {"name": name, "status": "pass", "detail": "ok"}
+        for name in (*evidence.COMMON_CHECKS, "connected")
+    ]
+    data["scenarios"][0]["launch_ids"] = [f"{n:012x}40008000000000000000" for n in range(3)]
+    result = evidence.evaluate("firmware-network", data)
+    assert result.passed, result.blockers
+    assert result.label.startswith("production-image; suite sensor-suite (aaaaaaaaaaaa)")
+    data["scenarios"] = []
+    assert any("connect" in item for item in evidence.evaluate("firmware-network", data).blockers)
+
+
+def test_network_gate_rejects_empty_observations_but_allows_equal_nonempty_digests():
+    data = record(*GATE_CASES[2][1:])
+    assert evidence.evaluate("firmware-network", data).passed
+    data["scenarios"][0]["observations_sha256"][1] = hashlib.sha256(b"").hexdigest()
+    result = evidence.evaluate("firmware-network", data)
+    assert "Scenario hello has a run without observations." in result.blockers
+
+
+@pytest.mark.parametrize("defect,blocker", [
+    ("missing-suite", "network_suite is required exactly for emulated-system records"),
+    ("missing-scenario", "Scenario again must appear exactly once."),
+    ("extra-scenario", "Scenario extra is not in the network suite."),
+    ("wrong-order", "Scenarios are not in network suite order."),
+    ("missing-check", "Scenario hello checks are not the network suite checks."),
+    ("extra-check", "Scenario hello checks are not the network suite checks."),
+    ("wrong-check", "Scenario hello checks are not the network suite checks."),
+    ("check-order", "Scenario hello checks are not the network suite checks."),
+    ("failed", "Scenario hello check observed is fail."),
+    ("unknown", "Scenario hello check observed is unknown."),
+    ("two-runs", "Scenario hello requires at least three runs."),
+    ("repeated-launch", "Record repeats a launch identity."),
+    ("test-key", "Subject kind test-key-image is not allowed."),
+    ("other-method", "network_suite is required exactly for emulated-system records"),
+])
+def test_network_gate_blockers(defect, blocker):
+    data = record(*GATE_CASES[2][1:])
+    scenario = data["scenarios"][0]
+    if defect == "missing-suite":
+        data.pop("network_suite")
+    elif defect == "missing-scenario":
+        data["scenarios"].pop()
+    elif defect == "extra-scenario":
+        data["scenarios"].append({**copy.deepcopy(scenario), "id": "extra"})
+    elif defect == "wrong-order":
+        data["scenarios"].reverse()
+    elif defect == "missing-check":
+        scenario["checks"].pop(0)
+    elif defect == "extra-check":
+        scenario["checks"].append({"name": "extra", "status": "pass", "detail": "ok"})
+    elif defect == "wrong-check":
+        scenario["checks"][-1]["name"] = "other"
+    elif defect == "check-order":
+        scenario["checks"][0], scenario["checks"][1] = scenario["checks"][1], scenario["checks"][0]
+    elif defect in ("failed", "unknown"):
+        scenario["checks"][-1]["status"] = "fail" if defect == "failed" else "unknown"
+    elif defect == "two-runs":
+        scenario["runs"] = 2
+        scenario["launch_ids"].pop()
+        scenario["observations_sha256"].pop()
+    elif defect == "repeated-launch":
+        data["scenarios"][1]["launch_ids"][0] = scenario["launch_ids"][0]
+    elif defect == "test-key":
+        data["subject"]["kind"] = "test-key-image"
+    else:
+        data["method"] = "mock"
+    result = evidence.evaluate("firmware-network", data)
+    assert not result.passed
+    assert any(blocker in message for message in result.blockers), result.blockers
+    assert len(set(result.blockers)) == len(result.blockers)
+
+
+@pytest.mark.parametrize("change", ["missing-launch", "duplicate-scenario-id", "duplicate-check-id"])
+def test_network_record_rejects_invalid_suite_or_launches(change):
+    data = record(*GATE_CASES[2][1:])
+    if change == "missing-launch":
+        data["scenarios"][0].pop("launch_ids")
+    elif change == "duplicate-scenario-id":
+        data["network_suite"]["scenarios"][1]["id"] = "hello"
+    else:
+        data["network_suite"]["scenarios"][0]["checks"].append("observed")
+    with pytest.raises(ValueError):
+        evidence.FirmwareEvidence.model_validate(data)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", "Bad"), ("id", "a" * 65), ("title", ""), ("title", "a" * 129),
+    ("title", "line\nbreak"), ("sha256", "g" * 64), ("driver_sha256", "a" * 63),
+    ("scenarios", []), ("scenarios", [{}] * 17),
+])
+def test_network_suite_rejects_invalid_fields(field, value):
+    data = record(*GATE_CASES[2][1:])["network_suite"]
+    data[field] = value
+    with pytest.raises(ValueError):
+        evidence.NetworkSuite.model_validate(data)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", "Bad"), ("title", ""), ("title", "x" * 129), ("checks", []),
+    ("checks", ["a"] * 33), ("checks", ["bad_name"]),
+])
+def test_network_suite_scenario_rejects_invalid_fields(field, value):
+    item = record(*GATE_CASES[2][1:])["network_suite"]["scenarios"][0]
+    item[field] = value
+    with pytest.raises(ValueError):
+        evidence.NetworkSuiteScenario.model_validate(item)
+
+
+def test_network_suite_scenario_count_limit():
+    suite = record(*GATE_CASES[2][1:])["network_suite"]
+    suite["scenarios"] = [{"id": f"scenario-{index}", "title": "Scenario", "checks": ["observed"]}
+                          for index in range(evidence.NETWORK_SCENARIOS_LIMIT)]
+    assert len(evidence.NetworkSuite.model_validate(suite).scenarios) == 16
+    suite["scenarios"].append({"id": "extra", "title": "Extra", "checks": ["observed"]})
+    with pytest.raises(ValueError):
+        evidence.NetworkSuite.model_validate(suite)
+
+
+@pytest.mark.parametrize("gate,method,kind,scenarios,repro", GATE_CASES)
 def test_firmware_gate_happy_paths(gate, method, kind, scenarios, repro):
-    # The network gate is blocked by B5 (see test_firmware_network_is_blocked_while_b5_is_unknown), so it has no happy path.
-    data = contract_record(scenarios, kind) if gate in evidence.CONTRACT_GATES else record(method, kind, scenarios, repro)
+    data = record(method, kind, scenarios, repro)
     if gate == "firmware-faults":
         data = fault_policy_record()
     result = evidence.evaluate(gate, data)
@@ -103,7 +256,7 @@ def test_stored_pulse_record_written_by_the_committed_code_keeps_its_file_name()
 
 
 def test_emulated_system_record_still_requires_one_digest_per_run():
-    data = record("emulated-system", "production-image", ["B1"], "outcome")
+    data = record("emulated-system", "production-image", ["hello"], "outcome")
     evidence.parse(json.dumps(data))
     data["scenarios"][0]["observations_sha256"] = ["4" * 64] * 2
     with pytest.raises(ValueError):
@@ -123,8 +276,12 @@ def test_non_system_record_refuses_observation_digests():
 def _as_emulated_system(data):
     # The method alone is refused by the record's schema; the digests make the gate's own method check the blocker.
     data["method"] = "emulated-system"
+    data["network_suite"] = {"id": "demo-suite", "title": "Demo suite", "sha256": "a" * 64,
+                             "driver_sha256": "b" * 64,
+                             "scenarios": [{"id": "hello", "title": "Hello", "checks": ["observed"]}]}
     for item in data["scenarios"]:
         item["observations_sha256"] = ["4" * 64] * item["runs"]
+        item["launch_ids"] = [uuid.UUID(int=n + 1, version=4).hex for n in range(item["runs"])]
 
 
 @pytest.mark.parametrize("change,field", [
@@ -297,11 +454,11 @@ def test_intervention_union_and_wrong_evaluator_metadata():
 
 def test_subject_policy_fixture_hashes_and_steered_pass():
     assert evidence.GATES["lab-stimulus"].subject_kinds is None
-    data = contract_record(["B8"], "test-key-image")
+    data = record(*GATE_CASES[2][1:])
     del data["subject"]["controller_sources_sha256"]
     data["interventions"] = [{"id": "auth", "kind": "guest-state", "description": "write",
                               "image_sha256": "a" * 64, "count": 1, "confirmed_by": "independent"}]
-    assert evidence.evaluate("firmware-ota", data).passed
+    assert evidence.evaluate("firmware-network", data).passed
     data = record(*GATE_CASES[0][1:])
     data["subject"]["controller_sources_sha256"] = {}
     assert not evidence.evaluate("firmware-pulses", data).passed
@@ -603,138 +760,28 @@ def test_metaclass_cannot_disguise_evidence_dictionary():
     assert not evidence.evaluate("firmware-pulses", data).passed
 
 
-def test_a_valid_production_record_with_b8_passing_cannot_pass_firmware_ota():
-    # The production B8 file's verdicts show three refusals and no restart; they never show an accepted update.
-    result = evidence.evaluate("firmware-ota", record("emulated-system", "production-image", ["B8"], "outcome"))
-    assert not result.passed
-    assert "Subject kind production-image is not allowed." in result.blockers
-
-
-def test_firmware_network_without_b8_is_blocked():
-    scenarios = ["B1", "B2", "B3", "B4", "B5", "B6", "B7"]
-    result = evidence.evaluate("firmware-network", record("emulated-system", "production-image", scenarios, "outcome"))
-    assert not result.passed
-    assert any("B8" in blocker for blocker in result.blockers), result.blockers
-
-
-def test_firmware_ota_accepts_only_a_test_key_subject_and_names_the_rejected_kind():
-    result = evidence.evaluate("firmware-ota", record("emulated-system", "profile-image", ["B8"], "outcome"))
-    assert not result.passed and "Subject kind profile-image is not allowed." in result.blockers
-
-
-# Tier B contract (the check names as policy, the contract marker and the launch identities).
-import uuid
-
-
-def contract_record(scenarios, kind, *, marker=True, launch_count=3):
-    """A networked record whose scenarios carry exactly the contract's check names, all passing."""
-    data = record("emulated-system", kind, scenarios, "outcome")
-    for scenario in data["scenarios"]:
-        names = evidence.expected_checks(scenario["id"], kind) or ()
-        scenario["checks"] = [{"name": name, "status": "pass", "detail": "ok"} for name in names]
-        scenario["launch_ids"] = [uuid.UUID(int=index + 1, version=4).hex for index in range(launch_count)]
-    if marker:
-        data["tierb_contract"] = "tierb-v2"
-    return data
-
-
 def blockers_of(gate, data):
     return evidence.evaluate(gate, data).blockers
 
 
-def test_test_key_b8_with_exactly_the_contract_checks_passes_firmware_ota():
-    result = evidence.evaluate("firmware-ota", contract_record(["B8"], "test-key-image"))
-    assert result.passed, result.blockers
-
-
-def test_a_contract_check_missing_blocks_the_scenario():
-    data = contract_record(["B8"], "test-key-image")
-    data["scenarios"][0]["checks"].pop(3)
-    assert any("checks are not the contract" in b for b in blockers_of("firmware-ota", data))
-
-
-def test_an_extra_check_blocks_the_scenario():
-    data = contract_record(["B8"], "test-key-image")
-    data["scenarios"][0]["checks"].append({"name": "extra", "status": "pass", "detail": "ok"})
-    assert any("checks are not the contract" in b for b in blockers_of("firmware-ota", data))
-
-
-def test_a_renamed_check_blocks_the_scenario():
-    data = contract_record(["B8"], "test-key-image")
-    data["scenarios"][0]["checks"][-1]["name"] = "no-further-restarts"
-    assert any("checks are not the contract" in b for b in blockers_of("firmware-ota", data))
-
-
-def test_the_right_names_in_another_order_block_the_scenario():
-    data = contract_record(["B8"], "test-key-image")
-    checks = data["scenarios"][0]["checks"]
-    checks[0], checks[1] = checks[1], checks[0]
-    assert any("checks are not the contract" in b for b in blockers_of("firmware-ota", data))
-
-
-def test_production_b8_checks_do_not_pass_the_test_key_gate():
-    data = contract_record(["B8"], "production-image")
-    assert not evidence.evaluate("firmware-ota", data).passed
-
-
-def test_firmware_network_is_blocked_while_b5_is_unknown():
-    scenarios = [f"B{n}" for n in range(1, 9)]
-    data = contract_record(scenarios, "production-image")
-    for scenario in data["scenarios"]:
-        if scenario["id"] == "B5":
-            scenario["checks"] = [{"name": "ap-outage-not-covered", "status": "unknown",
-                                   "detail": "The emulator does not yet attest an access-point outage."}]
-    blockers = blockers_of("firmware-network", data)
-    assert any("B5" in blocker for blocker in blockers), blockers
-
-
-def test_a_networked_record_without_the_marker_or_launch_identities_is_read_and_blocks_both_gates():
-    data = contract_record(["B8"], "test-key-image", marker=False)
-    del data["scenarios"][0]["launch_ids"]
-    result = evidence.evaluate("firmware-ota", data)
-    assert not result.passed
-    assert "Record has no tierb-v2 contract marker." in result.blockers
-    assert not any(b.startswith("Evidence error") for b in result.blockers)
-
-
-def test_launch_identities_without_the_marker_are_rejected_when_the_record_is_read():
-    data = contract_record(["B8"], "test-key-image", marker=False)
-    assert any("need the tierb-v2 contract marker" in b for b in evidence.evaluate("firmware-ota", data).blockers)
-
-
-def test_each_required_scenario_needs_three_distinct_launch_identities():
-    data = contract_record(["B8"], "test-key-image", launch_count=3)
-    data["scenarios"][0]["launch_ids"][1] = data["scenarios"][0]["launch_ids"][0]
-    assert "Scenario B8 repeats a launch identity." in blockers_of("firmware-ota", data)
-    short = contract_record(["B8"], "test-key-image", launch_count=2)
-    for item in (short["scenarios"][0],):
-        item["runs"] = 2
-        item["observations_sha256"] = item["observations_sha256"][:2]
-    assert "Scenario B8 needs at least three distinct launch identities." in blockers_of("firmware-ota", short)
-
-
 def test_a_launch_identity_must_be_a_lowercase_uuid4_in_32_hex():
-    data = contract_record(["B8"], "test-key-image")
+    data = record(*GATE_CASES[2][1:])
     data["scenarios"][0]["launch_ids"][0] = uuid.UUID(int=7, version=1).hex
-    assert any(b.startswith("Evidence error") for b in blockers_of("firmware-ota", data))
+    assert any(b.startswith("Evidence error") for b in blockers_of("firmware-network", data))
 
 
 def test_launch_identities_must_match_the_observation_digests_one_for_one():
-    data = contract_record(["B8"], "test-key-image")
+    data = record(*GATE_CASES[2][1:])
     data["scenarios"][0]["launch_ids"].pop()
-    assert any(b.startswith("Evidence error") for b in blockers_of("firmware-ota", data))
+    assert any(b.startswith("Evidence error") for b in blockers_of("firmware-network", data))
 
 
 def test_launch_identities_are_refused_on_a_method_without_observations():
-    data = contract_record(["A2"], "fixture")
+    data = record(*GATE_CASES[2][1:])
     data["method"] = "emulated-peripheral"
+    data.pop("network_suite")
     data["scenarios"][0].pop("observations_sha256")
     assert any(b.startswith("Evidence error") for b in blockers_of("firmware-pulses", data))
-
-
-def test_legacy_networked_record_digest_is_unchanged():
-    legacy = record("emulated-system", "production-image", [f"B{n}" for n in range(1, 9)], "outcome")
-    assert evidence.digest(legacy) == "8f58902e1d23e01e6e7f811cae111d51f5295e71fb5a274437c138a7ddcff4a9"
 
 
 def test_stored_pulse_record_digest_is_unchanged():
@@ -756,77 +803,33 @@ def test_a_zero_scenario_run_count_still_validates():
     evidence.FirmwareEvidence.model_validate(data)
 
 
-def test_contract_fields_are_absent_from_a_record_that_does_not_carry_them():
+def test_network_fields_are_absent_from_a_non_system_record():
     dumped = evidence.FirmwareEvidence.model_validate(
-        record("emulated-system", "production-image", ["B1"], "outcome")).model_dump(by_alias=True)
-    assert "tierb_contract" not in dumped
+        record("emulated-peripheral", "fixture", ["A1"], "shape")).model_dump(by_alias=True)
+    assert "network_suite" not in dumped
     assert all("launch_ids" not in scenario for scenario in dumped["scenarios"])
 
 
-# The gates' records, tested at the public gate entry.
-
-ALL_NETWORK_SCENARIOS = ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8"]
-
-
-def test_a_shape_reproducible_test_key_b8_record_is_blocked_by_firmware_ota():
-    data = contract_record(["B8"], "test-key-image")
-    data["scenarios"][0]["reproducibility"] = "shape"
-    result = evidence.evaluate("firmware-ota", data)
-    assert not result.passed
-    assert any("outcome reproducibility" in b for b in result.blockers), result.blockers
-
-
 def test_network_requires_its_own_outcome_reproducibility():
-    data = contract_record(ALL_NETWORK_SCENARIOS, "production-image")
+    data = record(*GATE_CASES[2][1:])
     baseline = evidence.evaluate("firmware-network", data).blockers
     data["scenarios"][0]["reproducibility"] = "shape"
     blockers = evidence.evaluate("firmware-network", data).blockers
-    assert [item for item in blockers if item not in baseline] == ["Scenario B1 requires outcome reproducibility."]
+    assert [item for item in blockers if item not in baseline] == ["Scenario hello requires outcome reproducibility."]
 
 
-def test_ota_label_names_subject_kind_without_changing_peripheral_labels():
-    ota = evidence.evaluate("firmware-ota", contract_record(["B8"], "test-key-image"))
-    assert ota.passed and ota.label.startswith("test-key-image; emulated-system")
+def test_network_label_names_subject_and_suite_without_changing_peripheral_labels():
+    network = evidence.evaluate("firmware-network", record(*GATE_CASES[2][1:]))
+    assert network.passed and network.label.startswith("production-image; suite demo-suite (aaaaaaaaaaaa)")
     pulse = evidence.evaluate("firmware-pulses", record(*GATE_CASES[0][1:]))
     fault = evidence.evaluate("firmware-faults", record(*GATE_CASES[1][1:]))
     assert pulse.label == "emulated-peripheral"
     assert fault.label == "emulated-peripheral; reports closure durations and answers no safety question"
 
 
-def test_a_profile_record_with_every_policy_check_passing_is_blocked_only_by_ap_outage_and_names_its_subject():
-    # Before this change this record passed firmware-network. Its B5 check is a pass, which no record may claim.
-    result = evidence.evaluate("firmware-network", contract_record(ALL_NETWORK_SCENARIOS, "profile-image"))
-    assert not result.passed
-    assert result.blockers == ["Scenario B5 check ap-outage-not-covered cannot pass: B5 is not covered."], result.blockers
-    assert result.label.startswith("profile-image; ")
-
-
-def test_an_ap_outage_check_that_passes_blocks_firmware_network():
-    data = contract_record(ALL_NETWORK_SCENARIOS, "production-image")
-    b5 = next(s for s in data["scenarios"] if s["id"] == "B5")
-    assert b5["checks"][0]["name"] == "ap-outage-not-covered" and b5["checks"][0]["status"] == "pass"
-    result = evidence.evaluate("firmware-network", data)
-    assert not result.passed
-    assert any("ap-outage-not-covered cannot pass" in b for b in result.blockers), result.blockers
-
-
-def test_a_contract_marker_on_a_record_of_another_method_is_rejected_at_validation():
-    data = record("emulated-peripheral", "fixture", ["A1"], "outcome")
-    data["tierb_contract"] = "tierb-v2"
-    result = evidence.evaluate("firmware-pulses", data)
-    assert not result.passed
-    assert any("contract marker" in b for b in result.blockers), result.blockers
-
-
-def test_launch_identities_without_the_marker_are_rejected_at_validation():
-    data = contract_record(["B8"], "test-key-image", marker=False)
-    result = evidence.evaluate("firmware-ota", data)
-    assert not result.passed
-    assert any("need the tierb-v2 contract marker" in b for b in result.blockers), result.blockers
-
-
 def test_firmware_network_claim_speaks_of_the_firmware_image():
-    assert evidence.GATES["firmware-network"].claim.startswith("The firmware image exhibited")
+    assert evidence.GATES["firmware-network"].claim == (
+        "The firmware image passed every scenario of the named network suite in emulation")
 
 
 def test_fault_gate_rejects_arbitrary_checks_without_fault_interventions():
@@ -936,7 +939,7 @@ def test_fault_gate_enforces_closure_window_and_capacity(change):
 
 
 def test_subject_accepts_new_profile_kind_and_unknown_target():
-    data = record("emulated-system", "profile-image", ["B1"], "outcome")
+    data = record("emulated-system", "profile-image", ["hello"], "outcome")
     data["subject"]["target"] = "new.board-3"
     subject = evidence.FirmwareEvidence.model_validate(data).subject
     assert (subject.kind, subject.target) == ("profile-image", "new.board-3")
@@ -944,24 +947,24 @@ def test_subject_accepts_new_profile_kind_and_unknown_target():
 
 @pytest.mark.parametrize("target", ["", "-board", "Board", "a/b", "a" * 65, "board\n"])
 def test_subject_rejects_malformed_target(target):
-    data = record("emulated-system", "production-image", ["B1"], "outcome")
+    data = record("emulated-system", "production-image", ["hello"], "outcome")
     data["subject"]["target"] = target
     with pytest.raises(ValueError):
         evidence.FirmwareEvidence.model_validate(data)
 
 
-def test_profile_image_has_same_network_policy_as_production_but_is_not_ota():
-    production = contract_record(ALL_NETWORK_SCENARIOS, "production-image")
+def test_profile_image_has_same_network_policy_as_production():
+    production = record(*GATE_CASES[2][1:])
     profile = copy.deepcopy(production)
     profile["subject"]["kind"] = "profile-image"
     expected = evidence.evaluate("firmware-network", production)
     actual = evidence.evaluate("firmware-network", profile)
     assert actual.blockers == expected.blockers
-    assert "Subject kind profile-image is not allowed." in evidence.evaluate("firmware-ota", profile).blockers
+    assert actual.passed
 
 
 def test_old_profile_kind_is_rejected_at_validation():
-    data = record("emulated-system", "mini-profile-image", ["B1"], "outcome")
+    data = record("emulated-system", "mini-profile-image", ["hello"], "outcome")
     with pytest.raises(ValueError):
         evidence.FirmwareEvidence.model_validate(data)
 
