@@ -294,7 +294,7 @@ jobs:
         if: steps.changes.outputs.changed == 'true'
         timeout-minutes: 15
         env:
-          TRACE_IMAGE: trace:ci
+          STACK_IMAGE: trace:ci
         run: |
           mkdir -p "$RUNNER_TEMP/lab-build"
           for build in firmware/esp32_guest/lab_*/.pio/build/*/; do
@@ -320,6 +320,17 @@ jobs:
           echo 'POSTGRES_PASSWORD=ci-dummy-password' >> "$RUNNER_TEMP/trace.env"
           docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml config --quiet
           docker compose -f docker/docker-compose.dev.yml config --quiet
+          cat > "$RUNNER_TEMP/image.yml" <<'EOF'
+          services:
+            web:
+              image: ${STACK_IMAGE:?}
+            worker:
+              image: ${STACK_IMAGE:?}
+            emulator:
+              image: ${STACK_IMAGE:?}
+          EOF
+          STACK_IMAGE=trace:ci docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml -f "$RUNNER_TEMP/image.yml" config --format json |
+            jq -e '[.services.web.image, .services.worker.image, .services.emulator.image] | all(. == "trace:ci")'
       - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh
 
   required:

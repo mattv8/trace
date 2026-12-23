@@ -58,9 +58,8 @@ def test_colored_formatter_preserves_record_and_colors_each_traceback_line():
     assert formatter.format(logging.LogRecord("test", logging.WARNING, "", 0, "warning", (), None)).startswith(YELLOW)
 
 
-@pytest.mark.parametrize("debug", ["1", " TRUE ", "yes", "On"])
-def test_setup_is_idempotent_and_quiets_payload_loggers(monkeypatch, debug):
-    monkeypatch.setenv("TRACE_DEBUG", debug)
+def test_setup_is_idempotent_and_quiets_payload_loggers(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "DEBUG")
     stream = io.StringIO()
     configure_logging(stream)
     configure_logging(stream)
@@ -71,6 +70,57 @@ def test_setup_is_idempotent_and_quiets_payload_loggers(monkeypatch, debug):
     for name in ("httpx", "httpcore", "urllib3", "sse_starlette", "python_multipart"):
         assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING
     assert logging.getLogger("mcp").getEffectiveLevel() == logging.INFO
+
+
+@pytest.mark.parametrize(("level", "expected"), [
+    (None, {"info", "warning", "error", "critical"}),
+    ("", {"info", "warning", "error", "critical"}),
+    ("invalid", {"info", "warning", "error", "critical"}),
+    ("10", {"info", "warning", "error", "critical"}),
+    ("warn", {"info", "warning", "error", "critical"}),
+    (" dEbUg ", {"debug", "info", "warning", "error", "critical"}),
+    ("info", {"info", "warning", "error", "critical"}),
+    ("warning", {"warning", "error", "critical"}),
+    ("error", {"error", "critical"}),
+    ("critical", {"critical"}),
+])
+def test_log_level_filters_actual_output(monkeypatch, level, expected):
+    if level is None:
+        monkeypatch.delenv("LOG_LEVEL", raising=False)
+    else:
+        monkeypatch.setenv("LOG_LEVEL", level)
+    monkeypatch.setenv("TRACE_DEBUG", "1")
+    stream = io.StringIO()
+    configure_logging(stream)
+    logger = logging.getLogger("tracecad.test")
+    for name in ("debug", "info", "warning", "error", "critical"):
+        getattr(logger, name)(f"message-{name}")
+    output = stream.getvalue()
+    for name in ("debug", "info", "warning", "error", "critical"):
+        assert (f"message-{name}" in output) == (name in expected)
+
+
+def test_error_level_filters_child_logger_output(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "ERROR")
+    stream = io.StringIO()
+    configure_logging(stream)
+    logging.getLogger("mcp").info("mcp-info")
+    logging.getLogger("httpx").warning("httpx-warning")
+    logging.getLogger("httpx").error("httpx-error")
+    assert "mcp-info" not in stream.getvalue()
+    assert "httpx-warning" not in stream.getvalue()
+    assert "httpx-error" in stream.getvalue()
+
+
+def test_debug_level_emits_polling_as_debug(monkeypatch):
+    monkeypatch.setenv("LOG_LEVEL", "debug")
+    stream = io.StringIO()
+    configure_logging(stream)
+    logging.getLogger("uvicorn.access").info(
+        "%s %s %s %s %s", "client", "GET", "/api/health/ready", "1.1", 200
+    )
+    assert "DEBUG" in stream.getvalue()
+    assert "/api/health/ready" in stream.getvalue()
 
 
 @pytest.mark.parametrize(("method", "path", "status", "quiet"), [
@@ -141,7 +191,7 @@ def test_request_id_is_reset_after_the_request():
 
 
 def test_real_uvicorn_logs_include_ids_for_rejected_and_crashed_requests(tmp_path, monkeypatch):
-    monkeypatch.delenv("TRACE_DEBUG", raising=False)
+    monkeypatch.delenv("LOG_LEVEL", raising=False)
     stream = io.StringIO()
     configure_logging(stream)
     app = create_app(Store(tmp_path), None)

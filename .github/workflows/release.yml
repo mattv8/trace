@@ -82,12 +82,24 @@ jobs:
           mkdir -p "$smoke_dir"
           cp docker-compose.yml "$smoke_dir/docker-compose.yml"
           cp .env.example "$smoke_dir/.env"
+          unset PORT LOG_LEVEL TRACE_BIND_IP TRACE_PUBLIC_URL
           password="$(openssl rand -hex 32)"
-          printf '\nPOSTGRES_PASSWORD=%s\nTRACE_PORT=18301\n' "$password" >> "$smoke_dir/.env"
-          export TRACE_IMAGE="$IMAGE:$TAG"
+          printf '\nPOSTGRES_PASSWORD=%s\nPORT=18301\nTRACE_BIND_IP=127.0.0.1\n' "$password" >> "$smoke_dir/.env"
+          export STACK_IMAGE="$IMAGE:$TAG"
+          cat > "$smoke_dir/compose.override.yml" <<'EOF'
+          services:
+            web:
+              image: ${STACK_IMAGE:?}
+            worker:
+              image: ${STACK_IMAGE:?}
+            emulator:
+              image: ${STACK_IMAGE:?}
+          EOF
           export COMPOSE_PROJECT_NAME="trace-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'docker compose --project-directory "$smoke_dir" logs --no-color || true' ERR
-          docker run --rm --network none "$TRACE_IMAGE" sh docker/scripts/smoke.sh
+          docker compose --project-directory "$smoke_dir" config --format json |
+            jq -e --arg image "$STACK_IMAGE" '[.services.web.image, .services.worker.image, .services.emulator.image] | all(. == $image)'
+          docker run --rm --network none "$STACK_IMAGE" sh docker/scripts/smoke.sh
           docker compose --project-directory "$smoke_dir" up -d --wait --pull missing
           curl -fsS -H 'Host: localhost' http://127.0.0.1:18301/api/health/ready \
             | jq -e --arg sha "$SHA" '.status == "ready" and .release == $sha'
@@ -129,6 +141,7 @@ jobs:
         if: always()
         run: |
           export COMPOSE_PROJECT_NAME="trace-smoke-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export STACK_IMAGE="$IMAGE:$TAG"
           if [ -f "$RUNNER_TEMP/trace-smoke/docker-compose.yml" ]; then
             docker compose --project-directory "$RUNNER_TEMP/trace-smoke" down -v || true
           fi

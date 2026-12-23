@@ -94,10 +94,37 @@ def test_local_mode_and_configured_host(monkeypatch):
             return {"job_id": None, "revision": None, "file": None, "state": "missing"}
 
     monkeypatch.setitem(sys.modules, "tracecad.jobs", types.SimpleNamespace(Jobs=StubJobs))
-    monkeypatch.setenv("TRACE_HOST", "trace.example")
+    monkeypatch.setenv("TRACE_PUBLIC_URL", "https://trace.example")
     local = TestClient(create_app(StubStore(), None), base_url="http://trace.example")
     assert local.get("/api/projects").status_code == 200
     assert local.get("/api/projects", headers={"Host": "other.example"}).status_code == 400
+
+
+@pytest.mark.parametrize(("public_url", "origin"), [
+    ("HTTPS://Trace.Example:443/", "https://trace.example"),
+    ("https://trace.example:8443/", "https://trace.example:8443"),
+])
+def test_public_url_controls_host_and_origin(monkeypatch, public_url, origin):
+    monkeypatch.setenv("TRACE_PUBLIC_URL", public_url)
+    client = TestClient(create_app(StubStore(), "secret"), base_url="http://trace.example")
+    headers = {"Authorization": "Bearer secret"}
+    assert client.get("/api/health/ready").status_code == 200
+    assert client.post("/api/health/ready", headers={**headers, "Origin": origin}).status_code != 403
+    assert client.post("/api/health/ready", headers={**headers, "Origin": "http://trace.example"}).status_code == 403
+    assert client.post("/api/health/ready", headers={**headers, "Origin": "https://trace.example:9999"}).status_code == 403
+    assert client.get("/api/health/ready", headers={"Host": "trace.example.evil"}).status_code == 400
+    for host in ("trace.example:bad", "trace.example:0", "trace.example/path", "user@trace.example"):
+        assert client.get("/api/health/ready", headers={"Host": host}).status_code == 400
+
+
+@pytest.mark.parametrize("public_url", ["", " ", "not a url", "http://trace.example", "https://trace.example/path", "https://trace.example:bad", "https://trace.example:0"])
+def test_invalid_public_url_trusts_only_loopback(monkeypatch, public_url):
+    monkeypatch.setenv("TRACE_PUBLIC_URL", public_url)
+    monkeypatch.setenv("TRACE_HOST", "trace.example")
+    client = TestClient(create_app(StubStore(), None), base_url="http://localhost")
+    assert client.get("/api/health/ready").status_code == 200
+    assert client.get("/api/health/ready", headers={"Host": "trace.example"}).status_code == 400
+    assert client.post("/api/health/ready", headers={"Origin": "http://localhost"}).status_code != 403
 
 
 def test_job_request_validation(client):

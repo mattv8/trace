@@ -11,21 +11,32 @@ Follow the [Quick Start](../README.md#quick-start), and keep `.env` at mode
 `POSTGRES_PASSWORD` later doesn't rotate the password in an existing database.
 
 For remote access, put an HTTPS reverse proxy in front of
-`TRACE_BIND_IP:TRACE_PORT` and preserve the `Host` and `Authorization` headers.
-Set `TRACE_HOST` to the public hostname and `TRACE_PUBLIC_URL` to the exact
-HTTPS origin. Trace ignores forwarded client headers (`proxy_headers=False`).
-If `TRACE_BIND_IP` is not loopback, other devices on that network can open
-Trace over unencrypted HTTP. Sign in only through HTTPS and firewall the port
+`TRACE_BIND_IP:PORT` and preserve the `Host` and `Authorization` headers.
+Set `TRACE_PUBLIC_URL` to the exact HTTPS origin; its hostname determines the
+allowed remote Host and its origin determines the allowed Origin. For accounts,
+a missing or invalid URL fails startup; in local mode it falls back to
+loopback-only access. Trace ignores forwarded client headers
+(`proxy_headers=False`).
+The default binding is `0.0.0.0:8300`: it exposes plaintext HTTP on all IPv4
+interfaces. Set `TRACE_BIND_IP=127.0.0.1` when the proxy runs on the same host.
+Otherwise other devices on that network can open Trace over unencrypted HTTP.
+Sign in only through HTTPS and firewall the port
 so only the proxy's address can reach it. Docker publishes ports past most host
 firewalls such as ufw, so put that rule in the `DOCKER-USER` chain or on the
 network.
 
 ## Update
 
-[Back up both volumes](#back-up-and-restore-both-volumes) before changing the
-Compose file or `.env`. The Compose file belongs to the release: when the release
-changes it, replace `docker-compose.yml` with that release's file first, and use
-that same file for every command below. Then update:
+For the first upgrade from the old `identity-db` service, follow
+[the transition](#upgrade-the-database-service) **before replacing either
+file**. Do not start both layouts together.
+
+For subsequent updates, [back up both volumes](#back-up-and-restore-both-volumes)
+before changing the Compose file or `.env`. The Compose file belongs to the
+release: when the release changes it, replace `docker-compose.yml` with that
+release's file first, and use that same file for every command below. A replaced
+file loses any local image pin and other customizations; reapply them
+deliberately. Use a matching release image, not an older pinned image. Then run:
 
 ```sh
 docker compose pull
@@ -46,8 +57,8 @@ the backup made before the upgrade with its matching image and Compose file.
 
 Firmware runs need the `emulator` service, which an image update alone does not
 add. Replace `docker-compose.yml` with the file from the release you install,
-keep `.env`, then pull and start as above. `TRACE_IMAGE` in `.env` must name that
-release or a later one. An older or pinned older image has no emulator service,
+keep `.env`, then pull and start as above. Use the matching release image.
+An older or pinned older image has no emulator service,
 so `docker compose up -d --wait` fails with the new file. The old file with the
 new image keeps working; firmware runs are refused until you replace it.
 
@@ -58,8 +69,10 @@ See [declaring MCUs](firmware-lab.md#declare-and-inspect-mcus) and
 
 ### Pin or verify a release
 
-Only a digest pin guarantees the same image. Set `TRACE_IMAGE` in `.env` to a
-digest reference, then pull and start as above. A tag can move. To verify a
+Only a digest pin guarantees the same image. Change the top-level
+`x-trace-image` anchor in `docker-compose.yml` to the digest reference; all
+three application services use that anchor. Then pull and start as above.
+A tag can move. To verify a
 release, download `release.json` and `release.sigstore.json` from that release
 and get `verify.py` from the same tag at
 `https://raw.githubusercontent.com/mattv8/trace/<tag>/docker/scripts/verify.py`.
@@ -69,10 +82,40 @@ With Cosign 3 and the independently checked release commit, run:
 python3 verify.py release.json release.sigstore.json "$EXPECTED_SHA"
 ```
 
-Set `TRACE_IMAGE` to the digest reference it prints. Releases up to v0.9.0
+Set the image anchor to the digest reference it prints. Releases up to v0.9.0
 were published to GHCR with an older layout; the first Harbor release is newer
 than v0.9.0. Don't run an older image after migration without restoring its
 matching backup.
+
+### Upgrade the database service
+
+This Compose release renames `identity-db` to `db` while retaining the
+`identity-data` volume. It also replaces `TRACE_PORT` with `PORT`, removes
+`TRACE_HOST`, `TRACE_DEBUG` and `TRACE_IMAGE`, and defaults the bind address to
+all IPv4 interfaces. Preserve an explicit bind address and port in the new
+`.env` (`PORT` replaces `TRACE_PORT`). If the old `TRACE_BIND_IP` was unset,
+set `TRACE_BIND_IP=127.0.0.1` to preserve its previous loopback default. Set
+`TRACE_PUBLIC_URL` to the exact public origin and choose `LOG_LEVEL` if needed.
+Keep the project name, database
+password, SMTP settings and other local settings. Update any cron or automation
+that names the old service or variables.
+
+1. Prepare the matching new Compose file and `.env` separately from the live
+   files, and obtain the release image. Carry over local customizations and any
+   intended digest pin at `x-trace-image`. Confirm the resolved project and
+   volume names match the existing deployment. Keep the prepared files separate
+   until after the old stack is down.
+2. Stop all writers and take a final backup of both volumes, the old Compose
+   file and private `.env` using the **old** file and its `identity-db` service.
+   Record its exact image digest and verify the backup. Do not restart writers
+   after the backup; keep them stopped through the switch.
+3. Use the **old** Compose file to run `docker compose
+   down` without `-v`. Confirm no container uses the database volume before
+   starting `db`; never run two PostgreSQL containers on the same volume.
+4. Switch to the prepared files, start `db`, then start the full stack and run
+   the checks in [Update](#update). Keep the old files, exact image and backup
+   together. If rollback requires an older database schema, restore the backup
+   rather than starting the old image against migrated data.
 
 ## Back up and restore both volumes
 
@@ -88,15 +131,18 @@ docker compose stop web worker &&
 docker inspect "$(docker compose ps -aq web)" --format '{{.Image}}' > "$backup/image-id.txt" &&
 docker image inspect "$(cat "$backup/image-id.txt")" --format '{{index .RepoDigests 0}}' > "$backup/image-digest.txt" &&
 cp .env docker-compose.yml "$backup/" &&
-docker compose exec -T identity-db pg_dump -U trace -Fc trace > "$backup/identity.dump" &&
+docker compose exec -T db pg_dump -U trace -Fc trace > "$backup/identity.dump" &&
 docker compose run --rm -T --no-deps web tar -C /data -cf - . > "$backup/projects.tar" &&
 echo "Backup complete: $backup"
-docker compose start web worker
 ```
 
 Continue only if it prints `Backup complete`, then copy the new directory to a
 protected location. Recording the digest requires an image pulled from a registry.
-`start` resumes existing containers without applying a pending update.
+Web and worker remain stopped. For an ordinary backup, resume them with
+`docker compose start web worker`; `start` does not apply a pending update.
+For an upgrade, leave writers stopped through the switch. For an
+older Compose file, use its database service name (`identity-db`) for the dump
+and preserve its own image pin mechanism.
 
 ### Rehearse a restore
 
@@ -106,15 +152,25 @@ file for a rehearsal. Edit the copied `.env` so the rehearsal cannot touch the
 live site or send email:
 
 - Remove `COMPOSE_PROJECT_NAME` and every `TRACE_SMTP_` setting.
-- Set `TRACE_IMAGE` to the reference in `image-digest.txt`.
-- Set `TRACE_PORT` to an unused port, `TRACE_BIND_IP=127.0.0.1`,
-  `TRACE_HOST=localhost` and `TRACE_PUBLIC_URL=http://localhost:<port>`.
+- For the current layout, set the copied Compose file's `x-trace-image` anchor
+  to the reference in `image-digest.txt`. Set `PORT` to an unused port.
+- For an older layout, set its image pin (such as `TRACE_IMAGE` in `.env`) to
+  the reference in `image-digest.txt`, set `TRACE_PORT` to an unused port, and
+  set `TRACE_HOST=localhost`. Use the old database service name `identity-db`
+  instead of `db` in the commands below.
+- For either layout, set `TRACE_BIND_IP=127.0.0.1` and
+  `TRACE_PUBLIC_URL=http://localhost:<port>`, using the selected port.
+
+Before starting anything, inspect `docker compose -p rehearsal config` and
+verify the rendered published port binds to `127.0.0.1` and the rendered
+`TRACE_PUBLIC_URL` matches the selected localhost port. Stop if either is
+incorrect.
 
 Keep `-p rehearsal` on every command:
 
 ```sh
-docker compose -p rehearsal up -d --wait identity-db
-docker compose -p rehearsal exec -T identity-db pg_restore -U trace -d trace --exit-on-error --no-owner < identity.dump
+docker compose -p rehearsal up -d --wait db
+docker compose -p rehearsal exec -T db pg_restore -U trace -d trace --exit-on-error --no-owner < identity.dump
 docker compose -p rehearsal run --rm -T --no-deps web tar -C /data -xf - < projects.tar
 docker compose -p rehearsal up -d --wait
 ```
@@ -137,19 +193,21 @@ cp "$backup/.env" "$backup/docker-compose.yml" .
 docker compose config --format json | jq -r '.volumes[].name'
 ```
 
-Set `TRACE_IMAGE` in `.env` to the reference in `image-digest.txt`. The printed
+Set the restored Compose file's image anchor to the reference in
+`image-digest.txt` (for an older release use its pin mechanism). The printed
 volumes are `trace-data` and `identity-data`, which hold the data the backup
 restores, and `firmware-runs`, the emulator's shared folder. `firmware-runs` holds
 nothing to keep. Remove `trace-data` and `identity-data` with `docker volume rm`
 (with the project prefix Compose prints), then load the backup:
 
 ```sh
-docker compose up -d --wait identity-db &&
-docker compose exec -T identity-db pg_restore -U trace -d trace --exit-on-error --no-owner < "$backup/identity.dump" &&
+docker compose up -d --wait db &&
+docker compose exec -T db pg_restore -U trace -d trace --exit-on-error --no-owner < "$backup/identity.dump" &&
 docker compose run --rm -T --no-deps web tar -C /data -xf - < "$backup/projects.tar" &&
 docker compose up -d --wait
 ```
 
+For an older backup, substitute its database service name in these commands.
 If a step fails, web and worker stay stopped. Remove both volumes again and
 repeat the load after fixing the cause.
 
@@ -164,8 +222,11 @@ gateway, so the filter on the proxy's address (`TRACE_EDGE_IP`) goes away. Add a
    `identity.sql` and the `gateway` directory into the backup; the old layout
    can't start without them.
 2. Create a protected `prepared` directory with the new `docker-compose.yml` and
-   a copy of `.env`. In that copy set `TRACE_PORT=8300` and remove `TRACE_IMAGE`,
-   `TRACE_RELEASE` and `TRACE_EDGE_IP`. Keep the other values, and carry over
+   a copy of `.env`. In that copy set `PORT=8300` and remove `TRACE_IMAGE`,
+   `TRACE_RELEASE`, `TRACE_EDGE_IP`, `TRACE_HOST`, `TRACE_DEBUG` and `TRACE_PORT`.
+   Set `TRACE_PUBLIC_URL` and preserve the explicit `TRACE_BIND_IP`. If it was
+   unset, set `TRACE_BIND_IP=127.0.0.1` to preserve the old default. Keep the
+   other values, and carry over
    local Compose changes such as [approval mounts](simulation.md).
 3. The new file doesn't fix the project name. If the deployment directory isn't
    named `trace-production`, add `COMPOSE_PROJECT_NAME=trace-production` to the
@@ -180,12 +241,15 @@ gateway, so the filter on the proxy's address (`TRACE_EDGE_IP`) goes away. Add a
 
    Continue only if this prints `trace-production_identity-data` and
    `trace-production_trace-data`.
-5. Remove the gateway with the old file, because it holds port 8300. Then switch
-   to the new files:
+5. Stop writers and take a final verified backup. Keep writers stopped through
+   the switch. With the old file, stop and
+   remove its containers without removing volumes, then confirm no container
+   uses the database volume. Switch to the new files:
 
    ```sh
-   docker compose rm -sf gateway
+   docker compose down
    cp prepared/docker-compose.yml prepared/.env .
+   docker compose up -d --wait db
    docker compose up -d --wait --wait-timeout 180
    ```
 
@@ -248,9 +312,10 @@ line for that request.
 ```
 
 Successful health checks and browser polling are hidden by default. Failed
-requests always show. To show successful polling and debug messages, set
-`TRACE_DEBUG=true` in `.env` and run `docker compose up -d` to apply it.
-`TRACE_DEBUG` affects logging only. It accepts `1`, `true`, `yes` or `on`.
+requests show at their configured level. To show successful polling and debug
+messages, set `LOG_LEVEL=DEBUG` in `.env` and run `docker compose up -d`.
+The default is `INFO`; supported levels are `DEBUG`, `INFO`, `WARNING`, `ERROR`
+and `CRITICAL`, case-insensitively. Invalid values fall back to `INFO`.
 
 `docker compose logs --no-color` removes only Compose's own colors. Trace's ANSI
 color codes remain in the output.

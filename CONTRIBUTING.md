@@ -6,6 +6,15 @@ Open pull requests against `development`.
 
 ## Docker development
 
+When upgrading an existing dev stack from the `identity-db` service to `db`,
+first use the **old** dev Compose file and the same project name to run
+`docker compose -f docker/docker-compose.dev.yml down` without `-v`. Do this
+once for each existing dev project, including the `trace-dev` project shared
+by worktrees, before starting the renamed service. Coordinate with other
+worktrees so none restarts the old stack. Before starting the new stack, check
+that no container still uses the dev database volume; never run both database
+containers against the same volume.
+
 With Docker Compose 2.32 or newer, run **Start Development Stack** from the VS
 Code tasks or OpenChamber actions, or run this from the repository root:
 
@@ -28,7 +37,7 @@ data.
 
 All worktrees share the `trace-dev` project and its database, so a branch with a
 new account migration also upgrades it for the others. For a separate stack,
-export `COMPOSE_PROJECT_NAME=trace-dev-<name>` and another `TRACE_PORT` in your
+export `COMPOSE_PROJECT_NAME=trace-dev-<name>` and another `PORT` in your
 shell. The stack doesn't read the root `.env`, and the OpenChamber action always
 opens port 8300.
 
@@ -97,8 +106,8 @@ serve the seeded store on port 18300 and run
 `uv run --with playwright==1.66.0 python tests/browser_smoke.py` with matching
 Chromium and WebKit installations.
 
-To run the firmware stack test locally, set `TRACE_IMAGE` to a local image and
-run `TRACE_IMAGE=local-image tests/stack/run.sh FIRMWARE_DIRECTORY`. The
+To run the firmware stack test locally, install `jq`, build a local image and run
+`STACK_IMAGE=local-image tests/stack/run.sh FIRMWARE_DIRECTORY`. The
 directory must contain `lab-diagnostic`, `lab-analog` and `lab-analog-16mb`
 subdirectories with the built `bootloader.bin`, `partitions.bin` and
 `firmware.bin` files.
