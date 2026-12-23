@@ -30,7 +30,8 @@ The limit is per source, from 1 to 10. A trimmed illustrative result:
 | Source | Information when stated |
 |---|---|
 | KiCad | Datasheet, footprint, category and description. A symbol name is not an exact manufacturer part number or manufacturer. |
-| Digi-Key and Mouser | Exact part number, manufacturer, category, description, datasheet and package. |
+| Digi-Key | Exact part number, manufacturer, category, description, datasheet and package. |
+| Mouser | Exact part number, manufacturer, category, description and often the datasheet; usually no package. |
 
 Every match retains its source. `exact` is the same number; `pattern` uses a
 catalog wildcard, such as `STM32F103C8Tx` for `STM32F103C8T6`; `base` omits an
@@ -73,7 +74,6 @@ client. To enable Digi-Key, set both `TRACE_DIGIKEY_CLIENT_ID` and
 `TRACE_DIGIKEY_CLIENT_SECRET`; `TRACE_DIGIKEY_ACCOUNT_ID` is optional. To
 enable Mouser, set `TRACE_MOUSER_API_KEY`. Keep keys private and out of
 repository configuration. Queries go to a supplier only when its key is set.
-Supplier connections have not yet been checked with real keys.
 
 For hosted setup see [Connect part suppliers](hosting.md#connect-part-suppliers).
 KiCad library data is licensed under
