@@ -32,11 +32,11 @@ For the first upgrade from the old `identity-db` service, follow
 file**. Do not start both layouts together.
 
 For subsequent updates, [back up both volumes](#back-up-and-restore-both-volumes)
-before changing the Compose file or `.env`. The Compose file belongs to the
-release: when the release changes it, replace `docker-compose.yml` with that
-release's file first, and use that same file for every command below. A replaced
-file loses any local image pin and other customizations; reapply them
-deliberately. Use a matching release image, not an older pinned image. Then run:
+before changing the Compose file or `.env`: a pull can bring in an account
+migration. Replace `docker-compose.yml` with the file from the newest release
+and reapply other local customizations. The file follows `:latest`.
+**If you restored a backup, first [remove its image setting](#select-the-backup-image-for-a-restore)**,
+or the site silently stays on the restored image. Then run:
 
 ```sh
 docker compose pull
@@ -58,23 +58,19 @@ the backup made before the upgrade with its matching image and Compose file.
 Firmware runs need the `emulator` service, which an image update alone does not
 add. Replace `docker-compose.yml` with the file from the release you install,
 keep `.env`, then pull and start as above. Use the matching release image.
-An older or pinned older image has no emulator service,
-so `docker compose up -d --wait` fails with the new file. The old file with the
-new image keeps working; firmware runs are refused until you replace it.
+An older image has no emulator service, so `docker compose up -d --wait` fails
+with the new file. The old file with the new image keeps working; firmware runs
+are refused until you replace it.
 
 Package checks also change: packages made before this version must be made
 again, and an ordinary IC needs a classification before a package is accepted.
 See [declaring MCUs](firmware-lab.md#declare-and-inspect-mcus) and
 [exceptions and manufacturing](firmware-lab.md#exceptions-and-manufacturing).
 
-### Pin or verify a release
+### Verify a release
 
-Only a digest pin guarantees the same image. Change the top-level
-`x-trace-image` anchor in `docker-compose.yml` to the digest reference; all
-three application services use that anchor. Then pull and start as above.
-A tag can move. To verify a
-release, download `release.json` and `release.sigstore.json` from that release
-and get `verify.py` from the same tag at
+To verify a release, download `release.json` and `release.sigstore.json` from
+that release and get `verify.py` from the same tag at
 `https://raw.githubusercontent.com/mattv8/trace/<tag>/docker/scripts/verify.py`.
 With Cosign 3 and the independently checked release commit, run:
 
@@ -82,10 +78,16 @@ With Cosign 3 and the independently checked release commit, run:
 python3 verify.py release.json release.sigstore.json "$EXPECTED_SHA"
 ```
 
-Set the image anchor to the digest reference it prints. Releases up to v0.9.0
-were published to GHCR with an older layout; the first Harbor release is newer
-than v0.9.0. Don't run an older image after migration without restoring its
-matching backup.
+Compare the digest reference it prints with the pulled image's `RepoDigests`:
+
+```sh
+docker image inspect --format '{{json .RepoDigests}}' hub.docker.visnovsky.us/library/trace:latest
+```
+
+They match only when the verified release is the one `latest` points to.
+Releases up to v0.9.0 were published to GHCR with an older layout; the first
+Harbor release is newer than v0.9.0. Don't run an older image after migration
+without restoring its matching backup.
 
 ### Upgrade the database service
 
@@ -101,8 +103,8 @@ password, SMTP settings and other local settings. Update any cron or automation
 that names the old service or variables.
 
 1. Prepare the matching new Compose file and `.env` separately from the live
-   files, and obtain the release image. Carry over local customizations and any
-   intended digest pin at `x-trace-image`. Confirm the resolved project and
+   files, and obtain the release image. Carry over other local customizations,
+   but not an image pin. Confirm the resolved project and
    volume names match the existing deployment. Keep the prepared files separate
    until after the old stack is down.
 2. Stop all writers and take a final backup of both volumes, the old Compose
@@ -142,7 +144,37 @@ Web and worker remain stopped. For an ordinary backup, resume them with
 `docker compose start web worker`; `start` does not apply a pending update.
 For an upgrade, leave writers stopped through the switch. For an
 older Compose file, use its database service name (`identity-db`) for the dump
-and preserve its own image pin mechanism.
+and keep its `TRACE_IMAGE` setting, if it has one.
+
+### Select the backup image for a restore
+
+Before any `docker compose up` or `docker compose run`, set the backup's exact
+image. If `grep TRACE_IMAGE docker-compose.yml` finds a match in the restored
+file, set `TRACE_IMAGE` in the restored `.env` to the reference in
+`$backup/image-digest.txt` and skip the override below.
+
+Otherwise use a `compose.override.yml` beside the restored `docker-compose.yml`;
+Compose loads it automatically. If that file already exists, don't run this
+command: set `image` for the three services in it instead, replacing any
+existing `image` lines. With `backup` set to the backup directory, run:
+
+```sh
+image=$(cat "$backup/image-digest.txt") &&
+cat > compose.override.yml <<EOF
+services:
+  web:
+    image: $image
+  worker:
+    image: $image
+  emulator:
+    image: $image
+EOF
+```
+
+**Before returning to the latest release, undo this**, or the site silently stays
+on the restored image. Delete the override only if you created it for the
+restore; if it holds other settings, remove just the three `image` lines. If you
+set `TRACE_IMAGE`, remove it from `.env`. Then follow [Update](#update).
 
 ### Rehearse a restore
 
@@ -152,16 +184,15 @@ file for a rehearsal. Edit the copied `.env` so the rehearsal cannot touch the
 live site or send email:
 
 - Remove `COMPOSE_PROJECT_NAME` and every `TRACE_SMTP_` setting.
-- For the current layout, set the copied Compose file's `x-trace-image` anchor
-  to the reference in `image-digest.txt`. Set `PORT` to an unused port.
-- For an older layout, set its image pin (such as `TRACE_IMAGE` in `.env`) to
-  the reference in `image-digest.txt`, set `TRACE_PORT` to an unused port, and
-  set `TRACE_HOST=localhost`. Use the old database service name `identity-db`
-  instead of `db` in the commands below.
+- For the current layout, set `PORT` to an unused port.
+- For an older layout, set `TRACE_PORT` to an unused port and set
+  `TRACE_HOST=localhost`. Use the old database service name `identity-db` instead
+  of `db` in the commands below.
 - For either layout, set `TRACE_BIND_IP=127.0.0.1` and
   `TRACE_PUBLIC_URL=http://localhost:<port>`, using the selected port.
 
-Before starting anything, inspect `docker compose -p rehearsal config` and
+Set `backup=.` and [select the backup image](#select-the-backup-image-for-a-restore)
+before starting anything. Inspect `docker compose -p rehearsal config` and
 verify the rendered published port binds to `127.0.0.1` and the rendered
 `TRACE_PUBLIC_URL` matches the selected localhost port. Stop if either is
 incorrect.
@@ -193,12 +224,12 @@ cp "$backup/.env" "$backup/docker-compose.yml" .
 docker compose config --format json | jq -r '.volumes[].name'
 ```
 
-Set the restored Compose file's image anchor to the reference in
-`image-digest.txt` (for an older release use its pin mechanism). The printed
-volumes are `trace-data` and `identity-data`, which hold the data the backup
-restores, and `firmware-runs`, the emulator's shared folder. `firmware-runs` holds
-nothing to keep. Remove `trace-data` and `identity-data` with `docker volume rm`
-(with the project prefix Compose prints), then load the backup:
+[Select the backup image](#select-the-backup-image-for-a-restore) before any
+`up` or `run`. The printed volumes are `trace-data` and `identity-data`, which
+hold the data the backup restores, and `firmware-runs`, the emulator's shared
+folder. `firmware-runs` holds nothing to keep. Remove `trace-data` and
+`identity-data` with `docker volume rm` (with the project prefix Compose prints),
+then load the backup:
 
 ```sh
 docker compose up -d --wait db &&
