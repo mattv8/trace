@@ -36,7 +36,7 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
       {checks.length ? checks.map((check, index) => {
         const tone = check.status === 'pass' ? 'pass' : check.status === 'fail' || check.status === 'error' ? 'fail' : 'warning'
         const word = check.status === 'pass' ? 'Pass' : check.status === 'fail' ? 'Failed' : check.status === 'error' ? 'Error' : 'Not verified'
-        return <div className="record-row" data-firmware-check={check.detail} key={`${check.detail}-${index}`}><span className="badge" data-status={tone}>{word}</span> {check.detail}</div>
+        return <div className="record-row" data-firmware-check={check.detail} key={`${check.detail}-${index}`}><span><span className="badge" data-status={tone}>{word}</span></span> {check.detail}</div>
       }) : <p>No checks reported.</p>}
     </section>}
     {experiment}
