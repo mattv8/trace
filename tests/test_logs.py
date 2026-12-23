@@ -97,16 +97,23 @@ def test_access_filter_tolerates_unexpected_args():
     assert UvicornAccessFilter(False).filter(record)
 
 
+def add_probe_route(app, path, endpoint):
+    """Put the route before the web app, which answers every path when apps/web/dist exists."""
+    app.add_api_route(path, endpoint)
+    app.router.routes.insert(0, app.router.routes.pop())
+
+
 def test_concurrent_request_ids_are_isolated_and_reset(tmp_path):
     app = create_app(Store(tmp_path), None)
     seen = []
 
-    @app.get("/request-id")
     async def probe():
         before = request_id.get()
         await asyncio.sleep(0.01)
         seen.append((before, request_id.get()))
         return {"id": before}
+
+    add_probe_route(app, "/request-id", probe)
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=RequestIdMiddleware(app)), base_url="http://localhost") as client:
@@ -139,9 +146,10 @@ def test_real_uvicorn_logs_include_ids_for_rejected_and_crashed_requests(tmp_pat
     configure_logging(stream)
     app = create_app(Store(tmp_path), None)
 
-    @app.get("/crash")
     def crash():
         raise KeyError("boom")
+
+    add_probe_route(app, "/crash", crash)
 
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
