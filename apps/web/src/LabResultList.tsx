@@ -21,13 +21,16 @@ export function LabResultList({ results, revision, selected, fresh, loading, err
   const now = new Date()
   const row = (result: LabResultSummary, older: boolean) => <button type="button" className="list-row lab-result-row" data-lab-result={result.id} key={result.id} aria-current={selected === result.id} onClick={() => onSelect(result.id)}>
     <span>{resultTitle(result)}</span>
-    <span className="lab-result-badges">{resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}{fresh.has(result.id) && <span className="badge" data-status="info">New</span>}{older && <span className="badge mono" data-status="neutral">{result.revision.slice(0, 12)}</span>}</span>
+    <span className="lab-result-badges">{resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}{fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}{older && <span className="mono muted">{result.revision.slice(0, 12)}</span>}</span>
     <span className="muted"><MetaRow items={[SOURCE_WORDS[result.source], relativeTime(result.created, now)]} /></span>
   </button>
-  return <nav id="lab-result-list" aria-label="Simulation results">
+  return <nav id="lab-result-list" className="panel lab-result-panel" aria-label="Simulation results">
+    <div className="pane-header"><h3>Simulation results</h3><span className="badge" data-status="neutral" data-variant="count">{results.length}</span></div>
+    <div className="lab-result-scroll">
     <h3 className="section-title">This revision</h3>
     {error && <div role="alert">{error} <button type="button" className="btn" data-variant="link" onClick={onRetry}>Retry</button></div>}
     {loading && !results.length ? <div className="empty-state" data-inline>Loading circuit results…</div> : !results.length && !error ? <div className="empty-state" data-inline>No simulations yet. Run one here, or ask an agent.</div> : groups.current.map(item => row(item, false))}
     {!!groups.older.length && <details id="lab-older-results" open={groups.older.some(item => item.id === selected)}><summary>Older revisions ({groups.older.length})</summary>{groups.older.map(item => row(item, true))}</details>}
+    </div>
   </nav>
 }

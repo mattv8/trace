@@ -18,6 +18,7 @@
   justify-content: space-between;
   gap: var(--space-2);
   min-width: 0;
+  padding: var(--space-2) var(--space-3);
 }
 
 .lab-run-list-items[data-expanded='false'] {
@@ -25,6 +26,12 @@
 }
 
 @container (min-width: 960px) {
+  .lab-runs-header { display: flex; }
   .lab-run-list-toggle { display: none; }
   .lab-run-list-items[data-expanded='false'] { display: block; }
 }
+#firmware-run-list { padding: 0; overflow: hidden; }
+.lab-runs-header { display: none; }
+.lab-run-list-items > .section-title { margin: 0; padding: var(--space-2) var(--space-3) var(--space-1); font-size: var(--text-xs); font-weight: 400; color: var(--color-text-secondary); }
+#firmware-older-runs > summary { padding: var(--space-2) var(--space-3); border-top: 1px solid var(--color-border); cursor: pointer; }
+#firmware-run-list .empty-state { padding: var(--space-2) var(--space-3); }

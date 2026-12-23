@@ -1,4 +1,10 @@
 #lab-scope, #lab-events { min-width: 0; }
+.lab-scope-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-panel); min-width: 0; }
+#lab-scope .section-title, #lab-events .section-title { margin: 0; }
+@container (min-width: 880px) {
+  .lab-scope-grid { grid-template-columns: minmax(0, 1fr) 260px; align-items: start; }
+  #lab-events { max-height: 480px; overflow-y: auto; }
+}
 #lab-legend { margin-bottom: var(--space-3); }
 .lab-legend-button { gap: var(--space-2); }
 .lab-legend-button[aria-pressed="false"] { color: var(--color-text-secondary); }

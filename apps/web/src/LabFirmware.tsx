@@ -31,7 +31,7 @@ export function LabFirmware({ load, api, projectName, onError, onRetry, openTrac
   if (!load || (load.status === 'loaded' && load.view === null)) return null
   const view = load.status === 'loaded' ? load.view : null
   return <section id="lab-firmware" aria-labelledby="lab-firmware-title">
-    <h2 id="lab-firmware-title" className="section-title">
+    <h2 id="lab-firmware-title" className="section-title sr-only">
       Firmware evidence{' '}
       {!!view?.records.length && <span className="muted"><MetaRow items={[`${view.records.length} ${view.records.length === 1 ? 'record' : 'records'}`]} /></span>}
     </h2>

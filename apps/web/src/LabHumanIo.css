@@ -16,6 +16,7 @@
 }
 
 .lab-io-tile {
+  background: var(--color-widget);
   display: flex;
   flex-direction: column;
   align-items: flex-start;

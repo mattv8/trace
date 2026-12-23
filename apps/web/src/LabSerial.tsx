@@ -125,7 +125,7 @@ export function LabSerial({ text, pieces, live, caption, note, allowed, resolved
     if (terminal.current && container.current) terminal.current.options.theme = readTheme(container.current)
   }, [resolvedTheme])
 
-  return <section id="firmware-serial" aria-labelledby="firmware-serial-title">
+  return <section id="firmware-serial" className="panel" aria-labelledby="firmware-serial-title">
     <div className="lab-serial-head" data-serial-head>
       <h3 id="firmware-serial-title" className="section-title">Serial output</h3>
       <span className="muted">{caption}</span>

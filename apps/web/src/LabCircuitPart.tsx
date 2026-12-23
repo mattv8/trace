@@ -10,7 +10,7 @@ import { CheckRows, LabDiagnostics } from './LabReview.tsx'
 import { LabCircuitModel } from './LabCircuitModel'
 import { LabResultList } from './LabResultList'
 import { cacheReport, firstResult, freshResults, matchRun } from './labCircuitState'
-import { checkWords, comparisonLine, previousResult, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import { checkWords, comparisonLine, previousResult, resultTitle, SOURCE_WORDS } from './labResults'
 import { relativeTime } from './labRuns'
 import { readLabState, writeLabState } from './labPart'
 import { MetaRow } from './MetaRow'
@@ -303,9 +303,10 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const noBenches = general && !info.benches?.length
   const staleRevision = !isCurrentLabRevision(revision, project.revision, project.history)
   const notice = noticeState?.identity === identity ? noticeState.text : ''
-  const coverage = report?.coverage ?? info?.coverage
+  const reportIsCurrent = !report || report.revision === revision
+  const coverage = report?.coverage ?? (reportIsCurrent ? info?.coverage : undefined)
   const unverifiedCount = Array.isArray(coverage?.unverified) ? coverage.unverified.length : 0
-  const unverifiedModels = !!info?.models.some(model => model.verified === false) || unverifiedCount > 0
+  const unverifiedModels = (reportIsCurrent && !!info?.models.some(model => model.verified === false)) || unverifiedCount > 0
   const statusLabel = report && (report.status === 'simulated' && general && unverifiedModels ? 'Simulated (unverified models)' : statusLabels[report.status] ?? report.status)
   const statusTone = report && (report.status === 'simulated' ? (general ? 'warning' : 'pass') : report.status === 'partial' ? 'warning' : 'neutral')
   const shown = (key: string) => String(report?.settings[key] ?? result?.sent[key] ?? '—')
@@ -324,29 +325,37 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
 
   return <div ref={rootRef}>
     {!info && <div id="lab-run-summary" aria-live="polite" />}
-    {inspectError ? <div role="alert" className="banner lab-error" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
+    {inspectError ? <div role="alert" className="banner" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
       <div id="lab-layout" className="lab-layout" data-single-column={noSidebar || undefined}>
-        {!noSidebar && <div className="lab-circuit-sidebar">
-        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary>New simulation</summary><form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}</fieldset><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || running || staleRevision || !validSettings(info, settings, nets)} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}</form></details>}
+        {!noSidebar && <div id="lab-circuit-sidebar" className="lab-circuit-sidebar">
+        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary>New simulation</summary><form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || running || staleRevision || !validSettings(info, settings, nets)} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}</div></form></details>}
         <LabResultList results={list} revision={revision} selected={selected} fresh={fresh} loading={listLoading} error={listError} unsupported={info.profile === 'unsupported'} onSelect={id => { pendingRun.current = null; initialized.current = true; setMadeRun(false); setSelected(id) }} onRetry={() => setListRetry(value => value + 1)} />
         </div>}
         <div id="lab-results" ref={resultsRef} aria-busy={running || detailBusy}>
-          <div id="lab-run-summary" aria-live="polite">
-            {running ? 'Running…' : report ? <><div className="toolbar">{selectedSummary && <><strong>{resultTitle(selectedSummary)}</strong>{resultBadges(selectedSummary).map(badge => <span key={badge.word} className="badge" data-status={badge.tone}>{badge.word}</span>)}<span>{SOURCE_WORDS[selectedSummary.source]}</span><span>{relativeTime(selectedSummary.created, new Date())}</span></>}{!selectedSummary && <span className="badge" data-status={statusTone}>{statusLabel}</span>}<span>{report.engine}{report.version ? ` ${report.version}` : ''}</span>{general && <><span>bench <span className="mono">{shown('bench')}</span></span><span data-lab-meta="corner" className="lab-meta-corner">corner <span className="mono">{shown('corner')}</span></span></>}<span className="mono">{report.revision.slice(0, 12)}</span>{report.waveform_sha256 && <span>wave <span className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, 12)}</span></span>}{checks.map(count => <span key={count}>{count}</span>)}</div>{report.revision === revision && <><div className="toolbar muted"><span>Models:</span>{modelCounts(info.models).map(({ fidelity, count, label }) => <span key={fidelity} className={fidelity === 'unsupported' && count ? 'lab-warning' : undefined}>{count} {label}</span>)}</div>{!!differences?.length && <div className="toolbar muted"><span>Server adjusted:</span>{differences.map(difference => <span key={difference}>{difference}</span>)}</div>}</>}{madeRun && <span className="sr-only">{`Run complete: ${statusLabel}, ${checks.join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span>}</> : null}
-          </div>
-          {comparison && <p id="lab-comparison" className="muted">{comparison}</p>}
+          <section id="lab-result-header" className="panel" hidden={!running && !report && !comparison}>
+            <div id="lab-run-summary" aria-live="polite">
+              {running ? 'Running…' : report ? <>
+                <div className="panel-header"><strong>{selectedSummary ? resultTitle(selectedSummary) : 'Simulation result'}</strong><span className="badge" data-status={statusTone} data-variant="tag">{statusLabel}</span>{selectedSummary && <span className="muted"><MetaRow items={[SOURCE_WORDS[selectedSummary.source], relativeTime(selectedSummary.created, new Date())]} /></span>}</div>
+                <div className="lab-summary-facts"><span><span className="muted">Engine</span> {report.engine}{report.version ? ` ${report.version}` : ''}</span>{general && <><span><span className="muted">Bench</span> <span className="mono">{shown('bench')}</span></span><span data-lab-meta="corner" className="lab-meta-corner"><span className="muted">Corner</span> <span className="mono">{shown('corner')}</span></span></>}<span><span className="muted">Revision</span> <span className="mono">{report.revision.slice(0, 12)}</span></span>{report.waveform_sha256 && <span><span className="muted">Waveform</span> <span className="mono" title={report.waveform_sha256}>{report.waveform_sha256.slice(0, 12)}</span></span>}</div>
+                <div className="lab-summary-counts">{checks.map(count => <span key={count}>{count}</span>)}{report.revision === revision && <><span className="muted">Models</span>{modelCounts(info.models).map(({ fidelity, count, label }) => <span key={fidelity} className={fidelity === 'unsupported' && count ? 'lab-warning' : undefined}>{count} {label}</span>)}</>}</div>
+                {madeRun && <span className="sr-only">{`Run complete: ${statusLabel}, ${checks.join(', ')}${stimulus ? `, stimulus ${stimulusSummary(stimulus)}` : ''}.`}</span>}
+              </> : null}
+            </div>
+            {comparison && <p id="lab-comparison" className="muted">{comparison}</p>}
+            {!!differences?.length && <div className="banner" data-tone="info">Server adjusted: {differences.join(', ')}</div>}
+            {stimulus && <LabStimulusLine stimulus={stimulus} load={firmware} onShowTrace={onShowTrace} />}
+          </section>
           {report && report.revision !== revision && <div className="banner" data-tone="info">This result used revision {report.revision.slice(0, 12)}, before the latest design change. It may not hold now.</div>}
-          {detailError && <div role="alert" className="banner lab-error" data-tone="error">{detailError} <button className="btn" data-variant="link" type="button" onClick={() => setDetailRetry(value => value + 1)}>Retry</button></div>}
-          {runError && <div role="alert" className="banner lab-error" data-tone="error">{runError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRunError('')}>Dismiss</button></div>}
+          {detailError && <div role="alert" className="banner" data-tone="error">{detailError} <button className="btn" data-variant="link" type="button" onClick={() => setDetailRetry(value => value + 1)}>Retry</button></div>}
+          {runError && <div role="alert" className="banner" data-tone="error">{runError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRunError('')}>Dismiss</button></div>}
           <LabDiagnostics diagnostics={shownDiagnostics} />
           <div id="lab-result-content" className={running ? 'lab-previous' : undefined}>
             {report ? <>
               {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
-              {!!shownLimitations.length && <section id="lab-limitations"><h2 className="section-title">Limitations</h2><ul>{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></section>}
-              {stimulus && <LabStimulusLine stimulus={stimulus} load={firmware} onShowTrace={onShowTrace} />}
+              {!!shownLimitations.length && <section id="lab-limitations" className="panel"><h2 className="section-title">Limitations</h2><ul>{shownLimitations.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}</ul></section>}
               {report.status !== 'unavailable' && <LabScope report={report} general={general} />}
-              <section id="lab-checks"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
-            </> : <div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div>}
+              <section id="lab-checks" className="panel"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
+            </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}
             <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} />
           </div>
         </div>
