@@ -982,6 +982,86 @@ def exercise_transfer_and_leave(admin: Page, member: Page, messages: queue.Queue
     admin.locator("#share-trigger").click()
 
 
+def exercise_project_notes(admin: Page, member: Page, url: str) -> None:
+    base = f"{url}/api/projects/{PROJECT}"
+    admin.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    expect(admin.locator("#notes-empty")).to_contain_text("No notes yet")
+    revision = admin.request.get(base).json()["revision"]
+    admin.locator("#notes-add").click()
+    admin.locator("#notes-new").fill("A **person** note")
+    admin.get_by_role("button", name="Save note").click()
+    person = admin.locator("[data-note-id]").first
+    expect(person).to_contain_text("You")
+    expect(person).to_contain_text(revision[:12])
+    expect(person).to_be_focused()
+    expect(admin.locator("#tab-Notes")).to_contain_text("1")
+    assert admin.request.get(base).json()["revision"] == revision
+
+    token_response = admin.request.post(
+        f"{url}/api/auth/tokens", data={"name": "Notes smoke agent"}, headers={"X-Trace-Request": "1"}
+    )
+    assert token_response.ok
+    headers = {"Authorization": f"Bearer {token_response.json()['token']}", "Cookie": "", "X-Trace-Request": "1"}
+    person_id = person.get_attribute("data-note-id")
+    response = admin.request.post(f"{base}/notes", data={"text": "Agent original"}, headers=headers)
+    assert response.ok, f"Agent note request failed: {response.status}"
+    agent_note = response.json()
+    agent = admin.locator(f'#note-{agent_note["id"]}')
+    expect(agent).to_contain_text("Notes smoke agent", timeout=15000)
+    expect(agent).to_contain_text("Agent")
+    assert admin.request.post(
+        f"{base}/notes/{person_id}", data={"text": "forbidden", "version": 1}, headers=headers
+    ).status == 403
+
+    member.get_by_role("tab", name=re.compile(r"^Notes")).click()
+    expect(member.locator("#notes-read-only")).to_contain_text("Viewers cannot add or change notes.")
+    expect(member.locator("[data-note-id]")).to_have_count(2)
+    expect(member.locator("#notes-add")).to_have_count(0)
+    expect(member.locator('[id^="note-edit-"], [id^="note-remove-"]')).to_have_count(0)
+
+    agent.locator(f'#note-edit-{agent_note["id"]}').click()
+    admin.locator(f'#note-text-{agent_note["id"]}').fill("My replacement")
+    response = admin.request.post(
+        f'{base}/notes/{agent_note["id"]}', data={"text": "Their replacement", "version": 1}, headers=headers
+    )
+    assert response.ok
+    expect(admin.get_by_text("Their version:")).to_be_visible(timeout=15000)
+    expect(admin.get_by_text("Their replacement")).to_be_visible()
+    admin.get_by_role("button", name="Replace with mine").click()
+    expect(agent).to_contain_text("My replacement")
+    expect(agent).to_contain_text("Edited")
+    expect(agent).to_contain_text("by you")
+
+    original_viewport = admin.viewport_size
+    admin.set_viewport_size({"width": 390, "height": 800})
+    admin.locator(f'#note-edit-{agent_note["id"]}').click()
+    admin.locator(f'#note-text-{agent_note["id"]}').fill(
+        "\n".join(f"Line {number}" for number in range(16)) + "\n" + "x" * 400 + " https://example.com/" + "y" * 400
+    )
+    admin.get_by_role("button", name="Save", exact=True).click()
+    expect(agent).to_be_focused()
+    show_more = agent.get_by_role("button", name="Show more")
+    expect(show_more).to_be_visible()
+    show_more.click()
+    expect(agent.get_by_role("button", name="Show less")).to_be_visible()
+    assert admin.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+    assert admin.locator("#notes-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
+    admin.set_viewport_size(original_viewport)
+    for note, next_focus in ((agent, person), (person, admin.locator("#notes-add"))):
+        note.get_by_role("button", name=re.compile(r"^Remove note by")).click()
+        expect(note.get_by_text("Remove this note for everyone, including agents?")).to_be_visible()
+        expect(note.locator(".record-actions")).to_contain_text("Remove this note for everyone, including agents?")
+        expect(note.get_by_role("button", name=re.compile(r"^Edit note by"))).to_have_count(0)
+        note.get_by_role("button", name="Remove note", exact=True).click()
+        expect(next_focus).to_be_focused()
+    expect(admin.locator("#notes-empty")).to_contain_text("No notes yet")
+    expect(admin.locator("#notes-add")).to_be_focused()
+    menu(admin, "Administration…")
+    admin.locator("#admin-views").get_by_role("button", name="Activity").click()
+    expect(admin.locator("#admin-audit-table")).to_contain_text("Removed project note")
+    admin.locator("#admin-panel").get_by_role("button", name="Close").click()
+
+
 def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] | None) -> None:
     authorize_client(admin, url)
     admin.goto(url)
@@ -1055,6 +1135,9 @@ def exercise(admin: Page, member: Page, url: str, messages: queue.Queue[bytes] |
     expect(member.locator("#update-renders")).to_be_disabled()
     response = member.request.get(f"{url}/api/projects/{PROJECT}")
     assert response.status == 200
+    admin.locator("#share-panel").get_by_role("button", name="Close").click()
+    exercise_project_notes(admin, member, url)
+    admin.locator("#share-trigger").click()
     exercise_archive(admin, member, url)
     exercise_long_project(admin, url)
     exercise_archive_races(admin, url)

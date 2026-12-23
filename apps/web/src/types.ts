@@ -16,7 +16,10 @@ export interface Gate {
   firmware?: { status: string }
 }
 export interface Job { id: string; revision: string; kind: string; status: 'queued' | 'running' | 'ready' | 'partial' | 'failed'; created_at?: string; findings: Finding[]; files: string[]; gate?: Gate }
-export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; jobs: Job[] }
+export interface NoteWriter { kind: 'agent' | 'person'; client: string | null; name: string | null; mine: boolean }
+export interface ProjectNote { id: string; text: string; revision: string; version: number; created: string; edited: string | null; author: NoteWriter; editor: NoteWriter | null }
+export interface NotesSummary { count: number; change: number }
+export interface Project { name: string; revision: string; design: { name: string; width: number; height: number; layers: number; components: Component[]; constraints?: Record<string, unknown>; notes?: string[] }; findings: Finding[]; history: string[]; jobs: Job[]; project_notes?: NotesSummary }
 export interface ProjectPreview {
   job_id: string | null
   revision: string | null

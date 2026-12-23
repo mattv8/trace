@@ -8,6 +8,7 @@ import { initTheme, setThemePreference, useTheme } from './theme'
 import Viewer from './Viewer'
 import { useLayoutView } from './useLayoutView'
 import { Checks } from './Checks'
+import { Notes } from './Notes'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel } from './EditorShell'
@@ -36,7 +37,7 @@ import './style.css'
 const REFRESH_INTERVAL_MS = 5000
 const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration' }
 type ViewState = { tab: string; openTabs: string[] }
-const defaultViews: ViewState = { tab: 'Schematic', openTabs: ['Checks'] }
+const defaultViews: ViewState = { tab: 'Schematic', openTabs: ['Checks', 'Notes'] }
 
 function storedViews(key: string): Record<string, ViewState> {
   try {
@@ -46,7 +47,7 @@ function storedViews(key: string): Record<string, ViewState> {
     for (const [project, value] of Object.entries(saved)) {
       if (!value || typeof value !== 'object') continue
       const entry = value as Partial<ViewState>
-      const openTabs = Array.isArray(entry.openTabs) ? entry.openTabs.filter((item): item is string => typeof item === 'string' && (extraTabs as readonly string[]).includes(item)) : ['Checks']
+      const openTabs = Array.isArray(entry.openTabs) ? entry.openTabs.filter((item): item is string => typeof item === 'string' && (extraTabs as readonly string[]).includes(item)) : ['Checks', 'Notes']
       const tab = typeof entry.tab === 'string' && [...fixedTabs, ...openTabs].includes(entry.tab as never) ? entry.tab : 'Schematic'
       views[project] = { tab, openTabs: [...new Set(openTabs)] }
     }
@@ -97,6 +98,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     return { ...current, [name]: { ...state, openTabs: typeof next === 'function' ? next(state.openTabs) : next } }
   })
   const [labVisited, setLabVisited] = useState(false)
+  const [notesVisited, setNotesVisited] = useState(false)
   const [packageVisited, setPackageVisited] = useState(false)
   const [selected, setSelected] = useState('')
   const [selectedNet, setSelectedNet] = useState('')
@@ -169,7 +171,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setLabVisited(false); setPackageVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -400,7 +402,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     document.addEventListener('pointerdown', dismiss)
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
-  const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Files') setPackageVisited(true) }
+  const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Notes') setNotesVisited(true); if (item === 'Files') setPackageVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
   const closeAccountPanel = () => { setAccountPanel(null); (panelOpener.current === 'share-trigger' ? document.getElementById('share-trigger') ?? document.getElementById('menu-trigger') : document.getElementById('menu-trigger'))?.focus() }
@@ -421,6 +423,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const clearPhoneSheet = () => { if (window.matchMedia('(max-width: 719px)').matches) setInspectorOpen(false) }
   useEffect(() => { sessionStorage.setItem(viewsKey, JSON.stringify(views)) }, [views, viewsKey])
   useEffect(() => { if (tab === 'Lab') setLabVisited(true) }, [tab, name])
+  useEffect(() => { if (tab === 'Notes') setNotesVisited(true) }, [tab, name])
   useEffect(() => { if (tab === 'Files') setPackageVisited(true) }, [tab, name])
   useEffect(() => {
     if (window.matchMedia('(min-width: 1024px)').matches) {
@@ -580,7 +583,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     if (value === name) return
     applyProjectName(value, true)
   }
-  function chooseRevision(value: string) { setRevision(value === currentRevision ? '' : value); if (tab !== 'Lab') setProject(null) }
+  function chooseRevision(value: string) { setRevision(value === currentRevision ? '' : value); if (tab !== 'Lab' && tab !== 'Notes') setProject(null) }
   const compareParts = comparison?.design.components ?? []
   const added = components.filter((item) => !compareParts.some((other) => other.ref === item.ref))
   const removed = compareParts.filter((item) => !components.some((other) => other.ref === item.ref))
@@ -634,7 +637,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       {project && <label className="revision-label">Revision <select className="field-quiet" value={revision || project.revision} onChange={(e) => chooseRevision(e.target.value)}>{project.history.map((item) => <option key={item} value={item}>{item.slice(0, 12)}</option>)}</select></label>}</>}
       <div className="top-actions" data-home={!name}><span id="render-status" role="status">{(name || unreachable) && <RenderNotice {...noticeProps} />}</span>{name && <UpdateRendersButton state={state} starting={startingKind === 'preview'} enabled={renderEnabled} title={renderTitle} onRun={() => void startJob('preview')} />}</div>
     </header>
-    {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length} overlayActive={Boolean(accountPanel) || showOnboarding}
+    {!!name && <ViewTabs tab={tab} openTabs={openTabs} worst={worst} findingCount={groupedFindings.length} noteCount={project?.project_notes?.count} overlayActive={Boolean(accountPanel) || showOnboarding}
       addOpen={addOpen} inspectorOpen={inspectorOpen} shareOpen={accountPanel === 'share'} generalAccess={currentProjectSummary?.general_access} onShare={user ? () => { if (accountPanel === 'share') closeAccountPanel(); else openAccountPanel('share', 'share-trigger') } : undefined} onActivate={activateTab}
       onClose={item => { setAccountPanel(null); setOpenTabs(current => current.filter(value => value !== item)); if (tab === item) setTab('Schematic') }}
       onAddOpen={open => { setAddOpen(open); if (open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('#add-view-menu button')?.focus()) }}
@@ -681,6 +684,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         </>)}
         </>}
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`} /></div>}
+        {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} canWrite={canWrite} api={api} onRevision={chooseRevision} /></div>}
       </section>
       {!!name && inspectorOpen && !accountPanel && tab !== 'Lab' && !showOnboarding && <Inspector project={project} part={part} selected={selected}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
