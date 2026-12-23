@@ -436,6 +436,9 @@ def _output_lines(p: dict, stimulus: dict, name: str, open_led: bool,
                   pad: list[tuple[float, int | str]] | None = None) -> list[str]:
     led, contact = f"{name.upper()}_LED", name.upper()
     on_tau, off_tau = p["turn_on"] / math.log(2), p["turn_off"] / math.log(2)
+    # The panel loop has a single reference, so it carries no return current.
+    # A gigaohm leaves its common mode ill-conditioned during overlapping closures.
+    panel_reference = "1k" if "sense_threshold" in p else "1g"
     driver = [
         f"Vcmd_{name} cmd_{name} 0 {_pwl(stimulus[name])}",
         f"Bdrv_{name} drv_{name} 0 V = v(cmd_{name})*v(run)*(1 - v(killed))",
@@ -457,7 +460,7 @@ def _output_lines(p: dict, stimulus: dict, name: str, open_led: bool,
         f"Vp_{name} pa_{name} pb_{name} {p['fixture_v']:.9g}",
         f"Rp_{name} pa_{name} {contact}_A {p['fixture_r']:.9g}",
         f"Vloop_{name} {contact}_B pb_{name} 0",
-        f"Rflt_{name} pb_{name} 0 1g",
+        f"Rflt_{name} pb_{name} 0 {panel_reference}",
     ]
 
 

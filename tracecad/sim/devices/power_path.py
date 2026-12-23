@@ -39,8 +39,10 @@ def _startup_ramp(index: int, ground: str, output: str, selected: str, voltage: 
         f"b{supply} {supply} {ground} v={voltage}",
         f"c{ramp} {ramp} {ground} 1u",
         # With neither input selected, an energized output retains the bypass for a hot transfer.
-        (f"b{ramp} {ground} {ramp} i=1u*({on}*min((1-{state})/5u,0.8/{timing})"
-         f"+(1-{on})*({warm}-{state})/10u)"),
+        # Scale by 1 µF first: unscaled rates can overflow during DC Newton steps.
+        # The 5 µs charge and 10 µs reset paths give 0.2 and 0.1 S respectively.
+        (f"b{ramp} {ground} {ramp} i={on}*min((1-{state})*0.2,0.8u/{timing})"
+         f"+(1-{on})*({warm}-{state})*0.1"),
         f"r{ramp} {ramp} {ground} 1g",
     ], f"min(max({state},0),1)"
 
