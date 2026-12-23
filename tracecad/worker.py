@@ -486,7 +486,7 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 job.failed = True
             parity_findings = board_parity(design, work / "board.kicad_pcb") if design.get("simulation_spec") is not None else []
             job.findings.extend(parity_findings)
-            if parity_findings:
+            if any(finding["severity"] == "error" for finding in parity_findings):
                 job.failed = True
             if not any(finding["code"] == "simulation_parity_unavailable" for finding in parity_findings):
                 job.checks()
@@ -494,7 +494,8 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                 for finding in board_parity(design, work / "board.kicad_pcb"):
                     if finding not in job.findings:
                         job.findings.append(finding)
-                    job.failed = True
+                    if finding["severity"] == "error":
+                        job.failed = True
             if job.board_filled:
                 job.findings.extend(_ground_plane_findings(work / "board.kicad_pcb", design))
                 shutil.copyfile(work / "board.kicad_pcb", artifacts / "board.kicad_pcb")

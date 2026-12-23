@@ -15,6 +15,7 @@ from pypdf.errors import PdfReadError
 
 from . import evidence, lab
 from .qualification import design_digest
+from .sim.parity import UNLISTED_PADS
 
 SIMULATION = "simulation.json"
 CHECKLIST = "pcbway-checklist.md"
@@ -340,7 +341,7 @@ def _finding_reasons(findings: list[dict], resolved: set[str]) -> list[str]:
         if code == WARNING_ONLY_CODE and finding.get("severity") == "warning":
             continue
         if (
-            code == GENERIC_SYMBOLS
+            code in (GENERIC_SYMBOLS, UNLISTED_PADS)
             and finding.get("severity") == "warning"
             and PIN_REVIEW in resolved
         ):

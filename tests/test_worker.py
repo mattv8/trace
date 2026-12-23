@@ -301,6 +301,34 @@ def test_manufacturing_runs_simulation_for_exact_revision(tmp_path, fake_cli):
         assert "pcbway-submission.zip" not in archive.namelist()
 
 
+@pytest.mark.parametrize(("severity", "status"), [("warning", "partial"), ("error", "failed")])
+def test_only_an_error_of_the_simulation_board_check_fails_a_job(project, tmp_path, fake_cli, monkeypatch, severity, status):
+    design = json.loads((project / "design.json").read_text())
+    (project / "design.json").write_text(json.dumps({**design, "simulation_spec": {}}))
+    finding = {"severity": severity, "code": "board_check", "message": "Board check"}
+    monkeypatch.setattr("tracecad.worker.board_parity", lambda design, board: [finding])
+    result = run_job(project, tmp_path / "out", "checks")
+    assert (result["status"], result["findings"]) == (status, [finding])
+
+
+@pytest.mark.parametrize(("saved_net", "status", "errors"), [
+    ("GND", "partial", []),
+    ("VCC", "failed", ["The PCB does not match the simulation design: R1.1 is on VCC, not on GND."]),
+])
+def test_the_board_that_kicad_saved_is_checked_too(project, tmp_path, fake_cli, saved_net, status, errors):
+    (project / "design.json").write_text(json.dumps(
+        {"layers": 2, "components": [{"ref": "R1", "pins": {"1": "GND"}}], "simulation_spec": {}}))
+    (project / "board.kicad_pcb").write_text(
+        '(kicad_pcb (footprint "x" (property "Reference" "R1") (pad "1" (net "GND")) (pad "MP")))')
+    fake_cli.write_text(fake_cli.read_text().replace(
+        "    text = board.read_text()\n",
+        f"    text = board.read_text().replace('GND', '{saved_net}')\n    board.write_text(text)\n"))
+    result = run_job(project, tmp_path / "out", "checks")
+    assert result["status"] == status
+    assert [finding["code"] for finding in result["findings"] if finding["severity"] == "warning"] == ["unlisted_pads"]
+    assert [finding["message"] for finding in result["findings"] if finding["severity"] == "error"] == errors
+
+
 def test_check_violations_are_reported(project, tmp_path, fake_cli, monkeypatch):
     original = fake_cli.read_text()
     fake_cli.write_text(original.replace("'violations': []", "'violations': [{'severity': 'error', 'type': 'bad', 'description': 'bad connection'}]"))

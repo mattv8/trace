@@ -24,6 +24,10 @@ findings before choosing any files.
    accepts KiCad footprint origins in `Mid X` and `Mid Y`. An axial resistor's
    origin, for example, can be pad 1 rather than the body center. Generated
    passive schematic pins require a separate `pin-review` against datasheets.
+   For a design with `simulation_spec`, the findings also name pads that the
+   design does not list, up to 30 per part. This review has to check all of
+   them too. Recording an intended no-connect with an empty net removes its
+   finding, not the review.
 4. Run the package job again after editing evidence. Each edit creates a new
    revision. Changes outside the evidence list reopen the engineering, pin
    and PCBWay reviews. Recheck the edited design before resolving them.
