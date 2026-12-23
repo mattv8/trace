@@ -14,7 +14,7 @@ from shapely.geometry import Polygon, box
 from shapely.ops import unary_union
 
 from .kicad_libraries import EDGE_ESP, EDGE_USB, edge_footprint
-from .multilayer import VIA_DRILL_MM, VIA_RADIUS_MM
+from .multilayer import TWO_LAYERS, VIA_DRILL_MM, VIA_RADIUS_MM, route_multilayer
 from .routing import TRACE_WIDTH, route_nets
 
 S = sexpdata.Symbol
@@ -178,6 +178,12 @@ def _pad_net(component, pin):
     if net == "":
         return f"unconnected-({component['ref']}-Pad{pin})"
     return net or ""
+
+
+def _leaves_fewer_nets_open(grid_findings, simple_findings):
+    """Both routers report one finding per open net, unless the grid router stopped early."""
+    return (all(finding["code"] == "route_blocked" for finding in grid_findings)
+            and len(grid_findings) < len(simple_findings))
 
 
 def generate_pcb(design: dict, dest: Path) -> list[dict]:
@@ -358,13 +364,15 @@ def generate_pcb(design: dict, dest: Path) -> list[dict]:
             if explicit:
                 traces, vias, route_findings = routed.validate(explicit, all_pads, keepouts, width, height)
             elif layers == 4:
-                from .multilayer import route_multilayer
-
                 traces, vias, route_findings = route_multilayer(all_pads, keepouts, width, height)
             else:
                 segments, route_findings = route_nets(all_pads, keepouts, width, height)
                 traces = [(*segment, TRACE_WIDTH, "F.Cu") for segment in segments]
                 vias = []
+                if route_findings:
+                    both_sides = route_multilayer(all_pads, keepouts, width, height, TWO_LAYERS)
+                    if _leaves_fewer_nets_open(both_sides[2], route_findings):
+                        traces, vias, route_findings = both_sides
             findings.extend(route_findings)
             for index, (net, start, end, thickness, layer) in enumerate(traces):
                 board.append([S("segment"), [S("start"), *start], [S("end"), *end],

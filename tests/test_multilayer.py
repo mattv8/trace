@@ -1,7 +1,7 @@
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
-from tracecad.multilayer import _Router, route_multilayer
+from tracecad.multilayer import TWO_LAYERS, _Router, route_multilayer
 
 
 def smd(net, x, y, front=True, through=False, size=0.6):
@@ -182,3 +182,38 @@ def test_fractional_board_keeps_vias_and_tracks_off_every_edge():
             gaps = (x * 0.1 - half_width, y * 0.1 - half_width,
                     width - x * 0.1 - half_width, height - y * 0.1 - half_width)
             assert min(gaps) >= 0.5 - 1e-9
+
+
+def test_two_layer_board_connects_nets_with_many_pads_on_outer_copper():
+    pads = [smd("GND", 3, 3), smd("GND", 17, 3), smd("GND", 10, 17), smd("GND", 3, 17, through=True),
+            smd("SIG", 3, 10), smd("SIG", 17, 10), wall("BLK", 9.5, 5, 10.5, 15)]
+    segments, vias, findings = route_multilayer(pads, [], 20, 20, TWO_LAYERS)
+    assert findings == []
+    assert vias
+    assert {net for net, *_ in segments} == {"GND", "SIG"}
+    assert {layer for *_, layer in segments} == {"F.Cu", "B.Cu"}
+
+
+def test_two_layer_routes_keep_the_wider_two_layer_rules():
+    pads = [smd(net, x, y) for index, net in enumerate(("A", "B", "C", "VCC"))
+            for x, y in ((3, 4 + 3 * index), (17, 13 - 3 * index), (10, 4 + 3 * index))]
+    segments, vias, findings = route_multilayer(pads, [], 20, 20, TWO_LAYERS)
+    assert findings == []
+    assert vias
+    assert {width for net, _, _, width, _ in segments if net != "VCC"} == {0.25}
+    copper = [(net, layer, LineString([start, end]).buffer(width / 2))
+              for net, start, end, width, layer in segments]
+    copper += [(net, layer, Point(x, y).buffer(0.3)) for net, x, y in vias for layer in ("F.Cu", "B.Cu")]
+    copper += [(pad["net"], "F.Cu", pad["shape"]) for pad in pads]
+    for index, (net, layer, shape) in enumerate(copper):
+        for other_net, other_layer, other in copper[index + 1:]:
+            if net != other_net and layer == other_layer:
+                assert shape.distance(other) >= 0.25 - 1e-6
+
+
+def test_two_layer_vias_keep_the_wider_clearance_to_each_other():
+    router = _Router([], [], 20, 20, TWO_LAYERS)
+    router._commit("A", [(0, 100, 100), (3, 100, 100)])
+    allowed = [(x, y) for x in range(85, 116) for y in range(85, 116) if router._via_ok("A", x, y)]
+    assert allowed
+    assert min(((x - 100) ** 2 + (y - 100) ** 2) ** 0.5 * 0.1 for x, y in allowed) >= 0.6 + 0.25

@@ -120,17 +120,17 @@ def test_design_keepout_emits_all_copper_rule_area(tmp_path, monkeypatch, layers
 
 
 def test_plane_cutout_is_pour_only_and_not_a_routing_obstacle(tmp_path, monkeypatch):
-    from tracecad import multilayer, routed
+    from tracecad import pcb, routed
 
     library(tmp_path, monkeypatch)
     fingerprints = []
-    route = multilayer.route_multilayer
+    route = pcb.route_multilayer
 
     def capture(pads, keepouts, width, height):
         fingerprints.append(routed.fingerprint(pads, keepouts, width, height))
         return route(pads, keepouts, width, height)
 
-    monkeypatch.setattr(multilayer, "route_multilayer", capture)
+    monkeypatch.setattr(pcb, "route_multilayer", capture)
     board = design()
     board["layers"] = 4
     board["components"][0]["pins"]["1"] = "GND"
@@ -270,9 +270,14 @@ def test_tracks_respect_kicad_default_edge_clearance(tmp_path, monkeypatch):
     for part in board["components"]:
         part["y"] = 0.6
     dest = tmp_path / "board"
-    findings = generate_pcb(board, dest)
-    assert any(f["code"] == "route_blocked" for f in findings)
-    assert "(segment " not in dest.read_text()
+    generate_pcb(board, dest)
+    segments = [part for part in sexpdata.loads(dest.read_text())
+                if isinstance(part, list) and part and str(part[0]) == "segment"]
+    assert segments
+    for segment in segments:
+        fields = {str(item[0]): item[1:] for item in segment[1:]}
+        for x, y in (fields["start"], fields["end"]):
+            assert min(x, y, board["width"] - x, board["height"] - y) - fields["width"][0] / 2 >= 0.5
 
 
 def test_four_layer_board_lists_inner_copper(tmp_path, monkeypatch):
@@ -348,6 +353,52 @@ def test_route_detours_around_obstacle():
     segments, findings = route_nets(pads, [], 10, 10)
     assert not findings
     assert len(segments) == 3
+
+
+def test_two_layer_board_routes_a_net_with_three_pads(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["height"] = 20
+    board["components"].append({"ref": "R3", "value": "1k", "footprint": "Test:R", "x": 8, "y": 14,
+                                "rotation": 0, "pins": {"1": "JOIN", "2": "C"}})
+    dest = tmp_path / "board"
+    findings = generate_pcb(board, dest)
+    assert not [finding for finding in findings if finding["code"].startswith("route_")]
+    text = dest.read_text()
+    assert text.count("(segment ") >= 2
+    assert "In1.Cu" not in text
+
+
+@pytest.mark.parametrize(("codes", "replaced"), [
+    ([], True), (["route_blocked"], True), (["route_blocked"] * 2, False), (["route_budget"], False),
+])
+def test_two_layer_board_keeps_simple_routes_unless_fewer_nets_stay_open(tmp_path, monkeypatch, codes, replaced):
+    from tracecad import pcb
+
+    simple = [{"severity": "warning", "code": "route_unsupported", "message": net} for net in ("X", "Y")]
+    grid = [{"severity": "error", "code": code, "message": "open"} for code in codes]
+    library(tmp_path, monkeypatch)
+    monkeypatch.setattr(pcb, "route_nets", lambda *_: ([("JOIN", (5, 5), (11, 5))], simple))
+    monkeypatch.setattr(pcb, "route_multilayer",
+                        lambda *_: ([("JOIN", (5, 5), (11, 5), 0.25, "B.Cu")], [("JOIN", 5, 5)], grid))
+    dest = tmp_path / "board"
+    findings = [item for item in generate_pcb(design(), dest) if item["code"].startswith("route_")]
+    assert findings == (grid if replaced else simple)
+    assert ("(via " in dest.read_text()) is replaced
+
+
+def test_two_layer_board_beyond_the_router_limit_keeps_its_simple_routes(tmp_path, monkeypatch):
+    library(tmp_path, monkeypatch)
+    board = design()
+    board["width"], board["height"] = 80, 20
+    board["components"] += [
+        {"ref": ref, "value": "1k", "footprint": "Test:R", "x": x, "y": 14, "rotation": 0, "pins": pins}
+        for ref, x, pins in (("R3", 8, {"1": "BUS", "2": "C"}), ("R4", 20, {"1": "BUS", "2": "D"}),
+                             ("R5", 32, {"1": "BUS", "2": "E"}))]
+    dest = tmp_path / "board"
+    findings = generate_pcb(board, dest)
+    assert [finding["code"] for finding in findings if finding["code"].startswith("route_")] == ["route_unsupported"]
+    assert "(segment " in dest.read_text()
 
 
 def test_official_mini_keepout_is_preserved_and_blocks_routing(tmp_path, monkeypatch):
