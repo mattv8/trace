@@ -1,32 +1,43 @@
-#checks-panel { display: flex; flex: 1; flex-direction: column; width: 100%; min-width: 0; min-height: 0; padding: var(--space-5); overflow: hidden; background: var(--color-editor); }
-#checks-heading { flex: none; }
-#checks-heading, #checks-toolbar { padding-inline-end: var(--scrollbar-size); }
-#checks-heading > div { min-width: 0; }
-#checks-package-status { margin-bottom: var(--space-4); }
-#checks-toolbar { flex: none; padding-bottom: var(--space-1); }
-#checks-filters { min-width: 0; }
-#checks-filters button { flex: none; white-space: nowrap; }
-#checks-toolbar input { width: 220px; max-width: 100%; }
-#checks-count { margin-left: auto; }
-#checks-scroll { flex: 1; min-height: 0; min-width: 0; overflow: auto; scrollbar-gutter: stable; }
-#finding-table th:first-child { width: 90px; }
-#finding-table :is(th, td):nth-child(4) { text-align: right; }
-#finding-table td:nth-child(2), #finding-table td:nth-child(4) { white-space: nowrap; }
-#finding-table td:nth-child(3) { width: 100%; overflow-wrap: anywhere; }
-#finding-table .finding button { margin-left: var(--space-2); white-space: nowrap; }
-#design-notes { margin-block: var(--space-2); color: var(--color-text-secondary); }
-#design-notes summary { color: var(--color-text); }
-#design-notes ul { padding-left: 20px; overflow-wrap: anywhere; }
+#checks-panel { display: flex; flex: 1; flex-direction: column; gap: var(--gap-panel); width: 100%; min-width: 0; min-height: 0; container-type: size; }
+.checks-toolbar-panel { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); flex: none; }
+#checks-filters { min-width: 0; max-width: 100%; overflow-x: auto; }
+.checks-search { min-width: 0; width: 220px; max-width: 100%; }
+.checks-toolbar-actions { margin-inline-start: auto; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+.checks-readonly-note { flex-basis: 100%; }
+.checks-findings-panel { padding: 0; gap: 0; overflow: hidden; flex: 1; min-height: 260px; display: flex; flex-direction: column; container-type: inline-size; }
+.checks-rule-toggle { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); padding: var(--space-2) var(--space-3); }
+.checks-master-detail { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+.checks-rules { display: none; min-width: 0; overflow: auto; background: var(--color-panel); }
+.checks-rules[data-expanded='true'] { display: block; max-height: 40%; }
+.checks-rule-row { align-items: center; }
+.checks-rule-name { display: flex; align-items: center; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
+.checks-rule-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--color-info); }
+.checks-rule-dot[data-severity='error'] { background: var(--color-error); }
+.checks-rule-dot[data-severity='warning'] { background: var(--color-warning); }
+#checks-scroll { flex: 1; min-height: 0; min-width: 0; overflow: auto; background: var(--color-editor); }
+#checks-scroll .empty-state { padding: var(--space-3); }
+.finding-severity { width: 90px; }
+.finding-severity, .finding-rule, .finding-body, .finding-reports { vertical-align: baseline; }
+#design-notes[open] .details-panel-body { max-height: 45cqh; overflow-y: auto; }
+.finding-rule, .finding-reports { white-space: nowrap; }
+.finding-body { width: 100%; overflow-wrap: anywhere; }
+.finding-message { max-width: 78ch; line-height: 1.5; overflow-wrap: anywhere; }
+.finding-reports { text-align: right; }
+.finding-ref { margin-inline-start: var(--space-2); white-space: nowrap; }
+.design-notes-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--space-2); list-style: none; margin: 0; padding: 0; }
+.design-note-card { background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); padding: var(--space-2) var(--space-3); line-height: 1.5; overflow-wrap: anywhere; }
+@container (min-width: 760px) {
+  .checks-rule-toggle { display: none; }
+  .checks-master-detail { display: grid; grid-template-columns: minmax(210px, 250px) minmax(0, 1fr); flex: 1; min-height: 0; overflow: hidden; }
+  .checks-rules, .checks-rules[data-expanded='true'] { display: block; max-height: none; border-inline-end: 1px solid var(--color-border); }
+}
 @media (max-width: 719px) {
-  #checks-panel { padding: var(--space-4); }
-  #checks-filters { max-width: 100%; overflow-x: auto; }
-  #checks-toolbar input { order: 1; width: 100%; }
-  #checks-count { order: 2; width: 100%; margin-left: 0; }
-  #finding-table, #finding-table tbody { display: block; }
-  #finding-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  #finding-table .finding { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; gap: 6px 10px; padding: 10px 0; border-bottom: 1px solid var(--color-border); }
-  #finding-table .finding td { padding: 0; border: 0; }
-  #finding-table .finding td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; font-weight: 700; }
-  #finding-table .finding td:nth-child(3) { grid-column: 1 / -1; grid-row: 2; }
-  #finding-table .finding td:nth-child(4) { grid-column: 3; grid-row: 1; }
+  .checks-search { width: 100%; }
+  #finding-table, #finding-list { display: block; }
+  #finding-table > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .finding { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: baseline; gap: 6px 10px; padding: var(--space-3); border-bottom: 1px solid var(--color-border); }
+  .finding .finding-severity, .finding .finding-rule, .finding .finding-body, .finding .finding-reports { padding: 0; border: 0; }
+  .finding-rule { white-space: normal; overflow-wrap: anywhere; font-weight: 700; }
+  .finding-body { grid-column: 1 / -1; grid-row: 2; }
+  .finding-reports { grid-column: 3; grid-row: 1; }
 }

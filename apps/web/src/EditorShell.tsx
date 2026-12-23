@@ -1,15 +1,18 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { MetaRow } from './MetaRow'
-import type { Component, GeneralAccess, Job, Project } from './types'
+import { relativeTime } from './labRuns'
+import type { Component, GeneralAccess, Project } from './types'
 
 export const fixedTabs = ['Files', 'Schematic', 'PCB', '3D', 'Lab'] as const
 export const extraTabs = ['Components', 'Nets', 'BOM', 'Checks'] as const
 export const tabLabel = (tab: string) => tab === 'PCB' ? 'Layout' : tab === '3D' ? '3D View' : tab
 
-type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team'
+type IconName = 'Files' | 'Schematic' | 'PCB' | '3D' | 'Components' | 'Nets' | 'BOM' | 'Checks' | 'Lab' | 'Objects' | 'View' | 'Review' | 'Plus' | 'Inspect' | 'Menu' | 'Close' | 'Chevron' | 'Lock' | 'Team' | 'Download' | 'Info'
 
 export function Icon({ name }: { name: IconName }) {
   const paths: Record<IconName, string> = {
+    Info: 'M10 2.5a7.5 7.5 0 100 15 7.5 7.5 0 000-15z M10 9v5 M10 6.5v.01',
+    Download: 'M10 3v10m0 0l-3.5-3.5M10 13l3.5-3.5M4 16.5h12',
     Lock: 'M5 9h10v8H5z M7 9V6.5a3 3 0 016 0V9',
     Team: 'M7.5 9.5a2.5 2.5 0 100-5 2.5 2.5 0 000 5z M3 16c0-2.5 2-4 4.5-4s4.5 1.5 4.5 4 M13.5 10a2 2 0 100-4 M13 12.2c2 .3 3.8 1.6 3.8 3.8',
     Files: 'M4 2h7l4 4v12H4z M11 2v4h4',
@@ -37,12 +40,17 @@ export function orderedTabs(openTabs: string[]) {
   return [...fixedTabs.slice(0, 2), ...openTabs.filter(item => ['Components', 'Nets', 'BOM'].includes(item)), ...fixedTabs.slice(2), ...openTabs.filter(item => !['Components', 'Nets', 'BOM'].includes(item))]
 }
 
+export function capitalizeWord(value: string): string {
+  return value ? value[0].toUpperCase() + value.slice(1) : value
+}
+
 export function jobBadgeTone(status: string) {
   return status === 'succeeded' || status === 'complete' ? 'pass' : status === 'failed' ? 'fail' : status === 'partial' ? 'warning' : 'neutral'
 }
 
 interface ViewTabsProps {
   tab: string
+  overlayActive?: boolean
   openTabs: string[]
   worst?: string
   findingCount: number
@@ -64,7 +72,7 @@ export function ViewTabs(props: ViewTabsProps) {
   const menuRef = useRef<HTMLDivElement>(null)
   const [menuPosition, setMenuPosition] = useState({ left: 0, top: 0 })
   useLayoutEffect(() => {
-    document.getElementById(`tab-${props.tab}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    document.getElementById(`tab-${props.tab}`)?.closest('.tab-item')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   }, [props.tab, props.openTabs])
   useLayoutEffect(() => {
     if (!props.addOpen) return
@@ -100,7 +108,7 @@ export function ViewTabs(props: ViewTabsProps) {
     }
   }
   return (
-    <nav id="view-tabs" aria-label="Project views">
+    <nav id="view-tabs" aria-label="Project views" data-overlay-page={props.overlayActive || undefined}>
       <div className="tab-group scroll-quiet" role="tablist" aria-label="Project views">
         {tabs.map(item => (
           <span className="tab-item" key={item}>
@@ -109,7 +117,7 @@ export function ViewTabs(props: ViewTabsProps) {
               title={tabLabel(item)} onClick={() => props.onActivate(item)}
               onKeyDown={event => onTabKey(event, item)}>
               <Icon name={item as IconName} /> <span>{tabLabel(item)}</span>
-              {item === 'Checks' && props.worst && <span className="badge" data-status={props.worst === 'error' ? 'fail' : props.worst === 'warning' ? 'warning' : 'info'} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
+              {item === 'Checks' && props.worst && <span className="badge" data-variant="count" data-status={props.worst === 'error' ? 'fail' : props.worst === 'warning' ? 'warning' : 'info'} aria-label={`${props.findingCount} unique findings, worst severity ${props.worst}`}>{props.findingCount}</span>}
             </button>
             {props.openTabs.includes(item) && <button className="icon-btn" aria-label={`Close ${item} view`} onClick={() => props.onClose(item)}><Icon name="Close" /></button>}
           </span>
@@ -153,7 +161,7 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
   if (!objectsOpen && !viewOpen) return null
   return <div id="drawers">
     {objectsOpen && <section id="objects-panel">
-      <div className="pane-header"><h2>Objects <span>{components.length}</span></h2><button className="icon-btn" aria-label="Close Objects" onClick={onCloseObjects}><Icon name="Close" /></button></div>
+      <div className="pane-header"><h2>Objects <span className="badge" data-status="neutral" data-variant="count">{components.length}</span></h2><button className="icon-btn" aria-label="Close Objects" onClick={onCloseObjects}><Icon name="Close" /></button></div>
       <label className="search">
         <span className="sr-only">Search components</span>
         <input placeholder="Search components…" value={search} onChange={event => onSearch(event.target.value)} />
@@ -174,11 +182,25 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
   </div>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, latest, onClose, onClear, onNet, onSelect, onCompare, onFiles }: {
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
-  comparisonRevision: string; latest?: Job; onClose: () => void; onClear: () => void
-  onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles: () => void
+  comparisonRevision: string; onClose: () => void; onClear: () => void
+  onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
 }) {
+  const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
+  const revisionToFocus = useRef('')
+  const viewedRevision = project?.revision ?? ''
+  useEffect(() => {
+    // Switching revision reloads the project and remounts the list; put focus back on the chosen row.
+    if (!viewedRevision || viewedRevision !== revisionToFocus.current) return
+    revisionToFocus.current = ''
+    document.querySelector<HTMLElement>(`#project-revision-list [data-revision="${CSS.escape(viewedRevision)}"]`)?.focus()
+  }, [viewedRevision])
+  const switchRevision = (revision: string) => {
+    if (!onRevision || revision === viewedRevision) return
+    revisionToFocus.current = revision
+    onRevision(revision)
+  }
   return <aside id="inspector">
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
@@ -201,18 +223,39 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
       <div className="details-heading"><h2><MetaRow items={[<>Net <span className="mono">{selectedNet}</span></>, `${nets.get(selectedNet)?.length ?? 0} pins`]} /></h2><button className="icon-btn" aria-label="Clear net" onClick={() => onNet('')}><Icon name="Close" /></button></div>
       <div className="details-body">{(nets.get(selectedNet) ?? []).map(entry => <button className="list-row inspector-row mono" key={`${entry.ref}.${entry.pin}`} onClick={() => onSelect(entry.ref)}><span>{entry.ref}.{entry.pin}</span><span>{selectedNet}</span></button>)}</div>
     </section>}
-    {project && <details open={!selected} id="project-details">
-      <summary className="details-heading"><h2>Project details</h2><Icon name="Chevron" /></summary>
+    {project && <details open={!selected} id="project-details" className="inspector-accordion">
+      <summary className="details-heading"><h2>Project</h2><Icon name="Chevron" /></summary>
       <div className="details-body">
-      <strong>{project.name}</strong><p className="muted mono">{project.revision.slice(0, 12)}</p>
-      <dl className="kv"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd></dl>
+      <dl className="kv" id="project-facts"><dt>Board</dt><dd>{project.design.width} × {project.design.height} mm</dd><dt>Layers</dt><dd>{project.design.layers}</dd><dt>Components</dt><dd>{project.design.components.length}</dd><dt>Revision</dt><dd className="mono">{project.revision.slice(0, 12)}</dd></dl>
+      <section id="project-compare">
       <h2 className="section-title">Compare</h2>
       <label><span className="sr-only">Compare</span><select value={comparisonRevision} onChange={event => onCompare(event.target.value)}>
         <option value="">None</option>
         {project.history.filter(item => item !== project.revision).map(item => <option key={item} value={item}>{item.slice(0, 12)}</option>)}
       </select></label>
-      <h2 className="section-title">Latest job</h2><p>{latest ? <>{latest.kind}: <span className="badge" data-status={jobBadgeTone(latest.status)}>{latest.status}</span></> : 'No jobs'}</p>
-      <button className="btn" data-variant="link" onClick={onFiles}>Open Files</button>
+      </section>
+      <section id="project-runs">
+      <h2 className="section-title">Runs</h2>
+      {runs.length ? <div role="list">{runs.map(job => {
+        const time = relativeTime(job.created_at, new Date())
+        return <div className="project-run-row" role="listitem" data-run-id={job.id} key={job.id}>
+          <span>{capitalizeWord(job.kind)}</span><span className="badge" data-status={jobBadgeTone(job.status)}>{capitalizeWord(job.status)}</span>
+          {time && <span className="muted project-run-time">{time}</span>}
+        </div>
+      })}</div> : <p className="muted" id="project-runs-empty">No runs for this revision.</p>}
+      {onFiles && <button className="btn project-open-files" data-variant="link" onClick={onFiles}>Open Files</button>}
+      </section>
+      </div>
+    </details>}
+    {project && onRevision && <details open={!selected} id="project-revisions" className="inspector-accordion">
+      <summary className="details-heading"><h2>Revisions</h2><span className="badge" data-status="neutral" data-variant="count">{project.history.length}</span><Icon name="Chevron" /></summary>
+      <div className="details-body">
+        <nav id="project-revision-list" className="project-revision-list" aria-label="Revisions">
+          {project.history.map(item => <button type="button" className="list-row project-revision-row" key={item} data-revision={item}
+            aria-current={item === project.revision ? 'true' : undefined}
+            aria-label={`Revision ${item.slice(0, 12)}${item === project.history[0] ? ', latest' : ''}`}
+            onClick={() => switchRevision(item)}><span className="mono">{item.slice(0, 12)}</span>{item === project.history[0] && <span className="muted">Latest</span>}</button>)}
+        </nav>
       </div>
     </details>}
     </div>

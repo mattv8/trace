@@ -9,8 +9,10 @@ from a known gap, and do not turn a gap into a convention.
 
 Resolve conflicts in this order: the implementation and its tests (`apps/web/src/**/*.test.ts`,
 `tests/browser_smoke.py`), then `styles/tokens.css`, then `styles/base.css` and
-`styles/primitives.css`, then this guide. The shell is Flux-like: two compact bars, a centred icon
-tab strip, a left tool rail, stacked Objects and View drawers, and a right Inspect panel. Copy no
+`styles/primitives.css`, then this guide. The shell has one full-bleed 35px chrome `#app-bar` and a
+desk-row `#view-tabs` with a centred inset-chip `.tab-group` tray and right-aligned
+`#view-tabs-actions` tray. Rounded `#tool-rail`, separate `#objects-panel` and `#view-panel`, view
+pane and `#inspector` sit on `--color-desk` with 9px (`--gutter`) gutters. Copy no
 vendor's assets or branding, except the monochrome agent icons with their notice in
 `apps/web/public/licenses/agent-icons.txt`, and the 16px monochrome GitHub Octicon on the
 "Continue with GitHub" and "Link GitHub account" buttons, with its notice in
@@ -37,7 +39,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - "Lab" is a fixed tab, after "3D View" and before "Checks…"; it is not offered in "Add view".
 - Ids: `#app-bar`, `#brand-home`, `#project-home`, `#project-list`, `#view-tabs`, `#app-menu`, `#theme-switch`, `#inspector`, `#inspector-peek`,
   `#objects-panel`, `#net-list`, `#view-panel`, `#zoom-controls`, `#finding-table`,
-  `#finding-list`, `#lab-panel`, `#error-banner`, `#render-status`, `#render-status-banner`,
+  `#finding-list`, `#lab-panel`, `#lab-title`, `#files-title`, `#checks-title`, `#checks-master-detail`,
+  `#job-history-body`, `#error-banner`, `#render-status`, `#render-status-banner`,
   `#update-renders`, `#layer-list`, `#display-options`, `#layout-hint`, `#layout-status`,
   `#flip-board`, `#measure-distance`, the `#package-*` ids, `#account-panel`, `#share-panel`,
   `#admin-panel`, `#admin-views`, `#account-archived`, `#share-archived-state`,
@@ -45,19 +48,29 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#share-access-summary`, `#share-access-confirm`, `#share-copy-link`, `#share-member-picker`,
   `#share-member-options`, `#share-picker-status`, `#share-picked`, `#share-notify`, `#share-status`,
   `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter`,
-  `#project-list-empty`, `#account-github-choice`, `#account-github-result`,
+  `#project-list-empty`, `#project-facts`, `#project-compare`, `#project-runs`,
+  `#project-revisions`, `#project-revision-list`,
+  `#account-github-choice`, `#account-github-result`,
   `#admin-github-requests` and `#admin-github-request-list`.
 - Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
   `#lab-result-list`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
   `#firmware-older-runs`, `#firmware-run-detail`, `#lab-io`, `#lab-board`, `#firmware-serial`,
   `#firmware-gpio-lanes`, `#firmware-readout`, `#firmware-run-list-items`,
-  `#lab-firmware-evidence`, `#lab-firmware-records`.
+  `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
+  `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`.
+- Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
+  `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
+  `[data-file-group]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
+  names its source job.
+- Checks hooks: `#checks-findings-panel`, `#checks-rules`, `[data-rule-filter]`,
+  `[data-rule-list-toggle]`.
 - Data hooks: `[data-project-card]`, `[data-project-meta]`, `[data-project-pills]`, `[data-project-preview]`, `[data-home]`,
   `[data-component-ref]`, `[data-lab-field]`, `[data-check-name]`, `[data-viewer]`,
   `[data-sort-menu]` (each table sort menu), `[data-package-state]`, `[data-severity]`, `[data-layer]`
   (each layer row), `[data-layer-group]` (each group), `[data-admin-view]`,
   `[data-archived-project]`, `[data-secret-for]`, `[data-access-level]`, `[data-member-option]`,
-  `[data-project-owner]`, `[data-project-access]` and others the browser tests name.
+  `[data-project-owner]`, `[data-project-access]`, `[data-run-id]` (each Inspect run row),
+  `[data-revision]` (each Inspect revision row) and others the browser tests name.
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
   `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
@@ -83,9 +96,10 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 
 | Token | Role |
 |---|---|
-| `--color-chrome`, `--color-panel` | bars and rail; drawers, Inspect, Lab settings, management panels |
-| `--color-desk` | ground of management pages |
-| `--color-editor` | Files, Checks, Lab and table pages |
+| `--color-chrome`, `--color-panel` | app bar and rail; docked panes, section panels, drawers and Inspect |
+| `--color-desk` | ground of `#trace-app`, `#workspace`, ProjectHome, Onboarding, Files, Checks, Lab and management pages |
+| `--color-editor` | DesignTable pages, `#checks-scroll` table surface and `--scope-lane` |
+| `--color-tray`, `--color-tray-hover`, `--color-tab-active` | tab rail and actions tray; hovered chip; active inset chip |
 | `--color-widget` | menus, zoom bar, inspector peek, overlays, records inside a panel |
 | `--color-canvas` | Schematic, Layout and 3D ground |
 | `--color-hover`, `--color-active` | hover fill; pressed or selected fill |
@@ -96,10 +110,12 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--color-link`, `--color-focus` | link buttons and tab icon; focus outline |
 | `--color-success`, `--color-warning`, `--color-error`, `--color-info` | pass, warning, fail, info |
 | `--overlay-mark` | canvas overlay ring |
-| `--scope-1` to `--scope-4`, `--scope-lane` | Lab traces in order; Lab plot background |
+| `--scope-1` to `--scope-4`, `--scope-lane` | Lab traces in order; Lab plot background (`--color-editor`) |
 | `--scrollbar-thumb`, `--scrollbar-thumb-hover` | secondary text at 70% and 90% |
 | `--shadow-overlay` | menus and overlays; same geometry in both modes, only the alpha differs |
 | `--scrollbar-size` | scrollbar width and height, 10px (not a colour) |
+| `--gutter`, `--gap-panel` | 9px workspace edges and pane gaps; 9px stacked or grid panel gaps |
+| `--h-tab` | `--h-control`, or `--h-touch` under `pointer: coarse` |
 
 Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(--h-touch)`,
 `--h-zoombar: calc(var(--h-touch) + 8px)`, `--w-rail: 48px`.
@@ -118,9 +134,12 @@ No fallback values inside `var()`.
 ## Dimensions
 
 - Heights: title bar 35px (`--h-titlebar`), toolbar 32px, control 28px, touch 44px (`--h-touch`).
-- Radii: 4px controls (`--radius-control`); 8px (`--radius-pane`) for floating groups, flat project
-  cards, management panels and their records. Docked panes stay square and flush. Management panels
-  sit 12px apart (`--gap-panel`), inset 8px. Spacing is a 4px grid (`--space-1` to `--space-6`).
+- Radii: 4px (`--radius-control`) for controls, inset tab chips and tag badges; 8px
+  (`--radius-pane`) for workspace panes (`#tool-rail`, `#objects-panel`, `#view-panel`,
+  `.trace-viewer`, editor `.page` panes and `#inspector`), `.panel`, `.details-panel`, `.record`,
+  rounded banners, trays and phone bottom sheets. Trays have 3px internal padding. Panes and panels
+  sit 9px apart (`--gutter` / `--gap-panel`); desk scrollers have zero padding and inherit their
+  9px edge inset from `#workspace`, without double padding. Other spacing uses `--space-1` to `--space-6`.
 - Widths: rail 40px (`--w-rail`), drawers 274px (`--w-drawer`), Inspect 275px (`--w-inspector`),
   zoom bar `--h-zoombar` (36px). Z-index: rail 5, drawer 4, overlay 6, menu 15, all as tokens.
   Views size bars and offsets from tokens, never from literals.
@@ -130,28 +149,42 @@ No fallback values inside `var()`.
 - Droid Sans (`--font-ui`) ships as 400 and 700 only; 600 and up render as Bold. Fira Code
   (`--font-mono`) ships as 400 and 500. Both are bundled in `apps/web/public/fonts`.
 - Scale: `--text-xs` 11px, `--text-sm` 12px, `--text-base` 13px, `--text-lg` 16px.
-- One `h2.page-title` per view. Mono (`.mono`, ligatures off) for refs, nets, revisions, file names.
+- One `h2.page-title` per view: `sr-only` for tabbed Files, Checks, Components, Nets, BOM, Lab and
+  ProjectHome, preserving `tabIndex={-1}` focus targets and `aria-labelledby`; visible 13px
+  (`--text-base`) for Account, Share, Admin and menu Onboarding; visible 16px (`--text-lg`) for
+  AccountGate, first-login Welcome to Trace and server-rendered OAuth pages. Mono (`.mono`,
+  ligatures off) is for refs, nets, revisions and file names.
 
 ## Accent and state
 
 - Accent marks interaction only; it is never status. Status uses `.badge[data-status]` or
   `.banner[data-tone]`, each with a word.
-- Docked shell depth is a 1px `--color-border` divider. Management pages show depth by tone, desk
-  then panel then record, each with a 1px outline and no shadow. Don't draw divider lines between
-  their sections or rows. `--shadow-overlay` is for menus, overlay drawers and
-  floating canvas groups only. Planes: chrome (bars, rail), panel (drawers, Inspect), editor (page
-  views), widget (menus, floating overlays), canvas (render ground).
+- Badge contract: default `.badge[data-status]` is a 7px tone dot (1.5px hollow ring for neutral)
+  and normal text (fail text uses `--color-error`), without border or fill. Use in rows, lists,
+  tables, steps, checks and inline alerts.
+- `.badge[data-status][data-variant='tag']` is an 18px-high, borderless 4px-radius tag with 14%
+  tonal fill. Use for categories (KiCad, Stated, submission, review only, Viewer, Editor, New,
+  Private, Unverified) and at most one headline status per panel header.
+- `.badge[data-variant='count']` is a 16px-high 999px pill with tabular figures and 18% tonal fill,
+  for numbers only. Never wrap revisions or hashes in `.badge`.
+- Desk, panel and record planes use 1px outlines and no elevation. Workspace and panel `.banner`s
+  use an 8px rounded, tinted 1px outline without an inline-start stripe. `--shadow-overlay` is for
+  menus, floating canvas controls, overlay drawers/Inspect and phone bottom sheets.
+  `.lab-power[data-on='true']` may use `0 0 0 var(--gutter) var(--color-desk)` as a solid desk mask,
+  not elevation.
 
 ## Shell patterns
 
-- Bars: `#app-bar` and project-view `#view-tabs` are `--h-titlebar` high on `--color-chrome`, with a bottom
-  divider. The brand is a link with a mark and text, not a heading.
+- `#app-bar` is the full-bleed chrome bar. `#view-tabs` is a desk row with separate inset tab and
+  actions trays. The brand is a link with a mark and text, not a heading.
 - Project home: empty hash is replaced by `#/projects`; `#/projects` and `#/projects/` show home,
-  and `#/projects/<name>` opens a project. Cards are flat, with status pills overlaid in the corner.
+  and `#/projects/<name>` opens a project. Cards are flat, with tonal status tags overlaid in the corner.
   Schematic previews use an editor-coloured sheet with a strong border and a small flat offset sheet
   edge, not elevation. Account mode adds the `#project-filter` segmented control (All, Mine,
   Shared with me, All members) and owner/access `MetaRow` outside each card link. The project
-  switcher groups broadly accessible projects under "Open to all members".
+  switcher groups broadly accessible projects under "Open to all members". Header, notice, cards
+  and empty-filter message share a centred column at most 1152px wide; from 720px the filter sits
+  at the column's left edge and the project count at its right edge.
 - Onboarding: `#onboarding-strip` groups the agent buttons in `#onboarding-clients`; selecting one
   opens `#onboarding-guide`. First login uses a centred welcome column, a flat
   `#onboarding-first-board` card and `#onboarding-listening`. The menu variant uses a page header
@@ -159,16 +192,20 @@ No fallback values inside `var()`.
   `#onboarding-sign-in-steps` first, with `#onboarding-token-config` collapsed, and never the
   transport switch; other servers show `#onboarding-transport` and the configuration directly.
   "Copy prompt" is the first-login page's one primary button.
-- Tab strip: icon tabs, centred in the bar at 720px and wider (`1fr auto 1fr`).
+- Tab strip: inset icon chips, centred in the row at 720px and wider (`1fr auto 1fr`).
   `#view-tabs-actions` at the end holds `#share-trigger` on account servers, followed by
-  `#inspector-toggle`. It may shrink and scroll. The active tab is `--color-active` with strong text
+  `#inspector-toggle`. It may shrink and scroll. The active tab is `--color-tab-active` with strong text
   and a link-coloured icon: neutral, not a solid accent, because the accent is kept for actions.
 - Tool rail: `.icon-btn[data-size='lg']` buttons, the first BOM. Objects and View drawers stack
   beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
   `.icon-btn`. Only the lists scroll.
-- Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its `.pane-header`
-  scrolls (`scrollbar-gutter: stable`). Sections, in order: component, net, project, each under the
-  same `h2` heading.
+- Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its
+  `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections, in order: component, net, Project,
+  Revisions, each under the same `h2` heading. "Project" (`#project-details`) holds the facts
+  (`#project-facts`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
+  `[data-run-id]` rows for the viewed
+  revision. "Open Files" appears only off the Files tab. Revisions switches using the same handler as
+  the app bar's Revision select.
 - Inspect placement: 720px to 1023px docks it beside page views (Files, Checks, tables) with no
   shadow; canvas views still overlay. At 719px and below, opening a page view closes the sheet.
 - Header status: the right end of `#app-bar` holds one notice (`RenderNotice`, in `#render-status`);
@@ -187,18 +224,25 @@ No fallback values inside `var()`.
 - View drawer: presets (All, Copper, Top, Bottom), then the grouped layer list `#layer-list`, then
   `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom, Documentation.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
-  `main.tsx`; do not add a second dismissal path in a view. Appearance is the last group of the app
-  menu, and the menu stays open when the mode changes. The member picker list is not a `.menu`;
-  its component closes it on Escape or blur.
+  `main.tsx`; do not add a second dismissal path in a view. Native `[popover]` elements (`.popover`,
+  InfoTips) dismiss themselves on Escape, outside click and focus return; `main.tsx`
+  returns early from its Escape handler while one is open, and no view writes dismissal code for
+  them. Appearance is the last group of the app menu, and the menu stays open when the mode
+  changes. The member picker list is not a `.menu`; its component closes it on Escape or blur.
 
 ## Primitives
 
 `styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
-`.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.record-list`, `.record` and
-`.record-actions`. Management pages use `.page[data-ground='desk']`.
+`.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
+`.record-actions`, `.popover` and `.info-tip`. A `.details-panel` is a native `details` with a
+direct `summary` and a `.details-panel-body`. Its summary draws a trailing rotating chevron that
+respects `prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
 The member picker uses the local class `.share-picker`; the Share button uses `.share-trigger`.
+`InfoTip` (`InfoTip.tsx`) is an `.icon-btn` with the `Info` icon that opens a native `[popover]`
+note. `.popover` is the surface for any native popover and anchors to its invoker where
+`position-area` is supported.
 
 Never separate values with a text character such as `·`, `•` or `|`. Use `MetaRow` (`MetaRow.tsx`),
 which draws an element between items. Where HTML cannot go (SVG `<title>`, `aria-label`,
@@ -223,7 +267,7 @@ button for its form.
 - Escape cancels a confirmation first, is ignored inside a one-time link, and otherwise closes the
   page.
 - Rarely used forms stay folded.
-- Desk pages keep an 8px inset at every width. Set `--record-columns` and, where needed,
+- Desk pages inherit the workspace's 9px inset. Set `--record-columns` and, where needed,
   `--record-columns-phone` for record layouts.
 
 ## Tables, lists and filters
@@ -234,6 +278,13 @@ button for its form.
 - Sort: a `summary` in its `th`, labelled `Sort <Column>`, with an arrow on the sorted column.
 - Lists: `.list-row`, with `aria-pressed`, `aria-current` or `.selected` for the current row.
 - Findings are rows of `#finding-table` (`.data-table`); on phones CSS reflows them into cards.
+- Files puts the numbered package path (`#package-path`: chips, firmware, checks, package files;
+  each a native `details`) beside the design files of the viewed revision, merged from its runs and
+  grouped by purpose. A group heading names a non-ready source status and a `submission` or
+  `review only` tag. There is no job picker. Each step has one fold and no nested disclosure.
+  A step body never restates its summary. Checks uses rule-family master-detail,
+  a 78ch finding measure and a sibling `#design-notes` panel. Lab splits Firmware Bench and
+  Instrument, and uses a sticky Circuit sidebar alongside a Scope/Events grid.
 - Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
 - Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`.
@@ -244,7 +295,12 @@ button for its form.
 - Banners: a ghost Dismiss on errors; inline actions are link buttons. Loading and empty states use
   `.empty-state` (`data-inline` inside a page or drawer). Error with no data: a title, a hint and a
   secondary Retry that calls the refresh action.
-- Banners inside management panels have an 8px radius and a tinted 1px outline, with no stripe.
+- Workspace and panel banners have an 8px radius and a tinted 1px outline, with no stripe.
+- Explanatory or reference text may sit behind an (i) `InfoTip`. Disabled reasons, consequences of
+  an action, certification and review-only disclaimers, errors, field hints and empty states never
+  do.
+  A step's (i) button may sit in its `summary` after the title; its popover note stays outside the
+  `summary` and any collapsible body.
 - Keep existing live regions. Do not announce one change twice. Colour is never the only signal.
 
 ## Canvas
@@ -281,8 +337,8 @@ transparent border and a fully rounded end; hover and active use the stronger to
 - The Firefox properties sit in `@supports not selector(::-webkit-scrollbar)`. Chrome 121 and later
   ignore the WebKit rules once `scrollbar-color` is set, so the guard keeps the two sets apart.
 - `.scroll-quiet` hides a bar and keeps the scroll. Canvas surfaces never show a bar.
-- `scrollbar-gutter: stable` goes on `.page` and on list or table scrollers that refresh on a timer.
-- No other stylesheet sets `scrollbar-width`, `scrollbar-color` or `::-webkit-scrollbar`.
+- `scrollbar-gutter: stable` is set in `styles/base.css` on `.page` and on list or table scrollers that refresh on a timer.
+- No other stylesheet sets `scrollbar-width`, `scrollbar-color`, `scrollbar-gutter` or `::-webkit-scrollbar`.
 
 ## Cascade layers
 
@@ -293,10 +349,12 @@ hold layout only; delete a leftover control rule rather than out-specify it.
 
 ## Responsive
 
-- 1023px and below: drawers and Inspect become overlays with a border and `--shadow-overlay`.
-- 719px and below: drawers become a bottom sheet, at most 55% high, above the zoom bar, so the board
-  stays visible. Both drawer panels scroll inside it.
-- 719px and below: `.page` padding 16px; filters full width; in project views "Update renders" stays in view.
+- 1023px and below: drawers and overlay Inspect are inset, rounded overlays with a border and
+  `--shadow-overlay`. Inactive tab labels are visually clipped, not `display: none`.
+- 719px and below: drawers become inset rounded bottom sheets, at most 55% high, above the zoom bar,
+  so the board stays visible. Both drawer panels scroll inside it.
+- 719px and below: editor `.page` padding is 16px; desk pages retain zero padding; filters are full
+  width and in project views "Update renders" stays in view.
 - Management panel grids become one column at 719px and below. Simple records keep their action at
   the row's end; records with several fields wrap actions to their own row.
 - Coarse pointers: controls reach 44px through tokens; fields use 16px text. Layer rows
@@ -312,7 +370,7 @@ hold layout only; delete a leftover control rule rather than out-specify it.
   touch pointer.
 - OAuth pages follow the OS light or dark mode, because no script may read `trace-theme` there.
 - `.consent-actions` on the OAuth pages is a local class, not a primitive.
-- The OAuth error banner is a tint without the inline-start stripe. This applies to those pages only.
+- The OAuth error banner also uses a tint without an inline-start stripe.
 
 ## Themes
 
@@ -330,7 +388,7 @@ One theme, VS Code "Modern", with two modes, dark and light. Never call the mode
 - Light hover is `#ececec` and light active is `#e4e4e4`. Modern's `#f3f3f3` disappears on the
   `#f8f8f8` panel.
 - Muted text equals secondary, because Modern's muted fails AA on hover surfaces.
-- Management pages take Modern's desk, panel and record planes. The docked editor shell doesn't.
+- The workspace uses a unified 9px `--gutter`, rather than Ragtime's 8px/12px spacing.
 
 ## Checklist
 
@@ -339,12 +397,15 @@ Mark each item Pass, Fail or N/A. Cite `path:line` for each failure.
 - Colours come from tokens (approved exceptions only). No view styles a control through an
   element or id selector, and no legacy variable or leftover control rule remains.
 - Each unique boundary has a stable `id` or semantic `data-*` hook; no index-based hook.
-- One `h2.page-title` per view; pane titles are `h2`s; Droid Sans weights 400 or 700 only.
-- Status uses a badge or banner with a word; loading, empty and error states are explicit.
+- One `h2.page-title` per view with the correct visible or screen-reader-only treatment and focus
+  target; pane titles are `h2`s; Droid Sans weights 400 or 700 only.
+- Status uses the appropriate mark, tag or numeric count badge or a banner with a word; revisions
+  are plain mono text, and loading, empty and error states are explicit.
 - Tables use `.data-table` with opaque sticky headers; menus keep the existing dismissal path.
 - Canvas uses `--color-canvas`; Schematic inverts in dark only; PCB recolour is labelled.
 - No scrollbar property outside `base.css`; focus is a visible 2px ring; AA in both modes.
 - The page never scrolls sideways at 390px; touch targets reach 44px.
-- Management pages use desk, panel and record tones, with no section dividers and no nested panels.
+- Workspace and management pages use the desk, panel and record hierarchy, rounded panes, 9px
+  gutters, no docked elevation and no nested panels.
 - Wording says "light mode" or "dark mode", never "theme", for the two modes.
 - Checked in dark and light, and with Auto through the Appearance control.

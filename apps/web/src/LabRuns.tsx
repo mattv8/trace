@@ -21,7 +21,7 @@ export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: 
     return <span className="lab-run-row-heading">
       <span className={run.kind === 'qualification' ? 'mono' : undefined}>{runTitle(run)}</span>
       <span className="badge" data-status={badge.tone}>{badge.word}</span>
-      {fresh.has(run.id) && <span className="badge" data-status="info">New</span>}
+      {fresh.has(run.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}
     </span>
   }
   function row(run: FirmwareRun, isOlder: boolean) {
@@ -32,7 +32,8 @@ export function LabRuns({ runs, older, times, selected, fresh, now, onSelect }: 
       <MetaRow items={[<span className="mono">{run.ref}</span>, ...(isOlder ? [<span className="mono">{run.revision.slice(0, 12)}</span>] : []), ...(age ? [age] : [])]} />
     </button>
   }
-  return <nav id="firmware-run-list" aria-label="Firmware runs">
+  return <nav id="firmware-run-list" className="panel" aria-label="Firmware runs">
+    <div className="pane-header lab-runs-header"><h3>Runs</h3><span className="badge" data-status="neutral" data-variant="count">{runs.length + older.length}</span></div>
     <div className="lab-run-list-toggle" data-run-list-toggle>
       {selectedRun ? heading(selectedRun) : !runs.length && !older.length ? <span>No runs yet.</span> : null}
       <button ref={toggle} type="button" className="btn" data-variant="secondary" aria-expanded={expanded} aria-controls="firmware-run-list-items" onClick={() => setExpanded(!expanded)}>Runs ({runs.length + older.length})</button>

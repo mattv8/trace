@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { createApi } from './api'
 import { firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun } from './firmwareLive'
 import { boardJob } from './labBoard'
@@ -97,33 +97,42 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     if (await lab.reuse(ref)) root.current?.querySelector<HTMLElement>(`[data-power-for="${CSS.escape(ref)}"] [data-power-button]`)?.focus()
   }
 
-  function device(mcu: FirmwareCapabilities['mcus'][number], loaded: FirmwareCapabilities) {
+  function renderDevice(mcu: FirmwareCapabilities['mcus'][number], loaded: FirmwareCapabilities) {
     const { ref } = mcu
     const note = lab.note(ref)
     const powerProblem = live.problem && (live.session?.ref ?? powered) === ref ? problemText(live.problem, 'power') : ''
-    const powerView = devicePower({ mcu, capabilities: loaded, session: live.session, busy: !!live.busy || !!note.busy, canWrite, current, now: now.getTime() })
-    return <Fragment key={ref}><LabDevice mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
+    return <LabDevice key={ref} mcu={mcu} flashBytes={loaded.flash?.[mcu.target] ?? 0}
       assignment={loaded.assignments?.[ref]} upload={loaded.uploads?.[ref]} scenarios={scenarioRows(loaded, ref)} reusable={history?.reusable[ref]}
       unavailable={firmwareUnavailableReason(loaded)} canWrite={canWrite} current={current} now={now} projectName={name}
       busy={live.busy && powered === ref ? 'power' : note.busy} problem={powerProblem || note.problem} notice={note.notice}
       uploadProblem={note.uploadProblem} uploadOpen={note.uploadOpen} onUploadOpen={open => lab.setNote(ref, { uploadOpen: open, uploadProblem: '' })}
       onUpload={payload => void upload(ref, payload)}
       onRun={scenario => void showCreated(lab.runScenario(ref, scenario))} onReuse={() => void reuse(ref)} />
-      <LabPower mcuRef={ref} power={powerView} onPower={action => void power(ref, action)} onRecord={() => void showCreated(lab.record(ref))} />
-    </Fragment>
+  }
+
+  function renderPower(mcu: FirmwareCapabilities['mcus'][number], loaded: FirmwareCapabilities) {
+    const { ref } = mcu
+    const note = lab.note(ref)
+    const powerView = devicePower({ mcu, capabilities: loaded, session: live.session, busy: !!live.busy || !!note.busy, canWrite, current, now: now.getTime() })
+    return <LabPower key={ref} mcuRef={ref} power={powerView} onPower={action => void power(ref, action)} onRecord={() => void showCreated(lab.record(ref))} />
   }
 
   const found = capabilities && devices(capabilities)
   return <div ref={root} className="lab-firmware-part">
     {lab.loadProblem && <div role="alert" className="banner" data-tone="error">{lab.loadProblem} <button type="button" className="btn" data-variant="link" onClick={lab.retry}>Retry</button></div>}
-    {!capabilities && !lab.loadProblem && <p className="empty-state" data-inline>Loading firmware…</p>}
-    {capabilities && found?.map(mcu => device(mcu, capabilities))}
-    {found?.length === 0 && <p className="empty-state" data-inline>This design has no microcontroller. Firmware needs one.</p>}
-    {capabilities && (!!found?.length || !!shown || !!older.length) && <div className="lab-firmware-part-columns">
+    {!capabilities && !lab.loadProblem && <div className="panel"><p className="empty-state" data-inline>Loading firmware…</p></div>}
+    {found?.length === 0 && <div className="panel"><p className="empty-state" data-inline>This design has no microcontroller. Firmware needs one.</p></div>}
+    {capabilities && (!!found?.length || !!shown || !!older.length) && <div className="lab-firmware-workbench">
+      <div id="lab-firmware-bench" className="lab-firmware-bench">
+      {found?.map(mcu => renderDevice(mcu, capabilities))}
       <LabRuns runs={runs} older={older} times={lab.times} selected={shown?.id ?? ''} fresh={freshRunIds([...runs, ...older], lab.times, seen, lab.started)} now={now} onSelect={setChosen} />
-      {shown && <LabRunView api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
+      </div>
+      <div id="lab-firmware-instrument" className="lab-firmware-instrument">
+      {found?.map(mcu => renderPower(mcu, capabilities))}
+      {shown ? <LabRunView api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}
         runId={shown.id} listed={shown} now={now} times={lab.times[shown.id]} capabilities={capabilities} labels={pinLabels(capabilities, shown.ref)}
-        live={live} board={board} visible={visible} onCreated={show} onUnauthorized={onError} />}
+        live={live} board={board} visible={visible} onCreated={show} onUnauthorized={onError} /> : found?.length ? <section id="lab-firmware-idle" className="panel"><p className="empty-state" data-inline>Power on {found[0].ref} for a live session, or run a scenario.</p></section> : null}
+      </div>
     </div>}
     <StoredRecords firmware={firmware} opened={!!openTrace}>
       <LabFirmware load={firmware} api={api} projectName={name} onError={onError} onRetry={onRetryFirmware}
@@ -137,9 +146,9 @@ function StoredRecords({ firmware, opened, children }: { firmware: FirmwareLoad 
   const [open, setOpen] = useState(false)
   useEffect(() => { if (opened || failed) setOpen(true) }, [opened, failed])
   if (!firmware || (firmware.status === 'loaded' && !firmware.view)) return null
-  return <details id="lab-firmware-evidence" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details id="lab-firmware-evidence" className="details-panel" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Stored firmware records</summary>
-    {children}
+    <div className="details-panel-body">{children}</div>
   </details>
 }
 

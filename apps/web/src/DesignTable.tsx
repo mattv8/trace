@@ -169,14 +169,15 @@ export function DesignTable({ kind, projectName, components, onSelect, onNet }: 
     updateState({ sort: next })
     setOpenMenu(null)
   }
+  const titleId = `design-table-title-${kind.toLowerCase()}`
 
   return (
-    <section ref={sectionRef} className="design-table" data-design-table={kind.toLowerCase()} aria-label={`${kind} table`}>
+    <section ref={sectionRef} className="design-table" data-design-table={kind.toLowerCase()} aria-labelledby={titleId}>
       <div className="toolbar design-table-toolbar" data-design-table-toolbar>
-        <h2 className="page-title">{kind}</h2>
+        <h2 id={titleId} className="page-title sr-only" tabIndex={-1}>{kind}</h2>
         <label>
           <span className="sr-only">Filter {kind}</span>
-          <input type="search" placeholder={`Filter ${kind.toLowerCase()}…`} value={state.filter} onChange={event => updateState({ filter: event.target.value.slice(0, maxFilterLength) })} />
+          <input className="field-control design-table-filter" type="search" placeholder={`Filter ${kind.toLowerCase()}…`} value={state.filter} onChange={event => updateState({ filter: event.target.value.slice(0, maxFilterLength) })} />
         </label>
         <span className="design-table-count muted">{rows.length} {rows.length === 1 ? 'row' : 'rows'}</span>
       </div>

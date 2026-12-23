@@ -258,13 +258,59 @@ def exercise_workspace(page: Page, label: str) -> None:
 
 
 def exercise_package_chips(page: Page) -> None:
+    expect(page.locator("#package-path [data-path-step]")).to_have_count(4)
+    for name in ("schematic.svg", "pcb.svg"):
+        expect(page.locator(f'#files-panel [data-file-name="{name}"]')).to_be_visible()
+    about_button = page.get_by_role("button", name="About this package")
+    about = page.locator("#package-about")
+    about_button.click()
+    expect(about).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(about).to_be_hidden()
+    about_button.focus()
+    about_button.press("Enter")
+    expect(about).to_be_visible()
+    assert about.evaluate("el => { const r = el.getBoundingClientRect(); return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight }")
+    page.keyboard.press("Escape")
+    expect(about).to_be_hidden()
+    expect(about_button).to_be_focused()
+    expect(page.get_by_role("tab", name="Files", exact=True)).to_be_visible()
+    expect(page.locator("#files-panel")).to_be_visible()
+    expect(page.locator("#job-list")).to_have_count(0)
+    expect(page.locator("[data-job-list-toggle]")).to_have_count(0)
+    first_file = page.locator("#job-files [data-file-name]").first
+    expect(first_file).to_be_visible()
+    assert first_file.get_attribute("data-job-id")
+    files_filter = page.locator("#job-files-filter")
+    files_filter.fill("pcb.svg")
+    expect(page.locator('#job-files [data-file-name="pcb.svg"]')).to_be_visible()
+    expect(page.locator('#job-files [data-file-name="schematic.svg"]')).to_be_hidden()
+    files_filter.fill("")
+    expect(page.locator('#job-files [data-file-name="schematic.svg"]')).to_be_visible()
     chips = page.locator("#package-chips")
     expect(chips).to_be_attached()
     page.wait_for_function("() => document.querySelector('#package-chips')?.dataset.chipsState !== 'loading'")
     expect(chips).to_have_attribute("data-chips-state", re.compile(r"^(ready|empty)$"))
+    firmware_details = page.locator('[data-path-step="firmware"] > details')
+    firmware_tip = firmware_details.locator("summary [data-info-tip-button]")
+    if firmware_tip.count():
+        was_open = firmware_details.evaluate("el => el.open")
+        firmware_tip.click()
+        expect(page.locator("#package-firmware-about")).to_be_visible()
+        assert firmware_details.evaluate("el => el.open") == was_open
+        page.keyboard.press("Escape")
+        expect(page.locator("#package-firmware-about")).to_be_hidden()
+        firmware_tip.focus()
+        firmware_tip.press("Enter")
+        expect(page.locator("#package-firmware-about")).to_be_visible()
+        assert firmware_details.evaluate("el => el.open") == was_open
+        page.keyboard.press("Escape")
+        expect(page.locator("#package-firmware-about")).to_be_hidden()
     accepted = page.locator("#package-chips-accepted")
     if accepted.count():
-        accepted.locator("summary").click()
+        details = page.locator('[data-path-step="chips"] > details')
+        if details.get_attribute("open") is None:
+            details.locator(":scope > summary").click()
         expect(page.locator("#package-chips-accepted-list")).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
 
@@ -317,9 +363,17 @@ def exercise_lab(page: Page, label: str) -> None:
     supply.fill("31")
     expect(run).to_be_disabled()
     supply.fill("19.5")
-    with page.expect_request(lambda req: req.method == "POST" and req.url == "http://127.0.0.1:18300/api/projects/garage-controller/lab"):
+    with page.expect_response(lambda res: res.request.method == "POST" and res.url == "http://127.0.0.1:18300/api/projects/garage-controller/lab") as simulation:
         run.click()
     expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
+    limitations = page.locator("#lab-limitations")
+    expect(limitations).to_be_hidden()
+    info = page.get_by_role("button", name="Simulation limitations")
+    info.press("Enter")
+    expect(limitations).to_be_visible()
+    expect(limitations.get_by_role("listitem")).to_have_text(simulation.value.json()["limitations"])
+    info.click()
+    expect(limitations).to_be_hidden()
     first_result = page.locator("#lab-result-list [data-lab-result]").first
     expect(first_result).to_have_attribute("aria-current", "true")
     expect(page.locator('[data-check-name="Command pulse width"]')).to_contain_text("2200")
@@ -337,6 +391,18 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(page.locator("#lab-readout")).to_contain_text("2800 ms")
     supply.fill("18")
     expect(page.locator("#lab-scope")).to_be_visible()
+
+    info.click()
+    expect(limitations).to_be_visible()
+    previous_id = first_result.get_attribute("data-lab-result")
+    page.locator('[data-lab-field="scenario"] select').select_option("sweep")
+    supply.fill("0")
+    run.click()
+    expect(page.locator("#lab-run-summary")).to_contain_text("Unavailable")
+    expect(limitations).to_be_visible()
+    page.locator(f'[data-lab-result="{previous_id}"]').click()
+    expect(page.locator("#lab-run-summary")).to_contain_text("Simulated")
+    expect(limitations).to_be_hidden()
 
 
 def exercise_late_response(page: Page) -> None:

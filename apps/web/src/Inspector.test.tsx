@@ -1,0 +1,87 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import { Inspector } from './EditorShell'
+import type { Component, Job, Project } from './types'
+
+const revision = 'revision123456789'
+const part: Component = { ref: 'R1', value: '10k', footprint: '0603', x: 1, y: 2, rotation: 0, pins: { '1': 'GND' } }
+const job = (id: string, kind: string, status: Job['status'], jobRevision = revision, created_at?: string): Job => ({
+  id, kind, status, revision: jobRevision, created_at, findings: [], files: [],
+})
+const project = (jobs: Job[]): Project => ({
+  name: 'Unique project name', revision, history: [revision, 'older'], findings: [], jobs,
+  design: { name: 'board', width: 40, height: 30, layers: 4, components: [part] },
+})
+const render = (jobs: Job[], options: { files?: boolean; selected?: boolean; revisions?: boolean; viewed?: string } = {}) => renderToStaticMarkup(
+  <Inspector project={{ ...project(jobs), revision: options.viewed ?? revision }} part={options.selected ? part : undefined} selected={options.selected ? 'R1' : ''}
+    selectedNet={options.selected ? 'GND' : ''} nets={new Map([['GND', [{ ref: 'R1', pin: '1' }]]])}
+    comparisonRevision="" onClose={() => {}} onClear={() => {}} onNet={() => {}} onSelect={() => {}}
+    onCompare={() => {}} onFiles={options.files ? () => {} : undefined} onRevision={options.revisions ? () => {} : undefined} />,
+)
+
+describe('Inspector', () => {
+  it('renders project facts without repeating the project name', () => {
+    const html = render([])
+    expect(html).toContain('<h2>Project</h2>')
+    expect(html).not.toContain('Unique project name')
+    expect(html).toContain('<dt>Board</dt><dd>40 × 30 mm</dd>')
+    expect(html).toContain('<dt>Layers</dt><dd>4</dd>')
+    expect(html).toContain('<dt>Components</dt><dd>1</dd>')
+    expect(html).toContain('<dt>Revision</dt><dd class="mono">revision1234</dd>')
+  })
+
+  it('shows only viewed revision runs in supplied order with status and available time', () => {
+    const html = render([job('new', 'preview', 'ready', revision, new Date().toISOString()), job('other', 'preview', 'failed', 'older'), job('old', 'manufacturing', 'partial')])
+    expect(html).toContain('data-run-id="new"')
+    expect(html).not.toContain('data-run-id="other"')
+    expect(html.indexOf('data-run-id="new"')).toBeLessThan(html.indexOf('data-run-id="old"'))
+    expect(html).toContain('>Preview</')
+    expect(html).toContain('>Manufacturing</')
+    expect(html).toContain('>Ready</span>')
+    expect(html).toContain('>Partial</span>')
+    expect(html).toContain('just now')
+    expect(html.match(/data-run-id="old"[\s\S]*?<\/div>/)?.[0]).not.toContain('muted')
+  })
+
+  it('shows the empty state when no run belongs to the viewed revision', () => {
+    expect(render([job('other', 'preview', 'ready', 'older')])).toContain('No runs for this revision.')
+  })
+
+  it('only offers Open Files when a handler is provided', () => {
+    expect(render([])).not.toContain('Open Files')
+    expect(render([], { files: true })).toContain('Open Files')
+  })
+
+  it('preserves selected component and net details and folds project details', () => {
+    const html = render([], { selected: true })
+    expect(html).toContain('id="component-details"')
+    expect(html).toContain('10k')
+    expect(html).toContain('id="net-details"')
+    expect(html).toContain('R1.1')
+    expect(html).toMatch(/<details[^>]*id="project-details"[^>]*>/)
+    expect(html.match(/<details[^>]*id="project-details"[^>]*>/)?.[0]).not.toContain('open=')
+  })
+
+  it('only offers revisions when a handler is supplied', () => {
+    expect(render([])).not.toContain('id="project-revisions"')
+    const html = render([], { revisions: true })
+    expect(html).toContain('<h2>Revisions</h2>')
+    expect(html).toContain('data-status="neutral" data-variant="count">2</span>')
+    expect(html.match(/data-revision=/g)).toHaveLength(2)
+    expect(html.indexOf(`data-revision="${revision}"`)).toBeLessThan(html.indexOf('data-revision="older"'))
+    expect(html).toContain('<span class="mono">revision1234</span>')
+    expect(html.match(/>Latest</g)).toHaveLength(1)
+    expect(html).toContain('aria-label="Revision revision1234, latest"')
+    expect(html).toContain('aria-label="Revision older"')
+    expect(html.match(/aria-current="true"/g)).toHaveLength(1)
+  })
+
+  it('marks an older viewed revision and folds revisions when a component is selected', () => {
+    const html = render([], { revisions: true, viewed: 'older', selected: true })
+    expect(html).toContain('aria-label="Revision revision1234, latest"')
+    expect(html).toContain('aria-label="Revision older"')
+    expect(html.match(/<button[^>]*data-revision="older"[^>]*>/)?.[0]).toContain('aria-current="true"')
+    expect(html.match(/aria-current="true"/g)).toHaveLength(1)
+    expect(html.match(/<details[^>]*id="project-revisions"[^>]*>/)?.[0]).not.toContain('open=')
+  })
+})

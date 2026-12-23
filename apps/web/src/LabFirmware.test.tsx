@@ -409,7 +409,7 @@ describe('stimulus line', () => {
   it('says a refused trace was not used, even when a record lists its digest', () => {
     const line = byId(stimulusLine(refused, 'unavailable'), 'lab-stimulus')
     expect(textOf(line)).toContain('Refused')
-    expect(textOf(line)).toContain('Not used for this run. See Limitations for the reason.')
+    expect(textOf(line)).toContain('Not used for this run.')
     expect(textOf(line)).not.toContain('scenario A2')
     expect(buttons(line, 'Show pin trace')).toHaveLength(0)
   })

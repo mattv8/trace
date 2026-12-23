@@ -76,7 +76,7 @@ export function LabPins({ events, endNs, nowNs, live, position, onPosition, labe
     if (endNs > 0) setPlaying(true)
   }
 
-  return <section id="firmware-gpio-lanes" aria-labelledby="firmware-pins-title">
+  return <section id="firmware-gpio-lanes" className="panel" aria-labelledby="firmware-pins-title">
     <h3 id="firmware-pins-title" className="section-title">Pins</h3>
     <div className="toolbar lab-pin-toolbar">
       {live ? <><span className="badge" data-status="info">Live</span><span>{seconds(shownTime)}</span></> : <>

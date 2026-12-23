@@ -112,13 +112,14 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     traceFromCircuit.current = false
   }
 
-  return <section id="lab-panel" className="page">
-    <div className="page-header">
-      <div><h2 className="page-title">Lab</h2><p className="page-subtitle"><MetaRow items={[`Virtual instruments for ${revision.slice(0, 12)}`, ...(part === 'circuit' && label ? [label] : [])]} /></p></div>
+  return <section id="lab-panel" className="page" data-ground="desk" aria-labelledby="lab-title">
+    <h2 id="lab-title" className="page-title sr-only" tabIndex={-1}>Lab</h2>
+    <div id="lab-header">
       <div id="lab-part-switch" className="segmented" role="group" aria-label="Lab part">
-        <button type="button" aria-pressed={part === 'firmware'} onClick={() => choosePart('firmware')}>{countedLabel('Firmware', firmwareCount)}</button>
-        <button type="button" aria-pressed={part === 'circuit'} onClick={() => choosePart('circuit')}>{countedLabel('Circuit', circuitCount)}</button>
+        <button className="lab-part-button" type="button" aria-pressed={part === 'firmware'} onClick={() => choosePart('firmware')}>{countedLabel('Firmware', firmwareCount)}</button>
+        <button className="lab-part-button" type="button" aria-pressed={part === 'circuit'} onClick={() => choosePart('circuit')}>{countedLabel('Circuit', circuitCount)}</button>
       </div>
+      <p className="muted lab-header-meta"><MetaRow items={[<>Revision <span className="mono">{revision.slice(0, 12)}</span></>, ...(part === 'circuit' && label ? [label] : [])]} /></p>
     </div>
     {!part && <div className="empty-state" data-inline>Loading firmware…</div>}
     <div id="lab-firmware-part" hidden={part !== 'firmware'}>

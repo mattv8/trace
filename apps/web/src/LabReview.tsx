@@ -36,8 +36,8 @@ export function coverageRows(coverage: LabCoverage | undefined): CoverageRow[] {
 
 export function LabDiagnostics({ diagnostics }: { diagnostics: LabDiagnostic[] }) {
   if (!diagnostics.length) return null
-  return <section id="lab-diagnostics">
-    <h2 className="section-title">Diagnostics <span className="muted">{diagnostics.length}</span></h2>
+  return <section id="lab-diagnostics" className="panel">
+    <h2 className="section-title">Diagnostics <span className="badge" data-status="neutral" data-variant="count">{diagnostics.length}</span></h2>
     {diagnostics.map((item, index) => <div className="record-row" data-diagnostic-code={item.code} key={`${item.code}-${item.ref ?? ''}-${index}`}>
       <span><span className="badge" data-status="warning">{item.code}</span></span>
       <div>{item.message}{item.ref && !item.message.includes(item.ref) && <> <span className="mono">{item.ref}</span></>}</div>

@@ -43,7 +43,7 @@ function HoldButton({ part, held, reason, onPress, onRelease }: {
 }
 
 export function LabHumanIo({ readings, live, pressed, blocked, onPress, onRelease, restart, board, view, onView, problem }: Props) {
-  return <section id="lab-io" aria-labelledby="lab-io-title">
+  return <section id="lab-io" className="panel" aria-labelledby="lab-io-title">
     <div className="lab-io-head">
       <h3 id="lab-io-title" className="section-title">Lamps, buttons and relays</h3>
       <div className="segmented" role="group" aria-label="Lamps view">

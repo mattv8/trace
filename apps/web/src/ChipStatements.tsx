@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
 import { MetaRow } from './MetaRow'
+import { openAncestorDetails } from './openDetails'
 import { bestSupplierMatch, chipElementId, compareRefs, selectedChipCount, supplierButtonLabel } from './chips'
 import type {
   AcceptedChip, CatalogMatch, ChipDraft, ChipEntry, ChipFieldErrors, ChipKind, ChipSave, ChipsAnswer,
@@ -65,7 +66,11 @@ function ChipFocus({ focusId, focused }: { focusId: string | null; focused: () =
     const firstRun = !mounted.current
     mounted.current = true
     if (!focusId) return
-    if (shouldFocus(focusId, firstRun)) document.getElementById(focusId)?.focus()
+    if (shouldFocus(focusId, firstRun)) {
+      const target = document.getElementById(focusId)
+      openAncestorDetails(target)
+      target?.focus()
+    }
     focused()
   }, [focusId, focused])
   return null
@@ -74,12 +79,21 @@ function ChipFocus({ focusId, focused }: { focusId: string | null; focused: () =
 export function ChipStatements({ state, actions, access, assignedFirmware }: ChipStatementsProps) {
   return <section id="package-chips" data-chips-state={viewOf(state)}>
     <ChipFocus focusId={state.focusId} focused={actions.focused} />
-    <h2 id="package-chips-title" className="section-title" tabIndex={-1}>Chips without firmware</h2>
     {state.load === 'loading' && <p id="package-chips-loading" className="empty-state" data-inline>Checking chips…</p>}
     {state.load === 'error' && <ChipLoadError retry={actions.retry} />}
     {state.load === 'ready' && state.answer && <ChipReady ctx={{ state, actions, answer: state.answer, access }} assignedFirmware={assignedFirmware} />}
-    <span id="package-chips-status" className="sr-only" aria-live="polite">{state.announcement}</span>
   </section>
+}
+
+export function chipTipContent(state: ChipsState): ReactNode {
+  if (state.load !== 'ready' || !state.answer) return null
+  const confirmable = state.entries.some(entry => entry.kind !== 'blocked')
+  const open = state.answer.open.length > 0
+  if (!confirmable && !open) return null
+  return <>
+    {confirmable && <p id="package-chips-intro">{INTRO}</p>}
+    {open && <p id="package-chips-mcu-note" className="muted">{MCU_NOTE}</p>}
+  </>
 }
 
 function ChipLoadError({ retry }: { retry: () => void }) {
@@ -97,8 +111,6 @@ function ChipReady({ ctx, assignedFirmware }: { ctx: Ctx; assignedFirmware: stri
   const preparedChips = state.entries.filter(entry => entry.kind === 'prepared').reduce((count, entry) => count + entry.chips.length, 0)
   const nothingOpen = answer.open.length === 0
   return <>
-    {confirmable && <p id="package-chips-intro">{INTRO}</p>}
-    {!nothingOpen && <p id="package-chips-mcu-note" className="muted">{MCU_NOTE}</p>}
     {!nothingOpen && !answer.catalog.available && <div id="package-chips-no-library" className="banner" data-tone="info">{NO_LIBRARY}</div>}
     {!writable && !nothingOpen && <p id="package-chips-read-only" className="muted">{access === 'older' ? OLDER_NOTE : VIEWER_NOTE}</p>}
     {writable && preparedChips > 0 && <div id="package-chips-toolbar">
@@ -107,11 +119,10 @@ function ChipReady({ ctx, assignedFirmware }: { ctx: Ctx; assignedFirmware: stri
     </div>}
     {state.entries.length > 0
       ? <div id="package-chips-open" role="list">{state.entries.map(entry => <ChipEntryRow key={entry.key} entry={entry} ctx={ctx} />)}</div>
-      : <p id="package-chips-none" className="empty-state" data-inline>{answer.stated.length === 0 && answer.accepted.length === 0
-        ? 'No chips besides microcontrollers.' : 'Every chip has a statement or firmware evidence.'}</p>}
+      : answer.stated.length === 0 && answer.accepted.length === 0 && <p id="package-chips-none" className="empty-state" data-inline>No chips besides microcontrollers.</p>}
     {writable && confirmable && <ChipActions ctx={ctx} assignedFirmware={assignedFirmware} />}
     {state.save.status === 'failed' && <SaveError save={state.save} actions={ctx.actions} />}
-    <ChipAccepted answer={answer} />
+    <ChipAccepted answer={answer} hasOpenEntries={state.entries.length > 0} />
   </>
 }
 
@@ -287,22 +298,22 @@ function SaveError({ save, actions }: { save: Extract<ChipSave, { status: 'faile
   </div>
 }
 
-function ChipAccepted({ answer }: { answer: ChipsAnswer }) {
+function ChipAccepted({ answer, hasOpenEntries }: { answer: ChipsAnswer; hasOpenEntries: boolean }) {
   const rows = [
     ...answer.accepted.map(chip => ({ ref: chip.ref, node: <KicadRow key={`kicad-${chip.ref}`} chip={chip} /> })),
     ...answer.stated.map(chip => ({ ref: chip.ref, node: <StatedRow key={`stated-${chip.ref}`} chip={chip} /> })),
   ].sort((a, b) => compareRefs(a.ref, b.ref))
   if (rows.length === 0) return null
-  return <details id="package-chips-accepted">
-    <summary className="section-title">Accepted <span className="badge" data-status="neutral">{rows.length}</span></summary>
+  return <section id="package-chips-accepted">
+    {hasOpenEntries && <h5 className="package-panel-title">Accepted <span className="badge" data-status="neutral" data-variant="count">{rows.length}</span></h5>}
     <div id="package-chips-accepted-list" role="list">{rows.map(row => row.node)}</div>
-  </details>
+  </section>
 }
 
 function KicadRow({ chip }: { chip: AcceptedChip }) {
   const version = chip.version ? ` ${chip.version}` : ''
   return <div className="record-row package-chip-accepted" role="listitem" data-chip-accepted={chip.ref}>
-    <span className="badge" data-status="pass">KiCad</span>
+    <span className="badge" data-status="pass" data-variant="tag">KiCad</span>
     <div>
       <MetaRow items={[<strong className="mono">{chip.ref}</strong>, <span className="mono">{chip.mpn}</span>, <span>{chip.category}</span>]} />
       <p className="muted">{`Accepted from ${chip.catalog}${version}, ${chip.category} (entry ${chip.entry})`}</p>
@@ -314,7 +325,7 @@ function KicadRow({ chip }: { chip: AcceptedChip }) {
 
 function StatedRow({ chip }: { chip: StatedChip }) {
   return <div className="record-row package-chip-accepted" role="listitem" data-chip-accepted={chip.ref}>
-    <span className="badge" data-status="pass">Stated</span>
+    <span className="badge" data-status="pass" data-variant="tag">Stated</span>
     <div>
       <MetaRow items={[<strong className="mono">{chip.ref}</strong>, <span className="mono">{chip.mpn}</span>]} />
       <p>{chip.reason}</p>

@@ -1,17 +1,22 @@
 .lab-run-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap-panel);
   container-type: inline-size;
   min-width: 0;
   overflow-wrap: anywhere;
 }
+#firmware-run-title.section-title, #firmware-checks .section-title { margin: 0; }
+#firmware-injection h3 { margin: 0; }
 
 .lab-run-columns {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-4);
+  gap: var(--gap-panel);
 }
 
 @container (min-width: 600px) {
   .lab-run-columns:not(.lab-run-columns-single) {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
   }
 }

@@ -24,7 +24,8 @@ describe('LabResultList', () => {
   it('shows rows, source words, badges, selected and fresh state', () => {
     const html = render({ results: [row('a', 'current', 'page'), row('b', 'current', 'agent'), row('c', 'current', 'cli')], selected: 'a', fresh: new Set(['b']) })
     expect(html).toContain('aria-current="true"')
-    expect(html).toContain('New')
+    expect(html).toContain('data-status="info" data-variant="tag">New')
+    expect(html).toContain('data-variant="count">3')
     expect(html).toContain('Simulated')
     expect(html).toContain('1 pass')
     expect(html).toContain('From this page')
@@ -34,7 +35,7 @@ describe('LabResultList', () => {
   it('groups old revisions and opens them for an older selection', () => {
     const results = [row('old', '1234567890123456', 'page')]
     expect(render({ results })).toContain('Older revisions (1)')
-    expect(render({ results })).toContain('123456789012')
+    expect(render({ results })).toContain('<span class="mono muted">123456789012</span>')
     expect(render({ results })).not.toMatch(/id="lab-older-results" open/)
     expect(render({ results, selected: 'old' })).toMatch(/id="lab-older-results" open/)
   })

@@ -54,7 +54,7 @@ export function Onboarding({ info, infoStatus, signInAvailable, checkingProjects
   const [selected, setSelected] = useState<HarnessClientId | null>(null)
   const [transportOverride, setTransportOverride] = useState<OnboardingTransport | null>(null)
 
-  return <section id="onboarding-panel" className="page"><div className="page-body">
+  return <section id="onboarding-panel" className="page" data-ground="desk"><div className="page-body">
     {onClose
       ? <div className="page-header"><h2 id="onboarding-title" className="page-title" tabIndex={-1}>Connect AI harness</h2><button id="onboarding-close" className="btn" data-variant="secondary" type="button" onClick={onClose}>Close</button></div>
       : <header id="onboarding-welcome"><LogoMark size={48} /><h2 id="onboarding-title" className="page-title" tabIndex={-1}>Welcome to Trace</h2><p className="page-subtitle">Your coding agent designs the boards. Connect it to get started.</p></header>}

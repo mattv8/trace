@@ -9,8 +9,9 @@ export function LabExperiment({ run, pins, current, canWrite, unavailable, busy,
   const freePins = injectablePins(run).map(String)
   const startReason = !canWrite ? 'Write access is required.' : !current ? 'Switch to the latest revision.' : unavailable
   const injectionReason = !canWrite ? 'Write access is required.' : !current ? 'Switch to the latest revision.' : run.status !== 'running' ? 'The experiment must be running.' : !freePins.length ? 'No injectable pins are available.' : !freePins.includes(pin) ? 'Select an injectable pin.' : busy ? 'A request is in progress.' : ''
-  return <details id="firmware-experiment" open={run.kind === 'experiment' && run.status === 'running' || undefined}>
+  return <details id="firmware-experiment" className="details-panel" open={run.kind === 'experiment' && run.status === 'running' || undefined}>
     <summary>Experiment</summary>
+    <div className="details-panel-body">
     <p>An experiment repeats this run and lets you drive free pins by hand. Experiments never qualify manufacturing.</p>
     <button type="button" className="btn" data-variant="secondary" disabled={!!startReason || busy} aria-describedby={startReason ? 'firmware-experiment-reason' : undefined} onClick={onStart}>Start experiment from this run</button>
     {startReason && <p id="firmware-experiment-reason" className="muted">{startReason}</p>}
@@ -25,5 +26,6 @@ export function LabExperiment({ run, pins, current, canWrite, unavailable, busy,
       <p aria-live="polite">{notice}</p>
     </section>}
     {problem && <p role="alert">{problem}</p>}
+    </div>
   </details>
 }

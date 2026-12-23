@@ -20,60 +20,105 @@ interface ChecksProps {
   onSelect: (ref: string) => void
 }
 
+const severityOrder: Record<Finding['severity'], number> = { error: 0, warning: 1, info: 2 }
+
+export function summarizeRules(items: { finding: Finding; count: number }[]): { code: string; severity: Finding['severity']; uniqueCount: number }[] {
+  const summaries = new Map<string, { code: string; severity: Finding['severity']; uniqueCount: number }>()
+  for (const { finding } of items) {
+    const summary = summaries.get(finding.code)
+    if (summary) {
+      summary.uniqueCount++
+      if (severityOrder[finding.severity] < severityOrder[summary.severity]) summary.severity = finding.severity
+    } else {
+      summaries.set(finding.code, { code: finding.code, severity: finding.severity, uniqueCount: 1 })
+    }
+  }
+  return [...summaries.values()].sort((a, b) => severityOrder[a.severity] - severityOrder[b.severity] || b.uniqueCount - a.uniqueCount || a.code.localeCompare(b.code))
+}
+
 export function Checks({ groups, notes, submission, busy, running, readOnly = false, onRun, onPackage, onSelect }: ChecksProps) {
   const [query, setQuery] = useState('')
   const [severity, setSeverity] = useState<Severity>('all')
+  const [selectedRule, setSelectedRule] = useState('')
+  const [rulesExpanded, setRulesExpanded] = useState(false)
   const scroll = useRef<HTMLDivElement>(null)
-  useEffect(() => { scroll.current?.scrollTo(0, 0) }, [query, severity])
+  const ruleToggleRef = useRef<HTMLButtonElement>(null)
+  const chooseRule = (rule: string) => {
+    setSelectedRule(rule)
+    setRulesExpanded(false)
+    if (ruleToggleRef.current?.offsetParent) ruleToggleRef.current.focus()
+  }
+  useEffect(() => { scroll.current?.scrollTo(0, 0) }, [query, severity, selectedRule])
   const search = query.trim().toLowerCase()
   const matches = groups.filter(({ finding }) =>
     [finding.code, finding.message, finding.ref].some(text => text?.toLowerCase().includes(search)))
   const totals = { all: matches.length, error: 0, warning: 0, info: 0 }
   for (const { finding } of matches) totals[finding.severity]++
   const visible = matches.filter(({ finding }) => severity === 'all' || finding.severity === severity)
-  const occurrences = visible.reduce((total, group) => total + group.count, 0)
+  const rules = summarizeRules(visible)
+  const activeRule = selectedRule && rules.some(rule => rule.code === selectedRule) ? selectedRule : ''
+  const shownFindings = activeRule ? visible.filter(group => group.finding.code === activeRule) : visible
+  const occurrences = shownFindings.reduce((total, group) => total + group.count, 0)
+  const showReports = shownFindings.some(group => group.count > 1)
+  const filtered = severity !== 'all' || !!search || !!activeRule
 
-  return <section id="checks-panel" aria-labelledby="checks-title">
-    <header id="checks-heading" className="page-header">
-      <div>
-        <h2 id="checks-title" className="page-title">Checks</h2>
-        {submission && <p id="checks-package-status" className="page-subtitle">{submission} <button className="btn" data-variant="link" onClick={onPackage}>View package</button></p>}
-      </div>
-      <button className="btn" data-variant="secondary" disabled={busy || running || readOnly} aria-describedby={readOnly ? 'checks-read-only' : undefined} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
-    </header>
-    {readOnly && <p id="checks-read-only" className="muted">Viewers cannot run checks.</p>}
-    {groups.length > 0 && <div id="checks-toolbar" className="toolbar">
+  return <section id="checks-panel" className="page" data-ground="desk" aria-labelledby="checks-title">
+    <h2 id="checks-title" className="page-title sr-only" tabIndex={-1}>Checks</h2>
+    <div id="checks-toolbar" className="panel checks-toolbar-panel">
+      {groups.length > 0 && <>
       <div id="checks-filters" className="segmented scroll-quiet" role="group" aria-label="Filter by severity">
         {filters.map(([value, label]) => (value === 'all' || severity === value || groups.some(({ finding }) => finding.severity === value)) &&
-          <button key={value} aria-pressed={severity === value} onClick={() => setSeverity(value)}>
+          <button type="button" key={value} aria-pressed={severity === value} onClick={() => setSeverity(value)}>
             {label} <span>{totals[value]}</span>
           </button>)}
       </div>
-      <input type="search" aria-label="Search findings" placeholder="Search findings…" value={query} onChange={event => setQuery(event.target.value)} />
+      <input className="field-control checks-search" type="search" aria-label="Search findings" placeholder="Search findings…" value={query} onChange={event => setQuery(event.target.value)} />
       <span id="checks-count" className="muted num" role="status"><MetaRow items={[
-        `${visible.length === groups.length ? visible.length : `${visible.length} of ${groups.length}`} unique`,
+        `${filtered ? `${shownFindings.length} of ${groups.length}` : shownFindings.length} unique`,
         `${occurrences} ${occurrences === 1 ? 'report' : 'reports'}`,
       ]} /></span>
-    </div>}
-    <div id="checks-scroll" ref={scroll} tabIndex={0} role="region" aria-label="Check results">
-      {!!notes?.length && <details id="design-notes">
-        <summary>Design notes <span className="badge" data-status="neutral">{notes.length}</span></summary>
-        <ul>{notes.map((note, index) => <li key={`${index}:${note}`}>{note}</li>)}</ul>
-      </details>}
-      {visible.length > 0 ? <table id="finding-table" className="data-table">
+      </>}
+      <div className="checks-toolbar-actions">
+        {submission && <p id="checks-package-status" className="muted">{submission} <button className="btn" data-variant="link" type="button" onClick={onPackage}>View package</button></p>}
+        <button className="btn" data-variant="secondary" type="button" disabled={busy || running || readOnly} aria-describedby={readOnly ? 'checks-read-only' : undefined} onClick={onRun}>{running ? 'Running…' : 'Run checks'}</button>
+      </div>
+      {readOnly && <p id="checks-read-only" className="muted checks-readonly-note">Viewers cannot run checks.</p>}
+    </div>
+    <div id="checks-findings-panel" className="panel checks-findings-panel">
+      {visible.length > 0 ? <>
+        <div className="checks-rule-toggle" data-rule-list-toggle>
+          <span>{activeRule || 'All rules'}</span>
+          <button ref={ruleToggleRef} type="button" className="btn" data-variant="secondary" aria-expanded={rulesExpanded} aria-controls="checks-rules" onClick={() => setRulesExpanded(!rulesExpanded)}>Rules ({rules.length})</button>
+        </div>
+        <div id="checks-master-detail" className="checks-master-detail">
+          <nav id="checks-rules" className="checks-rules" aria-label="Finding rules" data-expanded={rulesExpanded}>
+            <button type="button" className="list-row checks-rule-row" data-rule-filter="all" aria-current={activeRule === '' ? 'true' : undefined} onClick={() => chooseRule('')}><span>All rules</span><span className="badge" data-status="neutral" data-variant="count">{visible.length}</span></button>
+            {rules.map(rule => <button key={rule.code} type="button" className="list-row checks-rule-row" data-rule-filter={rule.code} aria-current={activeRule === rule.code ? 'true' : undefined} onClick={() => chooseRule(activeRule === rule.code ? '' : rule.code)}><span className="checks-rule-name"><span className="checks-rule-dot" data-severity={rule.severity} aria-hidden="true" /><span className="mono">{rule.code}</span></span><span className="badge" data-status={rule.severity === 'error' ? 'fail' : rule.severity} data-variant="count">{rule.uniqueCount}</span></button>)}
+          </nav>
+          <div id="checks-scroll" ref={scroll} tabIndex={0} role="region" aria-label="Check results">
+            <table id="finding-table" className="data-table">
         <caption className="sr-only">Design and job findings for this revision. Identical findings share a row.</caption>
-        <thead><tr>{['Severity', 'Rule', 'Message', 'Reports'].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
+        <thead><tr>{['Severity', 'Rule', 'Message', ...(showReports ? ['Reports'] : [])].map(title => <th scope="col" key={title}>{title}</th>)}</tr></thead>
         <tbody id="finding-list">
-          {visible.map(({ finding: { code, severity, message, ref }, count }) =>
+          {shownFindings.map(({ finding: { code, severity, message, ref }, count }) =>
             <tr className="finding" data-finding-code={code} data-severity={severity} key={JSON.stringify([severity, code, message, ref])}>
-              <td><span className="badge" data-status={severity === 'error' ? 'fail' : severity}>{severity[0].toUpperCase() + severity.slice(1)}</span></td>
-              <td className="mono">{code}</td>
-              <td>{message}{ref && <button className="btn mono" data-variant="link" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}</td>
-              <td className="num">{count > 1 && `×${count}`}</td>
+              <td className="finding-severity"><span className="badge" data-status={severity === 'error' ? 'fail' : severity}>{severity[0].toUpperCase() + severity.slice(1)}</span></td>
+              <td className="mono finding-rule">{code}</td>
+              <td className="finding-body"><div className="finding-message">{message}{ref && <button className="btn mono finding-ref" data-variant="link" type="button" onClick={() => onSelect(ref)} aria-label={`Show ${ref} on PCB`}>{ref} ↗</button>}</div></td>
+              {showReports && <td className="num finding-reports">{count > 1 && `×${count}`}</td>}
             </tr>)}
         </tbody>
-      </table> : groups.length ? <p className="empty-state" data-inline>No findings match these filters. <button className="btn" data-variant="link" onClick={() => { setSeverity('all'); setQuery('') }}>Clear filters</button></p>
-        : <p className="empty-state" data-inline>{running ? 'Checking this revision…' : 'No findings to show. Run checks to validate this revision.'}</p>}
+            </table>
+          </div>
+        </div>
+      </> : <div id="checks-scroll" ref={scroll} tabIndex={0} role="region" aria-label="Check results">
+        {groups.length ? <p className="empty-state" data-inline>No findings match these filters. <button className="btn" data-variant="link" type="button" onClick={() => { setSeverity('all'); setQuery(''); setSelectedRule('') }}>Clear filters</button></p>
+          : <p className="empty-state" data-inline>{running ? 'Checking this revision…' : 'No findings to show. Run checks to validate this revision.'}</p>}
+      </div>}
     </div>
+    {!!notes?.length && <details id="design-notes" className="details-panel">
+      <summary>Design notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
+      <div className="details-panel-body"><ul className="design-notes-list">{notes.map((note, index) => <li className="design-note-card" key={`${index}:${note}`}>{note}</li>)}</ul></div>
+    </details>}
   </section>
 }

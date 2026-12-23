@@ -1,5 +1,6 @@
 import type { Finding, Gate, GateBlocker, GateStep, GateStepId, GateStepStatus, Job, Project } from './types'
 import type { FirmwareQualification } from './firmwareLive'
+import type { ChipsState } from './chips'
 
 const submissionFileName = 'pcbway-submission.zip'
 const reviewFileName = 'pcbway-review.zip'
@@ -28,6 +29,78 @@ const statusWords: Record<GateStepStatus | 'missing' | 'exception', string> = {
 }
 
 export type PackageState = 'idle' | 'running' | 'blocked' | 'eligible' | 'stale'
+type FileGroupId = 'design' | 'reports' | 'manufacturing' | 'layers' | 'other'
+interface FileGroup { id: FileGroupId; label: string; files: string[]; defaultFolded: boolean }
+
+export function groupJobFiles(files: string[]): FileGroup[] {
+  const groups: FileGroup[] = [
+    { id: 'design', label: 'Design & 3D', files: [], defaultFolded: false },
+    { id: 'reports', label: 'Checks & reports', files: [], defaultFolded: false },
+    { id: 'manufacturing', label: 'Manufacturing', files: [], defaultFolded: false },
+    { id: 'layers', label: 'PCB layers', files: [], defaultFolded: true },
+    { id: 'other', label: 'Other', files: [], defaultFolded: false },
+  ]
+  for (const file of files) {
+    const id: FileGroupId = /^pcb-.+\.svg$/i.test(file) ? 'layers'
+      : /^(schematic\.svg|pcb\.svg|board\.glb|design\.json)$/i.test(file) || /\.(kicad_pcb|kicad_pro|kicad_sch|png|webp)$/i.test(file) ? 'design'
+      : /^(manifest\.json|position\.csv)$/i.test(file) || /\.(zip|step|stp|pdf|gbr|gtl|gbl|gts|gbs|gto|gbo|gtp|gbp|gm1|g1|g2|drl|pos)$/i.test(file) || /bom.*\.csv$/i.test(file) ? 'manufacturing'
+      : /^(drc|erc|parity|simulation)\.json$/i.test(file) || /report/i.test(file) || /^checks/i.test(file) || /\.(html|md)$/i.test(file) ? 'reports' : 'other'
+    groups.find(group => group.id === id)!.files.push(file)
+  }
+  return groups.filter(group => group.files.length > 0)
+}
+
+export interface RevisionFile { name: string; jobId: string }
+export interface RevisionFileGroup { id: FileGroupId; label: string; defaultFolded: boolean; files: RevisionFile[]; status: Job['status']; tag?: string }
+export interface RevisionFiles { revision: string; fallback: boolean; pending: boolean; groups: RevisionFileGroup[]; failedRuns: string[] }
+
+export function revisionFiles(jobs: Job[], revision: string, view: PackageView | null): RevisionFiles {
+  const requested = jobs.filter(job => job.revision === revision)
+  const pending = requested.length > 0 && isActive(requested[0])
+  const fallbackJob = requested.some(job => historyFiles(job).length) ? undefined : jobs.find(job => historyFiles(job).length)
+  const sourceRevision = fallbackJob?.revision ?? revision
+  const sources = jobs.filter(job => job.revision === sourceRevision)
+  const byName = new Map<string, Job>()
+  for (const job of sources) {
+    for (const name of historyFiles(job)) if (!byName.has(name)) byName.set(name, job)
+  }
+  const severity: Record<Job['status'], number> = { failed: 0, partial: 1, running: 2, queued: 3, ready: 4 }
+  const groups = groupJobFiles([...byName.keys()]).map(group => {
+    const entries = group.files.flatMap(name => {
+      const job = byName.get(name)
+      return job ? [{ name, job }] : []
+    })
+    const sourceJobs = entries.map(entry => entry.job)
+    const manufacturing = sourceJobs.filter(job => job.kind === 'manufacturing')
+    const tag = view && manufacturing.length ? manufacturing.every(job => jobTag(job, view) === 'submission') ? 'submission' : 'review only' : undefined
+    const status = sourceJobs.reduce<Job['status']>((worst, job) => {
+      const current = Object.prototype.hasOwnProperty.call(severity, job.status) ? job.status : 'failed'
+      return severity[current] < severity[worst] ? current : worst
+    }, 'ready')
+    return { ...group, files: entries.map(({ name, job }) => ({ name, jobId: job.id })), status, ...(tag ? { tag } : {}) }
+  })
+  const contributingIds = new Set(groups.flatMap(group => group.files.map(file => file.jobId)))
+  const seenKinds = new Set<string>()
+  const failedRuns = requested.flatMap(job => {
+    if (seenKinds.has(job.kind)) return []
+    seenKinds.add(job.kind)
+    return job.status === 'failed' && !contributingIds.has(job.id) ? [job.kind] : []
+  })
+  return { revision: sourceRevision, fallback: Boolean(fallbackJob), pending, groups, failedRuns }
+}
+
+export function filterRevisionGroups(groups: RevisionFileGroup[], query: string): RevisionFileGroup[] {
+  const term = query.trim().toLowerCase()
+  if (!term) return groups
+  return groups.map(group => ({ ...group, files: group.files.filter(file => file.name.toLowerCase().includes(term)) })).filter(group => group.files.length > 0)
+}
+
+export function packageStateBadge(state: PackageState): { tone: 'pass' | 'fail' | 'warning' | 'info' | 'neutral'; word: string } {
+  const badges: Record<PackageState, { tone: 'pass' | 'fail' | 'warning' | 'info' | 'neutral'; word: string }> = {
+    eligible: { tone: 'pass', word: 'Eligible' }, blocked: { tone: 'fail', word: 'Blocked' }, stale: { tone: 'warning', word: 'Stale' }, running: { tone: 'info', word: 'Running' }, idle: { tone: 'neutral', word: 'Not run' },
+  }
+  return badges[state]
+}
 export type DisplayStepStatus = GateStepStatus | 'missing' | 'exception'
 export type CopyState = 'idle' | 'copied' | 'failed'
 
@@ -43,6 +116,50 @@ export interface PackageView {
   blockers: GateBlocker[]
   submissionFiles: string[]
   reviewFiles: string[]
+}
+
+export type PathStepId = 'chips' | 'firmware' | 'run' | 'files'
+export type PathStepState = 'done' | 'none' | 'attention' | 'fail' | 'running' | 'todo' | 'locked'
+export interface PathStep { id: PathStepId; label: string; state: PathStepState; word: string; count?: number; open: boolean }
+
+export function packagePath(view: PackageView, firmware: { qualification: FirmwareQualification | null; error: string }, chips: Pick<ChipsState, 'load' | 'answer'>): PathStep[] {
+  const answer = chips.answer
+  const accepted = answer ? answer.accepted.length + answer.stated.length : 0
+  const chipStatus: Pick<PathStep, 'state' | 'word' | 'count'> = chips.load === 'error' ? { state: 'fail', word: 'Error' }
+    : chips.load === 'loading' || !answer ? { state: 'todo', word: 'Checking…' }
+      : answer.open.length > 0 ? { state: 'attention', word: `${answer.open.length} open` }
+        : accepted > 0 ? { state: 'done', word: `${accepted} accepted` } : { state: 'none', word: 'None' }
+  const status = firmware.qualification?.status
+  const firmwareStatus: Pick<PathStep, 'state' | 'word'> = firmware.error ? { state: 'fail', word: 'Error' }
+    : !firmware.qualification ? { state: 'todo', word: 'Loading…' }
+      : status === 'pass' ? { state: 'done', word: 'Pass' }
+        : status === 'not-applicable' ? { state: 'none', word: 'Not applicable' }
+          : status === 'exception' ? { state: 'attention', word: 'Eligible with exceptions' } : { state: 'attention', word: 'Blocked' }
+  const runStatus: Record<PackageState, Pick<PathStep, 'state' | 'word' | 'count'>> = {
+    idle: { state: 'todo', word: 'Not run' },
+    running: { state: 'running', word: 'Running…' },
+    blocked: { state: 'fail', word: 'Blocked', ...(view.blockers.length > 0 ? { count: view.blockers.length } : {}) },
+    stale: { state: 'attention', word: 'Stale' },
+    eligible: { state: 'done', word: 'Pass' },
+  }
+  const fileStatus: Pick<PathStep, 'state' | 'word' | 'count'> = view.submissionFiles.length > 0
+    ? { state: 'done', word: 'Ready', count: view.submissionFiles.length + view.reviewFiles.length }
+    : view.reviewFiles.length > 0 ? { state: 'attention', word: 'Review only', count: view.reviewFiles.length }
+      : { state: 'locked', word: 'Not built' }
+  const steps: Omit<PathStep, 'open'>[] = [
+    { id: 'chips', label: 'Chips without firmware', ...chipStatus },
+    { id: 'firmware', label: 'Firmware qualification', ...firmwareStatus },
+    { id: 'run', label: 'Checks', ...runStatus[view.state] },
+    { id: 'files', label: 'Package files', ...fileStatus },
+  ]
+  return steps.map(step => ({ ...step, open: step.state === 'attention' || step.state === 'fail' || step.state === 'running' || (step.id === 'files' && step.count !== undefined) }))
+}
+
+export function pathStepTone(state: PathStepState): 'pass' | 'fail' | 'warning' | 'info' | 'neutral' {
+  const tones: Record<PathStepState, 'pass' | 'fail' | 'warning' | 'info' | 'neutral'> = {
+    done: 'pass', none: 'neutral', attention: 'warning', fail: 'fail', running: 'info', todo: 'neutral', locked: 'neutral',
+  }
+  return tones[state]
 }
 
 export interface RunGuard { enabled: boolean; reason?: string }

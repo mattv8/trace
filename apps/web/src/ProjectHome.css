@@ -1,11 +1,12 @@
 #project-list {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr));
-  gap: var(--space-4);
+  gap: var(--gap-panel);
   list-style: none;
   padding: 0;
-  margin: var(--space-4) 0 0;
+  margin-block: var(--gap-panel) 0;
 }
+#project-home > * { width: 100%; max-width: 1152px; margin-inline: auto; }
 #project-home[hidden] { display: none; }
 #project-home .page-title:focus { outline: none; }
 .project-filter { max-width: 100%; overflow-x: auto; }
@@ -13,13 +14,14 @@
   position: relative;
   min-width: 0;
   overflow: hidden;
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-pane);
   background: var(--color-panel);
 }
 .project-card:hover { background: var(--color-hover); }
 .project-card:has(a:focus-visible) { outline: 2px solid var(--color-focus); outline-offset: -2px; }
 .project-card-pills { position: absolute; top: var(--space-2); right: var(--space-2); z-index: 1; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-1); max-width: calc(100% - 16px); pointer-events: none; }
-.project-card-pills .badge { white-space: nowrap; background: color-mix(in srgb, currentColor 12%, var(--color-panel)); border-color: color-mix(in srgb, currentColor 35%, var(--color-panel)); }
+.project-card-pills .badge { white-space: nowrap; background: color-mix(in srgb, var(--badge-tone) 14%, var(--color-widget)); }
 .project-preview { aspect-ratio: 3 / 2; display: grid; place-items: center; overflow: hidden; margin-top: var(--space-4); }
 .project-preview > img { width: 100%; height: 100%; object-fit: contain; }
 .project-schematic { width: 64%; padding: 3%; background: var(--color-editor); border: 1px solid var(--color-border-strong); box-shadow: -3px 3px 0 var(--color-border-strong); transform: rotateX(54.7356deg) rotateZ(-45deg); }
@@ -45,4 +47,8 @@
   .project-preview { margin: var(--space-1) 0; }
   .project-card-text { padding: var(--space-3); }
   .project-preview-empty { font-size: var(--text-xs); }
+}
+@media (min-width: 720px) {
+  #project-home .page-header:has(.project-filter) > .project-filter { order: -1; }
+  #project-home .page-header:has(.project-filter) > :first-child { margin-inline-start: auto; }
 }

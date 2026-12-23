@@ -112,7 +112,7 @@ function ProjectCard({ project, load, queue, accountMode }: { project: ProjectSu
       {validDate && <time dateTime={project.modified_at!} title={new Date(project.modified_at!).toLocaleString()}>{modifiedLabel(project.modified_at)}</time>}
     </div>
     {pills.length > 0 && <div className="project-card-pills" data-project-pills={project.name}>
-      {pills.map(pill => <span key={pill.text} className="badge" data-status={pill.tone}>{pill.text}</span>)}
+      {pills.map(pill => <span key={pill.text} className="badge" data-status={pill.tone} data-variant="tag">{pill.text}</span>)}
     </div>}
   </li>
 }
@@ -141,10 +141,10 @@ export function ProjectHome({ projects, load, focusName, focusOnMount = true, on
     onFocusConsumed?.()
   }, [hidden, focusOnMount, focusName, onFocusConsumed])
 
-  return <section id="project-home" className="page" data-resolved-theme={resolved} hidden={hidden}>
+  return <section id="project-home" className="page" data-ground="desk" data-resolved-theme={resolved} hidden={hidden}>
     <header className="page-header">
       <div>
-        <h2 className="page-title" tabIndex={-1} ref={title}>Projects</h2>
+        <h2 className="page-title sr-only" tabIndex={-1} ref={title}>Projects</h2>
         <p className="page-subtitle">{visible.length} {visible.length === 1 ? 'project' : 'projects'}, most recently modified first</p>
       </div>
       {accountMode && <div id="project-filter" className="segmented project-filter" role="group" aria-label="Show projects">

@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { Package } from './Package.tsx'
-import { copyLabel, groupBlockers, historyFiles, jobTag, packageRunGuard, packageView, revalidatePackageView } from './package'
+import { copyLabel, filterRevisionGroups, groupBlockers, groupJobFiles, historyFiles, jobTag, packagePath, packageRunGuard, packageView, pathStepTone, revalidatePackageView, revisionFiles } from './package'
 import type { PackageView } from './package'
+import type { ChipsAnswer, ChipsState } from './chips'
+import type { FirmwareQualification } from './firmwareLive'
 import type { Gate, GateStep, GateStepId, Job, Project } from './types'
 import { createApi } from './api'
 import { initialChipsState } from './chips'
@@ -44,12 +46,169 @@ function job(overrides: Partial<Job> = {}): Job {
   }
 }
 
+describe('job file groups', () => {
+  it('classifies files in group and input order, keeping pcb.svg in design', () => {
+    expect(groupJobFiles(['pcb-F_Cu.svg', 'pcb.svg', 'schematic.svg', 'drc.json', 'report.txt', 'manifest.json', 'gerber.gbr', 'parts-bom.csv', 'note.bin'])).toEqual([
+      { id: 'design', label: 'Design & 3D', files: ['pcb.svg', 'schematic.svg'], defaultFolded: false },
+      { id: 'reports', label: 'Checks & reports', files: ['drc.json', 'report.txt'], defaultFolded: false },
+      { id: 'manufacturing', label: 'Manufacturing', files: ['manifest.json', 'gerber.gbr', 'parts-bom.csv'], defaultFolded: false },
+      { id: 'layers', label: 'PCB layers', files: ['pcb-F_Cu.svg'], defaultFolded: true },
+      { id: 'other', label: 'Other', files: ['note.bin'], defaultFolded: false },
+    ])
+    expect(groupJobFiles([])).toEqual([])
+    expect(groupJobFiles(['PCB.SVG']).map(group => group.id)).toEqual(['design'])
+  })
+  it('groups backend manufacturing outputs', () => {
+    const files = ['position.csv', 'assembly.pdf', 'report.pdf', 'board.step', 'board-F_Cu.gtl', 'board-B_Cu.gbl', 'board.drl']
+    expect(groupJobFiles(files)).toEqual([{ id: 'manufacturing', label: 'Manufacturing', files, defaultFolded: false }])
+  })
+})
+
 function project(jobs: Job[], selected = current): Project {
   return {
     name: 'garage', revision: selected, history: [current, older],
     design: { name: 'garage', width: 40, height: 30, layers: 4, components: [] }, findings: [], jobs,
   }
 }
+
+describe('revision files', () => {
+  it('merges newest files in run order, excludes submission files and computes source status', () => {
+    const jobs = [
+      job({ id: 'new', kind: 'preview', status: 'partial', files: ['pcb.svg', 'schematic.svg', 'pcbway-submission.zip'] }),
+      job({ id: 'old', kind: 'preview', status: 'failed', files: ['pcb.svg', 'board.glb', 'pcb-F_Cu.svg'] }),
+    ]
+    const result = revisionFiles(jobs, current, null)
+    expect(result).toEqual({ revision: current, fallback: false, pending: false, failedRuns: [], groups: [
+      { id: 'design', label: 'Design & 3D', defaultFolded: false, status: 'failed', files: [{ name: 'pcb.svg', jobId: 'new' }, { name: 'schematic.svg', jobId: 'new' }, { name: 'board.glb', jobId: 'old' }] },
+      { id: 'layers', label: 'PCB layers', defaultFolded: true, status: 'failed', files: [{ name: 'pcb-F_Cu.svg', jobId: 'old' }] },
+    ] })
+  })
+
+  it.each(['failed', 'partial', 'running', 'queued', 'ready'] as const)('orders severity with %s as worst', status => {
+    const order = ['failed', 'partial', 'running', 'queued', 'ready'] as const
+    const jobs = order.slice(order.indexOf(status)).map((value, i) => job({ id: value, status: value, files: [`file${i}.png`] }))
+    expect(revisionFiles(jobs, current, null).groups[0].status).toBe(status)
+  })
+
+  it('falls back to all runs of the newest revision with visible files while retaining pending', () => {
+    const jobs = [job({ status: 'running', files: ['pcbway-submission.zip'] }), job({ id: 'old1', revision: older, files: ['pcb.svg'] }), job({ id: 'old2', revision: older, files: ['schematic.svg'] })]
+    expect(revisionFiles(jobs, current, null)).toMatchObject({ revision: older, fallback: true, pending: true, groups: [{ files: [{ name: 'pcb.svg', jobId: 'old1' }, { name: 'schematic.svg', jobId: 'old2' }] }] })
+    expect(revisionFiles([job({ status: 'queued', files: [] })], current, null)).toEqual({ revision: current, fallback: false, pending: true, groups: [], failedRuns: [] })
+    expect(revisionFiles([], current, null)).toEqual({ revision: current, fallback: false, pending: false, groups: [], failedRuns: [] })
+    expect(revisionFiles([job({ status: 'ready', files: [] }), job({ status: 'running', files: [] })], current, null).pending).toBe(false)
+  })
+
+  it('tags only manufacturing sources and treats mixed manufacturing sources as review only', () => {
+    const eligible = { ...packageView(project([])), state: 'eligible' as const, jobId: 'one' }
+    const one = job({ id: 'one', files: ['board.gbr'] })
+    const two = job({ id: 'two', files: ['board.drl'] })
+    expect(revisionFiles([one], current, eligible).groups[0].tag).toBe('submission')
+    expect(revisionFiles([one, two], current, eligible).groups[0].tag).toBe('review only')
+    expect(revisionFiles([one], current, null).groups[0].tag).toBeUndefined()
+    expect(revisionFiles([{ ...one, kind: 'preview' }], current, eligible).groups[0].tag).toBeUndefined()
+  })
+
+  it('reports only newest failed runs of each kind that contribute no files', () => {
+    const failed = job({ id: 'failed', kind: 'preview', status: 'failed', files: [] })
+    const ready = job({ id: 'ready', kind: 'preview', files: ['pcb.svg'] })
+    const result = revisionFiles([failed, ready], current, null)
+    expect(result.failedRuns).toEqual(['preview'])
+    expect(result.groups[0]).toMatchObject({ status: 'ready', files: [{ name: 'pcb.svg', jobId: 'ready' }] })
+    expect(revisionFiles([{ ...failed, files: ['pcb.svg'] }, ready], current, null).failedRuns).toEqual([])
+    expect(revisionFiles([{ ...failed, kind: 'manufacturing' }, ready], current, null).failedRuns).toEqual(['manufacturing'])
+    expect(revisionFiles([{ ...failed, revision: older }, ready], current, null).failedRuns).toEqual([])
+    expect(revisionFiles([ready, failed], current, null).failedRuns).toEqual([])
+    expect(revisionFiles([failed, { ...failed, id: 'm', kind: 'manufacturing' }], current, null).failedRuns).toEqual(['preview', 'manufacturing'])
+  })
+
+  it('filters groups case-insensitively while preserving group metadata', () => {
+    const groups = revisionFiles([job({ kind: 'preview', files: ['pcb.svg', 'schematic.svg', 'pcb-F_Cu.svg', 'drc.json'] })], current, null).groups
+    const one = filterRevisionGroups(groups, ' SCHEMATIC ')
+    expect(one).toHaveLength(1)
+    expect(one[0].files.map(file => file.name)).toEqual(['schematic.svg'])
+    const across = filterRevisionGroups(groups, 'PCB')
+    expect(across.map(group => group.id)).toEqual(['design', 'layers'])
+    expect(across[1]).toMatchObject({ defaultFolded: true, status: 'ready', files: [{ name: 'pcb-F_Cu.svg' }] })
+    expect(filterRevisionGroups(groups, 'missing')).toEqual([])
+    expect(filterRevisionGroups(groups, '  ')).toBe(groups)
+    const tagged = [{ ...groups[0], tag: 'review only', status: 'partial' as const }]
+    expect(filterRevisionGroups(tagged, 'pcb')[0]).toMatchObject({ tag: 'review only', status: 'partial', defaultFolded: false })
+  })
+
+  it('uses a visible failed status for an unexpected source status', () => {
+    const unexpected = job({ status: 'unknown' as Job['status'], files: ['pcb.svg'] })
+    expect(revisionFiles([unexpected], current, null).groups[0].status).toBe('failed')
+  })
+})
+
+describe('package path', () => {
+  const view = packageView(project([]))
+  const answer: ChipsAnswer = { revision: current, catalog: { label: '', version: null, available: true }, suppliers: [], stated: [], accepted: [], open: [] }
+  const openChip: ChipsAnswer['open'][number] = { ref: 'U1', mpn: null, value: null, can_declare: true, found: null, statement: null, note: null }
+  const acceptedChip: ChipsAnswer['accepted'][number] = { ref: 'U2', mpn: '', catalog: '', version: null, category: '', entry: '', description: null, source: '' }
+  const statedChip: ChipsAnswer['stated'][number] = { ref: 'U3', mpn: '', reason: '', source: '' }
+  const qualification: FirmwareQualification = { status: 'pass', rows: [], blockers: [], fingerprint: '', can_review: false }
+  const firmware = { qualification: null, error: '' }
+  const chips: Pick<ChipsState, 'load' | 'answer'> = { load: 'ready', answer }
+
+  it('returns four ordered steps with their labels and default open states', () => {
+    expect(packagePath(view, firmware, chips)).toEqual([
+      { id: 'chips', label: 'Chips without firmware', state: 'none', word: 'None', open: false },
+      { id: 'firmware', label: 'Firmware qualification', state: 'todo', word: 'Loading…', open: false },
+      { id: 'run', label: 'Checks', state: 'todo', word: 'Not run', open: false },
+      { id: 'files', label: 'Package files', state: 'locked', word: 'Not built', open: false },
+    ])
+  })
+
+  it.each([
+    [{ load: 'error', answer }, { state: 'fail', word: 'Error', open: true }],
+    [{ load: 'loading', answer }, { state: 'todo', word: 'Checking…', open: false }],
+    [{ load: 'ready', answer: null }, { state: 'todo', word: 'Checking…', open: false }],
+    [{ load: 'ready', answer: { ...answer, open: [openChip] as ChipsAnswer['open'], accepted: [acceptedChip] as ChipsAnswer['accepted'] } }, { state: 'attention', word: '1 open', open: true }],
+    [{ load: 'ready', answer: { ...answer, accepted: [acceptedChip] as ChipsAnswer['accepted'], stated: [statedChip] as ChipsAnswer['stated'] } }, { state: 'done', word: '2 accepted', open: false }],
+    [{ load: 'ready', answer }, { state: 'none', word: 'None', open: false }],
+  ] as const)('classifies chips %#', (input, expected) => {
+    expect(packagePath(view, firmware, input)[0]).toEqual({ id: 'chips', label: 'Chips without firmware', ...expected })
+  })
+
+  it.each([
+    [{ qualification, error: 'failed' }, { state: 'fail', word: 'Error', open: true }],
+    [{ qualification: null, error: '' }, { state: 'todo', word: 'Loading…', open: false }],
+    [{ qualification, error: '' }, { state: 'done', word: 'Pass', open: false }],
+    [{ qualification: { ...qualification, status: 'not-applicable' }, error: '' }, { state: 'none', word: 'Not applicable', open: false }],
+    [{ qualification: { ...qualification, status: 'exception' }, error: '' }, { state: 'attention', word: 'Eligible with exceptions', open: true }],
+    [{ qualification: { ...qualification, status: 'blocked' }, error: '' }, { state: 'attention', word: 'Blocked', open: true }],
+  ] as const)('classifies firmware %#', (input, expected) => {
+    expect(packagePath(view, input, chips)[1]).toEqual({ id: 'firmware', label: 'Firmware qualification', ...expected })
+  })
+
+  it.each([
+    [{ state: 'idle', blockers: [] }, { state: 'todo', word: 'Not run', open: false }],
+    [{ state: 'running', blockers: [] }, { state: 'running', word: 'Running…', open: true }],
+    [{ state: 'blocked', blockers: [] }, { state: 'fail', word: 'Blocked', open: true }],
+    [{ state: 'blocked', blockers: [{ code: 'x', message: 'x', step: 'checks' }] }, { state: 'fail', word: 'Blocked', count: 1, open: true }],
+    [{ state: 'stale', blockers: [] }, { state: 'attention', word: 'Stale', open: true }],
+    [{ state: 'eligible', blockers: [] }, { state: 'done', word: 'Pass', open: false }],
+  ] as const)('classifies checks %#', (input, expected) => {
+    expect(packagePath({ ...view, state: input.state, blockers: [...input.blockers] }, firmware, chips)[2]).toEqual({ id: 'run', label: 'Checks', ...expected })
+  })
+
+  it.each([
+    [[], [], { state: 'locked', word: 'Not built', open: false }],
+    [[], ['review'], { state: 'attention', word: 'Review only', count: 1, open: true }],
+    [['submission'], ['review'], { state: 'done', word: 'Ready', count: 2, open: true }],
+    [['submission'], [], { state: 'done', word: 'Ready', count: 1, open: true }],
+  ])('classifies package files %#', (submissionFiles, reviewFiles, expected) => {
+    expect(packagePath({ ...view, submissionFiles: submissionFiles as string[], reviewFiles: reviewFiles as string[] }, firmware, chips)[3]).toEqual({ id: 'files', label: 'Package files', ...expected })
+  })
+
+  it.each([
+    ['done', 'pass'], ['attention', 'warning'], ['fail', 'fail'],
+    ['running', 'info'], ['todo', 'neutral'], ['locked', 'neutral'], ['none', 'neutral'],
+  ] as const)('maps %s to %s', (state, tone) => {
+    expect(pathStepTone(state)).toBe(tone)
+  })
+})
 
 function render(data: Project, view: PackageView = packageView(data), requestedRevision = data.revision) {
   return renderToStaticMarkup(createElement(Package, {

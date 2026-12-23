@@ -4,9 +4,10 @@ import { format, formatSi, groupTraces, initialTraceNames, nearestIndex, SI_UNIT
 import './LabScope.css'
 
 const TRACE_COLORS = ['var(--scope-1)', 'var(--scope-2)', 'var(--scope-3)', 'var(--scope-4)']
-const LEFT = 64
+const LEFT = 72
 const RIGHT = 40
 const LANE_HEIGHT = 160
+const snapZero = (value: number, span: number) => Math.abs(value) < (span || 1) * 1e-6 ? 0 : value
 
 export function LabScope({ report, general = false }: { report: LabReport; general?: boolean }) {
   const { x, traces, axis, events } = report
@@ -73,8 +74,8 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
     return { color: TRACE_COLORS[index % TRACE_COLORS.length], dash: index >= TRACE_COLORS.length ? `${4 + Math.floor(index / TRACE_COLORS.length) * 2} 4` : undefined }
   }
 
-  return <>
-    <section id="lab-scope" ref={scope} aria-label="Waveform scope">
+  return <div id="lab-scope-grid" className="lab-scope-grid">
+    <section id="lab-scope" className="panel" ref={scope} aria-label="Waveform scope">
       <h2 className="section-title">Scope</h2>
       <div className="toolbar muted"><span>{visible.length} of {validTraces.length} traces</span><span>{pinned ? 'Cursor pinned' : 'Click to pin the cursor'}</span>{pinned && <span>click to release</span>}<span>← → to step</span></div>
       {omitted.map((item, index) => <p className="muted" key={`${item.name}-${index}`}>Omitted {item.name}: {item.reason}.</p>)}
@@ -103,10 +104,14 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
               const values = group.traces.flatMap(trace => trace.values)
               const min = Math.min(...values)
               const max = Math.max(...values)
+              const tickLabel = (value: number) => {
+                const snapped = snapZero(value, max - min)
+                return si && SI_UNITS.includes(group.unit) ? formatSi(snapped, group.unit) : format(snapped)
+              }
               const top = lane * LANE_HEIGHT + 12
               return <g key={group.unit}>
-                <text x={LEFT - 8} y={top + 7} textAnchor="end">{format(max)}</text>
-                <text x={LEFT - 8} y={top + 133} textAnchor="end">{format(min)}</text>
+                <text x={LEFT - 8} y={top + 7} textAnchor="end">{tickLabel(max)}</text>
+                <text x={LEFT - 8} y={top + 133} textAnchor="end">{tickLabel(min)}</text>
                 <text x={LEFT - 8} y={top + 70} textAnchor="end">{group.unit}</text>
                 <rect x={LEFT} y={top} width={plotWidth} height="130" className="lab-scope-lane" />
                 <svg x={LEFT} y={top} width={plotWidth} height="130" viewBox="0 0 100 100" preserveAspectRatio="none" overflow="hidden">
@@ -136,7 +141,7 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
         </>}
       </>}
     </section>
-    <section id="lab-events" aria-label="Events">
+    <section id="lab-events" className="panel" aria-label="Events">
       <h2 className="section-title">Events</h2>
       {events.length === 0 ? <p className="empty-state" data-inline>No events.</p> : <ul id="lab-event-list">
         {events.map((event, index) => <li key={index} data-event-time={event.time_ms}>
@@ -151,5 +156,5 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
         </li>)}
       </ul>}
     </section>
-  </>
+  </div>
 }
