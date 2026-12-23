@@ -43,6 +43,11 @@ const labels: Record<string, string> = {
   'token.create': 'Created API token', 'token.revoke': 'Revoked API token',
   'invitation.create': 'Invited someone', 'invitation.revoke': 'Revoked invitation',
   'invitation.accept': 'Accepted invitation', 'user.status': 'Changed account status',
+  'github.login': 'Signed in with GitHub', 'github.verify': 'Verified GitHub account',
+  'github.password': 'Confirmed password for GitHub', 'github.request': 'Requested GitHub access',
+  'github.link': 'Linked GitHub account', 'github.unlink': 'Unlinked GitHub account',
+  'github.password.remove': 'Removed password', 'github.password.set': 'Set password',
+  'github.request.approve': 'Approved GitHub access', 'github.request.reject': 'Rejected GitHub access',
   'user.reset': 'Created reset link', 'project.adopt': 'Adopted project',
   'project.save': 'Saved revision', 'project.restore': 'Restored revision',
   'project.archive': 'Archived project', 'project.unarchive': 'Restored archived project',
@@ -57,6 +62,7 @@ const labels: Record<string, string> = {
 
 export function activityLabel(action: string, outcome: string): string {
   if (action === 'login' && outcome !== 'success') return 'Sign-in attempt'
+  if (action.startsWith('github.') && labels[action] && outcome !== 'success') return `Failed: ${labels[action]}`
   return labels[action] ?? action
 }
 

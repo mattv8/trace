@@ -1,6 +1,6 @@
 # Hosting Trace
 
-Run one Compose stack for an invite-only site. Web handles the browser, API,
+Run one Compose stack for a site with invitations and optional GitHub access requests. Web handles the browser, API,
 MCP and Lab; an offline worker shares `trace-data` with web. PostgreSQL stores
 accounts and permissions in the private `identity-data` volume.
 
@@ -25,6 +25,31 @@ so only the proxy's address can reach it. Docker publishes ports past most host
 firewalls such as ufw, so put that rule in the `DOCKER-USER` chain or on the
 network.
 
+## Enable GitHub sign-in
+
+Bootstrap the first administrator with a password before enabling GitHub.
+Register a [GitHub OAuth App](https://github.com/settings/developers) for
+this instance. Set its homepage to `TRACE_PUBLIC_URL` and its authorization
+callback to that origin plus `/api/auth/github/callback`, for example
+`https://trace.example.com/api/auth/github/callback`. Omit callback query
+strings from reverse proxy logs. Rate-limit `POST /api/auth/github/start`
+per client at the HTTPS proxy, where the client address is known. Trace
+ignores forwarded addresses and keeps only the newest 4,096 anonymous
+attempts for up to ten minutes, separately from account linking.
+
+Set `TRACE_GITHUB_CLIENT_ID` in `.env`. Put the client secret alone in a file
+outside the checkout, readable by the web process, and set
+`TRACE_GITHUB_CLIENT_SECRET_FILE` to its absolute host path. Compose mounts
+it read-only in web. Run `docker compose up -d` and use a private window to
+check that **Continue with GitHub** appears. Web needs outbound HTTPS to
+`github.com` and `api.github.com`. Trace requests `user:email` and discards
+the provider token after reading identity data. Agents use their own Git
+credentials.
+
+Follow [the account linking instructions](accounts.md#sign-in-with-github)
+before using GitHub for an existing account. Before removing the configuration,
+have GitHub-only members set passwords or issue them administrator reset links.
+
 ## Update
 
 For the first upgrade from the old `identity-db` service, follow
@@ -48,7 +73,8 @@ doesn't become healthy, run `docker compose logs web`. Compose doesn't roll
 back automatically. Going back to an older release means restoring the backup
 made before the upgrade, with that release's image and Compose file.
 
-Identity migration `003_project_sharing.sql` adds `projects.general_access`.
+Identity migration `004_github.sql` adds GitHub identities, sign-in attempts
+and access requests, and allows a linked account to have no password.
 Once applied, older Trace images refuse to start against that database because
 they strictly validate migration versions and checksums. To roll back, restore
 the backup made before the upgrade with its matching image and Compose file.

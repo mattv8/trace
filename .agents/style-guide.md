@@ -12,7 +12,9 @@ Resolve conflicts in this order: the implementation and its tests (`apps/web/src
 `styles/primitives.css`, then this guide. The shell is Flux-like: two compact bars, a centred icon
 tab strip, a left tool rail, stacked Objects and View drawers, and a right Inspect panel. Copy no
 vendor's assets or branding, except the monochrome agent icons with their notice in
-`apps/web/public/licenses/agent-icons.txt`.
+`apps/web/public/licenses/agent-icons.txt`, and the 16px monochrome GitHub Octicon on the
+"Continue with GitHub" and "Link GitHub account" buttons, with its notice in
+`apps/web/public/licenses/octicons.txt`.
 
 ## Source map
 
@@ -42,8 +44,9 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#view-tabs-actions`, `#share-trigger`, `#share-access`, `#share-access-level`,
   `#share-access-summary`, `#share-access-confirm`, `#share-copy-link`, `#share-member-picker`,
   `#share-member-options`, `#share-picker-status`, `#share-picked`, `#share-notify`, `#share-status`,
-  `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter` and
-  `#project-list-empty`.
+  `#share-transfer`, `#share-transfer-open`, `#share-transfer-form`, `#project-filter`,
+  `#project-list-empty`, `#account-github-choice`, `#account-github-result`,
+  `#admin-github-requests` and `#admin-github-request-list`.
 - Lab ids: `#lab-part-switch`, `#lab-firmware-part`, `#lab-circuit-part`, `#lab-new-simulation`,
   `#lab-result-list`, `#lab-older-results`, `#lab-about-model`, `#firmware-run-list`,
   `#firmware-older-runs`, `#firmware-run-detail`, `#lab-io`, `#lab-board`, `#firmware-serial`,

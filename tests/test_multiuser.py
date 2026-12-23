@@ -89,6 +89,11 @@ def test_mcp_uses_caller_permissions_on_every_request(identity_db, tmp_path, mon
         name = "led-circuit"
         saved = owner.post("/api/snapshots", json={"design": example(name), "expected": None})
         assert saved.status_code == 200
+        revision = saved.json()["revision"]
+        snapshot = f"/api/projects/{name}/revisions/{revision}/snapshot"
+        bearer = {"Authorization": f"Bearer {second}"}
+        assert transport.get(snapshot).status_code == 401
+        assert transport.get(snapshot, headers=bearer).status_code in {403, 404}
 
         def tool(token, method="project_inspect"):
             result = transport.post("/mcp", headers={
@@ -102,10 +107,12 @@ def test_mcp_uses_caller_permissions_on_every_request(identity_db, tmp_path, mon
             assert list(pool.map(tool, [first, second] * 2)) == [False, True] * 2
         path = f"/api/projects/{name}/members"
         assert owner.post(path, json={"email": email, "role": "viewer"}).status_code == 200
+        assert transport.get(snapshot, headers=bearer).json()["manifest"]["revision"] == revision
         assert not tool(second)
         assert tool(second, "preview_generate")
         account = member.get("/api/auth/me").json()["user"]
         assert owner.delete(f"{path}/{account['id']}").status_code == 200
+        assert transport.get(snapshot, headers=bearer).status_code in {403, 404}
         assert tool(second)
         assert member.get("/api/onboarding").json()["project_count"] == 0
         assert owner.post(f"/api/projects/{name}/access", json={"general_access": "viewer"}).is_success

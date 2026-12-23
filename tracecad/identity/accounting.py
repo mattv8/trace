@@ -25,10 +25,12 @@ FIRMWARE_BUDGET_BYTES = 512 * 1024 * 1024
 RUN_RESERVE_BYTES = 5 * 1024 * 1024
 AUDIT_CATEGORIES = {
     "sign-ins": ["login", "logout", "logout-all", "session.revoke", "password.change",
-                 "recovery.request", "user.password_reset", "account.recover"],
+                 "recovery.request", "user.password_reset", "account.recover",
+                 "github.login", "github.verify", "github.password"],
     "access": ["oauth.consent", "oauth.issue", "oauth.refresh", "oauth.revoke", "token.create", "token.revoke",
                "invitation.create", "invitation.revoke", "invitation.accept", "user.status",
-               "user.reset", "account.bootstrap"],
+               "user.reset", "account.bootstrap", "github.request", "github.link", "github.unlink",
+               "github.password.remove", "github.password.set", "github.request.approve", "github.request.reject"],
     "projects": ["project.adopt", "project.save", "project.restore", "project.archive",
                  "project.unarchive", "project.member.grant", "project.member.revoke",
                  "project.access.update", "project.member.leave", "project.owner.transfer"],

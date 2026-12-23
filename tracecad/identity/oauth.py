@@ -277,6 +277,17 @@ def _validate_request(db: str, params: dict[str, str]) -> _AuthRequest:
     return _AuthRequest(client_id, client["client_name"], redirect_uri, challenge, state, resource)
 
 
+def valid_continuation(db: str, query: str) -> bool:
+    params = _first_values(parse_qs(query, keep_blank_values=True))
+    if any("\0" in value for value in params.values()):
+        return False
+    try:
+        _validate_request(db, params)
+    except _AuthorizeError:
+        return False
+    return True
+
+
 def _session_principal(db: str, request: Request) -> Principal | None:
     """Browser session only: a bearer header never signs anyone in to the consent screens."""
     if request.headers.get("authorization"):

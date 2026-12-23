@@ -5,3 +5,4 @@
 .sign-in-form .field-control { width: 100%; }
 @media (pointer: coarse) { .account-gate .btn { min-height: var(--h-touch); } }
 .account-hint { color: var(--color-text-secondary); font-size: var(--text-sm); }
+.account-github-button { display: flex; align-items: center; justify-content: center; gap: var(--space-2); }

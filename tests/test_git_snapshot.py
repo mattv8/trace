@@ -1,0 +1,121 @@
+import base64
+import hashlib
+import json
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from tracecad.firmware.service import ledger_for
+from tracecad.store import SOURCE_FILES, Store
+
+
+def make_revision(store, design, expected=None):
+    def populate(path):
+        (path / "design.json").write_text(json.dumps(design))
+        for filename in SOURCE_FILES[1:]:
+            (path / filename).write_text(filename)
+        return []
+
+    return store._publish(design["name"], expected, populate)["revision"]
+
+
+def test_snapshot_exports_verified_revision_and_revision_assignments(tmp_path):
+    from tracecad.git_tracking import snapshot
+
+    store = Store(tmp_path)
+    first = make_revision(store, {"name": "demo", "components": [
+        {"ref": "U1", "mpn": "part", "value": "fallback"},
+        {"ref": "R1", "value": "10k"},
+    ]})
+    second = make_revision(store, {"name": "demo", "components": []}, first)
+    ledger_for(store, "demo").assign(first, "U1", "esp32", "a" * 64)
+    result = snapshot(store, "demo", first)
+    assert result["manifest"]["revision"] == first
+    assert result["manifest"]["chips"] == {"U1": "part", "R1": "10k"}
+    assert result["manifest"]["assignments"] == {"U1": "a" * 64}
+    assert set(result["files"]) == set(SOURCE_FILES)
+    for filename, encoded in result["files"].items():
+        content = base64.b64decode(encoded, validate=True)
+        assert result["manifest"]["files"][filename] == hashlib.sha256(content).hexdigest()
+    assert snapshot(store, "demo", second)["manifest"]["assignments"] == {}
+
+
+def test_snapshot_rejects_tampered_source(tmp_path):
+    from tracecad.git_tracking import snapshot
+
+    store = Store(tmp_path)
+    revision = make_revision(store, {"name": "demo", "components": []})
+    (store.source("demo", revision) / "board.kicad_pcb").write_text("tampered")
+    with pytest.raises(ValueError, match="changed"):
+        snapshot(store, "demo", revision)
+
+
+def test_snapshot_without_ledger_does_not_create_one(tmp_path):
+    from tracecad.git_tracking import snapshot
+
+    store = Store(tmp_path)
+    revision = make_revision(store, {"name": "demo", "components": []})
+    assert snapshot(store, "demo", revision)["manifest"]["assignments"] == {}
+    assert not (store.evidence_dir("demo").parent / "firmware-lab").exists()
+
+
+def test_installed_route_returns_snapshot(tmp_path):
+    from tracecad.git_tracking import install
+
+    store = Store(tmp_path)
+    revision = make_revision(store, {"name": "demo", "components": []})
+    app = FastAPI()
+    install(app, store)
+    response = TestClient(app).get(f"/api/projects/demo/revisions/{revision}/snapshot")
+    assert response.status_code == 200
+    assert response.json()["manifest"]["project"] == "demo"
+
+
+def test_hosted_snapshot_respects_project_read_access(identity_db, tmp_path):
+    import anyio
+
+    from tracecad.cli import example
+    from tracecad.git_tracking import snapshot
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.db import connect, now, uid
+    from tracecad.identity.scoped_store import ScopedStore
+    from tracecad.mcp_server import create_server
+
+    owner, viewer, stranger = uid(), uid(), uid()
+    with connect(identity_db, write=True) as conn:
+        for user in (owner, viewer, stranger):
+            email = f"{user}@example.test"
+            conn.execute(
+                """INSERT INTO users (id, email, email_normalized, display_name, password_hash, site_role,
+                   status, created_at, updated_at) VALUES (%s, %s, %s, %s, 'x', 'member', 'active', %s, %s)""",
+                (user, email, email, email, now(), now()),
+            )
+    store = ScopedStore(Store(tmp_path))
+    with bind(Principal(db=identity_db, user_id=owner, site_role="member", source="mcp")):
+        revision = store.save({**example("led-circuit"), "name": "snapshot-test"}, None)["revision"]
+    with connect(identity_db, write=True) as conn:
+        project_id = conn.execute("SELECT id FROM projects WHERE slug=%s", ("snapshot-test",)).fetchone()["id"]
+        conn.execute(
+            """INSERT INTO project_members (project_id, user_id, role, granted_by, created_at, updated_at)
+               VALUES (%s, %s, 'viewer', %s, %s, %s)""",
+            (project_id, viewer, owner, now(), now()),
+        )
+    server = create_server(store, hosted=True)
+
+    async def call(user):
+        with bind(Principal(db=identity_db, user_id=user, site_role="member", source="mcp")):
+            return await server.call_tool("project_git_snapshot", {"name": "snapshot-test", "revision": revision})
+
+    result = anyio.run(call, viewer)
+    payload = result[1] if isinstance(result, tuple) else json.loads(result[0].text)
+    assert payload["manifest"]["revision"] == revision
+    with pytest.raises(Exception, match="snapshot-test"):
+        anyio.run(call, stranger)
+    with bind(Principal(db=identity_db, user_id=viewer, site_role="member", source="api")):
+        assert snapshot(store, "snapshot-test", revision)["manifest"]["project"] == "snapshot-test"
+    with (
+        bind(Principal(db=identity_db, user_id=stranger, site_role="member", source="api")),
+        pytest.raises(FileNotFoundError),
+    ):
+        snapshot(store, "snapshot-test", revision)

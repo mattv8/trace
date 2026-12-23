@@ -73,7 +73,8 @@ def _request_reset(db, email, configured):
         conn.execute("SELECT pg_advisory_xact_lock(hashtext('trace.identity.recovery'))")
         timestamp = now()
         user = conn.execute(
-            "SELECT id,email FROM users WHERE email_normalized=%s AND status='active' FOR UPDATE", (email,)
+            """SELECT id,email FROM users WHERE email_normalized=%s AND status='active'
+               AND password_hash IS NOT NULL FOR UPDATE""", (email,)
         ).fetchone()
         if not user:
             return

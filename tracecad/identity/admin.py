@@ -9,6 +9,7 @@ from tracecad.identity.auth import (
     digest,
     hash_password,
     issue_reset,
+    lock_session,
     normalize,
     revoke_all,
 )
@@ -27,6 +28,13 @@ def _admin():
     if principal.site_role != "admin" or principal.source != "web" or not principal.session_id:
         raise HTTPException(403, "Administrator session required")
     return principal
+
+
+def _admin_locked(conn, principal):
+    lock_session(conn, principal)
+    role = conn.execute("SELECT site_role FROM users WHERE id=%s", (principal.user_id,)).fetchone()
+    if role["site_role"] != "admin":
+        raise HTTPException(403, "Administrator session required")
 
 
 def _password(value: str) -> str:
@@ -48,7 +56,8 @@ def install(app, db: str) -> None:
         _admin()
         with connect(db) as conn:
             return conn.execute(
-                "SELECT id,email,display_name,site_role,status,last_login_at FROM users ORDER BY email_normalized"
+                """SELECT id,email,display_name,site_role,status,last_login_at,github_login,
+                          password_hash IS NOT NULL AS has_password FROM users ORDER BY email_normalized"""
             ).fetchall()
 
     @app.get("/api/admin/invitations")
@@ -110,6 +119,13 @@ def install(app, db: str) -> None:
             raise HTTPException(400, "Invalid status")
         timestamp = now()
         with connect(db, write=True) as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtext('trace.admin.password'))")
+            _admin_locked(conn, actor)
+            if value == "disabled" and not conn.execute(
+                """SELECT 1 FROM users WHERE site_role='admin' AND status='active'
+                   AND password_hash IS NOT NULL AND id<>%s""", (user_id,)
+            ).fetchone():
+                raise HTTPException(409, "Keep an active administrator with a password")
             result = conn.execute(
                 "UPDATE users SET status=%s,updated_at=%s,disabled_at=%s WHERE id=%s",
                 (value, timestamp, timestamp if value == "disabled" else None, user_id),
@@ -182,7 +198,10 @@ def install(app, db: str) -> None:
             status = _reset_status(reset_row, user, timestamp)
             if status != "active":
                 raise HTTPException(400, "Invalid reset link", headers={"X-Trace-Reset-Status": status})
-            conn.execute("UPDATE users SET password_hash=%s,updated_at=%s WHERE id=%s", (password, timestamp, user_id))
+            conn.execute(
+                """UPDATE users SET password_hash=%s,github_id=NULL,github_login=NULL,
+                   updated_at=%s WHERE id=%s""", (password, timestamp, user_id),
+            )
             revoke_all(conn, user_id)
             conn.execute("UPDATE password_resets SET used_at=%s WHERE id=%s", (timestamp, reset_row["id"]))
             audit(conn, user_id, "user.password_reset", target_type="user", target_id=user_id)

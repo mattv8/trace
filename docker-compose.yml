@@ -39,6 +39,8 @@ services:
       TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@db/trace
       TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${PORT:-8300}}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TRACE_GITHUB_CLIENT_ID: ${TRACE_GITHUB_CLIENT_ID:-}
+      TRACE_GITHUB_CLIENT_SECRET_FILE: ${TRACE_GITHUB_CLIENT_SECRET_FILE:+/run/secrets/github-client-secret}
       # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
       TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
       TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
@@ -61,6 +63,12 @@ services:
         condition: service_healthy
     volumes:
       - trace-data:/data
+      - type: bind
+        source: ${TRACE_GITHUB_CLIENT_SECRET_FILE:-/dev/null}
+        target: /run/secrets/github-client-secret
+        read_only: true
+        bind:
+          create_host_path: false
       - type: bind
         source: ${TRACE_SMTP_PASSWORD_FILE:-/dev/null}
         target: /run/secrets/smtp-password

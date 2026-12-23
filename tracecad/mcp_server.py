@@ -157,6 +157,21 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
         return store.inspect(name)["revision"]
 
     @expose
+    def project_git_snapshot(name: str, revision: str) -> dict:
+        """Get a revision manifest and instructions for an agent-managed checkout."""
+        from .git_tracking import snapshot_manifest
+
+        manifest = snapshot_manifest(store, name, revision)
+        connection = (" Supply --url with your Trace origin and set TRACE_TOKEN to a personal Trace token."
+                      if hosted else " Set TRACE_HOME to the absolute Trace store path.")
+        return {"manifest": manifest, "instructions": (
+            f"At the Git root run tracecad git init {name} --revision {revision} "
+            "(optionally add --firmware REF:PATH:TARGET per chip), "
+            f"or tracecad git sync --revision {revision} for an initialized checkout."
+            f"{connection} Run tracecad git check and review the diff before committing."
+        )}
+
+    @expose
     def project_diff(name: str, before: str, after: str) -> str:
         left = (json.dumps(design_at(name, before), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)
         right = (json.dumps(design_at(name, after), indent=2, sort_keys=True) + "\n").splitlines(keepends=True)

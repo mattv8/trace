@@ -114,9 +114,9 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                     and request.headers.get("x-trace-request") != "1"):
                 return JSONResponse({"detail": "Request verification required"}, status_code=403)
             anonymous = (
-                (request.url.path == "/api/auth/me" and request.method == "GET")
+                (request.url.path in {"/api/auth/me", "/api/auth/github/callback"} and request.method == "GET")
                 or (request.url.path in {"/api/auth/login", "/api/auth/accept", "/api/auth/reset", "/api/auth/reset-status",
-                                         "/api/auth/forgot-password"}
+                                         "/api/auth/forgot-password", "/api/auth/github/start"}
                     and request.method == "POST")
             )
             if authorization and (request.url.path.startswith("/api/auth/") or request.url.path.startswith("/api/admin/")):
@@ -356,7 +356,9 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     routes.install(app, identity_db)
     from tracecad.firmware.routes import install as install_firmware
+    from tracecad.git_tracking import install as install_git_tracking
 
+    install_git_tracking(app, store)
     install_firmware(app, store, "hosted" if token is not None or identity_db is not None else "local",
                      identity_db is not None, lookup=lookup)
     if identity_db is not None:

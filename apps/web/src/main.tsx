@@ -26,7 +26,7 @@ import { historyFiles, jobTag, packageView, revalidatePackageView } from './pack
 import { ApiError, createApi, currentFindings, groupFindings, isProjectHomeHash, isUnreachable, matchesComponent, projectFromHash, viewerProject } from './api'
 import type { Job, Project, ProjectSummary } from './types'
 import type { User } from './accountApi'
-import { AccountGate } from './accounts/AccountGate'
+import { AccountGate, githubAccountReturn } from './accounts/AccountGate'
 import { AccountPanel } from './accounts/AccountPanel'
 import { AdminPanel } from './accounts/AdminPanel'
 import { SharePanel } from './accounts/SharePanel'
@@ -109,7 +109,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   })
   const [addOpen, setAddOpen] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
-  const [accountPanel, setAccountPanel] = useState<keyof typeof accountPanelLabels | null>(null)
+  const [accountPanel, setAccountPanel] = useState<keyof typeof accountPanelLabels | null>(() => user && githubAccountReturn(window.location.search) ? 'account' : null)
   const [archivedProject, setArchivedProject] = useState('')
   const accountPanelRef = useRef(accountPanel)
   accountPanelRef.current = accountPanel

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { request } from '../accountApi'
 import { MetaRow } from '../MetaRow'
+import { SignInMethods } from './SignInMethods'
 import { ConfirmAction, PageShell, Panel, ResourceStatus, SecretBanner, formatDate, formatTime, useAction, useResource, type Secret } from './shared'
 import './AccountPanel.css'
 
@@ -11,6 +12,7 @@ interface ArchivedProject { name: string; archived_at: number }
 
 const THIRTY_DAYS_SECONDS = 30 * 24 * 60 * 60
 const INCORRECT_PASSWORD = 'Current password is incorrect'
+const GITHUB_VERIFICATION_WINDOW_SECONDS = 10 * 60
 
 export function tokenExpiryState(expiresAt: number | null, now = Date.now() / 1000): 'expired' | 'soon' | 'none' {
   if (expiresAt === null) return 'none'
@@ -74,6 +76,19 @@ export function PasswordPanel({ initialOpen = false }: { initialOpen?: boolean }
 }
 
 export function AccountPanel({ email, onClose, onProjectRestored }: { email: string; onClose: () => void; onProjectRestored: (name: string) => void }) {
+  const [githubReturn, setGithubReturn] = useState(() => typeof window === 'undefined' ? null : new URLSearchParams(window.location.search).get('github'))
+  const [identityRequestedAt] = useState(() => Date.now())
+  useEffect(() => {
+    if (!['linked', 'verified', 'conflict', 'error'].includes(githubReturn ?? '')) return
+    const url = new URL(window.location.href)
+    url.searchParams.delete('github')
+    window.history.replaceState(window.history.state, '', url)
+  }, [githubReturn])
+  const identity = useResource<{ github_enabled?: boolean; github_verified_until?: number | null; server_time?: number; user: { github_login?: string | null; has_password?: boolean } | null }>('/api/auth/me')
+  const deadline = identity.data?.github_verified_until
+  const serverTime = identity.data?.server_time
+  const remaining = typeof deadline === 'number' && Number.isInteger(deadline) && typeof serverTime === 'number' && Number.isInteger(serverTime) ? deadline - serverTime : 0
+  const verifiedAt = githubReturn === 'verified' && remaining > 0 ? identityRequestedAt + (Math.min(remaining, GITHUB_VERIFICATION_WINDOW_SECONDS) - GITHUB_VERIFICATION_WINDOW_SECONDS) * 1000 : null
   const sessions = useResource<Session[]>('/api/auth/sessions')
   const grants = useResource<Grant[]>('/api/auth/grants')
   const tokens = useResource<ApiToken[]>('/api/auth/tokens')
@@ -162,7 +177,8 @@ export function AccountPanel({ email, onClose, onProjectRestored }: { email: str
           </div>)}</div>
           <div><ConfirmAction label="Sign out everywhere" confirmLabel="Confirm sign out everywhere" consequence="Signs out every browser, including this one." disabled={sessionsAction.busy} onConfirm={() => void signOut('/api/auth/logout-all')} /></div>
         </Panel>
-        <PasswordPanel />
+        {identity.data?.github_enabled && <SignInMethods login={identity.data.user?.github_login ?? null} hasPassword={identity.data.user?.has_password !== false} verifiedAt={githubReturn === 'verified' ? verifiedAt : null} githubReturn={githubReturn} onDismissReturn={() => setGithubReturn(null)} onChanged={() => { setGithubReturn(null); identity.reload() }} />}
+        {identity.data?.user?.has_password !== false && <PasswordPanel />}
         <Panel id="account-archived" title="Archived projects" description="Only you can see these." error={archivedAction.error} onDismissError={() => archivedAction.setError(null)}>
           <ResourceStatus resource={archived} label="archived projects" />
           {archived.data?.length === 0 && <div className="empty-state" data-inline>No archived projects.</div>}

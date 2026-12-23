@@ -74,6 +74,8 @@ class UvicornAccessFilter(logging.Filter):
         _, method, path, _, status = args
         if not isinstance(path, str) or not isinstance(status, int):
             return True
+        if path.partition("?")[0].rstrip("/") == "/api/auth/github/callback":
+            record.args = (*args[:2], path.partition("?")[0], *args[3:])
         if method == "GET" and status < 400 and self.QUIET_PATH.fullmatch(path.split("?", 1)[0]):
             if not self.debug:
                 return False

@@ -1,7 +1,26 @@
 import { afterEach, expect, test, vi } from 'vitest'
-import { request } from './accountApi'
+import { request, startGithub, unlinkGithub, removeGithubPassword, setGithubPassword } from './accountApi'
 
 afterEach(() => vi.unstubAllGlobals())
+
+test('GitHub operations send the expected intent and password payloads', async () => {
+  const fetcher = vi.fn().mockImplementation(() => Promise.resolve(new Response('{"url":"https://github.com/login"}')))
+  vi.stubGlobal('fetch', fetcher)
+  await startGithub('login', { authorize: 'client_id=test' })
+  await startGithub('link', { password: 'current' })
+  await startGithub('verify')
+  await unlinkGithub('current')
+  await removeGithubPassword('current')
+  await setGithubPassword('new-password')
+  expect(fetcher.mock.calls.map(([path, options]) => [path, JSON.parse(options.body)])).toEqual([
+    ['/api/auth/github/start', { intent: 'login', authorize: 'client_id=test' }],
+    ['/api/auth/github/start', { intent: 'link', password: 'current' }],
+    ['/api/auth/github/start', { intent: 'verify' }],
+    ['/api/auth/github/unlink', { password: 'current' }],
+    ['/api/auth/github/remove-password', { password: 'current' }],
+    ['/api/auth/github/set-password', { password: 'new-password' }],
+  ])
+})
 
 test('sends cookie mutations with the CSRF header and JSON body', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response('{"ok":true}'))
@@ -31,6 +50,16 @@ test('does not broadcast a failed public authentication request', async () => {
   vi.stubGlobal('window', target)
   vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"detail":"Invalid credentials"}', { status: 401 })))
   await expect(request('/api/auth/login', 'POST', {})).rejects.toThrow('Invalid credentials')
+  expect(listener).not.toHaveBeenCalled()
+})
+
+test('a failed GitHub login does not broadcast session expiration', async () => {
+  const target = new EventTarget()
+  const listener = vi.fn()
+  target.addEventListener('trace:unauthorized', listener)
+  vi.stubGlobal('window', target)
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"detail":"Unavailable"}', { status: 401 })))
+  await expect(startGithub('login')).rejects.toThrow('Unavailable')
   expect(listener).not.toHaveBeenCalled()
 })
 

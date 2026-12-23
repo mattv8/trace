@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from tracecad.firmware.refusals import Refusal
@@ -48,6 +48,20 @@ def _hex(value: str, length: int) -> None:
 
 
 class Ledger:
+    @staticmethod
+    def read_assignments(root: Path, revision: str) -> dict[str, str]:
+        """Read assigned image digests without creating or migrating a ledger."""
+        _hex(revision, 32)
+        path = Path(root) / "ledger.sqlite3"
+        if not path.exists():
+            return {}
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute("SELECT ref, image FROM assignments WHERE revision=?", (revision,))
+            assignments = dict(rows)
+        for image in assignments.values():
+            _hex(image, 64)
+        return assignments
+
     def __init__(self, root: Path):
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)

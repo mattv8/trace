@@ -56,6 +56,25 @@ def test_recovery_delivery_and_redemption(recovery_client, identity_db):
     assert client.post("/api/auth/reset", json=payload, headers=headers).status_code == 400
 
 
+def test_github_only_requires_operator_recovery_and_reset_disconnects_github(recovery_client, identity_db):
+    client, messages = recovery_client
+    with connect(identity_db, write=True) as conn:
+        conn.execute("""UPDATE users SET password_hash=NULL,github_id='123',github_login='octo',
+                        site_role='member'""")
+    assert request(client, "owner@example.com").status_code == 202
+    assert messages.empty()
+    token = recover(identity_db, "owner@example.com")
+    headers = {"X-Trace-Request": "1"}
+    password = "new-long-password"
+    assert client.post("/api/auth/reset", json={"token": token, "password": password}, headers=headers).is_success
+    assert client.post("/api/auth/login", json={"email": "owner@example.com", "password": password},
+                       headers=headers).is_success
+    user = client.get("/api/auth/me").json()["user"]
+    assert user["has_password"] and user["github_login"] is None
+    with connect(identity_db) as conn:
+        assert conn.execute("SELECT github_id FROM users").fetchone()["github_id"] is None
+
+
 def test_unknown_disabled_and_csrf(recovery_client, identity_db):
     client, messages = recovery_client
     assert client.post("/api/auth/forgot-password", json={"email": "owner@example.com"}).status_code == 403

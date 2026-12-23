@@ -48,6 +48,11 @@ The blocks below are generated from [`.env.example`](.env.example) and
    # TRACE_BIND_IP=127.0.0.1
    # PORT=8300
 
+   # Optional GitHub OAuth App. Register the authorization callback at
+   # TRACE_PUBLIC_URL/api/auth/github/callback. Mount the secret from outside Git.
+   # TRACE_GITHUB_CLIENT_ID=
+   # TRACE_GITHUB_CLIENT_SECRET_FILE=/etc/trace/github-client-secret
+
    # -----------------------------------------------------------------------------
    # Logging (optional)
    # -----------------------------------------------------------------------------
@@ -131,6 +136,8 @@ The blocks below are generated from [`.env.example`](.env.example) and
          TRACE_IDENTITY_DB: postgresql://trace:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD to a hex password}@db/trace
          TRACE_PUBLIC_URL: ${TRACE_PUBLIC_URL:-http://localhost:${PORT:-8300}}
          LOG_LEVEL: ${LOG_LEVEL:-INFO}
+         TRACE_GITHUB_CLIENT_ID: ${TRACE_GITHUB_CLIENT_ID:-}
+         TRACE_GITHUB_CLIENT_SECRET_FILE: ${TRACE_GITHUB_CLIENT_SECRET_FILE:+/run/secrets/github-client-secret}
          # Optional password reset email; leave TRACE_SMTP_HOST unset to disable it.
          TRACE_SMTP_HOST: ${TRACE_SMTP_HOST:-}
          TRACE_SMTP_PORT: ${TRACE_SMTP_PORT:-}
@@ -153,6 +160,12 @@ The blocks below are generated from [`.env.example`](.env.example) and
            condition: service_healthy
        volumes:
          - trace-data:/data
+         - type: bind
+           source: ${TRACE_GITHUB_CLIENT_SECRET_FILE:-/dev/null}
+           target: /run/secrets/github-client-secret
+           read_only: true
+           bind:
+             create_host_path: false
          - type: bind
            source: ${TRACE_SMTP_PASSWORD_FILE:-/dev/null}
            target: /run/secrets/smtp-password
@@ -286,7 +299,8 @@ and backup together for rollback.
 
 Use `tracecad mcp` for a local stdio MCP server, or connect a compatible client
 to `https://your-host/mcp` using Streamable HTTP and OAuth or a personal bearer
-token. [Hosted accounts](docs/accounts.md) are invitation-only. New projects
+token. [Hosted accounts](docs/accounts.md) support invitations and optional
+administrator-approved GitHub sign-in. New projects
 are private until the owner shares them. Use `design_schema` before `project_create`.
 Edits require the current revision ID as `expected`; on conflict, inspect the
 new head and reapply the intended change. `project_restore` creates a new head
@@ -317,6 +331,9 @@ Run only trusted firmware and emulator executables.
 For revision-bound MCU qualification, see [Firmware Lab](docs/firmware-lab.md).
 It needs a separate firmware worker and records modeled digital evidence, not
 physical hardware proof.
+
+To commit a pinned board revision alongside firmware sources, see
+[Tracking a Trace revision in Git](docs/git-tracking.md).
 
 In **Files → PCBWay package**, select **Run checks and build package**. Agents
 can call `manufacturing_export` and inspect `job_status.gate`. The worker runs

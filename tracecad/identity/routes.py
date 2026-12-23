@@ -29,6 +29,25 @@ def _cookie_secure():
     return not (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"})
 
 
+def issue_session(conn, user_id: str) -> str:
+    from .auth import digest
+
+    token = secrets.token_urlsafe(32)
+    timestamp = now()
+    conn.execute(
+        """INSERT INTO sessions (id,user_id,token_hash,created_at,last_seen_at,expires_at)
+           VALUES (%s,%s,%s,%s,%s,%s)""",
+        (uid(), user_id, digest(token), timestamp, timestamp, timestamp + SESSION_AGE),
+    )
+    conn.execute("UPDATE users SET last_login_at=%s WHERE id=%s", (timestamp, user_id))
+    return token
+
+
+def set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie("trace_session", token, httponly=True, samesite="lax",
+                        secure=_cookie_secure(), max_age=SESSION_AGE)
+
+
 def install(app, db: str | None) -> None:
     @app.get("/api/auth/me")
     def me():
@@ -36,14 +55,23 @@ def install(app, db: str | None) -> None:
             return {"mode": "local"}
         principal = current()
         user = None
+        result = {"mode": "accounts"}
         if principal and principal.source == "web":
             with connect(db) as conn:
                 user = conn.execute(
-                    """SELECT id,email,display_name,site_role,status,last_login_at
-                       FROM users WHERE id=%s AND status='active'""",
-                    (principal.user_id,),
+                    """SELECT u.id,email,display_name,site_role,status,last_login_at,github_login,
+                              password_hash IS NOT NULL AS has_password, s.github_verified_at
+                       FROM users u JOIN sessions s ON s.user_id=u.id
+                       WHERE u.id=%s AND status='active' AND s.id=%s AND s.revoked_at IS NULL""",
+                    (principal.user_id, principal.session_id),
                 ).fetchone()
-        result = {"mode": "accounts", "user": user}
+            verified = user.pop("github_verified_at") if user else None
+            timestamp = now()
+            if verified and verified <= timestamp < verified + github_methods.VERIFY_AGE:
+                result.update(server_time=timestamp, github_verified_until=verified + github_methods.VERIFY_AGE)
+        result["user"] = user
+        if github.enabled():
+            result["github_enabled"] = True
         if recovery.configuration():
             result["password_recovery"] = True
         return result
@@ -51,7 +79,7 @@ def install(app, db: str | None) -> None:
     if db is None:
         return
 
-    from . import admin
+    from . import admin, github, github_methods
     from .auth import (
         digest,
         hash_password,
@@ -62,6 +90,8 @@ def install(app, db: str | None) -> None:
     )
 
     admin.install(app, db)
+    github.install(app, db)
+    github_methods.install(app, db)
 
     @app.post("/api/auth/forgot-password", status_code=202)
     def forgot_password(payload: Annotated[dict, Depends(fields("email"))]):
@@ -97,21 +127,14 @@ def install(app, db: str | None) -> None:
                 authenticated = bool(user and user["status"] == "active"
                                      and verify_password(password, user["password_hash"]))
                 if authenticated:
-                    token = secrets.token_urlsafe(32)
-                    conn.execute(
-                        """INSERT INTO sessions (id,user_id,token_hash,created_at,last_seen_at,expires_at)
-                           VALUES (%s,%s,%s,%s,%s,%s)""",
-                        (uid(), user["id"], digest(token), timestamp, timestamp, timestamp + SESSION_AGE),
-                    )
-                    conn.execute("UPDATE users SET last_login_at=%s WHERE id=%s", (timestamp, user["id"]))
+                    token = issue_session(conn, user["id"])
                 audit(conn, user["id"] if authenticated else None, "login", target_type="email",
                       target_id=target, outcome="success" if authenticated else "failure")
         if limited:
             raise HTTPException(status_code=429, detail="Too many attempts")
         if not authenticated:
             raise HTTPException(status_code=401, detail="Invalid credentials")
-        response.set_cookie("trace_session", token, httponly=True, samesite="lax",
-                            secure=_cookie_secure(), max_age=SESSION_AGE)
+        set_session_cookie(response, token)
         return {}
 
     @app.post("/api/auth/logout")

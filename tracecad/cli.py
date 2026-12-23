@@ -12,6 +12,8 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
+
 from .jobs import Jobs
 from .logs import RequestIdMiddleware, configure_logging
 from .store import Store
@@ -264,12 +266,42 @@ def main() -> None:
              "for each missing id.")
     model = commands.add_parser("model-import", help="Import a local model from an explicit JSON payload file")
     model.add_argument("payload", type=Path)
+    git = commands.add_parser("git", help="Manage a pinned project checkout")
+    git_commands = git.add_subparsers(dest="git_command", required=True)
+    git_init = git_commands.add_parser("init")
+    git_init.add_argument("name")
+    git_init.add_argument("--revision", required=True)
+    git_init.add_argument("--firmware", action="append", default=[], metavar="REF:PATH:TARGET")
+    git_init.add_argument("--url")
+    git_sync = git_commands.add_parser("sync")
+    git_sync.add_argument("--revision", required=True)
+    git_sync.add_argument("--url")
+    git_commands.add_parser("check")
     args = parser.parse_args()
     if args.command in {"serve", "worker", "mcp"}:
         configure_logging(sys.stderr if args.command == "mcp" else None)
     configure_kicad()
-    store = Store(Path(os.environ.get("TRACE_HOME", ".trace")).resolve())
+    store = None if args.command == "git" and (args.git_command == "check" or args.url) else Store(
+        Path(os.environ.get("TRACE_HOME", ".trace")).resolve()
+    )
     match args.command:
+        case "git":
+            from . import git_checkout
+
+            try:
+                root = Path.cwd()
+                if args.git_command == "check":
+                    result = git_checkout.check(root)
+                elif args.git_command == "init":
+                    data = git_checkout.fetch(store, args.name, args.revision, args.url)
+                    result = git_checkout.initialize(root, data, args.firmware)
+                else:
+                    project = git_checkout.checkout_project(root)
+                    data = git_checkout.fetch(store, project, args.revision, args.url)
+                    result = git_checkout.sync(root, data)
+            except (ValueError, OSError, httpx.HTTPError) as error:
+                parser.error(str(error))
+            print(json.dumps(result, sort_keys=True))
         case "accounts":
             db = identity_database(parser)
             if not db:

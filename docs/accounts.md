@@ -1,5 +1,31 @@
 # Hosted accounts
 
+## Sign in with GitHub
+
+If your administrator [enabled GitHub](hosting.md#enable-github-sign-in),
+choose **Continue with GitHub** to request access. New applicants need a
+verified primary GitHub email. An administrator reviews the request in
+**Administration → Members → Access requests**. Compare the numeric GitHub ID
+and email with the person you expect before approving. Approval creates a
+member, never an administrator. Sign in with GitHub again after approval.
+Waiting and rejected applicants have no Trace session. A rejection persists
+across sign-in attempts.
+
+**Already have a Trace account?** Sign in with your password first. In
+**Account → Sign-in methods**, select **Link GitHub account**, confirm your
+password and authorize GitHub. You keep your Trace email, role, projects and
+agent credentials. Matching email addresses never link accounts automatically.
+You can now use either method. To disconnect GitHub, confirm your password
+with **Unlink GitHub account**.
+
+To switch to GitHub only, choose **Switch to GitHub only**, verify the linked
+GitHub account, then confirm your current password within ten minutes. At least
+one active administrator must keep a password. A GitHub-only member can verify
+GitHub and **Set password** to switch back. If you lose access to GitHub
+without a password, ask an administrator for a reset link. Email self-service
+recovery is unavailable for GitHub-only accounts. Redeeming a password reset
+link disconnects GitHub; link it again only after securing the account.
+
 ## Invite someone
 
 After [setting up the first administrator](hosting.md), open **Administration**,
