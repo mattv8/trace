@@ -52,18 +52,23 @@ _MAX_DURATION_S = 60.0
 _EDGE_S = 1e-6
 DRIVE_LEAD_OUT_S = 0.1
 _STATE_TAU_S = 5e-6
+HYSTERESIS_FLOOR_V = 0.004
+USB_SCENARIOS = ("usb", "both", "handover", "handover_command")
 _MAX_POINTS = 1001
 _TIMEOUT_S = 12
 _BUDGET_S = 40
 # Gear is tried first; backward Euler is slower to converge on accuracy but never rings or stalls here.
 _INTEGRATION = ("method=gear", "method=gear maxord=1")
+_RISE_THRESHOLD = 0.55
+_RISE_FACTOR = -math.log1p(-_RISE_THRESHOLD)
 # Resistors whose larger value weakens LED drive or the supply path (+1), or strengthens it (-1).
 _WEAKENING = {"R1": 1, "R2": 1, "R3": 1, "R4": -1, "R5": -1, "R6": -1, "R10": -1, "R11": 1, "R12": 1, "R13": -1}
 _SCALE = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "µ": 1e-6, "m": 1e-3, "": 1.0, "k": 1e3, "M": 1e6}
 _VECTORS = (
     "v(ACC_IN)", "v(ACC_FUSED)", "v(ACC_PROTECTED)", "v(BUCK_3V3)", "v(MUX_PR1)", "v(USB_5V)", "v(USB_3V3)",
     "v(3V3)", "v(EN)", "v(BOOT)", "v(sel)", "v(run)", "i(Vl1)", "i(Vmux1)", "i(Vmux2)", "i(Vldo)", "i(Vload)",
-    "i(Vacc)", *(f"{kind}_{name})" for name in _CHANNELS for kind in ("v(gpio", "i(Vled", "i(Vloop")),
+    "i(Vacc)", "i(Vbuckin)", *(f"{kind}_{name})" for name in _CHANNELS for kind in ("v(gpio", "i(Vled", "i(Vloop")),
+    *(f"v({name.upper()}_A,{name.upper()}_B)" for name in _CHANNELS),
 )
 
 
@@ -105,7 +110,7 @@ def _assumed(name: str, corner: str) -> float:
 def _duration(scenario: str, channel: str | None, pulses: dict[str, float]) -> float:
     if scenario == "decay":
         return _DISTURBANCE_S[0] + ASSUMPTIONS["accessory_decay_time"].nominal + 0.1
-    if scenario == "handover":
+    if scenario in ("handover", "handover_command"):
         return _DISTURBANCE_S[0] + _RESTART_S + 0.1
     if scenario == "sweep":
         return _SWEEP_S
@@ -118,7 +123,7 @@ def _duration(scenario: str, channel: str | None, pulses: dict[str, float]) -> f
 def _channel(scenario: str) -> str | None:
     if scenario in _CHANNELS:
         return scenario
-    return "door" if scenario in _INTERRUPTED else None
+    return "door" if scenario in (*_INTERRUPTED, "handover_command") else None
 
 
 def _parameters(design: dict, settings: dict, corner: str) -> dict:
@@ -211,7 +216,7 @@ def _smooth_max(first: str, second: str) -> str:
 
 def _schmitt(name: str, expression: str, low: float, high: float) -> list[str]:
     """Smooth hysteretic state node in 0..1 that rises above high and falls below low."""
-    centre, half = (low + high) / 2, max((high - low) / 2, 2e-3)
+    centre, half = (low + high) / 2, max(high - low, HYSTERESIS_FLOOR_V) / 2
     return [
         f"C_{name} {name} 0 1n",
         (f"B_{name} 0 {name} I = {1e-9 / _STATE_TAU_S:.9g}*(0.5*(1 + tanh({8 / half:.9g}*(({expression}) - {centre:.9g}"
@@ -258,7 +263,8 @@ def _supply_lines(p: dict, stimulus: dict) -> list[str]:
         f"R12 BUCK_3V3 MUX_PR1 {r['R12']:.9g}",
         f"R13 MUX_PR1 0 {r['R13']:.9g}",
         f"C19 MUX_PR1 0 {p['priority_c']:.9g}",
-        "Bin ACC_PROTECTED 0 I = v(uven)*" + _smooth_max("v(swi)*i(Vl1)", "0")
+        "Vbuckin ACC_PROTECTED buckin 0",
+        "Bin buckin 0 I = v(uven)*" + _smooth_max("v(swi)*i(Vl1)", "0")
         + f"/({p['efficiency']:.9g}*" + _smooth_max("v(ACC_PROTECTED)", "1") + f") + {p['quiescent']:.9g}*v(uven)",
         (f".model dschottky D(Is={diode['saturation_current'].typ:.9g} N={diode['emission_coefficient'].typ:.9g}"
         f" Rs={diode['series_resistance'].typ:.9g} BV={diode['reverse_voltage'].max:.9g})"),
@@ -313,17 +319,17 @@ def _controller_lines(p: dict, stimulus: dict) -> list[str]:
         *_schmitt("enq", f"(v(EN) - {p['enable_low']:.9g})/max({p['enable_high']:.9g}*v(3V3) - {p['enable_low']:.9g}, 0.1)", 0.0, 1.0),
         *_schmitt("svq", "v(3V3)", p["supervisor_v"], p["supervisor_v"] * (1 + p["supervisor_hysteresis"])),
         "Csvt svt 0 1u",
-        f"Bsvt 0 svt I = 1u*(v(svq)*(1 - v(svt))/{p['supervisor_delay'] / math.log(2):.9g} - (1 - v(svq))*v(svt)/2e-5)",
+        f"Bsvt 0 svt I = 1u*(v(svq)*(1 - v(svt))/{p['supervisor_delay'] / _RISE_FACTOR:.9g} - (1 - v(svq))*v(svt)/2e-5)",
         "Rsvt svt 0 1g",
-        *_schmitt("svr", "v(svt)*v(svq)", 0.45, 0.55),
+        *_schmitt("svr", "v(svt)*v(svq)", 0.45, _RISE_THRESHOLD),
         (f"Bsup EN 0 I = v(EN)*((1 - v(svr))*0.5*(1 + tanh((v(3V3) - {p['supervisor_valid']:.9g})/0.05))"
         f"/{p['supervisor_r']:.9g} + 1n)"),
         f"Vcrash crash 0 {_pwl(stimulus['crash'])}",
         "Balive alive 0 V = v(bodq)*v(enq)*(1 - v(crash))",
         "Cbootc bootc 0 1u",
-        f"Bboot 0 bootc I = 1u*(v(alive)*(1 - v(bootc))/{p['boot'] / math.log(2):.9g} - (1 - v(alive))*v(bootc)/2e-5)",
+        f"Bboot 0 bootc I = 1u*(v(alive)*(1 - v(bootc))/{p['boot'] / _RISE_FACTOR:.9g} - (1 - v(alive))*v(bootc)/2e-5)",
         "Rbootc bootc 0 1g",
-        *_schmitt("run", "v(bootc)*v(alive)", 0.45, 0.55),
+        *_schmitt("run", "v(bootc)*v(alive)", 0.45, _RISE_THRESHOLD),
         "Ckill killed 0 1u",
         "Bkill 0 killed I = 1m*(1 - v(killed))*(1 - v(run))*v(armed)",
         "Rkill killed 0 1e12",
@@ -379,7 +385,7 @@ def _stimulus(settings: dict, pulses: dict[str, float], stop: float, *, drive: D
         start, end = _DISTURBANCE_S
         accessory = [*_step(0.0, start, settings["voltage"], stop)[:-1], (end, 0.0), (end + _EDGE_S, settings["voltage"]),
                      (stop + 1, settings["voltage"])]
-    elif scenario in ("decay", "handover"):
+    elif scenario in ("decay", "handover", "handover_command"):
         fall = ASSUMPTIONS["accessory_decay_time"].nominal if scenario == "decay" else _EDGE_S
         accessory = [(0.0, 0.0), (_EDGE_S, settings["voltage"]), (_DISTURBANCE_S[0], settings["voltage"]),
                      (_DISTURBANCE_S[0] + fall, 0.0), (stop + 1, 0.0)]
@@ -387,7 +393,7 @@ def _stimulus(settings: dict, pulses: dict[str, float], stop: float, *, drive: D
         accessory = [(0.0, 0.0), (stop, settings["voltage"]), (stop + 1, settings["voltage"])]
     stimulus = {
         "accessory": accessory,
-        "usb": _step(0.0, math.inf, settings["usb_voltage"], stop) if scenario in ("usb", "both", "handover") else idle,
+        "usb": _step(0.0, math.inf, settings["usb_voltage"], stop) if scenario in USB_SCENARIOS else idle,
         "button": _step(_DISTURBANCE_S[0], _RESET_END_S, 1.0, stop) if scenario == "reset" else idle,
         "crash": _step(_DISTURBANCE_S[0], _DISTURBANCE_S[0] + _CRASH_S, 1.0, stop) if scenario == "crash" else idle,
         "armed": _step(_COMMAND_S, math.inf, 1.0, stop),
@@ -461,12 +467,19 @@ def netlist(design: dict, settings: dict, pulses: dict[str, float], corner: str,
     lines += [
         f".model dled D(Is={p['led_is']:.9g} N={p['led_n']:.9g})",
         f".options reltol=1e-3 abstol=1e-9 vntol=1e-6 chgtol=1e-14 itl4=50 {_INTEGRATION[0]}",
-        ".control", "set noaskquit", "set wr_singlescale", "set wr_vecnames", "set numdgt=9",
+        ".control", "set noaskquit", "set wr_singlescale", "set wr_vecnames", "set numdgt=9", "version",
         f"tran {step / 10:.9g} {stop:.9g} 0 {step:.9g} uic",
         "wrdata out.txt " + " ".join(_VECTORS), "quit", ".endc", ".end",
     ]
     return "\n".join(lines) + "\n", stop
 
+
+
+class _Solution(dict):
+    """Raw vectors with metadata from the same ngspice invocation."""
+
+    version: str = "unknown"
+    method: str = "unknown"
 
 
 def solve(deck: str, stop: float, timeout: float = _TIMEOUT_S) -> dict[str, list[float]]:
@@ -509,7 +522,11 @@ def solve(deck: str, stop: float, timeout: float = _TIMEOUT_S) -> dict[str, list
     if any(later[0] - earlier[0] > max_step * 1.01 for earlier, later in itertools.pairwise(table)):
         raise LabUnavailable("ngspice returned a time gap exceeding the maximum step")
     columns = list(zip(*table, strict=True))
-    return {"time": list(columns[0]), **{name: list(column) for name, column in zip(_VECTORS, columns[1:], strict=True)}}
+    data = _Solution({"time": list(columns[0]),
+                      **{name: list(column) for name, column in zip(_VECTORS, columns[1:], strict=True)}})
+    version = re.search(r"(?im)^\*\*\s+(ngspice-\S+)\s*:", result.stdout)
+    data.version = version.group(1) if version else "unknown"
+    return data
 
 
 
@@ -520,7 +537,11 @@ def _solve_robustly(deck: str, stop: float, deadline: float) -> dict[str, list[f
         if remaining < 1:
             raise LabUnavailable("the simulation time budget is exhausted")
         try:
-            return solve(deck.replace(_INTEGRATION[0], method), stop, min(_TIMEOUT_S, remaining))
+            data = solve(deck.replace(_INTEGRATION[0], method), stop, min(_TIMEOUT_S, remaining))
+            if not isinstance(data, _Solution):
+                data = _Solution(data)
+            data.method = method
+            return data
         except LabUnavailable:
             if attempt == len(_INTEGRATION) - 1:
                 raise
@@ -589,7 +610,7 @@ def _result(name: str, failures: list[str], passed: str) -> dict:
 
 def _expects_power(settings: dict) -> bool:
     return settings["scenario"] != "decay" and (
-        settings["fault"] != "open_fuse" or settings["scenario"] in ("usb", "both", "handover"))
+        settings["fault"] != "open_fuse" or settings["scenario"] in USB_SCENARIOS)
 
 
 
@@ -919,6 +940,37 @@ def _check_handover(runs: list[_Run]) -> dict:
     return _result("Source handover", failures, f"MCU {transition}; lowest 3V3 during handover {lowest:.3f} V.")
 
 
+def _check_handover_continuity(runs: list[_Run]) -> dict:
+    failures = []
+    worst = min(((value, run.corner) for run in runs
+                 for moment, value in zip(run.time, run.data["v(3V3)"], strict=True)
+                 if moment >= _DISTURBANCE_S[0]), default=(math.inf, "unobserved"))
+    longest = 0.0
+    for run in runs:
+        start = _DISTURBANCE_S[0]
+        if not run.time[0] <= start < run.time[-1]:
+            failures.append(f"{run.corner}: transfer window not observed")
+            continue
+        rail = [_at(run.time, run.data["v(3V3)"], start),
+                *(v for t, v in zip(run.time, run.data["v(3V3)"], strict=True) if t >= start)]
+        if min(rail) < 3.0 or max(rail) > 3.6:
+            failures.append(f"{run.corner}: rail {min(rail):.3f}–{max(rail):.3f} V")
+        if (_at(run.time, run.data["v(EN)"], start) < run.p["enable_high"] * rail[0]
+            or any(en < run.p["enable_high"] * voltage for t, en, voltage in
+               zip(run.time, run.data["v(EN)"], run.data["v(3V3)"], strict=True) if t >= start)):
+            failures.append(f"{run.corner}: EN invalid")
+        stopped = _intervals(run.time, [1 - value for value in run.data["v(run)"]], 0.5)
+        outage = max([0.0, *(max(0.0, end - max(begin, start)) for begin, end in stopped)])
+        longest = max(longest, outage)
+        if (_at(run.time, run.data["v(run)"], start) <= 0.5
+            or any(value <= 0.5 for moment, value in zip(run.time, run.data["v(run)"], strict=True)
+                   if moment >= start)):
+            failures.append(f"{run.corner}: run interrupted {outage * 1e3:.2f} ms")
+    detail = f"worst {worst[1]} {worst[0]:.3f} V; longest interruption {longest * 1e3:.2f} ms"
+    return _result("Handover continuity", failures, detail) if not failures else {
+        "name": "Handover continuity", "status": "fail", "detail": f"{detail}; {'; '.join(failures)}"[:900]}
+
+
 
 def _check_sweep(runs: list[_Run], settings: dict) -> dict:
     buck, supply, diode_drop = PARTS["LMR36510A"], PARTS["ESP32-MINI-1"]["supply_voltage"], 0.8
@@ -988,8 +1040,9 @@ def _checks(runs: list[_Run], settings: dict, pulses: dict[str, float]) -> list[
         checks.append(_evaluate("Regulation over input", _check_sweep, runs, settings))
     if scenario == "decay":
         checks.append(_evaluate("Power-down", _check_power_down, runs, settings))
-    if scenario == "handover":
+    if scenario in ("handover", "handover_command"):
         checks.append(_evaluate("Source handover", _check_handover, runs))
+        checks.append(_evaluate("Handover continuity", _check_handover_continuity, runs))
     return checks
 
 
@@ -1046,7 +1099,7 @@ def _events(run: _Run) -> list[dict]:
 
 def _limitations(settings: dict) -> list[str]:
     assumed = "; ".join(f"{name.replace('_', ' ')} {entry.nominal:g} {entry.unit}" for name, entry in ASSUMPTIONS.items())
-    return [
+    limitations = [
         "Simulation is not physical validation. Thermal behaviour, layout parasitics, RF, ESD, surge and the real wall panel are not modelled.",
         "The buck converter is an averaged current-mode model: no switching ripple, EMI or loop-stability result. TI's switching model does not run in ngspice (docs/buck-model.md).",
         "The power mux, LDO, ESP32 reset logic and PhotoMOS outputs are behavioural models built from datasheet limits, not vendor SPICE models.",
@@ -1055,9 +1108,16 @@ def _limitations(settings: dict) -> list[str]:
         f" Temperature ({settings['temperature_c']:g} C) only widens resistor tolerance by the thick-film"
         " temperature coefficient; semiconductor limits are used as published and are not temperature-fitted."),
         "Contacts drive an assumed test load. Contact voltage, current and transients at the real wall panel require measurement.",
-        "A crash is modelled as an MCU reset. A firmware hang that holds a GPIO high is not detected by this hardware.",
-        "During a supply collapse the MCU keeps running between 3.0 V and the default 2.43 V brown-out level; firmware can select a higher level.",
     ]
+    if settings["scenario"] == "crash":
+        limitations.append("A crash is modelled as an MCU reset. A firmware hang that holds a GPIO high is not detected by this hardware.")
+    if settings["scenario"] in ("brownout", "decay", "handover", "handover_command"):
+        limitations.append("During a supply collapse the MCU keeps running between 3.0 V and the default 2.43 V brown-out level; firmware can select a higher level.")
+    if settings["scenario"] == "sweep":
+        limitations.append("The quasi-static sweep shortens supervisor and boot delays; reset timing is not representative.")
+    if settings["scenario"] == "handover_command":
+        limitations.append("The door command is the captured open-loop pulse started before handover, not live firmware.")
+    return limitations
 
 
 def _unavailable(settings: dict, reason: str) -> dict:
@@ -1095,17 +1155,24 @@ def run_garage(design: dict, settings: dict, pulses: dict[str, float], *, drive:
     scale = settings["voltage"] / _SWEEP_S if sweep else 1e3
     return {
         "status": "simulated", "engine": "ngspice", "axis": "V" if sweep else "ms",
+        "solver": {run.corner: {"version": getattr(run.data, "version", "unknown"),
+                                "method": getattr(run.data, "method", "unknown")} for run in runs},
         "x": [nominal.time[index] * scale for index in indexes],
         "traces": _traces(nominal, indexes),
         "checks": _checks(runs, settings, pulses),
         "events": [] if sweep else _events(nominal),
-        "limitations": _limitations(settings) + (drive.limitations if drive is not None else []),
+        "limitations": _limitations(settings) + [
+            "Solver by corner: " + "; ".join(
+                f"{run.corner}: {getattr(run.data, 'version', 'unknown')}, "
+                f"{getattr(run.data, 'method', 'unknown')}" for run in runs
+            ) + "."
+        ] + (drive.limitations if drive is not None else []),
     }
 
 
 class GarageSettings(Record):
     scenario: Literal["startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash",
-                      "decay", "handover"] = "startup"
+                      "decay", "handover", "handover_command"] = "startup"
     voltage: float = Field(default=20, ge=0, le=30)
     usb_voltage: float = Field(default=5, ge=0, le=5.25)
     load_ma: float = Field(default=100, ge=0, le=1000)
@@ -1172,16 +1239,18 @@ GARAGE_FIELDS = (
     select("scenario", "Scenario", [
         ("startup", "Startup"), ("door", "Door pulse"), ("light", "Light pulse"), ("lock", "Lock pulse"),
         ("brownout", "Brownout"), ("decay", "Slow power-down"), ("reset", "Reset"), ("sweep", "Supply sweep"),
-        ("usb", "USB only"), ("both", "USB + supply"), ("handover", "Accessory loss with USB"), ("crash", "Crash/recovery"),
+        ("usb", "USB only"), ("both", "USB + supply"), ("handover", "Accessory loss with USB"),
+        ("handover_command", "Accessory loss during door pulse"), ("crash", "Crash/recovery"),
     ]),
     number("voltage", "Supply voltage", 0, 30, 0.1, "V", {"key": "scenario", "not_in": ["usb"]}),
-    number("usb_voltage", "USB voltage", 0, 5.25, 0.05, "V", {"key": "scenario", "in": ["usb", "both"]}),
+    number("usb_voltage", "USB voltage", 0, 5.25, 0.05, "V", {"key": "scenario", "in": ["usb", "both", "handover", "handover_command"]}),
     number("load_ma", "Load", 0, 1000, 10, "mA"),
     number("tolerance_pct", "Tolerance", 0, 20, 0.5, "%"),
     number("temperature_c", "Temperature", -20, 80, 1, "°C"),
     select("fault", "Fault", [("none", "None"), ("open_led", "Open LED"), ("open_fuse", "Open fuse")]),
 )
-_SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
+_SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay",
+              "handover", "handover_command")
 # Garage qualification also covers the stated accessory input range and the ESP32's required supply current.
 _INPUT_RANGE_V = (12, 30)
 _PEAK_LOAD_MA = 500

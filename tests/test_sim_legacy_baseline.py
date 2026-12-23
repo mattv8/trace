@@ -32,7 +32,7 @@ def test_garage_qualification_request_inventory(monkeypatch):
     expected = [
         *({"scenario": scenario} for scenario in (
             "startup", "door", "light", "lock", "brownout", "reset",
-            "sweep", "usb", "both", "crash", "decay", "handover",
+            "sweep", "usb", "both", "crash", "decay", "handover", "handover_command",
         )),
         {"scenario": "door", "fault": "open_led"},
         {"scenario": "door", "fault": "open_fuse"},
@@ -41,7 +41,7 @@ def test_garage_qualification_request_inventory(monkeypatch):
         *({"scenario": scenario, "load_ma": 500} for scenario in ("lock", "usb", "brownout", "sweep")),
     ]
     assert requests == expected
-    assert len(report["runs"]) == 20
+    assert len(report["runs"]) == 21
     assert report["passed"]
     assert lab_garage.GarageSettings().model_dump() == {
         "scenario": "startup", "voltage": 20.0, "usb_voltage": 5.0,

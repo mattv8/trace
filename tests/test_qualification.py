@@ -57,23 +57,74 @@ def test_bad_passive_limits_block(change):
     assert not simulate(design, "revision")["passed"]
 
 
+REQUIRED_GARAGE_SCENARIOS = {
+    "startup", "door", "light", "lock", "brownout", "reset",
+    "sweep", "usb", "both", "crash", "decay", "handover", "handover_command",
+}
+
+
+def garage_run_count():
+    from tracecad.lab_garage import GARAGE_QUALIFICATION
+
+    return len(GARAGE_QUALIFICATION)
+
+
+def check_statuses(run):
+    return {check.get("name"): check.get("status") for check in run["checks"]}
+
+
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 def test_garage_runs_scenarios_and_faults():
     from tracecad.lab_garage import capture_identity
     from tracecad.qualification import simulate
 
     report = simulate(example("garage-controller"), "revision")
-    assert report["passed"], report["blockers"]
-    assert len(report["runs"]) == 20
+    # The seeded garage model really fails handover continuity: the qualification must block, not pass.
+    assert not report["passed"] and report["blockers"]
+    assert len(report["runs"]) == garage_run_count()
     assert all(run["stimulus"] == capture_identity() for run in report["runs"])
     assert all(run["status"] == "simulated" and run["engine"] == "ngspice" for run in report["runs"])
-    assert {run["settings"]["scenario"] for run in report["runs"]} == {
-        "startup", "door", "light", "lock", "brownout", "reset",
-        "sweep", "usb", "both", "crash", "decay", "handover",
-    }
+    scenarios = {run["settings"]["scenario"] for run in report["runs"]}
+    assert REQUIRED_GARAGE_SCENARIOS <= scenarios
     assert {run["settings"]["fault"] for run in report["runs"]} == {"none", "open_led", "open_fuse"}
     assert all(run["settings"]["load_ma"] == 100 for run in report["runs"]
                if run["settings"]["scenario"] in {"decay", "handover"})
+    handover = [run for run in report["runs"] if run["settings"]["scenario"] in {"handover", "handover_command"}]
+    assert handover
+    for run in handover:
+        statuses = check_statuses(run)
+        assert statuses.get("Source handover") == "pass"
+        assert statuses.get("Handover continuity") == "fail"
+        assert not run["passed"]
+    assert all(run["passed"] for run in report["runs"] if run not in handover)
+
+
+@pytest.mark.parametrize(("continuity", "passed"), [("pass", True), ("fail", False)])
+def test_handover_continuity_gates_garage_qualification(monkeypatch, continuity, passed):
+    """Known-good fixture (all checks explicitly pass) and the same fixture with only continuity failing."""
+    from tracecad import lab, lab_garage
+    from tracecad.qualification import simulate
+
+    identity = lab_garage.capture_identity()
+
+    def fake_analyze(design, settings):
+        checks = [{"name": "Source handover", "status": "pass"}]
+        if settings["scenario"] == "handover":
+            checks.append({"name": "Handover continuity", "status": continuity})
+        return {"status": "simulated", "engine": "ngspice", "x": [0.0, 1.0],
+                "traces": [{"values": [0.0, 0.0]}], "checks": checks,
+                "limitations": [], "stimulus": identity}
+
+    monkeypatch.setattr(lab, "_analyze", fake_analyze)
+    report = simulate(example("garage-controller"), "revision")
+    assert report["passed"] is passed
+    handover = [run for run in report["runs"] if run["settings"]["scenario"] == "handover"]
+    assert handover
+    for run in handover:
+        assert run["passed"] is passed
+        assert check_statuses(run)["Source handover"] == "pass"
+        assert check_statuses(run)["Handover continuity"] == continuity
+    assert all(run["passed"] for run in report["runs"] if run["settings"]["scenario"] != "handover")
 
 
 def test_led_is_not_qualified():
@@ -163,7 +214,7 @@ def test_garage_qualification_rejects_wrong_stimulus(monkeypatch, stimulus):
     monkeypatch.setattr(lab, "_analyze", fake_analyze)
     report = simulate(example("garage-controller"), "revision")
     assert not report["passed"]
-    assert len(report["runs"]) == 20
+    assert len(report["runs"]) == garage_run_count()
     assert all(not run["passed"] and any("stimulus" in blocker.lower() for blocker in run["blockers"])
                for run in report["runs"])
     assert all("stimulus" in run for run in report["runs"])
@@ -283,7 +334,7 @@ def test_hostile_colliding_stimulus_key_blocks_each_run(monkeypatch):
         "limitations": [], "stimulus": stimulus,
     })
     report = simulate(example("garage-controller"), "revision")
-    assert not report["passed"] and len(report["runs"]) == 20
+    assert not report["passed"] and len(report["runs"]) == garage_run_count()
     assert all(not run["passed"] and run["blockers"] for run in report["runs"])
 
 
@@ -306,7 +357,7 @@ def test_unprintable_stimulus_exception_blocks_each_run(monkeypatch):
         "limitations": [], "stimulus": stimulus,
     })
     report = simulate(example("garage-controller"), "revision")
-    assert not report["passed"] and len(report["runs"]) == 20
+    assert not report["passed"] and len(report["runs"]) == garage_run_count()
     assert all(not run["passed"] and "Stimulus examination failed." in run["blockers"] for run in report["runs"])
 
 

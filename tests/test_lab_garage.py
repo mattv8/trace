@@ -25,44 +25,44 @@ pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ng
 SCENARIOS = ("startup", "door", "light", "lock", "brownout", "reset", "sweep", "usb", "both", "crash", "decay", "handover")
 
 
-# Generated from 13e900c; deliberate model changes update these in the same commit.
+# Fixed deck hashes reflect delay calibration, current probes, and version reporting.
 BASELINE_DECKS = {
-    ("startup", "nominal"): ("f28f9053dbddd903822482742abe9d2ec58df95da2e0f886a9b5bd42ec15d5c9", 0.6),
-    ("startup", "low"): ("893f8a85cee5d560a03e5397300c883f1a7985b85647bd6871dc809c0a16bf1c", 0.6),
-    ("startup", "high"): ("2396f75fdf246dc7690ce70638444ff22443a800e588b08313c87c741b78caa3", 0.6),
-    ("door", "nominal"): ("4b42258a4be7f65d58b820794a5b433abe3c71fe0a7c1babafb4d3f1d27da1d6", 0.85),
-    ("door", "low"): ("cc6b6a392279cc1dca6f2d079476614ae22420cd20cc1e44ef77a4d5e48b8fb9", 0.85),
-    ("door", "high"): ("7ae9a5e7e3a919dca38f9a0a588bf8f12129387e1134a4e3f71b29d16eb2bafd", 0.85),
-    ("light", "nominal"): ("391a4d325206a3840473a21256054b42cd6a16766c9fbab49a312134a12e3823", 0.85),
-    ("light", "low"): ("db60d50a319ee198db34f20775a9ddddcef574795e20038670ae8f93e4b348cc", 0.85),
-    ("light", "high"): ("ef954fb1a54e96a95e8f2fd2e58b2fc353620dffbed4cf9a1c88c2e06bb3c101", 0.85),
-    ("lock", "nominal"): ("93fcb128162e2d56432ae4810ec9a0f59c915af1387dc2ce9411419d830ac20f", 2.8000000000000003),
-    ("lock", "low"): ("3a1d44d81e1f59fe00d01d41a016913140f9d36ccc7941465293ced43787f527", 2.8000000000000003),
-    ("lock", "high"): ("773e85f2e4ff9dddb752182c71663d4334ecc0798db8e3be0ef2b86d4ed8caa8", 2.8000000000000003),
-    ("brownout", "nominal"): ("fa3f504880aa62f74b4ef28da880c3ebdcd49631fb09ca4e7084ea66b0aaaab8", 1.3),
-    ("brownout", "low"): ("46ce011034eca43a1f8164cd0f4009d32e095dd08cd1d11b18d81d6a4e392727", 1.3),
-    ("brownout", "high"): ("c62bd52a78b9194cd8982759561532334897cd1114e0f9646c3e5e0502b577bd", 1.3),
-    ("reset", "nominal"): ("4613824ba7319ece5951971bca6c7dc5eb99685115f166b395d45d29627036dc", 1.3),
-    ("reset", "low"): ("6f3c984b0febf6569874076c6ddeee2758608c0dddb8612899b0173657986d46", 1.3),
-    ("reset", "high"): ("f2fad8278194d2280ac73167d0ee3e8967dcda92cca9a416879dd31d8527c8ca", 1.3),
-    ("sweep", "nominal"): ("f4a0f0e2a789dfef9cccfe9d5903dfa2a1f76eaf711d21a03c77e15e9a059647", 4.0),
-    ("sweep", "low"): ("57b9cb2163ac8f23456e2e73f316ea2897c5c5d1f04bc5d0b160e447348140fb", 4.0),
-    ("sweep", "high"): ("741d6f2c34200fb883bff59200b8956b3c67e7b43073ff81e42123f119346d1e", 4.0),
-    ("usb", "nominal"): ("58ddcd4f36fb7c5fa5c09fba7710fff6034144d5e56772adca36adaab52382eb", 0.6),
-    ("usb", "low"): ("0281a0ec948018336860374bfe2657f682daf11f56d897ba03776357176fed66", 0.6),
-    ("usb", "high"): ("22887cdb8d3492d2a9fffc98206c64a259c0dfd96ec88836a5f416c9229402a8", 0.6),
-    ("both", "nominal"): ("08bdb4783123a883189ffddc3d177706f6efa39b407c42a6d11326430969d9e5", 0.6),
-    ("both", "low"): ("760cd21bd98d71be9153cccb4c8a33e8928bcd358055be94c8715829d37ecc76", 0.6),
-    ("both", "high"): ("1c444d5dbf330bfe19604bbe33d9963daf497694134c2268947ef24dedb1393d", 0.6),
-    ("crash", "nominal"): ("eb0e7886947cfd0d22d03ebd6969a3c387b6695192172a1b401f3723d5acce94", 1.3),
-    ("crash", "low"): ("75773ca05bee37baf2279d76f8b7bd2d5a6c81dcec339f6cd0969d8b99bfad35", 1.3),
-    ("crash", "high"): ("de04b6684fb36341ecff7769a3c804b10c03661bb4894b62f4fc50bde5f5cf79", 1.3),
-    ("decay", "nominal"): ("7c0765ec1e77ea471127f11b48eb750e0175604b697bf3e7529d190be2955798", 0.85),
-    ("decay", "low"): ("0675389752f450c3dfe49360b7f025008b8744207c4bbb059e69153c2d345e37", 0.85),
-    ("decay", "high"): ("cd0023c7ef8721398718274eb76b7a76f9e291f0033575b6c6341644069177e3", 0.85),
-    ("handover", "nominal"): ("b039cc9bb5726b7526fefdd1bec270d4240c04cb6551caa9e9c54ed472b86195", 1.25),
-    ("handover", "low"): ("8baa12434e3a94708bda544b42820d3054ec07e2cae4e5fc9dee7e7e30921775", 1.25),
-    ("handover", "high"): ("fd300ec0cac2e85d31be56e3162195bec989959bc4bb5ddeb8894a49028276ee", 1.25),
+    ("startup", "nominal"): ("7d0a9bb5f0b803158097da4884fa1550ef73a01eeb54d182b999a709d780dd73", 0.6),
+    ("startup", "low"): ("13251bc2a4d71a1e922ab3c89eb0af0900e46549bbd5581d225b3e0e2d4e1c67", 0.6),
+    ("startup", "high"): ("20b93fd08cda19f8ca4586e509f72e58c4fdb58534d126290459a337c4119dee", 0.6),
+    ("door", "nominal"): ("aa1e8220bb4e259496bf9bd1727a3eb132dab8b47bc4f7a9f1b697d5fe3f9386", 0.85),
+    ("door", "low"): ("61c0cce22021c88ed153469538c8cc3a01427c8639c27fc84b61272c3b103b3d", 0.85),
+    ("door", "high"): ("f9e245719c12074957e55f2716042941a24fd31f727dab3542f2a76ba36db1cf", 0.85),
+    ("light", "nominal"): ("dfc3a30db55f19ce3beb35ab5c48960564bf045aa8c518edd1c055ea92d1714f", 0.85),
+    ("light", "low"): ("f7f2e251b1ea544f19166cb4e43c4179efe1f3926a3078888f6d86891b39bfd9", 0.85),
+    ("light", "high"): ("c09113d675359b951b7953e1950dbf922564e1b1c2a63c1cf2f439730af3c36d", 0.85),
+    ("lock", "nominal"): ("a3e92efb6e423b6f5ef5a7ebdaf554c579e7d736438ab1272d2421974941f770", 2.8000000000000003),
+    ("lock", "low"): ("74210655836d428131989f4f43dc0b87afc6fb40b90607fb7824c6dd43645980", 2.8000000000000003),
+    ("lock", "high"): ("94bee3c4467bfe6c7e1b232adee7b743556382954deea153fcd6bd2923888f48", 2.8000000000000003),
+    ("brownout", "nominal"): ("ad560108143558be84abd3ed7a2169125a0a9c38369710afb5027e775a616707", 1.3),
+    ("brownout", "low"): ("e1424454a66877355800a1f690a29747bf059c17995edcea96e016b61c32d8a5", 1.3),
+    ("brownout", "high"): ("1b2fe1cd6963bc8adc4318d230c705b9747976a4024b6603cdfba3114e65c2f2", 1.3),
+    ("reset", "nominal"): ("7301653a844aa3a74e7e59f34fb73d68a3e2fad0c86b23fd63bb6fb7c85fea90", 1.3),
+    ("reset", "low"): ("7ed56faf3d5df0d07b9fa73b7e6879491d113d38ad57833ae9111f033ffd81f6", 1.3),
+    ("reset", "high"): ("b0ef2650b30072a86781f91a68930a1dc72453df12bdda082da8a0019aae06a6", 1.3),
+    ("sweep", "nominal"): ("1311ad34f46b257bb7033785e563fa74450e117643b7509ac518abec9888173d", 4.0),
+    ("sweep", "low"): ("b4cf6aa9d0eb1d6c94e516756eefb0579d493b0c94ebb81c6079497b31b566e5", 4.0),
+    ("sweep", "high"): ("fc5732540febdf2249e3a1152da1f927d9203dee1b8aa87c4c904201797c050d", 4.0),
+    ("usb", "nominal"): ("b64294b5e4656a48f1b78d3aacab64365f4ee2d1f8b7d4b605185d6d53b995ff", 0.6),
+    ("usb", "low"): ("2b62c01c21e4671b5cef4e0cb3d4f40fddac0807fbb87df4dd04a88cfdee985c", 0.6),
+    ("usb", "high"): ("81f30349abbb6c293c940e44c2c49ffc79c285eb34cf57923f190c4928760269", 0.6),
+    ("both", "nominal"): ("ca05d434adfdbfa2ec6efe5a4ccc8e6aeb6b1396a883897c84e1e1df00247529", 0.6),
+    ("both", "low"): ("ade7474d555abffa3cd7292091d10cfb8b19130ec78500de0bedd76e90f4e994", 0.6),
+    ("both", "high"): ("9e03d7752b9b733a3560695e01948323caac4b61c8083e1f9f3ed3115f99334a", 0.6),
+    ("crash", "nominal"): ("e478520f7c57db032447311b129d5971e6eba68598d73fc3741d7cc156a6ee45", 1.3),
+    ("crash", "low"): ("561a047b872c76aec3ebcefe823c80ebe176e4f9ac4d90554d3495cb2c87dfb4", 1.3),
+    ("crash", "high"): ("20d369c8688c9d6c9d9d543b44261f3a00739e17e596c3713aadc51d7a3aa3d4", 1.3),
+    ("decay", "nominal"): ("e6dd45f80554a0874a60dc080e6e36b1a48cc8684f63af9520af31bbcdf52461", 0.85),
+    ("decay", "low"): ("758d809e76531099647a28420348312b9166abab0c7d8083f1734018398a6498", 0.85),
+    ("decay", "high"): ("7e8cf3df994464c3fbedc9465bc2d615c32c1de3bc542b2ff5d31eb69a2c7101", 0.85),
+    ("handover", "nominal"): ("60e2d9d628fcd68165e5ec074c693e6e298d581a7a1cfb7534cea01e7ebbc81b", 1.25),
+    ("handover", "low"): ("7824bc9abd2793ba7e17694bbc7830f3d0e566341dee66f82bcfc50cfcfbe2b8", 1.25),
+    ("handover", "high"): ("e96abb6326b82b0db319bf7b5778c2439d162d99591eb4edc4fe9f6c9f3ab96c", 1.25),
 }
 
 
@@ -226,7 +226,10 @@ def test_scenarios_produce_bounded_finite_reports(reports, scenario):
     assert all(a < b for a, b in zip(report["x"], report["x"][1:]))
     assert all(len(t["values"]) == len(report["x"]) for t in report["traces"])
     assert all(math.isfinite(value) for t in report["traces"] for value in t["values"])
-    assert report["checks"] and all(c["status"] == "pass" for c in report["checks"])
+    assert report["checks"] and all(c["status"] == "pass" for c in report["checks"]
+                                    if c["name"] != "Handover continuity")
+    if scenario == "handover":
+        assert check(report, "Handover continuity") == "fail"
     expected = {"Supply rail", "Inactive outputs", "Component stress"}
     if scenario != "sweep":
         expected.add("Reset sequencing")
@@ -243,7 +246,7 @@ def test_scenarios_produce_bounded_finite_reports(reports, scenario):
     if scenario == "decay":
         expected.add("Power-down")
     if scenario == "handover":
-        expected.add("Source handover")
+        expected.update({"Source handover", "Handover continuity"})
     assert {c["name"] for c in report["checks"]} == expected
 
 
@@ -357,6 +360,95 @@ def test_handover_accepts_ride_through():
     assert result["status"] == "pass" and "rode through" in result["detail"]
 
 
+def test_handover_continuity_rejects_a_transient_rail_dip():
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.6, 0.7, 0.8, 1.25], "v(3V3)": [3.3, 3.3, 2.9, 3.3, 3.3],
+            "v(EN)": [3.3] * 5, "v(run)": [1] * 5}
+    run = garage._Run("low", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1, "enable_high": 0.75})
+    result = garage._check_handover_continuity([run])
+    assert result["status"] == "fail"
+    assert "low" in result["detail"] and "2.900" in result["detail"]
+
+
+@pytest.mark.parametrize(("vector", "value"), [("v(3V3)", 3.61), ("v(EN)", 2.0), ("v(run)", 0.0)])
+def test_handover_continuity_rejects_any_invalid_sample(vector, value):
+    import tracecad.lab_garage as garage
+
+    data = {"time": [0, 0.6, 0.7, 0.8, 1.25], "v(3V3)": [3.3] * 5,
+            "v(EN)": [3.3] * 5, "v(run)": [1] * 5}
+    data[vector][2] = value
+    run = garage._Run("test", data, {"fixture_v": 1, "fixture_r": 1, "contact_r": 1, "enable_high": 0.75})
+    assert garage._check_handover_continuity([run])["status"] == "fail"
+
+
+def test_delays_use_the_actual_rising_schmitt_threshold():
+    import re
+
+    import tracecad.lab_garage as garage
+
+    design = example("garage-controller")
+    settings = GarageSettings().model_dump()
+    params = garage._parameters(design, settings, "nominal")
+    deck, _ = netlist(design, settings, pulses(), "nominal")
+    for source, key in (("Bsvt", "supervisor_delay"), ("Bboot", "boot")):
+        line = next(line for line in deck.splitlines() if line.startswith(source + " "))
+        tau = float(re.search(r"\*\(1 - v\(\w+\)\)/([\deE+.-]+)", line).group(1))
+        assert 1 - math.exp(-params[key] / tau) == pytest.approx(0.55, abs=1e-8)
+
+
+def test_full_resolution_vectors_include_contact_and_converter_currents():
+    import tracecad.lab_garage as garage
+
+    design = example("garage-controller")
+    settings = GarageSettings(scenario="door").model_dump()
+    deck, stop = netlist(design, settings, pulses(), "nominal")
+    data = garage.solve(deck, stop)
+    for key in ("v(ACC_IN)", "v(BUCK_3V3)", "v(USB_3V3)", "v(EN)", "v(3V3)",
+                "i(Vbuckin)", "i(Vl1)", "i(Vldo)", "v(DOOR_A,DOOR_B)", "i(Vloop_door)",
+                "v(gpio_door)", "v(LIGHT_A,LIGHT_B)", "i(Vloop_light)", "v(gpio_light)",
+                "v(LOCK_A,LOCK_B)", "i(Vloop_lock)", "v(gpio_lock)"):
+        assert len(data[key]) == len(data["time"])
+
+
+def test_handover_command_exercises_door_during_transfer():
+    report = run(scenario="handover_command")
+    assert report["status"] == "simulated"
+    assert check(report, "Handover continuity") == "fail"
+    assert any(event["message"] == "DOOR contact on" and event["time_ms"] < 600 for event in report["events"])
+    assert any(event["message"] == "DOOR contact off" and event["time_ms"] >= 600 for event in report["events"])
+    assert check(report, "Command pulse width") == "fail"
+
+
+def test_report_records_actual_solver_per_corner_and_scenario_limits():
+    report = run(scenario="sweep")
+    assert set(report["solver"]) == set(CORNERS)
+    for info in report["solver"].values():
+        assert info["version"].startswith("ngspice-")
+        assert info["method"] in _INTEGRATION
+    assert any("sweep" in item.lower() and "delay" in item.lower() for item in report["limitations"])
+    assert not any("crash is modelled" in item.lower() for item in report["limitations"])
+
+
+def test_retry_records_the_method_that_actually_succeeded(monkeypatch):
+    import time
+
+    import tracecad.lab_garage as garage
+
+    decks = []
+
+    def solve_with_retry(deck, stop, timeout):
+        decks.append(deck)
+        if len(decks) == 1:
+            raise garage.LabUnavailable("first method failed")
+        return {"time": [0.0, stop]}
+
+    monkeypatch.setattr(garage, "solve", solve_with_retry)
+    data = garage._solve_robustly("method=gear", 1.0, time.monotonic() + 10)
+    assert decks == list(_INTEGRATION)
+    assert data.method == _INTEGRATION[1]
+
+
 def test_handover_checks_current_at_settling_window_boundary():
     import tracecad.lab_garage as garage
 
@@ -372,7 +464,8 @@ def test_power_transitions_pass_real_solver(scenario, check_name):
     report = run(scenario=scenario)
     assert report["status"] == "simulated"
     assert check(report, check_name) == "pass"
-    assert all(item["status"] == "pass" for item in report["checks"])
+    assert all(item["status"] == "pass" for item in report["checks"]
+               if item["name"] != "Handover continuity")
 
 
 @pytest.mark.parametrize("coverage", ["short_range", "late_start", "early_end"])
@@ -701,7 +794,8 @@ def test_handover_real_solver_passes_with_load(load_ma):
     if load_ma == 0:
         assert check(report, "Source handover") == "pass"
     else:
-        assert all(item["status"] == "pass" for item in report["checks"]), report["checks"]
+        assert all(item["status"] == "pass" for item in report["checks"]
+                   if item["name"] != "Handover continuity"), report["checks"]
 
 
 def test_brief_enable_pulse_after_rail_rise_fails_sequencing(brownout):
