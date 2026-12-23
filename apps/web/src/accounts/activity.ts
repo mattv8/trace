@@ -29,6 +29,10 @@ export interface AuditEvent {
   project: string | null
 }
 
+export function activityActor(email: string | null, source: string): string {
+  return email || (source === 'cli' ? 'Command line' : 'Unknown account')
+}
+
 const labels: Record<string, string> = {
   login: 'Signed in', logout: 'Signed out', 'logout-all': 'Signed out everywhere',
   'password.change': 'Changed password', 'session.revoke': 'Signed out a browser',

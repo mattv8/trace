@@ -239,6 +239,8 @@ def exercise_admin_views(page: Page) -> None:
         filters.get_by_role("button", name="Projects").click()
     assert "category=projects" in response.value.url
     expect(page.locator("#admin-audit-table [data-audit-id]").first).to_be_visible()
+    adopted = page.locator("#admin-audit-table [data-audit-id]").filter(has=page.locator('strong[title="project.adopt"]'))
+    expect(adopted.first.locator('[data-label="Actor"]')).to_have_text("Command line")
     assert all(
         action.startswith("project.")
         for action in page.locator("#admin-audit-table [data-audit-id] strong").evaluate_all(

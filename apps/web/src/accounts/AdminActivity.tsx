@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { request } from '../accountApi'
-import { activityLabel, activityPaging, activityQuery, API_PAGE_SIZE, categories, mergeActivity, PAGE_SIZE, revealActivity, type AuditEvent, type Category } from './activity'
+import { activityActor, activityLabel, activityPaging, activityQuery, API_PAGE_SIZE, categories, mergeActivity, PAGE_SIZE, revealActivity, type AuditEvent, type Category } from './activity'
 import { formatTime, messageOf, Panel } from './shared'
 
 export function AdminActivity() {
@@ -113,7 +113,7 @@ export function AdminActivity() {
       <tbody>{rows.slice(0, visible).map(event => <tr key={event.id} data-audit-id={event.id}>
         <td className="admin-audit-event" data-label="Event"><strong title={event.action}>{activityLabel(event.action, event.outcome)}</strong><span className="sr-only"> ({event.action})</span></td>
         <td data-label="Time">{formatTime(event.created_at)}</td>
-        <td data-label="Actor">{event.email ?? 'Unknown account'}</td>
+        <td data-label="Actor">{activityActor(event.email, event.source)}</td>
         <td data-label="Target">{event.target_email}{event.project && (event.target_email ? <span className="admin-sub">{event.project}</span> : event.project)}{!event.target_email && !event.project && <span className="account-muted">None</span>}</td>
         <td data-label="Source">{event.source}</td>
         <td className="admin-audit-outcome" data-label="Outcome"><span className="badge" data-status={event.outcome === 'success' ? 'pass' : 'fail'}>{event.outcome === 'success' ? 'Success' : event.outcome === 'denied' ? 'Denied' : 'Failed'}</span></td>

@@ -1,5 +1,11 @@
 import { expect, test } from 'vitest'
-import { activityLabel, activityPaging, activityQuery, mergeActivity, PAGE_SIZE, revealActivity, type AuditEvent } from './activity'
+import { activityActor, activityLabel, activityPaging, activityQuery, mergeActivity, PAGE_SIZE, revealActivity, type AuditEvent } from './activity'
+
+test('activity actor prefers email and identifies command-line events', () => {
+  expect(activityActor('owner@example.com', 'cli')).toBe('owner@example.com')
+  expect(activityActor(null, 'cli')).toBe('Command line')
+  expect(activityActor(null, 'web')).toBe('Unknown account')
+})
 
 test('activity labels distinguish unsuccessful sign-ins and preserve unknown actions', () => {
   expect(activityLabel('login', 'success')).toBe('Signed in')
