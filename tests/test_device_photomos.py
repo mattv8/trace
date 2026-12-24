@@ -1,6 +1,7 @@
 """The PhotoMOS relay on real ngspice, judged by its declared currents and delays on the solver's own samples."""
 
 import hashlib
+import math
 import re
 import shutil
 import subprocess
@@ -112,6 +113,14 @@ GATE_LEAK = ({"value": "100k", "pins": {"1": "GATE", "2": "GND"}}, {"model": "re
 DRIVERS = {"nmos": {"Q1": NMOS, "R3": GATE_LEAK}, "npn": {"Q1": NPN, "R3": GATE_LEAK, "R4": BASE_RESISTOR}}
 
 
+SETTINGS = [(method, reltol, step) for method in ("trap", "gear") for reltol in (1e-2, 1e-3, 1e-7) for step in (1e-5, 1e-3)]
+
+
+def _volts(current: float) -> float:
+    """What drives this current through the LED behind 1 megohm."""
+    return current * 1e6 + 1.5 * 0.025865 * math.log(current / 1e-15 + 1)
+
+
 def _switched(driver: str, series: str, thresholds: dict, step: float = 5e-5, version: str | None = None, **bench) -> dict:
     """A transistor connects the LED to a constant 3.3 V at 1 ms, so the resistor alone sets the current."""
     supply = {"id": "drive", "net": "DRIVE", "kind": "dc", "value": 3.3}
@@ -155,6 +164,41 @@ def test_contact_follows_its_declared_delays(method, reltol, step):
 
 
 @requires_ngspice
+@pytest.mark.parametrize(("method", "reltol", "step"), SETTINGS)
+def test_contact_knows_its_currents_within_0_05_percent(method, reltol, step):
+    """Just below and just above the operate current, then just above and just below the release current."""
+    operate, release = TYPICAL["operate_current"], TYPICAL["release_current"]
+    levels = [(0, 0.0), (1e-3, 0.9995 * operate), (3e-3, 1.0005 * operate), (5e-3, 1.0005 * release), (7e-3, 0.9995 * release)]
+    source = _steps(*((time, _volts(current)) for time, current in levels))
+    times, _, closed = _samples(_relay(source, series="1000k", duration_s=9e-3, step_s=step, solver={"method": method, "reltol": reltol}))
+    (_, on), (_, off) = _changes(times, closed)
+    assert on - 3e-3 == pytest.approx(TYPICAL["turn_on_time"], rel=1e-2)
+    assert off - 7e-3 == pytest.approx(TYPICAL["turn_off_time"], rel=1e-2)
+
+
+@requires_ngspice
+@pytest.mark.parametrize(("share", "of_the_turn_off_time"), [(1.2, 0.2), (1.6, 0.6), (2.0, 1.0), (3.0, 1.0)])
+def test_a_contact_that_has_not_been_closed_for_long_opens_sooner(share, of_the_turn_off_time):
+    """After this share of the turn-on time the charge has not reached its end yet, or just has."""
+    until = 1e-3 + share * TYPICAL["turn_on_time"]
+    times, _, closed = _samples(_relay(_steps((0, 0.0), (1e-3, 5.0), (until, 0.0)), step_s=1e-5))
+    _, (_, off) = _changes(times, closed)
+    assert (off - until) / TYPICAL["turn_off_time"] == pytest.approx(of_the_turn_off_time, abs=0.01)
+
+
+@requires_ngspice
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_a_contact_that_takes_the_current_of_its_own_led_chatters(method):
+    """A capacitor holds the voltage at the LED up, so the solver finds a way. How fast it chatters depends on the settings."""
+    capacitor = ({"value": "10u", "pins": {"1": "LED", "2": "GND"}}, {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}})
+    design = _relay(_steps((0, 0.0), (1e-3, 9.0)), {"C1": capacitor}, duration_s=5e-3, step_s=1e-5, solver={"method": method})
+    contact = next(part for part in design["components"] if part["ref"] == "K1")
+    contact["pins"][models.inspect("aqy212sx")["pin_map"]["a"]] = "LED"
+    times, _, closed = _samples(design)
+    assert len(_changes(times, closed)) > 10
+
+
+@requires_ngspice
 @pytest.mark.parametrize("step", [5e-6, 5e-4])
 @pytest.mark.parametrize("method", ["trap", "gear"])
 @pytest.mark.parametrize(("until", "closes"), [(1.1e-3, False), (1.2e-3, True)])
@@ -192,8 +236,33 @@ def test_a_run_that_does_not_decide_is_refused():
         return _samples(_relay(source, {"C1": capacitor}, step_s=5e-4, solver={"method": method}))[2]
 
     assert run("gear")[-1] is True
-    with pytest.raises(ValueError, match="UNDECIDED: K1: the LED current .* Choose the method gear"):
+    with pytest.raises(ValueError, match="UNDECIDED: K1: the LED current .* the method gear or a smaller max_step_s helps"):
         run("trap")
+
+
+@requires_ngspice
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_pulses_that_are_too_fast_to_follow_are_refused(method):
+    """200 pulses of 10 ns around the operate current, where the part follows within 160 ns."""
+    corners = [[1e-3 + 1e-8 * number, 5.0 * (number // 2 % 2)] for number in range(800)]
+    source = {"id": "drive", "net": "DRIVE", "kind": "pwl", "value": 0.0, "points": [[0.0, 0.0], *corners, [1.0, 0.0]]}
+    with pytest.raises(ValueError, match="UNDECIDED: K1: the LED current keeps crossing its threshold"):
+        solve(_relay(source, duration_s=2e-3, solver={"method": method}), {})
+
+
+@requires_ngspice
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_short_steps_make_many_short_pulses_count(method):
+    """185 pulses with uneven edges below the release current, together 3 % more than the turn-off time. Every crossing loses
+    up to 15 ns at the default steps, so there the contact stays closed. With steps of an eighth of the shortest stay it opens."""
+    points, time = [[0.0, 5.0], [1e-6, 5.0], [1.01e-6, 1.945]], 1.01e-6
+    for _ in range(185):
+        for length, volts in ((9e-8, 1.945), (3.3e-7, 0.0), (1.5e-8, 0.0), (1.08e-7, 1.945)):
+            time += length
+            points.append([time, volts])
+    source = {"id": "drive", "net": "DRIVE", "kind": "pwl", "value": 5.0, "points": [*points, [1.0, 1.945]]}
+    _, _, closed = _samples(_relay(source, duration_s=time + 1e-5, step_s=1e-6, solver={"method": method, "max_step_s": 1.2e-8}))
+    assert closed[0] and not closed[-1]
 
 
 @pytest.mark.parametrize(("name", "seconds"), [("turn_on_time", 1e12), ("turn_off_time", 1e-7)])

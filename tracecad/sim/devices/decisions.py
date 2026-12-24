@@ -100,12 +100,12 @@ def doubt(node: str, shared: str, within_s: float, expression: str | None = None
 def doubt_guard(ref: str, node: str, what: str) -> dict:
     """Refuse a run in which a decision hangs between yes and no.
 
-    The trapezoidal rule can make a quantity jump to the other side of its threshold and back with every step. The
-    decision then follows neither, and no reading of the accepted steps is right.
+    Either the quantity itself crosses its threshold faster than the decision follows. Or the trapezoidal rule makes it
+    jump to the other side and back with every step, and then no reading of the accepted steps is right.
     """
     return {"quantity": f"v({node}doubt)", "limit": _LONGEST_DOUBT, "message": (
-        f"UNDECIDED: {ref}: {what} jumps across its threshold with every step of the solver, so this run does not show what "
-        "the part does. Choose the method gear, or a smaller max_step_s")}
+        f"UNDECIDED: {ref}: {what} keeps crossing its threshold faster than this part is followed, so this run does not show "
+        "what the part does. If only the solver makes it jump, the method gear or a smaller max_step_s helps")}
 
 
 def timer(node: str, shared: str, rate: str, at_start: str) -> list[str]:

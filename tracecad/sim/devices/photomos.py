@@ -29,8 +29,8 @@ LIMITATIONS = [
      "the shortest time that the current stays on either side of a threshold. A run that does not decide it is refused. A "
      "real part spreads far more."),
     "The switching times are those at 5 mA of LED current. At another current, declare the times of its datasheet curve.",
-    ("A contact that takes away the current of its own LED chatters at a pace that is indicative only, or the run is "
-     "refused. A real one can stay partly closed and heat up."),
+    ("A contact that takes away the current of its own LED chatters at a pace that is indicative only, or the solver gives "
+     "up without naming the relay. A real one can stay partly closed and heat up."),
     "No output capacitance, thermal behavior, isolation breakdown or LED reverse breakdown.",
 ]
 VERSIONS = {

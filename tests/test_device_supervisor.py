@@ -325,13 +325,74 @@ def test_many_short_visits_below_the_threshold_add_up(model, method, visits, fra
 
 @requires_ngspice
 @pytest.mark.parametrize("model", PARTS)
-def test_reset_follows_the_declared_thresholds(model):
+@pytest.mark.parametrize(("method", "reltol", "step"), [(method, reltol, step) for method in ("trap", "gear") for reltol in (1e-2, 1e-3, 1e-7)
+                                                        for step in (1e-5, 1e-3)])
+def test_reset_knows_its_thresholds_within_0_05_percent(model, method, reltol, step):
     """Just above the falling threshold and just below the rising one nothing changes."""
     part = PARTS[model]
-    levels = [(0.0, part.good), (1e-3, 1.001 * part.falling), (4e-3, 0.999 * part.falling), (5e-3, 0.999 * part.rising), (8e-3, 1.001 * part.rising)]
-    [(asserted, released)] = _resets(_supervised(model, levels, parameters={"release_delay": 1e-3}, duration_s=1e-2, step_s=1e-4))
+    levels = [(0.0, part.good), (1e-3, 1.0005 * part.falling), (4e-3, 0.9995 * part.falling), (5e-3, 0.9995 * part.rising), (8e-3, 1.0005 * part.rising)]
+    [(asserted, released)] = _resets(_supervised(model, levels, parameters={"release_delay": 1e-3}, duration_s=1e-2, step_s=step,
+                                                 solver={"method": method, "reltol": reltol}))
     assert 4e-3 < asserted < 4.1e-3
     assert released == pytest.approx(9e-3, abs=1e-5)
+
+
+@requires_ngspice
+@pytest.mark.parametrize(("model", "overdrive", "delay"), [("tlv803ea29", 0.10, 30e-6), ("tps3808g01", 0.05, 20e-6)])
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_reset_falls_after_the_declared_time(model, overdrive, delay, method):
+    """At the overdrive for which the datasheet states it."""
+    levels = [(0.0, PARTS[model].good), (1e-3, (1 - overdrive) * PARTS[model].falling)]
+    [(asserted, _)] = _resets(_supervised(model, levels, duration_s=2e-3, step_s=1e-4, solver={"method": method}))
+    assert asserted - 1e-3 == pytest.approx(delay, rel=1e-2)
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize(("nanoseconds", "ends_the_dip"), [(4, False), (20.5, True)])
+def test_a_very_short_recovery_may_be_overlooked_and_a_longer_one_may_not(model, method, nanoseconds, ends_the_dip):
+    """Two dips of 90 % of the shortest one with a good supply between them, for 0.2 or 1.05 % of the shortest time of the part."""
+    part = PARTS[model]
+    points, time = [[0.0, part.good], [1e-3, part.good]], 1e-3
+    for length, volts in ((0.9 * part.shortest_dip, 0.95 * part.falling), (nanoseconds * 1e-9, 1.01 * part.rising),
+                          (0.9 * part.shortest_dip, 0.95 * part.falling)):
+        points += [[time + 1e-11, volts], [time + length, volts]]
+        time += length
+    design = _supervised(model, [(0.0, part.good)], duration_s=2e-3, step_s=5e-5, solver={"method": method})
+    design["simulation_spec"]["testbenches"][0]["sources"][0]["points"] = [*points, [time + 1e-11, part.good], [1.0, part.good]]
+    assert bool(_resets(design)) is not ends_the_dip
+
+
+@requires_ngspice
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize("visits", [1, 100])
+@pytest.mark.parametrize(("volts", "share", "resets"), [(1.59, 0.98, False), (1.59, 1.02, True), (1.61, 1.5, False)])
+def test_dips_of_the_supply_of_the_tps3808_count_like_those_of_sense(method, visits, volts, share, resets):
+    """Its supply is invalid below 1.60 V and valid again above 1.65 V. Between the visits it stays between the two."""
+    width, time = share * PARTS["tps3808g01"].shortest_dip / visits, 1e-3
+    points = [[0.0, 3.3], [time, 3.3]]
+    for _ in range(visits):
+        points += [[time + 1e-10, volts], [time + width, volts], [time + width + 1e-10, 1.625], [time + 2 * width, 1.625]]
+        time += 2 * width
+    design = _supervised("tps3808g01", [(0.0, PARTS["tps3808g01"].good)], duration_s=2e-3, step_s=5e-4, solver={"method": method})
+    supply = design["simulation_spec"]["testbenches"][0]["sources"][1]
+    supply.update(kind="pwl", points=[*points, [time + 1e-7, 3.3], [1.0, 3.3]])
+    assert bool(_resets(design)) is resets
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_dips_that_are_too_fast_to_follow_are_refused(model, method):
+    """500 dips in 200 ns, where the part follows within 4 ns."""
+    part = PARTS[model]
+    levels = (0.95 * part.falling, 0.95 * part.falling, part.good, part.good)
+    design = _supervised(model, [(0.0, part.good)], duration_s=2e-3, step_s=5e-5, solver={"method": method})
+    design["simulation_spec"]["testbenches"][0]["sources"][0]["points"] = [
+        [0.0, part.good], *([1e-3 + 1e-10 * number, levels[number % 4]] for number in range(2000)), [1.0, part.good]]
+    with pytest.raises(ValueError, match="UNDECIDED: U1: .* keeps crossing its threshold"):
+        solve(design, {})
 
 
 @requires_ngspice
