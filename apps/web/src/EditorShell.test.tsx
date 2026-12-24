@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import { ViewTabs, extraTabs, orderedTabs } from './EditorShell'
+import { Drawers, ViewTabs, extraTabs, orderedTabs } from './EditorShell'
 
 const tabProps = {
   tab: 'Schematic', openTabs: ['Checks', 'Notes'], findingCount: 0, addOpen: false, inspectorOpen: false,
@@ -29,5 +29,29 @@ describe('project view tabs', () => {
     const html = renderToStaticMarkup(<ViewTabs {...tabProps} openTabs={['Checks']} addOpen />)
     expect(html).not.toContain('id="tab-Notes"')
     expect(html).toContain('class="menu-item">Notes</button>')
+  })
+})
+
+describe('drawers', () => {
+  const props = {
+    components: [], filtered: [], selected: '', selectedNet: '', search: '', nets: new Map(),
+    onSearch: () => {}, onSelect: () => {}, onNet: () => {}, onViewPanel: () => {},
+    onCloseObjects: () => {}, onCloseView: () => {},
+  }
+
+  it.each([
+    { objectsOpen: true, viewOpen: false },
+    { objectsOpen: false, viewOpen: true },
+    { objectsOpen: true, viewOpen: true },
+  ])('renders cleanly with objects=$objectsOpen and view=$viewOpen', ({ objectsOpen, viewOpen }) => {
+    const html = renderToStaticMarkup(<Drawers {...props} objectsOpen={objectsOpen} viewOpen={viewOpen} />)
+    const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map(match => match[1])
+    expect(ids.filter(id => id === 'drawers')).toHaveLength(1)
+    expect(ids.includes('objects-panel')).toBe(objectsOpen)
+    expect(ids.includes('view-panel')).toBe(viewOpen)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(html).not.toContain('data-view-resized')
+    expect(html).not.toContain('--view-panel-height')
+    expect(html).not.toContain('id="view-panel-resize"')
   })
 })
