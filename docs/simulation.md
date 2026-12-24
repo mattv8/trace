@@ -141,6 +141,22 @@ that a model predicts physical temperature behavior.
   that small. An ideal source on a net with a large capacitor and no current of
   its own can stop a run for the same reason. Give the net a load, or the source
   1 mΩ. Whether that happens can depend on the processor.
+  With an inductive lead, a fast rise in a load's demand for current can
+  stop the solver near `knee_v`, especially without a local capacitor.
+  Neither a shorter `max_step_s` nor `gear` reliably cures that failure.
+  Check the actual lead resistance, damping and local capacitance. Adding
+  a capacitor or damping changes the circuit. A stopped run gives no verdict.
+- Version 2 of the TLV803EA29 and TPS3808G01 takes extra steps to count a
+  dip and follow recovery. A long train of dips can exceed 100,000 samples
+  or 16 MiB of solver output. In a 14-run stress check on each of ngspice
+  45.2 and 47, four runs were unavailable, up from none: both supervisors
+  at 300 and 500 cycles. For example, give the TPS3808G01 3.3 V, a 10 kΩ
+  RESET pull-up and a 46,446.91 Hz sine on SENSE (0.43 V centre, 0.12625 V
+  amplitude). With `gear`, `step_s` a quarter period and `max_step_s` a
+  fortieth, the 300-cycle run exceeded 16 MiB. A point-limit refusal may
+  say “Invalid or incomplete simulation output”. Neither refusal gives a
+  waveform or verdict. Shorten the run only if it still covers the event
+  and the history that determines RESET.
 - Sources support `dc`, `current`, `pulse`, `sine` and `pwl`. Connect
   `net` to `return_net` (defaults to the explicit ground). PWL points
   are increasing `[seconds, volts]` pairs. A PWL corner value changes

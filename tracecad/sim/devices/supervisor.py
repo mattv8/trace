@@ -134,6 +134,9 @@ def delayed_reset(index: int, monitor: Monitor) -> tuple[list[str], str]:
         # visits below add up however short they are.
         *decision(below, shared, monitor.below, within),
         *doubt(below, shared, within),
+        # On returning to the band, trap carries half a step of the old emptying rate into a count that should
+        # hold. Limit that step too: a tiny residual times a long step can otherwise start the next dip below zero.
+        *decision(f"abovez{index}", shared, monitor.above, within),
         *timer(dip, shared, (f"({monitor.below}) ? {monitor.speed}*{fill(dip, monitor.notice_s)}"
                              f" : (({monitor.above}) ? {empty(dip, within)} : 0)"), f"({monitor.above}) ? 0 : {_REST_V}"),
         *_in_small_parts(dip),
@@ -145,14 +148,15 @@ def delayed_reset(index: int, monitor: Monitor) -> tuple[list[str], str]:
 
 
 def _in_small_parts(dip: str) -> list[str]:
-    """Let a dip fill in steps of at most 14 %, because its rate changes with the depth of the supply.
+    """Resolve a curved valley while the count fills, even without a source corner at its deepest point.
 
-    The step limiter of a switch counts in units of 50 mV. On this scale of 1 V these are small enough for a filling dip
-    and still large enough for one that is emptied quickly.
+    The step limiter of a switch adds 50 mV to its allowance. Keep this a tenth of the spacing (0.5 V) as
+    well as spacing the crossings by 1/32 of a count.
     """
     part = f"{dip}part"
-    levels = [f"{tenth / 10:g}" for tenth in range(1, 10)]
-    return [f"b{part} {part} 0 v=v({dip})/{_FULL_V}",
+    divisions = 32
+    levels = [f"{n / 2:g}" for n in range(1, divisions)]
+    return [f"b{part} {part} 0 v=v({dip})*{divisions / 2 / _FULL_V:g}",
             *(line for number, level in enumerate(levels) for line in (
                 f".model {part}{number} sw(ron=1e12 roff=1e12 vt={level} vh=0)", f"s{part}{number} 0 0 {part} 0 {part}{number}"))]
 

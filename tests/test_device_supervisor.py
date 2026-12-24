@@ -505,3 +505,42 @@ def test_a_dip_cannot_be_noticed_after_the_output_has_changed():
     supervisor.validate({"glitch_immunity": 10e-6, "assertion_delay": 30e-6})
     with pytest.raises(ValueError, match="assertion_delay"):
         supervisor.validate({"glitch_immunity": 50e-6, "assertion_delay": 30e-6})
+
+
+@requires_ngspice
+def test_a_recovered_dip_leaves_no_charge_in_the_band():
+    """A 30 ns dip, a full recovery, then a slow return into the band before the next dip."""
+    design = _supervised("tps3808g01", [(0, 0.43)], pull="10k", duration_s=230.2e-6, step_s=80e-6, solver={"method": "trap"})
+    points_us = [(0, 0.43), (1, 0.43), (1.01, 0.4), (1.04, 0.4), (1.05, 0.408), (20, 0.408),
+                 (20.2, 0.43), (180.2, 0.408), (185.2, 0.408), (186.2, 0.38), (230.2, 0.38)]
+    design["simulation_spec"]["testbenches"][0]["sources"][0]["points"] = [[us * 1e-6, v] for us, v in points_us]
+    # Integrating the 1 us ramp from the falling threshold to 380 mV, then the constant plateau, gives
+    # 202.733 to 203.269 us including ±0.05 % on the threshold and ±1 % on the 20 us notice time.
+    [(asserted, _)] = _resets(design)
+    assert 202.73e-6 <= asserted <= 203.27e-6
+
+
+@requires_ngspice
+def test_a_single_curved_dip_counts_its_full_depth():
+    """One valley of SENSE, with no corner to tell the solver where its bottom is."""
+    period = 1 / 62_400
+    design = _supervised("tps3808g01", [(0, 0.5)], pull="10k", duration_s=period, step_s=period / 4, solver={"method": "gear"})
+    bench = design["simulation_spec"]["testbenches"][0]
+    bench["sources"][0] = {"id": "watched", "kind": "sine", "net": "SENSE", "value": 0.5, "amplitude": 0.257, "frequency_hz": 62_400}
+    bench["probes"].append({"id": "sense", "kind": "voltage", "net": "SENSE"})
+    wave = solve(design, {}).wave
+    supply, reset, sense = (trace["values"] for trace in wave["traces"])
+    # Integrate the overdrive law between accepted samples at the lowest possible threshold. Clip each
+    # crossing to its time below threshold; a linear overdrive raised to 0.85 has a 1.85-power integral.
+    falling = 0.405 * 0.9995
+    dose = 0.0
+    for (start, a), (end, b) in pairwise(zip(wave["x"], sense, strict=True)):
+        if min(a, b) >= falling:
+            continue
+        duration = end - start
+        if max(a, b) > falling:
+            duration *= (falling - min(a, b)) / abs(a - b)
+        x, y = ((max(1 - v / falling, 0) + 0.015) / 0.065 for v in (a, b))
+        dose += duration * ((y**1.85 - x**1.85) / (1.85 * (y - x)) if x != y else x**0.85)
+    assert dose > 20e-6 * 1.01
+    assert reset[-1] < 0.5 * supply[-1]
