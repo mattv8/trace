@@ -41,6 +41,8 @@ LIMITATIONS = [
     ("Every further crossing of the falling threshold of SENSE or of the minimum of the supply within one dip can add an "
      "error of 0.1 % of that shortest time, 2 ns with these values. With many short visits, set max_step_s well below the "
      "shortest time that SENSE and the supply stay on either side of these levels."),
+    ("For a ripple on a dip, or a dip in several pieces with slopes, set max_step_s to a tenth of a period or slope. With "
+     "coarser steps the count was up to 5 % too low."),
     ("RESET is released the release delay after SENSE has passed the rising threshold with a valid supply, counted anew after "
      "every noticed dip."),
     "Below the power-on voltage the output is not characterized. Supply current and output leakage are not modelled.",

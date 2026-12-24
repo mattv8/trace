@@ -30,6 +30,8 @@ LIMITATIONS = [
     ("Every further crossing of the falling threshold within one dip can add an error of 0.1 % of that shortest time, 2 ns "
      "with these values. With many short visits, set max_step_s well below the shortest time that the supply stays on either "
      "side of the threshold."),
+    ("For a ripple on a dip, or a dip in several pieces with slopes, set max_step_s to a tenth of a period or slope. With "
+     "coarser steps the count was up to 5 % too low."),
     ("RESET falls so long after a dip was noticed that both together take the assertion delay at 10 % overdrive. It is "
      "released the release delay after the supply has passed the rising threshold, counted anew after every noticed dip."),
     "Below the power-on valid voltage the output is not characterized. Supply current and output leakage are not modelled.",
