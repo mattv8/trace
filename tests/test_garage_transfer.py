@@ -113,7 +113,7 @@ def corners():
 @pytest.mark.parametrize("name", CORNER_VALUES)
 def test_every_corner_uses_the_value_of_its_source(corners, name):
     sourced = CORNER_VALUES[name]
-    assert [values[name] for values in corners] == pytest.approx(sourced if isinstance(sourced, tuple) else [sourced] * 3, rel=1e-6)
+    assert [values[name] for values in corners] == pytest.approx(sourced if isinstance(sourced, tuple) else [sourced] * 3, rel=1e-6, abs=0)
 
 
 def test_no_value_of_a_corner_lacks_a_source(corners):
