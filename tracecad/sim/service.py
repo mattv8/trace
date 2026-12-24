@@ -10,6 +10,7 @@ from . import models
 from .bench import evaluate
 from .connectivity import resolve_elements
 from .contracts import SimulationSpec
+from .devices import known_fault
 from .firmware import replay
 
 DISPLAY_POINTS = 2000
@@ -45,10 +46,21 @@ def _corners(bench: dict) -> list[dict]:
     return bench.get("corners") or [{"id": "nominal"}]
 
 
+def _known_faults(models_by_ref: dict[str, dict]) -> list[dict]:
+    """One diagnostic for each bound device version that is known to show a wrong result without a message."""
+    affected = {}
+    for ref, model in sorted(models_by_ref.items()):
+        fault = known_fault(model["kind"], model["version"]) if model["kind"] in models.DEVICES else None
+        if fault:
+            affected.setdefault((model["id"], model["version"], fault), []).append(ref)
+    return [{"code": "KNOWN_FAULT", "message": f"{', '.join(refs)} ({name} version {version}): {fault}"}
+            for (name, version, fault), refs in affected.items()]
+
+
 def inspect_design(design: dict) -> dict:
     spec = design.get("simulation_spec") or {}
     bindings = spec.get("bindings", {})
-    parts, diagnostics, missing, unverified = [], [], [], []
+    parts, diagnostics, missing, unverified, resolved = [], [], [], [], {}
     terminals = total = 0
     for component in design["components"]:
         ref = component["ref"]
@@ -66,6 +78,7 @@ def inspect_design(design: dict) -> dict:
             parts.append({"ref": ref, "model": str(error), "fidelity": "unsupported", "source": ""})
             continue
         terminals += count
+        resolved[ref] = model
         if not model["verified"]:
             unverified.append(ref)
         behavioral = model["kind"] in models.DEVICES or model["kind"] in {"port", "digital", "regulator", "opamp", "comparator"}
@@ -78,6 +91,7 @@ def inspect_design(design: dict) -> dict:
     defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
     if not benches:
         diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
+    diagnostics += _known_faults(resolved)
     if unverified:
         diagnostics.append({"code": "UNVERIFIED", "message": "Model approximations are exploratory; qualification requires independent evidence."})
     required = set(spec.get("requirements", {}))

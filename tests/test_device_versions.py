@@ -2,8 +2,9 @@ import hashlib
 
 import pytest
 
+from tracecad.sim import service
 from tracecad.sim.compiler import compile_circuit
-from tracecad.sim.devices import versions
+from tracecad.sim.devices import known_fault, versions
 from tracecad.sim.models import inspect, resolve
 
 
@@ -81,3 +82,40 @@ def test_persisted_spec_compiles_second_version_models():
         "9b9b6f649b26470292f7e93ddfd57fcc6503ea0a891eaa619449778250d10197"
     )
     assert all(model["version"] == "2" for model in result["models"].values())
+
+
+@pytest.mark.parametrize(("faulty", "version", "expected"), [
+    ([], "1", None),
+    (["1"], "2", None),
+    (["1"], "1", "It can stay off. Version 2 cures it."),
+    (["1", "2"], "1", "It can stay off. Version 3 cures it."),
+    (["1", "2", "3"], "2", "It can stay off. No released version cures it yet."),
+])
+def test_a_known_fault_names_the_version_that_cures_it(monkeypatch, faulty, version, expected):
+    released = versions("tps2116")
+    assert list(released) == ["1", "2", "3"]
+    for name, entry in list(released.items()):
+        kept = {key: value for key, value in entry.items() if key != "known_fault"}
+        monkeypatch.setitem(released, name, kept | ({"known_fault": "It can stay off."} if name in faulty else {}))
+    assert known_fault("tps2116", version) == expected
+
+
+def test_a_design_that_pins_a_faulty_version_is_told_and_its_circuit_stays_the_same(monkeypatch):
+    design = _power_design("31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
+                           "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e")
+    second = design["components"][1]
+    design["components"].append({**second, "ref": "U3"})
+    design["simulation_spec"]["bindings"]["U3"] = design["simulation_spec"]["bindings"]["U2"]
+    design["simulation_spec"] |= {"version": 1, "testbenches": [
+        {**POWER_BENCH, "id": "idle", "probes": [{"id": "out", "kind": "voltage", "net": "OUT"}]}]}
+    released = versions("tps2116")
+    monkeypatch.setitem(released, "1", {key: value for key, value in released["1"].items() if key != "known_fault"})
+    before = service.compile_report(design, {})
+    monkeypatch.setitem(released, "1", released["1"] | {"known_fault": "It can stay off."})
+    after = service.compile_report(design, {})
+    assert before["status"] == after["status"] == "compiled"
+    assert (after["compiled_sha256"], after["models"]) == (before["compiled_sha256"], before["models"])
+    told = [item for item in after["diagnostics"] if item["code"] == "KNOWN_FAULT"]
+    (fault,) = [item["message"] for item in told if "tps2116" in item["message"]]
+    assert fault.startswith("U2, U3 (tps2116 version 1): It can stay off. Version ")
+    assert not any("tps2116" in item["message"] for item in before["diagnostics"] if item["code"] == "KNOWN_FAULT")
