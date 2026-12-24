@@ -15,8 +15,10 @@ from shapely.prepared import prep
 from tracecad.sim.parity import _children
 
 from . import kicad
+from .outlines import TOUCHING_MM
 
 _ROUNDING_MM = 1e-3
+_MOST_DOUBTS = 8
 _CURVE_ERROR_MM = 0.01  # KiCad draws curves as straight lines that stray by up to half of this.
 
 Cut = tuple[str, BaseGeometry]  # A place without copper, with its name.
@@ -25,12 +27,26 @@ Place = tuple[str, str]  # Net and layer.
 
 @dataclass(frozen=True)
 class Shape:
-    """Copper of one net on one layer. `follows_zones` tells whether a zone's own least distance holds for it."""
+    """Copper of one net on one layer. `follows_zones` tells whether a zone's own least distance holds for it.
+
+    `around` names a pad whose outline is unknown but lies within the area.
+    """
 
     net: str
     layer: str
     area: BaseGeometry
     follows_zones: bool = True
+    around: str = ""
+
+    def refuse_contact(self, other: str, advice: str) -> None:
+        """Copper of two nets that touches, or could if only the outline around a pad is known."""
+        if self.around:
+            raise ValueError(f"the outline of pad {self.around} is not supported, and the rectangle around it touches {other}")
+        raise ValueError(f"{other} touches {self.owner}{advice}")
+
+    @property
+    def owner(self) -> str:
+        return self.net or "a loose pad"
 
 
 @dataclass(frozen=True)
@@ -63,16 +79,16 @@ def saved_fills(zones: Iterable[tuple[str, list]], names: list[str], copper: lis
             for layer in layers:
                 keepouts[layer].append(("a rule area without copper", outline))
     shapes: dict[Place, list[BaseGeometry]] = {}
-    doubts: dict[Place, list[str]] = {}
+    close: dict[Place, set[tuple[float, str]]] = {}
     for pour in pours:
         others = [shape for shape in (*copper, *(Shape(other.net, other.layer, other.copper) for other in pours))
                   if shape.layer == pour.layer and shape.net != pour.net]
         _refuse_contradictions(pour, others, [*cuts, *keepouts[pour.layer]])
         _refuse_wrong_order(pour, pours)
         shapes.setdefault((pour.net, pour.layer), []).append(pour.copper)
-        doubts.setdefault((pour.net, pour.layer), []).extend(_doubts(pour, others))
+        close.setdefault((pour.net, pour.layer), set()).update(_close_to(pour, others))
     merged = (Shape(net, layer, unary_union(areas)) for (net, layer), areas in shapes.items())
-    return [shape for shape in merged if not shape.area.is_empty], doubts
+    return [shape for shape in merged if not shape.area.is_empty], {place: _doubts(place, found) for place, found in close.items()}
 
 
 def _filled(net: str, zone: list, outline: BaseGeometry) -> dict[str, list[BaseGeometry]]:
@@ -92,32 +108,37 @@ def _filled(net: str, zone: list, outline: BaseGeometry) -> dict[str, list[BaseG
 
 def _refuse_contradictions(pour: _Pour, others: list[Shape], cuts: list[Cut]) -> None:
     fill, inside = f"the {pour.net} fill on {pour.layer}", prep(pour.copper.buffer(-_ROUNDING_MM))
+    shapely.prepare(pour.copper)
     for shape in others:
-        if inside.intersects(shape.area):
-            raise ValueError(f"{fill} touches {_owner(shape)}; refill the zones")
+        if shapely.dwithin(pour.copper, shape.area, TOUCHING_MM):
+            shape.refuse_contact(fill, "; refill the zones")
     for name, area in cuts:
         if inside.intersects(area):
             raise ValueError(f"{fill} covers {name}; refill the zones")
 
 
-def _doubts(pour: _Pour, others: list[Shape]) -> list[str]:
-    """A sentence about the nearest copper to which the fill keeps less than its own zone asks for."""
+def _close_to(pour: _Pour, others: list[Shape]) -> list[tuple[float, str]]:
+    """The nearest copper to which the fill keeps less than its own zone asks for: the distance and a sentence."""
     least = pour.clearance - _CURVE_ERROR_MM
-    if least <= 0:
-        return []
-    shapely.prepare(pour.copper)
-    close = [shape for shape in others if shape.follows_zones and shapely.dwithin(pour.copper, shape.area, least)]
+    close = [shape for shape in others if least > 0 and shape.follows_zones and shapely.dwithin(pour.copper, shape.area, least)]
     if not close:
         return []
-    nearest = min(close, key=lambda shape: pour.copper.distance(shape.area))
-    distance = pour.copper.distance(nearest.area)
-    return [(f"The {pour.net} fill on {pour.layer} keeps {distance:.3f} mm to {_owner(nearest)}, less than the {pour.clearance:g} mm "
-             "of its own zone. Either a board rule allows this, or the fill is older than the zone's setting; the native check "
-             "refills and shows which.")]
+    distance, owner = min((pour.copper.distance(shape.area), shape.owner) for shape in close)
+    return [(distance, (f"The {pour.net} fill on {pour.layer} keeps {distance:.3f} mm to {owner}, less than the {pour.clearance:g} mm "
+                        "of its own zone. Either a board rule allows this, or the fill is older than the zone's setting; the "
+                        "native check refills and shows which."))]
 
 
-def _owner(shape: Shape) -> str:
-    return shape.net or "a loose pad"
+def _doubts(place: Place, close: set[tuple[float, str]]) -> list[str]:
+    """The sentences, nearest first. Beyond a few, one line stands for the rest."""
+    ordered = sorted(close)
+    sentences = list(dict.fromkeys(sentence for _, sentence in ordered))
+    if len(sentences) <= _MOST_DOUBTS:
+        return sentences
+    nearest = next(distance for distance, sentence in ordered if sentence == sentences[_MOST_DOUBTS])
+    net, layer = place
+    return [*sentences[:_MOST_DOUBTS], (f"{len(sentences) - _MOST_DOUBTS} more places of the {net} fill on {layer} keep less than "
+                                        f"their zone asks for, {nearest:.3f} mm or more.")]
 
 
 def _refuse_wrong_order(pour: _Pour, pours: list[_Pour]) -> None:

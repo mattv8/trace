@@ -128,7 +128,7 @@ class Provenance(Contract):
     highest_hz: Positive
     resistive_to_hz: Positive | None = None
     assumptions: list[Sentence] = Field(max_length=32)
-    doubts: list[Sentence] = Field(default_factory=list, max_length=8)
+    doubts: list[Sentence] = Field(default_factory=list, max_length=9)
 
     @model_validator(mode="after")
     def names_its_own_stack(self):

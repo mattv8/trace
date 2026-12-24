@@ -14,6 +14,9 @@ from .stack import Stackup, number
 Point = tuple[float, float]
 
 PAD_SHAPES = {"circle", "rect", "roundrect", "oval"}
+CURVE_ERROR_MM = 1e-3
+_LEAST_QUARTER = 16  # Lines per quarter of a circle, however small.
+_CORNERS = {"top_left": (-1, -1), "top_right": (1, -1), "bottom_left": (-1, 1), "bottom_right": (1, 1)}
 # Items on copper that the layout reads, or that KiCad never plots.
 _KNOWN_COPPER = {"segment", "arc", "via", "zone", "footprint", "pad", "generated", "group", "point", "image"}
 _VARYING = ("padstack", "backdrill", "tertiary_drill", "front_post_machining", "back_post_machining")
@@ -104,9 +107,24 @@ def pad_shape(pad: list, center: Point) -> BaseGeometry:
     ratio = 0 if kind == "rect" else 0.5
     if kind == "roundrect" and _children(pad, "roundrect_rratio"):
         ratio = number(only(pad, "roundrect_rratio")[1])
-    if not 0 <= ratio <= 0.5 or _children(pad, "chamfer"):
+    cut = number(only(pad, "chamfer_ratio")[1]) if kind == "roundrect" and _children(pad, "chamfer") else 0.0
+    if not 0 <= ratio <= 0.5 or not 0 <= cut <= 0.5 or kind != "roundrect" and _children(pad, "chamfer"):
         raise ValueError("unsupported pad corners")
-    return rounded_box(center, width, height, ratio * min(width, height), placement(pad)[2])
+    shorter, angle = min(width, height), placement(pad)[2]
+    shape = rounded_box(center, width, height, ratio * shorter, 0.0)
+    for corner in (only(pad, "chamfer")[1:] if cut else ()):
+        shape = _chamfered(shape, center, (width, height), str(corner), cut * shorter)
+    return affinity.rotate(shape, -angle, origin=center)
+
+
+def _chamfered(shape: BaseGeometry, center: Point, size: tuple[float, float], corner: str, cut: float) -> BaseGeometry:
+    """A pad with one of its corners cut straight instead of rounded. KiCad's y axis points down."""
+    if corner not in _CORNERS:
+        raise ValueError("unsupported pad corners")
+    (right, down), (width, height) = _CORNERS[corner], size
+    x, y = center[0] + right * width / 2, center[1] + down * height / 2
+    (x0, x1), (y0, y1) = sorted((x, center[0])), sorted((y, center[1]))
+    return shape.union(box(x0, y0, x1, y1)).difference(Polygon([(x, y), (x - right * cut, y), (x, y - down * cut)]))
 
 
 def rounded_box(center: Point, width: float, height: float, radius: float, angle: float) -> BaseGeometry:
@@ -114,8 +132,14 @@ def rounded_box(center: Point, width: float, height: float, radius: float, angle
     dx, dy = width / 2 - radius, height / 2 - radius
     shape = box(x - dx, y - dy, x + dx, y + dy)
     if radius:
-        shape = shape.buffer(radius)
+        shape = widened(shape, radius)
     return affinity.rotate(shape, -angle, origin=center)
+
+
+def widened(shape: BaseGeometry, radius: float) -> BaseGeometry:
+    """Everything within a radius of a shape. The straight lines that stand for a curve lie at most 1 um inside of it."""
+    step = 2 * math.acos(max(0.0, 1 - CURVE_ERROR_MM / radius))
+    return shape.buffer(radius, quad_segs=max(_LEAST_QUARTER, math.ceil(math.pi / 2 / step)))
 
 
 def corners(node: list) -> list[Point]:

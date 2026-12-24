@@ -4,7 +4,7 @@ import math
 
 Matrix = list[list[float]]
 
-_LIFT = 1e-9  # Raises both forms a little, so that rounding does not decide where they vanish.
+_LIFT = 1e-9
 _RATIO_ERROR = 1e-9
 
 
@@ -30,18 +30,29 @@ def solve(matrix: list[list[float]], columns: list[list[float]]) -> list[list[fl
     return [[rows[i][size + k] for i in range(size)] for k in range(len(columns))]
 
 
-def least_ratio(numerator: Matrix, denominator: Matrix) -> float:
-    """The smallest ratio of two positive quadratic forms over all vectors: their smallest generalised eigenvalue.
+def plus(one: Matrix, other: Matrix, factor: float = 1.0) -> Matrix:
+    return [[a + factor * b for a, b in zip(*rows)] for rows in zip(one, other)]
 
-    Vectors that make both forms vanish do not count.
+
+def least_ratio(numerator: Matrix, denominator: Matrix) -> float:
+    """The smallest ratio of two quadratic forms over all vectors: their smallest generalised eigenvalue, never rounded up.
+
+    Loops that are the same in both forms count once, and loops that vanish in both do not count.
     """
-    size = range(len(numerator))
-    lifted = [[[value * (1 + _LIFT) if i == j else value for j, value in enumerate(row)] for i, row in enumerate(matrix)]
-              for matrix in (numerator, denominator)]
-    low, high = 0.0, min(numerator[k][k] / denominator[k][k] for k in size)
+    if numerator == denominator:
+        return 1.0
+    loops = list(zip(numerator, denominator))
+    kept = [k for k, loop in enumerate(loops) if loop not in loops[:k] and any(map(any, loop))]
+    above = [[numerator[i][j] for j in kept] for i in kept]
+    # A larger denominator and a smaller numerator can only lower the ratio, and this outweighs all rounding.
+    below = [[denominator[i][j] * (1 + _LIFT) if i == j else denominator[i][j] for j in kept] for i in kept]
+    above = [[value * (1 - _LIFT) if i == j else value for j, value in enumerate(row)] for i, row in enumerate(above)]
+    if not positive_definite(above):
+        return 0.0
+    low, high = 0.0, min(above[k][k] / below[k][k] for k in range(len(kept)))
     while high - low > _RATIO_ERROR * high:
         middle = (low + high) / 2
-        if positive_definite([[above - middle * below for above, below in zip(*rows)] for rows in zip(*lifted)]):
+        if positive_definite([[a - middle * b for a, b in zip(*rows)] for rows in zip(above, below)]):
             low = middle
         else:
             high = middle

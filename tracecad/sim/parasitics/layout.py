@@ -5,11 +5,12 @@ import math
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import cached_property
-from itertools import chain
+from itertools import chain, pairwise
 from pathlib import Path
-from typing import TypeVar
+from typing import NamedTuple, TypeVar
 
 import sexpdata
+import shapely
 from shapely.geometry import LineString
 from shapely.geometry import Point as Location
 from shapely.geometry.base import BaseGeometry
@@ -54,6 +55,16 @@ class Pad:
         shrink = math.sqrt(self.shape.area / (first * second))
         return max(first, second) * shrink, min(first, second) * shrink
 
+    @property
+    def middle_line(self) -> tuple[Point, Point]:
+        """Ends of the line that divides that rectangle along its length."""
+        corners = list(self.shape.minimum_rotated_rectangle.exterior.coords)
+        a, b = max(pairwise(corners[:3]), key=lambda ends: math.dist(*ends))
+        scale = self.sides[0] / math.dist(a, b) / 2
+        dx, dy = (b[0] - a[0]) * scale, (b[1] - a[1]) * scale
+        x, y = self.center
+        return (x - dx, y - dy), (x + dx, y + dy)
+
 
 @dataclass(frozen=True)
 class Track:
@@ -79,20 +90,26 @@ class Via:
     layers: tuple[str, ...]
 
 
+class Hole(NamedTuple):
+    """A plated hole. Of a slot, `drill` is the narrower side."""
+
+    net: str
+    at: Point
+    drill: float
+    upper: str
+    lower: str
+
+
 class Layout:
     """One parsed board, bound to its exact bytes, whose pads match the design."""
 
     def __init__(self, design: dict, board: Path, stack: Stackup):
         self.design = design
         self._known: dict[tuple[Callable, str], object] = {}
-        findings = board_parity(design, board)
-        if any(finding.get("severity") != "warning" or finding.get("code") != UNLISTED_PADS for finding in findings):
-            raise ValueError("board parity findings")
-        data = board.read_bytes()
-        root = sexpdata.loads(data.decode("utf-8"))
-        # Ensure parity was evaluated against exactly the bytes used here.
-        if board_parity(design, board) != findings or board.read_bytes() != data:
-            raise ValueError("board changed during parity check")
+        try:
+            root, data, findings = _read(design, board)
+        except RecursionError:
+            raise ValueError("the board file is nested too deeply") from None
         self.sha256 = hashlib.sha256(data).hexdigest()
         self.warnings = [finding["message"] for finding in findings]
         self.stack = stack
@@ -130,9 +147,26 @@ class Layout:
         for footprint in self._footprints:
             kicad.reject_copper_artwork(footprint, "fp_")
             self._refuse_zones(net, footprint)
-            pads.update(_distinct(self._pad(footprint, pad, net, ("smd",)) for pad in _children(footprint, "pad")
+            pads.update(_distinct(self._pad(footprint, pad, net, ("smd",), cut_corners=False) for pad in _children(footprint, "pad")
                                   if _pad_net(pad, self._table) == net))
         return pads
+
+    def lands(self, net: str) -> dict[str, list[BaseGeometry]]:
+        """The pads and rings of a net on every layer. Those that touch are one piece."""
+        shapes: dict[str, list[BaseGeometry]] = {}
+        for pad in self.simple_pads(net):
+            for layer in pad.layers:
+                shapes.setdefault(layer, []).append(pad.shape)
+        for via in self.vias(net):
+            for layer in via.layers:
+                shapes.setdefault(layer, []).append(kicad.widened(Location(via.at), via.size / 2))
+        joined = ((layer, unary_union(areas)) for layer, areas in shapes.items())
+        return {layer: list(getattr(area, "geoms", [area])) for layer, area in joined}
+
+    def joined(self, net: str) -> dict[str, BaseGeometry]:
+        """All copper of a net without its zones, as one shape on every layer."""
+        return {layer: unary_union([shape.area for shape in self.copper if (shape.net, shape.layer) == (net, layer)])
+                for layer in self.stack.names}
 
     def simple_pads(self, net: str) -> list[Pad]:
         """The pads of a net that the extractor can represent, where missing ones only leave out a parallel path."""
@@ -203,6 +237,15 @@ class Layout:
         return [*self._routed(), *self._rings(), *self._surface_pads()]
 
     @cached_property
+    def plated(self) -> list[Hole]:
+        """Every plated hole with the layers between which it conducts."""
+        vias = ((item, self._via(item)) for item in _children(self._root, "via"))
+        pads = ((pad, kicad.pad_center(footprint, pad)) for footprint, pad in self._all_pads() if str(pad[2]) == "thru_hole")
+        ends = self.stack.names[0], self.stack.names[-1]
+        return [*(Hole(kicad.routed_net(item, self._nets), via.at, via.drill, via.layers[0], via.layers[-1]) for item, via in vias),
+                *(Hole(_pad_net(pad, self._table), center, min(outlines.drill(pad)), *ends) for pad, center in pads)]
+
+    @cached_property
     def cuts(self) -> list[Cut]:
         """Where the board itself ends, on every layer: its milled edges and unplated holes."""
         edges = [outlines.drawn(item) for item in self._root if _is_edge(item, "gr_")]
@@ -221,15 +264,15 @@ class Layout:
                 own.setdefault(shape.layer, []).append(shape.area)
             else:
                 others.append(shape)
-        joined = {layer: prep(unary_union(areas)) for layer, areas in own.items()}
+        joined = {layer: unary_union(areas) for layer, areas in own.items()}
+        shapely.prepare(list(joined.values()))
         for shape in others:
-            if shape.layer in joined and joined[shape.layer].intersects(shape.area):
-                raise ValueError(f"{net} touches {shape.net or 'a loose pad'} on {shape.layer}; "
-                                 "the board breaks its own rules")
+            if shape.layer in joined and shapely.dwithin(joined[shape.layer], shape.area, outlines.TOUCHING_MM):
+                shape.refuse_contact(net, f" on {shape.layer}; the board breaks its own rules")
         routed = prep(unary_union([
-            *(track.line.buffer(track.width / 2) for track in self.tracks(net)),
-            *(Location(via.at).buffer(via.size / 2) for via in self.vias(net)),
-            *(Location(pad.center).buffer(pad.drill / 2) for pad in self.simple_pads(net) if pad.drill)]))
+            *(kicad.widened(track.line, track.width / 2) for track in self.tracks(net)),
+            *(kicad.widened(Location(via.at), via.size / 2) for via in self.vias(net)),
+            *(kicad.widened(Location(pad.center), pad.drill / 2) for pad in self.simple_pads(net) if pad.drill)]))
         for name, area in self.cuts:
             if routed.intersects(area):
                 raise ValueError(f"{name} cuts through {net}")
@@ -237,36 +280,36 @@ class Layout:
     def _routed(self) -> Iterator[Shape]:
         for item in _children(self._root, "segment"):
             track = self._track(item)
-            yield Shape(kicad.routed_net(item, self._nets), track.layer, track.line.buffer(track.width / 2))
+            yield Shape(kicad.routed_net(item, self._nets), track.layer, kicad.widened(track.line, track.width / 2))
         for item in _children(self._root, "arc"):
             width = number(kicad.only(item, "width")[1])
-            yield Shape(kicad.routed_net(item, self._nets), kicad.layer(item), outlines.arc(item).buffer(width / 2))
+            yield Shape(kicad.routed_net(item, self._nets), kicad.layer(item), kicad.widened(outlines.arc(item), width / 2))
 
     def _rings(self) -> Iterator[Shape]:
         """Copper around plated holes. KiCad may leave out an unused ring, but never the hole."""
         plated = []
         for item in _children(self._root, "via"):
             via = self._via(item)
-            ring, hole = (Location(via.at).buffer(size / 2) for size in (via.size, via.drill))
-            plated.append((item, kicad.routed_net(item, self._nets), ring, hole, via.layers, True))
+            ring, hole = (kicad.widened(Location(via.at), size / 2) for size in (via.size, via.drill))
+            plated.append((item, kicad.routed_net(item, self._nets), ring, hole, via.layers, True, ""))
         for footprint, pad in self._all_pads():
             if str(pad[2]) == "thru_hole":
                 center = kicad.pad_center(footprint, pad)
                 ring, hole = outlines.pad_area(pad, center), outlines.hole(pad, center)
                 plated.append((pad, _pad_net(pad, self._table), ring.union(hole), hole, tuple(self.stack.names),
-                               outlines.follows_zones(footprint, pad)))
-        for item, net, ring, hole, layers, follows in plated:
+                               outlines.follows_zones(footprint, pad), _around(footprint, pad)))
+        for item, net, ring, hole, layers, follows, around in plated:
             inner = kicad.is_set(item, "remove_unused_layers") or kicad.is_set(item, "start_end_only")
             outer = kicad.is_set(item, "remove_unused_layers") and not kicad.is_set(item, "keep_end_layers")
             for layer in layers:
                 may_lack = outer if layer in (layers[0], layers[-1]) else inner
-                yield Shape(net, layer, hole if may_lack else ring, follows)
+                yield Shape(net, layer, hole if may_lack else ring, follows, "" if may_lack else around)
 
     def _surface_pads(self) -> Iterator[Shape]:
         for footprint, pad in self._all_pads():
             if str(pad[2]) in {"smd", "connect"}:
                 area, follows = outlines.pad_area(pad, kicad.pad_center(footprint, pad)), outlines.follows_zones(footprint, pad)
-                yield from (Shape(_pad_net(pad, self._table), layer, area, follows)
+                yield from (Shape(_pad_net(pad, self._table), layer, area, follows, _around(footprint, pad))
                             for layer in kicad.copper_layers(pad, self.stack.names))
 
     def _net_pads(self, net: str) -> Iterator[tuple[list, list]]:
@@ -280,7 +323,7 @@ class Layout:
     def _owns(self, item: list, net: str) -> bool:
         return kicad.routed_net(item, self._nets) == net
 
-    def _pad(self, footprint: list, pad: list, net: str, kinds: tuple[str, ...] = ("smd", "thru_hole")) -> Pad:
+    def _pad(self, footprint: list, pad: list, net: str, kinds: tuple[str, ...] = ("smd", "thru_hole"), cut_corners: bool = True) -> Pad:
         if len(pad) < 4 or str(pad[2]) not in kinds or str(pad[3]) not in kicad.PAD_SHAPES:
             raise ValueError(f"unsupported {net} pad")
         through = str(pad[2]) == "thru_hole"
@@ -296,6 +339,8 @@ class Layout:
             layers = self.stack.names
         if any(name not in self.stack.layers for name in layers) or (len(layers) < 2 if through else len(layers) != 1):
             raise ValueError("unsupported pad layers")
+        if _children(pad, "chamfer") and not cut_corners:
+            raise ValueError("unsupported pad corners")
         return Pad((_reference(footprint), pad[1]), center, tuple(layers), kicad.pad_shape(pad, center),
                    self._pad_drill(pad) if through else None)
 
@@ -334,6 +379,24 @@ def _distinct(pads: Iterable[Pad]) -> dict[Pin, Pad]:
     return pins
 
 
+def _around(footprint: list, pad: list) -> str:
+    """Name of a pad whose outline is only known to lie within its area."""
+    return "" if outlines.is_exact(pad) else ".".join(filter(None, (_reference(footprint), str(pad[1]))))
+
+
 def _is_edge(item: object, prefix: str) -> bool:
     return (isinstance(item, list) and bool(item) and str(item[0]).startswith(prefix)
             and any("Edge.Cuts" in names[1:] for names in _children(item, "layer")))
+
+
+def _read(design: dict, board: Path) -> tuple[list, bytes, list[dict]]:
+    """The parsed board, its bytes and its parity warnings."""
+    findings = board_parity(design, board)
+    if any(finding.get("severity") != "warning" or finding.get("code") != UNLISTED_PADS for finding in findings):
+        raise ValueError("board parity findings")
+    data = board.read_bytes()
+    root = sexpdata.loads(data.decode("utf-8"))
+    # Ensure parity was evaluated against exactly the bytes used here.
+    if board_parity(design, board) != findings or board.read_bytes() != data:
+        raise ValueError("board changed during parity check")
+    return root, data, findings

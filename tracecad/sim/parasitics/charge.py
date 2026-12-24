@@ -1,7 +1,8 @@
 """Capacitance of a routed net to its return, lumped at the net's terminals."""
 
 import math
-from itertools import pairwise
+from dataclasses import replace
+from itertools import combinations
 
 from shapely.geometry import Point as Location
 from shapely.ops import unary_union
@@ -18,6 +19,7 @@ from .stack import Stackup
 
 _MAX_PIECES = 160
 _FINEST_MM = 1.0
+_SHORTEST_MM = 1e-3
 _SMALL_PAD = 0.5  # Width over height above the plane below which the two ends of a pad share their field.
 _SMALL_PAD_EXCESS = 1 / 3
 
@@ -32,9 +34,9 @@ def cross_section(layer: str, width: float, stack: Stackup, plane: Plane) -> Cro
 def to_plane(edges: list[Edge], pads: list[Pad], stack: Stackup, plane: Plane) -> tuple[dict[Node, float], float]:
     """Capacitance in F at every node, and how much of the total is uncertain.
 
-    Tracks count outside pads. The rings of a via see a hole in the plane, so half of their capacitance to an
-    unbroken plane stands for a value between none and all of it. Pads much smaller than their height above the
-    plane come out up to a third too high.
+    Tracks count outside pads. The rings of a via or a plated pad on both outer layers see a hole in the plane, so half of
+    their capacitance to an unbroken plane stands for a value between none and all of it. Surface pads much smaller than
+    their height above the plane come out up to a third too high.
     """
     nodes: dict[Node, float] = {}
     uncertain = 0.0
@@ -47,32 +49,91 @@ def to_plane(edges: list[Edge], pads: list[Pad], stack: Stackup, plane: Plane) -
         value = per_metre[track.layer, track.width] * track.line.difference(lands[track.layer]).length * 1e-3
         for node in (edge.first, edge.second):
             nodes[node] = nodes.get(node, 0.0) + value / 2
+    outer = [layer for layer in (stack.names[0], stack.names[-1]) if layer != plane.layer]
     for pad in pads:
-        for layer in pad.layers:
-            if layer != plane.layer and (pad.drill is None or layer == pad.layers[0]):
-                length, width = pad.sides
-                value = _patch(length, width, layer, stack, plane)
-                if width < _SMALL_PAD * abs(stack.middle(layer) - plane.depth):
-                    uncertain += value * _SMALL_PAD_EXCESS
-                node = (pad.center, pad.layers[0])
-                nodes[node] = nodes.get(node, 0.0) + value
+        node, (length, width) = (pad.center, pad.layers[0]), pad.sides
+        if pad.drill is not None:
+            value = sum(_patch(length, width, layer, stack, plane) for layer in outer) / 2
+            uncertain += value
+        elif pad.layers[0] != plane.layer:
+            value = _patch(length, width, pad.layers[0], stack, plane)
+            if width < _SMALL_PAD * abs(stack.middle(pad.layers[0]) - plane.depth):
+                uncertain += value * _SMALL_PAD_EXCESS
+        else:
+            continue
+        nodes[node] = nodes.get(node, 0.0) + value
     rings: dict[Point, float] = {}
     for edge in edges:
         if isinstance(edge.piece, Barrel):
             rings[edge.piece.at] = edge.piece.size
     for at, size in rings.items():
         side = size * math.sqrt(math.pi) / 2
-        value = sum(_patch(side, side, layer, stack, plane) for layer in (stack.names[0], stack.names[-1])
-                    if layer != plane.layer and not lands[layer].covers(Location(at))) / 2
+        value = sum(_patch(side, side, layer, stack, plane) for layer in outer if not lands[layer].covers(Location(at))) / 2
         uncertain += value
         node = next(edge.first for edge in edges if isinstance(edge.piece, Barrel) and edge.piece.at == at)
         nodes[node] = nodes.get(node, 0.0) + value
     return nodes, uncertain
 
 
+def shared_field(edges: list[Edge], pads: list[Pad], stack: Stackup, plane: Plane) -> float:
+    """Least capacitance of tracks and surface pads together, against the sum of what each has alone.
+
+    Pieces that lie closer together than their height over the plane share their field. With the charges that they have
+    alone, the energy of all pairs gives a lower bound (Thomson). It counts in vacuum, where the field reaches furthest.
+    Tracks that follow each other share theirs already in the value per length.
+    """
+    vacuum = replace(stack, permittivity=tuple(1.0 for _ in stack.permittivity), solder_mask=None)
+    lands = {layer: unary_union([pad.shape for pad in pads if layer in pad.layers]) for layer in stack.layers}
+    pieces: list[tuple[Piece, Edge | None]] = []
+    alone: list[float] = []
+    for edge in edges:
+        if isinstance(track := edge.piece, Track):
+            per_metre = cross_section(track.layer, track.width, vacuum, plane).capacitance()
+            outside = track.line.difference(lands[track.layer])
+            for free in getattr(outside, "geoms", [outside]):
+                if free.length > _SHORTEST_MM:
+                    pieces.append((_flat(*free.coords, track.layer, track.width, stack), edge))
+                    alone.append(free.length * 1e-3 * per_metre)
+    for pad in pads:
+        if pad.drill is None and pad.layers[0] != plane.layer:
+            pieces.append((_flat(*pad.middle_line, pad.layers[0], pad.sides[1], stack), None))
+            alone.append(_patch(*pad.sides, pad.layers[0], vacuum, plane))
+    shared = sum(2 * alone[i] * alone[j] * _mean_potential(one, other, stack, plane)
+                 for (i, (one, edge)), (j, (other, next_edge)) in combinations(enumerate(pieces), 2) if not _follow(edge, next_edge))
+    return sum(alone) / (sum(alone) + shared) if pieces else 1.0
+
+
+def _follow(one: Edge | None, other: Edge | None) -> bool:
+    """Whether two tracks lead from a common end in different directions, as at a turn, and not beside each other."""
+    if one is None or other is None:
+        return False
+    ways = [{edge.first: (edge.piece.start, edge.piece.end), edge.second: (edge.piece.end, edge.piece.start)} for edge in (one, other)]
+    for node in ways[0].keys() & ways[1].keys():
+        (ax, ay), (bx, by) = ((end[0] - start[0], end[1] - start[1]) for start, end in (way[node] for way in ways))
+        if ax * bx + ay * by <= 0:
+            return True
+    return False
+
+
+def _flat(start: Point, end: Point, layer: str, width: float, stack: Stackup) -> Piece:
+    return Piece((*start, stack.middle(layer)), (*end, stack.middle(layer)), width, stack.layers[layer][1])
+
+
+def _mean_potential(one: Piece, other: Piece, stack: Stackup, plane: Plane) -> float:
+    """Potential in V along one piece per coulomb spread along another, over the surface of a plane in vacuum."""
+    above = one.start[2] < plane.depth
+    if (other.start[2] < plane.depth) != above:
+        return 0.0
+    top, thickness = stack.layers[plane.layer]
+    image = other.mirrored(top if above else top + thickness)
+    return (reciprocal_distance(one, other) - reciprocal_distance(one, image)) / (one.length * other.length) * 1e3 / (4 * math.pi * EPS0)
+
+
 def to_copper(forward: list[Edge], pads: list[Pad], back: list[Edge], back_pads: list[Pad],
               stack: Stackup) -> dict[Node, float]:
     """Capacitance in F between two routed nets in vacuum, shared between nodes by their charge."""
+    if len(forward) + len(pads) + len(back) + len(back_pads) > _MAX_PIECES:
+        raise ValueError(f"both nets together have more than {_MAX_PIECES} pieces of copper, too many to calculate their capacitance")
     spacing = _FINEST_MM
     while True:
         sides = [_charged(edges, lands, stack, spacing) for edges, lands in ((forward, pads), (back, back_pads))]
@@ -135,13 +196,8 @@ def _charged(edges: list[Edge], pads: list[Pad], stack: Stackup, spacing: float)
             node = edge.first if index < parts / 2 else edge.second
             result.append((node, Piece(*ends, whole.width, whole.thickness, whole.radius)))
     for pad in pads:
-        length, width = pad.sides
         depth = stack.middle(pad.layers[0])
-        corners = list(pad.shape.minimum_rotated_rectangle.exterior.coords)
-        a, b = max(pairwise(corners[:3]), key=lambda ends: math.dist(*ends))
-        scale = length / math.dist(a, b) / 2
-        dx, dy = (b[0] - a[0]) * scale, (b[1] - a[1]) * scale
-        x, y = pad.center
-        result.append(((pad.center, pad.layers[0]), Piece((x - dx, y - dy, depth), (x + dx, y + dy, depth), width,
+        start, end = pad.middle_line
+        result.append(((pad.center, pad.layers[0]), Piece((*start, depth), (*end, depth), pad.sides[1],
                                                           stack.layers[pad.layers[0]][1])))
     return result

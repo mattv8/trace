@@ -3,26 +3,32 @@
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
+from functools import cached_property
+from itertools import combinations, repeat
 
 from shapely.geometry import LineString
 from shapely.ops import unary_union
 
-from .charge import cross_section, to_copper, to_plane
-from .crowding import crowding
+from .around import Around
+from .charge import cross_section, shared_field, to_copper, to_plane
+from .crowding import crowding, tube_radius
 from .layout import Layout, Pad, Shape, Track
-from .linear import least_ratio
-from .lines import MU0, CrossSection, mean_log_distance, plane_loss
+from .linear import least_ratio, plus
+from .lines import MU0, CrossSection, plane_loss
 from .loops import Conductors, Matrix, loop_ratios
+from .neighbours import Neighbours
 from .network import Barrel, Edge, Node
+from .pairs import lost_together, placed
+from .plates import Plates
 from .returns import (
     End,
     Plane,
     ReturnPath,
-    neighbour_share,
     refuse_other_planes,
 )
 from .sheet import sheet_resistance
-from .voids import Beside, Line, Voids
+from .stretches import Room, covered_twice
+from .voids import Beside, Line, Route, Voids
 
 # Agreement with the independent solvers in tests/parasitics_reference.py, rounded up.
 INDUCTANCE_MARGIN = 0.03
@@ -36,6 +42,7 @@ SHEET_EXCESS = 0.05
 # Added share of inductance up to which the loss of the return current was found to cover free currents in cross-section.
 KNOWN_LOSS_SHARE = 1.5
 
+_LEAST_SHARE = 1e-6  # Of a track's resistance, so that currents can still divide.
 _LIGHT_MM_S = 299_792_458e3
 _WAVELENGTH_SHARE = 1 / 20
 
@@ -85,12 +92,13 @@ class _Loops:
     lowest_hz = 0.0
     void_share = 0.0  # What the plane's holes and edges could add to an inductance.
 
-    def __init__(self, layout: Layout, conductors: Conductors, shortest: Conductors, limits: Limits):
+    def __init__(self, layout: Layout, nets: tuple[str, str], conductors: Conductors, shortest: Conductors, limits: Limits):
         self.stack, self.conductors, self.limits = layout.stack, conductors, limits
         self._refuse_long_loops()
         self._parallel = self._parallel_share()
         self._shorter = self._shorter_share(shortest)
-        self._shortest_resistance = shortest.combined(shortest.resistances, shortest.direct)
+        self._shortest = shortest
+        self._rooms = [layout.once(Room, net) for net in nets]
 
     def _refuse_above(self, limit: float, shares: list[float], reason: str) -> float:
         """The largest share of all loops, unless it exceeds the limit. The reason has a place for the share."""
@@ -149,12 +157,38 @@ class _Loops:
     def fast_ratio(self) -> float:
         """Highest expected loss at the highest frequency against direct current, for every combination of currents."""
         direct = self.direct_resistance()
-        return max(1 / least_ratio(direct, loss) for loss in self._fast_losses()) * (1 + self.stack.relative_uncertainty)
+        around = self._loss_around()
+        return max(1 / least_ratio(direct, plus(loss, around) if around else loss) for loss in self._fast_losses()) * (
+            1 + self.stack.relative_uncertainty)
+
+    def _loss_around(self) -> Matrix | None:
+        """Loss at the highest frequency that neighbouring copper could add."""
+        return None
 
     def _direct_extremes(self) -> tuple[Matrix, Matrix, Matrix]:
-        """Loop resistance if copper that merely touches conducts perfectly, and the least and the most if it does not conduct."""
-        separate = self.conductors.combined(self.conductors.resistances, self.conductors.direct)
-        return self._shortest_resistance, separate, separate
+        """Loop resistance if all copper that touches conducts perfectly, and the least and the most if it does not conduct."""
+        copper = self.conductors
+        most, currents = self._apart
+        return self._ideal_contacts(), copper.combined(copper.resistances, copper.direct), copper.combined(most, currents)
+
+    @cached_property
+    def _apart(self) -> tuple[list[float], Matrix]:
+        """Resistances and direct currents if copper under several parallel tracks conducts for one of them only."""
+        copper = self.conductors
+        parallel = [(index, track) for index, track in copper.tracks if any(cycle[index] for cycle in copper.cycles)]
+        values = copper.resistances
+        for (index, _), factor in zip(parallel, covered_twice([track for _, track in parallel])):
+            values[index] *= factor
+        return values, copper.divided(values)
+
+    def _ideal_contacts(self) -> Matrix:
+        """Loop resistance if pads and rings are ideal, and current uses all copper beside the tracks."""
+        copper, values = self._shortest, []
+        for index, edge in enumerate(copper.edges):
+            room = self._rooms[index >= copper.outward]
+            share = room.least_resistance(edge.piece) if isinstance(edge.piece, Track) else 1.0
+            values.append(edge.resistance * max(share, _LEAST_SHARE))
+        return copper.combined(values, copper.divided(values))
 
     def _fast_resistance(self, index: int, edge: Edge) -> float:
         if isinstance(edge.piece, Track):
@@ -170,10 +204,15 @@ class _Loops:
     def _surface_ohm(self) -> float:
         return math.sqrt(math.pi * self.limits.highest_hz * MU0 * self.stack.resistivity_ohm_m)
 
-    def _lost_shares(self, losses: list[float]) -> list[float]:
-        """Share of every loop inductance that these losses in H per piece take away."""
-        fast = self.conductors.fast
-        return loop_ratios(self.conductors.combined(losses, fast), self.conductors.inductance(fast))
+    def _inductance_bounds(self, least: list[Matrix], more: Matrix | None = None) -> Bounds:
+        """For every combination of currents, from what the loops keep in any case to what the surroundings add."""
+        own = self.conductors.inductance(self.conductors.fast)
+        kept = min(least_ratio(matrix, own) for matrix in least)
+        if not kept:
+            raise ValueError("copper beside the route could take all inductance between two of the pads; leave one of them out")
+        _, slow = self._apart
+        most = self.conductors.inductance(slow)
+        return Bounds(kept * (1 - INDUCTANCE_MARGIN), (1 + INDUCTANCE_MARGIN) / least_ratio(own, plus(most, more) if more else most))
 
     def _fast_track(self, index: int, direct_ohm: float, track: Track) -> float:
         raise NotImplementedError
@@ -189,12 +228,12 @@ class PlaneLoops(_Loops):
 
     def __init__(self, layout: Layout, net: str, fills: list[Shape], conductors: Conductors, shortest: Conductors,
                  back: ReturnPath, ends: list[End], limits: Limits):
-        super().__init__(layout, conductors, shortest, limits)
+        super().__init__(layout, (net, back.plane.net), conductors, shortest, limits)
         self.plane = back.plane
         depths = {layer: self.stack.middle(layer) for layer in self.stack.layers}
         self.heights: Mapping[str, float] = {layer: self.plane.depth - depth for layer, depth in depths.items()
                                              if layer != self.plane.layer}
-        for _, track in conductors.tracks:
+        for _, track, _ in conductors.parts:
             refuse_other_planes(track, self.plane, fills, depths, abs(self.heights[track.layer]))
         thickness = self.stack.layers[self.plane.layer][1]
         self._sheet_ohm = self.stack.resistivity_ohm_m / (thickness * 1e-3)
@@ -204,12 +243,18 @@ class PlaneLoops(_Loops):
         voids = Voids(self.plane, drops, thickness)
         for (terminal, _), landing, trail in zip(ends, back.landings, back.trails):
             voids.refuse_gaps(trail, landing, f"the return of {'.'.join(terminal.pin)}")
-        self._lines = {index: Line(track.line, self.heights[track.layer], track.width) for index, track in conductors.tracks}
-        self._beside = {index: voids.beside(line) for index, line in self._lines.items()}
+        drawn, self._lines = ([(index, Line(track.line, self.heights[track.layer], track.width)) for index, track in tracks]
+                              for tracks in (conductors.tracks, [(part.edge, part.track) for part in conductors.parts]))
+        self._beside = [voids.beside(line) for _, line in self._lines]
+        self._drawn = {index: voids.beside(line) for index, line in drawn}
         self._spans = [self._span(pad, back_pad) for pad, back_pad in ends]
         self._across = [voids.beside(span) if span else Beside(0.0, 0.0) for span in self._spans]
         self.void_share = self._void_share(voids)
-        self._neighbours = self._neighbour_share(layout, net)
+        self._void_inductance = self._around_voids(voids)
+        self._neighbours = Neighbours(layout, net, self.plane, limits.highest_hz)
+        self._around = Around(conductors, self.plane, self.heights, self._neighbours)
+        self._plates = Plates(layout, net, self.plane, self._neighbours)
+        self._taken_share = self._refuse_neighbours()
         self._sheet = sheet_resistance(self.plane.copper, back.landings, self._sheet_ohm)
         self._skin = {(track.layer, track.width): self._section(track).skin_resistance(
             self.stack.resistivity_ohm_m, limits.highest_hz) for _, track in conductors.tracks}
@@ -239,52 +284,55 @@ class PlaneLoops(_Loops):
         own = self.conductors.inductance(self.conductors.fast)
         shares = []
         for k, currents in enumerate(self.conductors.fast):
-            used = [index for index in self._lines if abs(currents[index]) > 1e-6]
+            used = [place for place, (index, _) in enumerate(self._lines) if abs(currents[index]) > 1e-6]
             passed = [span for span in (self._spans[0], self._spans[k + 1]) if span]
-            added = (sum(self._beside[index].added for index in used) + self._across[0].added + self._across[k + 1].added
-                     + voids.holes([self._lines[index] for index in used], passed))
+            added = (sum(self._beside[place].added for place in used) + self._across[0].added + self._across[k + 1].added
+                     + voids.holes([self._lines[place][1] for place in used], passed))
             shares.append(added / own[k][k])
         return self._refuse_above(self.limits.void_share, shares,
                                   f"holes and edges of the {self.plane.layer} plane could add {{}} to its inductance")
 
-    def _neighbour_share(self, layout: Layout, net: str) -> float:
-        beside: dict[str, list] = {}
-        for shape in layout.copper:
-            if shape.net != net:
-                beside.setdefault(shape.layer, []).append(shape.area)
-        areas = {layer: unary_union(shapes) for layer, shapes in beside.items()}
-        losses = [0.0] * len(self.conductors.edges)
-        for index, track in self.conductors.tracks:
-            if track.layer in areas:
-                per_metre = self._even_inductance(track)
-                share = neighbour_share(track, abs(self.heights[track.layer]), per_metre, areas[track.layer])
-                losses[index] = share * per_metre * track.length * 1e-3
-        return self._refuse_above(self.limits.neighbour_share, self._lost_shares(losses),
-                                  "copper beside the route could take {} of its inductance")
+    def _around_voids(self, voids: Voids) -> Matrix:
+        """What holes and edges of the plane add at most to the inductances, for every combination of currents."""
+        loops = range(len(self.conductors.fast))
+        routes: dict[tuple[float, ...], Route] = {}
+        for (index, line), beside in zip(self._lines, self._beside):
+            route = routes.setdefault(_unsigned([currents[index] for currents in self.conductors.fast]), Route())
+            route.tracks.append(line)
+            route.beside.append((line, beside.added))
+        for place, (span, across) in enumerate(zip(self._spans, self._across)):
+            if span:
+                # The anchor's component carries the current of every loop.
+                route = routes.setdefault(tuple(float(place in (0, k + 1)) for k in loops), Route())
+                route.spans.append(span)
+                route.beside.append((span, across.added))
+        shares = list(zip(routes, voids.allowances(list(routes.values()))))
+        return [[sum(added * currents[k] * currents[j] for currents, added in shares) for j in loops] for k in loops]
 
-    def _even_inductance(self, track: Track) -> float:
-        """H/m with current spread evenly over the track, returning in the middle of the plane."""
-        thickness = self.stack.layers[track.layer][1]
-        own = mean_log_distance(0.0, 0.0, track.width + thickness, track.width + thickness)
-        image = mean_log_distance(0.0, 2 * abs(self.heights[track.layer]), track.width, track.width)
-        return MU0 / (2 * math.pi) * (image - own)
+    def _refuse_neighbours(self) -> float:
+        copper = self.conductors
+        shares = loop_ratios(self._around.taken(), copper.inductance(copper.fast))
+        reason = "copper beside the route could take {} of its inductance"
+        if max(shares) > self.limits.neighbour_share:
+            cause = self._around.cause(max(range(len(shares)), key=shares.__getitem__))
+            reason += f", most of all {cause}" if cause else ""
+        return self._refuse_above(self.limits.neighbour_share, shares, reason)
 
     def inductance_bounds(self) -> Bounds:
-        """From current crowded on the copper surfaces to the detour around every plane hole."""
-        crowding = [0.0] * len(self.conductors.edges)
-        for index, track in self.conductors.tracks:
-            surface = self._section(track).surface_inductance()
-            crowding[index] = max(0.0, self._even_inductance(track) - surface) * track.length * 1e-3
-        low = (1 - max(self._lost_shares(crowding))) * (1 - self._neighbours) * (1 - self._shorter) * (1 - INDUCTANCE_MARGIN)
-        return Bounds(low, (1 + self._parallel + self.void_share) * (1 + INDUCTANCE_MARGIN))
+        """From current crowded on the copper surfaces to the detour around every plane hole, for every combination of currents."""
+        networks = [self._around]
+        if self._shortest is not self.conductors:
+            networks.append(Around(self._shortest, self.plane, self.heights, self._neighbours))
+        more = plus(self._void_inductance, self._around.detours())
+        return self._inductance_bounds([network.least_inductance() for network in networks], more)
 
     def direct_resistance(self) -> Matrix:
-        return _sum(super().direct_resistance(), self._sheet.most)
+        return plus(super().direct_resistance(), self._sheet.most)
 
     def _direct_extremes(self) -> tuple[Matrix, Matrix, Matrix]:
-        touching, separate, _ = super()._direct_extremes()
+        touching, separate, apart = super()._direct_extremes()
         least, most = 1 - SHEET_EXCESS, 1 + SHEET_MARGIN
-        return _sum(touching, self._sheet.least, least), _sum(separate, self._sheet.least, least), _sum(separate, self._sheet.most, most)
+        return plus(touching, self._sheet.least, least), plus(separate, self._sheet.least, least), plus(apart, self._sheet.most, most)
 
     def _fast_losses(self) -> list[Matrix]:
         """Fast return current gathers under the route and the components, or spreads like direct current."""
@@ -293,7 +341,19 @@ class PlaneLoops(_Loops):
         components = [[source + (loads[k] if k == j else 0.0) for j in terminals] for k in terminals]
         gathered, = super()._fast_losses()
         alone = [math.hypot(edge.resistance, self._skin_loss(edge.piece)) for edge in copper.edges]
-        return [_sum(gathered, components), _sum(copper.combined(alone, copper.fast), self._sheet.most, 1 + SHEET_MARGIN)]
+        return [plus(gathered, components), plus(copper.combined(alone, copper.fast), self._sheet.most, 1 + SHEET_MARGIN)]
+
+    def _loss_around(self) -> Matrix:
+        """In other nets' copper, if all of it were closed turns, in the net's own tracks where they run side by side, and in the
+        plane from the end of a track to the centre of its pad."""
+        copper = self.conductors
+        further = [0.0] * len(copper.edges)
+        for (index, _), beside in zip(self._lines, self._beside):
+            further[index] += beside.squares
+        for index, beside in self._drawn.items():
+            further[index] = max(0.0, further[index] - beside.squares)
+        own = plus(self._around.crowded_squares(), copper.combined(further, copper.fast), 1 + self._sheet_ohm / self._surface_ohm)
+        return plus(self._around.added_loss(), own, self._surface_ohm)
 
     def _skin_loss(self, piece: Track | Barrel) -> float:
         if isinstance(piece, Track):
@@ -301,24 +361,25 @@ class PlaneLoops(_Loops):
         return super()._skin_loss(piece)
 
     def _fast_track(self, index: int, direct_ohm: float, track: Track) -> float:
-        squares = self._beside[index].squares
+        squares = self._drawn[index].squares
         crowded = squares - track.length * 1e-3 * plane_loss(track.width, abs(self.heights[track.layer]), 1.0)
         return math.hypot(direct_ohm + squares * self._sheet_ohm, self._skin_loss(track) + crowded * self._surface_ohm)
 
     def capacitance(self, edges: Iterable[Edge], pads: list[Pad]) -> tuple[dict[Node, float], Bounds]:
-        nodes, uncertain = to_plane(list(edges), pads, self.stack, self.plane)
-        share = uncertain / sum(nodes.values())
+        edges = list(edges)
+        nodes, uncertain = to_plane(edges, pads, self.stack, self.plane)
+        total, shared = sum(nodes.values()), shared_field(edges, pads, self.stack, self.plane)
         mask = 0.0 if self.stack.solder_mask else MASK_MARGIN
         # Outside the copper, inductance and capacitance vary inversely, so missing plane lowers the capacitance.
-        return nodes, Bounds((1 - share) * (1 - CAPACITANCE_MARGIN) / (1 + self.void_share),
-                             (1 + share) * (1 + CAPACITANCE_MARGIN + mask) / (1 - self._neighbours))
+        return nodes, Bounds((1 - uncertain / total) * shared * (1 - CAPACITANCE_MARGIN) / (1 + self.void_share),
+                             max(1.0, self._plates.most() / total) * (1 + CAPACITANCE_MARGIN + mask))
 
     def assumptions(self) -> list[str]:
         return [
             (f"Return current flows in the {self.plane.layer} plane, whose resistance is part of every loop. Below "
              f"{self.lowest_hz / 1e3:.0f} kHz it spreads and the loop inductance rises."),
-            (f"Plane holes and edges could add up to {self.void_share:.1%} to an inductance. Copper beside the route "
-             f"could take up to {self._neighbours:.1%} if it formed closed loops."),
+            (f"Plane holes and edges could add up to {self.void_share:.1%} to an inductance. Other copper on the route's side "
+             f"of the plane could take up to {self._taken_share:.1%} if all of it formed closed loops."),
             "Only the shortest ground copper from each return pad to the plane counts. More of it lowers the loop.",
             *super().assumptions(),
         ]
@@ -330,8 +391,8 @@ class CopperLoops(_Loops):
     heights: Mapping[str, float] = {}
 
     def __init__(self, layout: Layout, fills: list[Shape], conductors: Conductors, shortest: Conductors, back: ReturnPath,
-                 back_pads: list[Pad], limits: Limits):
-        super().__init__(layout, conductors, shortest, limits)
+                 back_pads: list[Pad], nets: tuple[str, str], limits: Limits):
+        super().__init__(layout, nets, conductors, shortest, limits)
         self._back, self._back_pads = back, back_pads
         area = unary_union([track.line for _, track in conductors.tracks]).convex_hull
         for fill in fills:
@@ -342,8 +403,23 @@ class CopperLoops(_Loops):
                            "current gathering between its close tracks could take {} of its inductance")
 
     def inductance_bounds(self) -> Bounds:
-        return Bounds(min(self._crowding.inductance) * (1 - self._shorter) * (1 - INDUCTANCE_MARGIN),
-                      (1 + self._parallel) * (1 + INDUCTANCE_MARGIN))
+        """From current that gathers in the tracks, spreads over the copper beside them and takes every shorter way."""
+        longest, shortest = (copper.inductance(copper.fast) for copper in (self.conductors, self._shortest))
+        lost = plus(self._spread(), plus(longest, shortest, -1.0))
+        return self._inductance_bounds([plus(self._crowding.gathered, lost, -1.0)])
+
+    def _spread(self) -> Matrix:
+        """H that the loops lose if current spreads over all copper of both nets."""
+        copper, parts, lost = self.conductors, self.conductors.parts, []
+        for index, track, scale in parts:
+            thickness = self.stack.layers[track.layer][1]
+            lost.append(MU0 / (2 * math.pi) * 1e-3 * scale * sum(
+                part.length * math.log(tube_radius(part.width, thickness) / tube_radius(track.width, thickness))
+                for part, _ in self._rooms[index >= copper.outward].stretches(track)))
+        currents = [[row[part.edge] for part in parts] for row in copper.fast]
+        pairs = [(i, j, place[2]) for (i, one), (j, other) in combinations(enumerate(part.track for part in parts), 2)
+                 if one.layer == other.layer and (place := placed(one, other))]
+        return plus(copper.combined(lost, currents), lost_together(lost, currents, pairs, repeat(math.inf)))
 
     def _fast_track(self, index: int, direct_ohm: float, track: Track) -> float:
         # Skin loss of a strip alone: Collin, Foundations for Microwave Engineering, on microstrip conductor loss.
@@ -369,5 +445,8 @@ class CopperLoops(_Loops):
                 *super().assumptions()]
 
 
-def _sum(one: Matrix, other: Matrix, factor: float = 1.0) -> Matrix:
-    return [[a + factor * b for a, b in zip(*rows)] for rows in zip(one, other)]
+def _unsigned(currents: list[float]) -> tuple[float, ...]:
+    """The same for a current and its opposite, so that pieces in series agree whatever their direction."""
+    rounded = [round(current, 9) for current in currents]
+    leading = next(filter(None, rounded), 1.0)
+    return tuple(math.copysign(1.0, leading) * current for current in rounded)

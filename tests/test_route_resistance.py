@@ -215,6 +215,8 @@ HOLE = 'thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu" "*.Mask"
     ("F.Cu", HOLE, "", "unsupported 3V3 pad"),
     ("B.Cu", 'smd rect (at 0 0) (size 1 1) (layers "B.Cu")', "", "back-side footprint transform unsupported"),
     ("B.Cu", 'smd rect (at 0 0) (size 1 1) (drill 0.5) (layers "B.Cu")', "", "unsupported pad geometry"),
+    ("F.Cu", 'smd roundrect (at 0 0) (size 1 1) (layers "F.Cu") (roundrect_rratio 0) (chamfer_ratio 0.25) (chamfer top_left)', "",
+     "unsupported pad corners"),
     ("F.Cu", HOLE, '(zone (net 1) (net_name "3V3") (layer "F.Cu"))', "unsupported 3V3 pad"),
     ("F.Cu", 'smd rect (at 0 0) (size 1 1) (layers "F.Cu")', '(zone (net 1) (net_name "3V3") (layer "F.Cu"))',
      "unsupported arc or plane"),

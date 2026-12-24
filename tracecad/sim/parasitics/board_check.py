@@ -12,7 +12,9 @@ import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from threading import Timer
+from tempfile import TemporaryFile
+from threading import Event, Timer
+from typing import IO
 
 from pydantic import ValidationError
 
@@ -71,19 +73,14 @@ def _compared(design: dict, board: Path, entry: dict, layouts: dict[str, Layout]
 
 def _asked(design: dict, board: Path) -> tuple[dict[int, Answer], str]:
     """The answers that came in time, and why any others are missing. The process gets no environment but its code."""
-    source, question = str(Path(__file__).resolve().parents[3]), json.dumps(design).encode()
+    source = str(Path(__file__).resolve().parents[3])
     environment = {"PYTHONPATH": os.pathsep.join(filter(None, (source, os.environ.get("PYTHONPATH"))))}
     try:
-        with subprocess.Popen([sys.executable, "-P", "-m", __name__, str(board)], env=environment, stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
-            clock = Timer(BUDGET_S, process.kill)
-            clock.start()
-            try:
-                output = _conversation(process, question)
-            finally:
-                was_late = not clock.is_alive()
-                clock.cancel()
-                process.kill()
+        # From a file, so that nobody waits for the process to read before listening to it.
+        with TemporaryFile() as question:
+            question.write(json.dumps(design).encode())
+            question.seek(0)
+            output, code, was_late = _heard([sys.executable, "-P", "-m", __name__, str(board)], question, environment)
     except OSError as error:
         return {}, _brief(f"the comparison could not run: {error}")
     answers, last_words = _answers(output)
@@ -91,20 +88,27 @@ def _asked(design: dict, board: Path) -> tuple[dict[int, Answer], str]:
         return answers, f"the comparison took longer than {BUDGET_S:g} s"
     if len(output) == _MOST_OUTPUT:
         return answers, f"the comparison wrote more than {_MOST_OUTPUT} bytes"
-    return answers, _brief(": ".join(filter(None, (f"the comparison stopped with code {process.returncode}", last_words))))
+    return answers, _brief(": ".join(filter(None, (f"the comparison stopped with code {code}", last_words))))
 
 
-def _conversation(process: subprocess.Popen, question: bytes) -> bytes:
-    """What the process says until it ends, or up to the largest useful amount."""
-    try:
-        with process.stdin as stdin:
-            stdin.write(question)
-    except BrokenPipeError:
-        pass  # It ended early, and its output says why.
-    output = process.stdout.read(_MOST_OUTPUT)
-    if len(output) < _MOST_OUTPUT:
-        process.wait()
-    return output
+def _heard(command: list[str], question: IO[bytes], environment: dict[str, str]) -> tuple[bytes, int | None, bool]:
+    """What a process says until it ends, or up to the largest useful amount, its exit code, and whether its time was over."""
+    late = Event()
+    with subprocess.Popen(command, env=environment, stdin=question, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+        def stop():
+            late.set()  # Before the kill, whose effect the reader can see before this thread goes on.
+            process.kill()
+
+        clock = Timer(BUDGET_S, stop)
+        clock.start()
+        try:
+            output = process.stdout.read(_MOST_OUTPUT)
+            if len(output) < _MOST_OUTPUT:
+                process.wait()
+        finally:
+            clock.cancel()
+            process.kill()
+    return output, process.returncode, late.is_set()
 
 
 def _answers(output: bytes) -> tuple[dict[int, Answer], str]:
@@ -114,7 +118,7 @@ def _answers(output: bytes) -> tuple[dict[int, Answer], str]:
         try:
             index, outcome, reason = json.loads(line)
             valid = type(index) is int and outcome in (_CONFIRMED, _DIFFERS, _UNVERIFIED) and type(reason) is str
-        except (ValueError, TypeError):
+        except Exception:  # noqa: BLE001 - a line that cannot be read is none, whatever the decoder raises
             valid = False
         if valid:
             answers[index] = outcome, _brief(reason)

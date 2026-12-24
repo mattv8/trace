@@ -161,15 +161,17 @@ def join(tracks: list[Track], nodes: dict, holes: list[Via], stack: Stackup) -> 
     return edges
 
 
-def split_at_junctions(tracks: Iterable[Track], lands: list[Land]) -> tuple[list[Track], list[tuple[Track, Land]]]:
-    """Cut tracks where they pass a pad or meet another track's end. Also list pads that a track only grazes."""
+def split_at_junctions(tracks: Iterable[Track], lands: list[Land],
+                       touching: float = 0.0) -> tuple[list[Track], list[tuple[Track, Land]]]:
+    """Cut tracks where they pass a pad or meet another track's end. Also list pads that a track only grazes, up to a gap of
+    `touching` mm."""
     result, grazed = [], []
     for track in tracks:
         a, b, layer, width = track.start, track.end, track.layer, track.width
         junctions = {a, b}
         line = track.line
         for land in lands:
-            if land.layer != layer or land.shape.distance(line) > width / 2:
+            if land.layer != layer or land.shape.distance(line) > width / 2 + touching:
                 continue
             if land.shape.covers(Location(a)) or land.shape.covers(Location(b)):
                 continue
@@ -196,14 +198,14 @@ def _reached_by_branch(track: Track, land: Land, tracks: Iterable[Track]) -> boo
                for other in tracks for near, far in ((other.start, other.end), (other.end, other.start)))
 
 
-def unclear_tracks(tracks: list[Track], nodes: dict) -> Iterator[tuple[str, Track, Track]]:
+def unclear_tracks(tracks: list[Track], nodes: dict, touching: float = 0.0) -> Iterator[tuple[str, Track, Track]]:
     """Pairs of tracks whose copper touches away from a common end, with the reason to refuse them."""
     links = {(track.layer, frozenset((track.start, track.end))) for track in tracks}
     for one, two in combinations(tracks, 2):
         if one.layer != two.layer:
             continue
         a, b, c, d = one.start, one.end, two.start, two.end
-        gap = (one.width + two.width) / 2
+        gap = (one.width + two.width) / 2 + touching
         common = {a, b} & {c, d}
         if common:
             point = next(iter(common))
@@ -216,12 +218,12 @@ def unclear_tracks(tracks: list[Track], nodes: dict) -> Iterator[tuple[str, Trac
             yield "ambiguous segment intersection", one, two
 
 
-def unclear_vias(vias: list[Via], tracks: list[Track]) -> Iterator[tuple[str, Via, Track | Via]]:
+def unclear_vias(vias: list[Via], tracks: list[Track], touching: float = 0.0) -> Iterator[tuple[str, Via, Track | Via]]:
     """Rings that touch a track or each other away from the ends of tracks."""
     links = {(track.layer, frozenset((track.start, track.end))) for track in tracks}
     for via in vias:
         for track in tracks:
-            reach = via.size / 2 + track.width / 2
+            reach = via.size / 2 + track.width / 2 + touching
             a, b = track.start, track.end
             if track.layer in via.layers and via.at not in (a, b) and _distance(via.at, a, b) <= reach:
                 if any((track.layer, frozenset((via.at, endpoint))) in links and math.dist(via.at, endpoint) <= reach
@@ -229,7 +231,7 @@ def unclear_vias(vias: list[Via], tracks: list[Track]) -> Iterator[tuple[str, Vi
                     continue
                 yield "ambiguous via contact", via, track
     for one, two in combinations(vias, 2):
-        if set(one.layers) & set(two.layers) and math.dist(one.at, two.at) <= (one.size + two.size) / 2:
+        if set(one.layers) & set(two.layers) and math.dist(one.at, two.at) <= (one.size + two.size) / 2 + touching:
             yield "overlapping vias", one, two
 
 

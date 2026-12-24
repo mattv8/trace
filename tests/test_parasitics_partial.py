@@ -10,6 +10,7 @@ import pytest
 
 from tracecad.sim.parasitics.crowding import crowding
 from tracecad.sim.parasitics.layout import Track
+from tracecad.sim.parasitics.linear import least_ratio
 from tracecad.sim.parasitics.loops import Conductors
 from tracecad.sim.parasitics.network import Edge
 from tracecad.sim.parasitics.partial import Piece, mutual
@@ -72,7 +73,7 @@ def test_pieces_that_meet_at_a_bend_stay_continuous_down_to_a_straight_line(degr
 def test_cutting_a_track_changes_nothing():
     whole, first, second = _bar(9, 0.3, 0.035), _bar(5, 0.3, 0.035), Piece((5, 0, 0), (9, 0, 0), 0.3, 0.035)
     assert mutual(first, first) + mutual(second, second) + 2 * mutual(first, second) == pytest.approx(
-        mutual(whole, whole), rel=1e-12)
+        mutual(whole, whole), rel=1e-12, abs=0)
 
 
 @pytest.mark.parametrize("width, thickness, shift, depth", [
@@ -83,7 +84,7 @@ def test_separate_bars_match_bundles_of_filaments(width, thickness, shift, depth
     distance = np.hypot(y.reshape(-1, 1) - y.reshape(1, -1) - shift, z.reshape(-1, 1) - z.reshape(1, -1) - depth)
     length = np.full(distance.shape, 30.0)
     expected = reference._parallel_filaments(length, length, np.zeros(distance.shape), distance).mean()
-    assert mutual(_bar(30, width, thickness), _bar(30, width, thickness, shift, depth)) == pytest.approx(expected, rel=5e-3)
+    assert mutual(_bar(30, width, thickness), _bar(30, width, thickness, shift, depth)) == pytest.approx(expected, rel=5e-3, abs=0)
 
 
 @pytest.mark.parametrize("height", [0.5, 1.0, 1.5])
@@ -94,7 +95,7 @@ def test_images_match_a_meshed_plane_for_a_closed_loop_with_a_bend(height):
     wires = [reference.Wire(a, b, 0.15 if a[2] != b[2] else math.exp(-1.5) * 0.335, 0.0 if a[2] != b[2] else 0.3)
              for a, b in pairwise(corners)]
     sheet = reference.Sheet((-4.25, 13.25), (-4.25, 8.25), 0.5)
-    assert images == pytest.approx(reference.sheet_loop(wires, sheet), rel=0.01)
+    assert images == pytest.approx(reference.sheet_loop(wires, sheet), rel=0.01, abs=0)
 
 
 @pytest.mark.parametrize("height, extent, crossing", [
@@ -144,7 +145,7 @@ def test_current_gathers_like_the_exact_solution_of_two_coplanar_strips(widths, 
     modulus = math.sqrt(gap * (first + gap + second) / ((first + gap) * (second + gap)))
     exact = reference.MU0 / 2 * _elliptic(modulus) / _elliptic(math.sqrt(1 - modulus**2))
     gathered, even = _pair(widths, sum(widths) / 2 + gap, 0.0, 1e-3)
-    assert gathered.inductance[0] * even == pytest.approx(exact, rel=0.01)
+    assert gathered.inductance[0] * even == pytest.approx(exact, rel=0.01, abs=0)
 
 
 CLOSE_PAIRS = [((0.15, 0.15), 0.35, 0.0), ((0.3, 0.3), 0.5, 0.0), ((0.3, 0.3), 2.8, 0.0), ((1.0, 1.0), 1.2, 0.0),
@@ -162,7 +163,7 @@ def test_gathered_current_bounds_inductance_and_loss_of_close_tracks(widths, lat
             for width, x, y in zip(widths, (0.0, lateral), (0.0, depth))]
     (_, slow), (ohm, middle), (_, fast) = reference.line_impedance(bars[:1], bars[1:], COPPER_OHM_M, [1e3, 1e7, 1e8])
     gathered, even = _pair(widths, lateral, depth, thickness)
-    assert even == pytest.approx(slow, rel=0.01)
+    assert even == pytest.approx(slow, rel=0.01, abs=0)
     assert gathered.inductance[0] * 0.97 * even < min(middle, fast)
     # The routed-return model combines both loss factors in this way.
     surface = math.sqrt(math.pi * 1e7 * reference.MU0 * COPPER_OHM_M)
@@ -172,6 +173,18 @@ def test_gathered_current_bounds_inductance_and_loss_of_close_tracks(widths, lat
         alone = (1 / math.pi + math.log(4 * math.pi * width / thickness) / math.pi**2) / (width * 1e-3)
         estimate += max(math.hypot(direct, surface * alone * against_alone), direct * against_even)
     assert 0.95 * ohm < estimate < 1.7 * ohm
+
+
+def test_gathered_current_of_two_loops_follows_from_each_alone():
+    """The strips settle in proportion to the currents, so one matrix holds every combination of them."""
+    tracks = tuple(Piece((0, y, 0), (30, y, 0), width=1.0, thickness=0.035) for y in (0.0, 1.3, 3.0))
+    both = crowding(Conductors(("U1.1", "U2.1"), (), tracks, 2, [], [[1.0, 0.0, -1.0], [0.0, 1.0, -1.0]], []))
+    for currents in ((1.0, -1.0), (1.0, 1.0), (0.3, -2.0)):
+        alone = crowding(Conductors(("U1.1",), (), tracks, 2, [], [[*currents, -sum(currents)]], []))
+        for matrix, expected in ((both.gathered, alone.gathered), (both.even, alone.even)):
+            assert np.array(currents) @ np.array(matrix) @ currents == pytest.approx(expected[0][0], rel=1e-6, abs=0)
+    # Opposing currents in neighbouring tracks gather most.
+    assert least_ratio(both.gathered, both.even) < 0.95 * min(both.inductance)
 
 
 def test_copper_as_thick_as_the_track_is_wide_is_refused():

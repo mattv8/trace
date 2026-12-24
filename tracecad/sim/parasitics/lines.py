@@ -5,8 +5,10 @@ admittance per spatial frequency, and uniform strips of charge across the width 
 Dimensions are in mm; results are per metre.
 """
 
+import cmath
 import math
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from itertools import pairwise
 
 from .linear import solve
@@ -15,6 +17,7 @@ EPS0 = 8.8541878128e-12
 MU0 = 4e-7 * math.pi
 
 _STRIPS = 8
+_HALVINGS = 45
 _DECAY = 18.0  # The integrand beyond the nearest interface has fallen by exp(-2 * 18).
 _GAUSS = ((0.1834346424956498, 0.3626837833783620), (0.5255324099163290, 0.3137066458778873),
           (0.7966664774136267, 0.2223810344533745), (0.9602898564975363, 0.1012285362903763))
@@ -139,6 +142,29 @@ def mean_log_distance(lateral: float, vertical: float, first_width: float, secon
             - primitive(lateral + inner) - primitive(lateral - inner)) / (first_width * second_width)
 
 
+def shared_over_plane(lateral: float, first_height: float, second_height: float) -> float:
+    """H/m of mutual inductance between two thin parallel wires over a plane."""
+    squared = lateral**2 + (first_height - second_height) ** 2
+    return MU0 / (4 * math.pi) * math.log1p(4 * first_height * second_height / squared)
+
+
+def taken_beside(distance: float, height: float, level: float) -> float:
+    """H/m that closed copper takes from a thin wire over a plane, if it fills one level from `distance` beside the wire on.
+
+    The map z = c (v - ln v - 1) + i level with c = level / pi takes the upper half plane onto the space over the plane
+    around this half sheet, whose edge lies at v = 1.
+    """
+    scale = level / math.pi
+    rise, along = (height - level) / scale, 1 - distance / scale
+    low, high = max(0.0, -rise), math.pi
+    for _ in range(_HALVINGS):
+        angle = (low + high) / 2
+        radius = (rise + angle) / math.sin(angle)
+        low, high = (angle, high) if radius * math.cos(angle) - math.log(radius) > along else (low, angle)
+    image = cmath.rect(radius, angle)
+    return MU0 / (2 * math.pi) * math.log(height * abs(image) / (image.imag * scale * abs(image - 1)))
+
+
 def plane_loss(width: float, distance: float, sheet_ohm: float) -> float:
     """Ohm/m of a thin plane carrying the mirrored current of a track `distance` above its middle."""
     ratio = width / (2 * distance)
@@ -146,6 +172,7 @@ def plane_loss(width: float, distance: float, sheet_ohm: float) -> float:
     return sheet_ohm * spread / math.pi * 1e3
 
 
+@lru_cache(maxsize=4096)
 def _sheet_capacitance(width: float, below: Side, above: Side) -> float:
     image = 2 * min(side.depth for side in (below, above) if side.plane)
     contact = above.nearest + below.nearest

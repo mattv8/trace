@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from pydantic import ValidationError
 from tracecad.engine import Design
 from tracecad.sim import qualification
 from tracecad.sim.compiler import compile_circuit
+from tracecad.sim.compiler.interconnect import _factors, _lower
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.interconnect_contracts import Interconnect
 from tracecad.sim.parasitics import METHOD, binding, board_check
@@ -101,6 +103,138 @@ def _changed(path, value):
     else:
         target[last] = value
     return entry
+
+
+def _network_lines(entry, corner=None):
+    nodes = {name: f"p{number}" for number, name in enumerate(
+        dict.fromkeys(name for branch in entry["branches"] for name in (branch["start"], branch["end"])))}
+    return _lower(0, entry, nodes, "0", _factors(entry, (corner or {}).get("interconnect_scale", {}), corner or {})), nodes
+
+
+@pytest.mark.parametrize("kind", ["single", "shared", "resistive"])
+def test_network_uses_only_required_nodes_and_no_current_probes(kind):
+    entry = copy.deepcopy(ENTRY)
+    if kind == "single":
+        entry["branches"] = entry["branches"][:1]
+        entry["couplings"] = []
+        entry["shunts"] = []
+    if kind == "resistive":
+        for branch in entry["branches"]:
+            branch.pop("inductance_h")
+        entry["couplings"][0].pop("inductance_h")
+    lines, nodes = _network_lines(entry)
+    assert not any(line[0] in "vh" for line in lines)
+    used = set()
+    for line in lines:
+        fields = line.split()
+        if fields[0][0] == "k":
+            continue
+        used.update(fields[1:5] if fields[0][0] == "g" else fields[1:3])
+    used.discard("0")
+    assert used == set(nodes.values()) | {
+        f"ic0b{number}n1" for number, branch in enumerate(entry["branches"]) if "inductance_h" in branch}
+
+
+def test_nearly_identical_resistance_is_refused():
+    entry = copy.deepcopy(ENTRY)
+    for branch in entry["branches"]:
+        branch["resistance_ohm"] = 1
+    entry["couplings"][0]["resistance_ohm"] = 1 - 1e-7
+    with pytest.raises(ValueError, match=r"INTERCONNECT_RESISTANCE: feed: branches to-near and to-far share all but a millionth"):
+        _network_lines(entry)
+    entry["couplings"][0]["resistance_ohm"] = 0.999
+    _network_lines(entry)
+
+
+def _old_network(entry, nodes, scale):
+    names = {branch["id"]: f"oldb{number}" for number, branch in enumerate(entry["branches"])}
+    inductances = {branch["id"]: branch["inductance_h"] for branch in entry["branches"] if "inductance_h" in branch}
+    drops = {name: [] for name in names}
+    lines = []
+    for number, item in enumerate(entry["couplings"]):
+        first, second = item["first"], item["second"]
+        if item.get("resistance_ohm"):
+            drops[first].append((second, item["resistance_ohm"] * scale["resistance"]))
+            drops[second].append((first, item["resistance_ohm"] * scale["resistance"]))
+        if item.get("inductance_h"):
+            coefficient = item["inductance_h"] / math.sqrt(inductances[first] * inductances[second])
+            lines.append(f"koldc{number} l{names[first]} l{names[second]} {coefficient:.17g}")
+    for branch in entry["branches"]:
+        name = names[branch["id"]]
+        elements = [(f"r{name}", f"{branch['resistance_ohm'] * scale['resistance']:.17g}")]
+        if branch["id"] in inductances:
+            elements.append((f"l{name}", f"{branch['inductance_h'] * scale['inductance']:.17g}"))
+        if drops[branch["id"]]:
+            elements.append((f"v{name}", "0"))
+        elements += [(f"h{name}x{names[other]}", f"v{names[other]} {ohm:.17g}") for other, ohm in drops[branch["id"]]]
+        chain = [nodes[branch["start"]], *(f"{name}n{i}" for i in range(1, len(elements))), nodes[branch["end"]]]
+        lines.extend(f"{element} {a} {b} {value}" for (element, value), a, b in zip(elements, chain, chain[1:]))
+        if "damping_ohm" in branch:
+            lines.append(f"rdamp{name} {chain[1]} {chain[2]} {branch['damping_ohm']:.17g}")
+    for number, shunt in enumerate(entry["shunts"]):
+        lines.append(f"cold{number} {nodes[shunt['node']]} 0 {shunt['capacitance_f'] * scale['capacitance']:.17g}")
+    return lines
+
+
+def _comparison_entry(kind):
+    entry = copy.deepcopy(ENTRY)
+    if kind == "single":
+        entry["branches"] = entry["branches"][:1]
+        entry["couplings"], entry["shunts"] = [], []
+    elif kind == "four":
+        entry["branches"] += [
+            {"id": "third", "start": "supply", "end": "third", "resistance_ohm": 0.4,
+             "inductance_h": 50e-9, "damping_ohm": 3.0},
+            {"id": "fourth", "start": "supply", "end": "fourth", "resistance_ohm": 0.3}]
+        entry["couplings"].append({"first": "to-far", "second": "third", "resistance_ohm": 0.08})
+    elif kind == "resistive":
+        for branch in entry["branches"]:
+            branch.pop("inductance_h")
+        entry["couplings"][0].pop("inductance_h")
+    elif kind == "near":
+        for branch in entry["branches"]:
+            branch["resistance_ohm"] = 1.0
+        entry["couplings"][0]["resistance_ohm"] = 0.999
+    return entry
+
+
+@needs_ngspice
+@pytest.mark.parametrize("kind", ["single", "shared", "four", "resistive", "corner", "near"])
+def test_conductance_network_matches_series_reference(kind, tmp_path):
+    entry = _comparison_entry(kind)
+    corner = {"temperature_c": 100, "interconnect_scale": {"feed": {"resistance": 0.8}}} if kind == "corner" else {}
+    new, nodes = _network_lines(entry, corner)
+    old_nodes = {name: f"old{node}" for name, node in nodes.items()}
+    scale = _factors(entry, corner.get("interconnect_scale", {}), corner)
+    old = _old_network(entry, old_nodes, scale)
+    ends = [branch["end"] for branch in entry["branches"]]
+    # Both forms share every time point and with it the integration error. A tighter tolerance only leads to steps of 1e-21 s,
+    # where the rounding of L / step decides, which differs from one processor to another.
+    deck = ["comparison", ".options reltol=1e-6 abstol=1e-12 vntol=1e-9",
+            f"vnew {nodes[entry['anchor']]} 0 dc 1 ac 1 pulse(0 1 1n 1n 1n 1u 2u)",
+            f"vold {old_nodes[entry['anchor']]} 0 dc 1 ac 1 pulse(0 1 1n 1n 1n 1u 2u)", *new, *old]
+    for i, end in enumerate(ends):
+        deck += [f"rloadn{i} {nodes[end]} 0 {2 + i}", f"rloado{i} {old_nodes[end]} 0 {2 + i}"]
+    vectors = " ".join(f"v({nodes[end]}) v({old_nodes[end]})" for end in ends)
+    deck += [".control", "set noaskquit", "set wr_singlescale", "set numdgt=15",
+             "op", f"wrdata {tmp_path / 'dc'} {vectors}",
+             "tran 0.2n 100n", f"wrdata {tmp_path / 'step'} {vectors}",
+             "ac dec 10 1k 10meg", f"wrdata {tmp_path / 'ac'} {vectors}", "quit", ".endc", ".end"]
+    path = tmp_path / "compare.cir"
+    path.write_text("\n".join(deck) + "\n")
+    result = subprocess.run(["ngspice", "-b", str(path)], capture_output=True, text=True, timeout=30, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for analysis in ("dc", "step", "ac"):
+        data = np.atleast_2d(np.loadtxt(tmp_path / analysis))
+        width = 2 if analysis == "ac" else 1
+        for i in range(len(ends)):
+            first = data[:, 1 + 2 * width * i:1 + width * (2 * i + 1)]
+            second = data[:, 1 + width * (2 * i + 1):1 + width * (2 * i + 2)]
+            difference = np.max(np.abs(first - second))
+            print(f"{kind} {analysis} branch {i}: {difference:.3g} V")
+            assert difference < 1e-9
+        if analysis == "step":
+            assert data[-1, 0] == pytest.approx(100e-9, rel=1e-9, abs=0)
 
 
 @pytest.mark.parametrize("path, value, reason", [
@@ -267,9 +401,9 @@ def test_a_run_states_what_a_network_holds_and_up_to_which_frequency():
     design, board = _feed()
     note = _note(design)
     assert "It holds resistance and capacitance, and inductance from 2.2 MHz to 10 MHz." in note
-    assert re.search(r"Declared range of the values, as factors: resistance 0\.90–1\.1\d at direct current, inductance 0\.84–1\.16, "
-                     r"capacitance 0\.78–1\.40\. At 10 MHz the copper loses up to 2\.19 times as much as at direct current\. The "
-                     r"damping in the network stands for that, so it is no factor for the resistance\.", note)
+    assert re.search(r"Declared range of the values, as factors: resistance 0\.80–1\.1\d at direct current, inductance 0\.69–1\.16, "
+                     r"capacitance 0\.64–1\.80\. At 10 MHz the copper loses up to 2\.22 times as much as at direct current\. The "
+                     r"damping in the network stands for the loss in the route and its return, so this is no factor for the resistance\.", note)
     design, board = _feed(resistive=True)
     note = _note(design)
     assert re.search(r"It holds resistance only, up to \d\d(\.\d)? kHz, because it leaves out the inductance\.", note)
@@ -278,11 +412,26 @@ def test_a_run_states_what_a_network_holds_and_up_to_which_frequency():
 
 
 @needs_ngspice
+@pytest.mark.parametrize("resistive, start, stop, beyond", [
+    (False, 3e6, 9e6, None), (False, 1e3, 9e6, "from 1 kHz to 9 MHz"), (False, 3e6, 2e8, "from 3 MHz to 200 MHz"),
+    (True, 10.0, 5e3, None), (True, 10.0, 1e6, "from 10 Hz to 1 MHz"),
+])
+def test_a_sweep_beyond_the_band_of_a_network_is_named(resistive, start, stop, beyond):
+    design, _ = _feed(resistive=resistive)
+    design["simulation_spec"]["testbenches"] = [{
+        "id": "sweep", "analysis": "ac", "sweep": {"start": start, "stop": stop, "points": 3},
+        "sources": [{"id": "s", "net": "V5", "kind": "dc", "value": 5.0, "ac": 1.0}],
+        "probes": [{"id": "load", "kind": "voltage", "net": "V5", "at": {"ref": "J2", "pad": "1"}}]}]
+    note = _note(design)
+    assert (f"The sweep of this bench goes beyond that, {beyond}." in note) if beyond else ("sweep" not in note)
+
+
+@needs_ngspice
 def test_a_run_calls_values_made_with_opened_limits_estimates():
     design, board = _feed(Limits(void_share=0.9))
     note = _note(design)
     assert "Estimated range of the values, because limits were opened (void_share 0.9), as factors: resistance" in note
-    assert "loses an estimated 2.19 times as much" in note and "Declared range" not in note
+    assert "loses an estimated 2.22 times as much" in note and "Declared range" not in note
     verify(design, design["simulation_spec"]["interconnect"][0], board)
     provenance = _feed(Limits(void_share=0.2))[0]["simulation_spec"]["interconnect"][0]["provenance"]
     assert "opened_limits" not in provenance
@@ -299,8 +448,9 @@ def test_a_frequency_above_the_default_is_an_opened_limit():
 
 def test_the_range_of_the_resistance_leaves_out_the_loss_that_damping_holds():
     provenance = _feed()[0]["simulation_spec"]["interconnect"][0]["provenance"]
-    # The plane adds at most 12 % to its own part of the loop, copper 10 % to all of it.
-    assert 0.89 < provenance["resistance"]["low"] < 0.9 and 1.1 < provenance["resistance"]["high"] < 1.1 * 1.12
+    # The plane adds at most 12 % to its own part of the loop, copper 10 % to all of it. At the low end, copper within pads and
+    # at turns takes off another 12 %.
+    assert 0.79 < provenance["resistance"]["low"] < 0.8 and 1.1 < provenance["resistance"]["high"] < 1.1 * 1.12
     assert provenance["fast_resistance"] > 2
 
 
@@ -502,17 +652,33 @@ def _program(tmp_path, body):
 ])
 def test_a_board_check_that_cannot_finish_warns_and_never_raises(tmp_path, monkeypatch, body, reason):
     design, board, _ = _example("plane-feed")
-    monkeypatch.setattr(board_check, "BUDGET_S", 1.0)
+    # Only the program that never ends needs a short budget. A system that reports crashes takes seconds to end an aborted one.
+    monkeypatch.setattr(board_check, "BUDGET_S", 1.0 if "sleep" in str(body) else 30.0)
     monkeypatch.setattr(board_check.sys, "executable", _program(tmp_path, body) if body else "/no/such/python")
     finding, = board_findings(design, board)
     assert finding["code"] == "interconnect_unverified" and reason in finding["message"]
+
+
+def test_a_board_check_that_ran_out_of_time_says_so_however_long_the_kill_takes(tmp_path, monkeypatch):
+    """The reader can notice the end of the process before the thread that ended it goes on."""
+    def slow_kill(process, kill=subprocess.Popen.kill):
+        kill(process)
+        time.sleep(0.2)
+
+    design, board, _ = _example("plane-feed")
+    monkeypatch.setattr(board_check, "BUDGET_S", 0.5)
+    monkeypatch.setattr(board_check.sys, "executable", _program(tmp_path, "import time; time.sleep(60)"))
+    monkeypatch.setattr(subprocess.Popen, "kill", slow_kill)
+    finding, = board_findings(design, board)
+    assert "the comparison took longer than 0.5 s" in finding["message"]
 
 
 def test_every_valid_answer_counts_whatever_else_a_board_check_writes(tmp_path, monkeypatch):
     design, board, _ = _example("plane-feed")
     entry, = design["simulation_spec"]["interconnect"]
     design["simulation_spec"]["interconnect"] = [{**entry, "id": name} for name in ("first", "second", "third", "fourth")]
-    lines = ['[0, "confirmed", ""]', "malformed", '[1, "differs", "changed resistance"]', '{"no": "answer"}', '[2, "fine", ""]', '[3, "confirmed", ""']
+    # More than a pipe holds, before the process has read its question.
+    lines = ['[0, "confirmed", ""]', "[" * 200_000, "malformed", '[1, "differs", "changed resistance"]', '{"no": "answer"}', '[2, "fine", ""]', '[3, "confirmed", ""']
     monkeypatch.setattr(board_check.sys, "executable", _program(tmp_path, f"import os; os.write(1, {chr(10).join(lines)!r}.encode()); os.abort()"))
     second, third, fourth = board_findings(design, board)
     assert second["code"] == "interconnect_differs" and "changed resistance" in second["message"]
@@ -682,7 +848,7 @@ def test_branches_reach_their_extracted_resistance_at_the_highest_frequency():
         loss = np.diag([branch["damping_ohm"] for branch in entry["branches"]])
         impedance = np.array(result.resistance_ohm) + np.linalg.inv(np.linalg.inv(1j * omega * inductance) + np.linalg.inv(loss))
         assert impedance[load, load].real == pytest.approx(result.fast_resistance_ohm[load][load], rel=0.02)
-        assert impedance[load, load].imag == pytest.approx(omega * inductance[load, load], rel=0.005)
+        assert impedance[load, load].imag == pytest.approx(omega * inductance[load, load], rel=0.005, abs=0)
 
 
 @needs_ngspice
@@ -699,7 +865,7 @@ def test_examples_run_through_the_command_line(tmp_path, name):
     tracecad("import", str(EXAMPLES / name / "design.json"))
     report = json.loads(tracecad("lab", name, "--settings", json.dumps({"bench": bench["id"], "corner": "nominal"})))
     assert report["status"] == "simulated"
-    assert [check["status"] for check in report["checks"]] == ["pass"]
+    assert [check["status"] for check in report["checks"]] == ["pass"] * len(bench["assertions"])
     assert any(note.startswith("Interconnect feed:") for note in report["limitations"])
 
 

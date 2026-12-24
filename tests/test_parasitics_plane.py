@@ -2,6 +2,8 @@
 
 import math
 from dataclasses import replace
+from fractions import Fraction
+from itertools import combinations
 
 import numpy as np
 import parasitics_reference as reference
@@ -11,7 +13,6 @@ from shapely import affinity, contains_xy
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
-from tracecad.sim.parasitics import sheet
 from tracecad.sim.parasitics.binding import interconnect
 from tracecad.sim.parasitics.extraction import extract
 from tracecad.sim.parasitics.linear import least_ratio
@@ -38,6 +39,38 @@ SHEET_OHM = RHO / 35e-6
 ABOVE = 0.5  # Middle of the front copper from the middle of the In1 plane.
 OPENED = Limits(10e6, 9.0, 9.0, 9.0, 9.0, 9.0)
 PADS = [("J1", "1"), ("U7", "A")]
+
+
+# --- Ratios of quadratic forms ---
+
+@pytest.mark.parametrize("own", [10.0**-power for power in range(5, 13)])
+def test_rounding_only_lowers_the_least_ratio(own):
+    """Two currents that share nearly all of their path. Their difference sees what each has of its own."""
+    first, second = ([[Fraction(1) + Fraction(part * own), Fraction(1)], [Fraction(1), Fraction(1) + Fraction(part * own)]] for part in (0.895, 1.0))
+    rounded = [[[float(value) for value in row] for row in form] for form in (first, second)]
+    apart = [Fraction(form[0][0]) + Fraction(form[1][1]) - 2 * Fraction(form[0][1]) for form in rounded]
+    exact = apart[0] / apart[1]
+    assert 0 <= least_ratio(*rounded) <= exact
+
+
+def test_least_ratio_of_forms_with_shared_and_vanishing_loops():
+    form = [[4.0, 1.0], [1.0, 3.0]]
+    assert least_ratio(form, form) == 1
+    assert least_ratio([[0.5 * value for value in row] for row in form], form) == pytest.approx(0.5, rel=1e-8)
+    # Two terminals behind the same connection, and one whose loop does not use the plane at all.
+    shared = [[4.0, 4.0, 0.0], [4.0, 4.0, 0.0], [0.0, 0.0, 0.0]]
+    assert least_ratio([[0.9 * value for value in row] for row in shared], shared) == pytest.approx(0.9, rel=1e-8)
+    # The first form vanishes for opposite currents, so nothing above zero is right.
+    assert least_ratio([[1.0, 1.0], [1.0, 1.0]], [[1.0, 0.0], [0.0, 1.0]]) == 0
+
+
+def test_least_ratio_agrees_with_eigenvalues_from_below():
+    random = np.random.default_rng(4)
+    for size in (1, 2, 5, 9):
+        one, other = (root @ root.T + 0.1 * np.eye(size) for root in random.normal(size=(2, size, size)))
+        inverse = np.linalg.inv(np.linalg.cholesky(other))
+        exact = np.linalg.eigvalsh(inverse @ one @ inverse.T)[0]
+        assert exact * (1 - 1e-6) < least_ratio(one.tolist(), other.tolist()) <= exact
 
 
 # --- Direct current in the plane ---
@@ -128,12 +161,20 @@ def test_a_plane_with_nothing_outside_has_one_resistance():
     assert result.least == result.most
 
 
-def test_a_plane_too_intricate_to_include_what_matters_is_refused(monkeypatch):
-    monkeypatch.setattr(sheet, "_MOST_PARTS", 500)
-    with pytest.raises(ValueError, match=r"copper more than 5.2 mm from the connections could change its resistance by over 10%"):
-        sheet_resistance(BRIDGES, ON_BRIDGES[:2], 1.0)
-    # An area that suffices is calculated whatever it takes.
-    assert sheet_resistance(box(-60, -60, 60, 60), ON_BRIDGES[:2], 1.0)
+def _slotted(x0, y0, x1, y1):
+    """Copper with a slot every 0.28 mm, as a plane in a dense field of tracks."""
+    slots = [box(x0 + 0.28 * k, y0 + 0.5, x0 + 0.28 * k + 0.15, y1 - 0.5) for k in range(1, int((x1 - x0) / 0.28))]
+    return box(x0, y0, x1, y1).difference(unary_union(slots))
+
+
+def test_a_plane_too_intricate_to_calculate_is_refused():
+    """In the first area, and where copper outside of it matters."""
+    first = [Landing((x, 0.0), 0.175, 0.3) for x in (-9, 9)]
+    with pytest.raises(ValueError, match="the return plane is too intricate to calculate up to 36 mm from its connections"):
+        sheet_resistance(_slotted(-20, -18, 20, 18), first, 1.0)
+    halves = [box(-18, -12, -1, 8), box(1, -12, 18, 8), _slotted(-18, 8, -1, 25), _slotted(1, 8, 18, 25), box(-1, 18, 1, 22)]
+    with pytest.raises(ValueError, match="too intricate to calculate up to 1[0-9] mm from its connections"):
+        sheet_resistance(unary_union(halves), [Landing((x, 0.0), 0.175, 0.3) for x in (-2, 2)], 1.0)
 
 
 def test_a_landing_as_wide_as_its_copper_connects_both_sides():
@@ -177,9 +218,9 @@ def test_strip_solution_encloses_a_line_over_a_plane_that_ends(width, height, le
 
 def test_strip_solution_has_the_known_limits():
     # One far edge leaves the half plane. Two edges in the middle leave mu0 / (4 pi) ln(1 + (h / a)^2).
-    assert strip_inductance(0.3, 1e6, 0.5) == pytest.approx(edge_allowance(0.5, 0.3, 1e3), rel=1e-5)
-    assert strip_inductance(-0.3, 1e6, 0.5) == pytest.approx(edge_allowance(0.5, -0.3, 1e3), rel=1e-5)
-    assert strip_inductance(0.4, 0.4, 0.5) == pytest.approx(MU0 / (4 * math.pi) * math.log(1 + (0.5 / 0.4)**2), rel=1e-9)
+    assert strip_inductance(0.3, 1e6, 0.5) == pytest.approx(edge_allowance(0.5, 0.3, 1e3), rel=1e-5, abs=0)
+    assert strip_inductance(-0.3, 1e6, 0.5) == pytest.approx(edge_allowance(0.5, -0.3, 1e3), rel=1e-5, abs=0)
+    assert strip_inductance(0.4, 0.4, 0.5) == pytest.approx(MU0 / (4 * math.pi) * math.log(1 + (0.5 / 0.4)**2), rel=1e-9, abs=0)
     # Far from every edge the return spreads over pi times the height, with a loss of 1 / (2 pi h).
     assert strip_loss(400.0, 400.0, 0.5, 0.0035) == pytest.approx(1 / (2 * math.pi * 0.5), rel=1e-3)
     # The density squared, summed over the strip by brute force.
@@ -193,25 +234,30 @@ def test_strip_solution_has_the_known_limits():
 GRID = reference.Sheet((-10.25, 10.25), (-7.25, 7.25), 0.5)
 
 
-@pytest.mark.parametrize("width, height, diameter, offset", [
-    (0.3, 0.5, 3.0, 0.0), (0.3, 0.5, 3.0, 2.0), (3.0, 0.5, 1.5, 0.0), (3.0, 0.5, 1.5, 1.5), (3.0, 1.0, 3.0, 1.5),
-])
-def test_holes_beside_and_under_a_wide_track_stay_within_their_allowance(width, height, diameter, offset):
+def _allowance_over_effect(width, height, void):
+    """What the range allows for a void in the plane, against what it adds to a track over a meshed one."""
     wires = [reference.Wire((-8, 0, 0), (-8, 0, height), 0.15),
              reference.Wire((-8, 0, height), (8, 0, height), math.exp(-1.5) * (width + COPPER), width),
              reference.Wire((8, 0, height), (8, 0, 0), 0.15)]
-
-    def void(x, y):
-        return math.hypot(x, y - offset) < diameter / 2
-
     cells = [box(x - 0.25, y - 0.25, x + 0.25, y + 0.25) for x in GRID.cells()[0] for y in GRID.cells()[1] if void(x, y)]
     whole = box(-10.25, -7.25, 10.25, 7.25)
     line = Line(LineString([(-8, 0), (8, 0)]), height, width)
     voids = Voids(Plane("GND", "In1.Cu", 0.0, whole.difference(unary_union(cells))), [], COPPER)
     border = Voids(Plane("GND", "In1.Cu", 0.0, whole), [], COPPER).beside(line).added
     allowed = voids.holes([line], []) + voids.beside(line).added - border
-    added = reference.sheet_loop(wires, GRID, void) - reference.sheet_loop(wires, GRID)
-    assert 0 < added < allowed < 5 * added
+    return allowed / (reference.sheet_loop(wires, GRID, void) - reference.sheet_loop(wires, GRID))
+
+
+@pytest.mark.parametrize("width, height, diameter, offset", [
+    (0.3, 0.5, 3.0, 0.0), (0.3, 0.5, 3.0, 2.0), (3.0, 0.5, 1.5, 0.0), (3.0, 0.5, 1.5, 1.5), (3.0, 1.0, 3.0, 1.5),
+])
+def test_holes_beside_and_under_a_wide_track_stay_within_their_allowance(width, height, diameter, offset):
+    assert 1.2 < _allowance_over_effect(width, height, lambda x, y: math.hypot(x, y - offset) < diameter / 2) < 4
+
+
+@pytest.mark.parametrize("wide, long", [(1.0, 6.0), (0.5, 6.0), (0.5, 3.0), (1.0, 3.0), (0.5, 8.0)])
+def test_slots_across_a_track_stay_within_their_allowance(wide, long):
+    assert 1.5 < _allowance_over_effect(0.3, 0.5, lambda x, y: abs(x) < wide / 2 + 0.1 and abs(y) < long / 2 + 0.1) < 5
 
 
 # --- Whole boards ---
@@ -267,10 +313,13 @@ def test_the_range_at_direct_current_allows_for_the_mesh_of_the_plane(tmp_path):
     board, _ = _narrow_board(1.0, track=2.6)
     exact_stack = replace(FOUR_LAYERS, relative_uncertainty=0.0)
     result = extract(board.design, board.write(tmp_path), "OUT", PADS, exact_stack, return_net="GND", limits=OPENED)
-    plane_share = 1 - result.net_resistance_ohm[0][0] / result.resistance_ohm[0][0]
-    assert plane_share > 0.3
-    assert 1 - SHEET_EXCESS * plane_share <= result.resistance.low < 1 - SHEET_EXCESS * plane_share / 2
-    assert 1 + SHEET_MARGIN * plane_share / 2 < result.resistance.high <= 1 + SHEET_MARGIN * plane_share
+    total, tracks = result.resistance_ohm[0][0], [element for element in result.elements if len(element.layers) == 1]
+    plane = 1 - sum(element.resistance_ohm for element in result.elements) / total
+    assert plane > 0.3
+    # At the low end, pads and rings are ideal: 0.4 mm at both ends of the route, 0.4 and 0.3 mm of each 2 mm to a via.
+    ideal = sum(element.resistance_ohm * {"net": 0.8 / 28, "return": 0.7 / 2}[element.role] for element in tracks) / total
+    assert result.resistance.low == pytest.approx(1 - ideal - SHEET_EXCESS * plane, abs=1e-3)
+    assert result.resistance.high == pytest.approx(1 + SHEET_MARGIN * plane, abs=1e-3)
 
 
 def test_a_wide_detour_far_from_the_route_stays_within_the_range(tmp_path):
@@ -324,6 +373,58 @@ def test_loss_at_high_frequency_is_refused_where_nothing_bounds_it(tmp_path):
     for entry in (interconnect(wide_over_neck, "feed", resistive=True), interconnect(estimate, "feed")):
         assert entry["provenance"]["opened_limits"]["void_share"] == 9.0
         assert any("all ranges are estimates" in note for note in entry["provenance"]["assumptions"])
+
+
+def _forked_board(spread, corners=(0, 0, 25, 12), holes=()):
+    """A feed that splits into two branches, whose returns enter the plane behind their loads."""
+    board = BoardText().part("J1", p1=("OUT", 2, 6), p2=("GND", 2, 8)).track("OUT", (2, 6), (8, 6)).via("GND", 2, 8)
+    for ref, y in (("U1", 6 + spread), ("U2", 6 - spread)):
+        board.part(ref, p1=("OUT", 21, y), p2=("GND", 23, y)).track("OUT", (8, 6), (8, y), (21, y)).via("GND", 23, y)
+    return board.plane("GND", corners, *holes)
+
+
+@pytest.mark.parametrize("spread, corners, holes", [
+    (0.5, (0, 5, 25, 12), ()), (1.0, (0, 4.25, 25, 12), ()), (1.0, (0, 0, 25, 12), ((14, 7, 1.6),)),
+    (0.75, (0, 0, 25, 12), ((11, 6, 1.05), (14, 6, 1.05), (17, 6, 1.05))),
+])
+def test_what_voids_add_is_covered_for_every_combination_of_currents(tmp_path, spread, corners, holes):
+    """Edges and holes beside, under and between two branches, for currents in the same direction and against each other."""
+    board = _forked_board(spread, corners, holes)
+    pads = [("J1", "1"), ("U1", "1"), ("U2", "1")]
+    result = extract(board.design, board.write(tmp_path), "OUT", pads, FOUR_LAYERS, return_net="GND", limits=OPENED)
+    loops = [_closed([(2, 8, 0), (2, 8, ABOVE), (2, 6, ABOVE), (8, 6, ABOVE), (8, y, ABOVE), (21, y, ABOVE), (23, y, ABOVE), (23, y, 0)],
+                     [0.3, 0.8, 0.3, 0.3, 0.3, 0.8, 0.3]) for y in (6 + spread, 6 - spread)]
+    x0, y0, x1, y1 = corners
+
+    def void(x, y):
+        return (x < x0) | (x > x1) | (y < y0) | (y > y1) | np.logical_or.reduce([np.hypot(x - a, y - b) < d / 2 for a, b, d in holes or [(0, 0, 0)]])
+
+    sheet = reference.Sheet((-1, 27), (-2, 14), 0.5)
+    added = reference.sheet_loops(loops, sheet, void) - reference.sheet_loops(loops, sheet)
+    own = np.array(result.inductance_h)
+    assert least_ratio((result.inductance.high / 1.03 * own).tolist(), (own + added).tolist()) >= 1
+
+
+def _pairs_and_network(board, folder, pads, stack, **options):
+    path = board.write(folder)
+    network = extract(board.design, path, "OUT", pads, stack, return_net="GND", limits=OPENED, **options)
+    return network, [(one, other, extract(board.design, path, "OUT", [one, other], stack, return_net="GND", limits=OPENED, **options))
+                     for one, other in combinations(pads, 2)]
+
+
+def test_the_range_holds_for_current_between_any_two_pads(tmp_path):
+    """Such a current is a loop of its own. Extracted alone, it has its own range, which must lie within that of the network."""
+    board = _forked_board(1.0, holes=((14, 7, 1.6),)).part("R9", p1=("NEXT", 21, 11))
+    board.track("NEXT", (9, 5.45), (20, 5.45))  # Beside one branch only.
+    network, pairs = _pairs_and_network(board, tmp_path, [("J1", "1"), ("U1", "1"), ("U2", "1")], FOUR_LAYERS)
+    inductance = np.array(network.inductance_h)
+    for one, other, alone in pairs:
+        currents = np.array([float(pin == other) - float(pin == one) for pin in network.terminals])
+        value = currents @ inductance @ currents
+        assert alone.inductance_h[0][0] == pytest.approx(value, rel=0.02, abs=0)
+        assert network.inductance.low * value <= alone.inductance.low * alone.inductance_h[0][0] * 1.001
+        assert network.inductance.high * value >= alone.inductance.high * alone.inductance_h[0][0] * 0.999
+        assert network.resistance.low <= alone.resistance.low * 1.001 and network.resistance.high >= alone.resistance.high * 0.999
 
 
 def test_a_gap_between_the_pads_of_a_part_is_refused_and_a_slot_widens_the_range(tmp_path):

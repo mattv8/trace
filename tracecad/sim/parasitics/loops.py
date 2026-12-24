@@ -1,6 +1,10 @@
 """Loop resistance and inductance between a net's terminals and its return, from currents in every copper piece."""
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, field, replace
+from typing import NamedTuple
+
+from shapely.geometry import Point as Location
 
 from .layout import Track
 from .linear import Matrix, solve
@@ -10,14 +14,24 @@ from .returns import Plane
 from .stack import Stackup
 
 _NO_CURRENT = 1e-9
+_SHORTEST_MM = 0.02
+
+
+class Part(NamedTuple):
+    """A straight part of the way along an edge. The inductance counts for the straight piece from node to node, whose length
+    is `scale` times that of the whole way."""
+
+    edge: int
+    track: Track
+    scale: float
 
 
 @dataclass(frozen=True)
 class Conductors:
     """Copper pieces that carry current, and the current in each per ampere drawn at every one of the `terminals`.
 
-    `direct` holds the division at direct current; `fast` the division that stores the least magnetic energy.
-    The first `outward` edges belong to the net, the others to its return.
+    `direct` holds the division at direct current; `fast` the division that stores the least magnetic energy. Every one of
+    the `cycles` is a closed path of one ampere. The first `outward` edges belong to the net, the others to its return.
     """
 
     terminals: tuple[str, ...]
@@ -27,6 +41,7 @@ class Conductors:
     direct: Matrix
     fast: Matrix
     partial: Matrix
+    cycles: Matrix = field(default_factory=list)
 
     @property
     def resistances(self) -> list[float]:
@@ -37,6 +52,11 @@ class Conductors:
         """Tracks with their edge index."""
         return [(index, edge.piece) for index, edge in enumerate(self.edges) if isinstance(edge.piece, Track)]
 
+    @property
+    def parts(self) -> list[Part]:
+        """The way along every track from node to node, for which its inductance counts: in a pad up to the centre."""
+        return [part for index, track in self.tracks for part in _between_nodes(index, track, self.pieces[index])]
+
     def inductance(self, currents: Matrix) -> Matrix:
         """Loop inductance between terminals under these currents."""
         flux = [[sum(row[j] * other[j] for j in range(len(other))) for row in self.partial] for other in currents]
@@ -46,6 +66,11 @@ class Conductors:
         """What one value per piece, such as its resistance, adds up to between terminals."""
         return [[sum(value * a * b for value, a, b in zip(values, one, other)) for other in currents]
                 for one in currents]
+
+    def divided(self, resistances: list[float]) -> Matrix:
+        """Direct currents if the pieces had these resistances instead."""
+        diagonal = [[value if i == j else 0.0 for j in range(len(resistances))] for i, value in enumerate(resistances)]
+        return _least_energy(diagonal, self.direct, self.cycles)
 
 
 def conductors(forward: tuple[Edge, ...], anchor: Node, terminals: dict[str, Node],
@@ -69,7 +94,7 @@ def conductors(forward: tuple[Edge, ...], anchor: Node, terminals: dict[str, Nod
         for j, other in enumerate(pieces[:i + 1]):
             partial[i][j] = partial[j][i] = _with_images(one, other, plane)
     cycles = [[loop.get(index, 0.0) for index in kept] for loop in loops]
-    return Conductors(tuple(terminals), edges, pieces, outward, direct, _least_energy(partial, direct, cycles), partial)
+    return Conductors(tuple(terminals), edges, pieces, outward, direct, _least_energy(partial, direct, cycles), partial, cycles)
 
 
 def closed_inductance(loops: Conductors, bridges: list[Piece], plane: Plane | None) -> Matrix:
@@ -99,6 +124,17 @@ def piece(edge: Edge, stack: Stackup) -> Piece:
         return Piece((*ends[0], depth), (*ends[1], depth), width=shape.width, thickness=stack.layers[shape.layer][1])
     return Piece((*shape.at, stack.middle(shape.upper)), (*shape.at, stack.middle(shape.lower)),
                  radius=(shape.drill + stack.via_plating_mm) / 2)
+
+
+def _between_nodes(index: int, track: Track, straight: Piece) -> list[Part]:
+    """The track where it was drawn, and what is missing from there to the middles of its pads."""
+    line, nodes = track.line, (straight.start[:2], straight.end[:2])
+    first, second = (line.project(Location(node)) for node in nodes)
+    ends = [(place.x, place.y) for place in map(line.interpolate, (first, second))]
+    ways = [(nodes[0], ends[0]), (ends[0], ends[1]), (ends[1], nodes[1])] if first < second else []
+    ways = [way for way in ways if math.dist(*way) > _SHORTEST_MM] or [nodes]
+    scale = straight.length / sum(math.dist(*way) for way in ways)
+    return [Part(index, replace(track, start=start, end=end), scale) for start, end in ways]
 
 
 def _with_images(one: Piece, other: Piece, plane: Plane | None) -> float:

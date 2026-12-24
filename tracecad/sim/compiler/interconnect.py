@@ -2,20 +2,25 @@
 
 import math
 from dataclasses import replace
-from itertools import pairwise
 
 from ..connectivity import Element, Wiring
 from ..parasitics import METHOD, is_outdated
+from ..parasitics.linear import positive_definite, solve
 from ..parasitics.stack import COPPER_LINEAR_C
 
 # Standard annealed copper at 20 °C: NBS Handbook 100, Copper Wire Tables (1966), section 1.2.
 _COPPER_PER_K = 3.93e-3
 _COPPER_REFERENCE_C = 20.0
 _AT = {"resistance": " at direct current", "inductance": "", "capacitance": ""}
+# Beyond this, pads are effectively one node and inversion loses over six digits.
+_MAX_RESISTANCE_CONDITION = 1e6
 
 
-def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None = None) -> Wiring:
-    """Give listed pads their own solver nodes and connect those through resistance, inductance and capacitance."""
+def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None = None, sweep: dict | None = None) -> Wiring:
+    """Give listed pads their own solver nodes and connect those through resistance, inductance and capacitance.
+
+    `sweep` holds the frequencies of an `ac` bench.
+    """
     corner = corner or {}
     entries = design["simulation_spec"]["interconnect"]
     scales = corner.get("interconnect_scale", {})
@@ -36,7 +41,7 @@ def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None =
         pins.update({(item["ref"], item["pad"]): located[item["node"]] for item in entry["terminals"]})
         links.extend((located[branch["start"]], located[branch["end"]]) for branch in entry["branches"])
         lines.extend(_lower(index, entry, located, nodes[entry["return_net"]], _factors(entry, scales, corner)))
-        limitations.append(_scope(entry))
+        limitations.append(_scope(entry, sweep))
     limitations.extend(_shared_returns(entries))
     return Wiring([_split(design, part, pins) for part in parts], lines, pins, links, limitations)
 
@@ -93,32 +98,69 @@ def _copper_factor(name: str, celsius: float) -> float:
     return 1 + _COPPER_PER_K * (celsius - _COPPER_REFERENCE_C)
 
 
+def _conductances(entry: dict, scale: float) -> dict[str, dict[str, float]]:
+    branches = {branch["id"]: branch for branch in entry["branches"]}
+    shared = {name: {} for name in branches}
+    for item in entry["couplings"]:
+        if item.get("resistance_ohm"):
+            first, second = item["first"], item["second"]
+            shared[first][second] = shared[second][first] = item["resistance_ohm"] * scale
+    result = {}
+    remaining = {name for name in branches if shared[name]}
+    while remaining:
+        group = [next(name for name in branches if name in remaining)]
+        for name in group:
+            group.extend(other for other in shared[name] if other not in group)
+        remaining.difference_update(group)
+        roots = [math.sqrt(branches[name]["resistance_ohm"] * scale) for name in group]
+        matrix = [[1.0 if i == j else shared[a].get(b, 0.0) / roots[i] / roots[j]
+                   for j, b in enumerate(group)] for i, a in enumerate(group)]
+        first, second = max(((i, j) for i in range(len(group)) for j in range(i + 1, len(group))),
+                            key=lambda pair: abs(matrix[pair[0]][pair[1]]))
+        message = (f"INTERCONNECT_RESISTANCE: {entry['id']}: branches {group[first]} and {group[second]} "
+                   "share all but a millionth of their resistance; join their pads in one terminal")
+        if not positive_definite(matrix):
+            raise ValueError(message)
+        identity = [[float(i == j) for i in range(len(group))] for j in range(len(group))]
+        inverse = solve(matrix, identity)
+        norm = max(sum(abs(value) for value in row) for row in matrix)
+        inverse_norm = max(sum(abs(inverse[j][i]) for j in range(len(group))) for i in range(len(group)))
+        if norm * inverse_norm > _MAX_RESISTANCE_CONDITION:
+            raise ValueError(message)
+        for i, name in enumerate(group):
+            result[name] = {other: inverse[j][i] / roots[i] / roots[j] for j, other in enumerate(group)}
+    return result
+
+
 def _lower(index: int, entry: dict, located: dict, ground: str, scale: dict[str, float]) -> list[str]:
     names = {branch["id"]: f"ic{index}b{number}" for number, branch in enumerate(entry["branches"])}
     inductances = {branch["id"]: branch["inductance_h"] for branch in entry["branches"] if "inductance_h" in branch}
-    drops: dict[str, list[tuple[str, float]]] = {name: [] for name in names}
+    conductances = _conductances(entry, scale["resistance"])
+    ports = {branch["id"]: (located[branch["start"]],
+                            f"{names[branch['id']]}n1" if branch["id"] in inductances else located[branch["end"]])
+             for branch in entry["branches"]}
     lines = []
     for number, item in enumerate(entry["couplings"]):
         first, second = item["first"], item["second"]
-        if item.get("resistance_ohm"):
-            drops[first].append((second, item["resistance_ohm"] * scale["resistance"]))
-            drops[second].append((first, item["resistance_ohm"] * scale["resistance"]))
         if item.get("inductance_h"):
             coefficient = item["inductance_h"] / math.sqrt(inductances[first] * inductances[second])
             lines.append(f"kic{index}c{number} l{names[first]} l{names[second]} {coefficient:.17g}")
     for branch in entry["branches"]:
         name = names[branch["id"]]
-        elements = [(f"r{name}", f"{branch['resistance_ohm'] * scale['resistance']:.17g}")]
+        start, inner = ports[branch["id"]]
+        values = conductances.get(branch["id"])
+        resistance = 1 / values[branch["id"]] if values else branch["resistance_ohm"] * scale["resistance"]
+        lines.append(f"r{name} {start} {inner} {resistance:.17g}")
+        if values:
+            for other, value in values.items():
+                if other != branch["id"] and value:
+                    control_start, control_inner = ports[other]
+                    lines.append(f"g{name}x{names[other]} {start} {inner} {control_start} {control_inner} {value:.17g}")
         if branch["id"] in inductances:
-            elements.append((f"l{name}", f"{branch['inductance_h'] * scale['inductance']:.17g}"))
-        if drops[branch["id"]]:
-            elements.append((f"v{name}", "0"))
-        elements += [(f"h{name}x{names[other]}", f"v{names[other]} {ohm:.17g}") for other, ohm in drops[branch["id"]]]
-        inner = [f"{name}n{number}" for number in range(1, len(elements))]
-        chain = [located[branch["start"]], *inner, located[branch["end"]]]
-        lines.extend(f"{element} {a} {b} {value}" for (element, value), (a, b) in zip(elements, pairwise(chain)))
+            end = located[branch["end"]]
+            lines.append(f"l{name} {inner} {end} {branch['inductance_h'] * scale['inductance']:.17g}")
         if "damping_ohm" in branch:
-            lines.append(f"rdamp{name} {chain[1]} {chain[2]} {branch['damping_ohm']:.17g}")
+            lines.append(f"rdamp{name} {inner} {end} {branch['damping_ohm']:.17g}")
     for number, shunt in enumerate(entry["shunts"]):
         value = shunt["capacitance_f"] * scale["capacitance"]
         lines.append(f"cic{index}s{number} {located[shunt['node']]} {ground} {value:.17g}")
@@ -133,12 +175,12 @@ def _split(design: dict, part: Element, pins: dict) -> Element:
                                      for terminal, node in zip(part.manifest["terminals"], part.nodes, strict=True)))
 
 
-def _scope(entry: dict) -> str:
-    """What an entry holds, up to which frequency, and how far its values can be trusted."""
+def _scope(entry: dict, sweep: dict | None) -> str:
+    """What an entry holds, at which frequencies, and how far its values can be trusted."""
     provenance = entry["provenance"]
     return " ".join([
         f"Interconnect {entry['id']}: {len(entry['terminals'])} pads of {entry['net']} against {entry['return_net']}.",
-        _origin(provenance), _content(entry), _factor_ranges(provenance), *_fast_loss(entry), *provenance.get("doubts", ()),
+        _origin(provenance), _content(entry), *_outside(entry, sweep), _factor_ranges(provenance), *_fast_loss(entry), *provenance.get("doubts", ()),
         "Other pads stay on the network's anchor."])
 
 
@@ -149,14 +191,31 @@ def _origin(provenance: dict) -> str:
             f"{provenance['board_sha256'][:12]} as its source and describes the copper as saved there.")
 
 
-def _content(entry: dict) -> str:
+def _band(entry: dict) -> tuple[float, float]:
+    """Lowest and highest frequency at which everything that the entry holds is right."""
     provenance = entry["provenance"]
-    held, highest = "resistance and capacitance" if entry["shunts"] else "resistance", _frequency(provenance["highest_hz"])
-    if any("inductance_h" in branch for branch in entry["branches"]):
-        return f"It holds {held}, and inductance from {_frequency(provenance['lowest_hz'])} to {highest}."
-    if "resistive_to_hz" in provenance:
-        return f"It holds {held} only, up to {_frequency(provenance['resistive_to_hz'])}, because it leaves out the inductance."
-    return f"It holds {held} only, up to {highest}."
+    if _is_inductive(entry):
+        return provenance["lowest_hz"], provenance["highest_hz"]
+    return 0.0, provenance.get("resistive_to_hz", provenance["highest_hz"])
+
+
+def _is_inductive(entry: dict) -> bool:
+    return any("inductance_h" in branch for branch in entry["branches"])
+
+
+def _content(entry: dict) -> str:
+    held, (lowest, highest) = "resistance and capacitance" if entry["shunts"] else "resistance", map(_frequency, _band(entry))
+    if _is_inductive(entry):
+        return f"It holds {held}, and inductance from {lowest} to {highest}."
+    reason = ", because it leaves out the inductance" if "resistive_to_hz" in entry["provenance"] else ""
+    return f"It holds {held} only, up to {highest}{reason}."
+
+
+def _outside(entry: dict, sweep: dict | None) -> list[str]:
+    lowest, highest = _band(entry)
+    if sweep is None or lowest <= sweep["start"] and sweep["stop"] <= highest:
+        return []
+    return [f"The sweep of this bench goes beyond that, from {_frequency(sweep['start'])} to {_frequency(sweep['stop'])}."]
 
 
 def _factor_ranges(provenance: dict) -> str:
@@ -173,7 +232,7 @@ def _fast_loss(entry: dict) -> list[str]:
     if "fast_resistance" not in provenance:
         return []
     upper = "an estimated" if provenance.get("opened_limits") else "up to"
-    held = ("The damping in the network stands for that, so it is no factor for the resistance."
+    held = ("The damping in the network stands for the loss in the route and its return, so this is no factor for the resistance."
             if any("damping_ohm" in branch for branch in entry["branches"]) else "The network does not contain that loss.")
     return [(f"At {_frequency(provenance['highest_hz'])} the copper loses {upper} {provenance['fast_resistance']:.2f} times as much "
              f"as at direct current. {held}")]

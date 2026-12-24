@@ -113,6 +113,13 @@
             "probe": "capacitor",
             "metric": "max",
             "maximum": 6.5
+          },
+          {
+            "id": "step-arrives",
+            "requirement": "ringing",
+            "probe": "capacitor",
+            "metric": "max",
+            "minimum": 5.0
           }
         ]
       }
@@ -157,16 +164,16 @@
         "shunts": [
           {
             "node": "anchor",
-            "capacitance_f": 5.594664968145539e-13
+            "capacitance_f": 5.591871932956385e-13
           },
           {
             "node": "C1-1",
-            "capacitance_f": 5.386345486873307e-13
+            "capacitance_f": 5.383389061939207e-13
           }
         ],
         "provenance": {
           "board_sha256": "660dd0f7e43482b3df29d22c142d3d8ec53b78d408d4524372191421692dcf37",
-          "stack_sha256": "669356552632824034f09f1840f00fe34c2d9d18f57e1ae45ce4413261224669",
+          "stack_sha256": "27f96fb1b98428cec0d9ddf83fb687f2387e4be86abe7da1a89dfa3343e3511d",
           "stack": {
             "layers": {
               "F.Cu": [
@@ -179,22 +186,22 @@
               ]
             },
             "resistivity_ohm_m": 1.72e-08,
-            "temperature_c": 25.0,
+            "temperature_c": 20.0,
             "via_plating_mm": 0.025,
             "relative_uncertainty": 0.1,
             "permittivity": [
               4.5
             ]
           },
-          "method": "trace-parasitics-4",
-          "temperature_c": 25.0,
+          "method": "trace-parasitics-6",
+          "temperature_c": 20.0,
           "resistance": {
-            "low": 0.8999999991618097,
-            "high": 1.1000000010244548
+            "low": 0.8528703551714423,
+            "high": 1.1
           },
-          "fast_resistance": 2.0219497676647773,
+          "fast_resistance": 2.0219497717086767,
           "inductance": {
-            "low": 0.9150062564693014,
+            "low": 0.8951597728501616,
             "high": 1.03
           },
           "capacitance": {

@@ -14,7 +14,7 @@ import math
 from bisect import bisect_left, bisect_right
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from itertools import islice, pairwise
+from itertools import pairwise
 
 import shapely
 from shapely.geometry import Point as Location
@@ -27,12 +27,12 @@ from .kicad import Point
 from .linear import Matrix, least_ratio, solve
 
 _CELLS = 1000
-_FINEST_MM = 0.1
-_NARROW = 2.0  # Squares divide where the copper is less than this many of them wide.
+_FINEST_MM = 0.05
+_NARROW = 4.0  # Squares divide where the copper is less than this many of them wide.
 _SLIVER = 0.01  # Share of a square below which copper is too thin to matter for its size.
 _LEAST_MARGIN_MM = 5.0
 _OPEN_SHARE = 0.10  # Of a plane's resistance that copper outside may decide: as much as the usual tolerance of copper.
-_MOST_PARTS = 20_000  # Pieces of copper in an area that had to grow, for a few seconds of work.
+_MOST_CORNERS = 300_000  # Of all pieces of copper in an area, for about 10 s of work.
 _LEAST_DETAIL_MM = 0.05  # Smallest radius of a landing, and smallest gap between two, that the mesh resolves.
 _PER_DETAIL = 2  # Squares across that detail.
 _ROUGHNESS = 0.005  # Share of it by which a landing's outline may stray from its circle.
@@ -120,21 +120,22 @@ def _between(copper: BaseGeometry, groups: list[list[Landing]]) -> tuple[Matrix,
     copper = unary_union([copper, *(Location(landing.at).buffer(landing.reach) for landing in details)])
     copper = copper.difference(unary_union([_outline(landing, detail) for landing, detail in details.items()]))
     margin = _first_margin(list(details))
-    result = _within(margin, copper, groups, details, None)
-    while result is None:
+    while (result := _within(margin, copper, groups, details)) is None:
         margin *= 2
-        result = _within(margin, copper, groups, details, _MOST_PARTS)
     return result
 
 
-def _within(margin: float, copper: BaseGeometry, groups: list[list[Landing]], details: dict[Landing, float],
-            most_parts: int | None) -> tuple[Matrix, Matrix] | None:
+def _within(margin: float, copper: BaseGeometry, groups: list[list[Landing]],
+            details: dict[Landing, float]) -> tuple[Matrix, Matrix] | None:
     """The same from the copper up to this distance from the landings, or None if copper outside could decide too much."""
     area, cuts = _around(copper, details, margin)
-    parts = list(islice(_Squares(area, details).parts(), most_parts))
-    if len(parts) == most_parts:
-        raise ValueError(f"the return plane is too intricate to calculate: copper more than {margin / 2:.3g} mm from the "
-                         f"connections could change its resistance by over {_OPEN_SHARE:.0%}")
+    parts, corners = [], 0
+    for part in _Squares(area, details).parts():
+        parts.append(part)
+        corners += int(shapely.get_num_coordinates(part))
+        if corners > _MOST_CORNERS:
+            raise ValueError(f"the return plane is too intricate to calculate up to {margin:.3g} mm from its connections, "
+                             "which its resistance needs")
     links = _links(_triangles(parts), groups)
     alone = _reduced(links, range(len(groups)))
     if not _is_connected(alone):

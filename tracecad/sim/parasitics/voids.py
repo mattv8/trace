@@ -12,10 +12,10 @@ mean of the filaments' roots is never below the value for the whole track (Cauch
 import cmath
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
-from shapely import affinity
+from shapely import STRtree, affinity
 from shapely.geometry import LineString, Polygon
 from shapely.geometry import Point as Location
 from shapely.geometry.base import BaseGeometry
@@ -84,9 +84,23 @@ class Line:
         (ax, ay), (bx, by) = self.path.coords
         return (by - ay) / self.path.length, (ax - bx) / self.path.length
 
+    @property
+    def reach(self) -> float:
+        """Distance in mm from its middle within which missing copper matters."""
+        return _EDGE_REACH * abs(self.height) + self.width / 2
+
     def shared(self, values: Iterable[float]) -> float:
         """Upper bound for the whole width from a positive quantity of every filament."""
         return sum(share * math.sqrt(max(value, 0.0)) for (_, share), value in zip(self.offsets, values)) ** 2
+
+
+@dataclass(frozen=True)
+class Route:
+    """Tracks, and spans of components, that carry the same current. `beside` holds what edges add to each of them, in H."""
+
+    tracks: list[Line] = field(default_factory=list)
+    spans: list[Line] = field(default_factory=list)
+    beside: list[tuple[Line, float]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -124,6 +138,7 @@ class Voids:
         places = [Location(drop) for drop in drops]
         self._holes = [_Hole(outline, _extent(ring), any(outline.contains(place) for place in places))
                        for ring in plane.copper.interiors for outline in [Polygon(ring)]]
+        self._places = STRtree([hole.outline for hole in self._holes])
 
     def refuse_gaps(self, path: tuple[Point, ...], landing: Landing, name: str) -> None:
         """A return may overhang the plane's border. A notch across it would send the current around the notch."""
@@ -138,8 +153,7 @@ class Voids:
 
     def beside(self, line: Line) -> Beside:
         """What the plane's border and channels between its holes do along a line."""
-        height, wide = abs(line.height), plane_loss(line.width, abs(line.height), 1.0) * 1e-3
-        reach = _EDGE_REACH * height + line.width / 2
+        height, wide, reach = abs(line.height), plane_loss(line.width, abs(line.height), 1.0) * 1e-3, line.reach
         corridor = line.path.buffer(1.01 * reach, cap_style="flat")  # Its sides must not look like ends of the copper.
         if self._solid.contains(corridor):
             return Beside(0.0, wide * line.path.length)
@@ -164,8 +178,20 @@ class Voids:
 
     def holes(self, tracks: list[Line], spans: list[Line]) -> float:
         """Upper allowance in H for the holes near a loop's tracks and under the components it passes."""
-        return sum(_allowance(hole, *([line for line in lines if (line.height > 0) == above] for lines in (tracks, spans)))
-                   for hole in self._holes for above in (True, False))
+        near = {index for line in tracks for index in self._places.query(line.path, "dwithin", _hole_reach(line))}
+        near |= {index for span in spans for index in self._places.query(span.path, "intersects")}
+        return sum(_allowance(self._holes[index], *([line for line in lines if (line.height > 0) == above] for lines in (tracks, spans)))
+                   for index in sorted(near) for above in (True, False))
+
+    def allowances(self, routes: list[Route]) -> list[float]:
+        """For every current x a factor h in H, so that Σ h x² is at least what holes and edges add to all of them together.
+
+        The allowance for a hole has room for currents that pass it side by side. That for an edge is nearly exact. If an
+        edge adds h to each current alone, it adds at most (Σ √h x)² <= Σ √h · Σ √h x² to all.
+        """
+        return [self.holes(route.tracks, route.spans) + sum(
+            math.sqrt(added) * sum(math.sqrt(_beside_the_same(line, other)) for other in routes if other is not route) + added
+            for line, added in route.beside if added) for route in routes]
 
     def _known(self, line: Line, copper: _Copper, sides: list[tuple[float, float]], step: float) -> float:
         """The part of a strip's inductance that the allowance of a hole at its end contains."""
@@ -196,6 +222,12 @@ class Voids:
         return _Copper(-gap, _ENDLESS * max(gap, 1.0))
 
 
+def _beside_the_same(line: Line, route: Route) -> float:
+    """What the edge beside a line adds to another route on the same length."""
+    return line.path.length * max((added / other.path.length for other, added in route.beside
+                                   if line.path.distance(other.path) < line.reach + other.reach), default=0.0)
+
+
 def _allowance(hole: _Hole, tracks: list[Line], spans: list[Line]) -> float:
     """A detour around the hole where current crosses it, or edges beside it.
 
@@ -218,10 +250,14 @@ def _allowance(hole: _Hole, tracks: list[Line], spans: list[Line]) -> float:
     return max(crossing, min(beside, max(map(detour, tracks), default=0.0)))
 
 
+def _hole_reach(line: Line) -> float:
+    return _HOLE_REACH * abs(line.height) + line.width / 2
+
+
 def _passing(hole: _Hole, line: Line, detour: float) -> float:
     """H that a hole adds to one line: all of its detour for filaments across the hole, an edge for those beside it."""
     height = abs(line.height)
-    if line.path.distance(hole.outline) >= _HOLE_REACH * height + line.width / 2:
+    if line.path.distance(hole.outline) >= _hole_reach(line):
         return 0.0
     values = []
     for offset, _ in line.offsets:

@@ -14,11 +14,16 @@ from parasitics_boards import FOUR_LAYERS, TWO_LAYERS, BoardText
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
+from tracecad.sim.parasitics import contacts, crowding
+from tracecad.sim.parasitics.binding import interconnect
 from tracecad.sim.parasitics.contacts import networks
 from tracecad.sim.parasitics.extraction import extract
+from tracecad.sim.parasitics.kicad import widened
 from tracecad.sim.parasitics.layout import Layout
 from tracecad.sim.parasitics.lines import EPS0, MU0
+from tracecad.sim.parasitics.loops import Conductors
 from tracecad.sim.parasitics.network import connect, potentials
+from tracecad.sim.parasitics.partial import Piece
 from tracecad.sim.parasitics.ranges import Limits
 from tracecad.sim.parasitics.stack import checked
 
@@ -82,7 +87,7 @@ def test_straight_track_over_a_plane(tmp_path):
     assert result.resistance_ohm[0][0] == pytest.approx(12 * TRACK_OHM_PER_MM + ground + plane, rel=2e-3)
     assert result.returns == (("J1", "2"), ("U7", "B"))
     expected, = _meshed([_supply() + _wires((2, 4, ABOVE), (14, 4, ABOVE)) + _load(14)])
-    assert result.closed_inductance_h[0][0] == pytest.approx(expected[0], rel=0.015)
+    assert result.closed_inductance_h[0][0] == pytest.approx(expected[0], rel=0.015, abs=0)
     assert result.inductance_h[0][0] < result.closed_inductance_h[0][0]
     assert result.inductance.low < 1 < result.inductance.high
 
@@ -95,7 +100,7 @@ def test_layer_change_through_the_plane_and_back(tmp_path):
     assert result.net_resistance_ohm[0][0] == pytest.approx(12 * TRACK_OHM_PER_MM + 2 * 1.565 * BARREL_OHM_PER_MM, rel=1e-9)
     route = _wires((2, 4, ABOVE), (6, 4, ABOVE), (6, 4, -BELOW), (10, 4, -BELOW), (10, 4, ABOVE), (14, 4, ABOVE))
     loop = [_supply() + route + _load(14)]
-    assert result.closed_inductance_h[0][0] == pytest.approx(_meshed(loop)[0, 0], rel=0.015)
+    assert result.closed_inductance_h[0][0] == pytest.approx(_meshed(loop)[0, 0], rel=0.015, abs=0)
     # The holes KiCad cuts around the vias only add what the range allows for.
     pierced = _meshed(loop, lambda x, y: any(math.hypot(x - a, y - b) < d / 2 for a, b, d in holes))[0, 0]
     assert result.closed_inductance_h[0][0] < pierced * 1.015
@@ -109,7 +114,7 @@ def test_branch_shares_its_trunk_between_two_loads(tmp_path):
     trunk = _supply() + _wires((2, 4, ABOVE), (8, 4, ABOVE))
     far = trunk + _wires((8, 4, ABOVE), (14, 4, ABOVE)) + _load(14)
     near = trunk + _wires((8, 4, ABOVE), (8, 1, ABOVE)) + _across((8, 1), (10, 1)) + _wires((10, 1, ABOVE), (12, 1, ABOVE), (12, 1, 0))
-    assert np.array(result.closed_inductance_h) == pytest.approx(_meshed([far, near]), rel=0.015)
+    assert np.array(result.closed_inductance_h) == pytest.approx(_meshed([far, near]), rel=0.015, abs=0)
     assert result.net_resistance_ohm[0][1] == pytest.approx(6 * TRACK_OHM_PER_MM, rel=1e-9)
     assert result.net_resistance_ohm[1][1] == pytest.approx(9 * TRACK_OHM_PER_MM, rel=1e-9)
 
@@ -123,7 +128,7 @@ def test_equal_parallel_paths_split_the_current_evenly(tmp_path):
     assert result.net_resistance_ohm[0][0] == pytest.approx((4 + 6) * TRACK_OHM_PER_MM, rel=1e-9)
     halves = [wire for y in (2, 6) for wire in _wires((4, 4, ABOVE), (4, y, ABOVE), (12, y, ABOVE), (12, 4, ABOVE), current=0.5)]
     loop = _supply() + _wires((2, 4, ABOVE), (4, 4, ABOVE)) + halves + _wires((12, 4, ABOVE), (14, 4, ABOVE)) + _load(14)
-    assert result.closed_inductance_h[0][0] == pytest.approx(_meshed([loop])[0, 0], rel=0.015)
+    assert result.closed_inductance_h[0][0] == pytest.approx(_meshed([loop])[0, 0], rel=0.015, abs=0)
 
 
 def test_unequal_parallel_paths_take_the_least_energy_or_are_refused(tmp_path):
@@ -139,7 +144,7 @@ def test_unequal_parallel_paths_take_the_least_energy_or_are_refused(tmp_path):
     ends = _supply() + _load(14)
     matrix = _meshed([ends + straight, ends + detour])
     best = np.linalg.det(matrix) / (matrix[0, 0] + matrix[1, 1] - 2 * matrix[0, 1])
-    assert result.closed_inductance_h[0][0] == pytest.approx(best, rel=0.015)
+    assert result.closed_inductance_h[0][0] == pytest.approx(best, rel=0.015, abs=0)
     with pytest.raises(ValueError, match=r"loop to U7.A: parallel copper paths divide direct and fast current differently, by \d+%"):
         _get(board(2.0), tmp_path, pads, limits=replace(RELAXED, parallel_share=0.03))
 
@@ -160,7 +165,7 @@ def test_routed_return_forms_rosas_rectangle(tmp_path):
     d, section, wide = math.hypot(a, b), 0.0335, 0.0835
     printed = 4e-9 * (a * math.log(2 * a * b / (section * (a + d))) + b * math.log(2 * a * b / (wide * (b + d)))
                       - (a + b) / 2 + 2 * d + 0.2235 * (section + wide))
-    assert result.closed_inductance_h[0][0] == pytest.approx(printed, rel=5e-3)
+    assert result.closed_inductance_h[0][0] == pytest.approx(printed, rel=5e-3, abs=0)
     assert result.lowest_hz == 0
 
 
@@ -169,7 +174,7 @@ def test_capacitance_and_inductance_of_a_long_pair_are_consistent(tmp_path):
     result = _get(_pair(length=120.0), tmp_path, [("J1", "1"), ("C4", "1")], replace(TWO_LAYERS, permittivity=(1.0,)))
     line = MU0 / math.pi * math.log(2.5 / (0.335 / 4))
     pads = 2 * math.pi * EPS0 * 0.8e-3
-    assert sum(result.capacitance_f) == pytest.approx(0.12 * MU0 * EPS0 / line + pads, rel=0.06)
+    assert sum(result.capacitance_f) == pytest.approx(0.12 * MU0 * EPS0 / line + pads, rel=0.06, abs=0)
 
 
 def test_shared_routed_return_couples_two_loads(tmp_path):
@@ -186,7 +191,7 @@ def test_shared_routed_return_couples_two_loads(tmp_path):
         return sum(radii) / 2
 
     expected = [[sum(reference.neumann(p, q, apart(p, q)) for p in loop(x) for q in loop(y)) for y in (38, 20)] for x in (38, 20)]
-    assert np.array(result.closed_inductance_h) == pytest.approx(np.array(expected), rel=0.01)
+    assert np.array(result.closed_inductance_h) == pytest.approx(np.array(expected), rel=0.01, abs=0)
 
 
 def test_line_capacitance_to_the_plane_counts_tracks_pads_and_no_ground(tmp_path):
@@ -195,8 +200,8 @@ def test_line_capacitance_to_the_plane_counts_tracks_pads_and_no_ground(tmp_path
     track = reference.capacitance(0.3, 0.035, 0.465, slabs) * 11.2e-3
     wide = reference.capacitance(0.8, 0.035, 0.465, slabs) * 0.8e-3
     pad = 2 * wide - 4.4 * EPS0 * 0.8e-3**2 / 0.465e-3
-    assert sum(result.capacitance_f) == pytest.approx(track + 2 * pad, rel=0.05)
-    assert result.capacitance_f[0] == pytest.approx(result.capacitance_f[1], rel=1e-6)
+    assert sum(result.capacitance_f) == pytest.approx(track + 2 * pad, rel=0.05, abs=0)
+    assert result.capacitance_f[0] == pytest.approx(result.capacitance_f[1], rel=1e-6, abs=0)
 
 
 def test_through_hole_pads_reach_every_layer_and_the_plane(tmp_path):
@@ -235,9 +240,12 @@ def test_a_plane_above_the_route_mirrors_one_below(tmp_path):
         results.append(_get(board, tmp_path, [("J1", "1"), ("U7", "A")], TWO_LAYERS))
     below, above = results
     assert above.resistance_ohm[0] == pytest.approx(below.resistance_ohm[0], rel=1e-9)
-    assert above.inductance_h[0] == pytest.approx(below.inductance_h[0], rel=1e-9)
-    assert above.capacitance_f == pytest.approx(below.capacitance_f, rel=1e-9)
-    assert (above.inductance.low, above.inductance.high) == pytest.approx((below.inductance.low, below.inductance.high), rel=1e-9)
+    assert above.inductance_h[0] == pytest.approx(below.inductance_h[0], rel=1e-9, abs=0)
+    assert above.capacitance_f == pytest.approx(below.capacitance_f, rel=1e-9, abs=0)
+    assert above.inductance.high == pytest.approx(below.inductance.high, rel=1e-9)
+    # Above, the pin of the net carries the current beside a ground pin, which may be closed. Below, it is the other way round,
+    # and the net's own pin ends in the board.
+    assert 0.98 * below.inductance.low < above.inductance.low < below.inductance.low
 
 
 def test_blind_vias_conduct_between_their_own_layers_only(tmp_path):
@@ -397,7 +405,7 @@ def test_random_routes_never_get_shorter_paths_longer_than_the_longest(tmp_path)
             continue
         assert ohms[1] <= ohms[0] * (1 + 1e-9)
         try:
-            assert _between(connect(layout, "OUT", layout.distinct_pads("OUT"))) == pytest.approx(ohms[0], rel=1e-12)
+            assert _between(connect(layout, "OUT", layout.distinct_pads("OUT"))) == pytest.approx(ohms[0], rel=1e-12, abs=0)
             assert ohms[0] == pytest.approx(ohms[1], rel=1e-12)
             outcomes["clear"] += 1
         except ValueError:
@@ -425,7 +433,7 @@ def test_two_tracks_side_by_side_between_two_pads_act_as_one_wide_track(tmp_path
     pair = _plane_board().track("OUT", (2, 3.9), (14, 3.9), width=0.2).track("OUT", (2, 4.1), (14, 4.1), width=0.2)
     side_by_side = _get(pair, tmp_path, pads)
     assert side_by_side.resistance_ohm[0][0] == pytest.approx(wide.resistance_ohm[0][0], rel=1e-9)
-    assert side_by_side.inductance_h[0][0] == pytest.approx(wide.inductance_h[0][0], rel=1e-9)
+    assert side_by_side.inductance_h[0][0] == pytest.approx(wide.inductance_h[0][0], rel=1e-9, abs=0)
 
 
 def test_pads_on_the_same_copper_cannot_both_be_terminals(tmp_path):
@@ -463,6 +471,7 @@ UNSUPPORTED = {
     "teardrop": ('(zone (net "OUT") (layer "F.Cu") (attr (teardrop (type padvia))) (polygon (pts (xy 3 3) (xy 5 3) (xy 5 5))))',
                  "OUT has teardrops"),
     "unfilled zone": ('(zone (net "GND") (layer "B.Cu") (polygon (pts (xy 0 0) (xy 5 0) (xy 5 5))))', "zone is not filled"),
+    "hatched zone": (_filled("NEXT", "B.Cu", "(xy 0 9) (xy 5 9) (xy 5 12)").replace("(fill yes)", "(fill yes (mode hatch))"), "the NEXT zone is not a solid fill"),
     "copper drawing": ('(gr_line (start 3 0) (end 5 0) (stroke (width 0.2)) (layer "F.Cu"))', "unassigned copper artwork"),
     "another plane": (_filled("NEXT", "F.Cu", "(xy 4 5) (xy 12 5) (xy 12 7) (xy 4 7)"), "the NEXT zone on F.Cu shares the return"),
     "second return plane": (_filled("GND", "B.Cu", "(xy 0 0) (xy 9 0) (xy 9 3) (xy 0 3)"), "GND fills 2 layers"),
@@ -484,7 +493,7 @@ UNSUPPORTED = {
                                 "OUT touches a loose pad on F.Cu"),
     "shifted pad": (_mechanical(_pad("smd rect", 8, 6, "(size 1 1) (drill (offset 0 -1.6))", "F.Cu")), "OUT touches a loose pad on F.Cu"),
     "edge contact": (_mechanical(_pad("connect rect", 8, 4, "(size 1 1)", "F.Cu")), "OUT touches a loose pad on F.Cu"),
-    "custom pad": (_mechanical(_pad("smd custom", 8, 6, "(size 0.2 0.2)", "F.Cu", CUSTOM)), "OUT touches a loose pad on F.Cu"),
+    "custom pad": (_mechanical(_pad("smd custom", 8, 6, "(size 0.2 0.2)", "F.Cu", CUSTOM)), "outline of pad H1 is not supported"),
     "hole through the route": (_mechanical(_pad("np_thru_hole circle", 8, 4, "(size 1 1) (drill 1)", "*.Cu")),
                                "an unplated hole cuts through OUT"),
     "slot through the route": ('(gr_line (start 8 -1) (end 8 5) (stroke (width 0.05)) (layer "Edge.Cuts"))',
@@ -557,6 +566,9 @@ def test_zones_that_fill_first_keep_others_out_of_their_outline(tmp_path):
     # KiCad lets a pad or its part ask for less than the zone does.
     (0.6, _mechanical(_pad("thru_hole circle", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu", "(clearance 0.1)")), None),
     (0.6, _mechanical("(clearance 0.1)" + _pad("thru_hole circle", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu")), None),
+    (0.6, _mechanical(_pad("thru_hole roundrect", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu",
+                           "(roundrect_rratio 0.2) (chamfer_ratio 0.2) (chamfer top_left)")), "a loose pad"),
+    # Without its ratio, the outline of a cut corner is unknown.
     (0.6, _mechanical(_pad("thru_hole roundrect", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu", "(roundrect_rratio 0.2) (chamfer top_left)")),
      None),
 ])
@@ -571,6 +583,151 @@ def test_a_fill_closer_than_its_own_zone_asks_is_a_doubt_and_no_refusal(tmp_path
         assert doubts == ()
     else:
         assert re.match(rf"The GND fill on In1\.Cu keeps 0\.\d{{3}} mm to {owner}, less than the 0\.6 mm of its own zone\.", *doubts)
+
+
+@pytest.mark.parametrize("gap", [-0.002, -0.0005, 0.0, 0.004, 0.006])
+def test_a_fill_that_all_but_touches_other_copper_is_a_short(tmp_path, gap):
+    """No rule of a board allows less than 5 µm between two nets."""
+    board = _plane_board(box(7, 8, 9, 10)).track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10))
+    board.track("NEXT", (7.6, 8.15 + gap), (8.4, 8.15 + gap), layer="In1.Cu")
+    board.items = [item.replace("(fill yes)", "(connect_pads (clearance 0.6)) (fill yes)", 1) for item in board.items]
+    pads = [("J1", "1"), ("U7", "A")]
+    if gap > 0.005:
+        assert "keeps 0.006 mm to NEXT" in _get(board, tmp_path, pads).doubts[0]
+    else:
+        with pytest.raises(ValueError, match="the GND fill on In1.Cu touches NEXT"):
+            _get(board, tmp_path, pads)
+
+
+@pytest.mark.parametrize("overlap", [0.0005, 0.0])
+def test_a_short_shows_where_curves_are_drawn_as_straight_lines(tmp_path, overlap):
+    """The round end of a wide track, whose polygon stays up to 1 µm inside the curve between its corners."""
+    board = _plane_board().track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10))
+    end = 4 + 0.15 + 1.5 - overlap
+    slant = math.tan(math.radians(180 / 64))  # Turns the middle between two corners towards the other track.
+    board.track("NEXT", (8, end), (8 + 4 * slant, end + 4), width=3.0)
+    with pytest.raises(ValueError, match="OUT touches NEXT on F.Cu"):
+        _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+@pytest.mark.parametrize("diameter", [0.5, 12.0, 200.0])
+def test_a_curve_is_drawn_within_a_micrometre_whatever_its_radius(diameter):
+    circle = widened(Point(0, 0), diameter / 2)
+    assert diameter / 2 - 1e-3 <= circle.exterior.distance(Point(0, 0)) <= diameter / 2
+
+
+def test_a_large_round_pad_that_overlaps_a_track_by_a_micrometre_is_a_short(tmp_path):
+    """The track's bend points at the middle of a line that stands for the pad's edge."""
+    board = BoardText().part("J1", p1=("OUT", 9, 1), p2=("GND", 10, 1)).part("U7", pA=("OUT", 9, -1), pB=("GND", 10, -1))
+    reach = 6 + 0.15 - 0.001
+    board.via("GND", 10, 1).via("GND", 10, -1).track("OUT", (9, 1), (reach * math.cos(math.pi / 64), reach * math.sin(math.pi / 64)), (9, -1))
+    board.raw(_mechanical(_pad("smd circle", 0, 0, "(size 12 12)", "F.Cu"))).components.append({"ref": "H1", "pins": {}})
+    with pytest.raises(ValueError, match="OUT touches a loose pad on F.Cu"):
+        _get(board.plane("GND", (-9, -9, 15, 9)), tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+@pytest.mark.parametrize("corner, refused", [("top_left", False), ("top_right", True)])
+def test_a_chamfered_pad_has_its_real_outline(tmp_path, corner, refused):
+    """A bend 0.35 mm from the cut corner lies within the rectangle around the pad."""
+    board = BoardText().part("J1", p1=("OUT", 2, 3), p2=("GND", 2, 5)).part("U7", pA=("OUT", 4, 5), pB=("GND", 4, 7))
+    board.via("GND", 2, 5).via("GND", 4, 7).track("OUT", (2, 3), (6.893, 3.893), (4, 5)).plane("GND", (-3, -1, 19, 12))
+    chamfered = f"(roundrect_rratio 0) (chamfer_ratio 0.25) (chamfer {corner} bottom_right)"
+    board.raw(_mechanical(_pad("smd roundrect", 8, 5, "(size 2 2)", "F.Cu", chamfered))).components.append({"ref": "H1", "pins": {}})
+    if refused:
+        with pytest.raises(ValueError, match="OUT touches a loose pad on F.Cu"):
+            _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
+    else:
+        assert _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+def test_a_pad_with_an_unknown_outline_matters_only_where_it_decides(tmp_path):
+    def board(y):
+        text = _plane_board().track("OUT", (2, 4), (14, 4))
+        text.components.append({"ref": "H1", "pins": {}})
+        return text.raw(_mechanical(_pad("smd trapezoid", 8, y, "(size 1 1) (rect_delta 0 0.4)", "F.Cu")))
+
+    assert _get(board(6.5), tmp_path, [("J1", "1"), ("U7", "A")])
+    with pytest.raises(ValueError, match=r"the outline of pad H1 is not supported, and the rectangle around it touches OUT"):
+        _get(board(4.8), tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+def test_a_net_that_crosses_itself_everywhere_is_refused_before_it_is_cut(tmp_path):
+    board = _plane_board().track("OUT", (2, 4), (14, 4))
+    for index in range(32):
+        board.track("OUT", (3 + 0.3 * index, 4), (3 + 0.3 * index, 11), width=0.1).track("OUT", (2.5, 5 + 0.18 * index), (13, 5 + 0.18 * index), width=0.1)
+    with pytest.raises(ValueError, match="OUT touches or crosses itself in more than 300 places, too many to trace"):
+        _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+def test_many_warnings_of_the_board_fit_an_entry(tmp_path):
+    board = _plane_board().track("OUT", (2, 4), (14, 4))
+    for index in range(40):
+        board.components.append({"ref": f"H{index}", "pins": {}})
+        board.raw(f'(footprint "Test:H" (layer "F.Cu") (at {30 + index} 30) (property "Reference" "H{index}") '
+                  '(pad "1" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Cu")))')
+    result = _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
+    assert result.assumptions[-1] == "32 more parity warnings."
+    assert len(interconnect(result, "feed")["provenance"]["assumptions"]) == len(result.assumptions) < 32
+
+
+def test_a_file_nested_beyond_reading_is_refused_by_name(tmp_path):
+    board = _plane_board().track("OUT", (2, 4), (14, 4)).raw("(a " * 100_000 + ")" * 100_000)
+    with pytest.raises(ValueError, match="the board file is nested too deeply"):
+        _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+def test_a_net_with_too_much_copper_to_search_is_refused_by_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(contacts, "_MOST_PIECES", 4)
+    with pytest.raises(ValueError, match="GND has more than 4 tracks, vias and pads"):
+        _get(_plane_board().track("OUT", (2, 4), (14, 4)), tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+def test_more_copper_than_the_field_between_two_nets_can_take_is_refused(tmp_path):
+    """Without a plane. Every track is at least one piece, however coarse the division."""
+    board = BoardText(("F.Cu", "B.Cu")).part("J1", p1=("OUT", 2, 4), p2=("GND", 2, 6)).part("U7", pA=("OUT", 60, 4), pB=("GND", 60, 6))
+    board.track("OUT", (2, 4), (60, 4)).track("GND", (2, 6), (60, 6))
+    for index in range(90):
+        x = 4 + 0.6 * index
+        board.track("OUT", (x, 4), (x, 3))
+    with pytest.raises(ValueError, match="both nets together have more than 160 pieces of copper"):
+        _get(board, tmp_path, [("J1", "1"), ("U7", "A")], TWO_LAYERS)
+
+
+def test_current_that_does_not_settle_is_refused(monkeypatch):
+    monkeypatch.setattr(crowding, "_MAX_STEPS", 1)
+    close = [Piece((0, y, 0), (20, y, 0), width=1.0, thickness=0.035) for y in (0.0, 1.2)]
+    loops = Conductors(("U1.1",), (), tuple(close), 1, [[1.0, -1.0]], [[1.0, -1.0]], [])
+    with pytest.raises(ValueError, match="the current in the tracks does not settle"):
+        crowding.crowding(loops)
+
+
+def test_a_loop_of_very_many_tracks_without_a_plane_is_refused(tmp_path):
+    board = BoardText(("F.Cu", "B.Cu")).part("J1", p1=("OUT", 2, 2), p2=("GND", 2, 8)).part("C4", p1=("OUT", 40, 2), p2=("GND", 40, 8))
+    for net, y in (("OUT", 2), ("GND", 8)):
+        board.track(net, *((2 + 38 * step / 61, y + 0.2 * (step % 2 if step < 61 else 0)) for step in range(62)))
+    with pytest.raises(ValueError, match="a routed loop of more than 120 tracks is unsupported"):
+        _get(board, tmp_path, [("J1", "1"), ("C4", "1")], TWO_LAYERS)
+
+
+def _beside_track(pours):
+    """Fills of the return net at growing distances from a track of another net."""
+    board = _plane_board().track("OUT", (2, 4), (14, 4)).part("X", p1=("NEXT", 8, 14)).track("NEXT", (-30, 12.45), (40, 12.45), layer="In1.Cu")
+    for index, gap in enumerate(pours):
+        board.pour("GND", box(-28 + 4 * index, 12.6 + gap, -26 + 4 * index, 16))
+    board.items = [item.replace("(fill yes)", "(connect_pads (clearance 0.6)) (fill yes)", 1) if item.startswith("(zone") else item
+                   for item in board.items]
+    return board
+
+
+def test_equal_doubts_count_once_and_many_are_summed_up(tmp_path):
+    pads = [("J1", "1"), ("U7", "A")]
+    doubt, = _get(_beside_track([0.3] * 9), tmp_path, pads).doubts
+    assert "keeps 0.300 mm to NEXT" in doubt
+    result = _get(_beside_track([0.1 + 0.02 * index for index in range(12)]), tmp_path, pads)
+    assert len(result.doubts) == 9
+    assert [f"{0.1 + 0.02 * index:.3f}" in doubt for index, doubt in enumerate(result.doubts[:8])] == [True] * 8
+    assert result.doubts[8] == "4 more places of the GND fill on In1.Cu keep less than their zone asks for, 0.260 mm or more."
+    assert interconnect(result, "feed")["provenance"]["doubts"] == list(result.doubts)
 
 
 def test_only_the_return_plane_of_a_network_raises_doubts(tmp_path):

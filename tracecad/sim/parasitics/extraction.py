@@ -28,6 +28,7 @@ from .returns import (
 from .stack import Stackup, checked, refuse_impossible
 
 _SHOWN_PADS = 12
+_SHOWN_WARNINGS = 8
 _SAVED = ("The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad "
           "can shape its zones differently.")
 
@@ -145,9 +146,15 @@ def extract_from(layout: Layout, net: str, pads: list[Pin], *, return_net: str, 
         lowest_hz=model.lowest_hz, highest_hz=limits.highest_hz,
         elements=_elements(current, model.heights),
         assumptions=(_SAVED, *_opened(limits), *model.assumptions(), *_pad_notes(design, net, pins, back_pads),
-                     *(f"Parity warning: {message}" for message in layout.warnings)),
+                     *_parity_notes(layout.warnings)),
         doubts=tuple(layout.doubts(return_net, model.plane.layer)) if model.plane else (),
         board_sha256=layout.sha256, stack=stack, limits=limits, void_share=model.void_share)
+
+
+def _parity_notes(warnings: list[str]) -> list[str]:
+    more = len(warnings) - _SHOWN_WARNINGS
+    return [*(f"Parity warning: {message}" for message in warnings[:_SHOWN_WARNINGS]),
+            *([f"{more} more parity warnings."] if more > 0 else [])]
 
 
 def _opened(limits: Limits) -> list[str]:
@@ -198,7 +205,7 @@ def _trace(layout: Layout, paths: tuple[Network, Network], net: str, return_net:
     if plane:
         return longest, PlaneLoops(layout, net, fills, longest, shortest, backs[0], ends, limits)
     distinct = {pad.pin: pad for _, pad in ends}
-    return longest, CopperLoops(layout, fills, longest, shortest, backs[0], list(distinct.values()), limits)
+    return longest, CopperLoops(layout, fills, longest, shortest, backs[0], list(distinct.values()), (net, return_net), limits)
 
 
 def _bridges(ends: list[End], stack: Stackup, plane: Plane | None) -> list[Piece]:

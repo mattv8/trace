@@ -125,12 +125,12 @@ def _probes(bench: dict, nodes: dict, names: dict, parts: list[Element], corner:
     return lines, vectors
 
 
-def _wire(design: dict, parts: list[Element], nodes: dict, corner: dict) -> Wiring:
+def _wire(design: dict, parts: list[Element], nodes: dict, corner: dict, bench: dict) -> Wiring:
     if not design["simulation_spec"].get("interconnect"):
         return Wiring(parts, [], {}, [], [])
     from .interconnect import apply
 
-    return apply(design, parts, nodes, corner)
+    return apply(design, parts, nodes, corner, bench["sweep"] if bench["analysis"] == "ac" else None)
 
 
 def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, dict]:
@@ -190,7 +190,7 @@ def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
 def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     nodes = graph(design)["nodes"]
     joined = resolve_elements(design, corner)
-    wiring = _wire(design, joined, nodes, corner)
+    wiring = _wire(design, joined, nodes, corner, bench)
     parts = wiring.parts
     faults = corner.get("faults", {})
     models = {part.ref: part.manifest for part in parts}

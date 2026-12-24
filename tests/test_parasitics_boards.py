@@ -84,7 +84,7 @@ def test_plane_feed_loops_match_a_meshed_plane_with_and_without_its_holes():
     result = _extracted("plane-feed")
     sheet = reference.Sheet((2.25, 46.75), (4.75, 14.75), 0.5)
     whole = reference.sheet_loops(_plane_feed(), sheet)
-    assert np.array(result.closed_inductance_h) == pytest.approx(whole, rel=0.01)
+    assert np.array(result.closed_inductance_h) == pytest.approx(whole, rel=0.01, abs=0)
     _, board, _ = _example("plane-feed")
     pierced = np.diag(reference.sheet_loops(_plane_feed(), sheet, _cut_away(board)))
     extracted = np.diag(result.closed_inductance_h)
@@ -100,7 +100,7 @@ def test_routed_return_loop_matches_direct_integration():
             + _strip((42, 8.525, front), (42, 10.4, front), (41, 10.4, front), (41, 10.5, front), (5, 10.54, front))
             + _strip((5, 10.54, front), (5, 8, front), width=1.7))
     result = _extracted("routed-return")
-    assert result.closed_inductance_h[0][0] == pytest.approx(reference.wire_inductance(loop), rel=0.01)
+    assert result.closed_inductance_h[0][0] == pytest.approx(reference.wire_inductance(loop), rel=0.01, abs=0)
 
 
 @pytest.mark.skipif(not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
@@ -158,8 +158,8 @@ def test_shunts_at_the_pads_stand_for_the_capacitance_along_the_net():
     shunts = at_terminals(charge, loops.edges, anchor, terminals)
     reduced = at_ports(copper) + 1j * omega * np.diag(shunts)
     together = np.ones(3)
-    assert np.abs(reduced @ together) == pytest.approx(np.abs(whole @ together), rel=0.07)
-    assert np.sum(reduced @ together) == pytest.approx(np.sum(whole @ together), rel=1e-3)
+    assert np.abs(reduced @ together) == pytest.approx(np.abs(whole @ together), rel=0.07, abs=0)
+    assert np.sum(reduced @ together) == pytest.approx(np.sum(whole @ together), rel=1e-3, abs=0)
     # Between two pads, a shunt at either end draws current that the junction between them would not. It is at most what
     # a quarter of the capacitance takes, beside copper of far lower impedance.
     for one, other in ((0, 1), (0, 2), (1, 2)):

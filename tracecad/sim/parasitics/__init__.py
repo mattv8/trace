@@ -1,7 +1,7 @@
 """Resistance, inductance and capacitance of routed nets, extracted from a generated KiCad board."""
 
 _FAMILY = "trace-parasitics-"
-METHOD = f"{_FAMILY}4"  # Changes whenever extracted values or their meaning do.
+METHOD = f"{_FAMILY}6"  # Changes whenever extracted values or their meaning do.
 
 
 def is_outdated(method: str) -> bool:

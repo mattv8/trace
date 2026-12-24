@@ -8,8 +8,9 @@ import math
 from dataclasses import dataclass, replace
 from itertools import pairwise
 
+from .linear import Matrix
 from .lines import MU0
-from .loops import Conductors
+from .loops import Conductors, loop_ratios
 from .partial import Piece, mutual
 
 _MOST_STRIPS = 10
@@ -22,15 +23,21 @@ Vector = list[float]
 
 @dataclass(frozen=True)
 class Crowding:
-    """Lowest inductance of each loop as a ratio of its value for even current.
+    """Inductance of the loops for even current, and the lowest one, which gathered current has.
 
     For every piece, the loss of its gathered current against even current, and against the current of a track alone,
     whose own crowding the usual skin formulas already contain.
     """
 
-    inductance: Vector
+    even: Matrix
+    gathered: Matrix
     against_even: Vector
     against_alone: Vector
+
+    @property
+    def inductance(self) -> Vector:
+        """Lowest inductance of each loop as a ratio of its value for even current."""
+        return loop_ratios(self.gathered, self.even)
 
 
 def crowding(loops: Conductors) -> Crowding:
@@ -45,19 +52,22 @@ def crowding(loops: Conductors) -> Crowding:
         for j, other in enumerate(strips[:i + 1]):
             partial[i][j] = partial[j][i] = mutual(one, other)
     inner = _inner_flux(loops.pieces, owners, partial)
-    ratios, against_even, against_alone = [], [1.0] * len(groups), [1.0] * len(groups)
+    spread, settled, against_even, against_alone = [], [], [1.0] * len(groups), [1.0] * len(groups)
     for currents in loops.fast:
         even = [currents[owner] * strip.width / loops.pieces[owner].width if strip.width else currents[owner]
                 for strip, owner in zip(strips, owners)]
         alone = [currents[owner] / len(groups[owner]) for owner in owners]
         gathered = _settle(partial, owners, even)
-        vanishing = sum(flux * current**2 for flux, current in zip(inner, currents))
-        ratios.append((_energy(partial, gathered) - vanishing) / _energy(partial, even))
+        spread.append(even)
+        settled.append(gathered)
         loss, *references = (_losses(strips, owners, division) for division in (gathered, even, alone))
         for highest, reference in zip((against_even, against_alone), references):
             highest[:] = [max(known, one / other) if other else known
                           for known, one, other in zip(highest, loss, reference)]
-    return Crowding(ratios, against_even, against_alone)
+    # Settling is linear in the currents, so the energies of all their combinations follow from these.
+    vanishing = loops.combined(inner, loops.fast)
+    gathered = [[value - lost for value, lost in zip(*rows)] for rows in zip(_energies(partial, settled), vanishing)]
+    return Crowding(_energies(partial, spread), gathered, against_even, against_alone)
 
 
 def _strips(part: Piece) -> list[Piece]:
@@ -87,10 +97,13 @@ def _inner_flux(pieces: tuple[Piece, ...], owners: list[int], partial: list[Vect
 
 def _within_strips(part: Piece, own: list[int], partial: list[Vector]) -> float:
     """Of a track alone: its strips against the tube that has the same field outside."""
-    # Logarithmic capacity of a thin rectangle.
-    radius = (part.width + part.thickness / math.pi * (1 + math.log(4 * math.pi * part.width / part.thickness))) / 4
-    tube = Piece(part.start, part.end, radius=radius)
+    tube = Piece(part.start, part.end, radius=tube_radius(part.width, part.thickness))
     return sum(partial[i][j] for i in own for j in own) / len(own) ** 2 - mutual(tube, tube)
+
+
+def tube_radius(width: float, thickness: float) -> float:
+    """Radius of the tube with the same field outside: the logarithmic capacity of a thin rectangle."""
+    return (width + thickness / math.pi * (1 + math.log(4 * math.pi * width / thickness))) / 4
 
 
 def _between_faces(part: Piece, pieces: tuple[Piece, ...]) -> float:
@@ -130,6 +143,8 @@ def _settle(partial: list[Vector], owners: list[int], currents: Vector) -> Vecto
         slope = [value + step * move for value, move in zip(slope, change)]
         previous, size = size, _dot(slope, slope)
         direction = [size / previous * old - value for value, old in zip(slope, direction)]
+    else:
+        raise ValueError("the current in the tracks does not settle")
     return result
 
 
@@ -152,8 +167,10 @@ def _losses(strips: list[Piece], owners: list[int], currents: Vector) -> Vector:
     return result
 
 
-def _energy(partial: list[Vector], currents: Vector) -> float:
-    return _dot(currents, _product(partial, currents))
+def _energies(partial: Matrix, divisions: Matrix) -> Matrix:
+    """Inductance between loops from their currents in all strips."""
+    linked = [_product(partial, division) for division in divisions]
+    return [[_dot(one, flux) for flux in linked] for one in divisions]
 
 
 def _product(matrix: list[Vector], values: Vector) -> Vector:

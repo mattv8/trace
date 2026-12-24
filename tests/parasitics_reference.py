@@ -264,6 +264,34 @@ def line_impedance(signal: list[np.ndarray], back: list[np.ndarray], resistivity
     return results
 
 
+def closed_neighbours(strips: list[Strip], own: int, resistivity: float,
+                      frequency: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Lines over a perfect ground at y = 0 between other strips that are closed turns, as matrices of the first `own` strips.
+
+    H/m for even current without the others, then ohm/m and H/m with them, for current that finds its own place everywhere.
+    """
+    groups = [_split(strip, min(44, max(16, round(14 + 33 * (strip.x1 - strip.x0)))), 3) for strip in strips]
+    bars = np.concatenate(groups)
+    mirrored = np.stack([bars[:, 0], bars[:, 1], -bars[:, 3], -bars[:, 2]], axis=1)
+    count, omega = len(bars), 2 * math.pi * frequency
+    distance = _mean_log_distance(np.concatenate([bars, mirrored]))
+    partial = MU0 / (2 * math.pi) * (distance[:count, count:] - distance[:count, :count])
+    member = np.repeat(np.eye(len(groups)), [len(group) for group in groups], axis=0)
+    area = (bars[:, 1] - bars[:, 0]) * (bars[:, 3] - bars[:, 2]) * 1e-6
+    even = member * area[:, None] / (member.T @ area)
+    # Closed turns have no voltage along them, so only the rows and columns of the lines count in the admittance.
+    admittance = member.T @ np.linalg.solve(np.diag(resistivity / area) + 1j * omega * partial, member)
+    closed = np.linalg.inv(admittance[:own, :own])
+    return (even.T @ partial @ even)[:own, :own], closed.real, closed.imag / omega
+
+
+def extreme_ratios(form: np.ndarray, basis: np.ndarray) -> tuple[float, float]:
+    """Least and largest ratio of two quadratic forms over all currents."""
+    lower = np.linalg.inv(np.linalg.cholesky(basis))
+    values = np.linalg.eigvalsh(lower @ form @ lower.T)
+    return values[0], values[-1]
+
+
 def sheet_squares(copper, source, sink, pitch: float) -> float:
     """Resistance between two ideal areas of a copper shape, in units of its sheet resistance, on a square raster."""
     return float(raster_loops(copper, [sink, source], pitch)[0, 0])
@@ -338,6 +366,55 @@ def neumann(first: tuple, second: tuple, offset: float = 0.0, points: int = 400)
     p, q = a + s[:, None] * (b - a), c + s[:, None] * (d - c)
     distance = np.sqrt(np.sum((p[:, None] - q[None])**2, axis=2) + offset**2)
     return MU0 / (4 * math.pi) * float(np.dot(b - a, d - c) * (w @ (1 / distance) @ w)) * 1e-3
+
+
+def pads_and_track(size: float, gap: float, width: float, contact: float, thickness: float, pitch: float,
+                   height: float | None = None, apart: float | None = None, aside: float = 0.0) -> tuple[float, float]:
+    """Inductance in H of two square pads with a track between them, if its current takes the way of least energy, and if it
+    runs straight between the middles of the pads within the track's width.
+
+    The return is the mirror image: in a plane `height` below, or as the same copper beside it, `apart` between the tracks.
+    Current enters and leaves evenly over a square of the size `contact` in the middle of the pads. The track can lie
+    `aside` of these middles.
+    """
+    across, between, narrow, shift = (round(value / pitch) for value in (size, gap, width, aside))
+    solid = np.zeros((2 * across + between, across), bool)
+    solid[:across] = solid[across + between:] = True
+    solid[:, (across - narrow) // 2 + shift:(across + narrow) // 2 + shift] = True
+    index = -np.ones(solid.shape, int)
+    index[solid] = np.arange(solid.sum())
+    along, aside = np.argwhere(solid[:-1] & solid[1:]), np.argwhere(solid[:, :-1] & solid[:, 1:])
+    split, count, nodes = len(along), len(along) + len(aside), int(solid.sum())
+    itself = math.exp(-1.5) * (pitch + thickness)  # The mean distance within a bar.
+
+    def linked(cells: np.ndarray, axis: int) -> np.ndarray:
+        """Between bars along one axis, each with its image."""
+        bar = np.full((len(cells),) * 2, pitch)
+        one, other = (cells[None, :, k] * pitch for k in (axis, 1 - axis))
+        start, lateral = one - one.T, np.abs(other - other.T)
+        direct = _parallel_filaments(bar, bar, start, np.where(lateral < 1e-9, itself, lateral))
+        if height:
+            return direct - _parallel_filaments(bar, bar, start, np.hypot(lateral, 2 * height))
+        total = (across - 1) * pitch + apart
+        if axis == 0:
+            return direct - _parallel_filaments(bar, bar, start, total - other - other.T)
+        return direct + _parallel_filaments(bar, bar, total - pitch - one - one.T, np.where(lateral < 1e-9, itself, lateral))
+
+    partial, incidence = np.zeros((count, count)), np.zeros((nodes, count))
+    partial[:split, :split], partial[split:, split:] = linked(along, 0), linked(aside, 1)
+    for first, cells, step in ((0, along, (1, 0)), (split, aside, (0, 1))):
+        for column, (i, j) in enumerate(cells, first):
+            incidence[index[i, j], column], incidence[index[i + step[0], j + step[1]], column] = 1, -1
+    injected = np.zeros(nodes)
+    places = (np.argwhere(solid) + 0.5) * pitch
+    for middle, sign in ((size / 2, 1.0), (1.5 * size + gap, -1.0)):
+        touched = np.max(np.abs(places - (middle, size / 2)), axis=1) < contact / 2
+        injected[touched] = sign / touched.sum()
+    system = np.block([[partial * 1e9, -incidence.T], [incidence, 1e-9 * np.eye(nodes)]])
+    current = np.linalg.solve(system, np.concatenate([np.zeros(count), injected]))[:count]
+    length, inner = size + gap, math.exp(-1.5) * (width + thickness)
+    straight = _parallel_filaments(length, length, 0.0, inner) - _parallel_filaments(length, length, 0.0, 2 * height if height else apart)
+    return float(current @ partial @ current), float(straight)
 
 
 @dataclass(frozen=True)

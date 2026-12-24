@@ -6,16 +6,14 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from itertools import count
 
-from shapely.geometry import LineString, Polygon
 from shapely.geometry import Point as Location
+from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
-from shapely.prepared import prep
 
 from .contacts import loose_networks, networks
 from .kicad import Point
 from .layout import Layout, Pad, Pin, Shape, Track
-from .lines import MU0
 from .network import Barrel, Edge, Node
 from .sheet import Landing
 
@@ -23,8 +21,7 @@ PLANE = "plane"
 
 End = tuple[Pad, Pad | None]  # A terminal's pad and its return pad.
 
-_REACH = 3.0  # Plane heights beside a track within which its return current matters.
-_SAMPLE_MM = 0.25
+REACH = 3.0  # Plane heights beside a track within which its return current matters.
 
 
 @dataclass(frozen=True)
@@ -147,34 +144,10 @@ def through_copper(layout: Layout, return_net: str, ends: list[End]) -> tuple[Re
     return longest, shortest
 
 
-def neighbour_share(track: Track, height: float, inductance: float, neighbours: BaseGeometry) -> float:
-    """Largest relative loss of a track's inductance if every same-layer neighbour were a shorted turn."""
-    reach = _REACH * height + track.width / 2
-    (ax, ay), (bx, by) = track.start, track.end
-    dx, dy = (bx - ax) / track.length, (by - ay) / track.length
-    nearby = neighbours.intersection(track.line.buffer(reach, cap_style="flat"))
-    if nearby.is_empty:
-        return 0.0
-    prepared = prep(nearby)
-    samples = max(1, math.ceil(track.length / _SAMPLE_MM))
-    total = 0.0
-    for index in range(samples):
-        along = (index + 0.5) / samples * track.length
-        origin = Location(ax + dx * along, ay + dy * along)
-        for side in (-1, 1):
-            ray = LineString([origin, (origin.x - side * dy * reach, origin.y + side * dx * reach)])
-            if prepared.intersects(ray):
-                gap = max(nearby.intersection(ray).distance(origin), 1e-6)
-                mutual = MU0 / (4 * math.pi) * math.log1p((2 * height / gap) ** 2)
-                # 1.25 covers the redistribution that uniform-current coupling leaves out.
-                total += min(1.0, 1.25 * (mutual / inductance) ** 2)
-    return min(1.0, total / samples)
-
-
 def refuse_other_planes(track: Track, plane: Plane, fills: Iterable[Shape], depths: dict[str, float],
                         height: float) -> None:
     """Another net's plane on the track's side of the return plane would carry part of the return current."""
-    corridor = track.line.buffer(_REACH * height + track.width / 2)
+    corridor = track.line.buffer(REACH * height + track.width / 2)
     above = depths[track.layer] < plane.depth
     for fill in fills:
         same_side = (depths[fill.layer] < plane.depth) == above
