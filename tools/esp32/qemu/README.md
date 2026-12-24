@@ -1039,7 +1039,7 @@ High. The chip boots from the beginning. The tap has one `R <t> f 1 1` record fo
 at the fall, because that is when the pads change. The rise is in the event stream only.
 `E 0 0` delays the first boot, and the initial block then shows the released pads.
 
-Reported: an enable that is low for less than 50 µs, as `U <t> chip_pu 0 <ns>`, a write that the
+Reported: an enable that is low for less than 50 µs, as `U <t> chip_pu 0 <ns>`, a change that the
 flash may still be doing at the fall, and a use of the flash within 1.8 ms after the rise (both in
 patch 0021). The datasheet asks for 50 µs to reset the
 chip, and for 50 µs before the first rise for the supply to settle (table 2-4, tRST and tSTBL), so
@@ -1078,11 +1078,8 @@ supply to compare, and only the fault action `brownout` trips the detector.
 The suspend command. The register's name, and ESP-IDF v4.4.7, speak of closing the flash or of
 taking its power. The TRM says since v4.1 that the bit "sends suspend command to flash", and
 ESP-IDF v5.5 renamed its function to match. A flash that is not writing ignores the command
-(GD25Q32C datasheet, 7.29). The model's flash finishes a write at once, and its status register
-reads idle at once. A change is an erase, a program or a write of a status register. One that a
-real flash may still be doing when the command comes gives
-`U <t> spi_flash <opcode> <longest time left in µs>`. Only the time ends that doubt: a guest that
-read the status register need not have waited.
+(GD25Q32C datasheet, 7.29). One that is writing stops, which gives a `spi_flash` record
+([below](#the-commands-of-the-flash)).
 
 The flash's supply. ESP-IDF's handler lies in the flash, and the flash is specified from 2.7 to
 3.6 V (GD25Q32C). The levels 0 to 5 trip only below that. The flash also has to start up: it takes
@@ -1110,31 +1107,6 @@ does not tell hits from misses, and it fills a whole cache when that is switched
 flushed. So it may report a read that the chip does not make. Until the first use, reads through the
 caches come to the model instead of to the memory behind them (`esp32_dport_watch_flash`), and a
 fill announces itself (`esp32_cache_data_sync`).
-
-While the flash is out of its range or starts up, nobody knows what the chip makes of a command, or
-what it missed before. So every command that does not only read is reported then as `spi_flash`
-too, also after the first use, whether the model's flash carries it out, refuses it or does not
-know it. The time is 0 if no change was started. What the flash holds, and how it is set up, is in
-doubt from then on, over every reset. A list of the commands that can do harm would never be
-complete, so the list is that of the reads: the commands of the GD25Q32C (table 2 there) that read
-the memory (03, 0B, 3B, BB, 6B, EB, E7), the status registers (05, 35, 15), the identifiers (9F,
-90, 92, 94, 4B), the SFDP table (5A) and the security registers (48). ABh reads an identifier too,
-but it also ends the deep power-down, so it is none of them.
-
-A change that began before is reported when the supply leaves the range, as above. The model of the
-flash (`hw/block/m25p80.c`) tells of a change where it makes it, so it does not matter which part of
-a transaction carried the opcode. The chip has four more commands that take time, 11, 42, 44 and F2.
-QEMU's flash does not carry them out, and their time counts from their last byte. The time stops at
-the largest 32-bit value. The decoder of `tracecad` refuses a tap with more than 1024 `U` records,
-so a run with more of them in a dip fails. A guest that suspends a change itself at a good supply
-(75), or resets the flash during one (66, 99), is not followed: the time goes on as if it had not.
-ESP-IDF v4.4.7 offers its automatic suspend only on other chips.
-
-The emulated flash keeps its write-enable bit after a change, where a real one clears it. So at a
-good supply it carries out a change that the guest did not enable: a forgotten write-enable is not
-found. It is also why ESP-IDF's bootloader writes the status register at the first restart after a
-change. A start in a dip therefore has `spi_flash` records for `ab`, from the ROM, and `4`, a
-write-disable, and the first one for `6`, `1` and `4` as well.
 
 Once the flash has started up, a supply that stays between 2.7 and 3.6 V gives no `flash_supply`
 record, and nor does a dip in which nothing uses the flash. An ordinary start has none: the ROM's
@@ -1164,6 +1136,117 @@ this with ESP-IDF's unmodified handler and drivers. The tests are in
 `brownout-ends-with-a-restart` and `brownout-wait-ends-with-a-restart`. The patch replaces the
 cases of patch 0011 that expected a latched detect bit, a refused reset and unmodelled effects; its
 message says why.
+
+### The commands of the flash
+
+The emulated flash is QEMU's `m25p80`, part `gd25q32`, for the 4 MB images of the lab. It answers at
+once and at every supply. A record marks the moment from which a real one may hold something else,
+or answer in another way:
+
+```text
+U <time_ns> spi_flash <opcode> <longest time in µs that a change may still take, 0 if none began>
+```
+
+It has one of three reasons:
+
+1. In doubt: a command that does not only read comes while the flash is out of its range or starts
+   up. Nobody knows what the chip makes of it, or what it missed before.
+2. Cut: a change may still have been running when the supply left the range, when the chip lost its
+   power, when the detector suspended the flash, or when the guest reset the flash (66, 99). The
+   record has the opcode of the change.
+3. Not like the chip: a command comes that the emulated flash does not carry out like the chip, or
+   may not. This holds at every supply.
+
+The doubt lasts to the end of the run, over every reset. The GigaDevice GD25Q32C has 41 commands
+(datasheet rev. 4.1, table 2, in its order here). Each is in one of three groups:
+
+- **reads**: it only reads, and gives no record.
+- **followed**: the emulated flash does what the chip does. Only the reasons 1 and 2 give a record.
+- **not followed**: it gives a record every time. So does every opcode that the chip does not have,
+  such as B7.
+
+The first two groups hold for the form in the table. A read with other mode bits, a followed command
+with more bytes, and one that sets other bits count as not followed.
+
+| Opcode | Command | Form after the opcode | Group | Reason, and what is different |
+|---|---|---|---|---|
+| 06 | Write Enable | nothing | followed | |
+| 04 | Write Disable | nothing | followed | |
+| 50 | Write Enable for Volatile Status Register | nothing | not followed | QEMU's flash does not have it |
+| 05 | Read Status Register-1 | read | reads | never shows a busy flash |
+| 35 | Read Status Register-2 | read | reads | only quad enable, and 00 from the second byte on, where the chip repeats the first |
+| 15 | Read Status Register-3 | read | reads | 00; the chip's default is 20, for the drive strength |
+| 01 | Write Status Register-1 | 1 byte, S7 to S2 are 0 | followed | up to 30 ms. With these bits the chip protects its memory. The emulated flash does not do that like the chip, nor show all of them. |
+| 31 | Write Status Register-2 | 1 byte, S14 to S11 and S8 are 0 | followed | up to 30 ms. S9 is quad enable. With the bits that have to be 0 the chip locks registers or turns the protection around. |
+| 11 | Write Status Register-3 | 1 byte | not followed | QEMU's flash does not have it |
+| 03 | Read Data | 3 address, read | reads | |
+| 0B | Fast Read | 3 address, 1 dummy, read | reads | |
+| 3B | Dual Output Fast Read | 3 address, 1 dummy, read | reads | |
+| BB | Dual I/O Fast Read | 3 address, 1 mode (M5-4 are not 1, 0), read | reads | with 1, 0 the chip takes the next transaction without an opcode (continuous read mode, 7.10) |
+| 6B | Quad Output Fast Read | 3 address, 1 dummy, read | reads | works without quad enable too |
+| EB | Quad I/O Fast Read | 3 address, 1 mode (M5-4 are not 1, 0), 2 dummy, read | reads | as BB (7.11); works without quad enable too |
+| E7 | Quad I/O Word Fast Read | 3 address, 1 mode, 1 dummy, read | not followed | QEMU's flash does not have it, and it has the same mode bits |
+| 02 | Page Program | 3 address, 1 or more of data | followed | up to 2.4 ms |
+| 32 | Quad Page Program | 3 address, 1 or more of data | not followed | needs quad enable and the data on four lines; the emulator does not see lines |
+| F2 | Fast Page Program | 3 address, 1 or more of data | not followed | QEMU's flash does not have it |
+| 20 | Sector Erase, 4 KB | 3 address | followed | up to 0.3 s |
+| 52 | Block Erase, 32 KB | 3 address | followed | up to 1.6 s |
+| D8 | Block Erase, 64 KB | 3 address | followed | up to 2 s |
+| C7 | Chip Erase | nothing | followed | up to 30 s |
+| 60 | Chip Erase | nothing | followed | up to 30 s |
+| 66 | Enable Reset | nothing | followed | |
+| 99 | Reset | nothing | followed | after 66 it can cut a change |
+| 77 | Set Burst with Wrap | 3 dummy, 1 of wrap bits | not followed | QEMU's flash does not have it |
+| 75 | Program/Erase Suspend | nothing | not followed | the emulated flash is never busy |
+| 7A | Program/Erase Resume | nothing | not followed | as 75 |
+| AB | Release from Deep Power-Down, Read Device ID | nothing, or 3 dummy, read | followed | the identifier reads 00; the chip's is 15 |
+| B9 | Deep Power-Down | nothing | not followed | the emulated flash goes on working |
+| 90 | Read Manufacturer/Device ID | 3 address, read | reads | 00; the chip answers C8 15 |
+| 92 | the same by Dual I/O | 3 address, 1 mode, read | not followed | has mode bits like BB (note 10 of the table there) |
+| 94 | the same by Quad I/O | 3 address, 1 mode, dummies, read | not followed | has mode bits like EB (the same note) |
+| 9F | Read Identification | read | reads | C8 40 16, then 00 |
+| 4B | Read Unique ID | 3 address, 1 dummy, read | reads | 00 |
+| A3 | High Performance Mode | 3 dummy | not followed | QEMU's flash does not have it |
+| 5A | Read Serial Flash Discoverable Parameter | 3 address, 1 dummy, read | reads | 00 |
+| 44 | Erase Security Registers | 3 address | not followed | QEMU's flash does not have them |
+| 42 | Program Security Registers | 3 address, 1 or more of data | not followed | as 44 |
+| 48 | Read Security Registers | 3 address, 1 dummy, read | reads | 00 |
+
+The guests of this repository send nothing that is not followed, and nor do the ROM and ESP-IDF
+v4.4.7 for this chip. ESP-IDF has code for 77, B9 and others, but only for other chips.
+
+The times are the longest that the datasheet gives. They add up, since the guest does not wait, and
+stop at the largest 32-bit value. Only the time ends the doubt about a change: a guest that read the
+status register need not have waited. The flash tells of a command when it is deselected, with the
+bytes as it got them, so it does not matter which part of a transaction carried them.
+
+What no record tells of:
+
+- The emulated flash is never busy. A guest that does not wait for the end of a change is not found,
+  and a command that a busy chip ignores is carried out.
+- It keeps write enable after a change, where the chip clears it. So a guest that forgets a write
+  enable is not found. It is also why ESP-IDF's bootloader writes the status register at the first
+  restart after a change.
+- Every reset of the ESP32 but a CPU reset also resets the emulated flash. Its status registers are
+  0 then, quad enable included, and a real flash keeps them. A guest with quad reads sets that bit
+  again as it starts.
+- Some reads have another answer than on the chip. The table says which.
+- It gets whole bytes from the model of the controller (`hw/ssi/esp32_spi.c`). That one rounds the
+  length of a phase up, where the chip refuses a command that does not end with a whole byte. It
+  sends the opcode also with SPI_USR_COMMAND at 0 if its length is set, and it raises the select
+  after every transaction, also with SPI_CS_KEEP_ACTIVE. The number of lines, the order of the bits
+  and the clock are not checked. A mode byte that the guest leaves to the dummy phase is 00.
+
+Patch 0021 also changes QEMU's flash itself where the datasheet leaves no doubt. It takes one
+command each time it is selected. An erase takes the whole sector or block around its address (7.17
+to 7.19). A write of the status register without data does nothing (7.5). These three hold for every
+chip of QEMU's model. A program that goes beyond the end of its page goes on at the start of the
+page (7.14), and quad enable outlasts the flash's own reset (7.34 and section 6): these two hold for
+GigaDevice chips only.
+
+A start in a dip has `spi_flash` records for `ab`, from the ROM, and `4`, a write disable, and the
+first one after a change also for `6`, `1` and `4`. The decoder of `tracecad` refuses a tap with
+more than 1024 `U` records, so a run with more of them in a dip fails.
 
 ## Patches 0022 and 0023: the same records at every run
 
