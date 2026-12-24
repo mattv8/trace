@@ -38,6 +38,7 @@ from coupling_oracle import (
     World,
 )
 
+from tracecad.sim.firmware import distances
 from tracecad.sim.firmware.chip import ChipBoundary
 from tracecad.sim.firmware.corner import Loops, Setup, verdicts
 from tracecad.sim.firmware.esp32_lab import lab_script
@@ -479,6 +480,7 @@ def without_assumptions(monkeypatch):
 
 def without_orders(monkeypatch):
     monkeypatch.setattr(ChipBoundary, "_close", lambda *_: [])
+    monkeypatch.setattr(distances, "_orders", lambda *_: [])
 
 
 def without_other_switching_points(monkeypatch):

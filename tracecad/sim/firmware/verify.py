@@ -15,11 +15,11 @@ from dataclasses import replace
 from itertools import pairwise
 
 from .chip import matched
-from .corner import Comparison, Loops, Setup, digest
+from .corner import Comparison, Loops, Setup, digest, verdicts
 from .history import NS, Observation, common_shifts, first_difference, shifts
 from .locate import SolverFailure
 from .loop import Closure, HistoryChanged
-from .margins import Margins, known_to_s
+from .margins import Margins, known_to_s, untold_s
 from .outcomes import Outcomes
 from .variants import NOMINAL, REFINED, listed
 
@@ -49,14 +49,14 @@ class Verification:
         # The guest has now repeated itself exactly, so the other loops need not run a known history again.
         loops.guest.fresh = False
         finer = self._finer()
-        refined = loops.compare(REFINED)
+        (refined,) = loops.compare([REFINED])
         who = "a finer solver in its own closed loop"
         loops.judge([refined], who)
         if opened := {*refined.open_facts} - {*loops.nominal.open_facts}:
             loops.add(refined.from_s, f"{who} leaves {listed(opened)} open")
-        self.estimates["known_to_s"] = known_to_s(loops, refined)
-        Outcomes(loops, Margins(loops, self.estimates["known_to_s"])).judge()
-        self._exchanged(fresh, finer, refined)
+        self.estimates |= {"known_to_s": known_to_s(loops, refined), "untold_s": untold_s(self.nominal)}
+        Outcomes(loops, Margins(loops, refined, finer)).judge()
+        self._exchanged(fresh, finer.observation if finer else None, refined)
 
     # The same loop again
 
@@ -67,6 +67,7 @@ class Verification:
             if digest(again) != digest(self.nominal):
                 raise HistoryChanged(f"repeat {number} of the same loop gave other event histories")
             loops.add_doubts(f"repeat {number}", loops.new_doubts(again))
+            loops.repeats.append(replace(loops.nominal, variant=replace(NOMINAL, name=f"repeat {number}"), closure=again))
 
     def _fresh(self) -> Observation:
         """Run both sides once more, alone, on the final histories."""
@@ -82,7 +83,7 @@ class Verification:
 
     # A finer solver
 
-    def _finer(self) -> Observation | None:
+    def _finer(self) -> Closure | None:
         """What a finer solver sees if the outputs are the same, or nothing if it sees other events."""
         who, loops, nominal = "a finer solver with the same outputs", self.loops, self.nominal
         try:
@@ -93,11 +94,13 @@ class Verification:
         loops.add_doubts(who, loops.new_doubts(solved))
         finer = solved.observation
         self._check_steps(finer)
-        if shifts(nominal.inputs, finer.events) is None:
+        if shifts(nominal.inputs, finer.events, loops.limits.until_ns) is None:
             parting = first_difference(nominal.inputs, finer.events, loops.limits.tolerance_ns)
             loops.add(parting.at_ns / NS if parting else 0.0, f"{who} gives other events")
             return None
-        return finer
+        if verdicts(solved) != verdicts(nominal):
+            loops.add(0.0, f"{who} leads to another conclusion")
+        return solved
 
     def _check_steps(self, finer: Observation) -> None:
         """Two samples in every pulse that matters. Between two samples even a finer solver sees nothing."""
@@ -109,7 +112,7 @@ class Verification:
 
     def _exchanged(self, fresh: Observation, finer: Observation | None, refined: Comparison) -> None:
         """Every input event with its solver context and how far each finer solution moves it."""
-        events = self.nominal.inputs
+        events = self.nominal.shown_inputs
         exchanges = matched(events, fresh.view)
         finer_times = [exchange.time_s for exchange in matched(events, finer.view)] if finer else [None] * len(events)
         loop_shifts = common_shifts(events, refined.closure.observation.events) if refined.finished else [None] * len(events)

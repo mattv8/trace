@@ -13,7 +13,14 @@ from .. import service
 from ..contracts import MAX_SAMPLES
 from .chip import ChipBoundary, Waveforms, value_at
 from .coupling_contracts import MAX_HORIZON_S
-from .history import GuestRun, InputEvent, Observation, Rounds, gpio_channel
+from .history import (
+    GuestRun,
+    InputEvent,
+    Observation,
+    Rounds,
+    gpio_channel,
+    loop_ends_s,
+)
 from .locate import Locator, SolverFailure
 from .variants import NOMINAL, Variant
 
@@ -23,6 +30,7 @@ _USUAL_VNTOL = 1e-6
 _ROUNDING_S = 1e-12  # Two solver samples are never closer.
 _SMALLEST_REFINEMENT = 1.5
 MOST_PAD_STATES = 4096  # Of the bench contract.
+_MOST_PULSES = MAX_SAMPLES // 4  # Each has four corners, and the solver takes a sample at every one of them.
 _CLEARANCE = 2  # A pad's states have to be further apart than its edge.
 # Share of the sample budget for the steps of a finer solution. Edges and stops need the rest.
 _REFINED_SHARE = 0.6
@@ -38,14 +46,15 @@ def select(design: dict, coupling_id: str | None = None) -> dict:
 
 
 def _with_stops(pad: dict, stops: Sequence[float]) -> dict:
-    """Repeat the pad's state at every stop, clear of its own edges."""
-    times, clearance = [state["time_s"] for state in pad["states"]], _CLEARANCE * pad["edge_s"]
-    states = list(pad["states"])
+    """Repeat the pad's state at every stop, clear of its own edges and of the stops before."""
+    states, clearance = [*pad["states"]], _CLEARANCE * pad["edge_s"]
+    times = [state["time_s"] for state in states]
     for stop in stops:
         index = bisect_left(times, stop)
         if all(abs(time - stop) > clearance for time in times[max(index - 1, 0):index + 1]):
-            states.append({"time_s": stop, "level": pad["states"][index - 1]["level"]})
-    return {**pad, "states": sorted(states, key=lambda state: state["time_s"])}
+            times.insert(index, stop)
+            states.insert(index, {"time_s": stop, "level": states[index - 1]["level"]})
+    return {**pad, "states": states}
 
 
 def _edges(stimulus: dict, duration_s: float, step_s: float) -> Iterator[float]:
@@ -59,7 +68,7 @@ def _edges(stimulus: dict, duration_s: float, step_s: float) -> Iterator[float]:
         # The solver gives an edge without a declared duration its own step.
         corners = list(accumulate((stimulus.get("delay_s") or 0.0, stimulus.get("rise_s") or step_s, stimulus["width_s"],
                                    stimulus.get("fall_s") or step_s)))
-        for number in range(min(math.ceil(duration_s / stimulus["period_s"]), MAX_SAMPLES)):
+        for number in range(math.ceil(duration_s / stimulus["period_s"])):
             yield from (corner + number * stimulus["period_s"] for corner in corners)
 
 
@@ -85,6 +94,10 @@ def pad_corners(pad: dict) -> Iterator[float]:
 def _scheduled(bench: dict, step_s: float) -> list[float]:
     """Where the solver stops by itself, because an edge is declared there."""
     stimuli = [*bench.get("sources", []), *(load["current"] for load in bench.get("loads", []) if load.get("current"))]
+    # Counted before anything is rounded: a period can be so short that no integer holds the number of its pulses.
+    pulses = sum(bench["duration_s"] / stimulus["period_s"] for stimulus in stimuli if stimulus["kind"] == "pulse")
+    if pulses > _MOST_PULSES:
+        raise ValueError(f"PULSES: the bench has {pulses:.3g} pulses in its run, and a coupled one can have {_MOST_PULSES}")
     edges = [edge for stimulus in stimuli for edge in _edges(stimulus, bench["duration_s"], step_s)]
     return edges + [corner for pad in bench.get("pads", []) for corner in pad_corners(pad)]
 
@@ -100,10 +113,10 @@ class BenchCircuit:
         self._design = design
         self._bench = self._prepared()
         self.horizon_s = self._bench["duration_s"]
-        self._bench["duration_s"] += coupling["tolerance_s"]  # To see what is about to happen when the run ends.
+        self._bench["duration_s"] = loop_ends_s(coupling["tolerance_s"], self.horizon_s)
         self._largest_step_s = (self._bench.get("solver") or {}).get("max_step_s", self._bench["step_s"])
         tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
-        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE * coupling["edge_s"], end_s=self.horizon_s)
+        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE * coupling["edge_s"])
         self._rounds = Rounds()
         self._pads = self._connections()
         chip_corner = (coupling.get("corners") or {}).get(corner)
@@ -146,6 +159,8 @@ class BenchCircuit:
             raise ValueError(f"UNCONNECTED: pad {missing[0]} of {ref} has no net")
         ground = component["pins"][supply["ground_pad"]] if "ground_pad" in supply else self._spec["ground"]
         self._returns = {} if ground == self._spec["ground"] else {"return_net": ground}
+        if "ground_pad" in supply:
+            self._returns["return_at"] = {"ref": ref, "pad": supply["ground_pad"]}
         return {pad: {"net": component["pins"][pad], "at": {"ref": ref, "pad": pad}} for pad in pads}
 
     def _probes(self) -> list[dict]:
@@ -156,9 +171,10 @@ class BenchCircuit:
         return [{"id": name, "kind": "voltage", **self._pads[pad], **self._returns} for name, pad in watched.items()]
 
     def _drivers(self, run: GuestRun) -> list[dict]:
-        supply_net = self._pads[self._coupling["supply"]["pad"]]["net"]
-        nets = {str(pin["gpio"]): {**self._pads[pin["pad"]], **self._returns, "supply_net": supply_net}
-                for pin in self._coupling["pins"]}
+        supply = self._pads[self._coupling["supply"]["pad"]]
+        # The rails of a pin are those of the chip, behind any copper between its pads and the rest of their nets.
+        rails = {**self._returns, "supply_net": supply["net"], "supply_at": supply["at"]}
+        nets = {str(pin["gpio"]): {**self._pads[pin["pad"]], **rails} for pin in self._coupling["pins"]}
         return self._boundary.drivers(run, nets)
 
     def _driven_bench(self, drivers: list[dict], inputs: tuple[InputEvent, ...]) -> dict:
@@ -188,11 +204,11 @@ class BenchCircuit:
         def solved(stops: Sequence[float]) -> Observation:
             if stops and (host is None or len(host["states"]) + len(stops) > MOST_PAD_STATES):
                 raise SolverFailure("STOPS: no pad of the chip has room for solver stops")
-            stopping = [_with_stops(pad, [*stops, self.horizon_s]) if pad is host else pad for pad in drivers]
+            stopping = [_with_stops(pad, [self.horizon_s, *stops]) if pad is host else pad for pad in drivers]
             return self._observe(self._driven_bench(stopping, inputs))
 
-        scheduled = _scheduled(self._driven_bench(drivers, inputs), self._largest_step_s)
-        found = self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs))
+        scheduled = [*_scheduled(self._driven_bench(drivers, inputs), self._largest_step_s), self.horizon_s]
+        found = self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs), self._boundary.later_s(run))
         return replace(found, pads=run.pads)
 
     def _observe(self, bench: dict) -> Observation:
@@ -215,8 +231,9 @@ class BenchCircuit:
         return Observation(view.events, view, ended, waves.times, end_s=ended.wave["x"][-1])
 
     def _ended(self, solution: service.Solution) -> service.Solution:
-        """The solution of the bench as it is declared, without the look past its end."""
+        """The solution of the bench as it is declared, without what the loop needs after its end."""
         wave = solution.wave
         times, columns = until(self.horizon_s, wave["x"], [trace["values"] for trace in wave["traces"]])
         traces = [{**trace, "values": values} for trace, values in zip(wave["traces"], columns, strict=True)]
-        return replace(solution, bench={**solution.bench, "duration_s": self.horizon_s}, wave={**wave, "x": times, "traces": traces})
+        shown = {**wave, "x": times, "traces": traces}
+        return replace(solution, bench={**solution.bench, "duration_s": self.horizon_s}, wave=shown, waveform_sha256=service._hash(shown))

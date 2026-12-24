@@ -12,11 +12,12 @@ ends.
 
 import math
 from collections.abc import Iterable, Sequence
+from itertools import batched
 
-from .corner import Comparison, Loops
-from .history import NS
+from .corner import AT_A_TIME, Comparison, Loops
+from .history import PadLevel, possible_levels
 from .margins import Margins
-from .validity import assumptions, unknown_states
+from .validity import spells_below_range, unknown_states
 from .variants import (
     NOMINAL,
     Change,
@@ -59,7 +60,7 @@ class Outcomes:
 
     def judge(self) -> None:
         """Add a reason for everything that would change the conclusion."""
-        steps = (lambda: self._margins.judge([self._loops.nominal]), lambda: self._settle_all([self._loops.nominal]),
+        steps = (lambda: self._margins.judge([self._loops.nominal, *self._loops.repeats]), lambda: self._settle_all([self._loops.nominal]),
                  self._try_outputs_below_range, lambda: self._settle_all(self._sample()), self._balance)
         for step in steps:
             if self._loops.reasons:
@@ -96,11 +97,17 @@ class Outcomes:
         return self._judged(new, base) if new and self._affordable(count, facts, known=count - len(new)) else []
 
     def _judged(self, variants: Iterable[Variant], base: Comparison) -> list[Comparison]:
-        compared = [self._loops.compare(variant, base) for variant in variants]
-        self._loops.judge(compared)
-        self._margins.judge(compared)
-        self._tree |= {_setting(item.variant): item for item in compared}
-        return compared
+        found: list[Comparison] = []
+        for batch in batched(variants, AT_A_TIME):
+            found += self._put_away_judged(self._loops.compare(batch, base), bases=True)
+            if self._loops.reasons:
+                break
+        self._tree |= {_setting(item.variant): item for item in found}
+        return found
+
+    def _put_away_judged(self, compared: list[Comparison], base: Comparison | None = None, *, bases: bool) -> list[Comparison]:
+        self._margins.judge(compared, base)
+        return self._loops.put_away(compared, bases=bases)
 
     def _sample(self) -> list[Comparison]:
         """Some chips between the extremes. They prove nothing about the others."""
@@ -128,44 +135,51 @@ class Outcomes:
                    for other, way in base.variant.settled.items())
 
     def _balance(self) -> None:
-        """Name everything that a loop found and that is not settled there. The search should have left nothing."""
+        """Name everything that a loop found and that is not settled there, and every loop that nobody judged.
+
+        The search should have left nothing.
+        """
         for item in self._tree.values():
             left = [*self._unsettled(item), *self._untried(item)]
             if left:
                 where = f"the loop with {item.variant.name}" if item.variant.settled else "the nominal loop"
                 self._loops.add(item.from_s, f"{listed(left)} is open in {where} and is not settled there")
+        for item in self._margins.forgotten():
+            self._loops.add(item.from_s, f"nobody judged the loop with {item.variant.name}")
 
     # Pads
 
-    def _unknown(self, item: Comparison) -> list[Period]:
-        """The periods of this loop in which nobody can state a pad, and in which it has no level."""
-        states = unknown_states(self._loops.coupling["pins"], item.closure.run, self._loops.horizon_s) if item.finished else ()
-        return sorted({state.period for state in states} - {*item.variant.pads})
+    def _unknown(self, item: Comparison) -> dict[Period, tuple[PadLevel, ...]]:
+        """The periods of this loop in which nobody can state a pad and in which it has no level, and the levels that it can have."""
+        loops = self._loops
+        if not item.finished:
+            return {}
+        states = unknown_states(loops.coupling["pins"], item.closure.run, item.closure.observation.view.until_s)
+        found = {state.period: possible_levels(state.records, loops.limits.tolerance_ns) for state in states}
+        return {period: levels for period, levels in found.items() if period not in item.variant.pads}
 
     def _untried(self, item: Comparison) -> list[Period]:
-        periods = self._unknown(item)
-        return [] if not periods or _pads_of(item.variant) in self._disturbed else periods
+        return [] if _pads_of(item.variant) in self._disturbed else sorted(self._unknown(item))
 
     def _try_unknown_pads(self, base: Comparison) -> None:
-        """Take every pad as low and as high whenever nobody can state it, in all combinations."""
+        """Take every pad in every state that it can have whenever nobody can state it, in all combinations."""
         loops, periods = self._loops, self._unknown(base)
-        if not periods or loops.reasons or not self._affordable(2 ** len(periods), periods):
+        if not periods or loops.reasons or not self._affordable(math.prod(map(len, periods.values())), periods):
             return
-        disturbed = loops.disturb(pad_levels(base.variant, periods), base)
-        loops.judge(disturbed)
-        self._margins.judge(disturbed, base)
+        for batch in batched(pad_levels(base.variant, periods), AT_A_TIME):
+            self._put_away_judged(loops.disturb(batch, base), base, bases=False)
+            if loops.reasons:
+                return
         self._disturbed.add(_pads_of(base.variant))
 
     def _try_outputs_below_range(self) -> None:
         """Whether the conclusion depends on the outputs while the chip is assumed to keep working below its range."""
         loops, view = self._loops, self._loops.nominal.closure.observation.view
-        spells = tuple((math.floor(item.spell.start_s * NS), math.ceil(item.spell.end_s * NS))
-                       for item in assumptions(loops.coupling["supply"], view))
+        spells = spells_below_range(loops.coupling["supply"], view)
         outputs = any("output" in pin for pin in loops.coupling["pins"])
         if not (spells and outputs and self._affordable(2, ["what the outputs do below the operating range"])):
             return
-        compared = [loops.compare(variant, loops.nominal) for variant in outputs_below_range(spells)]
-        loops.judge(compared)
+        compared = loops.compare(outputs_below_range(spells), loops.nominal)
         self._margins.judge(compared)
         for item in compared:
             # These loops are no part of the tree, so they may not find anything that it does not settle.

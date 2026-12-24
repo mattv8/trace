@@ -26,7 +26,7 @@ from tracecad.sim.firmware.history import InputEvent, Observation, PadChange
 from tracecad.sim.firmware.loop import GuestFailure
 
 END_NS = 1_000_000_000
-GUEST_END_NS = END_NS + 1000  # One tolerance later. A change right after the end may as well come before it.
+GUEST_END_NS = 1_020_000_000  # The run ends at 1 s, the loop later.
 POWER_ON = "R 0 f 1 1\n"
 
 
@@ -331,6 +331,7 @@ def test_mapping_is_checked_against_the_reviewed_module():
             ({"pins": [{"gpio": 25, "pad": "15", "output": DRIVE}]}, "UNSUPPORTED_MAPPING"),
             ({"pins": [{"gpio": 34, "pad": "9", "output": DRIVE}]}, "input-only"),
             ({"supply": {**SUPPLY, "pad": "4"}}, "supply"),
+            ({"supply": {**SUPPLY, "ground_pad": "14"}}, "pad 14 is not a ground"),
             ({"enable": {"pad": "7", "minimum_low_s": 5e-5, "thresholds": LEVELS}}, "enable"),
             ({"supply": {**SUPPLY, "detector_v": [2.43, 2.8]}}, "eight")):
         with pytest.raises(ValueError, match=message):

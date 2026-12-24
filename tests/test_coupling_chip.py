@@ -12,8 +12,15 @@ from tracecad.sim.firmware.chip import (
     undeclared_states,
 )
 from tracecad.sim.firmware.coupling_contracts import Coupling, check_links
-from tracecad.sim.firmware.history import GuestRun, InputEvent, PadChange
+from tracecad.sim.firmware.history import (
+    GuestRun,
+    InputEvent,
+    PadChange,
+    possible_levels,
+)
 from tracecad.sim.firmware.variants import (
+    NOMINAL,
+    REFINED,
     Change,
     Found,
     Pair,
@@ -24,6 +31,7 @@ from tracecad.sim.firmware.variants import (
 
 US = 1e-6
 HORIZON_S = 0.1
+UNTIL_S, END_S = 0.101, 0.102  # Up to here something can truly belong to the run, and then the loop ends.
 
 
 def fraction(low=0.25, high=0.75, rising=0.6, falling=0.4):
@@ -90,7 +98,7 @@ def test_chip_is_on_only_with_supply_and_enable():
     view = boundary().observe(waves(ramp, enable))
     # The pin reaches half the supply at 0.02 + 0.0333 / 2 seconds.
     assert events(view, "enable") == [(0, "enable", 0), (36_650_000, "enable", 1)]
-    assert view.on == ((pytest.approx(0.03665), HORIZON_S),)
+    assert view.on == ((pytest.approx(0.03665), UNTIL_S),)
     assert not view.doubts
 
 
@@ -315,15 +323,16 @@ def test_boot_strap_has_to_hold_for_as_long_as_the_solver_cannot_place_the_start
     assert any("boot" in doubt.text for doubt in doubts) is not valid
 
 
-@pytest.mark.parametrize("before_us, sent, doubtful", [(3, True, False), (0.9, True, True), (0.0002, False, True), (-0.9, False, True), (-3, False, False)])
-def test_change_within_the_tolerance_of_the_end_is_a_doubt(before_us, sent, doubtful):
-    """The solver runs on for a moment, so that a change after the end shows."""
-    at = HORIZON_S - before_us * US
-    pin = [(0, 0.0), (at - 1e-9, 0.0), (at + 1e-9, 3.3), (HORIZON_S + 0.01, 3.3)]
-    times = sorted({time for time, _ in pin} | {HORIZON_S})
+@pytest.mark.parametrize("after_s, sent, open_", [(-1e-6, True, True), (0.9e-3, True, True), (1.1e-3, True, False), (2.1e-3, False, False)])
+def test_what_comes_after_the_run_is_sent_until_the_loop_ends(after_s, sent, open_):
+    """An edge just after the end may truly come before it. So the firmware hears of it, and what is open about it is settled."""
+    at = HORIZON_S + after_s
+    pin = [(0, 0.0), (at, 0.0), (at + 1e-5, 3.3), (HORIZON_S + 0.01, 3.3)]
+    times = sorted({time for time, _ in pin} | {HORIZON_S, END_S})
     view = boundary(enable=None).observe(Waveforms(times, [3.3] * len(times), [3.3] * len(times), {34: piecewise(times, pin)}))
     assert len(events(view, "gpio34")) == 1 + sent
-    assert ["gpio34 changes so close to the end of the run" in doubt.text for doubt in view.doubts] == [True] * doubtful
+    assert view.uncertain == ({Switching("gpio34", "rising")} if open_ else set())
+    assert view.on == ((0.0, UNTIL_S),)
 
 
 @pytest.mark.parametrize("gap_us, found", [(1.5, True), (-1.5, True), (2.5, False)])
@@ -415,11 +424,62 @@ def test_pads_of_a_chip_outside_its_range_take_the_assumed_level():
 
 
 def test_partly_known_drive_is_released_or_driven_to_its_only_level():
-    run = GuestRun(pads=(PadChange(0, 18, "Z0", "N"), PadChange(100, 18, "Z1", "N")))
+    """The pad is as near to the level as its record allows. Found in review: both levels used to give the same drive."""
+    run = GuestRun(pads=(PadChange(0, 18, "Z0", "N"), PadChange(100, 18, "Z1", "N"), PadChange(200, 18, "X", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
     found = {level: [state["level"] for state in assuming(level).drivers(run, nets)[0]["states"]]
-             for level in (None, "0", "1")}
-    assert found == {None: ["Z"], "0": ["0", "1"], "1": ["0", "1"]}
+             for level in (None, "0", "Z", "1")}
+    assert found == {None: ["Z"], "0": ["0", "Z", "0"], "Z": ["Z"], "1": ["Z", "1"]}
+
+
+@pytest.mark.parametrize("records, levels", [
+    ([("Z0", "N", 5000)], ("0", "Z")), ([("Z1", "N", 5000)], ("Z", "1")), ([("X", "N", 5000)], ("0", "Z", "1")),
+    ([("Z", "X", 5000)], ("0", "Z", "1")),  # A pull that nobody can state: down, none or up.
+    ([("X", "N", 224), ("Z0", "N", 26_000)], ("0", "1")),  # ESP-IDF. High for 224 ns and then released is as good as released.
+    ([("X", "N", 2000), ("Z0", "N", 26_000)], ("0", "Z", "1")), ([("X", "N", 500)], ("0", "1"))])
+def test_levels_of_an_unknown_period_are_the_states_that_its_records_allow(records, levels):
+    """The tolerance is 1 us."""
+    assert possible_levels([(PadChange(0, 18, drive, pull), lasts_ns) for drive, pull, lasts_ns in records], 1000) == levels
+
+
+def test_every_change_that_the_circuit_gets_from_a_pad_has_a_kind():
+    """Found in review: a pull that switches on moved the net, but nothing moved the pull."""
+    states = ("Z", "N"), ("Z", "U"), ("0", "U"), ("0", "N"), ("1", "D"), ("Z", "N"), ("Z", "N"), ("Z", "D"), ("Z", "U")
+    chip = boundary()
+    run = GuestRun(tuple(PadChange(index * 1000, 18, *state) for index, state in enumerate(states)))
+    assert [step[0] for step in chip.schedule(run)[18]] == [0, 1000, 2000, 3000, 4000, 5000, 7000, 8000]
+    directions = [chip.kinds(run)[18, number][1] for number in range(1, 8)]
+    # A pull-up; driven low; no more pull-up; driven high; released from high and from a pull-down; a pull-down; a pull-up.
+    assert directions == [1, -1, -1, 1, 0, -1, 1]
+
+
+def test_moves_apply_to_drives_and_pulls_alike():
+    run = GuestRun((PadChange(0, 18, "Z", "N"), PadChange(5000, 18, "Z", "U"), PadChange(9000, 18, "1", "N")))
+    later = ChipBoundary(declaration(), HORIZON_S, Variant("later", moves={(18, 1): 700, (18, 2): -300}))
+    drive, pull = later.drivers(run, {"18": {}})
+    assert [(state["time_s"], state["level"]) for state in drive["states"]] == [(0.0, "Z"), (pytest.approx(8.7e-6), "1")]
+    assert [(state["time_s"], state["level"]) for state in pull["states"]] == [
+        (0.0, "Z"), (pytest.approx(5.7e-6), "1"), (pytest.approx(8.7e-6), "Z")]
+
+
+def test_inputs_that_pass_their_undefined_range_quickly_add_up():
+    """Each edge takes 0.8 us from 25 to 75 %, so another chip sees it up to 0.4 us earlier or later. The tolerance is 1 us."""
+    def seen(edges, variant=NOMINAL):
+        line = [(0.0, 0.0)]
+        for number in range(1, edges + 1):
+            before, after = (0.0, 3.3) if number % 2 else (3.3, 0.0)
+            line += [(number * 5e-3, before), (number * 5e-3 + 1.6 * US, after)]
+        middle = [{"gpio": 34, "pad": "9", "input": fraction(rising=0.5, falling=0.5)}]
+        chip = ChipBoundary(declaration(enable=None, pins=middle), HORIZON_S, variant)
+        view = chip.observe(waves(STEADY, pin=[*line, (HORIZON_S, line[-1][1])]))
+        return view.passed_s, view.uncertain
+
+    assert seen(1) == (pytest.approx(0.4 * US, rel=1e-3), frozenset())
+    assert seen(2) == (pytest.approx(0.8 * US, rel=1e-3), frozenset())
+    passed_s, (longest,) = seen(4)
+    assert (passed_s, longest.channel) == (pytest.approx(0.8 * US, rel=1e-3), "gpio34")
+    # Rising and falling take as long here, so by a rounding error a finer loop could take the other one, and differ.
+    assert seen(4, REFINED) == (pytest.approx(1.6 * US, rel=1e-3), frozenset())
 
 
 def test_unknown_pull_is_bounded_by_both_pulls_and_leaves_the_drive_alone():
@@ -464,7 +524,7 @@ def test_chip_current_follows_the_power_state():
     load = boundary(supply=supply).current(inputs)
     assert load["knee_v"] == 1.0
     assert load["points"] == [[0.0, 1e-5], [1e-3, 1e-5], [pytest.approx(1.001e-3), 0.1], [5e-3, 0.1],
-                              [pytest.approx(5.001e-3), 1e-5], [HORIZON_S, 1e-5]]
+                              [pytest.approx(5.001e-3), 1e-5], [pytest.approx(END_S), 1e-5]]
     assert boundary().current(inputs) is None
 
 
@@ -474,6 +534,7 @@ def test_chip_current_follows_the_power_state():
     ({"pins": [{"gpio": 34, "pad": "9", "input": fraction(rising=0.8)}]}, "ordered"),
     ({"pins": [{"gpio": 18, "pad": "9", "output": {"high_ohm": 1.0, "low_ohm": 1.0}, "strap": "1"}]}, "strap"),
     ({"ignored": [{"gpio": 34, "reason": "not needed"}]}, "declared once"),
+    ({"supply": {"pad": "3", "ground_pad": "3", "on_v": 2.0, "off_v": 1.8, "operating_v": [3.0, 3.6], "settle_s": 0.0}}, "pad 3 has two roles"),
     ({"supply": {"pad": "3", "on_v": 2.0, "off_v": 2.5, "operating_v": [3.0, 3.6], "settle_s": 0.0}}, "switch off"),
     ({"supply": {"pad": "3", "on_v": 3.2, "off_v": 2.5, "operating_v": [3.0, 3.6], "settle_s": 0.0}}, "operating range"),
 ])

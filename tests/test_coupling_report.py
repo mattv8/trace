@@ -25,6 +25,7 @@ from tracecad.sim.firmware.coupling_contracts import Coupling
 from tracecad.sim.firmware.history import Doubt, GuestRun, PadChange, shifts
 from tracecad.sim.firmware.locate import SolverFailure
 from tracecad.sim.firmware.loop import close
+from tracecad.sim.service import _hash
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 HORIZON_S = 0.002
@@ -146,6 +147,33 @@ def sensing(chip, **check):
                  assertions=[{"id": "sense", "requirement": "r", "probe": "sense", **check}])
     raw["simulation_spec"]["requirements"] = {"r": "test"}
     return raw
+
+
+@pytest.mark.parametrize("pulled_us, status", [(200, "inconclusive"), (198, "closed")])
+def test_pull_that_switches_on_moves_with_the_error_like_any_drive(pulled_us, status):
+    """Found in review: the pad only pulls its net up, through 45 kOhm against 10 kOhm. At 200.5 us it has to be high."""
+    class Pulling(Slow):
+        def run(self, inputs):
+            return GuestRun((PadChange(0, 18, "Z", "N"), PadChange(pulled_us * 1000, 18, "Z", "U")))
+
+    chip = coupling(pins=[{"gpio": 18, "pad": "30", "output": DRIVE, "pull_ohm": 45e3}])
+    raw = design(chip, probes=[{"id": "out", "kind": "voltage", "net": "OUT"}],
+                 assertions=[{"id": "up", "requirement": "r", "probe": "out", "metric": "at", "at": 200.5e-6, "minimum": 0.2}])
+    raw["simulation_spec"]["testbenches"][0] |= {"duration_s": 5e-4, "step_s": 1e-6}
+    raw["components"].append({"ref": "R9", "value": "10k", "pins": {"1": "OUT", "2": "GND"}})
+    raw["simulation_spec"]["bindings"]["R9"] = {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+    raw["simulation_spec"]["requirements"] = {"r": "test"}
+    corner = only(couple(raw, Pulling(horizon_ns=500_000)))
+    assert corner["status"] == status, corner["reasons"]
+
+
+def test_digests_belong_to_the_waveform_that_is_judged():
+    """Found in review: the solver looks a little past the end, and the digest was that of the longer run."""
+    raw = design(coupling())
+    circuit = BenchCircuit(raw, raw["simulation_spec"]["couplings"][0], "nominal")
+    observation = circuit.solve(Slow(horizon_ns=2_000_000).idle, ())
+    assert observation.times[-1] > observation.solution.wave["x"][-1] == circuit.horizon_s
+    assert observation.solution.waveform_sha256 == _hash(observation.solution.wave)
 
 
 def test_switching_point_that_changes_the_conclusion_makes_the_result_inconclusive():
@@ -336,7 +364,7 @@ def test_verification_that_cannot_finish_keeps_the_loop_but_not_its_verdict(monk
 
 
 class Nervous(Slow):
-    """Like the boot of a real chip: its answer comes 20 µs later when its first input moves by a nanosecond."""
+    """Like the boot of a real chip: its answer comes 5 µs later when its first input moves by a nanosecond."""
 
     usual_start_ns = None
 
@@ -346,23 +374,43 @@ class Nervous(Slow):
         self.usual_start_ns = self.usual_start_ns or start_ns
         if start_ns in (None, self.usual_start_ns):
             return run
-        return replace(run, pads=(*run.pads[:2], *(replace(pad, at_ns=pad.at_ns + 20_000) for pad in run.pads[2:])))
+        return replace(run, pads=(*run.pads[:2], *(replace(pad, at_ns=pad.at_ns + 5_000) for pad in run.pads[2:])))
 
 
-@pytest.mark.parametrize("latest_s, status", [(None, "closed"), (7.09e-4, "inconclusive")])
-def test_sensitivity_of_the_firmware_is_reported_and_judged_by_the_conclusion(latest_s, status):
+def test_sensitivity_of_the_firmware_is_reported_and_judged_by_the_conclusion():
     """A finer solver moves no event by more than the tolerance, but the firmware answers one of them much later."""
-    probe = {"id": "drive", "kind": "voltage", "net": "OUT"}
-    raw = design(probes=[probe], assertions=[] if latest_s is None else [
-        {"id": "off", "requirement": "r", "probe": "drive", "metric": "at", "at": latest_s, "maximum": 1.0}])
-    raw["simulation_spec"]["requirements"] = {"r": "test"}
-    raw["simulation_spec"]["testbenches"][0]["step_s"] = 6e-5
-    corner = only(couple(raw, Nervous(horizon_ns=2_000_000)))
-    assert corner["status"] == status, corner["reasons"]
+    def corner_with(assertions):
+        raw = design(probes=[{"id": "drive", "kind": "voltage", "net": "OUT"}], assertions=assertions)
+        raw["simulation_spec"]["requirements"] = {"r": "test"}
+        raw["simulation_spec"]["testbenches"][0]["step_s"] = 6e-5
+        return only(couple(raw, Nervous(horizon_ns=2_000_000, latency_ns=200_000)))
+
+    corner = corner_with([])
+    assert corner["status"] == "closed", corner["reasons"]
     assert corner["estimates"]["refined_shift_s"] < 1e-6
-    assert 1.9e-5 < corner["estimates"]["loop_shift_s"] < 1e-4
+    assert 4.9e-6 < corner["estimates"]["loop_shift_s"] < 2e-5
+    assert corner["estimates"]["known_to_s"] > 6e-6
+    # The pad falls with the first answer. At this time it has fallen, but not yet in the finer loop.
+    looks_s = corner["outputs"][2]["at_ns"] / 1e9 + 2.5e-6
+    corner = corner_with([{"id": "off", "requirement": "r", "probe": "drive", "metric": "at", "at": looks_s, "maximum": 1.0}])
+    assert corner["status"] == "inconclusive"
+    assert "finer solver in its own closed loop leads to another conclusion" in corner["reasons"][0]["text"]
+
+
+@pytest.mark.parametrize("latency_ns, status", [(440, "inconclusive"), (100_000, "closed")])
+def test_answer_that_ends_its_own_cause_needs_more_time_than_the_errors(latency_ns, status):
+    """An oscillator: the firmware turns the capacitor around as soon as the comparator flips. If this output moves by the tolerance
+    of 5 us against the others, it comes before the comparator, which then never flips. A firmware that debounces its input
+    leaves enough time."""
+    read = {"gpio": 34, "pad": "9", "input": EXACT_LEVELS}
+    raw = schmitt_design(1e-4, duration_s=0.025)
+    raw["simulation_spec"]["testbenches"][0]["initial_v"] = {"CAP": 0.0, "PLUS": 0.0}
+    raw["simulation_spec"]["couplings"] = [coupling(tolerance_s=5e-6, pins=[{"gpio": 18, "pad": "30", "output": DRIVE}, read], budget={"solvers": 2})]
+    corner = only(couple(raw, InvertingGuest(horizon_ns=26_000_000, latency_ns=latency_ns, boot_ns=1_000_000)))
+    assert corner["status"] == status, corner["reasons"]
     if status == "inconclusive":
-        assert "finer solver in its own closed loop leads to another conclusion" in corner["reasons"][0]["text"]
+        assert "gpio34 may see other edges, because times can be 5" in corner["reasons"][0]["text"]
+        assert "An output changes only 0.44 µs after such an edge, so it can come before what it answers" in corner["reasons"][0]["text"]
 
 
 def test_exhausted_budget_is_unfinished_and_carries_no_checks():

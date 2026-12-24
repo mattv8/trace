@@ -17,7 +17,7 @@ from tracecad.sim.firmware.history import (
 from tracecad.sim.firmware.loop import GuestFailure, HistoryChanged, Limits, close
 
 HORIZON_NS = 1_000_000
-LIMITS = Limits(horizon_ns=HORIZON_NS, tolerance_ns=10, rounds=200, events=1000, emulated_ns=10**12)
+LIMITS = Limits(horizon_ns=HORIZON_NS, until_ns=HORIZON_NS, tolerance_ns=10, rounds=200, events=1000, emulated_ns=10**12)
 
 
 def pad(at_ns, drive, gpio=18):

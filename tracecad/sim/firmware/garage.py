@@ -8,7 +8,6 @@ import hashlib
 import json
 import math
 import re
-import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
@@ -35,6 +34,7 @@ from .history import (
     Observation,
     Rounds,
     gpio_channel,
+    loop_ends_s,
 )
 from .locate import Locator, SolverFailure
 from .loop import Closure, close
@@ -66,8 +66,10 @@ SCHEMA = "trace.garage-coupling/2"
 _TRANSIENT = re.compile(r"(?m)^(tran \S+ \S+ 0 )(\S+)( uic)$")
 _RELTOL = re.compile(r"(options reltol=)(\S+)()")
 _VNTOL = 1e-6  # Of the deck.
+_LONGEST_SOLVE_S = 120.0
 
 Steps = list[tuple[float, int]]
+Length = tuple[float, tuple[int, int] | None, tuple[int, int] | None]  # In seconds, and the pad changes between which it lies.
 
 
 def declaration(firmware, parameters: dict, **options) -> dict:
@@ -153,28 +155,42 @@ class GarageSolution:
         return [self._contact_check(name) for name in PINS]
 
     def _contact_check(self, name: str) -> dict:
-        """Every contact closure follows one driven pulse within the relay's switching times, on every solver sample."""
+        """Every contact closure follows one driven pulse within the relay's switching times, on every solver sample.
+
+        The check states every length that it compares, with the changes of the pad between which this lies. A contact belongs
+        to the change that it follows, so both move together.
+        """
         relay, end_s = PARTS["AQY212S"], self.run.time[-1]
         closing, release = relay["turn_on_time"].max + 5e-4, relay["turn_off_time"].max + 5e-4
         closures, highs = self.run.contact(name), self.highs[name]
 
-        def room(start: float, stop: float, high: float, low: float) -> float:
-            """How much later or earlier this closure could be and still follow this pulse. Below zero it does not."""
-            return min(start - high, high + closing - start, math.inf if stop == end_s else low + release - stop)
+        def change(moment: float) -> tuple[int, int] | None:
+            return (PINS[name], round(moment * NS)) if 0 < moment < end_s else None
 
-        explained = {start: max((room(start, stop, *pulse) for pulse in highs), default=-math.inf) for start, stop in closures}
+        def follows(start: float, high: float) -> list[Length]:
+            """How much later or earlier a closure could begin and still follow this pulse. Below zero it does not."""
+            return [(start - high, change(high), change(high)), (high + closing - start, change(high), change(high))]
+
+        def fits(start: float, stop: float, high: float, low: float) -> list[Length]:
+            return follows(start, high) + ([] if stop == end_s else [(low + release - stop, change(low), change(low))])
+
+        def room(lengths: list[Length]) -> float:
+            return min(length for length, *_ in lengths)
+
+        explained = {start: max((fits(start, stop, *pulse) for pulse in highs), key=room, default=[(-math.inf, None, None)]) for start, stop in closures}
         # A pulse can be too short to close anything, or else a contact has to close in time.
-        answered = {high: max((min(start - high, high + closing - start) for start, _ in closures), default=closing - (low - high))
-                    for high, low in highs if low - high > closing or closures}
-        problems = [f"closure at {start:.6f} s follows no pulse" for start, spare in explained.items() if spare < 0]
-        problems += [f"pulse at {high:.6f} s closed nothing" for high, low in highs if low - high > closing and answered[high] < 0]
+        lasting = {high: (low - high - closing, change(high), change(low)) for high, low in highs}
+        answered = {high: max((follows(start, high) for start, _ in closures), key=room, default=[(-math.inf, None, None)])
+                    for high, (spare, *_) in lasting.items() if spare > 0}
+        problems = [f"closure at {start:.6f} s follows no pulse" for start, lengths in explained.items() if room(lengths) < 0]
+        problems += [f"pulse at {high:.6f} s closed nothing" for high, lengths in answered.items() if room(lengths) < 0]
         spans = ", ".join(f"{start:.6f}–{stop:.6f} s{' (still closed at the end)' if stop == end_s else ''}"
                           for start, stop in closures) or "never closed"
-        times = [*explained.values(), *(answered[high] for high, low in highs if low - high > closing)]
-        times += [low - high - closing for high, low in highs]
+        lengths = [length for found in (*explained.values(), *answered.values(), lasting.values()) for length in found]
         return {"name": f"{name} contact follows its pad", "status": "fail" if problems else "pass",
                 "detail": "; ".join([*problems, f"contact {spans}"])[:900],
-                "margin_s": min(map(abs, times), default=math.inf), "closures_s": [list(closure) for closure in closures]}
+                "margin_s": min((abs(length) for length, *_ in lengths), default=math.inf), "lengths": lengths,
+                "closures_s": [list(closure) for closure in closures]}
 
 
 class GarageCircuit:
@@ -188,9 +204,9 @@ class GarageCircuit:
         detector = {"detector_offset_v": self._parameters["brownout"] - DETECTOR_MV[0] / 1000}
         self._boundary = ChipBoundary(coupling, fixture.horizon_s, variant, detector)
         self._stimulus = self._sources()
-        self._end_s = fixture.horizon_s + coupling["tolerance_s"]  # To see what is about to happen when the run ends.
+        self._end_s = loop_ends_s(coupling["tolerance_s"], fixture.horizon_s)
         tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
-        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE_S, _written, _written(fixture.horizon_s))
+        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE_S, _written)
         self._rounds = Rounds()
 
     def _pads(self, run: GuestRun) -> tuple[dict[str, list[tuple[float, int | str]]], list[dict]]:
@@ -230,22 +246,20 @@ class GarageCircuit:
     def solve(self, run: GuestRun, inputs: tuple[InputEvent, ...]) -> Observation:
         pads, pulls = self._pads(run)
         lines = emit_pads(pulls, {net: net for net in (_RAIL, *(pad["net"] for pad in pulls))})
-        scheduled = [_written(moment) for points in self._stimulus.values() for moment, _ in points]
+        scheduled = [_written(moment) for points in self._stimulus.values() for moment, _ in points] + [_written(self._fixture.horizon_s)]
         scheduled += [moment + offset for states in pads.values() for moment, _ in states for offset in (0.0, _EDGE_S)]
         scheduled += [corner for pad in pulls for corner in pad_corners(pad)]
 
         def solved(stops: Sequence[float]) -> Observation:
-            button = _with_stops(self._stimulus["button"], [*stops, self._fixture.horizon_s])
+            button = _with_stops(self._stimulus["button"], [self._fixture.horizon_s, *stops])
             deck = self._deck(self._stimulus | {"button": button}, pads)
             return self._observe(pads, deck.replace(".control", "\n".join([*lines, ".control"]), 1))
 
-        return replace(self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs)), pads=run.pads)
+        found = self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs), self._boundary.later_s(run))
+        return replace(found, pads=run.pads)
 
     def _observe(self, pads: dict, deck: str) -> Observation:
-        try:
-            data = lab_garage._solve_robustly(deck, self._end_s, time.monotonic() + lab_garage._TIMEOUT_S)
-        except lab_garage.LabUnavailable as error:
-            raise SolverFailure(f"the garage solver failed: {error}") from error
+        data = _solved(deck, self._end_s)
         view = self._boundary.observe(self._waveforms(data, float(_RELTOL.search(deck)[2])))
         times, columns = until(self._fixture.horizon_s, data["time"], [data[name] for name in data if name != "time"])
         ended = {"time": times, **dict(zip((name for name in data if name != "time"), columns, strict=True))}
@@ -265,6 +279,20 @@ class GarageCircuit:
         return _with_inputs(Waveforms(data["time"], rail, data["v(EN)"], pins, error_v(reltol, _VNTOL, rail)), self._fixture.inputs)
 
 
+def _solved(deck: str, end_s: float) -> dict[str, list[float]]:
+    """The deck with the first integration method that finishes, as in the lab.
+
+    It may take far longer than there. A verdict must not depend on how busy the machine is.
+    """
+    usual, *others = lab_garage._INTEGRATION
+    for method in (usual, *others):
+        try:
+            return lab_garage.solve(deck.replace(usual, method), end_s, _LONGEST_SOLVE_S)
+        except lab_garage.LabUnavailable as error:
+            failure = error
+    raise SolverFailure(f"the garage solver failed: {failure}")
+
+
 def _full_current(parameters: dict) -> float:
     """What flows in the fixture through a closed contact."""
     return parameters["fixture_v"] / (parameters["fixture_r"] + parameters["contact_r"])
@@ -276,15 +304,14 @@ def _written(moment_s: float) -> float:
 
 
 def _with_stops(points: list[tuple[float, float]], stops: Sequence[float]) -> list[tuple[float, float]]:
-    """Points on the straight lines of a piecewise linear source, clear of its corners. The solver stops at each."""
-    corners = [moment for moment, _ in points]
-    found = list(points)
+    """Points on the straight lines of a piecewise linear source, clear of its corners and of the stops before. The solver stops at each."""
+    found = [*points]
     for stop in stops:
-        index = bisect_right(corners, stop)
-        (start, before), (end, after) = points[index - 1:index + 1]
+        index = bisect_right(found, stop, key=lambda point: point[0])
+        (start, before), (end, after) = found[index - 1:index + 1]
         if min(stop - start, end - stop) > _CLEARANCE_S:
-            found.append((stop, before + (after - before) * (stop - start) / (end - start)))
-    return sorted(found)
+            found.insert(index, (stop, before + (after - before) * (stop - start) / (end - start)))
+    return found
 
 
 def _high_spans(states: Sequence[tuple[float, int | str]], horizon_s: float) -> list[tuple[float, float]]:
@@ -367,7 +394,7 @@ def run_coupled(design: dict, settings: dict, firmware, *, duration_s: float, st
     setup = _setup(design, firmware, fixture, "nominal")
     closure = close(setup.guest, setup.circuit_for(NOMINAL), limits(setup.coupling, fixture.horizon_s))
     own = setup.guest.doubts(closure.inputs, closure.observation)
-    doubts, assumed = problems(setup.coupling, closure.run, closure.observation, own, fixture.horizon_s)
+    doubts, assumed = problems(setup.coupling, closure.run, closure.observation, own)
     limitations = [f"From {doubt.start_s:.6f} s: {doubt.text}." for doubt in doubts]
     if closure.unfinished:
         limitations.insert(0, f"Unfinished: {closure.unfinished}.")

@@ -14,6 +14,7 @@ from tracecad.sim.firmware.history import (
     Observation,
     PadChange,
     gpio_channel,
+    loop_ends_s,
 )
 from tracecad.sim.firmware.variants import NOMINAL
 
@@ -175,8 +176,10 @@ class ExactCircuit:
     def solve(self, run, inputs):
         drives = self._drives(run)
         lines = self._lines(drives)
-        end_s = self._horizon_s + self._chip["tolerance_s"]
-        times = {self._horizon_s * index / self._samples for index in range(self._samples + 1)} | {end_s}
+        end_s = loop_ends_s(self._chip["tolerance_s"], self._horizon_s)
+        step_s = self._horizon_s / self._samples
+        times = {step_s * index for index in range(self._samples + 1)} | {end_s}
+        times |= {time for index in range(1, round((end_s - self._horizon_s) / step_s) + 1) if (time := self._horizon_s + step_s * index) < end_s}
         if self._corners:
             times |= {time for line in lines.values() for time, _ in line if 0 <= time <= end_s}
         times = sorted(times)

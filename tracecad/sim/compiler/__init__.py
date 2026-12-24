@@ -133,21 +133,27 @@ def _wire(design: dict, parts: list[Element], nodes: dict, corner: dict, bench: 
     return apply(design, parts, nodes, corner, bench["sweep"] if bench["analysis"] == "ac" else None)
 
 
+# Which end of a bench item each position places. A return that names no net is the ground of the bench.
+_POSITIONS = {"at": "net", "supply_at": "supply_net", "return_at": "return_net"}
+
+
 def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, dict]:
-    """Move bench items that name a component pad from their net to that pad's node."""
+    """Move the ends of bench items that name a component pad from their net to that pad's node."""
     pads = {component["ref"]: component["pins"] for component in design["components"]}
     located = dict(nodes)
 
-    def at_pad(item: dict) -> dict:
-        if "at" not in item:
-            return item
-        pin = (item["at"]["ref"], item["at"]["pad"])
-        if pads.get(pin[0], {}).get(pin[1]) != item["net"]:
-            raise ValueError(f"UNKNOWN_PAD: {pin[0]}.{pin[1]} is not on {item['net']}")
-        located[pin] = pins.get(pin, nodes[item["net"]])
-        return {**item, "net": pin}
+    def at_pads(item: dict) -> dict:
+        ends = {}
+        for position, end in _POSITIONS.items():
+            if position in item:
+                pin, net = (item[position]["ref"], item[position]["pad"]), item.get(end, design["simulation_spec"]["ground"])
+                if pads.get(pin[0], {}).get(pin[1]) != net:
+                    raise ValueError(f"UNKNOWN_PAD: {pin[0]}.{pin[1]} is not on {net}")
+                located[pin] = pins.get(pin, nodes[net])
+                ends[end] = pin
+        return {**item, **ends}
 
-    moved = {kind: [at_pad(item) for item in bench[kind]] for kind in ("loads", "probes", "pads") if kind in bench}
+    moved = {kind: [at_pads(item) for item in bench[kind]] for kind in ("loads", "probes", "pads") if kind in bench}
     return {**bench, **moved}, located
 
 

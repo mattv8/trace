@@ -20,7 +20,15 @@ from tracecad.firmware.inventory import EMULATOR_PARTS, inventory, target_module
 from tracecad.firmware.runner import staging, store_label
 
 from .esp32_lab import DETECTOR_MV, decode_run, flash_doubts, held_pull, lab_script
-from .history import NS, Doubt, GuestRun, InputEvent, Observation, PadChange
+from .history import (
+    NS,
+    Doubt,
+    GuestRun,
+    InputEvent,
+    Observation,
+    PadChange,
+    loop_ends_s,
+)
 from .loop import GuestFailure
 
 _FIRST_INPUT_ONLY_GPIO = 34
@@ -55,6 +63,8 @@ def check_mapping(design: dict, coupling: dict) -> None:
         raise ValueError(f"UNSUPPORTED_MAPPING: pad {supply['pad']} is not the supply of {target}")
     if reviewed and enable and enable["pad"] != reviewed[1]:
         raise ValueError(f"UNSUPPORTED_MAPPING: pad {enable['pad']} is not the enable of {target}")
+    if supply.get("ground_pad") in {*module["pads"].values(), *(reviewed or ())}:
+        raise ValueError(f"UNSUPPORTED_MAPPING: pad {supply['ground_pad']} is not a ground of {target}")
     if len(supply.get("detector_v", DETECTOR_MV)) != len(DETECTOR_MV):
         raise ValueError("UNSUPPORTED_MAPPING: the ESP32 brown-out detector has eight levels")
 
@@ -135,7 +145,7 @@ class Esp32Guest:
             raise ValueError("FLASH: the firmware is assembled for another target")
         if coupling.get("image_sha256", firmware.image_sha256) != firmware.image_sha256:
             raise ValueError("FLASH: the image is not the one whose digest the coupling pins")
-        self._firmware, self._horizon_ns = firmware, round((horizon_s + coupling["tolerance_s"]) * NS)
+        self._firmware, self._horizon_ns = firmware, round(loop_ends_s(coupling["tolerance_s"], horizon_s) * NS)
         self._pins = frozenset(pin["gpio"] for pin in coupling["pins"])
         self.idle = GuestRun(tuple(PadChange(0, gpio, "Z", held_pull(gpio)) for gpio in sorted(self._pins)))
 

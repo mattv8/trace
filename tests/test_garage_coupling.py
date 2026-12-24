@@ -262,11 +262,15 @@ def test_internal_pull_of_a_released_pad_is_in_the_circuit(pull, volts):
 
 
 def test_wrong_circuit_direction_scenario_and_budget_are_refused():
-    design = example("garage-controller")
-    next(item for item in design["components"] if item["ref"] == "U1")["pins"]["13"] = "GPIO27"
+    def miswired(ref, pad, net):
+        design = example("garage-controller")
+        next(item for item in design["components"] if item["ref"] == ref)["pins"][pad] = net
+        return design
+
     good = example("garage-controller")
     for changed, settings, firmware, options, message in (
-            (design, SETTINGS, StandIn(pulse(0.1)), {}, "does not match the model"),
+            (miswired("U1", "13", "GPIO27"), SETTINGS, StandIn(pulse(0.1)), {}, "does not match the model"),
+            (miswired("K1", "1", "GND"), SETTINGS, StandIn(pulse(0.1)), {}, "does not match the model"),
             (good, SETTINGS, fixture_firmware(), {}, "directions"),
             (good, SETTINGS, StandIn(pulse(0.1)), jig(0.1), "directions"),
             (good, SETTINGS, fixture_firmware(), {**jig(0.1), "feedback": {32: "window"}}, "feedback"),

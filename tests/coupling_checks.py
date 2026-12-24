@@ -17,19 +17,27 @@ from typing import ClassVar
 
 from coupling_oracle import Rule
 
-VDD, ON_V, OFF_V = 3.3, 2.0, 1.8
+VDD, ON_V, OFF_V, LEAST_V = 3.3, 2.0, 1.8, 3.0
 STEEP = 1e-4  # The edge of a net that jumps.
 _AT_ONCE = 1e-7
 _LEAST_V = 1e-9
 _BLUR_V = 0.01
 _SMALLEST_PULSE = 0.001
 _MOST_EVENTS = 4000
+_QUITE_LATER = 4.0  # More than any solver is off from one change to the next one in these circuits.
 _PARTS, _LASTS = 24, 12  # Straight pieces for each time constant of a capacitor, and time constants until it rests.
 
 Line = list[tuple[float, float]]
 States = list[tuple[float, str]]
 Pads = dict[int, States]
 Circuit = Callable[[Pads], dict[str, Line]]
+
+# What a pad does to its net, from the lowest to the highest: driven low, pulled down, released, pulled up, driven high.
+_ELECTRICAL = "0DZU1"
+_HIGH = "U1"
+# What a pad does that nobody can state, if it is low, released or high: as near to that as its record allows.
+_UNKNOWN = {"X": "0Z1", "Z0": "0ZZ", "Z1": "ZZ1", "Z0U": "0UU", "Z1D": "DD1"}
+_ORDERS = frozenset((*_ELECTRICAL, *_UNKNOWN))
 
 
 # Nets
@@ -83,20 +91,27 @@ class Follows:
             if level is not None:
                 if time > found[-1][0]:
                     found.append((time, now))
-                target = self.rest if level == "Z" else VDD * ((level == "1") != self.inverted)
+                target = self.rest if level == "Z" else VDD * ((level in _HIGH) != self.inverted)
         return [*found, (found[-1][0] + 1e9, now)]
 
 
 @dataclass(frozen=True)
 class Charged:
-    """A capacitor that one pad charges and discharges through a resistor. Without the pad it keeps its voltage."""
+    """A capacitor that one pad charges and discharges through a resistor, and a pull of the pad more slowly.
+
+    Without the pad it keeps its voltage.
+    """
 
     source: int
     time_constant: float
+    pulled: float = math.inf
+
+    def _constant(self, level: str) -> float:
+        return {"0": self.time_constant, "1": self.time_constant, "Z": math.inf}.get(level, self.pulled)
 
     def _after(self, before: float, level: str, time: float) -> float:
-        target = before if level == "Z" else VDD * (level == "1")
-        return target + (before - target) * math.exp(-time / self.time_constant)
+        target = VDD * (level in _HIGH)
+        return target + (before - target) * math.exp(-time / self._constant(level))
 
     def corners(self, pads: Pads, end: float) -> Line:
         """Its voltage at every change of the pad until this time, and then."""
@@ -110,9 +125,11 @@ class Charged:
     def line(self, pads: Pads) -> Line:
         """The curve in straight pieces."""
         states = pads[self.source]
-        corners, found = self.corners(pads, states[-1][0] + _LASTS * self.time_constant), [(0.0, 0.0)]
-        for ((start, before), (end, _)), (_, level) in zip(pairwise(corners), states, strict=True):
-            inside = [start + part * self.time_constant / _PARTS for part in range(1, _LASTS * _PARTS)]
+        constants = [self._constant(level) for _, level in states]
+        rests = _LASTS * constants[-1] if math.isfinite(constants[-1]) else 1.0
+        corners, found = self.corners(pads, states[-1][0] + rests), [(0.0, 0.0)]
+        for ((start, before), (end, _)), (_, level), constant in zip(pairwise(corners), states, constants, strict=True):
+            inside = [start + part * constant / _PARTS for part in range(1, _LASTS * _PARTS)] if math.isfinite(constant) else []
             times = [*(time for time in inside if time < end), end]
             found += [(time, self._after(before, level, time - start)) for time in times if time > found[-1][0]]
         return [*found, (found[-1][0] + 1e9, found[-1][1])]
@@ -192,7 +209,7 @@ class Program:
         found = []
         while self.next_time() <= now + _LEAST_V:
             time, _, gpio, what = heapq.heappop(self._queue)
-            if what in ("0", "1", "X"):
+            if what in _ORDERS:
                 found.append((gpio, what))
             else:
                 (kind, options), inputs = self.rules[gpio], _Inputs(self._levels)
@@ -210,7 +227,7 @@ class Program:
     def _answer(self, now: float, gpio: int, answers: list[tuple[float, object]]) -> None:
         for delay, what in answers:
             self._put(now + delay, gpio, what)
-            if what in ("0", "1", "X"):
+            if what in _ORDERS:
                 self.orders.append((now, now + delay, gpio, what))
 
     def _put(self, time: float, gpio: int, what: object) -> None:
@@ -224,8 +241,8 @@ class Program:
 class ValidChip:
     """One choice of all that a declaration leaves open.
 
-    `points` has the shares at which each input falls and rises. `unknown` has the levels that unknown pads hold, in the
-    order in which they become unknown. `finds` has the levels that the chip finds where an input lies between its two points
+    `points` has the shares at which each input falls and rises. `unknown` says for every period in which nobody can state a
+    pad, in their order, whether it is low (0), released (Z) or high (1), as near as the record allows. `finds` has the levels that the chip finds where an input lies between its two points
     at a start. `ties` settles which of two events at the same instant comes first, and `finds` if there is none.
     """
 
@@ -252,6 +269,10 @@ class Course:
     closest_race: float = math.inf
     below_range: bool = False
 
+    @property
+    def switch_offs(self) -> list[float]:
+        return [time for time, name, level in self.noticed if name == "on" and not level]
+
 
 def next_passage(line: Line, supply: Line, share: float, now: float, *, rising: bool, offset: float = 0.0) -> float:
     """The first moment from now on at which a line lies beyond its switching point."""
@@ -272,15 +293,10 @@ def next_passage(line: Line, supply: Line, share: float, now: float, *, rising: 
 
 @dataclass(frozen=True)
 class Declared:
-    """What the declaration says about every chip.
+    """What the declaration says about every chip."""
 
-    `bands` has the guaranteed low and high level of each input. The guide counts an edge as certain if it passes them
-    within the tolerance: every chip then sees it in the middle.
-    """
-
-    bands: dict[str, tuple[float, float]]
     tolerance: float
-    least_v: float = 3.0
+    least_v: float = LEAST_V
 
 
 class _Life:
@@ -292,11 +308,9 @@ class _Life:
         self.finds = cycle(chip.finds) if chip.finds else iter(lambda: self.draw.choice("01"), None)
         self.now, self.goes_off = 0.0, math.inf
         self.course = Course({gpio: [(0.0, "Z")] for gpio in firmware.rules})
-        self.wanted = dict.fromkeys(firmware.rules, "Z")
+        self.wanted, self.assumed = dict.fromkeys(firmware.rules, "Z"), dict.fromkeys(firmware.rules, "Z")
         self.lines = circuit(self.course.pads)
         self.changed_at: dict[str, float] = {}
-        self.passing: dict[str, float] = {}
-        self.ends: dict[str, float] = {}
         self.on = False
         self.powered = volts(self.lines["supply"], 0.0) > ON_V
         self.enable_high = "enable" not in self.lines or self._found("enable")
@@ -341,17 +355,7 @@ class _Life:
             return next_passage(supply, supply, 0.0, self.now, rising=rising, offset=level)
 
         def input_passes(name: str, high: bool) -> float:
-            # An edge that counts as certain ends before the input can turn again.
-            since = max(self.now, self.ends.get(name, 0.0))
-
-            def passes(share: float) -> float:
-                return next_passage(self.lines[name], supply, share, since, rising=not high)
-
-            low, top = self.declared.bands[name]
-            first, last = sorted((passes(low), passes(top)))
-            certain = last - first <= self.declared.tolerance
-            self.passing[name] = last if certain else 0.0
-            return passes((low + top) / 2 if certain else self.chip.points[name][0 if high else 1])
+            return next_passage(self.lines[name], supply, self.chip.points[name][0 if high else 1], self.now, rising=not high)
 
         events = [(supply_passes(OFF_V if self.powered else ON_V, not self.powered), self._turn_power), (self.goes_off, self._go_off)]
         if "enable" in self.lines:
@@ -365,7 +369,6 @@ class _Life:
 
     def _turn_input(self, name: str) -> None:
         self.levels[name] = 1 - self.levels[name]
-        self.ends[name] = self.passing[name]
         self.course.shortest_pulse = min(self.course.shortest_pulse, self.now - self.changed_at.get(name, -math.inf))
         self.changed_at[name] = self.now
         self.course.noticed.append((self.now, name, self.levels[name]))
@@ -379,7 +382,6 @@ class _Life:
 
     def _turn_enable(self) -> None:
         self.enable_high = not self.enable_high
-        self.ends["enable"] = self.passing["enable"]
         if self.enable_high:
             self.released, self.goes_off = True, math.inf
             self._gate()
@@ -412,11 +414,13 @@ class _Life:
             self._drive(gpio, level)
 
     def _drive(self, gpio: int, wanted: str) -> None:
-        """An unknown pad holds one level for as long as it is unknown."""
+        """An unknown pad holds one state for as long as nobody can state it, even if its record changes meanwhile."""
         if wanted == self.wanted[gpio]:
             return
+        if wanted in _UNKNOWN and self.wanted[gpio] not in _UNKNOWN:
+            self.assumed[gpio] = next(self.unknown)
         self.wanted[gpio] = wanted
-        level = next(self.unknown) if wanted == "X" else wanted
+        level = _UNKNOWN[wanted]["0Z1".index(self.assumed[gpio])] if wanted in _UNKNOWN else wanted
         states = self.course.pads[gpio]
         if level != states[-1][1]:
             states.append((self.now, level))
@@ -430,50 +434,86 @@ def live(circuit: Circuit, chip: ValidChip, firmware: Program, horizon: float, d
 # A valid solver
 
 Kind = tuple[int, int, int]
+Entry = tuple[int, int]  # An output and the number of one of its changes.
+Edge = tuple[int, float]  # An output and the time of one of its changes.
+Length = tuple[float, Edge | None, Edge | None]
 
 
 def kinds(gpio: int, states: States) -> Iterator[Kind]:
     """Of every change of a pad: which pad, up or down, and whether it is an odd or an even one of those."""
-    heights, counts = {"0": 0, "Z": 1, "1": 2}, Counter()
+    counts = Counter()
     for (_, before), (_, after) in pairwise(states):
-        way = 1 if heights[after] > heights[before] else -1
+        way = 1 if _ELECTRICAL.index(after) > _ELECTRICAL.index(before) else -1
         counts[way] += 1
         yield gpio, way, counts[way] % 2
 
 
-def misplaced(pads: Pads, errors: Mapping[Kind, float], apart: float = 0.0) -> Pads:
-    """The same changes, off by the error of their kind. Each keeps this distance at least to the one that it follows."""
+def misplaced(pads: Pads, errors: Mapping[Kind, float], apart: float = 0.0, wider: Mapping[Entry, float] | None = None) -> Pads:
+    """The same changes, off by the error of their kind, or by this many times as much if a change is known less well.
+
+    Each keeps this distance at least to the one that it follows.
+    """
     found = {}
     for gpio, (first, *changes) in pads.items():
         moved = [first]
-        for (time, level), kind in zip(changes, kinds(gpio, pads[gpio]), strict=True):
-            moved.append((max(time + errors[kind], moved[-1][0] + apart), level))
+        for number, ((time, level), kind) in enumerate(zip(changes, kinds(gpio, pads[gpio]), strict=True), start=1):
+            by = errors[kind] * (wider or {}).get((gpio, number), 1.0)
+            moved.append((max(time + by, moved[-1][0] + apart), level))
         found[gpio] = moved
     return found
 
 
-def is_valid_solution(shown: Pads, true: Pads, most: float) -> bool:
+def shifts(one: Pads, other: Pads) -> dict[Entry, float]:
+    """How much later every change comes in the other life of a chip, until the two begin to do different things.
+
+    Shifts can add up from change to change, but no change is much later than one before it or than it was.
+    """
+    ends = min((time for gpio, states in one.items() for time, _ in other[gpio][len(states):]), default=math.inf)
+    found: dict[Entry, float] = {}
+    last = dict.fromkeys(one, 0.0)
+    for time, gpio, number in sorted((time, gpio, number) for gpio, states in one.items() for number, (time, _) in enumerate(states)):
+        then, level = other[gpio][number] if number < len(other[gpio]) else (math.inf, "")
+        if level != one[gpio][number][1] or then >= ends or min(abs(then - time - shift) for shift in (0.0, *last.values())) > _QUITE_LATER:
+            break
+        found[gpio, number] = last[gpio] = then - time
+    return found
+
+
+def corrected(pads: Pads, errors: Mapping[Entry, float]) -> Pads:
+    """Every change moved by its own error, if it has one."""
+    found: Pads = {}
+    for gpio, states in pads.items():
+        moved = states[:1]
+        for number, (time, level) in enumerate(states[1:], start=1):
+            moved.append((max(time + errors.get((gpio, number), 0.0), moved[-1][0]), level))
+        found[gpio] = moved
+    return found
+
+
+def is_valid_solution(expected: Pads, true: Pads, most: float, wider: Mapping[Entry, float]) -> bool:
     """Whether every kind of change has one error and none is larger than this, as long as both have the same changes.
 
-    A pad that is released, or no longer released, changes with the chip's power and not with an input.
+    A pad that is released, or no longer released, changes with the chip's power and not with an input. `wider` has the changes
+    that are known less well, and how many times their errors may be as large.
     """
-    errors = defaultdict(list)
-    for gpio, states in true.items():
-        for (_, before), (time, level), (seen, same), kind in zip(states, states[1:], shown[gpio][1:], kinds(gpio, states), strict=False):
-            if level != same:
-                break
-            if "Z" not in (before, level):
-                errors[kind].append(seen - time)
+    errors, both = defaultdict(list), shifts(expected, true)
+    for gpio, states in expected.items():
+        for number, ((_, before), (_, level), kind) in enumerate(zip(states, states[1:], kinds(gpio, states), strict=False), start=1):
+            if (gpio, number) in wider:
+                errors[gpio, number].append(both.get((gpio, number), 0.0) / wider[gpio, number])
+            elif (gpio, number) in both and "Z" not in (before, level):
+                errors[kind].append(both[gpio, number])
     return all(max(found) - min(found) < 0.005 and max(map(abs, found)) <= most for found in errors.values())
 
 
-def without_last_answers(pads: Pads, within: float) -> Pads:
+def without_last_answers(pads: Pads, offs: list[float], within: float) -> Pads:
     """The pads without what they do this shortly before the chip is switched off. The guide says that this can be missing."""
     found: Pads = {}
     for gpio, states in pads.items():
         kept: States = []
         for time, level in states:
-            while level == "Z" and len(kept) > 1 and time - kept[-1][0] <= within:
+            is_off = level == "Z" and any(abs(time - off) <= within for off in offs)
+            while is_off and len(kept) > 1 and time - kept[-1][0] <= within:
                 kept.pop()
             kept.append((time, level))
         found[gpio] = kept
@@ -494,7 +534,7 @@ class Joined:
                        "and not": lambda one, other: one and not other, "nor": lambda one, other: not (one or other)}
 
     def states(self, pads: Pads) -> States:
-        changes = sorted((time, number, level == "1") for number, gpio in enumerate((self.one, self.other)) for time, level in pads[gpio])
+        changes = sorted((time, number, level in _HIGH) for number, gpio in enumerate((self.one, self.other)) for time, level in pads[gpio])
         high, found = [False, False], []
         for time, number, level in changes:
             high[number] = level
@@ -505,10 +545,10 @@ class Joined:
 
 
 def highs(pads: Pads, source: int | Joined, horizon: float) -> list[tuple[float, float]]:
-    """The times during which the source is high. If it is still high at the end of the run, that is where it ends."""
+    """The times during which the source is high, driven or pulled. If it still is at the end of the run, that is where it ends."""
     states, found = pads[source] if isinstance(source, int) else source.states(pads), []
     for (start, level), (end, _) in pairwise([*states, (horizon, "")]):
-        if level == "1" and min(end, horizon) > start:
+        if level != "" and level in _HIGH and min(end, horizon) > start:
             joins = found and found[-1][1] == start
             found[-1:] = [(found[-1][0], min(end, horizon))] if joins else [*found[-1:], (start, min(end, horizon))]
     return found
@@ -536,10 +576,12 @@ class LastFall:
 
 @dataclass(frozen=True)
 class ShortestHigh:
+    """The shortest pulse of the source. One that the end of the run cuts off is none, as the guide says."""
+
     source: int | Joined
 
     def of(self, pads: Pads, horizon: float) -> float:
-        return min((end - start for start, end in highs(pads, self.source, horizon)), default=math.inf)
+        return min((end - start for start, end in highs(pads, self.source, horizon) if end < horizon), default=math.inf)
 
 
 @dataclass(frozen=True)
@@ -611,6 +653,17 @@ class Highest:
 
 
 @dataclass(frozen=True)
+class VoltsAt:
+    """The voltage of a net at a given time."""
+
+    net: Given | Charged
+    time: float
+
+    def of(self, pads: Pads, horizon: float) -> float:
+        return self.net.corners(pads, self.time)[-1][1]
+
+
+@dataclass(frozen=True)
 class AtEnd:
     """The voltage of a net at the end of the run."""
 
@@ -620,7 +673,7 @@ class AtEnd:
         return self.net.corners(pads, horizon)[-1][1]
 
 
-Quantity = FirstRise | LastFall | ShortestHigh | LongestHigh | ShortestPeriod | HighAtEnd | Overlap | Differ | Rises | Highest | AtEnd
+Quantity = FirstRise | LastFall | ShortestHigh | LongestHigh | ShortestPeriod | HighAtEnd | Overlap | Differ | Rises | Highest | AtEnd | VoltsAt
 
 
 @dataclass(frozen=True)
@@ -645,7 +698,7 @@ class Check:
         """The status, unless it depends on every change being this little earlier or later, or on a few millivolts."""
         draw = Random(0)
         shifts = [lambda: 0.0, lambda: slack, lambda: -slack, *[lambda: draw.uniform(-slack, slack)] * 10]
-        blur = _BLUR_V if isinstance(self.quantity, Highest | AtEnd) else 0.0
+        blur = _BLUR_V if isinstance(self.quantity, Highest | AtEnd | VoltsAt) else 0.0
         checks = [self, *(replace(self, limit=self.limit + by) for by in (-blur, blur) if blur)]
         moved = [{gpio: _in_order(states, shift) for gpio, states in pads.items()} for shift in shifts]
         found = {check.status(states, horizon) for check in checks for states in moved}
@@ -673,14 +726,47 @@ def holds_for_every_solver(check: Check, pads: Pads, horizon: float, most: float
     said, margin = check.status(pads, horizon), check.margin(pads, horizon)
     if any(check.status(misplaced(pads, errors, apart), horizon) != said for errors in together for apart in (0.0, _SMALLEST_PULSE)):
         return False
-    if math.isinf(margin):
-        return True
+    return math.isinf(margin) or reach(check.quantity, pads, horizon, most) < abs(margin)
+
+
+def compared(check: Check, pads: Pads, horizon: float) -> list[Length]:
+    """All that such a check of one output compares. As long as none of these changes its sign, the check keeps its status.
+
+    Each is how long something lasts, or lasts longer than the limit, with the changes at both of its ends.
+    """
+    gpio, limit = check.quantity.source, check.limit
+    changes = [time for time, _ in pads[gpio][1:]]
+    pulses = [(start, end, end - start - limit) for start, end in highs(pads, gpio, horizon)]
+    if isinstance(check.quantity, FirstRise):
+        pulses = [(start, horizon, limit - start) for start, _, _ in pulses[:1]]
+    elif isinstance(check.quantity, ShortestHigh):
+        pulses = [pulse for pulse in pulses if pulse[1] < horizon]
+    elif isinstance(check.quantity, ShortestPeriod):
+        pulses = [(earlier, later, later - earlier - limit) for (earlier, _, _), (later, _, _) in pairwise(pulses)]
+    found = [*pulses, *((earlier, later, later - earlier) for earlier, later in pairwise(changes)), *((time, horizon, horizon - time) for time in changes)]
+    return [(length, *((gpio, time) if time in changes and time != horizon else None for time in (start, end))) for start, end, length in found]
+
+
+def steady_for(check: Check, pads: Pads, horizon: float, most: float) -> float:
+    """The largest error of every time with which the check keeps its status, up to this one."""
+    low, high = 0.0, most
+    if holds_for_every_solver(check, pads, horizon, high):
+        return high
+    while high - low > 0.01:
+        middle = (low + high) / 2
+        low, high = (middle, high) if holds_for_every_solver(check, pads, horizon, middle) else (low, middle)
+    return low
+
+
+def reach(quantity: Quantity, pads: Pads, horizon: float, most: float) -> float:
+    """How far such errors can move a quantity: what every kind of change does alone adds up."""
+    every, value = sorted({kind for gpio, states in pads.items() for kind in kinds(gpio, states)}), quantity.of(pads, horizon)
 
     def effect(kind: Kind) -> float:
         alone = ({**dict.fromkeys(every, 0.0), kind: error} for error in (-most, most))
-        return max(abs(check.margin(misplaced(pads, errors), horizon) - margin) for errors in alone)
+        return max(abs(quantity.of(misplaced(pads, errors), horizon) - value) for errors in alone)
 
-    return sum(map(effect, every)) < abs(margin)
+    return sum(map(effect, every)) if math.isfinite(value) else math.inf
 
 
 def _in_order(states: States, shift: Callable[[], float]) -> States:

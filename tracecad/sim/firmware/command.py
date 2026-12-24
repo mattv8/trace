@@ -20,6 +20,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--corner", action="append", help="bench corner to run; repeat it for more; default: all")
     parser.add_argument("--work", type=Path, help="private directory that Docker can mount; default: a temporary one")
     parser.add_argument("--report", type=Path, help="write the complete report to this file")
+    parser.add_argument("--solvers", type=int, help="how many circuit solutions or emulator runs may run at the same time; it changes no result")
 
 
 def run(design: dict, args: argparse.Namespace) -> int:
@@ -42,7 +43,10 @@ def _coupled(design: dict, args: argparse.Namespace) -> dict:
     from .coupling_contracts import Coupling
     from .esp32 import Esp32Firmware, Esp32Guest, assemble_flash, check_mapping
 
-    coupling = Coupling.model_validate(select(design, args.coupling)).model_dump(exclude_none=True)
+    declared = select(design, args.coupling)
+    if args.solvers:
+        declared["budget"] = {**declared.get("budget", {}), "solvers": args.solvers}
+    coupling = Coupling.model_validate(declared).model_dump(exclude_none=True)
     check_mapping(design, coupling)
     flash = args.flash.read_bytes() if args.flash else assemble_flash(args.build, coupling["target"])
     with tempfile.TemporaryDirectory(prefix="trace-couple-") as temporary:

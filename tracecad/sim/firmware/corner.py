@@ -2,10 +2,13 @@
 
 import math
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from itertools import batched, zip_longest
+from threading import Lock
 
+from .chip import ChipBoundary
 from .history import (
     ENABLE,
     NS,
@@ -15,6 +18,7 @@ from .history import (
     first_difference,
     first_disorder,
     history_digest,
+    matters_until_s,
     shifts,
 )
 from .locate import SolverFailure
@@ -28,7 +32,7 @@ from .loop import (
     close,
 )
 from .validity import Assumed, problems
-from .variants import NOMINAL, Fact, Pair, Variant, listed
+from .variants import NOMINAL, Entry, Fact, Pair, Variant, listed
 
 
 @dataclass(frozen=True)
@@ -43,8 +47,9 @@ class Setup:
 def limits(coupling: dict, horizon_s: float) -> Limits:
     """The declared budget of one closed loop."""
     budget = coupling["budget"]
-    return Limits(horizon_ns=round(horizon_s * NS), tolerance_ns=coupling["tolerance_s"] * NS, rounds=budget["rounds"],
-                  events=budget["events"], emulated_ns=round(budget["emulated_s"] * NS))
+    return Limits(horizon_ns=round(horizon_s * NS), until_ns=round(matters_until_s(coupling["tolerance_s"], horizon_s) * NS),
+                  tolerance_ns=coupling["tolerance_s"] * NS, rounds=budget["rounds"], events=budget["events"],
+                  emulated_ns=round(budget["emulated_s"] * NS))
 
 
 def _solved(circuit: Circuit, closure: Closure) -> Closure:
@@ -52,15 +57,52 @@ def _solved(circuit: Circuit, closure: Closure) -> Closure:
 
 
 def digest(closure: Closure) -> str:
-    return history_digest(closure.inputs, closure.shown.pads, closure.shown.resets)
+    return history_digest(closure.shown_inputs, closure.shown.pads, closure.shown.resets)
 
 
 def checks(closure: Closure) -> list[dict]:
     return closure.solution.checks()
 
 
+def other_edges(usual: Closure, now: Closure, until_ns: int) -> list[str]:
+    """The channels on which the chip, or any other valid chip, sees other edges up to here. Their times do not matter."""
+    def seen(closure: Closure) -> dict[tuple, list[tuple[float, object]]]:
+        found = defaultdict(list)
+        for event in closure.observation.events:
+            found[event.channel, "this chip"].append((event.at_ns, event.value))
+        for channel, passes in closure.observation.view.passes.items():
+            found[channel, "any chip"] = [(start_s * NS, levels) for start_s, *levels in passes]
+        return found
+
+    one, other = seen(usual), seen(now)
+    return sorted({key[0] for key in one | other if _part(one[key], other[key], until_ns)})
+
+
+def _part(one: Sequence[tuple[float, object]], other: Sequence[tuple[float, object]], until_ns: int) -> bool:
+    """Whether two lists of times and values have other values up to here. After it, one can have more than the other."""
+    for first, second in zip_longest(one, other):
+        if first is None or second is None or first[1] != second[1]:
+            return min(item[0] for item in (first, second) if item) < until_ns
+    return False
+
+
 def verdicts(closure: Closure) -> list[str]:
     return [check["status"] for check in checks(closure)]
+
+
+@dataclass(frozen=True)
+class _Judged:
+    """What stays of a solution without its samples."""
+
+    found: list[dict]
+
+    def checks(self) -> list[dict]:
+        return self.found
+
+
+def _without_samples(closure: Closure) -> Closure:
+    seen = closure.observation
+    return replace(closure, observation=replace(seen, solution=_Judged(checks(closure)), times=(), view=replace(seen.view, waves=None)))
 
 
 def lasting_resets(run: GuestRun, slack_ns: float) -> list[tuple]:
@@ -71,19 +113,28 @@ def lasting_resets(run: GuestRun, slack_ns: float) -> list[tuple]:
 
 
 class CountedGuest:
-    """Counts the runs of a guest, and answers a history it has already run from memory unless told to run it again."""
+    """Counts the runs of a guest, and answers a history it has already run from memory unless told to run it again.
+
+    Several loops can ask at the same time. One that asks for a history that is being run waits for it.
+    """
 
     def __init__(self, guest: Guest):
         self._guest, self._known = guest, {}
         self.idle, self.doubts = guest.idle, guest.doubts
         self.runs = 0
         self.fresh = True
+        self._books = Lock()
+        self._running: dict[tuple[InputEvent, ...], Lock] = {}
 
     def run(self, inputs: tuple[InputEvent, ...]) -> GuestRun:
-        if self.fresh or inputs not in self._known:
-            self.runs += 1
-            self._known[inputs] = self._guest.run(inputs)
-        return self._known[inputs]
+        with self._books:
+            running = self._running.setdefault(inputs, Lock())
+        with running:
+            if self.fresh or inputs not in self._known:
+                with self._books:
+                    self.runs += 1
+                self._known[inputs] = self._guest.run(inputs)
+            return self._known[inputs]
 
 
 @dataclass(frozen=True)
@@ -125,6 +176,11 @@ class Comparison:
 
 Attempt = tuple[Circuit | None, Closure | ValueError]  # A loop, or why there is none.
 
+# The samples of one solution can take tens of megabytes, and a loop with two boots has over a hundred states of its unknown
+# pads. So this many solutions are made and judged at a time. It does not follow the number of solvers, because the search ends
+# with the first of these batches that has a problem, and the report has to be the same.
+AT_A_TIME = 16
+
 
 class Loops:
     """Closes loops, holds them against the nominal one, and collects the reasons why its result does not hold."""
@@ -138,12 +194,18 @@ class Loops:
         self.guest = CountedGuest(setup.guest)
         self.count = self.solves = self.moved = 0
         self.compared: list[Comparison] = []
+        self.repeats: list[Comparison] = []
         self.assumed: list[Assumed] = []
         self._reasons: dict[str, float] = {}
         circuit = self.circuit_for(NOMINAL)
         self.nominal = Comparison(NOMINAL, closure=self.close(circuit), circuit=circuit)
         # A verifying loop only has to report the doubts that are not already a reason against the nominal one.
         self._known = {doubt.text for doubt in self.doubts(self.nominal.closure)} if self.nominal.finished else set()
+
+    @property
+    def rests(self) -> list[Comparison]:
+        """Every loop on which the verdict rests. The finer solver's own loop is none: it measures the error of these."""
+        return [self.nominal, *self.repeats, *(item for item in self.compared if not item.variant.refined)]
 
     @property
     def reasons(self) -> list[dict]:
@@ -163,8 +225,11 @@ class Loops:
             circuit.follow(near)
         return circuit
 
-    def close(self, circuit: Circuit, start: Closure | None = None) -> Closure:
-        closure = close(self.guest, circuit, self.limits, start)
+    def close(self, circuit: Circuit) -> Closure:
+        """Close the loop from the start."""
+        return self._counted(close(self.guest, circuit, self.limits))
+
+    def _counted(self, closure: Closure) -> Closure:
         self.count += 1
         self.solves += closure.rounds
         return closure
@@ -174,10 +239,14 @@ class Loops:
         self.solves += 1
         return _solved(circuit, closure)
 
-    def compare(self, variant: Variant, base: Comparison | None = None) -> Comparison:
-        """Close the loop another way, from the start or from a loop that is probably near."""
-        attempt = self._attempt(variant, base, lambda circuit: self.close(circuit, base.closure if base else None))
-        return self._held(variant, attempt, lambda closure: self._contradicts(variant, closure))
+    def compare(self, variants: Iterable[Variant], base: Comparison | None = None) -> list[Comparison]:
+        """Close the loop in other ways, each from the start or from a loop that is probably near."""
+        variants, start = [*variants], base.closure if base else None
+        attempts = self._side_by_side(lambda variant: self._attempt(
+            variant, base, lambda circuit: close(self.guest, circuit, self.limits, start)), variants)
+        return [self._held(variant, (circuit, closure if isinstance(closure, ValueError) else self._counted(closure)),
+                           lambda closure, variant=variant: self._contradicts(variant, closure))
+                for variant, (circuit, closure) in zip(variants, attempts, strict=True)]
 
     def disturb(self, variants: Iterable[Variant], base: Comparison) -> list[Comparison]:
         """Change the circuit under a closed loop. The chip must not see anything of it, so it does the same."""
@@ -188,16 +257,30 @@ class Loops:
         return [self._held(variant, attempt, lambda closure: self._disturbed(closure, base.closure))
                 for variant, attempt in zip(variants, attempts, strict=True)]
 
-    def rejudged(self, item: Comparison, runs: Iterable[GuestRun]) -> list[list[dict]]:
-        """The checks of a loop for slightly other outputs. What the chip sees of them does not count."""
-        runs = [*runs]
-        self.solves += len(runs)
-        self.moved += len(runs)
-        return self._side_by_side(lambda run: checks(_solved(
-            self.circuit_for(item.variant, item.circuit), replace(item.closure, run=run))), runs)
+    def moved_circuits(self, item: Comparison, moves: Iterable[tuple[Mapping[Entry, int], int]]) -> Iterator[Closure]:
+        """The same loop with a circuit that gets the changes of its pads a little earlier or later."""
+        for batch in batched(moves, AT_A_TIME):
+            self.solves += len(batch)
+            self.moved += len(batch)
+            yield from self._side_by_side(lambda variant: _solved(self.circuit_for(variant, item.circuit), item.closure), [
+                replace(item.variant, moves=changes, shortest_ns=shortest_ns) for changes, shortest_ns in batch])
+
+    def put_away(self, items: Sequence[Comparison], *, bases: bool) -> list[Comparison]:
+        """Give up the samples of the last loops, which are judged. What the books and the report need of them stays.
+
+        Others can only start from them if their circuits stay as well.
+        """
+        kept = [item if item.closure is None else replace(item, closure=_without_samples(item.closure), circuit=item.circuit if bases else None)
+                for item in items]
+        self.compared[len(self.compared) - len(items):] = kept
+        return kept
+
+    def boundary(self, variant: Variant) -> ChipBoundary:
+        """The chip as its circuits see it."""
+        return ChipBoundary(self.coupling, self.horizon_s, variant)
 
     def _side_by_side[A, B](self, work: Callable[[A], B], items: Sequence[A]) -> list[B]:
-        """Solutions that do not depend on each other, as many at the same time as the declaration allows."""
+        """Loops or solutions that do not depend on each other, as many at the same time as the declaration allows."""
         with ThreadPoolExecutor(self.coupling["budget"]["solvers"]) as pool:
             return [*pool.map(work, items)]
 
@@ -221,14 +304,14 @@ class Loops:
             found = Comparison(
                 variant, why or problem(closure), min(times, default=0.0), closure, circuit,
                 same_checks=verdicts(closure) == verdicts(nominal), same_resets=self._same_resets(closure),
-                input_shifts=shifts(nominal.inputs, closure.observation.events), pad_shifts=shifts(nominal.run.pads, closure.run.pads))
+                input_shifts=self._moves(closure)[0], pad_shifts=self._moves(closure)[1])
         self.compared.append(found)
         return found
 
     # Judgement
 
     def _same_resets(self, closure: Closure) -> bool:
-        return lasting_resets(closure.run, self._lost_ns) == lasting_resets(self.nominal.closure.run, self._lost_ns)
+        return lasting_resets(closure.shown, self._lost_ns) == lasting_resets(self.nominal.closure.shown, self._lost_ns)
 
     def _contradicts(self, variant: Variant, closure: Closure) -> str | None:
         """Why a loop does not confirm the conclusion: the checks, or without any checks the events."""
@@ -241,13 +324,18 @@ class Loops:
         return None if self._same_resets(closure) else "resets the chip in another way"
 
     def _same_events(self, closure: Closure) -> bool:
-        nominal = self.nominal.closure
-        return None not in (shifts(nominal.inputs, closure.observation.events), shifts(nominal.run.pads, closure.run.pads))
+        return None not in self._moves(closure)
+
+    def _moves(self, closure: Closure) -> tuple[list[int] | None, list[int] | None]:
+        """How far the inputs and the pads of a loop moved against the nominal one."""
+        nominal, until_ns = self.nominal.closure, self.limits.until_ns
+        return shifts(nominal.inputs, closure.observation.events, until_ns), shifts(nominal.run.pads, closure.run.pads, until_ns)
 
     def _disturbed(self, closure: Closure, base: Closure) -> str | None:
         """Why the chip, or a check, notices another circuit under the same outputs."""
         old, new = base.observation, closure.observation
-        if first_difference(old.events, new.events, self.limits.tolerance_ns) or first_disorder(old.events, new.events, math.inf):
+        parting = first_difference(old.events, new.events, self.limits.tolerance_ns)
+        if parting and parting.at_ns < self.limits.until_ns or first_disorder(old.events, new.events, math.inf):
             return "changes what the chip sees at its inputs"
         opened = new.view.uncertain - old.view.uncertain
         if opened:
@@ -257,7 +345,7 @@ class Loops:
     def doubts(self, closure: Closure) -> list[Doubt]:
         """What nobody can vouch for in this run. What the declaration assumes about it is kept for the report."""
         own = self.guest.doubts(closure.inputs, closure.observation)
-        found, assumed = problems(self.coupling, closure.run, closure.observation, own, self.horizon_s)
+        found, assumed = problems(self.coupling, closure.run, closure.observation, own)
         self.assumed += assumed
         return found
 

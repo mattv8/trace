@@ -23,7 +23,7 @@ LIMITATIONS = (
     "Pads have no clamp diodes: a pin driven above its supply does not feed the chip.",
     "An input switches once each time it passes its undefined range. Noise can make a real one switch several times.",
     "Only a sample of chips between the extremes was tried. Firmware that reacts to a narrow range of times can still differ.",
-    "An unknown pad was tried low and high. A net that it moves both ways can still do something else when the pad changes.",
+    "An unknown pad was tried in each state that it can have, one for as long as it is unknown. A real one may change in that time.",
     "Times were taken to be off by the same amount in every other pulse of an output. Errors that grow were not tried.",
     "Estimates come from solving again with a finer solver. They are not proven bounds.",
 )
@@ -38,7 +38,7 @@ def _history(closure: Closure) -> dict:
     solution, run = closure.solution, closure.shown
     return {
         "events_sha256": digest(closure),
-        "inputs": [_row(event, channel=event.channel, value=event.value) for event in closure.inputs],
+        "inputs": [_row(event, channel=event.channel, value=event.value) for event in closure.shown_inputs],
         "outputs": [_row(change, gpio=change.gpio, drive=change.drive, pull=change.pull) for change in run.pads],
         "resets": [_row(reset, origin=reset.origin, cause=reset.cause, scope=reset.scope) for reset in run.resets],
         "compiled_sha256": solution.compiled_sha256, "waveform_sha256": solution.waveform_sha256,
@@ -47,11 +47,11 @@ def _history(closure: Closure) -> dict:
 
 
 def _supply_history(loops: Loops, closure: Closure) -> dict:
-    view = closure.observation.view
+    view, horizon_s = closure.observation.view, loops.horizon_s
     return {
-        "chip_on": [{"start_s": start, "end_s": end} for start, end in view.on],
+        "chip_on": [{"start_s": start, "end_s": min(end, horizon_s)} for start, end in view.on if start < horizon_s],
         "outside_range": [{"start_s": item.start_s, "end_s": item.end_s, "extreme_v": item.extreme_v, "ends_off": item.ends_off}
-                          for item in view.outside(*loops.coupling["supply"]["operating_v"])]}
+                          for item in view.outside(*loops.coupling["supply"]["operating_v"]) if item.start_s < horizon_s]}
 
 
 def _assumes(loops: Loops) -> list[dict]:

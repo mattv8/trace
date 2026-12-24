@@ -191,8 +191,10 @@ class Coupling(Contract):
     def validate_pins(self):
         gpios = [pin.gpio for pin in (*self.pins, *(self.ignored or ()))]
         pads = [pin.pad for pin in self.pins] + [self.supply.pad] + ([self.enable.pad] if self.enable else [])
-        if len(set(gpios)) != len(gpios) or len(set(pads)) != len(pads):
-            raise ValueError("each GPIO and pad of the chip can be declared once")
+        pads += [self.supply.ground_pad] if self.supply.ground_pad else []
+        twice = next((f"{what} {name}" for what, names in (("GPIO", gpios), ("pad", pads)) for name in names if names.count(name) > 1), None)
+        if twice:
+            raise ValueError(f"each GPIO and pad of the chip can be declared once, but {twice} has two roles")
         return self
 
 

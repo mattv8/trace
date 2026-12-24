@@ -108,12 +108,16 @@ class Period:
         return f"the unknown level of gpio{self.gpio}" + (f", period {self.number + 1}" if self.number else "")
 
 
+Entry = tuple[int, int]  # A GPIO, and the number of a change in what the circuit gets from its pad.
+
+
 @dataclass(frozen=True)
 class Variant:
     """How one loop settles what is not certain, and how fine its solver is.
 
     An input whose switching point stays open switches where the declaration assumes it, and an unknown pad without a
-    level is released. During the spells, in ns, all outputs are held at one level, whatever the firmware does.
+    level is released. During the spells, in ns, all outputs are held at one level, whatever the firmware does. The moves,
+    in ns, make changes of the pads come later than they did. A state that they would remove lasts for shortest_ns.
     """
 
     name: str
@@ -122,8 +126,11 @@ class Variant:
     held: PadLevel | None = None
     spells: tuple[tuple[int, int], ...] = ()
     refined: bool = False
+    moves: Mapping[Entry, int] = field(default_factory=dict)
+    shortest_ns: int = 0
 
 
+_LEVELS: dict[PadLevel, str] = {"0": "low", "Z": "released", "1": "high"}
 NOMINAL = Variant("declared")
 REFINED = Variant("refined", refined=True)
 
@@ -149,7 +156,7 @@ def settlings(base: Variant, facts: Collection[Fact]) -> Iterator[Variant]:
 def _pads_named(pads: Mapping[Period, PadLevel]) -> str:
     levels = defaultdict(list)
     for period in sorted(pads):
-        levels[period.gpio].append("high" if pads[period] == "1" else "low")
+        levels[period.gpio].append(_LEVELS[pads[period]])
     return ", ".join(f"gpio{gpio} unknown as {', then as '.join(names)}" for gpio, names in levels.items())
 
 
@@ -162,7 +169,7 @@ def chips_between(facts: Iterable[Switching], periods: Iterable[Period], count: 
     axes = [Axis(str(name), ()) for name in (*ordered, *unknown)]
     for shares in latin_hypercube(axes, count, seed=0) if ordered else ():
         chosen = dict(zip(ordered, shares, strict=False))
-        pads = {period: "01"[share >= 0.5] for period, share in zip(unknown, shares[len(ordered):], strict=True)}
+        pads = {period: [*_LEVELS][int(len(_LEVELS) * share)] for period, share in zip(unknown, shares[len(ordered):], strict=True)}
         for channel in {fact.channel for fact in ordered}:
             both = [Switching(channel, "falling"), Switching(channel, "rising")]
             if all(fact in chosen for fact in both):  # No input falls above the level at which it rises.
@@ -171,10 +178,10 @@ def chips_between(facts: Iterable[Switching], periods: Iterable[Period], count: 
         yield replace(chip, name=", ".join(filter(None, (chip.name, _pads_named(pads)))), pads=pads)
 
 
-def pad_levels(base: Variant, periods: Iterable[Period]) -> Iterator[Variant]:
+def pad_levels(base: Variant, periods: Mapping[Period, Iterable[PadLevel]]) -> Iterator[Variant]:
     """The base with every combination of levels in the periods in which nobody can state a pad."""
     ordered = sorted(periods)
-    for levels in product("01", repeat=len(ordered)):
+    for levels in product(*(periods[period] for period in ordered)):
         pads = {**base.pads, **dict(zip(ordered, levels, strict=True))}
         yield Variant(f"{base.name}; {_pads_named(pads)}" if base.settled else _pads_named(pads), base.settled, pads)
 

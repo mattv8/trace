@@ -47,7 +47,7 @@ class Guest(Protocol):
     idle: GuestRun  # Before anything is applied: every pad in its reset state.
 
     def run(self, inputs: tuple[InputEvent, ...]) -> GuestRun:
-        """What the firmware does up to one tolerance after the end of the run. A change right after it may come before it."""
+        """What the firmware does until the loop ends, which is after the end of the run."""
 
     def doubts(self, inputs: tuple[InputEvent, ...], observation: Observation) -> list[Doubt]:
         """What the adapter knows about the chip and its emulator does not see."""
@@ -61,7 +61,10 @@ class Circuit(Protocol):
 
 @dataclass(frozen=True)
 class Limits:
+    """Two loops are compared until_ns: later events cannot belong to the run, and can be missing where the loop ends."""
+
     horizon_ns: int
+    until_ns: int
     tolerance_ns: float
     rounds: int
     events: int
@@ -72,7 +75,8 @@ class Limits:
 class Closure:
     """The last round. The two histories agree before agreed_ns; unfinished names the exhausted budget.
 
-    Every round solves the circuit once; guest_runs also counts guesses the guest could not run.
+    Every round solves the circuit once; guest_runs also counts guesses the guest could not run. left_ns are the moves of the
+    events, added up, that the guest was not told any more.
     """
 
     inputs: tuple[InputEvent, ...]
@@ -83,12 +87,18 @@ class Closure:
     agreed_ns: int
     horizon_ns: int
     unfinished: str | None = None
+    left_ns: int = 0
 
     @property
     def shown(self) -> GuestRun:
         """What the firmware does up to the end of the run."""
         pads, resets = ([event for event in events if event.at_ns < self.horizon_ns] for events in (self.run.pads, self.run.resets))
         return replace(self.run, pads=tuple(pads), resets=tuple(resets))
+
+    @property
+    def shown_inputs(self) -> tuple[InputEvent, ...]:
+        """What the chip sees up to the end of the run."""
+        return tuple(event for event in self.inputs if event.at_ns < self.horizon_ns)
 
     @property
     def solution(self):
@@ -173,14 +183,14 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
     The tolerance is for the solver's error. A guess, or an event of the start, can be off by as much and still agree. So
     the guest is then told the circuit's own times, and the circuit is solved with what it does, until next to nothing
     moves any more. Each such round settles at least one more event, because later ones do not change it. If the solver
-    wavers instead, all moves together have to stay within the tolerance.
+    wavers instead, all moves together have to stay within the tolerance. The closure says how much is left either way.
     """
     inputs, run = (start.inputs, start.run) if start else ((), guest.idle)
     rounds = guest_runs = 0
     frozen_ns = ordered_ns = settled_ns = -1
 
-    def ended(agreed_ns: int, unfinished: str | None = None) -> Closure:
-        return Closure(inputs, run, observation, rounds, guest_runs, agreed_ns, limits.horizon_ns, unfinished)
+    def ended(agreed_ns: int, unfinished: str | None = None, left_ns: int = 0) -> Closure:
+        return Closure(inputs, run, observation, rounds, guest_runs, agreed_ns, limits.horizon_ns, unfinished, left_ns)
 
     while True:
         observation = circuit.solve(run, inputs)
@@ -189,7 +199,7 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
         if parting is None:
             moved_ns, together_ns = _unfollowed(inputs, observation.events)
             if together_ns <= limits.tolerance_ns * (1 if moved_ns <= settled_ns else _SETTLED):
-                return ended(limits.horizon_ns)
+                return ended(limits.horizon_ns, left_ns=together_ns)
             reason = _exhausted(limits, rounds, len(inputs)) or _no_time_left(limits, guest_runs)
             if reason:
                 return ended(moved_ns, reason)

@@ -142,6 +142,7 @@ class Load(Contract):
     id: Identifier | None = None
     current: LoadCurrent | None = None
     at: PinRef | None = None
+    return_at: PinRef | None = None
 
     @model_validator(mode="after")
     def has_element(self):
@@ -156,7 +157,10 @@ class PadState(Contract):
 
 
 class Pad(Contract):
-    """A timed push-pull pin that follows its supply rail, or floats."""
+    """A timed push-pull pin that follows its supply rail, or floats.
+
+    With extracted copper the rail and the return of a chip differ from their nets, so they can be placed at its pads, too.
+    """
 
     id: Identifier
     net: Name
@@ -166,6 +170,8 @@ class Pad(Contract):
     low_ohm: Positive
     edge_s: Annotated[FiniteFloat, Field(ge=1e-12, le=1e-3)]
     at: PinRef | None = None
+    supply_at: PinRef | None = None
+    return_at: PinRef | None = None
     states: list[PadState] = Field(min_length=1, max_length=4096)
 
     @model_validator(mode="after")
@@ -186,6 +192,7 @@ class Probe(Contract):
     ref: Name | None = None
     observable: Identifier | None = None
     at: PinRef | None = None
+    return_at: PinRef | None = None
 
     @model_validator(mode="after")
     def has_target(self):
@@ -195,7 +202,7 @@ class Probe(Contract):
             raise ValueError("probe requires source")
         if self.kind in ("device_current", "device_state") and (not self.ref or not self.observable):
             raise ValueError(f"{self.kind.replace('_', ' ')} probe requires ref and observable")
-        if self.at is not None and self.kind != "voltage":
+        if (self.at or self.return_at) is not None and self.kind != "voltage":
             raise ValueError("only a voltage probe attaches at a pad")
         return self
 

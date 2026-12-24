@@ -42,7 +42,7 @@ def one_loop(design, corner, environment, work):
     guest = Esp32Guest(firmware, chip, circuit.horizon_s)
     closure = close(guest, circuit, limits(chip, circuit.horizon_s))
     assert closure.unfinished is None
-    doubts, _ = problems(chip, closure.run, closure.observation, guest.doubts(closure.inputs, closure.observation), circuit.horizon_s)
+    doubts, _ = problems(chip, closure.run, closure.observation, guest.doubts(closure.inputs, closure.observation))
     assert doubts == []
     return closure
 
@@ -52,19 +52,21 @@ def drives(closure, gpio):
 
 
 def test_oscillator_edges_match_the_closed_form(tmp_path):
-    """The firmware drives the opposite of what it reads, so every edge causes the next one through the network."""
+    """The firmware drives the opposite of what it reads, 100 us later, so every edge causes the next one through the network."""
     design = schmitt_design(5e-5, duration_s=0.42)
+    # Without this the comparator would start at its unstable balance.
+    design["simulation_spec"]["testbenches"][0]["initial_v"] = {"CAP": 0.0, "PLUS": 0.0}
     # ESP-IDF enables the output a few microseconds before it states the level.
     drive = {"gpio": 18, "pad": "30", "output": DRIVE, "unknown": {"longest_s": 1e-5, "reason": "ESP-IDF gpio_config"}}
     read = {"gpio": 34, "pad": "9", "input": LEVELS}
     design["simulation_spec"]["couplings"] = [coupling(target="esp32-mini-1-n4", tolerance_s=5e-6, pins=[drive, read])]
     closure = one_loop(design, "nominal", "lab-oscillator", tmp_path)
-    edges = [event.at_ns / 1e9 for event in closure.inputs if event.channel == "gpio34" and event.at_ns]
-    answers = [time for time, drive in drives(closure, 18) if drive in ("0", "1")][-len(edges):]
+    edges = [event.at_ns / 1e9 for event in closure.shown_inputs if event.channel == "gpio34" and event.at_ns]
+    answers = [time for time, drive in drives(closure, 18) if drive in ("0", "1") and time > edges[0]][:len(edges)]
     assert len(edges) >= 8
-    assert all(1e-7 < answer - edge < 5e-6 for edge, answer in zip(edges, answers, strict=True))
-    # The comparator starts at its unstable balance, so its state is only known from the first full swing on.
-    # Its finite gain leaves 33 uV open, 0.5 us on this ramp, and ngspice 45 and 47 leave that band at different ends.
+    assert all(1e-4 < answer - edge < 1.1e-4 for edge, answer in zip(edges, answers, strict=True))
+    # The capacitor's swing is a full one from the third edge on.
+    # The comparator's finite gain leaves 33 uV open, 0.5 us on this ramp, and ngspice 45 and 47 leave that band at different ends.
     assert edges[3:] == pytest.approx(later_edges(edges[2], answers[2:-1]), abs=2e-6)
 
 
