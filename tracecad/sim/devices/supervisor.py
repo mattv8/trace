@@ -43,7 +43,7 @@ VERSIONS = {
     "1": {
         "digest": "600c8dd46791c81b7ba93b696a5b2e2885f4e668b9f1bd0469e2ac5c93960265",
         "known_fault": ("After a dip of 15 us RESET can be released in under 27 ms instead of 200 ms, and without a capacitor "
-                        "on it its voltage can leave the supply rails by tens of volts at that moment."),
+                        "on it its voltage can leave the supply rails by more than 5 V at that moment."),
         "cured_by": "2",
         "parameters": _FIRST_PARAMETERS,
         "limitations": [

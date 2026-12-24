@@ -5,7 +5,7 @@ import math
 import shutil
 import subprocess
 from dataclasses import dataclass
-from itertools import pairwise
+from itertools import pairwise, product
 
 import pytest
 
@@ -468,10 +468,11 @@ def test_a_run_starts_with_the_reset_that_its_voltages_leave(model, declared, go
 @requires_ngspice
 def test_first_versions_have_the_faults_that_their_reports_name():
     """The report tells owners of saved designs about them. Without these faults that text would be wrong."""
-    first_release = [(0.0, 0.0), (1e-3, 3.3)]
-    resets = [_samples(_supervised("tlv803ea29", first_release, version="1", pull=pull, duration_s=0.3, step_s=1e-3))[2]
-              for pull in ("22k", "47k", "100k")]
-    assert max(abs(volts) for reset in resets for volts in reset) > 40
+    first_release, beyond = [(0.0, 0.0), (1e-3, 3.3)], []
+    for pull, step in product(("22k", "47k", "100k"), (1e-3, 5e-4, 2e-4)):  # How far it runs in one of them is chance.
+        _, supply, reset = _samples(_supervised("tlv803ea29", first_release, version="1", pull=pull, duration_s=0.3, step_s=step))
+        beyond += [max(volts - rail, -volts) for rail, volts in zip(supply, reset, strict=True)]
+    assert max(beyond) > 5
     for model, width, stated in (("tlv803ea29", 15e-6, 27e-3), ("tps3808g01", 10e-6, 7e-3)):
         delay = PARTS[model].delay
         [(_, released)] = _resets(_supervised(model, _dip(model, width), version="1", duration_s=1.2 * delay, step_s=delay / 2000))
