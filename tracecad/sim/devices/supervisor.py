@@ -19,10 +19,16 @@ DEFAULTS = {
     "valid_voltage": 0.7,
     "sink_resistance": 150.0,
 }
+_RELEASED_TIMING = (
+    "Behavioural approximation from typical datasheet values; not measured or qualified. At every solver setting RESET "
+    "does what these rules give for the accepted steps, with thresholds within 0.05 % and times within 1 %. A run that "
+    "does not decide it is refused. A real part spreads far more, see the limits in the characterization.")
+RELEASED_RIPPLE = (
+    "For a ripple on a dip, or a dip in several pieces with slopes, set max_step_s to a tenth of a period or slope. With "
+    "coarser steps the count was up to 5 % too low, so a dip that should reset may not. A dip in one piece needs no such "
+    "care, whatever its slopes.")
 LIMITATIONS = [
-    ("Behavioural approximation from typical datasheet values; not measured or qualified. At every solver setting RESET "
-     "does what these rules give for the accepted steps, with thresholds within 0.05 % and times within 1 %. A run that "
-     "does not decide it is refused. A real part spreads far more, see the limits in the characterization."),
+    _RELEASED_TIMING,
     ("A dip counts from the falling threshold on. It is noticed after the glitch immunity at 5 % overdrive and sooner when "
      "it is deeper, as in the datasheet curve at 25 °C. Between the two thresholds it pauses, and visits below add up. Above "
      "the rising threshold it is over; a visit there of less than 1 % of the shortest time of the part, 20 ns with these "
@@ -30,13 +36,28 @@ LIMITATIONS = [
     ("Every further crossing of the falling threshold within one dip can add an error of 0.1 % of that shortest time, 2 ns "
      "with these values. With many short visits, set max_step_s well below the shortest time that the supply stays on either "
      "side of the threshold."),
-    ("For a ripple on a dip, or a dip in several pieces with slopes, set max_step_s to a tenth of a period or slope. With "
-     "coarser steps the count was up to 5 % too low, so a dip that should reset may not. A dip in one piece needs no such "
-     "care, whatever its slopes."),
+    RELEASED_RIPPLE,
     ("RESET falls so long after a dip was noticed that both together take the assertion delay at 10 % overdrive. It is "
      "released the release delay after the supply has passed the rising threshold, counted anew after every noticed dip."),
     "Below the power-on valid voltage the output is not characterized. Supply current and output leakage are not modelled.",
 ]
+
+
+def reset_timing_correction(timing: str) -> dict:
+    """The released text stays in the manifest, including the two statements corrected here."""
+    return {
+        "message": ("Correction to “at every solver setting”: coarse steps can make RESET assert early, late or not at all. "
+                    "Set max_step_s to at most a tenth of the shortest ripple period or slope, and well below the time "
+                    "spent on either side of a threshold. Refine and compare even for a single curved dip. "
+                    "The earlier 5 % undercount is not a timing bound. A refused run gives no timing verdict."),
+        "replacements": {
+            timing: timing.replace("At every solver setting", "With sufficiently resolved inputs,"),
+            RELEASED_RIPPLE: ("Refine max_step_s and compare RESET timing, including for a single curved dip. "
+                              "The earlier observation of a 5 % undercount is not a bound on timing error."),
+        },
+    }
+
+
 _DATASHEET = "TI TLV803E datasheet SLVSES2J, https://www.ti.com/lit/ds/symlink/tlv803e.pdf"
 _FIRST_PARAMETERS = {"threshold": 2.93, "hysteresis": 0.012, "release_delay": 0.2, "valid_voltage": 0.7, "sink_resistance": 150.0}
 VERSIONS = {
@@ -52,6 +73,8 @@ VERSIONS = {
         ],
     },
     "2": {
+        "digest": "78b50d42cefd8799484e8836a5321c1e8fab50861823b07313e37e9968164b7e",
+        "limitation_correction": reset_timing_correction(_RELEASED_TIMING),
         "characterization": {
             "part": "TLV803EA29",
             "facts": {name: limit._asdict() for name, limit in {

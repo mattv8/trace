@@ -83,7 +83,7 @@ def start_facts(kind: str) -> StartFacts:
 
 
 # What a version entry says about the release itself. It stays out of the manifest, so no digest and no deck changes.
-_RELEASE_NOTES = ("digest", "known_fault", "cured_by")
+_RELEASE_NOTES = ("digest", "known_fault", "cured_by", "limitation_correction")
 
 
 def versions(name: str) -> dict[str, dict]:
@@ -101,6 +101,16 @@ def known_fault(name: str, version: str) -> str | None:
         return None
     cure = entry.get("cured_by")
     return f"{entry['known_fault']} {f'Version {cure} cures it.' if cure else 'No released version cures it yet.'}"
+
+
+def current_limitations(model: dict) -> list[str]:
+    """Apply later advice to live displays only, never to the manifest hashed with the circuit."""
+    if model["kind"] not in DEVICES:
+        return model["limitations"]
+    correction = versions(model["kind"])[model["version"]].get("limitation_correction")
+    if not correction:
+        return model["limitations"]
+    return [correction["replacements"].get(note, note) for note in model["limitations"]]
 
 
 def describe(name: str, version: str | None = None) -> dict:

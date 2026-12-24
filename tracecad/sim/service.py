@@ -10,7 +10,7 @@ from . import models
 from .bench import evaluate
 from .connectivity import resolve_elements
 from .contracts import SimulationSpec
-from .devices import known_fault, versions
+from .devices import current_limitations, known_fault, versions
 from .firmware import replay
 
 DISPLAY_POINTS = 2000
@@ -46,13 +46,20 @@ def _corners(bench: dict) -> list[dict]:
     return bench.get("corners") or [{"id": "nominal"}]
 
 
-def _known_faults(models_by_ref: dict[str, dict]) -> list[dict]:
-    """One diagnostic for each part whose model version is known to show a wrong result without a message."""
-    faults = {ref: known_fault(model["kind"], model["version"]) for ref, model in sorted(models_by_ref.items())
-              if model["kind"] in models.DEVICES}
-    return [{"code": "KNOWN_FAULT", "ref": ref,
-             "message": f"{ref}: {models_by_ref[ref]['id']} version {models_by_ref[ref]['version']}: {fault}"}
-            for ref, fault in faults.items() if fault]
+def _release_notices(models_by_ref: dict[str, dict]) -> list[dict]:
+    """Each known fault or correction once per identified part, separate from its released text."""
+    notices = []
+    for ref, model in sorted(models_by_ref.items()):
+        name = model["kind"]
+        if name not in models.DEVICES:
+            continue
+        version = model["version"]
+        prefix = f"{ref}: {model['id']} version {version}: "
+        if fault := known_fault(name, version):
+            notices.append({"code": "KNOWN_FAULT", "ref": ref, "message": prefix + fault})
+        if correction := versions(name)[version].get("limitation_correction"):
+            notices.append({"code": "LIMITATION_CORRECTION", "ref": ref, "message": prefix + correction["message"]})
+    return notices
 
 
 def _legacy_digests(design: dict, report: dict) -> dict[str, str] | None:
@@ -99,7 +106,7 @@ def archived_diagnostics(report: dict, design: dict | None) -> list[dict]:
                 for name in models.DEVICES for version, entry in versions(name).items() if entry.get("digest")}
     identified = {ref: released[digest] for ref, digest in digests.items() if digest in released}
     stored = {(item["code"], item.get("ref")) for item in report.get("diagnostics", [])}
-    notices = [item for item in _known_faults(identified) if (item["code"], item["ref"]) not in stored]
+    notices = [item for item in _release_notices(identified) if (item["code"], item["ref"]) not in stored]
     if uncertain:
         notices.append({"code": "UNKNOWN_MODEL_VERSION",
                         "message": "Some model versions could not be recovered. Later fault notices may be missing."})
@@ -133,14 +140,15 @@ def inspect_design(design: dict) -> dict:
         behavioral = model["kind"] in models.DEVICES or model["kind"] in {"port", "digital", "regulator", "opamp", "comparator"}
         fidelity = "behavioral" if behavioral else "spice"
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
-                      **{key: model[key] for key in ("digest", "source", "verified", "private", "effects", "limitations")}})
+                      **{key: model[key] for key in ("digest", "source", "verified", "private", "effects")},
+                      "limitations": current_limitations(model)})
     for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):
         diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: component removed"})
     benches = [{"id": b["id"], "corners": [c["id"] for c in _corners(b)]} for b in spec.get("testbenches", [])]
     defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
     if not benches:
         diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
-    diagnostics += _known_faults(resolved)
+    diagnostics += _release_notices(resolved)
     if unverified:
         diagnostics.append({"code": "UNVERIFIED", "message": "Model approximations are exploratory; qualification requires independent evidence."})
     required = set(spec.get("requirements", {}))
@@ -294,7 +302,7 @@ def run(design: dict, settings: dict) -> dict:
         return _blocked(error, info)
     compiled, wave = solution.compiled, solution.wave
     limitations = [LIMIT, *compiled.get("limitations", []), *wave["limitations"]]
-    limitations.extend(note for m in compiled["models"].values() for note in m["limitations"])
+    limitations.extend(note for m in compiled["models"].values() for note in current_limitations(m))
     if design["simulation_spec"].get("firmware"):
         limitations.append("Recorded GPIO replay, not live firmware execution or feedback.")
     if info["coverage"]["unverified"]:

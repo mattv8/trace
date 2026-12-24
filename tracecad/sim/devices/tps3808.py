@@ -6,6 +6,7 @@ from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
 from .decisions import doubt_guard, margin
 from .supervisor import (
+    RELEASED_RIPPLE,
     SHORTEST_NOTICE_S,
     Monitor,
     _schmitt,
@@ -14,6 +15,7 @@ from .supervisor import (
     open_drain,
     overdrive_speed,
     relative_notice,
+    reset_timing_correction,
 )
 
 TERMINALS = ("reset", "gnd", "mr", "sense", "vdd")
@@ -28,11 +30,13 @@ DEFAULTS = {
     "por_voltage": 0.8,
     "sink_resistance": 400.0,
 }
+_RELEASED_TIMING = (
+    "Behavioral approximation from typical datasheet values, not measured or qualified; CT must be open and MR tied to VDD. "
+    "At every solver setting RESET does what these rules give for the accepted steps, with thresholds within 0.05 % and "
+    "times within 1 %. A run that does not decide it is refused. A real part spreads far more, see the limits in the "
+    "characterization.")
 LIMITATIONS = [
-    ("Behavioral approximation from typical datasheet values, not measured or qualified; CT must be open and MR tied to VDD. "
-     "At every solver setting RESET does what these rules give for the accepted steps, with thresholds within 0.05 % and "
-     "times within 1 %. A run that does not decide it is refused. A real part spreads far more, see the limits in the "
-     "characterization."),
+    _RELEASED_TIMING,
     ("A dip counts from the falling threshold of SENSE on, and RESET falls after the assertion delay at 5 % overdrive. That is "
      "also the shortest dip that is noticed. Deeper ones are noticed sooner, as in the datasheet curve at 25 °C. Between the "
      "two thresholds a dip pauses, and visits below add up. Above the rising one, with a valid supply, it is over; a visit "
@@ -41,9 +45,7 @@ LIMITATIONS = [
     ("Every further crossing of the falling threshold of SENSE or of the minimum of the supply within one dip can add an "
      "error of 0.1 % of that shortest time, 2 ns with these values. With many short visits, set max_step_s well below the "
      "shortest time that SENSE and the supply stay on either side of these levels."),
-    ("For a ripple on a dip, or a dip in several pieces with slopes, set max_step_s to a tenth of a period or slope. With "
-     "coarser steps the count was up to 5 % too low, so a dip that should reset may not. A dip in one piece needs no such "
-     "care, whatever its slopes."),
+    RELEASED_RIPPLE,
     ("RESET is released the release delay after SENSE has passed the rising threshold with a valid supply, counted anew after "
      "every noticed dip."),
     "Below the power-on voltage the output is not characterized. Supply current and output leakage are not modelled.",
@@ -62,6 +64,8 @@ VERSIONS = {
         ],
     },
     "2": {
+        "digest": "42500f66c2c39e2be484a8c41d58b94722beca1baccdbdfd714135ba6d366be1",
+        "limitation_correction": reset_timing_correction(_RELEASED_TIMING),
         "characterization": {
             "part": "TPS3808G01",
             "facts": {name: limit._asdict() for name, limit in {

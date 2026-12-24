@@ -9,7 +9,7 @@ from functools import partial
 from ..bench import evaluate as judge_bench
 from ..contracts import SimulationSpec
 from ..matrix import Case, Outcome, Unavailable, solve_case
-from ..service import _compile, _known_faults
+from ..service import _compile, _release_notices
 from ..study_contracts import Study, Target
 from ..variations import NOMINAL_TEMPERATURE_C
 from .engine import REFINEMENT, Problem
@@ -45,7 +45,7 @@ def bench_problem(design: dict, study_id: str) -> Problem:
         objectives=tuple(Objective(name, bound, limit, units[name]) for name, bound, limit in limits if limit is not None),
         refinable=bench.analysis != "digital",
         unbounded=tuple(assertion.id for assertion in bench.assertions if assertion.minimum is assertion.maximum is None),
-        limitations=(*_faulty_models(compiled["models"]), *_loops_left_out(spec, study), *compiled.get("limitations", [])))
+        limitations=(*_model_notices(compiled["models"]), *_loops_left_out(spec, study), *compiled.get("limitations", [])))
 
 
 def evaluate(design: dict, study: Study, case: Case) -> Outcome:
@@ -129,12 +129,14 @@ def _refine(bench: dict, divisor: float) -> None:
 
 # What a study can tell before it solves anything
 
-def _faulty_models(models: Mapping[str, dict]) -> list[str]:
-    """Every known fault of a bound model version once, with all parts that have it."""
-    parts: dict[str, list[str]] = {}
-    for fault in _known_faults(models):
-        parts.setdefault(fault["message"].removeprefix(f"{fault['ref']}: "), []).append(fault["ref"])
-    return [f"Known fault of {', '.join(refs)}: {fault}" for fault, refs in parts.items()]
+def _model_notices(models: Mapping[str, dict]) -> list[str]:
+    """Group identical release notices without calling a wording correction an electrical fault."""
+    parts: dict[tuple[str, str], list[str]] = {}
+    for item in _release_notices(models):
+        label = "Known fault of" if item["code"] == "KNOWN_FAULT" else "Limitation correction for"
+        message = item["message"].removeprefix(f"{item['ref']}: ")
+        parts.setdefault((label, message), []).append(item["ref"])
+    return [f"{label} {', '.join(refs)}: {message}" for (label, message), refs in parts.items()]
 
 
 def _loops_left_out(spec: SimulationSpec, study: Study) -> list[str]:
