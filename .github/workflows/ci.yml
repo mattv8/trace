@@ -10,8 +10,14 @@ permissions:
   contents: read
 
 jobs:
+  # The whole test suite, in parts that run side by side. tests/shards.py gives every test file to one of them.
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     services:
       postgres:
         image: postgres:16
@@ -35,7 +41,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ngspice
       - run: uv sync --frozen
       - run: uv run ruff check
-      - run: uv run pytest
+      - run: uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }}
         env:
           TRACE_TEST_DATABASE_URL: postgresql://postgres:trace-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
       - name: Run the garage network suite's host tests
