@@ -67,11 +67,15 @@ LEAVING = {
 
 
 def _started(pieces: list[Piece], declared: dict[str, float], nets: list[str]) -> Run:
-    """The first nanosecond in steps of a picosecond."""
+    """The first nanosecond in steps of a picosecond.
+
+    The solver's rounding moves a net that only coils reach by up to 1e-16 * L * C / h**2 of the voltages around it. With
+    steps h that short, only small capacitors keep that away.
+    """
     parts = {ref: item for piece in pieces for ref, item in piece.parts.items()}
     sources = [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}, *(source for piece in pieces for source in piece.sources)]
     pads = [pad for piece in pieces for pad in piece.pads]
-    parts |= {f"C{net}": part("capacitor", "100nF", p=net, n="GND") for net in declared if net != "BARE"} | {"RVIN": part("resistor", "1k", p="VIN", n="GND")}
+    parts |= {f"C{net}": part("capacitor", "1nF", p=net, n="GND") for net in declared if net != "BARE"} | {"RVIN": part("resistor", "1k", p="VIN", n="GND")}
     bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": declared, "sources": sources, "probes": [voltage(net) for net in nets]}
     return run(circuit(parts, bench | ({"pads": pads} if pads else {})))
 
@@ -82,7 +86,7 @@ def _first_sample(pieces: list[Piece], declared: dict[str, float], nets: list[st
 
 
 def _elements(pieces: list[Piece], declared: dict[str, float]) -> list[Element]:
-    elements = [Element("voltage", "VIN", "0", SUPPLY_V), *(Element("capacitor", net, "0", 100e-9, volts) for net, volts in declared.items()),
+    elements = [Element("voltage", "VIN", "0", SUPPLY_V), *(Element("capacitor", net, "0", 1e-9, volts) for net, volts in declared.items()),
                 *(item for piece in pieces for item in piece.elements)]
     return [item._replace(first=item.first.replace("GND", "0"), second=item.second.replace("GND", "0")) for item in elements]
 
@@ -152,7 +156,8 @@ def test_a_floating_supply_whose_contact_closes_later_does_not_stop_the_start(fa
     source = {"id": "cell", "net": far, "return_net": "OUT", "kind": "dc", "value": 5.0, "inductance_h": 10e-6, "contact": LATE}
     elements = (Element("voltage", "LEAD", "OUT", 5.0), Element("coil", "LEAD", "GAP", 10e-6), Element("resistor", "GAP", far, 1e9))
     pieces, declared = [Piece(sources=(source,), elements=elements), _coil("L1", "AUX", "OUT", 10)], {"OUT": -2.0, "REF": HELD_V}
-    assert not _off(pieces, declared, ["OUT", "AUX"], _started(pieces, declared, ["OUT", "AUX"]))
+    exact = voltages(_elements(pieces, declared))
+    assert _first_sample(pieces, declared, ["OUT", "AUX"]) == pytest.approx({net: exact[net] for net in ("OUT", "AUX")}, abs=WITHIN_V * SUPPLY_V)
 
 
 # --- Parts at a net without charge ---

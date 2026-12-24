@@ -646,7 +646,7 @@ def test_light_does_not_carry_a_start_across_a_relay(declared):
                                                "initial_v": {"LED": 0.0} if declared == "light" else {"PANEL": 1.0}}))
     coils = {"light": "L1", "contact": "L2"}
     lines = [f"lx{index} a b 1u" for index, element in enumerate(elements.values()) if element.kind == "inductor"]
-    opened = [line for line in start.lower(lines) if line.startswith("bstart") and " v=" in line]
+    opened = [line for line in start.lower(lines) if line.startswith("bstart") and "across" not in line]
     assert len(lines) == 2 and len(opened) == 1
     assert opened[0].startswith(f"bstartlx{list(elements).index(coils[declared])} ")
 

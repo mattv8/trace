@@ -311,7 +311,8 @@ def test_a_declared_start_does_not_depend_on_the_bias_data(started, name):
     constant_times, constant = started["constant"]
     times, traces = started[name]
     assert traces["v"][0] == pytest.approx(DECLARED_V, abs=1e-6)
-    assert traces["i"][0] == pytest.approx(0, abs=1e-8)  # The opened coil still leaks a nanoampere.
+    # After its first picosecond the coil carries V * 1 ps / L. The net behind the source's resistance starts with that.
+    assert -traces["i"][0] == pytest.approx((SUPPLY_V - DECLARED_V) * 1e-12 / HENRY, rel=0.01)
     # The curves take 10 ns to move the voltage by 1 mV, even with the largest current that the source can give.
     for index in range(bisect_left(times, 1e-8)):
         for quantity in ("v", "i"):

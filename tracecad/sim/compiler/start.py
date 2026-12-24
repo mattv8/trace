@@ -7,8 +7,9 @@ never existed. Which parts that concerns follows from the connections alone, nev
 - Ground and nodes held by an ideal source are fixed. They separate what is on their two sides.
 - An island is what any element connects without passing a fixed node. One without a declared net stays settled, with
   the currents of its coils and its heat. In all others coils and source leads start open and without current.
-- Beside each of them flows the current that it carries after its first picosecond, and fades as its own current rises.
-  So the solver itself finds where a net starts that nothing but coils reaches.
+- A net at such a coil or lead receives the current that it carries after its first picosecond. This current fades as
+  its own one rises. So the solver itself finds where a net starts that nothing but coils reaches. What is held does not
+  need it, and what stores charge that nobody declared must not have it.
 - A link lets a direct current pass on its own: a part with two terminals that is neither coil nor capacitor. Nodes
   joined by links form a group, which starts at one common history.
 - A group stands if something feeds it. Otherwise it does not if an opened inductance or nothing but capacitors touches
@@ -35,14 +36,16 @@ from .passives import inductances
 from .stimuli import in_corner
 
 _FIRST_STEP_S = 1e-12  # After it an inductance that starts without current carries V * _FIRST_STEP_S / L.
-_GENTLE_S = 1e-10  # Numerical: how firmly a net follows its inductances if its current could reach charge that nobody declared.
-_FORCED_PIVOT_OHM = 1e6  # Numerical: from some 1e3 on, the solver has to eliminate the zero current of an open switch first.
+_WEAK_S = 1e-10  # Numerical: how firmly a net follows its inductances if its current could reach charge that nobody declared.
+_OPEN_OHM = 1e18  # Numerical: an open inductance. 12 V drive 12 aA, far below every current that the solver looks at.
 _LISTED = 12  # The nets that a note names before it only counts the others.
 _GROUND = "0"
 # The roles of a branch that join two nodes, that let a direct current pass for certain, and that may let it pass.
 _JOINING = {"resistor", "link", "contact", "ideal"}
 _CERTAIN = {"resistor", "ideal", "pin"}
 _POSSIBLE = _CERTAIN | {"link", "device"}
+# The roles that may let a current pass or not, however little.
+_DOUBTFUL = {"link", "contact", "leak", "demand"}
 # The roles that define the voltage of a node by themselves, and that pass on what the other node has.
 _FEEDING = {"ideal", "forced"}
 _PASSING = _JOINING | {"pin", "demand"}
@@ -57,7 +60,7 @@ class _Branch(NamedTuple):
 
     The roles are `resistor` (also a closed short or contact), `link` (another part with two terminals), `device` (a part
     with more), `ideal` (the voltage of a source), `contact` (one that starts open), `pin` (from the net of a pin that
-    drives to its rail), `inductance`, `capacitor`, `forced` (the current of a source) and `demand` (the
+    drives to its rail), `leak` (of a pin), `inductance`, `capacitor`, `forced` (the current of a source) and `demand` (the
     current of a load, which fades with its voltage).
     """
 
@@ -68,15 +71,15 @@ class _Branch(NamedTuple):
 
 
 class _Pull(NamedTuple):
-    """A current that stands for an inductance at the start: `siemens` times the voltage between its nodes `across`.
+    """The first current of an inductance into one of its nets: `siemens` times the voltage from its other net to this one.
 
-    It flows from `first` to `second`. These are the nodes of nets, because a coil may be written as several elements.
+    It comes from ground. The nodes are those of nets, because a coil may be written as several elements.
     """
 
-    first: str
-    second: str
+    into: str
     siemens: float
-    across: tuple[str, str]
+    other: str
+    net: str
 
 
 class DeclaredStart:
@@ -135,13 +138,12 @@ class DeclaredStart:
         return lowered
 
     def _first_currents(self) -> dict[str, list[_Pull]]:
-        """The currents that stand for each opened inductance, by the name of its branch.
+        """The first currents of each opened inductance into the nets whose voltage is not known, by the name of its branch.
 
         A capacitor takes no current at the operating point. A current into a net with charge that nobody declared would
         therefore charge it without end, so such a net gets none, nor does any that resistors join to it. All currents into
-        the group of a floating capacitor enter at one node, so that none flows between its ends. A junction or a part may
-        lead to undeclared charge or not. In this case the net follows its inductances gently: too weakly to charge
-        anything, but enough to decide the state of a transistor there.
+        the group of a floating capacitor enter at one node, so that none flows between its ends. A pin that its part holds
+        at rest stands there.
         """
         opened, declared = self._opened(), set(self._volts)
         stored = {node for branch in self._branches if branch.role == "capacitor" for node in branch.nodes} - self._fixed - declared
@@ -149,21 +151,21 @@ class DeclaredStart:
         groups = self._joined(_CERTAIN)
         charged = {node for group in groups if group & stored and not group & down for node in group} - declared
         entrance = {node: min(group & set(self._nodes.values()), key=int) for group in groups if group & stored and group & down for node in group}
-        ways = [set(branch.nodes) for branch in self._branches if branch.role in ("link", "contact")]
-        ways += [supplies | {output} for supplies, output in self._passed_on()]
-        reached = _spread(charged, [ends - declared - self._fixed for ends in ways + groups])
+        known, weak = self._fixed | declared | charged | self._resting(), self._near_unknown_charge(charged, groups)
         whole = {node: sum(_FIRST_STEP_S / branch.henry for branch in opened if group & set(branch.nodes)) for group in groups for node in group}
-        currents = {}
-        for branch in opened:
-            siemens = _FIRST_STEP_S / branch.henry
-            if set(branch.nodes).isdisjoint(charged | reached | set(entrance)):
-                currents[branch.name] = [_Pull(*branch.nodes, siemens, branch.nodes)]
-                continue
-            currents[branch.name] = [
-                _Pull(*(ends if place else reversed(ends)), siemens * min(1.0, _GENTLE_S / whole[node]) if node in reached else siemens, branch.nodes)
-                for place, node in enumerate(branch.nodes) if node not in self._fixed | declared | charged
-                for ends in [(_GROUND, entrance.get(node, node))]]
-        return currents
+        return {branch.name: [
+            _Pull(entrance.get(net, net), _FIRST_STEP_S / branch.henry * (min(1.0, _WEAK_S / whole[net]) if net in weak else 1.0), other, net)
+            for net, other in permutations(branch.nodes) if net not in known] for branch in opened}
+
+    def _near_unknown_charge(self, charged: set[str], groups: list[set[str]]) -> set[str]:
+        """The nodes from which a current could reach one of these through a junction, a part or a leak.
+
+        Whether it does is not a matter of connections. So a net among them follows its inductances weakly: too little to
+        charge much, but enough to decide the state of a transistor there. A held node takes every current itself.
+        """
+        ways = [set(branch.nodes) for branch in self._branches if branch.role in _DOUBTFUL]
+        ways += [supplies | {output} for supplies, output in self._passed_on()]
+        return _spread(charged, [ends - set(self._volts) - self._fixed for ends in ways + groups])
 
     def hold(self, parts: list[Element], loads: list[dict], located: dict) -> str:
         """The line that holds the declared voltages at the operating point.
@@ -192,7 +194,8 @@ class DeclaredStart:
             self._names[node] for node in self._fixed | set(self._volts) if node in self._names})
         if left:
             notes.append(f"initial_v does not name every net that stores charge: {_listed(left)}. They start where the "
-                         "declared nets and the sources leave them.")
+                         "declared nets and the sources leave them. With 12 V across a coil beside such a net this can be off by "
+                         "1.2 nA times the resistance that feeds the net, 12 mV at 10 Mohm. Declare its voltage to avoid that.")
         delayed = sorted(part.ref for part in self._parts
                          if start_facts(part.kind).settled_delays and not self._live.isdisjoint(part.nodes))
         if delayed:
@@ -281,6 +284,7 @@ class DeclaredStart:
             (net, low), high, level = self._ends(pad), self._nodes[pad["supply_net"]], pad["states"][0]["level"]
             name = f"pad {pad['id']}"
             yield _Branch("device", (net, high, low), name)
+            yield _Branch("leak", (net, low), name)
             if level != "Z":
                 yield _Branch("pin", (net, high if level == "1" else low), name)
 
@@ -476,13 +480,16 @@ def _listed(names: list[str]) -> str:
 def _interrupted(line: str, pulls: list[_Pull]) -> list[str]:
     """An inductance that is open while the operating point is solved, and connected from then on.
 
-    The currents that stand for it fade during the first picosecond as its own current rises, so their sum goes on evenly.
-    The switch is a voltage. Open, it takes whatever voltage makes its own current exactly zero, and closed it is an exact
-    short. So neither state adds rounding to a small current.
+    Its first currents fade during the first picosecond as its own current rises, so their sum goes on evenly. Each has a
+    node of its own: entries between the nets of a coil would stay in the solver's matrix for the whole run, and with some of
+    them it did not get past a diode that turns off. The switch is a voltage, not a conductance: it is an exact short after
+    the start and adds no rounding to a small current.
     """
     name, first, second, value = line.split(maxsplit=3)
     begin = f"start{name}"
-    lines = [f"{name} {first} {begin} {value}", f"b{begin} {begin} {second} v=(time>0) ? 0 : v({begin},{second})-{_FORCED_PIVOT_OHM:g}*i(b{begin})"]
-    left = f"(time<{_FIRST_STEP_S:g}) ? (1-time/{_FIRST_STEP_S:g})"
-    return lines + [f"b{begin}{number} {pull.first} {pull.second} i={left}*{pull.siemens:.9g}*v({pull.across[0]},{pull.across[1]}) : 0"
-                    for number, pull in enumerate(pulls, 1)]
+    lines = [f"{name} {first} {begin} {value}", f"b{begin} {begin} {second} v=(time>0) ? 0 : {_OPEN_OHM:g}*i(b{begin})"]
+    for number, pull in enumerate(pulls, 1):
+        across = f"{begin}across{number}"
+        lines += [f"b{across} {across} 0 v=(time<{_FIRST_STEP_S:g}) ? (1-time/{_FIRST_STEP_S:g})*v({pull.other},{pull.net}) : 0",
+                  f"g{across} 0 {pull.into} {across} 0 {pull.siemens:.9g}"]
+    return lines

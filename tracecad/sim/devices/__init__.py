@@ -57,15 +57,14 @@ def _among(*terminals: str) -> tuple[tuple[tuple[str, ...], str], ...]:
     return tuple(((first,), second) for first, second in permutations(terminals, 2))
 
 
-_SWITCHING_START = StartFacts(rests=("sw",))
-_AVERAGED_START = StartFacts(feeds=((("vin",), "sw"), (("gnd",), "sw")))  # It bleeds its switch pin to its ground pin.
+_CONVERTER_START = StartFacts(rests=("sw",))
 _SUPERVISOR_START = StartFacts(feeds=((("gnd",), "reset"),), settled_delays=True)
 _AMPLIFIER_START = StartFacts(feeds=((("vp", "vn"), "out"),))
 _START_FACTS = {
     "aqy212sx": StartFacts(feeds=(*_among("anode", "cathode"), *_among("a", "b")), sides=(("anode", "cathode"), ("a", "b")),
                            opened={"led_open": 0, "contact_open": 1}, shorted={"contact_short": 1}, settled_delays=True),
-    "lmr36510a": _AVERAGED_START, "lmr36510a_switching": _SWITCHING_START,
-    "buck_averaged": _AVERAGED_START, "buck_switching": _SWITCHING_START,
+    "lmr36510a": _CONVERTER_START, "lmr36510a_switching": _CONVERTER_START,
+    "buck_averaged": _CONVERTER_START, "buck_switching": _CONVERTER_START,
     "power_mux": StartFacts(feeds=((("in1",), "out"), (("in2",), "out"))),
     "tps2116": StartFacts(feeds=((("in1",), "out1"), (("in2",), "out1"), *_among("out1", "out2"))),
     "ap2112": StartFacts(feeds=((("vin", "gnd"), "out"),)),

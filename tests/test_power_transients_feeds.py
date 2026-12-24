@@ -159,10 +159,11 @@ def test_the_solver_shows_every_way_that_the_table_claims(kind, way, monkeypatch
 
 @pytest.mark.parametrize(("kind", "terminal"), [(kind, terminal) for kind in KINDS for terminal in start_facts(kind).rests])
 def test_a_part_holds_what_it_states_to_rest(kind, terminal):
-    """Nothing but the part and an opened coil touches the pin. It starts near ground, and 1 uA hardly moves it."""
+    """Nothing but the part and an opened coil touches the pin. It starts near ground, and a small current hardly moves it."""
     around = {other: "GND" for other in models.inspect(kind)["terminals"] if other != terminal and other not in TIED} | {"vin": "P12", "en": "P12"}
     parts, declared = _cell(kind, terminal, around, "REST")
-    push = {"net": "P5", "return_net": "REST", "current": {"kind": "dc", "value": 1e-6, "knee_v": 1.0}}
+    amps = 1e-9 if kind in ("lmr36510a", "buck_averaged") else 1e-6  # The averaged converters bleed their pin through 100 Mohm.
+    push = {"net": "P5", "return_net": "REST", "current": {"kind": "dc", "value": amps, "knee_v": 1.0}}
     starts = []
     for loads in ([], [push]):
         bench = _bench(dict(parts), ["REST"], {"OUT": 1.0, **declared}, loads=loads)
