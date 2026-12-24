@@ -263,6 +263,26 @@ def test_the_first_current_brings_a_declared_capacitor_behind_a_resistor_six_fem
     assert result.at("OUT", 1e-12) - exact["OUT"] == pytest.approx(6e-15 / farad, rel=0.03)
 
 
+@pytest.mark.parametrize("names", [("AUX", "TAP"), ("ZAUX", "BTAP")])
+@pytest.mark.parametrize("upper", ["10k", "100k", "1meg"])
+def test_a_capacitor_beside_the_upper_resistor_of_a_divider_starts_empty(upper, names):
+    """With no current in either coil both ends stand at ground, regardless of the order of the nets."""
+    top, tap = names
+    parts = {"R1": part("resistor", upper, p=top, n=tap), "C1": part("capacitor", "10nF", p=top, n=tap),
+             "R2": part("resistor", "10k", p=tap, n="GND")}
+    started = _started([Piece(parts), _coil("L1", "VIN", top, 10), _coil("L2", top, "OUT", 30)], {"OUT": 0.0}, [top, tap])
+    assert [started.traces[top][0], started.traces[tap][0]] == pytest.approx([0.0, 0.0], abs=1e-6)
+    assert started.at(top, 1e-9) - started.at(tap, 1e-9) == pytest.approx(0.0, abs=2e-3)
+
+
+def test_a_declared_net_separates_a_net_from_charge_behind_it():
+    """The coil lifts AUX against the 100 Mohm alone. The capacitor beyond REF starts at the declared voltage."""
+    parts = {"R1": part("resistor", "100meg", p="AUX", n="REF"), "R2": part("resistor", "1k", p="REF", n="STORE"),
+             "C1": part("capacitor", "1uF", p="STORE", n="GND")}
+    first = _first_sample([Piece(parts), _coil("L1", "VIN", "AUX", 1)], {"REF": HELD_V}, ["AUX", "STORE"])
+    assert first == pytest.approx({"AUX": HELD_V + (SUPPLY_V - HELD_V) * 1e8 / (1e8 + 1e6), "STORE": HELD_V}, abs=1e-3)
+
+
 def test_charge_behind_a_declared_net_does_not_concern_a_net_before_it():
     """The declared net takes every current. So the net before it follows its coil against 1 Gohm of leakage, and the diode blocks."""
     parts = {"D1": part("diode", a="REF", k="AUX"), "R1": part("resistor", "1k", p="REF", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND")}

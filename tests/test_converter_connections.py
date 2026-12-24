@@ -27,7 +27,7 @@ FORMS = pytest.mark.parametrize("form", ["averaged", "switching"])
 
 @FORMS
 @pytest.mark.parametrize("converter", [GENERIC, REGULATOR], ids=["12-1.8V", "24-5V"])
-@pytest.mark.parametrize("volts", [1.0, -12.0, 48.0])
+@pytest.mark.parametrize("volts", [0.25, 0.5, -0.5, 1.0, -12.0, 48.0])
 def test_the_potential_of_the_return_does_not_matter(form, converter, volts):
     period, load = converter.period, 0.5 * converter.rated_a
     bench = {"analysis": "tran", "duration_s": 150 * period, "probes": PROBES, "sources": [converter.supply()],

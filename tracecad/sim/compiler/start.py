@@ -137,21 +137,23 @@ class DeclaredStart:
             lowered += _interrupted(line, opened[name]) if name in opened else [line]
         return lowered
 
-    def _first_currents(self) -> dict[str, list[_Pull]]:
+    def _first_currents(self, resting: set[str]) -> dict[str, list[_Pull]]:
         """The first currents of each opened inductance into the nets whose voltage is not known, by the name of its branch.
 
         A capacitor takes no current at the operating point. A current into a net with charge that nobody declared would
-        therefore charge it without end, so such a net gets none, nor does any that resistors join to it. All currents into
-        the group of a floating capacitor enter at one node, so that none flows between its ends. A pin that its part holds
-        at rest stands there.
+        therefore charge it without end, so such a net gets none, nor does any that resistors join to it. Only if nothing
+        ties the group to a held node may all currents enter at one node without flowing between the capacitor's ends.
+        A held node separates the groups on its two sides. A pin that its part holds at rest stands there.
         """
-        opened, declared = self._opened(), set(self._volts)
-        stored = {node for branch in self._branches if branch.role == "capacitor" for node in branch.nodes} - self._fixed - declared
-        down = {node for group in self._fallen for node in group}
-        groups = self._joined(_CERTAIN)
-        charged = {node for group in groups if group & stored and not group & down for node in group} - declared
-        entrance = {node: min(group & set(self._nodes.values()), key=int) for group in groups if group & stored and group & down for node in group}
-        known, weak = self._fixed | declared | charged | self._resting(), self._near_unknown_charge(charged, groups)
+        opened, held = self._opened(), self._fixed | set(self._volts)
+        stored = {node for branch in self._branches if branch.role == "capacitor" for node in branch.nodes} - held
+        certain = [set(branch.nodes) for branch in self._branches if branch.role in _CERTAIN]
+        groups = self._merged(ends - held for ends in certain)
+        tied = {node for ends in certain if ends & held for node in ends}
+        loose = {node for group in self._fallen for node in group} - {node for group in groups if group & tied for node in group}
+        charged = {node for group in groups if group & stored and not group <= loose for node in group}
+        entrance = {node: min(group & set(self._nodes.values()), key=int) for group in groups if group & stored and group <= loose for node in group}
+        known, weak = held | charged | resting, self._near_unknown_charge(charged, groups)
         whole = {node: sum(_FIRST_STEP_S / branch.henry for branch in opened if group & set(branch.nodes)) for group in groups for node in group}
         return {branch.name: [
             _Pull(entrance.get(net, net), _FIRST_STEP_S / branch.henry * (min(1.0, _WEAK_S / whole[net]) if net in weak else 1.0), other, net)
@@ -330,12 +332,16 @@ class DeclaredStart:
 
     def _opened_elements(self) -> tuple[dict[str, list[_Pull]], set[str]]:
         """The first currents of the inductances that start open, by the names of their elements, and the names of all inductances."""
-        opened, known, currents = {}, set(), self._first_currents()
+        resting = self._resting()
+        opened, known, currents = {}, set(), self._first_currents(resting)
         for index, part in enumerate(self._parts):
             names = inductances(part, index)
             known |= set(names)
             if part.kind == "inductor" and part.ref in currents:
-                opened |= {name: currents[part.ref] for name, role in names.items() if role == "current"}
+                # Keep the matrix entry at a resting switch pin. Without it, rounding the capacitor currents at a
+                # raised return can swamp its small source current during dead time. The pin draws no first current.
+                zeros = [_Pull(net, 0.0, other, net) for net, other in permutations(part.nodes) if net in resting]
+                opened |= {name: currents[part.ref] + zeros for name, role in names.items() if role == "current"}
         for index, source in enumerate((source for source in self._sources if source["kind"] != "current"), 1):
             known.add(f"lsrc{index}")
             if (lead := f"the lead of source {source['id']}") in currents:
@@ -491,6 +497,9 @@ def _interrupted(line: str, pulls: list[_Pull]) -> list[str]:
     lines = [f"{name} {first} {begin} {value}", f"b{begin} {begin} {second} v=(time>0) ? 0 : {_OPEN_OHM:g}*i(b{begin})"]
     for number, pull in enumerate(pulls, 1):
         across = f"{begin}across{number}"
+        if pull.siemens == 0:
+            lines.append(f"b{across} 0 {pull.net} i=0*v({pull.other},{pull.net})")
+            continue
         lines += [f"b{across} {across} 0 v=(time<{_FIRST_STEP_S:g}) ? (1-time/{_FIRST_STEP_S:g})*v({pull.other},{pull.net}) : 0",
                   f"g{across} 0 {pull.into} {across} 0 {pull.siemens:.9g}"]
     return lines
