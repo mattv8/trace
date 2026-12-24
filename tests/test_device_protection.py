@@ -104,6 +104,19 @@ def test_operating_point_shows_the_heated_element_and_its_overload(tmp_path):
     assert _current(tmp_path, lines, "fuse", 1.0) == pytest.approx(1 / (0.106 * 1.9), rel=1e-3)
 
 
+@pytest.mark.parametrize("name", ["fuse0466", "smaj33a"])
+def test_operating_point_needs_no_fallback_at_any_ambient(name):
+    """In a large circuit the solver's fallbacks may fail, so a device must not depend on them."""
+    if not shutil.which("ngspice"):
+        pytest.skip("ngspice unavailable")
+    for ambient in range(-55, 126, 5):
+        for volts in (0.0, 24.0):
+            lines = DEVICES[name].emit(_part(name), 0, None, ambient_c=float(ambient))
+            deck = "\n".join(["start", *lines, f"vsource a 0 {volts * 1e-3}", ".op", ".end"])
+            result = subprocess.run(["ngspice", "-b"], input=deck, capture_output=True, text=True, check=True)
+            assert "stepping" not in result.stdout + result.stderr, (ambient, volts)
+
+
 def _operating_point(tmp_path, lines: list[str], stimulus: list[str], vectors: list[str]) -> list[float]:
     if not shutil.which("ngspice"):
         pytest.skip("ngspice unavailable")

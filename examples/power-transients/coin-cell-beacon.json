@@ -1,0 +1,116 @@
+{
+  "name": "coin-cell-beacon",
+  "width": 36,
+  "height": 24,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "A CR2032 powers a radio that draws 30 mA for 1 ms. C1 is sized for a cell at the end of its life: C = (Q - Qcell)/(Vmax - Vmin).",
+    "The burst is the test profile of TI SWRA349 table 1: 8 mA for 2 ms, 30 mA for 1 ms, 8 mA for 2 ms, 0.1 mA in between.",
+    "The case worn-cell-without-storage fails on purpose.",
+    "The case flat-cell-swra349 fails too: the 87 uF of the paper's worked example miss its own 2.0 V target. The paper credits a 1 kohm cell with 2.0 V/1 kohm during the burst, but the cell delivers only (2.7 V - VBAT)/1 kohm, and it does not recharge C1 completely within 200 ms."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "CR2032 holder",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 4,
+      "y": 6,
+      "pins": {"1": "VBAT", "2": "GND"}
+    },
+    {"ref": "C1", "value": "150uF 6.3V", "footprint": "Capacitor_Tantalum_SMD:CP_EIA-7343-31_Kemet-D", "x": 14, "y": 10, "pins": {"1": "VBAT", "2": "GND"}},
+    {
+      "ref": "J2",
+      "value": "Radio module",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 28,
+      "y": 6,
+      "pins": {"1": "VBAT", "2": "GND"}
+    }
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"cell": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "radio-supply": "2.0 V minimum supply of the radio, as in TI SWRA349.",
+      "cell-change": "The radio keeps its memory at 2.0 V or more while the cell is out for 10 s. Sleep current of a Nordic nRF52832: 1.9 uA (product specification v1.9)."
+    },
+    "testbenches": [
+      {
+        "id": "beacon",
+        "analysis": "tran",
+        "duration_s": 0.26,
+        "step_s": 5e-05,
+        "sources": [{"id": "cell", "net": "VBAT", "kind": "dc", "value": 2.7, "resistance_ohm": 30.0}],
+        "loads": [
+          {
+            "id": "radio",
+            "net": "VBAT",
+            "current": {
+              "kind": "pwl",
+              "value": 0.0001,
+              "knee_v": 1.2,
+              "points": [
+                [0.0, 0.0001],
+                [0.005, 0.0001],
+                [0.00501, 0.008],
+                [0.007, 0.008],
+                [0.00701, 0.03],
+                [0.008, 0.03],
+                [0.00801, 0.008],
+                [0.01, 0.008],
+                [0.01001, 0.0001],
+                [0.21000000000000002, 0.0001],
+                [0.21001000000000003, 0.008],
+                [0.21200000000000002, 0.008],
+                [0.21201000000000003, 0.03],
+                [0.21300000000000002, 0.03],
+                [0.21301000000000003, 0.008],
+                [0.21500000000000002, 0.008],
+                [0.21501000000000003, 0.0001],
+                [0.265, 0.0001]
+              ]
+            }
+          }
+        ],
+        "probes": [{"id": "supply", "kind": "voltage", "net": "VBAT"}],
+        "corners": [
+          {"id": "worn-cell", "variations": {"C1": {"esr_ohm": 0.1}}},
+          {"id": "worn-cell-without-storage", "variations": {"C1": {"esr_ohm": 0.1, "derating": 0.001}}},
+          {"id": "flat-cell", "source_resistance_ohm": {"cell": 1000.0}, "variations": {"C1": {"esr_ohm": 0.1}}},
+          {"id": "flat-cell-swra349", "source_resistance_ohm": {"cell": 1000.0}, "variations": {"C1": {"esr_ohm": 0.1, "derating": 0.58}}}
+        ],
+        "assertions": [{"id": "supply-minimum", "requirement": "radio-supply", "probe": "supply", "metric": "min", "minimum": 2.0}]
+      },
+      {
+        "id": "cell-change",
+        "analysis": "tran",
+        "duration_s": 15.0,
+        "step_s": 0.01,
+        "sources": [
+          {
+            "id": "cell",
+            "net": "VBAT",
+            "kind": "dc",
+            "value": 2.9,
+            "resistance_ohm": 15.0,
+            "contact": {"closed_s": [[0.0, 1.0], [11.0, 11.05], [11.1, 20.0]], "closed_ohm": 0.05, "open_ohm": 1000000000.0, "transition_s": 0.001}
+          }
+        ],
+        "loads": [
+          {"id": "sleeping", "net": "VBAT", "current": {"kind": "dc", "value": 1.9e-06, "knee_v": 1.2}},
+          {"id": "leakage", "net": "VBAT", "resistance_ohm": 1000000.0}
+        ],
+        "probes": [{"id": "supply", "kind": "voltage", "net": "VBAT"}],
+        "corners": [{"id": "nominal"}],
+        "assertions": [{"id": "memory-kept", "requirement": "cell-change", "probe": "supply", "metric": "min", "minimum": 2.0}]
+      }
+    ]
+  }
+}

@@ -1,6 +1,8 @@
 """Fixed component emitters and manufacturer package pinouts."""
 
 from copy import deepcopy
+from dataclasses import dataclass, field
+from itertools import permutations
 
 from . import buck, buck_average, photomos, supervisor, switching, tps3808
 from .buck_lmr36510 import SwitchingLMR36510A
@@ -29,6 +31,58 @@ _PACKAGES = {
     "tps3808g01": (tps3808, "TPS3808G01DBVR", "12356", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23-6"),
 }
 DEVICES = {name: package[0] for name, package in _PACKAGES.items()}
+
+
+@dataclass(frozen=True)
+class StartFacts:
+    """What a start from declared voltages has to know about a part, and its connections do not show.
+
+    `feeds`: terminals that together define the voltage of another one once a supply reaches one of them. A chip feeds
+    none of its own supply pins, although its model may draw or return a current there. `rests`: terminals that the part
+    holds near its ground until it runs, so that is where they start. `sides`: terminals that share a current, where
+    something else couples them with the others. `opened` and `shorted`: the faults that open or short a side, by its
+    place. `settled_delays`: its delays start as if the voltages at time zero had stood for long.
+    """
+
+    feeds: tuple[tuple[tuple[str, ...], str], ...] = ()
+    rests: tuple[str, ...] = ()
+    sides: tuple[tuple[str, ...], ...] = ()
+    opened: dict[str, int] = field(default_factory=dict)
+    shorted: dict[str, int] = field(default_factory=dict)
+    settled_delays: bool = False
+
+
+def _among(*terminals: str) -> tuple[tuple[tuple[str, ...], str], ...]:
+    """Each of these terminals can pass a supply on to every other one."""
+    return tuple(((first,), second) for first, second in permutations(terminals, 2))
+
+
+_SWITCHING_START = StartFacts(rests=("sw",))
+_AVERAGED_START = StartFacts(feeds=((("vin",), "sw"), (("gnd",), "sw")))  # It bleeds its switch pin to its ground pin.
+_SUPERVISOR_START = StartFacts(feeds=((("gnd",), "reset"),), settled_delays=True)
+_AMPLIFIER_START = StartFacts(feeds=((("vp", "vn"), "out"),))
+_START_FACTS = {
+    "aqy212sx": StartFacts(feeds=(*_among("anode", "cathode"), *_among("a", "b")), sides=(("anode", "cathode"), ("a", "b")),
+                           opened={"led_open": 0, "contact_open": 1}, shorted={"contact_short": 1}, settled_delays=True),
+    "lmr36510a": _AVERAGED_START, "lmr36510a_switching": _SWITCHING_START,
+    "buck_averaged": _AVERAGED_START, "buck_switching": _SWITCHING_START,
+    "power_mux": StartFacts(feeds=((("in1",), "out"), (("in2",), "out"))),
+    "tps2116": StartFacts(feeds=((("in1",), "out1"), (("in2",), "out1"), *_among("out1", "out2"))),
+    "ap2112": StartFacts(feeds=((("vin", "gnd"), "out"),)),
+    "tlv803ea29": _SUPERVISOR_START, "tps3808g01": _SUPERVISOR_START,
+    # Elements of the simulator, which are no packaged parts.
+    "regulator": StartFacts(feeds=((("in", "gnd"), "out"),)),
+    "opamp": _AMPLIFIER_START, "comparator": _AMPLIFIER_START,
+    "switch": StartFacts(feeds=_among("p", "n")),
+    "nmos": StartFacts(feeds=_among("d", "s")), "pmos": StartFacts(feeds=_among("d", "s")),
+    "npn": StartFacts(feeds=_among("c", "b", "e")), "pnp": StartFacts(feeds=_among("c", "b", "e")),
+}
+
+
+def start_facts(kind: str) -> StartFacts:
+    return _START_FACTS.get(kind, StartFacts())
+
+
 # What a version entry says about the release itself. It stays out of the manifest, so no digest and no deck changes.
 _RELEASE_NOTES = ("digest", "known_fault", "cured_by")
 

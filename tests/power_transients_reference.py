@@ -39,6 +39,12 @@ def voltage(name: str, net: str | None = None) -> dict:
     return {"id": name, "kind": "voltage", "net": net or name}
 
 
+def unknown_charge(*nets: str) -> str:
+    """The refusal of a start from declared voltages that leaves the charge at these nets open, as a pattern."""
+    return (rf"INITIAL_V: the voltage of .+ at time zero is not known, because only coils, leads or capacitors connect {', '.join(nets)} "
+            f"to a source. .* Declare {'their voltages' if len(nets) > 1 else 'its voltage'} too")
+
+
 @dataclass(frozen=True)
 class Run:
     """The full-resolution traces of one solved bench."""

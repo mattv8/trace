@@ -57,20 +57,6 @@ def _device(part: Element, index: int, fault: str | None, **context) -> list[str
     return [f".model md{index} {model}({options})", f"{prefix}x{index} {nodes} md{index}"]
 
 
-def _surroundings(start: DeclaredStart | None, corner: dict) -> dict:
-    """The corner as the devices see it, with `starts_cold` and `held_nodes` when the bench declares its start with `initial_v`.
-
-    The flag is not only about heat. The declared voltages are then the only history of the circuit, and a state that
-    needs time to build up may not claim more than they show: heat starts at ambient, a fuse is intact, the ramp of a
-    powered and enabled part starts where its output stands, and fault timers and latches start untripped. A device
-    reads the flag in `context` and writes such a state as `(time>0) ? dynamics : consistent start`.
-
-    `held_nodes` are the solver nodes that start at a declared voltage. A device that has to know whether its output is
-    declared looks there and does not guess from the voltages.
-    """
-    return {**corner, "starts_cold": True, "held_nodes": start.held} if start else corner
-
-
 def _context(part: Element, parts: list[Element], corner: dict) -> dict:
     """What a device derives from its neighbours and the corner, as extra emitter arguments."""
     derive = getattr(DEVICES.get(part.kind), "context", None)
@@ -209,12 +195,12 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     faults = corner.get("faults", {})
     models = {part.ref: part.manifest for part in parts}
     start = DeclaredStart(joined, bench, corner, nodes) if bench.get("initial_v") else None
-    surroundings = _surroundings(start, corner)
     lines, decides = ["Trace electrical analysis"], {}
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
         # Neighbours share a net, whatever wiring lies between their pads.
+        surroundings = start.surroundings(joined[index]) if start else corner
         emitted = _device(part, index, faults.get(part.ref), **_context(joined[index], joined, surroundings))
         lines.extend(emitted)
         if within := shortest_decision(emitted):
@@ -232,10 +218,10 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
         pads = emit_pads(bench.get("pads", []), located)
     except KeyError as error:
         raise ValueError(f"UNKNOWN_NET: {error.args[0]}") from None
-    circuit, start_guards = [*lines[1:], *stimuli], []
+    circuit = [*lines[1:], *stimuli]
     if start:
-        circuit, start_guards = start.lower(circuit)
-    memories, guards = lower_guards(_guards(parts, faults) + start_guards, bench)
+        circuit = [*start.lower(circuit), start.hold(parts, bench["loads"], located)]
+    memories, guards = lower_guards(_guards(parts, faults), bench)
     circuit = [lines[0], *circuit, *pads, *probes, *memories]
     deck = "\n".join([*circuit, directive])
     if len(deck) > 1_048_576 or any(not math.isfinite(v) for p in parts for v in p.parameters.values()):

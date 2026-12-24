@@ -293,10 +293,6 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
             lines.append(f"cload{index} {positive} {negative} {_positive(capacitance)}")
         if load.get("current") is not None:
             lines.extend(_demand(index, load, nodes, scale))
-    charged = " ".join(f"v({_node(net, nodes)})={_number(value)}"
-                       for net, value in sorted(bench.get("initial_v", {}).items()))
-    if charged:
-        lines.append(f".ic {charged}")
     try:
         directive = _with_options(_analysis(bench, names), bench.get("solver", {}))
     except (KeyError, TypeError, OverflowError, ZeroDivisionError):

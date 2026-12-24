@@ -5,14 +5,15 @@ from typing import ClassVar
 
 from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
-from .thermal import heat_path
+from .thermal import RELTOL, heat_path, heat_source
 
 _REFERENCE_C = 25.0
 _BOURNS = "Bourns SMAJ series datasheet, https://www.bourns.com/docs/Product-Datasheets/SMAJ.pdf"
 _ST = "STMicroelectronics DS1251 rev. 15 table 2, https://www.st.com/resource/en/datasheet/smaj33a.pdf"
-# Junction stress per unit of rated power, and time constant. Fitted to the Bourns pulse rating curve, where the
-# rated power falls with the 0.44th power of the width. Rated pulses from 1 µs to 10 ms end at full stress within 3 %.
-_JUNCTION = ((0.0805, 6.95e-7), (0.181, 1.11e-5), (0.714, 2.15e-4), (4.40, 6.07e-3))
+# Stress index per unit of rated power, and time constant. Fitted to the Bourns pulse rating curve, where the rated
+# power falls with the 0.44th power of the width, and to the continuous rating of 1 W. Rated pulses from 1 µs to 10 ms
+# end at an index of 1 within 3 %; from there the slope is assumed to continue. It is no thermal path of a junction.
+_PULSE_RATING = ((0.0801, 6.92e-7), (0.178, 1.09e-5), (0.664, 1.98e-4), (2.75, 3.99e-3), (16.9, 0.173), (93.1, 6.19))
 
 
 class _Protection:
@@ -58,17 +59,22 @@ def _forward_junction(index: int, cathode: str) -> list[str]:
 class TVS(_Protection):
     """A unidirectional suppressor of any make, from its breakdown, slope, heating and pulse rating.
 
-    The stress is 1 when the junction is as hot as at the end of a rated pulse.
+    The stress is an index: 1 at the end of a rated pulse of any width. It is neither a junction temperature nor a
+    prediction that a part survives.
     """
 
     STATES: ClassVar[dict[str, str]] = {"stress": ""}
+    RELTOL = RELTOL
     DEFAULTS: ClassVar[dict[str, float]] = {"breakdown_voltage": 38.65, "dynamic_resistance": 0.43,
                                            "heating_rise": 10.7, "surge_power": 400.0, "breakdown_tempco": 1e-3}
     LIMITATIONS: ClassVar[list[str]] = [
         "The defaults describe an SMAJ33A. Declare every parameter for another suppressor.",
-        ("Non-repetitive stress at 25 °C ambient, from the shape of the SMAJ pulse rating curve between 1 µs and "
-         "10 ms. Derate the accepted stress for a hotter ambient."),
-        "No junction capacitance, leakage or failure: a stress above 1 is beyond the rating, not a simulated short.",
+        ("The stress is an index fitted to the pulse rating curve of the Bourns SMAJ series between 1 µs and 10 ms, and "
+         "continued to its continuous rating. A part of another package has a curve of its own, so its index is an "
+         "illustration until that curve has been compared."),
+        ("Up to 1, a single pulse at 25 °C stays within the published rating. The index is neither a junction temperature "
+         "nor a prediction that the part survives. The datasheet rates no repeated pulses."),
+        "No junction capacitance, leakage or failure is modelled.",
     ]
     VERSIONS: ClassVar[dict[str, dict]] = {"1": {
         "states": STATES,
@@ -77,10 +83,11 @@ class TVS(_Protection):
 
     @staticmethod
     def context(part: Element, parts: list[Element], corner: dict) -> dict:
-        return {"ambient_c": corner.get("temperature_c", _REFERENCE_C)}
+        return {"ambient_c": corner.get("temperature_c", _REFERENCE_C), "starts_cold": corner.get("starts_cold", False)}
 
     @classmethod
-    def emit(cls, part: Element, index: int, fault: str | None, *, ambient_c: float = _REFERENCE_C) -> list[str]:
+    def emit(cls, part: Element, index: int, fault: str | None, *, ambient_c: float = _REFERENCE_C,
+             starts_cold: bool = False) -> list[str]:
         cls.validate(part.parameters)
         if fault is not None:
             raise ValueError("unsupported suppressor fault")
@@ -90,13 +97,16 @@ class TVS(_Protection):
         if breakdown <= 0:
             raise ValueError("ambient temperature is outside the suppressor model")
         reverse = f"-v(junctionz{index},{cathode})"
+        power = f"max(v(junctionz{index},{cathode})*i(vjunctionz{index}),0)/{p['surge_power']:.17g}"
+        # A passive part only ever warms itself. Without both limits a heat state thousands of kelvin below ambient
+        # is a second solution: the breakdown voltage turns negative, and the clamp delivers the power that cools it.
         return [
             f"vjunctionz{index} {anode} junctionz{index} 0",
             *_forward_junction(index, cathode),
             (f"bclampz{index} junctionz{index} {cathode} i=-max(0,({reverse}-{breakdown:.17g}"
-             f"-{p['heating_rise']:.17g}*v({stress}))/{p['dynamic_resistance']:.17g})"),
-            f"bheatz{index} 0 {stress} i=v(junctionz{index},{cathode})*i(vjunctionz{index})/{p['surge_power']:.17g}",
-            *heat_path(stress, "0", _JUNCTION, f"z{index}"),
+             f"-{p['heating_rise']:.17g}*max(v({stress}),0))/{p['dynamic_resistance']:.17g})"),
+            heat_source(stress, power, f"z{index}", starts_cold=starts_cold),
+            *heat_path(stress, _PULSE_RATING, f"z{index}"),
         ]
 
 
@@ -106,13 +116,16 @@ class SMAJ33A(TVS):
     LIMITATIONS: ClassVar[list[str]] = [
         ("Clamps at the published 69.3 V for 37.5 A (8/20 µs) and 53.3 V for 7.5 A (10/1000 µs) with the maximum "
          "breakdown voltage of 40.6 V; the default is the middle of its range."),
-        ("The stress follows the published rating curve. The table's 8/20 µs current of 37.5 A is less strict and "
-         "reaches a stress of 1.36."),
-        *TVS.LIMITATIONS[1:],
+        ("The stress is an index fitted to the published pulse rating curve between 1 µs and 10 ms, and continued to the "
+         "continuous rating. The table's 8/20 µs current of 37.5 A is less strict and reaches 1.36."),
+        *TVS.LIMITATIONS[2:],
     ]
     VERSIONS: ClassVar[dict[str, dict]] = {
         "1": {
             "digest": "8a0bd1769ad660a9f8527e2db7d99febde39f466d5dabcc4fa61474e90b7a382",
+            "known_fault": ("It takes the clamping slope of a 1 ms surge for every pulse, so a short surge clamps far too "
+                            "high, and it never shows that a surge exceeds its rating."),
+            "cured_by": "2",
             "parameters": {"breakdown_voltage": 38.65, "dynamic_resistance": 1.95},
             "limitations": ["Piecewise linear reverse clamp; surge waveform, capacitance and heating not modeled."],
         },
@@ -132,8 +145,7 @@ class SMAJ33A(TVS):
                         "Slope left after heating explains the difference between the two published clamping "
                         f"voltages; 0.88 ohm is the total 8/20 µs slope in {_ST}.")),
                     "heating_rise": Assumption(7.0, 10.7, 11.5, "V", (
-                        "Rise of the breakdown voltage at full stress, from the same two clamping voltages. "
-                        "With 0.1 %/K it corresponds to about 270 K.")),
+                        "Rise of the breakdown voltage at a stress of 1, from the same two clamping voltages.")),
                 }.items()},
             },
         },
@@ -145,9 +157,10 @@ class SMAJ33A(TVS):
         super().validate({**cls.DEFAULTS, **parameters} if set(parameters) == set(released) else parameters)
 
     @classmethod
-    def emit(cls, part: Element, index: int, fault: str | None, *, ambient_c: float = _REFERENCE_C) -> list[str]:
+    def emit(cls, part: Element, index: int, fault: str | None, *, ambient_c: float = _REFERENCE_C,
+             starts_cold: bool = False) -> list[str]:
         if part.manifest.get("version") != "1":
-            return super().emit(part, index, fault, ambient_c=ambient_c)
+            return super().emit(part, index, fault, ambient_c=ambient_c, starts_cold=starts_cold)
         cls.validate(part.parameters)
         if fault is not None:
             raise ValueError("unsupported SMAJ33A fault")

@@ -232,14 +232,15 @@ AN88_REFERENCE_V = 40.8
 AN88_DAMPED_V = {"22uF": (0.5, 30.0), "47uF": (0.44, 25.0)}
 
 
-def _adapter(ohm: float, loss: float, damping: str | None = None, suppressor: dict | None = None) -> float:
+def _adapter(ohm: float, loss: float, damping: str | None = None, suppressor: dict | None = None,
+             ceramic: str = "22uF", henry: float = 1e-6) -> float:
     """The peak input voltage when the ceramic has lost this share of its capacitance at its rated 35 V.
 
     The shape of the loss is an assumption: AN88 does not name the part, and manufacturers publish no
     data above the rated voltage.
     """
-    bias = [[volts, 1 / (1 + loss / (1 - loss) * (volts / 35.0)**2)] for volts in range(0, 50, 5)]
-    parts = {"C1": part("capacitor", "22uF", p="VIN", n="GND")}
+    bias = [[volts, 1 / (1 + loss / (1 - loss) * (volts / 35.0)**2)] for volts in range(0, 125, 5)]
+    parts = {"C1": part("capacitor", ceramic, p="VIN", n="GND")}
     variations = {"C1": {"bias": bias}} if loss else {}
     if damping:
         series, _ = AN88_DAMPED_V[damping]
@@ -247,10 +248,10 @@ def _adapter(ohm: float, loss: float, damping: str | None = None, suppressor: di
         variations |= {"C2": {"bias": bias}} if loss and damping == "22uF" else {}
     if suppressor:
         parts |= {"D1": part("tvs", a="GND", k="VIN", parameters=suppressor)}
-    bench = {"duration_s": 40e-6, "step_s": 20e-9, "probes": [voltage("VIN")], "initial_v": {"VIN": 0.0},
+    bench = {"duration_s": 40e-6 * math.sqrt(henry / 1e-6), "step_s": 20e-9, "probes": [voltage("VIN")], "initial_v": {"VIN": 0.0},
              "corners": [{"id": "c", "variations": variations}],
              "sources": [{"id": "adapter", "net": "VIN", "kind": "dc", "value": 24.0, "resistance_ohm": ohm,
-                          "inductance_h": 1e-6, "contact": _contact([[0.5e-6, 1.0]])}]}
+                          "inductance_h": henry, "contact": _contact([[0.5e-6, 1.0]])}]}
     return run(circuit(parts, bench)).peak("VIN")[1]
 
 
@@ -269,6 +270,14 @@ def test_a_suppressor_described_by_its_datasheet_meets_the_measured_clamp(loss, 
     typical = {"breakdown_voltage": 30.0, "heating_rise": 0.84 * span, "dynamic_resistance": 0.25 * span / 14.5,
                "surge_power": 600.0, "breakdown_tempco": 1e-3}
     assert 32.0 < _adapter(ohm, loss, suppressor=typical) < 1.03 * 35.0
+
+
+@pytest.mark.parametrize(("ceramic", "henry", "measured", "model"), [("10uF", 1e-6, 57.2, (46.1, 48.3)), ("22uF", 10e-6, 41.0, (54.1, 61.0))])
+def test_the_guide_names_the_two_measured_peaks_that_the_model_misses(ceramic, henry, measured, model):
+    """AN88 names neither the capacitors nor the losses of its 10 uH inductor. A better model has to change the guide."""
+    peaks = [_adapter(ohm, loss, ceramic=ceramic, henry=henry) for loss, ohm in ((0.5, 0.103), (0.65, 0.137))]
+    assert peaks == pytest.approx(model, abs=0.3)
+    assert all(abs(peak - measured) > 0.15 * measured for peak in peaks)
 
 
 def test_constant_capacitance_overestimates_the_measured_damped_peaks():

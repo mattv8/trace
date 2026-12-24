@@ -29,6 +29,9 @@ On the **Lab** tab's **Circuit** part, choose a testbench and corner. Inspect th
 diagnostics first. `resolved` counts bound parts, not verified parts.
 `unlocked` means the design does not pin the model digest. Requirement
 coverage counts requirements with assertions, including failing assertions.
+`KNOWN_FAULT` names a part whose pinned model version can show a wrong state
+without any other message, and the version that cures it. Remove the binding's
+`digest` to use the current version, and check your results again.
 An unavailable run has no usable measurements. Checks use the full solver
 waveform; the chart may show fewer points.
 
@@ -103,13 +106,54 @@ that a model predicts physical temperature behavior.
 - `op` solves one DC operating point. `dc` sweeps a named source.
   `ac` sweeps positive frequencies linearly using at least three points;
   set a source's `ac` amplitude. `tran` requires `duration_s` and `step_s`.
+- A bench's `solver` changes the numerical settings. `reltol` (default 1e-3),
+  `abstol_a` and `vntol_v` apply to every analogue bench. They decide when the
+  solver stops iterating and are no bound for the error: with nonlinear parts,
+  the operating point, and with it a `dc` or `ac` result, can be further off.
+  Tighten them and compare. `method`, `max_step_s` and `record_from_s` need a
+  transient. A current through a very small resistance inherits the error of the
+  voltages: 0.1 % of 3.3 V across 40 mΩ are 80 mA. After a fast change it can even
+  have the wrong direction. A plain 41 mΩ and 1 µF behind a source that rises from
+  3.0 to 3.3 V in 40 ns show about 0.3 A flowing back with `gear`. With `trap` such
+  an error can alternate from step to step until the end. To tell it from a real
+  current, solve again with a finer `reltol` and with a smaller `max_step_s`, and
+  compare the peak and a late value. A current of the circuit stays the same. A
+  false one changes, and not always for the better.
+  If a run beside large capacitors fails or exceeds its limits, the solver may ask
+  for more than the voltages resolve. By default it wants currents to within 1 pA,
+  but the last digit of 3.3 V across 100 µF is 90 pA in a step of 1 ns. Set
+  `abstol_a` to 1e-9 for 100 µF, or to 1e-6 for 1 F, if no current that matters is
+  that small.
 - Sources support `dc`, `current`, `pulse`, `sine` and `pwl`. Connect
   `net` to `return_net` (defaults to the explicit ground). PWL points
   are increasing `[seconds, volts]` pairs. A PWL corner value changes
-  the DC bias, not the table. Loads are parallel resistance/capacitance.
+  the DC bias, not the table. A voltage source can have a lead impedance
+  and a scheduled contact. Loads are parallel resistance, capacitance or a
+  current demand. See [power transients](power-transients.md) for insertion,
+  hold-up and fuses.
+- `initial_v` gives nets a voltage at time zero. These voltages are then the only
+  past of the run. In every section of the circuit with a declared net, coils and
+  source leads start without current, heat starts at ambient, fuses are intact,
+  and fault timers and latches have not tripped. A soft start begins where the
+  output stands. The delays of relays and supervisors start as if the voltages at
+  time zero had stood for long. Any other net starts where the declared nets and
+  the sources leave it, and the report names those that store charge. What cannot
+  start like this is refused by name. Ground and nets at an ideal source separate
+  the sections. A section without a declared net starts settled, as every run does
+  without `initial_v`. See
+  [start from declared voltages](power-transients.md#start-from-declared-voltages).
+- A run without `initial_v` starts from a settled state. If the solver finds none,
+  or finds one only after other attempts failed, the run is refused with
+  `OPERATING_POINT`. Mostly a supply cannot carry its load at the voltage at which
+  it starts. In a transient, declare that supply's output at 0 V to see what happens.
 - Voltage and phase probes name nets; current and power probes name voltage
-  sources. Positive current flows into the positive source terminal.
+  sources. A voltage is measured against ground, or against the probe's
+  `return_net` if it names one. `at` moves only the positive side to a pad of an
+  [extracted net](parasitics.md). Positive current flows into the positive
+  source terminal.
   Power is signed absorbed power. Check the sign before integrating energy.
+  A `device_state` probe reads what happens inside a part, for example how
+  close a fuse is to melting. `model_inspect` lists the states.
 - `interconnect` replaces an ideal net by the resistance, inductance and
   capacitance of its routed copper. See
   [Simulate the copper of a routed net](parasitics.md).
@@ -126,7 +170,8 @@ that a model predicts physical temperature behavior.
 Use `model_search` with the exact MPN, then inspect `pin_map`, `currents`,
 `faults`, `characterization` and `limitations`. The following behavioral
 models require the listed device's MPN, footprint and package pad mapping.
-`buck_averaged` and `buck_switching` describe no product and accept any pads.
+`buck_averaged`, `buck_switching`, `power_mux`, `thermal_fuse` and `tvs`
+describe no product and accept any pads.
 The models support `op` and `tran`. Averaged converters also support `ac`,
 switching converters only `tran`. Their digests cover the model version,
 default parameters, pinout, limitations and source records. The compiled
@@ -134,15 +179,16 @@ digest also covers the emitted circuit, including overrides.
 
 | Model | Current observables (A) | Scope |
 |---|---|---|
-| `aqy212sx` | `led`, `contact` | LED and isolated contacts with hysteresis and delay; `led_open`, `contact_open`, `contact_short` |
-| `ss110`, `smaj33a` | `junction` | Forward junction and approximate reverse behavior |
-| `fuse0466` | `fuse` | Cold resistance, forced open/short; no melting model |
+| `aqy212sx` | `led`, `contact` | LED and isolated contact. It closes after the turn-on time above the operate current, opens after the turn-off time below the release current and keeps its state in between; `led_open`, `contact_open`, `contact_short` |
+| `ss110` | `junction` | Forward junction and approximate reverse behavior |
+| `smaj33a`, `tvs` | `junction` | Clamping that rises with heat. State `stress`: an index of the pulse rating, 1 at the end of a rated pulse. No prediction that the part survives |
+| `fuse0466`, `thermal_fuse` | `fuse` | Heats, cools and opens once; forced open/short. States `melting`, `temperature` and `opened` |
 | `lmr36510a`, `buck_averaged` | `input`, `inductor` | Averaged step-down converter: losses, dropout, start-up and loop response. Needs one inductor at the switch pin |
 | `lmr36510a_switching`, `buck_switching` | `input`, `inductor` | The same converters pulse by pulse, for short windows: ripple, peak current and input current edges |
-| `tps2116` | `primary`, `secondary` | Supply selection, cold-start slew and idealized reverse blocking |
-| `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD |
+| `tps2116`, `power_mux` | `primary`, `secondary` | [Two-input supply selection](power-mux.md) with a gap between the inputs, hysteresis, reverse blocking and cold start |
+| `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 | `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
-| `tlv803ea29` | `sink` | Reset threshold, hysteresis and delayed release |
+| `tlv803ea29` | `sink` | Fixed reset threshold with hysteresis. Ignores short dips as its datasheet curve says; a longer one restarts the whole release delay |
 
 For example, `{"id":"button","kind":"device_current","ref":"K1","observable":"contact"}`
 measures current entering terminal `a`. A contact circuit needs its own
@@ -150,22 +196,34 @@ return and reference path. Relay isolation does not establish dielectric
 withstand. The [converter models](buck-model.md) show the loop response or the
 ripple, depending on the form, but not EMI.
 
-New `lmr36510a` bindings use version 3. New `tps2116` bindings use version 2.
-The mux uses the MODE voltage
-and PR1 decision even when VIN2 is absent. Its cold-start ramp uses typical
-10–90% rise times. It does not model the break between sources. Saved
-version 1 digests select the original emitters; regenerate a fixture to
-adopt the new models.
+New `lmr36510a` and `tps2116` bindings use version 3. New `aqy212sx`,
+`tlv803ea29` and `tps3808g01` bindings use version 2. The mux uses the MODE
+voltage and PR1 decision even when VIN2 is absent. It leaves both paths off
+for the typical switchover delay and starts with the typical turn-on delay and
+10–90% rise. Saved digests select the earlier emitters, whose mux has no gap
+between the sources; regenerate a fixture to adopt the new models.
 
 Rated passives such as `4.7uF 100V` and `220Ω 1%` use their nominal value.
 Ratings do not create limits or automatic corners. For example, a corner
 can specify `{"id":"warm","temperature_c":50,"source_resistance_ohm":{"supply":1},
 "variations":{"C1":{"derating":0.6,"esr_ohm":0.02},"R1":{"tolerance_pct":1,"tempco_ppm":100}}}`.
 The value scales by `(1 + tolerance_pct/100) × derating × (1 + tempco_ppm × (temperature_c - 25)/1e6)`.
-`esr_ohm` adds series resistance to capacitors or inductors. Specifying
-`saturation_a` blocks compilation because the linear inductor cannot
-predict saturation. The packaged models and these physical variations
-are excluded from manufacturing qualification even with a matching approval.
+`esr_ohm` adds series resistance to capacitors and inductors, `esl_h` series
+inductance to capacitors and resistors. `bias` and `temperature` take [curves
+from a datasheet](variability.md#describe-real-capacitors-and-inductors)
+instead of one number. An inductor with `saturation_a` needs a `bias` curve
+that reaches this current, otherwise the bench does not compile. The packaged
+models and these physical variations are excluded from manufacturing
+qualification even with a matching approval.
+
+A run is refused if a part leaves the data of its model, for example the
+[`bias` curve](variability.md) of a capacitor. The curve has to reach at least
+1 mV, or 1 µA for a coil. Every time point that the solver accepts is compared
+with the end of the data, to one millionth of it. Points before `record_from_s`
+count too, and so does the operating point of an `ac` analysis. One check
+judges only the last point: a run is refused if it ends while a fuse is still
+melting. Close to the end of the data, a coarse step can refuse a run whose
+exact solution stays just inside. A smaller `max_step_s` may resolve it.
 
 `peak_abs` measures magnitude. Transient checks include `i2t` (A²s),
 `duration_below`, `longest_above`, `longest_below` and `pulse_count`
@@ -261,10 +319,13 @@ sensitivity, not a guaranteed worst case. The gate does not change
 qualification. Its engine runs [case matrices of any design](transfer-gate.md#build-a-gate-for-another-circuit).
 
 With USB absent, a separate 20 V, 150 ms shutdown at zero programmed MCU
-load left the MCU running below 3 V for up to 2.94 ms, beyond the 1 ms
-allowance. At 100 and 500 mA the longest exposures were 0.50 and 0.27 ms.
-See the [packaged stress cases](../examples/garage-controller/simulation/README.md)
-for fuse and unloaded-buck findings. In Lab, open **Simulation limitations**
+load left EN above 0.6 V while the rail was below 3 V for up to 2.94 ms,
+beyond the 1 ms allowance. This observes levels, not the execution of code. At
+100 and 500 mA the longest times were 0.50 and 0.27 ms. The packaged board with
+an assumed load of 29.5 mA takes 1.2 ms, which still fails. Nobody has measured
+what the board draws while its supply fades. See
+[failing checks in detail](../examples/garage-controller/simulation/README.md#failing-checks-in-detail)
+for this case, the fuse and the unloaded buck. In Lab, open **Simulation limitations**
 for run-specific assumptions.
 
 ### Explore a characterized input
@@ -280,7 +341,8 @@ Supported inputs include capacitor bias derating, buck efficiency, GPIO
 source resistance, PR1 hysteresis and 3V3 feed resistance. The solver uses
 a 4 mV minimum hysteresis for numerical stability and reports substitutions.
 The [opener stress bench](../examples/garage-controller/simulation/stress.py)
-also accepts the first three through `sensitivity_design`.
+also accepts the first three through `sensitivity_design`. It takes an
+efficiency only with `{"lmr36510a": "2"}`, because version 3 computes its losses.
 
 For a routed feed estimate, supply `board` as the generated KiCad PCB
 `Path` and `stack` as a [Stackup](../tracecad/sim/route_resistance.py).

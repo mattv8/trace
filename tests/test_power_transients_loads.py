@@ -8,7 +8,13 @@ from power_transients_reference import circuit, integrate, part, run, voltage
 from pydantic import ValidationError
 
 from tracecad.sim.contracts import LoadCurrent
-from tracecad.sim.loads import ESP32_CURRENTS, Phase, bursts, load_current
+from tracecad.sim.loads import (
+    ESP32_CHIP,
+    ESP32_MINI_1_PEAK,
+    Phase,
+    bursts,
+    load_current,
+)
 
 FARAD, ESR, SOURCE_OHM = 470e-6, 0.05, 4.0
 
@@ -180,7 +186,41 @@ def test_profile_refuses_impossible_sequences(phases, message):
         load_current(phases, edge_s=1e-6, knee_v=1.8)
 
 
+@pytest.mark.parametrize("phase", [Phase(True, 1.0), Phase("0.1", 1.0), Phase(math.nan, 1.0), Phase(math.inf, 1.0),
+                                   Phase(0.1, True), Phase(0.1, math.nan), Phase(0.1, math.inf)])
+def test_profile_refuses_what_is_not_a_finite_number(phase):
+    """True is not a current of 1 A, and a comparison with NaN lets everything pass."""
+    with pytest.raises(ValueError, match="must be a finite"):
+        load_current([Phase(0.05, 1.0), phase], edge_s=1e-6, knee_v=1.8)
+
+
+@pytest.mark.parametrize("edge", [0, 0.0, -1e-6, math.nan, math.inf, True, "1e-6", None])
+def test_profile_needs_a_finite_edge(edge):
+    """Without an edge two points would share one time, and the bench could not be built."""
+    with pytest.raises(ValueError, match="edge_s must be a finite positive number"):
+        load_current([Phase(0.05, 1.0), Phase(0.1, 1.0)], edge_s=edge, knee_v=1.8)
+
+
+def test_every_accepted_profile_is_a_valid_load():
+    for edge in (1e-9, 1e-6, 0.9e-3):
+        points = load_current([Phase(0, 1e-3), Phase(1, 1e-3), Phase(0.2, 2e-3)], edge_s=edge, knee_v=1.8)["points"]
+        times = [time for time, _ in points]
+        assert all(later > earlier for earlier, later in pairwise(times))
+        LoadCurrent(kind="pwl", value=0.0, knee_v=1.8, points=points)
+
+
 def test_documented_currents_name_their_table():
-    assert ESP32_CURRENTS["transmit_80211b"].maximum_a == 0.379
-    assert ESP32_CURRENTS["modem_sleep_240mhz"].minimum_a == 0.030
-    assert all("datasheet" in current.source and "table" in current.source for current in ESP32_CURRENTS.values())
+    assert ESP32_CHIP["modem_sleep_240mhz"][:2] == (0.030, 0.068)
+    assert ESP32_CHIP["transmit_80211b"][:2] == (0.240, 0.240)
+    assert ESP32_MINI_1_PEAK["transmit_80211b"][:2] == (0.379, 0.379)
+    for current in (*ESP32_CHIP.values(), *ESP32_MINI_1_PEAK.values()):
+        assert "datasheet" in current.source
+        assert "table" in current.source
+        assert 0 < current.minimum_a <= current.maximum_a
+
+
+@pytest.mark.parametrize("state", ["transmit_80211b", "transmit_80211g", "transmit_80211n"])
+def test_chip_and_module_figures_are_two_test_conditions_and_not_a_range(state):
+    """The chip sends half of the time. The module's peak for that half and 0.1 A of receiving give the same average."""
+    peak, listening = ESP32_MINI_1_PEAK[state].maximum_a, ESP32_CHIP["receive"].maximum_a
+    assert (peak + listening) / 2 == pytest.approx(ESP32_CHIP[state].maximum_a, rel=0.011)
