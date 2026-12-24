@@ -10,8 +10,9 @@ _LONGEST_DOUBT = 2.0
 _FIRST_STEPS = 100  # The first step of a run is a hundredth of the time to the first corner of a source.
 _BEYOND_V = 0.5
 _LAGS = 4  # What lasts for three lags is seen, at the latest 2.3 lags after it happened. The fourth is a margin.
-# Larger values of either leave a rounding noise in the currents that the tightest tolerances do not accept as solved.
+# From 1e7 V on, the last digit exceeds the tightest `vntol` of a bench, and the solver iterates up to a third more.
 _REFERENCE_V = -1e5
+_REFERENCE_LOAD_A = 1000
 _FARAD = 1e-15
 
 
@@ -27,6 +28,10 @@ def reference(node: str, within_s: float) -> list[str]:
         # decision needs. It must not be shorter: the solver also takes the order of its equations from this step, and in a
         # much shorter one every capacitor of the circuit outweighs everything else.
         f"v{node} {node} 0 pwl(0 {_REFERENCE_V:.17g} {_FIRST_STEPS * within_s:.17g} {_REFERENCE_V:.17g})",
+        # The solver holds the current of every voltage source to its tolerance. Without this load, most of the time only the
+        # rounding of the capacitors flows here. In a very short step it exceeds the 1 pA allowed, and the run can stand still.
+        # Of 1 kA at least 0.1 mA is allowed, at a reltol of 1e-7. A hundred capacitors round less in all steps above 3e-20 s.
+        f"i{node} {node} 0 {_REFERENCE_LOAD_A}",
         f".model {node}up sw(ron=1e12 roff=1e12 vt={_YES_V + _BEYOND_V:.17g} vh=0)",
         f".model {node}down sw(ron=1e12 roff=1e12 vt=-{_BEYOND_V:.17g} vh=0)",
     ]

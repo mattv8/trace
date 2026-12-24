@@ -401,7 +401,10 @@ _INFERRED_MARGIN = ("Inferred, not a published limit: SLVSFG1A section 6.5 tests
                     f"VIN2 > VIN1 + 0.2 V, and TI's forum quotes around 100 and 200 mV ({_E2E}).")
 _TPS2116_ASSUMPTIONS = {
     "priority_hysteresis": Assumption(1e-4, 0.004, 0.004, "V", (
-        f"TI states that PR1 has no hysteresis ({_E2E}). 4 mV matches the garage Lab model.")),
+        f"TI states that PR1 has no hysteresis ({_E2E}). The model needs a band, or a level at the threshold would follow the "
+        "solver's error. 4 mV are 0.4 % of the reference: four times the solver's default tolerance at 1 V, and far below the "
+        "spread of 0.92 to 1.08 V. But they hide chatter: an input that lifts PR1 by less than that when it loses the load "
+        "changes once here, and may chatter in the real part. Declare 1e-4 V, the smallest value, to see it.")),
     "uvlo": Assumption(1.6, 1.6, 1.6, "V", (
         "The minimum recommended input and the valid level of the truth table; TI publishes no threshold.")),
     "uvlo_hysteresis": Assumption(0.05, 0.05, 0.05, "V", "Not published."),
@@ -551,7 +554,7 @@ class TPS2116:
             ],
         },
         "3": {
-            "digest": "00778fe6f3aa2af04bd69d189cbacb868b3db7cd763172c6b19a1687db0a943d",
+            "digest": "c4ddc197f9a0a5b9aab05fe461431f79e4e92e4010775cde3bbf73b75d7580c7",
             "characterization": {
                 "part": "TPS2116",
                 "facts": {name: limit._asdict() for name, limit in (_TPS2116_LIMITS | _TPS2116_FIXED).items()},

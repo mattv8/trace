@@ -136,6 +136,25 @@ def test_a_held_decision_waits_for_the_other_threshold(tmp_path, method, reltol)
     assert changes == pytest.approx([1.09524e-3, 4.09091e-3], abs=WITHIN)
 
 
+def test_the_reference_carries_a_current_that_hides_the_rounding_of_its_capacitors(tmp_path):
+    """The solver holds this current to its tolerance. Of nothing but rounding, 1 pA is hard to reach in a very short step."""
+    lines = ["vx x 0 pwl(0 0 1p 2 1 2)", *reference("ref", WITHIN), *decision("d", "ref", "v(x)>1", WITHIN)]
+    rows, _ = _run(tmp_path, [*lines, "bload load 0 v=i(vref)"], 1e-5, 1e-6, ["load", "ref"], "method=trap")
+    assert all(amperes == pytest.approx(-1000) and volts == -1e5 for _, amperes, volts in rows)
+
+
+@pytest.mark.parametrize(("ohms", "farads", "edge"), [
+    (100, 1e-9, 1e-9), (1000, 1e-10, 1e-12), (1000, 1e-10, 1e-10), (1000, 1e-9, 1e-9), (10000, 1e-10, 1e-11)])
+def test_a_run_at_the_tightest_tolerance_gets_to_its_end(tmp_path, ohms, farads, edge):
+    """Without the load on the reference all five stood still, but only on amd64."""
+    stop = 20 * ohms * farads
+    lines = [f"vx x 0 pwl(0 0 {edge:g} 2 1 2)", f"rx x y {ohms:g}", f"cx y 0 {farads:g}", *reference("ref", WITHIN),
+             *(line for n in range(3) for line in decision(f"d{n}", "ref", f"v(y)<1.{n}", WITHIN))]
+    rows, _ = _run(tmp_path, lines, stop, stop / 100, ["y", "d0"], "method=trap reltol=1e-7")
+    end, _, below = rows[-1]
+    assert end == pytest.approx(stop) and below < 0.1
+
+
 def test_the_limiter_sees_a_clipped_copy_of_the_node(tmp_path):
     """The trapezoidal rule can carry the node itself past the thresholds of the limiter. A step of 100 times `within_s` then passed here."""
     visits = (0.43, 0.48, 360, 2500, 0.65, 0.067, 63, 12, 0.57, 0.45, 5.6, 0.095, 280, 0.088, 0.041, 0.22)
