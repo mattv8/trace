@@ -104,6 +104,19 @@ def _changes(times: list[float], closed: list[bool]) -> list[tuple[float, float]
     return [span for span, (before, after) in zip(pairwise(times), pairwise(closed), strict=True) if after != before]
 
 
+def _wire_contact(design: dict, **nets: str) -> dict:
+    """The same design with the sides a and b of the contact on other nets."""
+    contact = next(part for part in design["components"] if part["ref"] == "K1")
+    pads = models.inspect("aqy212sx")["pin_map"]
+    contact["pins"] |= {pads[side]: net for side, net in nets.items()}
+    return design
+
+
+def _to_ground(model: str, value: str, net: str) -> tuple[dict, dict]:
+    """A resistor or capacitor from a net to ground."""
+    return {"value": value, "pins": {"1": net, "2": "GND"}}, {"model": model, "pin_map": {"p": "1", "n": "2"}}
+
+
 NMOS = ({"value": "nmos", "pins": {"1": "CATHODE", "2": "GATE", "3": "GND"}},
         {"model": "nmos", "pin_map": {"d": "1", "g": "2", "s": "3"}, "parameters": {"vto": 1.0, "kp": 0.3}})
 NPN = ({"value": "npn", "pins": {"1": "CATHODE", "2": "BASE", "3": "GND"}},
@@ -188,14 +201,52 @@ def test_a_contact_that_has_not_been_closed_for_long_opens_sooner(share, of_the_
 
 @requires_ngspice
 @pytest.mark.parametrize("method", ["trap", "gear"])
-def test_a_contact_that_takes_the_current_of_its_own_led_chatters(method):
-    """A capacitor holds the voltage at the LED up, so the solver finds a way. How fast it chatters depends on the settings."""
-    capacitor = ({"value": "10u", "pins": {"1": "LED", "2": "GND"}}, {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}})
-    design = _relay(_steps((0, 0.0), (1e-3, 9.0)), {"C1": capacitor}, duration_s=5e-3, step_s=1e-5, solver={"method": method})
-    contact = next(part for part in design["components"] if part["ref"] == "K1")
-    contact["pins"][models.inspect("aqy212sx")["pin_map"]["a"]] = "LED"
-    times, _, closed = _samples(design)
+def test_a_contact_that_takes_the_current_of_its_own_led_chatters_beside_a_capacitor(method):
+    """The capacitor holds the voltage at the LED up for a while. How fast the contact chatters depends on the settings."""
+    design = _relay(_steps((0, 0.0), (1e-3, 9.0)), {"C1": _to_ground("capacitor", "10u", "LED")},
+                    duration_s=5e-3, step_s=1e-5, solver={"method": method})
+    times, _, closed = _samples(_wire_contact(design, a="LED"))
     assert len(_changes(times, closed)) > 10
+
+
+@requires_ngspice
+@pytest.mark.parametrize("step", [1e-6, 1e-4])
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_a_contact_that_takes_the_current_of_its_own_led_rests_partly_closed(method, step):
+    """It leaves the LED what keeps the charge where it is, a current between the two limits, and takes the rest."""
+    design = _relay(_steps((0, 0.0), (1e-3, 9.0)), duration_s=5e-3, step_s=step, solver={"method": method})
+    wave = solve(_wire_contact(design, a="LED"), {}).wave
+    led, contact = (trace["values"][-1] for trace in wave["traces"])
+    assert TYPICAL["release_current"] <= led <= TYPICAL["operate_current"] * 1.0005
+    assert led + contact == pytest.approx(7.93e-3, rel=0.01)
+
+
+@requires_ngspice
+@pytest.mark.parametrize(("method", "reltol", "farads"), [
+    ("gear", 1e-5, "1n"), ("gear", 1e-5, "10n"), ("trap", 1e-6, "1n"), ("trap", 1e-7, "100n"), ("gear", 1e-7, "1u")])
+def test_a_contact_closes_into_an_empty_capacitor(method, reltol, farads):
+    """With a contact that conducts at once, all five runs stopped at the moment of closing."""
+    parts = {"C1": _to_ground("capacitor", farads, "OUT"), "R3": _to_ground("resistor", "100", "OUT")}
+    design = _relay(_steps((0, 0.0), (1e-3, 9.0), (3e-3, 0.0)), parts, solver={"method": method, "reltol": reltol})
+    times, _, closed = _samples(_wire_contact(design, a="PANEL", b="OUT"))
+    (_, closes), (_, opens) = _changes(times, closed)
+    assert closes - 1e-3 == pytest.approx(TYPICAL["turn_on_time"], rel=0.01)
+    assert opens - 3e-3 == pytest.approx(TYPICAL["turn_off_time"], rel=0.01)
+
+
+@requires_ngspice
+@pytest.mark.parametrize(("a", "b", "sign"), [("LOOP", "GND", 1), ("GND", "LOOP", -1)])
+def test_the_contact_conducts_both_ways_with_its_resistance(a, b, sign):
+    wave = solve(_wire_contact(_relay(_steps((0, 0.0), (1e-3, 9.0))), a=a, b=b), {}).wave
+    assert wave["traces"][1]["values"][-1] == pytest.approx(sign * 24 / (1000 + TYPICAL["on_resistance"]), rel=1e-6)
+
+
+def test_no_source_lies_in_the_path_of_the_contact():
+    """Beside a large capacitor its current would be little more than rounding, and on amd64 some runs stood still."""
+    part = Element("K1", "aqy212sx", ("anode", "cathode", "a", "b"), TYPICAL, {"version": "2"})
+    sources = [line.split()[1:3] for line in photomos.emit(part, 0, None) if line.startswith("v")]
+    assert sources and not any({"a", "b"} & set(nodes) for nodes in sources)
+
 
 
 @requires_ngspice

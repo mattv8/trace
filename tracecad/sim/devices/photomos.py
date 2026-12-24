@@ -29,8 +29,11 @@ LIMITATIONS = [
      "the shortest time that the current stays on either side of a threshold. A run that does not decide it is refused. A "
      "real part spreads far more."),
     "The switching times are those at 5 mA of LED current. At another current, declare the times of its datasheet curve.",
-    ("A contact that takes away the current of its own LED chatters at a pace that is indicative only, or the solver gives "
-     "up without naming the relay. A real one can stay partly closed and heat up."),
+    ("The contact conducts fully only 0.2 % of the turn-on time after it closes, and begins to open 0.2 % of the turn-off "
+     "time early. This is an assumption, no datasheet value. The current peak into an empty capacitor of less than about "
+     "10 uF depends on it."),
+    ("A contact that takes away the current of its own LED rests partly closed, as a real one can. With a capacitor at the "
+     "LED it chatters, at a pace that is indicative only."),
     "No output capacitance, thermal behavior, isolation breakdown or LED reverse breakdown.",
 ]
 VERSIONS = {
@@ -48,6 +51,7 @@ VERSIONS = {
 }
 # The gate charge runs on a 100 V scale. A switch element tolerates a 50 mV change per solver step, 0.05 % of it.
 _FULL_V, _HALF_V = 100, 50
+_CLOSING_V = 0.1  # The contact closes evenly while the charge rises this far above the middle, 0.2 % of the turn-on time.
 _SHARPNESS = 500  # The LED current is followed within this fraction of the shorter switching time.
 _SHORTEST_S, _LONGEST_S = 1e-6, 1.0  # Relays with a photovoltaic driver need 10 us to 10 ms.
 
@@ -76,26 +80,23 @@ def emit(part: Element, index: int, fault: str | None) -> list[str]:
     anode, cathode, a, b = part.nodes
     z = f"z{index}"
     led, contact = f"led{z}", f"contact{z}"
-    lines = [f"vled{z} {anode} {led} 0", f"vcontact{z} {a} {contact} 0"]
-    if fault != "led_open":
-        lines += [f".model ledmodel{z} d(is=1e-15 n=1.5)",
-                  f"dled{z} {led} {cathode} ledmodel{z}"]
+    drive_side = [f"vled{z} {anode} {led} 0"]
+    in_series = [f"vcontact{z} {a} {contact} 0"]
+    diode = [] if fault == "led_open" else [f".model ledmodel{z} d(is=1e-15 n=1.5)", f"dled{z} {led} {cathode} ledmodel{z}"]
     if fault == "contact_short":
-        return [*lines, f"rcontact{z} {contact} {b} 1e-6"]
+        return [*drive_side, *in_series, *diode, f"rcontact{z} {contact} {b} 1e-6"]
     if fault == "contact_open":
-        return lines
+        return [*drive_side, *in_series, *diode]
     if part.manifest.get("version") == "1":
-        drive, half = _switched_drive(p, z), 0.5
-    else:
-        _check_times(part)
-        drive, half = _gate_charge(p, z), _HALF_V
-    return [
-        *lines,
-        *drive,
-        (f".model outputsw{z} sw(ron={p['on_resistance']:.17g} "
-         f"roff={p['off_resistance']:.17g} vt={half:.17g} vh=0)"),
-        f"scontact{z} {contact} {b} state{z} 0 outputsw{z}",
-    ]
+        return [
+            *drive_side, *in_series, *diode,
+            *_switched_drive(p, z),
+            (f".model outputsw{z} sw(ron={p['on_resistance']:.17g} "
+             f"roff={p['off_resistance']:.17g} vt=0.5 vh=0)"),
+            f"scontact{z} {contact} {b} state{z} 0 outputsw{z}",
+        ]
+    _check_times(part)
+    return [*drive_side, *diode, *_gate_charge(p, z), *_contact(p, z, a, b)]
 
 
 def _check_times(part: Element) -> None:
@@ -129,6 +130,26 @@ def _gate_charge(p: dict, z: str) -> list[str]:
         *doubt(lit, shared, within),
         *doubt(dark, shared, within),
         *state(charge, shared, f"({above}) ? {up} : (({below}) ? {down} : 0)", f"({above}) ? {_FULL_V} : 0"),
+    ]
+
+
+def _contact(p: dict, z: str, a: str, b: str) -> list[str]:
+    """The path through the contact, and a copy of its current for the measuring source.
+
+    A source within the path would also collect the rounding errors of all capacitor currents at its ends. Beside a large
+    capacitor the solver would then repeat ever shorter steps. The contact does not close at once either: at a tight
+    tolerance no step is short enough for a current that jumps into an empty capacitor.
+    """
+    when_open, when_closed = 1 / p["off_resistance"], 1 / p["on_resistance"]
+    closed = f"min(max((v(state{z})-{_HALF_V})/{_CLOSING_V},0),1)"
+    current = f"v({a},{b})*({when_open:.17g}+{when_closed - when_open:.17g}*{closed})"
+    return [
+        f"bcontact{z} {a} {b} i={current}",
+        f"bamperes{z} 0 amperes{z} i={current}",
+        f"vcontact{z} amperes{z} 0 0",
+        # This switch connects nothing. It keeps the steps short where the charge passes the middle.
+        f".model middle{z} sw(ron=1e12 roff=1e12 vt={_HALF_V} vh=0)",
+        f"smiddle{z} 0 0 state{z} 0 middle{z}",
     ]
 
 

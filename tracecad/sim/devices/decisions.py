@@ -29,8 +29,9 @@ def reference(node: str, within_s: float) -> list[str]:
         # much shorter one every capacitor of the circuit outweighs everything else.
         f"v{node} {node} 0 pwl(0 {_REFERENCE_V:.17g} {_FIRST_STEPS * within_s:.17g} {_REFERENCE_V:.17g})",
         # The solver holds the current of every voltage source to its tolerance. Without this load, most of the time only the
-        # rounding of the capacitors flows here. In a very short step it exceeds the 1 pA allowed, and the run can stand still.
-        # Of 1 kA at least 0.1 mA is allowed, at a reltol of 1e-7. A hundred capacitors round less in all steps above 3e-20 s.
+        # rounding of the capacitors flows here. In a very short step it exceeds `abstol`, 1 pA by default, and the run can
+        # stand still. Of 1 kA at least 0.1 mA is allowed, at a `reltol` of 1e-7. By estimate a hundred capacitors round less
+        # in steps above 3e-20 s. That is no guaranteed bound, because the solver has no shortest step.
         f"i{node} {node} 0 {_REFERENCE_LOAD_A}",
         f".model {node}up sw(ron=1e12 roff=1e12 vt={_YES_V + _BEYOND_V:.17g} vh=0)",
         f".model {node}down sw(ron=1e12 roff=1e12 vt=-{_BEYOND_V:.17g} vh=0)",
