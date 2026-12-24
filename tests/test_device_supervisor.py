@@ -1,11 +1,39 @@
+"""The reset supervisors on real ngspice, judged by their published thresholds and delays on the solver's own samples."""
+
+import hashlib
 import math
+import shutil
 import subprocess
+from dataclasses import dataclass
+from itertools import pairwise
 
 import pytest
 
+from tracecad.sim import models
 from tracecad.sim.connectivity import Element
-from tracecad.sim.devices import supervisor
+from tracecad.sim.devices import DEVICES, supervisor, versions
+from tracecad.sim.service import inspect_design, solve
 
+requires_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+
+
+@dataclass(frozen=True)
+class Published:
+    """Typical values of a part, and the net that it watches."""
+
+    net: str
+    good: float
+    falling: float
+    rising: float
+    delay: float
+    shortest_dip: float  # At 5 % overdrive.
+
+
+PARTS = {
+    "tlv803ea29": Published("VDD", 3.3, 2.93, 2.93 * 1.012, 0.2, 10e-6),  # SLVSES2J sections 7.5 and 7.6.
+    "tps3808g01": Published("SENSE", 0.45, 0.405, 0.405 * 1.015, 0.02, 20e-6),  # SBVS050N sections 6.5 and 6.6.
+}
+NETS = {"gnd": "GND", "reset": "RESET", "vdd": "VDD", "mr": "VDD", "sense": "SENSE"}
 
 def test_tps3808_package_and_transient(tmp_path):
     from tracecad.sim.devices import describe, tps3808
@@ -119,3 +147,233 @@ def test_hysteresis_delay_and_sink_with_offset_ground(tmp_path):
     assert at(0.51)[1] > 2.8
     assert at(0.53)[1] < 0.1
     assert at(0.53)[3] > 0
+
+
+@pytest.mark.parametrize(("model", "digest", "text"), [
+    ("tlv803ea29", "600c8dd46791c81b7ba93b696a5b2e2885f4e668b9f1bd0469e2ac5c93960265",
+     "ebdc1ad1bf5bb5397b218895279d7859eecf89955a3eeb16da98362a8f5a09c3"),
+    ("tps3808g01", "46a1d20e4d0d266eedf2dac8ec3ae5548a2010dbaad9fc1f2a830b38f9c7a1fd",
+     "4a5e519f482482140ddb4d6ddc71bef8a2e0340e327ac80ce53f8269ae53de21"),
+])
+def test_first_versions_keep_their_text(model, digest, text):
+    """Saved designs pin them, so neither their manifests nor their circuits may change."""
+    released = models._released(model, versions(model)["1"]["digest"])
+    assert released["digest"] == digest
+    nodes = {"gnd": "5", "reset": "2", "vdd": "3", "mr": "3", "sense": "4"}
+    part = Element("U1", model, tuple(nodes[terminal] for terminal in released["terminals"]), released["parameters"], released)
+    assert hashlib.sha256("\n".join(DEVICES[model].emit(part, 7, None)).encode()).hexdigest() == text
+
+
+def _steps(levels: list[tuple[float, float]]) -> list[list[float]]:
+    """A source that moves to each level within 10 ns."""
+    corners = [[0.0, levels[0][1]]]
+    for time, volts in levels[1:]:
+        corners += [[time, corners[-1][1]], [time + 1e-8, volts]]
+    return [*corners, [100.0, corners[-1][1]]]
+
+
+def _supervised(model: str, levels: list[tuple[float, float]], *, supply: float = 3.3, pull: str = "47k", version: str | None = None,
+                parameters: dict | None = None, **bench) -> dict:
+    """A supervisor whose watched net steps through these levels. RESET has a pull-up to VDD and no capacitor."""
+    digest = versions(model)[version].get("digest") if version else None
+    manifest = (models._released(model, digest) if digest else None) or models.inspect(model)
+    watched = PARTS[model].net
+    sources = [{"id": "watched", "net": watched, "kind": "pwl", "value": levels[0][1], "points": _steps(levels)}]
+    if watched != "VDD":
+        sources.append({"id": "supply", "net": "VDD", "kind": "dc", "value": supply})
+    return {"name": "supervised", "components": [
+        {"ref": "U1", "mpn": manifest["mpn"], "footprint": manifest["footprint"],
+         "pins": {pad: NETS[terminal] for terminal, pad in manifest["pin_map"].items()}},
+        {"ref": "R1", "value": pull, "pins": {"1": "VDD", "2": "RESET"}},
+    ], "simulation_spec": {"version": 1, "ground": "GND", "bindings": {
+        "U1": {"model": model, "pin_map": manifest["pin_map"], "digest": manifest["digest"], "parameters": parameters or {}},
+        "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+    }, "testbenches": [{"id": "b", "analysis": "tran", "sources": sources, "probes": [
+        {"id": "supply", "kind": "voltage", "net": "VDD"}, {"id": "reset", "kind": "voltage", "net": "RESET"}], **bench}]}}
+
+
+def _add(design: dict, ref: str, model: str, nets: tuple[str, ...], value: str = "", **parameters: float) -> None:
+    """Another part, connected in the terminal order of its model."""
+    pads = {terminal: str(number) for number, terminal in enumerate(models.inspect(model)["terminals"], 1)}
+    design["components"].append({"ref": ref, "value": value or model, "pins": dict(zip(pads.values(), nets, strict=True))})
+    design["simulation_spec"]["bindings"][ref] = {"model": model, "pin_map": pads, "parameters": parameters}
+
+
+def _feed_through(design: dict, resistance: str) -> None:
+    """Move the source of the watched net behind a resistor."""
+    source = design["simulation_spec"]["testbenches"][0]["sources"][0]
+    _add(design, "R2", "resistor", ("IN", source["net"]), resistance)
+    source["net"] = "IN"
+
+
+def _samples(design: dict) -> tuple[list[float], list[float], list[float]]:
+    """Times, supply and RESET of every accepted step."""
+    wave = solve(design, {}).wave
+    supply, reset = (trace["values"] for trace in wave["traces"])
+    return wave["x"], supply, reset
+
+
+def _resets(design: dict) -> list[tuple[float, float]]:
+    """When RESET is below half its supply: first sample, and first sample after it."""
+    times, supply, reset = _samples(design)
+    found, begin = [], None
+    for time, rail, volts in zip(times, supply, reset, strict=True):
+        low = volts < 0.5 * rail
+        if low and begin is None:
+            begin = time
+        elif not low and begin is not None:
+            found.append((begin, time))
+            begin = None
+    return found if begin is None else [*found, (begin, math.inf)]
+
+
+def _dip(model: str, width: float, overdrive: float = 0.05, start: float = 1e-3) -> list[tuple[float, float]]:
+    part = PARTS[model]
+    return [(0.0, part.good), (start, part.falling * (1 - overdrive)), (start + width, part.good)]
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+@pytest.mark.parametrize("pull", ["1k", "47k", "1M"])
+@pytest.mark.parametrize(("method", "reltol", "step"), [
+    ("trap", 1e-3, 5e-4), ("trap", 1e-7, 5e-5), ("gear", 1e-2, 5e-3), ("gear", 1e-7, 5e-4)])
+def test_reset_stays_within_its_rails(model, pull, method, reltol, step):
+    """Supply on, a dip of 50 us after the release, supply off."""
+    part = PARTS[model]
+    released = 1.5 * part.delay
+    levels = [(0.0, 0.0), (1e-3, part.good), (released, 0.9 * part.falling), (released + 5e-5, part.good), (2 * released, 0.0)]
+    duration = 2.1 * released
+    design = _supervised(model, levels, pull=pull, duration_s=duration, step_s=min(step, duration / 10),
+                         solver={"method": method, "reltol": reltol})
+    _, supply, reset = _samples(design)
+    assert max(reset) > 3.26
+    assert all(-1e-3 <= volts <= rail + 1e-3 for rail, volts in zip(supply, reset, strict=True))
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+@pytest.mark.parametrize("share", [1.2, 5, 100])
+def test_every_noticed_dip_restarts_the_whole_delay(model, share):
+    part = PARTS[model]
+    width = share * part.shortest_dip
+    [(asserted, released)] = _resets(_supervised(model, _dip(model, width), duration_s=1.2 * part.delay, step_s=part.delay / 200))
+    assert 1e-3 < asserted < 1e-3 + max(width, 40e-6)
+    assert released - (1e-3 + width) == pytest.approx(part.delay, rel=2e-3)
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+def test_a_second_dip_restarts_the_delay_unless_it_is_too_short(model):
+    part = PARTS[model]
+    halfway = 1e-3 + part.delay / 2
+    for share, counted_from in ((1.5, halfway), (0.5, 1e-3)):
+        width = share * part.shortest_dip
+        levels = _dip(model, 1.5 * part.shortest_dip) + _dip(model, width, start=halfway)[1:]
+        [(_, released)] = _resets(_supervised(model, levels, duration_s=2 * part.delay, step_s=part.delay / 200))
+        assert released - counted_from == pytest.approx(part.delay, rel=5e-3), share
+
+
+@requires_ngspice
+@pytest.mark.parametrize(("model", "overdrive", "share"), [
+    # Shortest noticed dip relative to 5 % overdrive, read from SLVSES2J figure 7-26 and SBVS050N figure 6-5.
+    ("tlv803ea29", 0.05, 1.0), ("tlv803ea29", 0.10, 0.70), ("tlv803ea29", 0.25, 0.44), ("tlv803ea29", 0.50, 0.31),
+    ("tps3808g01", 0.01, 2.38), ("tps3808g01", 0.05, 1.0), ("tps3808g01", 0.10, 0.61), ("tps3808g01", 0.45, 0.19),
+])
+def test_deeper_dips_are_noticed_sooner(model, overdrive, share):
+    part = PARTS[model]
+    for factor, noticed in ((0.85, False), (1.15, True)):
+        width = factor * share * part.shortest_dip
+        design = _supervised(model, _dip(model, width, overdrive), duration_s=2e-3, step_s=1e-4)
+        assert any(released == math.inf for _, released in _resets(design)) is noticed, factor
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+def test_reset_follows_the_declared_thresholds(model):
+    """Just above the falling threshold and just below the rising one nothing changes."""
+    part = PARTS[model]
+    levels = [(0.0, part.good), (1e-3, 1.001 * part.falling), (4e-3, 0.999 * part.falling), (5e-3, 0.999 * part.rising), (8e-3, 1.001 * part.rising)]
+    [(asserted, released)] = _resets(_supervised(model, levels, parameters={"release_delay": 1e-3}, duration_s=1e-2, step_s=1e-4))
+    assert 4e-3 < asserted < 4.1e-3
+    assert released == pytest.approx(9e-3, abs=1e-5)
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+@pytest.mark.parametrize(("method", "reltol", "steps"), [("trap", 1e-3, 1000), ("gear", 1e-2, 10)])
+def test_a_reset_that_browns_out_its_own_supply_repeats_after_the_whole_delay(model, method, reltol, steps):
+    """RESET switches on a load that pulls the watched net 13 % below its threshold, so the load goes off again."""
+    part = PARTS[model]
+    design = _supervised(model, [(0.0, 0.5 * part.good), (1e-6, part.good)], duration_s=4.5 * part.delay, step_s=part.delay / steps,
+                         solver={"method": method, "reltol": reltol})
+    _feed_through(design, "10")
+    _add(design, "R3", "resistor", (part.net, "DRAIN"), "33")
+    _add(design, "Q1", "nmos", ("DRAIN", "RESET", "GND"), vto=1.0, kp=10.0)
+    releases = [end for _, end in _resets(design)][:4]
+    rounds = [later - earlier for earlier, later in pairwise([0.0, *releases])]
+    assert rounds == pytest.approx([part.delay] * 4, rel=2e-3)
+
+
+@requires_ngspice
+@pytest.mark.parametrize(("supply", "released"), [(1.5, False), (1.7, True), (6.5, True)])
+def test_tps3808_works_over_its_supply_range(supply, released):
+    """Specified from 1.7 V. Below that, RESET stays low although SENSE is good (SBVS050N section 7.4.2)."""
+    levels = [(0.0, 0.0), (1e-3, PARTS["tps3808g01"].good)]
+    [(_, end)] = _resets(_supervised("tps3808g01", levels, supply=supply, duration_s=0.03, step_s=1e-4))
+    assert end == (pytest.approx(21e-3, rel=2e-3) if released else math.inf)
+
+
+@requires_ngspice
+@pytest.mark.parametrize(("model", "delay"), [("tlv803ea29", 10.0), ("tps3808g01", 1.0)])
+def test_the_longest_delay_ends(model, delay):
+    levels = [(0.0, 0.0), (1e-3, PARTS[model].good)]
+    design = _supervised(model, levels, parameters={"release_delay": delay}, duration_s=1.2 * delay, step_s=delay / 100)
+    assert _resets(design)[-1][1] == pytest.approx(delay + 1e-3, rel=2e-3)
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("good", [False, True])
+def test_a_run_starts_with_the_reset_that_its_voltages_leave(model, declared, good):
+    """With settled delays, also when `initial_v` declares the voltage of the watched net."""
+    part = PARTS[model]
+    volts = part.good if good else 0.9 * part.falling
+    design = _supervised(model, [(0.0, volts)], duration_s=1e-3, step_s=1e-5)
+    if declared:
+        _feed_through(design, "10")
+        _add(design, "C1", "capacitor", (part.net, "GND"), "100u")
+        design["simulation_spec"]["testbenches"][0]["initial_v"] = {part.net: volts}
+    assert _resets(design) == ([] if good else [(0.0, math.inf)])
+
+
+@requires_ngspice
+def test_first_versions_have_the_faults_that_their_reports_name():
+    """The report tells owners of saved designs about them. Without these faults that text would be wrong."""
+    first_release = [(0.0, 0.0), (1e-3, 3.3)]
+    resets = [_samples(_supervised("tlv803ea29", first_release, version="1", pull=pull, duration_s=0.3, step_s=1e-3))[2]
+              for pull in ("22k", "47k", "100k")]
+    assert max(abs(volts) for reset in resets for volts in reset) > 10
+    for model, width in (("tlv803ea29", 15e-6), ("tps3808g01", 10e-6)):
+        delay = PARTS[model].delay
+        [(_, released)] = _resets(_supervised(model, _dip(model, width, 0.5), version="1", duration_s=1.2 * delay, step_s=delay / 2000))
+        assert released < 0.7 * delay, model
+    levels = [(0.0, 0.0), (1e-3, PARTS["tps3808g01"].good)]
+    assert _resets(_supervised("tps3808g01", levels, supply=1.8, version="1", duration_s=0.2, step_s=1e-4)) == [(0.0, math.inf)]
+    design = _supervised("tlv803ea29", first_release, version="1", parameters={"release_delay": 3.0}, duration_s=9.0, step_s=1e-2)
+    assert _resets(design)[-1][1] == math.inf
+
+
+@pytest.mark.parametrize("model", PARTS)
+def test_a_pinned_first_version_is_reported(model):
+    saved, current = (inspect_design(_supervised(model, _dip(model, 1e-3), version=version, duration_s=2e-3, step_s=1e-4))["diagnostics"]
+                      for version in ("1", None))
+    [warning] = [item for item in saved if item["code"] == "KNOWN_FAULT"]
+    assert warning["message"].startswith(f"U1 ({model} version 1): ") and warning["message"].endswith(" Version 2 cures it.")
+    assert not any(item["code"] == "KNOWN_FAULT" for item in current)
+
+
+def test_a_dip_cannot_be_noticed_after_the_output_has_changed():
+    supervisor.validate({"glitch_immunity": 10e-6, "assertion_delay": 30e-6})
+    with pytest.raises(ValueError, match="assertion_delay"):
+        supervisor.validate({"glitch_immunity": 50e-6, "assertion_delay": 30e-6})
