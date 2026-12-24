@@ -147,6 +147,7 @@
         "corners": [{"id": "filtered"}, {"id": "filter-missing", "variations": {"C10": {"derating": 0.001}}}],
         "assertions": [
           {"id": "rail-minimum", "requirement": "retention", "probe": "logger-rail", "metric": "min", "minimum": 2.4},
+          {"id": "dips-happen", "requirement": "single-transfer", "probe": "main-rail", "metric": "min", "maximum": 2.84},
           {"id": "no-takeover", "requirement": "single-transfer", "probe": "backup-current", "metric": "pulse_count", "threshold": 0.004, "maximum": 0}
         ]
       },

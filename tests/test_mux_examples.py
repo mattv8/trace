@@ -65,6 +65,20 @@ def test_example_passes_and_fails_where_it_should(case):
     assert {check["status"] for check in results.values()} <= {"pass", "fail"}
 
 
+@pytest.mark.parametrize(("name", "bench", "missing", "noticed"), [
+    ("usb-battery", "disabled", {"usb": 0.0, "cell": 0.0}, "rail-before"),
+    ("backup-supply", "short-main-dips", {"main": 2.95}, "dips-happen")])
+def test_check_notices_that_nothing_happened(name, bench, missing, noticed):
+    """Without a supply the output is off as asked, and without dips nothing takes over. That must not pass."""
+    design = load(name)
+    bench = next(entry for entry in design["simulation_spec"]["testbenches"] if entry["id"] == bench)
+    for source in bench["sources"]:
+        source["value"] = missing.get(source["id"], source["value"])
+    corner = (bench.get("corners") or [{"id": "nominal"}])[0]["id"]
+    results = solve(design, {"bench": bench["id"], "corner": corner}).checks()
+    assert {check["name"] for check in results if check["status"] == "fail"} == {noticed}
+
+
 @pytest.mark.parametrize(("corner", "cell_v", "delay_s", "stored_f"), [
     ("nominal", 3.8, 6.73e-6, 23.5e-6), ("low-cell", 3.3, 6.2e-6, 23.5e-6), ("low-cell-little-storage", 3.3, 6.2e-6, 4.7e-6)])
 def test_cell_takeover_follows_from_the_margin_and_the_storage(corner, cell_v, delay_s, stored_f):

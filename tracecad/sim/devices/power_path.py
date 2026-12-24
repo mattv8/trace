@@ -7,20 +7,27 @@ from typing import ClassVar
 
 from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
+from .decisions import decision, doubt, doubt_guard, held, reference, state, yes
 
 _SWITCH_WIDTH_V = 0.05  # Numerical interpolation, not device hysteresis.
 _MODE_LOW_MAX_V = 0.35
 _MODE_HIGH_MIN_V = 1.0
 _AP2112_DISCHARGE_OHM = 60  # Diodes DS39724 Rev. 2-2, AP2112-3.3 electrical characteristics.
 
-# Gates and timers of the break-before-make model run on a 100 V scale. A switch element tolerates a
-# 50 mV change per solver step, so this scale resolves a transfer to 0.05 %.
-_GATE_ON_V = 100
-_GATE_OFF_V = 10  # A path does not conduct at or below this level.
-_TIMER_DONE_V = 100  # The path turns on between this level and 1 V above it, never early.
-_TIMER_REST_V = 120  # Reverse current has to drain a finished timer from here before the path opens.
-_BEYOND_V = 13  # A step limit this far outside the 100 V range cuts a jump across the range to a tenth.
-_SETTLED_BAND_V = 0.02  # Width of the PR1 decision in an operating point, just below its threshold.
+# What the model adds to the declared values. docs/power-mux.md says what each of them can change.
+_DECISION_PART = 1 / 200  # Time that a decision may take, as a part of the shortest declared time.
+_LONGEST_DECISION_S = 50e-9
+_GATE_FACTOR = 4  # A gate takes this much longer, or cutting its current would shake every lead of the circuit.
+_EXACT = 1e-5  # A level this close to a threshold, as a share of it or of the band if that is narrower, has reached it.
+_FINISHED = 1.1  # Where a finished timer or soft start rests, clear of its end at 1.
+_EMPTY = 1e-6  # So low that the speed of emptying does not enter the next delay.
+_AT_START = 2  # How many times further inside its band a level has to be at time zero, so that the run keeps the choice.
+_REPETITIONS = 5  # In an operating point: so often in a row a decision has to be asked for before it changes.
+_OPENING = 2  # From the decision to open until the current ends, in times of a decision. The response time contains it.
+_BACKWARDS_V = 1e-4  # The solver repeats a step in which the output passes its input by more than this.
+_OPEN = 0.1  # A path does not conduct before its gate has moved this far.
+_DISCHARGED_V = 1e-3  # An output declared at no more than this starts with the turn-on delay.
+_NARROWEST_BAND_V = 1e-4
 _ORDERED = (("priority_hysteresis", "priority_reference"), ("uvlo_hysteresis", "uvlo"),
             ("reverse_release", "reverse_blocking"), ("mode_low", "mode_high"))
 
@@ -39,8 +46,10 @@ def _validate(parameters: dict, bounds: dict[str, tuple[float, float]]) -> None:
         if not math.isfinite(value) or not lower <= value <= upper:
             raise ValueError(f"invalid {name}")
     for lower_name, upper_name in _ORDERED:
-        if lower_name in parameters and upper_name in parameters and parameters[lower_name] >= parameters[upper_name]:
-            raise ValueError(f"{lower_name} must be below {upper_name}")
+        if {lower_name, upper_name} <= set(parameters):
+            distance = parameters[upper_name] - parameters[lower_name]
+            if distance < _NARROWEST_BAND_V * (1 - 1e-9):
+                raise ValueError(f"{lower_name} must be at least {_NARROWEST_BAND_V * 1e3:g} mV below {upper_name}")
 
 
 def _startup_ramp(index: int, ground: str, output: str, selected: str, voltage: str) -> tuple[list[str], str]:
@@ -118,7 +127,7 @@ class _Times:
     switchover: Callable[[str], str]
     lead: Callable[[str], str]  # From turn-on to the start of the ramp.
     ramp: Callable[[str], str]  # From zero to full output.
-    shortest_switchover: float
+    shortest: float
 
 
 def _startup(delay: float, rise: float) -> tuple[float, float]:
@@ -126,10 +135,9 @@ def _startup(delay: float, rise: float) -> tuple[float, float]:
     return delay - rise / 8, rise / 0.8
 
 
-def _smoothstep(voltage: str, low: float, high: float) -> str:
-    """0 up to low and 1 from high, with a slope that operating-point iterations can follow."""
-    ramp = f"min(max(({voltage}-{low:.17g})/{high - low:.17g},0),1)"
-    return f"({ramp}^2*(3-2*{ramp}))"
+def _slack(threshold: float, other: float) -> float:
+    """How close to a threshold a level has reached it. Far less than its accuracy, however far away the other one is."""
+    return _EXACT * min(abs(threshold), abs(other - threshold))
 
 
 def _constant(seconds: float) -> Callable[[str], str]:
@@ -143,181 +151,237 @@ def _published(at_1v8: float, at_3v3: float, at_5v: float) -> Callable[[str], st
         f"+{at_5v - at_3v3:.17g}*min(max(({voltage}-3.3)/1.7,0),1))")
 
 
+_UNSETTLED = ("there is no settled start. An input falls below its lockout when it carries the load, or the load pulls PR1 or MODE "
+              "across a threshold. Declare the voltage of the output in initial_v, for example 0 V, to see how such a supply behaves")
+# Decisions about voltages from outside, which may jump with every step of the solver.
+_ABOUT_PINS = {"valid1": "IN1", "valid2": "IN2", "high": "PR1", "manual": "MODE", "second": "the voltage between IN1 and IN2",
+               "blocked1": "the voltage between the output and IN1", "blocked2": "the voltage between the output and IN2",
+               "warm": "the output"}
+
+
 class _BreakBeforeMake:
-    """Two power paths, each with a gate and a turn-on timer.
+    """Two power paths, each with a turn-on timer and a gate.
 
-    A path conducts once its timer has finished. The timer runs while the path is selected, the
-    other one is open and the output is not above the input, so every turn-on takes the switchover
-    delay. A transfer leaves both paths off for all of it, and one to a lower supply undershoots
-    that supply, as in TI SLVSFG1A figures 6-1 and 7-1.
+    A path is engaged once it is selected, the other one is open and the output is down to the release
+    level. It conducts when its timer has then run for the switchover delay. A transfer therefore leaves
+    both paths off for all of that delay, and one to a lower supply undershoots that supply, as in
+    TI SLVSFG1A figures 6-1 and 7-1.
 
-    Every state changes smoothly: a jump in a capacitor current stalls the solver at tight tolerances.
+    At time zero the supplies have settled, and a level inside a band counts as above it. A supply that sags
+    into its band under load therefore keeps its path, and an output above the release level keeps a path open.
+    If the voltage of the output is declared instead (output_held), no path carries current at time zero and the
+    soft start stands where the output stands.
     """
 
-    def __init__(self, index: int, nodes: tuple[str, ...], limits: dict[str, float], times: _Times):
-        self._index, self._limits, self._times = index, limits, times
+    def __init__(self, index: int, nodes: tuple[str, ...], limits: dict[str, float], times: _Times, *, output_held: bool):
+        self._index, self._limits, self._times, self._output_held = index, limits, times, output_held
         self._ground, self._output, first, self._priority, self._mode, second = nodes
         self._inputs = {1: first, 2: second}
-        self._settle = min(times.shortest_switchover / 200, 50e-9)
-        self._lines: list[str] = []
+        self._within_s = min(_DECISION_PART * min(times.shortest, limits["reverse_response"]), _LONGEST_DECISION_S)
+        self._settled: dict[str, str] = {}  # The decisions in an operating point, from 0 to 1.
+        self._between: list[str] = []  # Whether one of them is neither.
+        self._lines = reference(self._node("reference"), self._within_s)
 
     def emit(self) -> list[str]:
-        self._ramp()
-        self._select()
-        for path in self._inputs:
-            self._timer(path)
-            self._gate(path)
-        self._conduct(1, "primary")
-        self._conduct(2, "secondary")
+        for path, chosen in self._select().items():
+            self._engage(path, chosen)
+        self._soft_start()
+        self._conduct(1)
+        self._conduct(2)
+        self._function("unsettled", f"time>0 ? 0 : {'+'.join(self._between) or 0}")
         return [*self._lines, f"r{self._node('leak')} {self._output} {self._ground} 1e12"]
 
     def _node(self, role: str) -> str:
         return f"mux{role}z{self._index}"
 
-    def _level(self, role: str) -> str:
-        return f"v({self._node(role)},{self._ground})"
-
     def _volts(self, net: str) -> str:
         return f"v({net},{self._ground})"
 
-    def _state(self, role: str, rate: str) -> str:
-        """An integrator driven by its rate of change per second."""
-        node = self._node(role)
-        self._lines += [
-            f"c{node} {node} {self._ground} 1n",
-            f"b{node} {self._ground} {node} i=1n*({rate})",
-            f"r{node} {node} {self._ground} 1g",
-        ]
-        return self._level(role)
+    def _is(self, role: str) -> str:
+        return f"({yes(self._node(role))})"
+
+    def _done(self, role: str) -> str:
+        """How far a decision has moved its node from 0 to 1."""
+        return held(self._node(role))
+
+    def _moved(self, role: str) -> str:
+        """The same with a rest at both ends, where it is exactly 0 or 1."""
+        return f"min(max(({self._done(role)}-{_OPEN})/{1 - 2 * _OPEN:g},0),1)"
+
+    def _decide(self, role: str, expression: str, at_start: str | None = None, within_s: float | None = None) -> str:
+        node, shared = self._node(role), self._node("reference")
+        self._lines += decision(node, shared, expression, within_s or self._within_s, at_start)
+        if role in _ABOUT_PINS:
+            self._lines += doubt(node, shared, within_s=self._within_s, expression=expression)
+        return self._is(role)
+
+    def _state(self, role: str, rate: str, at_start: str) -> str:
+        """A quantity that changes by its rate per second."""
+        self._lines += state(self._node(role), self._node("reference"), rate, at_start)
+        return f"v({self._node(role)})"
 
     def _function(self, role: str, expression: str) -> str:
         node = self._node(role)
-        self._lines.append(f"b{node} {node} {self._ground} v={expression}")
-        return self._level(role)
+        self._lines.append(f"b{node} {node} 0 v={expression}")
+        return f"v({node})"
 
-    def _comparator(self, role: str, signal: str, low: float, high: float) -> str:
-        """A state that turns from 0 to 1 at high and back at low. At time zero the band reads as 0.
+    def _at_once(self, role: str, target: str) -> str:
+        """The rate that takes a state to a target while the decision that caused it settles."""
+        return f"({target}-v({self._node(role)}))/{self._within_s / 8:.17g}"
 
-        Before it tips, the state creeps up to 3 % away from 0 or 1.
-        """
-        # -5 at low and 5 at high.
-        position = self._function(
-            f"{role}in", f"({signal}-{(low + high) / 2:.17g})/{(high - low) / 10:.17g}")
-        state = self._level(role)
-        # Positive feedback around tanh(8x) tips over at 0.7229 of the half band. Scaling by 0.73 puts
-        # both thresholds 1 % inside the declared band, so a level at the published limit counts.
-        # Inside the band both states satisfy the solver, and after a rejected step it keeps the wrong
-        # one. With the limiter 2 % inside the band no step can pass a threshold, so the state tips
-        # between the two.
-        self._resolve_steps(f"{role}in", 0, 4.9)
-        feedback = f"(time>0 ? 2*{state}-1 : -0.73)"
-        return self._state(role, f"(0.5*(1+tanh(8*(0.146*{position}+{feedback})))-{state})/{self._settle:.17g}")
+    def _hysteresis(self, signal: str, low: float, high: float, between: str, inside: int = 1) -> str:
+        """1 from the upper threshold on, 0 from the lower one on, and in between what is given."""
+        return (f"({signal}>={high - inside * _slack(high, low):.17g} ? 1"
+                f" : ({signal}<={low + inside * _slack(low, high):.17g} ? 0 : {between}))")
 
-    def _decision(self, role: str, signal: str, low: float, high: float) -> str:
-        """A comparator whose output stays at 0 or 1 until it tips."""
-        return self._function(role, _smoothstep(self._comparator(f"{role}state", signal, low, high), 0.2, 0.8))
-
-    def _resolve_steps(self, role: str, threshold: float, half_band: float = 0) -> None:
-        """Make the solver take small steps while a signal approaches the threshold.
-
-        ngspice has no internal events: with a coarse bench step its error control can jump over a
-        whole transfer. The step limiter of a switch element prevents that. This one joins ground to
-        ground, so it has no other effect. A threshold outside the signal's range makes the solver
-        repeat any step in which the signal jumps towards it from the other end.
-        """
-        node = self._node(role)
-        self._lines += [
-            f".model {node}m sw(ron=1 roff=1e12 vt={threshold:.17g} vh={half_band:.17g})",
-            f"s{node} {self._ground} {self._ground} {node} {self._ground} {node}m",
-        ]
-
-    def _select(self) -> None:
+    def _select(self) -> dict[int, str]:
         """TI SLVSFG1A section 7.3.1, completed by the TPS2117 table in SLVSGZ5A section 7.4.1."""
-        p = self._limits
-        valid = {path: self._comparator(f"valid{path}", self._volts(net), p["uvlo"] - p["uvlo_hysteresis"], p["uvlo"])
-                 for path, net in self._inputs.items()}
-        reference = p["priority_reference"]
-        high = self._comparator("high", self._volts(self._priority), reference - p["priority_hysteresis"], reference)
-        manual = self._comparator("manual", self._volts(self._mode), p["mode_low"], p["mode_high"])
-        # Between the margins the last choice holds, so start from the input that carries the settled load.
-        lead = (f"(time>0 ? v({self._inputs[2]},{self._inputs[1]}) : "
-                f"(i(vsecondaryz{self._index})>i(vprimaryz{self._index}) ? 100 : -100))")
-        second = self._comparator("second", lead, -p["input1_margin"], p["input2_margin"])
-        chosen = {1: f"{valid[1]}*({manual}*{high}+(1-{manual})*(1-{high})*(1-{second}))",
-                  2: f"{valid[2]}*(1-{high})*({manual}+(1-{manual})*{second})"}
-        for path, logic in chosen.items():
-            # Opening a path moves the input that was compared. Deciding a second time, like a synchronizer,
-            # makes every deselection last long enough to open the path and to empty its timer.
-            self._decision(f"select{path}", logic, 0.2, 0.8)
+        p, (first, second) = self._limits, self._inputs.values()
+        lockout = p["uvlo"] - p["uvlo_hysteresis"], p["uvlo"]
+        trip = p["priority_reference"] - p["priority_hysteresis"], p["priority_reference"]
+        levels = {"valid1": (first, *lockout), "valid2": (second, *lockout),
+                  "high": (self._priority, *trip), "manual": (self._mode, p["mode_low"], p["mode_high"])}
+        # At time zero a level inside its band counts as above it.
+        starts = {role: f"({self._volts(net)}>{low + _AT_START * _slack(low, high):.17g})" for role, (net, low, high) in levels.items()}
+        valid1, valid2, high, manual = (
+            self._decide(role, self._hysteresis(self._volts(net), low, high, self._done(role)), starts[role])
+            for role, (net, low, high) in levels.items())
+        # The inputs are compared all the time, also while MODE or PR1 decide, and the last result counts once both are low.
+        # That is an assumption, TI does not say it. The first result is IN1 for two valid inputs within the margins at time
+        # zero. A run that starts with both low needs an input that keeps the load: IN1 if it can, otherwise IN2.
+        at_start = self._leads(starts["valid1"], starts["valid2"], "0", _AT_START)
+        if not self._output_held:
+            for role in ("valid1", "valid2"):
+                self._repeat(role, starts[role])
+            for role in ("high", "manual"):
+                self._follow(role, *levels[role])
+            keeps = self._repeat("second", self._leads(starts["valid1"], starts["valid2"], self._answer("second"), _AT_START))
+            at_start = f"({starts['manual']} || {starts['high']} ? {at_start} : {keeps})"
+        higher = self._decide("second", self._leads(valid1, valid2, self._done("second")), at_start)
+        return {1: f"({valid1} && ({manual} ? {high} : !{high} && !{higher}))",
+                2: f"({valid2} && !{high} && ({manual} || {higher}))"}
 
-    def _settled(self, path: int) -> str:
-        """Share of a path for settled supplies. With MODE low, one-way paths let the higher input win."""
-        p, supply = self._limits, self._inputs[path]
-        valid = _smoothstep(self._volts(supply), p["uvlo"] - p["uvlo_hysteresis"], p["uvlo"])
-        reference = p["priority_reference"]
-        band = max(p["priority_hysteresis"], _SETTLED_BAND_V)
-        high = _smoothstep(self._volts(self._priority), reference - band, reference)
-        manual = _smoothstep(self._volts(self._mode), p["mode_low"], p["mode_high"])
-        chosen = f"({manual}*{high}+(1-{manual})*(1-{high}))" if path == 1 else f"(1-{high})"
-        return f"{valid}*{chosen}"
-
-    def _timer(self, path: int) -> None:
-        p, supply = self._limits, self._inputs[path]
-        timer = self._level(f"timer{path}")
-        reverse = self._decision(
-            f"reverse{path}", f"v({self._output},{supply})", p["reverse_release"], p["reverse_blocking"])
-        # A finished timer rides out reverse current for the response time before it restarts.
-        done = self._function(f"done{path}", _smoothstep(timer, _TIMER_DONE_V, _TIMER_DONE_V + 1))
-        free = self._function(f"free{path}", f"{self._level(f'select{path}')}*(1-{self._gate_on(3 - path)})")
-        restart = f"-{timer}/{self._settle / 4:.17g}"
-        run = (f"min(({_TIMER_REST_V}-{timer})/{self._settle:.17g},"
-               f"{_TIMER_DONE_V}/{self._times.switchover(self._volts(supply))})")
-        drain = f"({done}*-{(_TIMER_REST_V - _TIMER_DONE_V) / p['reverse_response']:.17g}+(1-{done})*{restart})"
-        self._state(f"timer{path}", f"{free}*((1-{reverse})*{run}+{reverse}*{drain})+(1-{free})*{restart}")
-        self._resolve_steps(f"timer{path}", _TIMER_DONE_V)
-        # The first 0.2 % of the delay fills this window, which pins the start of the timer.
-        self._function(f"start{path}", f"min(max(500*{timer},0),100)")
-        self._resolve_steps(f"start{path}", 100 + _BEYOND_V)
-
-    def _gate_on(self, path: int) -> str:
-        return _smoothstep(self._level(f"gate{path}"), _GATE_OFF_V / 2, _GATE_OFF_V)
-
-    def _gate(self, path: int) -> None:
-        role = f"gate{path}"
-        target = f"{_GATE_ON_V}*{self._level(f'select{path}')}*{self._level(f'done{path}')}"
-        self._state(role, f"({target}-{self._level(role)})/{self._settle:.17g}")
-        self._resolve_steps(role, -_BEYOND_V)
-
-    def _ramp(self) -> None:
-        """Cold start: from -1 to 0 the turn-on delay, from 0 to 1 the output ceiling as a share of the input."""
-        gates = [self._level("gate1"), self._level("gate2")]
-        # The input of the conducting path. Comparing two open gates would follow numerical noise.
+    def _leads(self, valid1: str, valid2: str, last: str, inside: int = 1) -> str:
+        """Whether IN2 is the higher input. One below its lockout does not take part in the comparison."""
         first, second = self._inputs.values()
-        supply = self._function("supply", f"{self._volts(second)}+v({first},{second})*{gates[0]}/{_GATE_ON_V}")
-        conducting = self._function("conducting", _smoothstep(f"({gates[0]}+{gates[1]})", _GATE_OFF_V / 2, _GATE_OFF_V))
-        ramp, restart_voltage = self._level("ramp"), self._limits["restart_voltage"]
-        rising = _smoothstep(ramp, -0.05, 0)
-        climb = f"1/((1-{rising})*{self._times.lead(supply)}+{rising}*{self._times.ramp(supply)})"
-        idle = f"(2*{_smoothstep(self._volts(self._output), 0.98 * restart_voltage, restart_voltage)}-1)"
-        self._state("ramp", (f"{conducting}*min((1-{ramp})/5u,{climb})"
-                             f"+(1-{conducting})*({idle}-{ramp})/{4 * self._settle:.17g}"))
-        # A ramping gate cannot pull the output down; a settled one conducts both ways.
-        self._function("twoway", _smoothstep(ramp, 0.99, 0.999))
+        higher = self._hysteresis(f"v({second},{first})", -self._limits["input1_margin"], self._limits["input2_margin"], last, inside)
+        return f"({valid1} && {valid2} ? {higher} : ({valid1} ? 0 : ({valid2} ? 1 : {last})))"
 
-    def _conduct(self, path: int, observable: str) -> None:
-        sense, ramp = self._node(f"path{path}"), self._level("ramp")
-        drop, resistance = f"v({sense},{self._output})", f"{self._limits['on_resistance']:.17g}"
+    def _repeat(self, role: str, question: str) -> str:
+        """A yes or no in an operating point. The solver repeats the question with the voltages that follow from the answer.
+
+        Those of one repetition can be far off, so the answer changes only after several in a row ask for it. The node
+        counts them: from 0 up while the answer is no, from the top down while it is yes. If no answer lasts, the solver
+        finds no operating point, and the run is refused by name.
+        """
+        node, top = self._node(f"{role}start"), 2 * _REPETITIONS - 1
+        count = f"nint(v({node}))"
+        self._lines.append(f"b{node} 0 {node} i=(time>0 ? 0 : ({question} ? ({count}>={_REPETITIONS - 1} ? {top} : {count}+1)"
+                           f" : ({count}<={_REPETITIONS} ? 0 : {count}-1)))-v({node})")
+        self._settled[role] = self._answer(role)
+        return self._settled[role]
+
+    def _answer(self, role: str) -> str:
+        return f"(v({self._node(f'{role}start')})>{_REPETITIONS - 0.5})"
+
+    def _follow(self, role: str, net: str, low: float, high: float) -> None:
+        """How far PR1 or MODE has passed its threshold in an operating point, from 0 to 1.
+
+        The solver often finds an operating point only in small changes of the circuit, and has to follow this level then.
+        If the load pulls the pin across its threshold, the only solution lies between 0 and 1. The run is refused by
+        name for it. As a function of the signal the step is too steep for the solver. Signal and level are therefore
+        functions of a third variable: 0 up to 1, from there to 2 the way across the threshold, then 1.
+        """
+        node, signal = self._node(f"{role}start"), self._volts(net)
+        leaves, arrives = (low + share * _AT_START * _slack(low, high) for share in (0.75, 1.25))
+        way = f"v({node})"
+        self._lines.append(
+            f"b{node} 0 {node} i=time>0 ? -{way} : {signal}-({way}<1 ? {leaves:.17g}+{low / 100:.17g}*({way}-1)"
+            f" : ({way}<2 ? {leaves:.17g}+{arrives - leaves:.17g}*({way}-1) : {arrives:.17g}+{low:.17g}*({way}-2)))")
+        self._settled[role] = f"min(max({way}-1,0),1)"
+        self._between.append(f"({way}>1 && {way}<2 ? 1 : 0)")
+
+    def _engage(self, path: int, chosen: str) -> None:
+        """Decide whether a path may turn on or stay on, and time both."""
+        p, engaged, on = self._limits, self._is(f"engaged{path}"), self._is(f"on{path}")
+        # An engaged path tolerates the output up to the blocking level above its input, any other one up to the
+        # release level.
+        above, low, high = f"v({self._output},{self._inputs[path]})", p["reverse_release"], p["reverse_blocking"]
+        between = f"({engaged} ? {self._done(f'blocked{path}')} : 1)"
+        blocked = self._decide(
+            f"blocked{path}", f"!{chosen} ? 1 : {self._hysteresis(above, low, high, between)}",
+            f"!{chosen} || {above}>{low + _slack(low, high):.17g}")
+        # A path that conducts rides out reverse current. The response time ends when the current ends.
+        rides_out = p["reverse_response"] - _OPENING * self._within_s
+        reverse = self._state(f"reverse{path}", (f"{on} && {blocked} ? 1/{rides_out:.17g}"
+                                                 f" : {self._at_once(f'reverse{path}', '0')}"), "0")
+        timer, delay = f"v({self._node(f'timer{path}')})", self._times.switchover(self._volts(self._inputs[path]))
+        self._state(f"timer{path}", (f"{engaged} ? min(1/{delay},{self._at_once(f'timer{path}', str(_FINISHED))})"
+                                     f" : {self._at_once(f'timer{path}', '0')}"), f"{engaged} ? {_FINISHED} : 0")
+        # Only an empty timer and an open gate start, so that every gap lasts for the whole delay.
+        last, own, other = (self._done(role) for role in (f"engaged{path}", f"on{path}", f"on{3 - path}"))
+        self._decide(
+            f"engaged{path}",
+            (f"!({chosen} && {other}<{_OPEN}) ? 0 : ({blocked} ? ({on} && {reverse}<1 ? {last} : 0)"
+             f" : ({timer}<{_EMPTY} && {own}<{_OPEN} ? 1 : {last}))"),
+            f"{chosen} && !{blocked}")
+        self._decide(f"on{path}", f"{engaged} && {timer}>=1", engaged, _GATE_FACTOR * self._within_s)
+        moved = self._moved(f"on{path}")
+        self._function(f"gate{path}", f"{moved}^2*(3-2*{moved})")
+        # In a long step the output can pass its input by the error that the solver allows, and across a few milliohms
+        # that is a current which the circuit cannot produce. Nothing else reads this decision: it only makes the solver
+        # repeat such a step in shorter ones. A real crossing remains there, and a false one becomes small.
+        crossing = self._hysteresis(above, 0, _BACKWARDS_V, self._done(f"backwards{path}"))
+        self._decide(f"backwards{path}", f"{on} ? {crossing} : 0", "0")
+
+    def _soft_start(self) -> None:
+        """Cold start: from -1 to 0 the turn-on delay, from 0 to 1 the output ceiling as a share of the input."""
+        first, second = self._inputs.values()
+        ramp, output = f"v({self._node('ramp')})", self._volts(self._output)
+        # The input of the conducting path. Comparing two open paths would follow numerical noise.
+        supply = self._function("supply", f"{self._volts(second)}+v({first},{second})*{self._done('on1')}")
+        # A gate that still closes keeps the ceiling, or the output would discharge through it into the input.
+        conducting = f"({self._done('on1')}>={_OPEN} || {self._done('on2')}>={_OPEN})"
+        warm = self._decide("warm", f"{output}>={self._limits['restart_voltage']:.17g}")
+        rises = self._decide("rises", f"{ramp}>=0")
+        self._decide("finished", f"{ramp}>=1")
+        idle = f"({warm} ? {_FINISHED} : -1)"
+        at_start = f"({conducting} ? {_FINISHED} : {idle})"
+        if self._output_held:
+            stands = f"({output}<={_DISCHARGED_V:g} ? -1 : min({output}/{supply},{_FINISHED}))"
+            at_start = f"({conducting} ? {stands} : -1)"
+        climb = f"({rises} ? 1/{self._times.ramp(supply)} : 1/{self._times.lead(supply)})"
+        self._state("ramp", (f"{conducting} ? min({climb},{self._at_once('ramp', str(_FINISHED))})"
+                             f" : {self._at_once('ramp', idle)}"), at_start)
+
+    def _probe(self, path: int) -> str:
+        return f"v{'primary' if path == 1 else 'secondary'}z{self._index}"
+
+    def _conduct(self, path: int) -> None:
+        supply, amperes = self._inputs[path], self._node(f"amperes{path}")
+        drop = f"v({supply},{self._output})"
         below_ceiling = self._function(
-            f"head{path}", f"{drop}-(1-min(max({ramp},0),1))*{self._volts(sense)}")
-        share = f"min(max(({self._level(f'gate{path}')}-{_GATE_OFF_V})/80,0),1)"
+            f"head{path}", f"{drop}-(1-min(max(v({self._node('ramp')}),0),1))*{self._volts(supply)}")
+        # A ramping gate cannot pull the output down; a settled one conducts both ways.
+        running = f"v({self._node(f'gate{path}')})*(max({below_ceiling},0)+{self._moved('finished')}*min({below_ceiling},0))"
+        # The operating point describes settled supplies, without the gates in between.
+        current = f"(time>0 ? {running} : {self._at_rest(path, drop)})/{self._limits['on_resistance']:.17g}"
+        # The current is measured beside the path. A 0 V source within the path would also collect the rounding
+        # errors of all capacitor currents at its input, and the solver would stop at a short step.
         self._lines += [
-            f"v{observable}z{self._index} {self._inputs[path]} {sense} 0",
-            (f"b{sense} {sense} {self._output} i=time>0 ? {share}*(max({below_ceiling},0)"
-             f"+{self._level('twoway')}*min({below_ceiling},0))/{resistance} : 0"),
-            # The operating point describes settled supplies. It needs smooth selectors, without the
-            # gates in between, to converge inside a larger powered circuit.
-            f"b{sense}s {sense} {self._output} i=time>0 ? 0 : {self._settled(path)}*max({drop},0)/{resistance}",
+            f"b{self._node(f'path{path}')} {supply} {self._output} i={current}",
+            f"b{amperes} 0 {amperes} i={current}",
+            f"{self._probe(path)} {amperes} 0 0",
         ]
+
+    def _at_rest(self, path: int, drop: str) -> str:
+        """What drives a path in an operating point: nothing but the input that starts, and only forwards."""
+        if self._output_held:
+            return "0"
+        valid, high, manual, second = (self._settled[role] for role in (f"valid{path}", "high", "manual", "second"))
+        chosen = (f"({manual}*{high}+(1-{manual})*(1-{high})*(1-{second}))" if path == 1 else
+                  f"(1-{high})*({manual}+(1-{manual})*{second})")
+        return f"{valid}*{chosen}*max({drop},0)"
 
 
 _TPS2116 = "TI TPS2116 datasheet SLVSFG1A, https://www.ti.com/lit/ds/symlink/tps2116.pdf"
@@ -326,8 +390,6 @@ _E2E = ("https://e2e.ti.com/support/power-management-group/power-management/f/po
 _TPS2116_LIMITS = {
     "on_resistance": Limit(None, 0.040, 0.059, "ohm", f"{_TPS2116} section 6.5, 3.3 V input"),
     "priority_reference": Limit(0.92, 1.0, 1.08, "V", f"{_TPS2116} section 6.5"),
-    "input1_margin": Limit(None, 0.1, None, "V", f"{_TPS2116} section 6.5 test conditions; {_E2E}"),
-    "input2_margin": Limit(None, 0.2, None, "V", f"{_TPS2116} section 6.5 test conditions; {_E2E}"),
     "switchover_delay": Limit(None, 6.2e-6, None, "s", f"{_TPS2116} section 6.6, 3.3 V inputs"),
     "switchover_delay_1v8": Limit(None, 17.7e-6, None, "s", f"{_TPS2116} section 6.6, 1.8 V inputs"),
     "switchover_delay_5v": Limit(None, 8e-6, None, "s", f"{_TPS2116} section 6.6, 5 V inputs"),
@@ -335,12 +397,16 @@ _TPS2116_LIMITS = {
     "reverse_release": Limit(None, 0.017, 0.040, "V", f"{_TPS2116} section 6.5, falling threshold"),
     "reverse_response": Limit(None, 2e-6, None, "s", f"{_TPS2116} section 6.5, output 1 V above the input"),
 }
+_INFERRED_MARGIN = ("Inferred, not a published limit: SLVSFG1A section 6.5 tests with VIN1 > VIN2 + 0.1 V and "
+                    f"VIN2 > VIN1 + 0.2 V, and TI's forum quotes around 100 and 200 mV ({_E2E}).")
 _TPS2116_ASSUMPTIONS = {
     "priority_hysteresis": Assumption(1e-4, 0.004, 0.004, "V", (
         f"TI states that PR1 has no hysteresis ({_E2E}). 4 mV matches the garage Lab model.")),
     "uvlo": Assumption(1.6, 1.6, 1.6, "V", (
         "The minimum recommended input and the valid level of the truth table; TI publishes no threshold.")),
     "uvlo_hysteresis": Assumption(0.05, 0.05, 0.05, "V", "Not published."),
+    "input1_margin": Assumption(0.1, 0.1, 0.1, "V", _INFERRED_MARGIN),
+    "input2_margin": Assumption(0.2, 0.2, 0.2, "V", _INFERRED_MARGIN),
 }
 # Typical delay and 10-90 % rise of a cold start at 1.8, 3.3 and 5 V.
 _TPS2116_STARTUP_S = ((1.4e-3, 0.9e-3), (1.2e-3, 1.3e-3), (1.0e-3, 1.7e-3))
@@ -350,17 +416,42 @@ _TPS2116_FIXED = {
     "restart_voltage": Limit(None, 1.0, None, "V", f"{_TPS2116} section 7.3.2"),
 }
 _TRANSFER_LIMITATIONS = [
-    ("Every turn-on takes the whole switchover delay. A transfer to a lower input first waits until the output "
-     "has fallen to reverse_release above it, so the output then drops below that input."),
+    ("Every turn-on takes the whole switchover delay. Before that, an open path waits until the output has fallen "
+     "to reverse_release above its input. After a transfer to a lower input the output therefore drops below that "
+     "input or, with a light load, feeds a short reverse current into it."),
     ("Between the MODE limits the last mode holds. With MODE high, a low PR1 selects IN2 even when it is absent, "
      "which turns both paths off."),
-    ("A conducting path passes reverse current until the output has been reverse_blocking above the input for "
-     "reverse_response. Resistance alone limits that current and the inrush after a transfer to a higher input."),
-    ("A decision takes at most 0.25 µs, which is an assumption: no response time is published. An input that "
-     "crosses its threshold repeatedly makes the load chatter, and the pace of that is indicative only."),
+    ("From the start of its delay on, a path tolerates the output up to reverse_blocking above its input. An output held "
+     "just below that feeds the input for as long as it lasts. Above it a conducting path opens after reverse_response. "
+     "Resistance alone limits that current and the inrush after a transfer to a higher input."),
+    ("An interruption shorter than 1 % of the shortest declared time, at most 0.1 µs, may be overlooked. That is an "
+     "assumption: no response time is published. An input that crosses its threshold repeatedly makes the load chatter, "
+     "and the pace of that is indicative only."),
+    ("Right after a transfer to a higher input the solver's error for the output can show as a false reverse current, because "
+     "the path has only a few milliohms. An output that nothing lifts above the input cannot drive a current back, whatever a "
+     "run shows. A current is resolved once its peak and a late value stay the same with a finer reltol and a smaller "
+     "max_step_s. Until then a real one changes too."),
     "No current limit, thermal shutdown, ST output, supply current, or device reset after a fast input collapse.",
-    "An operating point has no reverse current; between two close highest-input candidates both may share the load.",
+    ("At time zero a level inside a band counts as above it, and one exactly at a threshold has passed it. In "
+     "highest-input mode a run starts on IN1 if that can keep the load, otherwise on IN2. An operating point has no "
+     "reverse current, so a start is settled for one switch per output only."),
+    ("Assumption: the part compares its inputs all the time, also while MODE or PR1 decide, and the last result counts once "
+     "MODE and PR1 are both low. The first result is IN1 for two valid inputs within the margins at time zero. It can change "
+     "before it counts. With MODE low and PR1 high both paths are off."),
 ]
+
+
+def _context(part: Element, parts: list[Element], corner: dict) -> dict:
+    """Whether initial_v declares the voltage of the output, which then holds it at the operating point."""
+    outputs = {node for terminal, node in zip(part.manifest["terminals"], part.nodes, strict=True)
+               if terminal.startswith("out")}
+    return {"output_held": not outputs.isdisjoint(corner.get("held_nodes", ()))}
+
+
+def _guards(part: Element, index: int) -> list[dict]:
+    """Refuse a start on a threshold, and a run whose steps do not show what a pin does."""
+    return [*(doubt_guard(part.ref, f"mux{role}z{index}", pin) for role, pin in _ABOUT_PINS.items()),
+            {"quantity": f"v(muxunsettledz{index})", "limit": 0.5, "message": f"THRESHOLD: {part.ref}: {_UNSETTLED}"}]
 
 
 class PowerMux:
@@ -382,7 +473,7 @@ class PowerMux:
         *_TRANSFER_LIMITATIONS,
     ]
     VERSIONS: ClassVar[dict[str, dict]] = {"1": {
-        "digest": "537210e697b6d0773f70c62b2a5a0f4e571ebcac8b59ff5f4d2a8fb8cc446d53",
+        "digest": "d6b3b6f60da93d1e9690e849048721f8c6492773fb4a23929704cca1fc4466bb",
         "characterization": {"part": None, "facts": {}, "assumptions": {}},
     }}
     _BOUNDS: ClassVar[dict[str, tuple[float, float]]] = {
@@ -399,15 +490,18 @@ class PowerMux:
         if parameters["startup_delay"] <= parameters["startup_rise"] / 8:
             raise ValueError("startup_delay ends at 10 % of the ramp, so it must exceed startup_rise / 8")
 
+    context = staticmethod(_context)
+    guards = staticmethod(_guards)
+
     @staticmethod
-    def emit(part: Element, index: int, fault: str | None) -> list[str]:
+    def emit(part: Element, index: int, fault: str | None, *, output_held: bool = False) -> list[str]:
         if fault is not None:
             raise ValueError("unsupported power mux fault")
         PowerMux.validate(part.parameters)
         p = part.parameters
         lead, ramp = _startup(p["startup_delay"], p["startup_rise"])
-        times = _Times(_constant(p["switchover_delay"]), _constant(lead), _constant(ramp), p["switchover_delay"])
-        return _BreakBeforeMake(index, part.nodes, p, times).emit()
+        times = _Times(_constant(p["switchover_delay"]), _constant(lead), _constant(ramp), min(p["switchover_delay"], lead, ramp))
+        return _BreakBeforeMake(index, part.nodes, p, times, output_held=output_held).emit()
 
 
 class TPS2116:
@@ -422,10 +516,16 @@ class TPS2116:
         *_TRANSFER_LIMITATIONS,
         ("Switchover, start-up delay and slew interpolate the typical values for 1.8, 3.3 and 5 V inputs. "
          "TI publishes no maximum for them."),
+        ("The wait for reverse_release followed by the whole delay is this model's reading of SLVSFG1A section 7.6.1, which "
+         "names no threshold for a path that has not conducted. TI's PSpice model connects earlier."),
     ]
     # Manifest text participates in the pinned digests.
     VERSIONS: ClassVar[dict[str, dict]] = {
         "1": {
+            "known_fault": ("It has no gap between the inputs and no soft start: a transfer between two 3.3 V inputs with 0.5 A "
+                            "and 47 uF shows no dip instead of 67 mV, and connecting 3.3 V to an empty output can draw "
+                            "66 A instead of 0.13 A."),
+            "cured_by": "3",
             "digest": "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e",
             "parameters": {"on_resistance": 0.04, "priority_reference": 1.0, "uvlo": 1.6},
             "limitations": [
@@ -436,6 +536,10 @@ class TPS2116:
             ],
         },
         "2": {
+            "known_fault": ("It has no gap between the inputs: a transfer between two 3.3 V inputs with 0.5 A and 47 uF shows no dip "
+                            "instead of 67 mV. An output that `initial_v` declares empty can skip its soft start, with 80 A "
+                            "instead of 0.13 A."),
+            "cured_by": "3",
             "digest": "6cce08bc9ca4fad9a754f6ac75f6fcaa29a6e27d610fdd9a96fdee29625799ec",
             "parameters": {"on_resistance": 0.04, "priority_reference": 1.0, "uvlo": 1.6},
             "limitations": [
@@ -447,7 +551,7 @@ class TPS2116:
             ],
         },
         "3": {
-            "digest": "05aa3af84df16135bd1f61346137197567c8731d1d1ae2d92c9c7ec999234d6c",
+            "digest": "00778fe6f3aa2af04bd69d189cbacb868b3db7cd763172c6b19a1687db0a943d",
             "characterization": {
                 "part": "TPS2116",
                 "facts": {name: limit._asdict() for name, limit in (_TPS2116_LIMITS | _TPS2116_FIXED).items()},
@@ -468,8 +572,14 @@ class TPS2116:
         smoothed = set(parameters) == set(TPS2116._SMOOTHED_BOUNDS)
         _validate(parameters, TPS2116._SMOOTHED_BOUNDS if smoothed else TPS2116._BOUNDS)
 
+    context = staticmethod(_context)
+
     @staticmethod
-    def emit(part: Element, index: int, fault: str | None) -> list[str]:
+    def guards(part: Element, index: int) -> list[dict]:
+        return _guards(part, index) if part.manifest["version"] == "3" else []
+
+    @staticmethod
+    def emit(part: Element, index: int, fault: str | None, *, output_held: bool = False) -> list[str]:
         if fault is not None:
             raise ValueError("unsupported TPS2116 fault")
         version = part.manifest.get("version", "3")
@@ -484,7 +594,7 @@ class TPS2116:
         limits = {**p, "mode_low": _MODE_LOW_MAX_V, "mode_high": _MODE_HIGH_MIN_V,
                   "restart_voltage": _TPS2116_FIXED["restart_voltage"].typ}
         *nodes, second_output = part.nodes
-        lines = _BreakBeforeMake(index, tuple(nodes), limits, times).emit()
+        lines = _BreakBeforeMake(index, tuple(nodes), limits, times, output_held=output_held).emit()
         output = nodes[1]
         return lines if output == second_output else [*lines, f"rmuxoutz{index} {output} {second_output} 1e-6"]
 

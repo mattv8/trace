@@ -117,7 +117,7 @@
           {"id": "rail-minimum", "requirement": "system-supply", "probe": "system-rail", "metric": "min", "minimum": 2.8},
           {"id": "usb-carries-load", "requirement": "system-supply", "probe": "usb-current", "metric": "last", "minimum": 0.39, "maximum": 0.41},
           {"id": "no-current-into-cell", "requirement": "isolation", "probe": "cell-current", "metric": "min", "minimum": -1e-06},
-          {"id": "one-takeover", "requirement": "single-transfer", "probe": "cell-current", "metric": "pulse_count", "threshold": 0.2, "maximum": 0}
+          {"id": "one-takeover", "requirement": "single-transfer", "probe": "cell-current", "metric": "pulse_count", "start": 0.0001, "threshold": 0.2, "maximum": 0}
         ]
       },
       {
@@ -138,6 +138,7 @@
           {"id": "cell-current", "kind": "device_current", "ref": "U1", "observable": "secondary"}
         ],
         "assertions": [
+          {"id": "rail-before", "requirement": "system-supply", "probe": "system-rail", "metric": "at", "at": 0.0005, "minimum": 2.8},
           {"id": "output-off", "requirement": "isolation", "probe": "system-rail", "metric": "last", "maximum": 0.05},
           {"id": "usb-disconnected", "requirement": "isolation", "probe": "usb-current", "metric": "peak_abs", "start": 0.0011, "maximum": 1e-06},
           {"id": "cell-disconnected", "requirement": "isolation", "probe": "cell-current", "metric": "peak_abs", "start": 0.0011, "maximum": 1e-06}
@@ -149,6 +150,7 @@
         "duration_s": 0.0005,
         "step_s": 2e-05,
         "sources": [{"id": "usb", "net": "VUSB", "kind": "dc", "value": 3.8, "resistance_ohm": 0.5}, {"id": "cell", "net": "VCELL", "kind": "dc", "value": 3.8, "resistance_ohm": 0.5}],
+        "initial_v": {"VSYS": 3.4},
         "loads": [{"id": "system", "net": "VSYS", "current": {"kind": "dc", "value": 0.8, "knee_v": 1.0}}],
         "probes": [
           {"id": "system-rail", "kind": "voltage", "net": "VSYS"},

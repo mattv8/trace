@@ -123,7 +123,7 @@ def test_states_and_settled_levels_agree(handovers, case):
 
 @every_case
 def test_lab_dips_deeper_only_because_of_its_smoothing(handovers, case):
-    """The Lab decides 13 to 23 us late and then connects the new input gradually.
+    """The Lab decides 12 to 21 us late and then connects the new input gradually.
 
     Both ease its solver and cost up to 28 mV. Without them the two multiplexers agree on every sample.
     """
@@ -136,6 +136,13 @@ def test_lab_dips_deeper_only_because_of_its_smoothing(handovers, case):
     assert difference(abrupt_lab, packaged, "rail", (-1e-4, 5e-4), origins) < SAMPLE_TOLERANCE_V
     opened = [waves.supplies(EVENT)[0][2] - origin for waves, origin in zip((abrupt_lab, packaged), origins, strict=True)]
     assert opened[0] == pytest.approx(opened[1], abs=1e-6)
+
+
+def test_the_lab_is_as_late_and_dips_as_much_deeper_as_the_guide_says(handovers):
+    late = [lab.supplies(EVENT)[0][2] - lab.crossing("select", PR1_THRESHOLD, EVENT) for lab, _, _ in handovers.values()]
+    deeper = [packaged.lowest("rail", EVENT) - lab.lowest("rail", EVENT) for lab, _, packaged in handovers.values()]
+    assert (min(late), max(late)) == pytest.approx((12e-6, 21e-6), abs=5e-7)
+    assert max(deeper) == pytest.approx(28e-3, abs=1e-3)
 
 
 @pytest.mark.parametrize("volts", [12, 20, 30])

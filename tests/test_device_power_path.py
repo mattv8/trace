@@ -184,8 +184,10 @@ def test_parameter_validation(device):
     (PowerMux, "mode_low", 1.0, "mode_high"),
 ])
 def test_mux_thresholds_have_to_be_in_order(device, name, value, limit):
-    with pytest.raises(ValueError, match=f"{name} must be below {limit}"):
-        device.validate({**device.DEFAULTS, limit: value, name: value})
+    for just_below in (value, math.nextafter(value, 0)):
+        with pytest.raises(ValueError, match=f"{name} must be at least 0.1 mV below {limit}"):
+            device.validate({**device.DEFAULTS, limit: value, name: just_below})
+    device.validate({**device.DEFAULTS, limit: value, name: value - 1e-4})
 
 
 def test_generic_mux_rejects_a_ramp_that_starts_before_the_input():
@@ -228,6 +230,14 @@ def test_mux_defaults_are_the_typical_values_of_its_sources():
         bounds = [fact[key] for key in ("min", "typ", "max") if fact[key] is not None]
         assert bounds == sorted(bounds), name
         assert "SLVSFG1A" in fact["source"], name
+
+
+def test_mux_input_margins_are_assumptions_not_datasheet_limits():
+    """SLVSFG1A uses them as test conditions, and TI's forum only quotes approximate values."""
+    characterization = TPS2116.VERSIONS["3"]["characterization"]
+    margins = {"input1_margin", "input2_margin"}
+    assert margins <= characterization["assumptions"].keys()
+    assert not margins & characterization["facts"].keys()
 
 
 @pytest.mark.parametrize(("vin", "rise_ms"), [(1.8, 0.9), (3.3, 1.3), (5.0, 1.7)])

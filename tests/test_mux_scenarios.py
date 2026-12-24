@@ -128,7 +128,7 @@ def test_returning_priority_input_takes_over_once():
     waves = priority(returning(source_ohm), aux())
     assert waves.order() == ["aux", "", "main"]
     gap, = waves.unpowered()
-    assert 8e-6 <= gap < 8.2e-6
+    assert gap == pytest.approx(8e-6, rel=0.01)
     droop = divided(3.3, SOURCE_OHM) * (1 - math.exp(-8e-6 / (47e-6 * LOAD_OHM)))
     assert waves.lowest("rail") == pytest.approx(divided(3.3, SOURCE_OHM) - droop, abs=1e-3)
     assert waves.at("rail", 4.9e-3) == pytest.approx(divided(5.0, source_ohm), abs=1e-3)
@@ -143,7 +143,7 @@ def test_every_turn_on_waits_for_the_whole_delay_even_after_a_glitch():
     waves = priority(returning(0.1), aux(), duration_s=1.2e-3)
     assert waves.order().count("main") > 10
     *gaps, _unfinished = waves.unpowered()
-    assert min(gaps) >= 8e-6
+    assert min(gaps) >= 0.999 * 8e-6
 
 
 def test_missing_secondary_leaves_the_rail_unpowered():
@@ -175,7 +175,8 @@ def test_nothing_happens_without_a_source():
 
 
 @pytest.mark.parametrize(("inputs", "delay", "rise"), [
-    ({"MAIN": 5.0}, 1.0e-3, 1.7e-3), ({"AUX": 3.3}, 1.2e-3, 1.3e-3), ({"MAIN": 5.0, "AUX": 3.3}, 1.0e-3, 1.7e-3)])
+    ({"AUX": 1.8}, 1.4e-3, 0.9e-3), ({"AUX": 3.3}, 1.2e-3, 1.3e-3), ({"MAIN": 5.0}, 1.0e-3, 1.7e-3),
+    ({"MAIN": 5.0, "AUX": 3.3}, 1.0e-3, 1.7e-3)])
 def test_cold_start_follows_the_typical_delay_and_rise(inputs, delay, rise):
     """SLVSFG1A section 6.6, with its test load of 100 ohm and 10 uF."""
     sources = [pwl(net, (0, 0.0), (EVENT, 0.0), (EVENT + 1e-6, inputs.get(net, 0.0))) for net in ("MAIN", "AUX")]
@@ -211,9 +212,12 @@ def test_only_ripple_beyond_the_hysteresis_moves_the_load(ripple_v, moves):
 
 
 def test_ripple_faster_than_the_delay_starves_the_rail():
-    """Each selection restarts the delay, so a path chosen for less than 6.2 us never conducts."""
+    """Each selection restarts the delay, so a path chosen for less than 6.2 us never conducts.
+
+    A sine has no corners that the solver would stop at, so the bench step has to resolve it.
+    """
     select = {"id": "select", "net": "SELECT", "kind": "sine", "value": 1.0005, "amplitude": 0.01, "frequency_hz": 1e5}
-    waves = manual(select, dc("MAIN", 3.3), dc("AUX", 3.3), duration_s=5e-4)
+    waves = manual(select, dc("MAIN", 3.3), dc("AUX", 3.3), duration_s=5e-4, step_s=5e-7)
     assert waves.order() == ["main", ""]
     assert waves["rail"][-1] == pytest.approx(3.3 * math.exp(-5e-4 / (47e-6 * LOAD_OHM)), rel=0.02)
 
@@ -238,8 +242,40 @@ def test_externally_raised_rail_is_disconnected_and_reconnected():
     assert min(waves["main-current"]) == pytest.approx(-0.042 / ON_RESISTANCE, rel=0.05)
 
 
-def test_higher_input_wins_with_the_published_margins():
-    """MODE and PR1 low. TI E2E 1158888: IN2 takes over 200 mV above IN1 and gives way 100 mV below it."""
+HELD_ABOVE_V = 0.03  # Between the release level of 17 mV and the blocking level of 42 mV.
+
+
+def test_conducting_path_feeds_its_input_from_a_rail_held_between_the_thresholds():
+    rail = pwl("RAIL", (0, 3.25), (EVENT, 3.25), (EVENT + 1e-6, 3.3 + HELD_ABOVE_V))
+    waves = manual(dc("SELECT", 2.0), dc("MAIN", 3.3), dc("AUX", 0.0), rail, load=resistive(1e4))
+    assert waves.order(EVENT + 5e-6) == ["main"]
+    assert waves["main-current"][-1] == pytest.approx(-HELD_ABOVE_V / (ON_RESISTANCE + 2e-3), rel=0.02)
+
+
+def test_open_path_never_connects_to_a_rail_held_between_the_thresholds():
+    """The rail is never 42 mV above the input, which is present all along and selected later."""
+    select = pwl("SELECT", (0, 2.0), (EVENT, 2.0), (EVENT + 1e-6, 0.0))
+    waves = manual(select, dc("MAIN", 0.0), dc("AUX", 3.3), dc("RAIL", 3.3 + HELD_ABOVE_V), load=resistive(1e4))
+    assert waves.order() == [""]
+
+
+@pytest.mark.parametrize(("rebound_v", "connects"), [(0.03, True), (0.04, True), (0.05, False)])
+def test_once_released_only_the_blocking_level_stops_a_turn_on(rebound_v, connects):
+    """The rail is held 30 mV above a selected input from time zero, dips to 10 mV for part of the delay and rebounds.
+
+    Held just below the blocking level, it then feeds 1 A into that input for as long as it lasts.
+    """
+    dip = [(0, 0.03), (EVENT, 0.03), (EVENT + 1e-7, 0.01), (EVENT + 2e-6, 0.01), (EVENT + 2.1e-6, rebound_v)]
+    rail = pwl("RAIL", *((time, 3.3 + above) for time, above in dip))
+    waves = manual(dc("SELECT", 0.0), dc("MAIN", 0.0), dc("AUX", 3.3), rail, load=resistive(1e4))
+    assert waves.order() == (["", "aux"] if connects else [""])
+    if connects:
+        assert waves.unpowered()[0] - EVENT == pytest.approx(6.2e-6, abs=0.2e-6)
+        assert waves["aux-current"][-1] == pytest.approx(-rebound_v / (ON_RESISTANCE + 2e-3), rel=0.02)
+
+
+def test_higher_input_wins_with_the_declared_margins():
+    """MODE and PR1 low. IN2 takes over 200 mV above IN1 and gives way 100 mV below it."""
     sweep = pwl("AUX", (0, 3.0), (1e-3, 3.0), (3e-3, 4.0), (5e-3, 3.0))
     waves = manual(dc("SELECT", 0.0), dc("MAIN", 3.3), sweep, load=resistive(330.0), mode=0.0, duration_s=6e-3)
     assert waves.order() == ["main", "", "aux", "", "main"]

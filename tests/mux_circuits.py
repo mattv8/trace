@@ -12,6 +12,7 @@ _NETS = {"gnd": "GND", "out": "RAIL", "out1": "RAIL", "out2": "RAIL",
          "in1": "MAIN", "in2": "AUX", "pr1": "SELECT", "mode": "MODE"}
 _PASSIVES = {"R": "resistor", "C": "capacitor"}
 _CONDUCTING_A = 1e-6
+_REVERSAL_S = 1e-7  # A current that changes its direction is close to zero for less than this. A real gap lasts for the whole delay.
 PROBES = [{"id": "rail", "kind": "voltage", "net": "RAIL"},
           {"id": "main", "kind": "voltage", "net": "MAIN"},
           {"id": "aux", "kind": "voltage", "net": "AUX"},
@@ -88,14 +89,25 @@ class Waves:
         return self.times[index - 1] + fraction * (self.times[index] - self.times[index - 1])
 
     def supplies(self, start: float = 0.0) -> list[tuple[str, float, float]]:
-        """What feeds the rail from start on, as (inputs, first sample, last sample). An empty name means neither."""
+        """What feeds the rail from start on, as (inputs, first sample, last sample). An empty name means neither.
+
+        A current that passes through zero does not interrupt its supply.
+        """
         def feeding(sample):
             _, main, aux = sample
             return " and ".join(name for name, current in (("main", main), ("aux", aux)) if abs(current) > _CONDUCTING_A)
 
         samples = zip(self.times, self["main-current"], self["aux-current"], strict=True)
-        spans = ((name, [time for time, *_ in group]) for name, group in groupby(samples, feeding))
-        return [(name, times[0], times[-1]) for name, times in spans if times[-1] >= start]
+        spans = []
+        for name, group in groupby(samples, feeding):
+            times = [time for time, *_ in group]
+            reversal = len(spans) > 1 and not spans[-1][0] and spans[-2][0] == name and times[0] - spans[-2][2] < _REVERSAL_S
+            if reversal:
+                del spans[-1]
+                spans[-1] = (name, spans[-1][1], times[-1])
+            else:
+                spans.append((name, times[0], times[-1]))
+        return [span for span in spans if span[2] >= start]
 
     def order(self, start: float = 0.0) -> list[str]:
         return [name for name, *_ in self.supplies(start)]

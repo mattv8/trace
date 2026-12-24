@@ -44,11 +44,11 @@ def assert_one_gap(waves: Waves, delay: float) -> None:
     """A path needs time to open and to close, so the gap may exceed the declared delay but never fall short."""
     assert waves.order() == ["main", "", "aux"]
     gap, = waves.unpowered()
-    assert delay <= gap <= delay * 1.02
+    assert delay <= gap <= 1.01 * delay
 
 
 def droop_tolerance(droop: float) -> float:
-    return 0.015 * droop + 1e-4
+    return 0.005 * droop + 1e-4
 
 
 @pytest.mark.parametrize("amperes", [0.05, 0.5])
@@ -88,13 +88,27 @@ def test_transfer_to_a_lower_input_undershoots_it(delay):
     assert waves.order() == ["main", "", "aux"]
 
 
+@pytest.mark.parametrize("above_v", [0.015, 0.025, 0.03, 0.04])
+def test_input_slightly_below_the_rail_connects_only_at_the_release_level(above_v):
+    """The rail never gets 42 mV above the new input, so reverse blocking has not tripped there before."""
+    amperes, farads, series = 0.05, 330e-6, ON_RESISTANCE + STIFF_OHM
+    waves = simulate(transfer(3.3 + above_v, 3.3, "330uF", drawing(amperes), delayed(TYPICAL_DELAY)))
+    assert waves.order() == ["main", "", "aux"]
+    gap, = waves.unpowered()
+    wait = max(above_v - amperes * series - RELEASE_V, 0) * farads / amperes
+    assert gap == pytest.approx(wait + TYPICAL_DELAY, rel=0.05, abs=1e-7)
+    # What is left of the release level when the path closes drives a short current into the new input.
+    left = min(above_v - amperes * series, RELEASE_V) - amperes * TYPICAL_DELAY / farads
+    assert min(waves["aux-current"]) == pytest.approx(-left / series, rel=0.1)
+
+
 @pytest.mark.parametrize("method", ["trap", "gear"])
 def test_step_and_method_do_not_change_the_droop(method):
     """The bench step is far longer than the gap, so the model has to make the solver resolve it."""
     amperes, delay, farads = 0.5, TYPICAL_DELAY, 47e-6
     lows = []
     for step in (3e-4, 5e-5, 2.5e-5, 1.25e-5):
-        for reltol in (1e-3, 1e-5):
+        for reltol in (1e-2, 1e-3, 1e-5, 1e-7):
             solver = {"method": method, "reltol": reltol}
             waves = simulate(transfer(3.3, 3.3, "47uF", drawing(amperes), delayed(delay), step_s=step, solver=solver))
             assert_one_gap(waves, delay)
@@ -121,6 +135,18 @@ def test_generic_multiplexer_outside_the_range_of_the_tps2116(volts, amperes, mi
     settled = volts - amperes * (0.02 + STIFF_OHM)
     assert waves.lowest("rail") == pytest.approx(settled - droop, abs=droop_tolerance(droop))
     assert_one_gap(waves, delay)
+
+
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_values_that_the_guide_sets_beside_those_of_ti(method):
+    """TI's model and its measured waveform are not in this repository. These are the values of `tps2116` next to them."""
+    solver = {"method": method}
+    for volts, reached in ((3.3, 6.2e-6), (5.0, 8e-6)):
+        waves = simulate(transfer(volts, volts, "10uF", resistive(10.0), solver=solver))
+        lowest = min(zip(waves["rail"], waves.times, strict=True))[1]
+        assert lowest - (SWITCH_AT + 5e-7) == pytest.approx(reached, rel=0.02)  # PR1 passes 1 V half way down.
+        assert_one_gap(waves, reached)
+    assert simulate(transfer(5.0, 3.3, "10uF", resistive(10.0), solver=solver)).lowest("rail") == pytest.approx(3.12, abs=5e-3)
 
 
 def test_second_version_has_no_gap():

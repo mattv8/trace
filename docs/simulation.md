@@ -115,10 +115,11 @@ that a model predicts physical temperature behavior.
   voltages: 0.1 % of 3.3 V across 40 mΩ are 80 mA. After a fast change it can even
   have the wrong direction. A plain 41 mΩ and 1 µF behind a source that rises from
   3.0 to 3.3 V in 40 ns show about 0.3 A flowing back with `gear`. With `trap` such
-  an error can alternate from step to step until the end. To tell it from a real
-  current, solve again with a finer `reltol` and with a smaller `max_step_s`, and
-  compare the peak and a late value. A current of the circuit stays the same. A
-  false one changes, and not always for the better.
+  an error can alternate from step to step until the end. First ask whether the
+  circuit can drive a current that way at all. Here nothing lifts the capacitor
+  above the source, so the current is false. Then refine `reltol` and `max_step_s`
+  together until the peak and a late value stay the same. Before that a real
+  current changes too.
   If a run beside large capacitors fails or exceeds its limits, the solver may ask
   for more than the voltages resolve. By default it wants currents to within 1 pA,
   but the last digit of 3.3 V across 100 µF is 90 pA in a step of 1 ns. Set
