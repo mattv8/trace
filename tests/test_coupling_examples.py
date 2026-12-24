@@ -10,6 +10,7 @@ from tracecad.engine import Design
 from tracecad.sim.firmware.circuit import BenchCircuit, select
 from tracecad.sim.firmware.coupling_contracts import Coupling
 from tracecad.sim.firmware.esp32 import check_mapping
+from tracecad.sim.firmware.variants import NOMINAL, REFINED
 
 EXAMPLES = Path(__file__).parents[1] / "examples" / "coupling"
 
@@ -27,8 +28,8 @@ def test_example_board_is_valid_and_its_coupling_fits(name):
     check_mapping(raw, coupling)
     bench = next(bench for bench in raw["simulation_spec"]["testbenches"] if bench["id"] == coupling["bench"])
     for corner in bench["corners"]:
-        for refined in (False, True):
-            BenchCircuit(raw, coupling, corner["id"], refined=refined)
+        for variant in (NOMINAL, REFINED):
+            BenchCircuit(raw, coupling, corner["id"], variant)
 
 
 @pytest.mark.parametrize("field, message", [("bench", "unknown coupling bench"), ("ref", "unknown coupled component")])

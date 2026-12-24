@@ -10,14 +10,15 @@ from tracecad import lab_garage
 from tracecad.cli import example
 from tracecad.lab_garage import GarageSettings
 from tracecad.sim.firmware import garage
-from tracecad.sim.firmware.couple import NOMINAL
+from tracecad.sim.firmware.chip import value_at
 from tracecad.sim.firmware.history import ENABLE, Doubt, GuestRun, PadChange
+from tracecad.sim.firmware.variants import NOMINAL, Variant
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 RELAYS = frozenset({25, 27, 32})
 SETTINGS = {"scenario": "door"}
 # Tests of the adapter need no closely located events, which would take several solutions per round.
-QUICK = {"tolerance_s": 4e-3, "step_ratio": 2.0}
+QUICK = {"step_s": 5e-4, "tolerance_s": 4e-3, "step_ratio": 2.0, "shortest_pulse_s": 5e-4}
 
 
 @dataclass
@@ -54,14 +55,17 @@ class StandIn:
         return GuestRun(tuple(sorted(pads, key=lambda change: change.at_ns)))
 
 
+ANSWER_NS = 100_000
+
+
 def feedback(inputs, boot_ns):
-    """The diagnostic guest's logic: close on the command, open as soon as the contact reads closed."""
+    """The diagnostic guest's logic: close on the command, and open once the contact reads closed."""
     level = {event.channel: event for event in inputs if event.value}
     if "gpio27" not in level:
         return []
     start = max(level["gpio27"].at_ns, boot_ns) + 1000
     contact = next((event.at_ns for event in inputs if event.channel == "gpio32" and event.value and event.at_ns > start), None)
-    return [PadChange(start, 25, "1", "N")] + ([PadChange(contact + 1000, 25, "0", "N")] if contact else [])
+    return [PadChange(start, 25, "1", "N")] + ([PadChange(contact + ANSWER_NS, 25, "0", "N")] if contact else [])
 
 
 def pulse(start_s, width_s=0.25, gpio=25):
@@ -89,7 +93,7 @@ def test_contact_feedback_has_no_sampling_latency():
     assert rise == pytest.approx(0.4 + 1e-6, abs=2e-9)
     # Contact current reaches half its value when the model's phase does: turn-on time · log2(1 / (1 - phase)).
     phase = 0.5 + math.atanh(2 * (0.83 / 2401.66) - 1) / 20
-    assert fall - rise == pytest.approx(0.65e-3 * math.log2(1 / (1 - phase)), abs=3e-5)
+    assert fall - rise - ANSWER_NS / 1e9 == pytest.approx(0.65e-3 * math.log2(1 / (1 - phase)), abs=3e-5)
     assert [sample["time_s"] for sample in result["samples"]] == pytest.approx([index / 10 for index in range(7)])
     assert result["samples"][0]["power"] is False
     assert result["samples"][-1]["pins"] == {"25": 0, "27": 1, "32": 0}
@@ -101,6 +105,32 @@ def test_report_grid_does_not_change_the_events():
     assert runs[0] == runs[1]
 
 
+def test_report_fields_mean_what_they_did_when_the_coupling_was_sampled():
+    """Found in review: a live rail with the enable still low is power without a running chip."""
+    result = garage.run_coupled(example("garage-controller"), SETTINGS, fixture_firmware(), duration_s=0.4, step_s=0.1, command_s=0.4)
+    assert result["schema"] == "trace.garage-coupling/2"
+    states = [(sample["power"], sample["reset"]) for sample in result["samples"]]
+    # The rail is up within milliseconds, and the supervisor holds the enable low until about 0.23 s.
+    assert states == [(False, True), (True, True), (True, True), (True, False), (True, False)]
+
+
+def test_adapter_that_can_only_step_is_told_where_to_go():
+    class Stepping:
+        target, image_sha256 = "esp32-mini-1-n4", "b" * 64
+        inputs, outputs = frozenset(), RELAYS
+
+        def step_until(self, time_s, inputs):
+            return []
+
+    with pytest.raises(ValueError, match="protocol.couple"):
+        garage.run_coupled(example("garage-controller"), SETTINGS, Stepping(), duration_s=0.3, step_s=0.1)
+
+
+def test_report_grid_has_its_own_budget():
+    with pytest.raises(ValueError, match="report budget"):
+        garage.run_coupled(example("garage-controller"), SETTINGS, StandIn(pulse(0.1)), duration_s=59.0, step_s=1e-6)
+
+
 def test_command_at_every_corner_follows_the_pad_for_its_whole_length():
     report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.45)), horizon_s=0.8, **QUICK)
     assert [corner["corner"] for corner in report["corners"]] == ["nominal", "low", "high"]
@@ -110,27 +140,51 @@ def test_command_at_every_corner_follows_the_pad_for_its_whole_length():
         ((closed, opened),) = door["closures_s"]
         assert opened - closed == pytest.approx(0.25, abs=1.5e-3)
         assert light["closures_s"] == lock["closures_s"] == []
-        assert corner["bounds"]["residual_s"] < 2e-9
+        assert corner["estimates"]["residual_s"] < 2e-9
     starts = [corner["chip_on"][0]["start_s"] for corner in report["corners"]]
     assert len(set(starts)) == 3
 
 
-def test_supply_loss_during_a_command_releases_the_pad_and_boots_again():
-    accessory = [(0.0, 0.0), (1e-6, 20.0), (0.5, 20.0), (0.500001, 0.0), (0.6, 0.0), (0.600001, 20.0), (0.9, 20.0)]
-    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.45)), horizon_s=0.9,
-                                  corners=["nominal"], sources={"accessory": accessory})
+LOSS = {"accessory": [(0.0, 0.0), (1e-6, 20.0), (0.35, 20.0), (0.350001, 0.0), (0.4, 0.0), (0.400001, 20.0), (0.7, 20.0)]}
+
+
+def test_supply_loss_during_a_command_is_placed_within_the_tolerance():
+    """Without the loops for other valid outcomes the verdict stays open, but the error estimates are complete."""
+    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.3)), horizon_s=0.7, corners=["nominal"],
+                                  sources=LOSS, budget={"variants": 0}, step_ratio=2.0, shortest_pulse_s=2.5e-4)
     (corner,) = report["corners"]
-    assert corner["status"] == "closed", corner["reasons"]
+    assert all("budget of 0 variants" in reason["text"] for reason in corner["reasons"])
     # The deck's own 0.5 ms step alone would move the end of the supervisor's delay by 0.3 to 0.5 ms.
-    assert max(corner["bounds"]["refined_shift_s"], corner["bounds"]["loop_shift_s"]) < 2e-5
+    assert max(corner["estimates"]["refined_shift_s"], corner["estimates"]["loop_shift_s"]) < 1e-5
     first, second = corner["chip_on"]
-    assert 0.5 < first["end_s"] < 0.52
-    assert second["start_s"] > 0.6 + 0.2
+    assert 0.35 < first["end_s"] < 0.37
+    assert second["start_s"] > 0.4 + 0.2
     ((closed, opened),) = corner["checks"][0]["closures_s"]
-    assert closed == pytest.approx(0.4503, abs=1e-3)
+    assert closed == pytest.approx(0.3003, abs=1e-3)
     assert first["end_s"] < opened < first["end_s"] + 1e-3
     drives = [(row["drive"], row["at_ns"]) for row in corner["outputs"] if row["gpio"] == 25]
     assert [drive for drive, _ in drives] == ["Z", "0", "1", "Z", "0"]
+    (excursion,) = corner["outside_range"]
+    assert excursion["ends_off"] and 2.7 < excursion["extreme_v"] < 3.0
+
+
+def test_every_part_of_a_variant_reaches_the_deck():
+    """An early enable, and a pad that is low for the firmware but high while the chip is out of its range."""
+    design, firmware = example("garage-controller"), StandIn(pulse(9.0))
+    fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.4)
+    coupling = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"), **{
+        key: value for key, value in QUICK.items() if key != "step_s"})
+    run = GuestRun(tuple(PadChange(0, gpio, "0", "N") for gpio in sorted(RELAYS)))
+    other = Variant("other", {("enable", "rising"): 0.0}, {25: "1"}, ((300_000_000, 310_000_000),))
+    starts, drives = [], []
+    for variant in (NOMINAL, other):
+        observation = garage.GarageCircuit(design, fixture, coupling, "nominal", variant).solve(run, ())
+        starts.append(observation.view.on[0][0])
+        data = observation.solution.run.data
+        drives.append({round(moment, 3): round(value_at(data["time"], data["v(gpio_door)"], moment)) for moment in (0.29, 0.305, 0.32)})
+    assert drives == [{0.29: 0, 0.305: 0, 0.32: 0}, {0.29: 0, 0.305: 3, 0.32: 0}]
+    # 10 kOhm and 0.7 uF take the enable from 0.6 V to 0.75 of the rail in 8.6 ms.
+    assert starts[0] - starts[1] == pytest.approx(7e-3 * math.log((3.36 - 0.6) / (0.25 * 3.36)), rel=0.05)
 
 
 def test_unknown_pad_is_bounded_by_both_levels():

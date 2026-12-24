@@ -6,7 +6,6 @@ reset state of a pad, which the ESP32 datasheet documents.
 """
 
 import re
-from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 
 from tracecad.esp32.tap import RESET_CAUSES, TapCapacity, decode
@@ -30,13 +29,18 @@ _BELOW_DETECTOR_MV, _ABOVE_DETECTOR_MV = 2330, 3300
 # A CPU that runs applies a scripted line at its next instruction: up to 7 ns late at the fixed 8 ns per instruction.
 _LATEST_NS = 7
 _ENABLE_PULSE_BLOCK = "chip_pu"
+_DETECTOR_ECHO = "B"
 # Records of the emulator with a known meaning. Any other one is an access that no model covers.
 _KNOWN_DOUBTS = {
     ("spi_flash", None): "the supply dipped or the chip switched off while its flash may still have been writing",
     ("rtc_cntl", "d4"): ("no reference says how the brown-out detector's own reset ends, because the supply came back "
                          "while it waited or its wait is too short"),
     ("wifi", None): "the radio lost a frame because a supply dip had switched it off",
+    ("flash_supply", "0"): "the chip ran code from its flash while the supply was too low for the flash, or just after that",
+    ("flash_supply", "1"): "the chip sent its flash a command while the supply was too low for the flash, or just after that",
 }
+# A wrong instruction can do anything, but only until the next reset. A command can also change what the flash holds.
+_EXECUTION_DOUBTS = {("flash_supply", "0")}
 
 # ESP32 datasheet v5.3, appendix A.4 (IO_MUX): every output is disabled during and after a reset, with these pulls.
 # Pads whose function 0 is not an input or the GPIO itself (UART0 TX, MTDO and the flash) are left to the emulator.
@@ -49,6 +53,7 @@ _FROZEN_OR_ROUTED = ("hold", "rtc")
 _CHIP_MASK, _DIGITAL_BIT, _RTC_BIT, _PRO_CPU_BIT, _APP_CPU_MASK = 0xF, 0x4, 0x8, 0x1, 0x2
 _POWER_ON, _SOFTWARE, _SOFTWARE_CPU, _BROWN_OUT = 1, 3, 12, 15
 _WATCHDOGS = frozenset({4, 7, 8, 9, 11, 13, 16})
+_UNKNOWN = "unknown"
 _SCOPES = {0xF: "chip", 0x7: "digital", 0x1: "pro-cpu", 0x2: "app-cpu", 0x3: "both-cpus"}
 _ECHO = re.compile(r"(?:I (\d+) (\d+) ([01])|E (\d+) ([01])|V (\d+) (\d+)|B (\d+) ([01]) ([0-7]))", re.ASCII)
 
@@ -81,11 +86,18 @@ def _switches_off(event: InputEvent) -> bool:
     return event.channel == ENABLE and not event.value
 
 
-def lab_script(inputs: Iterable[InputEvent]) -> str:
-    """The script of an input history. Lines of one nanosecond apply in order, so a chip switches off first."""
+def _lines(inputs: Iterable[InputEvent]) -> list[tuple[str, int, tuple[int, ...]]]:
+    """The script's lines. Those of one nanosecond apply in order, so a chip switches off first."""
     ordered = sorted(inputs, key=lambda event: (event.at_ns, not _switches_off(event)))
-    lines = [line for line in map(_line, ordered) if line]
-    return "".join(f"{kind} {at_ns} {' '.join(map(str, arguments))}\n" for kind, at_ns, arguments in lines)
+    switched = [event.at_ns for event in ordered if event.channel == ENABLE]
+    if len(set(switched)) < len(switched):
+        raise GuestFailure("the chip switches on and off within one nanosecond")
+    return [line for line in map(_line, ordered) if line]
+
+
+def lab_script(inputs: Iterable[InputEvent]) -> str:
+    """The emulator's script of an input history."""
+    return "".join(f"{kind} {at_ns} {' '.join(map(str, arguments))}\n" for kind, at_ns, arguments in _lines(inputs))
 
 
 def _echoes(text: str, end_ns: int) -> list[tuple[str, int, tuple[int, ...]]]:
@@ -104,24 +116,20 @@ def _echoes(text: str, end_ns: int) -> list[tuple[str, int, tuple[int, ...]]]:
 
 
 def _check_applied(echoes: Sequence[tuple], inputs: Sequence[InputEvent]) -> None:
-    """Every scripted line is applied exactly once, in order and on time."""
-    waiting = defaultdict(deque)
-    for kind, at_ns, arguments in filter(None, map(_line, inputs)):
-        waiting[kind, arguments[:-1]].append((at_ns, arguments))
-    for kind, at_ns, arguments in echoes:
-        if kind == "B":
-            continue
-        expected = waiting[kind, arguments[:-1]]
-        if not expected:
-            raise GuestFailure(f"the emulator applied an unexpected {kind} line at {at_ns} ns")
-        requested_ns, wanted = expected.popleft()
-        if wanted != arguments:
-            raise GuestFailure(f"the emulator did not apply the {kind} line of {requested_ns} ns")
+    """The emulator applies exactly the lines of the script, in their order and on time."""
+    script = _lines(inputs)
+    applied = [echo for echo in echoes if echo[0] != _DETECTOR_ECHO]
+    for (kind, requested_ns, wanted), (found, at_ns, arguments) in zip(script, applied, strict=False):
+        if (kind, wanted) != (found, arguments):
+            raise GuestFailure(f"the emulator applied an unexpected {found} line at {at_ns} ns, before or instead of the "
+                               f"{kind} line of {requested_ns} ns")
         if not 0 <= at_ns - requested_ns <= _LATEST_NS:
             raise GuestFailure(f"the emulator applied the {kind} line of {requested_ns} ns late, at {at_ns} ns")
-    left = [requested_ns for queue in waiting.values() for requested_ns, _ in queue]
-    if left:
-        raise GuestFailure(f"the emulator did not apply a line of {min(left)} ns")
+    if len(applied) > len(script):
+        kind, at_ns, _ = applied[len(script)]
+        raise GuestFailure(f"the emulator applied an unexpected {kind} line at {at_ns} ns")
+    if len(applied) < len(script):
+        raise GuestFailure(f"the emulator did not apply a line of {script[len(applied)][1]} ns")
 
 
 def _latest(entries: Sequence[tuple[int, str]], at_ns: int) -> str:
@@ -216,9 +224,10 @@ class _Resets:
 
     def __init__(self, echoes: Sequence[tuple]):
         self._disabled = {at_ns for kind, at_ns, arguments in echoes if kind == "E" and not arguments[0]}
-        self._detector = [(at_ns, arguments[0]) for kind, at_ns, arguments in echoes if kind == "B"]
+        self._detector = [(at_ns, arguments[0]) for kind, at_ns, arguments in echoes if kind == _DETECTOR_ECHO]
         self._second_core_started = self._in_fault = False
         self.found: list[Reset] = []
+        self.doubts: list[Doubt] = []
 
     def fault(self, phase: str) -> None:
         self._in_fault = phase == "begin"
@@ -230,8 +239,10 @@ class _Resets:
             self._second_core_started = False
         elif mask == _APP_CPU_MASK:
             self._second_core_started = True
-        self.found.append(Reset(at_ns, origin, RESET_CAUSES.get(cause, f"UNKNOWN_{cause}"),
-                                _SCOPES.get(mask, f"mask-{mask:x}")))
+        name, scope = RESET_CAUSES.get(cause, f"UNKNOWN_{cause}"), _SCOPES.get(mask, f"mask-{mask:x}")
+        self.found.append(Reset(at_ns, origin, name, scope))
+        if origin == _UNKNOWN or cause not in RESET_CAUSES or mask not in _SCOPES:
+            self.doubts.append(Doubt(at_ns / NS, f"nobody can say what caused a reset: {name}, {scope}"))
 
     def _origin(self, at_ns: int, mask: int, cause: int) -> str:
         if self._in_fault:
@@ -247,7 +258,7 @@ class _Resets:
         if cause in (_SOFTWARE, _SOFTWARE_CPU):
             low = [value for time, value in self._detector if time <= at_ns]
             return "software during brown-out" if low and low[-1] else "software"
-        return "unknown"
+        return _UNKNOWN
 
 
 def _tap_lines(text: str, pins: frozenset[int], end_ns: int) -> list[list[str]]:
@@ -266,10 +277,10 @@ def _tap_lines(text: str, pins: frozenset[int], end_ns: int) -> list[list[str]]:
 def _unmodelled(fields: Sequence[str]) -> Doubt:
     at_ns, block, offset, value = int(fields[1]), *fields[2:]
     if block == _ENABLE_PULSE_BLOCK:
-        return Doubt(at_ns / NS, "the enable pulse may be too short to reset the chip", covered=True)
+        return Doubt(at_ns / NS, "the enable pulse may be too short to reset the chip", ENABLE)
     known = _KNOWN_DOUBTS.get((block, offset)) or _KNOWN_DOUBTS.get((block, None))
     unknown = f"the emulator does not model an access of {block} at offset {offset} (value {value})"
-    return Doubt(at_ns / NS, known or unknown)
+    return Doubt(at_ns / NS, known or unknown, execution=(block, offset) in _EXECUTION_DOUBTS)
 
 
 def decode_run(tap: str, lab: str, inputs: Sequence[InputEvent], pins: frozenset[int], end_ns: int) -> GuestRun:
@@ -295,6 +306,8 @@ def decode_run(tap: str, lab: str, inputs: Sequence[InputEvent], pins: frozenset
         elif kind == "F":
             resets.fault(fields[3])
         elif kind == "U":
-            doubts.setdefault(tuple(fields[2:4]), _unmodelled(fields))
+            doubt = _unmodelled(fields)
+            # A reset can end a doubt about execution, so each one counts. Any other lasts to the end of the run.
+            doubts.setdefault((*fields[2:4], fields[1] if doubt.execution else ""), doubt)
     changes = in_time(change for pad in pads.values() for change in pad.finish())
-    return GuestRun(tuple(changes), tuple(resets.found), tuple(doubts.values()))
+    return GuestRun(tuple(changes), tuple(resets.found), (*doubts.values(), *resets.doubts))

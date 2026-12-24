@@ -56,7 +56,7 @@ def test_verdict_is_short_and_the_report_is_complete(project, capsys, tmp_path):
     (short,) = json.loads(capsys.readouterr().out)["corners"]
     (complete,) = json.loads((tmp_path / "report.json").read_text())["corners"]
     assert "inputs" not in short
-    assert short["bounds"] == complete["bounds"]
+    assert short["estimates"] == complete["estimates"]
     assert [row["drive"] for row in complete["outputs"]] == ["Z", "1"]
 
 

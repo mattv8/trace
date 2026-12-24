@@ -1,5 +1,6 @@
 """The causal fixed point on exact event maps whose solution is known in closed form."""
 
+from dataclasses import replace
 from itertools import pairwise
 
 import pytest
@@ -86,6 +87,34 @@ def test_loop_that_starts_from_another_solution_finds_its_own():
     seeded, plain = (close(Inverter(), Delay(delay_ns=9_950), LIMITS, start=start) for start in (start, None))
     assert seeded.unfinished is None
     assert (seeded.inputs, seeded.run) == (plain.inputs, plain.run)
+
+
+def test_known_event_that_moved_before_a_new_one_is_not_lost():
+    """Found by the random campaign: the known one stayed at its old time, after the new one, and fell out of the history."""
+    class Certain:
+        def solve(self, run, inputs):
+            return Observation((level(0, 0), level(100, 1), level(595, 0), level(599, 1), level(700, 0)))
+
+    guest = Inverter()
+    closure = close(guest, Certain(), LIMITS)
+    before = replace(closure, inputs=(level(0, 0), level(100, 1), level(602, 0)))
+    again = close(guest, Certain(), LIMITS, replace(before, run=guest.run(before.inputs)))
+    assert again.unfinished is None
+    assert [(event.at_ns, event.value) for event in again.inputs] == [(0, 0), (100, 1), (595, 0), (599, 1), (700, 0)]
+
+
+def test_event_that_does_not_come_leaves_the_others_of_its_nanosecond():
+    """Found by the random campaign: all events of that nanosecond were taken back, and their return was a contradiction."""
+    class Certain:
+        def solve(self, run, inputs):
+            return Observation((level(0, 0), level(0, 0, "gpio35"), level(100, 1), level(700, 0)))
+
+    guest = Inverter()
+    closure = close(guest, Certain(), LIMITS)
+    inputs = (level(0, 0), level(0, 0, "gpio35"), level(100, 1), level(100, 1, "gpio35"), level(700, 0))
+    again = close(guest, Certain(), LIMITS, replace(closure, inputs=inputs, run=guest.run(inputs)))
+    assert again.unfinished is None
+    assert again.inputs == closure.inputs
 
 
 def test_every_run_starts_from_the_whole_history():

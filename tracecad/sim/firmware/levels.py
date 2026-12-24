@@ -5,12 +5,14 @@ so that a level may itself move with the supply. A margin of zero is not above.
 """
 
 import math
+from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal
 
 # A waveform this many times steeper inside a step than on both sides of it jumped somewhere within the step.
 _JUMP = 4.0
+# Voltages that differ by less than this share of the undefined range are one. The solver is not better.
+RIPPLE = 0.01
 
 
 @dataclass(frozen=True)
@@ -32,11 +34,22 @@ class Change:
 
 @dataclass(frozen=True)
 class Visit:
-    """A stay between the guaranteed low and high levels."""
+    """A stay between the guaranteed low and high levels, in which the input can switch up, down or both ways.
+
+    Only a stay that leads straight from one level to the other has one direction. Peaks and valleys tell where the net
+    turns around, as a share of the way from the low level to the high one. The value at an end of the run is both.
+    """
 
     start_s: float
     end_s: float
-    kind: Literal["transition", "runt", "open"]
+    rises: bool = True
+    falls: bool = True
+    peaks: tuple[float, ...] = ()
+    valleys: tuple[float, ...] = ()
+
+    @property
+    def undecided(self) -> bool:
+        return self.rises and self.falls
 
 
 @dataclass(frozen=True)
@@ -126,21 +139,48 @@ def eager(times: Sequence[float], above_low: Sequence[float],
     return initial, changes
 
 
+def _turns(shares: Sequence[float]) -> tuple[list[float], list[float]]:
+    """The peaks and the valleys of a curve, without its ends."""
+    peaks: list[float] = []
+    valleys: list[float] = []
+    extreme, upwards = shares[0], None
+    for share in shares[1:]:
+        if upwards is not None and (share > extreme) == upwards:
+            extreme = share
+        elif abs(share - extreme) > RIPPLE:
+            if upwards is not None:
+                (peaks if upwards else valleys).append(extreme)
+            extreme, upwards = share, share > extreme
+    return peaks, valleys
+
+
+def _visit(times: Sequence[float], shares: Sequence[float], start: tuple[float, float | None],
+           end: tuple[float, float | None]) -> Visit:
+    """A stay from a time and level to another. The level is 0 or 1, or missing where the run begins or ends."""
+    (start_s, entered), (end_s, left) = start, end
+    inside = shares[bisect_right(times, start_s):bisect_left(times, end_s)]
+    peaks, valleys = _turns([shares[0] if entered is None else entered, *inside, shares[-1] if left is None else left])
+    open_ends = [share for level, share in ((entered, shares[0]), (left, shares[-1])) if level is None]
+    straight = not (open_ends or peaks or valleys) and entered != left
+    return Visit(start_s, end_s, rises=not straight or left == 1, falls=not straight or left == 0,
+                 peaks=(*peaks, *open_ends), valleys=(*valleys, *open_ends))
+
+
 def band_visits(times: Sequence[float], above_low: Sequence[float], above_high: Sequence[float]) -> list[Visit]:
-    """Every stay between the two levels. It is open when the waveform starts or ends inside it."""
+    """Every stay between the two levels."""
+    widths = [low - high for low, high in zip(above_low, above_high, strict=True)]
+    shares = [min(max(low / width, 0.0), 1.0) if width > 0 else 0.0 for low, width in zip(above_low, widths, strict=True)]
     visits = []
-    entered: float | None = times[0] if above_low[0] > 0 and not above_high[0] > 0 else None
-    entered_below: bool | None = None
+    entered = (times[0], None) if above_low[0] > 0 and not above_high[0] > 0 else None
     for crossing, upper in _band_crossings(times, above_low, above_high):
+        here = (crossing.time_s, float(upper))
         if entered is None:
-            entered, entered_below = crossing.time_s, not upper
-            continue
-        left_above = upper
-        kind = "open" if entered_below is None else "transition" if entered_below == left_above else "runt"
-        visits.append(Visit(entered, crossing.time_s, kind))
-        entered = entered_below = None
+            entered = here
+        else:
+            visits.append(_visit(times, shares, entered, here))
+            entered = None
     if entered is not None:
-        visits.append(Visit(entered, times[-1], "open"))
+        visits.append(_visit(times, shares, entered, (times[-1], None)))
     return visits
 
 

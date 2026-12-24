@@ -10,11 +10,11 @@ import shutil
 from pathlib import Path
 
 import pytest
-from coupling_fixtures import coupling, later_edges, schmitt_design
+from coupling_fixtures import DRIVE, LEVELS, coupling, later_edges, schmitt_design
 
 from tracecad.cli import example
 from tracecad.sim.firmware.circuit import BenchCircuit, select
-from tracecad.sim.firmware.couple import limits
+from tracecad.sim.firmware.corner import limits
 from tracecad.sim.firmware.coupling_contracts import Coupling
 from tracecad.sim.firmware.esp32 import (
     Esp32Firmware,
@@ -23,7 +23,9 @@ from tracecad.sim.firmware.esp32 import (
     qemu_adapter,
 )
 from tracecad.sim.firmware.garage import couple_garage
+from tracecad.sim.firmware.history import InputEvent
 from tracecad.sim.firmware.loop import close
+from tracecad.sim.firmware.validity import problems
 
 IMAGE, GUESTS = os.environ.get("TRACE_EMULATOR_IMAGE"), os.environ.get("TRACE_GUEST_DIR")
 pytestmark = pytest.mark.skipif(not (IMAGE and GUESTS and shutil.which("ngspice")),
@@ -40,7 +42,7 @@ def one_loop(design, corner, environment, work):
     guest = Esp32Guest(firmware, chip, circuit.horizon_s)
     closure = close(guest, circuit, limits(chip, circuit.horizon_s))
     assert closure.unfinished is None
-    assert not closure.run.doubts
+    assert problems(chip, closure.run, closure.observation, circuit.horizon_s) == []
     return closure
 
 
@@ -51,7 +53,10 @@ def drives(closure, gpio):
 def test_oscillator_edges_match_the_closed_form(tmp_path):
     """The firmware drives the opposite of what it reads, so every edge causes the next one through the network."""
     design = schmitt_design(5e-5, duration_s=0.42)
-    design["simulation_spec"]["couplings"] = [coupling(target="esp32-mini-1-n4", tolerance_s=5e-6)]
+    # ESP-IDF enables the output a few microseconds before it states the level.
+    drive = {"gpio": 18, "pad": "30", "output": DRIVE, "unknown": {"longest_s": 1e-5, "reason": "ESP-IDF gpio_config"}}
+    read = {"gpio": 34, "pad": "9", "input": LEVELS}
+    design["simulation_spec"]["couplings"] = [coupling(target="esp32-mini-1-n4", tolerance_s=5e-6, pins=[drive, read])]
     closure = one_loop(design, "nominal", "lab-oscillator", tmp_path)
     edges = [event.at_ns / 1e9 for event in closure.inputs if event.channel == "gpio34" and event.at_ns]
     answers = [time for time, drive in drives(closure, 18) if drive in ("0", "1")][-len(edges):]
@@ -60,6 +65,22 @@ def test_oscillator_edges_match_the_closed_form(tmp_path):
     # The comparator starts at its unstable balance, so its state is only known from the first full swing on.
     # Its finite gain leaves 33 uV open, 0.5 us on this ramp, and ngspice 45 and 47 leave that band at different ends.
     assert edges[3:] == pytest.approx(later_edges(edges[2], answers[2:-1]), abs=2e-6)
+
+
+def test_input_that_changes_while_the_chip_is_off_is_there_at_the_next_start(tmp_path):
+    """The verification tries histories in which an input changes just after the chip switched off."""
+    chip = coupling(target="esp32-mini-1-n4")
+    flash = assemble_flash(Path(GUESTS) / "lab-oscillator", chip["target"])
+    guest = Esp32Guest(Esp32Firmware(flash, chip["target"], image=IMAGE, work=tmp_path, prior_run_s=1.5), chip, 0.8)
+    off_ns, on_ns = 380_000_000, 400_000_000
+    run = guest.run((InputEvent(0, "enable", 1), InputEvent(0, "gpio34", 0), InputEvent(off_ns, "enable", 0),
+                     InputEvent(off_ns + 1000, "gpio34", 1), InputEvent(on_ns, "enable", 1)))
+    before = [change.drive for change in run.pads if change.gpio == 18 and change.at_ns < off_ns]
+    after = [change.drive for change in run.pads if change.gpio == 18 and change.at_ns > on_ns]
+    # It drives the opposite of what it reads, first high and after the second boot low.
+    assert (before[-1], after[-1]) == ("1", "0")
+    assert "1" not in after
+    assert run.doubts == ()
 
 
 def test_firmware_stops_a_pump_that_draws_no_current(tmp_path):

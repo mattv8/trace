@@ -21,7 +21,8 @@ from ..contract_base import (
 )
 
 MAX_HORIZON_S = 60.0
-Reading = Literal["declared", "early", "late"]
+Gpio = Annotated[int, Field(ge=0, le=39)]
+Reason = Annotated[str, Field(min_length=1, max_length=512)]
 
 
 class Level(Contract):
@@ -68,6 +69,13 @@ class ChipCurrent(Contract):
     knee_v: Positive
 
 
+class Accepted(Contract):
+    """How long nobody may be able to state what a pad does, and why. Loops with both extremes still have to agree."""
+
+    longest_s: Positive
+    reason: Reason
+
+
 class ChipSupply(Contract):
     pad: Name
     # The pad every pin voltage is measured against; the bench ground when omitted.
@@ -79,6 +87,8 @@ class ChipSupply(Contract):
     # Supply voltage of each brown-out detector level, in the order of the chip's threshold code.
     detector_v: list[Positive] | None = Field(default=None, min_length=1, max_length=8)
     current: ChipCurrent | None = None
+    # Execution below the operating range just before the chip switches off. Its pads then count as unknown.
+    below_range: Accepted | None = None
 
     @model_validator(mode="after")
     def validate_levels(self):
@@ -102,20 +112,13 @@ class Drive(Contract):
     low_ohm: Positive
 
 
-class UnknownDrive(Contract):
-    """The longest time a pad's drive may stay unknown, checked by also running the loop with the pad low and high."""
-
-    longest_s: Positive
-    reason: Annotated[str, Field(min_length=1, max_length=512)]
-
-
 class CoupledPin(Contract):
-    gpio: Annotated[int, Field(ge=0, le=39)]
+    gpio: Gpio
     pad: Name
     input: Thresholds | None = None
     output: Drive | None = None
     pull_ohm: Positive | None = None
-    unknown: UnknownDrive | None = None
+    unknown: Accepted | None = None
     # The level this pin needs when the chip starts. The emulator always boots from flash.
     strap: Literal["0", "1"] | None = None
 
@@ -130,6 +133,13 @@ class CoupledPin(Contract):
         return self
 
 
+class IgnoredPin(Contract):
+    """A GPIO that the board connects but the loop leaves out."""
+
+    gpio: Gpio
+    reason: Reason
+
+
 class ChipCorner(Contract):
     """Chip spread that belongs to one corner of the bench."""
 
@@ -142,6 +152,10 @@ class Budget(Contract):
     rounds: Annotated[int, Field(ge=1, le=1024)] = 128
     events: Annotated[int, Field(ge=1, le=4096)] = 2048
     emulated_s: Annotated[FiniteFloat, Field(gt=0, le=36_000)] = 3600.0
+    # Loops and guest runs that try the other outcomes of what is not certain. Every uncertain thing doubles them.
+    variants: Annotated[int, Field(ge=0, le=4096)] = 64
+    # Loops with chips whose inputs switch between those outcomes. They are a sample.
+    chips: Annotated[int, Field(ge=0, le=1024)] = 8
 
 
 class Coupling(Contract):
@@ -153,10 +167,12 @@ class Coupling(Contract):
     supply: ChipSupply
     enable: ChipEnable | None = None
     pins: list[CoupledPin] = Field(min_length=1, max_length=34)
+    ignored: list[IgnoredPin] | None = Field(default=None, min_length=1, max_length=34)
     # The largest accepted error of an exchanged event time.
     tolerance_s: Annotated[FiniteFloat, Field(ge=1e-9, le=1e-2)]
+    # The shortest pulse on a pin, or dip of the supply, that matters. The solver has to step at least twice within it.
+    shortest_pulse_s: Annotated[FiniteFloat, Field(ge=1e-9, le=1)]
     edge_s: Annotated[FiniteFloat, Field(ge=1e-12, le=1e-6)] = 1e-9
-    readings: list[Reading] = Field(default=["declared", "early", "late"], min_length=1, max_length=3)
     repeats: Annotated[int, Field(ge=2, le=5)] = 2
     # The refined run divides the solver's largest step and its relative tolerance by these.
     step_ratio: Annotated[FiniteFloat, Field(ge=1.5, le=100)] = 4.0
@@ -170,12 +186,10 @@ class Coupling(Contract):
 
     @model_validator(mode="after")
     def validate_pins(self):
-        gpios = [pin.gpio for pin in self.pins]
+        gpios = [pin.gpio for pin in (*self.pins, *(self.ignored or ()))]
         pads = [pin.pad for pin in self.pins] + [self.supply.pad] + ([self.enable.pad] if self.enable else [])
         if len(set(gpios)) != len(gpios) or len(set(pads)) != len(pads):
             raise ValueError("each GPIO and pad of the chip can be declared once")
-        if self.readings[0] != "declared" or len(set(self.readings)) != len(self.readings):
-            raise ValueError("readings start with declared and do not repeat")
         return self
 
 

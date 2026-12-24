@@ -17,6 +17,7 @@ from coupling_fixtures import (
 from tracecad.sim.firmware.circuit import BenchCircuit
 from tracecad.sim.firmware.history import GuestRun, PadChange
 from tracecad.sim.firmware.loop import Limits, close
+from tracecad.sim.firmware.variants import REFINED
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 V, RISE, FALL = 3.3, 0.6 * 3.3, 0.4 * 3.3
@@ -113,13 +114,13 @@ def largest_step(observation):
 def test_finer_solution_divides_the_step_and_leaves_room_for_edges_and_stops():
     guest = InvertingGuest()
     short, long = rc_design(duration_s=0.01, step_s=1e-5), rc_design(duration_s=1.0, step_s=5e-5)
-    finer = BenchCircuit(short, coupling(step_ratio=4.0), "nominal", refined=True).solve(guest.idle, ())
+    finer = BenchCircuit(short, coupling(step_ratio=4.0), "nominal", REFINED).solve(guest.idle, ())
     assert largest_step(finer) == pytest.approx(2.5e-6, rel=1e-3)
     # A quarter of this step would need 80 000 samples for the steps alone.
-    limited = BenchCircuit(long, coupling(step_ratio=4.0), "nominal", refined=True).solve(guest.idle, ())
+    limited = BenchCircuit(long, coupling(step_ratio=4.0), "nominal", REFINED).solve(guest.idle, ())
     assert largest_step(limited) == pytest.approx(1 / 60_000, rel=1e-3)
 
 
 def test_bench_without_room_for_a_finer_solution_is_refused():
     with pytest.raises(ValueError, match="REFINEMENT"):
-        BenchCircuit(rc_design(duration_s=1.0, step_s=2e-5), coupling(), "nominal", refined=True)
+        BenchCircuit(rc_design(duration_s=1.0, step_s=2e-5), coupling(), "nominal", REFINED)

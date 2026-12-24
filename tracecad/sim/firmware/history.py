@@ -6,13 +6,14 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
+from itertools import pairwise
 from typing import Literal
 
 NS = 1_000_000_000  # In a second.
 ENABLE = "enable"
 DETECTOR = "detector"
-Assumed = Literal["Z", "0", "1"]
-_PULL_TOWARDS = {"Z": "N", "0": "D", "1": "U"}
+PadLevel = Literal["0", "1"]
+_PULL_TOWARDS = {"0": "D", "1": "U"}
 
 
 def gpio_channel(gpio: int) -> str:
@@ -67,10 +68,14 @@ class PadChange:
             return "drive"
         return "pull" if (self.drive, self.pull) == ("Z", "X") else None
 
-    def assumed(self, level: Assumed) -> tuple[str, str]:
-        """Drive and pull when unknown ones are `level`: Z leaves them out, 0 and 1 drive and pull that way."""
-        drive = {"X": level, "Z0": "Z" if level == "Z" else "0", "Z1": "Z" if level == "Z" else "1"}.get(self.drive, self.drive)
-        return drive, _PULL_TOWARDS[level] if self.unknown == "pull" else self.pull
+    def assumed(self, level: PadLevel | None) -> tuple[str, str]:
+        """Drive and pull when unknown ones go to `level`. Without a level they are left out."""
+        if self.unknown == "drive":
+            driven = level if self.drive == "X" else self.drive[1]
+            return (driven if level else "Z"), self.pull
+        if self.unknown == "pull":
+            return self.drive, _PULL_TOWARDS[level] if level else "N"
+        return self.drive, self.pull
 
 
 @dataclass(frozen=True)
@@ -91,12 +96,16 @@ class Reset:
 
 @dataclass(frozen=True)
 class Doubt:
-    """Something neither simulator can decide, from start_s on. `covered` names the readings that bound it."""
+    """Something neither simulator can decide, from start_s on. The same cause always has the same text.
+
+    With a channel it is settled by loops in which that input switches at all its valid extremes. A doubt about what
+    the chip executes says no more than that it runs outside its supply range, and it ends with the next reset.
+    """
 
     start_s: float
     text: str
-    end_s: float | None = None
-    covered: bool = False
+    channel: str | None = None
+    execution: bool = False
 
 
 @dataclass(frozen=True)
@@ -113,7 +122,7 @@ class Observation:
     """The input events that a circuit solution causes, how the chip saw them, and the solution itself.
 
     An abrupt event of the circuit, such as a comparator that flips, can come up to resolution_s too early.
-    From coarse_from_s on that is more than the tolerance.
+    From coarse_from_s on that is more than the solver was asked for.
     """
 
     events: tuple[InputEvent, ...]
@@ -168,6 +177,22 @@ def first_difference(old: Sequence[Event], new: Sequence[Event], tolerance_ns: f
     return Difference(at_ns, any(difference.observed for difference in found if difference.at_ns == at_ns))
 
 
+def first_disorder(old: Sequence[Event], new: Sequence[Event], before_ns: float) -> tuple[int, int] | None:
+    """When the first two events that both histories have, but in different orders, begin and end.
+
+    Events are matched per channel, up to before_ns.
+    """
+    old_tracks, new_tracks = _tracks(old), _tracks(new)
+    pairs = [pair for track in old_tracks for pair in zip(old_tracks[track], new_tracks[track], strict=False)
+             if max(event.at_ns for event in pair) < before_ns]
+    pairs.sort(key=lambda pair: (pair[0].at_ns, pair[0].track))
+    for (one, new_one), (other, new_other) in pairwise(pairs):
+        if (new_one.at_ns, new_one.track) > (new_other.at_ns, new_other.track):
+            times = [event.at_ns for event in (one, new_one, other, new_other)]
+            return min(times), max(times)
+    return None
+
+
 class Rounds:
     """Compares each round of a loop with the one before it."""
 
@@ -185,14 +210,22 @@ class Rounds:
         return min((difference.at_ns for difference in found if difference), default=math.inf) / NS
 
 
+def common_shifts(old: Sequence[Event], new: Sequence[Event]) -> list[int | None]:
+    """How far each event of `old` moved, in its order, up to where its channel has other events in the two histories."""
+    later = {track: iter(events) for track, events in _tracks(new).items()}
+    parted, found = set(), []
+    for event in old:
+        other = next(later.get(event.track, iter(())), None)
+        if other is None or other.state != event.state:
+            parted.add(event.track)
+        found.append(None if event.track in parted else other.at_ns - event.at_ns)
+    return found
+
+
 def shifts(old: Sequence[Event], new: Sequence[Event]) -> list[int] | None:
     """How far each event of `old` moved, in its order, or None when the histories have different events."""
-    old_tracks, new_tracks = _tracks(old), _tracks(new)
-    if {track: [event.state for event in events] for track, events in old_tracks.items()} != {
-            track: [event.state for event in events] for track, events in new_tracks.items()}:
-        return None
-    later = {track: iter(events) for track, events in new_tracks.items()}
-    return [next(later[event.track]).at_ns - event.at_ns for event in old]
+    found = common_shifts(old, new)
+    return None if len(old) != len(new) or None in found else found
 
 
 def history_digest(inputs: Sequence[InputEvent], pads: Sequence[PadChange], resets: Sequence[Reset] = ()) -> str:

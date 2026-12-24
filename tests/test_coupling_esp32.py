@@ -59,6 +59,12 @@ def test_every_supply_line_lies_between_the_levels_it_stands_for():
         assert mv not in levels
 
 
+def test_chip_cannot_switch_twice_in_one_nanosecond():
+    """The lines of one nanosecond switch the chip off first, so on and off would leave it on."""
+    with pytest.raises(GuestFailure, match="within one nanosecond"):
+        lab_script((InputEvent(0, "enable", 0), InputEvent(500, "enable", 1), InputEvent(500, "enable", 0)))
+
+
 def test_chip_that_is_on_from_the_start_needs_no_enable_line():
     assert lab_script((InputEvent(0, "enable", 1), InputEvent(0, "gpio34", 1))) == "I 0 34 1\n"
 
@@ -153,6 +159,16 @@ def test_every_reset_names_its_origin():
         "scheduled fault", "enable"]
 
 
+@pytest.mark.parametrize("record, words", [
+    ("R 5000 7 99 99", "UNKNOWN_99, digital"), ("R 5000 5 7 7", "TG0WDT_SYS, mask-5"), ("R 5000 7 5 5", "DEEPSLEEP, digital"),
+    ("R 5000 7 7 7", None)])
+def test_reset_that_nobody_can_explain_is_a_doubt(record, words):
+    """Found in review: its origin was called unknown, but the result still counted."""
+    run = decode([record])
+    assert [(doubt.start_s, words in doubt.text) for doubt in run.doubts if words] == ([(5e-6, True)] if words else [])
+    assert bool(run.doubts) is bool(words)
+
+
 def test_software_reset_during_a_brown_out_says_so():
     inputs = (InputEvent(0, "detector", 8), InputEvent(1000, "detector", 0), InputEvent(9000, "detector", 8))
     run = decode(["R 5000 7 3 3", "R 20000 7 3 3"], ["V 0 3300", "V 1000 2330", "B 1000 1 0", "V 9000 3300", "B 9000 0 0"],
@@ -162,7 +178,7 @@ def test_software_reset_during_a_brown_out_says_so():
 
 def test_unmodelled_access_is_a_doubt_from_its_time_on():
     run = decode(["U 700 rtc_cntl 30 1", "U 900 rtc_cntl 30 1", "U 950 sens 54 0"])
-    assert [(doubt.start_s, doubt.covered) for doubt in run.doubts] == [(7e-7, False), (9.5e-7, False)]
+    assert [(doubt.start_s, doubt.channel) for doubt in run.doubts] == [(7e-7, None), (9.5e-7, None)]
     assert "rtc_cntl" in run.doubts[0].text
 
 
@@ -170,11 +186,20 @@ def test_unmodelled_access_is_a_doubt_from_its_time_on():
     ("U 700 spi_flash 75 9c40", "flash may still have been writing"),
     ("U 700 rtc_cntl d4 1", "brown-out detector's own reset"),
     ("U 700 wifi 88 80", "radio"),
+    ("U 700 flash_supply 0 2600", "ran code from its flash while the supply was too low"),
+    ("U 700 flash_supply 1 2600", "sent its flash a command while the supply was too low"),
     ("U 700 sens 54 0", "does not model an access of sens"),
 ])
 def test_doubt_says_what_is_not_known(record, words):
     (doubt,) = decode([record]).doubts
     assert words in doubt.text
+    assert doubt.execution is ("ran code" in words)
+
+
+def test_each_dip_in_which_code_ran_from_the_flash_is_a_doubt_of_its_own():
+    """Found in review: only the first one was kept, and an accepted reset can excuse that. A command counts once, for good."""
+    run = decode(["U 1000 flash_supply 0 2330", "U 50000 flash_supply 0 2550", "U 60000 flash_supply 1 2550", "U 70000 flash_supply 1 2550"])
+    assert [(doubt.start_s, doubt.execution) for doubt in run.doubts] == [(1e-6, True), (5e-5, True), (6e-5, False)]
 
 
 def test_restart_by_the_idf_handler_and_reset_by_the_detector_name_the_supply():
@@ -189,17 +214,17 @@ def test_restart_by_the_idf_handler_and_reset_by_the_detector_name_the_supply():
     assert [reset.origin for reset in own.resets] == ["second core start", "brown-out detector", "second core start"]
 
 
-def test_short_enable_pulse_reported_by_the_emulator_is_covered_by_the_readings():
+def test_short_enable_pulse_reported_by_the_emulator_is_settled_by_the_other_switching_points():
     inputs = (InputEvent(0, "enable", 1), InputEvent(1000, "enable", 0), InputEvent(21_000, "enable", 1))
     run = decode(["R 1000 f 1 1", "U 21000 chip_pu 0 4e20"], ["E 1000 0", "E 21000 1"], inputs)
-    assert [doubt.covered for doubt in run.doubts] == [True]
+    assert [doubt.channel for doubt in run.doubts] == ["enable"]
 
 
 # Refusals
 
 @pytest.mark.parametrize("events, message", [
     ([], "did not apply"),
-    (["I 5000 34 0"], "did not apply"),
+    (["I 5000 34 0"], "instead of the I line of 5000 ns"),
     (["I 5020 34 1"], "late"),
     (["I 5000 34 1", "I 6000 34 0"], "unexpected"),
     (["Q 5000 34 1"], "invalid"),
@@ -211,6 +236,14 @@ def test_every_scripted_line_must_be_applied_once_and_on_time(events, message):
         decode(events=events, inputs=(InputEvent(5000, "gpio34", 1),))
 
 
+def test_lines_of_one_nanosecond_must_be_applied_in_the_order_of_the_script():
+    """Found in review: the supply returns and then the chip starts. The other way round it starts on a low supply."""
+    inputs = (InputEvent(0, "enable", 0), InputEvent(1000, "detector", 8), InputEvent(1000, "enable", 1))
+    assert decode(events=["E 0 0", "V 1000 3300", "E 1000 1"], inputs=inputs).doubts == ()
+    with pytest.raises(GuestFailure, match="before or instead of the V line of 1000 ns"):
+        decode(events=["E 0 0", "E 1000 1", "V 1000 3300"], inputs=inputs)
+
+
 @pytest.mark.parametrize("text", ["trace-tap 1\n", "", "trace-tap 1\nP 0 18 Z N gpio c"])
 def test_incomplete_tap_is_refused(text):
     with pytest.raises(GuestFailure):
@@ -220,9 +253,10 @@ def test_incomplete_tap_is_refused(text):
 # The guest
 
 def garage_coupling(**changes):
-    raw = {"id": "c", "bench": "b", "ref": "U1", "target": "esp32-mini-1-n4", "tolerance_s": 1e-6,
+    raw = {"id": "c", "bench": "b", "ref": "U1", "target": "esp32-mini-1-n4", "tolerance_s": 1e-6, "shortest_pulse_s": 1e-3,
            "supply": SUPPLY, "enable": {"pad": "8", "minimum_low_s": 5e-5, "thresholds": LEVELS},
-           "pins": [{"gpio": 25, "pad": "13", "output": DRIVE}], **changes}
+           "pins": [{"gpio": 25, "pad": "13", "output": DRIVE}],
+           "ignored": [{"gpio": gpio, "reason": "not part of this test"} for gpio in (0, 1, 3, 27, 32)], **changes}
     return Coupling.model_validate(raw).model_dump(exclude_none=True)
 
 
@@ -239,6 +273,13 @@ def test_mapping_is_checked_against_the_reviewed_module():
             ({"supply": {**SUPPLY, "detector_v": [2.43, 2.8]}}, "eight")):
         with pytest.raises(ValueError, match=message):
             esp32.check_mapping(design, garage_coupling(**change))
+
+
+def test_connected_pin_that_the_coupling_leaves_out_needs_a_reason():
+    """The loop would neither show the firmware what is there nor the circuit what the firmware does."""
+    ignored = [{"gpio": gpio, "reason": "not part of this test"} for gpio in (0, 1, 3, 32)]
+    with pytest.raises(ValueError, match="UNDECLARED: GPIO27 of U1 is connected to GPIO27"):
+        esp32.check_mapping(example("garage-controller"), garage_coupling(ignored=ignored))
 
 
 def fake_firmware(monkeypatch, work, execute, flash=bytes(4 * 1024 * 1024), **options):

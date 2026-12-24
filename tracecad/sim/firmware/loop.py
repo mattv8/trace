@@ -4,10 +4,12 @@ A guest maps its whole input history to its outputs, a circuit maps those output
 the input events they cause. Every round runs both from time zero. The first time at
 which the observed inputs differ from the ones the guest was given is exact, because
 both sides were right up to that time. Everything before it is frozen, the event
-observed there is added, and the loop is closed when a round finds no difference.
-There is no sampling step and no added latency.
+observed there is added, and the loop is closed when a round finds no difference,
+neither in time nor in order. There is no sampling step and no added latency.
 """
 
+import math
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -19,6 +21,7 @@ from .history import (
     InputEvent,
     Observation,
     first_difference,
+    first_disorder,
     in_time,
 )
 
@@ -68,14 +71,31 @@ class Closure:
     unfinished: str | None = None
 
 
-def _exhausted(limits: Limits, rounds: int, guest_runs: int, events: int) -> str | None:
+def _exhausted(limits: Limits, rounds: int, events: int) -> str | None:
     if rounds >= limits.rounds:
         return f"the loop did not close within {limits.rounds} rounds"
     if events > limits.events:
         return f"more than {limits.events} input events"
+    return None
+
+
+def _no_time_left(limits: Limits, guest_runs: int) -> str | None:
     if (guest_runs + 1) * limits.horizon_ns > limits.emulated_ns:
         return f"the emulated time budget of {limits.emulated_ns / NS:g} s is exhausted"
     return None
+
+
+def _parting(sent: Sequence[InputEvent], observed: Sequence[InputEvent], tolerance_ns: float,
+             ordered_ns: int) -> tuple[Difference, int] | None:
+    """Where the circuit first disagrees with what the guest was told, and up to where the order of events is settled.
+
+    Events within the tolerance can change places from round to round. Up to ordered_ns they keep the order they have.
+    """
+    difference = first_difference(sent, observed, tolerance_ns)
+    disorder = first_disorder(sent, observed, difference.at_ns if difference else math.inf)
+    if disorder and disorder[0] > ordered_ns:
+        return Difference(disorder[0], True), disorder[1]
+    return (difference, difference.at_ns) if difference else None
 
 
 def _checked_run(guest: Guest, inputs: tuple[InputEvent, ...], previous: GuestRun, changed_ns: int,
@@ -92,16 +112,19 @@ def _checked_run(guest: Guest, inputs: tuple[InputEvent, ...], previous: GuestRu
 
 def _split(sent: Sequence[InputEvent], observed: Sequence[InputEvent],
            difference: Difference) -> tuple[tuple[InputEvent, ...], tuple[InputEvent, ...]]:
-    """The history that is now certain, and the later events the last round suggests."""
+    """The history that is now certain, and the later events the last round suggests.
+
+    Everything the circuit shows up to the difference is certain. An event the guest already had keeps the time it was
+    told, unless that lies after the difference.
+    """
     certain = [event for event in sent if event.at_ns < difference.at_ns]
-    certain += [event for event in observed if difference.observed and event.at_ns == difference.at_ns]
-    counts = {track: sum(event.track == track for event in certain) for track in {event.track for event in observed}}
+    known = Counter(event.track for event in certain)
     guess = []
     for event in observed:
-        if counts[event.track] > 0:
-            counts[event.track] -= 1
+        if known[event.track] > 0:
+            known[event.track] -= 1
         else:
-            guess.append(event)
+            (certain if event.at_ns <= difference.at_ns else guess).append(event)
     return tuple(in_time(certain)), tuple(guess)
 
 
@@ -112,13 +135,14 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
     """
     inputs, run = (start.inputs, start.run) if start else ((), guest.idle)
     rounds = guest_runs = 0
-    frozen_ns = -1
+    frozen_ns = ordered_ns = -1
     while True:
         observation = circuit.solve(run, inputs)
         rounds += 1
-        difference = first_difference(inputs, observation.events, limits.tolerance_ns)
-        if difference is None:
+        parting = _parting(inputs, observation.events, limits.tolerance_ns, ordered_ns)
+        if parting is None:
             return Closure(inputs, run, observation, rounds, guest_runs, limits.horizon_ns)
+        difference, settled_ns = parting
         if difference.at_ns <= frozen_ns:
             coarse_ns = observation.coarse_from_s * NS
             if difference.at_ns >= coarse_ns - limits.tolerance_ns:
@@ -126,13 +150,13 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
                     f"from here on the solver places abrupt events only within {observation.resolution_s * 1e6:.3g} µs, "
                     "too coarse for a chip that answers them"))
             raise HistoryChanged(f"the circuit's inputs changed at {difference.at_ns} ns, inside the history that was "
-                                 f"certain up to {frozen_ns} ns: the solver is too coarse for the tolerance, or the "
-                                 "replay is not deterministic")
+                                 f"certain up to {frozen_ns} ns: the solver is too coarse for the tolerance, the loop "
+                                 "depends on times below it, or the replay is not deterministic")
         certain, guess = _split(inputs, observation.events, difference)
-        reason = _exhausted(limits, rounds, guest_runs, len(certain))
+        reason = _exhausted(limits, rounds, len(certain)) or _no_time_left(limits, guest_runs)
         if reason:
             return Closure(inputs, run, observation, rounds, guest_runs, difference.at_ns, reason)
-        frozen_ns = difference.at_ns
+        frozen_ns, ordered_ns = difference.at_ns, max(ordered_ns, settled_ns)
         # A guess that was not observed shows that guessing leads astray here; take one plain step.
         attempt = tuple(in_time((*certain, *guess))) if difference.observed else certain
         if len(attempt) > limits.events:
@@ -143,6 +167,9 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
         except GuestFailure:
             if attempt == certain:
                 raise
+            reason = _no_time_left(limits, guest_runs)
+            if reason:
+                return Closure(inputs, run, observation, rounds, guest_runs, difference.at_ns, reason)
             attempt = certain
             guest_runs += 1
             run = _checked_run(guest, attempt, run, difference.at_ns, limits.tolerance_ns)

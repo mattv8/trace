@@ -121,17 +121,30 @@ def test_equal_levels_make_both_readings_a_plain_comparator():
     assert read(settled, times, values, 5, 5) == read(eager, times, values, 5, 5) == (0, [(5, 1), (15, 0)])
 
 
-def test_band_visits_name_transitions_runts_and_open_ends():
-    times, values = triangle([(0, 0.0), (10, 10.0), (15, 5.0), (20, 10.0), (26, 4.0)])
+def test_band_visits_say_which_way_the_input_can_switch():
+    """Up, down, a runt that returns, and one the run ends in. The last two can go both ways."""
+    times, values = triangle([(0, 0.0), (10, 10.0), (20, 0.0), (30, 10.0), (35, 5.0), (40, 10.0), (46, 4.0)])
     visits = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
-    assert [(round(v.start_s, 9), round(v.end_s, 9), v.kind) for v in visits] == [
-        (2, 8, "transition"), (12, 18, "runt"), (22, 26, "open")]
+    assert [(round(v.start_s, 9), round(v.end_s, 9), v.rises, v.falls) for v in visits] == [
+        (2, 8, True, False), (12, 18, False, True), (22, 28, True, False), (32, 38, True, True), (42, 46, True, True)]
+    assert [v.undecided for v in visits] == [False, False, False, True, True]
+
+
+def test_band_visits_hold_the_shares_at_which_the_input_turns_around():
+    """A half pulse, a ripple on the way up, one below the solver's noise, and a dip that the run ends in."""
+    points = [(0, 0.0), (5, 5.0), (10, 0.0), (20, 6.8), (24, 3.8), (30, 10.0), (36, 4.97), (36.1, 5.0), (40, 0.0), (50, 10.0), (56, 3.2)]
+    times, values = triangle(points)
+    visits = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
+    found = [([round(share, 6) for share in v.peaks], [round(share, 6) for share in v.valleys]) for v in visits]
+    assert found == [([0.5], []), ([0.8], [0.3]), ([], []), ([], []), ([0.2], [0.2])]
+    assert [(v.rises, v.falls) for v in visits] == [(True, True), (True, True), (False, True), (True, False), (True, True)]
 
 
 def test_band_visit_open_at_the_start():
     times, values = triangle([(0, 5.0), (10, 10.0)])
     (visit,) = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
-    assert (visit.start_s, visit.end_s, visit.kind) == (0, pytest.approx(6), "open")
+    assert (visit.start_s, visit.end_s, visit.undecided) == (0, pytest.approx(6), True)
+    assert visit.peaks == visit.valleys == (0.5,)
 
 
 def test_spans_return_the_time_above_and_the_extreme():

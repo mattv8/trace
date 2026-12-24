@@ -1,14 +1,27 @@
 """Declared chips, small circuits and deterministic stand-in guests for the coupling tests."""
 
 import math
+from bisect import bisect_right
+from types import SimpleNamespace
 
+from tracecad.sim.firmware.chip import ChipBoundary, Waveforms
+from tracecad.sim.firmware.corner import Setup
+from tracecad.sim.firmware.couple import couple_corners
 from tracecad.sim.firmware.coupling_contracts import Coupling
-from tracecad.sim.firmware.history import ENABLE, GuestRun, PadChange, gpio_channel
+from tracecad.sim.firmware.history import (
+    ENABLE,
+    GuestRun,
+    Observation,
+    PadChange,
+    gpio_channel,
+)
+from tracecad.sim.firmware.variants import NOMINAL
 
-# A Schmitt input whose switching points are guaranteed, and one that only guarantees wide levels.
+# An input that is undefined between 40 and 60 % of the supply, one with wider levels, and an ideal comparator.
 LEVELS = {"low": {"supply_fraction": 0.4}, "high": {"supply_fraction": 0.6},
           "rising": {"supply_fraction": 0.6}, "falling": {"supply_fraction": 0.4}}
 WIDE_LEVELS = {**LEVELS, "low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75}}
+EXACT_LEVELS = {name: {"supply_fraction": 0.5} for name in LEVELS}
 SUPPLY = {"pad": "3", "on_v": 2.0, "off_v": 1.8, "operating_v": [3.0, 3.6], "settle_s": 0.0}
 DRIVE = {"high_ohm": 30.0, "low_ohm": 20.0}
 
@@ -16,7 +29,7 @@ DRIVE = {"high_ohm": 30.0, "low_ohm": 20.0}
 def coupling(**changes) -> dict:
     """A chip with GPIO18 out and GPIO34 in, on a constant 3.3 V supply."""
     raw = {"id": "loop", "bench": "b", "ref": "U1", "target": "stand-in", "tolerance_s": 1e-6,
-           "supply": SUPPLY, "readings": ["declared"],
+           "supply": SUPPLY, "shortest_pulse_s": 1e-3,
            "pins": [{"gpio": 18, "pad": "30", "output": DRIVE}, {"gpio": 34, "pad": "9", "input": LEVELS}], **changes}
     return Coupling.model_validate(raw).model_dump(exclude_none=True)
 
@@ -122,3 +135,70 @@ def later_edges(first_s, answers):
         cap, sense = flipping_level(sense), 1 - sense
         found.append(time)
     return found
+
+
+# Circuits without a solver: polylines through the real boundary and the real verification.
+
+def value_of(line, time_s):
+    """A polyline at one time."""
+    index = min(max(bisect_right(line, time_s, key=lambda point: point[0]), 1), len(line) - 1)
+    (start, before), (end, after) = line[index - 1:index + 1]
+    return before + (after - before) * (time_s - start) / (end - start) if end > start else after
+
+
+class ExactCircuit:
+    """Every pin follows a polyline that may depend on what the pads drive.
+
+    `lines` gives the polylines by name, `supply`, `enable` or a GPIO, for the drives of all outputs. `checks` judges
+    the same drives. The samples lie on a grid and, like those of a solver, at every corner unless told otherwise.
+    """
+
+    def __init__(self, chip, horizon_s, lines, variant=NOMINAL, *, samples=200, corners=True, checks=None):
+        self._boundary = ChipBoundary(chip, horizon_s, switching=variant.switching)
+        self._chip, self._variant, self._horizon_s, self._lines = chip, variant, horizon_s, lines
+        self._samples, self._corners = round(samples * (chip["step_ratio"] if variant.refined else 1)), corners
+        self._checks = checks
+
+    def follow(self, other):
+        """Nothing to follow: every solution is exact."""
+
+    def _drives(self, run):
+        nets = {str(pin["gpio"]): {} for pin in self._chip["pins"]}
+        drivers = self._boundary.drivers(run, nets, self._variant.pads, self._variant.spells)
+        return {int(pad["id"].removeprefix("chip-gpio")): [(state["time_s"], state["level"]) for state in pad["states"]]
+                for pad in drivers if not pad["id"].endswith("-pull")}
+
+    def solve(self, run, inputs):
+        drives = self._drives(run)
+        lines = self._lines(drives)
+        times = {self._horizon_s * index / self._samples for index in range(self._samples + 1)}
+        if self._corners:
+            times |= {time for line in lines.values() for time, _ in line if 0 <= time <= self._horizon_s}
+        times = sorted(times)
+        waves = {name: [value_of(line, time) for time in times] for name, line in lines.items()}
+        supply, enable = waves.pop("supply"), waves.pop("enable", None)
+        view = self._boundary.observe(Waveforms(times, supply, enable, waves))
+        found = self._checks(drives) if self._checks else []
+        solution = SimpleNamespace(checks=lambda: found, compiled_sha256="c" * 64, waveform_sha256="w" * 64)
+        return Observation(view.events, view, solution, times)
+
+
+class ScriptedGuest:
+    """Answers a whole input history with a function of it: pad changes, or a complete run."""
+
+    def __init__(self, chip, answer):
+        self.idle = GuestRun(tuple(PadChange(0, pin["gpio"], "Z", "N") for pin in chip["pins"]))
+        self._answer, self.histories = answer, []
+
+    def run(self, inputs):
+        self.histories.append(inputs)
+        found = self._answer(inputs)
+        return found if isinstance(found, GuestRun) else GuestRun((*self.idle.pads, *found))
+
+
+def exact_loop(chip, answer, horizon_s, lines, **options):
+    """The verified loop of a scripted guest and an exact circuit."""
+    guest = ScriptedGuest(chip, answer)
+    setup = Setup(chip, guest, lambda variant: ExactCircuit(chip, horizon_s, lines, variant, **options))
+    (corner,) = couple_corners({"nominal": setup}, horizon_s)["corners"]
+    return corner

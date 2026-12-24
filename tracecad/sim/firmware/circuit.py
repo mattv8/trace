@@ -11,16 +11,10 @@ from pydantic import ValidationError
 from .. import service
 from ..contracts import MAX_SAMPLES
 from .chip import ChipBoundary, Waveforms
-from .coupling_contracts import MAX_HORIZON_S, Reading
-from .history import (
-    Assumed,
-    GuestRun,
-    InputEvent,
-    Observation,
-    Rounds,
-    gpio_channel,
-)
+from .coupling_contracts import MAX_HORIZON_S
+from .history import GuestRun, InputEvent, Observation, Rounds, gpio_channel
 from .locate import Locator, SolverFailure
+from .variants import NOMINAL, Variant
 
 _SUPPLY, _ENABLE = "chip-supply", "chip-enable"
 _LOOSEST_RELTOL, _TIGHTEST_RELTOL = 1e-3, 1e-7
@@ -84,24 +78,23 @@ def _scheduled(bench: dict, step_s: float) -> list[float]:
 class BenchCircuit:
     """One corner of the bench a coupling names, for one closed loop. Every call solves the bench from time zero."""
 
-    def __init__(self, design: dict, coupling: dict, corner: str, *, reading: Reading = "declared",
-                 assume: Assumed = "Z", refined: bool = False):
-        self._coupling, self._corner, self._assume = coupling, corner, assume
+    def __init__(self, design: dict, coupling: dict, corner: str, variant: Variant = NOMINAL):
+        self._coupling, self._corner, self._variant = coupling, corner, variant
         self._spec = {key: value for key, value in design["simulation_spec"].items() if key != "couplings"}
         if self._spec.get("firmware"):
             raise ValueError("REPLAY: a recorded firmware cannot drive the bench of an emulated chip")
         self._design = design
-        self._bench = self._prepared(refined)
+        self._bench = self._prepared()
         self.horizon_s = self._bench["duration_s"]
         self._largest_step_s = (self._bench.get("solver") or {}).get("max_step_s", self._bench["step_s"])
-        self._locator = Locator(self._largest_step_s, coupling["tolerance_s"] / (coupling["step_ratio"] if refined else 1),
-                                _CLEARANCE * coupling["edge_s"])
+        tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
+        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE * coupling["edge_s"])
         self._rounds = Rounds()
         self._pads = self._connections()
         chip_corner = (coupling.get("corners") or {}).get(corner)
-        self._boundary = ChipBoundary(coupling, self.horizon_s, reading=reading, corner=chip_corner)
+        self._boundary = ChipBoundary(coupling, self.horizon_s, switching=variant.switching, corner=chip_corner)
 
-    def _prepared(self, refined: bool) -> dict:
+    def _prepared(self) -> dict:
         bench = next((item for item in self._spec["testbenches"] if item["id"] == self._coupling["bench"]), None)
         if bench is None or bench["analysis"] != "tran":
             raise ValueError("UNKNOWN_BENCH: a coupling needs a declared transient bench")
@@ -111,7 +104,7 @@ class BenchCircuit:
             raise ValueError("RECORDING: a coupled bench is recorded from time zero")
         if self._corner not in [corner["id"] for corner in bench.get("corners") or [{"id": "nominal"}]]:
             raise ValueError("UNKNOWN_CORNER: select a declared corner")
-        return {**deepcopy(bench), "solver": self._finer(bench)} if refined else deepcopy(bench)
+        return {**deepcopy(bench), "solver": self._finer(bench)} if self._variant.refined else deepcopy(bench)
 
     def _finer(self, bench: dict) -> dict:
         solver = dict(bench.get("solver") or {})
@@ -151,7 +144,7 @@ class BenchCircuit:
         supply_net = self._pads[self._coupling["supply"]["pad"]]["net"]
         nets = {str(pin["gpio"]): {**self._pads[pin["pad"]], **self._returns, "supply_net": supply_net}
                 for pin in self._coupling["pins"]}
-        return self._boundary.drivers(run, nets, self._assume)
+        return self._boundary.drivers(run, nets, self._variant.pads, self._variant.spells)
 
     def _driven_bench(self, drivers: list[dict], inputs: tuple[InputEvent, ...]) -> dict:
         supply = self._pads[self._coupling["supply"]["pad"]]

@@ -6,8 +6,8 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-_VERDICT = ("corner", "status", "reasons", "inconclusive_from_s", "agreed_until_s", "events_sha256", "bounds", "variants",
-            "unknown_states", "outside_range", "checks", "effort")
+_VERDICT = ("corner", "status", "reasons", "inconclusive_from_s", "agreed_until_s", "events_sha256", "estimates", "variants",
+            "orders_tried", "unknown_states", "outside_range", "checks", "effort")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

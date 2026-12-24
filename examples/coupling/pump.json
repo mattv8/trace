@@ -7,6 +7,7 @@
     "Exploratory closed-loop example, not a physical design or fabrication approval. Firmware: firmware/esp32_guest/lab_oscillator, environment lab-pump.",
     "One lithium cell feeds the pump directly and the ESP32 through a linear regulator. The firmware runs the pump on GPIO26 while the float switch on GPIO35 is closed, and stops for good when GPIO39 shows no motor current 50 ms after the start.",
     "The pump current lowers the battery voltage, so the firmware can reset its own chip through the supply. U4 holds the enable pin low below 2.93 V and for 0.2 s after that.",
+    "The ESP32 needs 3.0 V. Between there and the 2.93 V of U4 nobody can state what it does with the pump, and without the pump the battery recovers before the reset. The corner weak-early-reset has a supervisor that trips at 3.08 V instead.",
     "J2 connects the pump. Its value is the winding of a stalled pump, 1.5 mH and 3.3 ohm, which draws the highest current a pump can draw. These are assumptions, not a measured pump.",
     "R4 to R8 and U3 report motor current above about 0.33 A, with 0.03 A of hysteresis. C8 and R10 slow and damp the edges at the pump.",
     "U1 pads: 2 supply, 3 enable, 11 GPIO26, 7 GPIO35, 5 GPIO39 (ESP32-WROOM-32E datasheet v2.1, table 3). U2 is an AP2112K-3.3TRG1 (1 input, 2 ground, 3 enable, 5 output), U3 a TLV3201AIDBVR, U4 a TLV803EA29DBZR (1 ground, 2 reset, 3 supply) and Q1 an AO3400A (1 gate, 2 source, 3 drain)."
@@ -96,6 +97,7 @@
           {"id": "nominal", "variations": {"J2": {"esr_ohm": 3.3}}},
           {"id": "cold", "source_resistance_ohm": {"battery": 0.35}, "variations": {"J2": {"esr_ohm": 3.3}}},
           {"id": "weak", "source_resistance_ohm": {"battery": 1.5}, "variations": {"J2": {"esr_ohm": 3.3}}},
+          {"id": "weak-early-reset", "source_resistance_ohm": {"battery": 1.5}, "parameters": {"U4": {"threshold": 3.08}}, "variations": {"J2": {"esr_ohm": 3.3}}},
           {"id": "unplugged", "faults": {"J2": "open"}}
         ],
         "assertions": [
@@ -113,9 +115,11 @@
         "target": "esp32-wroom-32e-n4",
         "prior_run_s": 1.5,
         "tolerance_s": 2e-05,
+        "shortest_pulse_s": 0.0001,
         "supply": {
           "pad": "2", "ground_pad": "1", "on_v": 2.3, "off_v": 2.3, "operating_v": [3.0, 3.6], "settle_s": 5e-05,
           "detector_v": [2.43, 2.48, 2.58, 2.62, 2.67, 2.70, 2.77, 2.80],
+          "below_range": {"longest_s": 0.0005, "reason": "The supervisor U4 resets the chip as soon as the rail falls below 2.93 V."},
           "current": {"on_a": 0.08, "off_a": 1e-05, "knee_v": 1.0}
         },
         "enable": {

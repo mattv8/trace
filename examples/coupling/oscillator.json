@@ -84,6 +84,7 @@
         "target": "esp32-mini-1-n4",
         "prior_run_s": 1.5,
         "tolerance_s": 5e-06,
+        "shortest_pulse_s": 5e-05,
         "supply": {
           "pad": "3", "ground_pad": "1", "on_v": 2.3, "off_v": 2.3, "operating_v": [3.0, 3.6], "settle_s": 5e-05,
           "detector_v": [2.43, 2.48, 2.58, 2.62, 2.67, 2.70, 2.77, 2.80],

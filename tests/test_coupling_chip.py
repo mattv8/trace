@@ -31,7 +31,7 @@ def declaration(**changes):
     raw = {
         "id": "loop", "bench": "b", "ref": "U1", "target": "chip", "tolerance_s": 1e-6,
         "supply": {"pad": "3", "on_v": 2.0, "off_v": 1.8, "operating_v": [3.0, 3.6], "settle_s": 50 * US},
-        "enable": {"pad": "8", "thresholds": ENABLE, "minimum_low_s": 50 * US},
+        "enable": {"pad": "8", "thresholds": ENABLE, "minimum_low_s": 50 * US}, "shortest_pulse_s": 1e-3,
         "pins": [{"gpio": 34, "pad": "9", "input": fraction()},
                  {"gpio": 18, "pad": "30", "output": {"high_ohm": 30.0, "low_ohm": 20.0}, "pull_ohm": 45000.0}],
         **changes,
@@ -39,8 +39,11 @@ def declaration(**changes):
     return Coupling.model_validate(raw).model_dump(exclude_none=True)
 
 
-def boundary(reading="declared", corner=None, **changes):
-    return ChipBoundary(declaration(**changes), HORIZON_S, reading=reading, corner=corner)
+def boundary(extreme=None, corner=None, **changes):
+    """The declared chip, or one whose inputs all switch as early or as late as they validly can."""
+    shares = {"early": {"rising": 0.0, "falling": 1.0}, "late": {"rising": 1.0, "falling": 0.0}}.get(extreme, {})
+    switching = {(channel, direction): share for channel in ("enable", "gpio34") for direction, share in shares.items()}
+    return ChipBoundary(declaration(**changes), HORIZON_S, switching=switching, corner=corner)
 
 
 def piecewise(times, points):
@@ -107,9 +110,17 @@ def test_execution_outside_the_operating_range_is_reported_with_its_depth():
     assert excursion.start_s == pytest.approx(0.0303)
     assert excursion.end_s == pytest.approx(0.0407)
     assert excursion.extreme_v == pytest.approx(2.3)
+    assert not excursion.ends_off
     high = [(0, 3.3), (0.03, 3.3), (0.031, 3.9), (0.032, 3.3), (HORIZON_S, 3.3)]
     (excursion,) = boundary(enable=None).observe(waves(high)).outside
     assert excursion.extreme_v == pytest.approx(3.9)
+
+
+def test_excursion_that_ends_with_the_chip_switched_off_says_so():
+    dip = [(0, 3.3), (0.03, 3.3), (0.031, 1.0), (HORIZON_S, 1.0)]
+    (excursion,) = boundary(enable=None).observe(waves(dip)).outside
+    assert excursion.ends_off
+    assert excursion.end_s == pytest.approx(0.03 + 0.001 * (3.3 - 1.8) / 2.3)
 
 
 def test_excursions_while_the_chip_is_off_are_not_execution():
@@ -121,18 +132,29 @@ def test_start_before_the_supply_settles_is_a_doubt():
     ramp = [(0, 0.0), (0.0033, 3.3), (HORIZON_S, 3.3)]
     view = boundary(enable=None).observe(waves(ramp))
     (doubt,) = view.doubts
-    assert "supply" in doubt.text and not doubt.covered
+    assert "supply" in doubt.text and not doubt.channel
     assert doubt.start_s == pytest.approx(0.002)
 
 
-@pytest.mark.parametrize("width_us, short", [(40, True), (80, False)])
+@pytest.mark.parametrize("valid_us, settled", [(40, False), (51, False), (53, True)])
+def test_start_just_after_the_settling_time_is_a_doubt_while_the_solver_cannot_tell(valid_us, settled):
+    """The supply needs 50 us, and two times of the solver can each be off by 1 us."""
+    supply = [(0, 0.0), (0.01, 0.0), (0.01 + 1e-9, 3.3), (HORIZON_S, 3.3)]
+    start = 0.01 + valid_us * US
+    enable = [(0, 0.0), (start, 0.0), (start + 1e-9, 3.3), (HORIZON_S, 3.3)]
+    doubts = boundary().observe(waves(supply, enable)).doubts
+    assert ["before its supply has been valid" in doubt.text for doubt in doubts] == ([] if settled else [True])
+
+
+@pytest.mark.parametrize("width_us, short", [(40, True), (51, True), (54, False), (80, False)])
 def test_enable_pulse_below_the_recognition_limit_is_never_ignored(width_us, short):
+    """The limit is 50 us. Up to 2 us above it the solver cannot tell."""
     edge = 1 * US
     start, end = 0.05, 0.05 + width_us * US
     enable = [(0, 3.3), (start, 3.3), (start + edge, 0.0), (end, 0.0), (end + edge, 3.3), (HORIZON_S, 3.3)]
     view = boundary().observe(waves(STEADY, enable))
     assert [value for _, _, value in events(view, "enable")] == [1, 0, 1]
-    assert [("shorter" in doubt.text, doubt.covered) for doubt in view.doubts] == ([(True, True)] if short else [])
+    assert [("low for less than" in doubt.text, doubt.channel) for doubt in view.doubts] == ([(True, "enable")] if short else [])
     assert [value for _, _, value in events(boundary("early").observe(waves(STEADY, enable)), "enable")] == [1, 0, 1]
     late = events(boundary("late").observe(waves(STEADY, enable)), "enable")
     if short:
@@ -142,12 +164,28 @@ def test_enable_pulse_below_the_recognition_limit_is_never_ignored(width_us, sho
         assert late[1][0] == pytest.approx((start + edge * 2.7 / 3.3 + 50 * US) * 1e9, abs=1)
 
 
-def test_enable_that_stops_inside_the_band_is_a_doubt():
+@pytest.mark.parametrize("share, low_us, off_after_us", [
+    (1.0, 30, 0), (0.6, 30, 20), (0.2, 30, None), (0.2, 100, 40), (0.0, 100, 50), (0.0, 30, None)])
+def test_chip_between_the_extremes_takes_part_of_the_time_to_notice_its_enable(share, low_us, off_after_us):
+    """Of the 50 us that surely reset the chip. It misses a pulse that ends before."""
+    enable = [(0, 3.3), (0.05, 3.3), (0.05 + 1e-9, 0.0), (0.05 + low_us * US, 0.0), (0.05 + low_us * US + 1e-9, 3.3), (HORIZON_S, 3.3)]
+    chip = ChipBoundary(declaration(), HORIZON_S, switching={("enable", "falling"): share})
+    found = [(at_ns, value) for at_ns, _, value in events(chip.observe(waves(STEADY, enable)), "enable")]
+    if off_after_us is None:
+        assert found == [(0, 1)]
+    else:
+        assert found == [(0, 1), (pytest.approx(5e7 + off_after_us * 1000, abs=2), 0), (pytest.approx(5e7 + low_us * 1000, abs=2), 1)]
+
+
+def test_enable_that_stops_inside_its_band_can_switch_both_ways():
     enable = [(0, 3.3), (0.05, 3.3), (0.051, 1.0), (0.06, 1.0), (0.061, 3.3), (HORIZON_S, 3.3)]
     view = boundary().observe(waves(STEADY, enable))
-    (doubt,) = view.doubts
-    assert "enable" in doubt.text and doubt.covered
-    assert doubt.end_s == pytest.approx(0.06 + 0.001 * (2.475 - 1.0) / 2.3)
+    (channel, visit), (_, reaction) = view.bands
+    assert channel == "enable" and visit.undecided
+    assert visit.end_s == pytest.approx(0.06 + 0.001 * (2.475 - 1.0) / 2.3)
+    # And after it fell, a chip may take the whole minimum low time to notice.
+    assert reaction.falls and not reaction.rises
+    assert reaction.end_s - reaction.start_s == pytest.approx(50 * US)
 
 
 def test_inputs_reach_the_chip_only_while_it_is_on():
@@ -169,14 +207,35 @@ def test_input_levels_follow_the_supply():
     assert events(view, "gpio34")[1] == (pytest.approx(crossing * 1e9, abs=1), "gpio34", 1)
 
 
-def test_undefined_input_level_is_a_covered_doubt():
+def test_input_that_does_not_leave_its_band_can_switch_both_ways():
     runt = [(0, 0.0), (0.04, 0.0), (0.045, 1.6), (0.05, 0.0), (HORIZON_S, 0.0)]
     view = boundary(enable=None).observe(waves(STEADY, pin=runt))
-    (doubt,) = view.doubts
-    assert "GPIO34" in doubt.text and doubt.covered
-    assert doubt.start_s == pytest.approx(0.04 + 0.005 * 0.825 / 1.6)
+    ((channel, visit),) = view.bands
+    assert channel == "gpio34" and visit.undecided
+    assert visit.start_s == pytest.approx(0.04 + 0.005 * 0.825 / 1.6)
     assert [v for _, _, v in events(boundary("early", enable=None).observe(waves(STEADY, pin=runt)), "gpio34")] == [0, 1, 0]
     assert [v for _, _, v in events(boundary("late", enable=None).observe(waves(STEADY, pin=runt)), "gpio34")] == [0]
+
+
+@pytest.mark.parametrize("switching, rise, fall", [
+    ({}, 0.6, 0.4), ({"rising": 0.0}, 0.25, 0.4), ({"rising": 1.0}, 0.75, 0.4), ({"falling": 1.0}, 0.6, 0.75),
+    ({"falling": 0.0}, 0.6, 0.25), ({"rising": 0.0, "falling": 0.0}, 0.25, 0.25), ({"rising": 1.0, "falling": 1.0}, 0.75, 0.75),
+    ({"rising": 0.0, "falling": 1.0}, 0.25, 0.75), ({"rising": 0.5, "falling": 0.3}, 0.5, 0.4)])
+def test_each_direction_of_an_input_switches_at_its_own_level(switching, rise, fall):
+    """The longest and the shortest valid pulse need the two directions to differ."""
+    hill = [(0, 0.0), (0.02, 0.0), (0.04, 3.3), (0.06, 3.3), (0.08, 0.0), (HORIZON_S, 0.0)]
+    chip = ChipBoundary(declaration(enable=None), HORIZON_S, switching={("gpio34", way): how for way, how in switching.items()})
+    times = [at_ns / 1e9 for at_ns, _, _ in events(chip.observe(waves(STEADY, pin=hill)), "gpio34")[1:]]
+    assert times == pytest.approx([0.02 + 0.02 * rise, 0.08 - 0.02 * fall], abs=1e-9)
+
+
+def test_only_what_a_running_chip_could_notice_is_a_band():
+    enable = [(0, 0.0), (0.05, 0.0), (0.050001, 3.3), (HORIZON_S, 3.3)]
+    slow = [(0, 0.0), (0.01, 0.0), (0.02, 3.3), (0.03, 0.0), (0.045, 0.0), (0.055, 3.3), (HORIZON_S, 3.3)]
+    bands = boundary().observe(waves(STEADY, enable, slow)).bands
+    assert [channel for channel, _ in bands] == ["enable", "gpio34"]
+    # The chip starts while the input is on its way through its band, so what it reads first is open.
+    assert bands[1][1].start_s < 0.05 < bands[1][1].end_s
 
 
 def test_every_exchange_keeps_its_solver_bracket_and_bound():
@@ -194,6 +253,14 @@ def test_event_time_is_never_before_its_cause():
     rise = view.exchanges[-1]
     assert rise.crossing.time_s == pytest.approx(0.0400000063, abs=1e-12)
     assert rise.event.at_ns == 40_000_007
+
+
+def test_detector_acts_on_a_supply_below_its_level():
+    """Patch 0021 of the emulator compares strictly, so a supply at exactly the level does not trigger it."""
+    supply = {"pad": "3", "on_v": 2.0, "off_v": 1.8, "operating_v": [2.4, 3.6], "settle_s": 0.0, "detector_v": [2.43, 2.48]}
+    for volts, count in ((2.42, 0), (2.43, 1), (2.45, 1), (2.48, 2)):
+        view = boundary(enable=None, supply=supply).observe(waves([(0, volts), (HORIZON_S, volts)]))
+        assert events(view, "detector") == [(0, "detector", count)]
 
 
 def test_detector_channel_counts_the_levels_below_the_supply():
@@ -215,13 +282,57 @@ def test_boot_strap_is_checked_at_every_start(level, valid):
     enable = [(0, 0.0), (0.03, 0.0), (0.030001, 3.3), (HORIZON_S, 3.3)]
     pin = [(0, level), (HORIZON_S, level)]
     doubts = boundary(pins=pins).observe(waves(STEADY, enable, pin)).doubts
-    assert any("boot" in doubt.text and not doubt.covered for doubt in doubts) is not valid
+    assert any("boot" in doubt.text and not doubt.channel for doubt in doubts) is not valid
 
 
-def test_events_at_or_after_the_horizon_are_not_sent():
-    late_edge = [(0, 0.0), (0.0999, 0.0), (HORIZON_S, 5.0)]
-    view = boundary(enable=None).observe(waves(STEADY, pin=late_edge))
-    assert all(event.at_ns < HORIZON_S * 1e9 for event in view.events)
+def test_event_that_rounds_to_the_end_of_the_run_is_admitted():
+    """Its nanosecond is the first one that the emulator no longer runs."""
+    edge = [(0, 0.0), (HORIZON_S - 1e-9, 0.0), (HORIZON_S, 5.0)]
+    view = boundary(enable=None).observe(waves(STEADY, pin=edge))
+    assert events(view, "gpio34") == [(0, "gpio34", 0)]
+    assert [(doubt.text, doubt.start_s) for doubt in view.doubts] == [
+        ("gpio34 changes in the last nanosecond of the run, too late to be sent", pytest.approx(HORIZON_S))]
+
+
+def power_and_enable(on_v=2.0, gap_s=0.0):
+    """The supply rises through on_v at 50 ms. The enable falls through its switching level gap_s later."""
+    supply = [(0, 0.0), (0.04, 0.0), (0.05, on_v), (0.056, 3.3), (HORIZON_S, 3.3)]
+    enable = [(0, 3.3), (0.05 + gap_s - 1e-6, 3.3), (0.05 + gap_s + 1e-6, 2 * on_v / 2 - 3.3), (HORIZON_S, -1.3)]
+    chip = {"supply": {"pad": "3", "on_v": on_v, "off_v": on_v, "operating_v": [on_v, 3.6], "settle_s": 0.0},
+            "enable": {"pad": "8", "minimum_low_s": 0.0, "thresholds": {name: {"volts": on_v / 2} for name in ENABLE}}}
+    return boundary(**chip).observe(waves(supply, enable))
+
+
+def test_power_and_enable_that_change_together_do_not_start_the_chip():
+    """Found in review: applied one after the other they started a chip that is never allowed to run."""
+    view = power_and_enable()
+    assert events(view, "enable") == [(0, "enable", 0)]
+    assert view.on == ()
+    assert [doubt.text for doubt in view.doubts] == ["the chip is on or off for less time than the solver can resolve"]
+
+
+@pytest.mark.parametrize("gap_us, starts, unsure", [(-5, 0, False), (-1, 0, True), (1, 1, True), (5, 1, False)])
+def test_start_that_the_solver_cannot_resolve_is_a_doubt(gap_us, starts, unsure):
+    """With a tolerance of 1 us, two crossings 2 us apart may be in the other order."""
+    view = power_and_enable(gap_s=gap_us * US)
+    assert len(view.on) == starts
+    assert any("less time than the solver" in doubt.text for doubt in view.doubts) is unsure
+
+
+@pytest.mark.parametrize("width_us, unsure", [(1, True), (3, False)])
+def test_pulse_shorter_than_the_error_of_its_two_edges_is_a_doubt(width_us, unsure):
+    start, edge = 0.05, 1e-9
+    pulse = [(0, 0.0), (start, 0.0), (start + edge, 3.3), (start + width_us * US, 3.3), (start + width_us * US + edge, 0.0), (HORIZON_S, 0.0)]
+    view = boundary(enable=None).observe(waves(STEADY, pin=pulse))
+    assert [doubt.text for doubt in view.doubts] == ["gpio34 changes and returns in less time than the solver can resolve"] * unsure
+
+
+def test_what_the_chip_finds_at_its_start_says_since_when():
+    enable = [(0, 0.0), (0.03, 0.0), (0.030001, 3.3), (HORIZON_S, 3.3)]
+    pin = [(0, 0.0), (0.02, 0.0), (0.020001, 3.3), (0.06, 3.3), (0.060001, 0.0), (HORIZON_S, 0.0)]
+    found = [item for item in boundary().observe(waves(STEADY, enable, pin)).exchanges if item.event.channel == "gpio34"]
+    assert [item.since_s for item in found] == [None, pytest.approx(0.0200006), None]
+    assert found[1].time_s == pytest.approx(0.0300005)
 
 
 def test_pad_states_become_a_driver_and_a_weak_pull():
@@ -246,25 +357,37 @@ def test_corner_scales_the_chip_resistances():
 def test_unknown_drive_takes_the_assumed_level():
     run = GuestRun(pads=(PadChange(0, 18, "X", "N"), PadChange(100, 18, "1", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
-    for assume in ("Z", "0", "1"):
-        (driver,) = boundary().drivers(run, nets, assume=assume)
-        assert driver["states"][0]["level"] == assume
+    for unknown, level in (({}, "Z"), ({18: "0"}, "0"), ({18: "1"}, "1"), ({34: "1"}, "Z")):
+        (driver,) = boundary().drivers(run, nets, unknown)
+        assert driver["states"][0]["level"] == level
+
+
+def test_pads_of_a_chip_outside_its_range_take_the_assumed_level():
+    """Only while a level is given: the nominal loop keeps what the emulator says."""
+    run = GuestRun(pads=(PadChange(0, 18, "0", "N"), PadChange(100, 18, "1", "U"), PadChange(500, 18, "Z", "N")))
+    nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
+    found = {level: [(round(state["time_s"] * 1e9), state["level"]) for state in
+                     boundary().drivers(run, nets, {18: level} if level else {}, ((200, 400),))[0]["states"]]
+             for level in (None, "0", "1")}
+    assert found == {None: [(0, "0"), (100, "1"), (500, "Z")], "0": [(0, "0"), (100, "1"), (200, "0"), (400, "1"), (500, "Z")],
+                     "1": [(0, "0"), (100, "1"), (500, "Z")]}
 
 
 def test_partly_known_drive_is_released_or_driven_to_its_only_level():
     run = GuestRun(pads=(PadChange(0, 18, "Z0", "N"), PadChange(100, 18, "Z1", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
-    found = {assume: [state["level"] for state in boundary().drivers(run, nets, assume=assume)[0]["states"]]
-             for assume in ("Z", "0", "1")}
-    assert found == {"Z": ["Z"], "0": ["0", "1"], "1": ["0", "1"]}
+    found = {level: [state["level"] for state in boundary().drivers(run, nets, {18: level} if level else {})[0]["states"]]
+             for level in (None, "0", "1")}
+    assert found == {None: ["Z"], "0": ["0", "1"], "1": ["0", "1"]}
 
 
 def test_unknown_pull_is_bounded_by_both_pulls_and_leaves_the_drive_alone():
     run = GuestRun(pads=(PadChange(0, 18, "Z", "N"), PadChange(1000, 18, "Z", "X"), PadChange(2000, 18, "0", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
-    states = {assume: {pad["id"]: [state["level"] for state in pad["states"]] for pad in boundary().drivers(run, nets, assume)}
-              for assume in ("Z", "0", "1")}
-    assert states == {"Z": {"chip-gpio18": ["Z", "0"]},
+    states = {level: {pad["id"]: [state["level"] for state in pad["states"]]
+                      for pad in boundary().drivers(run, nets, {18: level} if level else {})}
+              for level in (None, "0", "1")}
+    assert states == {None: {"chip-gpio18": ["Z", "0"]},
                       "0": {"chip-gpio18": ["Z", "0"], "chip-gpio18-pull": ["Z", "0", "Z"]},
                       "1": {"chip-gpio18": ["Z", "0"], "chip-gpio18-pull": ["Z", "1", "Z"]}}
 
@@ -309,7 +432,7 @@ def test_chip_current_follows_the_power_state():
     ({"pins": [{"gpio": 34, "pad": "8", "input": fraction()}]}, "declared once"),
     ({"pins": [{"gpio": 34, "pad": "9", "input": fraction(rising=0.8)}]}, "ordered"),
     ({"pins": [{"gpio": 18, "pad": "9", "output": {"high_ohm": 1.0, "low_ohm": 1.0}, "strap": "1"}]}, "strap"),
-    ({"readings": ["late"]}, "start with declared"),
+    ({"ignored": [{"gpio": 34, "reason": "not needed"}]}, "declared once"),
     ({"supply": {"pad": "3", "on_v": 2.0, "off_v": 2.5, "operating_v": [3.0, 3.6], "settle_s": 0.0}}, "switch off"),
     ({"supply": {"pad": "3", "on_v": 3.2, "off_v": 2.5, "operating_v": [3.0, 3.6], "settle_s": 0.0}}, "operating range"),
 ])

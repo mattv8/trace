@@ -44,6 +44,11 @@ def check_mapping(design: dict, coupling: dict) -> None:
             raise ValueError(f"UNSUPPORTED_MAPPING: GPIO{gpio} is not pad {pad} of {target}")
         if "output" in pin and gpio >= _FIRST_INPUT_ONLY_GPIO:
             raise ValueError(f"UNSUPPORTED_MAPPING: GPIO{gpio} is an input-only pin")
+    known = {pin["gpio"] for pin in (*coupling["pins"], *coupling.get("ignored", []))}
+    for gpio, net in row["pins"].items():
+        if int(gpio) not in known:
+            raise ValueError(f"UNDECLARED: GPIO{gpio} of {ref} is connected to {net}. Declare it under pins, or under "
+                             "ignored with the reason why the loop can leave it out")
     supply, enable = coupling["supply"], coupling.get("enable")
     reviewed = next((pads for family, pads in _POWER_PADS.items() if target.startswith(f"{family}-n")), None)
     if reviewed and supply["pad"] != reviewed[0]:
