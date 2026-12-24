@@ -50,15 +50,16 @@ def _select(size: str, segments: list[tuple[float, str]]) -> str:
 
 
 # A biased part keeps its charge or flux on a linear capacitor, which integrates it without loss, and the curve turns
-# this state into the voltage or current of the part. Computing the state from the voltage instead stops ngspice at
-# switching events. In a short step h an error of the voltage becomes a current C/h times as large, and on a curve
-# that falls to a third Newton's method circles around zero volts without reaching it.
+# this state into the voltage or current of the part. Computing the state from the voltage instead can stop ngspice at
+# a switching event. In a short step h an error of the voltage becomes a current C/h times as large. And where the
+# charge flattens far enough, a tangent from there misses zero volts and lands as far on the other side, so Newton's
+# method can circle. A tangent of the inverse curve cannot miss like that as long as the ratio falls outwards.
 
 _AMPERES_PER_VOLT = 1000
 
 
 def _biased_capacitor(part: Element, index: int, first: str) -> list[str]:
-    """`gflow` carries the current of the part, and `charge` holds Q/C(0) as a voltage.
+    """`gflow` carries the current of the part. `charge` holds, as a voltage, the charge over the value at ratio 1.
 
     The node `flow` finds the current at which the part has the voltage of the curve. It holds the current in
     kiloamperes: for large capacitors at short steps, rounding exceeds the solver's tolerance of 1 uV if that means
@@ -74,7 +75,7 @@ def _biased_capacitor(part: Element, index: int, first: str) -> list[str]:
 
 
 def _biased_inductor(part: Element, index: int, first: str) -> list[str]:
-    """`vwinding` carries the current of the part; `flux` holds flux/L(0) as a voltage."""
+    """`vwinding` carries the current of the part. `flux` holds, as a voltage, the flux over the value at ratio 1."""
     amperes = _condition_at(part.manifest["bias_curve"], f"v(flux{index})")
     return [f"vwinding{index} {first} winding{index} 0",
             f"bwinding{index} winding{index} {part.nodes[1]} i={amperes}",
@@ -105,13 +106,17 @@ def inductances(part: Element, index: int) -> dict[str, str]:
 
 
 def bias_guard(part: Element, index: int) -> dict | None:
-    """The solver vector that shows the part outside its bias data, where the lowering holds the last ratio."""
+    """The voltage across a biased dielectric, or the current of a biased winding, up to which the data reach.
+
+    Beyond that the lowering holds the last ratio, so that the solver can pass through on its way to a solution.
+    """
     curve = part.manifest.get("bias_curve")
     if curve is None:
         return None
-    limit = sum((right - left) * (low + high) / 2 for (left, low), (right, high) in pairwise(curve))
-    state, condition, unit = {"capacitor": ("charge", "voltage", "V"), "inductor": ("flux", "current", "A")}[part.kind]
-    return {"vector": f"v({state}{index})", "limit": limit,
+    _, first = _parasitics(part, index)
+    quantity, condition, unit = {"capacitor": (f"v({first},{part.nodes[1]})", "voltage", "V"),
+                                 "inductor": (f"i(vwinding{index})", "current", "A")}[part.kind]
+    return {"quantity": quantity, "limit": curve[-1][0],
             "message": f"BIAS: {part.ref}: the {condition} leaves its bias curve, which ends at {curve[-1][0]:g} {unit}"}
 
 

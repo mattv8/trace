@@ -297,6 +297,15 @@ class Solver(Contract):
 
 
 class Bench(Contract):
+    """One analysis of the circuit with its stimuli, observables and checks.
+
+    `initial_v` declares the voltages at which nets start, and these are the only history of the run. Coils and leads
+    start without current, parts at ambient temperature, and fuses intact. The soft start of a powered and enabled
+    part begins where its output stands, and fault timers and latches start untripped. A net without a declaration
+    starts where the declared nets and the sources leave it. What cannot start like this is refused by name. Without
+    `initial_v` a run starts from the settled circuit.
+    """
+
     id: Identifier
     analysis: Literal["op", "dc", "tran", "ac", "digital"]
     sources: list[Source] = Field(default_factory=list, max_length=128)
@@ -321,10 +330,14 @@ class Bench(Contract):
                 raise ValueError("duplicate identifier")
         self._check_load_scales({load.id: load for load in named_loads})
         timed_load = any(load.current and load.current.kind != "dc" for load in self.loads)
-        if self.analysis != "tran" and (timed_load or any((self.solver, self.initial_v, self.pads))):
-            raise ValueError("solver settings, stored charge, pads and timed loads require a transient")
+        solver = self.solver or Solver()
+        stepped = any(item is not None for item in (solver.method, solver.max_step_s, solver.record_from_s))
+        if self.analysis != "tran" and (timed_load or stepped or self.initial_v or self.pads):
+            raise ValueError("solver steps, stored charge, pads and timed loads require a transient")
+        if self.analysis == "digital" and self.solver:
+            raise ValueError("a digital bench has no solver settings")
         held = {net for source in self.sources
-                if source.kind != "current" and source.resistance_ohm is None and source.contact is None
+                if source.kind != "current" and not (source.resistance_ohm or source.inductance_h or source.contact)
                 for net in (source.net, source.return_net)}
         if held & set(self.initial_v or {}):
             raise ValueError("a net held by an ideal source cannot store a different voltage")
@@ -340,7 +353,6 @@ class Bench(Contract):
         if self.analysis == "tran":
             if self.duration_s is None or self.step_s is None or self.step_s > self.duration_s:
                 raise ValueError("transient requires duration and step")
-            solver = self.solver or Solver()
             if solver.max_step_s is not None and solver.max_step_s > self.step_s:
                 raise ValueError("the largest solver step cannot exceed the bench step")
             if solver.record_from_s is not None and solver.record_from_s >= self.duration_s:

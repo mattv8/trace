@@ -18,7 +18,6 @@ MAX_DIAGNOSTIC_BYTES = 1024 * 1024
 MAX_POINTS = 100_000
 MAX_VARIABLES = 129
 TIMEOUT_SECONDS = 20
-GUARD_TOLERANCE = 1e-6
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
 FAILURE_DIAGNOSTIC = re.compile(
     rb"(?im)^\s*(?:fatal|error|timestep too small)|"
@@ -330,9 +329,34 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
 def _check_guards(parsed: dict, guards: list[dict]) -> None:
     """Refuse a solution in which a part left the data that its model was given."""
     for guard in guards:
-        column = parsed["variables"].index(guard["vector"])
-        if any(abs(row[column]) > guard["limit"] * (1 + GUARD_TOLERANCE) for row in parsed["values"]):
+        first, *second = (parsed["variables"].index(vector) for vector in guard["vectors"])
+        rows = parsed["values"][-1:] if guard["final"] else parsed["values"]
+        largest = max(abs(row[first] - row[second[0]]) for row in rows) if second else max(abs(row[first]) for row in rows)
+        if largest > guard["limit"]:
             raise ValueError(guard["message"])
+
+
+def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
+    """The saved vectors of one compiler-generated deck, and the version of the solver."""
+    lines = deck.splitlines()
+    if not lines or lines[0] != COMPILER_TITLE:
+        raise ValueError("Invalid simulation deck title")
+    if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
+        raise ValueError("Invalid simulation deck")
+    if len(saved) > MAX_VARIABLES - 1 or any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in saved):
+        raise ValueError("Invalid simulation vectors")
+    deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
+    if private:
+        output, version = _execute_private(
+            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
+        )
+    else:
+        executable = shutil.which("ngspice")
+        if not executable:
+            raise ValueError("ngspice is unavailable")
+        version = _version(executable)
+        output = _execute(executable, deck + ".end\n")
+    return _parse_raw(output), version
 
 
 def run(compiled: dict, bench: dict) -> dict:
@@ -348,29 +372,16 @@ def run(compiled: dict, bench: dict) -> dict:
     deck = compiled.get("deck")
     if analysis not in {"op", "dc", "ac", "tran"} or not isinstance(deck, str):
         raise ValueError("Invalid simulation request")
-    lines = deck.splitlines()
-    if not lines or lines[0] != COMPILER_TITLE:
-        raise ValueError("Invalid simulation deck title")
-    if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
-        raise ValueError("Invalid simulation deck")
-    # An AC result holds small signals only, so it cannot show the operating point of a guarded part.
-    guards = compiled.get("guards", []) if analysis != "ac" else []
-    saved = [*vectors, *(guard["vector"] for guard in guards)]
-    if not vectors or len(saved) > MAX_VARIABLES - 1 or any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in saved):
+    if not vectors:
         raise ValueError("Invalid simulation vectors")
-    deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
-    if private:
-        output, version = _execute_private(
-            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
-        )
-    else:
-        executable = shutil.which("ngspice")
-        if not executable:
-            raise ValueError("ngspice is unavailable")
-        version = _version(executable)
-        output = _execute(executable, deck + ".end\n")
+    guards = compiled.get("guards", [])
+    watched = list(dict.fromkeys(vector for guard in guards for vector in guard["vectors"]))
     try:
-        parsed = _parse_raw(output)
+        if analysis == "ac" and guards:
+            point, _ = _solve(compiled["operating_point"], watched, private)
+            _check_guards(point, guards)
+            guards, watched = [], []
+        parsed, version = _solve(deck, [*vectors, *(vector for vector in watched if vector not in vectors)], private)
         _check_guards(parsed, guards)
         return _wave(parsed, compiled, bench, version)
     except (KeyError, TypeError, OverflowError):

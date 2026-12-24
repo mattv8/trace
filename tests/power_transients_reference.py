@@ -6,8 +6,10 @@ The references share no code or formulas with the simulator: closed forms, and i
 import math
 from bisect import bisect_left
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from itertools import pairwise
+from typing import NamedTuple
 
 from tracecad.sim.models import inspect
 from tracecad.sim.service import Solution, solve
@@ -74,9 +76,73 @@ class Run:
         raise AssertionError(f"{name} never crosses {threshold}")
 
 
-def run(design: dict, corner: str | None = None) -> Run:
-    solution = solve(design, {"corner": corner} if corner else {})
-    return Run(solution, solution.wave["x"], {trace["name"]: trace["values"] for trace in solution.wave["traces"]})
+# --- Physics that no run may break ---
+
+# The parts that heat, and the name of their heat state.
+HEAT = {"fuse0466": "melting", "thermal_fuse": "melting", "smaj33a": "stress", "tvs": "stress"}
+RAW_BYTES = 12e6  # The solver output may grow this large before the extra probes would endanger the run.
+
+
+class Heater(NamedTuple):
+    """A part that heats: the state of its heat at 25 °C plus the ambient, and what its power is measured with."""
+
+    ref: str
+    heat: str
+    per_kelvin: float
+    current: str
+    nets: tuple[str, str]
+
+    def probes(self, ground: str) -> list[dict]:
+        ends = [voltage(f"{self.ref}-{side}", net) for side, net in zip(("first", "second"), self.nets, strict=True) if net != ground]
+        return [{"id": f"{self.ref}-heat", "kind": "device_state", "ref": self.ref, "observable": self.heat},
+                {"id": f"{self.ref}-current", "kind": "device_current", "ref": self.ref, "observable": self.current}, *ends]
+
+    def check(self, traces: dict[str, list[float]], ambient_c: float) -> None:
+        """No heat below the ambient, and no power out of a part that has none to give."""
+        coldest, base = min(traces[f"{self.ref}-heat"]), (ambient_c - 25.0) * self.per_kelvin
+        assert coldest >= base - 1e-6, f"{self.ref} is colder than its surroundings: {coldest} below {base}"
+        amps = traces[f"{self.ref}-current"]
+        first, second = (traces.get(f"{self.ref}-{side}", [0.0] * len(amps)) for side in ("first", "second"))
+        watts = min((before - after) * current for before, after, current in zip(first, second, amps, strict=True))
+        assert watts >= -1e-6, f"{self.ref} delivers {-watts} W"
+
+
+def _heaters(design: dict) -> list[Heater]:
+    found = []
+    for component in design["components"]:
+        binding = design["simulation_spec"]["bindings"][component["ref"]]
+        heat = HEAT.get(binding["model"])
+        manifest = inspect(binding["model"]) if heat else {}
+        if not heat or binding.get("digest", manifest["digest"]) != manifest["digest"]:
+            continue
+        nets = tuple(component["pins"][binding["pin_map"][terminal]] for terminal in manifest["terminals"])
+        parameters = manifest["parameters"] | binding.get("parameters", {})
+        per_kelvin = 1 / parameters["melting_rise"] if heat == "melting" else 0.0
+        found.append(Heater(component["ref"], heat, per_kelvin, manifest["currents"][0], nets))
+    return found
+
+
+def _watched(design: dict, bench: str | None, heaters: list[Heater]) -> dict:
+    """The design with a probe for the heat and the power of every heater, unless the output would become too large."""
+    design = deepcopy(design)
+    benches = design["simulation_spec"]["testbenches"]
+    item = next(item for item in benches if bench in (None, item["id"]))
+    extra = [probe for heater in heaters for probe in heater.probes(design["simulation_spec"]["ground"])]
+    samples = item.get("duration_s", 0.0) / item.get("step_s", 1.0)
+    if samples * (len(item["probes"]) + len(extra) + 1) * 25 < RAW_BYTES:
+        item["probes"] = [*item["probes"], *extra]
+    return design
+
+
+def run(design: dict, corner: str | None = None, bench: str | None = None) -> Run:
+    """Solve one bench, and check on the way that no part breaks the physics of heat."""
+    heaters = _heaters(design)
+    solution = solve(_watched(design, bench, heaters), {key: value for key, value in (("bench", bench), ("corner", corner)) if value})
+    traces = {trace["name"]: trace["values"] for trace in solution.wave["traces"]}
+    for heater in heaters:
+        if f"{heater.ref}-heat" in traces:
+            heater.check(traces, solution.corner.get("temperature_c", 25.0))
+    return Run(solution, solution.wave["x"], traces)
 
 
 # --- Closed form: a voltage step into a series R, L and C ---
@@ -186,3 +252,18 @@ class FuseReference:
                          for (share, constant), level in zip(stages, state, strict=True))
 
         return [(time, sum(state)) for time, state in integrate(derivative, (0.0,) * len(stages), stop, step)]
+
+    def surge(self, volts: float, ohm: float, farad: float, edge: float) -> float:
+        """The highest melting fraction while a supply that rises within `edge` charges a capacitor through the fuse."""
+        stages = self._stages()
+        full_power, constant = self.fusing_a**2 * self.resistance(1), (ohm + self.cold_ohm) * farad
+
+        def derivative(time, state):
+            stored, *heat = state
+            element = self.resistance(min(sum(heat), 1.0))
+            amps = (volts * min(time / edge, 1.0) - stored) / (ohm + element)
+            return (amps / farad, *((share * amps**2 * element / full_power - level) / slow
+                                    for (share, slow), level in zip(stages, heat, strict=True)))
+
+        step = edge / round(max(10.0, 200 * edge / constant))
+        return max(sum(heat) for _, (_, *heat) in integrate(derivative, (0.0,) * (1 + len(stages)), edge + 15 * constant, step))

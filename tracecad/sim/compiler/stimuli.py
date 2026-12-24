@@ -3,9 +3,13 @@
 import math
 import re
 
+from ..connectivity import Element
+from ..devices import DEVICES
+
 # The least voltage that breaks down an air gap of any width: Paschen minimum, NASA-HDBK-4007A table 1.
 AIR_BREAKDOWN_V = 327
-_BREAKDOWN_SLOPE_OHM = 1  # Numerical: how far the gap voltage rises with the current after breakdown.
+_BREAKDOWN_SLOPE_OHM = 1  # Numerical: how far the gap voltage rises with the current above the onset.
+_DEFAULT_RELTOL = 1e-3  # Of ngspice, when a bench does not ask for another one.
 
 
 def _number(value):
@@ -101,17 +105,22 @@ def _closed_share(contact):
 
 
 def _contact(index, contact, first, second):
-    """A conductance that moves exponentially between open and closed, and breaks down when open."""
+    """A conductance that moves exponentially between open and closed.
+
+    An open gap also breaks down. That path has the share of the conductance that the contact has lost, so a closed
+    contact has none, and the current changes over without a dip.
+    """
     gap = f"v({first},{second})"
     breakdown = _positive(contact.get("breakdown_v", AIR_BREAKDOWN_V))
     waveform = " ".join(f"{_number(time)} {level}" for time, level in _closed_share(contact))
     span = _number(math.log(contact["open_ohm"] / contact["closed_ohm"]))
     return [f"vcontact{index} contact{index} 0 PWL({waveform})",
             (f"bcontact{index} {first} {second} i={gap}*exp({span}*v(contact{index}))/{_positive(contact['open_ohm'])}"
-             f"+(max({gap}-{breakdown},0)-max(-{gap}-{breakdown},0))/{_BREAKDOWN_SLOPE_OHM}")]
+             f"+(1-exp({span}*(v(contact{index})-1)))"
+             f"*(max({gap}-{breakdown},0)-max(-{gap}-{breakdown},0))/{_BREAKDOWN_SLOPE_OHM}")]
 
 
-def _in_corner(source, corner):
+def in_corner(source, corner):
     """The source with the lead impedance of this corner."""
     leads = {key: corner.get(f"source_{key}", {}) for key in ("resistance_ohm", "inductance_h")}
     return source | {key: values[source["id"]] for key, values in leads.items() if source["id"] in values}
@@ -140,18 +149,31 @@ def _lead(index, source, net):
 def assumptions(bench, corner):
     """What the lowering of the sources leaves out, for the report."""
     notes = []
-    for source in (_in_corner(source, corner) for source in bench.get("sources", [])):
+    for source in (in_corner(source, corner) for source in bench.get("sources", [])):
         name, contact = f"Source {source['id']}", source.get("contact")
         if source.get("inductance_h") is not None:
             notes.append(f"{name}: constant lead inductance without cable capacitance or skin effect.")
         if contact is not None:
-            notes.append(f"{name}: the contact resistance changes exponentially during a transition. An open gap breaks "
-                         f"down at {contact.get('breakdown_v', AIR_BREAKDOWN_V):g} V; an arc at a lower voltage is not "
-                         "modelled.")
+            notes.append(f"{name}: the contact resistance changes exponentially during a transition. An open gap starts "
+                         f"to conduct at {contact.get('breakdown_v', AIR_BREAKDOWN_V):g} V, an assumed clamp that rises "
+                         "by 1 V per ampere; an arc at a lower voltage is not modelled.")
         if contact is not None and contact["closed_s"][0][0] > 0 and "initial_v" not in bench:
             notes.append(f"{name}: the contact starts open, but its leakage still charges unloaded nets before the run. "
                          "Set initial_v to start them discharged.")
     return notes
+
+
+def tightened(bench: dict, parts: list[Element]) -> tuple[dict, list[str]]:
+    """The bench with the solver tolerance that its heat states need, and a note if that differs from what it asked."""
+    solver = bench.get("solver", {})
+    method, asked = solver.get("method", "trap"), solver.get("reltol", _DEFAULT_RELTOL)
+    needs = {part.ref: DEVICES[part.kind].RELTOL[method] for part in parts
+             if "states" in part.manifest and hasattr(DEVICES.get(part.kind), "RELTOL")}
+    if bench["analysis"] != "tran" or not needs or asked <= min(needs.values()):
+        return bench, []
+    reltol = min(needs.values())
+    return {**bench, "solver": {**solver, "reltol": reltol}}, [
+        f"Solver tolerance: {reltol:g} instead of {asked:g}, which the heat of {', '.join(needs)} needs."]
 
 
 _SOLVER_OPTIONS = {"method": "method", "reltol": "reltol", "abstol_a": "abstol", "vntol_v": "vntol"}
@@ -163,8 +185,11 @@ def _transient(bench):
         raise ValueError("invalid transient interval")
     solver = bench.get("solver", {})
     largest_step = _positive(solver.get("max_step_s", bench["step_s"]))
+    return f".tran {step} {duration} {_number(solver.get('record_from_s', 0))} {largest_step}"
+
+
+def _with_options(directive, solver):
     options = " ".join(f"{option}={solver[key]}" for key, option in _SOLVER_OPTIONS.items() if key in solver)
-    directive = f".tran {step} {duration} {_number(solver.get('record_from_s', 0))} {largest_step}"
     return f".options {options}\n{directive}" if options else directive
 
 
@@ -232,7 +257,7 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
         counts[prefix] += 1
         name = f"{prefix}{counts[prefix]}"
         names[source["id"]] = name
-        source = _in_corner(source, corner)
+        source = in_corner(source, corner)
         expression = _source_expression(source, overrides.get(source["id"], source["value"]))
         start, lead = _lead(counts["v"], source, positive)
         if lead and prefix == "i":
@@ -261,7 +286,7 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
     if charged:
         lines.append(f".ic {charged}")
     try:
-        directive = _analysis(bench, names)
+        directive = _with_options(_analysis(bench, names), bench.get("solver", {}))
     except (KeyError, TypeError, OverflowError, ZeroDivisionError):
         raise ValueError("invalid analysis") from None
     return lines, names, directive

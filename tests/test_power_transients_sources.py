@@ -152,6 +152,44 @@ def test_an_inductive_load_is_clamped_by_the_breakdown_of_the_open_gap():
     assert min(declared.traces["COIL"]) == pytest.approx(behind_the_source - 60.0, abs=2.0)
 
 
+def _gap(contact: dict, polarity: int = 1, **supply) -> dict:
+    """48 V through a contact of 2 ohm, whose gap breaks down at 12 V, into a load of 1 ohm."""
+    contact = {"closed_ohm": 2.0, "open_ohm": 1e9, "transition_s": 1e-6, "breakdown_v": 12.0, **contact}
+    source = {"id": "supply", "net": "RAIL", "kind": "dc", "value": polarity * 48.0, "contact": contact, **supply}
+    return circuit({"R1": part("resistor", "1", p="RAIL", n="GND")},
+                   {"duration_s": 60e-6, "step_s": 20e-9, "probes": [voltage("RAIL")], "sources": [source]})
+
+
+@pytest.mark.parametrize("polarity", [1, -1])
+def test_a_closed_contact_has_only_its_own_resistance(polarity):
+    """It drops 32 V, far more than its open gap would stand, and still nothing bypasses it."""
+    result = run(_gap({"closed_s": [[0.0, 1.0]]}, polarity))
+    assert result.traces["RAIL"] == pytest.approx([polarity * 16.0] * len(result.times), rel=1e-6)
+
+
+@pytest.mark.parametrize("polarity", [1, -1])
+def test_only_the_open_gap_breaks_down(polarity):
+    """Open: 12 V and 1 V per ampere, so 18 V reach the load. Closed: 2 ohm and 16 V. Nothing lies outside of the two."""
+    result = run(_gap({"closed_s": [[20e-6, 40e-6]]}, polarity))
+    volts = [polarity * value for value in result.traces["RAIL"]]
+    result.traces["RAIL"] = volts
+    for moment, expected in ((10e-6, 18.0), (30e-6, 16.0), (39e-6, 16.0), (50e-6, 18.0)):
+        assert result.at("RAIL", moment) == pytest.approx(expected, rel=1e-4)
+    assert min(volts) > 15.999
+    assert max(volts) < 18.001
+
+
+@pytest.mark.parametrize("amps", [0.5, 5.0, 50.0])
+def test_the_breakdown_voltage_is_where_the_gap_starts_to_conduct_and_not_a_ceiling(amps):
+    """The gap that interrupts a coil takes its onset voltage and 1 V for every ampere that still flows."""
+    parts = {"L1": part("inductor", "1mH", p="COIL", n="GND")}
+    contact = {"closed_s": [[0.0, 5e-6]], "closed_ohm": 1e-3, "open_ohm": 1e9, "transition_s": 10e-9}
+    result = run(circuit(parts, {"duration_s": 8e-6, "step_s": 5e-9, "probes": [voltage("COIL")], "sources": [
+        {"id": "supply", "net": "COIL", "kind": "dc", "value": 10.0, "resistance_ohm": 10.0 / amps, "contact": contact}]}))
+    # The coil keeps its current, so the resistance of the supply still drops the whole 10 V.
+    assert -min(result.traces["COIL"]) == pytest.approx(AIR_BREAKDOWN_V + amps, rel=2e-3)
+
+
 def test_lead_damping_limits_the_ring_without_changing_the_settled_voltage():
     """A resistor across the inductance shortens the ring; the direct current still sees only the resistance."""
     quiet = _hot_plug(0.05 * CRITICAL_OHM, 25e-9, duration=600e-6)
@@ -188,13 +226,18 @@ def test_stated_assumptions_reach_the_report():
 
 
 # Linear Technology AN88 (G. Perica, 2001), tables 2 and 3: measured peaks after plugging a 24 V adapter into a
-# 22 µF, 35 V ceramic through 1 µH, with and without a damping branch.
+# 22 µF, 35 V ceramic through 1 µH, with and without a damping branch. Its cable of 3 to 10 feet and adapter with
+# 10 to 30 mohm leave the loop resistance open between about 0.08 and 0.2 ohm.
 AN88_REFERENCE_V = 40.8
 AN88_DAMPED_V = {"22uF": (0.5, 30.0), "47uF": (0.44, 25.0)}
 
 
-def _adapter(ohm: float, loss: float, damping: str | None = None) -> float:
-    """The peak input voltage when the ceramic has lost this share of its capacitance at its rated 35 V."""
+def _adapter(ohm: float, loss: float, damping: str | None = None, suppressor: dict | None = None) -> float:
+    """The peak input voltage when the ceramic has lost this share of its capacitance at its rated 35 V.
+
+    The shape of the loss is an assumption: AN88 does not name the part, and manufacturers publish no
+    data above the rated voltage.
+    """
     bias = [[volts, 1 / (1 + loss / (1 - loss) * (volts / 35.0)**2)] for volts in range(0, 50, 5)]
     parts = {"C1": part("capacitor", "22uF", p="VIN", n="GND")}
     variations = {"C1": {"bias": bias}} if loss else {}
@@ -202,6 +245,8 @@ def _adapter(ohm: float, loss: float, damping: str | None = None) -> float:
         series, _ = AN88_DAMPED_V[damping]
         parts |= {"C2": part("capacitor", damping, p="VIN", n="DAMP"), "R2": part("resistor", str(series), p="DAMP", n="GND")}
         variations |= {"C2": {"bias": bias}} if loss and damping == "22uF" else {}
+    if suppressor:
+        parts |= {"D1": part("tvs", a="GND", k="VIN", parameters=suppressor)}
     bench = {"duration_s": 40e-6, "step_s": 20e-9, "probes": [voltage("VIN")], "initial_v": {"VIN": 0.0},
              "corners": [{"id": "c", "variations": variations}],
              "sources": [{"id": "adapter", "net": "VIN", "kind": "dc", "value": 24.0, "resistance_ohm": ohm,
@@ -209,26 +254,26 @@ def _adapter(ohm: float, loss: float, damping: str | None = None) -> float:
     return run(circuit(parts, bench)).peak("VIN")[1]
 
 
-def _loop_resistance(loss: float) -> float:
-    """The one unknown of the test setup, from the undamped trace alone."""
-    low, high = 0.01, 0.4
-    for _ in range(9):
-        middle = (low + high) / 2
-        low, high = (middle, high) if _adapter(middle, loss) > AN88_REFERENCE_V else (low, middle)
-    return (low + high) / 2
-
-
-@pytest.mark.parametrize("loss", [0.5, 0.65])
-def test_measured_hot_plug_peaks_are_met_once_the_ceramic_loses_capacitance(loss):
-    """Class-II ceramics keep roughly 35 to 50 % at rated voltage; either end predicts both damped traces."""
-    ohm = _loop_resistance(loss)
-    assert 0.05 < ohm < 0.2
+@pytest.mark.parametrize(("loss", "ohm"), [(0.5, 0.103), (0.65, 0.137)])
+def test_measured_hot_plug_peaks_are_met_once_the_ceramic_loses_capacitance(loss, ohm):
+    """The resistance that meets the undamped trace also predicts both damped ones, for a typical class-II loss."""
+    assert _adapter(ohm, loss) == pytest.approx(AN88_REFERENCE_V, rel=0.01)
     for damping, (_, measured) in AN88_DAMPED_V.items():
         assert _adapter(ohm, loss, damping) == pytest.approx(measured, rel=0.10)
 
 
+@pytest.mark.parametrize(("loss", "ohm"), [(0.5, 0.103), (0.65, 0.137)])
+def test_a_suppressor_described_by_its_datasheet_meets_the_measured_clamp(loss, ohm):
+    """AN88 measured 32 V and 35 V across the same P6KE30A: 28.5 to 31.5 V breakdown, 41.4 V at 14.5 A, 600 W."""
+    span = 41.4 - 31.5
+    typical = {"breakdown_voltage": 30.0, "heating_rise": 0.84 * span, "dynamic_resistance": 0.25 * span / 14.5,
+               "surge_power": 600.0, "breakdown_tempco": 1e-3}
+    assert 32.0 < _adapter(ohm, loss, suppressor=typical) < 1.03 * 35.0
+
+
 def test_constant_capacitance_overestimates_the_measured_damped_peaks():
-    """A linear capacitor fitted to the undamped trace needs less loss, and then misses the damped ones."""
-    ohm = _loop_resistance(0.0)
+    """A linear capacitor meets the undamped trace only with less loss than the setup has, and misses the others."""
+    ohm = 0.048
+    assert _adapter(ohm, 0.0) == pytest.approx(AN88_REFERENCE_V, rel=0.01)
     assert _adapter(ohm, 0.0, "22uF") > 1.10 * 30.0
     assert _adapter(ohm, 0.0, "47uF") > 1.20 * 25.0

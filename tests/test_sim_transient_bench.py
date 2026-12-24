@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from tracecad.sim.contracts import Bench, SimulationSpec
+from tracecad.sim.devices import DEVICES
 from tracecad.sim.qualification import _exploratory_reasons
 from tracecad.sim.service import DISPLAY_POINTS, run, solve
 
@@ -191,6 +192,10 @@ def test_unset_options_leave_saved_benches_unchanged():
 
 @pytest.mark.parametrize("change, message", [
     ({"analysis": "op", "initial_v": {"A": 1.0}}, "require a transient"),
+    ({"analysis": "ac", "solver": {"method": "gear"}}, "steps, .* require a transient"),
+    ({"analysis": "op", "solver": {"max_step_s": 0.01}}, "steps, .* require a transient"),
+    ({"analysis": "dc", "solver": {"record_from_s": 0.0}}, "steps, .* require a transient"),
+    ({"analysis": "digital", "solver": {"reltol": 1e-5}}, "digital bench has no solver settings"),
     ({"solver": {"max_step_s": 0.2}}, "largest solver step"),
     ({"solver": {"record_from_s": 1.0}}, "before the end"),
     ({"solver": {"max_step_s": 1e-6}}, "sample budget"),
@@ -227,3 +232,75 @@ def test_exploratory_bench_inputs_cannot_qualify_a_board():
         {"id": "plain", "analysis": "tran", "duration_s": 1.0, "step_s": 0.1}]})
     assert _exploratory_reasons(spec) == ["bench cropped does not record its whole transient",
                                           "bench driven drives pins with an exploratory pad model"]
+
+
+def test_a_net_behind_a_lead_inductance_starts_at_its_own_voltage():
+    """An inductance keeps its current for a moment and not the voltage behind it, so this source is no ideal one."""
+    volts, henry, farad = 12.0, 1e-6, 10e-6
+    bench = {"duration_s": 1e-6, "step_s": 1e-9, "initial_v": {"OUT": 0.0}, "solver": {"reltol": 1e-6},
+             "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": volts, "inductance_h": henry}],
+             "probes": [VOLTAGE, {"id": "i", "kind": "current", "source": "s"}]}
+    wave = solve(_design({"C1": ("capacitor", "10uF", "OUT", "GND")}, bench), {}).wave
+    rate = 1 / math.sqrt(henry * farad)
+    (out, current) = (trace["values"] for trace in wave["traces"])
+    for time, now, amps in zip(wave["x"], out, current, strict=True):
+        assert now == pytest.approx(volts * (1 - math.cos(rate * time)), abs=1e-4)
+        assert -amps == pytest.approx(volts / (rate * henry) * math.sin(rate * time), abs=1e-3)
+
+
+def test_a_device_learns_which_nodes_start_at_a_declared_voltage(monkeypatch):
+    """A device may not guess whether the voltage at its output is declared."""
+    corners = []
+    monkeypatch.setattr(DEVICES["fuse0466"], "context", staticmethod(lambda part, parts, corner: corners.append(corner) or {}),
+                        raising=False)
+    parts = {"R1": ("IN", "OUT"), "F1": ("OUT", "FED"), "C1": ("FED", "GND")}
+    kinds = {"R1": "resistor", "F1": "fuse0466", "C1": "capacitor"}
+    fuse = {"mpn": "0466.750NR", "footprint": "Fuse:Fuse_1206_3216Metric"}
+    spec = {"version": 1, "ground": "GND",
+            "bindings": {ref: {"model": kind, "pin_map": {"p": "1", "n": "2"}} for ref, kind in kinds.items()}}
+    bench = {"id": "b", "analysis": "tran", "duration_s": 1e-6, "step_s": 1e-8, "probes": [VOLTAGE],
+             "sources": [{"id": "s", "net": "IN", "kind": "dc", "value": 5.0}]}
+    components = [{"ref": ref, "value": {"R1": "1k", "F1": "0.75A", "C1": "1uF"}[ref], "pins": {"1": first, "2": second},
+                   **(fuse if ref == "F1" else {})} for ref, (first, second) in parts.items()]
+    for start in ({"initial_v": {"FED": 1.0}}, {}):
+        solve({"components": components, "simulation_spec": {**spec, "testbenches": [bench | start]}}, {})
+    declared, settled = corners
+    # Nets are numbered by name: FED 1, IN 2, OUT 3. The fuse joins OUT to the declared net, the resistor does not join IN.
+    assert declared["held_nodes"] == {"1", "3"}
+    assert declared["starts_cold"]
+    assert not {"held_nodes", "starts_cold"} & set(settled)
+
+
+THERMAL_V = 1.380649e-23 * 300.15 / 1.602176634e-19  # at 27 degC, the default temperature
+SATURATION_A, JUNCTION_S, SERIES_OHM = 1e-14, 1e-12, 1000.0  # ngspice puts 1 pS across every junction
+
+
+def _source_and_gain(junction_v: float) -> tuple[float, float]:
+    """The source voltage that puts a diode behind a resistor at this voltage, and the small-signal gain there."""
+    exponential = SATURATION_A * math.exp(junction_v / THERMAL_V)
+    current = exponential - SATURATION_A + JUNCTION_S * junction_v
+    return junction_v + SERIES_OHM * current, 1 / (1 + SERIES_OHM * (exponential / THERMAL_V + JUNCTION_S))
+
+
+def _diode_error(analysis: str, junction_v: float, reltol: float) -> float:
+    """Relative error of the diode's share of a DC sweep, or of its small-signal gain."""
+    source_v, gain = _source_and_gain(junction_v)
+    source = {"id": "s", "net": "IN", "kind": "dc", "value": source_v}
+    bench = {"ac": {"sources": [source | {"ac": 1.0}], "sweep": {"start": 10.0, "stop": 1000.0, "points": 3}},
+             "dc": {"sources": [source], "sweep": {"source": "s", "start": 0.5, "stop": source_v, "points": 5}}}[analysis]
+    design = {"components": [{"ref": "R1", "value": "1k", "pins": {"1": "IN", "2": "OUT"}},
+                             {"ref": "D1", "value": "diode", "pins": {"1": "OUT", "2": "GND"}}],
+              "simulation_spec": {"version": 1, "ground": "GND", "bindings": {
+                  "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+                  "D1": {"model": "diode", "pin_map": {"a": "1", "k": "2"}, "parameters": {"is": SATURATION_A, "n": 1.0}}},
+                  "testbenches": [{"id": "b", "analysis": analysis, "probes": [VOLTAGE], "solver": {"reltol": reltol}, **bench}]}}
+    result = solve(design, {}).wave["traces"][0]["values"][-1]
+    return abs(result / (gain if analysis == "ac" else junction_v) - 1)
+
+
+@pytest.mark.parametrize("analysis", ["ac", "dc"])
+def test_the_point_of_a_nonlinear_part_is_as_exact_as_the_tolerance(analysis):
+    points = (0.55, 0.6, 0.65, 0.7)
+    coarse, fine = (max(_diode_error(analysis, point, reltol) for point in points) for reltol in (1e-2, 1e-6))
+    assert fine < 1e-5
+    assert coarse > 50 * fine

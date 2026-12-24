@@ -1,10 +1,8 @@
 """Biased capacitors, saturating inductors and series parasitics against closed forms, on real ngspice."""
 
-import json
 import math
 from bisect import bisect_left
 from itertools import pairwise
-from pathlib import Path
 
 import pytest
 
@@ -82,6 +80,16 @@ def test_small_signal_capacitance_follows_the_bias_curve(bias):
     assert traces["i"][0] / (2 * math.pi * hertz) == pytest.approx(FARAD * _ratio(BIAS, abs(bias)), rel=1e-6)
 
 
+@pytest.mark.parametrize("bias", [0.5, 1.5, -2.5, 3.7])
+def test_small_signal_inductance_follows_the_saturation_curve(bias):
+    hertz = 1e4
+    _, traces = _solve({"L1": ("inductor", "22uH", "OUT", "GND")},
+                       {"analysis": "ac", "sweep": {"start": hertz, "stop": 3 * hertz, "points": 3},
+                        "sources": [{"id": "drive", "net": "OUT", "kind": "current", "value": bias, "ac": 1.0}], "probes": [OUT]},
+                       {"variations": {"L1": {"bias": SATURATION}}})
+    assert traces["v"][0] / (2 * math.pi * hertz) == pytest.approx(HENRY * _ratio(SATURATION, abs(bias)), rel=1e-6)
+
+
 def test_constant_current_charges_the_integrated_curve():
     amps, stop = 1e-3, 50e-3
     times, traces = _solve({"C1": ("capacitor", "10uF", "OUT", "GND")},
@@ -92,6 +100,26 @@ def test_constant_current_charges_the_integrated_curve():
     assert traces["v"][-1] > 6.3
     for time, volts in zip(times, traces["v"], strict=True):
         assert FARAD * _area(BIAS, volts) == pytest.approx(amps * time, abs=2e-9)
+
+
+@pytest.mark.parametrize("value, farad, ohm", [("1pF", 1e-12, 1e7), ("100pF", 1e-10, 1e6), ("10uF", 1e-5, 1.0)])
+def test_accuracy_does_not_depend_on_the_size_of_the_part(value, farad, ohm):
+    """A step charges the part through a resistor, with 0.5 uA to 5 A. The time to reach a voltage is an integral."""
+    step_v, tau = 5.0, ohm * farad
+    bench = {"analysis": "tran", "duration_s": 6 * tau, "step_s": tau / 50, "probes": [OUT, DRIVE],
+             "sources": [_drive("pwl", value=0.0, points=[[0.0, 0.0], [0.1 * tau, 0.0], [0.1001 * tau, step_v], [99 * tau, step_v]])]}
+    circuit = {"R1": ("resistor", f"{ohm:g}", "IN", "OUT"), "C1": ("capacitor", value, "OUT", "GND")}
+    levels = [step_v * (1 - math.exp(-7 * index / 5000)) for index in range(5001)]
+    reached = [0.10005 * tau]
+    for low, high in pairwise(levels):
+        middle = (_ratio(BIAS, low) + _ratio(BIAS, high)) / 2
+        reached.append(reached[-1] + tau * middle * math.log((step_v - low) / (step_v - high)))
+    times, traces = _solve(circuit, bench, {"variations": {"C1": {"bias": BIAS}}})
+    for time, volts, amps in zip(times, traces["v"], traces["i"], strict=True):
+        if 0.12 * tau < time < reached[-1]:
+            expected = _at(reached, levels, time)
+            assert volts == pytest.approx(expected, abs=1e-4 * step_v)
+            assert -amps == pytest.approx((step_v - expected) / ohm, abs=1e-4 * step_v / ohm)
 
 
 def test_closed_voltage_cycle_returns_charge_and_energy():
@@ -173,6 +201,8 @@ def test_temperature_curve_scales_the_value_between_its_points(kind, celsius, ra
     ("capacitor", {"temperature": [[0.0, 1.1], [25.0, 1.0]]}, {"temperature_c": 60.0}, "outside the supplied"),
     ("resistor", {"bias": BIAS}, {}, "no bias curve"),
     ("inductor", {"esl_h": 1e-9}, {}, "series inductance"),
+    ("capacitor", {"bias": [[0.0, 1.0], [0.999e-3, 0.9]]}, {}, "X1: .* at least 0.001 V"),
+    ("inductor", {"bias": [[0.0, 1.0], [0.999e-6, 0.9]]}, {}, "X1: .* at least 1e-06 A"),
 ])
 def test_variation_without_physical_meaning_or_data_is_refused(kind, variation, corner, message):
     design = _design({"X1": (kind, "1", "IN", "GND")},
@@ -184,12 +214,22 @@ def test_variation_without_physical_meaning_or_data_is_refused(kind, variation, 
 
 @pytest.mark.parametrize("fault, volts", [("open", 1.0), ("short", 0.0)])
 def test_a_failed_part_ignores_its_variation(fault, volts):
+    """Its temperature curve ends below the temperature of the corner, and its bias curve below the source voltage."""
     _, traces = _solve({"C1": ("capacitor", "1uF", "OUT", "GND"), "R1": ("resistor", "1k", "IN", "OUT")},
                        {"analysis": "tran", "duration_s": 1e-4, "step_s": 1e-6,
                         "sources": [_drive(value=1.0)], "probes": [OUT]},
                        {"temperature_c": 60.0, "faults": {"C1": fault},
-                        "variations": {"C1": {"bias": BIAS, "esl_h": 1e-9, "esr_ohm": 0.1,
-                                              "temperature": [[-40.0, 0.9], [85.0, 0.8]]}}})
+                        "variations": {"C1": {"bias": [[0.0, 1.0], [0.5, 0.8]], "esl_h": 1e-9, "esr_ohm": 0.1,
+                                              "temperature": [[-40.0, 0.9], [50.0, 0.8]]}}})
+    assert traces["v"][-1] == pytest.approx(volts, abs=1e-6)
+
+
+@pytest.mark.parametrize("variation", [{"saturation_a": 5.0, "bias": SATURATION}, {"saturation_a": 5.0}])
+@pytest.mark.parametrize("fault, volts", [("open", 1.0), ("short", 0.0)])
+def test_a_failed_coil_needs_no_data_up_to_its_saturation_current(variation, fault, volts):
+    _, traces = _solve({"L1": ("inductor", "22uH", "OUT", "GND"), "R1": ("resistor", "1k", "IN", "OUT")},
+                       {"analysis": "op", "sources": [_drive(value=1.0)], "probes": [OUT]},
+                       {"faults": {"L1": fault}, "variations": {"L1": variation}})
     assert traces["v"][-1] == pytest.approx(volts, abs=1e-6)
 
 
@@ -214,25 +254,33 @@ def test_biased_storage_converges_from_an_operating_point():
     assert traces["v"][0] == pytest.approx(5.0 * 10 / 11.5, rel=1e-9)
 
 
+def _part(ref: str, value: str, pins: dict, model: str, pin_map: dict, **binding) -> tuple[dict, dict]:
+    return {"ref": ref, "value": value, "pins": pins}, {ref: {"model": model, "pin_map": pin_map, **binding}}
+
+
 @pytest.mark.parametrize("step", [1e-5, 2.5e-6, 1.25e-6])
 def test_settled_storage_behind_a_diode_survives_the_loss_of_its_supply(step):
-    """The displacement current is near zero here. Tested as a branch current, rounding alone stopped the solver."""
-    design = json.loads((Path(__file__).parents[1] / "examples/studies/hold-up.json").read_text())
-    [bench] = design["simulation_spec"]["testbenches"]
-    corner, supply, load = bench["corners"][0], bench["sources"][0], bench["loads"][0]["current"]
-    bench.update(step_s=step, solver={"reltol": 1e-5})
-    corner.update(temperature_c=-40.0, source_resistance_ohm={"supply": 0.0764}, source_inductance_h={"supply": 3e-7})
+    """The current of the storage is near zero here. Tested as a branch current, rounding alone stopped the solver."""
+    marked, cold, watts, lost_at, back_at = 88e-6, 0.895, 0.1, 0.00101, 0.011
+    curve = [[0.0, 1.0], [2.0, 0.93], [4.7, 0.65], [7.5, 0.43], [9.3, 0.34], [13.2, 0.23], [25.0, 0.1]]
+    supply = _drive("pwl", value=12.0, resistance_ohm=0.0764, inductance_h=3e-7, damping_ohm=50.0, points=[
+        [0.0, 12.0], [0.001, 12.0], [lost_at, 0.0], [back_at, 0.0], [0.01101, 12.0], [0.02, 12.0]])
+    design = _design({"C1": ("capacitor", "88uF", "OUT", "GND")},
+                     {"analysis": "tran", "duration_s": 0.02, "step_s": step, "solver": {"reltol": 1e-5}, "probes": [OUT],
+                      "sources": [supply],
+                      "loads": [{"id": "converter", "net": "OUT", "current": {
+                          "kind": "dc", "value": watts / 12.0, "power_v": 12.0, "knee_v": 4.0}}]},
+                     {"temperature_c": -40.0, "variations": {
+                         "C1": {"bias": curve, "derating": cold, "esr_ohm": 1e-3, "esl_h": 1.1e-10}}})
+    diode, binding = _part("D1", "SS110", {"1": "OUT", "2": "IN"}, "ss110", {"a": "2", "k": "1"})
+    design["components"].append({**diode, "mpn": "SS110", "footprint": "Diode_SMD:D_SMA"})
+    design["simulation_spec"]["bindings"] |= binding
     wave = solve(design, {}).wave
-    bus = next(trace["values"] for trace in wave["traces"] if trace["name"] == "bus")
-    lost_at, back_at = supply["points"][2][0], supply["points"][3][0]
+    [bus] = [trace["values"] for trace in wave["traces"]]
     settled, lowest = _at(wave["x"], bus, lost_at), _at(wave["x"], bus, back_at)
-    storage = [corner["variations"][f"C{index}"] for index in range(1, 5)]
-    cold = [next(low + (high - low) * (-40 - left) / (right - left) for (left, low), (right, high)
-                 in pairwise(part["temperature"]) if -40 <= right) for part in storage]
     levels = [lowest + (settled - lowest) * index / 2000 for index in range(2001)]
-    released = sum(22e-6 * ratio * _integral(levels, [volts * _ratio(part["bias"], volts) for volts in levels])
-                   for part, ratio in zip(storage, cold, strict=True))
-    assert released == pytest.approx(load["value"] * load["power_v"] * (back_at - lost_at), rel=2e-3)
+    released = marked * cold * _integral(levels, [volts * _ratio(curve, volts) for volts in levels])
+    assert released == pytest.approx(watts * (back_at - lost_at), rel=2e-3)
 
 
 # A declared start: the storage has its voltage and nothing else moves
@@ -259,10 +307,11 @@ def started():
 
 @pytest.mark.parametrize("name", ["flat", "biased"])
 def test_a_declared_start_does_not_depend_on_the_bias_data(started, name):
-    """The charge belongs to the declared voltage, and the first steps show no current that constant parts would not have."""
+    """The charge belongs to the declared voltage, the coil starts without a current, and the first steps are those of constant parts."""
     constant_times, constant = started["constant"]
     times, traces = started[name]
     assert traces["v"][0] == pytest.approx(DECLARED_V, abs=1e-6)
+    assert traces["i"][0] == pytest.approx(0, abs=1e-8)  # The opened coil still leaks a nanoampere.
     # The curves take 10 ns to move the voltage by 1 mV, even with the largest current that the source can give.
     for index in range(bisect_left(times, 1e-8)):
         for quantity in ("v", "i"):
@@ -322,6 +371,41 @@ def test_a_solution_outside_the_bias_data_is_refused(kind, value, curve, end, un
     assert max(map(abs, traces["v" if kind == "capacitor" else "i"])) == pytest.approx(0.99 * end, rel=1e-3)
     with pytest.raises(ValueError, match=rf"BIAS: X1: .* ends at {end:g} {unit}"):
         run(1.02 * end)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("kind, value, quantity", [("capacitor", "10uF", "v"), ("inductor", "22uH", "i")])
+def test_the_end_of_the_data_counts_in_volts_and_amperes(kind, value, quantity, sign):
+    """On a steep tail the charge and the flux hardly grow, although the voltage or the current is far outside.
+
+    With coarser steps the solver itself overshoots the end of the data by some 0.1 %, and the run is refused.
+    """
+    def run(level: float):
+        return _solve({"X1": (kind, value, "OUT", "GND"), "R1": ("resistor", "1", "IN", "OUT")},
+                      {"analysis": "tran", "duration_s": 1e-3, "step_s": 1e-6, "solver": {"reltol": 1e-6, "max_step_s": 1e-7},
+                       "sources": [_drive("pwl", value=0.0, points=[[0.0, 0.0], [1e-5, sign * level], [1.0, sign * level]])],
+                       "probes": [OUT, DRIVE]},
+                      {"variations": {"X1": {"bias": [[0.0, 1.0], [1.0, 1e-6]], "esr_ohm": 1e-3}}})
+
+    _, traces = run(0.999)
+    assert max(map(abs, traces[quantity])) == pytest.approx(0.999, rel=2e-3)
+    for level in (1.002, 1.25):
+        with pytest.raises(ValueError, match="BIAS: X1"):
+            run(level)
+
+
+@pytest.mark.parametrize("solver", [{}, {"solver": {"record_from_s": 5e-6}}])
+def test_the_shortest_accepted_data_are_judged_right_at_a_high_common_voltage(solver):
+    """The check needs a millionth of 1 mV, from the difference of two node voltages that are rounded near 1 kV."""
+    def run(volts: float):
+        return _solve({"C1": ("capacitor", "1uF", "IN", "OUT"), "R1": ("resistor", "1M", "OUT", "GND")},
+                      {"analysis": "tran", "duration_s": 1e-5, "step_s": 1e-7, "probes": [OUT], **solver,
+                       "sources": [_drive(value=1000.0 + volts), {"id": "common", "net": "OUT", "kind": "dc", "value": 1000.0}]},
+                      {"variations": {"C1": {"bias": [[0.0, 1.0], [1e-3, 0.9]]}}})
+
+    run(1e-3 * (1 + 0.5e-6))
+    with pytest.raises(ValueError, match="BIAS: C1"):
+        run(1e-3 * (1 + 2e-6))
 
 
 def test_only_circuits_with_bias_data_carry_a_guard():
