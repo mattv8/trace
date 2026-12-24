@@ -25,6 +25,10 @@ FAILURE_DIAGNOSTIC = re.compile(
     rb"fail(?:ed|ure)?[^\r\n]*converg|no\s+convergence|"
     rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail"
 )
+# The steppings are ways to an operating point. One that failed refuses the run, even if the next one got there.
+START_DIAGNOSTIC = re.compile(rb"(?i)operating point could not be simulated|finding the operating point|initial timepoint|"
+                              rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail")
+LATER_DIAGNOSTIC = re.compile(rb"(?i)timestep too small; *time *=")
 UNSAFE_NATIVE_LINE = re.compile(r"(?i)^\s*(?:\+|a\S*(?:\s|$)|\.(?:control|endc|inc|include|lib)\b)")
 COMPILER_TITLE = "Trace electrical analysis"
 LIMITED_EXEC = (
@@ -34,6 +38,21 @@ LIMITED_EXEC = (
     f"resource.setrlimit(resource.RLIMIT_CPU,({TIMEOUT_SECONDS},{TIMEOUT_SECONDS + 1}));"
     "os.execv(sys.argv[1],sys.argv[1:])"
 )
+
+
+class NoSettledState(ValueError):
+    """No operating point that counts. The text is ours, because the solver's own can quote a private model."""
+
+    def __init__(self) -> None:
+        super().__init__("OPERATING_POINT: the solver finds no settled state to start from, or only after other attempts failed, "
+                         "which does not count. Mostly a supply cannot carry its load without falling below a threshold. In a "
+                         "transient, declare the voltage of that supply's output with initial_v, for example 0 V, to see how it behaves")
+
+
+def _failure(diagnostic: bytes) -> ValueError:
+    """Why a failed run failed, as far as the user can act on it."""
+    at_the_start = START_DIAGNOSTIC.search(diagnostic) and not LATER_DIAGNOSTIC.search(diagnostic)
+    return NoSettledState() if at_the_start else ValueError()
 
 
 def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
@@ -118,11 +137,14 @@ def _execute(executable: str, deck: str) -> bytes:
                     timeout=TIMEOUT_SECONDS,
                     env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
                 )
-            if result.returncode or (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
+            if (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
                 raise ValueError
-            if FAILURE_DIAGNOSTIC.search((path / "diagnostic").read_bytes()):
-                raise ValueError
+            printed = (path / "diagnostic").read_bytes()
+            if result.returncode or FAILURE_DIAGNOSTIC.search(printed):
+                raise _failure(printed)
             return (path / "result.raw").read_bytes()
+    except NoSettledState:
+        raise
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
         raise ValueError("Simulation failed or exceeded its limits") from None
 
@@ -166,7 +188,7 @@ def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, by
                         if len(target) > limit:
                             raise ValueError
         if process.wait(timeout=max(0.01, deadline - time.monotonic())):
-            raise ValueError
+            raise _failure(bytes(stdout + stderr))
         completed = True
         return bytes(stdout), bytes(stderr)
     finally:
@@ -254,7 +276,12 @@ def _execute_private(deck: str, vectors: int) -> tuple[bytes, str]:
         if not data or len(data) > MAX_RAW_BYTES:
             raise ValueError
         output, stderr = _container_io(command, data, name)
-        return _container_raw(output, stderr, vectors)
+        try:
+            return _container_raw(output, stderr, vectors)
+        except ValueError:
+            raise _failure(output + stderr) from None
+    except NoSettledState:
+        raise
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError, TimeoutError):
         raise ValueError("Isolated simulation failed or exceeded its limits") from None
 
