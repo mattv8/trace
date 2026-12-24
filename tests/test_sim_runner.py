@@ -226,6 +226,28 @@ def test_a_private_model_without_a_settled_state_shows_none_of_its_text(monkeypa
     assert "secret_node" not in str(error.value)
 
 
+ENDLESS = "#!/bin/sh\n[ \"$1\" = rm ] && exit 0\necho 'secret_node {}' >&2\nexec sleep 30\n"
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize(("printed", "message"), [
+    ("Warning: True gmin stepping failed", "^OPERATING_POINT: "), ("Doing analysis at TEMP = 27", "imulation failed or exceeded its limits$")])
+def test_a_search_for_a_start_that_never_ends_is_named_too(monkeypatch, tmp_path, private, printed, message):
+    """The clock stops the solver. What it had printed until then still tells why."""
+    script = tmp_path / "solver"
+    script.write_text(ENDLESS.format(printed))
+    script.chmod(0o755)
+    monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(ngspice, "_version", lambda _: "47")
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: str(script))
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+    with pytest.raises(ValueError, match=message) as error:
+        ngspice.run({"private": private, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]},
+                    {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]})
+    assert "secret_node" not in str(error.value)
+
+
 def test_a_supply_that_cannot_start_its_load_is_reported_with_the_way_out():
     """The solver reaches the settled state of the packaged AP2112 on 5 V only with its last method. The way out works."""
     if not ngspice.shutil.which("ngspice"):

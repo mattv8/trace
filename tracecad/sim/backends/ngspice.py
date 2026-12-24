@@ -49,10 +49,13 @@ class NoSettledState(ValueError):
                          "transient, declare the voltage of that supply's output with initial_v, for example 0 V, to see how it behaves")
 
 
+def _stopped_at_the_start(diagnostic: bytes) -> bool:
+    return bool(START_DIAGNOSTIC.search(diagnostic)) and not LATER_DIAGNOSTIC.search(diagnostic)
+
+
 def _failure(diagnostic: bytes) -> ValueError:
     """Why a failed run failed, as far as the user can act on it."""
-    at_the_start = START_DIAGNOSTIC.search(diagnostic) and not LATER_DIAGNOSTIC.search(diagnostic)
-    return NoSettledState() if at_the_start else ValueError()
+    return NoSettledState() if _stopped_at_the_start(diagnostic) else ValueError()
 
 
 def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
@@ -126,21 +129,24 @@ def _execute(executable: str, deck: str) -> bytes:
         with tempfile.TemporaryDirectory(prefix="tracecad-spice-") as directory:
             path = Path(directory)
             (path / "circuit.cir").write_text(deck, encoding="ascii")
-            with (path / "diagnostic").open("wb") as diagnostic:
-                result = subprocess.run(
-                    [sys.executable, "-I", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
-                    cwd=directory,
-                    stdin=subprocess.DEVNULL,
-                    stdout=diagnostic,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                    timeout=TIMEOUT_SECONDS,
-                    env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
-                )
+            try:
+                with (path / "diagnostic").open("wb") as diagnostic:
+                    stopped = subprocess.run(
+                        [sys.executable, "-I", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
+                        cwd=directory,
+                        stdin=subprocess.DEVNULL,
+                        stdout=diagnostic,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                        timeout=TIMEOUT_SECONDS,
+                        env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
+                    ).returncode != 0
+            except subprocess.TimeoutExpired:
+                stopped = True
             if (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
                 raise ValueError
             printed = (path / "diagnostic").read_bytes()
-            if result.returncode or FAILURE_DIAGNOSTIC.search(printed):
+            if stopped or FAILURE_DIAGNOSTIC.search(printed):
                 raise _failure(printed)
             return (path / "result.raw").read_bytes()
     except NoSettledState:
@@ -152,11 +158,11 @@ def _execute(executable: str, deck: str) -> bytes:
 def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, bytes]:
     process = None
     completed = False
+    stdout, stderr = bytearray(), bytearray()
     try:
         process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
-        stdout, stderr = bytearray(), bytearray()
         position = 0
         deadline = time.monotonic() + TIMEOUT_SECONDS
         with selectors.DefaultSelector() as selector:
@@ -191,6 +197,10 @@ def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, by
             raise _failure(bytes(stdout + stderr))
         completed = True
         return bytes(stdout), bytes(stderr)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        if _stopped_at_the_start(stdout + stderr):
+            raise NoSettledState from None
+        raise
     finally:
         if not completed:
             if process is not None:
