@@ -84,8 +84,10 @@ selected, the other path is open and the output is at most 17 mV above the input
   TI advises against this mode for two inputs of the same voltage and recommends input capacitors
   (TPS2117 datasheet, section 7.3.2).
 
-Above 1 V at the output a change skips the soft start. Below 1 V the output starts again with the turn-on
-delay and the slew of a cold start.
+The last output sample before the new gate starts to conduct decides whether the part restarts.
+At or above 1 V it skips the soft start. Below 1 V the output gets the full delay and slew of a cold
+start. The path keeps that choice through turn-off, even if the output rises during the delay.
+A few millivolts can [change the choice](#when-the-lowest-voltage-changes-with-the-step).
 
 ### Which input counts in highest-input mode
 
@@ -222,6 +224,43 @@ Two questions tell a false current from a real one:
    proves nothing but a coarse solution. A false one gets smaller as both get finer, though not at every step,
    and it need not reach zero: with a `max_step_s` of 0.1 µs the 1.3 A above become 2.0, 2.3, 0.14 and 0.012 A
    at a `reltol` of 1e-3, 1e-4, 1e-5 and 1e-6.
+
+### When the lowest voltage changes with the step
+
+In `power_mux` case 405353 on ngspice 47, the last output sample before the new gate starts to turn on
+is 0.998808 V. That is below `restart_voltage` (1 V), so the capacitor keeps feeding the load through the
+cold start. The rail falls to **0.393894 V**. With finer settings the sample is 1.003944 V, the path turns
+on warm and the minimum is **1.003944 V**. The restart decision has not converged.
+
+An earlier simulation of the same circuit with a different sequence of steps gave **0.393479 V**
+and **1.003944 V**. Neither pair sends current back into IN1. The soft
+start limits forward current, but only an output above the input can drive reverse current.
+Correcting the current direction does not settle which start the solver sees.
+
+Fast chatter changes how much charge the capacitor gets back. In case 407749 the load pulls IN2 below
+IN1 as soon as IN2 connects. Disconnecting lets IN2 rise again. Both runs give IN2 the full delay each
+time, but the samples bracket the first pulse after IN2 returns at 18.55 to 26.63 ns in the original run
+and 9.18 to 15.75 ns in the finer one. After repeated pulses the minima are 1.093939 and 1.052828 V.
+The part has no published response time for these changes. Neither minimum is a guaranteed floor.
+
+To repeat both examples from the repository root, keep `method` at `gear` and `step_s` unchanged. The
+original maximum step is `step_s` (15.664 and 43.185 µs respectively). The first case uses the default
+`reltol` of 1e-3, the second 9.863692646235433e-5. The finer runs change both options below.
+
+```bash
+PYTHONPATH=tests uv run --frozen python - <<'PY'
+import random
+from dataclasses import replace
+from mux_campaign import random_storm, solve
+
+for seed in (405353, 407749):
+    case = random_storm(random.Random(f"storms {seed}"))
+    finer = case.solver | {"reltol": 1e-5, "max_step_s": case.step_s / 20}
+    for run in (case, replace(case, solver=finer)):
+        wave = solve(run)
+        print(seed, run.solver, f"min OUT {min(wave.out):.6f} V, min I1 {min(wave.currents[0]):.6f} A")
+PY
+```
 
 ## Limits
 

@@ -156,7 +156,7 @@ _UNSETTLED = ("there is no settled start. An input falls below its lockout when 
 # Decisions about voltages from outside, which may jump with every step of the solver.
 _ABOUT_PINS = {"valid1": "IN1", "valid2": "IN2", "high": "PR1", "manual": "MODE", "second": "the voltage between IN1 and IN2",
                "blocked1": "the voltage between the output and IN1", "blocked2": "the voltage between the output and IN2",
-               "warm": "the output"}
+               "charged": "the output"}
 
 
 class _BreakBeforeMake:
@@ -318,12 +318,12 @@ class _BreakBeforeMake:
         timer, delay = f"v({self._node(f'timer{path}')})", self._times.switchover(self._volts(self._inputs[path]))
         self._state(f"timer{path}", (f"{engaged} ? min(1/{delay},{self._at_once(f'timer{path}', str(_FINISHED))})"
                                      f" : {self._at_once(f'timer{path}', '0')}"), f"{engaged} ? {_FINISHED} : 0")
-        # Only an empty timer and an open gate start, so that every gap lasts for the whole delay.
+        # A rapid reset can overshoot zero. Starting from below it would add time to the next gap.
         last, own, other = (self._done(role) for role in (f"engaged{path}", f"on{path}", f"on{3 - path}"))
         self._decide(
             f"engaged{path}",
             (f"!({chosen} && {other}<{_OPEN}) ? 0 : ({blocked} ? ({on} && {reverse}<1 ? {last} : 0)"
-             f" : ({timer}<{_EMPTY} && {own}<{_OPEN} ? 1 : {last}))"),
+             f" : (abs({timer})<{_EMPTY} && {own}<{_OPEN} ? 1 : {last}))"),
             f"{chosen} && !{blocked}")
         self._decide(f"on{path}", f"{engaged} && {timer}>=1", engaged, _GATE_FACTOR * self._within_s)
         moved = self._moved(f"on{path}")
@@ -334,25 +334,55 @@ class _BreakBeforeMake:
         crossing = self._hysteresis(above, 0, _BACKWARDS_V, self._done(f"backwards{path}"))
         self._decide(f"backwards{path}", f"{on} ? {crossing} : 0", "0")
 
+    def _warm_start(self, conducting: str, output: str) -> str:
+        """Remember the last accepted rail choice before either gate conducts, through the whole turn-off."""
+        # An outgoing gate can still be moving even with zero current. Only a fresh timer well into
+        # its delay may write the choice. Keep sampling until the very last step with both gates open.
+        timing = " || ".join(f"({self._is(f'engaged{path}')} && v({self._node(f'timer{path}')})>=0.5)"
+                             for path in self._inputs)
+        sample = self._function("sample", f"!{conducting} && ({timing})")
+        charged = f"({output}>={self._limits['restart_voltage']:.17g})"
+        # Keep steps short as the unpowered rail discharges through the threshold. Arm this
+        # observer while conducting, then follow only the first fall, not every ripple.
+        # Only during sampling can either crossing change the choice or make it uncertain.
+        node, shared = self._node("charged"), self._node("reference")
+        watch = f"{conducting} || ({charged} && ({sample} || {self._is('charged')}))"
+        self._lines += decision(node, shared, watch, self._within_s, f"{conducting} || {charged}")
+        self._lines += doubt(node, shared, self._within_s, f"{sample} ? {charged} : {held(node)}")
+        warm, control = self._node("warm"), self._node("restart")
+        initial = "1m" if self._output_held else "-1m"
+        # In its hold band ngspice's current-controlled switch uses the last accepted state.
+        # A voltage-controlled switch can instead keep a trial value from a Newton iteration.
+        # The sense source is local to this bit, not in either power path.
+        self._lines += [
+            f"b{control} 0 {control} i=time>0 ? ({sample} ? ({charged} ? -1m : 1m) : 0) : {initial}",
+            f"v{control} {control} 0 0",
+            f".model {warm} csw(ron=1 roff=1e12 it=0 ih=0.5m)",
+            f"w{warm} {warm} 0 v{control} {warm}",
+            f"i{warm} 0 {warm} 10u",
+            f"r{warm} {warm} 0 1meg",
+        ]
+        return self._is("warm")
+
     def _soft_start(self) -> None:
         """Cold start: from -1 to 0 the turn-on delay, from 0 to 1 the output ceiling as a share of the input."""
         first, second = self._inputs.values()
         ramp, output = f"v({self._node('ramp')})", self._volts(self._output)
         # The input of the conducting path. Comparing two open paths would follow numerical noise.
         supply = self._function("supply", f"{self._volts(second)}+v({first},{second})*{self._done('on1')}")
-        # A gate that still closes keeps the ceiling, or the output would discharge through it into the input.
+        # During the gap the ramp resets irrespective of the rail. A warm handover bypasses
+        # the ramp; it cannot leave a half-reset ramp if the rail falls just as the gate opens.
         conducting = f"({self._done('on1')}>={_OPEN} || {self._done('on2')}>={_OPEN})"
-        warm = self._decide("warm", f"{output}>={self._limits['restart_voltage']:.17g}")
+        warm = self._warm_start(conducting, output)
         rises = self._decide("rises", f"{ramp}>=0")
         self._decide("finished", f"{ramp}>=1")
-        idle = f"({warm} ? {_FINISHED} : -1)"
-        at_start = f"({conducting} ? {_FINISHED} : {idle})"
+        at_start = "-1"
         if self._output_held:
             stands = f"({output}<={_DISCHARGED_V:g} ? -1 : min({output}/{supply},{_FINISHED}))"
             at_start = f"({conducting} ? {stands} : -1)"
         climb = f"({rises} ? 1/{self._times.ramp(supply)} : 1/{self._times.lead(supply)})"
-        self._state("ramp", (f"{conducting} ? min({climb},{self._at_once('ramp', str(_FINISHED))})"
-                             f" : {self._at_once('ramp', idle)}"), at_start)
+        self._state("ramp", (f"{conducting} && !{warm} ? min({climb},{self._at_once('ramp', str(_FINISHED))})"
+                             f" : {self._at_once('ramp', '-1')}"), at_start)
 
     def _probe(self, path: int) -> str:
         return f"v{'primary' if path == 1 else 'secondary'}z{self._index}"
@@ -362,8 +392,9 @@ class _BreakBeforeMake:
         drop = f"v({supply},{self._output})"
         below_ceiling = self._function(
             f"head{path}", f"{drop}-(1-min(max(v({self._node('ramp')}),0),1))*{self._volts(supply)}")
-        # A ramping gate cannot pull the output down; a settled one conducts both ways.
-        running = f"v({self._node(f'gate{path}')})*(max({below_ceiling},0)+{self._moved('finished')}*min({below_ceiling},0))"
+        # A ramp limits forward current. Only the actual pin voltage can drive reverse current.
+        starting = f"max({below_ceiling},0)+{self._moved('finished')}*min({drop},0)"
+        running = f"v({self._node(f'gate{path}')})*({self._is('warm')} ? {drop} : {starting})"
         # The operating point describes settled supplies, without the gates in between.
         current = f"(time>0 ? {running} : {self._at_rest(path, drop)})/{self._limits['on_resistance']:.17g}"
         # The current is measured beside the path. A 0 V source within the path would also collect the rounding
