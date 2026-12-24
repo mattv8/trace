@@ -7,6 +7,7 @@ that disagrees with a model is a contradiction between the model and its guide, 
 import math
 import random
 from bisect import bisect_left
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from itertools import accumulate, pairwise
@@ -279,6 +280,18 @@ class Waves:
         inside = [(time, value) for time, value in zip(self.times, values, strict=True) if start < time < end]
         points = [(start, self._between(values, start)), *inside, (end, self._between(values, end))]
         return sum((after - before) * (first + last) / 2 for (before, first), (after, last) in pairwise(points))
+
+    def recent_highest(self, values: list[float], span_s: float) -> list[float]:
+        """The highest value of the last span_s up to each sample."""
+        candidates, highest = deque(), []
+        for index, value in enumerate(values):
+            while candidates and values[candidates[-1]] <= value:
+                candidates.pop()
+            candidates.append(index)
+            while self.times[candidates[0]] < self.times[index] - span_s:
+                candidates.popleft()
+            highest.append(values[candidates[0]])
+        return highest
 
     def energy(self, volts: list[float], amperes: list[float]) -> list[float]:
         """What has flowed with a voltage and a current up to each sample.

@@ -55,11 +55,11 @@ They are inputs for the [loop measurement](#measure-the-loop-response).
    then [starts near regulation](#how-a-run-starts) instead of at soft start.
    Record only the end with `solver.record_from_s`.
 
-A switching run needs roughly 170 samples per period, so the limit of 100 000
-recorded samples covers about 600 periods. Set `step_s` to a fiftieth of the
-period. Keep the default integration method. Gear integration lengthens the
-on-time by up to 0.1 % of a period, but it is the better choice to look at the
-switch pin between pulses at light load.
+Set `step_s` of a switching run to a fiftieth of the period. The examples then
+need 100 to 175 samples per period, so the limit of 100 000 recorded samples
+covers about 570 periods. Keep the default integration method. Gear integration
+may lengthen the on-time by up to 0.2 % of a period, but it is the better choice
+to look at the switch pin between pulses at light load.
 
 A run of the averaged form may use coarse steps: `step_s` of 500 µs is fine for a
 board over seconds. The solver repeats a step in which the converter starts, stops
@@ -67,12 +67,10 @@ or reaches its current limit until that step is short. The input and enable
 thresholds then still hold within 0.1 %, and the ramp of the reference and the
 restart times within 1 %. Waveforms between two samples are not resolved.
 
-Both forms are tested with a `reltol` from 1e-3 down to 1e-6, and with 1e-5 where
-an overload ends in a restart pause. With a smaller one a run may end with an
-error, because the solver allows no error to an inductor that runs empty. With
-ngspice 45.2 and trapezoidal integration one of 360 board runs ended with an error
-at the default tolerance. A slightly different `reltol`, for example 9e-4, or gear
-integration gets past such a point.
+Both forms are tested with a `reltol` from 1e-3 down to 1e-5, and in single runs
+down to 1e-6. Of 104 random runs at 1e-6 with ngspice 45.2, five ended with an
+error or took too long. The same circuits ran through at 1e-5. The solver allows no
+error to an inductor that runs empty, so its steps can become too small there.
 
 ### How a run starts
 
@@ -126,8 +124,8 @@ print(loop.margins())  # crossover 23.6 kHz, phase margin 57.6 degrees, gain mar
 With an `ac` bench the function sweeps the averaged form. With a `tran` bench
 and a `sine` source it returns the gain at that frequency from the switching
 form. Use a phase margin of 45° or more as a first target. In the tested
-converter the swing back after a load step was 15 to 19 % of the first dip at a
-margin of 34°, 61 to 83 % at 17°, and as large as the dip at 8°.
+converter the swing back after a load step is less than 5 % of the first dip
+there, and more than 80 % of it at a margin below 12°.
 
 Results at a load that makes the converter skip pulses are no stability
 statement. The regulator then reacts pulse by pulse.
@@ -168,7 +166,7 @@ Values are in SI units. Currents refer to the inductor.
 start, error amplifier, compensation network, limits and restart timers. Every
 start runs the whole soft start: the reference rises from zero within
 `soft_start`, and the output follows it as fast as the loop allows. After a fast
-ramp the output overshoots, by up to 2.1 % in our tests.
+ramp the output overshoots, by less than 3 % in our tests.
 
 The comparators see their pins through a filter of 1 µs, which is an assumption. It
 takes no current from the pins.
@@ -225,13 +223,14 @@ a start does not discharge an output that is already charged.
 At the reverse limit the low side turns off at a fixed current, without slope
 compensation. Below a duty cycle of 50 % its pulses then alternate, and an average
 of regular pulses is up to 60 % beside the real one. The averaged form shows this
-limit only for a short time, for example while it pulls down a charged output. That
-takes up to 45 % less time than with the pulses of the switching form, and the
-average current passes the limit by up to 6 %. A run in which the converter stays
-there for more than 100 periods is refused with `REVERSE_LIMIT`. Then another
-source holds the output up, or the output was charged far above its set point. Use
-the switching form: its current keeps to the limit within 2 %. An operating point
-(`op`) there may be refused with `OPERATING_POINT` instead.
+limit only for a short time, for example while it pulls down a charged output.
+Below that duty cycle it takes 16 to 42 % less time for that than the pulses do,
+measured in 13 runs of both forms. Its average current passes the limit by up to
+6 %. A run in which the converter stays there for more than 100 periods is refused
+with `REVERSE_LIMIT`. Then another source holds the output up, or the output was
+charged far above its set point. Use the switching form: its current keeps to the
+limit within 2 %. An operating point (`op`) there may be refused with
+`OPERATING_POINT` instead.
 
 TI describes the constant frequency, the limited reverse current and the start
 for the
@@ -276,64 +275,82 @@ They are assumptions with a range, derived from published curves and equations:
 
 ## Evidence
 
-Measured with ngspice 47 and repeated by the tests on ngspice 45.2.
+The tests hold every number in the next three tables, on ngspice 47 and 45.2. A
+number is the largest difference that they accept.
 
 **Switching form against an exact solver.** The reference propagates each
 interval between switching events with matrix exponentials and shares no code
 with the model. It covers continuous conduction in regulation only: it has no
 current limit, skips no pulses, and knows no soft start, restart or forced PWM.
 
-| Check | Result |
+| Check, with both integration methods | Accepted |
 |---|---|
-| 60 random converters, 160 kHz to 2 MHz, 0.5 A to 10 A, with a load step | Every pulse matches; peak current within 0.7 % of the ripple; output within 16 ppm |
-| Largest step halved three times, trapezoidal and gear integration | On-time within 0.1 % of a period; peak current within 0.1 %; output within 16 ppm |
-| Load step from half to full load, both integration methods | Dip within 0.1 %; settling time within 1 % |
+| Every pulse of four converters, 200 kHz to 1.5 MHz, through a step of the input voltage by a quarter | Edges 0.5 % of a period; peak and valley current 2 % of the ripple; output 50 ppm |
+| Largest step from a 25th to a 100th of a period | On-time 0.2 % of a period; peak current 0.1 %; output 30 ppm |
 
 **Switching form against closed forms and declared values.** These are the
 evidence for what the exact solver leaves out.
 
-| Check | Result |
+| Check | Accepted |
 |---|---|
-| Ripple current, output ripple, conduction boundary, pulse skipping, dropout, current limit, soft start | Within 6 % of the closed forms |
-| Voltage spike at the input pin behind 0.5 nH to 3 nH in the input capacitor | Within 25 % of L·I/t |
-| Slope compensation removed at 75 % duty cycle | Pulses alternate, as theory predicts |
-| On- and off-times at the switch pin, 250 random combinations of the four declared times, both integration methods | None shorter or longer than declared by more than 1.5 % or 0.15 % of a period |
-| Restart after a short circuit, 40 random converters | Pauses and running times within 1 % of the declared ones |
-| Forced PWM at light load, 212 random starts above and below the set point | A pulse in every period; output within 0.001 % of the averaged form |
+| Ripple current, output ripple, conduction boundary, pulse skipping, dropout, current limit, soft start | 6 % |
+| Voltage spike at the input pin behind 2 nH in the input capacitor | 25 % of L·I/t |
+| Slope compensation lowered to a fifth of the falling current slope, at a duty cycle of 75 % | Pulses must alternate, as theory predicts. With the whole slope they may not |
+| On- and off-times at the switch pin in dropout, 10 combinations of the declared times | 1.5 %, or 0.15 % of a period |
+| Forced PWM at light load, 6 starts above and below the set point | A pulse in every period; output 0.05 % from the averaged form |
 
 **Averaged form.**
 
-| Check | Result |
+| Check | Accepted |
 |---|---|
-| Loop gain of 80 random converters against sampled-data theory (R. B. Ridley, 1991) | Crossover within 1.1 %, phase margin within 0.6°, gain margin within 0.7 dB |
-| Loop gain against a sine injected into the switching form | Within 2.5 % and 1° up to a fifth of the switching frequency; 5 % and 5° in discontinuous conduction |
-| Operating point against the average of the switching form, 2 % to 100 % load | Output within 6 ppm, or 0.13 % while pulses are skipped; input current within 1 % |
-| Input power against the sum of the loss formulas at full load | Losses within 3 % |
-| Load steps, line steps and start-up against the switching form | Dip and overshoot of a load step within 1 %; output within 7 mV for a line step, 28 mV during start-up |
-| 1080 random converters through ramp, load steps, brown-out and supply removal | All complete; typically 0.16 s, at most 0.54 s for 60 ms with a 50 µs step |
-| Input and enable thresholds, found by bisection with steps of 2 to 500 µs, both integration methods | Within 0.08 % of the declared values |
-| Restart after a short circuit, 200 random converters with steps up to 30 % of the shortest time | Pauses and running times within 1 % of the declared ones |
-| Another source holds the output 0.2 to 50 % above the set point, 504 operating points | No reverse current with diode emulation, at most the reverse limit with forced PWM; 2 to 4 points with forced PWM and a stiff source end with an error |
+| Loop gain of 12 random converters against sampled-data theory (R. B. Ridley, 1991) | Crossover 2 %, phase margin 1°, gain margin 1 dB |
+| Loop gain against a sine injected into the switching form, four converters | 3 % and 5° up to a tenth of the switching frequency, 6 % in discontinuous conduction; 12 % at a fifth of it |
+| Operating point against the average of the switching form, four converters | Output 20 ppm and input current 0.5 %; while pulses are skipped, 0.2 % and 1 % |
+| The same in dropout, two converters at 10 to 100 % load | Output 0.05 %, input current 0.5 % |
+| Losses at full load against the sum of the loss formulas, four converters | 3 % |
+| Load steps, line steps and start-up against the switching form, two converters | Swing of the output 6 % for load steps and start-up. Root mean square of the difference: 10 % of the swing, 25 % from light load, 35 % for a line step, and 5 % of the output during start-up |
+| 12 random converters through ramp, load steps, brown-out and supply removal, steps of 50 µs | Every run ends; settled output 1.5 % |
+| Input and enable thresholds, steps of 20 and 500 µs | 0.1 % |
+| Restart after a short circuit, 6 random converters, steps of 2 to 20 periods | Pauses 1 %. Running times 1 %, and up to 60 periods until the amplifier asks for the limit |
+| Another source holds the output 2 to 50 % above the set point | No reverse current with diode emulation, at most the reverse limit with forced PWM |
+| Energy at the input against that at the switch pin, 21 boards with starts, stops, reconnected supplies and an output that is lifted above the input | In no stretch of a run does the pin give more than the input has paid for, within 0.1 % of what flowed |
+
+**Random circuits.** `tests/test_converter_campaign.py` compares both forms with
+this guide. It has another author than the models. The ordinary tests run a few of
+its circuits. This runs 560 of them:
+
+```sh
+TRACE_CONVERTER_CAMPAIGN=4 uv run pytest tests/test_converter_campaign.py
+```
+
+All 560 passed on 2026-12-24 with this version of the models on ngspice 47. In 21
+of them the averaged form refused forced PWM at its reverse limit, each time for a
+reason that the test calculates.
 
 **LMR36510A against published figures.** Rows marked as fitted gave the
-assumptions above. The others are independent.
+assumptions above. The others are independent. The tests hold the rows that say
+what they accept. The others were compared once with this version, on 2026-12-24.
 
-| Figure | Data sheet | Model |
-|---|---|---|
-| 8-16, 3.3 V, 0.1 A ↔ 1 A | −99 / +86 mV | −105 / +92 mV |
-| 8-18, 5 V, 0.1 A ↔ 1 A | −167 / +167 mV | −179 / +149 mV |
-| 8-10, 5 V output at 4.51 V input and 0.1 / 0.5 / 1 A | 4.44 / 4.29 / 4.10 V | 4.42 / 4.29 / 4.12 V |
-| 8-11, 12 V output at 11.44 V input and 0.1 / 0.5 / 1 A | 11.32 / 11.19 / 11.02 V | 11.28 / 11.14 / 10.97 V |
-| 8-17 and 8-19, 0.5 A ↔ 1 A (fitted) | −54 / +57 mV, −94 / +97 mV | −58 / +59 mV, −88 / +89 mV |
-| 8-4, 8-6, 8-8, efficiency above 0.3 A (fitted) | 80.6 % to 96.4 % | within 1.5 points |
-| 8-4, 8-6, 8-8, efficiency from 10 mA to 0.3 A | 60 % to 95 % | within 4 points |
-| 8-4, 8-6, 8-8, efficiency from 1 mA to 10 mA | 37 % to 93 % | within 12 points, worst at 1 mA and 48 V |
-| 8-12, input current without load | 28 to 32 µA | 28 to 36 µA |
-| 7-10, frequency in dropout | 151 kHz | 141 kHz |
-| 8-21, ripple at 5 V, 1 A | 0.53 A and 7 to 8 mV | 0.47 A and 5 mV |
+| Figure | Data sheet | Model | Accepted |
+|---|---|---|---|
+| 8-16, 3.3 V, 0.1 A ↔ 1 A | −99 / +86 mV | −105 / +94 mV | 12 % and 5 mV |
+| 8-18, 5 V, 0.1 A ↔ 1 A | −167 / +167 mV | −180 / +151 mV | 12 % and 5 mV |
+| 8-17 and 8-19, 0.5 A ↔ 1 A (fitted) | −54 / +57 mV, −94 / +97 mV | −58 / +59 mV, −87 / +89 mV | 12 % and 5 mV |
+| 8-10, 5 V output at 4.51 V input and 0.1 / 0.5 / 1 A | 4.44 / 4.29 / 4.10 V | 4.42 / 4.29 / 4.11 V | 0.6 % |
+| 8-11, 12 V output at 11.44 V input and 0.1 / 0.5 / 1 A | 11.32 / 11.19 / 11.02 V | 11.28 / 11.14 / 10.97 V | 0.6 % |
+| 8-7, 5 V, output at 10 and 100 mA over that at 0.3 A | +0.67 / +0.33 % | +0.57 / +0.29 % | 0.15 points |
+| 8-4, 8-6, 8-8, efficiency at 0.98 A (fitted) | 80.6 % to 95.8 % | 80.3 % to 95.7 % | 1 point |
+| The same above 0.3 A (fitted) | 80.6 % to 96.4 % | within 1.6 points | |
+| The same from 10 mA to 0.3 A | 60 % to 95 % | within 4 points | 4 points, for two cases at 10 mA |
+| The same from 1 mA to 10 mA | 37 % to 93 % | within 12 points, worst at 1 mA and 48 V | |
+| 8-12, input current without load at 12 / 24 / 48 V | 30 / 28 / 30 µA | 33 / 30 / 29 µA | 15 % |
+| 7-10, frequency in dropout and at 9 V input, 1 A | 151 / 417 kHz | 141 / 400 kHz | 8 % |
+| 8-14, start-up of 3.3 V at 1 A | 4.2 ms | 4.3 ms | 10 % |
+| 7-5, short circuit: first burst / later ones / pauses | 4.0 / 25.3 / 94.9 ms; section 7.3.3 says 20 ms for the later ones | 4.0 / 19.9 / 94.1 ms | 1 ms / 19 to 26.3 ms / 2 ms |
+| 8-21, ripple at 5 V, 1 A | 0.53 A and 7 to 8 mV | 0.47 A and 5 mV | |
 
-One second of a small board with 20 load steps takes 1.6 s with version 3 and
-0.9 s with version 2. Runs of the garage controller take about as long as before.
+In five stress runs of the garage controller version 3 took 1.2 to 1.6 times the
+processor time of version 2, and in a sixth one a tenth of it.
 
 ## Limits
 
@@ -346,25 +363,25 @@ One second of a small board with 20 load steps takes 1.6 s with version 3 and
   ripple.
 - The averaged form ignores the minimum on-time. Where the duty cycle would need
   shorter pulses, the switching form keeps the minimum on-time and lowers its
-  frequency. Use it to check a high input with a low output. In an overload the
-  averaged form therefore shows too little current: typically 5 % less, and 14 % in
-  the worst of 9000 random overloads.
+  frequency. Use it to check a high input with a low output. The averaged form
+  shows too little current there in an overload, and with forced PWM it brings a
+  charged output down faster.
 - An ideal source on a net with a large capacitor that carries no current itself,
   for example one that only raises the return, can stop a run of the switching form
   with an error. The solver holds the current of every voltage source to 1 pA, and
   the rounding of the capacitor's current is more. Give the source a resistance of
   1 mΩ or a load.
-- For the same reason the averaged form takes back current faster with forced
-  PWM. A reverse current also holds the switch pin high during the dead times,
-  which lengthens the shortest pulse of the switching form. After a start above
-  the set point the outputs differ by up to 4 % for about 20 periods.
+- With forced PWM and almost no load, a start of the averaged form can end with an
+  error, as 1 of 160 random starts did. A load of 5 % of the rated current got past
+  it at every solver setting, and so does the switching form.
 - Near a crossover of a fifth of the switching frequency and a phase margin
   below about 10°, the averaged form is slightly optimistic. Confirm such a
   design with the switching form.
-- An operating point with a constant-current load above the current limit may be
-  refused. Start with a smaller load and step or ramp it.
-- At the edge of dropout the output of both forms swings slowly, by up to 8 % in
-  our tests, because the amplifier winds up while the duty cycle is at its limit.
+- An operating point with a constant-current load near or above the current limit
+  may be refused. Declare the output with `initial_v`, or start with a smaller load
+  and step or ramp it.
+- At the edge of dropout the output of both forms can swing slowly, because the
+  amplifier winds up while the duty cycle is at its limit.
 - In dropout a pulse that the current ends just before the maximum on-time does
   is resolved to one solver step of the switching form.
 - The transconductance, slope and losses of a real part vary. Use corners over
@@ -380,7 +397,7 @@ the digest `d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0`.
 
 | Version | Loop | Differences |
 |---|---|---|
-| 1, 2 | Assumed constants, fixed efficiency of 80 % | Overstate load steps two to four times. The output floats up without load: 3.50 V in a transient and 3.67 V in an operating point for a 3.37 V design. Version 3 and the switching form hold 3.39 V |
+| 1, 2 | Assumed constants, fixed efficiency of 80 % | Overstate load steps two to four times. The output floats up without load, further in an operating point than in a transient. Version 3 holds it as the switching form does |
 | 3 | Derived from published curves | Conduction modes, losses and dropout as described here. Needs the inductor at the switch pin |
 
 The built-in garage circuit model has its own averaged converter with the
@@ -402,10 +419,10 @@ for the LMR36510A. No value above was taken from it.
 - A local, mechanical translation of the syntax ran in ngspice 47. Three of nine
   cases collapsed, and others showed extra pulses of about 46 ns and up to
   515 kHz. Tighter tolerances ended the runs.
-- Where it ran, a 0.5 A ↔ 1 A step at 5 V gave −81 / +77 mV. This model gives
-  −87 / +85 mV on the same circuit, and the data sheet shows −94 / +97 mV. For
-  0.1 A ↔ 1 A at 3.3 V the translated model gave −73 / +44 mV, this model
-  −116 / +84 mV, and the data sheet shows −99 / +86 mV.
+- Where it ran, a 0.5 A ↔ 1 A step at 5 V gave −81 / +77 mV, and the data sheet
+  shows −94 / +97 mV. For 0.1 A ↔ 1 A at 3.3 V it gave −73 / +44 mV against
+  −99 / +86 mV in the data sheet.
+- That translation is not part of this repository, so no test repeats these runs.
 
 The archive reserves TI's rights and disclaims warranties. It contains no
 separate license, so do not commit, bundle or redistribute the model or a

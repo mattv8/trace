@@ -98,7 +98,7 @@ def spread(values: list[float]) -> float:
     return max(values) - min(values)
 
 
-@pytest.mark.parametrize("seed", seeds(1000, 6, 2))
+@pytest.mark.parametrize("seed", seeds(1000, 6))
 def test_settled_at_rated_frequency(seed):
     rng, converter = random.Random(seed), random_converter(seed)
     supply, load = converter.input_v * rng.uniform(0.95, 1.25), converter.rated_a * rng.uniform(0.4, 1)
@@ -125,7 +125,7 @@ def test_settled_in_dropout(seed):
     assert output == pytest.approx(converter.dropped_out_v(waves["input-voltage"][-1], load + divider_a(converter, output)), rel=LEVEL)
 
 
-@pytest.mark.parametrize("seed", seeds(3000, 6, 2))
+@pytest.mark.parametrize("seed", seeds(3000, 6))
 def test_settled_while_pulses_are_skipped(seed):
     """The output rises with every pulse that is left out, and by light_load_rise when none is left."""
     rng, converter = random.Random(seed), random_converter(seed)
@@ -291,7 +291,7 @@ def bench_of(converter: Converter, mode: str, rng: random.Random) -> tuple[Conve
 MODES = ["rated", "resistive", "no load", "skipping", "dropout", "disabled", "locked out", "overload", "held higher", "forced"]
 
 
-@pytest.mark.parametrize(("seed", "mode"), cases(8000, 2, MODES, MODES))
+@pytest.mark.parametrize(("seed", "mode"), cases(8000, 2, MODES, MODES[::2]))
 def test_a_settled_start_lasts(seed, mode):
     """Without initial_v the run starts as if the supply had always been on, so nothing moves."""
     rng = random.Random(f"{seed} {mode}")
@@ -372,9 +372,9 @@ def expect_energy_at_every_moment(converter: Converter, waves: Waves, pin_f: flo
     The capacitance behind the switch pin was paid for before, and may give back what it holds. It follows the pin with a
     lag of some periods, so nobody sees from outside how much that is, only how much it can be.
     """
-    phase = [abs(volts) for volts in waves["phase"]]
-    recent = [phase[waves.index(time - 8 * converter.period):index + 1] for index, time in enumerate(waves.times)] if pin_f else [[0.0]] * len(phase)
-    most, least = [max(volts) for volts in recent], [min(volts) for volts in recent]
+    phase, lag_s = [abs(volts) for volts in waves["phase"]], 8 * converter.period
+    most = waves.recent_highest(phase, lag_s)
+    least = [-volts for volts in waves.recent_highest([-volts for volts in phase], lag_s)]
 
     def missing(stretch: tuple[int, int]) -> float:
         first, last = stretch
@@ -426,7 +426,7 @@ def changing_bench(converter: Converter, change: str, rng: random.Random, end: f
 
 
 @pytest.mark.parametrize("model", [AVERAGED, *([SWITCHING] if SCALE else [])])
-@pytest.mark.parametrize(("seed", "change"), cases(8800, 2, CHANGES, ["start", "load", "reconnected output"]))
+@pytest.mark.parametrize(("seed", "change"), cases(8800, 2, CHANGES, ["load", "reconnected output"]))
 def test_energy_is_paid_for_at_every_moment(seed, change, model):
     """While something changes, too, and not only over the whole run: at the converter's pins, and from outside.
 

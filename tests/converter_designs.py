@@ -241,7 +241,8 @@ def waveforms(circuit: dict) -> dict[str, np.ndarray]:
 def inner_states(circuit: dict, labels: tuple[str, ...], folder: Path, currents: tuple[str, ...] = ()) -> dict[str, np.ndarray]:
     """Nodes inside the only converter of a circuit, which no probe shows, at every solver sample; `x` is the time.
 
-    `currents` adds its observable currents, so that all of them belong to the same samples.
+    `currents` adds its observable currents, so that all of them belong to the same samples. ngspice also writes the samples
+    of a run that it has given up, so the last one must be at the end.
     """
     spec = SimulationSpec.model_validate(circuit["simulation_spec"]).model_dump(exclude_none=True)
     bench = spec["testbenches"][0]
@@ -252,6 +253,7 @@ def inner_states(circuit: dict, labels: tuple[str, ...], folder: Path, currents:
     (folder / "circuit.cir").write_text("\n".join([deck, *control]))
     subprocess.run(["ngspice", "-n", "-b", "circuit.cir"], cwd=folder, capture_output=True, check=False, timeout=60)
     samples = np.loadtxt(folder / "states.txt")
+    assert samples[-1, 0] > (1 - 1e-6) * bench["duration_s"], f"ngspice gave up at {samples[-1, 0]} s"
     return dict(zip(("x", *labels, *currents), samples.T, strict=True))
 
 

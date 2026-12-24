@@ -302,7 +302,8 @@ def _switch_node(scope: Scope, pins: Pins, p: dict, inductance: float, output_he
         _define(scope, "flow", average),
         _define(scope, "reach", _highest_pin_voltage(scope, p, inductance)),
         *_current_limit(scope, p),
-        # What the two switches carry. The body diodes carry the rest of the inductor current past them.
+        # What the two switches carry, before `_strength` fades the stage out at a low input. The body diodes carry the
+        # rest of the inductor current past them.
         _define(scope, "switched", f"{running_share(scope)}*{delivered}"),
         f"b{node} {scope.ground} {node} i={_strength(scope, p)}^2*{scope.state('switched')}",
         *_damping(scope, p, math.sqrt(inductance / sampling)),
@@ -521,7 +522,7 @@ def _diode(scope: Scope, label: str, anode: str, cathode: str, path: tuple[str, 
 
 
 def _input(scope: Scope, pins: Pins, p: dict) -> list[str]:
-    """Input current: the high side carries the switched current for the duty share, plus losses and bias.
+    """Input current: the power at the switch pin and the losses, divided by the input voltage, and the bias.
 
     At every moment the input gives the power that the switches put into the pin, which is their own current times the
     voltage there, and losses that are never negative. So no state, no jump and no lag can create energy. A body diode is
