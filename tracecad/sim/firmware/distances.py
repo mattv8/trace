@@ -16,7 +16,6 @@ from dataclasses import dataclass, field
 from .chip import SUPPLY as _SUPPLY
 from .chip import ChipBoundary, ChipView, Seen, value_at
 from .history import Doubt
-from .levels import crossings
 from .variants import Change, Pair
 
 _ROUNDING_V = 1e-9
@@ -158,16 +157,22 @@ def _rests(times: Sequence[float], margin: Sequence[float], error_v: float) -> I
 
 
 def _within(times: Sequence[float], margin: Sequence[float], error_v: float) -> Iterator[tuple[float, float, bool]]:
-    """Every stay of a curve within this distance of a level, and whether it comes out on the other side."""
-    ends = sorted([(crossing.time_s, side) for side, by in ((1, -error_v), (-1, error_v)) for crossing in crossings(times, [value + by for value in margin])])
-    inside = abs(margin[0]) <= error_v
-    before = None if inside else (1 if margin[0] > 0 else -1)
-    start_s = times[0]
-    for time_s, side in ends:
-        if inside:
-            yield start_s, time_s, before is not None and side != before
-        inside, before, start_s = not inside, side, time_s
-    if inside:
+    """Every stay of a curve within this distance of a level, and whether it comes out on the other side.
+
+    A curve that is exactly this far away is inside. It leaves only when it gets further away. Between two samples it is straight.
+    """
+    sides = [(value > error_v) - (value < -error_v) for value in margin]  # 1 above, -1 below, and 0 inside.
+    start_s, came_from = times[0], 0
+    for index in range(1, len(margin)):
+        was, now = sides[index - 1:index + 1]
+        if was == now:
+            continue
+        slope = (margin[index] - margin[index - 1]) / (times[index] - times[index - 1])
+        if was:
+            start_s, came_from = times[index - 1] + (was * error_v - margin[index - 1]) / slope, was
+        if now:
+            yield start_s, times[index - 1] + (now * error_v - margin[index - 1]) / slope, came_from == -now
+    if not sides[-1]:
         yield start_s, times[-1], False
 
 

@@ -19,7 +19,7 @@ import shutil
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from functools import cache
+from functools import cache, partial
 from itertools import pairwise, product
 from random import Random
 
@@ -299,11 +299,15 @@ class Case:
         return live(circuit, chip, Program(self.rules), HORIZON + AFTER, Declared(TOLERANCE))
 
 
-def shown_errors(case: Case) -> dict[Entry, float]:
-    """How far the changes of the usual chip are off, as far as finer steps show it. With n times as many, one nth is left."""
+def shown_errors(case: Case, unknown: str = "0") -> dict[Entry, float]:
+    """How far the changes of the usual chip are off, as far as finer steps show it. With n times as many, one nth is left.
+
+    With other levels on its unknown pads it has other changes, so these have to be the same in what is compared.
+    """
     if not case.coarse:
         return {}
-    coarse, finer = (case.course(middle(case), view).pads for view in (case.coarse, case.finer))
+    chip = replace(middle(case), unknown=unknown)
+    coarse, finer = (case.course(chip, view).pads for view in (case.coarse, case.finer))
     return {entry: by * FINER / (FINER - 1) for entry, by in shifts(coarse, finer).items()}
 
 
@@ -1268,7 +1272,7 @@ def contradictions(name: str, case: Case, corner: dict, chips: Iterable[ValidChi
     check, said = case.check, corner["checks"][0]["status"]
     if said == "unknown":
         return
-    known_to, off = corner["estimates"].get("known_to_s", TOLERANCE * US) / US, shown_errors(case)
+    known_to, shown_off = corner["estimates"].get("known_to_s", TOLERANCE * US) / US, cache(partial(shown_errors, case))
     worst = [defaultdict(float, case.worst)] if case.worst else []
     judged: set[str] = set()
 
@@ -1286,6 +1290,7 @@ def contradictions(name: str, case: Case, corner: dict, chips: Iterable[ValidChi
         if str((true.pads, shown.pads)) in judged:
             continue
         judged.add(str((true.pads, shown.pads)))
+        off = shown_off(chip.unknown)
         expected = corrected(shown.pads, off)
         # Nobody shows the errors of changes that the finer loop does not have.
         alone = {(gpio, number) for gpio, states in shown.pads.items() for number in range(1, len(states))} - {*off} if case.coarse else ()

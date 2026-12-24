@@ -1435,6 +1435,15 @@ def test_supply_that_starts_beside_a_level_can_be_on_either_side_of_it(volts, la
                    "That is known to 3.3 mV, so nobody can say on which side of it" in text for text in texts(corner)), texts(corner)
 
 
+def test_supply_that_starts_exactly_as_far_from_a_level_as_the_solver_can_be_off():
+    """Found in review. It moves closer from there, so it does not leave."""
+    detector = {**SUPPLY, "detector_v": [3.125]}
+    corner = exact_loop(coupling(pins=[OUTPUT], supply=detector, shortest_pulse_s=3 * US), lambda _: [], 500 * US,
+                        lambda _: {"supply": [(0.0, 3.12109375), (1.0, 3.123046875)]}, error_v=0.00390625, checks=always)
+    assert corner["status"] == "inconclusive"
+    assert "supply begins as close to its detector level as 3.91 mV and stays there for 505 µs" in texts(corner)[0]
+
+
 @pytest.mark.parametrize("volts, status", [(0.824, "inconclusive"), (0.826, "inconclusive"), (0.81, "closed")])
 def test_input_that_lies_beside_a_guaranteed_level_when_the_chip_starts(volts, status):
     """Low is anything below 0.825 V. Closer to it than the solver's error, another valid chip may find the input high."""

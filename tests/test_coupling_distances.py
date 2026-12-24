@@ -1,6 +1,7 @@
 """Whether every distance on which a closed loop rests is larger than its error."""
 
-from itertools import pairwise
+from itertools import accumulate, groupby, pairwise
+from random import Random
 
 import pytest
 from coupling_fixtures import EXACT_LEVELS, ExactCircuit, ScriptedGuest, coupling
@@ -8,7 +9,7 @@ from coupling_fixtures import EXACT_LEVELS, ExactCircuit, ScriptedGuest, couplin
 from tracecad.sim.firmware.chip import ChipBoundary, Waveforms
 from tracecad.sim.firmware.corner import Setup
 from tracecad.sim.firmware.couple import couple_corners
-from tracecad.sim.firmware.distances import Errors, shown_errors, too_small
+from tracecad.sim.firmware.distances import Errors, _within, shown_errors, too_small
 from tracecad.sim.firmware.history import PadChange
 from tracecad.sim.firmware.variants import Change
 
@@ -148,6 +149,26 @@ def test_net_that_rests_on_its_way_through_a_level_may_pass_it_when_the_rest_beg
     found = [text for text in texts(seen(net, error_v=0.02)) if "on its way through it" in text]
     assert bool(found) is bool(lasts), found
     assert all(f"as nobody can tell for {lasts}" in text and "so it may pass it that much earlier" in text for text in found)
+
+
+def test_stays_beside_a_level_are_those_of_a_dense_look_at_the_same_line():
+    """Found in review: a line that began exactly on the edge seemed to leave with its first move inwards. Touching the edge, resting
+    on it and turning on it all occur here, because the samples only have seven values."""
+    draw = Random(5)
+    for _ in range(5000):
+        times = [*accumulate(draw.uniform(0.5, 3.0) for _ in range(draw.randint(2, 9)))]
+        line_ = [draw.choice([-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0]) for _ in times]
+        dense = [(times[0], line_[0])]
+        for (start_s, before), (end_s, after) in pairwise(zip(times, line_, strict=True)):
+            dense += [(start_s + (end_s - start_s) * step / 16, before + (after - before) * step / 16) for step in range(1, 17)]
+        seen_ = [(side, [time for time, _ in points]) for side, points in groupby(dense, key=lambda point: (point[1] > 1) - (point[1] < -1))]
+        expected = [(moments, number > 0 and number + 1 < len(seen_) and seen_[number - 1][0] != seen_[number + 1][0])
+                    for number, (side, moments) in enumerate(seen_) if side == 0 and len(moments) > 1]  # A single point only touches the edge.
+        found = [(start_s, end_s, crosses) for start_s, end_s, crosses in _within(times, line_, 1.0) if end_s > start_s]
+        assert len(found) == len(expected), (times, line_)
+        for (start_s, end_s, crosses), (moments, on_other_side) in zip(found, expected, strict=True):
+            assert (start_s, end_s) == (pytest.approx(moments[0], abs=3 / 16), pytest.approx(moments[-1], abs=3 / 16)), (times, line_)
+            assert crosses == on_other_side, (times, line_)
 
 
 @pytest.mark.parametrize("until_us, status", [(110, "inconclusive"), (502, "inconclusive"), (507, "closed")])
