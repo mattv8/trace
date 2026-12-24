@@ -236,6 +236,34 @@ def test_jig_input_on_a_free_gpio_reaches_the_firmware_at_its_exact_time(verifie
     assert steps == [(0, 0), (300_000_001, 1), (350_000_001, 0)]
 
 
+@pytest.mark.parametrize("missing", [None, "first", "last", "jig", "early"])
+def test_garage_refinement_needs_the_original_uic_and_jig_samples(monkeypatch, missing):
+    solve, with_inputs = garage._solved, garage._with_inputs
+
+    def incomplete(deck, end_s):
+        raw = solve(deck, end_s)
+        keep = slice(1, None) if missing == "first" else slice(None, -1)
+        return {name: values[keep] for name, values in raw.items()}
+
+    def omit_jig_edge(waves, inputs):
+        return with_inputs(waves, {34: inputs[34][:1]})
+
+    if missing in ("first", "last"):
+        monkeypatch.setattr(garage, "_solved", incomplete)
+    elif missing == "jig":
+        monkeypatch.setattr(garage, "_with_inputs", omit_jig_edge)
+    at_s = 1e-9 if missing == "early" else 0.021234567
+    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(9.0), inputs=frozenset({34})),
+                                  horizon_s=0.04, corners=["nominal"], inputs={34: [(0.0, 0), (at_s, 1)]}, **QUICK)
+    (corner,) = report["corners"]
+    if missing is None:
+        assert corner["status"] == "closed", corner["reasons"]
+    else:
+        assert corner["status"] == "inconclusive"
+        assert any("refinement" in reason["text"].lower() for reason in corner["reasons"])
+        assert "refinement" not in corner
+
+
 def test_doubt_of_the_guest_reaches_the_result():
     class Doubtful(StandIn):
         def run(self, inputs):

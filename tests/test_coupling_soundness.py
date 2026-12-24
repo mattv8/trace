@@ -27,7 +27,7 @@ from coupling_fixtures import (
 from tracecad.sim.firmware import margins
 from tracecad.sim.firmware.chip import ChipBoundary
 from tracecad.sim.firmware.command import in_one_line
-from tracecad.sim.firmware.corner import CountedGuest, Loops, Setup
+from tracecad.sim.firmware.corner import CountedGuest, Loops, Setup, limits
 from tracecad.sim.firmware.couple import couple_corners
 from tracecad.sim.firmware.esp32_lab import DETECTOR_MV, decode_run, lab_script
 from tracecad.sim.firmware.history import (
@@ -42,7 +42,7 @@ from tracecad.sim.firmware.history import (
 from tracecad.sim.firmware.loop import GuestFailure, Inconsistent, Limits, close
 from tracecad.sim.firmware.margins import Margins
 from tracecad.sim.firmware.outcomes import Outcomes
-from tracecad.sim.firmware.variants import Switching
+from tracecad.sim.firmware.variants import NOMINAL, Switching
 from tracecad.sim.firmware.verify import Verification
 
 US = 1e-6
@@ -162,14 +162,116 @@ def test_solution_of_other_drives_or_another_end_is_never_judged(wrong):
     """The code requires this itself, before it reads a check or a digest."""
     class Careless(ExactCircuit):
         def solve(self, run, inputs):
-            found = super().solve(run, inputs)
+            found = replace(super().solve(run, inputs), solution=UntrustedSolution())
             return replace(found, pads=found.pads[:-1]) if wrong == "drives" else replace(found, end_s=501 * US)
 
     device = two_outputs()
     lines = later_once_helped(0.0)
     setup = Setup(device, ScriptedGuest(device, answer_after(100)), lambda variant: Careless(device, 500 * US, lines, variant, checks=by(210)))
+    closure = close(setup.guest, setup.circuit_for(NOMINAL), limits(device, 500 * US))
     with pytest.raises(Inconsistent):
-        couple_corners({"nominal": setup}, 500 * US)
+        closure.solution.checks()
+    (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
+    assert corner["status"] == "inconclusive"
+    assert not corner["checks"]
+    assert corner["reasons"] and "compiled_sha256" not in corner and "waveform_sha256" not in corner
+    assert "refinement" not in corner and "coverage" not in corner
+
+
+class UntrustedSolution:
+    def checks(self):
+        pytest.fail("judged an invalid solution")
+
+    @property
+    def compiled_sha256(self):
+        pytest.fail("read a digest from an invalid solution")
+
+    waveform_sha256 = compiled_sha256
+
+
+@pytest.mark.parametrize("phase", ["nominal", "repeat", "fixed", "finer"])
+@pytest.mark.parametrize("missing", ["solution", "checks", "not-callable", "compiled_sha256", "waveform_sha256"])
+def test_a_missing_solution_cannot_hide_a_failure_or_lose_a_sibling(phase, missing):
+    device = two_outputs(budget={"solvers": 1})
+    nominal, refined = iter(("nominal", "repeat")), iter(("fixed", "finer"))
+
+    def setup(broken):
+        def circuit_for(variant):
+            role = next(refined if variant.refined else nominal, None) if broken else None
+
+            class Incomplete(ExactCircuit):
+                def solve(self, run, inputs):
+                    observed = super().solve(run, inputs)
+                    if role != phase:
+                        return observed
+                    if missing == "solution":
+                        return replace(observed, solution=None)
+                    if missing == "not-callable":
+                        observed.solution.checks = 0
+                    else:
+                        delattr(observed.solution, missing)
+                    return observed
+
+            return Incomplete(device, 500 * US, later_once_helped(0), variant, checks=by(150))
+
+        return Setup(device, ScriptedGuest(device, answer_after(100)), circuit_for)
+
+    report = couple_corners({"broken": setup(True), "healthy": setup(False)}, 500 * US)
+    broken, healthy = report["corners"]
+    assert report["status"] == broken["status"] == "inconclusive" and broken["reasons"]
+    assert "refinement" not in broken and "coverage" not in broken
+    assert [check["status"] for check in broken["checks"]] == ([] if phase == "nominal" else ["fail"])
+    assert ("compiled_sha256" in broken) == ("waveform_sha256" in broken) == (phase != "nominal")
+    assert healthy["status"] == "closed" and healthy["checks"][0]["status"] == "fail"
+
+
+@pytest.mark.parametrize("wrong", ["fixed", "finer", "moved"])
+def test_only_the_valid_nominal_checks_remain_if_a_later_solution_is_stale(wrong):
+    phases = iter(("fixed", "finer"))
+
+    def circuit_for(variant):
+        phase = next(phases) if variant.refined else "moved" if variant.moves else "other"
+
+        class Stale(ExactCircuit):
+            def solve(self, run, inputs):
+                observed = super().solve(run, inputs)
+                if phase == wrong:
+                    return replace(observed, end_s=499.9999 * US, solution=UntrustedSolution())
+                return observed
+
+        return Stale(device, 500 * US, later_once_helped(0), variant, checks=lambda drives: always(drives) + by(150)(drives))
+
+    device = two_outputs()
+    setup = Setup(device, ScriptedGuest(device, answer_after(100)), circuit_for)
+    (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
+    assert corner["status"] == "inconclusive" and corner["reasons"]
+    assert [check["status"] for check in corner["checks"]] == ["unknown", "fail"]
+    assert "refinement" not in corner and "coverage" not in corner
+    assert "known_to_s" not in corner["estimates"]
+    if wrong != "fixed":
+        assert corner["estimates"]["refined_shift_s"] is not None
+
+
+@pytest.mark.parametrize("field", ["resolution_s", "coarse_from_s", "passed_s", "error_v"])
+@pytest.mark.parametrize("value", [float("nan"), -1.0])
+def test_unusable_observation_error_metadata_cannot_confirm_a_corner(field, value):
+    class Invalid(ExactCircuit):
+        def solve(self, run, inputs):
+            observed = super().solve(run, inputs)
+            view = observed.view
+            if field == "error_v":
+                return replace(observed, view=replace(view, waves=replace(view.waves, error_v=value)))
+            if field == "passed_s":
+                return replace(observed, view=replace(view, passed_s=value))
+            return replace(observed, **{field: value})
+
+    device = two_outputs()
+    setup = Setup(device, ScriptedGuest(device, answer_after(100)), lambda variant: Invalid(
+        device, 500 * US, later_once_helped(0.0), variant, checks=by(210)))
+    (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
+    assert corner["status"] == "inconclusive"
+    assert "refinement" not in corner and "coverage" not in corner
+    assert all(check["status"] == "unknown" for check in corner["checks"])
 
 
 # Times are known to the tolerance

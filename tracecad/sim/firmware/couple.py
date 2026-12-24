@@ -8,7 +8,7 @@ it takes from the declaration without any proof stands beside the verdict, under
 from collections.abc import Callable, Sequence
 
 from .circuit import BenchCircuit, select
-from .corner import Comparison, Loops, Setup, checks, digest
+from .corner import Comparison, IncompleteObservation, Loops, Setup, checks, digest
 from .coupling_contracts import Coupling
 from .history import NS, Event
 from .loop import Closure, Guest
@@ -24,8 +24,9 @@ LIMITATIONS = (
     "An input switches once each time it passes its undefined range. Noise can make a real one switch several times.",
     "Only a sample of chips between the extremes was tried. Firmware that reacts to a narrow range of times can still differ.",
     "An unknown pad was tried in each state that it can have, one for as long as it is unknown. A real one may change in that time.",
-    "Times were taken to be off by the same amount in every other pulse of an output. Errors that grow were not tried.",
-    "Estimates come from solving again with a finer solver. They are not proven bounds.",
+    "Unseen timing errors are taken to repeat for each output, direction and odd or even pulse.",
+    ("Timing estimates, including known_to_s, assume the error shrinks with the solver step. They are not proven bounds. "
+     "When each edge causes the next, errors can add up and the finer loop can miss part of the drift."),
 )
 _WORST_FIRST = ("failed", "unfinished", "inconclusive", "closed")
 
@@ -103,7 +104,10 @@ def _corner_report(setup: Setup, horizon_s: float) -> dict:
     return {
         "status": "inconclusive" if reasons else "closed", "assumes": _assumes(loops), "reasons": reasons,
         **({"inconclusive_from_s": reasons[0]["time_s"]} if reasons else {}),
-        **_history(nominal), **_supply_history(loops, nominal), "inputs": verification.events,
+        **_history(nominal), **_supply_history(loops, nominal),
+        **({"inputs": verification.events} if verification.events else {}),
+        **({"refinement": verification.refinement} if verification.refinement else {}),
+        **({"coverage": verification.coverage} if verification.coverage else {}),
         "estimates": verification.estimates, "checks": found, "repeats": loops.coupling["repeats"],
         "unknown_states": _unknown_states(loops), "variants": [_variant(item) for item in loops.compared],
         "effort": _effort(loops),
@@ -116,6 +120,10 @@ def couple_corners(setups: dict[str, Setup], horizon_s: float) -> dict:
     for corner, setup in setups.items():
         try:
             report = _corner_report(setup, horizon_s)
+        except IncompleteObservation as error:
+            # No trustworthy nominal history. Even asking this solution for checks or digests is unsafe.
+            report = {"status": "inconclusive", "inconclusive_from_s": 0.0, "reasons": [{"time_s": 0.0, "text": str(error)}],
+                      "checks": [], "estimates": {}}
         except ValueError as error:
             report = {"status": "failed", "reasons": [{"time_s": 0.0, "text": str(error)}], "checks": []}
         corners.append({"corner": corner, **report})

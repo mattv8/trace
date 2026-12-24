@@ -11,19 +11,40 @@ not. How far they move the events is only reported, because firmware can answer 
 a millisecond. A result that fails any of this is inconclusive.
 """
 
+import math
 from dataclasses import replace
-from itertools import pairwise
 
 from .chip import matched
-from .corner import Comparison, Loops, Setup, digest, verdicts
+from .corner import Comparison, IncompleteObservation, Loops, Setup, digest, verdicts
 from .history import NS, Observation, common_shifts, first_difference, shifts
 from .locate import SolverFailure
-from .loop import Closure, HistoryChanged
-from .margins import Margins, finer_left_s, known_to_s, lone_changes, untold_s
+from .loop import Circuit, Closure, HistoryChanged
+from .margins import Margins, lone_changes, untold_s
 from .outcomes import Outcomes
 from .variants import NOMINAL, REFINED, listed
 
 _ROUNDING = 1e-9
+_MIN_RATIO = 1.5
+
+
+def _configured_step(circuit: Circuit) -> float:
+    step = getattr(circuit, "max_step_s", None)
+    if type(step) not in (float, int) or not 0 < step < math.inf:
+        raise SolverFailure("refinement needs a finite positive configured maximum step")
+    return step
+
+
+def _refinement(loops: Loops, fixed_step_s: float, refined: Comparison) -> dict[str, float]:
+    nominal = _configured_step(loops.nominal.circuit)
+    finer = _configured_step(refined.circuit)
+    if fixed_step_s != finer:
+        raise SolverFailure("refinement uses different maximum steps with fixed outputs and in its own loop")
+    requested = loops.coupling["step_ratio"]
+    achieved = nominal / finer
+    if not _MIN_RATIO <= achieved < math.inf:
+        raise SolverFailure(f"refinement needs a finite maximum-step ratio of at least {_MIN_RATIO}")
+    return {"requested_ratio": requested, "nominal_max_step_s": nominal, "finer_max_step_s": finer,
+            "achieved_ratio": achieved, "effective_ratio": min(requested, achieved)}
 
 
 class Verification:
@@ -34,6 +55,8 @@ class Verification:
         self._tolerance_s = setup.coupling["tolerance_s"]
         self.events: list[dict] = []
         self.estimates: dict[str, float | None] = {}
+        self.refinement: dict[str, float] | None = None
+        self.coverage: dict | None = None
 
     @property
     def nominal(self) -> Closure:
@@ -41,6 +64,19 @@ class Verification:
 
     def verify(self) -> None:
         """Judge a finished nominal loop."""
+        try:
+            self._verify()
+        except IncompleteObservation as error:
+            # The nominal history is valid. Keep its checks and any already measured shifts, never the invalid solution.
+            self.loops.add(0.0, str(error))
+            self._withdraw_refinement()
+
+    def _withdraw_refinement(self) -> None:
+        self.refinement = None
+        self.estimates.pop("known_to_s", None)
+        self.estimates.pop("finer_left_s", None)
+
+    def _verify(self) -> None:
         loops = self.loops
         for doubt in loops.doubts(self.nominal):
             loops.add(doubt.start_s, doubt.text)
@@ -48,17 +84,41 @@ class Verification:
         fresh = self._fresh()
         # The guest has now repeated itself exactly, so the other loops need not run a known history again.
         loops.guest.fresh = False
-        finer = self._finer()
-        (refined,) = loops.compare([REFINED])
+        requested = loops.coupling.get("step_ratio")
+        if type(requested) not in (int, float) or not _MIN_RATIO <= requested <= 100:
+            loops.add(0.0, "refinement needs a valid requested step ratio")
+            self._exchanged(fresh, None, Comparison(REFINED))
+            return
+        finer, refined = None, Comparison(REFINED)
+        try:
+            finer, fixed_step_s = self._finer()
+            (refined,) = loops.compare([REFINED])
+            self._judge_refinement(finer, fixed_step_s, refined)
+        finally:
+            self._exchanged(fresh, finer.observation if finer else None, refined)
+        coverage = loops.coverage()
+        if coverage is None:
+            self._withdraw_refinement()
+        elif not loops.reasons:
+            self.coverage = coverage
+
+    def _judge_refinement(self, finer: Closure | None, fixed_step_s: float | None, refined: Comparison) -> None:
+        loops = self.loops
         who = "a finer solver in its own closed loop"
         loops.judge([refined], who)
         if opened := {*refined.open_facts} - {*loops.nominal.open_facts}:
             loops.add(refined.from_s, f"{who} leaves {listed(opened)} open")
-        for doubt in lone_changes(loops, refined):
-            loops.add(doubt.start_s, doubt.text)
-        self.estimates |= {"known_to_s": known_to_s(loops, refined), "untold_s": untold_s(self.nominal), "finer_left_s": finer_left_s(loops, refined)}
-        Outcomes(loops, Margins(loops, refined, finer)).judge()
-        self._exchanged(fresh, finer.observation if finer else None, refined)
+        if fixed_step_s is not None and refined.finished:
+            try:
+                self.refinement = _refinement(loops, fixed_step_s, refined)
+            except SolverFailure as error:
+                loops.add(0.0, str(error))
+            else:
+                margins = Margins(loops, refined, finer, self.refinement["effective_ratio"])
+                for doubt in lone_changes(loops, refined, margins.known_to_s):
+                    loops.add(doubt.start_s, doubt.text)
+                self.estimates |= {"known_to_s": margins.known_to_s, "untold_s": untold_s(self.nominal), "finer_left_s": margins.finer_left_s}
+                Outcomes(loops, margins).judge()
 
     # The same loop again
 
@@ -85,28 +145,35 @@ class Verification:
 
     # A finer solver
 
-    def _finer(self) -> Closure | None:
-        """What a finer solver sees if the outputs are the same, or nothing if it sees other events."""
+    def _finer(self) -> tuple[Closure | None, float | None]:
+        """The fixed-output comparison and the maximum step of the circuit that ran it."""
         who, loops, nominal = "a finer solver with the same outputs", self.loops, self.nominal
         try:
-            solved = loops.solve(loops.circuit_for(REFINED, loops.nominal.circuit), nominal)
+            circuit = loops.circuit_for(REFINED, loops.nominal.circuit)
+            solved = loops.solve(circuit, nominal)
         except SolverFailure as error:
             loops.add(0.0, f"{who} failed: {error}")
-            return None
+            return None, None
         loops.add_doubts(who, loops.new_doubts(solved))
         finer = solved.observation
-        self._check_steps(finer)
+        self._check_steps(finer, circuit.largest_gap_s)
+        try:
+            step_s = _configured_step(circuit)
+        except SolverFailure as error:
+            # The shifts were measured even when the adapter cannot substantiate its configured step.
+            loops.add(0.0, f"{who} failed: {error}")
+            step_s = None
         if shifts(nominal.inputs, finer.events, loops.limits.until_ns) is None:
             parting = first_difference(nominal.inputs, finer.events, loops.limits.tolerance_ns)
             loops.add(parting.at_ns / NS if parting else 0.0, f"{who} gives other events")
-            return None
+            return None, step_s
         if verdicts(solved) != verdicts(nominal):
             loops.add(0.0, f"{who} leads to another conclusion")
-        return solved
+        return solved, step_s
 
-    def _check_steps(self, finer: Observation) -> None:
+    def _check_steps(self, finer: Observation, largest_gap_s: float) -> None:
         """Two samples in every pulse that matters. Between two samples even a finer solver sees nothing."""
-        seen_s = 2 * max((later - earlier for earlier, later in pairwise(finer.times)), default=0.0)
+        seen_s = 2 * largest_gap_s
         self.estimates |= {"shortest_seen_s": seen_s, "smallest_turn_v": finer.view.waves.error_v}
         shortest_s = self.loops.coupling["shortest_pulse_s"]
         if seen_s > shortest_s * (1 + _ROUNDING):

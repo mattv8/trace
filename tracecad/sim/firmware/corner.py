@@ -5,7 +5,9 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from itertools import batched, zip_longest
+from inspect import getattr_static
+from itertools import batched, pairwise, zip_longest
+from queue import SimpleQueue
 from threading import Lock
 
 from .chip import ChipBoundary
@@ -15,6 +17,7 @@ from .history import (
     Doubt,
     GuestRun,
     InputEvent,
+    Observation,
     first_difference,
     first_disorder,
     history_digest,
@@ -30,6 +33,7 @@ from .loop import (
     GuestFailure,
     HistoryChanged,
     Limits,
+    SampleSupport,
     close,
 )
 from .validity import Assumed, problems
@@ -51,6 +55,108 @@ def limits(coupling: dict, horizon_s: float) -> Limits:
     return Limits(horizon_ns=round(horizon_s * NS), until_ns=round(matters_until_s(coupling["tolerance_s"], horizon_s) * NS),
                   ends_ns=round(loop_ends_s(coupling["tolerance_s"], horizon_s) * NS), tolerance_ns=coupling["tolerance_s"] * NS, rounds=budget["rounds"], events=budget["events"],
                   emulated_ns=round(budget["emulated_s"] * NS))
+
+
+class IncompleteObservation(ValueError):
+    """An observation did not cover the history needed to judge this corner."""
+
+    def __init__(self, reason: str):
+        super().__init__(f"refinement needs a complete observation: {reason}")
+
+
+@dataclass(frozen=True)
+class _Window:
+    """The three unrounded times the adapter must implement, set independently of what it returns."""
+
+    horizon_s: float
+    until_s: float
+    end_s: float
+
+    def check(self, observed: Observation, run: GuestRun) -> None:
+        # These are in-memory configuration values, not timestamps read back from a solver.
+        if observed.pads != run.pads:
+            raise IncompleteObservation("the circuit used different pad drives")
+        if observed.end_s != self.horizon_s:
+            raise IncompleteObservation("the clipped solution ends at a different horizon")
+        view = observed.view
+        if getattr(view, "horizon_s", None) != self.horizon_s or getattr(view, "until_s", None) != self.until_s:
+            raise IncompleteObservation("the chip view has a different horizon or verification cutoff")
+        errors = (observed.resolution_s, view.passed_s, view.waves.error_v)
+        if any(type(value) not in (float, int) or not 0 <= value < math.inf for value in errors):
+            raise IncompleteObservation("invalid error estimate in the observation")
+        if type(observed.coarse_from_s) not in (float, int) or not 0 <= observed.coarse_from_s <= math.inf:
+            raise IncompleteObservation("invalid start of coarse sampling")
+
+
+def _check_coverage(observation: Observation, end_s: float) -> float:
+    # The full axis goes beyond the displayed solution. Allow only conversion of the endpoint to text and back.
+    times = observation.times
+    support = getattr(observation.solution, "sample_support", SampleSupport())
+    if (not isinstance(support, SampleSupport) or len(times) < 2 or not 0 <= times[0] == support.initial_until_s or
+            not math.isclose(times[-1], end_s, rel_tol=0, abs_tol=8 * math.ulp(end_s))):
+        raise IncompleteObservation("missing the start or the extension after the bench")
+    waves = getattr(observation.view, "waves", None)
+    if waves is None or observation.events != observation.view.events:
+        raise IncompleteObservation("missing or inconsistent chip view")
+    if any(len(values) != len(waves.times) for values in (waves.supply, waves.enable, *waves.pins.values()) if values is not None):
+        raise IncompleteObservation("incomplete chip waveform")
+    # Check both grids in one pass without copying the solver's vectors. An extra jig edge may coincide with a raw point.
+    jig = sorted((s for s in support.jig_s if times[0] < s < times[-1]), reverse=True)
+    view = iter(waves.times) if jig or waves.times is not times else None
+    if view is not None and next(view, None) != times[0]:
+        raise IncompleteObservation("the chip view starts at a different time")
+    largest = 0.0
+    for earlier, later in pairwise(times):
+        gap = later - earlier
+        if not 0 < gap < math.inf:
+            raise IncompleteObservation("sample times are not finite and strictly increasing")
+        largest = max(largest, gap)
+        if view is not None:
+            while jig and jig[-1] <= later:
+                edge = jig.pop()
+                if edge < later and next(view, None) != edge:
+                    raise IncompleteObservation("the chip view is missing a declared jig edge")
+            if next(view, None) != later:
+                raise IncompleteObservation("the solver and chip view have different time axes")
+    if view is not None and next(view, None) is not None:
+        raise IncompleteObservation("the chip view contains extra samples")
+    return largest
+
+
+@dataclass
+class _CheckedCircuit:
+    """Check every round before it can supply events, including fresh, alternative and moved-output solves."""
+
+    adapter: Circuit
+    window: _Window
+    records: SimpleQueue
+    largest_gap_s: float = 0.0
+
+    @property
+    def max_step_s(self) -> float:
+        return self.adapter.max_step_s
+
+    def follow(self, other: "_CheckedCircuit") -> None:
+        self.adapter.follow(other.adapter)
+
+    def solve(self, run: GuestRun, inputs: tuple[InputEvent, ...]) -> Observation:
+        observed = self.adapter.solve(run, inputs)
+        try:
+            self.window.check(observed, run)
+            self.largest_gap_s = _check_coverage(observed, self.window.end_s)
+            if not callable(getattr(observed.solution, "checks", None)):
+                raise IncompleteObservation("missing or uncheckable clipped solution")
+            # A digest can be a property that hashes the whole waveform. Only the final report needs its value.
+            if any(getattr_static(observed.solution, key, None) is None for key in ("compiled_sha256", "waveform_sha256")):
+                raise IncompleteObservation("missing solution digest")
+        except (AttributeError, TypeError, IndexError, OverflowError) as error:
+            raise IncompleteObservation("missing or malformed observation metadata") from error
+        step = getattr(self.adapter, "max_step_s", None)
+        # Some decks write the maximum with nine significant digits. Denser adaptive samples earn no extra credit.
+        credible = (type(step) in (float, int) and 0 < step < math.inf and
+                    self.largest_gap_s <= step * (1 + 1e-8))
+        self.records.put((observed.times[0], observed.times[-1], self.largest_gap_s, credible))
+        return observed
 
 
 def _solved(circuit: Circuit, closure: Closure) -> Closure:
@@ -188,6 +294,9 @@ class Loops:
 
     def __init__(self, setup: Setup, horizon_s: float):
         self.coupling, self.horizon_s, self._new_circuit = setup.coupling, horizon_s, setup.circuit_for
+        self._observations = SimpleQueue()
+        tolerance_s = self.coupling["tolerance_s"]
+        self._window = _Window(horizon_s, matters_until_s(tolerance_s, horizon_s), loop_ends_s(tolerance_s, horizon_s))
         self.limits = limits(setup.coupling, horizon_s)
         # A chip may take its time to notice a low enable, and may reset itself in that time. Then the enable resets it anyway.
         notices_s = setup.coupling.get("enable", {}).get("minimum_low_s", 0.0)
@@ -219,9 +328,28 @@ class Loops:
 
     # Runs
 
-    def circuit_for(self, variant: Variant, near: Circuit | None = None) -> Circuit:
+    def coverage(self) -> dict | None:
+        """Reduce per-solve receipts once, after the workers have joined. No samples or worker counters are shared."""
+        count = initial = 0
+        first_s = gap_s = 0.0
+        last_s = math.inf
+        while not self._observations.empty():
+            start, end, gap, credible = self._observations.get_nowait()
+            if not credible:
+                self.add(0.0, "refinement needs a credible configured maximum step for every observation")
+                return None
+            count += 1
+            initial += start > 0
+            first_s, last_s, gap_s = max(first_s, start), min(last_s, end), max(gap_s, gap)
+        if count != self.solves and not self._reasons:
+            self.add(0.0, "refinement did not verify every requested observation")
+            return None
+        return {"verified_observations": count, "expected_end_s": self._window.end_s, "earliest_end_s": last_s,
+                "latest_start_s": first_s, "initial_intervals": initial, "largest_gap_s": gap_s}
+
+    def circuit_for(self, variant: Variant, near: Circuit | None = None) -> _CheckedCircuit:
         """A circuit that looks for abrupt events where a similar one found them."""
-        circuit = self._new_circuit(variant)
+        circuit = _CheckedCircuit(self._new_circuit(variant), self._window, self._observations)
         if near:
             circuit.follow(near)
         return circuit

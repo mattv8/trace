@@ -54,9 +54,25 @@ class Guest(Protocol):
 
 
 class Circuit(Protocol):
+    @property
+    def max_step_s(self) -> float:
+        """Configured upper limit on integration steps, independent of adaptive sampling."""
+        ...
+
     def solve(self, run: GuestRun, inputs: tuple[InputEvent, ...]) -> Observation: ...
 
     def follow(self, other: "Circuit") -> None: ...
+
+
+@dataclass(frozen=True)
+class SampleSupport:
+    """An adapter can account for an initial interval from its circuit and add known jig edges to the view.
+
+    Neither the clipped solution nor the first voltage sample can establish what happened before sampling.
+    """
+
+    initial_until_s: float = 0.0
+    jig_s: frozenset[float] = frozenset()
 
 
 @dataclass(frozen=True)

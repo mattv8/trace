@@ -2,11 +2,14 @@
 
 import json
 import shutil
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from coupling_fixtures import InvertingGuest, coupling, rc_design
 
 from tracecad.sim.firmware import command, esp32
+from tracecad.sim.firmware.circuit import BenchCircuit
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 HORIZON_S = 0.001
@@ -57,7 +60,33 @@ def test_verdict_is_short_and_the_report_is_complete(project, capsys, tmp_path):
     (complete,) = json.loads((tmp_path / "report.json").read_text())["corners"]
     assert "inputs" not in short
     assert short["estimates"] == complete["estimates"]
+    assert short["refinement"] == complete["refinement"]
+    assert short["coverage"] == complete["coverage"]
+    assert short["coverage"]["verified_observations"] == complete["effort"]["solver_runs"]
     assert [row["drive"] for row in complete["outputs"]] == ["Z", "1"]
+
+
+@pytest.mark.parametrize("names", [("stale",), ("stale", "valid")])
+def test_empty_checks_from_an_invalid_corner_cannot_make_the_command_succeed(project, capsys, monkeypatch, names):
+    arguments = project()
+    path = Path(arguments[0])
+    design = json.loads(path.read_text())
+    design["simulation_spec"]["testbenches"][0]["corners"] = [{"id": name} for name in names]
+    path.write_text(json.dumps(design))
+    solve = BenchCircuit.solve
+
+    def observed(circuit, run, inputs):
+        result = solve(circuit, run, inputs)
+        return replace(result, end_s=HORIZON_S / 2) if circuit._corner == "stale" else result
+
+    monkeypatch.setattr(BenchCircuit, "solve", observed)
+    assert command.main(arguments) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "inconclusive"
+    stale, *others = report["corners"]
+    assert stale["checks"] == [] and stale["reasons"] and stale["status"] == "inconclusive"
+    assert "refinement" not in stale and "coverage" not in stale
+    assert [row["status"] for row in others] == ["closed"] * (len(names) - 1)
 
 
 @pytest.mark.parametrize("changes, message", [

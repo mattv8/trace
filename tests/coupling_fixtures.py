@@ -164,6 +164,10 @@ class ExactCircuit:
         self._samples, self._corners = round(samples * (chip["step_ratio"] if variant.refined else 1)), corners
         self._checks, self._error_v = checks, error_v
 
+    @property
+    def max_step_s(self):
+        return self._horizon_s / self._samples
+
     def follow(self, other):
         """Nothing to follow: every solution is exact."""
 

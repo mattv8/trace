@@ -53,30 +53,25 @@ Edge = tuple[int, int]  # A GPIO, and when its pad changes in this loop, in ns.
 Length = tuple[float, Edge | None, Edge | None]  # In seconds, and the changes between which it lies.
 
 
-def largest_shown_s(loops: Loops, refined: Comparison) -> float:
+def largest_shown_s(loops: Loops, refined: Comparison, ratio: float) -> float:
     """The most that the finer solver's own loop shows any time to be off, as far as the two loops can be compared."""
     moves = [0]
     if refined.finished:
         nominal, finer = loops.nominal.closure, refined.closure
         moves += common_shifts(nominal.inputs, finer.inputs) + common_shifts(nominal.run.pads, finer.run.pads)
-    return whole_error(max(abs(move) for move in moves if move is not None) / NS, loops.coupling["step_ratio"])
+    return whole_error(max(abs(move) for move in moves if move is not None) / NS, ratio)
 
 
-def finer_left_s(loops: Loops, refined: Comparison) -> float:
+def finer_left_s(refined: Comparison, ratio: float) -> float:
     """What the firmware of the finer loop was not told when it closed, in full.
 
     Its pads follow the times that it was told and not those that its circuit then shows. So the finer loop can point beside the
     true time by that much.
     """
-    return whole_error(refined.closure.left_ns / NS, loops.coupling["step_ratio"]) if refined.finished else 0.0
+    return whole_error(refined.closure.left_ns / NS, ratio) if refined.finished else 0.0
 
 
-def known_to_s(loops: Loops, refined: Comparison) -> float:
-    """How far any time of the nominal loop can be off: by the most that the finer loop shows, and by what nobody sees."""
-    return largest_shown_s(loops, refined) + finer_left_s(loops, refined) + loops.coupling["tolerance_s"] + untold_s(loops.nominal.closure)
-
-
-def lone_changes(loops: Loops, refined: Comparison) -> Iterator[Doubt]:
+def lone_changes(loops: Loops, refined: Comparison, known_s: float) -> Iterator[Doubt]:
     """Changes that only one of the two solvers' own loops has, if they can belong to the run.
 
     The checks were never asked about a run with the change and without it. How far such a change is off nobody shows, but no
@@ -84,7 +79,7 @@ def lone_changes(loops: Loops, refined: Comparison) -> Iterator[Doubt]:
     """
     if not refined.finished:
         return
-    known_s, end_ns = known_to_s(loops, refined), loops.limits.horizon_ns
+    end_ns = loops.limits.horizon_ns
     nominal, finer = loops.nominal.closure, refined.closure
     for who, own, other in (("nominal", nominal, finer), ("finer", finer, nominal)):
         for events, others in ((own.inputs, other.inputs), (own.run.pads, other.run.pads)):
@@ -262,11 +257,12 @@ def _ways(loop: _Loop) -> Iterator[tuple[str, Move]]:
 class Margins:
     """Judges every loop on which the verdict rests by the same rules, and stops at the first reason."""
 
-    def __init__(self, loops: Loops, refined: Comparison, solved_finer: Closure | None):
+    def __init__(self, loops: Loops, refined: Comparison, solved_finer: Closure | None, ratio: float):
         """`refined` is the finer solver's own loop, and `solved_finer` its solution with the outputs of the nominal loop."""
-        nominal, self._ratio, self._tolerance_s = loops.nominal.closure, loops.coupling["step_ratio"], loops.coupling["tolerance_s"]
+        nominal, self._ratio, self._tolerance_s = loops.nominal.closure, ratio, loops.coupling["tolerance_s"]
         self._loops, self._nominal, self._finer = loops, nominal, refined.closure if refined.finished else nominal
-        self._largest_shown_s, self._finer_left_s = largest_shown_s(loops, refined), finer_left_s(loops, refined)
+        self._largest_shown_s, self.finer_left_s = largest_shown_s(loops, refined, ratio), finer_left_s(refined, ratio)
+        self.known_to_s = self._largest_shown_s + self.finer_left_s + self._tolerance_s + untold_s(nominal)
         supply = loops.coupling["supply"]
         usual, finer = (spells_below_range(supply, closure.observation.view) for closure in (nominal, self._finer))
         self._spells_s = {one: whole_error((other - one) / NS, self._ratio) for spell, its in zip(usual, finer, strict=False)
@@ -311,7 +307,7 @@ class Margins:
         boundary = self._loops.boundary(item.variant)
         schedule, kinds = boundary.schedule(closure.run), boundary.kinds(closure.run)
         self._all_moved(boundary, closure.run, schedule, kinds)
-        unseen_s = self._tolerance_s + untold + self._finer_left_s
+        unseen_s = self._tolerance_s + untold + self.finer_left_s
         unknown_s = self._largest_shown_s + unseen_s
         changes = Errors(unseen_s, unknown_s, shown_errors(view, self._nominal.observation.view, self._finer.observation.view, self._ratio))
         pads = Errors(unseen_s, unknown_s, self._shown_pads(item))

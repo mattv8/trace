@@ -122,6 +122,10 @@ class BenchCircuit:
         chip_corner = (coupling.get("corners") or {}).get(corner)
         self._boundary = ChipBoundary(coupling, self.horizon_s, variant, chip_corner)
 
+    @property
+    def max_step_s(self) -> float:
+        return self._largest_step_s
+
     def _prepared(self) -> dict:
         bench = next((item for item in self._spec["testbenches"] if item["id"] == self._coupling["bench"]), None)
         if bench is None or bench["analysis"] != "tran":
@@ -140,7 +144,7 @@ class BenchCircuit:
         solver["max_step_s"] = max(largest / self._coupling["step_ratio"],
                                    bench["duration_s"] / (_REFINED_SHARE * MAX_SAMPLES))
         if largest / solver["max_step_s"] < _SMALLEST_REFINEMENT:
-            raise ValueError("REFINEMENT: the sample budget leaves no room for a finer solver step")
+            raise SolverFailure("REFINEMENT: the sample budget leaves no room for a finer solver step")
         solver["reltol"] = max(solver.get("reltol", _LOOSEST_RELTOL) / self._coupling["reltol_ratio"], _TIGHTEST_RELTOL)
         return solver
 

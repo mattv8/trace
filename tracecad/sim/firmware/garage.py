@@ -37,7 +37,7 @@ from .history import (
     loop_ends_s,
 )
 from .locate import Locator, SolverFailure
-from .loop import Closure, close
+from .loop import Closure, SampleSupport, close
 from .validity import problems
 from .variants import NOMINAL, Variant
 
@@ -146,6 +146,7 @@ class GarageSolution:
     run: lab_garage._Run
     highs: dict[str, list[tuple[float, float]]]
     compiled_sha256: str
+    sample_support: SampleSupport = field(default_factory=SampleSupport)
 
     @property
     def waveform_sha256(self) -> str:
@@ -209,6 +210,10 @@ class GarageCircuit:
         self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE_S, _written)
         self._rounds = Rounds()
 
+    @property
+    def max_step_s(self) -> float:
+        return self._largest_step_s
+
     def _pads(self, run: GuestRun) -> tuple[dict[str, list[tuple[float, int | str]]], list[dict]]:
         """States of all three relay pads, where one the guest does not drive stays released, and their internal pulls.
 
@@ -243,6 +248,33 @@ class GarageCircuit:
         """Look for abrupt events where the other circuit found them first."""
         self._locator.start_from(other._locator)
 
+    def _initially_off(self, first_s: float, pads: dict, pulls: list[dict]) -> bool:
+        """Justify the unsampled first UIC step from the deck, not from the voltage at its end.
+
+        Storage starts discharged. Both feeds ramp from zero; before the buck or mux can turn on there
+        is no source for the module or LEDs. No button, input, pad or pull may switch in this interval.
+        """
+        p = self._parameters
+        off_v = min(p["uvlo_fall"], p["mux_valid"], p["enable_low"], self._coupling["supply"]["on_v"])
+        for name, points in self._stimulus.items():
+            if points[0] != (0.0, 0.0) or len(points) < 2:
+                return False
+            end_s, level = map(_written, points[1])
+            if end_s <= first_s:
+                return False
+            if name in ("accessory", "usb"):
+                # UIC starts with at most one hundredth of the first ramp to a breakpoint.
+                if first_s > end_s / 100 or not 0 <= level * first_s / end_s < off_v:
+                    return False
+            elif level != 0:
+                return False
+        if any(when <= first_s for steps in self._fixture.inputs.values() for when, _ in steps[1:]):
+            return False
+        if any(states[0][1] == 1 or any(t <= first_s for t, _ in states[1:]) for states in pads.values()):
+            return False
+        return all(pull["states"][0]["level"] != "1" and
+                   all(state["time_s"] > first_s for state in pull["states"][1:]) for pull in pulls)
+
     def solve(self, run: GuestRun, inputs: tuple[InputEvent, ...]) -> Observation:
         pads, pulls = self._pads(run)
         lines = emit_pads(pulls, {net: net for net in (_RAIL, *(pad["net"] for pad in pulls))})
@@ -256,7 +288,9 @@ class GarageCircuit:
             return self._observe(pads, deck.replace(".control", "\n".join([*lines, ".control"]), 1))
 
         found = self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs), self._boundary.later_s(run))
-        return replace(found, pads=run.pads)
+        first_s = found.times[0]
+        support = SampleSupport(first_s if self._initially_off(first_s, pads, pulls) else 0.0, _jig_times(self._fixture.inputs))
+        return replace(found, pads=run.pads, solution=replace(found.solution, sample_support=support))
 
     def _observe(self, pads: dict, deck: str) -> Observation:
         data = _solved(deck, self._end_s)
@@ -319,12 +353,16 @@ def _high_spans(states: Sequence[tuple[float, int | str]], horizon_s: float) -> 
     return [(start, end) for (start, level), end in zip(states, ends, strict=True) if level == 1]
 
 
+def _jig_times(inputs: dict[int, Steps]) -> frozenset[float]:
+    return frozenset(moment + offset for steps in inputs.values() for moment, _ in steps[1:] for offset in (0.0, _EDGE_S))
+
+
 def _with_inputs(waves: Waveforms, inputs: dict[int, Steps]) -> Waveforms:
     """Add the jig's inputs at supply level, with every step as two samples of its own."""
     times = list(waves.times)
     names = ["supply", "enable", *waves.pins]
     columns = [list(waves.supply), list(waves.enable), *(list(values) for values in waves.pins.values())]
-    moments = {moment + offset for steps in inputs.values() for moment, _ in steps[1:] for offset in (0.0, _EDGE_S)}
+    moments = _jig_times(inputs)
     for moment in sorted(moments - set(times)):
         index = bisect_left(times, moment)
         if not 0 < index < len(times):

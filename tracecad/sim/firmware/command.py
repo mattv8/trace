@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 _VERDICT = ("corner", "status", "assumes", "reasons", "inconclusive_from_s", "agreed_until_s", "events_sha256", "estimates",
-            "variants", "unknown_states", "outside_range", "checks", "effort")
+            "refinement", "coverage", "variants", "unknown_states", "outside_range", "checks", "effort")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
