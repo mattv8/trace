@@ -1139,7 +1139,7 @@ message says why.
 
 ### The commands of the flash
 
-The emulated flash is QEMU's `m25p80`, part `gd25q32`, for the 4 MB images of the lab. It answers at
+The emulated flash is QEMU's `m25p80`, part `gd25q32`, for an image of 4 MB. It answers at
 once and at every supply. A record marks the moment from which a real one may hold something else,
 or answer in another way:
 
@@ -1168,6 +1168,10 @@ The doubt lasts to the end of the run, over every reset. The GigaDevice GD25Q32C
 The first two groups hold for the form in the table. A read with other mode bits, a followed command
 with more bytes, and one that sets other bits count as not followed.
 
+The table has been compared with this one part only. For images of 2, 8 and 16 MB QEMU takes a
+`w25x16`, a `gd25q64` and an `is25lp128`. The table judges their commands too, but no write with 01
+or 31, since other chips keep quad enable elsewhere. So a missing record proves nothing there.
+
 | Opcode | Command | Form after the opcode | Group | Reason, and what is different |
 |---|---|---|---|---|
 | 06 | Write Enable | nothing | followed | |
@@ -1186,8 +1190,8 @@ with more bytes, and one that sets other bits count as not followed.
 | 6B | Quad Output Fast Read | 3 address, 1 dummy, read | reads | works without quad enable too |
 | EB | Quad I/O Fast Read | 3 address, 1 mode (M5-4 are not 1, 0), 2 dummy, read | reads | as BB (7.11); works without quad enable too |
 | E7 | Quad I/O Word Fast Read | 3 address, 1 mode, 1 dummy, read | not followed | QEMU's flash does not have it, and it has the same mode bits |
-| 02 | Page Program | 3 address, 1 or more of data | followed | up to 2.4 ms |
-| 32 | Quad Page Program | 3 address, 1 or more of data | not followed | needs quad enable and the data on four lines; the emulator does not see lines |
+| 02 | Page Program | 3 address, 1 to 256 of data | followed | up to 2.4 ms. Of more data the chip keeps the last 256 bytes (7.14). The controller sends 64 at most, [see below](#the-registers-of-the-flashs-controller). |
+| 32 | Quad Page Program | 3 address, 1 or more of data | not followed | needs quad enable and the data on four lines; the emulator does not see lines, and carries it out. Its record has no time of its own. |
 | F2 | Fast Page Program | 3 address, 1 or more of data | not followed | QEMU's flash does not have it |
 | 20 | Sector Erase, 4 KB | 3 address | followed | up to 0.3 s |
 | 52 | Block Erase, 32 KB | 3 address | followed | up to 1.6 s |
@@ -1212,13 +1216,16 @@ with more bytes, and one that sets other bits count as not followed.
 | 42 | Program Security Registers | 3 address, 1 or more of data | not followed | as 44 |
 | 48 | Read Security Registers | 3 address, 1 dummy, read | reads | 00 |
 
-The guests of this repository send nothing that is not followed, and nor do the ROM and ESP-IDF
-v4.4.7 for this chip. ESP-IDF has code for 77, B9 and others, but only for other chips.
+The guests of this repository send nothing that is not followed, and nor do the start-up code in ROM
+and ESP-IDF v4.4.7 for this chip, with one exception. `esp_rom_spiflash_unlock` writes two bytes with
+01, since it sets SPI_WRSR_2B in the controller. Only `esp_rom_spiflash_erase_area` calls it, and
+ESP-IDF itself uses neither. It has code for 77, B9 and others, but only for other chips.
 
-The times are the longest that the datasheet gives. They add up, since the guest does not wait, and
-stop at the largest 32-bit value. Only the time ends the doubt about a change: a guest that read the
-status register need not have waited. The flash tells of a command when it is deselected, with the
-bytes as it got them, so it does not matter which part of a transaction carried them.
+The times are the longest that the datasheet gives, and only followed commands have one. They add
+up, since the guest does not wait, and stop at the largest 32-bit value. Only the time ends the doubt
+about a change: a guest that read the status register need not have waited. The flash tells of a
+command when it is deselected, with the bytes as it got them, so it does not matter which part of a
+transaction carried them.
 
 What no record tells of:
 
@@ -1227,15 +1234,39 @@ What no record tells of:
 - It keeps write enable after a change, where the chip clears it. So a guest that forgets a write
   enable is not found. It is also why ESP-IDF's bootloader writes the status register at the first
   restart after a change.
-- Every reset of the ESP32 but a CPU reset also resets the emulated flash. Its status registers are
-  0 then, quad enable included, and a real flash keeps them. A guest with quad reads sets that bit
-  again as it starts.
+- Every reset of the ESP32 but a CPU reset also resets the emulated flash. A real one keeps quad
+  enable, and also write enable as long as it has power. Here both are off then. So a guest with
+  quad reads sets quad enable again as it starts: four more commands (05, 35, 06, 31), after which
+  its pads change 5 to 20 µs later, in one case by a tick of FreeRTOS (1 ms). ESP-IDF's brown-out
+  handler resets only the CPUs, and there nothing differs.
 - Some reads have another answer than on the chip. The table says which.
 - It gets whole bytes from the model of the controller (`hw/ssi/esp32_spi.c`). That one rounds the
   length of a phase up, where the chip refuses a command that does not end with a whole byte. It
   sends the opcode also with SPI_USR_COMMAND at 0 if its length is set, and it raises the select
   after every transaction, also with SPI_CS_KEEP_ACTIVE. The number of lines, the order of the bits
-  and the clock are not checked. A mode byte that the guest leaves to the dummy phase is 00.
+  and the clock are not checked. A mode byte that the guest leaves to the dummy phase is 00. If one
+  transaction both sends and receives data, the received data can be wrong.
+
+#### The registers of the flash's controller
+
+SPI1 has 4 bytes of registers for an address in the model, and 64 for data. A guest can ask for a
+longer phase, with its own transactions as with the controller's commands. The model cuts it there
+and says so:
+
+```text
+U <time_ns> spi1 <20 for an address, 28 for data sent, 2c for data received> <bytes asked for>
+```
+
+The offset is that of the register which sets the length: SPI_USER1, SPI_MOSI_DLEN, SPI_MISO_DLEN. A
+program by the controller's own command counts as data sent. The manual allows 64 bytes in one burst
+without DMA (TRM v5.9, 20.3). "If the data length is over 64 bytes, the extra part will be written
+from SPI_W0_REG", it says of received data (20.3.4). The rest of a longer address comes from
+SPI_SLV_WR_STATUS_REG (register 20.13). Nobody has checked here in which order a chip does that, so
+the model does not imitate it. Before patch 0021 it sent what lay behind the registers in the memory
+of the host, and wrote a longer answer there.
+
+The other controllers have the same limit without a record. They have no device in the lab, and with
+DMA, which the model does not have, a longer phase is ordinary there.
 
 Patch 0021 also changes QEMU's flash itself where the datasheet leaves no doubt. It takes one
 command each time it is selected. An erase takes the whole sector or block around its address (7.17

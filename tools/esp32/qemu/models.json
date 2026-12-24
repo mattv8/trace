@@ -925,7 +925,7 @@
   },
   {
     "name": "trace-spi-flash",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -957,6 +957,12 @@
         "basis": "assumed",
         "reference": "GigaDevice GD25Q32C datasheet, Fast Read Quad I/O (EBh) command",
         "text": "The flash model expects four dummy clocks for Fast Read Quad I/O, as the GigaDevice datasheet describes. The project read this from a search excerpt, not from the datasheet PDF. If this assumption is wrong, the flash model returns shifted data for Quad I/O reads, silently, and the firmware sees the wrong bytes."
+      },
+      {
+        "id": "phase-ends-with-its-registers",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, sections 20.3 (at most 64 bytes in one burst without DMA) and 20.3.4 (a longer reception goes on at SPI_W0), Registers 20.2 and 20.13 (the rest of a longer address); esp32_spi_bytes_held in hw/ssi/esp32_spi.c",
+        "text": "A controller sends and keeps at most 4 bytes of an address and 64 bytes of data in one transaction, and the model cuts a longer phase there. The manual says that the chip goes on, at SPI_W0 with received data and in SPI_SLV_WR_STATUS_REG with an address; the project did not check in which order it does that. On SPI1, the flash's controller, a longer phase gives a U record of block spi1, with the offset of the register that sets the length and the bytes that the guest asked for. If this assumption is wrong, such a run fails visibly and needlessly. The other controllers have no device in the model and give no record, so a guest that sends a longer phase there, which is ordinary with the DMA that the model does not have, sends something else than on the chip, silently."
       }
     ]
   },
@@ -1204,7 +1210,7 @@
   },
   {
     "name": "trace-brownout",
-    "version": "4",
+    "version": "5",
     "validation": "self-authored",
     "rules": [
       {
@@ -1348,8 +1354,8 @@
       {
         "id": "flash-commands-like-the-chip",
         "basis": "assumed",
-        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, table 2, note 10 and sections 6 and 7.1 to 7.35; followed_flash_commands and esp32_flash_command in hw/xtensa/esp32.c, m25p80_transfer8 and m25p80_cs in hw/block/m25p80.c",
-        "text": "The model's flash carries out these commands of the GD25Q32C like the chip: write enable and write disable (06, 04), a write of a status register that sets at most the quad enable bit (01, 31), the program of a page (02), the erases (20, 52, D8, 60, C7), the reset (66, 99) and the release from power-down (AB). Every other command that does not only read gives a U record of block spi_flash at every supply: one that the model or the chip does not have, one with more bytes than the chip takes, a write of another status bit, and a dual or quad I/O read that asks for the continuous read mode. From then on the chip may hold something else than the model's flash, or answer in another way. The flash takes one command each time it is selected. The model's flash is never busy, it keeps its write enable latch after a change, it loses its status registers at every reset of the ESP32 except a CPU reset, and it answers some reads in its own way. It gets whole bytes from the controller, and does not see their lines, the order of their bits, the clock, a length that is no whole number of bytes, or a chip select that the guest holds. If this assumption is wrong, or a guest depends on one of these differences, such as one that forgets a write enable or does not wait for the end of a change, the guest works here and not on the chip, silently."
+        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, table 2, note 10 and sections 6 and 7.1 to 7.35; followed_flash_commands, esp32_flash_follows and esp32_flash_command in hw/xtensa/esp32.c, m25p80_transfer8 and m25p80_cs in hw/block/m25p80.c",
+        "text": "The model's flash carries out these commands of the GD25Q32C like the chip: write enable and write disable (06, 04), a write of a status register that sets at most the quad enable bit (01, 31), the program of a page with up to 256 bytes (02), the erases (20, 52, D8, 60, C7), the reset (66, 99) and the release from power-down (AB). Every other command that does not only read gives a U record of block spi_flash at every supply: one that the model or the chip does not have, one with more bytes than the chip takes, a write of another status bit, and a dual or quad I/O read that asks for the continuous read mode. From then on the chip may hold something else than the model's flash, or answer in another way. The list is that of the GD25Q32C, the part of a 4 MB image. The parts that QEMU takes for 2, 8 and 16 MB were not compared with their datasheets. They are judged by the same list, but for the writes of a status register, because other chips keep quad enable elsewhere, so a missing record proves nothing there. The flash takes one command each time it is selected. The model's flash is never busy, it keeps its write enable latch after a change, it loses its status registers and its write enable latch at every reset of the ESP32 except a CPU reset, and it answers some reads in its own way. It gets whole bytes from the controller, and does not see their lines, the order of their bits, the clock, a length that is no whole number of bytes, or a chip select that the guest holds. If this assumption is wrong, or a guest depends on one of these differences, such as one that forgets a write enable or does not wait for the end of a change, the guest works here and not on the chip, silently."
       },
       {
         "id": "flash-supply-is-the-chips",

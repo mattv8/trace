@@ -55,7 +55,9 @@ let RMT pulses follow a change of their clock, and make repeated runs of one scr
 give the same records. This was tried with this project's ESP32 guests and without a
 network. The records of a [networked run](#networked-runs) come at other times in each
 run; see [what was tried](../tools/esp32/qemu/README.md#patches-0022-and-0023-the-same-records-at-every-run).
-Patches 0025 and 0026 keep a CPU that has run away from stopping the emulator.
+Patches 0025 and 0026 cure two writes with which a CPU that has run away stopped the
+emulator. A few others still can, and such a run does not pass; see
+[which ones](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
 Rebuild the image after changing the series.
 These changes do not turn an emulated run into a hardware measurement.
 

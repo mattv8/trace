@@ -74,6 +74,12 @@ Use the full ordering code as the MPN. The supported parts are:
 | ESP32-WROOM-32UE-N8, -H8 | `esp32-wroom-32ue-n8` | 8 MiB |
 | ESP32-WROOM-32UE-N16 | `esp32-wroom-32ue-n16` | 16 MiB |
 
+Flash commands are compared with the datasheet of the 4 MiB part only. A command
+that the emulator does not carry out like that part leaves a record of an
+unmodelled write, and the passing checks of the run become unknown. For 8 and
+16 MiB a missing record proves nothing. The emulator's README lists the
+[commands of the flash](../tools/esp32/qemu/README.md#the-commands-of-the-flash).
+
 The WROOM-32E and -32UE variants with PSRAM (-N4R2, -N8R2 and -N16R2)
 are recognised but cannot run. They can be declared with their own unsupported
 target and an HTTPS source for an exception. They cannot be declared

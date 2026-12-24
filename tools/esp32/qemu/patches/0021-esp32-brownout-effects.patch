@@ -1,4 +1,4 @@
-From c4985ef3eed60972f258bb7f4afdb7440e25b9ed Mon Sep 17 00:00:00 2001
+From cd7ecdb492f612e1ef3d0e79d9971bfc92e09479 Mon Sep 17 00:00:00 2001
 From: Trace <trace@example.invalid>
 Date: Wed, 23 Dec 2026 17:56:42 -0700
 Subject: [PATCH] esp32: the brown-out detector against the declared supply
@@ -46,7 +46,16 @@ what the chip does: with a command that it does not follow or that the chip does
 have, with more bytes than the chip takes, with a status bit other than quad enable,
 and with a dual or quad I/O read that asks for the continuous read mode. The flash
 device tells of each command when it is deselected, with the bytes as the chip gets
-them, so it does not matter which part of a transaction carried them.
+them, so it does not matter which part of a transaction carried them. All this has been
+compared with the GD25Q32C, the part of a 4 MB image. The parts that QEMU takes for
+other sizes keep quad enable elsewhere, so a write of their status registers is not
+judged.
+
+The controllers sent what lay behind their registers in the memory of the host, and
+wrote a longer answer there: 4 KB on SPI2, which is ordinary with DMA, ended the
+emulator. Now a phase ends with its registers, 4 bytes for an address and 64 for data.
+On the flash's controller a longer one is reported as a U record of block spi1. The
+controller's own status write sends two bytes with SPI_WRSR_2B set.
 
 The flash device itself now does what the datasheet says of the commands that it
 follows. It takes one command each time it is selected. An erase takes the whole
@@ -70,21 +79,21 @@ has covered since does not reset the chip a second time.
  hw/misc/esp32_dport.c                   |   44 +-
  hw/misc/esp32_rtc_cntl.c                |  142 +-
  hw/net/esp32_wifi.c                     |   40 +-
- hw/ssi/esp32_spi.c                      |   48 +
- hw/xtensa/esp32.c                       |  251 +++-
+ hw/ssi/esp32_spi.c                      |   91 +-
+ hw/xtensa/esp32.c                       |  269 +++-
  hw/xtensa/esp32_fault.c                 |    9 +-
  include/hw/block/flash.h                |   11 +
  include/hw/gpio/esp32_gpio.h            |    3 +
  include/hw/misc/esp32_dport.h           |    7 +
  include/hw/misc/esp32_rtc_cntl.h        |   25 +-
  include/hw/net/esp32_wifi.h             |    7 +
- include/hw/ssi/esp32_spi.h              |   26 +
- include/hw/xtensa/esp32.h               |   13 +
+ include/hw/ssi/esp32_spi.h              |   27 +
+ include/hw/xtensa/esp32.h               |   15 +
  tests/qtest/esp32-faults-test.c         |  179 ++-
- tests/qtest/esp32-lab.h                 |   17 +-
+ tests/qtest/esp32-lab.h                 |   28 +-
  tests/qtest/meson.build                 |    1 +
- tests/qtest/trace-esp32-brownout-test.c | 1695 +++++++++++++++++++++++
- 19 files changed, 2462 insertions(+), 120 deletions(-)
+ tests/qtest/trace-esp32-brownout-test.c | 1912 +++++++++++++++++++++++
+ 19 files changed, 2744 insertions(+), 130 deletions(-)
  create mode 100644 tests/qtest/trace-esp32-brownout-test.c
 
 diff --git a/hw/block/m25p80.c b/hw/block/m25p80.c
@@ -695,7 +704,7 @@ index 9d128cf..f38dad3 100644
  }
  
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
-index 61c3731..0ccc2dc 100644
+index 61c3731..6dfc55e 100644
 --- a/hw/ssi/esp32_spi.c
 +++ b/hw/ssi/esp32_spi.c
 @@ -11,6 +11,7 @@
@@ -714,7 +723,7 @@ index 61c3731..0ccc2dc 100644
  
  
  
-@@ -181,8 +183,51 @@ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
+@@ -181,15 +183,80 @@ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
      }
  }
  
@@ -757,8 +766,30 @@ index 61c3731..0ccc2dc 100644
 +    s->flash_suspend = level;
 +}
 +
++/*
++ * An address has 4 bytes of registers in the model, and data 64. The chip goes on with a longer
++ * phase: it takes the rest of an address from SPI_SLV_WR_STATUS_REG, and received data starts
++ * again at SPI_W0 (TRM v5.9, registers 20.2 and 20.13, section 20.3.4). The model cuts it. For
++ * the flash's controller it reports the register that sets the length, and the bytes that the
++ * guest asked for. The others have no device here. There a longer phase is an ordinary one that
++ * uses DMA, which the model does not have.
++ */
++static int esp32_spi_bytes_held(Esp32SpiState *s, hwaddr length_reg, int bytes, int held)
++{
++    if (bytes <= held) {
++        return bytes;
++    }
++    if (s->main_flash) {
++        esp32_trace_unmodelled("spi1", length_reg, bytes);
++    }
++    return held;
++}
++
  static void esp32_spi_transaction(Esp32SpiState *s, Esp32SpiTransaction *t)
  {
++    const int tx_bytes = esp32_spi_bytes_held(s, A_SPI_MOSI_DLEN, t->data_tx_bytes, sizeof(s->data_reg));
++    const int rx_bytes = esp32_spi_bytes_held(s, A_SPI_MISO_DLEN, t->data_rx_bytes, sizeof(s->data_reg));
++
 +    /* PIN bit 0 disables CS0, the flash's; CS1 selects a PSRAM */
 +    if (s->main_flash && !(s->pin_reg & 1)) {
 +        qemu_irq_pulse(s->flash_used);
@@ -766,7 +797,80 @@ index 61c3731..0ccc2dc 100644
      esp32_spi_cs_set(s, 0);
      esp32_spi_txrx_buffer(s, &t->cmd, t->cmd_bytes, 0);
      esp32_spi_txrx_buffer(s, &t->addr, t->addr_bytes, 0);
-@@ -436,6 +481,9 @@ static void esp32_spi_init(Object *obj)
+     for (int i = 0; i < t->dummy_bytes; ++i) {
+         ssi_transfer(s->spi, 0);
+     }
+-    esp32_spi_txrx_buffer(s, t->data, t->data_tx_bytes, t->data_rx_bytes);
++    esp32_spi_txrx_buffer(s, t->data, tx_bytes, rx_bytes);
+     esp32_spi_cs_set(s, 1);
+ }
+ 
+@@ -272,6 +339,13 @@ static int esp32_spi_dummy_bytes(Esp32SpiState *s, int addr_bits,
+     return MAX((addr_bits + cycles * lines) / 8 - addr_bytes, 0);
+ }
+ 
++static int esp32_spi_addr_bytes(Esp32SpiState *s)
++{
++    const int bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
++
++    return esp32_spi_bytes_held(s, A_SPI_USER1, bytes, sizeof(s->addr_reg));
++}
++
+ static void maybe_encrypt_data(Esp32SpiState *s)
+ {
+     Esp32FlashEncryptionState* flash_enc = esp32_flash_encryption_find();
+@@ -288,7 +362,7 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+     switch (cmd_reg) {
+     case R_SPI_CMD_READ_MASK:
+         t.cmd = CMD_READ;
+-        t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
++        t.addr_bytes = esp32_spi_addr_bytes(s);
+         t.addr = bswap32(s->addr_reg) >> (32 - t.addr_bytes * 8);
+         t.data = &s->data_reg[0];
+         t.data_rx_bytes = bitlen_to_bytes(s->miso_dlen_reg);
+@@ -317,14 +391,14 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+     case R_SPI_CMD_WRSR_MASK:
+         t.cmd = CMD_WRSR;
+         t.data = &s->status_reg;
+-        t.data_tx_bytes = 1;
++        t.data_tx_bytes = FIELD_EX32(s->ctrl_reg, SPI_CTRL, WRSR_2B) ? 2 : 1;
+         break;
+ 
+     case R_SPI_CMD_PP_MASK:
+         maybe_encrypt_data(s);
+         t.cmd = CMD_PP;
+         t.data = &s->data_reg[0];
+-        t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
++        t.addr_bytes = esp32_spi_addr_bytes(s);
+         t.addr = bswap32(s->addr_reg) >> 8;
+         t.data = &s->data_reg[0];
+         t.data_tx_bytes = s->addr_reg >> 24;
+@@ -332,13 +406,13 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+ 
+     case R_SPI_CMD_SE_MASK:
+         t.cmd = CMD_SE;
+-        t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
++        t.addr_bytes = esp32_spi_addr_bytes(s);
+         t.addr = bswap32(s->addr_reg) >> (32 - t.addr_bytes * 8);
+         break;
+ 
+     case R_SPI_CMD_BE_MASK:
+         t.cmd = CMD_BE;
+-        t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
++        t.addr_bytes = esp32_spi_addr_bytes(s);
+         t.addr = bswap32(s->addr_reg) >> (32 - t.addr_bytes * 8);
+         break;
+ 
+@@ -365,7 +439,7 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+             t.cmd_bytes = 0;
+         }
+         if (FIELD_EX32(s->user_reg, SPI_USER, ADDR)) {
+-            t.addr_bytes = bitlen_to_bytes(FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN));
++            t.addr_bytes = esp32_spi_addr_bytes(s);
+             t.addr = bswap32(s->addr_reg);
+         }
+         if (FIELD_EX32(s->user_reg, SPI_USER, DUMMY)) {
+@@ -436,6 +510,9 @@ static void esp32_spi_init(Object *obj)
  
      s->spi = ssi_create_bus(DEVICE(s), "spi");
      qdev_init_gpio_out_named(DEVICE(s), &s->cs_gpio[0], SSI_GPIO_CS, ESP32_SPI_CS_COUNT);
@@ -777,7 +881,7 @@ index 61c3731..0ccc2dc 100644
  
  static Property esp32_spi_properties[] = {
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index 5c2d417..17c7421 100644
+index 5c2d417..e64ad5d 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -23,6 +23,7 @@
@@ -814,7 +918,7 @@ index 5c2d417..17c7421 100644
  }
  
  void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
-@@ -217,6 +223,192 @@ void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
+@@ -217,6 +223,209 @@ void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
      esp32_soc_reset_with(soc, &esp32_reset_specs[kind]);
  }
  
@@ -922,7 +1026,7 @@ index 5c2d417..17c7421 100644
 +    { 0x06, 0, 0 }, { 0x04, 0, 0 },             /* write enable, write disable */
 +    /* Status registers. S9 enables the quad commands; a write leaves S0, S1, S10 and S15. */
 +    { 0x01, 0x03, 1, 30000 }, { 0x31, 0x86, 1, 30000 },
-+    { 0x02, 0xff, UINT32_MAX, 2400 },           /* program of a page */
++    { 0x02, 0xff, 3 + 256, 2400 },              /* program of a page, whose last 256 bytes count */
 +    { 0x20, 0xff, 3, 300000 },                  /* erase of 4 KB, */
 +    { 0x52, 0xff, 3, 1600000 },                 /* 32 KB, */
 +    { 0xd8, 0xff, 3, 2000000 },                 /* 64 KB, */
@@ -939,6 +1043,24 @@ index 5c2d417..17c7421 100644
 +        }
 +    }
 +    return NULL;
++}
++
++/*
++ * Whether the model's flash carries out a command as the chip does, in the form in which it came.
++ * The table has been compared with the GD25Q32C only. The parts that QEMU takes for images of other
++ * sizes keep quad enable elsewhere, so there a write of a status register is not judged.
++ */
++static bool esp32_flash_follows(const Esp32SocState *s, const M25P80Command *command,
++                                const FollowedFlashCommand *followed)
++{
++    if (!followed) {
++        return false;
++    }
++    if (!s->flash_is_gd25q32 && (followed->opcode == 0x01 || followed->opcode == 0x31)) {
++        return true;
++    }
++    return command->count - 1 <= followed->most_bytes &&
++           !(command->bytes[1] & ~followed->known_bits);
 +}
 +
 +/*
@@ -965,8 +1087,7 @@ index 5c2d417..17c7421 100644
 +            esp32_spi_flash_cut(spi);
 +        }
 +    }
-+    if (!followed || command->count - 1 > followed->most_bytes ||
-+        command->bytes[1] & ~followed->known_bits || esp32_flash_in_doubt(s)) {
++    if (!esp32_flash_follows(s, command, followed) || esp32_flash_in_doubt(s)) {
 +        esp32_spi_flash_doubt(spi, opcode);
 +    }
 +}
@@ -1007,7 +1128,7 @@ index 5c2d417..17c7421 100644
  /*
   * CHIP_PU has to stay low this long to reset the chip, and before its first rise
   * for the supply to settle (ESP32 datasheet v5.3, table 2-4, tRST and tSTBL)
-@@ -250,14 +442,22 @@ static void esp32_set_chip_enable(void *opaque, bool enabled)
+@@ -250,14 +459,22 @@ static void esp32_set_chip_enable(void *opaque, bool enabled)
          esp32_trace_unmodelled("chip_pu", 0, now - s->chip_off_ns);
      }
      esp32_soc_reset_with(s, &esp32_reset_specs[ESP32_RESET_POWERON]);
@@ -1031,7 +1152,7 @@ index 5c2d417..17c7421 100644
  }
  
  static const Esp32LabPowerOps esp32_lab_power_ops = {
-@@ -315,6 +515,14 @@ static void esp32_power_up_cpu(XtensaCPU *cpu)
+@@ -315,6 +532,14 @@ static void esp32_power_up_cpu(XtensaCPU *cpu)
      env->ccount_time = env->time_base;
  }
  
@@ -1046,7 +1167,7 @@ index 5c2d417..17c7421 100644
  static void esp32_dig_reset(void *opaque, int n, int level)
  {
      if (level) {
-@@ -363,10 +571,13 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -363,10 +588,13 @@ static void esp32_soc_reset(DeviceState *dev)
      Esp32SocState *s = ESP32_SOC(dev);
      bool power_down = s->chip_off && !s->chip_held;
      bool power_up = s->chip_held && !s->chip_off;
@@ -1062,7 +1183,7 @@ index 5c2d417..17c7421 100644
          s->requested_reset = 0;
          return;
      }
-@@ -379,12 +590,19 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -379,12 +607,19 @@ static void esp32_soc_reset(DeviceState *dev)
      if (s->requested_reset == 0) {
          s->requested_reset = ESP32_SOC_RESET_ALL;
      }
@@ -1082,7 +1203,7 @@ index 5c2d417..17c7421 100644
      if (power_down) {
          esp32_clear_memories(s);
      }
-@@ -457,6 +675,9 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -457,6 +692,9 @@ static void esp32_soc_reset(DeviceState *dev)
          }
      }
      if (s->requested_reset & ESP32_SOC_RESET_PROCPU) {
@@ -1092,7 +1213,7 @@ index 5c2d417..17c7421 100644
          xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
          remove_cpu_watchpoints(&s->cpu[0]);
          cpu_reset(CPU(&s->cpu[0]));
-@@ -715,6 +936,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -715,6 +953,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -1111,7 +1232,7 @@ index 5c2d417..17c7421 100644
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -795,8 +1028,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -795,8 +1045,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
          const hwaddr spi_base[] = {
              DR_REG_SPI0_BASE, DR_REG_SPI1_BASE, DR_REG_SPI2_BASE, DR_REG_SPI3_BASE
          };
@@ -1122,7 +1243,7 @@ index 5c2d417..17c7421 100644
          qdev_realize(DEVICE(&s->spi[i]), &s->periph_bus, &error_fatal);
  
          esp32_soc_add_periph_device(sys_mem, &s->spi[i], spi_base[i]);
-@@ -1031,6 +1264,8 @@ static void esp32_soc_init(Object *obj)
+@@ -1031,6 +1281,8 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rgb", &s->rgb, TYPE_ESP_RGB);
  
      qdev_init_gpio_in_named(DEVICE(s), esp32_dig_reset, ESP32_RTC_DIG_RESET_GPIO, 1);
@@ -1131,10 +1252,11 @@ index 5c2d417..17c7421 100644
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_fault_stall, ESP32_FAULT_STALL_GPIO, ESP32_CPU_COUNT);
-@@ -1120,6 +1355,8 @@ static void esp32_machine_init_spi_flash(Esp32SocState *ss, BlockBackend* blk)
+@@ -1120,6 +1372,9 @@ static void esp32_machine_init_spi_flash(Esp32SocState *ss, BlockBackend* blk)
      qdev_realize_and_unref(flash_dev, spi_bus, &error_fatal);
      qdev_connect_gpio_out_named(spi_master, SSI_GPIO_CS, 0,
                                  qdev_get_gpio_in_named(flash_dev, SSI_GPIO_CS, 0));
++    ss->flash_is_gd25q32 = !strcmp(flash_chip_model, "gd25q32");
 +    ss->flash_command.notify = esp32_flash_command;
 +    m25p80_add_command_notifier(flash_dev, &ss->flash_command);
  }
@@ -1333,7 +1455,7 @@ index 47d2fe5..643cc75 100644
  
  #endif
 diff --git a/include/hw/ssi/esp32_spi.h b/include/hw/ssi/esp32_spi.h
-index 143cb21..046d491 100644
+index 143cb21..c697830 100644
 --- a/include/hw/ssi/esp32_spi.h
 +++ b/include/hw/ssi/esp32_spi.h
 @@ -10,6 +10,11 @@
@@ -1378,11 +1500,19 @@ index 143cb21..046d491 100644
  
  REG32(SPI_CMD, 0x00)
      FIELD(SPI_CMD, READ, 31, 1)
+@@ -59,6 +85,7 @@ REG32(SPI_ADDR, 0x04)
+ REG32(SPI_CTRL, 0x08)
+     FIELD(SPI_CTRL, FREAD_QIO, 24, 1)
+     FIELD(SPI_CTRL, FREAD_DIO, 23, 1)
++    FIELD(SPI_CTRL, WRSR_2B, 22, 1)
+ REG32(SPI_STATUS, 0x10)
+     FIELD(SPI_STATUS, STATUS, 0, 16)
+ 
 diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
-index 2c4c923..2fa08a7 100644
+index 2c4c923..a3ddc74 100644
 --- a/include/hw/xtensa/esp32.h
 +++ b/include/hw/xtensa/esp32.h
-@@ -78,6 +78,18 @@ typedef struct Esp32SocState {
+@@ -78,6 +78,20 @@ typedef struct Esp32SocState {
      /* The machine's first reset has run; the time the enable last fell */
      bool reset_done;
      int64_t chip_off_ns;
@@ -1398,10 +1528,12 @@ index 2c4c923..2fa08a7 100644
 +    bool flash_watched;
 +    /* Told of each command to the main flash */
 +    Notifier flash_command;
++    /* The main flash is the part that the table of its commands describes */
++    bool flash_is_gd25q32;
  
      /* Stall levels of scheduled faults (ESP32_FAULT_STALL_GPIO), per CPU */
      bool fault_stall[ESP32_CPU_COUNT];
-@@ -104,6 +116,7 @@ typedef enum Esp32ResetKind {
+@@ -104,6 +118,7 @@ typedef enum Esp32ResetKind {
      ESP32_RESET_RTCWDT_SYS,
      ESP32_RESET_RTCWDT_RTC,
      ESP32_RESET_POWERON,
@@ -1717,7 +1849,7 @@ index 33f5bdb..14b0400 100644
      g_test_add_func("/xtensa/trace/esp32/faults/rtc-narrow-reads-return-bytes", test_rtc_narrow_reads_return_bytes);
      g_test_add_func("/xtensa/trace/esp32/faults/icount-auto-refused", test_icount_auto_refused);
 diff --git a/tests/qtest/esp32-lab.h b/tests/qtest/esp32-lab.h
-index 6589095..af0d3f7 100644
+index 6589095..9aa66e8 100644
 --- a/tests/qtest/esp32-lab.h
 +++ b/tests/qtest/esp32-lab.h
 @@ -16,6 +16,8 @@
@@ -1729,23 +1861,36 @@ index 6589095..af0d3f7 100644
  
  #define SPI1_BASE 0x3ff42000
  #define SPI_CMD 0x00
-@@ -65,8 +67,8 @@ static inline QTestState *start(const char *script)
+@@ -65,21 +67,35 @@ static inline QTestState *start(const char *script)
      return start_with(script, "esp32,trace-end-ns=" END_NS, "");
  }
  
 -/* As start, with an erased flash */
 -static inline QTestState *start_with_flash(const char *script)
-+/* As start_with, with an erased flash */
-+static inline QTestState *start_on_flash(const char *script, const char *machine)
++/* As start_with, with an erased flash. The image's size decides on the part. */
++static inline QTestState *start_on_flash_of(size_t bytes, const char *script, const char *machine)
  {
      g_autofree char *flash = NULL;
      g_autofree char *drive = NULL;
-@@ -79,7 +81,16 @@ static inline QTestState *start_with_flash(const char *script)
-     g_assert_true(g_file_set_contents(flash, erased, FLASH_BYTES, NULL));
+     g_autofree char *arguments = NULL;
+-    g_autofree char *erased = g_malloc(FLASH_BYTES);
++    g_autofree char *erased = g_malloc(bytes);
+ 
+     esp32_tap_open(&tap);
+     flash = g_build_filename(tap.dir, "flash", NULL);
+-    memset(erased, 0xff, FLASH_BYTES);
+-    g_assert_true(g_file_set_contents(flash, erased, FLASH_BYTES, NULL));
++    memset(erased, 0xff, bytes);
++    g_assert_true(g_file_set_contents(flash, erased, bytes, NULL));
      drive = g_strdup_printf("-drive file=%s,if=mtd,format=raw", flash);
      arguments = lab_arguments(script, drive);
 -    return esp32_tap_start_args(&tap, "esp32,trace-end-ns=" END_NS, arguments);
 +    return esp32_tap_start_args(&tap, machine, arguments);
++}
++
++static inline QTestState *start_on_flash(const char *script, const char *machine)
++{
++    return start_on_flash_of(FLASH_BYTES, script, machine);
 +}
 +
 +/* As start, at a time when the flash has started up */
@@ -1772,10 +1917,10 @@ index 1881f23..cce85bd 100644
    (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
 diff --git a/tests/qtest/trace-esp32-brownout-test.c b/tests/qtest/trace-esp32-brownout-test.c
 new file mode 100644
-index 0000000..2c7b25e
+index 0000000..5340942
 --- /dev/null
 +++ b/tests/qtest/trace-esp32-brownout-test.c
-@@ -0,0 +1,1695 @@
+@@ -0,0 +1,1912 @@
 +/*
 + * The brown-out detector of the classic ESP32 machine against the supply that
 + * the lab script declares (V lines): its output, its interrupt, its reset, and
@@ -1821,16 +1966,25 @@ index 0000000..2c7b25e
 +#define LONGEST_PROGRAM_NS 2400000
 +#define LONGEST_ERASE_NS 300000000
 +
++#define SPI2_BASE 0x3ff64000
++#define SPI3_BASE 0x3ff65000
 +#define SPI_RDSR BIT(27)
++#define SPI_WRSR BIT(26)
 +#define SPI_SE BIT(24)
++#define SPI_BE BIT(23)
 +#define SPI_CE BIT(22)
++#define SPI_CTRL 0x08
++#define CTRL_WRSR_2B BIT(22)
++#define SPI_STATUS 0x10
 +#define SPI_USER 0x1c
++#define SPI_USER1 0x20
 +#define SPI_USER2 0x24
 +#define SPI_MOSI_DLEN 0x28
 +#define SPI_PIN 0x34
 +#define SPI_PIN_CS1_ONLY 5
 +#define SPI_USR BIT(18)
 +#define USER_COMMAND_PHASE BIT(31)
++#define USER_ADDRESS_PHASE BIT(30)
 +#define USER_MISO_PHASE BIT(28)
 +#define USER_MOSI_PHASE BIT(27)
 +/* GD25Q32C, table 6: from the lowest supply until the flash takes a command, tVSL */
@@ -2735,6 +2889,208 @@ index 0000000..2c7b25e
 +    stop(qts);
 +}
 +
++/* One transaction with an address of 3 bytes and with the phase of data that goes with the opcode */
++static void transfer_with_flash(QTestState *qts, uint8_t opcode, uint32_t address,
++                                uint32_t data_phase, unsigned bytes)
++{
++    const uint32_t length = data_phase == USER_MOSI_PHASE ? SPI_MOSI_DLEN : SPI_MISO_DLEN;
++
++    qtest_writel(qts, SPI1_BASE + SPI_USER2, 7u << 28 | opcode);
++    qtest_writel(qts, SPI1_BASE + SPI_USER1, 23u << 26);
++    qtest_writel(qts, SPI1_BASE + SPI_ADDR, address << 8);
++    qtest_writel(qts, SPI1_BASE + length, 8 * bytes - 1);
++    qtest_writel(qts, SPI1_BASE + SPI_USER, USER_COMMAND_PHASE | USER_ADDRESS_PHASE | data_phase);
++    qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_USR);
++}
++
++/*
++ * The controller has 64 bytes for data. Of more to send, it sends these, and reports the length:
++ * from the phases of the guest, and from the controller's own program, whose length has 8 bits.
++ */
++static void test_flash_longest_data_sent(void)
++{
++    static const struct {
++        bool own_program;
++        unsigned bytes;
++    } phases[] = {
++        { false, 64 }, { false, 65 }, { false, 256 }, { false, 257 }, { false, 4096 },
++        { true, 64 }, { true, 65 }, { true, 255 },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(phases); i++) {
++        const unsigned bytes = phases[i].bytes;
++        g_autofree char *record = g_strdup_printf("U %u spi1 28 %x\n", FLASH_STARTED_NS, bytes);
++        QTestState *qts = start_with_flash("");
++
++        qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_WREN);
++        for (unsigned word = 0; word < 16; word++) {
++            qtest_writel(qts, SPI1_BASE + SPI_W0 + 4 * word, word);
++        }
++        if (phases[i].own_program) {
++            qtest_writel(qts, SPI1_BASE + SPI_ADDR, 0x9000 | bytes << 24);
++            qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_PP);
++        } else {
++            transfer_with_flash(qts, 0x02, 0x9000, USER_MOSI_PHASE, bytes);
++        }
++        for (unsigned word = 0; word < 64; word++) {
++            g_assert_cmphex(flash_word(qts, 0x9000 + 4 * word), ==, word < 16 ? word : UINT32_MAX);
++        }
++        expect_records('U', bytes > 64 ? record : "");
++        stop(qts);
++    }
++}
++
++/* Nor does it keep more than 64 bytes of an answer, or write behind them: it goes on working */
++static void test_flash_longest_data_received(void)
++{
++    static const unsigned lengths[] = { 64, 65, 4096 };
++
++    for (size_t i = 0; i < 2 * G_N_ELEMENTS(lengths); i++) {
++        const unsigned bytes = lengths[i / 2];
++        g_autofree char *record = g_strdup_printf("U %u spi1 2c %x\n", FLASH_STARTED_NS, bytes);
++        QTestState *qts = start_with_flash("");
++
++        for (unsigned word = 0; word < 32; word++) {
++            program_flash_word(qts, 0x9000 + 4 * word, word);
++        }
++        if (i % 2) {
++            qtest_writel(qts, SPI1_BASE + SPI_ADDR, 0x9000);
++            qtest_writel(qts, SPI1_BASE + SPI_MISO_DLEN, 8 * bytes - 1);
++            qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_READ);
++        } else {
++            transfer_with_flash(qts, 0x03, 0x9000, USER_MISO_PHASE, bytes);
++        }
++        for (unsigned word = 0; word < 16; word++) {
++            g_assert_cmphex(qtest_readl(qts, SPI1_BASE + SPI_W0 + 4 * word), ==, word);
++        }
++        program_flash_word(qts, 0xa000, 0x0badcafe);
++        g_assert_cmphex(flash_word(qts, 0xa000), ==, 0x0badcafe);
++        expect_records('U', bytes > 64 ? record : "");
++        stop(qts);
++    }
++}
++
++/*
++ * The other controllers have the same limit, but no device. A longer phase is ordinary there, since
++ * it uses DMA, so it gives no record. It leaves the controller behind it alone.
++ */
++static void test_long_data_without_a_flash(void)
++{
++    QTestState *qts = start_with_flash("");
++
++    qtest_writel(qts, SPI3_BASE + SPI_W0, 0x0badcafe);
++    qtest_writel(qts, SPI2_BASE + SPI_MOSI_DLEN, 8 * 4096 - 1);
++    qtest_writel(qts, SPI2_BASE + SPI_MISO_DLEN, 8 * 4096 - 1);
++    qtest_writel(qts, SPI2_BASE + SPI_USER, USER_MOSI_PHASE | USER_MISO_PHASE);
++    qtest_writel(qts, SPI2_BASE + SPI_CMD, SPI_USR);
++    g_assert_cmphex(qtest_readl(qts, SPI3_BASE + SPI_W0), ==, 0x0badcafe);
++    expect_records('U', "");
++    stop(qts);
++}
++
++/*
++ * The controller has 4 bytes for an address. Of a longer one, it sends these, and reports the
++ * length: from the phases of the guest, and in each of its own commands that have an address.
++ */
++static void test_flash_longest_address(void)
++{
++    static const struct {
++        uint32_t command;
++        unsigned bits;
++        const char *records;
++    } addresses[] = {
++        { SPI_USR, 32, "" },
++        { SPI_USR, 33, "U 2000000 spi1 20 5\n" },
++        { SPI_USR, 64, "U 2000000 spi1 20 8\n" },
++        { SPI_READ, 64, "U 2000000 spi1 20 8\n" },
++        { SPI_PP, 64, "U 2000000 spi1 20 8\n" },
++        { SPI_SE, 64, "U 2000000 spi1 20 8\nU 2000000 spi_flash 20 0\n" },
++        { SPI_BE, 64, "U 2000000 spi1 20 8\nU 2000000 spi_flash d8 0\n" },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(addresses); i++) {
++        QTestState *qts = start_with_flash("");
++
++        if (addresses[i].command == SPI_USR) {
++            /* A program: the fourth byte of the address is its only byte of data */
++            qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_WREN);
++            qtest_writel(qts, SPI1_BASE + SPI_USER2, 7u << 28 | 0x02);
++            qtest_writel(qts, SPI1_BASE + SPI_USER, USER_COMMAND_PHASE | USER_ADDRESS_PHASE);
++        }
++        qtest_writel(qts, SPI1_BASE + SPI_USER1, (addresses[i].bits - 1) << 26);
++        qtest_writel(qts, SPI1_BASE + SPI_ADDR, 0x00900055);
++        qtest_writel(qts, SPI1_BASE + SPI_CMD, addresses[i].command);
++        qtest_writel(qts, SPI1_BASE + SPI_USER1, 23u << 26);
++        g_assert_cmphex(flash_word(qts, 0x9000), ==,
++                        addresses[i].command == SPI_USR ? 0xffffff55 : UINT32_MAX);
++        expect_records('U', addresses[i].records);
++        stop(qts);
++    }
++}
++
++/*
++ * With SPI_WRSR_2B the controller's own status write sends both bytes of SPI_STATUS, which ESP-IDF
++ * uses in esp_rom_spiflash_unlock. The chip takes one byte (7.5), so this form is reported.
++ */
++static void test_flash_status_write_of_two_bytes(void)
++{
++    for (unsigned two = 0; two < 2; two++) {
++        QTestState *qts = start_with_flash("");
++
++        qtest_writel(qts, SPI1_BASE + SPI_CTRL, two ? CTRL_WRSR_2B : 0);
++        qtest_writel(qts, SPI1_BASE + SPI_STATUS, 0x0200);
++        qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_WREN);
++        qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_WRSR);
++        g_assert_cmphex(flash_answer(qts, 0x35), ==, two ? 0x02 : 0x00);
++        expect_records('U', two ? "U 2000000 spi_flash 1 7530\n" : "");
++        stop(qts);
++    }
++}
++
++/*
++ * For images of other sizes QEMU takes other parts, whose status registers differ. No write of
++ * them is a difference to the chip there, first of all the one with which ESP-IDF enables quad
++ * reads. A dip cuts it all the same. The other commands are judged as on every part.
++ */
++static void test_flash_of_other_sizes(void)
++{
++    static const struct {
++        size_t megabytes;
++        uint8_t quad_enable[3];
++        uint8_t count;
++        uint8_t status_read;
++        uint8_t status;
++    } parts[] = {
++        { 2, { 0x31, 0x02 }, 2, 0x35, 0x02 },
++        { 2, { 0x01, 0x00, 0x02 }, 3, 0x35, 0x02 },
++        { 8, { 0x31, 0x42 }, 2, 0x35, 0x02 },
++        { 16, { 0x01, 0x40 }, 2, 0x05, 0x40 },
++    };
++
++    for (size_t i = 0; i < 2 * G_N_ELEMENTS(parts); i++) {
++        static const uint8_t suspend[] = { 0x75 }, long_disable[] = { 0x04, 0x00 };
++        const uint8_t opcode = parts[i / 2].quad_enable[0];
++        const bool in_a_dip = i % 2;
++        g_autofree char *cut = g_strdup_printf("U 3000000 spi_flash %x 7148\n", opcode);
++        QTestState *qts = start_on_flash_of(parts[i / 2].megabytes << 20,
++                                            in_a_dip ? "V 3000000 2600\n" : "",
++                                            "esp32,trace-end-ns=" END_NS);
++
++        qtest_clock_step(qts, FLASH_STARTED_NS);
++        qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_WREN);
++        send_to_flash(qts, parts[i / 2].quad_enable, parts[i / 2].count, 1);
++        g_assert_cmphex(flash_answer(qts, parts[i / 2].status_read), ==, parts[i / 2].status);
++        qtest_clock_step(qts, 30000000);
++        expect_records('U', in_a_dip ? cut : "");
++        if (!in_a_dip) {
++            send_to_flash(qts, suspend, sizeof(suspend), 1);
++            send_to_flash(qts, long_disable, sizeof(long_disable), 1);
++            expect_records('U', "U 32000000 spi_flash 75 0\nU 32000000 spi_flash 4 0\n");
++        }
++        stop(qts);
++    }
++}
++
 +/* A write of status register 1 without data is not carried out: the write-enable stays (7.5) */
 +static void test_flash_status_write_without_data(void)
 +{
@@ -3439,6 +3795,12 @@ index 0000000..2c7b25e
 +        { "flash/status-bits", test_flash_status_bits },
 +        { "flash/erase-inside-a-sector", test_flash_erase_inside_a_sector },
 +        { "flash/program-stays-in-its-page", test_flash_program_stays_in_its_page },
++        { "flash/longest-data-sent", test_flash_longest_data_sent },
++        { "flash/longest-data-received", test_flash_longest_data_received },
++        { "flash/long-data-without-a-flash", test_long_data_without_a_flash },
++        { "flash/longest-address", test_flash_longest_address },
++        { "flash/status-write-of-two-bytes", test_flash_status_write_of_two_bytes },
++        { "flash/other-sizes", test_flash_of_other_sizes },
 +        { "flash/status-write-without-data", test_flash_status_write_without_data },
 +        { "flash/reset-keeps-quad-enable", test_flash_reset_keeps_quad_enable },
 +        { "flash/status-after-a-reset-of-the-chip", test_flash_status_after_a_reset_of_the_chip },
