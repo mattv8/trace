@@ -1,7 +1,7 @@
 """Contract for the resistance, inductance and capacitance between a net's pads, extracted from a board."""
 
 from collections import Counter
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, Field, FiniteFloat, model_validator
 
@@ -9,16 +9,19 @@ from .contract_base import (
     Contract,
     Identifier,
     Name,
+    Nonnegative,
     Number,
     Pair,
     PinRef,
     Positive,
 )
 from .parasitics.linear import positive_definite
-from .parasitics.stack import Stackup, checked
+from .parasitics.stack import Stackup, checked, refuse_impossible
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Ratio = Annotated[FiniteFloat, Field(gt=0, le=100)]
+Sentence = Annotated[str, Field(min_length=1, max_length=512)]
+LimitName = Literal["highest_hz", "void_share", "neighbour_share", "parallel_share", "crowding_share", "contact_share"]
 
 
 class Terminal(Contract):
@@ -90,6 +93,11 @@ class DeclaredStack(Contract):
     permittivity: list[Number] | None = Field(default=None, max_length=63)
     solder_mask: Pair | None = None
 
+    @model_validator(mode="after")
+    def belongs_to_a_board(self):
+        refuse_impossible(self.stackup())
+        return self
+
     def stackup(self) -> Stackup:
         return checked(Stackup(**self.model_dump()))
 
@@ -97,20 +105,30 @@ class DeclaredStack(Contract):
 class Provenance(Contract):
     """What the values were extracted from and how far they can be trusted.
 
-    With its `stack`, an entry can be checked against any filled board of its design.
+    `method` names who made them: `METHOD` of `parasitics`, or for example a measurement. With its `stack`, an extracted
+    entry can be compared with any filled board of its design. `opened_limits` lists extraction limits above their default.
+
+    `resistance`, `inductance` and `capacitance` are ranges for corner factors on the values. That of the resistance is the
+    one at direct current. `fast_resistance` is the highest expected resistance at `highest_hz` as a ratio of the declared
+    one. It is no such factor, because `damping_ohm` stands for the added loss. The inductance holds from `lowest_hz` to
+    `highest_hz`. An entry without inductance stands for the copper up to `resistive_to_hz`. Every run repeats the `doubts`.
     """
 
     board_sha256: Digest
     stack_sha256: Digest
     stack: DeclaredStack | None = None
     method: Name
+    opened_limits: dict[LimitName, Nonnegative] | None = None
     temperature_c: Annotated[FiniteFloat, Field(gt=-273.15, le=1000)]
     resistance: Range
-    inductance: Range
-    capacitance: Range
+    fast_resistance: Ratio | None = None
+    inductance: Range | None = None
+    capacitance: Range | None = None
     lowest_hz: Annotated[FiniteFloat, Field(ge=0)]
     highest_hz: Positive
-    assumptions: list[Annotated[str, Field(min_length=1, max_length=512)]] = Field(max_length=32)
+    resistive_to_hz: Positive | None = None
+    assumptions: list[Sentence] = Field(max_length=32)
+    doubts: list[Sentence] = Field(default_factory=list, max_length=8)
 
     @model_validator(mode="after")
     def names_its_own_stack(self):
@@ -146,6 +164,7 @@ class Interconnect(Contract):
         if nodes - self._reached():
             raise ValueError("every network node must connect to the anchor")
         self._validate_couplings()
+        self._validate_ranges()
         return self
 
     def _reached(self) -> set[str]:
@@ -181,6 +200,12 @@ class Interconnect(Contract):
             # A network that could deliver energy would let the solver invent it.
             if not positive_definite(self._matrix(quantity)):
                 raise ValueError(f"the branch {quantity} matrix is not passive")
+
+    def _validate_ranges(self) -> None:
+        inductive = any(branch.inductance_h is not None for branch in self.branches)
+        for quantity, held in (("inductance", inductive), ("capacitance", bool(self.shunts))):
+            if held and getattr(self.provenance, quantity) is None:
+                raise ValueError(f"a network with {quantity} needs the range of its {quantity}")
 
     def _matrix(self, quantity: str) -> list[list[float]]:
         own = {branch.id: getattr(branch, quantity) for branch in self.branches}

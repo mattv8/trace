@@ -99,6 +99,15 @@ def pad_area(pad: list, center: Point) -> BaseGeometry:
     return around.union(drawing)
 
 
+def follows_zones(footprint: list, pad: list) -> bool:
+    """Whether the least distance of a zone holds for a pad, and `pad_area` gives its exact outline.
+
+    In KiCad a clearance of the pad or of its part replaces that of the zone, even with a smaller one.
+    """
+    return (str(pad[3]) in PAD_SHAPES and not _children(pad, "chamfer")
+            and not _children(pad, "clearance") and not _children(footprint, "clearance"))
+
+
 def _filled(item: list) -> BaseGeometry:
     """A drawn part of a pad. Closed ones count as filled."""
     line = drawn(item)

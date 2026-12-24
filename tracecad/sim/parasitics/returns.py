@@ -89,7 +89,7 @@ def through_plane(layout: Layout, return_net: str, plane: Plane, ends: list[End]
     Parallel ground copper would only lower the loop. A terminal without a return pad feeds the plane beneath it.
     """
     longest, shortest = (_to_plane([_settle(edge, plane) for edge in edges], name, plane, ends, layout.stack.via_plating_mm)
-                         for edges, name in loose_networks(layout, return_net))
+                         for edges, name in layout.once(loose_networks, return_net))
     return longest, shortest
 
 

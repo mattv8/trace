@@ -466,7 +466,7 @@ UNSUPPORTED = {
     "copper drawing": ('(gr_line (start 3 0) (end 5 0) (stroke (width 0.2)) (layer "F.Cu"))', "unassigned copper artwork"),
     "another plane": (_filled("NEXT", "F.Cu", "(xy 4 5) (xy 12 5) (xy 12 7) (xy 4 7)"), "the NEXT zone on F.Cu shares the return"),
     "second return plane": (_filled("GND", "B.Cu", "(xy 0 0) (xy 9 0) (xy 9 3) (xy 0 3)"), "GND fills 2 layers"),
-    "stale fill": ('(via (at 8 9) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "NEXT"))', "fill on In1.Cu touches NEXT"),
+    "fill over a via": ('(via (at 8 9) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "NEXT"))', "fill on In1.Cu touches NEXT"),
     "short to another net": ('(segment (start 8 3) (end 8 9) (width 0.3) (layer "F.Cu") (net "NEXT"))', "OUT touches NEXT on F.Cu"),
     "backdrilled via": ('(via (at 8 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (backdrill (size 0.5)) (net "OUT"))',
                         "unsupported via geometry"),
@@ -510,8 +510,8 @@ def _rule_area(corners, pour="not_allowed", layers="*.Cu"):
             f'(footprints allowed)) (polygon (pts {corners})))')
 
 
-# Whatever a current fill of the plane would have kept clear of.
-STALE = {
+# Whatever the fill of a plane has to keep clear of in its own file.
+CONTRADICTIONS = {
     "rule area": (_rule_area(ACROSS), "covers a rule area without copper"),
     "fill of another net": (_filled("NEXT", "In1.Cu", ACROSS).replace("(fill yes)", "(priority 1) (fill yes)"), "touches NEXT"),
     "curved track": ('(arc (start 8 9) (mid 9 10) (end 10 9) (width 0.3) (layer "In1.Cu") (net "NEXT"))', "touches NEXT"),
@@ -526,7 +526,7 @@ STALE = {
 }
 
 
-@pytest.mark.parametrize("extra, reason", STALE.values(), ids=STALE)
+@pytest.mark.parametrize("extra, reason", CONTRADICTIONS.values(), ids=CONTRADICTIONS)
 def test_a_fill_that_ignores_its_surroundings_is_refused(tmp_path, extra, reason):
     board = _plane_board().track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10))
     if '"H1"' in extra:
@@ -549,7 +549,64 @@ def test_zones_that_fill_first_keep_others_out_of_their_outline(tmp_path):
         get("")
 
 
-def test_surroundings_that_a_current_fill_respects_are_accepted(tmp_path):
+@pytest.mark.parametrize("clearance, neighbour, owner", [
+    (0.3, '(via (at 8 9) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "NEXT"))', None),
+    (0.6, '(via (at 8 9) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "NEXT"))', "NEXT"),
+    (0.6, '(segment (start 7.8 9) (end 8.2 9) (width 0.6) (layer "In1.Cu") (net "NEXT"))', "NEXT"),
+    (0.6, _mechanical(_pad("thru_hole circle", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu")), "a loose pad"),
+    # KiCad lets a pad or its part ask for less than the zone does.
+    (0.6, _mechanical(_pad("thru_hole circle", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu", "(clearance 0.1)")), None),
+    (0.6, _mechanical("(clearance 0.1)" + _pad("thru_hole circle", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu")), None),
+    (0.6, _mechanical(_pad("thru_hole roundrect", 8, 9, "(size 0.6 0.6) (drill 0.3)", "*.Cu", "(roundrect_rratio 0.2) (chamfer top_left)")),
+     None),
+])
+def test_a_fill_closer_than_its_own_zone_asks_is_a_doubt_and_no_refusal(tmp_path, clearance, neighbour, owner):
+    """The plane's hole of 0.7 mm radius leaves at most 0.4 mm around these neighbours. A board rule may allow that."""
+    board = _plane_board((8, 9, 1.4)).track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10)).raw(neighbour)
+    board.items = [item.replace("(fill yes)", f"(connect_pads (clearance {clearance})) (fill yes)", 1) for item in board.items]
+    if '"H1"' in neighbour:
+        board.components.append({"ref": "H1", "pins": {}})
+    doubts = _get(board, tmp_path, [("J1", "1"), ("U7", "A")]).doubts
+    if owner is None:
+        assert doubts == ()
+    else:
+        assert re.match(rf"The GND fill on In1\.Cu keeps 0\.\d{{3}} mm to {owner}, less than the 0\.6 mm of its own zone\.", *doubts)
+
+
+def test_only_the_return_plane_of_a_network_raises_doubts(tmp_path):
+    board = _plane_board().track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10)).part("R8", p1=("AUX", 17, 8))
+    island = _filled("NEXT", "In2.Cu", "(xy 6 7) (xy 10 7) (xy 10 11) (xy 6 11)").replace("(fill yes)", "(connect_pads (clearance 0.6)) (fill yes)", 1)
+    board.raw(island).track("AUX", (10.5, 9), (12, 9), layer="In2.Cu")
+    assert _get(board, tmp_path, [("J1", "1"), ("U7", "A")]).doubts == ()
+
+
+def test_values_describe_the_copper_as_saved(tmp_path):
+    result = _get(_plane_board().track("OUT", (2, 4), (14, 4)), tmp_path, [("J1", "1"), ("U7", "A")])
+    assert "as saved in the board file" in result.assumptions[0] and "refill" in result.assumptions[0]
+
+
+@pytest.mark.parametrize("name", ["highest_hz", "void_share", "neighbour_share", "parallel_share", "crowding_share", "contact_share"])
+@pytest.mark.parametrize("value", [math.nan, math.inf, -0.1])
+def test_limits_that_compare_with_nothing_are_refused(name, value):
+    with pytest.raises(ValueError, match=f"{name} must be a finite number that is not negative"):
+        Limits(**{name: value})
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"resistivity_ohm_m": 5e-324}, "resistivity of 4.94066e-324 ohm m"), ({"resistivity_ohm_m": 1.0}, "resistivity of 1 ohm m"),
+    ({"via_plating_mm": 1e-9}, "plating of 1e-09 mm"), ({"via_plating_mm": 3.0}, "plating of 3 mm"),
+    ({"temperature_c": -234.4}, "temperature of -234.4 °C"),
+    ({"layers": {**FOUR_LAYERS.layers, "F.Cu": (0.0, 1e-300)}}, "copper thickness of 1e-300 mm"),
+    ({"layers": {**FOUR_LAYERS.layers, "B.Cu": (900.0, 0.035)}}, "depth of 900 mm"),
+    ({"permittivity": (4.4, 1e9, 4.4)}, "permittivity of 1e\\+09"), ({"solder_mask": (30.0, 3.5)}, "solder mask of 30 mm"),
+])
+def test_a_stack_that_no_board_has_is_refused_by_name(tmp_path, change, reason):
+    board = _plane_board().track("OUT", (2, 4), (14, 4))
+    with pytest.raises(ValueError, match=f"no board has a {reason}"):
+        _get(board, tmp_path, [("J1", "1"), ("U7", "A")], replace(FOUR_LAYERS, **change))
+
+
+def test_surroundings_that_a_saved_fill_respects_are_accepted(tmp_path):
     pads = [("J1", "1"), ("U7", "A")]
     board = _plane_board((8, 8, 3.4), (12, 10, 1.4)).track("OUT", (2, 4), (14, 4))
     plain = _get(board, tmp_path, pads)

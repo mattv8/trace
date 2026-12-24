@@ -265,15 +265,23 @@ def line_impedance(signal: list[np.ndarray], back: list[np.ndarray], resistivity
 
 
 def sheet_squares(copper, source, sink, pitch: float) -> float:
-    """Resistance between two ideal areas of a copper shape, in units of its sheet resistance, on a square raster.
+    """Resistance between two ideal areas of a copper shape, in units of its sheet resistance, on a square raster."""
+    return float(raster_loops(copper, [sink, source], pitch)[0, 0])
 
-    The areas are shapely polygons. A conjugate gradient solves the potential of every cell.
-    """
+
+def raster_loops(copper, areas: list, pitch: float) -> np.ndarray:
+    """The same for the loops from every later area to the first one, as a matrix. The areas are shapely polygons."""
     x0, y0, x1, y1 = copper.bounds
     xs, ys = (np.arange(low + pitch / 2, high, pitch) for low, high in ((x0, x1), (y0, y1)))
     gx, gy = np.meshgrid(xs, ys, indexing="ij")
-    solid, high, low = (contains_xy(area, gx, gy) for area in (copper, source, sink))
-    free = solid & ~high & ~low
+    solid, *held = (contains_xy(area, gx, gy) for area in (copper, *areas))
+    flows = [_raster_flow(solid, held, raised) for raised in held[1:]]
+    return np.linalg.inv([[float(np.sum(flow[area])) for area in held[1:]] for flow in flows])
+
+
+def _raster_flow(solid: np.ndarray, held: list[np.ndarray], raised: np.ndarray) -> np.ndarray:
+    """Current out of every cell while one area is at 1 and the others at 0. A conjugate gradient solves the potential."""
+    free = solid & ~np.logical_or.reduce(held)
     links = [(solid[1:] & solid[:-1], (slice(1, None), slice(None)), (slice(None, -1), slice(None))),
              (solid[:, 1:] & solid[:, :-1], (slice(None), slice(1, None)), (slice(None), slice(None, -1)))]
 
@@ -285,7 +293,7 @@ def sheet_squares(copper, source, sink, pitch: float) -> float:
             total[other] -= current
         return total
 
-    potential = np.where(high, 1.0, 0.0)
+    potential = np.where(raised, 1.0, 0.0)
     residual = np.where(free, -outflow(potential), 0.0)
     direction, size = residual.copy(), float(np.sum(residual**2))
     start = size
@@ -296,7 +304,7 @@ def sheet_squares(copper, source, sink, pitch: float) -> float:
         residual -= step * change
         previous, size = size, float(np.sum(residual**2))
         direction = residual + size / previous * direction
-    return 1 / float(np.sum(outflow(potential)[high]))
+    return outflow(potential)
 
 
 # --- Three-dimensional loops: straight filaments and a meshed sheet whose current finds its own path ---

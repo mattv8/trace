@@ -405,24 +405,24 @@
             "id": "J2-1",
             "start": "anchor",
             "end": "J2-1",
-            "resistance_ohm": 0.06908281651935812,
+            "resistance_ohm": 0.06909401124599196,
             "inductance_h": 1.787385756832752e-08,
-            "damping_ohm": 31.36449883837948
+            "damping_ohm": 31.37029195483044
           },
           {
             "id": "C1-1",
             "start": "anchor",
             "end": "C1-1",
-            "resistance_ohm": 0.062006877297780594,
+            "resistance_ohm": 0.062017671915037924,
             "inductance_h": 1.6529170147175727e-08,
-            "damping_ohm": 30.73274130673479
+            "damping_ohm": 30.738674568253106
           }
         ],
         "couplings": [
           {
             "first": "C1-1",
             "second": "J2-1",
-            "resistance_ohm": 0.04455994990869227,
+            "resistance_ohm": 0.0445654037209376,
             "inductance_h": 1.2733359650174846e-08
           }
         ],
@@ -472,12 +472,13 @@
               4.4
             ]
           },
-          "method": "trace-parasitics-2",
+          "method": "trace-parasitics-4",
           "temperature_c": 25.0,
           "resistance": {
-            "low": 0.9,
-            "high": 2.09209147755268
+            "low": 0.8977097333621784,
+            "high": 1.1067181135478146
           },
+          "fast_resistance": 2.19311588732758,
           "inductance": {
             "low": 0.8374703287303579,
             "high": 1.160102093096522
@@ -489,11 +490,13 @@
           "lowest_hz": 2200756.885427889,
           "highest_hz": 10000000.0,
           "assumptions": [
+            "The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad can shape its zones differently.",
             "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 2201 kHz it spreads and the loop inductance rises.",
             "Plane holes and edges could add up to 12.6% to an inductance. Copper beside the route could take up to 4.4% if it formed closed loops.",
             "Only the shortest ground copper from each return pad to the plane counts. More of it lowers the loop.",
             "Pads are ideal. The component between a pad and its return pad is not part of the loop."
-          ]
+          ],
+          "doubts": []
         }
       }
     ]

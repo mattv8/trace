@@ -2,11 +2,12 @@
 
 import hashlib
 import math
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import chain
 from pathlib import Path
+from typing import TypeVar
 
 import sexpdata
 from shapely.geometry import LineString
@@ -26,10 +27,11 @@ from tracecad.sim.parity import (
 
 from . import kicad, outlines
 from .kicad import Point
-from .pours import Cut, Shape, current_fills
+from .pours import Cut, Place, Shape, saved_fills
 from .stack import Stackup, number
 
 Pin = tuple[str, str]
+Result = TypeVar("Result")
 
 
 class UnsupportedCopper(ValueError):
@@ -81,6 +83,8 @@ class Layout:
     """One parsed board, bound to its exact bytes, whose pads match the design."""
 
     def __init__(self, design: dict, board: Path, stack: Stackup):
+        self.design = design
+        self._known: dict[tuple[Callable, str], object] = {}
         findings = board_parity(design, board)
         if any(finding.get("severity") != "warning" or finding.get("code") != UNLISTED_PADS for finding in findings):
             raise ValueError("board parity findings")
@@ -99,6 +103,12 @@ class Layout:
         # KiCad 10 writes named routes without a table and may name disconnected pads separately.
         self._nets = self._table or {net: net for part in design["components"] for net in part["pins"].values() if net}
         self._footprints = _children(root, "footprint")
+
+    def once(self, work: Callable[["Layout", str], Result], net: str) -> Result:
+        """What a function of this board and a net gives, calculated the first time only."""
+        if (work, net) not in self._known:
+            self._known[work, net] = work(self, net)
+        return self._known[work, net]
 
     def refuse_unknown_copper(self) -> None:
         """Copper anywhere on the board that belongs to no net, and holes whose copper differs between layers."""
@@ -173,10 +183,19 @@ class Layout:
         """Zones of the board or of a footprint, whose zones also have board coordinates."""
         return ((kicad.zone_net(zone, self._nets), zone) for zone in _children(container, "zone"))
 
+    @property
     def fills(self) -> list[Shape]:
-        """Filled zone copper per net and layer. Refuses fills that are absent, not solid, or not up to date."""
+        """Filled zone copper per net and layer as saved. Refuses fills that are absent, not solid, or contradict the file."""
+        return self._saved_fills[0]
+
+    def doubts(self, net: str, layer: str) -> list[str]:
+        """What is doubtful about the fill of a net on a layer."""
+        return self._saved_fills[1].get((net, layer), [])
+
+    @cached_property
+    def _saved_fills(self) -> tuple[list[Shape], dict[Place, list[str]]]:
         zones = chain.from_iterable(map(self._zones, (*self._footprints, self._root)))
-        return current_fills(zones, self.stack.names, self.copper, self.cuts)
+        return saved_fills(zones, self.stack.names, self.copper, self.cuts)
 
     @cached_property
     def copper(self) -> list[Shape]:
@@ -229,24 +248,25 @@ class Layout:
         for item in _children(self._root, "via"):
             via = self._via(item)
             ring, hole = (Location(via.at).buffer(size / 2) for size in (via.size, via.drill))
-            plated.append((item, kicad.routed_net(item, self._nets), ring, hole, via.layers))
+            plated.append((item, kicad.routed_net(item, self._nets), ring, hole, via.layers, True))
         for footprint, pad in self._all_pads():
             if str(pad[2]) == "thru_hole":
                 center = kicad.pad_center(footprint, pad)
                 ring, hole = outlines.pad_area(pad, center), outlines.hole(pad, center)
-                plated.append((pad, _pad_net(pad, self._table), ring.union(hole), hole, tuple(self.stack.names)))
-        for item, net, ring, hole, layers in plated:
+                plated.append((pad, _pad_net(pad, self._table), ring.union(hole), hole, tuple(self.stack.names),
+                               outlines.follows_zones(footprint, pad)))
+        for item, net, ring, hole, layers, follows in plated:
             inner = kicad.is_set(item, "remove_unused_layers") or kicad.is_set(item, "start_end_only")
             outer = kicad.is_set(item, "remove_unused_layers") and not kicad.is_set(item, "keep_end_layers")
             for layer in layers:
                 may_lack = outer if layer in (layers[0], layers[-1]) else inner
-                yield Shape(net, layer, hole if may_lack else ring)
+                yield Shape(net, layer, hole if may_lack else ring, follows)
 
     def _surface_pads(self) -> Iterator[Shape]:
         for footprint, pad in self._all_pads():
             if str(pad[2]) in {"smd", "connect"}:
-                area = outlines.pad_area(pad, kicad.pad_center(footprint, pad))
-                yield from (Shape(_pad_net(pad, self._table), layer, area)
+                area, follows = outlines.pad_area(pad, kicad.pad_center(footprint, pad)), outlines.follows_zones(footprint, pad)
+                yield from (Shape(_pad_net(pad, self._table), layer, area, follows)
                             for layer in kicad.copper_layers(pad, self.stack.names))
 
     def _net_pads(self, net: str) -> Iterator[tuple[list, list]]:

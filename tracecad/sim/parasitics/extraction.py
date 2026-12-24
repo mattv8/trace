@@ -5,7 +5,6 @@ return copper back to the anchor. Return drops are part of that loop, so voltage
 return pad. See docs/parasitics.md for the physics, validity and evidence.
 """
 
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -26,11 +25,11 @@ from .returns import (
     through_copper,
     through_plane,
 )
-from .stack import Stackup, checked
-
-METHOD = "trace-parasitics-2"
+from .stack import Stackup, checked, refuse_impossible
 
 _SHOWN_PADS = 12
+_SAVED = ("The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad "
+          "can shape its zones differently.")
 
 
 @dataclass(frozen=True)
@@ -53,7 +52,10 @@ class Extraction:
     `resistance_ohm` covers the whole loop at direct current, `fast_resistance_ohm` at `highest_hz`, and
     `net_resistance_ohm` only the net's own copper.
     `inductance_h` is the copper's share of each loop. `closed_inductance_h` adds a bare strip across every component,
-    which is about the least that components contribute.
+    which is about the least that components contribute. `void_share` tells how much of an inductance the plane's holes
+    and edges could add.
+    `resistance` is the range at direct current. `fast_resistance` is the highest expected resistance at `highest_hz` against
+    `resistance_ohm`. `doubts` are sentences about the saved board that everyone who uses the values should read.
     """
 
     net: str
@@ -68,35 +70,52 @@ class Extraction:
     closed_inductance_h: tuple[tuple[float, ...], ...]
     capacitance_f: tuple[float, ...]
     resistance: Bounds
+    fast_resistance: float
     inductance: Bounds
     capacitance: Bounds
     lowest_hz: float
     highest_hz: float
     elements: tuple[Element, ...]
     assumptions: tuple[str, ...]
+    doubts: tuple[str, ...]
     board_sha256: str
     stack: Stackup
+    limits: Limits
+    void_share: float
 
 
 def extract(design: dict, board: Path, net: str, pads: list[Pin], stack: Stackup, *, return_net: str,
             returns: Mapping[Pin, Pin] | None = None, limits: Limits | None = None) -> Extraction:
     """Extract the network between `pads[0]`, the anchor, and every other listed pad of a net.
 
-    `returns` names the return pad of a terminal; otherwise its component's nearest pad on `return_net` counts.
-    Raises ValueError with the reason for copper, planes or neighbours outside the model.
+    The values describe the copper as saved in this file, zones included. `returns` names the return pad of a terminal;
+    otherwise its component's nearest pad on `return_net` counts. Raises ValueError with the reason for copper, planes or
+    neighbours outside the model.
     """
-    stack, limits = checked(stack), limits or Limits()
+    return extract_from(Layout(design, board, usable(stack)), net, pads, return_net=return_net, returns=returns, limits=limits)
+
+
+def usable(stack: Stackup) -> Stackup:
+    """The stack with plain values, if it has all that an extraction needs and nothing that no board has."""
+    stack = checked(stack)
+    refuse_impossible(stack)
     if stack.permittivity is None:
         raise ValueError("the stack must declare a permittivity between copper layers")
-    if not 1 <= limits.highest_hz < math.inf:
+    return stack
+
+
+def extract_from(layout: Layout, net: str, pads: list[Pin], *, return_net: str, returns: Mapping[Pin, Pin] | None = None,
+                 limits: Limits | None = None) -> Extraction:
+    """The same from a board that is already read, which several nets can share."""
+    design, stack, limits = layout.design, layout.stack, limits or Limits()
+    if limits.highest_hz < 1:
         raise ValueError("the highest frequency must be at least 1 Hz")
     pins = _terminals(design, net, pads, return_net)
     chosen = _chosen_returns(pins, returns or {})
-    layout = Layout(design, board, stack)
     layout.refuse_unknown_copper()
     layout.refuse_zones(net)
     for own in (net, return_net):
-        layout.refuse_shorts(own)
+        layout.once(Layout.refuse_shorts, own)
     paths, placed = networks(layout, net), layout.distinct_pads(net)
     network = paths[0]
     nodes: dict[Node, Pin] = {}
@@ -121,12 +140,21 @@ def extract(design: dict, board: Path, net: str, pads: list[Pin], stack: Stackup
         inductance_h=_frozen(current.inductance(current.fast)),
         closed_inductance_h=_frozen(closed_inductance(current, bridges, model.plane)),
         capacitance_f=tuple(at_terminals(charge, network.edges, anchor, terminals)),
-        resistance=model.resistance_bounds(), inductance=model.inductance_bounds(), capacitance=capacitance_bounds,
+        resistance=model.resistance_bounds(), fast_resistance=model.fast_ratio(), inductance=model.inductance_bounds(),
+        capacitance=capacitance_bounds,
         lowest_hz=model.lowest_hz, highest_hz=limits.highest_hz,
         elements=_elements(current, model.heights),
-        assumptions=(*model.assumptions(), *_pad_notes(design, net, pins, back_pads),
+        assumptions=(_SAVED, *_opened(limits), *model.assumptions(), *_pad_notes(design, net, pins, back_pads),
                      *(f"Parity warning: {message}" for message in layout.warnings)),
-        board_sha256=layout.sha256, stack=stack)
+        doubts=tuple(layout.doubts(return_net, model.plane.layer)) if model.plane else (),
+        board_sha256=layout.sha256, stack=stack, limits=limits, void_share=model.void_share)
+
+
+def _opened(limits: Limits) -> list[str]:
+    if not limits.opened:
+        return []
+    shares = ", ".join(f"{name} {value:g}" for name, value in limits.opened.items())
+    return [f"Limits were opened ({shares}): all ranges are estimates, and so is the resistance at high frequency."]
 
 
 def _terminals(design: dict, net: str, pads: list[Pin], return_net: str) -> list[Pin]:
@@ -152,7 +180,7 @@ def _chosen_returns(pins: list[Pin], returns: Mapping[Pin, Pin]) -> dict[Pin, Pi
 def _trace(layout: Layout, paths: tuple[Network, Network], net: str, return_net: str, ends: list[End],
            limits: Limits) -> tuple[Conductors, PlaneLoops | CopperLoops]:
     """Follow the current through the net and back, over a plane where the return net has one."""
-    fills = layout.fills()
+    fills = layout.fills
     tracks = [edge.piece for edge in paths[0].edges if isinstance(edge.piece, Track)]
     plane = find_plane(layout, fills, return_net, tracks)
     if plane:

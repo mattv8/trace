@@ -1,6 +1,7 @@
 """The return plane where it ends, narrows or has holes, against exact solutions, rasters, filaments and a mesh."""
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import parasitics_reference as reference
@@ -10,7 +11,10 @@ from shapely import affinity, contains_xy
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
+from tracecad.sim.parasitics import sheet
+from tracecad.sim.parasitics.binding import interconnect
 from tracecad.sim.parasitics.extraction import extract
+from tracecad.sim.parasitics.linear import least_ratio
 from tracecad.sim.parasitics.lines import (
     MU0,
     CrossSection,
@@ -18,7 +22,7 @@ from tracecad.sim.parasitics.lines import (
     mean_log_distance,
     plane_loss,
 )
-from tracecad.sim.parasitics.ranges import SHEET_MARGIN, Limits
+from tracecad.sim.parasitics.ranges import SHEET_EXCESS, SHEET_MARGIN, Limits
 from tracecad.sim.parasitics.returns import Plane
 from tracecad.sim.parasitics.sheet import Landing, sheet_resistance
 from tracecad.sim.parasitics.voids import (
@@ -32,7 +36,7 @@ from tracecad.sim.parasitics.voids import (
 RHO, COPPER = 1.72e-8, 0.035
 SHEET_OHM = RHO / 35e-6
 ABOVE = 0.5  # Middle of the front copper from the middle of the In1 plane.
-UNLIMITED = Limits.without_shares(10e6)
+OPENED = Limits(10e6, 9.0, 9.0, 9.0, 9.0, 9.0)
 PADS = [("J1", "1"), ("U7", "A")]
 
 
@@ -41,9 +45,36 @@ PADS = [("J1", "1"), ("U7", "A")]
 @pytest.mark.parametrize("distance", [1.0, 5.0, 30.0])
 def test_two_vias_in_a_wide_plane_have_the_exact_spreading_resistance(distance):
     ends = [Landing((sign * distance / 2, 0.0), 0.175, 0.3) for sign in (-1, 1)]
-    (squares,), = sheet_resistance(box(-200, -200, 200, 200), ends, 1.0)
+    (squares,), = sheet_resistance(box(-200, -200, 200, 200), ends, 1.0).most
     # Two equal cylinders in a conducting sheet.
     assert squares == pytest.approx(math.acosh(distance / 0.35) / math.pi, rel=0.045)
+
+
+@pytest.mark.parametrize("radius, other", [(0.05, 0.05), (0.1, 0.1), (0.175, 0.175), (0.8, 0.8), (0.05, 0.8), (0.5, 2.0)])
+@pytest.mark.parametrize("gap", [0.05, 0.15, 0.5, 3.0])
+def test_declared_range_covers_small_and_close_contacts(radius, other, gap):
+    distance = radius + gap + other
+    exact = math.acosh((distance**2 - radius**2 - other**2) / (2 * radius * other)) / (2 * math.pi)
+    for angle in (0, 20, 45):
+        along = np.array([math.cos(math.radians(angle)), math.sin(math.radians(angle))])
+        ends = [Landing(tuple(0.03 + place * along), size, 1.01 * size) for place, size in ((-radius, radius), (gap + other, other))]
+        result = sheet_resistance(box(-60, -60, 60, 60), ends, 1.0)
+        # The bounds need no margin for what lies outside, only for the mesh.
+        assert result.least[0][0] < exact * 1.01 and exact < result.most[0][0] * (1 + SHEET_MARGIN)
+        assert 0.9 * result.most[0][0] <= result.least[0][0] <= result.most[0][0]
+
+
+@pytest.mark.parametrize("radius, gap", [(0.04, 1.0), (0.175, 0.03)])
+def test_contacts_that_the_mesh_cannot_resolve_are_refused(radius, gap):
+    ends = [Landing((sign * (radius + gap / 2), 0.0), radius, 1.01 * radius) for sign in (-1, 1)]
+    with pytest.raises(ValueError, match=r"the connection to the return plane at .* less than 0.05 mm"):
+        sheet_resistance(box(-20, -20, 20, 20), ends, 1.0)
+
+
+def test_contacts_with_common_copper_act_as_one():
+    anchor, pad, via = (Landing(at, radius, radius) for at, radius in (((-8.0, 0.0), 0.175), ((8.0, 0.0), 0.8), ((8.7, 0.0), 0.175)))
+    matrix = np.array(sheet_resistance(WIDE, [anchor, pad, via], 1.0).most)
+    assert np.all(matrix == matrix[0, 0]) and matrix[0, 0] > 0
 
 
 WIDE = box(-14, -9, 14, 9)
@@ -56,24 +87,59 @@ NARROWED = {
 
 
 @pytest.mark.parametrize("copper", NARROWED.values(), ids=NARROWED)
-def test_narrow_copper_keeps_its_resistance_at_any_angle(copper):
+def test_narrow_copper_keeps_its_resistance_when_it_is_turned(copper):
     ends = [Point(x, 2) for x in (-9, 9)]
     exact = reference.sheet_squares(copper, *(end.buffer(0.5) for end in ends), pitch=0.05)
     for angle, shift in ((0, (0.0, 0.0)), (20, (0.13, 0.57)), (45, (0.4, 0.2))):
         turned = [affinity.translate(affinity.rotate(shape, angle, origin=(0, 0)), *shift) for shape in (copper, *ends)]
-        (squares,), = sheet_resistance(turned[0], [Landing((end.x, end.y), 0.5, 0.5) for end in turned[1:]], 1.0)
+        (squares,), = sheet_resistance(turned[0], [Landing((end.x, end.y), 0.5, 0.5) for end in turned[1:]], 1.0).most
         # Finite elements come out low, never high.
         assert exact / (1 + SHEET_MARGIN) < squares < exact * 1.01
 
 
 def test_loops_share_the_plane_between_their_landings():
     anchor, first, second = (Landing(at, 0.175, 0.3) for at in ((-8.0, 0.0), (8.0, 1.0), (3.0, -4.0)))
-    matrix = np.array(sheet_resistance(WIDE, [anchor, first, second, anchor, first], 1.0))
+    matrix = np.array(sheet_resistance(WIDE, [anchor, first, second, anchor, first], 1.0).most)
     assert matrix == pytest.approx(matrix.T, rel=1e-9)
     assert np.all(matrix[2] == 0)  # A return through the anchor's own via uses no plane.
     assert np.array_equal(matrix[0], matrix[3])
-    direct, = sheet_resistance(WIDE, [first, second], 1.0)
+    direct, = sheet_resistance(WIDE, [first, second], 1.0).most
     assert matrix[0, 0] + matrix[1, 1] - 2 * matrix[0, 1] == pytest.approx(direct[0], rel=0.02)
+
+
+# Two halves with a thin bridge between the landings and a wide one 6 mm behind them, outside of the first area.
+BRIDGES = unary_union([box(-5, -3, -1, 12), box(1, -3, 5, 12), box(-1, -0.125, 1, 0.125), box(-1, 6, 1, 11)])
+ON_BRIDGES = [Landing(at, radius, radius) for at, radius in (((-1.3, 0.0), 0.2), ((1.3, 0.0), 0.2), ((1.9, 0.6), 0.25), ((-2.0, -0.6), 0.2))]
+
+
+@pytest.mark.parametrize("count", [2, 3, 4])
+def test_copper_outside_the_area_of_calculation_stays_within_the_bounds(count):
+    """For every combination of currents, which the smallest ratio of two quadratic forms covers."""
+    landings = ON_BRIDGES[:count]
+    result = sheet_resistance(BRIDGES, landings, 1.0)
+    exact = reference.raster_loops(BRIDGES, [Point(landing.at).buffer(landing.radius) for landing in landings], 0.025).tolist()
+    assert least_ratio(exact, result.least) > 0.98
+    assert least_ratio(result.most, exact) > 1 / (1 + SHEET_MARGIN)
+    assert least_ratio(result.least, result.most) >= 0.9
+
+
+def test_a_plane_with_nothing_outside_has_one_resistance():
+    result = sheet_resistance(box(-4, -4, 4, 4), ON_BRIDGES[:3], 1.0)
+    assert result.least == result.most
+
+
+def test_a_plane_too_intricate_to_include_what_matters_is_refused(monkeypatch):
+    monkeypatch.setattr(sheet, "_MOST_PARTS", 500)
+    with pytest.raises(ValueError, match=r"copper more than 5.2 mm from the connections could change its resistance by over 10%"):
+        sheet_resistance(BRIDGES, ON_BRIDGES[:2], 1.0)
+    # An area that suffices is calculated whatever it takes.
+    assert sheet_resistance(box(-60, -60, 60, 60), ON_BRIDGES[:2], 1.0)
+
+
+def test_a_landing_as_wide_as_its_copper_connects_both_sides():
+    strip = box(-14, -0.4, 14, 0.4)
+    (first, shared), (_, second) = sheet_resistance(strip, [Landing((x, 0.0), 0.4, 0.4) for x in (-6.0, 0.0, 6.0)], 1.0).most
+    assert first == pytest.approx(shared) and second == pytest.approx(2 * first, rel=0.01)
 
 
 def test_landings_without_common_copper_are_refused():
@@ -170,7 +236,7 @@ def _closed(points, widths):
     return [_wire(start, end, width) for start, end, width in zip(points, points[1:], widths)]
 
 
-def _extracted(board, tmp_path, limits=UNLIMITED):
+def _extracted(board, tmp_path, limits=OPENED):
     return extract(board.design, board.write(tmp_path), "OUT", PADS, FOUR_LAYERS, return_net="GND", limits=limits)
 
 
@@ -193,8 +259,50 @@ def test_a_narrow_plane_confines_the_return_current(tmp_path, neck):
     widened = result.inductance_h[0][0] * (result.inductance.high - 1)
     assert result.closed_inductance_h[0][0] < inductance < result.closed_inductance_h[0][0] + widened
     assert result.fast_resistance_ohm[0][0] > tracks + meshed.real
-    highest = result.resistance_ohm[0][0] * result.resistance.high
+    highest = result.resistance_ohm[0][0] * result.fast_resistance
     assert highest >= result.fast_resistance_ohm[0][0] * (1 + FOUR_LAYERS.relative_uncertainty) * (1 - 1e-9)
+
+
+def test_the_range_at_direct_current_allows_for_the_mesh_of_the_plane(tmp_path):
+    board, _ = _narrow_board(1.0, track=2.6)
+    exact_stack = replace(FOUR_LAYERS, relative_uncertainty=0.0)
+    result = extract(board.design, board.write(tmp_path), "OUT", PADS, exact_stack, return_net="GND", limits=OPENED)
+    plane_share = 1 - result.net_resistance_ohm[0][0] / result.resistance_ohm[0][0]
+    assert plane_share > 0.3
+    assert 1 - SHEET_EXCESS * plane_share <= result.resistance.low < 1 - SHEET_EXCESS * plane_share / 2
+    assert 1 + SHEET_MARGIN * plane_share / 2 < result.resistance.high <= 1 + SHEET_MARGIN * plane_share
+
+
+def test_a_wide_detour_far_from_the_route_stays_within_the_range(tmp_path):
+    """A bridge of 1 mm under the track, and one of 5 mm beyond the area that is calculated first."""
+    board = BoardText().part("J1", p1=("OUT", 2, 4), p2=("GND", 2, 6)).part("U7", pA=("OUT", 4.6, 4), pB=("GND", 4.6, 6))
+    board.track("OUT", (2, 4), (4.6, 4)).via("GND", 2, 6).via("GND", 4.6, 6)
+    copper = unary_union([box(-3, 2, 2.3, 17), box(4.3, 2, 10, 17), box(2.3, 3.5, 4.3, 4.5), box(2.3, 12, 4.3, 17)])
+    result = extract(board.pour("GND", copper).design, board.write(tmp_path), "OUT", PADS, FOUR_LAYERS, return_net="GND")
+    contacts = [Point(x, 6) for x in (2, 4.6)]
+    around = unary_union([copper, *(contact.buffer(0.3) for contact in contacts)])
+    plane = SHEET_OHM * reference.sheet_squares(around, *(contact.buffer(0.175) for contact in contacts), pitch=0.05)
+    exact = sum(element.resistance_ohm for element in result.elements) + plane
+    tolerance, extracted = FOUR_LAYERS.relative_uncertainty, result.resistance_ohm[0][0]
+    assert extracted * result.resistance.low / (1 - tolerance) < exact < extracted * result.resistance.high / (1 + tolerance)
+
+
+def test_a_resistive_entry_stands_for_its_loop_up_to_the_frequency_it_states(tmp_path):
+    """There the return still spreads in the plane, so the real inductance is several times the extracted one."""
+    height, width = 0.1, 2.5
+    board = BoardText().part("J1", p1=("OUT", 2, 8), p2=("GND", 2, 11)).part("U7", pA=("OUT", 32, 8), pB=("GND", 32, 11))
+    board.track("OUT", (2, 8), (32, 8), width=width).plane("GND", (-4, 0, 38, 24))
+    for x in (2, 32):
+        board.track("GND", (x, 11), (x, 13), width=1.0).via("GND", x, 13)
+    stack = replace(FOUR_LAYERS, layers={**FOUR_LAYERS.layers, "In1.Cu": (height, COPPER)})
+    result = extract(board.design, board.write(tmp_path), "OUT", PADS, stack, return_net="GND")
+    limit = interconnect(result, "feed", resistive=True)["provenance"]["resistive_to_hz"]
+    points = [(2, 13, 0), (2, 13, height), (2, 11, height), (2, 8, height), (32, 8, height), (32, 11, height), (32, 13, height), (32, 13, 0)]
+    sheet = reference.Sheet((-4.5, 38.5), (-0.5, 24.5), 1.0, SHEET_OHM)
+    plane = reference.sheet_loop(_closed(points, [0.3, 1.0, 0.8, width, 0.8, 1.0, 0.3]), sheet, None, limit)
+    impedance = sum(element.resistance_ohm for element in result.elements) + plane
+    assert plane.imag / (2 * math.pi * limit) > 5 * result.inductance_h[0][0]
+    assert abs(impedance) == pytest.approx(result.resistance_ohm[0][0], rel=0.07)
 
 
 def test_a_neck_that_dominates_a_feed_is_refused_or_counted(tmp_path):
@@ -205,6 +313,17 @@ def test_a_neck_that_dominates_a_feed_is_refused_or_counted(tmp_path):
     tracks = sum(element.resistance_ohm for element in result.elements)
     neck = SHEET_OHM * 20 / 0.15
     assert neck < result.resistance_ohm[0][0] - tracks < 1.05 * neck
+
+
+def test_loss_at_high_frequency_is_refused_where_nothing_bounds_it(tmp_path):
+    """Beyond 150 % of added inductance the strip solution came out too low against free currents."""
+    wide_over_neck, estimate = _extracted(_narrow_board(0.15, track=2.6)[0], tmp_path), _extracted(_narrow_board(0.25)[0], tmp_path)
+    assert wide_over_neck.void_share > 1.5 > estimate.void_share > Limits().void_share
+    with pytest.raises(ValueError, match=r"plane could add \d+% to an inductance.*unknown above 150%.*resistive=True"):
+        interconnect(wide_over_neck, "feed")
+    for entry in (interconnect(wide_over_neck, "feed", resistive=True), interconnect(estimate, "feed")):
+        assert entry["provenance"]["opened_limits"]["void_share"] == 9.0
+        assert any("all ranges are estimates" in note for note in entry["provenance"]["assumptions"])
 
 
 def test_a_gap_between_the_pads_of_a_part_is_refused_and_a_slot_widens_the_range(tmp_path):

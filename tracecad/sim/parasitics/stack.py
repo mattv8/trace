@@ -10,6 +10,10 @@ from types import MappingProxyType
 
 from .lines import Side
 
+# NBS Handbook 100, Copper Wire Tables (1966), section 1.2 b: the resistance of copper is linear in temperature "up to
+# 200 °C, and probably in the interval -100 to +300 °C to the accuracy to which the use of tables is justified".
+COPPER_LINEAR_C = (-100.0, 300.0)
+
 
 @dataclass(frozen=True)
 class Stackup:
@@ -93,6 +97,20 @@ def checked(stack: Stackup) -> Stackup:
         raise ValueError("invalid material data")
     return replace(stack, layers=layers, resistivity_ohm_m=resistivity, temperature_c=temperature,
                    via_plating_mm=plating, relative_uncertainty=uncertainty, **_dielectrics(stack, layers))
+
+
+def refuse_impossible(stack: Stackup) -> None:
+    """Name a value that no printed board has. Calculations with it would fail or mean nothing."""
+    values = [("resistivity", stack.resistivity_ohm_m, 1e-9, 1e-4, "ohm m"), ("plating", stack.via_plating_mm, 1e-3, 1.0, "mm"),
+              ("temperature", stack.temperature_c, *COPPER_LINEAR_C, "°C")]
+    values += [("copper thickness", thickness, 1e-3, 2.0, "mm") for _, thickness in stack.layers.values()]
+    values += [("depth", depth, 0.0, 50.0, "mm") for depth, _ in stack.layers.values()]
+    values += [("permittivity", value, 1.0, 1e4, "") for value in stack.permittivity or ()]
+    if stack.solder_mask:
+        values += [("solder mask", stack.solder_mask[0], 1e-3, 1.0, "mm"), ("permittivity", stack.solder_mask[1], 1.0, 1e4, "")]
+    for name, value, lowest, highest, unit in values:
+        if not lowest <= value <= highest:
+            raise ValueError(f"no board has a {name} of {value:g} {unit}".rstrip())
 
 
 def _dielectrics(stack: Stackup, layers: dict) -> dict:

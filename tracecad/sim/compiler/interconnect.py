@@ -5,10 +5,13 @@ from dataclasses import replace
 from itertools import pairwise
 
 from ..connectivity import Element, Wiring
+from ..parasitics import METHOD, is_outdated
+from ..parasitics.stack import COPPER_LINEAR_C
 
 # Standard annealed copper at 20 °C: NBS Handbook 100, Copper Wire Tables (1966), section 1.2.
 _COPPER_PER_K = 3.93e-3
 _COPPER_REFERENCE_C = 20.0
+_AT = {"resistance": " at direct current", "inductance": "", "capacitance": ""}
 
 
 def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None = None) -> Wiring:
@@ -22,6 +25,7 @@ def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None =
     lines, pins, links, limitations = [], {}, [], []
     free = max(map(int, nodes.values())) + 1
     for index, entry in enumerate(entries):
+        _refuse_outdated(entry)
         _check_pads(design, entry, nodes)
         names = dict.fromkeys(name for branch in entry["branches"] for name in (branch["start"], branch["end"]))
         located = {entry["anchor"]: nodes[entry["net"]]}
@@ -35,6 +39,13 @@ def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None =
         limitations.append(_scope(entry))
     limitations.extend(_shared_returns(entries))
     return Wiring([_split(design, part, pins) for part in parts], lines, pins, links, limitations)
+
+
+def _refuse_outdated(entry: dict) -> None:
+    method = entry["provenance"]["method"]
+    if is_outdated(method):
+        raise ValueError(f"INTERCONNECT_METHOD: {entry['id']} was extracted by {method}, not by the current {METHOD}; "
+                         "extract it again")
 
 
 def _check_pads(design: dict, entry: dict, nodes: dict) -> None:
@@ -60,21 +71,26 @@ def _factors(entry: dict, scales: dict, corner: dict) -> dict[str, float]:
     scale = {"resistance": 1.0, "inductance": 1.0, "capacitance": 1.0, **scales.get(entry["id"], {})}
     provenance = entry["provenance"]
     for quantity, factor in scale.items():
-        limits = provenance[quantity]
-        if not limits["low"] <= factor <= limits["high"]:
+        limits = provenance.get(quantity)
+        if limits is None:
+            if factor != 1:
+                raise ValueError(f"INTERCONNECT_SCALE: {entry['id']} declares no range of its {quantity}")
+        elif not limits["low"] <= factor <= limits["high"]:
             raise ValueError(f"INTERCONNECT_SCALE: {entry['id']}: {quantity} factor {factor:g} is outside "
-                             f"the extracted range {limits['low']:g} to {limits['high']:g}")
-    if "temperature_c" in corner:
-        scale["resistance"] *= _copper_factor(corner["temperature_c"]) / _copper_factor(provenance["temperature_c"])
+                             f"the declared range {limits['low']:g} to {limits['high']:g}{_AT[quantity]}")
+    extracted, wanted = (_copper_factor(entry["id"], celsius) for celsius in (
+        provenance["temperature_c"], corner.get("temperature_c", provenance["temperature_c"])))
+    scale["resistance"] *= wanted / extracted
     return scale
 
 
-def _copper_factor(celsius: float) -> float:
-    """Resistance of copper relative to that at 20 °C. The linear law ends where it reaches zero."""
-    factor = 1 + _COPPER_PER_K * (celsius - _COPPER_REFERENCE_C)
-    if not 0 < factor < math.inf:
-        raise ValueError(f"INTERCONNECT_TEMPERATURE: copper resistance is undefined at {celsius:g} °C")
-    return factor
+def _copper_factor(name: str, celsius: float) -> float:
+    """Resistance of copper relative to that at 20 °C, where its linear law holds."""
+    lowest, highest = COPPER_LINEAR_C
+    if not lowest <= celsius <= highest:
+        raise ValueError(f"INTERCONNECT_TEMPERATURE: {name}: {celsius:g} °C is outside {lowest:g} to {highest:g} °C, where the "
+                         "resistance of copper is known to be linear")
+    return 1 + _COPPER_PER_K * (celsius - _COPPER_REFERENCE_C)
 
 
 def _lower(index: int, entry: dict, located: dict, ground: str, scale: dict[str, float]) -> list[str]:
@@ -118,13 +134,54 @@ def _split(design: dict, part: Element, pins: dict) -> Element:
 
 
 def _scope(entry: dict) -> str:
+    """What an entry holds, up to which frequency, and how far its values can be trusted."""
     provenance = entry["provenance"]
-    ranges = ", ".join(f"{quantity} {provenance[quantity]['low']:.2f}–{provenance[quantity]['high']:.2f}"
-                       for quantity in ("resistance", "inductance", "capacitance"))
-    return (f"Interconnect {entry['id']}: declared values for {len(entry['terminals'])} pads of {entry['net']} against "
-            f"{entry['return_net']}. This run did not check them against a board; the entry names board "
-            f"{provenance['board_sha256'][:12]} as its source. Their expected range up to "
-            f"{provenance['highest_hz'] / 1e6:g} MHz, as ratios: {ranges}. Other pads stay on the network's anchor.")
+    return " ".join([
+        f"Interconnect {entry['id']}: {len(entry['terminals'])} pads of {entry['net']} against {entry['return_net']}.",
+        _origin(provenance), _content(entry), _factor_ranges(provenance), *_fast_loss(entry), *provenance.get("doubts", ()),
+        "Other pads stay on the network's anchor."])
+
+
+def _origin(provenance: dict) -> str:
+    if provenance["method"] != METHOD:
+        return f"Made by: {provenance['method']}. Trace neither extracted nor checked the values."
+    return (f"Declared as extracted by Trace. This run did not check the values against a board; the entry names board "
+            f"{provenance['board_sha256'][:12]} as its source and describes the copper as saved there.")
+
+
+def _content(entry: dict) -> str:
+    provenance = entry["provenance"]
+    held, highest = "resistance and capacitance" if entry["shunts"] else "resistance", _frequency(provenance["highest_hz"])
+    if any("inductance_h" in branch for branch in entry["branches"]):
+        return f"It holds {held}, and inductance from {_frequency(provenance['lowest_hz'])} to {highest}."
+    if "resistive_to_hz" in provenance:
+        return f"It holds {held} only, up to {_frequency(provenance['resistive_to_hz'])}, because it leaves out the inductance."
+    return f"It holds {held} only, up to {highest}."
+
+
+def _factor_ranges(provenance: dict) -> str:
+    ranges = ", ".join(f"{quantity} {provenance[quantity]['low']:.2f}–{provenance[quantity]['high']:.2f}{_AT[quantity]}"
+                       for quantity in _AT if quantity in provenance)
+    if opened := provenance.get("opened_limits"):
+        limits = ", ".join(f"{name} {value:g}" for name, value in opened.items())
+        return f"Estimated range of the values, because limits were opened ({limits}), as factors: {ranges}."
+    return f"Declared range of the values, as factors: {ranges}."
+
+
+def _fast_loss(entry: dict) -> list[str]:
+    provenance = entry["provenance"]
+    if "fast_resistance" not in provenance:
+        return []
+    upper = "an estimated" if provenance.get("opened_limits") else "up to"
+    held = ("The damping in the network stands for that, so it is no factor for the resistance."
+            if any("damping_ohm" in branch for branch in entry["branches"]) else "The network does not contain that loss.")
+    return [(f"At {_frequency(provenance['highest_hz'])} the copper loses {upper} {provenance['fast_resistance']:.2f} times as much "
+             f"as at direct current. {held}")]
+
+
+def _frequency(hertz: float) -> str:
+    unit, name = next(((unit, name) for unit, name in ((1e9, "GHz"), (1e6, "MHz"), (1e3, "kHz")) if hertz >= unit), (1.0, "Hz"))
+    return f"{hertz / unit:.3g} {name}"
 
 
 def _shared_returns(entries: list[dict]) -> list[str]:

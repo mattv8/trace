@@ -1,4 +1,4 @@
-"""Turn an extraction into a simulation entry and check later that the entry still belongs to its board."""
+"""Turn an extraction into a simulation entry, and extract the entry's values again to compare them with a board."""
 
 import hashlib
 import math
@@ -8,11 +8,17 @@ from pathlib import Path
 
 from tracecad.sim.interconnect_contracts import Interconnect
 
-from .extraction import METHOD, Extraction, extract
-from .ranges import Bounds, Limits
+from . import METHOD, is_outdated
+from .extraction import Extraction, extract_from, usable
+from .layout import Layout
+from .ranges import KNOWN_LOSS_SHARE, Bounds, Limits
 from .stack import Stackup, checked
 
 _ANCHOR = "anchor"
+# Share of a loop's resistance that the reactance of its extracted inductance may reach where an entry leaves that out. At low
+# frequency the return spreads in a plane, and the inductance is up to nine times higher. Against a meshed plane, tracks 0.3
+# and 2.5 mm wide, 0.1 and 0.5 mm high, had an impedance 0.3 to 6.4 % above their resistance at this limit.
+_REACTIVE_SHARE = 0.02
 # Far above rounding on any platform, far below any change of copper.
 _RELATIVE_TOLERANCE = 1e-6
 
@@ -22,6 +28,9 @@ def interconnect(extraction: Extraction, name: str, *, resistive: bool = False) 
 
     A `resistive` entry leaves out inductance and capacitance, for benches much slower than the network.
     """
+    if not resistive and extraction.void_share > KNOWN_LOSS_SHARE:
+        raise ValueError(f"holes and edges of the plane could add {extraction.void_share:.0%} to an inductance; the resistance at "
+                         f"high frequency is unknown above {KNOWN_LOSS_SHARE:.0%}, so only resistive=True is possible")
     pins = (extraction.anchor, *extraction.terminals)
     nodes = [_ANCHOR, *(re.sub(r"[^A-Za-z0-9_-]", "_", f"{ref}-{pad}") for ref, pad in extraction.terminals)]
     branches, couplings, shunts = [], [], []
@@ -33,8 +42,12 @@ def interconnect(extraction: Extraction, name: str, *, resistive: bool = False) 
             dynamic = {"inductance_h": extraction.inductance_h[k][j]}
             couplings.append({"first": node, "second": nodes[1 + j], "resistance_ohm": extraction.resistance_ohm[k][j],
                               **({} if resistive else dynamic)})
-    if not resistive:
+    if resistive:
+        validity = {"resistive_to_hz": _resistive_to(extraction)}
+    else:
         shunts = [{"node": node, "capacitance_f": value} for node, value in zip(nodes, extraction.capacitance_f)]
+        validity = {"fast_resistance": extraction.fast_resistance, "inductance": _range(extraction.inductance),
+                    "capacitance": _range(extraction.capacitance)}
     entry = {
         "id": name, "net": extraction.net, "return_net": extraction.return_net, "anchor": _ANCHOR,
         "terminals": [_terminal(node, pin, back) for node, pin, back in zip(nodes, pins, extraction.returns)],
@@ -42,10 +55,10 @@ def interconnect(extraction: Extraction, name: str, *, resistive: bool = False) 
         "provenance": {
             "board_sha256": extraction.board_sha256, "stack_sha256": extraction.stack.digest,
             "stack": _record(extraction.stack), "method": METHOD,
-            "temperature_c": extraction.stack.temperature_c, "resistance": _range(extraction.resistance),
-            "inductance": _range(extraction.inductance), "capacitance": _range(extraction.capacitance),
+            "opened_limits": extraction.limits.opened or None,
+            "temperature_c": extraction.stack.temperature_c, "resistance": _range(extraction.resistance), **validity,
             "lowest_hz": extraction.lowest_hz, "highest_hz": extraction.highest_hz,
-            "assumptions": [note[:512] for note in extraction.assumptions]},
+            "assumptions": [note[:512] for note in extraction.assumptions], "doubts": list(extraction.doubts)},
     }
     return Interconnect.model_validate(entry).model_dump(exclude_none=True)
 
@@ -53,53 +66,44 @@ def interconnect(extraction: Extraction, name: str, *, resistive: bool = False) 
 def verify(design: dict, entry: dict, board: Path, stack: Stackup | None = None) -> None:
     """Raise ValueError unless this exact board, and this stack if given, still give the entry's values."""
     declared = Interconnect.model_validate(entry)
-    stack = _known_stack(declared, stack)
+    own = own_stack(declared)
+    if stack is not None and checked(stack).digest != own.digest:
+        raise ValueError(f"{declared.id} was extracted for another stack")
     if declared.provenance.board_sha256 != hashlib.sha256(board.read_bytes()).hexdigest():
         raise ValueError(f"{declared.id} was extracted from another board; its layout has changed")
-    _refuse_other_values(design, declared, board, stack)
+    if path := difference(declared, Layout(design, board, own)):
+        raise ValueError(f"{declared.id} differs from its board in {path}")
 
 
-def board_findings(design: dict, board: Path) -> list[dict]:
-    """A finding for every extracted network of a design that its filled board does not give.
-
-    KiCad writes new identifiers on every save, so this compares the values and not the file.
-    """
-    findings = []
-    for entry in (design.get("simulation_spec") or {}).get("interconnect") or []:
-        declared = Interconnect.model_validate(entry)
-        try:
-            _refuse_other_values(design, declared, board, _known_stack(declared, None))
-        except ValueError as error:
-            findings.append({"severity": "warning", "code": "interconnect_stale", "message":
-                             f"Simulations use a network of {declared.net} that this board does not confirm: {error}."})
-    return findings
-
-
-def _known_stack(declared: Interconnect, stack: Stackup | None) -> Stackup:
+def own_stack(declared: Interconnect) -> Stackup:
+    """The stack for which this extractor made the entry. Raises ValueError with the reason when it did not."""
     provenance = declared.provenance
+    if is_outdated(provenance.method):
+        raise ValueError(f"{declared.id} was extracted by {provenance.method}, not by the current {METHOD}; extract it again")
     if provenance.method != METHOD:
-        raise ValueError(f"{declared.id} was extracted by {provenance.method}; extract it again")
-    if stack is None:
-        if provenance.stack is None:
-            raise ValueError(f"{declared.id} does not contain its stack")
-        return provenance.stack.stackup()
-    if provenance.stack_sha256 != checked(stack).digest:
-        raise ValueError(f"{declared.id} was extracted for another stack")
-    return stack
+        raise ValueError(f"made by {provenance.method}")
+    if provenance.stack is None:
+        raise ValueError(f"{declared.id} does not contain its stack")
+    return usable(provenance.stack.stackup())
 
 
-def _refuse_other_values(design: dict, declared: Interconnect, board: Path, stack: Stackup) -> None:
+def difference(declared: Interconnect, layout: Layout) -> str | None:
+    """Path of the first value that a board does not give, whatever file the entry came from."""
+    provenance = declared.provenance
     pins = [(item.ref, item.pad) for item in declared.terminals]
     returns = {(item.ref, item.pad): (item.returns_at.ref, item.returns_at.pad)
                for item in declared.terminals if item.returns_at}
-    # The share limits were applied when the entry was made; its ranges state the outcome.
-    limits = Limits.without_shares(declared.provenance.highest_hz)
-    current = extract(design, board, declared.net, pins, stack, return_net=declared.return_net, returns=returns,
-                      limits=limits)
+    limits = Limits(**{"highest_hz": provenance.highest_hz, **(provenance.opened_limits or {})})
+    current = extract_from(layout, declared.net, pins, return_net=declared.return_net, returns=returns, limits=limits)
     resistive = all(branch.inductance_h is None for branch in declared.branches)
-    expected = interconnect(replace(current, board_sha256=declared.provenance.board_sha256), declared.id, resistive=resistive)
-    if difference := _difference(expected, declared.model_dump(exclude_none=True)):
-        raise ValueError(f"{declared.id} differs from its board in {difference}")
+    expected = interconnect(replace(current, board_sha256=provenance.board_sha256), declared.id, resistive=resistive)
+    return _difference(expected, declared.model_dump(exclude_none=True))
+
+
+def _resistive_to(extraction: Extraction) -> float:
+    """Highest frequency at which the resistance alone stands for every loop."""
+    return min(_REACTIVE_SHARE * extraction.resistance_ohm[k][k] / (2 * math.pi * extraction.inductance_h[k][k] * extraction.inductance.high)
+               for k in range(len(extraction.terminals)))
 
 
 def _damping(extraction: Extraction, loop: int) -> float:
@@ -131,8 +135,8 @@ def _range(bounds: Bounds) -> dict:
 
 def _difference(expected: object, actual: object, path: str = "") -> str | None:
     """Path of the first value that differs by more than rounding."""
-    if isinstance(expected, dict) and isinstance(actual, dict) and expected.keys() == actual.keys():
-        pairs = [(f"{path}.{key}" if path else key, expected[key], actual[key]) for key in expected]
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        pairs = [(f"{path}.{key}" if path else key, expected.get(key), actual.get(key)) for key in (*expected, *actual)]
     elif isinstance(expected, list) and isinstance(actual, list) and len(expected) == len(actual):
         pairs = [(f"{path}[{index}]", one, other) for index, (one, other) in enumerate(zip(expected, actual))]
     elif isinstance(expected, float) and isinstance(actual, float):

@@ -4,6 +4,9 @@ import math
 
 Matrix = list[list[float]]
 
+_LIFT = 1e-9  # Raises both forms a little, so that rounding does not decide where they vanish.
+_RATIO_ERROR = 1e-9
+
 
 def solve(matrix: list[list[float]], columns: list[list[float]]) -> list[list[float]]:
     """Solve for several right-hand sides, given as columns, by elimination with partial pivoting."""
@@ -25,6 +28,24 @@ def solve(matrix: list[list[float]], columns: list[list[float]]) -> list[list[fl
                 for j in range(i, width):
                     rows[k][j] -= factor * rows[i][j]
     return [[rows[i][size + k] for i in range(size)] for k in range(len(columns))]
+
+
+def least_ratio(numerator: Matrix, denominator: Matrix) -> float:
+    """The smallest ratio of two positive quadratic forms over all vectors: their smallest generalised eigenvalue.
+
+    Vectors that make both forms vanish do not count.
+    """
+    size = range(len(numerator))
+    lifted = [[[value * (1 + _LIFT) if i == j else value for j, value in enumerate(row)] for i, row in enumerate(matrix)]
+              for matrix in (numerator, denominator)]
+    low, high = 0.0, min(numerator[k][k] / denominator[k][k] for k in size)
+    while high - low > _RATIO_ERROR * high:
+        middle = (low + high) / 2
+        if positive_definite([[above - middle * below for above, below in zip(*rows)] for rows in zip(*lifted)]):
+            low = middle
+        else:
+            high = middle
+    return low
 
 
 def positive_definite(matrix: list[list[float]]) -> bool:

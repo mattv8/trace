@@ -5,6 +5,7 @@ import json
 import math
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import replace
@@ -20,8 +21,12 @@ from tracecad.sim import qualification
 from tracecad.sim.compiler import compile_circuit
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.interconnect_contracts import Interconnect
-from tracecad.sim.parasitics.binding import board_findings, interconnect, verify
-from tracecad.sim.parasitics.extraction import extract
+from tracecad.sim.parasitics import METHOD, binding, board_check
+from tracecad.sim.parasitics.binding import interconnect, verify
+from tracecad.sim.parasitics.board_check import board_findings
+from tracecad.sim.parasitics.extraction import extract, extract_from
+from tracecad.sim.parasitics.layout import Layout
+from tracecad.sim.parasitics.ranges import Limits
 from tracecad.sim.parasitics.stack import Stackup
 from tracecad.sim.service import run, solve
 
@@ -49,7 +54,7 @@ ENTRY = {
                  {"id": "to-far", "start": "supply", "end": "far", "resistance_ohm": 0.5, "inductance_h": 80e-9}],
     "couplings": [{"first": "to-near", "second": "to-far", "resistance_ohm": 0.15, "inductance_h": -10e-9}],
     "shunts": [{"node": "far", "capacitance_f": 100e-12}],
-    "provenance": {"board_sha256": "a" * 64, "stack_sha256": "b" * 64, "method": "by hand", "temperature_c": 25.0,
+    "provenance": {"board_sha256": "a" * 64, "stack_sha256": "b" * 64, "method": METHOD, "temperature_c": 25.0,
                    "resistance": _range(), "inductance": _range(), "capacitance": _range(),
                    "lowest_hz": 0.0, "highest_hz": 1e7, "assumptions": []},
 }
@@ -205,10 +210,18 @@ def test_bench_loads_attach_behind_the_network_and_the_rest_stays_on_the_anchor(
     ({"terminals": [*ENTRY["terminals"][:2], {"node": "far", "ref": "R2", "pad": "1", "returns_at": {"ref": "R2", "pad": "1"}}]},
      {}, "UNKNOWN_PAD: R2.1 is not on RET"),
     ({}, {"interconnect_scale": {"feed": {"inductance": 1.6}}}, "INTERCONNECT_SCALE: feed: inductance factor 1.6 is outside"),
-    ({}, {"temperature_c": -260.0}, "INTERCONNECT_TEMPERATURE: copper resistance is undefined at -260"),
-    ({"provenance": {**ENTRY["provenance"], "temperature_c": -250.0}}, {"temperature_c": 25.0},
-     "INTERCONNECT_TEMPERATURE: copper resistance is undefined at -250"),
-    ({"provenance": {**ENTRY["provenance"], "temperature_c": -250.0}}, {"temperature_c": -260.0}, "INTERCONNECT_TEMPERATURE"),
+    ({"provenance": {**ENTRY["provenance"], "resistance": {"low": 0.9, "high": 1.1}, "fast_resistance": 1.98}},
+     {"interconnect_scale": {"feed": {"resistance": 1.98}}},
+     "INTERCONNECT_SCALE: feed: resistance factor 1.98 is outside the declared range 0.9 to 1.1 at direct current"),
+    ({"shunts": [], "provenance": {key: value for key, value in ENTRY["provenance"].items() if key != "capacitance"}},
+     {"interconnect_scale": {"feed": {"capacitance": 1.1}}}, "INTERCONNECT_SCALE: feed declares no range of its capacitance"),
+    ({}, {"temperature_c": -101.0}, "INTERCONNECT_TEMPERATURE: feed: -101 °C is outside -100 to 300 °C"),
+    ({}, {"temperature_c": 301.0}, "INTERCONNECT_TEMPERATURE: feed: 301 °C is outside -100 to 300 °C"),
+    ({"provenance": {**ENTRY["provenance"], "temperature_c": -234.45}}, {"temperature_c": 25.0},
+     "INTERCONNECT_TEMPERATURE: feed: -234.45 °C is outside"),
+    ({"provenance": {**ENTRY["provenance"], "temperature_c": -250.0}}, {}, "INTERCONNECT_TEMPERATURE: feed: -250 °C is outside"),
+    ({"provenance": {**ENTRY["provenance"], "method": "trace-parasitics-1"}}, {},
+     f"INTERCONNECT_METHOD: feed was extracted by trace-parasitics-1, not by the current {METHOD}; extract it again"),
 ])
 def test_networks_that_do_not_fit_the_circuit_are_refused(change, corner, reason):
     bench = {"analysis": "op", "probes": PROBES, "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}],
@@ -216,6 +229,106 @@ def test_networks_that_do_not_fit_the_circuit_are_refused(change, corner, reason
     report = run(_circuit(bench, {**ENTRY, **change}), {})
     assert report["status"] == "unavailable"
     assert reason in report["limitations"][0]
+
+
+def _note(design):
+    report = run(design, {})
+    assert report["status"] == "simulated"
+    note, = (note for note in report["limitations"] if note.startswith("Interconnect feed:"))
+    return note
+
+
+OPERATING_POINT = {"analysis": "op", "probes": PROBES, "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}]}
+FEED_PADS = [("J1", "1"), ("J2", "1"), ("C1", "1")]
+
+
+def _feed(limits=None, **options):
+    """The example's design with its network extracted again."""
+    design, board, stack = _example("plane-feed")
+    entry = interconnect(extract(design, board, "V5", FEED_PADS, stack, return_net="GND", limits=limits), "feed", **options)
+    design["simulation_spec"]["interconnect"] = [entry]
+    return design, board
+
+
+@needs_ngspice
+def test_a_run_says_whose_values_it_uses():
+    provenance = {key: value for key, value in ENTRY["provenance"].items() if key not in ("inductance", "capacitance")}
+    branches = [{key: value for key, value in branch.items() if key.endswith("d") or key == "resistance_ohm" or key == "start"}
+                for branch in ENTRY["branches"]]
+    measured = {**ENTRY, "branches": branches, "couplings": [], "shunts": [], "provenance": {**provenance, "method": "VNA measurement"}}
+    note = _note(_circuit(OPERATING_POINT, measured))
+    assert "Made by: VNA measurement. Trace neither extracted nor checked the values. It holds resistance only, up to 10 MHz." in note
+    note = _note(_feed()[0])
+    assert "extracted by Trace" in note and "neither extracted" not in note and "stimated" not in note
+
+
+@needs_ngspice
+def test_a_run_states_what_a_network_holds_and_up_to_which_frequency():
+    design, board = _feed()
+    note = _note(design)
+    assert "It holds resistance and capacitance, and inductance from 2.2 MHz to 10 MHz." in note
+    assert re.search(r"Declared range of the values, as factors: resistance 0\.90–1\.1\d at direct current, inductance 0\.84–1\.16, "
+                     r"capacitance 0\.78–1\.40\. At 10 MHz the copper loses up to 2\.19 times as much as at direct current\. The "
+                     r"damping in the network stands for that, so it is no factor for the resistance\.", note)
+    design, board = _feed(resistive=True)
+    note = _note(design)
+    assert re.search(r"It holds resistance only, up to \d\d(\.\d)? kHz, because it leaves out the inductance\.", note)
+    assert "MHz" not in note and "inductance 0" not in note and "capacitance" not in note
+    verify(design, design["simulation_spec"]["interconnect"][0], board)
+
+
+@needs_ngspice
+def test_a_run_calls_values_made_with_opened_limits_estimates():
+    design, board = _feed(Limits(void_share=0.9))
+    note = _note(design)
+    assert "Estimated range of the values, because limits were opened (void_share 0.9), as factors: resistance" in note
+    assert "loses an estimated 2.19 times as much" in note and "Declared range" not in note
+    verify(design, design["simulation_spec"]["interconnect"][0], board)
+    provenance = _feed(Limits(void_share=0.2))[0]["simulation_spec"]["interconnect"][0]["provenance"]
+    assert "opened_limits" not in provenance
+
+
+def test_a_frequency_above_the_default_is_an_opened_limit():
+    """The loss beside plane edges and between close tracks was compared at 10 MHz only."""
+    design, board = _feed(Limits(highest_hz=20e6))
+    entry, = design["simulation_spec"]["interconnect"]
+    assert entry["provenance"]["opened_limits"] == {"highest_hz": 20e6}
+    assert any("highest_hz 2e+07" in note and "all ranges are estimates" in note for note in entry["provenance"]["assumptions"])
+    verify(design, entry, board)
+
+
+def test_the_range_of_the_resistance_leaves_out_the_loss_that_damping_holds():
+    provenance = _feed()[0]["simulation_spec"]["interconnect"][0]["provenance"]
+    # The plane adds at most 12 % to its own part of the loop, copper 10 % to all of it.
+    assert 0.89 < provenance["resistance"]["low"] < 0.9 and 1.1 < provenance["resistance"]["high"] < 1.1 * 1.12
+    assert provenance["fast_resistance"] > 2
+
+
+@pytest.mark.parametrize("missing", ["inductance", "capacitance"])
+def test_a_network_declares_the_range_of_everything_it_holds(missing):
+    provenance = {key: value for key, value in ENTRY["provenance"].items() if key != missing}
+    with pytest.raises(ValidationError, match=f"a network with {missing} needs the range of its {missing}"):
+        Interconnect.model_validate({**ENTRY, "provenance": provenance})
+
+
+@needs_ngspice
+def test_a_run_repeats_doubts_about_the_board():
+    doubt = "The GND fill on In1.Cu keeps 0.251 mm to V5, less than the 0.6 mm of its own zone."
+    assert doubt in _note(_circuit(OPERATING_POINT, {**ENTRY, "provenance": {**ENTRY["provenance"], "doubts": [doubt]}}))
+
+
+@needs_ngspice
+def test_a_probe_at_a_pad_reads_against_the_ground_unless_it_names_a_return():
+    """`at` moves the positive side only. Here the return net itself is held at 3 V."""
+    probes = [_volts("plain", "R1"), {**_volts("across", "R1"), "return_net": "RET"}]
+    sources = [{"id": "lift", "net": "RET", "kind": "dc", "value": 3.0}, {"id": "s", "net": "OUT", "return_net": "RET", "kind": "dc", "value": 5.0}]
+    design = _circuit({"analysis": "op", "probes": probes, "sources": sources, "corners": [{"id": "c"}]}, {**ENTRY, "shunts": []})
+    design["components"].append({"ref": "R9", "value": "1k", "pins": {"1": "RET", "2": "GND"}})
+    design["simulation_spec"].update(ground="GND")
+    design["simulation_spec"]["bindings"]["R9"] = {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+    traces = _traces(solve(design, {}))
+    assert traces["plain"][0] - traces["across"][0] == pytest.approx(3.0, abs=1e-6)
+    assert 4 < traces["across"][0] < 5
 
 
 @needs_ngspice
@@ -227,7 +340,7 @@ def test_a_run_never_presents_declared_values_as_those_of_a_board():
     report = run(design, {})
     assert report["status"] == "simulated"
     note, = (note for note in report["limitations"] if note.startswith("Interconnect feed:"))
-    assert "declared values" in note and "This run did not check them against a board" in note
+    assert "This run did not check the values against a board" in note
     assert "from board" not in note
 
 
@@ -271,7 +384,7 @@ def test_example_networks_belong_to_their_native_boards(name):
     verify(design, entry, board)
 
 
-def test_a_changed_layout_stack_or_value_makes_a_network_stale(tmp_path):
+def test_a_changed_layout_stack_or_value_no_longer_fits_the_entry(tmp_path):
     design, board, stack = _example("plane-feed")
     entry, = design["simulation_spec"]["interconnect"]
     text = board.read_text()
@@ -292,7 +405,14 @@ def test_a_changed_layout_stack_or_value_makes_a_network_stale(tmp_path):
         verify(design, {**entry, "provenance": {**entry["provenance"], "method": "trace-parasitics-0"}}, board, stack)
 
 
-def test_native_checks_can_name_networks_that_their_board_does_not_give(tmp_path):
+def _with_provenance(design, **change):
+    changed = copy.deepcopy(design)
+    entry, = changed["simulation_spec"]["interconnect"]
+    entry["provenance"].update(change)
+    return changed
+
+
+def test_a_board_check_names_networks_that_the_board_does_not_give(tmp_path):
     design, board, _ = _example("plane-feed")
     text = board.read_text()
     saved_again, moved = tmp_path / "again.kicad_pcb", tmp_path / "moved.kicad_pcb"
@@ -301,16 +421,118 @@ def test_native_checks_can_name_networks_that_their_board_does_not_give(tmp_path
     # Only the copper counts: every native save writes a new file.
     assert board_findings(design, board) == board_findings(design, saved_again) == []
     finding, = board_findings(design, moved)
-    assert (finding["severity"], finding["code"]) == ("warning", "interconnect_stale")
-    assert re.search(r"a network of V5 that this board does not confirm: feed differs from its board in branches", finding["message"])
-    entry, = design["simulation_spec"]["interconnect"]
-    with pytest.raises(ValidationError, match="another digest or temperature"):
-        Interconnect.model_validate({**entry, "provenance": {**entry["provenance"], "temperature_c": 85.0}})
-    for change, reason in (({"stack": None}, "feed does not contain its stack"), ({"method": "by hand"}, "extracted by by hand")):
-        changed = copy.deepcopy(design)
-        changed["simulation_spec"]["interconnect"] = [{**entry, "provenance": {**entry["provenance"], **change}}]
-        assert reason in board_findings(changed, board)[0]["message"]
+    assert (finding["severity"], finding["code"]) == ("warning", "interconnect_differs")
+    assert re.search(r"network of V5 whose values this board does not give: feed differs in branches", finding["message"])
     assert board_findings({"components": []}, board) == []
+
+
+def test_a_zone_rule_changed_after_the_fill_no_longer_fits_the_entry(tmp_path):
+    """The saved fill keeps the 0.2 mm of an earlier rule, or of a board rule that the file does not show."""
+    design, board, stack = _example("plane-feed")
+    changed = tmp_path / "changed.kicad_pcb"
+    changed.write_text(re.sub(r"\(clearance 0\.2\)", "(clearance 0.6)", board.read_text()))
+    assert changed.read_text() != board.read_text()
+    finding, = board_findings(design, changed)
+    assert finding["code"] == "interconnect_differs" and "feed differs in provenance.doubts" in finding["message"]
+    entry = interconnect(extract(design, changed, "V5", FEED_PADS, stack, return_net="GND"), "feed")
+    doubt, = entry["provenance"]["doubts"]
+    assert re.match(r"The GND fill on In1\.Cu keeps 0\.20\d mm to V5, less than the 0\.6 mm of its own zone\. Either a board rule allows "
+                    r"this, or the fill is older", doubt)
+    design["simulation_spec"]["interconnect"] = [entry]
+    assert board_findings(design, changed) == []
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"stack": None}, "feed does not contain its stack"),
+    ({"method": "trace-parasitics-1"}, "feed was extracted by trace-parasitics-1"),
+    ({"method": "VNA measurement"}, "made by VNA measurement"),
+    ({"stack_sha256": "0" * 64}, "another digest"),
+    ({"stack": {"resistivity_ohm_m": 5e-324}}, "on this board: Value error, no board has a resistivity of 4.94066e-324 ohm m."),
+])
+def test_a_board_check_says_why_a_network_is_not_verified(change, reason):
+    design, board, _ = _example("plane-feed")
+    entry, = design["simulation_spec"]["interconnect"]
+    if change.get("stack"):
+        change = {"stack": {**entry["provenance"]["stack"], **change["stack"]}}
+    finding, = board_findings(_with_provenance(design, **change), board)
+    assert (finding["severity"], finding["code"]) == ("warning", "interconnect_unverified")
+    assert finding["message"].startswith("The network of V5 was not verified on this board") and reason in finding["message"]
+
+
+def test_whatever_happens_to_one_network_the_others_are_still_checked(monkeypatch):
+    design, board, _ = _example("plane-feed")
+    entry, = design["simulation_spec"]["interconnect"]
+    design["simulation_spec"]["interconnect"] = [{**entry, "id": name} for name in ("first", "second", "third")]
+    count = iter(range(3))
+
+    def failing(*arguments, **options):
+        if next(count) == 1:
+            raise MemoryError("no room")
+        return extract_from(*arguments, **options)
+
+    monkeypatch.setattr(binding, "extract_from", failing)
+    assert list(board_check.comparisons(design, board)) == [
+        (0, "confirmed", ""), (1, "unverified", "MemoryError: no room"), (2, "confirmed", "")]
+
+
+def test_a_board_check_reads_the_board_once(monkeypatch):
+    design, board, _ = _example("plane-feed")
+    entry, = design["simulation_spec"]["interconnect"]
+    design["simulation_spec"]["interconnect"] = [{**entry, "id": name} for name in ("first", "second", "third")]
+    made = []
+    monkeypatch.setattr(board_check, "Layout", lambda *arguments: made.append(arguments) or Layout(*arguments))
+    assert [kind for _, kind, _ in board_check.comparisons(design, board)] == ["confirmed"] * 3
+    assert len(made) == 1
+
+
+def _program(tmp_path, body):
+    program = tmp_path / "python"
+    program.write_text(f"#!{sys.executable}\n{body}")
+    program.chmod(0o755)
+    return str(program)
+
+
+@pytest.mark.parametrize("body, reason", [
+    (None, "the comparison could not run"),
+    ("import time; time.sleep(60)", "the comparison took longer than 1 s"),
+    ("import os; os.abort()", "the comparison stopped with code -6"),
+    ("raise ImportError('no geometry library')", "the comparison stopped with code 1: ImportError: no geometry library"),
+    ("print('no answer')", "the comparison stopped with code 0: no answer"),
+    ("import sys; sys.stdout.write('x' * 2**24)", "the comparison wrote more than 262144 bytes"),
+])
+def test_a_board_check_that_cannot_finish_warns_and_never_raises(tmp_path, monkeypatch, body, reason):
+    design, board, _ = _example("plane-feed")
+    monkeypatch.setattr(board_check, "BUDGET_S", 1.0)
+    monkeypatch.setattr(board_check.sys, "executable", _program(tmp_path, body) if body else "/no/such/python")
+    finding, = board_findings(design, board)
+    assert finding["code"] == "interconnect_unverified" and reason in finding["message"]
+
+
+def test_every_valid_answer_counts_whatever_else_a_board_check_writes(tmp_path, monkeypatch):
+    design, board, _ = _example("plane-feed")
+    entry, = design["simulation_spec"]["interconnect"]
+    design["simulation_spec"]["interconnect"] = [{**entry, "id": name} for name in ("first", "second", "third", "fourth")]
+    lines = ['[0, "confirmed", ""]', "malformed", '[1, "differs", "changed resistance"]', '{"no": "answer"}', '[2, "fine", ""]', '[3, "confirmed", ""']
+    monkeypatch.setattr(board_check.sys, "executable", _program(tmp_path, f"import os; os.write(1, {chr(10).join(lines)!r}.encode()); os.abort()"))
+    second, third, fourth = board_findings(design, board)
+    assert second["code"] == "interconnect_differs" and "changed resistance" in second["message"]
+    assert all("stopped with code -6" in finding["message"] for finding in (third, fourth))
+
+
+def test_a_board_check_ends_itself_when_nobody_waits_any_more():
+    """Its own alarm works in every state, also inside the geometry library."""
+    code = ("import time; from tracecad.sim.parasitics import board_check; board_check.BUDGET_S = 0.0; "
+            "board_check.comparisons = lambda *arguments: time.sleep(60); board_check._main()")
+    ended = subprocess.run([sys.executable, "-c", code, "board"], input=b"{}", capture_output=True, timeout=20, check=False)
+    assert ended.returncode == -signal.SIGALRM
+
+
+def test_a_board_check_passes_no_secrets_on(tmp_path, monkeypatch):
+    design, board, _ = _example("plane-feed")
+    monkeypatch.setenv("TRACE_SECRET", "hidden")
+    monkeypatch.setattr(board_check.sys, "executable", _program(tmp_path, "import os; raise ValueError(sorted(os.environ))"))
+    finding, = board_findings(design, board)
+    assert "PYTHONPATH" in finding["message"] and "TRACE_SECRET" not in finding["message"]
 
 
 def test_extraction_of_the_same_copper_ignores_file_formatting(tmp_path):

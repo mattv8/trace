@@ -8,6 +8,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,10 @@ from parasitics_boards import FOUR_LAYERS, BoardText
 from shapely import contains_xy
 from shapely.geometry import Polygon, box
 
-from tracecad.sim.parasitics.binding import board_findings, interconnect, verify
+from tracecad import worker
+from tracecad.sim.parasitics import board_check
+from tracecad.sim.parasitics.binding import interconnect, verify
+from tracecad.sim.parasitics.board_check import board_findings
 from tracecad.sim.parasitics.charge import at_terminals, to_plane
 from tracecad.sim.parasitics.contacts import networks
 from tracecad.sim.parasitics.extraction import extract
@@ -137,7 +141,7 @@ def test_shunts_at_the_pads_stand_for_the_capacitance_along_the_net():
     layout, stack = Layout(design, board, checked(stack)), checked(stack)
     network, pins = networks(layout, "V5")[0], PINS["plane-feed"][1]
     tracks = [edge.piece for edge in network.edges if isinstance(edge.piece, Track)]
-    plane = find_plane(layout, layout.fills(), "GND", tracks)
+    plane = find_plane(layout, layout.fills, "GND", tracks)
     charge, _ = to_plane(list(network.edges), list(layout.distinct_pads("V5").values()), stack, plane)
     anchor, *terminals = ports = [network.pads[pin] for pin in pins]
     loops = conductors(network.edges, anchor, dict(zip("ab", terminals)), (), (PLANE,) * 3, stack, plane)
@@ -195,7 +199,7 @@ def test_native_fill_keeps_clear_of_everything_the_extractor_checks(tmp_path):
                     str(path)], check=True, capture_output=True)
     layout = Layout(board.design, path, checked(FOUR_LAYERS))
     layout.refuse_unknown_copper()
-    areas = {fill.net: fill.area for fill in layout.fills()}
+    areas = {fill.net: fill.area for fill in layout.fills}
     assert areas.keys() == {"GND", "NEXT"}
     assert areas["GND"].intersection(box(22, 10, 31, 14)).area == 0
     # KiCad cuts the plane exactly at the rule area and leaves out the ring that nothing uses.
@@ -217,8 +221,83 @@ def test_native_checks_report_a_network_that_the_board_does_not_give(tmp_path):
         project = store.save(design, store.inspect(design["name"])["revision"] if findings else None)
         queued = jobs.submit(project["name"], project["revision"], "checks")
         assert jobs.run_once()
-        findings.append([item for item in jobs.get(project["name"], queued["id"])["findings"] if item["code"] == "interconnect_stale"])
-    fitting, stale = findings
+        findings.append([item for item in jobs.get(project["name"], queued["id"])["findings"] if item["code"].startswith("interconnect_")])
+    fitting, other = findings
     assert fitting == []
-    assert [item["severity"] for item in stale] == ["warning"]
-    assert "a network of V5 that this board does not confirm" in stale[0]["message"]
+    assert [(item["severity"], item["code"]) for item in other] == [("warning", "interconnect_differs")]
+    assert "a network of V5 whose values this board does not give" in other[0]["message"]
+
+
+FAKE_KICAD = f"#!{sys.executable}" + """
+import json, pathlib, sys
+arguments = sys.argv[1:]
+report = pathlib.Path(arguments[arguments.index("-o") + 1])
+if arguments[0] == "sch":
+    report.write_text(json.dumps({"sheets": [{"violations": []}]}))
+else:
+    found = {"severity": "warning", "type": "silk_overlap", "description": "a finding of KiCad"}
+    report.write_text(json.dumps({"violations": [found], "unconnected_items": [], "schematic_parity": []}))
+    board = pathlib.Path("board.kicad_pcb")
+    board.write_text(board.read_text() + "\\n")
+"""
+
+
+def _crash(*arguments):
+    raise RuntimeError("anything")
+
+
+def _job_source(design, board, tmp_path, monkeypatch, program):
+    """Folder of a job's source files. The program stands for KiCad."""
+    kicad, source = tmp_path / "kicad-cli", tmp_path / "source"
+    kicad.write_text(program)
+    kicad.chmod(0o755)
+    monkeypatch.setenv("KICAD_CLI", str(kicad))
+    source.mkdir()
+    files = {"design.json": json.dumps(design), "board.kicad_pro": "{}", "board.kicad_sch": "{}", "board.kicad_pcb": board.read_text()}
+    for name, text in files.items():
+        (source / name).write_text(text)
+    return source
+
+
+@pytest.mark.parametrize("trouble, reason", [
+    (lambda patch: None, None),
+    (lambda patch: patch.setattr(board_check, "BUDGET_S", 0.01), "took longer than 0.01 s"),
+    (lambda patch: patch.setattr(board_check.sys, "executable", "/no/such/python"), "could not run"),
+    (lambda patch: patch.setattr(board_check, "_asked", _crash), "anything"),
+])
+def test_a_job_keeps_its_status_findings_and_files_whatever_the_comparison_does(tmp_path, monkeypatch, trouble, reason):
+    design, board, _ = _example("plane-feed")
+    source = _job_source(design, board, tmp_path, monkeypatch, FAKE_KICAD)
+    results = []
+    for name in ("without", "with"):
+        with monkeypatch.context() as patch:
+            if name == "without":
+                patch.setattr(worker, "board_findings", lambda design, board: [])
+            else:
+                trouble(patch)
+            result = worker.run_job(source, tmp_path / name, "checks")
+        copper = [item for item in result["findings"] if item["code"].startswith("interconnect_")]
+        rest = {**result, "findings": [item for item in result["findings"] if item not in copper]}
+        files = {path.name: path.read_bytes() for path in (tmp_path / name).iterdir()}
+        results.append((rest, files, copper))
+    (plain, files, _), (checked_result, checked_files, copper) = results
+    assert checked_result == plain and checked_files == files
+    assert plain["status"] == "partial" and {"board.kicad_pcb", "drc.json", "erc.json"} <= files.keys()
+    assert [reason in item["message"] and item["severity"] == "warning" for item in copper] == ([True] if reason else [])
+
+
+def test_a_failed_job_is_not_followed_by_a_comparison(tmp_path, monkeypatch):
+    design, board, _ = _example("plane-feed")
+    failing = FAKE_KICAD.replace('"severity": "warning"', '"severity": "error"')
+    source = _job_source(design, board, tmp_path, monkeypatch, failing)
+    monkeypatch.setattr(worker, "board_findings", _crash)
+    assert worker.run_job(source, tmp_path / "out", "checks")["status"] == "failed"
+
+
+def test_a_warning_about_simulated_copper_leaves_a_clean_job_ready(tmp_path, monkeypatch):
+    design, board, _ = _example("plane-feed")
+    design["simulation_spec"]["interconnect"][0]["branches"][0]["resistance_ohm"] *= 1.01
+    source = _job_source(design, board, tmp_path, monkeypatch, FAKE_KICAD.replace("[found]", "[]"))
+    result = worker.run_job(source, tmp_path / "out", "checks")
+    assert result["status"] == "ready"
+    assert [item["code"] for item in result["findings"]] == ["interconnect_differs"]

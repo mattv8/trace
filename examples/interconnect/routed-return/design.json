@@ -186,12 +186,13 @@
               4.5
             ]
           },
-          "method": "trace-parasitics-2",
+          "method": "trace-parasitics-4",
           "temperature_c": 25.0,
           "resistance": {
-            "low": 0.9,
-            "high": 2.02194976578169
+            "low": 0.8999999991618097,
+            "high": 1.1000000010244548
           },
+          "fast_resistance": 2.0219497676647773,
           "inductance": {
             "low": 0.9150062564693014,
             "high": 1.03
@@ -203,10 +204,12 @@
           "lowest_hz": 0.0,
           "highest_hz": 10000000.0,
           "assumptions": [
+            "The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad can shape its zones differently.",
             "The return is routed copper. Its resistance and inductance are part of every loop.",
             "Other nets count as open circuits. Closed loops beside the route would lower its inductance.",
             "Pads are ideal. The component between a pad and its return pad is not part of the loop."
-          ]
+          ],
+          "doubts": []
         }
       }
     ]

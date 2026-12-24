@@ -159,6 +159,12 @@ def priority(zone: list) -> int:
     return int(number(only(zone, "priority")[1])) if _children(zone, "priority") else 0
 
 
+def clearance(zone: list) -> float:
+    """The least distance in mm that a zone declares for its copper from other nets."""
+    return max((number(value[1]) for connection in _children(zone, "connect_pads") for value in _children(connection, "clearance")),
+               default=0.0)
+
+
 def is_teardrop(zone: list) -> bool:
     return any(_children(attribute, "teardrop") for attribute in _children(zone, "attr"))
 
