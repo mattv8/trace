@@ -1,11 +1,14 @@
 import { memo, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import type { FormEvent, KeyboardEvent, ReactElement } from 'react'
+import type { CSSProperties, FormEvent, KeyboardEvent, ReactElement } from 'react'
 import { ErrorBanner, InlineConfirm } from './accounts/shared'
 import { relativeTime } from './labRuns'
 import { NoteText } from './noteText'
+import { notesComposerBounds } from './panelSizes'
 import { accountLabel, canSave, countLabel, createNotesStore, formConflict, latestVersion, lengthHint, statusMessage, visibleNotes, writerLabel } from './projectNotes'
 import type { NoteRemoval, NotesApi, NotesState, NotesStore } from './projectNotes'
+import { ResizeHandle } from './ResizeHandle'
 import type { ProjectNote } from './types'
+import { useResizablePane } from './useResizablePane'
 import './Notes.css'
 
 interface NotesProps {
@@ -199,17 +202,37 @@ function NotesList(props: ViewProps & { add: ReactElement }) {
 export function NotesView(props: ViewProps): ReactElement {
   const { state, store, canWrite } = props
   const hasNotes = !!state.notes?.length
+  const panelRef = useRef<HTMLElement>(null)
+  const toolbarRef = useRef<HTMLDivElement>(null)
+  const composerOpen = Boolean(state.form && !state.form.note)
+  const composerSplit = useResizablePane({
+    id: 'notes-composer-resize',
+    unit: 'pixels',
+    enabled: composerOpen,
+    containerRef: panelRef,
+    observeRef: toolbarRef,
+    measureKey: `${composerOpen}:${hasNotes}`,
+    measureCurrent: () => panelRef.current?.querySelector('#notes-composer')?.getBoundingClientRect().height ?? 0,
+    measureBounds: () => notesComposerBounds({
+      panelHeight: panelRef.current?.clientHeight ?? 0,
+      toolbarHeight: toolbarRef.current?.offsetHeight ?? 0,
+      viewportWidth: window.innerWidth,
+    }),
+  })
   const add = <button id="notes-add" type="button" className="btn" data-variant="secondary" aria-disabled={!!state.form} title={state.form ? 'Finish the open note first.' : undefined} aria-describedby={state.form ? 'notes-form-description' : undefined} onClick={() => { if (!state.form) store.openAdd() }}>Add note</button>
-  return <section id="notes-panel" className="page notes-page" data-ground="desk" aria-labelledby="notes-title">
+  return <section id="notes-panel" ref={panelRef} className="page notes-page" data-ground="desk" aria-labelledby="notes-title"
+    data-composer-resized={composerOpen && composerSplit.hasCustomSize ? 'true' : undefined}
+    style={composerOpen && composerSplit.hasCustomSize ? { '--notes-composer-height': `${composerSplit.value}px` } as CSSProperties : undefined}>
     <h2 id="notes-title" className="page-title sr-only" tabIndex={-1}>Project notes</h2>
     <span id="notes-status" className="sr-only" role="status">{statusMessage(state)}</span>
     {state.form && <span id="notes-form-description" className="sr-only">Finish the open note first.</span>}
-    {hasNotes && <div id="notes-toolbar" className="panel notes-toolbar">
+    {hasNotes && <div id="notes-toolbar" ref={toolbarRef} className="panel notes-toolbar">
       <input id="notes-search" className="field-control" type="search" aria-label="Search notes" placeholder="Search notes…" value={state.search} onChange={event => store.search(event.target.value)} />
       <span id="notes-count" className="muted num">{countLabel(state)}</span>
       {canWrite ? add : <p id="notes-read-only" className="muted">Viewers cannot add or change notes.</p>}
     </div>}
     {state.form && !state.form.note && <NoteFormView state={state} store={store} history={props.history} viewed={props.viewed} />}
+    {composerOpen && composerSplit.active && <ResizeHandle id="notes-composer-resize" controls="notes-composer" direction="vertical" ariaLabel="Resize note composer and notes list" value={composerSplit.value} defaultValue={composerSplit.defaultValue} min={composerSplit.min} max={composerSplit.max} valueUnit="pixels" onResize={composerSplit.onResize} onResizeTo={composerSplit.onResizeTo} onResizeEnd={composerSplit.onResizeEnd} onResizeCancel={composerSplit.onResizeCancel} onResizeReset={composerSplit.onResizeReset} flexGutter />}
     <div id="notes-list-panel" className="panel">
       <NotesList {...props} add={add} />
     </div>

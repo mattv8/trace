@@ -1,5 +1,9 @@
 #files-panel { container-type: size; min-width: 0; }
-.files-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-panel); align-items: start; min-width: 0; }
+.files-layout { --files-split: 41.7; --files-stack-height: 50cqh; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-panel); align-items: start; min-width: 0; }
+#package-panel-resize, #package-panel-stack-resize { display: none; }
+.files-layout[data-stack-resizable='true'] { grid-template-rows: auto var(--gap-panel) auto; row-gap: 0; }
+.files-layout[data-stack-resizable='true'] > #package-panel-stack-resize { display: flex; }
+.files-layout[data-stack-resized='true'] > #package-panel { height: var(--files-stack-height); overflow-y: auto; }
 #job-history { padding: 0; gap: 0; overflow: hidden; display: flex; flex-direction: column; min-height: 0; container-type: inline-size; }
 #job-history > .pane-header { height: auto; min-height: var(--h-titlebar); flex-wrap: wrap; justify-content: flex-start; gap: var(--space-2); padding-block: var(--space-1); }
 #job-history .empty-state[data-inline] { padding: var(--space-4); }
@@ -21,6 +25,13 @@
 .job-file svg { flex: none; width: 15px; height: 15px; color: var(--color-link); }
 @container (min-width: 1100px) {
   .files-layout { grid-template-columns: minmax(400px, 5fr) minmax(0, 7fr); }
+  .files-layout[data-resizable='true'] { grid-template-columns: calc((100% - var(--gap-panel)) * var(--files-split) / 100) var(--gap-panel) minmax(0, 1fr); column-gap: 0; row-gap: var(--gap-panel); }
+  .files-layout[data-resizable='true'] > #package-panel-resize { display: flex; }
+  .files-layout > #package-panel-stack-resize { display: none; }
+  .files-layout[data-stack-resized='true'] > #package-panel { height: auto; overflow: visible; }
   #job-history { position: sticky; top: 0; max-height: 100cqh; }
+}
+@media (max-width: 719px) {
+  .files-layout[data-stack-resizable='true'] > #package-panel-stack-resize { display: none; }
 }
 @media (pointer: coarse) { .job-file { min-height: var(--h-touch); } }

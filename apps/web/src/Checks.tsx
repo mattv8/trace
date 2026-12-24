@@ -1,5 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { MetaRow } from './MetaRow'
+import { ResizeHandle } from './ResizeHandle'
+import { designNotesBounds } from './panelSizes'
+import { useResizablePane } from './useResizablePane'
 import type { Finding } from './types'
 import './Checks.css'
 
@@ -42,6 +45,11 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
   const [severity, setSeverity] = useState<Severity>('all')
   const [selectedRule, setSelectedRule] = useState('')
   const [rulesExpanded, setRulesExpanded] = useState(false)
+  const [notesOpen, setNotesOpen] = useState(false)
+  const panelRef = useRef<HTMLElement>(null)
+  const toolbarRef = useRef<HTMLDivElement>(null)
+  const summaryRef = useRef<HTMLElement>(null)
+  const notesSplit = useResizablePane({ id: 'design-notes-resize', unit: 'pixels', invert: true, enabled: Boolean(notes?.length) && notesOpen, containerRef: panelRef, observeRef: toolbarRef, measureKey: notesOpen, measureCurrent: () => panelRef.current?.querySelector('#design-notes .details-panel-body')?.getBoundingClientRect().height ?? 0, measureBounds: () => designNotesBounds({ panelHeight: panelRef.current?.clientHeight ?? 0, toolbarHeight: toolbarRef.current?.offsetHeight ?? 0, summaryHeight: summaryRef.current?.offsetHeight ?? 35, viewportWidth: window.innerWidth }) })
   const scroll = useRef<HTMLDivElement>(null)
   const ruleToggleRef = useRef<HTMLButtonElement>(null)
   const chooseRule = (rule: string) => {
@@ -63,9 +71,9 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
   const showReports = shownFindings.some(group => group.count > 1)
   const filtered = severity !== 'all' || !!search || !!activeRule
 
-  return <section id="checks-panel" className="page" data-ground="desk" aria-labelledby="checks-title">
+  return <section id="checks-panel" ref={panelRef} className="page" data-ground="desk" aria-labelledby="checks-title" data-notes-resized={notesSplit.hasCustomSize || undefined} style={notesSplit.hasCustomSize ? { '--checks-notes-height': `${notesSplit.value}px` } as CSSProperties : undefined}>
     <h2 id="checks-title" className="page-title sr-only" tabIndex={-1}>Checks</h2>
-    <div id="checks-toolbar" className="panel checks-toolbar-panel">
+    <div id="checks-toolbar" ref={toolbarRef} className="panel checks-toolbar-panel">
       {groups.length > 0 && <>
       <div id="checks-filters" className="segmented scroll-quiet" role="group" aria-label="Filter by severity">
         {filters.map(([value, label]) => (value === 'all' || severity === value || groups.some(({ finding }) => finding.severity === value)) &&
@@ -117,8 +125,9 @@ export function Checks({ groups, notes, revision, submission, busy, running, rea
           : <p className="empty-state" data-inline>{running ? 'Checking this revision…' : 'No findings to show. Run checks to validate this revision.'}</p>}
       </div>}
     </div>
-    {!!notes?.length && <details id="design-notes" className="details-panel">
-      <summary>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
+    {Boolean(notes?.length) && notesOpen && notesSplit.active && <ResizeHandle id="design-notes-resize" controls="design-notes" direction="vertical" ariaLabel="Resize findings and Board notes" value={notesSplit.value} defaultValue={notesSplit.defaultValue} min={notesSplit.min} max={notesSplit.max} valueUnit="pixels" onResize={notesSplit.onResize} onResizeTo={notesSplit.onResizeTo} onResizeEnd={notesSplit.onResizeEnd} onResizeCancel={notesSplit.onResizeCancel} onResizeReset={notesSplit.onResizeReset} flexGutter />}
+    {!!notes?.length && <details id="design-notes" className="details-panel" onToggle={event => setNotesOpen(event.currentTarget.open)}>
+      <summary ref={summaryRef}>Board notes <span className="badge" data-status="neutral" data-variant="count">{notes.length}</span></summary>
       <div className="details-panel-body">
         <p className="muted design-notes-intro">{revision
           ? <>Facts about the board, saved with revision <span className="mono">{revision.slice(0, 12)}</span>. They change only when the design changes.</>
