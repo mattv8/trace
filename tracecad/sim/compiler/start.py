@@ -194,8 +194,9 @@ class DeclaredStart:
             self._names[node] for node in self._fixed | set(self._volts) if node in self._names})
         if left:
             notes.append(f"initial_v does not name every net that stores charge: {_listed(left)}. They start where the "
-                         "declared nets and the sources leave them. With 12 V across a coil beside such a net this can be off by "
-                         "1.2 nA times the resistance that feeds the net, 12 mV at 10 Mohm. Declare its voltage to avoid that.")
+                         "declared nets and the sources leave them. For each coil or lead that reaches such a net through a junction, "
+                         "a part or a leak, that can be off by 1.2 nA at 12 V times the resistance that feeds the net: 12 mV at 10 Mohm. "
+                         "Declare its voltage to avoid that.")
         delayed = sorted(part.ref for part in self._parts
                          if start_facts(part.kind).settled_delays and not self._live.isdisjoint(part.nodes))
         if delayed:

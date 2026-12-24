@@ -5,6 +5,7 @@ comes from `first_instant`, which knows neither the solver nor the rules of the 
 first picosecond either.
 """
 
+import math
 from dataclasses import dataclass, field
 from random import Random
 
@@ -21,11 +22,12 @@ CLOSED = LATE | {"closed_s": [[0.0, 1.0]]}
 
 @dataclass(frozen=True)
 class Piece:
-    """Some parts, sources and pins of a design, and the same as elements of the exact circuit."""
+    """Some parts, sources, pins and loads of a design, and the same as elements of the exact circuit."""
 
     parts: dict = field(default_factory=dict)
     sources: tuple = ()
     pads: tuple = ()
+    loads: tuple = ()
     elements: tuple = ()
 
 
@@ -75,8 +77,9 @@ def _started(pieces: list[Piece], declared: dict[str, float], nets: list[str]) -
     parts = {ref: item for piece in pieces for ref, item in piece.parts.items()}
     sources = [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}, *(source for piece in pieces for source in piece.sources)]
     pads = [pad for piece in pieces for pad in piece.pads]
+    loads = [load for piece in pieces for load in piece.loads]
     parts |= {f"C{net}": part("capacitor", "1nF", p=net, n="GND") for net in declared if net != "BARE"} | {"RVIN": part("resistor", "1k", p="VIN", n="GND")}
-    bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": declared, "sources": sources, "probes": [voltage(net) for net in nets]}
+    bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": declared, "sources": sources, "loads": loads, "probes": [voltage(net) for net in nets]}
     return run(circuit(parts, bench | ({"pads": pads} if pads else {})))
 
 
@@ -209,6 +212,55 @@ def test_an_inductance_does_not_even_move_a_charge_that_is_fed_through_100_megoh
              "W1": part("resistor", "1k", p="NEXT", n="STORE")}
     first = _first_sample([Piece(parts), _coil("L1", "VIN", coil_at, 10), _rail(CHARGED_V)], {"OUT": 0.0}, ["STORE"])
     assert first["STORE"] == pytest.approx(CHARGED_V, abs=1e-3)
+
+
+@pytest.mark.parametrize("way", [part("diode", a="NEXT", k="STORE"), part("switch", p="NEXT", n="STORE", cp="VIN", cn="GND")], ids=["diode", "switch"])
+def test_what_a_part_lets_through_moves_a_charge_by_the_stated_limit_at_the_most(way):
+    """At 12 V 1.2 nA may flow. Through 100 Mohm that is 0.12 V."""
+    parts = {"R1": part("resistor", "100meg", p="RAIL", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND"), "L2": part("inductor", "10uH", p="STORE", n="OUT"), "W1": way}
+    first = _first_sample([Piece(parts), _coil("L1", "VIN", "NEXT", 10), _rail(CHARGED_V)], {"OUT": 0.0}, ["STORE"])
+    assert CHARGED_V - 1e-3 < first["STORE"] < CHARGED_V + 0.12
+
+
+def test_the_limit_counts_for_each_coil_that_reaches_the_charge():
+    parts = {"R1": part("resistor", "100meg", p="RAIL", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND"), "L4": part("inductor", "10uH", p="STORE", n="OUT")}
+    parts |= {f"D{number}": part("diode", a=f"N{number}", k="STORE") for number in (1, 2, 3)}
+    coils = [_coil(f"L{number}", "VIN", f"N{number}", 10) for number in (1, 2, 3)]
+    first = _first_sample([Piece(parts), *coils, _rail(CHARGED_V)], {"OUT": 0.0}, ["STORE"])
+    assert CHARGED_V + 0.12 < first["STORE"] < CHARGED_V + 3 * 0.12
+
+
+@pytest.mark.parametrize("leak", ["pin", "contact", "load"])
+def test_a_leak_moves_a_charge_by_the_stated_limit_at_the_most(leak):
+    """1.2 nA through the 10 Mohm of a return net are 12 mV."""
+    back = {"C1": part("capacitor", "1uF", p="BACK", n="GND"), "R1": part("resistor", "10meg", p="BACK", n="GND")}
+    pin = {"id": "z", "net": "AUX", "supply_net": "VIN", "return_net": "BACK", "high_ohm": 25.0, "low_ohm": 25.0, "edge_s": 1e-9, "states": [{"time_s": 0.0, "level": "Z"}]}
+    late = {"id": "late", "net": "AUX", "return_net": "BACK", "kind": "dc", "value": 0.0, "contact": LATE}
+    draws = {"net": "AUX", "return_net": "BACK", "current": {"kind": "dc", "value": 1e-3, "knee_v": 1.0}}
+    pieces = [_coil("L1", "VIN", "AUX", 10), *_gate("one-net"), Piece(back, sources=(late,) if leak == "contact" else (), pads=(pin,) if leak == "pin" else (), loads=(draws,) if leak == "load" else ())]
+    assert 0.0 <= _first_sample(pieces, {"REF": HELD_V}, ["BACK"])["BACK"] < 12e-3
+
+
+@pytest.mark.parametrize("henry", [1e-9, 10e-6])
+@pytest.mark.parametrize("farad", [1e-12, 100e-12, 100e-9])
+def test_a_declared_capacitor_behind_a_coil_receives_no_charge_before_the_run(farad, henry):
+    """The exact answer of an ideal source, a coil and a capacitor is 12 V * (1 - cos(t / sqrt(L * C)))."""
+    parts = {"L1": part("inductor", f"{henry * 1e9:g}nH", p="VIN", n="OUT"), "C1": part("capacitor", f"{farad * 1e12:g}pF", p="OUT", n="GND"), "RVIN": part("resistor", "1k", p="VIN", n="GND")}
+    bench = {"duration_s": 1e-9, "step_s": 1e-13, "initial_v": {"OUT": 0.0}, "sources": [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}], "probes": [voltage("OUT")]}
+    result = run(circuit(parts, bench))
+    assert result.traces["OUT"][0] == pytest.approx(0.0, abs=1e-9)
+    for moment in (1e-12, 10e-12, 1e-9):
+        assert result.at("OUT", moment) == pytest.approx(SUPPLY_V * (1 - math.cos(moment / math.sqrt(henry * farad))), rel=0.02, abs=2e-6)
+
+
+@pytest.mark.parametrize("farad", [1e-12, 100e-12])
+def test_the_first_current_brings_a_declared_capacitor_behind_a_resistor_six_femtocoulombs(farad):
+    """12 V * (1 ps)^2 / (2 * 1 nH), beside what the coil itself delivers."""
+    parts = {"R1": part("resistor", "1", p="AUX", n="OUT"), "C1": part("capacitor", f"{farad * 1e12:g}pF", p="OUT", n="GND"), "L1": part("inductor", "1nH", p="VIN", n="AUX"), "RVIN": part("resistor", "1k", p="VIN", n="GND")}
+    bench = {"duration_s": 3e-12, "step_s": 1e-14, "initial_v": {"OUT": 0.0}, "sources": [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}], "probes": [voltage("OUT")]}
+    result = run(circuit(parts, bench))
+    [exact] = later([Element("voltage", "VIN", "0", SUPPLY_V), Element("coil", "VIN", "AUX", 1e-9), Element("resistor", "AUX", "OUT", 1.0), Element("capacitor", "OUT", "0", farad)], [1e-12])
+    assert result.at("OUT", 1e-12) - exact["OUT"] == pytest.approx(6e-15 / farad, rel=0.03)
 
 
 def test_charge_behind_a_declared_net_does_not_concern_a_net_before_it():

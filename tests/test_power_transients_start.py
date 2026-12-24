@@ -392,6 +392,17 @@ def test_coils_in_a_row_share_the_voltage_by_their_inductance():
     assert max(joint) - min(joint) < 2e-3 * SUPPLY_V
 
 
+def test_the_elements_of_many_coils_have_names_of_their_own():
+    """With numbers alone, a second element of the first coil would be the first one of the eleventh."""
+    parts = {f"L{number}": part("inductor", "10uH", p=f"N{number}", n=f"N{number + 1}") for number in range(24)}
+    parts |= {"C1": part("capacitor", "1uF", p="N24", n="GND"), "R1": part("resistor", "1k", p="N0", n="GND")}
+    bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": {"N24": 0.0}, "sources": [{"id": "vin", "net": "N0", "kind": "dc", "value": SUPPLY_V}], "probes": [voltage("N12")]}
+    solution = solve(circuit(parts, bench), {})
+    names = [line.split()[0] for line in solution.compiled["deck"].splitlines()[1:] if not line.startswith(".")]
+    assert len(names) == len(set(names)) > 24 * 3
+    assert solution.wave["traces"][0]["values"][0] == pytest.approx(SUPPLY_V / 2, abs=1e-3)
+
+
 def test_coils_on_copper_share_the_voltage_like_coils_at_one_net():
     parts = {"L1": part("inductor", "10uH", p="VIN", n="JOINT"), "L2": part("inductor", "30uH", p="JOINT", n="OUT"), "C1": part("capacitor", "10uF", p="OUT", n="GND"), "R1": part("resistor", "1meg", p="JOINT", n="GND")}
     entry = _copper({"near": "L1.2", "middle": "R1", "far": "L2"}, [("near", "middle", 0.2, 30e-9), ("middle", "far", 0.2, 30e-9)], "middle", "JOINT")
@@ -481,6 +492,14 @@ def _fed_by_a_current(declared: dict, *, store: bool, bleed: bool = False, kind:
     feed = {"id": "feed", "net": "GND", "return_net": "FEED", "kind": "current", "value": 1.0}
     return circuit(parts, {"duration_s": 5e-6, "step_s": 5e-9, "initial_v": declared, "loads": loads,
                            "sources": [feed] if kind == "source" else [_supply("OUT")], "probes": [voltage("FEED"), voltage("OUT")]})
+
+
+def test_a_supply_is_a_certain_way_for_a_current():
+    """1 mA into FEED, a 5 V supply from there to LOW, and 1 kohm from LOW to ground. The gate takes no current."""
+    parts = {"Q1": part("nmos", d="D", g="FEED", s="GND"), "R1": part("resistor", "1k", p="LOW", n="GND"), "L1": part("inductor", "10uH", p="LOW", n="OUT"), "C1": part("capacitor", "1uF", p="OUT", n="GND")}
+    sources = [{"id": "feed", "net": "GND", "return_net": "FEED", "kind": "current", "value": 1e-3}, {"id": "supply", "net": "FEED", "return_net": "LOW", "kind": "dc", "value": 5.0}]
+    result = run(circuit(parts, {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": {"OUT": 1.0}, "sources": sources, "probes": [voltage("FEED"), voltage("LOW")]}))
+    assert [result.traces[net][0] for net in ("FEED", "LOW")] == pytest.approx([6.0, 1.0], abs=2e-3)
 
 
 def test_a_current_source_never_charges_a_net_before_the_run():

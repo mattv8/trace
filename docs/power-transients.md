@@ -72,21 +72,21 @@ constant current:  t = C (V1 − V2) / I        constant power:  t = C (V1² −
 `"initial_v": {"VIN": 0, "3V3": 2.9}` gives nets a voltage at time zero. These voltages are then the only past
 that the run knows. Without `initial_v` a run starts settled, as if its supplies had been on for ever.
 
-What a declaration changes follows from the connections, never from the size of a part. Ground and nets at an ideal
+Which parts a declaration concerns follows from the connections, never from the size of a part. Ground and nets at an ideal
 source divide the circuit into sections. A section without a declared net starts settled, with the currents of its
 coils and its heat. In a section with a declared net:
 
 | Part or net | Starts |
 |---|---|
 | Declared net | At its voltage, at each of its capacitors. This is the voltage at the terminals before any current flows |
-| Coil, lead of a source | Open and without current |
+| Coil, lead of a source | Without current. For the first picosecond a net at its end that is not declared receives V × 1 ps / L, 1.2 µA for 12 V and 10 µH |
 | Copper with its capacitance, stray inductance of a resistor | With the current that flows at these voltages |
 | Fuse, suppressor | At ambient temperature, the fuse intact |
 | Soft start of a converter or supply switch that has power and is enabled | Where its output stands. At 0 V it starts from the beginning, at the final voltage it has finished. A part that is off starts at zero |
 | Fault timers and latches | Not tripped |
 | Delay of a relay or supervisor | As if the voltages at time zero had stood for long. The report names these parts |
-| Any other net | Where the declared nets and the sources leave it. The report names each one that stores charge |
-| Net without a capacitor between coils | Where the coils divide the voltage by their inductance |
+| Net without a capacitor at a coil | Where it stands after that picosecond. Coils in a row share the voltage by their inductance, and a resistor R holds against them for a time of L / R |
+| Any other net | Where the declared nets and the sources leave it. The report names each one that stores charge. For each coil or lead that reaches such a net through a junction, a part or a leak, it can be off by 1.2 nA at 12 V times the resistance that feeds it: 12 mV at 10 MΩ. Declare the net to avoid that |
 
 A run is refused, and names the parts or nets, if:
 
@@ -285,6 +285,8 @@ Ngspice 47 and 45.2 give the same verdicts.
   Published curves are averages: a datasheet guarantees far less. An operating point never opens a fuse; it
   reports a `melting` above 1 instead.
 - **Resettable fuses (PTC)** are not modelled, because `opened` never returns.
+- **The first picosecond** brings a charge of at most V × (1 ps)² / 2L onto a declared capacitor behind a resistor
+  and a coil. At 12 V and 1 nH that is 6 fC: 6 mV at 1 pF, 60 µV at 100 pF.
 - **A coil between two declared nets** starts without current. If one of them carried a load before, declare what its
   capacitors hold; the current itself cannot be declared.
 - A run is refused above 100 000 samples, 16 MiB or 20 s. Split a long decay from the fast event that starts
