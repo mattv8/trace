@@ -117,8 +117,8 @@ def own_inductor(converter: Element, switch: str, parts: list[Element], corner: 
 def guards(part: Element, index: int) -> list[dict]:
     """Refuse an operating point that the converter cannot hold, and a run that stays where the average is no answer."""
     checks = [{"quantity": f"v(buckimpossiblez{index})", "limit": 1.0, "message": (
-        f"OPERATING_POINT: {part.ref}: the solver settled at a start that this converter cannot hold. Tighten reltol, or "
-        "declare the voltage of its output with initial_v")}]
+        f"OPERATING_POINT: {part.ref}: the solver found a voltage or current that this converter cannot sustain. "
+        "Try a tighter reltol or the switching form")}]
     if part.parameters.get("forced_pwm"):
         checks.append({"quantity": f"v(buckreversedz{index})", "limit": 1.0, "message": (
             f"REVERSE_LIMIT: {part.ref}: forced PWM stays at its reverse current limit for more than {_LONGEST_REVERSE} periods, "
@@ -291,6 +291,7 @@ def _pulse_share(scope: Scope, pins: Pins, p: dict) -> str:
 def _switch_node(scope: Scope, pins: Pins, p: dict, inductance: float, output_held: bool) -> list[str]:
     """The average current fed to the switch pin, the body diodes, and the sampling capacitance behind it."""
     node, averaged = scope.name("sw"), scope.name("swx")
+    phase = scope.name("phase")
     duty, pulse, centre = (scope.state(label) for label in ("duty", "pulse", "centre"))
     average, reverse = f"{centre}*{_smaller(f'{pulse}/{duty}', '1', _FINE_SHARE)}", []
     if p["forced_pwm"]:
@@ -315,7 +316,11 @@ def _switch_node(scope: Scope, pins: Pins, p: dict, inductance: float, output_he
         *_diode(scope, "below", scope.ground, node, (scope.ground, node), p),
         # The input takes this current back, see `_input`.
         *_diode(scope, "back", node, scope.name("in"), (node, scope.ground), p),
-        f"vinductorz{scope.index} {node} {pins.switch} 0",
+        # Measure at a copy of the pin voltage and deliver exactly that current to the pin. In series
+        # with the coil, the solver can lose the small sensed current to rounding on short steps.
+        f"e{phase} {phase} {scope.ground} {pins.switch} {scope.ground} 1",
+        f"vinductorz{scope.index} {node} {phase} 0",
+        f"f{phase} {scope.ground} {pins.switch} vinductorz{scope.index} 1",
     ]
 
 
@@ -478,16 +483,19 @@ def _shortfall(scope: Scope, pins: Pins, p: dict) -> str:
     return _beyond(f"{balance}-{scope.volts(pins.feedback)}", _AID_KNEE * p["reference"])
 
 
+def _negative_diode(current: str) -> str:
+    """A body diode can conduct only forward. Allow 1 pA for roundoff at zero."""
+    return f"{current} < -1e-12"
+
+
 def _plausibility(scope: Scope, pins: Pins, p: dict, output_held: bool) -> list[str]:
-    """Above 1 at an operating point that breaks a law of the converter; see `guards`.
+    """Above 1 at an impossible operating point or a wrong-way diode current at any time; see `guards`.
 
     The solver accepts a point when its last step was small, which also happens on the way. A running converter
     delivers nothing into an output above its set point, takes back no more than it can, and leaves the output low
     only at the limit of its amplifier. No node of it lies far above the input or below ground. It never gives off more
     power than it takes in.
     """
-    if output_held:
-        return [_define(scope, "impossible", "0")]
     current, node, supply = scope.state("switched"), scope.power("sw"), scope.power("in")
     least, fine = _least_average(scope, p), number((_ACCEPTED_FORCED if p["forced_pwm"] else _ACCEPTED) * p["peak_limit"])
     band = _LARGE_ERROR + (0 if p["forced_pwm"] else p["light_load_rise"])
@@ -500,7 +508,15 @@ def _plausibility(scope: Scope, pins: Pins, p: dict, output_held: bool) -> list[
                 f" && {_shortfall(scope, pins, p)}>{number(_LARGE_ERROR * p['reference'])}) ? 2 : 0)")
     outside = f"max(max({node}-{supply},0-{node}),0-{supply})/{number(5 * p['diode_voltage'])}"
     broken = f"max({scope.state('run')}*max(max({fed},{returned}),{left_low}),max({outside},{created}))"
-    return [_define(scope, "impossible", f"time>0 ? 0 : {broken}")]
+    # Near the rounded onset the solver can accept a negative current. Measure the distance from onset
+    # rather than ground. Keep it below the guard threshold on a valid step; magnify it on a wrong one
+    # so even a small change makes the solver iterate again. Check both diodes even with a held output.
+    onset = number(0.8 * p["diode_voltage"])
+    excess = f"max(0-{node},{node}-{supply})-{onset}"
+    witness = f"min(max(({excess})/{number(p['diode_voltage'])},0),0.5)"
+    invalid = _negative_diode(f"min({scope.state('below')},{scope.state('back')})")
+    monitor = f"({invalid} ? 2+1e6*({witness}) : {witness})"
+    return [_define(scope, "impossible", monitor if output_held else f"time<=0 && {broken}>1 ? 2 : {monitor}")]
 
 
 def _beyond(excess: str, knee: float) -> str:
@@ -546,11 +562,14 @@ def _input(scope: Scope, pins: Pins, p: dict) -> list[str]:
     diodes = f"min(abs({scope.state('drop')}),abs({scope.state('offdrop')})*(1-{duty}))"
     given = f"{scope.state('switched')}*{scope.power('sw')}+({resistance}*{carried}+{diodes})*{carried}"
     conversion = f"{_strength(scope, p)}*({given})/max({voltage},{number(_FADED * p['uvlo_falling'])})"
+    # When a contact opens, Newton can jump between the two flat ends of the bias curve. Continue
+    # its slope below zero only on an impossible iterate, which `_plausibility` refuses if it persists.
+    recover = f"time>0 && {_negative_diode(scope.state('back'))}"
     return [
         f"e{supply} {supply} {scope.ground} {pins.vin} {scope.ground} 1",
         # Measured beside the net, where the capacitors of the board cannot round it.
         (f"b{drawn} {scope.ground} {drawn} i={conversion}-{scope.state('back')}"
-         f"+min(max({voltage},0),1)*({number(p['shutdown'])}+{run}*({number(p['quiescent'] - p['shutdown'])}"
+         f"+min(({recover} ? {voltage} : max({voltage},0)),1)*({number(p['shutdown'])}+{run}*({number(p['quiescent'] - p['shutdown'])}"
          f"+{edges}+{resistance}*{excess}/max({voltage},1)))"),
         f"vinputz{scope.index} {drawn} {scope.ground} 0",
         f"f{supply} {pins.vin} {scope.ground} vinputz{scope.index} 1",

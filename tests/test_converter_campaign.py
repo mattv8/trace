@@ -302,6 +302,127 @@ def test_a_settled_start_lasts(seed, mode):
     assert spread(waves["input"]) <= 5e-3 * converter.rated_a
 
 
+LEAKAGE_A = 1e-6  # More than a switch that is off lets through.
+TURNS_ON_S = 0.2e-3
+
+
+def off_at_first(converter: Converter, way: str) -> list[dict]:
+    """The sources of a converter that is off at time zero, some of which turn it on later."""
+    supply, enable = dc("BUS", converter.input_v), ENABLED
+    if way == "disabled":
+        enable = dc("ENABLE", 0)
+    elif way == "enable just below":
+        enable = dc("ENABLE", 0.95 * converter.enable_falling)
+    elif way == "enabled later":
+        enable = pwl("ENABLE", (0, 0), (TURNS_ON_S, 0), (TURNS_ON_S + 1e-6, 5))
+    elif way == "locked out":
+        supply = dc("BUS", 0.5 * converter.uvlo_falling)
+    elif way == "unpowered":
+        supply, enable = dc("BUS", 0), dc("ENABLE", 0)
+    elif way == "powered later":
+        supply = pwl("BUS", (0, 0), (TURNS_ON_S, 0), (TURNS_ON_S + 50e-6, converter.input_v))
+    elif way == "plugged in later":
+        supply = {**supply, "contact": {"closed_s": [[TURNS_ON_S, 1]], "closed_ohm": 1e-3, "open_ohm": 1e9, "transition_s": 1e-6}}
+    elif way == "unplugged while disabled":
+        supply = {**supply, "contact": {"closed_s": [[0, 8 * converter.period]], "closed_ohm": 1e-3, "open_ohm": 1e9, "transition_s": converter.period}}
+        enable = dc("ENABLE", 0)
+    return [supply, enable]
+
+
+STATIC_OFF = ("disabled", "enable just below", "locked out", "unpowered", "powered later", "plugged in later")
+OFF = [*STATIC_OFF, "enabled later", "unplugged while disabled"]
+HANGING = ["nothing", "a light resistor", "a resistor", "a sink", "a small sink"]
+
+
+def hanging_load(converter: Converter, name: str) -> list[dict]:
+    rail, rated = converter.nominal_v, converter.rated_a
+    return {"nothing": [], "a light resistor": [resistive(1e3 * rail / rated)], "a resistor": [resistive(rail / rated)],
+            "a sink": [drawing(0.5 * rated, 0.2 * rail)], "a small sink": [drawing(1e-3 * rated, 0.2 * rail)]}[name]
+
+
+OFF_AND_HANGING = [(way, load) for way in OFF for load in HANGING]
+ORDINARY_OFF = [("disabled", "nothing"), ("disabled", "a resistor"), ("plugged in later", "a sink"),
+                ("unplugged while disabled", "nothing"), ("unplugged while disabled", "a resistor")]
+
+
+def off_cases() -> list[tuple[int, tuple[str, str], str]]:
+    """Every off situation in tran, and only the distinct t=0 ones in op."""
+    forms = ["averaged tran", "averaged op", *(["switching tran"] if SCALE else [])]
+    chosen_seeds = [*seeds(9702, 1), *([139] if SCALE else [])]
+    pairs = OFF_AND_HANGING if SCALE else ORDINARY_OFF
+    return [(seed, pair, form) for seed in chosen_seeds for pair in pairs
+            for form in forms if form != "averaged op" or pair[0] in STATIC_OFF]
+
+
+@pytest.mark.parametrize(("seed", "off", "form"), off_cases(), ids=str)
+def test_a_converter_that_is_off_leaves_the_board_alone(seed, off, form):
+    """Nothing on the board can pull a net below ground, and what leaks into the output the divider takes away."""
+    (way, load), rng = off, random.Random(f"{seed} {off}")
+    converter = random_converter(seed).with_controller(forced_pwm=rng.choice([0, 1]))
+    model, analysis = AVERAGED if form.startswith("averaged") else SWITCHING, form.split()[-1]
+    turns_on = analysis == "tran" and model == AVERAGED and way in ("enabled later", "powered later")
+    bench = {"analysis": analysis, "sources": off_at_first(converter, way), "loads": hanging_load(converter, load)}
+    if turns_on:
+        bench |= {"duration_s": TURNS_ON_S + 1.8 * converter.soft_start, "step_s": min(TURNS_ON_S / 10, converter.soft_start / 30)}
+    elif analysis == "tran":
+        bench |= {"duration_s": max(TURNS_ON_S, 30 * converter.period) if model == AVERAGED else 25 * converter.period,
+                  "step_s": converter.period / (1 if model == AVERAGED else 50)}
+    waves = simulate(design(converter, bench, model))
+    off_until = 0.9 * TURNS_ON_S if turns_on else waves.times[-1]
+    highest = 1e-3 + LEAKAGE_A * DIVIDER_BOTTOM_OHM * converter.divider_ratio
+    for name in ("output", "phase"):
+        seen = waves.window(name, 0, off_until)
+        assert min(seen) >= -1e-3, f"{name} at {min(seen):.4f} V"
+        assert max(seen) <= highest, f"{name} at {max(seen):.4f} V"
+    for feedback, output in zip(waves.window("feedback", 0, off_until), waves.window("output", 0, off_until), strict=True):
+        assert feedback == pytest.approx(output / converter.divider_ratio, abs=1e-4)
+    bus, supply_a = waves.window("input-voltage", 0, off_until), waves.window("input", 0, off_until)
+    assert -1e-3 <= min(bus) and max(bus) <= converter.input_v + 1e-3
+    assert max(map(abs, waves.window("coil", 0, off_until))) <= 2 * LEAKAGE_A, "a current through the coil"
+    assert -LEAKAGE_A <= min(supply_a) and max(supply_a) <= 1.05 * converter.shutdown + LEAKAGE_A
+    if way == "unplugged while disabled":
+        after_bus = waves.window("input-voltage", 12 * converter.period, waves.times[-1])
+        after_supply = waves.window("input", 12 * converter.period, waves.times[-1])
+        assert len(after_bus) >= 10 and -1e-3 <= min(after_bus) and max(after_bus) <= 0.1
+        assert max(map(abs, after_supply)) <= LEAKAGE_A
+    if turns_on:
+        settled = waves.window("output", TURNS_ON_S + 1.4 * converter.soft_start, waves.times[-1])
+        assert len(settled) >= 5 and 0.98 * converter.nominal_v <= min(settled) and max(settled) <= 1.02 * converter.nominal_v
+
+
+@pytest.mark.parametrize("form", ["averaged tran", "averaged op", *(["switching tran"] if SCALE else [])])
+@pytest.mark.parametrize("seed", [*seeds(9702, 2), *([139] if SCALE else [])])
+def test_an_off_converter_passes_reverse_feed(seed, form):
+    """Disabled, the high-side body diode still blocks forward and feeds an unplugged input from a powered output."""
+    converter = random_converter(seed)
+    rail_v = max(converter.nominal_v, 2.5)
+    supply_v = max(converter.input_v, 1.3 * rail_v)
+    model, analysis = AVERAGED if form.startswith("averaged") else SWITCHING, form.split()[-1]
+    closed = [[1, 2]] if analysis == "op" else [[0, 8 * converter.period]]
+    supply = {**dc("BUS", supply_v), "contact": {"closed_s": closed, "closed_ohm": 1e-3, "open_ohm": 1e9, "transition_s": converter.period}}
+    bench = {"analysis": analysis, "sources": [supply, dc("ENABLE", 0), {**dc("RAIL", rail_v, 0.5), "id": "other"}],
+             "loads": [{"id": "bus_load", "net": "BUS", "resistance_ohm": 100.0}]}
+    if analysis == "tran":
+        bench |= {"duration_s": 25 * converter.period, "step_s": converter.period / (2 if model == AVERAGED else 50)}
+        if model == SWITCHING:
+            bench["initial_v"] = {"RAIL": rail_v, "PHASE": rail_v}
+    waves = simulate(design(converter, bench, model))
+    if analysis == "tran":
+        assert max(map(abs, waves.window("coil", 2 * converter.period, 7 * converter.period))) <= 2 * LEAKAGE_A
+    from_s = 0.0 if analysis == "op" else 12 * converter.period
+    bus, out, phase = (waves.window(name, from_s, waves.times[-1]) for name in ("input-voltage", "output", "phase"))
+    coil, supply_a = (waves.window(name, from_s, waves.times[-1]) for name in ("coil", "input"))
+    assert len(bus) >= (1 if analysis == "op" else 10)
+    for u_bus, u_out, u_sw, i_coil, i_in in zip(bus, out, phase, coil, supply_a, strict=True):
+        drop = abs(i_coil) * (converter.coil_ohm + converter.high_resistance)
+        least_diode = max(0.5 * converter.diode_voltage,
+                          converter.diode_voltage - 0.06 * math.log(max(converter.rated_a / max(abs(i_coil), 1e-9), 1)))
+        pin_c_a = 0.0 if analysis == "op" else 2e-3 * abs(i_coil)
+        assert u_out - 1.5 * converter.diode_voltage - drop <= u_bus <= u_out - least_diode
+        assert i_coil < -1e-3 and -2 * LEAKAGE_A - pin_c_a <= i_in - i_coil <= 1.1 * converter.shutdown + 2 * LEAKAGE_A + pin_c_a
+        assert u_bus * i_in - u_sw * i_coil >= -1e-6 - u_sw * pin_c_a
+
+
 @pytest.mark.parametrize("seed", seeds(8400, 2))
 def test_a_settled_start_against_a_stronger_source_lasts_or_is_refused(seed):
     """Forced PWM and an output held above its set point: at most the declared reverse current, or a refusal by name."""

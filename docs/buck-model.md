@@ -103,7 +103,9 @@ missing.
 The averaged form checks the operating point of an output that is not declared.
 If the solver settles at one that the converter cannot hold, for example with a
 current into an output above its set point, the run is refused with
-`OPERATING_POINT` instead of reported.
+`OPERATING_POINT` instead of reported. The same refusal applies during a
+transient, even before `record_from_s`, if the solver gives either body diode
+a negative current beyond roundoff.
 
 ### Measure the loop response
 
@@ -198,9 +200,9 @@ on-time t, counted from the request of the pulse, the pulse ends at
 Drop-out can therefore begin at a lower output voltage than the longest on-time
 allows. The converter then reaches its limit first. TI describes the same for the
 LMR36506 (SNVSBB6C, section 7.3.8), but with a fixed limit up to a duty cycle of
-about 35 %. The model lowers it from the first moment on. Up to that duty cycle its
-limit is therefore too low, by up to 12 % with the default values and 14 % for the
-LMR36510A.
+about 35 %. The model lowers it from the first moment on. At 35 % duty the
+reduction is 12 % of the declared limit with the default values and 14 % for
+the LMR36510A. If the two slopes then agree, that difference in amperes remains.
 
 **Power.** At every moment the input takes the power that the switches put into the
 switch pin, and losses that are never negative. This also holds during a start, an
@@ -221,15 +223,21 @@ soft start has finished. Until then the converter works with diode emulation, so
 a start does not discharge an output that is already charged.
 
 At the reverse limit the low side turns off at a fixed current, without slope
-compensation. Below a duty cycle of 50 % its pulses then alternate, and an average
-of regular pulses is up to 60 % beside the real one. The averaged form shows this
+compensation. Below a duty cycle of 50 % its pulses then alternate, so an average
+of regular pulses can overstate the reverse current. The averaged form shows this
 limit only for a short time, for example while it pulls down a charged output.
-Below that duty cycle it takes 15 to 40 % less time for that than the pulses do,
-measured in 13 runs of both forms. Its average current passes the limit by up to
-6 %. A run in which the converter stays there for more than 100 periods is refused
-with `REVERSE_LIMIT`. Then another source holds the output up, or the output was
-charged far above its set point. Use the switching form: its current keeps to the
-limit within 2 %. An operating point (`op`) there may be refused with
+
+In `test_the_averaged_form_brings_a_highly_charged_output_down_too_fast` a
+300 µF output starts at 160 % of its set point. On ngspice 47 the first sample
+below 105 % came at 134.23 µs in the averaged form and 205.39 µs in the
+switching form. That is 34.6 % less time on this circuit. The test accepts
+15 to 45 % less. The reverse current checks in `tests/test_converter_start.py`
+allow 6 % over the limit in the averaged form and 2 % in the switching form.
+
+If the converter stays at its reverse limit for more than 100 periods, the
+averaged form refuses the run with `REVERSE_LIMIT`. Then another source holds
+the output up, or the output was charged far above its set point. Use the
+switching form. An operating point (`op`) there may be refused with
 `OPERATING_POINT` instead.
 
 TI describes the constant frequency, the limited reverse current and the start
@@ -315,17 +323,16 @@ evidence for what the exact solver leaves out.
 | Another source holds the output 2 to 50 % above the set point | No reverse current with diode emulation, at most the reverse limit with forced PWM |
 | Energy at the input against that at the switch pin, 21 boards with starts, stops, reconnected supplies and an output that is lifted above the input | In no stretch of a run does the pin give more than the input has paid for, within 0.1 % of what flowed |
 
-**Random circuits.** `tests/test_converter_campaign.py` compares both forms with
-this guide. It has another author than the models. The ordinary tests run a few of
-its circuits. This runs 560 of them:
+**Random circuits.** An independent set of tests in `tests/test_converter_campaign.py`
+checks both forms against this guide. The ordinary tests run a small sample.
+To exercise more circuits, run:
 
 ```sh
 TRACE_CONVERTER_CAMPAIGN=4 uv run pytest tests/test_converter_campaign.py
 ```
 
-All 560 passed on 2026-12-24 with this version of the models on ngspice 47. In 21
-of them the averaged form refused forced PWM at its reverse limit, each time for a
-reason that the test calculates.
+Some tests expect `REVERSE_LIMIT`. They check when a charged output or another
+source keeps the converter at its reverse limit in forced PWM.
 
 **LMR36510A against published figures.** Rows marked as fitted gave the
 assumptions above. The others are independent. The tests hold the rows that say
@@ -349,11 +356,17 @@ what they accept. The others were compared once with this version, on 2026-12-24
 | 7-5, short circuit: first burst / later ones / pauses | 4.0 / 25.3 / 94.9 ms; section 7.3.3 says 20 ms for the later ones | 4.0 / 19.9 / 94.1 ms | 1 ms / 19 to 26.3 ms / 2 ms |
 | 8-21, ripple at 5 V, 1 A | 0.53 A and 7 to 8 mV | 0.47 A and 5 mV | |
 
-In five stress runs of the garage controller version 3 took 1.2 to 1.6 times the
-processor time of version 2, and in a sixth one a tenth of it.
+On 2026-12-24 with ngspice 47 on arm64, `lmr36510a` version 3 took 1.2 to 1.6
+times the processor time of version 2 in five garage stress cases. In
+`door-stress` at the nominal corner it took a tenth (1.2 s against 12.9 s).
 
 ## Limits
 
+- For 1 A in dropout as in figures 8-10 and 8-11, keep `peak_limit` −
+  `slope_compensation` / `switching_frequency` at or above 1 A in the averaged
+  LMR36510A: at 400 kHz, 1.6 A with 0.32 A/µs or 2.4 A with 0.64 A/µs leaves only 0.8 A.
+- Avoid holding the input or enable pin exactly at a threshold: solver rounding
+  can switch the converter on and off, give a false output or exhaust the run time.
 - At half load and an input between about 1.05 and 1.7 times the output, figure
   7-10 shows the LMR36510A lowering its frequency. The model holds 400 kHz until
   the minimum off-time is reached. Expect up to twice the modelled ripple there.

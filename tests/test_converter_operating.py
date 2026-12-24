@@ -8,6 +8,7 @@ import random
 import shutil
 from dataclasses import replace
 
+import converter_campaign as campaign
 import numpy as np
 import pytest
 from converter_designs import (
@@ -16,6 +17,7 @@ from converter_designs import (
     PROBES,
     REGULATOR,
     Converter,
+    inner_states,
     mean,
     passive,
     random_converter,
@@ -90,6 +92,46 @@ def test_a_point_that_the_converter_cannot_hold_is_refused_by_name(monkeypatch):
     monkeypatch.setattr(buck_average, "_AID_END", 1e6)
     with pytest.raises(ValueError, match="OPERATING_POINT: U4: "):
         held_high(REGULATOR, 1.1, 0.05)
+
+
+def test_unplugging_a_disabled_converter_never_keeps_the_iteration_aid(tmp_path):
+    """Check the solver samples themselves, before any refusal or selection for display."""
+    converter = campaign.random_converter(9702)
+    period = converter.period
+    supply = campaign.dc("BUS", converter.input_v)
+    supply["contact"] = {"closed_s": [[0, 8 * period]], "closed_ohm": 1e-3, "open_ohm": 1e9, "transition_s": period}
+    circuit = campaign.design(converter, {"analysis": "tran", "sources": [supply, campaign.dc("ENABLE", 0)],
+                                          "duration_s": 40 * period, "step_s": period, "loads": []})
+    states = inner_states(circuit, ("in", "back", "below"), tmp_path, currents=("input",))
+    assert min(states["back"]) >= -1e-12
+    assert min(states["below"]) >= -1e-12
+    # After opening, the 1 GΩ contact feeds the sloping part of the shutdown current, up to 1 V.
+    expected = converter.input_v / (1 + 1e9 * converter.shutdown)
+    opened = states["x"] >= 10 * period
+    assert states["in"][opened] == pytest.approx(expected, abs=1e-3)
+    assert states["input"][opened] == pytest.approx(expected * converter.shutdown, abs=1e-10)
+
+
+@pytest.mark.parametrize("diode", ["back", "below"])
+@pytest.mark.parametrize("analysis", ["op", "tran"])
+def test_a_negative_body_current_is_refused_even_before_recording(monkeypatch, diode, analysis):
+    """Only one body diode is wrong, and in the transient only before the first requested sample."""
+    define = buck_average._define
+
+    def with_fault(scope, label, expression):
+        if label == diode:
+            expression = f"(time>22u && time<25u ? -1u : ({expression}))" if analysis == "tran" else "-1u"
+        return define(scope, label, expression)
+
+    bench = {"analysis": analysis, "sources": [GENERIC.supply(value=0)], "loads": [resistive(1.0)]}
+    if analysis == "tran":
+        bench.update(duration_s=60e-6, step_s=50e-9, solver={"record_from_s": 50e-6})
+    solve(GENERIC, bench)
+    monkeypatch.setattr(buck_average, "_define", with_fault)
+    with pytest.raises(ValueError, match="OPERATING_POINT: U4: ") as error:
+        solve(GENERIC, bench)
+    assert "initial_v" not in str(error.value)
+    assert "at a start" not in str(error.value)
 
 
 def test_only_the_averaged_forms_judge_their_operating_point():
