@@ -1,21 +1,30 @@
 """A case matrix passes on complete evidence only; anything else fails for a named reason."""
 
+import ctypes
+import hashlib
 import json
 import math
 import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import replace
+from functools import partial
+from operator import itemgetter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from pydantic import BaseModel, Field
 
-from tracecad.sim import service
+from tracecad import garage_transfer
+from tracecad.sim import service, supervision
 from tracecad.sim.matrix import (
     MAX_WORKERS,
+    SCHEMA,
     Case,
     CaseResult,
     Gate,
@@ -23,6 +32,7 @@ from tracecad.sim.matrix import (
     MergeRefused,
     Shard,
     Unavailable,
+    matrix_identity,
     merge_reports,
     product_cases,
     run_matrix,
@@ -30,6 +40,7 @@ from tracecad.sim.matrix import (
 )
 
 requires_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+ROOT = Path(__file__).resolve().parents[1]
 ARITHMETIC = {"solver": "arithmetic-1"}
 GENEROUS_S = 60.0
 
@@ -38,13 +49,19 @@ def square(case):
     return {"y": float(case.axes["x"] ** 2), "pid": float(os.getpid())}, (), ARITHMETIC
 
 
+def nap(case):
+    time.sleep(case.axes["sleep_s"])
+    if "note" in case.axes:
+        Path(case.axes["note"]).write_text("true")
+    return {"y": 1.0}, (), ARITHMETIC
+
+
 def waits_for_the_others(case):
-    """The first case cannot finish before every other case has."""
-    folder, x = Path(case.axes["folder"]), case.axes["x"]
+    """The first case cannot finish before the result of every other case has been noted."""
+    noted, x = Path(case.axes["noted"]), case.axes["x"]
     deadline = time.monotonic() + GENEROUS_S / 2
-    while x == 0 and len(list(folder.iterdir())) < case.axes["others"] and time.monotonic() < deadline:
+    while x == 0 and len(list(noted.iterdir())) < case.axes["others"] and time.monotonic() < deadline:
         time.sleep(0.01)
-    (folder / str(x)).touch()
     return {"y": float(x)}, (), ARITHMETIC
 
 
@@ -70,6 +87,10 @@ def misbehave(case):
             return {"y": math.nan}, (), ARITHMETIC
         case "text":
             return {"y": 1.0}, "a bare string", ARITHMETIC
+        case "flag":
+            return {"y": True}, (), ARITHMETIC
+        case "number-text":
+            return {"y": "1.0"}, (), ARITHMETIC
     return {"y": 1.0}, (), ARITHMETIC
 
 
@@ -81,13 +102,50 @@ def endless_solver(case):
     solver = subprocess.Popen([shutil.which("ngspice"), "-b", str(deck)], cwd=scratch,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     Path(case.axes["note"]).write_text(json.dumps({"solver": solver.pid, "worker": os.getpid(), "scratch": str(scratch)}))
+    ctypes.PyDLL(None).sleep(case.axes.get("holds_lock_s", 0))
     solver.wait()
     return {"y": 1.0}, (), ARITHMETIC
+
+
+def quick_or_endless(case):
+    return endless_solver(case) if "note" in case.axes else ({"y": 1.0}, (), ARITHMETIC)
+
+
+def hold_the_interpreter(case):
+    """Block inside a C function that keeps the interpreter lock, so that no other thread can run."""
+    ctypes.PyDLL(None).sleep(int(GENEROUS_S))
+    return {"y": 1.0}, (), ARITHMETIC
+
+
+def scaled(factor, case):
+    return {"y": factor * case.axes["x"]}, (), ARITHMETIC
+
+
+class Setting(BaseModel):
+    volts: float
+    note: str = Field(default="", exclude=True)
+
+
+class Rating(Setting):
+    """Reads like a setting."""
+
+
+def scaled_by(factor):
+    return lambda case: scaled(factor, case)
 
 
 def other_solver_for_odd_cases(case):
     solver = {"solver": "arithmetic-2"} if case.axes["x"] % 2 else ARITHMETIC
     return {"y": 1.0}, (), solver
+
+
+def read_when_written(note):
+    deadline = time.monotonic() + GENEROUS_S / 2
+    while time.monotonic() < deadline:
+        if note.exists() and (text := note.read_text()):
+            return json.loads(text)
+        time.sleep(0.02)
+    raise AssertionError(f"{note.name} was never written")
 
 
 def ended(pid):
@@ -129,10 +187,14 @@ def test_a_matrix_needs_distinct_cases(cases):
 # Execution
 
 def test_results_keep_the_declared_order_whatever_finishes_first(tmp_path):
-    cases = [Case(f"x={x}", {"x": x, "folder": str(tmp_path), "others": 4}) for x in range(5)]
+    cases = [Case(f"x={x}", {"x": x, "noted": str(tmp_path), "others": 4}) for x in range(5)]
     finished = []
-    report = run_matrix(cases, waits_for_the_others, workers=2, timeout_s=GENEROUS_S,
-                        on_result=lambda result: finished.append(result.case.id))
+
+    def note(result):
+        finished.append(result.case.id)
+        (tmp_path / result.case.id).touch()
+
+    report = run_matrix(cases, waits_for_the_others, workers=2, timeout_s=GENEROUS_S, on_result=note)
     assert finished[-1] == "x=0"
     assert [result.case.id for result in report.results] == [case.id for case in cases]
     assert report.passed and report.status == "pass" and not report.problems
@@ -162,6 +224,8 @@ OUTCOMES = {
     "nothing": ("unavailable", "metric"),
     "nan": ("error", "finite"),
     "text": ("error", "findings"),
+    "flag": ("error", "number"),
+    "number-text": ("error", "number"),
 }
 
 
@@ -197,17 +261,82 @@ def test_the_time_limit_ends_the_solver_and_removes_its_files(tmp_path):
 
 
 @requires_ngspice
-def test_an_abandoned_run_leaves_no_solver_behind(tmp_path):
-    notes = [tmp_path / name for name in ("first.json", "second.json")]
+def test_an_abandoned_run_leaves_nothing_behind(tmp_path):
+    note = tmp_path / "note.json"
 
     def give_up(result):
-        raise RuntimeError(result.status)
+        read_when_written(note)
+        raise RuntimeError(result.case.id)
 
-    with pytest.raises(RuntimeError, match="timeout"):
-        run_matrix([Case(note.name, {"note": str(note)}) for note in notes], endless_solver,
-                   workers=2, timeout_s=2.0, on_result=give_up)
-    started = [json.loads(note.read_text()) for note in notes if note.exists()]
-    assert started and all(ended(item["solver"]) for item in started)
+    with pytest.raises(RuntimeError, match="quick"):
+        run_matrix([Case("endless", {"note": str(note)}), Case("quick", {})], quick_or_endless,
+                   workers=2, timeout_s=GENEROUS_S, on_result=give_up)
+    started = json.loads(note.read_text())
+    assert ended(started["solver"]) and ended(started["worker"])
+    assert not Path(started["scratch"]).exists()
+
+
+@requires_ngspice
+@pytest.mark.parametrize("holds_lock_s", [0, 2])
+def test_the_solver_ends_with_a_killed_coordinator(tmp_path, holds_lock_s):
+    """At once, or as soon as C code gives back the interpreter lock that the guard needs."""
+    note, script = tmp_path / "note.json", tmp_path / "coordinator.py"
+    script.write_text(f"""
+from test_sim_matrix import Case, endless_solver, run_matrix
+if __name__ == "__main__":
+    run_matrix([Case("endless", {{"note": {str(note)!r}, "holds_lock_s": {holds_lock_s}}})], endless_solver, workers=1, timeout_s=600.0)
+""")
+    coordinator = subprocess.Popen([sys.executable, script], env={**os.environ, "PYTHONPATH": f"{ROOT}:{ROOT / 'tests'}"})
+    started = read_when_written(note)
+    coordinator.kill()
+    coordinator.wait()
+    assert ended(started["solver"]) and ended(started["worker"])
+    assert not Path(started["scratch"]).exists()
+
+
+@requires_ngspice
+def test_a_blocked_listener_does_not_delay_the_time_limit(tmp_path):
+    note, ended_while_blocked = tmp_path / "note.json", []
+
+    def block(result):
+        if result.case.id == "quick":
+            ended_while_blocked.append(ended(read_when_written(note)["solver"]))
+
+    cases = [Case("endless", {"note": str(note)}), Case("quick", {})]
+    report = run_matrix(cases, quick_or_endless, workers=2, timeout_s=2.0, on_result=block)
+    assert ended_while_blocked == [True]
+    assert report.results[0].status == "timeout"
+    assert 2.0 <= report.results[0].elapsed_s < 4.0
+
+
+def test_a_case_that_needs_longer_than_its_limit_never_passes():
+    """This one ends before any guard looks at the clock again."""
+    [late] = run_matrix([Case("late", {"sleep_s": 0.012})], nap, workers=1, timeout_s=0.01).results
+    assert late.status == "timeout" and late.elapsed_s > 0.01
+
+
+def test_a_case_in_time_counts_however_late_its_result_is_read(tmp_path, monkeypatch):
+    """The listener of the first case returns long after every deadline of the second, which has ended in time."""
+    note, delay = tmp_path / "note.json", [0.0]
+    monkeypatch.setattr(supervision, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + delay[0]))
+
+    def block(result):
+        if result.case.id == "first":
+            read_when_written(note)
+            time.sleep(0.5)
+            delay[0] = 1e6
+
+    cases = [Case("first", {"sleep_s": 0.0}), Case("second", {"sleep_s": 0.5, "note": str(note)})]
+    report = run_matrix(cases, nap, workers=2, timeout_s=GENEROUS_S, on_result=block)
+    assert [result.status for result in report.results] == ["pass", "pass"], report.problems
+
+
+@pytest.mark.parametrize(("evaluate", "start_limit_s"), [(hold_the_interpreter, GENEROUS_S), (square, 0.01)], ids=["stuck", "slow-start"])
+def test_a_worker_that_does_not_answer_is_ended_without_a_verdict_on_time(monkeypatch, evaluate, start_limit_s):
+    monkeypatch.setattr(supervision, "_START_LIMIT_S", start_limit_s)
+    [result] = run_matrix(product_cases({"x": [1]}), evaluate, workers=1, timeout_s=0.5).results
+    assert result.status == "error" and "no answer" in result.findings[0]
+    assert result.elapsed_s < GENEROUS_S / 2
 
 
 # Completeness
@@ -232,8 +361,9 @@ def report_of(*results, **changes):
     ([passing(CASES[0]), passing(Case("x=2", {"x": 5})), passing(CASES[2])], "x=2: ran with other axis values"),
     ([passing(CASES[0]), passing(CASES[1], metrics={"z": 1.0}), passing(CASES[2])], "x=2: y was not measured"),
     ([passing(CASES[0]), passing(CASES[1], provenance={}), passing(CASES[2])], "x=2: solver was not recorded"),
+    ([passing(CASES[0]), passing(CASES[1], provenance={"solver": ""}), passing(CASES[2])], "x=2: solver was not recorded"),
     ([passing(CASES[0]), passing(CASES[1], provenance={"solver": "other"}), passing(CASES[2])], "solver differs"),
-], ids=["missing", "duplicate", "unexpected", "changed", "unmeasured", "unrecorded", "mixed"])
+], ids=["missing", "duplicate", "unexpected", "changed", "unmeasured", "unrecorded", "empty", "mixed"])
 def test_incomplete_or_inconsistent_results_never_pass(results, problem):
     report = report_of(*results)
     assert not report.passed
@@ -243,11 +373,31 @@ def test_incomplete_or_inconsistent_results_never_pass(results, problem):
 
 @pytest.mark.parametrize("changes", [
     {"status": "pass", "findings": ("y is too low",)}, {"status": "fail", "findings": ()},
-    {"status": "pass", "metrics": {}}, {"status": "maybe"}, {"metrics": {"y": math.inf}},
+    {"status": "pass", "metrics": {}}, {"status": "maybe"}, {"metrics": {"y": math.inf}}, {"metrics": {"y": True}},
+    {"metrics": {"y": "1.0"}},
 ])
 def test_contradictory_results_cannot_be_built(changes):
-    with pytest.raises(ValueError):
+    with pytest.raises((TypeError, ValueError)):
         passing(CASES[0], **changes)
+
+
+@pytest.mark.parametrize("declared", [(), (CASES[0], CASES[0])], ids=["empty", "repeated"])
+def test_a_report_needs_distinct_declared_cases(declared):
+    with pytest.raises(ValueError):
+        report_of(declared=declared)
+
+
+def test_required_provenance_must_be_recorded_and_belong_to_the_case():
+    decks = {case.id: {"deck_sha256": (f"deck of {case.id}", f"retried deck of {case.id}")} for case in CASES}
+
+    def with_decks(*names):
+        results = [passing(case, provenance={**ARITHMETIC, "deck_sha256": name} if name else ARITHMETIC)
+                   for case, name in zip(CASES, names, strict=True)]
+        return report_of(*results, recorded=("deck_sha256",), expected=decks)
+
+    assert with_decks("deck of x=1", "retried deck of x=2", "deck of x=3").passed
+    assert with_decks("deck of x=1", "deck of x=3", "deck of x=3").problems == ("x=2: deck_sha256 belongs to other inputs",)
+    assert with_decks("deck of x=1", None, "deck of x=3").problems[0] == "x=2: deck_sha256 was not recorded"
 
 
 def test_worst_case_names_the_case_of_each_metric():
@@ -272,14 +422,31 @@ def test_shards_split_the_matrix_and_only_the_whole_can_pass():
     assert [result.case.id for result in merged.results] == [case.id for case in cases]
 
 
-def test_merging_reports_what_a_lost_or_repeated_shard_leaves_behind():
-    parts = [report_of(*(passing(case) for case in Shard(index, 3).select(CASES)), shard=Shard(index, 3))
-             for index in (1, 2, 3)]
-    assert merge_reports(CASES, parts).passed
-    lost = merge_reports(CASES, parts[:2])
-    assert not lost.passed and lost.problems == ("x=3: not run",)
-    repeated = merge_reports(CASES, [*parts, parts[0]])
-    assert not repeated.passed and repeated.problems == ("x=1: ran 2 times",)
+RULES = {"worst_is": {"y": "min"}}
+
+
+def third(index, *cases, **changes):
+    shard = Shard(index, 3)
+    return report_of(*map(passing, cases or shard.select(CASES)), shard=shard, **changes)
+
+
+def test_merging_names_the_cases_of_a_lost_shard():
+    assert merge_reports(CASES, [third(1), third(2), third(3)], **RULES).passed
+    lost = merge_reports(CASES, [third(1), third(2)], **RULES)
+    assert lost.status == "fail" and lost.problems == ("x=3: not run",)
+
+
+@pytest.mark.parametrize(("reports", "reason"), [
+    ([third(1), third(2), third(3), third(1)], "1/3 was reported 2 times"),
+    ([third(3, *CASES[:2]), third(3, CASES[2])], "3/3"),
+    ([third(1, *CASES[:2]), third(2), third(3)], "x=2"),
+    ([third(1), report_of(passing(CASES[1]), shard=Shard(2, 2))], "differently"),
+    ([report_of(*map(passing, CASES)), third(1)], "whole"),
+    ([], "nothing"),
+], ids=["repeated", "mislabelled", "foreign", "unequal", "whole", "none"])
+def test_merging_requires_one_report_per_shard_with_its_own_cases(reports, reason):
+    with pytest.raises(MergeRefused, match=reason):
+        merge_reports(CASES, reports, **RULES)
 
 
 @pytest.mark.parametrize(("changes", "reason"), [
@@ -287,20 +454,34 @@ def test_merging_reports_what_a_lost_or_repeated_shard_leaves_behind():
     ({"identity": {}}, "design_sha256"),
     ({"declared": CASES[:2]}, "declared"),
     ({"worst_is": {"y": "max"}}, "worst"),
+    ({"uniform": ()}, "uniform"),
+    ({"recorded": ("deck_sha256",)}, "recorded"),
+    ({"expected": {"x=1": {"deck_sha256": ("a",)}}}, "expected"),
     ({"results": (passing(CASES[1], provenance={"solver": "arithmetic-2"}),)}, "solver"),
 ])
 def test_merging_refuses_shards_of_different_runs(changes, reason):
-    first = report_of(passing(CASES[0]), identity={"design_sha256": "a"}, shard=Shard(1, 3))
-    second = replace(report_of(passing(CASES[1]), identity={"design_sha256": "a"}, shard=Shard(2, 3)), **changes)
+    first = third(1, identity={"design_sha256": "a"})
+    second = replace(third(2, identity={"design_sha256": "a"}), **changes)
     with pytest.raises(MergeRefused, match=reason):
-        merge_reports(CASES, [first, second])
+        merge_reports(CASES, [first, second], **RULES)
+
+
+def test_merging_follows_the_rules_of_the_merging_side_only():
+    lax = [third(index, worst_is={}, uniform=()) for index in (1, 2, 3)]
+    with pytest.raises(MergeRefused, match="worst"):
+        merge_reports(CASES, lax, **RULES)
+    with pytest.raises(MergeRefused, match="worst"):
+        merge_reports(CASES, [third(1), third(2), third(3)])
+    unmeasured = [replace(third(index), results=tuple(passing(case, metrics={"other": 1.0}, provenance={})
+                                                      for case in Shard(index, 3).select(CASES))) for index in (1, 2, 3)]
+    merged = merge_reports(CASES, unmeasured, **RULES)
+    assert merged.status == "fail"
+    assert {"x=2: y was not measured", "x=2: solver was not recorded"} <= set(merged.problems)
 
 
 def test_merging_refuses_a_matrix_other_than_the_declared_one():
     with pytest.raises(MergeRefused, match="declared"):
-        merge_reports(product_cases({"x": [1, 2, 3, 4]}), [report_of(*map(passing, CASES))])
-    with pytest.raises(MergeRefused):
-        merge_reports(CASES, [])
+        merge_reports(product_cases({"x": [1, 2, 3, 4]}), [report_of(*map(passing, CASES))], **RULES)
 
 
 @pytest.mark.parametrize("text", ["0/4", "5/4", "1", "1/0", "a/b", "1/2/3", ""])
@@ -318,13 +499,53 @@ def test_a_shard_without_cases_is_refused():
 # Evidence identity
 
 def test_code_and_solver_identity_are_recorded_without_asking():
-    report = run_matrix(CASES, square, workers=1, timeout_s=GENEROUS_S,
-                        identity={"design_sha256": "a", "tracecad_sha256": "claimed"})
+    report = run_matrix(CASES, square, workers=1, timeout_s=GENEROUS_S, identity={"design_sha256": "a"})
+    with pytest.raises(ValueError, match="tracecad_sha256"):
+        run_matrix(CASES, square, workers=1, timeout_s=GENEROUS_S, identity={"tracecad_sha256": "claimed"})
     assert report.identity["design_sha256"] == "a"
     assert len(report.identity["tracecad_sha256"]) == 64
+    assert report.identity["evaluator"] == "test_sim_matrix.py:square"
+    assert report.identity["evaluator_sha256"] == hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    assert report.identity["lock_sha256"] == hashlib.sha256((ROOT / "uv.lock").read_bytes()).hexdigest()
     for result in report.results:
         assert result.provenance["solver"] == "arithmetic-1"
         assert "Python" in result.provenance["environment"]
+
+
+def test_evaluators_with_different_bound_values_do_not_make_one_run():
+    parts = [run_matrix(CASES, partial(scaled, factor), workers=1, timeout_s=GENEROUS_S, shard=Shard(index, 2))
+             for index, factor in enumerate((1.0, 2.0), 1)]
+    with pytest.raises(MergeRefused, match="bound"):
+        merge_reports(CASES, parts)
+
+
+def test_the_identity_tells_every_bound_value_apart():
+    bound = [partial(scaled, *args, **extra) for args, extra in (
+        ((1,), {}), ((1.0,), {}), ((True,), {}), (("1",), {}), (([1],), {}), (({"volts": 1.0},), {}), ((Setting(volts=1.0),), {}),
+        ((Setting(volts=2.0),), {}), ((Rating(volts=1.0),), {}), (("a", 1), {}), (("a",), {"a": 1}), ((), {"factor": 1}), ((), {"factor": 2}))]
+    assert len({json.dumps(matrix_identity(evaluate)) for evaluate in (scaled, *bound)}) == len(bound) + 1
+    assert matrix_identity(partial(scaled, {"a": 1, "b": 2})) == matrix_identity(partial(partial(scaled), {"b": 2, "a": 1}))
+    assert matrix_identity(partial(scaled))["evaluator"] == "test_sim_matrix.py:scaled"
+
+
+@pytest.mark.parametrize("value", [object(), (1, 2), {1: 2}, {1, 2}, math.nan, [Setting(volts=1.0)], Setting(volts=1.0, note="a")])
+def test_a_bound_value_that_cannot_be_identified_needs_a_stated_fact(value):
+    with pytest.raises(ValueError, match="bound"):
+        matrix_identity(partial(scaled, value))
+    assert matrix_identity(partial(scaled, value), {"bound": "a"}) != matrix_identity(partial(scaled, value), {"bound": "b"})
+
+
+@pytest.mark.parametrize("evaluate", [print, itemgetter("x"), Setting(volts=1.0).model_dump, scaled_by(2.0)])
+def test_only_functions_without_hidden_values_can_be_identified(evaluate):
+    with pytest.raises(ValueError, match="function"):
+        matrix_identity(evaluate)
+
+
+def test_a_gate_with_an_outside_evaluator_must_name_its_inputs():
+    with pytest.raises(ValueError, match="identity"):
+        Gate(title="Squares", cases=CASES, evaluate=square, timeout_s=GENEROUS_S)
+    inside = Gate(title="Inside", cases=garage_transfer.CASES, evaluate=garage_transfer.evaluate, timeout_s=GENEROUS_S)
+    assert inside.identity() == {}
 
 
 def test_different_solvers_in_one_run_fail_it():
@@ -334,16 +555,26 @@ def test_different_solvers_in_one_run_fail_it():
 
 
 def test_json_is_canonical_and_survives_a_round_trip():
-    report = report_of(*map(passing, CASES), identity={"b": "2", "a": "1"}, shard=Shard(1, 1))
+    report = report_of(*map(passing, CASES), identity={"b": "2", "a": "1"}, shard=Shard(1, 1), recorded=("solver",),
+                       expected={"x=1": {"solver": ("arithmetic-1", "arithmetic-2")}})
     text = report.to_json()
     assert MatrixReport.from_json(text) == report
     assert MatrixReport.from_json(text).to_json() == text
     data = json.loads(text)
     assert data["status"] == "incomplete" and data["worst"]["y"] == {"case": "x=1", "value": 1.0}
-    slower = report_of(*(passing(case, elapsed_s=9.0) for case in CASES), identity={"a": "1", "b": "2"}, shard=Shard(1, 1))
+    slower = replace(report, results=tuple(passing(case, elapsed_s=9.0) for case in CASES), identity={"a": "1", "b": "2"})
     assert slower.to_json() != text and slower.content_sha256 == report.content_sha256
     changed = report_of(*(passing(case, metrics={"y": 0.0}) for case in CASES), shard=Shard(1, 1))
     assert changed.content_sha256 != report.content_sha256
+
+
+def test_a_failing_report_survives_the_round_trip_too():
+    """Its problems must not depend on the order in which metrics and provenance were declared."""
+    bare = [passing(case, metrics={"other": 1.0}, provenance={}) for case in CASES]
+    expected = {case.id: {"waveform": ("a",), "deck": ("b",)} for case in CASES}
+    report = report_of(*bare, worst_is={"y": "min", "peak": "max", "at": "max"}, expected=expected)
+    assert len(report.problems) == 6 * len(CASES)
+    assert MatrixReport.from_json(report.to_json()) == report
 
 
 def test_edited_or_truncated_json_is_refused():
@@ -355,7 +586,7 @@ def test_edited_or_truncated_json_is_refused():
     data = json.loads(text)
     data["report"]["results"][1].update(status="pass", findings=[])
     relabelled = json.dumps(data, indent=1, sort_keys=True) + "\n"
-    for broken in (edited, relabelled, text[:-20], "{}", "[]", text.replace("trace-case-matrix/1", "trace-case-matrix/9")):
+    for broken in (edited, relabelled, text[:-20], "{}", "[]", text.replace(SCHEMA, "trace-case-matrix/1")):
         with pytest.raises(ValueError):
             MatrixReport.from_json(broken)
 
@@ -382,6 +613,31 @@ def test_command_line_runs_shards_and_merges_them(tmp_path, capsys):
     assert MatrixReport.from_json(merged.read_text()).passed
     assert gate().main(["--merge", str(parts[0])]) == 1
     assert "x=2: not run" in capsys.readouterr().out
+
+
+def test_command_line_binds_every_part_to_the_stated_facts(tmp_path, capsys):
+    parts = [tmp_path / f"{index}.json" for index in (1, 2)]
+    for index, (part, commit) in enumerate(zip(parts, ("abc", "abc"), strict=True), 1):
+        assert gate().main(["--shard", f"{index}/2", "--out", str(part), "--identity", f"commit={commit}", "--identity", "run=7"]) == 0
+    assert MatrixReport.from_json(parts[0].read_text()).identity["commit"] == "abc"
+    merge = ["--merge", *map(str, parts), "--identity", "run=7"]
+    assert gate().main([*merge, "--identity", "commit=abc"]) == 0
+    for facts in (["--identity", "commit=def"], [], ["--identity", "commit"], ["--identity", "tracecad_sha256=abc"]):
+        with pytest.raises(SystemExit) as refused:
+            gate().main([*merge, *facts])
+        assert refused.value.code == 2
+    capsys.readouterr()
+
+
+def test_command_line_judges_parts_by_its_own_rules(tmp_path, capsys):
+    strict = replace(gate(), recorded=("deck_sha256",), expected=lambda case: {"deck_sha256": [f"deck of {case.id}"]})
+    assert strict.main(["--workers", "1"]) == 1
+    assert "x=1: deck_sha256 was not recorded" in capsys.readouterr().out
+    lax = tmp_path / "lax.json"
+    assert gate().main(["--out", str(lax)]) == 0
+    with pytest.raises(SystemExit) as refused:
+        strict.main(["--merge", str(lax)])
+    assert refused.value.code == 2
 
 
 def test_command_line_fails_on_a_failing_case_and_on_refused_merges(tmp_path, capsys):
@@ -473,7 +729,9 @@ def test_hold_up_matrix_agrees_with_the_closed_form():
     assert report.passed, report.problems
     for result in report.results:
         assert result.metrics["bus-minimum"] == pytest.approx(closed_form_minimum(result.case.axes), abs=1e-3)
-        assert result.provenance["solver"].startswith("ngspice-")
+        version, build = result.provenance["solver"].split()
+        assert version.startswith("ngspice-")
+        assert build == hashlib.sha256(Path(shutil.which("ngspice")).read_bytes()).hexdigest()
     worst = min(product_cases(HOLD_UP), key=lambda case: closed_form_minimum(case.axes))
     assert report.worst["bus-minimum"].case == report.worst["bus-minimum.margin"].case == worst.id
     direct = service.run(hold_up_design(report.results[0].case.axes), {"bench": "gap"})

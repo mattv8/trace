@@ -30,7 +30,8 @@ UNSAFE_NATIVE_LINE = re.compile(r"(?i)^\s*(?:\+|a\S*(?:\s|$)|\.(?:control|endc|i
 COMPILER_TITLE = "Trace electrical analysis"
 LIMITED_EXEC = (
     "import os,resource,sys;"
-    f"resource.setrlimit(resource.RLIMIT_FSIZE,({MAX_RAW_BYTES},{MAX_RAW_BYTES}));"
+    # One byte more than a plot may have tells a plot that was cut here from a complete one.
+    f"resource.setrlimit(resource.RLIMIT_FSIZE,({MAX_RAW_BYTES + 1},{MAX_RAW_BYTES + 1}));"
     f"resource.setrlimit(resource.RLIMIT_CPU,({TIMEOUT_SECONDS},{TIMEOUT_SECONDS + 1}));"
     "os.execv(sys.argv[1],sys.argv[1:])"
 )
@@ -120,12 +121,9 @@ def _execute(executable: str, deck: str) -> bytes:
                 )
             if result.returncode or (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
                 raise ValueError
-            raw_path = path / "result.raw"
-            if raw_path.stat().st_size > MAX_RAW_BYTES:
-                raise ValueError
             if FAILURE_DIAGNOSTIC.search((path / "diagnostic").read_bytes()):
                 raise ValueError
-            return raw_path.read_bytes()
+            return (path / "result.raw").read_bytes()
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
         raise ValueError("Simulation failed or exceeded its limits") from None
 
@@ -247,6 +245,8 @@ def _execute_private(deck: str) -> tuple[bytes, str]:
         docker, "run", "--pull=never", "--rm", "--network=none", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "65534:65534", "--pids-limit", "16", "--cpus", "1",
+        # The kernel ends the solver at this limit even if nobody is left to remove the container.
+        "--ulimit", f"cpu={TIMEOUT_SECONDS}:{TIMEOUT_SECONDS + 1}",
         "--memory", "256m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
         "--name", name, "--log-driver=none", "-i", "--entrypoint", "ngspice", image, "-n", "-b",
     ]

@@ -367,7 +367,9 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ngspice
       - run: uv sync --frozen
       - name: Solve a part of the supply transfer cases
-        run: uv run --frozen python -m tracecad.garage_transfer --workers 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out transfer-${{ matrix.shard }}.json
+        run: >-
+          uv run --frozen python -m tracecad.garage_transfer --workers 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+          --identity "commit=$GITHUB_SHA" --identity "workflow_run=$GITHUB_RUN_ID" --out transfer-${{ matrix.shard }}.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -397,7 +399,9 @@ jobs:
           pattern: transfer-part-*
           merge-multiple: true
       - name: Require every declared case
-        run: uv run --frozen python -m tracecad.garage_transfer --merge transfer-*.json --out transfer-gate.json
+        run: >-
+          uv run --frozen python -m tracecad.garage_transfer --merge transfer-*.json
+          --identity "commit=$GITHUB_SHA" --identity "workflow_run=$GITHUB_RUN_ID" --out transfer-gate.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

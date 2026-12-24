@@ -121,6 +121,25 @@ def test_real_ac_phase_is_in_degrees():
     assert -82 < wave["traces"][0]["values"][-1] < -80
 
 
+def test_only_a_plot_beyond_the_output_limit_is_refused(monkeypatch):
+    executable = ngspice.shutil.which("ngspice")
+    if not executable:
+        pytest.skip("ngspice is not installed")
+    circuit = "Trace electrical analysis\nV1 in 0 SIN(0 1 1k)\nR1 in 0 1000\n.tran 1u 1m 0 1u"
+    bench = {"analysis": "tran", "duration_s": 1e-3, "step_s": 1e-6, "probes": [{"id": "v", "kind": "voltage"}]}
+    complete = len(ngspice._execute(executable, circuit + "\n.option filetype=ascii\n.save v(in)\n.end\n"))
+    whole_exec, whole_limit = ngspice.LIMITED_EXEC, ngspice.MAX_RAW_BYTES
+
+    def run_with_limit(size):
+        monkeypatch.setattr(ngspice, "LIMITED_EXEC", whole_exec.replace(str(whole_limit + 1), str(size + 1)))
+        monkeypatch.setattr(ngspice, "MAX_RAW_BYTES", size)
+        return ngspice.run({"deck": circuit, "vectors": ["v(in)"]}, bench)
+
+    assert run_with_limit(complete)["x"][-1] == pytest.approx(1e-3)
+    with pytest.raises(ValueError, match="size limit"):
+        run_with_limit(complete - 1)
+
+
 def test_private_runner_uses_pinned_isolated_container(monkeypatch):
     image = "sha256:" + "a" * 64
     monkeypatch.setenv("TRACE_NGSPICE_IMAGE", image)
@@ -141,7 +160,7 @@ def test_private_runner_uses_pinned_isolated_container(monkeypatch):
     assert command[:3] == ["/usr/bin/docker", "run", "--pull=never"]
     for option in ["--rm", "--network=none", "--read-only", "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges", "--user", "65534:65534",
-                   "--pids-limit", "16", "--cpus", "1", "--memory", "256m",
+                   "--pids-limit", "16", "--cpus", "1", "--ulimit", "cpu=20:21", "--memory", "256m",
                    "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m", "--entrypoint", "ngspice"]:
         assert option in command
     assert command[-3:] == [image, "-n", "-b"]
