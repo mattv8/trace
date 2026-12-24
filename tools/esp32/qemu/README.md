@@ -1232,8 +1232,8 @@ starts of this table it fails `modelled`:**
 | 1 ms | modified build | 38 ms | 162.899 ms, cut | fails `modelled`: the same two records |
 
 The 335 ms are calculated from the rows below, because the reset of an idle block leaves no
-record. The modified builds are of 23 December 2026, before patches 0025 and 0026 and the last
-changes to 0019, 0020 and 0021. The shipped read time gave the same closure then as now.
+record. All three rows are from patches 0001 to 0026 as of 24 December 2026, with three equal runs
+of A8 each. The modified emulators were built as described below.
 
 The emulator keeps the 100 ms, although the comment in its source says 10 ms, because the total is
 what counts here. The application's first output comes 347 ms after the reset, and 77 ms with
