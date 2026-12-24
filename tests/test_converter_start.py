@@ -131,6 +131,28 @@ def test_the_reverse_limit_holds_for_the_current_that_flows(step_s, method):
     assert wave["output"][-1] == pytest.approx(converter.output_v, rel=0.01)
 
 
+def highly_charged(capacitance: float) -> tuple[Converter, dict]:
+    """An output at 1.6 times its set point, which forced PWM brings down at its reverse limit."""
+    converter = replace(GENERIC, capacitance=capacitance, parameters={"forced_pwm": 1.0, "soft_start": 20e-6})
+    return converter, {"loads": [resistive(1e4)], "initial_v": {"RAIL": 1.6 * converter.output_v}}
+
+
+def test_the_averaged_form_brings_a_highly_charged_output_down_too_fast():
+    """The pulses alternate at the limit, and their average is less than that of a regular pattern."""
+    needed = {}
+    for form in FORMS:
+        converter, bench = highly_charged(300e-6)
+        wave = transient(converter_of(form, converter), 150 * converter.period, step=converter.period / 30, **bench)
+        needed[form] = wave["x"][np.nonzero(wave["output"] < 1.05 * converter.output_v)[0][0]]
+    assert 0.55 < needed["averaged"] / needed["switching"] < 0.85
+
+
+def test_a_highly_charged_output_that_needs_long_is_refused_by_name():
+    converter, bench = highly_charged(1e-3)
+    with pytest.raises(ValueError, match="REVERSE_LIMIT: U4: .*charged far above its set point"):
+        transient(converter, 400 * converter.period, step=converter.period, **bench)
+
+
 @pytest.mark.parametrize("form", FORMS)
 @pytest.mark.parametrize("stopped_s", [3e-6, 40e-6])
 @pytest.mark.parametrize("method", ["trap", "gear"])

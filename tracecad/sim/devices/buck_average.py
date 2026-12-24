@@ -122,8 +122,8 @@ def guards(part: Element, index: int) -> list[dict]:
     if part.parameters.get("forced_pwm"):
         checks.append({"quantity": f"v(buckreversedz{index})", "limit": 1.0, "message": (
             f"REVERSE_LIMIT: {part.ref}: forced PWM stays at its reverse current limit for more than {_LONGEST_REVERSE} periods, "
-            "because something else holds the output up. The averaged form does not follow the pulses there. Use the "
-            "switching form")})
+            "because something else holds the output up or it was charged far above its set point. The averaged form does "
+            "not follow the pulses there. Use the switching form")})
     return checks
 
 

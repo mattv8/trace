@@ -225,12 +225,13 @@ a start does not discharge an output that is already charged.
 At the reverse limit the low side turns off at a fixed current, without slope
 compensation. Below a duty cycle of 50 % its pulses then alternate, and an average
 of regular pulses is up to 60 % beside the real one. The averaged form shows this
-limit for a short time, for example while it pulls down a charged output. Its
-average current then passes the limit by up to 6 %. A run in which the converter
-stays there for more than 100 periods, because another source holds the output up,
-is refused with `REVERSE_LIMIT`. Use the switching form then: its current keeps to
-the limit within 2 %. An operating point (`op`) there may be refused with
-`OPERATING_POINT` instead.
+limit only for a short time, for example while it pulls down a charged output. That
+takes up to 45 % less time than with the pulses of the switching form, and the
+average current passes the limit by up to 6 %. A run in which the converter stays
+there for more than 100 periods is refused with `REVERSE_LIMIT`. Then another
+source holds the output up, or the output was charged far above its set point. Use
+the switching form: its current keeps to the limit within 2 %. An operating point
+(`op`) there may be refused with `OPERATING_POINT` instead.
 
 TI describes the constant frequency, the limited reverse current and the start
 for the
