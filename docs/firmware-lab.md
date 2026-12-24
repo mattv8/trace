@@ -140,7 +140,9 @@ The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
   before it sends them.
 - **Power on** starts a virtual device that runs the uploaded firmware in about
   real time, for at most 60 seconds. One device per project runs at a time. Each
-  start is fresh: settings that the firmware saved are not kept. **Power off**
+  start is fresh: settings that the firmware saved are not kept. If a busy server
+  holds the session up for a few tenths of a second, the firmware's own watchdog
+  can restart the device. Recordings and scenarios are not affected. **Power off**
   ends the session early. If the page stops asking for updates, for example
   when it is closed, the device switches off after about 20 seconds. The page
   shows the device about one second late.
