@@ -134,6 +134,38 @@ def test_a_negative_body_current_is_refused_even_before_recording(monkeypatch, d
     assert "at a start" not in str(error.value)
 
 
+def test_a_stopped_stage_with_switch_drive_is_not_a_solution(monkeypatch):
+    """At zero input the switch pin cannot reveal a stale drive left by the DC iteration."""
+    define = buck_average._define
+
+    def with_stale_drive(scope, label, expression):
+        return define(scope, label, str(2 * GENERIC.value("peak_limit")) if label == "switched" else expression)
+
+    bench = {"analysis": "op", "sources": [GENERIC.supply(value=0)], "loads": [resistive(1.0)]}
+    solve(GENERIC, bench)
+    monkeypatch.setattr(buck_average, "_define", with_stale_drive)
+    with pytest.raises(ValueError, match="OPERATING_POINT: U4: "):
+        solve(GENERIC, bench)
+
+
+def test_a_precharged_start_refuses_stale_drive_before_recording(monkeypatch):
+    """The invalid drive exists only at time zero, outside the requested waveform."""
+    disabled = {"id": "disable", "kind": "dc", "net": "START", "value": 0.0}
+    bench = {"analysis": "tran", "sources": [GENERIC.supply(value=0), disabled], "loads": [resistive(1e3)],
+             "initial_v": {"RAIL": 0.2}, "duration_s": 60e-6, "step_s": 50e-9, "solver": {"record_from_s": 50e-6}}
+    assert solve(GENERIC, bench)["x"][0] > 0
+    define = buck_average._define
+
+    def with_stale_drive(scope, label, expression):
+        if label == "switched":
+            expression = f"(time<=0 ? {-2 * GENERIC.value('peak_limit')} : 0)"
+        return define(scope, label, expression)
+
+    monkeypatch.setattr(buck_average, "_define", with_stale_drive)
+    with pytest.raises(ValueError, match="OPERATING_POINT: U4: "):
+        solve(GENERIC, bench)
+
+
 def test_only_the_averaged_forms_judge_their_operating_point():
     class Part:
         ref, manifest, parameters = "U4", inspect("lmr36510a"), {}

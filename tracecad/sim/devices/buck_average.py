@@ -488,6 +488,11 @@ def _negative_diode(current: str) -> str:
     return f"{current} < -1e-12"
 
 
+def _stale_drive(scope: Scope, p: dict) -> str:
+    """A stopped stage multiplies its drive by zero, even if the diodes still carry current."""
+    return f"time<=0 && {running_share(scope)}==0 && abs({scope.state('switched')})>{number(p['peak_limit'])}"
+
+
 def _plausibility(scope: Scope, pins: Pins, p: dict, output_held: bool) -> list[str]:
     """Above 1 at an impossible operating point or a wrong-way diode current at any time; see `guards`.
 
@@ -516,7 +521,8 @@ def _plausibility(scope: Scope, pins: Pins, p: dict, output_held: bool) -> list[
     witness = f"min(max(({excess})/{number(p['diode_voltage'])},0),0.5)"
     invalid = _negative_diode(f"min({scope.state('below')},{scope.state('back')})")
     monitor = f"({invalid} ? 2+1e6*({witness}) : {witness})"
-    return [_define(scope, "impossible", monitor if output_held else f"time<=0 && {broken}>1 ? 2 : {monitor}")]
+    checked = monitor if output_held else f"time<=0 && {broken}>1 ? 2 : {monitor}"
+    return [_define(scope, "impossible", f"{_stale_drive(scope, p)} ? 2 : ({checked})")]
 
 
 def _beyond(excess: str, knee: float) -> str:
@@ -568,7 +574,9 @@ def _input(scope: Scope, pins: Pins, p: dict) -> list[str]:
     return [
         f"e{supply} {supply} {scope.ground} {pins.vin} {scope.ground} 1",
         # Measured beside the net, where the capacitors of the board cannot round it.
-        (f"b{drawn} {scope.ground} {drawn} i={conversion}-{scope.state('back')}"
+        # On a divergent DC iterate the derivative of either power quotient can overflow
+        # before division. Skip that iterate's demand only where the guard refuses it.
+        (f"b{drawn} {scope.ground} {drawn} i={_stale_drive(scope, p)} ? 0 : {conversion}-{scope.state('back')}"
          f"+min(({recover} ? {voltage} : max({voltage},0)),1)*({number(p['shutdown'])}+{run}*({number(p['quiescent'] - p['shutdown'])}"
          f"+{edges}+{resistance}*{excess}/max({voltage},1)))"),
         f"vinputz{scope.index} {drawn} {scope.ground} 0",

@@ -575,7 +575,7 @@ def test_energy_is_paid_for_at_every_moment(seed, change, model):
         expect_energy_at_every_moment(converter, waves, pin_f, balance, moved)
 
 
-@pytest.mark.parametrize(("seed", "forced"), cases(8650, 2, [0, 1], [0]))
+@pytest.mark.parametrize(("seed", "forced"), cases(8650, 2, [0, 1], [0, 1]))
 def test_an_unplugged_board_only_loses_energy(seed, forced):
     """The input falls away under a charged output. From then on the parts have what they had, less what is used."""
     rng = random.Random(f"{seed} {forced}")
