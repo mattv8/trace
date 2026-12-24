@@ -22,41 +22,64 @@ def _parasitics(part: Element, index: int) -> tuple[list[str], str]:
     return lines, node
 
 
-def _curve_integral(curve: list[list[float]], condition: str) -> str:
-    """The integral of a piecewise-linear ratio from zero: odd, and smooth to its first derivative.
+def _condition_at(curve: list[list[float]], state: str) -> str:
+    """The voltage or current at which the curve, integrated from zero, reaches the state.
 
-    The ratio at zero stays outside the odd remainder, so the derivative is also exact at zero.
+    Between two points the integral is a parabola, and this form of its root also holds where the curve is flat.
+    The part that is linear in the state stays outside the odd remainder, so the derivative is exact at zero too.
     """
-    start = curve[0][1]
-    terms = []
+    start, size = curve[0][1], f"abs({state})"
+    segments, area = [], 0.0
     for (left, low), (right, high) in pairwise(curve):
-        inside = f"min(max(abs({condition})-{left:.17g},0),{right - left:.17g})"
-        half_slope = (high - low) / (right - left) / 2
-        terms.append(f"{inside}*(({low - start:.17g})+({half_slope:.17g})*{inside})")
+        beyond, slope = f"({size}-{area:.17g})", (high - low) / (right - left)
+        root = f"({low:.17g}+sqrt({low * low:.17g}+({2 * slope:.17g})*{beyond}))"
+        area += (right - left) * (low + high) / 2
+        segments.append((area, f"({left:.17g}+2*{beyond}/{root}-{size}/{start:.17g})"))
     end, last = curve[-1]
-    terms.append(f"({last - start:.17g})*max(abs({condition})-{end:.17g},0)")
-    return f"{start:.17g}*{condition}+sgn({condition})*({'+'.join(terms)})"
+    segments.append((math.inf, f"({end:.17g}+({size}-{area:.17g})/{last:.17g}-{size}/{start:.17g})"))
+    return f"{state}/{start:.17g}+sgn({state})*{_select(size, segments)}"
+
+
+def _select(size: str, segments: list[tuple[float, str]]) -> str:
+    """Nest the segments, so that the solver evaluates only the one that applies."""
+    if len(segments) == 1:
+        return segments[0][1]
+    middle = len(segments) // 2
+    return (f"({size}<{segments[middle - 1][0]:.17g} ? {_select(size, segments[:middle])}"
+            f" : {_select(size, segments[middle:])})")
+
+
+# A biased part keeps its charge or flux on a linear capacitor, which integrates it without loss, and the curve turns
+# this state into the voltage or current of the part. Computing the state from the voltage instead stops ngspice at
+# switching events. In a short step h an error of the voltage becomes a current C/h times as large, and on a curve
+# that falls to a third Newton's method circles around zero volts without reaching it.
+
+_AMPERES_PER_VOLT = 1000
 
 
 def _biased_capacitor(part: Element, index: int, first: str) -> list[str]:
-    """Mirror the current of a linear capacitor whose voltage is Q(V)/C(0), so charge is conserved."""
+    """`gflow` carries the current of the part, and `charge` holds Q/C(0) as a voltage.
+
+    The node `flow` finds the current at which the part has the voltage of the curve. It holds the current in
+    kiloamperes: for large capacitors at short steps, rounding exceeds the solver's tolerance of 1 uV if that means
+    1 uA, and even more so the 1 pA of a branch current.
+    """
     second = part.nodes[1]
-    state = _curve_integral(part.manifest["bias_curve"], f"v({first},{second})")
-    return [f"bcharge{index} charge{index} 0 v={state}",
-            f"cx{index} charge{index} displaced{index} {part.parameters['value']:.17g}",
-            f"vcharge{index} displaced{index} 0 0",
-            f"fcharge{index} {first} {second} vcharge{index} 1"]
+    volts = _condition_at(part.manifest["bias_curve"], f"v(charge{index})")
+    return [f"gdrop{index} 0 flow{index} {first} {second} 1",
+            f"bvolts{index} flow{index} 0 i={volts}",
+            f"gflow{index} {first} {second} flow{index} 0 {_AMPERES_PER_VOLT}",
+            f"gcharge{index} 0 charge{index} flow{index} 0 {_AMPERES_PER_VOLT}",
+            f"ccharge{index} charge{index} 0 {part.parameters['value']:.17g}"]
 
 
 def _biased_inductor(part: Element, index: int, first: str) -> list[str]:
-    """The dual form: the state is flux(I)/L(0), and its displacement current is the winding voltage."""
-    second = part.nodes[1]
-    state = _curve_integral(part.manifest["bias_curve"], f"i(vwinding{index})")
+    """`vwinding` carries the current of the part; `flux` holds flux/L(0) as a voltage."""
+    amperes = _condition_at(part.manifest["bias_curve"], f"v(flux{index})")
     return [f"vwinding{index} {first} winding{index} 0",
-            f"bflux{index} flux{index} 0 v={state}",
-            f"cflux{index} flux{index} linked{index} {part.parameters['value']:.17g}",
-            f"vflux{index} linked{index} 0 0",
-            f"hflux{index} winding{index} {second} vflux{index} 1"]
+            f"bwinding{index} winding{index} {part.nodes[1]} i={amperes}",
+            f"gflux{index} 0 flux{index} winding{index} {part.nodes[1]} 1",
+            f"cflux{index} flux{index} 0 {part.parameters['value']:.17g}"]
 
 
 def emit_passive(part: Element, index: int) -> list[str]:
@@ -65,6 +88,20 @@ def emit_passive(part: Element, index: int) -> list[str]:
         emit_biased = {"capacitor": _biased_capacitor, "inductor": _biased_inductor}[part.kind]
         return [*lines, *emit_biased(part, index, first)]
     return [*lines, f"{_PREFIX[part.kind]}x{index} {first} {part.nodes[1]} {part.parameters['value']:.17g}"]
+
+
+def inductances(part: Element, index: int) -> dict[str, str]:
+    """The elements of `emit_passive` that stand for an inductance, each as `current` or `state`.
+
+    A `current` element carries the current of a coil and is written as `name node node value`. Lifting its second
+    node opens the whole coil. A `state` is to be left alone, because a capacitor in series blocks a direct current.
+    """
+    found = {}
+    if "esl_h" in part.manifest:
+        found[f"lesl{index}"] = "state" if part.kind == "capacitor" else "current"
+    if part.kind == "inductor":
+        found[f"vwinding{index}" if "bias_curve" in part.manifest else f"lx{index}"] = "current"
+    return found
 
 
 def bias_guard(part: Element, index: int) -> dict | None:

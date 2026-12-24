@@ -1,11 +1,15 @@
 """Biased capacitors, saturating inductors and series parasitics against closed forms, on real ngspice."""
 
+import json
 import math
 from bisect import bisect_left
 from itertools import pairwise
+from pathlib import Path
 
 import pytest
 
+from tracecad.sim.compiler.passives import emit_passive, inductances
+from tracecad.sim.connectivity import Element
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.service import solve
 
@@ -208,6 +212,100 @@ def test_biased_storage_converges_from_an_operating_point():
                        {"variations": {"L1": {"bias": SATURATION, "esr_ohm": 0.5},
                                        "C1": {"bias": BIAS, "esr_ohm": 0.01, "esl_h": 1e-9}}})
     assert traces["v"][0] == pytest.approx(5.0 * 10 / 11.5, rel=1e-9)
+
+
+@pytest.mark.parametrize("step", [1e-5, 2.5e-6, 1.25e-6])
+def test_settled_storage_behind_a_diode_survives_the_loss_of_its_supply(step):
+    """The displacement current is near zero here. Tested as a branch current, rounding alone stopped the solver."""
+    design = json.loads((Path(__file__).parents[1] / "examples/studies/hold-up.json").read_text())
+    [bench] = design["simulation_spec"]["testbenches"]
+    corner, supply, load = bench["corners"][0], bench["sources"][0], bench["loads"][0]["current"]
+    bench.update(step_s=step, solver={"reltol": 1e-5})
+    corner.update(temperature_c=-40.0, source_resistance_ohm={"supply": 0.0764}, source_inductance_h={"supply": 3e-7})
+    wave = solve(design, {}).wave
+    bus = next(trace["values"] for trace in wave["traces"] if trace["name"] == "bus")
+    lost_at, back_at = supply["points"][2][0], supply["points"][3][0]
+    settled, lowest = _at(wave["x"], bus, lost_at), _at(wave["x"], bus, back_at)
+    storage = [corner["variations"][f"C{index}"] for index in range(1, 5)]
+    cold = [next(low + (high - low) * (-40 - left) / (right - left) for (left, low), (right, high)
+                 in pairwise(part["temperature"]) if -40 <= right) for part in storage]
+    levels = [lowest + (settled - lowest) * index / 2000 for index in range(2001)]
+    released = sum(22e-6 * ratio * _integral(levels, [volts * _ratio(part["bias"], volts) for volts in levels])
+                   for part, ratio in zip(storage, cold, strict=True))
+    assert released == pytest.approx(load["value"] * load["power_v"] * (back_at - lost_at), rel=2e-3)
+
+
+# A declared start: the storage has its voltage and nothing else moves
+
+DECLARED_V, SUPPLY_V, LEAD_OHM, LOAD_OHM = 4.0, 5.0, 1.0, 20.0
+VARIANTS = {"constant": {}, "flat": {"L1": {"bias": [[0.0, 1.0], [4.0, 1.0]]}, "C1": {"bias": [[0.0, 1.0], [10.0, 1.0]]}},
+            "biased": {"L1": {"bias": SATURATION}, "C1": {"bias": BIAS}}}
+
+
+def _started(variations: dict) -> tuple[list[float], dict[str, list[float]]]:
+    """A filter whose output is declared at 4 V, with series parasitics on the capacitor."""
+    variations = {"L1": variations.get("L1", {}), "C1": {**variations.get("C1", {}), "esr_ohm": 0.02, "esl_h": 1e-9}}
+    return _solve({"L1": ("inductor", "22uH", "IN", "OUT"), "C1": ("capacitor", "10uF", "OUT", "GND"),
+                   "R1": ("resistor", f"{LOAD_OHM:g}", "OUT", "GND")},
+                  {"analysis": "tran", "duration_s": 2e-4, "step_s": 1e-7, "initial_v": {"OUT": DECLARED_V},
+                   "sources": [_drive(value=SUPPLY_V, resistance_ohm=LEAD_OHM)],
+                   "probes": [OUT, {"id": "in", "kind": "voltage", "net": "IN"}, DRIVE]}, {"variations": variations})
+
+
+@pytest.fixture(scope="module")
+def started():
+    return {name: _started(variations) for name, variations in VARIANTS.items()}
+
+
+@pytest.mark.parametrize("name", ["flat", "biased"])
+def test_a_declared_start_does_not_depend_on_the_bias_data(started, name):
+    """The charge belongs to the declared voltage, and the first steps show no current that constant parts would not have."""
+    constant_times, constant = started["constant"]
+    times, traces = started[name]
+    assert traces["v"][0] == pytest.approx(DECLARED_V, abs=1e-6)
+    # The curves take 10 ns to move the voltage by 1 mV, even with the largest current that the source can give.
+    for index in range(bisect_left(times, 1e-8)):
+        for quantity in ("v", "i"):
+            expected = _at(constant_times, constant[quantity], times[index])
+            assert traces[quantity][index] == pytest.approx(expected, abs=1e-3)
+
+
+def test_flat_bias_data_change_nothing(started):
+    times, constant = started["constant"]
+    flat_times, flat = started["flat"]
+    worst = max(abs(_at(flat_times, flat["v"], time) - volts) for time, volts in zip(times[1:-1], constant["v"][1:-1], strict=True))
+    assert worst < 1e-4
+
+
+@pytest.mark.parametrize("name, storage, winding", [
+    ("flat", [[0.0, 1.0], [10.0, 1.0]], [[0.0, 1.0], [4.0, 1.0]]), ("biased", BIAS, SATURATION)])
+def test_charge_and_flux_follow_from_the_declared_start(started, name, storage, winding):
+    times, traces = started[name]
+    coil = [-amps for amps in traces["i"]]
+    charge = _integral(times, [amps - volts / LOAD_OHM for amps, volts in zip(coil, traces["v"], strict=True)])
+    flux = _integral(times, [first - second for first, second in zip(traces["in"], traces["v"], strict=True)])
+    # The capacitor's own voltage differs from the output by the drop across its series resistance.
+    inner = traces["v"][-1] - 0.02 * (coil[-1] - traces["v"][-1] / LOAD_OHM)
+    assert charge == pytest.approx(FARAD * (_area(storage, inner) - _area(storage, DECLARED_V)), abs=2e-3 * FARAD * DECLARED_V)
+    assert flux == pytest.approx(HENRY * (_area(winding, coil[-1]) - _area(winding, coil[0])), abs=2e-3 * HENRY * 4.0)
+
+
+@pytest.mark.parametrize("kind, manifest, expected", [
+    ("inductor", {}, {"lx5": "current"}),
+    ("inductor", {"bias_curve": SATURATION, "esr_ohm": 0.1}, {"vwinding5": "current"}),
+    ("resistor", {"esl_h": 1e-9}, {"lesl5": "current"}),
+    ("capacitor", {"esl_h": 1e-9, "esr_ohm": 0.1}, {"lesl5": "state"}),
+    ("capacitor", {"bias_curve": BIAS, "esl_h": 1e-9}, {"lesl5": "state"}),
+    ("capacitor", {"bias_curve": BIAS}, {}), ("resistor", {}, {})])
+def test_every_inductance_of_a_part_is_named(kind, manifest, expected):
+    """Whoever opens the coils for a declared start needs all of them, each with its two nodes first."""
+    part = Element("X1", kind, ("1", "0"), {"value": 1e-6}, manifest)
+    lines = emit_passive(part, 5)
+    assert inductances(part, 5) == expected
+    assert {line.split()[0] for line in lines if line.startswith("l")} <= expected.keys()
+    for name, role in expected.items():
+        [line] = [line for line in lines if line.split()[0] == name]
+        assert role == "state" or len(line.split()) == 4
 
 
 @pytest.mark.parametrize("kind, value, curve, end, unit", [

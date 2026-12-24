@@ -1,0 +1,390 @@
+{
+  "name": "sensor-hold-up",
+  "width": 44,
+  "height": 24,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "Four 22 uF, 25 V X5R capacitors keep a sensor's converter alive while the 12 V supply is interrupted for 10 ms.",
+    "At 12 V each capacitor keeps about a quarter of its marked value. The corner marked-value shows the result without that effect.",
+    "The study joint fails on purpose: every input alone leaves margin, all of them together do not.",
+    "The diode follows ngspice's default temperature law for silicon, which is an approximation for a Schottky diode."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "12 V supply",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 4,
+      "y": 8,
+      "pins": {"1": "VIN", "2": "GND"}
+    },
+    {"ref": "D1", "value": "SS110", "mpn": "SS110", "footprint": "Diode_SMD:D_SMA", "x": 12, "y": 8, "pins": {"1": "BUS", "2": "VIN"}},
+    {
+      "ref": "C1",
+      "value": "22uF 25V",
+      "mpn": "CL31A226KAHNNNE",
+      "footprint": "Capacitor_SMD:C_1206_3216Metric",
+      "x": 19,
+      "y": 14,
+      "pins": {"1": "BUS", "2": "GND"}
+    },
+    {
+      "ref": "C2",
+      "value": "22uF 25V",
+      "mpn": "CL31A226KAHNNNE",
+      "footprint": "Capacitor_SMD:C_1206_3216Metric",
+      "x": 24,
+      "y": 14,
+      "pins": {"1": "BUS", "2": "GND"}
+    },
+    {
+      "ref": "C3",
+      "value": "22uF 25V",
+      "mpn": "CL31A226KAHNNNE",
+      "footprint": "Capacitor_SMD:C_1206_3216Metric",
+      "x": 29,
+      "y": 14,
+      "pins": {"1": "BUS", "2": "GND"}
+    },
+    {
+      "ref": "C4",
+      "value": "22uF 25V",
+      "mpn": "CL31A226KAHNNNE",
+      "footprint": "Capacitor_SMD:C_1206_3216Metric",
+      "x": 34,
+      "y": 14,
+      "pins": {"1": "BUS", "2": "GND"}
+    },
+    {
+      "ref": "J2",
+      "value": "Sensor converter",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 40,
+      "y": 8,
+      "pins": {"1": "BUS", "2": "GND"}
+    }
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "D1": {"model": "ss110", "pin_map": {"a": "2", "k": "1"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C3": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C4": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "J2": {"model": "port", "pin_map": {"bus": "1", "ground": "2"}}
+    },
+    "requirements": {
+      "hold-up": "Assumed: the converter regulates down to 6 V and must not notice a 10 ms interruption of its supply.",
+      "recharge": "The recharge pulse stays below the diode's surge rating of 40 A (8.3 ms half sine), Taiwan Semiconductor SS12 - SS115, DS_D1411020 version P15."
+    },
+    "testbenches": [
+      {
+        "id": "interruption",
+        "analysis": "tran",
+        "duration_s": 0.02,
+        "step_s": 1e-05,
+        "solver": {"reltol": 1e-06},
+        "sources": [
+          {
+            "id": "supply",
+            "net": "VIN",
+            "kind": "pwl",
+            "value": 12.0,
+            "resistance_ohm": 0.3,
+            "inductance_h": 1e-06,
+            "damping_ohm": 50.0,
+            "points": [
+              [0.0, 12.0],
+              [0.001, 12.0],
+              [0.00101, 0.0],
+              [0.011, 0.0],
+              [0.01101, 12.0],
+              [0.02, 12.0]
+            ]
+          }
+        ],
+        "loads": [
+          {
+            "id": "converter",
+            "net": "BUS",
+            "current": {"kind": "dc", "value": 0.0083333, "power_v": 12.0, "knee_v": 4.0}
+          }
+        ],
+        "probes": [
+          {"id": "bus", "kind": "voltage", "net": "BUS"},
+          {"id": "supply", "kind": "current", "source": "supply"}
+        ],
+        "corners": [
+          {
+            "id": "typical",
+            "temperature_c": 25.0,
+            "variations": {
+              "C1": {
+                "bias": [
+                  [0.0, 1.0],
+                  [0.76, 1.012],
+                  [1.0, 1.003],
+                  [1.47, 0.974],
+                  [2.2, 0.913],
+                  [4.68, 0.65],
+                  [5.87, 0.545],
+                  [7.46, 0.436],
+                  [8.73, 0.363],
+                  [9.34, 0.337],
+                  [13.19, 0.231],
+                  [16.0, 0.177],
+                  [19.34, 0.14],
+                  [25.0, 0.1]
+                ],
+                "temperature": [
+                  [-55.0, 0.865],
+                  [-33.0, 0.909],
+                  [25.0, 1.0],
+                  [85.0, 1.045]
+                ],
+                "esr_ohm": 0.0041,
+                "esl_h": 4.5e-10
+              },
+              "C2": {
+                "bias": [
+                  [0.0, 1.0],
+                  [0.76, 1.012],
+                  [1.0, 1.003],
+                  [1.47, 0.974],
+                  [2.2, 0.913],
+                  [4.68, 0.65],
+                  [5.87, 0.545],
+                  [7.46, 0.436],
+                  [8.73, 0.363],
+                  [9.34, 0.337],
+                  [13.19, 0.231],
+                  [16.0, 0.177],
+                  [19.34, 0.14],
+                  [25.0, 0.1]
+                ],
+                "temperature": [
+                  [-55.0, 0.865],
+                  [-33.0, 0.909],
+                  [25.0, 1.0],
+                  [85.0, 1.045]
+                ],
+                "esr_ohm": 0.0041,
+                "esl_h": 4.5e-10
+              },
+              "C3": {
+                "bias": [
+                  [0.0, 1.0],
+                  [0.76, 1.012],
+                  [1.0, 1.003],
+                  [1.47, 0.974],
+                  [2.2, 0.913],
+                  [4.68, 0.65],
+                  [5.87, 0.545],
+                  [7.46, 0.436],
+                  [8.73, 0.363],
+                  [9.34, 0.337],
+                  [13.19, 0.231],
+                  [16.0, 0.177],
+                  [19.34, 0.14],
+                  [25.0, 0.1]
+                ],
+                "temperature": [
+                  [-55.0, 0.865],
+                  [-33.0, 0.909],
+                  [25.0, 1.0],
+                  [85.0, 1.045]
+                ],
+                "esr_ohm": 0.0041,
+                "esl_h": 4.5e-10
+              },
+              "C4": {
+                "bias": [
+                  [0.0, 1.0],
+                  [0.76, 1.012],
+                  [1.0, 1.003],
+                  [1.47, 0.974],
+                  [2.2, 0.913],
+                  [4.68, 0.65],
+                  [5.87, 0.545],
+                  [7.46, 0.436],
+                  [8.73, 0.363],
+                  [9.34, 0.337],
+                  [13.19, 0.231],
+                  [16.0, 0.177],
+                  [19.34, 0.14],
+                  [25.0, 0.1]
+                ],
+                "temperature": [
+                  [-55.0, 0.865],
+                  [-33.0, 0.909],
+                  [25.0, 1.0],
+                  [85.0, 1.045]
+                ],
+                "esr_ohm": 0.0041,
+                "esl_h": 4.5e-10
+              }
+            }
+          },
+          {"id": "marked-value"}
+        ],
+        "assertions": [
+          {
+            "id": "bus-holds",
+            "requirement": "hold-up",
+            "probe": "bus",
+            "metric": "min",
+            "stop": 0.011,
+            "minimum": 6.0
+          },
+          {
+            "id": "recharge-current",
+            "requirement": "recharge",
+            "probe": "supply",
+            "metric": "peak_abs",
+            "maximum": 40.0
+          }
+        ]
+      }
+    ],
+    "studies": [
+      {
+        "id": "joint",
+        "bench": "interruption",
+        "corner": "typical",
+        "parameters": [
+          {
+            "id": "supply",
+            "unit": "",
+            "nominal": 1.0,
+            "low": 0.95,
+            "high": 1.05,
+            "targets": [{"kind": "source_scale", "id": "supply"}],
+            "provenance": "assumption",
+            "source": "A 12 V supply with 5 % tolerance."
+          },
+          {
+            "id": "load",
+            "unit": "",
+            "nominal": 1.0,
+            "low": 0.8,
+            "high": 1.2,
+            "targets": [{"kind": "load_scale", "id": "converter"}],
+            "provenance": "assumption",
+            "source": "100 mW at the bus within 20 %; the converter and its sensor are not specified."
+          },
+          {
+            "id": "ambient",
+            "unit": "degC",
+            "nominal": 25.0,
+            "low": -40.0,
+            "high": 85.0,
+            "targets": [{"kind": "temperature_c"}],
+            "provenance": "assumption",
+            "source": "Industrial range of the equipment. It moves the capacitors along their curve, the diode and the cable."
+          },
+          {
+            "id": "tolerance",
+            "unit": "%",
+            "nominal": 0.0,
+            "low": -10.0,
+            "high": 10.0,
+            "targets": [
+              {"kind": "variation", "ref": "C1", "name": "tolerance_pct"},
+              {"kind": "variation", "ref": "C2", "name": "tolerance_pct"},
+              {"kind": "variation", "ref": "C3", "name": "tolerance_pct"},
+              {"kind": "variation", "ref": "C4", "name": "tolerance_pct"}
+            ],
+            "provenance": "datasheet",
+            "source": "Samsung Electro-Mechanics Component Library data sheet CL31A226KAHNNN, https://weblib.samsungsem.com/mlcc/mlcc-ec-data-sheet.do?partNumber=CL31A226KAHNNN, read 2026-12-23. Tolerance 10 %. One value for all four parts: they come from one reel."
+          },
+          {
+            "id": "ageing",
+            "unit": "",
+            "nominal": 1.0,
+            "low": 0.9,
+            "high": 1.0,
+            "targets": [
+              {"kind": "variation", "ref": "C1", "name": "derating"},
+              {"kind": "variation", "ref": "C2", "name": "derating"},
+              {"kind": "variation", "ref": "C3", "name": "derating"},
+              {"kind": "variation", "ref": "C4", "name": "derating"}
+            ],
+            "provenance": "assumption",
+            "source": "Samsung publishes no ageing rate for this part. KEMET's limit for its own X5R parts is 5 % per decade of hours (https://content.kemet.com/datasheets/KEM_C1006_X5R_SMD.pdf, table 1): 1.94 decades from 1000 h to 10 years leave 0.90."
+          },
+          {
+            "id": "bias-loss",
+            "unit": "",
+            "nominal": 1.0,
+            "low": 0.95,
+            "high": 1.05,
+            "targets": [
+              {"kind": "variation", "ref": "C1", "name": "bias_change"},
+              {"kind": "variation", "ref": "C2", "name": "bias_change"},
+              {"kind": "variation", "ref": "C3", "name": "bias_change"},
+              {"kind": "variation", "ref": "C4", "name": "bias_change"}
+            ],
+            "provenance": "assumption",
+            "source": "The curve is typical and Samsung states no spread. Its two published values at 12.5 V, 25 degC differ by 3.4 %."
+          },
+          {
+            "id": "esr",
+            "unit": "ohm",
+            "nominal": 0.0041,
+            "low": 0.003,
+            "high": 0.02,
+            "scale": "log",
+            "targets": [
+              {"kind": "variation", "ref": "C1", "name": "esr_ohm"},
+              {"kind": "variation", "ref": "C2", "name": "esr_ohm"},
+              {"kind": "variation", "ref": "C3", "name": "esr_ohm"},
+              {"kind": "variation", "ref": "C4", "name": "esr_ohm"}
+            ],
+            "provenance": "typical_curve",
+            "source": "Samsung Electro-Mechanics Component Library data sheet CL31A226KAHNNN, https://weblib.samsungsem.com/mlcc/mlcc-ec-data-sheet.do?partNumber=CL31A226KAHNNN, read 2026-12-23. Resistance 3.1 mohm at 400 kHz, 4.1 mohm at 100 kHz, 18 mohm at 10 kHz."
+          },
+          {
+            "id": "cable-at-20",
+            "unit": "ohm",
+            "nominal": 0.3,
+            "low": 0.1,
+            "high": 0.5,
+            "targets": [],
+            "provenance": "assumption",
+            "source": "One to a few metres of light cable with its connectors; not measured."
+          },
+          {
+            "id": "cable-inductance",
+            "unit": "H",
+            "nominal": 1e-06,
+            "low": 3e-07,
+            "high": 2e-06,
+            "scale": "log",
+            "targets": [{"kind": "source_inductance_h", "id": "supply"}],
+            "provenance": "assumption",
+            "source": "About 1 uH per metre of a loosely laid pair."
+          }
+        ],
+        "derived": [
+          {
+            "id": "cable",
+            "unit": "ohm",
+            "of": "ambient",
+            "times": "cable-at-20",
+            "curve": [[-40.0, 0.7642], [85.0, 1.2555]],
+            "targets": [{"kind": "source_resistance_ohm", "id": "supply"}],
+            "provenance": "calculation",
+            "source": "Standard annealed copper, 3.93e-3 per K at 20 degC, NBS Handbook 100, Copper Wire Tables (1966), section 1.2."
+          }
+        ],
+        "one_at_a_time": {},
+        "extremes": {"max_runs": 64},
+        "search": {"max_runs": 300}
+      }
+    ]
+  }
+}
