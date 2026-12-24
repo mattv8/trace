@@ -6,7 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from opener_cases import KNOWN_FAILURES, cases, failures, solved
+from opener_cases import assert_case_checks, cases, fixture, solved
 
 from tracecad.sim import service
 from tracecad.sim.compiler import compile_circuit
@@ -25,8 +25,8 @@ def loader():
 
 
 @pytest.fixture(scope="module")
-def design(loader):
-    return loader.load_design()
+def design():
+    return fixture("loader")
 
 
 def run(design, bench, corner="nominal"):
@@ -62,9 +62,12 @@ def test_regulated_output_follows_the_varied_precision_divider(design):
     ratio, settled = {}, {}
     for corner in bench["corners"]:
         parts = {part.ref: part for part in resolve_elements(design, corner)}
+        if corner["id"] == "derated":
+            assert parts["R10"].parameters["value"] == pytest.approx(99900)
+            assert parts["R11"].parameters["value"] == pytest.approx(42242.2)
         ratio[corner["id"]] = 1 + parts["R10"].parameters["value"] / parts["R11"].parameters["value"]
-        traces = {trace["name"]: trace["values"] for trace in run(design, "input-inrush", corner["id"])["traces"]}
-        settled[corner["id"]] = traces["buck"][-1]
+        traces = solved("loader", "input-inrush", corner["id"]).wave["traces"]
+        settled[corner["id"]] = next(trace["values"][-1] for trace in traces if trace["name"] == "buck")
     assert ratio["derated"] == pytest.approx(1 + 99900 / 42242.2)
     assert settled["derated"] / settled["nominal"] == pytest.approx(ratio["derated"] / ratio["nominal"], rel=2e-4)
 
@@ -95,7 +98,13 @@ def test_original_priority_topology_still_exposes_handover_dropout(design, loade
 
 @pytest.mark.parametrize(("bench", "corner"), cases("loader"))
 def test_every_case_fails_exactly_the_checks_that_the_readme_explains(bench, corner):
-    assert failures("loader", bench, corner) == KNOWN_FAILURES["loader"].get((bench, corner), set())
+    assert_case_checks("loader", bench, corner)
+    if bench.startswith("auto-reset"):
+        # Bench limits are inclusive. Neither logic signal may finish exactly at its threshold.
+        traces = solved("loader", bench, corner).wave["traces"]
+        final = {trace["name"]: trace["values"][-1] for trace in traces}
+        assert final["en"] < 0.6 if bench == "auto-reset-reset-request" else final["en"] > 2.475
+        assert final["boot"] < 0.6 if bench == "auto-reset-boot-select" else final["boot"] > 2.475
 
 
 @pytest.mark.parametrize("corner", ["nominal", "weak-drive", "strong-drive"])

@@ -8,14 +8,7 @@ from dataclasses import replace
 from itertools import pairwise
 
 import pytest
-from opener_cases import (
-    KNOWN_FAILURES,
-    SIMULATION_DIR,
-    cases,
-    failures,
-    fixture,
-    solved,
-)
+from opener_cases import SIMULATION_DIR, assert_case_checks, cases, fixture, solved
 from power_transients_reference import FuseReference, Run, SeriesRlc
 
 from tracecad.garage_characterization import Point, Series
@@ -60,7 +53,7 @@ def test_usb_transition_resolves_effective_storage_capacitance(design, load, exp
 
 @pytest.mark.parametrize(("bench", "corner"), cases("stress"))
 def test_every_case_fails_exactly_the_checks_that_the_readme_explains(bench, corner):
-    assert failures("stress", bench, corner) == KNOWN_FAILURES["stress"].get((bench, corner), set())
+    assert_case_checks("stress", bench, corner)
 
 
 @pytest.mark.parametrize(("corner", "ohm", "starts"), [("nominal", 100.0, True), ("fast-monitor", 100.0, True), ("fast-monitor", 110.0, False)])

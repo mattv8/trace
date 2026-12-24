@@ -142,7 +142,7 @@ def test_fixture_exposes_independent_commands_faults_and_supply_scenarios(loader
     }
     assert any(corner.variations for bench in benches.values() for corner in bench.corners)
     assert sum(max(1, len(bench.corners)) for bench in benches.values()) <= 32
-    # The long command is allowed 3 ms of error; steps of 0.2 ms change it by 0.15 ms against 50 µs.
+    # The long command allows 3 ms of error. A separate test compares its duration at 200 and 100 µs steps to within 5 µs.
     for name, duration, step in (("door", 0.25, 50e-6), ("light", 0.25, 50e-6), ("lock", 2.2, 200e-6)):
         bench = benches[f"{name}-command"]
         gpio = next(source for source in bench.sources if source.id == f"gpio-{name}")
