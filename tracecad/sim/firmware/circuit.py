@@ -86,13 +86,14 @@ class BenchCircuit:
         self._design = design
         self._bench = self._prepared()
         self.horizon_s = self._bench["duration_s"]
+        self._bench["duration_s"] += coupling["tolerance_s"]  # To see what is about to happen when the run ends.
         self._largest_step_s = (self._bench.get("solver") or {}).get("max_step_s", self._bench["step_s"])
         tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
         self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE * coupling["edge_s"])
         self._rounds = Rounds()
         self._pads = self._connections()
         chip_corner = (coupling.get("corners") or {}).get(corner)
-        self._boundary = ChipBoundary(coupling, self.horizon_s, switching=variant.switching, corner=chip_corner)
+        self._boundary = ChipBoundary(coupling, self.horizon_s, variant, chip_corner)
 
     def _prepared(self) -> dict:
         bench = next((item for item in self._spec["testbenches"] if item["id"] == self._coupling["bench"]), None)
@@ -144,7 +145,7 @@ class BenchCircuit:
         supply_net = self._pads[self._coupling["supply"]["pad"]]["net"]
         nets = {str(pin["gpio"]): {**self._pads[pin["pad"]], **self._returns, "supply_net": supply_net}
                 for pin in self._coupling["pins"]}
-        return self._boundary.drivers(run, nets, self._variant.pads, self._variant.spells)
+        return self._boundary.drivers(run, nets)
 
     def _driven_bench(self, drivers: list[dict], inputs: tuple[InputEvent, ...]) -> dict:
         supply = self._pads[self._coupling["supply"]["pad"]]

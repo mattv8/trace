@@ -156,10 +156,10 @@ class Beat(Rule):
 
 
 class Unknown(Rule):
-    """Nobody can state the pad for some time after the start."""
+    """Nobody can state the pad for some time after the start. The chip can change it at two moments in that time."""
 
     def start(self, levels):
-        return [(0.0, "X"), (self.time, "0")]
+        return [(0.0, "X"), (self.time / 3, "X"), (2 * self.time / 3, "X"), (self.time, "0")]
 
 
 class Firmware:
@@ -274,14 +274,13 @@ class Chip:
     """One choice of everything a datasheet leaves open.
 
     Every input falls and rises at its own share of the supply. The seed settles which of two simultaneous events comes
-    first. A pad has one level while nobody can state it, and one, or none, while the supply is below its range.
+    first, and what a pad does while nobody can state it. Below its range the chip keeps working: the declaration assumes
+    that, and the verdict says so.
     """
 
     levels: dict[str, tuple[float, float]]
     seed: int
     minimum_low: float
-    unknown_level: dict[int, str]
-    range_level: dict[int, str | None]
 
 
 class Truth:
@@ -298,7 +297,8 @@ class Truth:
         self.noticed: list[tuple] = []
         self.shortest_pulse = math.inf
         self._changed: dict[str, float] = {}
-        self._on, self._in_range = False, True
+        self._on = False
+        self.below_range = False
         self._powered = value_at(world.supply, 0.0) > POWER_ON_V
         self._enable_level = self._enabled = world.enable is None or self._level_now("enable", world.enable)
         self._levels = {channel: self._level_now(channel, line) for channel, line in self._lines.items()}
@@ -341,10 +341,8 @@ class Truth:
         if world.enable is not None:
             found.append((switches("enable", world.enable, self._enable_level), self._switch_enable))
         if self._on:
-            low, high = world.operating_v
-            leaves = min(supply_passes(low, above=False), supply_passes(high, above=True))
-            found += [(self._firmware.next_time(), self._step_firmware),
-                      (leaves if self._in_range else supply_passes(low, above=True), self._switch_range)]
+            found.append((self._firmware.next_time(), self._step_firmware))
+            found += [(supply_passes(world.operating_v[0], above=False), self._leave_range)] * (not self.below_range)
         return found
 
     # What the events do.
@@ -380,19 +378,15 @@ class Truth:
         self._enabled, self._off_at = 0, math.inf
         self._gate()
 
-    def _switch_range(self) -> None:
-        self._in_range = not self._in_range
-        for gpio in self._wanted:
-            self._drive(gpio)
+    def _leave_range(self) -> None:
+        self.below_range = True
 
     def _gate(self) -> None:
         on = bool(self._powered and self._enabled)
         if on == self._on:
             return
         self._on = on
-        low, high = self._world.operating_v
-        self._in_range = not on or low <= value_at(self._world.supply, self._now) <= high
-        self.noticed.append(("on",) if on else ("off",))
+        self._notice_power(on)
         if on:
             self._levels = {channel: self._level_now(channel, line) for channel, line in self._lines.items()}
             self._firmware.boot(self._now, self._levels)
@@ -402,12 +396,19 @@ class Truth:
         for gpio in self._wanted:
             self._drive(gpio)
 
+    def _notice_power(self, on: bool) -> None:
+        """List a start or a switch-off. A start that ends before the firmware runs changes nothing, so it is none."""
+        if on:
+            self._on_since = self._now
+        elif self.noticed[-1] == ("on",) and self._now - self._on_since < Firmware.BOOT:
+            self.noticed.pop()
+            return
+        self.noticed.append(("on",) if on else ("off",))
+
     def _drive(self, gpio: int) -> None:
         level = self._wanted[gpio]
         if level == "X":
-            level = self._chip.unknown_level[gpio]
-        if self._on and not self._in_range:
-            level = self._chip.range_level[gpio] or level
+            level = self._draw.choice("01Z")
         if level == self.pads[gpio][-1][1]:
             return
         self.pads[gpio].append((self._now, level))

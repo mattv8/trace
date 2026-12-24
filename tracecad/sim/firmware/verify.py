@@ -1,15 +1,16 @@
-"""Verify a closed loop: repeat it, solve it finer, and try whatever else could have happened.
+"""Verify a closed loop: repeat it, solve it finer, and settle otherwise whatever is not certain.
 
 The nominal loop is closed several times from scratch and must repeat exactly. A fresh guest
 run and a fresh solve then reproduce every exchanged event, and with the same outputs a finer
 solver may move no event by more than the tolerance. After that the loop is closed again with a
-finer solver from the start, and with every other valid outcome of what is not certain.
+finer solver from the start, and with the other valid outcomes of what is not certain.
 
 The conclusion must hold in all of these, and none may raise a doubt that the nominal loop has
 not. How far they move the events is only reported, because firmware can answer a nanosecond with
 a millisecond. A result that fails any of this is inconclusive.
 """
 
+from dataclasses import replace
 from itertools import pairwise
 
 from .chip import matched
@@ -18,7 +19,7 @@ from .history import NS, Observation, common_shifts, first_difference, shifts
 from .locate import SolverFailure
 from .loop import Closure, HistoryChanged
 from .outcomes import Outcomes
-from .variants import NOMINAL, REFINED
+from .variants import NOMINAL, REFINED, listed
 
 _ROUNDING = 1e-9
 
@@ -28,38 +29,41 @@ class Verification:
 
     def __init__(self, setup: Setup, horizon_s: float):
         self.loops = Loops(setup, horizon_s)
-        self.outcomes = Outcomes(self.loops)
         self._tolerance_s = setup.coupling["tolerance_s"]
         self.events: list[dict] = []
         self.estimates: dict[str, float | None] = {}
 
     @property
     def nominal(self) -> Closure:
-        return self.loops.nominal
+        return self.loops.nominal.closure
 
     def verify(self) -> None:
         """Judge a finished nominal loop."""
         loops = self.loops
-        self._repeat()
-        for doubt in loops.doubts(self.nominal.run, self.nominal.observation):
+        for doubt in loops.doubts(self.nominal):
             loops.add(doubt.start_s, doubt.text)
+        self._repeat()
         fresh = self._fresh()
         # The guest has now repeated itself exactly, so the other loops need not run a known history again.
         loops.guest.fresh = False
         finer = self._finer()
         refined = loops.compare(REFINED)
-        loops.judge([refined], "a finer solver in its own closed loop")
-        self.outcomes.judge()
+        who = "a finer solver in its own closed loop"
+        loops.judge([refined], who)
+        if opened := {*refined.open_facts} - {*loops.nominal.open_facts}:
+            loops.add(refined.from_s, f"{who} leaves {listed(opened)} open")
+        Outcomes(loops).judge()
         self._exchanged(fresh, finer, refined)
-        loops.reasons.sort(key=lambda reason: reason["time_s"])
 
     # The same loop again
 
     def _repeat(self) -> None:
         loops = self.loops
         for number in range(2, loops.coupling["repeats"] + 1):
-            if digest(loops.close(loops.circuit_for(NOMINAL))) != digest(self.nominal):
+            again = loops.close(loops.circuit_for(NOMINAL))
+            if digest(again) != digest(self.nominal):
                 raise HistoryChanged(f"repeat {number} of the same loop gave other event histories")
+            loops.add_doubts(f"repeat {number}", loops.new_doubts(again))
 
     def _fresh(self) -> Observation:
         """Run both sides once more, alone, on the final histories."""
@@ -68,11 +72,11 @@ class Verification:
         for old, new in ((nominal.run.pads, run.pads), (nominal.run.resets, run.resets)):
             if first_difference(old, new, tolerance_ns):
                 raise HistoryChanged("a fresh guest run does not reproduce the outputs of the closed loop")
-        observation = loops.solve(loops.circuit, run)
-        if first_difference(nominal.inputs, observation.events, tolerance_ns):
+        fresh = loops.solve(loops.nominal.circuit, replace(nominal, run=run))
+        if first_difference(nominal.inputs, fresh.observation.events, tolerance_ns):
             raise HistoryChanged("a fresh circuit solve does not reproduce the inputs of the closed loop")
-        loops.add_doubts("a fresh run of both sides", loops.new_doubts(run, observation))
-        return observation
+        loops.add_doubts("a fresh run of both sides", loops.new_doubts(fresh))
+        return fresh.observation
 
     # A finer solver
 
@@ -80,11 +84,12 @@ class Verification:
         """What a finer solver sees if the outputs are the same, or nothing if it sees other events."""
         who, loops, nominal = "a finer solver with the same outputs", self.loops, self.nominal
         try:
-            finer = loops.solve(loops.circuit_for(REFINED, loops.circuit), nominal.run)
+            solved = loops.solve(loops.circuit_for(REFINED, loops.nominal.circuit), nominal)
         except SolverFailure as error:
             loops.add(0.0, f"{who} failed: {error}")
             return None
-        loops.add_doubts(who, loops.new_doubts(nominal.run, finer))
+        loops.add_doubts(who, loops.new_doubts(solved))
+        finer = solved.observation
         self._check_steps(finer)
         if shifts(nominal.inputs, finer.events) is None:
             parting = first_difference(nominal.inputs, finer.events, loops.limits.tolerance_ns)

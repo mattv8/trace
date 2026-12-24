@@ -46,7 +46,14 @@ class Inverter:
         return GuestRun(pads=tuple(pads))
 
 
-class Delay:
+class Exact:
+    """A circuit without a solver has no events to look for."""
+
+    def follow(self, other):
+        pass
+
+
+class Delay(Exact):
     """A circuit whose input follows the pad after a fixed time."""
 
     def __init__(self, delay_ns=9_900):
@@ -89,9 +96,59 @@ def test_loop_that_starts_from_another_solution_finds_its_own():
     assert (seeded.inputs, seeded.run) == (plain.inputs, plain.run)
 
 
+@pytest.mark.parametrize("moved_ns, runs", [(1, 0), (6, 1), (10, 1)])
+def test_guest_is_told_what_another_circuit_moves_by_less_than_the_tolerance(moved_ns, runs):
+    """Found by the random campaign: a chip that switches a little later was accepted without running its firmware."""
+    class Moved(Exact):
+        def solve(self, run, inputs):
+            return Observation((level(0, 0), level(100 + moved_ns, 1), level(700, 0)))
+
+    guest = Inverter()
+    inputs = (level(0, 0), level(100, 1), level(700, 0))
+    start = replace(close(guest, Moved(), LIMITS), inputs=inputs, run=guest.run(inputs))
+    guest.histories.clear()
+    closure = close(guest, Moved(), LIMITS, start)
+    assert [history[1].at_ns for history in guest.histories] == [100 + moved_ns] * runs
+    # It does the same, so the solution stands as it is.
+    assert (closure.inputs, closure.rounds) == (inputs, 1)
+
+
+def test_guest_is_told_the_time_of_an_event_that_it_only_guessed():
+    """Its first answer moves the second event by 7 ns, less than the tolerance. The firmware looks in between."""
+    class Moving(Exact):
+        def solve(self, run, inputs):
+            answered = any(change.drive == "0" for change in run.pads)
+            return Observation((level(0, 0), level(100, 1), level(500 + 7 * answered, 0)))
+
+    class Looking(Inverter):
+        def run(self, inputs):
+            self.histories.append(inputs)
+            fell_ns = next((event.at_ns for event in inputs if event.at_ns > 200), HORIZON_NS)
+            answers = [pad(200, "0")] if any(event.value for event in inputs) else []
+            return GuestRun(pads=(pad(0, "Z"), *answers, *([pad(600, "1")] if fell_ns > 503 else [])))
+
+    closure = close(Looking(), Moving(), LIMITS)
+    assert closure.inputs[-1].at_ns == 507
+    assert closure.run.pads[-1] == pad(600, "1")
+
+
+def test_loop_that_never_settles_far_below_the_tolerance_still_ends():
+    """The solver moves an event by 3 ns from round to round. The tolerance is 10 ns."""
+    class Noisy(Exact):
+        solves = 0
+
+        def solve(self, run, inputs):
+            self.solves += 1
+            return Observation((level(0, 0), level(500 + 3 * (self.solves % 2), 1)))
+
+    circuit = Noisy()
+    assert close(Inverter(), circuit, LIMITS).unfinished is None
+    assert circuit.solves <= 4
+
+
 def test_known_event_that_moved_before_a_new_one_is_not_lost():
     """Found by the random campaign: the known one stayed at its old time, after the new one, and fell out of the history."""
-    class Certain:
+    class Certain(Exact):
         def solve(self, run, inputs):
             return Observation((level(0, 0), level(100, 1), level(595, 0), level(599, 1), level(700, 0)))
 
@@ -105,7 +162,7 @@ def test_known_event_that_moved_before_a_new_one_is_not_lost():
 
 def test_event_that_does_not_come_leaves_the_others_of_its_nanosecond():
     """Found by the random campaign: all events of that nanosecond were taken back, and their return was a contradiction."""
-    class Certain:
+    class Certain(Exact):
         def solve(self, run, inputs):
             return Observation((level(0, 0), level(0, 0, "gpio35"), level(100, 1), level(700, 0)))
 
@@ -131,7 +188,7 @@ def test_changes_the_guest_does_not_answer_close_in_two_rounds():
         def run(self, inputs):
             return self.idle
 
-    class Ramp:
+    class Ramp(Exact):
         def solve(self, run, inputs):
             return Observation(events=ramp)
 
@@ -143,7 +200,7 @@ def test_changes_the_guest_does_not_answer_close_in_two_rounds():
 def test_a_wrong_guess_is_withdrawn():
     """The circuit would raise its input twice, but the guest's first answer prevents the second time."""
 
-    class Latch:
+    class Latch(Exact):
         def solve(self, run, inputs):
             stopped = next((change.at_ns for change in run.pads if change.drive == "0"), HORIZON_NS)
             events = [level(0, 1), level(300_000, 0), level(500_000, 1)]
@@ -161,7 +218,7 @@ def test_a_guess_that_breaks_the_guest_is_retried_without_it():
                 raise GuestFailure("unsupported input")
             return super().run(inputs)
 
-    class Latch:
+    class Latch(Exact):
         def solve(self, run, inputs):
             stopped = any(change.drive == "0" for change in run.pads)
             return Observation(events=(level(0, 1),) if stopped else (level(0, 1), level(500_000, 7)))

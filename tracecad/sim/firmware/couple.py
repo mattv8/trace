@@ -1,12 +1,12 @@
 """Couple an emulated chip and a declared bench, and state how far each result can be trusted.
 
 The report holds every event of the closed loop, the evidence from verifying it, and a verdict. A
-result is closed only if nothing in it is in doubt and it holds in every run that verifies it.
+result is closed only if nothing in it is in doubt and it holds in every run that verifies it. What
+it takes from the declaration without any proof stands beside the verdict, under `assumes`.
 """
 
 from collections.abc import Callable, Sequence
 
-from .chip import ChipView
 from .circuit import BenchCircuit, select
 from .corner import Comparison, Loops, Setup, checks, digest
 from .coupling_contracts import Coupling
@@ -23,6 +23,7 @@ LIMITATIONS = (
     "Pads have no clamp diodes: a pin driven above its supply does not feed the chip.",
     "An input switches once each time it passes its undefined range. Noise can make a real one switch several times.",
     "Only a sample of chips between the extremes was tried. Firmware that reacts to a narrow range of times can still differ.",
+    "An unknown pad was tried low and high. A net that it moves both ways can still do something else when the pad changes.",
     "Estimates come from solving again with a finer solver. They are not proven bounds.",
 )
 _WORST_FIRST = ("failed", "unfinished", "inconclusive", "closed")
@@ -33,23 +34,35 @@ def _row(event: Event, **state) -> dict:
 
 
 def _history(closure: Closure) -> dict:
-    solution, view = closure.observation.solution, closure.observation.view
+    solution = closure.observation.solution
     return {
         "events_sha256": digest(closure),
         "inputs": [_row(event, channel=event.channel, value=event.value) for event in closure.inputs],
         "outputs": [_row(change, gpio=change.gpio, drive=change.drive, pull=change.pull) for change in closure.run.pads],
         "resets": [_row(reset, origin=reset.origin, cause=reset.cause, scope=reset.scope) for reset in closure.run.resets],
-        **_supply_history(view),
         "compiled_sha256": solution.compiled_sha256, "waveform_sha256": solution.waveform_sha256,
         "guest": closure.run.evidence,
     }
 
 
-def _supply_history(view: ChipView) -> dict:
+def _supply_history(loops: Loops, closure: Closure) -> dict:
+    view = closure.observation.view
     return {
         "chip_on": [{"start_s": start, "end_s": end} for start, end in view.on],
         "outside_range": [{"start_s": item.start_s, "end_s": item.end_s, "extreme_v": item.extreme_v, "ends_off": item.ends_off}
-                          for item in view.outside]}
+                          for item in view.outside(*loops.coupling["supply"]["operating_v"])]}
+
+
+def _assumes(loops: Loops) -> list[dict]:
+    """What the verdict takes from the declaration, for the worst case in all loops that it rests on."""
+    if not loops.assumed:
+        return []
+    supply, spells = loops.coupling["supply"], [item.spell for item in loops.assumed]
+    return [{
+        "text": f"the chip keeps working below {supply['operating_v'][0]:g} V until it is switched off",
+        "from_s": min(spell.start_s for spell in spells), "longest_s": max(spell.end_s - spell.start_s for spell in spells),
+        "lowest_v": min(spell.extreme_v for spell in spells), "reason": supply["below_range"]["reason"],
+        "answers": sorted({text for item in loops.assumed for text in item.answers})}]
 
 
 def _effort(loops: Loops) -> dict:
@@ -65,11 +78,12 @@ def _variant(item: Comparison) -> dict:
 
 def _unknown_states(loops: Loops) -> list[dict]:
     """Every unknown state of the nominal loop, and whether the result is the same for all its outcomes."""
-    disproved = {gpio for item in loops.compared if item.problem for gpio in item.variant.pads}
-    tried = {gpio for item in loops.compared for gpio in item.variant.pads}
+    tests = [item for item in loops.compared if item.variant.pads and not item.variant.spells]
+    disproved = {gpio for item in tests if item.problem for gpio in item.variant.pads}
+    tried = {gpio for item in tests for gpio in item.variant.pads}
     return [{"gpio": item.gpio, "what": item.what, "start_s": item.start_s, "end_s": item.end_s,
              "verified": item.accepted and item.gpio in tried - disproved}
-            for item in unknown_states(loops.coupling["pins"], loops.nominal.run, loops.horizon_s)]
+            for item in unknown_states(loops.coupling["pins"], loops.nominal.closure.run, loops.horizon_s)]
 
 
 def _corner_report(setup: Setup, horizon_s: float) -> dict:
@@ -78,18 +92,18 @@ def _corner_report(setup: Setup, horizon_s: float) -> dict:
     if nominal.unfinished:
         agreed_s = nominal.agreed_ns / NS
         return {"status": "unfinished", "agreed_until_s": agreed_s, "reasons": [{"time_s": agreed_s, "text": nominal.unfinished}],
-                **_history(nominal), "checks": [], "effort": _effort(loops)}
+                **_history(nominal), **_supply_history(loops, nominal), "checks": [], "effort": _effort(loops)}
     verification.verify()
     reasons = loops.reasons
     found = checks(nominal)
     if reasons:
         found = [{**check, "status": "unknown"} if check["status"] == "pass" else check for check in found]
     return {
-        "status": "inconclusive" if reasons else "closed", "reasons": reasons,
+        "status": "inconclusive" if reasons else "closed", "assumes": _assumes(loops), "reasons": reasons,
         **({"inconclusive_from_s": reasons[0]["time_s"]} if reasons else {}),
-        **_history(nominal), "inputs": verification.events, "estimates": verification.estimates, "checks": found,
-        "repeats": loops.coupling["repeats"], "unknown_states": _unknown_states(loops),
-        "variants": [_variant(item) for item in loops.compared], "orders_tried": verification.outcomes.orders,
+        **_history(nominal), **_supply_history(loops, nominal), "inputs": verification.events,
+        "estimates": verification.estimates, "checks": found, "repeats": loops.coupling["repeats"],
+        "unknown_states": _unknown_states(loops), "variants": [_variant(item) for item in loops.compared],
         "effort": _effort(loops),
     }
 

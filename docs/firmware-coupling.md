@@ -18,9 +18,9 @@ uv run python -m tracecad.sim.firmware.couple examples/coupling/oscillator.json 
   --image trace-emulator:local --corner nominal --report oscillator.json
 ```
 
-The command prints the verdict and writes every event to the report. It returns 0 only if each loop is closed
-and verified and each check passes. One corner takes 5 to 10 minutes. `tracecad couple <project>` takes a
-stored project instead of a file.
+The command prints the verdict and writes every event to the report. The first entry, `result`, has one line per
+corner. It returns 0 only if each loop is closed and verified and each check passes. One corner takes several minutes.
+`tracecad couple <project>` takes a stored project instead of a file.
 
 | Example | Circuit | Try |
 |---|---|---|
@@ -61,17 +61,21 @@ stored project instead of a file.
 | The solver's steps are too long to see every pulse | Use a shorter `step_s`. If pulses that short cannot matter to the board, raise `shortest_pulse_s`. |
 | A finer solver moves an input event by more than the tolerance | Use a shorter `step_s` or a larger `tolerance_s`. |
 | The loop with, for example, `gpio34 rising late` leads to another conclusion | The result depends on where a real chip switches. Make the edge steeper, or change the circuit or the firmware. |
-| The answer depends on whether one input or another changes first | The firmware sees two changes closer than twice the tolerance. If the circuit really orders them, a smaller `tolerance_s` shows it. |
-| The chip runs outside its operating range | Reset the chip earlier. If it only runs on for a moment before its reset, declare `below_range`. |
+| The loop with, for example, `gpio34 before enable` leads to another conclusion | The firmware sees two changes closer than twice the tolerance. If the circuit really orders them, a smaller `tolerance_s` shows it. |
+| More than two inputs change at nearly the same time | The same. A slow edge counts as long as it takes: make it steeper, or move the others away from it. |
+| An input turns around between its guaranteed levels | Nobody can say how often a real input switches there. Filter the net or give the circuit hysteresis of its own. |
+| `gpio18 unknown as high` changes what the chip sees at its inputs | A pad that nobody can state reaches the chip. Give the net a pull or a filter, so that it does not. |
+| A change so close to the end of the run | Let the bench run a little longer or shorter. |
+| The chip runs outside its operating range | Reset the chip earlier. If it only runs on for a moment before its reset, you can [assume that it keeps working](#what-a-verdict-assumes). |
 | The chip starts while its supply is too low, or too soon after | Hold the enable low until the supply is valid, with an RC network or a supervisor. |
-| More than the budget of variants | Raise `budget.variants`, or give the named inputs steeper edges. |
+| More ways to settle it than the budget has variants | Raise `budget.variants`, or give the named inputs steeper edges. |
 
 ### Fields
 
 | Field | Meaning |
 |---|---|
 | `supply` | Pad, ground pad, the voltage at which the chip switches on and off, its operating range, and how long the supply must be valid before the chip may start. `detector_v` lists the eight levels of the brown-out detector. `current` adds the chip's own consumption, on and off. |
-| `supply.below_range` | The longest time the chip may run below its operating range before it switches off, with a reason. Without it, any such time makes the result inconclusive. |
+| `supply.below_range` | The longest time for which you assume that the chip keeps working below its operating range before it switches off, and why. See [what a verdict assumes](#what-a-verdict-assumes). Without it, any such time makes the result inconclusive. |
 | `enable` | Pad, thresholds and the shortest low pulse that surely resets the chip. Without it only the supply decides. |
 | `pins` | `output` gives the driver's resistances, `input` its thresholds. `pull_ohm` is needed if the firmware or a reset turns on an internal pull. `strap` is the level the pin needs at a start. |
 | `low`, `high` | The voltages that surely read as low and high, in volts or as a share of the supply. |
@@ -85,14 +89,14 @@ stored project instead of a file.
 | `fault` | One [scheduled fault](esp32-lab.md#fault-acceptance), such as `t=2000000000:stall=pro`. |
 | `image_sha256` | Pins the flash image. |
 | `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats, and how much finer the verifying solver is. |
-| `budget` | What the loop may cost: `rounds`, `events` and `emulated_s`. `variants` limits the loops and runs that try other valid outcomes (64), and `chips` is the size of the sample (8). |
+| `budget` | What the loop may cost: `rounds`, `events` and `emulated_s` limit each loop. `variants` limits the loops that settle other valid outcomes (64), and `chips` is the size of the sample (8). |
 
 ## Read the result
 
 | Status | Meaning |
 |---|---|
-| `closed` | Both sides agree on every event, twice, and the conclusion holds in every [verifying loop](#what-closed-covers). |
-| `inconclusive` | The loop closed, but its conclusion depends on something nobody can state, or a verifying loop could not finish. `reasons` names it and the time from which it matters. Checks that passed become `unknown`. |
+| `closed` | One history on which both sides agree was found, and found again from scratch. None of the [alternatives listed below](#what-closed-covers) changes a check. |
+| `inconclusive` | The loop closed, but its conclusion depends on something nobody can state, or an alternative could not finish or be tried. `reasons` names it and the earliest time at which it matters. Checks that passed become `unknown`. |
 | `unfinished` | A budget ran out, or the firmware answered an event that the solver could not place closely enough. The histories agree up to `agreed_until_s`. |
 | `failed` | One side could not run, or a replay contradicted what it had shown before. If the reason says that the solver is too coarse, use a shorter step or a larger tolerance. |
 
@@ -102,8 +106,9 @@ each reset: `enable`, `brown-out detector`, `software during brown-out`, `watchd
 and `ends_off` says whether it was switched off at the end. `events_sha256` is the same for the same history.
 
 `variants` lists every verifying loop, how far it moved the events, and its `problem` if it does not confirm the
-conclusion. `orders_tried` counts the runs with events in another order. `unknown_states` lists every time the
-emulator cannot state what a pad does. `verified` means that the conclusion was the same for each of its levels.
+conclusion. Trace stops at the first kind of problem, so more can follow once you have solved it. `unknown_states`
+lists every time the emulator cannot state what a pad does. `verified` means that neither the chip nor a check
+noticed which level it had.
 
 `estimates` states how good the numbers are. They come from solving again and are not proven bounds:
 
@@ -118,29 +123,47 @@ emulator cannot state what a pad does. `verified` means that the conclusion was 
 
 ## What `closed` covers
 
-A datasheet leaves some things about a chip open, and a solver has errors. Trace tries the other valid outcomes
-and requires the same conclusion each time:
+A datasheet leaves some things about a chip open, and a solver has errors. Trace settles each of these things in the
+ways that this table lists, and requires the same conclusion each time:
 
 | What is uncertain | What Trace tries |
 |---|---|
-| Where an input or the enable switches | The earliest and the latest valid point. Every direction of every input varies on its own, in all combinations. |
-| A net that turns around in the undefined range | One chip for every way to notice some of these turns and not others. Turns within 1 % of the range count as one. |
+| Where an input or the enable switches | The earliest and the latest valid point. Every direction of every input varies on its own. |
 | How soon the chip notices a low enable | At once, and after `minimum_low_s`. |
-| Chips between these extremes | A sample of `budget.chips` chips, each with its own switching points and its own time to notice a low enable. |
-| A pad the emulator cannot state, and every output while the chip runs below its range | Low and high, in all combinations. |
-| Two events closer than twice the tolerance | Every order, also around a start and a switch-off. |
-| The error of the solver | Steps `step_ratio` times shorter, with the same outputs and in a loop of its own. |
+| Which of two changes comes first, if they are closer than twice the tolerance | Either one. At a start, the chip finds the new value or sees it change just after. At a switch-off, it misses the change or has had twice the tolerance to answer it. |
+| A pad the emulator cannot state | Low and high. Neither the chip's inputs nor a check may notice the difference. |
+| Every output while the chip runs below its range | All low, and all high, in the nominal loop. This is a sensitivity test and proves nothing about what the chip does then. |
+| Chips between the extremes | A sample of `budget.chips` chips, each with its own switching points and its own time to notice a low enable. |
+| The error of the solver | Steps `step_ratio` times shorter, with the same outputs and in a loop of its own. This is done for the nominal loop. |
 
-Each of these runs is judged by the same rules as the first one. A new doubt, another reset or an undeclared pin
-state in any of them makes the result inconclusive.
+The first four settle each other in all combinations: a loop that opens something new is followed by loops that settle
+that, too. Each loop is judged like the first one, by its circuit, its checks, its doubts and its resets.
+
+What has no such list of outcomes makes the result inconclusive at once: more than two changes at nearly the same time,
+an input that turns around between its guaranteed levels, a pulse shorter than twice the tolerance, and a change within
+the tolerance of the end of the run. So does a range in which an input may switch, or the chip may start, that holds two
+other changes: a chip in the middle would see an order that no extreme shows.
 
 `closed` does not cover:
 
-- firmware that only reacts to a narrow range of times between the extremes. The sample can miss it.
+- firmware that only reacts to a narrow range of times, for example one that reads an input just as it changes. An event
+  time is off by up to the tolerance, a chip between the extremes switches at some other time, and the sample can miss
+  both. An input that passes its undefined range within `tolerance_s` counts as certain.
+- an unknown pad that changes in a way that low and high do not bound, for example into a check that counts pulses.
 - pulses shorter than `shortest_pulse_s`.
 - the phase of a loop that runs free for many edges. Small errors add up there, so compare `loop_shift_s` with the
   margins of your checks.
 - anything that no check of the bench asks for. Only without checks must every event stay the same.
+
+### What a verdict assumes
+
+A chip whose supply fails runs on for a moment below its operating range until something resets it. No datasheet says what
+it does then. With `supply.below_range` you state that it keeps working for at most this long, and why. Trace proves
+nothing about it. A verdict that rests on it says so, in `assumes` and in the line of `result`: from when and for how long,
+the lowest voltage, your reason, and what else this covers, such as code that runs from a flash with too little supply.
+
+If you do not want to assume it, leave the field out: the result is then `inconclusive` for every loss of supply that
+the chip survives by even a microsecond.
 
 ## How the loop closes
 
@@ -153,12 +176,31 @@ histories solve the whole system. There is no time step between the two sides an
 The chip is off while its supply is below `on_v` or its enable is low. Its pads then float, and it boots again
 when both return. Its flash keeps its contents. The chip's own current is a load on its supply pad.
 
-The finer solver that checks the result divides every step of the first one, not only the longest. Otherwise both
-would take the same short steps after each edge and make the same error.
+The finer solver that checks the result has shorter steps, and also divides those of the first one that are long enough
+to matter, the longest first, as long as it has room for more stops. Otherwise both would take the same steps after each
+edge and make the same error.
 
 A comparator or a switch flips between two solver steps. Trace finds these places and solves the circuit again
 with steps up to 4096 times shorter around them. With ngspice 47, the oscillator example stays within 0.7 µs of
 the exact solution at every corner, after 16 to 23 edges that each cause the next.
+
+## The built-in garage circuit
+
+`tracecad.sim.firmware.garage` closes the same loop with the deck of the garage example. `couple_garage` verifies it at every
+corner. `run_coupled` closes it once and reports it on a grid of times, as `trace.garage-coupling/2`. Reports from before had
+no `schema` and came from a loop with one step of delay. These fields differ:
+
+| Field | Before | Now |
+|---|---|---|
+| `events` | A pad's change, seen by the circuit up to one step later | The exact time of each change. A state that the emulator cannot give is listed as `X`, `Z0` or `Z1`, no longer as released. |
+| `samples` | At most 16 steps. A dip between two of them made the result inconclusive. | At most 10,000 times, each with the state at that time. The grid has no influence on the events. |
+| `limitations` | The error of the sampling | What nobody can vouch for, with its time, and when the chip is assumed to keep working below its range |
+
+A run of `couple_garage` that lasts longer than 4.5 s gets longer solver steps, because the deck ends a solution after 12 s.
+`estimates.shortest_seen_s` says how short a pulse still shows.
+
+`power`, `reset`, the command on GPIO27 and the contact on GPIO32 mean what they did: they show the circuit and the fixture,
+also while the chip is off. An adapter that can only step is refused, because the loop runs the firmware again from power-on.
 
 ## Limits
 
@@ -169,10 +211,15 @@ the exact solution at every corner, after 16 to 23 edges that each cause the nex
   firmware answers it, and makes the result inconclusive if not. A solver step below the tolerance avoids that.
 - Every feedback event costs one more emulator run of a few seconds.
 - An input switches once each time it passes its undefined range. Noise can make a real one switch several times.
-- Below 2.7 V the module's flash may return anything. Trace accepts code that runs then only inside `below_range`,
-  because the reset at its end defines every state again. A command to the flash in that time could also change what
-  it holds, so it leaves the result inconclusive to the end of the run. That happens to every chip that boots before
-  its supply is back above 2.7 V. Hold its enable low until then.
+- Outside 2.7 to 3.6 V the module's flash may return anything. Trace judges that by the voltage in the circuit, whatever
+  the brown-out detector sees. It accepts less than 2.7 V only inside `below_range`, because the reset at its end defines
+  every state again. A command to the flash in that time, or a change of what it holds, leaves the result inconclusive to
+  the end of the run. That happens to every chip that boots before its supply is back above 2.7 V. Hold its enable low
+  until then. The emulator only notices these if it hears of the low supply, so declare `detector_v`. If it cannot hear of
+  it, the verdict says that a command would have gone unnoticed.
+- The emulated flash does not carry out every command like the real one, for example those for its security registers. Such
+  a command leaves the result inconclusive to the end of the run, at any supply. ESP-IDF and Arduino programs do not usually
+  send one.
 - Pads have no clamp diodes. A pin driven above its supply does not feed the chip.
 - One chip and one bench per loop. The ADC, buses and radio of the chip see no circuit.
 - The older `tracecad/sim/firmware/protocol.py` couples adapters that cannot be run again, with one step of delay.

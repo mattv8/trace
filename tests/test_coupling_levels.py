@@ -4,7 +4,14 @@ import math
 
 import pytest
 
-from tracecad.sim.firmware.levels import band_visits, crossings, eager, settled, spans
+from tracecad.sim.firmware.levels import (
+    Visit,
+    band_visits,
+    crossings,
+    eager,
+    settled,
+    spans,
+)
 
 TAU = 1e-3
 
@@ -122,32 +129,41 @@ def test_equal_levels_make_both_readings_a_plain_comparator():
 
 
 def test_band_visits_say_which_way_the_input_can_switch():
-    """Up, down, a runt that returns, and one the run ends in. The last two can go both ways."""
+    """Up, down, up again, a dip that returns, and one that the run ends in."""
     times, values = triangle([(0, 0.0), (10, 10.0), (20, 0.0), (30, 10.0), (35, 5.0), (40, 10.0), (46, 4.0)])
     visits = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
-    assert [(round(v.start_s, 9), round(v.end_s, 9), v.rises, v.falls) for v in visits] == [
-        (2, 8, True, False), (12, 18, False, True), (22, 28, True, False), (32, 38, True, True), (42, 46, True, True)]
-    assert [v.undecided for v in visits] == [False, False, False, True, True]
+    assert [(round(v.start_s, 9), round(v.end_s, 9), v.entered, v.left, v.turns) for v in visits] == [
+        (2, 8, 0, 1, False), (12, 18, 1, 0, False), (22, 28, 0, 1, False), (32, 38, 1, 1, True), (42, 46, 1, None, False)]
+    assert [v.directions for v in visits if not v.turns] == [("rising",), ("falling",), ("rising",), ("falling",)]
 
 
-def test_band_visits_hold_the_shares_at_which_the_input_turns_around():
-    """A half pulse, a ripple on the way up, one below the solver's noise, and a dip that the run ends in."""
-    points = [(0, 0.0), (5, 5.0), (10, 0.0), (20, 6.8), (24, 3.8), (30, 10.0), (36, 4.97), (36.1, 5.0), (40, 0.0), (50, 10.0), (56, 3.2)]
+@pytest.mark.parametrize("points, turns", [
+    ([(0, 0.0), (5, 5.0), (10, 0.0)], True),  # Half a pulse.
+    ([(0, 0.0), (10, 6.8), (14, 3.8), (20, 10.0)], True),  # A ripple on the way up.
+    ([(0, 10.0), (6, 4.97), (6.1, 5.0), (12, 0.0)], False),  # One below the solver's noise.
+    ([(0, 0.0), (5, 2.05), (10, 0.0)], False),  # It only touches the range.
+    ([(0, 0.0), (10, 5.0), (20, 4.0)], True)])  # The run ends on the way back.
+def test_band_visit_turns_around_if_the_net_goes_both_ways_by_more_than_the_noise(points, turns):
     times, values = triangle(points)
-    visits = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
-    found = [([round(share, 6) for share in v.peaks], [round(share, 6) for share in v.valleys]) for v in visits]
-    assert found == [([0.5], []), ([0.8], [0.3]), ([], []), ([], []), ([0.2], [0.2])]
-    assert [(v.rises, v.falls) for v in visits] == [(True, True), (True, True), (False, True), (True, False), (True, True)]
+    (visit,) = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
+    assert visit.turns is turns
+
+
+@pytest.mark.parametrize("entered, left, directions", [
+    (None, 1, ("rising",)), (None, 0, ("falling", "rising")), (None, None, ("falling", "rising")),
+    (0, None, ("rising",)), (1, None, ("falling",)), (0, 0, ()), (1, 1, ())])
+def test_input_that_starts_or_ends_between_the_levels_can_have_either_value(entered, left, directions):
+    """Whether it reads high at first depends on where it rises."""
+    assert Visit(0.0, 1.0, entered, left, turns=False).directions == directions
 
 
 def test_band_visit_open_at_the_start():
     times, values = triangle([(0, 5.0), (10, 10.0)])
     (visit,) = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
-    assert (visit.start_s, visit.end_s, visit.undecided) == (0, pytest.approx(6), True)
-    assert visit.peaks == visit.valleys == (0.5,)
+    assert visit == Visit(0, pytest.approx(6), None, 1, turns=False)
 
 
-def test_spans_return_the_time_above_and_the_extreme():
+def test_spans_return_the_times_above():
     times, values = triangle([(0, 0.0), (10, 10.0), (20, 0.0), (30, 4.0)])
     found = spans(times, [v - 3 for v in values])
-    assert [(s.start_s, pytest.approx(s.end_s), s.peak) for s in found] == [(3, 17, 7), (27.5, 30, 1)]
+    assert [(s.start_s, pytest.approx(s.end_s)) for s in found] == [(3, 17), (27.5, 30)]

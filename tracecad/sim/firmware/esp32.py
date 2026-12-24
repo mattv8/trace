@@ -19,8 +19,8 @@ from tracecad.firmware.execution import (
 from tracecad.firmware.inventory import EMULATOR_PARTS, inventory, target_module
 from tracecad.firmware.runner import staging, store_label
 
-from .esp32_lab import DETECTOR_MV, decode_run, held_pull, lab_script
-from .history import NS, GuestRun, InputEvent, PadChange
+from .esp32_lab import DETECTOR_MV, decode_run, flash_doubts, held_pull, lab_script
+from .history import NS, Doubt, GuestRun, InputEvent, Observation, PadChange
 from .loop import GuestFailure
 
 _FIRST_INPUT_ONLY_GPIO = 34
@@ -150,6 +150,9 @@ class Esp32Guest:
             raise GuestFailure(f"the emulator run failed: {error}") from error
         digests = {f"{name.partition('.')[0]}_sha256": hashlib.sha256(data).hexdigest() for name, data in records.items()}
         return replace(run, serial=records["uart.log"], evidence={**self._firmware.evidence, **digests})
+
+    def doubts(self, inputs: Sequence[InputEvent], observation: Observation) -> list[Doubt]:
+        return flash_doubts(inputs, observation)
 
 
 @dataclass(frozen=True)

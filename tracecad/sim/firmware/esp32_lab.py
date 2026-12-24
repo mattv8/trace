@@ -5,6 +5,7 @@ echo of the script and the pin tap. What the emulator cannot state stays unknown
 reset state of a pad, which the ESP32 datasheet documents.
 """
 
+import math
 import re
 from collections.abc import Iterable, Sequence
 
@@ -17,6 +18,7 @@ from .history import (
     Doubt,
     GuestRun,
     InputEvent,
+    Observation,
     PadChange,
     Reset,
     in_time,
@@ -26,20 +28,22 @@ from .loop import GuestFailure
 # ESP-IDF v4.4.7, components/esp_system/port/soc/esp32/Kconfig.system, ESP32_BROWNOUT_DET_LVL_SEL_0 to 7.
 DETECTOR_MV = (2430, 2480, 2580, 2620, 2670, 2700, 2770, 2800)
 _BELOW_DETECTOR_MV, _ABOVE_DETECTOR_MV = 2330, 3300
+# The flash of these modules works from 2.7 to 3.6 V: GD25Q32C datasheet, see tools/esp32/qemu/README.md, patch 0021.
+_FLASH_MV = (2700, 3600)
 # A CPU that runs applies a scripted line at its next instruction: up to 7 ns late at the fixed 8 ns per instruction.
 _LATEST_NS = 7
-_ENABLE_PULSE_BLOCK = "chip_pu"
 _DETECTOR_ECHO = "B"
 # Records of the emulator with a known meaning. Any other one is an access that no model covers.
 _KNOWN_DOUBTS = {
-    ("spi_flash", None): "the supply dipped or the chip switched off while its flash may still have been writing",
+    ("spi_flash", None): "from then on a real flash may hold something else than the emulated one, or answer in another way",
     ("rtc_cntl", "d4"): ("no reference says how the brown-out detector's own reset ends, because the supply came back "
                          "while it waited or its wait is too short"),
     ("wifi", None): "the radio lost a frame because a supply dip had switched it off",
-    ("flash_supply", "0"): "the chip ran code from its flash while the supply was too low for the flash, or just after that",
-    ("flash_supply", "1"): "the chip sent its flash a command while the supply was too low for the flash, or just after that",
+    ("chip_pu", None): "the enable pulse may be too short to reset the chip",
+    ("flash_supply", "0"): "the chip read code or data from its flash while this had no valid supply, or had only just got it",
+    ("flash_supply", "1"): "the chip sent its flash a command while this had no valid supply, or had only just got it",
 }
-# A wrong instruction can do anything, but only until the next reset. A command can also change what the flash holds.
+# A wrong instruction can do anything, but only until the next reset. A doubt about the flash itself outlasts every reset.
 _EXECUTION_DOUBTS = {("flash_supply", "0")}
 
 # ESP32 datasheet v5.3, appendix A.4 (IO_MUX): every output is disabled during and after a reset, with these pulls.
@@ -70,6 +74,23 @@ def _supply_mv(levels_below: int) -> int:
     if levels_below == len(DETECTOR_MV):
         return _ABOVE_DETECTOR_MV
     return sum(DETECTOR_MV[levels_below - 1:levels_below + 1]) // 2
+
+
+def flash_doubts(inputs: Sequence[InputEvent], observation: Observation) -> list[Doubt]:
+    """Every time the chip runs with a supply outside the range of its flash, as the circuit shows it.
+
+    The emulator hears of the supply only through the levels of the detector, and only while the chip is on. If it does not
+    hear of it, it cannot report a command that may have changed the flash, and the doubt says so.
+    """
+    low, high = (mv / 1000 for mv in _FLASH_MV)
+    found = []
+    for spell in observation.view.outside(low, high):
+        seen = [event.value for event in inputs if event.channel == DETECTOR and event.at_ns <= math.ceil(spell.start_s * NS)]
+        told = bool(seen) and spell.extreme_v < low and _supply_mv(seen[-1]) < _FLASH_MV[0]
+        text = f"the chip runs with a supply outside the {low:g} to {high:g} V of its flash"
+        unnoticed = "" if told else ", and the emulator does not hear of it, so a command to the flash would go unnoticed"
+        found.append(Doubt(spell.start_s, text + unnoticed, execution=True))
+    return found
 
 
 def _line(event: InputEvent) -> tuple[str, int, tuple[int, ...]] | None:
@@ -224,6 +245,7 @@ class _Resets:
 
     def __init__(self, echoes: Sequence[tuple]):
         self._disabled = {at_ns for kind, at_ns, arguments in echoes if kind == "E" and not arguments[0]}
+        self._powered_on: set[int] = set()
         self._detector = [(at_ns, arguments[0]) for kind, at_ns, arguments in echoes if kind == _DETECTOR_ECHO]
         self._second_core_started = self._in_fault = False
         self.found: list[Reset] = []
@@ -233,16 +255,27 @@ class _Resets:
         self._in_fault = phase == "begin"
 
     def add(self, at_ns: int, mask: int, pro_cause: int, app_cause: int) -> None:
+        """Take a reset record. The one at time zero is the start of the run and resets nothing."""
         cause = pro_cause if mask != _APP_CPU_MASK else app_cause
         origin = self._origin(at_ns, mask, cause)
+        name, scope = RESET_CAUSES.get(cause, f"UNKNOWN_{cause}"), _SCOPES.get(mask, f"mask-{mask:x}")
+        known = all(code in RESET_CAUSES for bit, code in ((_PRO_CPU_BIT, pro_cause), (_APP_CPU_MASK, app_cause)) if mask & bit)
+        if origin == _UNKNOWN or not known or mask not in _SCOPES:
+            self.doubts.append(Doubt(at_ns / NS, f"nobody can say what caused a reset: {name}, {scope}"))
+        if (mask, cause) == (_CHIP_MASK, _POWER_ON):
+            self._powered_on.add(at_ns)
+        if at_ns == 0:
+            return
         if mask & _PRO_CPU_BIT:
             self._second_core_started = False
         elif mask == _APP_CPU_MASK:
             self._second_core_started = True
-        name, scope = RESET_CAUSES.get(cause, f"UNKNOWN_{cause}"), _SCOPES.get(mask, f"mask-{mask:x}")
         self.found.append(Reset(at_ns, origin, name, scope))
-        if origin == _UNKNOWN or cause not in RESET_CAUSES or mask not in _SCOPES:
-            self.doubts.append(Doubt(at_ns / NS, f"nobody can say what caused a reset: {name}, {scope}"))
+
+    def check(self) -> None:
+        """The script implies a reset at the start of the run and whenever it switches the chip off."""
+        if missing := {0, *self._disabled} - self._powered_on:
+            raise GuestFailure(f"the emulator has no power-on reset at {min(missing)} ns, where the script implies one")
 
     def _origin(self, at_ns: int, mask: int, cause: int) -> str:
         if self._in_fault:
@@ -276,8 +309,6 @@ def _tap_lines(text: str, pins: frozenset[int], end_ns: int) -> list[list[str]]:
 
 def _unmodelled(fields: Sequence[str]) -> Doubt:
     at_ns, block, offset, value = int(fields[1]), *fields[2:]
-    if block == _ENABLE_PULSE_BLOCK:
-        return Doubt(at_ns / NS, "the enable pulse may be too short to reset the chip", ENABLE)
     known = _KNOWN_DOUBTS.get((block, offset)) or _KNOWN_DOUBTS.get((block, None))
     unknown = f"the emulator does not model an access of {block} at offset {offset} (value {value})"
     return Doubt(at_ns / NS, known or unknown, execution=(block, offset) in _EXECUTION_DOUBTS)
@@ -288,8 +319,7 @@ def decode_run(tap: str, lab: str, inputs: Sequence[InputEvent], pins: frozenset
     _check_applied(echoes, inputs)
     pads = {gpio: _Pad(gpio) for gpio in sorted(pins)}
     resets = _Resets(echoes)
-    doubts: dict[tuple[str, ...], Doubt] = {}
-    started = False
+    doubts: list[Doubt] = []
     for fields in _tap_lines(tap, pins, end_ns):
         kind, at_ns = fields[0], int(fields[1])
         if kind == "P" and int(fields[2]) in pads:
@@ -298,16 +328,13 @@ def decode_run(tap: str, lab: str, inputs: Sequence[InputEvent], pins: frozenset
             pads[int(fields[2])].write(at_ns, fields[3])
         elif kind == "R":
             mask = int(fields[2], 16)
-            if started:
-                resets.add(at_ns, mask, int(fields[3]), int(fields[4]))
-                for pad in pads.values():
-                    pad.reset(mask)
-            started = True
+            resets.add(at_ns, mask, int(fields[3]), int(fields[4]))
+            for pad in pads.values():
+                pad.reset(mask)
         elif kind == "F":
             resets.fault(fields[3])
         elif kind == "U":
-            doubt = _unmodelled(fields)
-            # A reset can end a doubt about execution, so each one counts. Any other lasts to the end of the run.
-            doubts.setdefault((*fields[2:4], fields[1] if doubt.execution else ""), doubt)
+            doubts.append(_unmodelled(fields))
+    resets.check()
     changes = in_time(change for pad in pads.values() for change in pad.finish())
-    return GuestRun(tuple(changes), tuple(resets.found), (*doubts.values(), *resets.doubts))
+    return GuestRun(tuple(changes), tuple(resets.found), (*doubts, *resets.doubts))

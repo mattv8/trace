@@ -3,14 +3,26 @@
 from pathlib import Path
 
 import pytest
-from coupling_fixtures import DRIVE, LEVELS, SUPPLY, initial_block
+from coupling_fixtures import (
+    DRIVE,
+    LEVELS,
+    SUPPLY,
+    coupling,
+    initial_block,
+)
 from firmware_fakes import FakeBackend
 
 from tracecad.cli import example
 from tracecad.sim.firmware import esp32
+from tracecad.sim.firmware.chip import ChipBoundary, Waveforms
 from tracecad.sim.firmware.coupling_contracts import Coupling
-from tracecad.sim.firmware.esp32_lab import decode_run, lab_script
-from tracecad.sim.firmware.history import InputEvent, PadChange
+from tracecad.sim.firmware.esp32_lab import (
+    DETECTOR_MV,
+    decode_run,
+    flash_doubts,
+    lab_script,
+)
+from tracecad.sim.firmware.history import InputEvent, Observation, PadChange
 from tracecad.sim.firmware.loop import GuestFailure
 
 END_NS = 1_000_000_000
@@ -161,7 +173,8 @@ def test_every_reset_names_its_origin():
 
 @pytest.mark.parametrize("record, words", [
     ("R 5000 7 99 99", "UNKNOWN_99, digital"), ("R 5000 5 7 7", "TG0WDT_SYS, mask-5"), ("R 5000 7 5 5", "DEEPSLEEP, digital"),
-    ("R 5000 7 7 7", None)])
+    ("R 5000 7 7 99", "TG0WDT_SYS, digital"),  # Only the cause of the second CPU is unknown.
+    ("R 5000 7 7 7", None), ("R 5000 1 12 99", None)])  # A reset of the first CPU alone has no cause for the second.
 def test_reset_that_nobody_can_explain_is_a_doubt(record, words):
     """Found in review: its origin was called unknown, but the result still counted."""
     run = decode([record])
@@ -176,30 +189,39 @@ def test_software_reset_during_a_brown_out_says_so():
     assert [reset.origin for reset in run.resets] == ["software during brown-out", "software"]
 
 
-def test_unmodelled_access_is_a_doubt_from_its_time_on():
+def test_every_record_of_an_unmodelled_access_is_a_doubt_from_its_time_on():
     run = decode(["U 700 rtc_cntl 30 1", "U 900 rtc_cntl 30 1", "U 950 sens 54 0"])
-    assert [(doubt.start_s, doubt.channel) for doubt in run.doubts] == [(7e-7, None), (9.5e-7, None)]
+    assert [doubt.start_s for doubt in run.doubts] == [7e-7, 9e-7, 9.5e-7]
     assert "rtc_cntl" in run.doubts[0].text
 
 
 @pytest.mark.parametrize("record, words", [
-    ("U 700 spi_flash 75 9c40", "flash may still have been writing"),
+    ("U 700 spi_flash 75 9c40", "a real flash may hold something else"),
+    ("U 700 spi_flash 1 ffffffff", "a real flash may hold something else"),
+    ("U 700 spi_flash 6 0", "a real flash may hold something else"),  # A command that starts no change.
     ("U 700 rtc_cntl d4 1", "brown-out detector's own reset"),
     ("U 700 wifi 88 80", "radio"),
-    ("U 700 flash_supply 0 2600", "ran code from its flash while the supply was too low"),
-    ("U 700 flash_supply 1 2600", "sent its flash a command while the supply was too low"),
+    ("U 700 chip_pu 0 4e20", "enable pulse may be too short"),
+    ("U 700 flash_supply 0 2600", "read code or data from its flash while this had no valid supply"),
+    ("U 700 flash_supply 1 2600", "sent its flash a command while this had no valid supply"),
     ("U 700 sens 54 0", "does not model an access of sens"),
 ])
 def test_doubt_says_what_is_not_known(record, words):
     (doubt,) = decode([record]).doubts
     assert words in doubt.text
-    assert doubt.execution is ("ran code" in words)
+    assert doubt.execution is ("read code" in words)
+
+
+def test_every_change_of_the_flash_without_a_valid_supply_is_a_doubt_that_no_reset_ends():
+    """One dip can have several records of each kind: one for every restart in it, and one for every write."""
+    run = decode(["U 1000 flash_supply 0 2600", "U 2000 spi_flash 2 af0", "U 3000 spi_flash 20 9c40", "R 5000 7 15 15", "U 9000 flash_supply 0 2600"])
+    assert [(doubt.start_s, doubt.execution) for doubt in run.doubts] == [(1e-6, True), (2e-6, False), (3e-6, False), (9e-6, True)]
 
 
 def test_each_dip_in_which_code_ran_from_the_flash_is_a_doubt_of_its_own():
-    """Found in review: only the first one was kept, and an accepted reset can excuse that. A command counts once, for good."""
+    """Found in review: only the first one was kept, and an accepted reset can excuse that. A command counts for good."""
     run = decode(["U 1000 flash_supply 0 2330", "U 50000 flash_supply 0 2550", "U 60000 flash_supply 1 2550", "U 70000 flash_supply 1 2550"])
-    assert [(doubt.start_s, doubt.execution) for doubt in run.doubts] == [(1e-6, True), (5e-5, True), (6e-5, False)]
+    assert [(doubt.start_s, doubt.execution) for doubt in run.doubts] == [(1e-6, True), (5e-5, True), (6e-5, False), (7e-5, False)]
 
 
 def test_restart_by_the_idf_handler_and_reset_by_the_detector_name_the_supply():
@@ -214,10 +236,42 @@ def test_restart_by_the_idf_handler_and_reset_by_the_detector_name_the_supply():
     assert [reset.origin for reset in own.resets] == ["second core start", "brown-out detector", "second core start"]
 
 
-def test_short_enable_pulse_reported_by_the_emulator_is_settled_by_the_other_switching_points():
-    inputs = (InputEvent(0, "enable", 1), InputEvent(1000, "enable", 0), InputEvent(21_000, "enable", 1))
-    run = decode(["R 1000 f 1 1", "U 21000 chip_pu 0 4e20"], ["E 1000 0", "E 21000 1"], inputs)
-    assert [doubt.channel for doubt in run.doubts] == ["enable"]
+def test_switched_off_chip_must_have_been_reset():
+    """Found in review: a tap without that reset was taken as it was."""
+    inputs = (InputEvent(0, "enable", 1), InputEvent(6000, "enable", 0))
+    assert [reset.origin for reset in decode(["R 6000 f 1 1"], ["E 6000 0"], inputs).resets] == ["enable"]
+    for records in ([], ["R 5000 f 1 1"], ["R 6000 7 1 1"], ["R 6000 f 15 15"]):
+        with pytest.raises(GuestFailure, match="no power-on reset at 6000 ns"):
+            decode(records, ["E 6000 0"], inputs)
+
+
+@pytest.mark.parametrize("first", ["R 0 f 99 99\n", "R 0 7 1 1\n", ""])
+def test_run_must_begin_with_a_power_on_reset(first):
+    with pytest.raises(GuestFailure, match="no power-on reset at 0 ns|invalid pin tap"):
+        decode_run("trace-tap 1\n" + initial_block({}, {}) + first, lab(), (), frozenset({18}), END_NS)
+
+
+# The supply of the flash
+
+DETECTOR = {"detector_v": [mv / 1000 for mv in DETECTOR_MV]}
+
+
+@pytest.mark.parametrize("turns_v, detector, offset_v, found", [
+    (2.71, DETECTOR, 0.0, []), (2.68, DETECTOR, 0.0, [True]), (2.68, DETECTOR, 0.05, [True]),
+    (3.59, DETECTOR, 0.0, []), (3.61, DETECTOR, 0.0, [False]),  # The script has no words for too much supply.
+    # Found in review: 2.68 V reached the emulator as 2.735 V, or not at all, and nobody said anything.
+    (2.68, DETECTOR, -0.05, [False]), (2.68, {}, 0.0, [False])])
+def test_flash_outside_its_range_is_a_doubt_whatever_the_detector_sees(turns_v, detector, offset_v, found):
+    """If the emulator does not hear of it, it cannot report a command to the flash either, and the doubt names that."""
+    chip = coupling(supply={**SUPPLY, "operating_v": [2.4, 3.8], **detector})
+    times = [0.0, 1e-4, 1.1e-4, 1.5e-4, 1.6e-4, 5e-4]
+    waves = Waveforms(times, [3.3, 3.3, turns_v, turns_v, 3.3, 3.3], None, {34: [0.0] * len(times)})
+    view = ChipBoundary(chip, 5e-4, corner={"detector_offset_v": offset_v}).observe(waves)
+    doubts = flash_doubts(view.events, Observation(view.events, view))
+    assert ["would go unnoticed" not in doubt.text for doubt in doubts] == found
+    assert all(doubt.execution for doubt in doubts)
+    assert all("outside the 2.7 to 3.6 V of its flash" in doubt.text for doubt in doubts)
+    assert all(doubt.start_s == pytest.approx(1e-4 + 1e-5 * (0.6 if turns_v < 3 else 0.3) / abs(3.3 - turns_v)) for doubt in doubts)
 
 
 # Refusals

@@ -98,13 +98,11 @@ class Reset:
 class Doubt:
     """Something neither simulator can decide, from start_s on. The same cause always has the same text.
 
-    With a channel it is settled by loops in which that input switches at all its valid extremes. A doubt about what
-    the chip executes says no more than that it runs outside its supply range, and it ends with the next reset.
+    A doubt about what the chip executes says no more than that its supply is too low, and it ends with the next reset.
     """
 
     start_s: float
     text: str
-    channel: str | None = None
     execution: bool = False
 
 
@@ -177,17 +175,22 @@ def first_difference(old: Sequence[Event], new: Sequence[Event], tolerance_ns: f
     return Difference(at_ns, any(difference.observed for difference in found if difference.at_ns == at_ns))
 
 
+def _order(one: Event, other: Event) -> int:
+    return (one.at_ns > other.at_ns) - (one.at_ns < other.at_ns)
+
+
 def first_disorder(old: Sequence[Event], new: Sequence[Event], before_ns: float) -> tuple[int, int] | None:
     """When the first two events that both histories have, but in different orders, begin and end.
 
-    Events are matched per channel, up to before_ns.
+    Events are matched per channel, up to before_ns. Those of one nanosecond come together, which is an order of its own:
+    what a chip finds when it starts is no change to it.
     """
     old_tracks, new_tracks = _tracks(old), _tracks(new)
     pairs = [pair for track in old_tracks for pair in zip(old_tracks[track], new_tracks[track], strict=False)
              if max(event.at_ns for event in pair) < before_ns]
     pairs.sort(key=lambda pair: (pair[0].at_ns, pair[0].track))
     for (one, new_one), (other, new_other) in pairwise(pairs):
-        if (new_one.at_ns, new_one.track) > (new_other.at_ns, new_other.track):
+        if _order(one, other) != _order(new_one, new_other):
             times = [event.at_ns for event in (one, new_one, other, new_other)]
             return min(times), max(times)
     return None

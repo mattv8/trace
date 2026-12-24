@@ -60,6 +60,9 @@ class InvertingGuest:
 
     idle = GuestRun(pads=(PadChange(0, 18, "Z", "N"),))
 
+    def doubts(self, inputs, observation):
+        return []
+
     def __init__(self, *, boot_ns=10_000, latency_ns=2_000, horizon_ns=20_000_000, output=18, read=34):
         self.boot_ns, self.latency_ns, self.horizon_ns = boot_ns, latency_ns, horizon_ns
         self.output, self.channel = output, gpio_channel(read)
@@ -154,8 +157,8 @@ class ExactCircuit:
     """
 
     def __init__(self, chip, horizon_s, lines, variant=NOMINAL, *, samples=200, corners=True, checks=None):
-        self._boundary = ChipBoundary(chip, horizon_s, switching=variant.switching)
-        self._chip, self._variant, self._horizon_s, self._lines = chip, variant, horizon_s, lines
+        self._boundary = ChipBoundary(chip, horizon_s, variant)
+        self._chip, self._horizon_s, self._lines = chip, horizon_s, lines
         self._samples, self._corners = round(samples * (chip["step_ratio"] if variant.refined else 1)), corners
         self._checks = checks
 
@@ -164,16 +167,17 @@ class ExactCircuit:
 
     def _drives(self, run):
         nets = {str(pin["gpio"]): {} for pin in self._chip["pins"]}
-        drivers = self._boundary.drivers(run, nets, self._variant.pads, self._variant.spells)
+        drivers = self._boundary.drivers(run, nets)
         return {int(pad["id"].removeprefix("chip-gpio")): [(state["time_s"], state["level"]) for state in pad["states"]]
                 for pad in drivers if not pad["id"].endswith("-pull")}
 
     def solve(self, run, inputs):
         drives = self._drives(run)
         lines = self._lines(drives)
-        times = {self._horizon_s * index / self._samples for index in range(self._samples + 1)}
+        end_s = self._horizon_s + self._chip["tolerance_s"]
+        times = {self._horizon_s * index / self._samples for index in range(self._samples + 1)} | {end_s}
         if self._corners:
-            times |= {time for line in lines.values() for time, _ in line if 0 <= time <= self._horizon_s}
+            times |= {time for line in lines.values() for time, _ in line if 0 <= time <= end_s}
         times = sorted(times)
         waves = {name: [value_of(line, time) for time in times] for name, line in lines.items()}
         supply, enable = waves.pop("supply"), waves.pop("enable", None)
@@ -194,6 +198,9 @@ class ScriptedGuest:
         self.histories.append(inputs)
         found = self._answer(inputs)
         return found if isinstance(found, GuestRun) else GuestRun((*self.idle.pads, *found))
+
+    def doubts(self, inputs, observation):
+        return []
 
 
 def exact_loop(chip, answer, horizon_s, lines, **options):

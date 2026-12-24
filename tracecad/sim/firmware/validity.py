@@ -1,7 +1,6 @@
 """What in a run nobody can vouch for, by the same rules for every run that a verdict rests on."""
 
-import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from typing import Literal
@@ -37,35 +36,41 @@ def unknown_states(pins: Sequence[dict], run: GuestRun, horizon_s: float) -> Ite
                 yield UnknownState(pin["gpio"], what, start_s, end_s, True)
 
 
-def _below_range(supply: dict, excursion: Excursion) -> bool:
-    """Whether the declaration accepts it: the chip runs on for a moment while its supply falls, and is then reset."""
-    longest_s = supply.get("below_range", {}).get("longest_s", 0.0)
-    return excursion.ends_off and excursion.extreme_v < supply["operating_v"][0] and excursion.end_s - excursion.start_s <= longest_s
+@dataclass(frozen=True)
+class Assumed:
+    """A time below the operating range for which the declaration assumes that the chip keeps working, and the doubts
+    that this answers."""
+
+    spell: Excursion
+    answers: tuple[str, ...]
 
 
-def spells(supply: dict, view: ChipView) -> tuple[tuple[int, int], ...]:
-    """The accepted times below the operating range, in ns. What the pads then do is unknown."""
-    return tuple((math.floor(item.start_s * NS), math.ceil(item.end_s * NS)) for item in view.outside
-                 if _below_range(supply, item))
+def assumptions(supply: dict, view: ChipView, doubts: Iterable[Doubt] = ()) -> list[Assumed]:
+    """The chip runs on for a moment while its supply falls, and is then switched off."""
+    longest_s, low = supply.get("below_range", {}).get("longest_s", 0.0), supply["operating_v"][0]
+    return [Assumed(item, tuple(sorted({doubt.text for doubt in doubts if doubt.execution and item.start_s <= doubt.start_s <= item.end_s})))
+            for item in view.outside(*supply["operating_v"])
+            if item.ends_off and item.extreme_v < low and item.end_s - item.start_s <= longest_s]
 
 
-def problems(coupling: dict, run: GuestRun, observation: Observation, horizon_s: float, *, late_ns: float = 0.0) -> list[Doubt]:
-    """Everything that makes this result unreliable, whatever its checks say.
+def problems(coupling: dict, run: GuestRun, observation: Observation, own: Iterable[Doubt],
+             horizon_s: float) -> tuple[list[Doubt], list[Assumed]]:
+    """Everything that makes this result unreliable, whatever its checks say, and what the declaration assumes about it.
 
-    A doubt about the switching of an input is not among them: loops with its other valid outcomes settle it. Neither
-    is one about what the chip executes on its way to an accepted reset, because its pads then count as unknown. In this
-    run the chip can have switched off late_ns after the circuit says so.
+    `own` are the doubts of the guest's adapter about what its emulator does not see.
     """
     supply, view = coupling["supply"], observation.view
-    below = spells(supply, view)
-    found = [doubt for doubt in (*view.doubts, *run.doubts) if not doubt.channel
-             and not (doubt.execution and any(start <= doubt.start_s * NS <= end + late_ns for start, end in below))]
+    doubts = [*view.doubts, *run.doubts, *own]
+    assumed = assumptions(supply, view, doubts)
+    spells = [item.spell for item in assumed]
+    found = [doubt for doubt in doubts
+             if not (doubt.execution and any(spell.start_s <= doubt.start_s <= spell.end_s for spell in spells))]
     found += undeclared_states(coupling["pins"], run)
     if observation.resolution_s > coupling["tolerance_s"]:
         found.append(Doubt(observation.coarse_from_s, "the solver places an abrupt event less exactly than the tolerance"))
     low, high = supply["operating_v"]
     found += [Doubt(item.start_s, f"the chip runs outside its operating range of {low:g} to {high:g} V")
-              for item in view.outside if not _below_range(supply, item)]
+              for item in view.outside(low, high) if item not in spells]
     found += [Doubt(item.start_s, f"GPIO{item.gpio} has an unknown drive for longer than the declaration accepts")
               for item in unknown_states(coupling["pins"], run, horizon_s) if not item.accepted]
-    return found
+    return found, assumed

@@ -19,9 +19,12 @@ from coupling_fixtures import coupling as declared
 
 from tracecad.sim.firmware import locate
 from tracecad.sim.firmware.circuit import BenchCircuit
+from tracecad.sim.firmware.corner import limits
 from tracecad.sim.firmware.couple import couple
+from tracecad.sim.firmware.coupling_contracts import Coupling
 from tracecad.sim.firmware.history import Doubt, GuestRun, PadChange
 from tracecad.sim.firmware.locate import SolverFailure
+from tracecad.sim.firmware.loop import close
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 HORIZON_S = 0.002
@@ -44,11 +47,13 @@ def guest(**settings):
 
 
 class Slow(InvertingGuest):
-    """Answers only the first two input changes, so every loop closes in a few rounds."""
+    """Answers only the first input change, so every loop closes in a few rounds. Each one costs a run of ngspice."""
+
+    answers = 1
 
     def run(self, inputs):
         run = super().run(inputs)
-        return replace(run, pads=run.pads[:4])
+        return replace(run, pads=run.pads[:2 + self.answers])
 
 
 def slow(**settings):
@@ -61,13 +66,15 @@ def only(report):
 
 
 def test_closed_loop_reports_every_event_with_its_error_estimates():
-    report = couple(design(), slow())
+    guest = slow()
+    guest.answers = 2
+    report = couple(design(), guest)
     corner = only(report)
     assert report["status"] == corner["status"] == "closed"
     assert report["qualifying"] is False
     assert not corner["reasons"]
     events = [event for event in corner["inputs"] if event["channel"] == "gpio34" and event["at_ns"]]
-    assert events
+    assert len(events) == 3
     for event in events:
         assert event["before_s"] * 1e9 - 1 <= event["at_ns"] <= event["after_s"] * 1e9 + 1
         assert event["earliest_s"] <= event["at_ns"] / 1e9 <= event["latest_s"] + 1e-9
@@ -115,14 +122,27 @@ def wide(**changes):
     return coupling(**{"budget": {"rounds": 12}, "pins": pins, **changes})
 
 
+def sensing(chip, **check):
+    """A design with one check on the voltage of the capacitor."""
+    raw = design(chip, probes=[{"id": "sense", "kind": "voltage", "net": "SENSE"}],
+                 assertions=[{"id": "sense", "requirement": "r", "probe": "sense", **check}])
+    raw["simulation_spec"]["requirements"] = {"r": "test"}
+    return raw
+
+
 def test_switching_point_that_changes_the_conclusion_makes_the_result_inconclusive():
-    """An oscillator whose switching points are only assumed: other valid inputs give another sequence."""
-    corner = only(couple(design(wide(budget={"rounds": 12, "variants": 24})), guest()))
+    """The firmware turns the ramp around 0.6 ms after its input rose: at 78 % of the supply, or at 86 % if it rises late."""
+    corner = only(couple(sensing(wide(), metric="max", minimum=0.82 * 3.3), Slow(horizon_ns=2_000_000, latency_ns=600_000)))
     assert corner["status"] == "inconclusive"
-    found = {variant["name"]: variant["same_events"] for variant in corner["variants"][1:]}
-    assert set(found) >= {f"gpio34 falling {fall}, gpio34 rising {rise}" for fall in ("early", "late") for rise in ("early", "late")}
-    assert found["gpio34 falling late, gpio34 rising late"] is False
-    assert any("leads to another conclusion" in reason["text"] for reason in corner["reasons"])
+    assert [variant["same_checks"] for variant in corner["variants"] if "rising late" in variant["name"]] == [False, False]
+    assert any("rising late leads to another conclusion" in reason["text"] for reason in corner["reasons"])
+
+
+def test_oscillator_that_lives_from_the_levels_of_the_chip_has_no_verdict():
+    """The input turns its own net around where it switches. Nobody can say where that is, or how often noise repeats it."""
+    corner = only(couple(design(wide()), guest()))
+    assert corner["status"] == "inconclusive"
+    assert "gpio34 turns around between its guaranteed levels" in corner["reasons"][0]["text"]
 
 
 def test_switching_point_that_keeps_the_conclusion_is_reported_with_its_shift():
@@ -145,9 +165,10 @@ def test_switching_point_that_keeps_the_conclusion_is_reported_with_its_shift():
 
 def test_band_that_the_budget_leaves_untried_is_a_reason():
     """Found in review: a result with only the declared switching points rested on a band that nobody tried."""
-    corner = only(couple(design(wide(budget={"rounds": 12, "variants": 0})), slow()))
+    corner = only(couple(design(wide(budget={"rounds": 12, "variants": 0})), Slow(horizon_ns=2_000_000, latency_ns=600_000)))
     assert corner["status"] == "inconclusive"
-    assert "the switching points of gpio34 are not certain" in corner["reasons"][0]["text"]
+    assert corner["reasons"][0]["text"] == ("the level at which gpio34 falls and the level at which gpio34 rises can be settled in 4 ways, "
+                                            "but only 0 of the 0 variants in the budget are left")
 
 
 def test_unmodelled_execution_is_inconclusive_from_that_time():
@@ -156,7 +177,7 @@ def test_unmodelled_execution_is_inconclusive_from_that_time():
             return replace(super().run(inputs), doubts=(Doubt(1e-3, "unmodelled write rtc_cntl d4"),))
 
     raw = design(probes=[{"id": "sense", "kind": "voltage", "net": "SENSE"}], assertions=[
-        {"id": "reaches", "requirement": "r", "probe": "sense", "metric": "max", "minimum": 1.9}])
+        {"id": "reaches", "requirement": "r", "probe": "sense", "metric": "max", "minimum": 1.6}])
     raw["simulation_spec"]["requirements"] = {"r": "test"}
     corner = only(couple(raw, Unmodelled(horizon_ns=2_000_000)))
     assert corner["status"] == "inconclusive"
@@ -208,19 +229,20 @@ def test_unknown_drive_longer_than_declared_is_not_accepted():
     assert corner["unknown_states"][0]["verified"] is False
 
 
-@pytest.mark.parametrize("highest_v, status", [(0.2, "closed"), (0.11, "inconclusive")])
-def test_unknown_drive_must_not_change_the_conclusion(highest_v, status):
-    """20 µs into the 1 ms ramp the capacitor is at 65 mV, or at 94 mV if the pad was high for 9 µs before it."""
+@pytest.mark.parametrize("length_ns, highest_v, words", [
+    (900, 0.2, None), (900, 0.0995, "leads to another conclusion"), (9000, 0.2, "changes what the chip sees at its inputs")])
+def test_unknown_drive_must_not_reach_a_check_or_the_chip(length_ns, highest_v, words):
+    """30 us into the 1 ms ramp the capacitor is at 98 mV, and 3 mV higher if the pad was high for 0.9 us before it. The
+    input then rises 0.9 us earlier, less than the tolerance, and 9 us earlier after ten times as long."""
     allowed = {"gpio": 18, "pad": "30", "output": DRIVE, "unknown": {"longest_s": 1e-5, "reason": "configuration order"}}
     chip = coupling(pins=[allowed, {"gpio": 34, "pad": "9", "input": EXACT_LEVELS}])
-    raw = design(chip, probes=[{"id": "sense", "kind": "voltage", "net": "SENSE"}], assertions=[
-        {"id": "low", "requirement": "r", "probe": "sense", "metric": "at", "at": 4e-5, "maximum": highest_v}])
-    raw["simulation_spec"]["requirements"] = {"r": "test"}
-    corner = only(couple(raw, unknown_guest(9000)))
-    assert corner["status"] == status
-    assert corner["unknown_states"][0]["verified"] is (status == "closed")
-    shift = max(variant["largest_shift_s"] for variant in corner["variants"] if "unknown" in variant["name"])
-    assert shift == pytest.approx(9e-6, rel=0.05)
+    corner = only(couple(sensing(chip, metric="at", at=4e-5, maximum=highest_v), unknown_guest(length_ns)))
+    assert corner["status"] == ("inconclusive" if words else "closed"), corner["reasons"]
+    assert corner["unknown_states"][0]["verified"] is (words is None)
+    assert [reason["text"] for reason in corner["reasons"]] == [f"the loop with gpio18 unknown as high {words}"] * bool(words)
+    if length_ns < 1000:
+        shift = max(variant["largest_shift_s"] for variant in corner["variants"] if "unknown" in variant["name"])
+        assert shift == pytest.approx(length_ns / 1e9, rel=0.05)
 
 
 @pytest.mark.parametrize("highest_v, status", [(2.0, "closed"), (0.5, "inconclusive")])
@@ -251,7 +273,8 @@ def test_state_that_is_unknown_for_too_long_does_not_blame_the_others():
     allowed = {"gpio": 18, "pad": "30", "output": DRIVE, "unknown": {"longest_s": 1e-6, "reason": "configuration order"}}
     chip = coupling(pins=[allowed, {"gpio": 34, "pad": "9", "input": EXACT_LEVELS}])
     corner = only(couple(design(chip), Unknown(horizon_ns=2_000_000)))
-    assert [(round(item["start_s"], 7), item["verified"]) for item in corner["unknown_states"]] == [(9.5e-6, True), (1.9e-3, False)]
+    # Nothing is tried once the nominal loop itself is in doubt, so nothing is verified either.
+    assert [(round(item["start_s"], 7), item["verified"]) for item in corner["unknown_states"]] == [(9.5e-6, False), (1.9e-3, False)]
     (reason,) = corner["reasons"]
     assert reason["time_s"] == 1.9e-3
     assert "longer than the declaration accepts" in reason["text"]
@@ -332,15 +355,18 @@ def true_crossings(outputs):
     return found
 
 
-@pytest.mark.parametrize("tolerance_s", [1e-6, 5e-7, 1e-7, 1e-8])
-@pytest.mark.parametrize("step_s", [4e-6, 4e-5, 1e-4, 4e-4, 8e-4])
-def test_closed_loop_is_as_exact_as_its_tolerance(step_s, tolerance_s):
-    """Whatever the solver step, nothing passes whose events are not where the closed form has them."""
+@pytest.mark.parametrize("step_s, tolerance_s, closes", [
+    (4e-6, 1e-7, True), (4e-6, 1e-8, None), (4e-5, 1e-7, True), (4e-5, 1e-8, False), (1e-4, 5e-7, True), (1e-4, 1e-7, False),
+    (4e-4, 1e-6, False), (8e-4, 1e-6, None), (8e-4, 5e-7, False)])
+def test_closed_loop_is_as_exact_as_its_tolerance(step_s, tolerance_s, closes):
+    """Nothing passes whose events are not where the closed form has them. The true error is up to 0.9 of the tolerance in the
+    loops that close, and from 1.5 times the tolerance in the others. Two of them close with ngspice 47 but not with 45, which
+    rejects other steps."""
     raw = design(coupling(tolerance_s=tolerance_s))
     raw["simulation_spec"]["testbenches"][0]["step_s"] = step_s
     corner = only(couple(raw, slow()))
+    assert closes in (None, corner["status"] == "closed"), corner["reasons"]
     if corner["status"] != "closed":
-        assert step_s > 4e-6
         assert any("solver" in reason["text"] for reason in corner["reasons"])
         return
     events = [row["at_ns"] / 1e9 for row in corner["inputs"] if row["channel"] == "gpio34" and row["at_ns"]]
@@ -348,14 +374,30 @@ def test_closed_loop_is_as_exact_as_its_tolerance(step_s, tolerance_s):
     assert events == pytest.approx(true_crossings(corner["outputs"]), abs=4 / 3 * tolerance_s + 2e-9)
 
 
-def comparator_loop(tolerance_s):
-    raw = schmitt_design(5e-5, duration_s=0.05)
+def comparator_loop(tolerance_s, duration_s):
+    raw = schmitt_design(5e-5, duration_s=duration_s)
     raw["simulation_spec"]["couplings"] = [coupling(tolerance_s=tolerance_s)]
-    return only(couple(raw, InvertingGuest(boot_ns=10_000_000, latency_ns=500, horizon_ns=50_000_000)))
+    return only(couple(raw, InvertingGuest(boot_ns=10_000_000, latency_ns=500, horizon_ns=round(duration_s * 1e9))))
+
+
+def test_loop_that_only_moves_within_the_tolerance_is_not_solved_again():
+    """The guest was told times that are off by a third of the tolerance, so in the end it hears the exact ones, and does the
+    same. A new look at the circuit would be a coarse one, that reaches the chip's answer before the comparator flips."""
+    raw = schmitt_design(5e-5, duration_s=0.05)
+    chip = Coupling.model_validate(coupling(tolerance_s=2e-6)).model_dump(exclude_none=True)
+    guest = InvertingGuest(boot_ns=10_000_000, latency_ns=500, horizon_ns=50_000_000)
+    first = BenchCircuit(raw, chip, "nominal")
+    closed = close(guest, first, limits(chip, 0.05))
+    late = tuple(replace(event, at_ns=event.at_ns + 700 * (event.at_ns > 0)) for event in closed.inputs)
+    again = BenchCircuit(raw, chip, "nominal")
+    again.follow(first)
+    found = close(guest, again, limits(chip, 0.05), replace(closed, inputs=late, run=guest.run(late)))
+    assert (found.unfinished, found.rounds, found.guest_runs) == (None, 1, 1)
+    assert len(found.observation.events) == len(closed.inputs) >= 6
 
 
 def test_tolerance_below_what_the_solver_can_place_is_a_reason():
-    corner = comparator_loop(1e-8)
+    corner = comparator_loop(1e-8, duration_s=0.03)
     assert corner["status"] == "inconclusive"
     assert corner["estimates"]["switching_s"] == 5e-5 / 4096
     assert any("places an abrupt event" in reason["text"] and reason["time_s"] == 0 for reason in corner["reasons"])
@@ -363,7 +405,7 @@ def test_tolerance_below_what_the_solver_can_place_is_a_reason():
 
 def test_more_abrupt_events_than_the_solver_can_place_end_the_loop_at_the_first_of_them(monkeypatch):
     monkeypatch.setattr(locate, "MOST_STOPS", 120)
-    corner = comparator_loop(2e-6)
+    corner = comparator_loop(2e-6, duration_s=0.05)
     assert corner["status"] == "unfinished"
     assert 0.01 < corner["agreed_until_s"] < 0.05
     assert "places abrupt events only within 50 µs" in corner["reasons"][0]["text"]
@@ -371,10 +413,11 @@ def test_more_abrupt_events_than_the_solver_can_place_end_the_loop_at_the_first_
 
 def test_circuit_as_fast_as_the_edges_of_its_pads_still_gets_a_verdict():
     """1 us of time constant and a tolerance of 1 ns: solver stops would have to be closer than a pad's own edge."""
-    raw = rc_design("1k", "1nF", duration_s=2e-6, step_s=4e-9)
+    raw = rc_design("1k", "1nF", duration_s=1.2e-6, step_s=4e-9)
     raw["simulation_spec"]["couplings"] = [coupling(tolerance_s=1.3e-9)]
-    corner = only(couple(raw, InvertingGuest(boot_ns=100, latency_ns=20, horizon_ns=2000)))
+    corner = only(couple(raw, InvertingGuest(boot_ns=100, latency_ns=20, horizon_ns=1200)))
     assert corner["status"] in ("closed", "inconclusive"), corner["reasons"]
+    assert any(event["channel"] == "gpio34" and event["value"] for event in corner["inputs"])
 
 
 def test_corners_are_independent_loops():

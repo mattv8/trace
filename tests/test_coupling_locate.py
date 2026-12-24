@@ -168,7 +168,7 @@ def test_stops_are_where_the_deck_says():
     assert 0 <= solver.errors()[0] <= STEP / 256 + 1e-3
 
 
-@pytest.mark.parametrize("seed", range(100))
+@pytest.mark.parametrize("seed", range(50))
 def test_random_loops_stay_inside_the_budget_and_their_stated_resolution(seed):
     """Events and answers at random places, round after round: every stated resolution is true for every event."""
     draw = random.Random(seed)

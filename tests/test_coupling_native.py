@@ -42,7 +42,8 @@ def one_loop(design, corner, environment, work):
     guest = Esp32Guest(firmware, chip, circuit.horizon_s)
     closure = close(guest, circuit, limits(chip, circuit.horizon_s))
     assert closure.unfinished is None
-    assert problems(chip, closure.run, closure.observation, circuit.horizon_s) == []
+    doubts, _ = problems(chip, closure.run, closure.observation, guest.doubts(closure.inputs, closure.observation), circuit.horizon_s)
+    assert doubts == []
     return closure
 
 
@@ -110,15 +111,16 @@ def test_pump_that_resets_its_own_controller_never_runs(tmp_path):
 
 
 def test_pinned_controller_presses_for_its_whole_pulse_on_the_garage_circuit(tmp_path):
-    """The unmodified controller sources of the garage firmware, verified completely at one corner.
+    """The unmodified controller sources of the garage firmware, verified at one corner with every listed alternative.
 
-    They hold every relay for two seconds after the boot, and then take the request on GPIO34.
+    They hold every relay for two seconds after the boot, and then take the request on GPIO34. The sample of chips between
+    the extremes is left out, because it would add a third to the time and has tests of its own.
     """
     flash = assemble_flash(Path(GUESTS) / "lab-controller", "esp32-mini-1-n4")
     firmware = qemu_adapter(tmp_path, IMAGE, flash, target="esp32-mini-1-n4", inputs={34}, outputs={25, 27, 32},
                             prior_run_s=1.5)
     report = couple_garage(example("garage-controller"), {"scenario": "door"}, firmware, horizon_s=3.2, corners=["nominal"],
-                           inputs={34: [(0.0, 0), (1.0, 1), (1.1, 0), (2.8, 1), (2.9, 0)]})
+                           inputs={34: [(0.0, 0), (1.0, 1), (1.1, 0), (2.8, 1), (2.9, 0)]}, budget={"chips": 0})
     (corner,) = report["corners"]
     assert corner["status"] == "closed", corner["reasons"]
     door, light, lock = corner["checks"]

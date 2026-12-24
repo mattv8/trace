@@ -11,14 +11,16 @@ from tracecad.cli import example
 from tracecad.lab_garage import GarageSettings
 from tracecad.sim.firmware import garage
 from tracecad.sim.firmware.chip import value_at
+from tracecad.sim.firmware.corner import Loops
 from tracecad.sim.firmware.history import ENABLE, Doubt, GuestRun, PadChange
-from tracecad.sim.firmware.variants import NOMINAL, Variant
+from tracecad.sim.firmware.variants import NOMINAL, REFINED, Switching, Variant
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 RELAYS = frozenset({25, 27, 32})
 SETTINGS = {"scenario": "door"}
-# Tests of the adapter need no closely located events, which would take several solutions per round.
-QUICK = {"step_s": 5e-4, "tolerance_s": 4e-3, "step_ratio": 2.0, "shortest_pulse_s": 5e-4}
+# Tests of the adapter need no closely located events, which would take several solutions per round, and no sample of chips
+# between the extremes.
+QUICK = {"step_s": 5e-4, "tolerance_s": 4e-3, "step_ratio": 2.0, "shortest_pulse_s": 5e-4, "budget": {"chips": 0}}
 
 
 @dataclass
@@ -53,6 +55,9 @@ class StandIn:
             changes += self.behave([item for item in inputs if item.at_ns <= end_ns], boot_ns)
             pads += [change for change in changes if change.at_ns < end_ns]
         return GuestRun(tuple(sorted(pads, key=lambda change: change.at_ns)))
+
+    def doubts(self, inputs, observation):
+        return []
 
 
 ANSWER_NS = 100_000
@@ -100,9 +105,11 @@ def test_contact_feedback_has_no_sampling_latency():
 
 
 def test_report_grid_does_not_change_the_events():
-    runs = [garage.run_coupled(example("garage-controller"), SETTINGS, fixture_firmware(), duration_s=0.5, step_s=step,
-                               command_s=0.4)["events"] for step in (0.5, 0.001)]
+    """The pads change a fixed time after the chip starts, and that depends on when its enable is seen."""
+    runs = [garage.run_coupled(example("garage-controller"), SETTINGS, StandIn(pulse(9.0)), duration_s=0.3, step_s=step)["events"]
+            for step in (0.3, 0.001)]
     assert runs[0] == runs[1]
+    assert {event["level"] for event in runs[0]} == {"Z", 0}
 
 
 def test_report_fields_mean_what_they_did_when_the_coupling_was_sampled():
@@ -112,6 +119,13 @@ def test_report_fields_mean_what_they_did_when_the_coupling_was_sampled():
     states = [(sample["power"], sample["reset"]) for sample in result["samples"]]
     # The rail is up within milliseconds, and the supervisor holds the enable low until about 0.23 s.
     assert states == [(False, True), (True, True), (True, True), (True, False), (True, False)]
+
+
+def test_command_and_contact_are_those_of_the_fixture_while_the_chip_is_off():
+    """Found in review: the report showed what the chip was told, so an asserted command read low until the first start."""
+    result = garage.run_coupled(example("garage-controller"), SETTINGS, fixture_firmware(), duration_s=0.2, step_s=0.05, command_s=0.1)
+    assert [(sample["reset"], sample["pins"]) for sample in result["samples"]] == [
+        (True, {"25": "Z", "27": command, "32": 0}) for command in (0, 0, 1, 1, 1)]
 
 
 def test_adapter_that_can_only_step_is_told_where_to_go():
@@ -132,40 +146,43 @@ def test_report_grid_has_its_own_budget():
 
 
 def test_command_at_every_corner_follows_the_pad_for_its_whole_length():
-    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.45)), horizon_s=0.8, **QUICK)
+    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.37, 0.07)), horizon_s=0.46, **QUICK)
     assert [corner["corner"] for corner in report["corners"]] == ["nominal", "low", "high"]
     for corner in report["corners"]:
         assert corner["status"] == "closed", corner["reasons"]
         door, light, lock = corner["checks"]
         ((closed, opened),) = door["closures_s"]
-        assert opened - closed == pytest.approx(0.25, abs=1.5e-3)
+        assert opened - closed == pytest.approx(0.07, abs=1.5e-3)
         assert light["closures_s"] == lock["closures_s"] == []
         assert corner["estimates"]["residual_s"] < 2e-9
     starts = [corner["chip_on"][0]["start_s"] for corner in report["corners"]]
     assert len(set(starts)) == 3
 
 
-LOSS = {"accessory": [(0.0, 0.0), (1e-6, 20.0), (0.35, 20.0), (0.350001, 0.0), (0.4, 0.0), (0.400001, 20.0), (0.7, 20.0)]}
+LOSS = {"accessory": [(0.0, 0.0), (1e-6, 20.0), (0.32, 20.0), (0.320001, 0.0), (0.35, 0.0), (0.350001, 20.0), (0.6, 20.0)]}
 
 
 def test_supply_loss_during_a_command_is_placed_within_the_tolerance():
-    """Without the loops for other valid outcomes the verdict stays open, but the error estimates are complete."""
-    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.3)), horizon_s=0.7, corners=["nominal"],
-                                  sources=LOSS, budget={"variants": 0}, step_ratio=2.0, shortest_pulse_s=2.5e-4)
-    (corner,) = report["corners"]
-    assert all("budget of 0 variants" in reason["text"] for reason in corner["reasons"])
-    # The deck's own 0.5 ms step alone would move the end of the supervisor's delay by 0.3 to 0.5 ms.
-    assert max(corner["estimates"]["refined_shift_s"], corner["estimates"]["loop_shift_s"]) < 1e-5
-    first, second = corner["chip_on"]
-    assert 0.35 < first["end_s"] < 0.37
-    assert second["start_s"] > 0.4 + 0.2
-    ((closed, opened),) = corner["checks"][0]["closures_s"]
-    assert closed == pytest.approx(0.3003, abs=1e-3)
-    assert first["end_s"] < opened < first["end_s"] + 1e-3
-    drives = [(row["drive"], row["at_ns"]) for row in corner["outputs"] if row["gpio"] == 25]
-    assert [drive for drive, _ in drives] == ["Z", "0", "1", "Z", "0"]
-    (excursion,) = corner["outside_range"]
-    assert excursion["ends_off"] and 2.7 < excursion["extreme_v"] < 3.0
+    """The deck's own 0.5 ms step alone would move the end of the supervisor's delay by 0.3 to 0.5 ms."""
+    fixture = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.6, sources=LOSS)
+    setup = garage._setup(example("garage-controller"), StandIn(pulse(0.29, 0.2), boot_ns=20_000_000), fixture, "nominal")
+    loops = Loops(setup, fixture.horizon_s)
+    closure = loops.nominal.closure
+    assert closure.unfinished is None
+    finer = loops.solve(loops.circuit_for(REFINED, loops.nominal.circuit), closure).observation
+    moved = [one.time_s - other.time_s for one, other in zip(closure.observation.view.exchanges, finer.view.exchanges, strict=True)]
+    assert max(map(abs, moved)) < setup.coupling["tolerance_s"] == 1e-5
+    (_, first_end), (second_start, _) = closure.observation.view.on
+    assert 0.32 < first_end < 0.34
+    assert second_start > 0.35 + 0.2
+    ((closed, opened),) = closure.observation.solution.checks()[0]["closures_s"]
+    assert closed == pytest.approx(0.2903, abs=1e-3)
+    assert first_end < opened < first_end + 1e-3
+    assert [change.drive for change in closure.run.pads if change.gpio == 25] == ["Z", "0", "1", "Z", "0"]
+    # The chip runs on for a moment below its range, which only the declaration vouches for.
+    assert loops.doubts(closure) == []
+    (assumed, *_) = loops.assumed
+    assert assumed.spell.ends_off and 2.7 < assumed.spell.extreme_v < 3.0
 
 
 def test_every_part_of_a_variant_reaches_the_deck():
@@ -175,7 +192,7 @@ def test_every_part_of_a_variant_reaches_the_deck():
     coupling = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"), **{
         key: value for key, value in QUICK.items() if key != "step_s"})
     run = GuestRun(tuple(PadChange(0, gpio, "0", "N") for gpio in sorted(RELAYS)))
-    other = Variant("other", {("enable", "rising"): 0.0}, {25: "1"}, ((300_000_000, 310_000_000),))
+    other = Variant("other", {Switching("enable", "rising"): 0.0}, {25: "1"}, ((300_000_000, 310_000_000),))
     starts, drives = [], []
     for variant in (NOMINAL, other):
         observation = garage.GarageCircuit(design, fixture, coupling, "nominal", variant).solve(run, ())

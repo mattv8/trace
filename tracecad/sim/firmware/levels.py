@@ -9,6 +9,8 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from .variants import Direction
+
 # A waveform this many times steeper inside a step than on both sides of it jumped somewhere within the step.
 _JUMP = 4.0
 # Voltages that differ by less than this share of the undefined range are one. The solver is not better.
@@ -34,31 +36,32 @@ class Change:
 
 @dataclass(frozen=True)
 class Visit:
-    """A stay between the guaranteed low and high levels, in which the input can switch up, down or both ways.
+    """A stay between the guaranteed low and high levels, and the levels before and after it.
 
-    Only a stay that leads straight from one level to the other has one direction. Peaks and valleys tell where the net
-    turns around, as a share of the way from the low level to the high one. The value at an end of the run is both.
+    A level is missing where the run begins or ends inside. If the net turns around in the stay, an input can switch
+    several times.
     """
 
     start_s: float
     end_s: float
-    rises: bool = True
-    falls: bool = True
-    peaks: tuple[float, ...] = ()
-    valleys: tuple[float, ...] = ()
+    entered: int | None
+    left: int | None
+    turns: bool
 
     @property
-    def undecided(self) -> bool:
-        return self.rises and self.falls
+    def directions(self) -> tuple[Direction, ...]:
+        """Which way the input switches, if the net does not turn around. An unknown first value could be either."""
+        rises = self.entered is None or (self.entered == 0 and self.left != 0)
+        falls = self.entered != 0 and self.left != 1
+        return ("falling",) * falls + ("rising",) * rises
 
 
 @dataclass(frozen=True)
 class Span:
-    """A time during which a margin is positive, and its largest value."""
+    """A time during which a margin is positive."""
 
     start_s: float
     end_s: float
-    peak: float
 
 
 def _curvatures(times: Sequence[float], margin: Sequence[float], index: int) -> list[float]:
@@ -139,48 +142,32 @@ def eager(times: Sequence[float], above_low: Sequence[float],
     return initial, changes
 
 
-def _turns(shares: Sequence[float]) -> tuple[list[float], list[float]]:
-    """The peaks and the valleys of a curve, without its ends."""
-    peaks: list[float] = []
-    valleys: list[float] = []
-    extreme, upwards = shares[0], None
+def _turns(shares: Sequence[float]) -> bool:
+    """Whether a curve goes both ways by more than the solver's noise."""
+    lowest = highest = shares[0]
+    rises = falls = False
     for share in shares[1:]:
-        if upwards is not None and (share > extreme) == upwards:
-            extreme = share
-        elif abs(share - extreme) > RIPPLE:
-            if upwards is not None:
-                (peaks if upwards else valleys).append(extreme)
-            extreme, upwards = share, share > extreme
-    return peaks, valleys
-
-
-def _visit(times: Sequence[float], shares: Sequence[float], start: tuple[float, float | None],
-           end: tuple[float, float | None]) -> Visit:
-    """A stay from a time and level to another. The level is 0 or 1, or missing where the run begins or ends."""
-    (start_s, entered), (end_s, left) = start, end
-    inside = shares[bisect_right(times, start_s):bisect_left(times, end_s)]
-    peaks, valleys = _turns([shares[0] if entered is None else entered, *inside, shares[-1] if left is None else left])
-    open_ends = [share for level, share in ((entered, shares[0]), (left, shares[-1])) if level is None]
-    straight = not (open_ends or peaks or valleys) and entered != left
-    return Visit(start_s, end_s, rises=not straight or left == 1, falls=not straight or left == 0,
-                 peaks=(*peaks, *open_ends), valleys=(*valleys, *open_ends))
+        rises |= share - lowest > RIPPLE
+        falls |= highest - share > RIPPLE
+        lowest, highest = min(lowest, share), max(highest, share)
+    return rises and falls
 
 
 def band_visits(times: Sequence[float], above_low: Sequence[float], above_high: Sequence[float]) -> list[Visit]:
     """Every stay between the two levels."""
     widths = [low - high for low, high in zip(above_low, above_high, strict=True)]
     shares = [min(max(low / width, 0.0), 1.0) if width > 0 else 0.0 for low, width in zip(above_low, widths, strict=True)]
+    # Every crossing enters or leaves the range between the levels, from or to the level it crosses.
+    ends = [(crossing.time_s, int(upper)) for crossing, upper in _band_crossings(times, above_low, above_high)]
+    if above_low[0] > 0 and not above_high[0] > 0:
+        ends.insert(0, (times[0], None))
+    if len(ends) % 2:
+        ends.append((times[-1], None))
     visits = []
-    entered = (times[0], None) if above_low[0] > 0 and not above_high[0] > 0 else None
-    for crossing, upper in _band_crossings(times, above_low, above_high):
-        here = (crossing.time_s, float(upper))
-        if entered is None:
-            entered = here
-        else:
-            visits.append(_visit(times, shares, entered, here))
-            entered = None
-    if entered is not None:
-        visits.append(_visit(times, shares, entered, (times[-1], None)))
+    for (start_s, entered), (end_s, left) in zip(ends[::2], ends[1::2], strict=True):
+        inside = shares[bisect_right(times, start_s):bisect_left(times, end_s)]
+        curve = [shares[0] if entered is None else entered, *inside, shares[-1] if left is None else left]
+        visits.append(Visit(start_s, end_s, entered, left, _turns(curve)))
     return visits
 
 
@@ -191,14 +178,4 @@ def spans(times: Sequence[float], margin: Sequence[float]) -> list[Span]:
         edges.insert(0, times[0])
     if margin[-1] > 0:
         edges.append(times[-1])
-    found = []
-    index = 0
-    for start, end in zip(edges[::2], edges[1::2], strict=True):
-        while times[index] < start:
-            index += 1
-        peak = 0.0
-        while index < len(times) and times[index] <= end:
-            peak = max(peak, margin[index])
-            index += 1
-        found.append(Span(start, end, peak))
-    return found
+    return [Span(start, end) for start, end in zip(edges[::2], edges[1::2], strict=True)]

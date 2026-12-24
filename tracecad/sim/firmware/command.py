@@ -6,8 +6,8 @@ import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
-_VERDICT = ("corner", "status", "reasons", "inconclusive_from_s", "agreed_until_s", "events_sha256", "estimates", "variants",
-            "orders_tried", "unknown_states", "outside_range", "checks", "effort")
+_VERDICT = ("corner", "status", "assumes", "reasons", "inconclusive_from_s", "agreed_until_s", "events_sha256", "estimates",
+            "variants", "unknown_states", "outside_range", "checks", "effort")
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -53,9 +53,22 @@ def _coupled(design: dict, args: argparse.Namespace) -> dict:
         return couple(design, guest, coupling_id=coupling["id"], corners=corners)
 
 
+def _assumed(item: dict) -> str:
+    also = "".join(f", {text}" for text in item["answers"])
+    return (f"{item['text']} (from {item['from_s']:.6g} s, at most {item['longest_s'] * 1e6:.4g} µs, down to {item['lowest_v']:.4g} V{also}; "
+            f"declared reason: {item['reason']})")
+
+
+def in_one_line(corner: dict) -> str:
+    """The verdict of one corner with everything it takes from the declaration."""
+    assumed = " and that ".join(map(_assumed, corner.get("assumes", [])))
+    return f"{corner['corner']}: {corner['status']}{f', assuming that {assumed}' if assumed else ''}"
+
+
 def _verdict(report: dict) -> dict:
     """The report without its event lists."""
-    return {**{key: value for key, value in report.items() if key != "corners"},
+    return {"result": [in_one_line(corner) for corner in report["corners"]],
+            **{key: value for key, value in report.items() if key != "corners"},
             "corners": [{key: corner[key] for key in _VERDICT if key in corner} for corner in report["corners"]]}
 
 
