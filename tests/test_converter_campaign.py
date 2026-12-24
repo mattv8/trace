@@ -71,6 +71,20 @@ def expect_no_energy_from_nothing(converter: Converter, waves: Waves) -> None:
     assert min(waves.integral(taken_w(waves), start, start + window) for start in starts) >= -in_a_period
 
 
+def expect_a_reason_to_refuse(refusal: ValueError, converter: Converter, stands_v: float, pushing: dict | None = None) -> None:
+    """The averaged form refuses, by name, forced PWM that would stay at its reverse limit for more than 100 periods.
+
+    Another source pushes back more than that, or the output stands too far above its set point. Ripple, load and losses
+    keep the average current below the limit, by less than 40 %.
+    """
+    assert any(name in str(refusal) for name in ("REVERSE_LIMIT", "OPERATING_POINT")), refusal
+    least_a = 0.6 * converter.reverse_limit_a
+    pushed_a = (pushing["value"] - converter.nominal_v) / pushing["resistance_ohm"] if pushing else 0
+    excess_s = converter.output_f * (stands_v - converter.nominal_v) / least_a
+    assert converter.controller.get("forced_pwm"), "refused without forced PWM"
+    assert pushed_a > least_a or excess_s > 100 * converter.period, f"refused, with {pushed_a:.3g} A pushed back and {excess_s / converter.period:.0f} periods to go"
+
+
 def divider_a(converter: Converter, output_v: float) -> float:
     return output_v / (DIVIDER_BOTTOM_OHM * converter.divider_ratio)
 
@@ -296,10 +310,10 @@ def test_a_settled_start_against_a_stronger_source_lasts_or_is_refused(seed):
     try:
         waves = run(converter, {**bench, "duration_s": 2e-3}, 50e-6, rng)
     except ValueError as refusal:
-        assert "OPERATING_POINT" in str(refusal)
+        expect_a_reason_to_refuse(refusal, converter, converter.nominal_v, bench["sources"][-1])
         return
     assert spread(waves["coil"]) <= 0.02 * converter.rated_a
-    assert min(waves["coil"]) >= -1.01 * converter.reverse_limit_a
+    expect_what_forced_pwm_allows(converter, waves)
 
 
 @pytest.mark.parametrize("seed", seeds(8500, 3))
@@ -341,7 +355,7 @@ def test_power_is_neither_created_nor_lost(seed, state):
     try:
         waves = run(converter, {**start, "duration_s": end, "sources": [dc("BUS", supply), enable, other]}, 20e-6, rng)
     except ValueError as refusal:
-        assert "OPERATING_POINT" in str(refusal)
+        expect_a_reason_to_refuse(refusal, converter, converter.nominal_v, other)
         return
     window = 100 * converter.period
     taken = waves.integral(taken_w(waves), end - window, end) / window
@@ -425,7 +439,13 @@ def test_energy_is_paid_for_at_every_moment(seed, change, model):
     solver = {"reltol": 1e-5, "method": rng.choice(["trap", "trap", "gear"])}
     print(f"{model}, solver {solver}")
     bench |= {"step_s": converter.period / 50, "solver": solver}
-    waves = simulate(design(converter, bench, model, parts=(("C2", "capacitor", input_f, "BUS", "GND"),)))
+    try:
+        waves = simulate(design(converter, bench, model, parts=(("C2", "capacitor", input_f, "BUS", "GND"),)))
+    except ValueError as refusal:
+        assert model == AVERAGED
+        pushing = sources[-1] if change == "reconnected output" else None
+        expect_a_reason_to_refuse(refusal, converter, bench["initial_v"]["RAIL"], pushing)
+        return
     pin_f = converter.pin_f if model == AVERAGED else 0.0
     from_outside, moved = board_balance(converter, waves, sources, load_ohm, input_f)
     taken, given = waves.energy(waves["input-voltage"], waves["input"]), waves.energy(waves["phase"], waves["coil"])
@@ -480,10 +500,13 @@ def forced_bench(converter: Converter, situation: str, rng: random.Random) -> tu
     return {"sources": sources, "loads": loads, "initial_v": {"RAIL": share * rail}}, share
 
 
-def expect_what_forced_pwm_allows(converter: Converter, waves: Waves) -> None:
-    """No energy from nothing, and no more reverse current than declared, at any moment."""
+def expect_what_forced_pwm_allows(converter: Converter, waves: Waves, beyond: float = 0.06) -> None:
+    """No energy from nothing, and no more reverse current than declared at any moment. The averaged form does not stay there."""
     expect_no_energy_from_nothing(converter, waves)
-    assert min(waves["coil"]) >= -1.02 * converter.reverse_limit_a
+    assert min(waves["coil"]) >= -(1 + beyond) * converter.reverse_limit_a
+    if beyond == 0.06:
+        inside = [time for time, coil in zip(waves.times, waves["coil"], strict=True) if coil > -0.95 * converter.reverse_limit_a]
+        assert max(after - before for before, after in pairwise([waves.times[0], *inside, waves.times[-1]])) <= 150 * converter.period
 
 
 @pytest.mark.parametrize(("seed", "situation"), cases(8600, 1, FORCED, FORCED))
@@ -492,15 +515,16 @@ def test_forced_pwm_with_an_output_that_stands_already(seed, situation):
     rng = random.Random(f"{seed} {situation}")
     converter = random_converter(rng.randrange(10**6)).with_controller(forced_pwm=1)
     bench, share = forced_bench(converter, situation, rng)
-    through_a_start = situation.endswith("through a start")
-    if through_a_start:
+    if situation.endswith("through a start"):
         bench["sources"][1] = pwl("ENABLE", (0, 0), (50e-6, 0), (50e-6 + 1e-7, 5))
-    end = 50e-6 + 1.3 * converter.soft_start + 1e-3
-    waves = run(converter, {**bench, "duration_s": end}, 20e-6, rng)
+        rising = run(converter, {**bench, "duration_s": 50e-6 + 0.995 * converter.soft_start}, 20e-6, rng)
+        assert min(rising.window("coil", 50e-6 + 20 * converter.period, rising.times[-1])) >= -5e-3 * converter.rated_a, "reverse current before soft start is over"
+    try:
+        waves = run(converter, {**bench, "duration_s": 50e-6 + 1.3 * converter.soft_start + 1e-3}, 20e-6, rng)
+    except ValueError as refusal:
+        expect_a_reason_to_refuse(refusal, converter, share * converter.nominal_v, bench["sources"][-1] if situation.startswith("held") else None)
+        return
     expect_what_forced_pwm_allows(converter, waves)
-    if through_a_start:
-        ramp = waves.window("coil", 50e-6 + 20 * converter.period, 50e-6 + 0.995 * converter.soft_start)
-        assert min(ramp) >= -5e-3 * converter.rated_a, "reverse current before soft start is over"
     if not situation.startswith("held"):
         settled = converter.regulated(waves["input-voltage"][-1], waves["coil"][-1])
         assert waves["output"][-1] == pytest.approx(settled.output_v, rel=LEVEL)
@@ -593,7 +617,7 @@ def test_forced_pwm_pulse_by_pulse(seed, situation):
     if situation.endswith("through a start"):
         bench["sources"][1] = pwl("ENABLE", (0, 0), (enabled, 0), (enabled + 1e-9, 5))
     waves, _, end = pulse_by_pulse(converter, bench, periods, periods, rng)
-    expect_what_forced_pwm_allows(converter, waves)
+    expect_what_forced_pwm_allows(converter, waves, beyond=0.02)
     late = end - 50 * converter.period
     if situation.endswith("through a start"):
         assert waves.mean("coil", enabled, enabled + 0.98 * ramp) >= -2e-3 * converter.rated_a, "reverse current during soft start"
