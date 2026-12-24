@@ -144,6 +144,7 @@ def overlooked(p: dict[str, float]) -> float:
 # Physics: true for every circuit of this kind, whatever the part does
 
 OPEN_A = 1e-6  # An open path carries no more.
+LIFT_V, LIFT_A = 1e-4, 1e-3
 LOST_SHARE = 0.02
 
 
@@ -159,19 +160,20 @@ def physics(circuit: Circuit, wave: Wave) -> Iterator[str]:
 
 @dataclass(frozen=True)
 class Lift:
-    """How far a rail rises above its supplies, how much flows back into the highest one, and when that is at its worst."""
+    """How far a rail rises above its supplies, how much flows back into the highest one, when that begins and when it is at its worst."""
 
     volt: float
     ampere: float
-    time: float
+    first: float
+    worst: float
 
     def __str__(self) -> str:
-        return f"{self.volt * 1e3:.3g} mV above every supply and {self.ampere:.3g} A back into the highest one by {self.time * 1e6:.6g} us"
+        return f"{self.volt * 1e3:.3g} mV above every supply and {self.ampere:.3g} A back into the highest one by {self.worst * 1e6:.6g} us"
 
 
 def lift(circuit: Circuit, wave: Wave) -> Lift | None:
     """Without a coil and without a drive at the output, no rail rises above its supplies."""
-    ceiling, volt, ampere = (circuit.initial_v or {}).get("OUT", 0.0), (0.0, 0.0), (0.0, 0.0)
+    ceiling, volt, ampere, first = (circuit.initial_v or {}).get("OUT", 0.0), (0.0, 0.0), (0.0, 0.0), None
     for index, time in enumerate(wave.time):
         ceiling = max(ceiling, *(highest(given, time) for given in circuit.supply))
         volt = max(volt, (wave.out[index] - ceiling, time))
@@ -180,7 +182,9 @@ def lift(circuit: Circuit, wave: Wave) -> Lift | None:
             # charges a capacitor at the input does not stand there yet.
             if at(circuit.supply[source], time) >= ceiling and not circuit.input_farad[source]:
                 ampere = max(ampere, (-wave.currents[source][index], time))
-    return Lift(volt[0], ampere[0], max(volt[1], ampere[1])) if volt[0] > 1e-4 or ampere[0] > 1e-3 else None
+        if first is None and (volt[0] > LIFT_V or ampere[0] > LIFT_A):
+            first = time
+    return None if first is None else Lift(volt[0], ampere[0], first, max(volt[1], ampere[1]))
 
 
 def confirmed_lift(circuit: Circuit, wave: Wave) -> Iterator[str]:
@@ -190,15 +194,15 @@ def confirmed_lift(circuit: Circuit, wave: Wave) -> Iterator[str]:
     """
     if not (found := lift(circuit, wave)):
         return
-    resistance = min(ohm + circuit.parameters["on_resistance"] for ohm in circuit.ohm) + circuit.esr_ohm
-    finest = max(resistance * circuit.farad / 4, found.time / 60_000)
-    if finest > resistance * circuit.farad:
+    time_constant = (min(ohm + circuit.parameters["on_resistance"] for ohm in circuit.ohm) + circuit.esr_ohm) * circuit.farad
+    moment = found.worst if found.worst / 60_000 <= time_constant / 4 else found.first  # The fewer steps before it, the finer they can be.
+    finest = max(time_constant / 4, moment / 60_000)
+    if finest > time_constant / 2:
         return  # No run has enough steps to tell.
-    until = min(circuit.duration_s, found.time + 100 * finest)
     settings = circuit.solver | {"reltol": min(1e-5, circuit.solver.get("reltol", 1e-3)), "max_step_s": finest}
-    finer = replace(circuit, duration_s=until, step_s=finest, solver=settings)
+    finer = replace(circuit, duration_s=min(circuit.duration_s, moment + 100 * finest), step_s=finest, solver=settings)
     again = lift(finer, solve(finer))
-    if again and (again.volt > max(found.volt / 3, 1e-4) or again.ampere > max(found.ampere / 3, 1e-3)):
+    if again and (again.volt > max(found.volt / 3, LIFT_V) or again.ampere > max(found.ampere / 3, LIFT_A)):
         yield f"{found}; with steps of {finest * 1e9:.3g} ns still {again}"
 
 
