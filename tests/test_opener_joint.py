@@ -80,11 +80,29 @@ def test_the_rule_reads_the_limit_that_a_whole_period_leaves(design, peak, slope
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 @pytest.mark.parametrize("peak, slope, clock, allowed", CONVERTERS)
-def test_the_rule_keeps_the_converters_that_reach_the_published_dropout(peak, slope, clock, allowed):
-    """Figure 8-10 of TI's data sheet SNVSBD7B: at 1 A and an input of 4.51 V the 5 V output still has 4.095 V."""
+def test_four_full_period_examples_against_the_figure_8_10_operating_point(peak, slope, clock, allowed):
+    """Of these four examples, the two admitted ones match TI SNVSBD7B figure 8-10: 4.095 V at 4.51 V in and 1 A."""
     parameters = {**REGULATOR.parameters, "peak_limit": peak, "slope_compensation": slope, "switching_frequency": clock}
     output = solve(replace(REGULATOR, vin=4.51, parameters=parameters), {"analysis": "op", "loads": [current(1.0)]})["output"][0]
     assert output == pytest.approx(4.095, rel=0.006) if allowed else output < 0.9 * 4.095
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_full_period_rule_excludes_a_point_within_the_figure_8_10_tolerance(design):
+    free, rated = (Space(study_of(design, name)) for name in STUDIES)
+    # Move both current limits 50.25% of the way from nominal to their lower bounds.
+    position = tuple(-0.5025 if axis.id == "buck-limits" else 0.0 for axis in free.axes)
+    assert free.contains(position) and not rated.contains(position)
+    values = rated.values(rated.vector(position))
+    assert values["buck-peak-limit"] == pytest.approx(1.799)
+    assert values["buck-valley-limit"] == pytest.approx(1.14925)
+    assert values["buck-clock"] == 400e3 and values["buck-slope-set"] == 0.32e6
+    assert values["buck-peak-limit"] - values["buck-ramp"] == pytest.approx(0.999)
+
+    parameters = {**REGULATOR.parameters, "peak_limit": values["buck-peak-limit"], "valley_limit": values["buck-valley-limit"],
+                  "slope_compensation": values["buck-slope-set"], "switching_frequency": values["buck-clock"]}
+    output = solve(replace(REGULATOR, vin=4.51, parameters=parameters), {"analysis": "op", "loads": [current(1.0)]})["output"][0]
+    assert output == pytest.approx(4.095, rel=0.006)
 
 
 def test_every_corner_describes_a_converter_that_can_exist(design):

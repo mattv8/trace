@@ -318,13 +318,13 @@ def transfer_bench() -> dict:
 
 
 def transfer_studies(networks: list[dict]) -> list[dict]:
-    """The same inputs twice: every range combined freely, and only with converters that carry their rated current.
+    """Use the same ranges with and without a full-period restriction on the converter model.
 
-    The model takes the slope compensation off the peak limit from the start of a pulse on. With the ends of the ranges
-    together, less than 0.4 A is left of the limit in a long pulse. TI rules such a converter out: it supplies 1 A from an
-    input of 4.2 V on (SNVSBD7B, section 6.3) and in dropout (figures 8-10 and 8-11), and the low side sets its largest
-    load current (section 7.3.3). The rule was written down after such converters had broken the 3.0 V, and before any run
-    with it.
+    After the unrestricted failure, before running the second study, we required at least 1 A to remain after
+    subtracting a full clock period of slope compensation from the peak limit. TI's current rating, discussion
+    of current limiting and typical dropout curves motivated this check (SNVSBD7B, sections 6.3 and 7.3.3,
+    figures 8-10 and 8-11). A pulse can be shorter than a period. The rule neither predicts actual dropout
+    nor determines which combinations are physically possible.
     """
     parameters = [*storage_parameters(), *converter_parameters(), *transfer_parameters(), *supply_parameters(),
                   *board_parameters(networks)]
@@ -335,8 +335,8 @@ def transfer_studies(networks: list[dict]) -> list[dict]:
                           "reason": "Limits of one die. The model refuses a valley limit that reaches the peak limit, and the ends "
                                     "of the two ranges meet at 1.6 A."}],
         "one_at_a_time": {}, "extremes": {"max_runs": 128}, "search": {"max_runs": 2000}}
-    carries_rated_current = {"lower": "buck-ramp", "upper": "buck-peak-limit", "gap": RATED_OUTPUT_A}
-    return [every_range, every_range | {"id": "rated-converter", "orderings": [carries_rated_current]}]
+    full_period_limit = {"lower": "buck-ramp", "upper": "buck-peak-limit", "gap": RATED_OUTPUT_A}
+    return [every_range, every_range | {"id": "rated-converter", "orderings": [full_period_limit]}]
 
 
 def load_design() -> dict:

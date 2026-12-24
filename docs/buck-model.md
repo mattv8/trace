@@ -362,9 +362,14 @@ times the processor time of version 2 in five garage stress cases. In
 
 ## Limits
 
-- For 1 A in dropout as in figures 8-10 and 8-11, keep `peak_limit` −
-  `slope_compensation` / `switching_frequency` at or above 1 A in the averaged
-  LMR36510A: at 400 kHz, 1.6 A with 0.32 A/µs or 2.4 A with 0.64 A/µs leaves only 0.8 A.
+- For the 1 A cases in figures 8-10 and 8-11, a conservative screen for the
+  averaged LMR36510A subtracts a full period of slope compensation:
+  `peak_limit` − `slope_compensation` / `switching_frequency` ≥ 1 A.
+  At 400 kHz, 1.6 A with 0.32 A/µs or 2.4 A with 0.64 A/µs leaves 0.8 A.
+  The screen cannot predict actual dropout or tell whether a combination of
+  parameters is physically possible. For example, it excludes a case that
+  leaves 0.999 A yet matches figure 8-10 within 0.6 % at 4.51 V in and a
+  1 A load (`tests/test_opener_joint.py`).
 - Avoid holding the input or enable pin exactly at a threshold: solver rounding
   can switch the converter on and off, give a false output or exhaust the run time.
 - At half load and an input between about 1.05 and 1.7 times the output, figure
