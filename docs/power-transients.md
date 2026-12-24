@@ -79,7 +79,7 @@ coils and its heat. In a section with a declared net:
 | Part or net | Starts |
 |---|---|
 | Declared net | At its voltage, at each of its capacitors. This is the voltage at the terminals before any current flows |
-| Coil, lead of a source | Without current. For the first picosecond a net at its end that is not declared receives V × 1 ps / L, 1.2 µA for 12 V and 10 µH |
+| Coil, lead of a source | Without current. To find the voltage at a free end, the solver supplies V × 1 ps / L, 1.2 µA for 12 V and 10 µH. This current fades over the first picosecond as the coil current rises |
 | Copper with its capacitance, stray inductance of a resistor | With the current that flows at these voltages |
 | Fuse, suppressor | At ambient temperature, the fuse intact |
 | Soft start of a converter or supply switch that has power and is enabled | Where its output stands. At 0 V it starts from the beginning, at the final voltage it has finished. A part that is off starts at zero |
@@ -87,6 +87,10 @@ coils and its heat. In a section with a declared net:
 | Delay of a relay or supervisor | As if the voltages at time zero had stood for long. The report names these parts |
 | Net without a capacitor at a coil | Where it stands after that picosecond. Coils in a row share the voltage by their inductance, and a resistor R holds against them for a time of L / R |
 | Any other net | Where the declared nets and the sources leave it. The report names each one that stores charge. For each coil or lead that reaches such a net through a junction, a part or a leak, it can be off by 1.2 nA at 12 V times the resistance that feeds it: 12 mV at 10 MΩ. Declare the net to avoid that |
+
+A declared net separates the charge on either side. If a resistor connects both ends of a capacitor, the capacitor
+can start with a known voltage even between coils. For example, a divider fed only through coils starts at ground
+if its lower resistor goes to ground. A capacitor across its upper resistor starts empty.
 
 A run is refused, and names the parts or nets, if:
 
@@ -232,7 +236,7 @@ from a long one.
 |---|---|
 | Closed form of a series RLC insertion, three damping ratios, trapezoidal and gear | Peak current 0.1 %, voltage 6 mV of 12 V, ring frequency 0.2 % |
 | Separate integrator for the example with fuse, suppressor and damping | Current, voltage and fuse heating 0.1 %. It uses the same heat law, so it checks the solver and not the law |
-| First instant of circuits that start from declared voltages, solved in fractions | 2 mV |
+| Declared starts in the coil and lead tests: first sample solved in fractions, then 10 ps, 100 ps and 1 ns integrated separately | 0.2 % at the first sample and 1 % at the later samples, relative to the largest absolute starting voltage or 1 V, whichever is larger |
 | Separate integrator for coils, leads, and coils and capacitors with bias curves that start from declared voltages | Peak current and voltage 0.2 % |
 | Refined run or exact integrator for the peak heat of a fuse: surges, overloads and trains of up to 300 pulses, every allowed step, tolerance and method | 0.5 % of the melting heat |
 | Droop, recovery and hold-up of constant-current and constant-power loads | 0.4 mV of 3.6 V, 1.5 mV while starting into a load, hold-up time 0.2 % |
@@ -286,7 +290,9 @@ Ngspice 47 and 45.2 give the same verdicts.
   reports a `melting` above 1 instead.
 - **Resettable fuses (PTC)** are not modelled, because `opened` never returns.
 - **The first picosecond** brings a charge of at most V × (1 ps)² / 2L onto a declared capacitor behind a resistor
-  and a coil. At 12 V and 1 nH that is 6 fC: 6 mV at 1 pF, 60 µV at 100 pF.
+  and a coil. At 12 V and 1 nH that is 6 fC: 6 mV at 1 pF, 60 µV at 100 pF and 60 nV at 100 nF.
+- **Nearly floating nets** can show numerical ringing at very short steps. For a floating supply behind a contact
+  that closes later, the comparison above covers only the first sample.
 - **A coil between two declared nets** starts without current. If one of them carried a load before, declare what its
   capacitors hold; the current itself cannot be declared.
 - A run is refused above 100 000 samples, 16 MiB or 20 s. Split a long decay from the fast event that starts

@@ -272,12 +272,13 @@ def _adapter(ohm: float, loss: float, damping: str | None = None, suppressor: di
     return run(circuit(parts, bench)).peak("VIN")[1]
 
 
-@pytest.mark.parametrize(("loss", "ohm"), [(0.5, 0.103), (0.65, 0.137)])
-def test_measured_hot_plug_peaks_are_met_once_the_ceramic_loses_capacitance(loss, ohm):
+@pytest.mark.parametrize(("loss", "ohm", "model"), [(0.5, 0.103, {"22uF": 29.8, "47uF": 26.9}), (0.65, 0.137, {"22uF": 27.7, "47uF": 24.7})])
+def test_measured_hot_plug_peaks_are_met_once_the_ceramic_loses_capacitance(loss, ohm, model):
     """The resistance that meets the undamped trace also predicts both damped ones, for a typical class-II loss."""
     assert _adapter(ohm, loss) == pytest.approx(AN88_REFERENCE_V, rel=0.01)
-    for damping, (_, measured) in AN88_DAMPED_V.items():
-        assert _adapter(ohm, loss, damping) == pytest.approx(measured, rel=0.10)
+    peaks = {damping: _adapter(ohm, loss, damping) for damping in AN88_DAMPED_V}
+    assert peaks == pytest.approx(model, abs=0.3)
+    assert all(peaks[damping] == pytest.approx(measured, rel=0.08) for damping, (_, measured) in AN88_DAMPED_V.items())
 
 
 @pytest.mark.parametrize(("loss", "ohm"), [(0.5, 0.103), (0.65, 0.137)])
@@ -286,7 +287,7 @@ def test_a_suppressor_described_by_its_datasheet_meets_the_measured_clamp(loss, 
     span = 41.4 - 31.5
     typical = {"breakdown_voltage": 30.0, "heating_rise": 0.84 * span, "dynamic_resistance": 0.25 * span / 14.5,
                "surge_power": 600.0, "breakdown_tempco": 1e-3}
-    assert 32.0 < _adapter(ohm, loss, suppressor=typical) < 1.03 * 35.0
+    assert _adapter(ohm, loss, suppressor=typical) == pytest.approx(35.0, abs=0.5)
 
 
 @pytest.mark.parametrize(("ceramic", "henry", "measured", "model"), [("10uF", 1e-6, 57.2, (46.1, 48.3)), ("22uF", 10e-6, 41.0, (54.1, 61.0))])
@@ -301,5 +302,5 @@ def test_constant_capacitance_overestimates_the_measured_damped_peaks():
     """A linear capacitor meets the undamped trace only with less loss than the setup has, and misses the others."""
     ohm = 0.048
     assert _adapter(ohm, 0.0) == pytest.approx(AN88_REFERENCE_V, rel=0.01)
-    assert _adapter(ohm, 0.0, "22uF") > 1.10 * 30.0
-    assert _adapter(ohm, 0.0, "47uF") > 1.20 * 25.0
+    assert _adapter(ohm, 0.0, "22uF") == pytest.approx(1.12 * 30.0, rel=0.01)
+    assert _adapter(ohm, 0.0, "47uF") == pytest.approx(1.25 * 25.0, rel=0.01)

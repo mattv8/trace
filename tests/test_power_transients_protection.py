@@ -48,7 +48,7 @@ def test_clamping_voltage_meets_both_published_surges(name):
 def test_clamping_voltage_agrees_with_another_manufacturer():
     name, amps, volts = ST_CLAMP
     result = run(_surge(_standard(name), amps, parameters={"breakdown_voltage": MAXIMUM_BREAKDOWN_V}))
-    assert result.peak("IN")[1] == pytest.approx(volts, rel=0.08)
+    assert result.peak("IN")[1] == pytest.approx(0.94 * volts, rel=0.01)
 
 
 # Every unidirectional part of the Bourns SMAJ table: maximum breakdown voltage, then the highest clamping voltage and its
