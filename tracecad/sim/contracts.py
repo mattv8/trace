@@ -23,6 +23,7 @@ from .study_contracts import Study
 
 MAX_SAMPLES = 100_000
 MAX_SOLVER_STEPS = 5_000_000
+LOOSEST_RELTOL, LOOSEST_VNTOL_V = 1e-2, 1e-3
 
 
 class Binding(Contract):
@@ -289,9 +290,9 @@ class Solver(Contract):
     """Numerical settings; omitted values keep the ngspice defaults."""
 
     method: Literal["trap", "gear"] | None = None
-    reltol: Annotated[FiniteFloat, Field(ge=1e-7, le=1e-2)] | None = None
+    reltol: Annotated[FiniteFloat, Field(ge=1e-7, le=LOOSEST_RELTOL)] | None = None
     abstol_a: Annotated[FiniteFloat, Field(ge=1e-15, le=1e-6)] | None = None
-    vntol_v: Annotated[FiniteFloat, Field(ge=1e-9, le=1e-3)] | None = None
+    vntol_v: Annotated[FiniteFloat, Field(ge=1e-9, le=LOOSEST_VNTOL_V)] | None = None
     max_step_s: Positive | None = None
     record_from_s: Nonnegative | None = None
 

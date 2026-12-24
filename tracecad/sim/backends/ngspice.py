@@ -16,7 +16,7 @@ from pathlib import Path
 MAX_RAW_BYTES = 16 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 1024 * 1024
 MAX_POINTS = 100_000
-MAX_VARIABLES = 129
+MAX_PROBES = 128  # As the contract. What the range checks record comes on top.
 TIMEOUT_SECONDS = 20
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
 FAILURE_DIAGNOSTIC = re.compile(
@@ -36,8 +36,8 @@ LIMITED_EXEC = (
 )
 
 
-def _parse_raw(raw: bytes) -> dict:
-    """Read one complete real or complex ASCII raw plot, without trusting its counts."""
+def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
+    """Read one complete real or complex ASCII raw plot of at most so many vectors and an axis, without trusting its counts."""
     if len(raw) > MAX_RAW_BYTES:
         raise ValueError("Simulation output exceeds the size limit")
     try:
@@ -48,7 +48,7 @@ def _parse_raw(raw: bytes) -> dict:
         count = int(metadata["No. Variables"])
         points = int(metadata["No. Points"])
         flags = metadata["Flags"].strip().split()
-        if flags not in (["real"], ["complex"]) or not 1 <= count <= MAX_VARIABLES:
+        if flags not in (["real"], ["complex"]) or not 1 <= count <= vectors + 1:
             raise ValueError
         if not 1 <= points <= MAX_POINTS:
             raise ValueError
@@ -184,7 +184,7 @@ def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, by
                 pass
 
 
-def _container_raw(output: bytes, stderr: bytes) -> tuple[bytes, str]:
+def _container_raw(output: bytes, stderr: bytes, vectors: int = MAX_PROBES) -> tuple[bytes, str]:
     lines = output.splitlines(keepends=True)
     start = next((i for i, line in enumerate(lines) if line.startswith(b"Title: ")), None)
     if start is None:
@@ -198,7 +198,7 @@ def _container_raw(output: bytes, stderr: bytes) -> tuple[bytes, str]:
     if not variables or not points:
         raise ValueError
     count, length = int(variables.group(1)), int(points.group(1))
-    if not 1 <= count <= MAX_VARIABLES or not 1 <= length <= MAX_POINTS:
+    if not 1 <= count <= vectors + 1 or not 1 <= length <= MAX_POINTS:
         raise ValueError
     end = marker + 1
     remaining = count * length
@@ -230,7 +230,7 @@ def _image_without_volumes(docker: str, image: str) -> bool:
         return False
 
 
-def _execute_private(deck: str) -> tuple[bytes, str]:
+def _execute_private(deck: str, vectors: int) -> tuple[bytes, str]:
     image = os.environ.get("TRACE_NGSPICE_IMAGE", "")
     docker = shutil.which("docker")
     if (
@@ -254,7 +254,7 @@ def _execute_private(deck: str) -> tuple[bytes, str]:
         if not data or len(data) > MAX_RAW_BYTES:
             raise ValueError
         output, stderr = _container_io(command, data, name)
-        return _container_raw(output, stderr)
+        return _container_raw(output, stderr, vectors)
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError, TimeoutError):
         raise ValueError("Isolated simulation failed or exceeded its limits") from None
 
@@ -326,14 +326,20 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
     return {"axis": axis, "x": x, "traces": traces, "engine": "ngspice", "version": version, "limitations": [], "events": []}
 
 
-def _check_guards(parsed: dict, guards: list[dict]) -> None:
-    """Refuse a solution in which a part left the data that its model was given."""
-    for guard in guards:
-        first, *second = (parsed["variables"].index(vector) for vector in guard["vectors"])
-        rows = parsed["values"][-1:] if guard["final"] else parsed["values"]
-        largest = max(abs(row[first] - row[second[0]]) for row in rows) if second else max(abs(row[first]) for row in rows)
-        if largest > guard["limit"]:
-            raise ValueError(guard["message"])
+def _check_guards(parsed: dict, checks: list[dict]) -> None:
+    """Refuse a solution in which a part left the data that its model was given, with the first such check.
+
+    Each check owns one bit of a recorded sum. A final one counts only at the end of the run.
+    """
+    ends, sums = {}, {}
+    for vector in {check["vector"] for check in checks}:
+        column = parsed["variables"].index(vector)
+        values = [round(row[column]) for row in parsed["values"]]
+        ends[vector], sums[vector] = {values[-1]}, set(values)
+    for check in checks:
+        recorded = (ends if check["final"] else sums)[check["vector"]]
+        if any(value >> check["bit"] & 1 for value in recorded):
+            raise ValueError(check["message"])
 
 
 def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
@@ -343,12 +349,12 @@ def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
         raise ValueError("Invalid simulation deck title")
     if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
         raise ValueError("Invalid simulation deck")
-    if len(saved) > MAX_VARIABLES - 1 or any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in saved):
+    if any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in saved):
         raise ValueError("Invalid simulation vectors")
     deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
     if private:
         output, version = _execute_private(
-            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
+            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n", len(saved)
         )
     else:
         executable = shutil.which("ngspice")
@@ -356,7 +362,7 @@ def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
             raise ValueError("ngspice is unavailable")
         version = _version(executable)
         output = _execute(executable, deck + ".end\n")
-    return _parse_raw(output), version
+    return _parse_raw(output, len(saved)), version
 
 
 def run(compiled: dict, bench: dict) -> dict:
@@ -372,16 +378,16 @@ def run(compiled: dict, bench: dict) -> dict:
     deck = compiled.get("deck")
     if analysis not in {"op", "dc", "ac", "tran"} or not isinstance(deck, str):
         raise ValueError("Invalid simulation request")
-    if not vectors:
+    if not 1 <= len(vectors) <= MAX_PROBES:
         raise ValueError("Invalid simulation vectors")
     guards = compiled.get("guards", [])
-    watched = list(dict.fromkeys(vector for guard in guards for vector in guard["vectors"]))
+    watched = list(dict.fromkeys(guard["vector"] for guard in guards))
     try:
         if analysis == "ac" and guards:
             point, _ = _solve(compiled["operating_point"], watched, private)
             _check_guards(point, guards)
             guards, watched = [], []
-        parsed, version = _solve(deck, [*vectors, *(vector for vector in watched if vector not in vectors)], private)
+        parsed, version = _solve(deck, [*vectors, *watched], private)
         _check_guards(parsed, guards)
         return _wave(parsed, compiled, bench, version)
     except (KeyError, TypeError, OverflowError):
