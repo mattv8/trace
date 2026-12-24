@@ -55,7 +55,7 @@
       "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
     "requirements": {
-      "ripple": "Assumed: the filter may raise the 50 mV ripple at 36 kHz to 0.5 V at most.",
+      "ripple": "Assumed: the filter may raise the 50 mV ripple at 36 kHz to 0.5 V at most. More than 10 mV has to arrive there, or the ripple never reached the filter.",
       "emission": "Assumed: at the converter's 400 kHz the filter passes at most 10 mV of the 50 mV."
     },
     "testbenches": [
@@ -110,6 +110,14 @@
             "metric": "at",
             "at": 36000.0,
             "maximum": 0.5
+          },
+          {
+            "id": "filter-is-fed",
+            "requirement": "ripple",
+            "probe": "bus",
+            "metric": "at",
+            "at": 36000.0,
+            "minimum": 0.01
           },
           {
             "id": "switching-noise",
@@ -214,7 +222,7 @@
         ],
         "one_at_a_time": {},
         "extremes": {"max_runs": 128},
-        "search": {"max_runs": 300}
+        "search": {"max_runs": 450}
       }
     ]
   }

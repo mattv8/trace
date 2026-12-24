@@ -188,13 +188,13 @@ def highest_ripple(bounds, corner):
 def test_filter_study_finds_the_resonance_between_the_bounds():
     design = load("input-filter")
     corner = bench_of(design)["corners"][0]
-    report = explore(design, extremes={"max_runs": 128}, search={"max_runs": 200})
+    report = explore(design, extremes={"max_runs": 128}, search={"max_runs": 300})
     assert not report.problems
     for record in report.records:
         assert record.result.metrics["ripple-not-amplified"] == pytest.approx(ripple(record.vector, corner), rel=1e-6)
     bounds = {item["id"]: (item["low"], item["high"]) for item in report.study["parameters"]}
     finding = report.finding("ripple-not-amplified.maximum")
     assert report.combination.kind == "vertices" and finding.worst_by_stage["extremes"].margin > 0 > finding.worst.margin
-    # With the 300 runs that the example declares, the search comes within 0.1 %.
+    # With the 450 runs that the example declares, the search comes within 0.1 %.
     assert 0.98 < finding.worst.value / highest_ripple(bounds, corner) < 1 + 1e-6
     assert finding.interior and report.finding("switching-noise.maximum").worst.margin > 0

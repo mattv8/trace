@@ -78,7 +78,7 @@
       "J2": {"model": "port", "pin_map": {"bus": "1", "ground": "2"}}
     },
     "requirements": {
-      "hold-up": "Assumed: the converter regulates down to 6 V and must not notice a 10 ms interruption of its supply.",
+      "hold-up": "Assumed: the converter regulates down to 6 V and must not notice a 10 ms interruption of its supply. Less than 2 mA from the supply shows that the interruption took place: the converter takes at least 6.3 mA, and at 85 degC the diode leaks 0.6 mA.",
       "recharge": "The recharge pulse stays below the diode's surge rating of 40 A (8.3 ms half sine), Taiwan Semiconductor SS12 - SS115, DS_D1411020 version P15."
     },
     "testbenches": [
@@ -239,6 +239,15 @@
             "metric": "min",
             "stop": 0.011,
             "minimum": 6.0
+          },
+          {
+            "id": "supply-was-gone",
+            "requirement": "hold-up",
+            "probe": "supply",
+            "metric": "peak_abs",
+            "start": 0.002,
+            "stop": 0.0105,
+            "maximum": 0.002
           },
           {
             "id": "recharge-current",

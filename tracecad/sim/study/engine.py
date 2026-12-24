@@ -62,7 +62,7 @@ class Problem:
     Whatever it objects to fails the study, except for a finding that starts with the name of an
     assertion and a colon while that assertion has no value or no bound: that evidence is missing.
     `unbounded` names the assertions without a bound. `identity` states as texts what else decides
-    the results.
+    the results, and `limitations` what they leave out although no case shows it.
     """
 
     name: str
@@ -72,6 +72,7 @@ class Problem:
     identity: Mapping[str, str] = field(default_factory=dict)
     refinable: bool = False
     unbounded: tuple[str, ...] = ()
+    limitations: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not self.objectives:
@@ -135,7 +136,8 @@ class _Exploration:
             findings=tuple(self._finding(objective, evidence) for objective in self._problem.objectives),
             one_at_a_time=ran.get("one-at-a-time"), combination=ran.get("extremes"), search=ran.get("search"),
             sampling=self._summarize(ran["sampling"], evidence, verdict) if "sampling" in ran else None,
-            verdict=verdict, limitations=limitations(self._problem.refinable, search_has_company="search" in ran and len(ran) > 1))
+            verdict=verdict, limitations=(
+                *self._problem.limitations, *limitations(self._problem.refinable, search_has_company="search" in ran and len(ran) > 1)))
 
     def _explore(self) -> dict[str, Design | list[Record] | SearchSummary]:
         """Run every declared method and explain their worst cases, unless inputs only moved alone.

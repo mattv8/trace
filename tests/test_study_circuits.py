@@ -16,6 +16,7 @@ import pytest
 
 from tracecad.sim import models
 from tracecad.sim.contracts import SimulationSpec
+from tracecad.sim.devices import known_fault, versions
 from tracecad.sim.matrix import Unavailable, product_cases, run_matrix, solve_case
 from tracecad.sim.service import solve
 from tracecad.sim.study import designs, engine
@@ -654,15 +655,44 @@ def test_fields_that_are_null_count_as_missing():
     assert report.status == "pass" and report.finding("out.minimum").refined.margin == pytest.approx(5 / 4 - 1)
 
 
-def test_a_bench_next_to_a_coupled_one_can_be_studied():
+@pytest.mark.parametrize("coupled, is_told", [("power-on", False), ("studied", True)])
+def test_a_result_says_that_the_firmware_loop_of_its_bench_was_left_out(coupled, is_told):
+    """A loop on another bench of the design does not matter."""
     design = json.loads((EXAMPLES / "coupling/oscillator.json").read_text())
     spec = design["simulation_spec"]
-    alone = {**deepcopy(spec["testbenches"][0]), "id": "alone", "duration_s": 1e-3, "corners": [],
-             "assertions": [{"id": "rail", "requirement": "period", "probe": "rail", "metric": "last", "minimum": 1.0}]}
-    spec["testbenches"].append(alone)
+    studied = {**deepcopy(spec["testbenches"][0]), "id": "studied", "duration_s": 1e-3, "corners": [],
+               "assertions": [{"id": "rail", "requirement": "period", "probe": "rail", "metric": "last", "minimum": 1.0}]}
+    spec["testbenches"].append(studied)
+    spec["couplings"][0]["bench"] = coupled
     supply = parameter("supply", 1.0, 0.9, 1.1, {"kind": "source_scale", "id": "supply"}, unit="")
-    spec["studies"] = [{"id": "study", "bench": "alone", "one_at_a_time": {}, "parameters": [supply]}]
-    assert spec["couplings"] and run(design).status == "pass"
+    spec["studies"] = [{"id": "study", "bench": "studied", "one_at_a_time": {}, "parameters": [supply]}]
+    report = run(design)
+    told = [line for line in json.loads(report.to_json())["limitations"] if "firmware loop oscillator" in line]
+    assert len(told) == is_told and all(line in report.summary() for line in told)
+    assert report.status == "pass"
+
+
+def test_a_result_names_every_known_fault_of_its_parts_once():
+    """Two fuses in the released version that never opens, and one in the present version."""
+    design = on_reference({"parameters": [FACTOR]})
+    package = {key: value for key, value in models.inspect("fuse0466").items() if key in ("mpn", "footprint")}
+    nets = {"F1": ("OUT", "A"), "F2": ("A", "B"), "F3": ("B", "LOAD")}
+    design["components"] += [{"ref": "R3", "value": "10k", "pins": {"1": "LOAD", "2": "GND"}},
+                             *({"ref": ref, "value": "fuse", "pins": {"1": first, "2": second}, **package} for ref, (first, second) in nets.items())]
+    bindings = design["simulation_spec"]["bindings"]
+    old = {"model": "fuse0466", "pin_map": {"p": "1", "n": "2"}, "digest": versions("fuse0466")["1"]["digest"]}
+    bindings |= {"R3": bindings["R1"], "F1": old, "F2": old, "F3": {key: value for key, value in old.items() if key != "digest"}}
+    report = run(design)
+    [told] = [line for line in json.loads(report.to_json())["limitations"] if known_fault("fuse0466", "1") in line]
+    assert "F1, F2: fuse0466 version 1" in told and "F3" not in told and told in report.summary()
+    assert report.status == "pass"
+
+
+def test_a_result_repeats_what_a_run_of_the_circuit_says_about_itself():
+    """Here that its lead is one constant inductance. In other circuits it is a net whose charge at the start nobody declared."""
+    design = on_reference({"parameters": [FACTOR]}, "tran", {"resistance_ohm": 1.0, "inductance_h": 1e-6})
+    notes = solve(design, {}).compiled["limitations"]
+    assert notes and set(notes) <= set(run(design).limitations)
 
 
 @pytest.mark.parametrize("probe, metric", [

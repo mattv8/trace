@@ -9,7 +9,7 @@ from functools import partial
 from ..bench import evaluate as judge_bench
 from ..contracts import SimulationSpec
 from ..matrix import Case, Outcome, Unavailable, solve_case
-from ..service import _compile
+from ..service import _compile, _known_faults
 from ..study_contracts import Study, Target
 from ..variations import NOMINAL_TEMPERATURE_C
 from .engine import REFINEMENT, Problem
@@ -36,14 +36,16 @@ def bench_problem(design: dict, study_id: str) -> Problem:
     if study is None:
         raise ValueError(f"the design declares no study {study_id}")
     space, bench = Space(study), next(bench for bench in spec.testbenches if bench.id == study.bench)
-    units = _units(case_design(design, study, space.values(space.vector(space.nominal))))
+    nominal, _, compiled = _compile(case_design(design, study, space.values(space.vector(space.nominal))), {})
+    units = _units(nominal, compiled["models"])
     _refuse_idle_targets(design, study, space)
     limits = [(assertion.id, bound, getattr(assertion, bound)) for assertion in bench.assertions for bound in ("minimum", "maximum")]
     return Problem(
         name=study.id, plan=study, evaluate=partial(evaluate, design, study), identity={"design_sha256": digest(design)},
         objectives=tuple(Objective(name, bound, limit, units[name]) for name, bound, limit in limits if limit is not None),
         refinable=bench.analysis != "digital",
-        unbounded=tuple(assertion.id for assertion in bench.assertions if assertion.minimum is assertion.maximum is None))
+        unbounded=tuple(assertion.id for assertion in bench.assertions if assertion.minimum is assertion.maximum is None),
+        limitations=(*_faulty_models(compiled["models"]), *_loops_left_out(spec, study), *compiled.get("limitations", [])))
 
 
 def evaluate(design: dict, study: Study, case: Case) -> Outcome:
@@ -127,11 +129,23 @@ def _refine(bench: dict, divisor: float) -> None:
 
 # What a study can tell before it solves anything
 
-def _units(design: dict) -> dict[str, str]:
+def _faulty_models(models: Mapping[str, dict]) -> list[str]:
+    """Every known fault of a bound model version once, with all parts that have it."""
+    parts: dict[str, list[str]] = {}
+    for fault in _known_faults(models):
+        parts.setdefault(fault["message"].removeprefix(f"{fault['ref']}: "), []).append(fault["ref"])
+    return [f"Known fault of {', '.join(refs)}: {fault}" for fault, refs in parts.items()]
+
+
+def _loops_left_out(spec: SimulationSpec, study: Study) -> list[str]:
+    return [f"The firmware loop {loop.id} of this bench was not part of this study: it drove no pin of {loop.ref} and drew no supply current."
+            for loop in spec.couplings or [] if loop.bench == study.bench]
+
+
+def _units(bench: dict, models: Mapping[str, dict]) -> dict[str, str]:
     """The unit of each assertion, as the bench would state it for a waveform that has no samples."""
-    bench, _, compiled = _compile(design, {})
     traces = [{"name": probe["id"], "values": [], "unit": (
-        compiled["models"][probe["ref"]]["states"][probe["observable"]] if probe["kind"] == "device_state"
+        models[probe["ref"]]["states"][probe["observable"]] if probe["kind"] == "device_state"
         else _PROBE_UNITS.get(probe["kind"], ""))} for probe in bench["probes"]]
     return {check["name"]: check["unit"] or "" for check in judge_bench(bench, {"x": [], "traces": traces}, [])}
 
