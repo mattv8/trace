@@ -535,8 +535,12 @@ class ChipBoundary:
         for start, end in on.intervals(self._until_s):
             yield start - self._slack_s * (start in by_enable), end + self._slack_s * (end in by_enable)
 
-    def watched(self, view: ChipView) -> Iterator[tuple[str, str, list[float], Sequence[tuple[float, float]]]]:
-        """Every level that matters: whose it is, its name, how far the net is above it, and the times at which it matters."""
+    def watched(self, view: ChipView) -> Iterator[tuple[str, str, list[float], Sequence[tuple[float, float]], bool]]:
+        """Every level that matters: whose it is, its name, how far the net is above it, and the times at which it matters.
+
+        The last value says whether loops try both sides of it for a net that lies there when the chip starts. They do for the
+        points at which this chip switches.
+        """
         waves, supply = view.waves, self._supply
         always = [(waves.times[0], self._until_s)]
         powered = [(span.start_s, span.end_s) for span in spans(waves.times, [value - supply["off_v"] for value in waves.supply])]
@@ -551,11 +555,11 @@ class ChipBoundary:
                                  ("falling point", own["falling"]), ("rising point", own["rising"])):
                 if margin not in seen:
                     seen.append(margin)
-                    yield channel, name, margin, spells
+                    yield channel, name, margin, spells, margin in own.values()
         low, high = supply["operating_v"]
         for name, volts in (("power-on level", supply["on_v"]), ("power-off level", supply["off_v"]), ("lowest operating voltage", low),
                             ("highest operating voltage", high), *(("detector level", level) for level in self._detector_levels())):
-            yield SUPPLY, name, [value - volts for value in waves.supply], always
+            yield SUPPLY, name, [value - volts for value in waves.supply], always, False
 
     def _seen(self, tracks: dict[str, _Track], end_s: float | None = None) -> list[Seen]:
         """Every change, in time order, that a valid chip or the solver's error can bring into an on-time."""

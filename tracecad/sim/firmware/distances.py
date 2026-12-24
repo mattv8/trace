@@ -14,7 +14,7 @@ from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from .chip import SUPPLY as _SUPPLY
-from .chip import ChipBoundary, ChipView, Seen
+from .chip import ChipBoundary, ChipView, Seen, value_at
 from .history import Doubt
 from .levels import crossings
 from .variants import Change, Pair
@@ -23,6 +23,7 @@ _ROUNDING_V = 1e-9
 _EDGE_S = 2e-9  # A net still moves during the edge of the pad that stops it.
 _WIDER = 3
 _SHORTLY = 0.05  # Share of the error of a distance in which a slope is measured.
+_INPUT_ADVICE = ". Give the net more room, use a smaller reltol, or list {} under ignored if the loop can do without it"
 
 
 def whole_error(shown: float, ratio: float) -> float:
@@ -78,8 +79,11 @@ def too_small(boundary: ChipBoundary, view: ChipView, errors: Errors[Change], to
     yield from _pulses(view, errors)
     yield from _ends(view, errors)
     window_s = 0.0 if acts_s is None else 2 * errors.unseen_s
-    for channel, level, margin, spells in boundary.watched(view):
-        yield from _near_misses(view, f"{channel} comes as close to its {level}", margin, spells, _others(view, channel, acts_s or ()), window_s, tolerance_s)
+    for channel, level, margin, spells, both_tried in boundary.watched(view):
+        advice = _INPUT_ADVICE.format(channel.upper()) if channel.startswith("gpio") else ""
+        found = [*_near_misses(view, f"{channel} comes as close to its {level}", margin, spells, _others(view, channel, acts_s or ()), window_s, tolerance_s)]
+        found += [] if both_tried else _starts_beside(view, f"{channel} begins as close to its {level}", margin, spells, tolerance_s)
+        yield from (Doubt(doubt.start_s, doubt.text + advice) for doubt in found)
 
 
 def _others(view: ChipView, channel: str, acts_s: Sequence[float]) -> list[float]:
@@ -110,7 +114,8 @@ def _orders(view: ChipView, errors: Errors[Change]) -> Iterator[Doubt]:
     for number, one in enumerate(changes):
         if one[1].from_s > view.until_s:
             return
-        for other in changes[number + 1:]:
+        for index in range(number + 1, len(changes)):
+            other = changes[index]
             if other[1].from_s - one[1].to_s > widest_s:
                 break
             truly_s, needed_s, words = _between(one, other, errors)
@@ -162,6 +167,25 @@ def _within(times: Sequence[float], margin: Sequence[float], error_v: float) -> 
         if inside:
             yield start_s, time_s, before is not None and side != before
         inside, before, start_s = not inside, side, time_s
+    if inside:
+        yield start_s, times[-1], False
+
+
+def _starts_beside(view: ChipView, what: str, margin: Sequence[float], spells: Sequence[tuple[float, float]], tolerance_s: float) -> Iterator[Doubt]:
+    """Where a net lies closer to a level than anybody can tell when it begins to matter. No change shows on which side it is.
+
+    A chip can start between two samples.
+    """
+    times, error_v = view.waves.times, view.waves.error_v
+    if not error_v:
+        return
+    stays = [*_within(times, margin, error_v)]
+    for start, end in spells:
+        leaves_s = next((stay_end for stay_start, stay_end, _ in stays if stay_start <= start < stay_end), start)
+        lasts_s = min(leaves_s, end) - start
+        if lasts_s > tolerance_s:
+            yield Doubt(start, f"{what} as {abs(value_at(times, margin, start)) * 1e3:.3g} mV and stays there for {_us(lasts_s)}. "
+                               f"That is known to {error_v * 1e3:.3g} mV, so nobody can say on which side of it")
 
 
 def _near_misses(view: ChipView, what: str, margin: Sequence[float], spells: Sequence[tuple[float, float]], acts_s: Sequence[float],

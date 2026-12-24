@@ -27,7 +27,7 @@ V, RISE, FALL = 3.3, 0.6 * 3.3, 0.4 * 3.3
 
 
 def limits(horizon_s, tolerance_ns=1000):
-    return Limits(horizon_ns=round(horizon_s * 1e9), until_ns=round(horizon_s * 1e9), tolerance_ns=tolerance_ns, rounds=100, events=1000,
+    return Limits(horizon_ns=round(horizon_s * 1e9), until_ns=round(horizon_s * 1e9), ends_ns=round(horizon_s * 1e9), tolerance_ns=tolerance_ns, rounds=100, events=1000,
                   emulated_ns=10**13)
 
 

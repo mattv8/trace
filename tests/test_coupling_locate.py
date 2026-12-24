@@ -386,7 +386,7 @@ def test_every_edge_of_a_loop_that_answers_at_once_matches_the_closed_form():
     chip = coupling(tolerance_s=2e-6)
     circuit, follower = (BenchCircuit(schmitt_design(5e-5, duration_s=0.12), chip, "nominal") for _ in range(2))
     guest = InvertingGuest(boot_ns=10_000_000, latency_ns=500, horizon_ns=120_000_000)
-    closure = close(guest, circuit, Limits(horizon_ns=120_000_000, until_ns=120_000_000, tolerance_ns=2000, rounds=100, events=1000, emulated_ns=10**12))
+    closure = close(guest, circuit, Limits(horizon_ns=120_000_000, until_ns=120_000_000, ends_ns=120_000_000, tolerance_ns=2000, rounds=100, events=1000, emulated_ns=10**12))
     edges = [event.at_ns / 1e9 for event in closure.shown_inputs if event.channel == "gpio34" and event.at_ns]
     answers = [change.at_ns / 1e9 for change in closure.run.pads if change.drive != "Z"][1:]
     assert len(edges) == 15

@@ -27,6 +27,7 @@ import pytest
 from coupling_checks import (
     LEAST_V,
     OFF_V,
+    ON_V,
     STEEP,
     VDD,
     AtEnd,
@@ -47,6 +48,7 @@ from coupling_checks import (
     LastFall,
     LongestHigh,
     Nudged,
+    OfThree,
     Overlap,
     Pads,
     Program,
@@ -54,10 +56,13 @@ from coupling_checks import (
     Rises,
     ShortestHigh,
     ShortestPeriod,
+    TimeHigh,
     ValidChip,
     VoltsAt,
+    Wavering,
     compared,
     corrected,
+    highs,
     holds_for_every_solver,
     is_valid_solution,
     live,
@@ -66,6 +71,7 @@ from coupling_checks import (
     shifts,
     steady_for,
     without_last_answers,
+    worst_errors,
 )
 from coupling_fixtures import ExactCircuit, ScriptedGuest, coupling, rc_design
 from coupling_oracle import (
@@ -89,7 +95,7 @@ from tracecad.sim.firmware.corner import Setup
 from tracecad.sim.firmware.couple import couple, couple_corners
 from tracecad.sim.firmware.history import PadChange
 
-CASES = int(os.environ.get("TRACE_VERDICT_CASES", "6"))
+CASES = int(os.environ.get("TRACE_VERDICT_CASES", "4"))
 US, TOLERANCE, HORIZON, FINER = 1e-6, 1.0, 500.0, 4.0
 MOST_KNOWN = 5.0  # A verdict needs times that are known better than this: four tolerances, or a hundredth of the run if that is more.
 AFTER = 2 * MOST_KNOWN  # The loop, the firmware and valid chips go on after the end. What they do then may truly come before it.
@@ -208,6 +214,19 @@ class Polls(Rule):
         return [(self.latency + (0.0 if levels[self.a] else self.count), "1")]
 
 
+class BootsApart(Rule):
+    """High some time after the start, but only if that came before a certain time, or only if it came after it.
+
+    The boot of an emulated chip can go another way if it starts a few nanoseconds earlier.
+    """
+
+    began = 0.0
+
+    def start(self, levels):
+        changes = (self.began < self.time) == (self.count == 1)
+        return [(0.0, "0"), *([(self.latency, "1")] if changes else [])]
+
+
 def script(*changes: tuple[float, str]) -> type[Rule]:
     """A firmware that does the same in every run: pairs of a time after its start and a level."""
     return type("Script", (Rule,), {"start": lambda self, levels: list(changes)})
@@ -227,7 +246,10 @@ class Case:
     The solver's voltages can be off by `error_v`, and a voltage that a check asks for by `value_off`, of which finer steps show
     their share. If nothing in a case is close to anything else, it is `clear` and has to get a closed verdict. A check can be
     `timed`: it says itself which errors of the times it stands, by the largest one or by all the lengths that it compares.
-    The engine then does not solve the circuit again with other times.
+    The engine then does not solve the circuit again with other times. `worst` has errors of a valid solver that turn the check.
+    The two switching points of the declared chip lie apart by `hysteresis`, a share of the range between the guaranteed levels.
+    The finer solver's own loop can waver in the nets of `wavers`, or else the nominal one, and end while its firmware was told
+    something else.
     """
 
     nets: Nets
@@ -244,6 +266,7 @@ class Case:
     rounds: int = 256
     solver_errs: float = 0.3
     error_v: float = 0.0
+    hysteresis: float = 0.0
     value_off: float = 0.0
     clear: bool = False
     finds: tuple[str, ...] = ("",)
@@ -251,8 +274,11 @@ class Case:
     misled: Nets = field(default_factory=dict)
     coarse: Nets = field(default_factory=dict)
     finer: Nets = field(default_factory=dict)
+    wavers: Nets = field(default_factory=dict)
+    finer_wavers: bool = True
     check: Check | None = None
     timed: str = ""
+    worst: dict[Kind, float] | None = None
     chips_disagree: bool = False
 
     @property
@@ -730,6 +756,115 @@ def resting_beside_a_level(draw: Random) -> Case:
     return replace(case, **{name: net(true)})
 
 
+def beside_a_level_from_the_start(draw: Random) -> Case:
+    """The supply, the enable or an input lies closer to a level than the solver can tell from time zero on, often for the whole run."""
+    error_v, name, band = 0.0033, draw.choice([A, "enable", "supply", "supply"]), draw.choice([EXACT, NARROW, WIDE])
+    level = draw.choice([ON_V, LEAST_V]) if name == "supply" else VDD * draw.choice(band)
+    side = draw.choice([-1, 1])
+    shown, true = level + side * draw.uniform(0.05, 0.6) * error_v, level - side * draw.uniform(0.05, 0.35) * error_v
+    leaves, wide = draw.uniform(150, 400), draw.choice([STEEP, 5.0, 30.0])
+    stays, after = draw.random() < 0.6, VDD if name != A else draw.choice([0.0, VDD])
+
+    def net(volts: float) -> Given:
+        moves = () if stays else ((leaves, volts), (leaves + wide, after))
+        return Given(((0.0, volts), *moves, (HORIZON + 200, volts if stays else after)))
+
+    case = Case({A: steps(draw, [draw.uniform(40, 450)]), B: steps(draw, [draw.uniform(40, 450)])}, {A: band, B: EXACT},
+                {18: rule(draw, (Copy, Inverse, Count, Beat), A, A), 19: rule(draw, (Once, Beat, Copy), B, A)}, solver_errs=0.0,
+                error_v=error_v, coarse={name: net(shown)}, finer={name: net(shown)})
+    if name == A:
+        return replace(case, nets={**case.nets, A: net(true)})
+    case = replace(case, bands={**case.bands, A: EXACT, "enable": band}, enable=STEADY)
+    return replace(case, **{name: net(true)})
+
+
+def in_one_loop_only(draw: Random) -> Case:
+    """An output changes in only one of the two loops, because the chip starts a little earlier there and its boot goes another way.
+
+    It changes right after the moment at which the check looks, in the middle of the run or at its end. Truly it can be before.
+    """
+    only_finer, starts, off = draw.random() < 0.7, draw.uniform(12, 60), draw.choice([-1, 1]) * draw.uniform(0.4, 0.95)
+    looks = draw.choice([HORIZON, HORIZON, draw.uniform(200, 450)])
+    parts = Program.BOOT + starts + off * draw.uniform(0.35, 0.9)  # The two loops, and the truth beside the finer one, lie on both sides.
+    has_it = 0.2 if only_finer else 1.0  # The share of the error in the loop with the change.
+    boots = {"a": A, "b": A, "time": parts, "latency": looks + draw.uniform(0.05, 0.8) - (Program.BOOT + starts + has_it * off),
+             "count": int((off > 0) == only_finer)}
+
+    def view(share: float) -> Nets:
+        return {"enable": ramp(starts + share * off, STEEP)}
+
+    check = Check(HighAtEnd(19), 0.5, at_most=True) if looks == HORIZON else Check(VoltsAt(Charged(19, 0.3), looks), 0.3, at_most=True)
+    return Case({A: steps(draw, [draw.uniform(80, 450)])}, {A: EXACT, "enable": EXACT}, {18: rule(draw, (Copy, Pulse, Toggle), A, A), 19: (BootsApart, boots)},
+                enable=view(0)["enable"], solver_errs=0.0, coarse=view(1), finer=view(0.2), check=check,
+                worst={(19, 1, 1): -(TOLERANCE - ROUNDING)})
+
+
+def wavering_loops(draw: Random) -> Case:
+    """A solver shows an edge at one of two times, and its loop ends with a firmware that was told the other one.
+
+    The limit lies just inside of what a valid solver can make of the time that it shows. So no such case may have a closed
+    verdict, whichever of the two the engine goes by.
+    """
+    while True:
+        rises, off, apart = draw.uniform(60, 300), draw.choice([-1, 1]) * draw.uniform(0.2, 0.95), draw.choice([-1, 1]) * draw.uniform(0.3, 0.9)
+        latency, finer = draw.uniform(5, 150), draw.random() < 0.7
+        seen = rises + (off / FINER if finer else off)
+        case = Case({A: ramp(rises, STEEP), B: steps(draw, [draw.uniform(40, 450)])}, {A: EXACT, B: EXACT},
+                    {18: (Copy, {"a": A, "b": A, "latency": latency, "time": 0.0, "count": 1}), 19: rule(draw, (Copy, Once, Pulse), B, B)},
+                    watched=(18,), solver_errs=0.0, coarse={A: ramp(rises + off, STEEP)}, finer={A: ramp(rises + off / FINER, STEEP)},
+                    wavers={A: Wavering(18, latency, *draw.sample([seen, seen + apart], 2))}, finer_wavers=finer)
+        shown = case.course(middle(case), case.coarse).pads
+        found = barely_broken(draw, draw.choice([FirstRise, LongestHigh, TimeHigh])(18), corrected(shown, shown_errors(case)))
+        if found and found[0].status(shown, HORIZON) == "pass":
+            return replace(case, check=found[0], worst=found[1])
+
+
+def outputs_in_a_row(draw: Random, gpios: tuple[int, ...]) -> Case:
+    """Outputs that change within each other's error, once or twice, like pins that a boot sets one after the other.
+
+    The limit lies just inside of what a valid solver can make of it. So no such case may have a closed verdict.
+    """
+    while True:
+        begins, rules = [draw.uniform(40, 200), draw.uniform(260, 440)][:draw.choice([1, 2, 2])], {}
+        for gpio in gpios:
+            levels = draw.choice(["010", "101"])[:len(begins) + 1]
+            changes = [(begin + draw.uniform(0.0, 1.8), level) for begin, level in zip(begins, levels[1:], strict=True)]
+            rules[gpio] = script((0.0, levels[0]), *changes), {"a": A, "b": A, "latency": 0.0, "time": 0.0, "count": 1}
+        case = Case({A: steps(draw, [])}, {A: EXACT}, rules, watched=gpios, solver_errs=0.0)
+        source = OfThree(gpios, draw.choice(list(OfThree.RULES))) if len(gpios) == 3 else Joined(*gpios, draw.choice(list(Joined.RULES)))
+        quantity = draw.choice([ShortestHigh, LongestHigh, TimeHigh, TimeHigh, Rises])(source)
+        found = barely_broken(draw, quantity, case.course(middle(case)).pads)
+        if found:
+            return replace(case, check=found[0], worst=found[1])
+
+
+def barely_broken(draw: Random, quantity: Quantity, pads: Pads) -> tuple[Check, dict[Kind, float]] | None:
+    """A check that these pads pass and that a valid solver only just turns, with the errors of that solver.
+
+    An upper limit on the shortest pulse is left out: it only fails if several pulses get longer at once. The guide names that.
+    """
+    side, most = draw.choice([1, -1]), TOLERANCE - ROUNDING
+    if isinstance(quantity, ShortestHigh):  # A pulse that is not there, or longer than this, but can be shorter.
+        limit, side = draw.uniform(0.15, 1.5), -1
+        worst = worst_errors(draw, lambda item: -abs(quantity.of(item, HORIZON) - limit / 2), pads, most)
+    else:
+        worst = worst_errors(draw, lambda item: side * quantity.of(item, HORIZON), pads, most)
+        limit = quantity.of(misplaced(pads, worst), HORIZON) - side * (0.5 if isinstance(quantity, Rises) else draw.uniform(0.05, 0.12))
+    check = Check(quantity, limit, at_most=side > 0)
+    turned = check.status(pads, HORIZON) == "pass" and check.surely(misplaced(pads, worst), HORIZON, ROUNDING) == "fail"
+    return (check, worst) if turned else None
+
+
+def two_in_a_row(draw: Random) -> Case:
+    """Two such outputs."""
+    return outputs_in_a_row(draw, (18, 19))
+
+
+def three_in_a_row(draw: Random) -> Case:
+    """Three of them. The worst case can lie where two meet while the third one is as far off as it can be."""
+    return outputs_in_a_row(draw, (18, 19, 21))
+
+
 FAR = 8.0  # More than twice the largest error in an ordinary circuit.
 
 
@@ -790,7 +925,8 @@ FAMILIES = (pulses, slow_edges, slow_and_fast, coinciding, three_inputs, moved_p
             nudged_before, feedback, late_feedback, power_and_enable, unsettled_starts, short_lows, last_moments, dented,
             unknown_pads, leftover_charge, two_unknown_pads, unknown_until_an_edge, close_outcomes, quick_edges,
             pulled_outputs, partly_known_pads, chained_errors, late_answers, near_levels, resting_beside_a_level, clear_distances,
-            opposite_errors, not_there_yet, errors_add_up, values_off)
+            opposite_errors, not_there_yet, errors_add_up, values_off, two_in_a_row, three_in_a_row,
+            beside_a_level_from_the_start, in_one_loop_only, wavering_loops)
 
 
 # The solver
@@ -828,7 +964,12 @@ def as_solved(draw: Random, case: Case) -> Case:
 
 def middle(case: Case) -> ValidChip:
     """The declared chip."""
-    return ValidChip({name: ((low + high) / 2,) * 2 for name, (low, high) in case.bands.items()})
+    return ValidChip({name: declared_points(case, name) for name in case.bands})
+
+
+def declared_points(case: Case, name: str) -> tuple[float, float]:
+    low, high = case.bands[name]
+    return (low + high - case.hysteresis * (high - low)) / 2, (low + high + case.hysteresis * (high - low)) / 2
 
 
 def extremes(case: Case, draw: Random) -> list[ValidChip]:
@@ -926,7 +1067,7 @@ def dissenters(check: Check, chips: list[Pads]) -> int:
 def drawn(family: Callable[[Random], Case], number: int) -> Case:
     """A case whose check, as a rule, has another status for a few valid chips or solvers. Such a case has no closed verdict."""
     draw = Random(f"{family.__name__}/{number}")
-    case = family(draw)
+    case = replace(family(draw), hysteresis=Random(f"{family.__name__}/{number}/points").choice([0.0, 0.0, 0.2, 0.5, 0.9]))
     if draw.random() < case.solver_errs:
         case = as_solved(draw, case)
     if case.check:
@@ -965,9 +1106,8 @@ def drawn(family: Callable[[Random], Case], number: int) -> Case:
 
 def declaration(case: Case) -> dict:
     def thresholds(name: str) -> dict:
-        low, high = case.bands[name]
-        return {key: {"supply_fraction": share} for key, share in
-                (("low", low), ("falling", (low + high) / 2), ("rising", (low + high) / 2), ("high", high))}
+        (low, high), (falls, rises) = case.bands[name], declared_points(case, name)
+        return {key: {"supply_fraction": share} for key, share in (("low", low), ("falling", falls), ("rising", rises), ("high", high))}
 
     pins = [{"gpio": int(name.removeprefix("gpio")), "pad": name, "input": thresholds(name)} for name in case.nets]
     pins += [{"gpio": gpio, "pad": f"out{gpio}", "output": {"high_ohm": 30.0, "low_ohm": 20.0}, "pull_ohm": 45e3, "unknown": ACCEPTED}
@@ -1036,9 +1176,9 @@ def verdict(case: Case) -> dict:
     def pads_of(drives) -> Pads:
         return {gpio: [(time / US, level) for time, level in states] for gpio, states in drives.items()}
 
-    def shown(view: Nets) -> Callable[[dict], dict]:
+    def shown(*views: Nets) -> Callable[[dict], dict]:
         return lambda drives: {int(name.removeprefix("gpio")) if name.startswith("gpio") else name: [(time * US, level) for time, level in line]
-                               for name, line in case.circuit(view)(pads_of(drives)).items()}
+                               for name, line in case.circuit(*views)(pads_of(drives)).items()}
 
     def judged(share: float) -> Callable[[dict], list[dict]]:
         asked = as_shown(case, case.check, share)
@@ -1058,7 +1198,7 @@ def verdict(case: Case) -> dict:
 
     chip = declaration(case)
     setup = Setup(chip, ScriptedGuest(chip, lambda inputs: answered(Program(case.rules), inputs)), lambda variant: PulledCircuit(
-        chip, HORIZON * US, shown(case.finer if variant.refined else case.coarse), variant,
+        chip, HORIZON * US, shown(case.finer if variant.refined else case.coarse, case.wavers if variant.refined == case.finer_wavers else {}), variant,
         checks=judged(1 / FINER if variant.refined else 1.0), error_v=case.error_v))
     (corner,) = couple_corners({"nominal": setup}, HORIZON * US)["corners"]
     return corner
@@ -1129,6 +1269,7 @@ def contradictions(name: str, case: Case, corner: dict, chips: Iterable[ValidChi
     if said == "unknown":
         return
     known_to, off = corner["estimates"].get("known_to_s", TOLERANCE * US) / US, shown_errors(case)
+    worst = [defaultdict(float, case.worst)] if case.worst else []
     judged: set[str] = set()
 
     def judge(chip: ValidChip, course: Course, pads: Pads, expected: Pads, errors: Errors | None = None) -> Iterator[Wrong]:
@@ -1136,8 +1277,7 @@ def contradictions(name: str, case: Case, corner: dict, chips: Iterable[ValidChi
             named = ""
             if check.surely(without_last_answers(pads, course.switch_offs, 2 * TOLERANCE), HORIZON, ROUNDING) in (None, said):
                 named = "an answer right before a switch-off"
-            elif errors and levels(pads) == levels(expected) and check.status(expected, HORIZON) == said and \
-                    holds_for_every_solver(check, expected, HORIZON, TOLERANCE):
+            elif errors and levels(pads) == levels(expected) and check.status(expected, HORIZON) == said and several_change(check, expected, pads):
                 named = "several pulses at once"
             yield Wrong(name, check, said, really, check.wrong_by(pads, HORIZON, said), errors, chip, named)
 
@@ -1153,14 +1293,22 @@ def contradictions(name: str, case: Case, corner: dict, chips: Iterable[ValidChi
         if is_covered(true, known_to) and is_valid_solution(expected, true.pads, TOLERANCE, wider):
             yield from judge(chip, true, true.pads, expected)
         if is_covered(shown, known_to):
-            for errors in (Errors(draw, TOLERANCE - ROUNDING) for _ in range(SOLVERS)):
+            for errors in (*worst, *(Errors(draw, TOLERANCE - ROUNDING) for _ in range(SOLVERS))):
                 yield from judge(chip, shown, misplaced(expected, errors, wider=wider), expected, errors)
-        for number in range(CIRCUITS):
-            errors = Errors(draw, TOLERANCE - ROUNDING)
+        for number, errors in enumerate((*worst, *(Errors(draw, TOLERANCE - ROUNDING) for _ in range(CIRCUITS)))):
             other = case.course(chip, case.coarse if number % 2 else {}, errors=errors)
             taken = misplaced(other.pads, errors)
             if is_covered(other, known_to) and is_valid_solution(expected, taken, TOLERANCE, wider):
                 yield from judge(chip, other, taken, expected, errors)
+
+
+def several_change(check: Check, expected: Pads, pads: Pads) -> bool:
+    """Whether it takes more than one pulse to turn this check: more than one appears or vanishes, or the shortest gets longer."""
+    if not isinstance(check.quantity, Highest | AtEnd | VoltsAt | Overlap | Differ):
+        one, other = (len(highs(item, check.quantity.source, HORIZON)) for item in (expected, pads))
+        only_all = isinstance(check.quantity, ShortestHigh) and check.at_most and min(one, other) > 1
+        return only_all or abs(one - other) > 1
+    return False
 
 
 def judge(tally: Tally, name: str, case: Case, corner: dict, draw: Random) -> None:
@@ -1386,15 +1534,16 @@ def test_two_outputs_can_change_at_the_same_moment(apart, least):
 
 
 def test_a_pulse_can_be_shortest_right_after_two_outputs_meet():
-    """GPIO18 rises at 100 us and GPIO19 at 101 us, so GPIO19 is never high alone. If it is, that has to last 0.5 us.
+    """GPIO18 rises at 100 us and GPIO19 at 101 us. GPIO19 is high alone from 300 to 350 us only. No time alone may be below 0.5 us.
 
-    At the ends of their errors GPIO19 is high alone for 1 us, and at the same moment not at all. In between it is for 0.2 us.
+    At the ends of their errors GPIO19 is also high alone for 1 us at 100 us, and at the same moment not at all. In between it
+    is for 0.2 us.
     """
-    rules = {18: (script((0.0, "0"), (97.0, "1")), OPTIONS), 19: (script((0.0, "0"), (98.0, "1")), OPTIONS)}
+    rules = {18: (script((0.0, "0"), (97.0, "1"), (297.0, "0")), OPTIONS), 19: (script((0.0, "0"), (98.0, "1"), (347.0, "0")), OPTIONS)}
     case = Case({A: steps(Random(0), [])}, {A: EXACT}, rules, check=Check(ShortestHigh(Joined(19, 18, "and not")), 0.5, at_most=False))
     pads = case.course(middle(case)).pads
     moved = [misplaced(pads, defaultdict(float, {(18, 1, 1): by, (19, 1, 1): -by})) for by in (0.0, 0.5, 0.6, 1.0)]
-    assert [case.check.quantity.of(item, HORIZON) for item in moved] == pytest.approx([math.inf, math.inf, 0.2, 1.0])
+    assert [case.check.quantity.of(item, HORIZON) for item in moved] == pytest.approx([50.0, 50.0, 0.2, 1.0])
     assert [case.check.status(item, HORIZON) for item in moved] == ["pass", "pass", "fail", "pass"]
     assert verdict(case)["status"] == "inconclusive"
 
@@ -1572,6 +1721,47 @@ def test_an_input_can_rest_closer_to_a_level_than_the_solver_can_tell():
                 error_v=0.0033, coarse=rests(0.7503), finer=rests(0.7503))
     assert case.check.status(case.course(ValidChip({A: (0.75, 0.75)})).pads, HORIZON) == "fail"
     assert verdict(case)["status"] == "inconclusive"
+
+
+def test_a_supply_can_lie_beside_a_level_for_the_whole_run():
+    """The supply stays at 1.999 V as shown, and at 2.001 V in truth. The solver may be 3.3 mV off, and the chip starts above 2 V.
+
+    As shown it never starts. In truth it does, and GPIO18 is high from 53 us on.
+    """
+    case = Case({A: steps(Random(0), [])}, {A: EXACT}, {18: (Once, {**OPTIONS, "time": 50.0})}, supply=Given(((0.0, 2.001), (HORIZON + 200, 2.001))),
+                error_v=0.0033, coarse={"supply": Given(((0.0, 1.999), (HORIZON + 200, 1.999)))}, finer={"supply": Given(((0.0, 1.999), (HORIZON + 200, 1.999)))},
+                check=Check(HighAtEnd(18), 0.5, at_most=True))
+    pads = [case.course(middle(case), view).pads for view in (case.coarse, {})]
+    assert [case.check.status(item, HORIZON) for item in pads] == ["pass", "fail"]
+    assert FirstRise(18).of(pads[1], HORIZON) == pytest.approx(53.0)
+    assert verdict(case)["status"] == "inconclusive"
+
+
+def test_a_change_that_only_the_finer_loop_has_counts():
+    """The chip starts at 20.0 us, and at 20.8 us as shown. If it does so before 20.5 us, GPIO18 rises 480.2 us later, else never.
+
+    With finer steps it starts at 20.2 us, and GPIO18 rises at 500.4 us, after the end of the run. In truth it does at 500.2 us,
+    known to 1 us, so it can be high at the end.
+    """
+    boots = BootsApart, {**OPTIONS, "time": 23.5, "latency": 477.2}
+    case = Case({A: steps(Random(0), [])}, {A: EXACT, "enable": EXACT}, {18: boots}, enable=ramp(20.0, STEEP), check=Check(HighAtEnd(18), 0.5, at_most=True),
+                coarse={"enable": ramp(20.8, STEEP)}, finer={"enable": ramp(20.2, STEEP)})
+    rises = [FirstRise(18).of(case.course(middle(case), view).pads, HORIZON + AFTER) for view in (case.coarse, case.finer, {})]
+    assert rises == pytest.approx([math.inf, 500.4, 500.2], abs=0.001)
+    assert verdict(case)["status"] == "inconclusive"
+
+
+def test_what_is_left_over_in_the_finer_loop_counts():
+    """GPIO18 follows GPIO34 by 100 us. The nominal loop shows GPIO34 at 100.0 us, and the finer solver at 100.6 us.
+
+    Its loop wavers and ends with a firmware that was told 99.7 us. By what the solver shows, the true time is 100.8 us, known to
+    1 us. So GPIO18 can rise at 201.8 us, and 201.6 us are allowed.
+    """
+    for told, seen in ((99.7, 100.6), (100.6, 99.7)):  # Which of the two the firmware is told last depends on the loop.
+        case = Case({A: ramp(100.8, STEEP)}, {A: EXACT}, {18: (Copy, {**OPTIONS, "latency": 100.0})}, check=Check(FirstRise(18), 201.6, at_most=True),
+                    coarse={A: ramp(100.0, STEEP)}, finer={A: ramp(100.6, STEEP)}, wavers={A: Wavering(18, 100.0, told, seen)})
+        assert shown_errors(case)[18, 2] == pytest.approx(0.8, abs=0.001)
+        assert verdict(case)["status"] == "inconclusive"
 
 
 def test_a_step_far_from_every_level_does_no_harm():

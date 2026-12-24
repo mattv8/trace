@@ -44,7 +44,7 @@ def _coupled(design: dict, args: argparse.Namespace) -> dict:
     from .esp32 import Esp32Firmware, Esp32Guest, assemble_flash, check_mapping
 
     declared = select(design, args.coupling)
-    if args.solvers:
+    if args.solvers is not None:
         declared["budget"] = {**declared.get("budget", {}), "solvers": args.solvers}
     coupling = Coupling.model_validate(declared).model_dump(exclude_none=True)
     check_mapping(design, coupling)

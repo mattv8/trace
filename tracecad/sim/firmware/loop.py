@@ -61,10 +61,12 @@ class Circuit(Protocol):
 
 @dataclass(frozen=True)
 class Limits:
-    """Two loops are compared until_ns: later events cannot belong to the run, and can be missing where the loop ends."""
+    """The run ends at horizon_ns, and the loop at ends_ns. Two loops are compared until_ns: later events cannot belong to the run,
+    and can be missing where the loop ends."""
 
     horizon_ns: int
     until_ns: int
+    ends_ns: int
     tolerance_ns: float
     rounds: int
     events: int
@@ -120,7 +122,7 @@ def _exhausted(limits: Limits, rounds: int, events: int) -> str | None:
 
 
 def _no_time_left(limits: Limits, guest_runs: int) -> str | None:
-    if (guest_runs + 1) * limits.horizon_ns > limits.emulated_ns:
+    if (guest_runs + 1) * limits.ends_ns > limits.emulated_ns:
         return f"the emulated time budget of {limits.emulated_ns / NS:g} s is exhausted"
     return None
 

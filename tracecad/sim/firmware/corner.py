@@ -18,6 +18,7 @@ from .history import (
     first_difference,
     first_disorder,
     history_digest,
+    loop_ends_s,
     matters_until_s,
     shifts,
 )
@@ -48,7 +49,7 @@ def limits(coupling: dict, horizon_s: float) -> Limits:
     """The declared budget of one closed loop."""
     budget = coupling["budget"]
     return Limits(horizon_ns=round(horizon_s * NS), until_ns=round(matters_until_s(coupling["tolerance_s"], horizon_s) * NS),
-                  tolerance_ns=coupling["tolerance_s"] * NS, rounds=budget["rounds"], events=budget["events"],
+                  ends_ns=round(loop_ends_s(coupling["tolerance_s"], horizon_s) * NS), tolerance_ns=coupling["tolerance_s"] * NS, rounds=budget["rounds"], events=budget["events"],
                   emulated_ns=round(budget["emulated_s"] * NS))
 
 

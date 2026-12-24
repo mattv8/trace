@@ -430,12 +430,13 @@ def test_finer_loop_measures_the_error_and_has_no_margins_of_its_own(deadline_us
         chip_, 500 * US, lambda _: {"supply": STEADY, 34: edge((100.4 if variant.refined else 100) * US), 35: LOW}, variant, checks=by(deadline_us)))
     (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
     assert corner["status"] == status, corner["reasons"]
-    assert corner["estimates"]["known_to_s"] == 1 * US
+    assert corner["estimates"]["known_to_s"] == pytest.approx((0.4 * 4 / 3 + 1) * US, rel=1e-3)
 
 
-@pytest.mark.parametrize("deadline_us, status", [(201.4, "inconclusive"), (201.8, "closed")])
+@pytest.mark.parametrize("deadline_us, status", [(202.0, "inconclusive"), (202.3, "closed")])
 def test_moves_that_are_left_when_a_wavering_loop_closes_add_to_the_error(deadline_us, status):
-    """Found in review: the solver always shows the edge 0.4 us away from where it was told. The answer comes at 200.2 us."""
+    """Found in review: the solver always shows the edge 0.4 us away from where it was told. The answer comes at 200.2 us. The finer
+    loop wavers as well, and there it counts in full, as 0.53 us."""
     def wavering(drives):
         answer = next(iter(driven(drives, 19)), 0.0)
         return {"supply": STEADY, 34: edge((100 if not answer else 100.6 if answer < 200.4 else 100.2) * US), 35: LOW}
@@ -443,7 +444,7 @@ def test_moves_that_are_left_when_a_wavering_loop_closes_add_to_the_error(deadli
     corner = exact_loop(two_outputs(), answer_after(100), 500 * US, wavering, checks=by(deadline_us))
     assert corner["status"] == status, corner["reasons"]
     if status == "inconclusive":
-        assert "has no margin for times that are 1.4 µs off" in texts(corner)[0]
+        assert "has no margin for times that are 1.93 µs off" in texts(corner)[0]
 
 
 @pytest.mark.parametrize("deadline_us, status", [(202.1, "inconclusive"), (202.3, "closed")])
@@ -592,7 +593,7 @@ def test_check_of_a_distance_needs_no_room_for_what_moves_everything():
         device, 500 * US, lambda _: {"supply": STEADY, 34: edge((100.1 if variant.refined else 100) * US)}, variant, checks=width))
     (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
     assert corner["status"] == "closed", corner["reasons"]
-    assert corner["estimates"]["known_to_s"] == pytest.approx(4 * US, rel=1e-3)
+    assert corner["estimates"]["known_to_s"] == pytest.approx(5 * US, rel=1e-3)
 
 
 def test_circuit_of_an_unknown_pad_does_not_stand_for_a_loop_with_a_firmware_run_of_its_own():
@@ -1377,6 +1378,113 @@ def test_what_is_open_after_the_end_counts_as_far_as_it_can_truly_come_before_it
         assert "gpio34 rising" in texts(corner)[0]
 
 
+def boots_sometimes(nominal_us, finer_us, looks):
+    """GPIO18 rises at one of these times, or never. Which one depends on 0.4 us of the chip's start, as with a real boot."""
+    device = coupling(pins=[OUTPUT], enable={"pad": "2", "thresholds": EXACT_LEVELS, "minimum_low_s": 0.0}, shortest_pulse_s=3 * US)
+
+    def answer(inputs):
+        started = next((event.at_ns for event in inputs if event.channel == "enable" and event.value), None)
+        at_us = None if started is None else finer_us if started > 100_200 else nominal_us
+        return rhythm(at_us) if at_us else []
+
+    setup = Setup(device, ScriptedGuest(device, answer), lambda variant: ExactCircuit(
+        device, 500 * US, lambda _: {"supply": STEADY, "enable": edge((100.4 if variant.refined else 100) * US)}, variant, checks=looks))
+    (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
+    return corner
+
+
+@pytest.mark.parametrize("nominal_us, finer_us, who, status", [
+    (None, 500.4, "finer", "inconclusive"), (None, 501.6, "finer", "closed"), (None, 300, "finer", "inconclusive"),
+    (500.4, None, "nominal", "inconclusive"), (501.6, None, "nominal", "closed"), (300, None, "nominal", "inconclusive")])
+def test_change_that_only_one_of_the_two_solvers_loops_has_must_not_belong_to_the_run(nominal_us, finer_us, who, status):
+    """Found in review. The start of the chip is 0.53 us off, and nobody sees 1 us more. So nothing is off by more than 1.53 us."""
+    corner = boots_sometimes(nominal_us, finer_us, always)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        (text,) = texts(corner)
+        assert text == (f"only the {who} loop changes gpio18 at {(nominal_us or finer_us) * US:.9g} s. That can be 1.53 µs off, and the run ends at "
+                        "0.0005 s, so nobody can say whether the run has this change. The changes of a pin are matched one after the other, so the two "
+                        "loops may already differ before")
+
+
+def test_time_can_be_off_by_what_the_finer_loop_shows_and_by_what_nobody_sees():
+    """Found in review: the report said 1 us, and the guide as well."""
+    corner = boots_sometimes(300, 300.4, always)
+    assert corner["status"] == "closed", corner["reasons"]
+    assert corner["estimates"]["known_to_s"] == pytest.approx((0.4 * 4 / 3 + 1) * US, rel=1e-3)
+
+
+def test_emulated_time_past_the_end_of_the_run_counts():
+    """Found in review. The loop goes on for 10 us after the end of the run."""
+    corner = exact_loop(chip(), lambda _: [], 500 * US, lambda _: {"supply": STEADY, 34: LOW, 35: LOW})
+    assert corner["effort"]["emulated_s"] == pytest.approx(corner["effort"]["guest_runs"] * 510 * US)
+    for emulated_us, status in ((505, "unfinished"), (515, "closed")):
+        corner = exact_loop(chip(budget={"emulated_s": emulated_us * US}), lambda _: [], 500 * US, lambda _: {"supply": STEADY, 34: LOW, 35: LOW})
+        assert corner["status"] == status, corner["reasons"]
+
+
+@pytest.mark.parametrize("volts, later, status", [(3.151, 3.151, "inconclusive"), (3.149, 3.149, "inconclusive"), (3.151, 3.3, "inconclusive"),
+                                                  (3.151, 3.0, "inconclusive"), (3.16, 3.16, "closed"), (3.14, 3.14, "closed")])
+def test_supply_that_starts_beside_a_level_can_be_on_either_side_of_it(volts, later, status):
+    """Found in review: at 3.151 V the detector's level of 3.150 V seemed to be passed, and at 3.149 V not. The solver is 3.3 mV off."""
+    corner = exact_loop(coupling(pins=[OUTPUT], supply={**SUPPLY, "detector_v": [3.15]}, shortest_pulse_s=3 * US), lambda _: [], 500 * US,
+                        lambda _: {"supply": [(0.0, volts), (200 * US, volts), (201 * US, later), (1.0, later)]}, error_v=0.0033, checks=always)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        assert any(text.startswith("supply begins as close to its detector level as 1 mV and stays there for ") and
+                   "That is known to 3.3 mV, so nobody can say on which side of it" in text for text in texts(corner)), texts(corner)
+
+
+@pytest.mark.parametrize("volts, status", [(0.824, "inconclusive"), (0.826, "inconclusive"), (0.81, "closed")])
+def test_input_that_lies_beside_a_guaranteed_level_when_the_chip_starts(volts, status):
+    """Low is anything below 0.825 V. Closer to it than the solver's error, another valid chip may find the input high."""
+    corner = exact_loop(chip(BAND, LEVELS), lambda _: [], 500 * US, lambda _: {"supply": STEADY, 34: [(0.0, volts), (1.0, volts)], 35: LOW},
+                        error_v=0.0033, checks=always)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        assert "gpio34 begins as close to its guaranteed low level as 1 mV" in texts(corner)[0]
+        assert "list GPIO34 under ignored if the loop can do without it" in texts(corner)[0]
+
+
+@pytest.mark.parametrize("lasts_us, status", [(0.9, "closed"), (1.1, "inconclusive")])
+def test_time_beside_a_level_begins_with_the_chip_and_not_with_the_next_sample(lasts_us, status):
+    """Found in review. The enable passes its level at 101.25 us, and the next sample is at 102.5 us. By then the input, which was
+    0.5 mV above its guaranteed high level at 100 us, has left the 3.3 mV that the solver can be off."""
+    device = coupling(pins=[OUTPUT, {"gpio": 34, "pad": "9", "input": BAND}], enable={"pad": "2", "thresholds": EXACT_LEVELS, "minimum_low_s": 0.0},
+                      shortest_pulse_s=4 * US)
+    before_v, slope = 0.75 * 3.3 + 0.0005, 0.0028 / (1.25 + lasts_us)
+    lines = {"supply": STEADY, "enable": [(0.0, 0.0), (100 * US, 0.0), (102.5 * US, 3.3), (1.0, 3.3)],
+             34: [(0.0, before_v - 100 * slope), (150 * US, before_v + 50 * slope), (160 * US, 3.3), (1.0, 3.3)]}
+    corner = exact_loop(device, lambda _: [], 500 * US, lambda _: lines, error_v=0.0033, checks=always)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        assert "gpio34 begins as close to its guaranteed high level as 1.99 mV and stays there for 1.1 µs" in texts(corner)[0]
+
+
+@pytest.mark.parametrize("lone_us, deadline_us, status", [
+    (None, 201.7, "inconclusive"), (None, 201.9, "closed"), (502.5, 300, "inconclusive"), (502.7, 300, "closed")])
+def test_finer_loop_that_wavers_can_point_beside_the_true_time(lone_us, deadline_us, status):
+    """Found in review and by the second campaign. The firmware of the finer loop was told 99.7 us, and its circuit then shows 100.6 us.
+    The nominal loop has 100 us. So the input truly comes at 100.8 us, and up to 1 us later, and GPIO18 rises by 201.8 us. But the
+    pads of the finer loop point to 199.6 us, and 0.9 us were left over there, which are 1.2 us in full."""
+    device = coupling(pins=[OUTPUT, {**OUTPUT, "gpio": 19, "pad": "31"}, {"gpio": 34, "pad": "9", "input": EXACT_LEVELS}], shortest_pulse_s=4 * US)
+
+    def answer(inputs):
+        rise_ns = rises(inputs).get("gpio34")
+        return [] if not rise_ns else [PadChange(rise_ns + 100_000, 18, "1", "N"), *(rhythm(lone_us, gpio=19) if lone_us and rise_ns < 99_900 else [])]
+
+    def wavering(drives):
+        answered = driven(drives, 18)
+        return {"supply": STEADY, 34: edge((100 if not answered else 99.7 if answered[0] >= 200 else 100.6) * US)}
+
+    setup = Setup(device, ScriptedGuest(device, answer), lambda variant: ExactCircuit(
+        device, 500 * US, wavering if variant.refined else lambda _: {"supply": STEADY, 34: edge(100 * US)}, variant, checks=by(deadline_us, gpio=18)))
+    (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
+    assert corner["estimates"]["finer_left_s"] == pytest.approx(1.2 * US, rel=1e-3)
+    assert corner["estimates"]["known_to_s"] == pytest.approx((0.4 + 1.2 + 1) * US, rel=1e-3)
+    assert corner["status"] == status, corner["reasons"]
+
+
 def test_shift_of_a_finer_loop_that_has_other_events_is_not_zero():
     """Found by the random campaign: an oscillation that drifts loses its last edge, and the report said it did not move."""
     device = chip()
@@ -1629,7 +1737,7 @@ def test_failed_guess_does_not_buy_a_run_beyond_the_budget():
             return GuestRun((*self.idle.pads, PadChange(150, 18, "1", "N")))
 
     guest = Fussy()
-    closure = close(guest, Two(), Limits(horizon_ns=1000, until_ns=1000, tolerance_ns=1, rounds=10, events=10, emulated_ns=1000))
+    closure = close(guest, Two(), Limits(horizon_ns=1000, until_ns=1000, ends_ns=1000, tolerance_ns=1, rounds=10, events=10, emulated_ns=1000))
     assert (guest.runs, closure.guest_runs) == (1, 1)
     assert "emulated time budget" in closure.unfinished
 

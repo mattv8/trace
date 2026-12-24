@@ -5,8 +5,8 @@ change, plus up to the tolerance that nobody sees. The finer loop shows errors t
 longer an emulated boot takes. What moves together there moves together here.
 
 What nobody sees depends on the output, on its direction and on whether the change is an odd or an even one, and stays the same
-during a run. To it comes what the firmware of a loop was not told: moves that were left when it closed, and inputs that pass
-their undefined range so fast that no loop tries when other chips see them.
+during a run. To it comes what the firmware of a loop, or of the finer one, was not told: moves that were left when it closed,
+and inputs that pass their undefined range so fast that no loop tries when other chips see them.
 
 So every check is judged again, in every loop on which the verdict rests. First at the corrected times, to which the finer loop
 points. Around these it has to hold for the worst sum of all that nobody sees. One that is made of times is compared with its
@@ -23,7 +23,6 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import takewhile
 
 from .chip import ChipBoundary, Kind, Step, moved
 from .corner import Comparison, Loops, checks, other_edges
@@ -31,6 +30,7 @@ from .distances import Errors, shown_errors, too_small, whole_error
 from .history import (
     ENABLE,
     NS,
+    Doubt,
     GuestRun,
     PadChange,
     common_shifts,
@@ -53,14 +53,49 @@ Edge = tuple[int, int]  # A GPIO, and when its pad changes in this loop, in ns.
 Length = tuple[float, Edge | None, Edge | None]  # In seconds, and the changes between which it lies.
 
 
-def known_to_s(loops: Loops, refined: Comparison) -> float:
-    """How far any time in the result can be off, as far as the finer solver's own loop can be compared."""
+def largest_shown_s(loops: Loops, refined: Comparison) -> float:
+    """The most that the finer solver's own loop shows any time to be off, as far as the two loops can be compared."""
     moves = [0]
     if refined.finished:
         nominal, finer = loops.nominal.closure, refined.closure
-        moves += common_shifts(nominal.inputs, finer.observation.events) + common_shifts(nominal.run.pads, finer.run.pads)
-    shown_ns = max(abs(move) for move in moves if move is not None)
-    return max(loops.coupling["tolerance_s"], whole_error(shown_ns / NS, loops.coupling["step_ratio"]))
+        moves += common_shifts(nominal.inputs, finer.inputs) + common_shifts(nominal.run.pads, finer.run.pads)
+    return whole_error(max(abs(move) for move in moves if move is not None) / NS, loops.coupling["step_ratio"])
+
+
+def finer_left_s(loops: Loops, refined: Comparison) -> float:
+    """What the firmware of the finer loop was not told when it closed, in full.
+
+    Its pads follow the times that it was told and not those that its circuit then shows. So the finer loop can point beside the
+    true time by that much.
+    """
+    return whole_error(refined.closure.left_ns / NS, loops.coupling["step_ratio"]) if refined.finished else 0.0
+
+
+def known_to_s(loops: Loops, refined: Comparison) -> float:
+    """How far any time of the nominal loop can be off: by the most that the finer loop shows, and by what nobody sees."""
+    return largest_shown_s(loops, refined) + finer_left_s(loops, refined) + loops.coupling["tolerance_s"] + untold_s(loops.nominal.closure)
+
+
+def lone_changes(loops: Loops, refined: Comparison) -> Iterator[Doubt]:
+    """Changes that only one of the two solvers' own loops has, if they can belong to the run.
+
+    The checks were never asked about a run with the change and without it. How far such a change is off nobody shows, but no
+    other one is off by more than known_to_s.
+    """
+    if not refined.finished:
+        return
+    known_s, end_ns = known_to_s(loops, refined), loops.limits.horizon_ns
+    nominal, finer = loops.nominal.closure, refined.closure
+    for who, own, other in (("nominal", nominal, finer), ("finer", finer, nominal)):
+        for events, others in ((own.inputs, other.inputs), (own.run.pads, other.run.pads)):
+            lone = next((event for event, shift in zip(events, common_shifts(events, others), strict=True)
+                         if shift is None and event.at_ns - known_s * NS <= end_ns), None)
+            if lone:
+                name = gpio_channel(lone.gpio) if isinstance(lone, PadChange) else lone.channel
+                yield Doubt(min(lone.at_ns, end_ns) / NS, (
+                    f"only the {who} loop changes {name} at {lone.at_ns / NS:.9g} s. That can be {_us(known_s)} off, and the run ends at "
+                    f"{end_ns / NS:.9g} s, so nobody can say whether the run has this change. The changes of a pin are matched one after the other, "
+                    "so the two loops may already differ before"))
 
 
 def untold_s(closure: Closure) -> float:
@@ -163,8 +198,11 @@ def _neighbours(loop: _Loop) -> Iterator[_Neighbours]:
     changes = sorted((loop.schedule[gpio][number][0] + loop.corrected_ns[gpio, number], loop.around_ns[gpio, number], kind)
                      for (gpio, number), kind in loop.kinds.items())
     widest_ns = max((around_ns for _, around_ns, _ in changes), default=0)
-    for position, (at_ns, own_ns, kind) in enumerate(changes, start=1):
-        for later_ns, its_ns, later in takewhile(lambda change, until_ns=at_ns + own_ns + widest_ns: change[0] < until_ns, changes[position:]):
+    for number, (at_ns, own_ns, kind) in enumerate(changes):
+        for index in range(number + 1, len(changes)):
+            later_ns, its_ns, later = changes[index]
+            if later_ns - at_ns >= own_ns + widest_ns:
+                break
             if kind != later and later_ns - at_ns < own_ns + its_ns:
                 yield _Neighbours(kind, later, later_ns - at_ns, own_ns, its_ns)
 
@@ -228,7 +266,8 @@ class Margins:
         """`refined` is the finer solver's own loop, and `solved_finer` its solution with the outputs of the nominal loop."""
         nominal, self._ratio, self._tolerance_s = loops.nominal.closure, loops.coupling["step_ratio"], loops.coupling["tolerance_s"]
         self._loops, self._nominal, self._finer = loops, nominal, refined.closure if refined.finished else nominal
-        self._known_to_s, supply = known_to_s(loops, refined), loops.coupling["supply"]
+        self._largest_shown_s, self._finer_left_s = largest_shown_s(loops, refined), finer_left_s(loops, refined)
+        supply = loops.coupling["supply"]
         usual, finer = (spells_below_range(supply, closure.observation.view) for closure in (nominal, self._finer))
         self._spells_s = {one: whole_error((other - one) / NS, self._ratio) for spell, its in zip(usual, finer, strict=False)
                           for one, other in zip(spell, its, strict=True)} if len(usual) == len(finer) else {}
@@ -263,8 +302,8 @@ class Margins:
     def _prepared(self, item: Comparison, base: Comparison | None) -> _Loop:
         """A loop with its errors. What nobody sees is the tolerance, and all that the firmware was not told.
 
-        These are the moves that were left when the loop closed, the inputs that pass their undefined range within the
-        tolerance, and what another level of an unknown pad moves.
+        These are the moves that were left when this loop and the finer one closed, the inputs that pass their undefined range
+        within the tolerance, and what another level of an unknown pad moves.
         """
         closure, view = item.closure, item.closure.observation.view
         moves = shifts(base.closure.observation.events, closure.observation.events, self._loops.limits.until_ns) if base else None
@@ -272,7 +311,8 @@ class Margins:
         boundary = self._loops.boundary(item.variant)
         schedule, kinds = boundary.schedule(closure.run), boundary.kinds(closure.run)
         self._all_moved(boundary, closure.run, schedule, kinds)
-        unseen_s, unknown_s = self._tolerance_s + untold, self._known_to_s + untold
+        unseen_s = self._tolerance_s + untold + self._finer_left_s
+        unknown_s = self._largest_shown_s + unseen_s
         changes = Errors(unseen_s, unknown_s, shown_errors(view, self._nominal.observation.view, self._finer.observation.view, self._ratio))
         pads = Errors(unseen_s, unknown_s, self._shown_pads(item))
         times = {(gpio, number): (gpio, schedule[gpio][number][0]) for gpio, number in kinds}

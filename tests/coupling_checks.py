@@ -11,7 +11,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
-from itertools import combinations, cycle, pairwise
+from itertools import combinations, cycle, pairwise, takewhile
 from random import Random
 from typing import ClassVar
 
@@ -155,6 +155,24 @@ class Nudged:
         return [(time, volts(base, time) + volts(steps, time)) for time in times]
 
 
+@dataclass(frozen=True)
+class Wavering:
+    """A rise that a solver shows at one of two times: always at the other one than that which an output already answers.
+
+    So a loop with it never settles. It ends if the two are close enough, with a firmware that was told the wrong one of them.
+    """
+
+    source: int
+    latency: float
+    one: float
+    other: float
+
+    def line(self, pads: Pads) -> Line:
+        answers = next((time - self.latency for time, level in pads[self.source] if level == "1"), self.other)
+        rises = self.other if abs(answers - self.one) < abs(answers - self.other) else self.one
+        return [(0.0, 0.0), (rises, 0.0), (rises + STEEP, VDD), (rises + 1e9, VDD)]
+
+
 # Firmware
 
 class _Inputs(dict):
@@ -215,6 +233,7 @@ class Program:
                 (kind, options), inputs = self.rules[gpio], _Inputs(self._levels)
                 if what == "boot":
                     self._running[gpio] = kind(**options)
+                    self._running[gpio].began = time
                     answers = self._running[gpio].start(inputs)
                 else:
                     answers = self._running[gpio].timer(what, inputs)
@@ -534,17 +553,35 @@ class Joined:
                        "and not": lambda one, other: one and not other, "nor": lambda one, other: not (one or other)}
 
     def states(self, pads: Pads) -> States:
-        changes = sorted((time, number, level in _HIGH) for number, gpio in enumerate((self.one, self.other)) for time, level in pads[gpio])
-        high, found = [False, False], []
-        for time, number, level in changes:
-            high[number] = level
-            if found and found[-1][0] == time:
-                found.pop()
-            found.append((time, "1" if self.RULES[self.how](*high) else "0"))
-        return found
+        return _together(pads, (self.one, self.other), self.RULES[self.how])
 
 
-def highs(pads: Pads, source: int | Joined, horizon: float) -> list[tuple[float, float]]:
+@dataclass(frozen=True)
+class OfThree:
+    """A net that is high as long as three pads together say so, like a relay behind an interlock."""
+
+    gpios: tuple[int, int, int]
+    how: str
+
+    RULES: ClassVar = {"two of them": lambda one, two, three: one + two + three >= 2, "an odd number": lambda one, two, three: one ^ two ^ three,
+                       "only the first": lambda one, two, three: one and not (two or three),
+                       "the first two alone": lambda one, two, three: one and two and not three}
+
+    def states(self, pads: Pads) -> States:
+        return _together(pads, self.gpios, self.RULES[self.how])
+
+
+def _together(pads: Pads, gpios: tuple[int, ...], rule: Callable[..., bool]) -> States:
+    high, found = [False] * len(gpios), []
+    for time, number, level in sorted((time, number, level in _HIGH) for number, gpio in enumerate(gpios) for time, level in pads[gpio]):
+        high[number] = level
+        if found and found[-1][0] == time:
+            found.pop()
+        found.append((time, "1" if rule(*high) else "0"))
+    return found
+
+
+def highs(pads: Pads, source: int | Joined | OfThree, horizon: float) -> list[tuple[float, float]]:
     """The times during which the source is high, driven or pulled. If it still is at the end of the run, that is where it ends."""
     states, found = pads[source] if isinstance(source, int) else source.states(pads), []
     for (start, level), (end, _) in pairwise([*states, (horizon, "")]):
@@ -643,6 +680,16 @@ class Rises:
 
 
 @dataclass(frozen=True)
+class TimeHigh:
+    """How long the source is high, all in all."""
+
+    source: int | Joined | OfThree
+
+    def of(self, pads: Pads, horizon: float) -> float:
+        return sum(end - start for start, end in highs(pads, self.source, horizon))
+
+
+@dataclass(frozen=True)
 class Highest:
     """The highest voltage of a net during the run."""
 
@@ -673,12 +720,15 @@ class AtEnd:
         return self.net.corners(pads, horizon)[-1][1]
 
 
-Quantity = FirstRise | LastFall | ShortestHigh | LongestHigh | ShortestPeriod | HighAtEnd | Overlap | Differ | Rises | Highest | AtEnd | VoltsAt
+Quantity = FirstRise | LastFall | ShortestHigh | LongestHigh | ShortestPeriod | HighAtEnd | Overlap | Differ | Rises | TimeHigh | Highest | AtEnd | VoltsAt
 
 
 @dataclass(frozen=True)
 class Check:
-    """A quantity of at most, or at least, this limit. A deadline after the end of the run is open if nothing came yet."""
+    """A quantity of at most, or at least, this limit.
+
+    A check that has nothing to measure says so, like one of a bench. Only a deadline during the run is missed then.
+    """
 
     quantity: Quantity
     limit: float
@@ -690,7 +740,8 @@ class Check:
 
     def status(self, pads: Pads, horizon: float) -> str:
         found = self.quantity.of(pads, horizon)
-        if isinstance(self.quantity, FirstRise) and math.isinf(found) and self.limit > horizon:
+        is_missed = isinstance(self.quantity, FirstRise) and self.at_most and self.limit <= horizon
+        if math.isinf(found) and not is_missed:
             return "unknown"
         return "pass" if (found <= self.limit if self.at_most else found >= self.limit) else "fail"
 
@@ -714,15 +765,16 @@ def holds_for_every_solver(check: Check, pads: Pads, horizon: float, most: float
     """The rule by which the engine finds out whether a check keeps its status if every time is off by this much.
 
     Moves of all changes together show the jumps: all alike, and one half against the other by direction, by odd or even, and
-    by every bit of the output's number. So every two kinds move against each other at least once. A pulse that would vanish
-    is also tried at its smallest length. Then every kind of change moves alone, earlier and later, and the larger effects of
-    all of them add up.
+    each output against the rest, once by time and once by the length of its pulses. A pulse that would vanish is also tried at
+    its smallest length. Every two close changes also move against each other alone. Then every kind of change moves alone,
+    earlier and later, and the larger effects of all of them add up.
     """
     every = sorted({kind for gpio, states in pads.items() for kind in kinds(gpio, states)})
-    numbers = {gpio: number for number, gpio in enumerate(sorted(pads))}
     halves = [lambda kind: 1, lambda kind: kind[1], lambda kind: 1 if kind[2] else -1]
-    halves += [lambda kind, bit=bit: 1 if numbers[kind[0]] >> bit & 1 else -1 for bit in range((len(pads) - 1).bit_length())]
+    halves += [lambda kind, gpio=gpio: 1 if kind[0] == gpio else -1 for gpio in pads]
+    halves += [lambda kind, gpio=gpio: kind[1] if kind[0] == gpio else -kind[1] for gpio in pads]
     together = [{kind: side * half(kind) for kind in every} for half in halves for side in (-most, most)]
+    together += [errors for _, errors in _against_each_other(pads, most)]
     said, margin = check.status(pads, horizon), check.margin(pads, horizon)
     if any(check.status(misplaced(pads, errors, apart), horizon) != said for errors in together for apart in (0.0, _SMALLEST_PULSE)):
         return False
@@ -759,14 +811,49 @@ def steady_for(check: Check, pads: Pads, horizon: float, most: float) -> float:
 
 
 def reach(quantity: Quantity, pads: Pads, horizon: float, most: float) -> float:
-    """How far such errors can move a quantity: what every kind of change does alone adds up."""
+    """How far such errors can move a quantity: what every kind of change does alone adds up, and what two do more together."""
     every, value = sorted({kind for gpio, states in pads.items() for kind in kinds(gpio, states)}), quantity.of(pads, horizon)
+    if not math.isfinite(value):
+        return math.inf
 
-    def effect(kind: Kind) -> float:
-        alone = ({**dict.fromkeys(every, 0.0), kind: error} for error in (-most, most))
-        return max(abs(quantity.of(misplaced(pads, errors), horizon) - value) for errors in alone)
+    def effect(errors: Mapping[Kind, float]) -> float:
+        return abs(quantity.of(misplaced(pads, errors), horizon) - value)
 
-    return sum(map(effect, every)) if math.isfinite(value) else math.inf
+    alone = {kind: max(effect(defaultdict(float, {kind: error})) for error in (-most, most)) for kind in every}
+    further: dict[tuple[Kind, Kind], float] = defaultdict(float)
+    for (one, other), errors in _against_each_other(pads, most):
+        further[one, other] = max(further[one, other], effect(errors) - alone[one] - alone[other])
+    return sum(alone.values()) + sum(further.values())
+
+
+def _against_each_other(pads: Pads, most: float) -> Iterator[tuple[tuple[Kind, Kind], Mapping[Kind, float]]]:
+    """Every two changes of different outputs that such errors can bring together: right before and after each other, and far past."""
+    changes = sorted((time, kind) for gpio, states in pads.items() for (time, _), kind in zip(states[1:], kinds(gpio, states), strict=True))
+    pairs = {(one, other, round(later - time, 2)): later - time for index, (time, one) in enumerate(changes)
+             for later, other in takewhile(lambda change, time=time: change[0] - time < 2 * most, changes[index + 1:]) if one[0] != other[0]}
+    for (one, other, _), apart in pairs.items():
+        for closer in (apart - _SMALLEST_PULSE, apart + _SMALLEST_PULSE, 2 * most):
+            yield (one, other), defaultdict(float, {one: closer / 2, other: -closer / 2})
+
+
+def worst_errors(draw: Random, badness: Callable[[Pads], float], pads: Pads, most: float) -> dict[Kind, float]:
+    """The errors of a valid solver that are worst for something, as far as a search finds them.
+
+    The worst case can lie where two changes meet, so each change is also moved to right before and right after every other one.
+    """
+    every = sorted({kind for gpio, states in pads.items() for kind in kinds(gpio, states)})
+    changes = [(time, kind) for gpio, states in pads.items() for (time, _), kind in zip(states[1:], kinds(gpio, states), strict=True)]
+
+    def score(errors: dict[Kind, float]) -> float:
+        return badness(misplaced(pads, errors))
+
+    tries = [{kind: draw.choice([-most, most, draw.uniform(-most, most)]) for kind in every} for _ in range(150)]
+    best = max(tries, key=score)
+    for _ in range(3):
+        for kind in every:
+            meets = [other + best[its] - time + by for time, own in changes if own == kind for other, its in changes if its != kind for by in (-0.03, 0.03)]
+            best = max((best, *({**best, kind: by} for by in (-most, 0.0, most, *(by for by in meets if abs(by) <= most)))), key=score)
+    return best
 
 
 def _in_order(states: States, shift: Callable[[], float]) -> States:

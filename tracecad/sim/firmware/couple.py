@@ -69,7 +69,7 @@ def _assumes(loops: Loops) -> list[dict]:
 def _effort(loops: Loops) -> dict:
     runs = loops.guest.runs
     return {"loops": loops.count, "solver_runs": loops.solves, "margin_runs": loops.moved, "guest_runs": runs,
-            "emulated_s": runs * loops.horizon_s}
+            "emulated_s": runs * loops.limits.ends_ns / NS}
 
 
 def _variant(item: Comparison) -> dict:

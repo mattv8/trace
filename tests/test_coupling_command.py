@@ -61,7 +61,8 @@ def test_verdict_is_short_and_the_report_is_complete(project, capsys, tmp_path):
 
 
 @pytest.mark.parametrize("changes, message", [
-    (["--coupling", "other"], "NO_COUPLING"), (["--corner", "other"], "UNKNOWN_CORNER"), (["--flash", "missing"], "missing")])
+    (["--coupling", "other"], "NO_COUPLING"), (["--corner", "other"], "UNKNOWN_CORNER"), (["--flash", "missing"], "missing"),
+    (["--solvers", "0"], "budget.solvers")])
 def test_wrong_requests_are_explained(project, capsys, changes, message):
     with pytest.raises(SystemExit) as stopped:
         command.main([*project(), *changes])

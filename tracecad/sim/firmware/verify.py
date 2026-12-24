@@ -19,7 +19,7 @@ from .corner import Comparison, Loops, Setup, digest, verdicts
 from .history import NS, Observation, common_shifts, first_difference, shifts
 from .locate import SolverFailure
 from .loop import Closure, HistoryChanged
-from .margins import Margins, known_to_s, untold_s
+from .margins import Margins, finer_left_s, known_to_s, lone_changes, untold_s
 from .outcomes import Outcomes
 from .variants import NOMINAL, REFINED, listed
 
@@ -54,7 +54,9 @@ class Verification:
         loops.judge([refined], who)
         if opened := {*refined.open_facts} - {*loops.nominal.open_facts}:
             loops.add(refined.from_s, f"{who} leaves {listed(opened)} open")
-        self.estimates |= {"known_to_s": known_to_s(loops, refined), "untold_s": untold_s(self.nominal)}
+        for doubt in lone_changes(loops, refined):
+            loops.add(doubt.start_s, doubt.text)
+        self.estimates |= {"known_to_s": known_to_s(loops, refined), "untold_s": untold_s(self.nominal), "finer_left_s": finer_left_s(loops, refined)}
         Outcomes(loops, Margins(loops, refined, finer)).judge()
         self._exchanged(fresh, finer.observation if finer else None, refined)
 
