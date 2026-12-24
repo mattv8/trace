@@ -47,14 +47,12 @@ def _corners(bench: dict) -> list[dict]:
 
 
 def _known_faults(models_by_ref: dict[str, dict]) -> list[dict]:
-    """One diagnostic for each bound device version that is known to show a wrong result without a message."""
-    affected = {}
-    for ref, model in sorted(models_by_ref.items()):
-        fault = known_fault(model["kind"], model["version"]) if model["kind"] in models.DEVICES else None
-        if fault:
-            affected.setdefault((model["id"], model["version"], fault), []).append(ref)
-    return [{"code": "KNOWN_FAULT", "message": f"{', '.join(refs)} ({name} version {version}): {fault}"}
-            for (name, version, fault), refs in affected.items()]
+    """One diagnostic for each part whose model version is known to show a wrong result without a message."""
+    faults = {ref: known_fault(model["kind"], model["version"]) for ref, model in sorted(models_by_ref.items())
+              if model["kind"] in models.DEVICES}
+    return [{"code": "KNOWN_FAULT", "ref": ref,
+             "message": f"{ref}: {models_by_ref[ref]['id']} version {models_by_ref[ref]['version']}: {fault}"}
+            for ref, fault in faults.items() if fault]
 
 
 def inspect_design(design: dict) -> dict:

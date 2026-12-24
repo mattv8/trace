@@ -1,6 +1,7 @@
 """The PhotoMOS relay on real ngspice, judged by its declared currents and delays on the solver's own samples."""
 
 import hashlib
+import re
 import shutil
 import subprocess
 from itertools import pairwise
@@ -140,16 +141,65 @@ def test_first_version_closed_without_its_operate_current():
 
 
 @requires_ngspice
+@pytest.mark.parametrize("step", [1e-5, 1e-3])
 @pytest.mark.parametrize(("method", "reltol"), [("trap", 1e-2), ("trap", 1e-7), ("gear", 1e-3), ("gear", 1e-7)])
-def test_contact_follows_its_declared_delays(method, reltol):
+def test_contact_follows_its_declared_delays(method, reltol, step):
     """Held closed in the band, open 0.08 ms after the release current, closed 0.65 ms after the operate current."""
     source = _steps((0, 9.0), (1e-3, 2.9), (2e-3, 1.3), (3e-3, 9.0))
-    times, led, closed = _samples(_relay(source, thresholds=SPREAD, solver={"method": method, "reltol": reltol}))
+    times, led, closed = _samples(_relay(source, thresholds=SPREAD, step_s=step, solver={"method": method, "reltol": reltol}))
     held = [current for time, current in zip(times, led, strict=True) if 1.1e-3 < time < 1.9e-3]
-    assert SPREAD["release_current"] < min(held) <= max(held) < SPREAD["operate_current"]
-    opened, reclosed = _changes(times, closed)
-    for (before, after), expected in ((opened, 2e-3 + TYPICAL["turn_off_time"]), (reclosed, 3e-3 + TYPICAL["turn_on_time"])):
-        assert before - 1e-6 <= expected <= after + 1e-6
+    assert not held or SPREAD["release_current"] < min(held) <= max(held) < SPREAD["operate_current"]
+    (_, opened), (_, reclosed) = _changes(times, closed)
+    assert opened - 2e-3 == pytest.approx(TYPICAL["turn_off_time"], rel=1e-2)
+    assert reclosed - 3e-3 == pytest.approx(TYPICAL["turn_on_time"], rel=1e-2)
+
+
+@requires_ngspice
+@pytest.mark.parametrize("step", [5e-6, 5e-4])
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize(("until", "closes"), [(1.1e-3, False), (1.2e-3, True)])
+def test_a_ramp_into_the_band_closes_only_after_the_turn_on_time(method, step, until, closes):
+    """Above the operate current from 0.49 ms on, for 0.61 or 0.71 ms, then between the two currents."""
+    points = [[0.0, 0.0], [1e-3, 4.0], [until, 4.0], [until + 1e-8, 1.945], [1.0, 1.945]]
+    source = {"id": "drive", "net": "DRIVE", "kind": "pwl", "value": 0.0, "points": points}
+    _, led, closed = _samples(_relay(source, step_s=step, solver={"method": method}))
+    assert TYPICAL["release_current"] < led[-1] < TYPICAL["operate_current"]
+    assert closed[-1] is closes and any(closed) is closes
+
+
+@requires_ngspice
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize(("pulses", "width"), [(1000, 2.5e-8), (400, 2e-7), (40, 2e-6)])
+@pytest.mark.parametrize(("share", "closes"), [(0.95, False), (1.05, True)])
+def test_many_short_pulses_add_up(method, pulses, width, share, closes):
+    """95 or 105 % of the turn-on time above the operate current, at the end in pulses with a current between the limits after each."""
+    time = 1e-3 + share * TYPICAL["turn_on_time"] - pulses * width
+    points = [[0.0, 0.0], [1e-3, 0.0], [1e-3 + 1e-9, 5.0], [time, 5.0], [time + 1e-9, 1.945]]
+    for _ in range(pulses):
+        time += 3 * width
+        points += [[time, 1.945], [time + 1e-10, 5.0], [time + width, 5.0], [time + width + 1e-10, 1.945]]
+    source = {"id": "drive", "net": "DRIVE", "kind": "pwl", "value": 0.0, "points": [*points, [1.0, 1.945]]}
+    _, _, closed = _samples(_relay(source, duration_s=time + 1e-4, step_s=5e-4, solver={"method": method}))
+    assert closed[-1] is closes
+
+
+@requires_ngspice
+def test_a_run_that_does_not_decide_is_refused():
+    """The trapezoidal rule makes the current of this small network jump to and fro around the operate current at every step."""
+    def run(method: str) -> list[bool]:
+        capacitor = ({"value": "10p", "pins": {"1": "LED", "2": "GND"}}, {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}})
+        source = _steps((0, 0.0), (1e-3, 1.969))  # 0.9003 mA
+        return _samples(_relay(source, {"C1": capacitor}, step_s=5e-4, solver={"method": method}))[2]
+
+    assert run("gear")[-1] is True
+    with pytest.raises(ValueError, match="UNDECIDED: K1: the LED current .* Choose the method gear"):
+        run("trap")
+
+
+@pytest.mark.parametrize(("name", "seconds"), [("turn_on_time", 1e12), ("turn_off_time", 1e-7)])
+def test_times_that_no_such_relay_has_are_refused_by_name(name, seconds):
+    with pytest.raises(ValueError, match=re.escape(f"K1: {name} of {seconds:g} s is outside 1 us to 1 s")):
+        solve(_relay(_steps((0, 0.0)), thresholds={name: seconds}), {})
 
 
 @requires_ngspice
@@ -165,12 +215,13 @@ def test_short_pulses_change_nothing():
 def test_contact_starts_as_the_led_leaves_it():
     """Settled for the current at time zero. A current between the limits does not show that the relay ever operated."""
     for volts, expected in ((9.0, True), (2.9, False), (0.0, False)):
-        _, _, closed = _samples(_relay(_steps((0, volts), (4e-3, volts)), thresholds=SPREAD))
-        assert set(closed) == {expected}, volts
+        for thresholds in (SPREAD, {**SPREAD, "turn_on_time": 1.0}):
+            _, _, closed = _samples(_relay(_steps((0, volts), (4e-3, volts)), thresholds=thresholds))
+            assert set(closed) == {expected}, (volts, thresholds)
 
 
 def test_a_pinned_first_version_is_reported():
     saved, current = (inspect_design(_relay(_steps((0, 0.0), (1e-3, 3.3)), version=version))["diagnostics"] for version in ("1", None))
     [warning] = [item for item in saved if item["code"] == "KNOWN_FAULT"]
-    assert warning["message"].startswith("K1 (aqy212sx version 1): ") and warning["message"].endswith(" Version 2 cures it.")
+    assert warning["message"].startswith("K1: aqy212sx version 1: ") and warning["message"].endswith(" Version 2 cures it.")
     assert not any(item["code"] == "KNOWN_FAULT" for item in current)

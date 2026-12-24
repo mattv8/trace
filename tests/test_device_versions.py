@@ -4,7 +4,7 @@ import pytest
 
 from tracecad.sim import service
 from tracecad.sim.compiler import compile_circuit
-from tracecad.sim.devices import known_fault, versions
+from tracecad.sim.devices import DEVICES, known_fault, versions
 from tracecad.sim.models import inspect, resolve
 
 
@@ -84,20 +84,26 @@ def test_persisted_spec_compiles_second_version_models():
     assert all(model["version"] == "2" for model in result["models"].values())
 
 
-@pytest.mark.parametrize(("faulty", "version", "expected"), [
-    ([], "1", None),
-    (["1"], "2", None),
-    (["1"], "1", "It can stay off. Version 2 cures it."),
-    (["1", "2"], "1", "It can stay off. Version 3 cures it."),
-    (["1", "2", "3"], "2", "It can stay off. No released version cures it yet."),
+@pytest.mark.parametrize(("notes", "expected"), [
+    ({}, None),
+    ({"known_fault": "It can stay off.", "cured_by": "3"}, "It can stay off. Version 3 cures it."),
+    ({"known_fault": "It can stay off.", "cured_by": None}, "It can stay off. No released version cures it yet."),
 ])
-def test_a_known_fault_names_the_version_that_cures_it(monkeypatch, faulty, version, expected):
+def test_a_known_fault_names_the_version_that_cures_it(monkeypatch, notes, expected):
     released = versions("tps2116")
-    assert list(released) == ["1", "2", "3"]
-    for name, entry in list(released.items()):
-        kept = {key: value for key, value in entry.items() if key != "known_fault"}
-        monkeypatch.setitem(released, name, kept | ({"known_fault": "It can stay off."} if name in faulty else {}))
-    assert known_fault("tps2116", version) == expected
+    entry = {key: value for key, value in released["1"].items() if key not in ("known_fault", "cured_by")}
+    monkeypatch.setitem(released, "1", entry | notes)
+    assert known_fault("tps2116", "1") == expected
+
+
+def test_the_author_of_a_fault_note_names_a_later_version_without_one():
+    """A missing note does not prove a cure, so the note itself names it, or None if there is no cure yet."""
+    noted = [(name, version, entry) for name in DEVICES for version, entry in versions(name).items() if "known_fault" in entry]
+    assert noted
+    for name, version, entry in noted:
+        cure, released = entry["cured_by"], list(versions(name))
+        assert cure is None or released.index(cure) > released.index(version), (name, version)
+        assert cure is None or "known_fault" not in versions(name)[cure], (name, version)
 
 
 def test_a_design_that_pins_a_faulty_version_is_told_and_its_circuit_stays_the_same(monkeypatch):
@@ -111,11 +117,11 @@ def test_a_design_that_pins_a_faulty_version_is_told_and_its_circuit_stays_the_s
     released = versions("tps2116")
     monkeypatch.setitem(released, "1", {key: value for key, value in released["1"].items() if key != "known_fault"})
     before = service.compile_report(design, {})
-    monkeypatch.setitem(released, "1", released["1"] | {"known_fault": "It can stay off."})
+    monkeypatch.setitem(released, "1", released["1"] | {"known_fault": "It can stay off.", "cured_by": "3"})
     after = service.compile_report(design, {})
     assert before["status"] == after["status"] == "compiled"
     assert (after["compiled_sha256"], after["models"]) == (before["compiled_sha256"], before["models"])
     told = [item for item in after["diagnostics"] if item["code"] == "KNOWN_FAULT"]
-    (fault,) = [item["message"] for item in told if "tps2116" in item["message"]]
-    assert fault.startswith("U2, U3 (tps2116 version 1): It can stay off. Version ")
+    faults = [(item["ref"], item["message"]) for item in told if "tps2116" in item["message"]]
+    assert faults == [(ref, f"{ref}: tps2116 version 1: It can stay off. Version 3 cures it.") for ref in ("U2", "U3")]
     assert not any("tps2116" in item["message"] for item in before["diagnostics"] if item["code"] == "KNOWN_FAULT")

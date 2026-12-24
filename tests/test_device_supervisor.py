@@ -288,6 +288,42 @@ def test_deeper_dips_are_noticed_sooner(model, overdrive, share):
 
 
 @requires_ngspice
+@pytest.mark.parametrize(("model", "until", "resets"), [
+    ("tlv803ea29", 47e-3, False), ("tlv803ea29", 50e-3, True), ("tps3808g01", 52e-3, False), ("tps3808g01", 61e-3, True)])
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_a_shallow_dip_counts_from_the_threshold_on(model, until, resets, method):
+    """0.05 % below the threshold a dip needs 23.9 (TLV) and 33.9 ms (TPS) with a notice time of 10 ms. This one lasts from 24.3 ms on."""
+    part = PARTS[model]
+    times = {"glitch_immunity": 1e-2, "assertion_delay": 1e-2} if model == "tlv803ea29" else {"assertion_delay": 1e-2}
+    design = _supervised(model, [(0.0, part.good)], parameters={**times, "release_delay": 3e-2}, duration_s=0.15, step_s=4e-2,
+                         solver={"method": method, "reltol": 1e-2})
+    design["simulation_spec"]["testbenches"][0]["sources"][0]["points"] = [
+        [0.0, part.good], [1e-3, 1.001 * part.falling], [36e-3, 0.9995 * part.falling], [until, 0.9995 * part.falling],
+        [until + 1e-5, part.good], [1.0, part.good]]
+    assert bool(_resets(design)) is resets
+
+
+@requires_ngspice
+@pytest.mark.parametrize("model", PARTS)
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize(("visits", "fraction"), [(1000, 2e-4), (100, 1e-3), (10, 1e-2)])
+@pytest.mark.parametrize(("share", "resets"), [(0.95, False), (1.05, True)])
+def test_many_short_visits_below_the_threshold_add_up(model, method, visits, fraction, share, resets):
+    """95 or 105 % of the shortest dip, at the end in visits of this fraction of it with a supply between the thresholds after each."""
+    part = PARTS[model]
+    width = fraction * part.shortest_dip
+    low, between, time = 0.95 * part.falling, 1.005 * part.falling, 1e-3 + (share - visits * fraction) * part.shortest_dip
+    points = [[0.0, part.good], [1e-3, part.good], [1e-3 + 1e-11, low], [time, low], [time + 1e-11, between]]
+    for _ in range(visits):
+        time += 3 * width
+        points += [[time, between], [time + 1e-11, low], [time + width, low], [time + width + 1e-11, between]]
+    design = _supervised(model, [(0.0, part.good)], duration_s=2e-3, step_s=5e-4, solver={"method": method})
+    design["simulation_spec"]["testbenches"][0]["sources"][0]["points"] = [
+        *points, [time + 5 * width, between], [time + 5 * width + 1e-9, part.good], [1.0, part.good]]
+    assert bool(_resets(design)) is resets
+
+
+@requires_ngspice
 @pytest.mark.parametrize("model", PARTS)
 def test_reset_follows_the_declared_thresholds(model):
     """Just above the falling threshold and just below the rising one nothing changes."""
@@ -353,15 +389,13 @@ def test_first_versions_have_the_faults_that_their_reports_name():
     first_release = [(0.0, 0.0), (1e-3, 3.3)]
     resets = [_samples(_supervised("tlv803ea29", first_release, version="1", pull=pull, duration_s=0.3, step_s=1e-3))[2]
               for pull in ("22k", "47k", "100k")]
-    assert max(abs(volts) for reset in resets for volts in reset) > 10
-    for model, width in (("tlv803ea29", 15e-6), ("tps3808g01", 10e-6)):
+    assert max(abs(volts) for reset in resets for volts in reset) > 40
+    for model, width, stated in (("tlv803ea29", 15e-6, 27e-3), ("tps3808g01", 10e-6, 7e-3)):
         delay = PARTS[model].delay
-        [(_, released)] = _resets(_supervised(model, _dip(model, width, 0.5), version="1", duration_s=1.2 * delay, step_s=delay / 2000))
-        assert released < 0.7 * delay, model
+        [(_, released)] = _resets(_supervised(model, _dip(model, width), version="1", duration_s=1.2 * delay, step_s=delay / 2000))
+        assert released - 1e-3 - width < stated < delay, model
     levels = [(0.0, 0.0), (1e-3, PARTS["tps3808g01"].good)]
     assert _resets(_supervised("tps3808g01", levels, supply=1.8, version="1", duration_s=0.2, step_s=1e-4)) == [(0.0, math.inf)]
-    design = _supervised("tlv803ea29", first_release, version="1", parameters={"release_delay": 3.0}, duration_s=9.0, step_s=1e-2)
-    assert _resets(design)[-1][1] == math.inf
 
 
 @pytest.mark.parametrize("model", PARTS)
@@ -369,8 +403,19 @@ def test_a_pinned_first_version_is_reported(model):
     saved, current = (inspect_design(_supervised(model, _dip(model, 1e-3), version=version, duration_s=2e-3, step_s=1e-4))["diagnostics"]
                       for version in ("1", None))
     [warning] = [item for item in saved if item["code"] == "KNOWN_FAULT"]
-    assert warning["message"].startswith(f"U1 ({model} version 1): ") and warning["message"].endswith(" Version 2 cures it.")
+    assert warning["message"].startswith(f"U1: {model} version 1: ") and warning["message"].endswith(" Version 2 cures it.")
     assert not any(item["code"] == "KNOWN_FAULT" for item in current)
+
+
+@pytest.mark.parametrize(("model", "parameters", "message"), [
+    ("tlv803ea29", {"assertion_delay": 1e-2, "release_delay": 1e-5}, "a release_delay of 1e-05 s would end before RESET has fallen"),
+    ("tlv803ea29", {"glitch_immunity": 1.5e-7}, "glitch_immunity of 1.5e-07 s is below 1e-06 s"),
+    ("tps3808g01", {"assertion_delay": 1.5e-7}, "assertion_delay of 1.5e-07 s is below 1e-06 s"),
+])
+def test_times_that_cannot_be_followed_are_refused_by_name(model, parameters, message):
+    design = _supervised(model, _dip(model, 1e-3), parameters=parameters, duration_s=2e-3, step_s=1e-4)
+    with pytest.raises(ValueError, match=f"U1: {message}"):
+        solve(design, {})
 
 
 def test_a_dip_cannot_be_noticed_after_the_output_has_changed():

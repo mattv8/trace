@@ -30,7 +30,7 @@ _PACKAGES = {
 }
 DEVICES = {name: package[0] for name, package in _PACKAGES.items()}
 # What a version entry says about the release itself. It stays out of the manifest, so no digest and no deck changes.
-_RELEASE_NOTES = ("digest", "known_fault")
+_RELEASE_NOTES = ("digest", "known_fault", "cured_by")
 
 
 def versions(name: str) -> dict[str, dict]:
@@ -39,14 +39,15 @@ def versions(name: str) -> dict[str, dict]:
 
 
 def known_fault(name: str, version: str) -> str | None:
-    """A proven fault of a released version that no run reports by itself, and the version that cures it."""
-    released = versions(name)
-    fault = released[version].get("known_fault")
-    if fault is None:
+    """A proven fault of a released version that no run reports by itself, and the version that cures it.
+
+    The author of the note states the cure in `cured_by`. A later version without a note is no proof of one.
+    """
+    entry = versions(name)[version]
+    if "known_fault" not in entry:
         return None
-    later = list(released)[list(released).index(version) + 1:]
-    cure = next((candidate for candidate in later if "known_fault" not in released[candidate]), None)
-    return f"{fault} {f'Version {cure} cures it.' if cure else 'No released version cures it yet.'}"
+    cure = entry.get("cured_by")
+    return f"{entry['known_fault']} {f'Version {cure} cures it.' if cure else 'No released version cures it yet.'}"
 
 
 def describe(name: str, version: str | None = None) -> dict:

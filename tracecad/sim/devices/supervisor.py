@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
+from .decisions import decision, doubt, doubt_guard, held, margin, reference, timer, yes
 
 TERMINALS = ("gnd", "reset", "vdd")
 CURRENTS = ("sink",)
@@ -19,10 +20,18 @@ DEFAULTS = {
     "sink_resistance": 150.0,
 }
 LIMITATIONS = [
-    ("Behavioural approximation from typical datasheet values; not measured or qualified. Its thresholds, delays and "
-     "output are exact, those of a part spread by the limits in its characterization."),
-    ("A dip is noticed after the glitch immunity at 5 % overdrive. Deeper dips are noticed sooner, as in the datasheet "
-     "curve; the effect of the temperature on it is not modelled."),
+    ("Behavioural approximation from typical datasheet values; not measured or qualified. At every solver setting RESET "
+     "does what these rules give for the accepted steps, with thresholds within 0.05 % and times within 1 %. A run that "
+     "does not decide it is refused. A real part spreads far more, see the limits in the characterization."),
+    ("A dip counts from the falling threshold on. It is noticed after the glitch immunity at 5 % overdrive and sooner when "
+     "it is deeper, as in the datasheet curve at 25 °C. Between the two thresholds it pauses, and visits below add up. Above "
+     "the rising threshold it is over; a visit there of less than 1 % of the shortest time of the part, 20 ns with these "
+     "values, may be overlooked or count in part."),
+    ("Every further crossing of the falling threshold within one dip can add an error of 0.1 % of that shortest time, 2 ns "
+     "with these values. With many short visits, set max_step_s well below the shortest time that the supply stays on either "
+     "side of the threshold."),
+    ("RESET falls so long after a dip was noticed that both together take the assertion delay at 10 % overdrive. It is "
+     "released the release delay after the supply has passed the rising threshold, counted anew after every noticed dip."),
     "Below the power-on valid voltage the output is not characterized. Supply current and output leakage are not modelled.",
 ]
 _DATASHEET = "TI TLV803E datasheet SLVSES2J, https://www.ti.com/lit/ds/symlink/tlv803e.pdf"
@@ -30,9 +39,9 @@ _FIRST_PARAMETERS = {"threshold": 2.93, "hysteresis": 0.012, "release_delay": 0.
 VERSIONS = {
     "1": {
         "digest": "600c8dd46791c81b7ba93b696a5b2e2885f4e668b9f1bd0469e2ac5c93960265",
-        "known_fault": ("Without a capacitor on it, RESET can leave its supply rails by many volts when it is released; "
-                        "after a dip of 5 to 100 us it is released long before the declared delay, and a delay "
-                        "declared as 3 s or more never ends."),
+        "known_fault": ("After a dip of 15 us RESET can be released in under 27 ms instead of 200 ms, and without a capacitor "
+                        "on it its voltage can leave the supply rails by tens of volts at that moment."),
+        "cured_by": "2",
         "parameters": _FIRST_PARAMETERS,
         "limitations": [
             "Behavioural approximation based on the legacy garage model; not measured or qualified.",
@@ -76,22 +85,24 @@ _OVERDRIVE_EXPONENT = 0.6
 _OVERDRIVE_OFFSET = 0.015
 _NOTICED_AT, _ASSERTED_AT = 0.05, 0.10  # Overdrives at which the datasheet states the two times.
 _SWITCH_WIDTH_V = 0.05  # Numerical interpolation, not device hysteresis.
+_SHARPNESS = 500  # Inputs are followed within this fraction of the shortest time of a part.
+SHORTEST_NOTICE_S = 1e-6
 
-# Internal states run on a 100 V scale. A switch element tolerates a 50 mV change per solver step, 0.05 % of it.
 _FULL_V = 100
-_REST_V = 110  # A finished state rests beyond the level that counts.
-_HALF_V = 50
+_REST_V = 110  # A finished timer rests beyond the level that counts.
+_EMPTY_V = 10
 
 
 @dataclass(frozen=True)
 class Monitor:
     """What decides on a reset: conditions and a relative speed as solver expressions, times in seconds."""
 
-    bad: str  # The supply is below a falling threshold.
-    good: str  # The supply is above every rising threshold.
+    below: str  # The supply is below a falling threshold.
+    above: str  # The supply is above every rising threshold.
     speed: str  # How fast a dip is noticed, 1 at the overdrive for which notice_s is stated.
     notice_s: float
     release_s: float
+    within_s: float
 
 
 def overdrive_speed(voltage: str, threshold: float, exponent: float) -> str:
@@ -100,67 +111,56 @@ def overdrive_speed(voltage: str, threshold: float, exponent: float) -> str:
     return f"(({overdrive}+{_OVERDRIVE_OFFSET})/{_NOTICED_AT + _OVERDRIVE_OFFSET:.17g})^{exponent}"
 
 
+def relative_notice(overdrive: float, exponent: float) -> float:
+    """The time in which a dip of this depth is noticed, relative to 5 % overdrive."""
+    return ((overdrive + _OVERDRIVE_OFFSET) / (_NOTICED_AT + _OVERDRIVE_OFFSET))**-exponent
+
+
 def delayed_reset(index: int, monitor: Monitor) -> tuple[list[str], str]:
     """The states behind a reset output, and the expression that is true while it is asserted.
 
-    `dip` fills while the supply is bad, holds inside the hysteresis band and empties when it is good. Once full,
-    the dip is noticed until it is half empty, which leaves `delay` more than enough time to empty completely.
-    The reset ends when `delay` is full again. Each state depends on the ones before it only and none feeds back, so
-    every solver step has one solution. What must be remembered lies in charges and in a switch with negative
-    hysteresis; both go by the last accepted time point, never by an iterate that the solver discards.
+    `dip` fills while the supply is below its threshold, holds inside the hysteresis band and is emptied above it. A
+    full one is noticed until it is almost empty, and that lasts long enough to empty `delay` completely. The reset
+    ends when `delay` is full again. Each state depends on the ones before it only, so every solver step has one solution.
     """
-    dip, noticed, delay = (f"{name}z{index}" for name in ("dip", "noticed", "delay"))
-    empties_s = min(monitor.notice_s, monitor.release_s) / 100
-    is_noticed = f"v({noticed})>0.5"
+    shared, below, dip, noticed, delay = (f"{name}z{index}" for name in ("ref", "below", "dip", "noticed", "delay"))
+    within = monitor.within_s
     return [
-        # The error control of the solver allows for the charge of a state. This bias keeps that charge away from
-        # zero: without it, at tight tolerances, no step is short enough for a rate that jumps.
-        f"vbiasz{index} biasz{index} 0 -{_FULL_V}",
-        *_state(index, dip, (f"({monitor.bad}) ? {monitor.speed}*{_fill(dip, monitor.notice_s)}"
-                             f" : (({monitor.good}) ? -v({dip})/{empties_s:.17g} : 0)"),
-                f"(({monitor.good}) ? 0 : {_REST_V})"),
-        *_noticed(index, dip, noticed),
-        *_state(index, delay, f"{is_noticed} ? -v({delay})/{empties_s / 20:.17g} : {_fill(delay, monitor.release_s)}",
-                f"({is_noticed} ? 0 : {_REST_V})"),
-        *_resolve_steps(dip, _FULL_V, _HALF_V, -0.5),
-        *_resolve_steps(delay, _FULL_V, -0.5),
+        *reference(shared, within),
+        # The decision keeps the steps short where the supply passes its threshold. The dip counts the supply itself, so that
+        # visits below add up however short they are.
+        *decision(below, shared, monitor.below, within),
+        *doubt(below, shared, within),
+        *timer(dip, shared, (f"({monitor.below}) ? {monitor.speed}*{fill(dip, monitor.notice_s)}"
+                             f" : (({monitor.above}) ? {empty(dip, within)} : 0)"), f"({monitor.above}) ? 0 : {_REST_V}"),
+        *_in_small_parts(dip),
+        *decision(noticed, shared, f"v({dip})>{_FULL_V} ? 1 : (v({dip})<{_EMPTY_V} ? 0 : {held(noticed)})", within,
+                  f"v({dip})>{_FULL_V}"),
+        *timer(delay, shared, f"({yes(noticed)}) ? {empty(delay, within / 10)} : {fill(delay, monitor.release_s)}",
+               f"({yes(noticed)}) ? 0 : {_REST_V}"),
     ], f"v({delay})<{_FULL_V}"
 
 
-def _fill(node: str, seconds: float) -> str:
+def _in_small_parts(dip: str) -> list[str]:
+    """Let a dip fill in steps of at most 14 %, because its rate changes with the depth of the supply.
+
+    The step limiter of a switch counts in units of 50 mV. On this scale of 1 V these are small enough for a filling dip
+    and still large enough for one that is emptied quickly.
+    """
+    part = f"{dip}part"
+    levels = [f"{tenth / 10:g}" for tenth in range(1, 10)]
+    return [f"b{part} {part} 0 v=v({dip})/{_FULL_V}",
+            *(line for number, level in enumerate(levels) for line in (
+                f".model {part}{number} sw(ron=1e12 roff=1e12 vt={level} vh=0)", f"s{part}{number} 0 0 {part} 0 {part}{number}"))]
+
+
+def fill(node: str, seconds: float) -> str:
     """A rate per second that reaches the full level after this time, and slows down only beyond it."""
     return f"{_FULL_V / seconds:.17g}*min(({_REST_V}-v({node}))/{(_REST_V - _FULL_V) / 2:.17g},1)"
 
 
-def _state(index: int, node: str, rate: str, settled: str) -> list[str]:
-    """A charge in volts with its rate per second, and the level at which an operating point finds it."""
-    return [f"c{node} {node} biasz{index} 1u",
-            f"b{node} 0 {node} i=time>0 ? 1u*({rate}) : 1m*({settled}-v({node}))",
-            f"r{node} {node} 0 1e12"]
-
-
-def _noticed(index: int, dip: str, noticed: str) -> list[str]:
-    """1 from a full dip until it is half empty.
-
-    A switch with negative hysteresis changes as soon as its control enters the band, going by the last accepted time
-    point. Inside the band it is therefore the opposite of the output.
-    """
-    return [f".model {noticed}m sw(ron=1 roff=1e12 vt={(_FULL_V + _HALF_V) / 2:.17g} vh=-{(_FULL_V - _HALF_V) / 2:.17g})",
-            f"vonez{index} onez{index} 0 1",
-            f"s{noticed}m onez{index} {noticed}m {dip} 0 {noticed}m",
-            f"r{noticed}m {noticed}m 0 1meg",
-            f"b{noticed} {noticed} 0 v=v({dip})>{_FULL_V} ? 1 : (v({dip})<{_HALF_V} ? 0 : (v({noticed}m)>0.5 ? 0 : 1))"]
-
-
-def _resolve_steps(node: str, *thresholds: float) -> list[str]:
-    """Unconnected switches whose step limiter makes the solver step finely where a state crosses a threshold.
-
-    One just outside the range of the state does the same where the state arrives at the end of its range.
-    """
-    lines = []
-    for number, threshold in enumerate(thresholds):
-        lines += [f".model {node}g{number} sw(ron=1e12 roff=1e12 vt={threshold:.17g} vh=0)", f"s{node}g{number} 0 0 {node} 0 {node}g{number}"]
-    return lines
+def empty(node: str, lag_s: float) -> str:
+    return f"-v({node})/{lag_s:.17g}"
 
 
 def validate(parameters: dict) -> None:
@@ -176,8 +176,7 @@ def validate(parameters: dict) -> None:
 
 def _propagation(p: dict) -> float:
     """From a noticed dip to the output, so that at 10 % overdrive both together take the assertion delay."""
-    noticed = p["glitch_immunity"] * ((_ASSERTED_AT + _OVERDRIVE_OFFSET) / (_NOTICED_AT + _OVERDRIVE_OFFSET))**-_OVERDRIVE_EXPONENT
-    return p["assertion_delay"] - noticed
+    return p["assertion_delay"] - p["glitch_immunity"] * relative_notice(_ASSERTED_AT, _OVERDRIVE_EXPONENT)
 
 
 def _schmitt(name: str, ground: str, expression: str, low: float, high: float) -> list[str]:
@@ -190,37 +189,56 @@ def _schmitt(name: str, ground: str, expression: str, low: float, high: float) -
     ]
 
 
+def guards(part: Element, index: int) -> list[dict]:
+    return [] if part.manifest.get("version") == "1" else [doubt_guard(part.ref, f"belowz{index}", "the watched voltage")]
+
+
+def check_shortest(part: Element, name: str, limit: float) -> None:
+    """Shorter times would need steps that the solver cannot take in a long run. No supervisor is that fast."""
+    if part.parameters.get(name, limit) < limit:
+        raise ValueError(f"{part.ref}: {name} of {part.parameters[name]:g} s is below {limit:g} s, the shortest that this "
+                         "version follows")
+
+
 def emit(part: Element, index: int, fault: str | None) -> list[str]:
     if fault is not None:
         raise ValueError("unsupported supervisor fault")
     validate(part.parameters)
     if part.manifest.get("version") == "1":
         return _smoothed(part, index)
+    check_shortest(part, "glitch_immunity", SHORTEST_NOTICE_S)
     p = DEFAULTS | part.parameters
+    propagation = _propagation(p)
+    if p["release_delay"] <= propagation:
+        raise ValueError(f"{part.ref}: a release_delay of {p['release_delay']:g} s would end before RESET has fallen, which "
+                         f"takes {propagation:g} s with this assertion_delay and glitch_immunity")
     ground, reset, vdd = part.nodes
     supply = f"v({vdd},{ground})"
+    falling, rising, low = (f"{name}z{index}" for name in ("falling", "rising", "low"))
+    within = min(p["glitch_immunity"] * relative_notice(1, _OVERDRIVE_EXPONENT), propagation, p["release_delay"]) / _SHARPNESS
     lines, asserted = delayed_reset(index, Monitor(
-        bad=f"{supply}<{p['threshold']:.17g}", good=f"{supply}>{p['threshold'] * (1 + p['hysteresis']):.17g}",
-        speed=overdrive_speed(supply, p["threshold"], _OVERDRIVE_EXPONENT),
-        notice_s=p["glitch_immunity"], release_s=p["release_delay"]))
-    low = f"lowz{index}"
-    falls_s, rises_s = _propagation(p) / math.log(2), min(p["glitch_immunity"], p["release_delay"]) / 100
+        below=f"v({falling})<0", above=f"v({rising})>0", speed=overdrive_speed(supply, p["threshold"], _OVERDRIVE_EXPONENT),
+        notice_s=p["glitch_immunity"], release_s=p["release_delay"], within_s=within))
     return [
+        margin(falling, supply, p["threshold"]),
+        margin(rising, supply, p["threshold"] * (1 + p["hysteresis"])),
         *lines,
-        *_state(index, low, f"{asserted} ? ({_FULL_V}-v({low}))/{falls_s:.17g} : -v({low})/{rises_s:.17g}",
-                f"({asserted} ? {_FULL_V} : 0)"),
-        *_resolve_steps(low, _HALF_V, -0.5),
-        *open_drain(index, reset, ground, f"v({low})>{_HALF_V}", supply, (p["valid_voltage"], p["sink_resistance"])),
+        *timer(low, f"refz{index}", f"({asserted}) ? {fill(low, propagation)} : {empty(low, within / 10)}",
+               f"({asserted}) ? {_REST_V} : 0"),
+        *open_drain(index, (reset, ground), f"{asserted} && v({low})>{_FULL_V}", within, supply,
+                    (p["valid_voltage"], p["sink_resistance"])),
     ]
 
 
-def open_drain(index: int, reset: str, ground: str, asserted: str, supply: str, sink: tuple[float, float]) -> list[str]:
-    """A transistor to ground that needs the power-on voltage. Its conductance is never negative."""
-    valid_voltage, resistance = sink
+def open_drain(index: int, terminals: tuple[str, str], asserted: str, within: float, supply: str,
+               sink: tuple[float, float]) -> list[str]:
+    """A transistor from RESET to ground that needs the power-on voltage. Its conductance is never negative."""
+    (reset, ground), (valid_voltage, resistance), driven = terminals, sink, f"drivenz{index}"
     pulled = f"v(sinkz{index},{ground})"
     return [
+        *decision(driven, f"refz{index}", asserted, within),
         f"vsinkz{index} {reset} sinkz{index} 0",
-        (f"bsupz{index} sinkz{index} {ground} i={pulled}*(({asserted} ? "
+        (f"bsupz{index} sinkz{index} {ground} i={pulled}*(({yes(driven)} ? "
          f"0.5*(1+tanh(({supply}-{valid_voltage:.17g})/{_SWITCH_WIDTH_V}))/{resistance:.17g} : 0)+1n)"),
     ]
 

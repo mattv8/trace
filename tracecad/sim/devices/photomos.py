@@ -3,6 +3,7 @@
 import math
 
 from ..connectivity import Element
+from .decisions import decision, doubt, doubt_guard, margin, reference, state
 
 TERMINALS = ("anode", "cathode", "a", "b")
 CURRENTS = ("led", "contact")
@@ -16,9 +17,17 @@ DEFAULTS = {
     "turn_off_time": 0.08e-3,
 }
 LIMITATIONS = [
-    ("Typical behavioral approximation, not measured validation. The contact closes after the turn-on time above the "
-     "operate current and opens after the turn-off time below the release current; between the two it keeps its state. "
-     "Pulses shorter than that add up, as charge on the gate of the output transistors."),
+    ("Typical behavioral approximation, not measured validation. The turn-on time counts from the LED current passing the "
+     "operate current to the contact closing, the turn-off time from it passing the release current to the contact "
+     "opening. Between the two currents the contact keeps its state. Panasonic measures from the edge of the LED current "
+     "to 90 % and 10 % of the load."),
+    ("Shorter pulses add up: the charge that moves the contact rises and falls evenly, and an open contact that has rested "
+     "closes at half of it. After less than twice the turn-on time the contact therefore opens sooner."),
+    ("At every solver setting the contact does what these rules give for the accepted steps, with thresholds within "
+     "0.05 % and times within 1 %. Every further crossing of a threshold while a time is being counted can add an error of "
+     "0.1 % of the shorter switching time, 80 ns with the typical values. With many short pulses, set max_step_s well below "
+     "the shortest time that the current stays on either side of a threshold. A run that does not decide it is refused. A "
+     "real part spreads far more."),
     "The switching times are those at 5 mA of LED current. At another current, declare the times of its datasheet curve.",
     ("A contact that takes away the current of its own LED chatters at a pace that is indicative only, or the run is "
      "refused. A real one can stay partly closed and heat up."),
@@ -27,8 +36,9 @@ LIMITATIONS = [
 VERSIONS = {
     "1": {
         "digest": "c714e161aa5237e7247484d66037fc5a05e2c4a4286bc20f46a6a250b373a32c",
-        "known_fault": ("The contact can close, and stay closed, although the LED current never reaches the operate "
-                        "current, for example behind a transistor that switches the LED."),
+        "known_fault": ("The contact can close and stay closed without its operate current, for example at 2.2 mA where "
+                        "3 mA are declared, when a transistor switches the LED."),
+        "cured_by": "2",
         "limitations": [
             "Typical behavioral approximation; switching times are 50% delays, not measured validation.",
             "No output capacitance, thermal behavior, isolation breakdown or LED reverse breakdown.",
@@ -37,7 +47,9 @@ VERSIONS = {
     "2": {},
 }
 # The gate charge runs on a 100 V scale. A switch element tolerates a 50 mV change per solver step, 0.05 % of it.
-_FULL_V = 100
+_FULL_V, _HALF_V = 100, 50
+_SHARPNESS = 500  # The LED current is followed within this fraction of the shorter switching time.
+_SHORTEST_S, _LONGEST_S = 1e-6, 1.0  # Relays with a photovoltaic driver need 10 us to 10 ms.
 
 
 def validate(parameters: dict) -> None:
@@ -48,6 +60,12 @@ def validate(parameters: dict) -> None:
         raise ValueError("PhotoMOS parameters must be finite, positive and bounded")
     if parameters["release_current"] >= parameters["operate_current"]:
         raise ValueError("release current must be below operate current")
+
+
+def guards(part: Element, index: int) -> list[dict]:
+    if part.manifest.get("version") == "1":
+        return []
+    return [doubt_guard(part.ref, f"{name}z{index}", "the LED current") for name in ("lit", "dark")]
 
 
 def emit(part: Element, index: int, fault: str | None) -> list[str]:
@@ -66,37 +84,51 @@ def emit(part: Element, index: int, fault: str | None) -> list[str]:
         return [*lines, f"rcontact{z} {contact} {b} 1e-6"]
     if fault == "contact_open":
         return lines
-    drive, half = (_switched_drive, 0.5) if part.manifest.get("version") == "1" else (_gate_charge, _FULL_V / 2)
+    if part.manifest.get("version") == "1":
+        drive, half = _switched_drive(p, z), 0.5
+    else:
+        _check_times(part)
+        drive, half = _gate_charge(p, z), _HALF_V
     return [
         *lines,
-        *drive(p, z),
+        *drive,
         (f".model outputsw{z} sw(ron={p['on_resistance']:.17g} "
          f"roff={p['off_resistance']:.17g} vt={half:.17g} vh=0)"),
         f"scontact{z} {contact} {b} state{z} 0 outputsw{z}",
     ]
 
 
-def _time_constants(p: dict) -> tuple[float, float]:
-    """A charge that starts empty or full is at one half after the declared turn-on or turn-off time."""
-    return p["turn_on_time"] / math.log(2), p["turn_off_time"] / math.log(2)
+def _check_times(part: Element) -> None:
+    for name in ("turn_on_time", "turn_off_time"):
+        if not _SHORTEST_S <= part.parameters[name] <= _LONGEST_S:
+            raise ValueError(f"{part.ref}: {name} of {part.parameters[name]:g} s is outside 1 us to 1 s, "
+                             "the range of relays with a photovoltaic driver")
 
 
 def _gate_charge(p: dict, z: str) -> list[str]:
     """Charge the gate above the operate current, discharge it below the release current and hold it in between.
 
     The held charge is the hysteresis. It belongs to the last accepted time point, so an iterate that the solver
-    discards leaves nothing behind.
+    discards leaves nothing behind. An even rate takes it from one end to the middle in the declared time.
     """
-    on_tau, off_tau = _time_constants(p)
-    led, state = f"i(vled{z})", f"v(state{z})"
+    shared, charge = f"ref{z}", f"state{z}"
+    lit, dark = f"lit{z}", f"dark{z}"
+    above, below = f"v(operate{z})>0", f"v(release{z})<0"
+    within = min(p["turn_on_time"], p["turn_off_time"]) / _SHARPNESS
+    # Even up to the last 0.1 V. A softer end would let the trapezoidal rule swing around it in long steps.
+    up = f"{_HALF_V / p['turn_on_time']:.17g}*min(10*({_FULL_V}-v({charge})),1)"
+    down = f"-{_HALF_V / p['turn_off_time']:.17g}*min(10*v({charge}),1)"
     return [
-        # The error control of the solver allows for the charge of a state. This bias keeps it away from zero: without
-        # it, at tight tolerances, no step is short enough for a charge that starts to move.
-        f"vbias{z} bias{z} 0 -{_FULL_V}",
-        f"cstate{z} state{z} bias{z} 1u",
-        f"rstate{z} state{z} 0 1e12",
-        (f"bstate{z} 0 state{z} i=1u*({led}>{p['operate_current']:.17g} ? ({_FULL_V}-{state})/{on_tau:.17g} : "
-         f"({led}<{p['release_current']:.17g} ? -{state}/{off_tau:.17g} : 0))"),
+        *reference(shared, within),
+        margin(f"operate{z}", f"i(vled{z})", p["operate_current"]),
+        margin(f"release{z}", f"i(vled{z})", p["release_current"]),
+        # The decisions keep the steps short where the current passes a limit. The charge counts the current itself, so that
+        # visits above and below add up however short they are.
+        *decision(lit, shared, above, within),
+        *decision(dark, shared, below, within),
+        *doubt(lit, shared, within),
+        *doubt(dark, shared, within),
+        *state(charge, shared, f"({above}) ? {up} : (({below}) ? {down} : 0)", f"({above}) ? {_FULL_V} : 0"),
     ]
 
 
@@ -104,7 +136,7 @@ def _switched_drive(p: dict, z: str) -> list[str]:
     """Version 1: a switch whose hysteresis also remembers iterates that the solver discarded."""
     midpoint = (p["operate_current"] + p["release_current"]) * 500
     hysteresis = (p["operate_current"] - p["release_current"]) * 500
-    on_tau, off_tau = _time_constants(p)
+    on_tau, off_tau = p["turn_on_time"] / math.log(2), p["turn_off_time"] / math.log(2)
     return [
         f"hcontrol{z} sense{z} 0 vled{z} 1000",
         f"vhigh{z} high{z} 0 1",
