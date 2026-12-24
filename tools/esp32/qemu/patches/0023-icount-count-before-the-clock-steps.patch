@@ -1,0 +1,72 @@
+From 6b81388d3c78094072dae45ca90b45f8925794ad Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Wed, 23 Dec 2026 18:15:30 -0700
+Subject: [PATCH] accel/tcg: icount: count what a CPU ran before the clock
+ steps
+
+When every CPU is idle, sleep=off steps the virtual clock to the next timer.
+A CPU goes idle inside tcg_cpu_exec, which runs without the BQL, and the CPU
+thread counts the instructions it ran only after that. A main loop iteration
+in between finds every CPU idle and steps a clock that lacks those
+instructions. They are added on top, and the timer fires that much late.
+
+Seen with an RMT guest: one edge of 3960 was 976 ns late, 122 instructions, in
+1 to 2 of 100 runs, and the others were identical. With a delay of 300 us put
+between the two, every run has 7 to 12 late edges, of 248 to 5056 ns. With the
+check below and the same delay, none is late and the runs are identical to the
+undisturbed one.
+
+Do not step the clock while a CPU has uncounted instructions. The CPU thread
+notifies the main loop when it finds every CPU idle after counting, so the step
+is not lost.
+---
+ accel/tcg/icount-common.c | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index 3646f65..d5dfcc7 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -288,6 +288,23 @@ static void icount_timer_cb(void *opaque)
+     icount_warp_rt();
+ }
+ 
++/*
++ * Whether a CPU has run instructions that are not counted yet. A CPU goes idle
++ * inside tcg_cpu_exec, without the BQL, and the CPU thread counts what it ran
++ * after that (icount_process_data, which also clears the budget).
++ */
++static bool icount_uncounted(void)
++{
++    CPUState *cpu;
++
++    CPU_FOREACH(cpu) {
++        if (qatomic_read_i64(&cpu->icount_budget)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ void icount_start_warp_timer(void)
+ {
+     int64_t clock;
+@@ -316,6 +333,15 @@ void icount_start_warp_timer(void)
+             return;
+         }
+ 
++        /*
++         * The clock lacks those instructions: a step to the next deadline now
++         * would end that many after it. The CPU thread notifies the main loop
++         * when it has counted them, and the step is made then.
++         */
++        if (icount_uncounted()) {
++            return;
++        }
++
+         if (qtest_enabled()) {
+             /* When testing, qtest commands advance icount.  */
+             return;
+-- 
+2.54.0 (Apple Git-157)
+

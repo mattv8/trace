@@ -1,0 +1,71 @@
+From 37e0580624f78162c810c54d71805684c907b128 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Wed, 23 Dec 2026 19:45:20 -0700
+Subject: [PATCH] target/xtensa: a masked watchpoint does not stop the access
+
+A store to a word with a data watchpoint, while debug exceptions were masked,
+never completed: no exception was raised, and the CPU made the same access again
+without end. No instruction was counted, so the virtual clock stood still and the
+emulator hung.
+
+"All debug exceptions (ICOUNT, IBREAK, DBREAK, BREAK, BREAK.N) are disabled when
+CINTLEVEL >= DEBUGLEVEL" (Xtensa ISA Reference Manual, 4.7.6.4). Ask for the level
+before a watchpoint fires, as xtensa_debug_check_breakpoint does for a
+breakpoint. ESP-IDF sets a watchpoint at the end of each task's stack, and a CPU
+whose program has been overwritten, after a reset of the other CPU alone, stored
+there at interrupt level 13.
+---
+ target/xtensa/cpu.c        |  1 +
+ target/xtensa/cpu.h        |  1 +
+ target/xtensa/dbg_helper.c | 11 +++++++++++
+ 3 files changed, 13 insertions(+)
+
+diff --git a/target/xtensa/cpu.c b/target/xtensa/cpu.c
+index b8b2915..64ffebf 100644
+--- a/target/xtensa/cpu.c
++++ b/target/xtensa/cpu.c
+@@ -241,6 +241,7 @@ static const TCGCPUOps xtensa_tcg_ops = {
+     .do_transaction_failed = xtensa_cpu_do_transaction_failed,
+     .do_unaligned_access = xtensa_cpu_do_unaligned_access,
+     .debug_check_breakpoint = xtensa_debug_check_breakpoint,
++    .debug_check_watchpoint = xtensa_debug_check_watchpoint,
+ #endif /* !CONFIG_USER_ONLY */
+ };
+ 
+diff --git a/target/xtensa/cpu.h b/target/xtensa/cpu.h
+index 37c444f..88e7f2c 100644
+--- a/target/xtensa/cpu.h
++++ b/target/xtensa/cpu.h
+@@ -593,6 +593,7 @@ void xtensa_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr, vaddr addr,
+                                       MemTxResult response, uintptr_t retaddr);
+ hwaddr xtensa_cpu_get_phys_page_debug(CPUState *cpu, vaddr addr);
+ bool xtensa_debug_check_breakpoint(CPUState *cs);
++bool xtensa_debug_check_watchpoint(CPUState *cs, CPUWatchpoint *wp);
+ #endif
+ void xtensa_cpu_dump_state(CPUState *cpu, FILE *f, int flags);
+ void xtensa_count_regs(const XtensaConfig *config,
+diff --git a/target/xtensa/dbg_helper.c b/target/xtensa/dbg_helper.c
+index 5546c82..f89541c 100644
+--- a/target/xtensa/dbg_helper.c
++++ b/target/xtensa/dbg_helper.c
+@@ -81,6 +81,17 @@ bool xtensa_debug_check_breakpoint(CPUState *cs)
+     return false;
+ }
+ 
++/*
++ * Debug exceptions are disabled while CINTLEVEL >= DEBUGLEVEL (Xtensa ISA
++ * Reference Manual, 4.7.6.4): the access goes on.
++ */
++bool xtensa_debug_check_watchpoint(CPUState *cs, CPUWatchpoint *wp)
++{
++    CPUXtensaState *env = cpu_env(cs);
++
++    return xtensa_get_cintlevel(env) < env->config->debug_level;
++}
++
+ static void set_dbreak(CPUXtensaState *env, unsigned i, uint32_t dbreaka,
+         uint32_t dbreakc)
+ {
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,1248 @@
+From 0423dd94a136357edadeac672688e2c6f0410709 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Wed, 23 Dec 2026 17:03:55 -0700
+Subject: [PATCH] esp32: chip enable and supply voltage from the lab script
+
+Two lines of the lab script describe the whole chip:
+
+  E <time_ns> <0|1>   the chip enable, CHIP_PU (1 from time 0 without a line)
+  V <time_ns> <mv>    the supply voltage, kept for the brown-out detector
+
+The event stream gets each line with the time at which it was applied.
+
+A low enable powers the chip down (ESP32 datasheet v5.3, section 2.5.3 and
+table 4-2). At the fall the whole chip resets with cause power-on, the
+on-chip memories lose their contents, and both CPUs and the boot watchdog are
+held. Every pad is output-disabled with the pull of the datasheet's column "At
+Reset". At the rise the chip boots. The tap has one R record for the cycle, at
+the fall. The flash is a chip of its own and keeps its contents. A low level at
+time 0 delays the first boot. A pulse shorter than the 50 us that the datasheet
+asks for (table 2-4, tRST) resets the model and is reported as a U record of
+block chip_pu.
+
+An enable edge resets the chip from the lab's own timer, never from a register
+write, which runs inside a CPU's translated code. A reset that was requested
+before the fall is dropped, and a scheduled fault that is due while the enable
+is low fails the run.
+
+A boot after a power cycle has to start from the state of the first boot. The
+resets of RTC_CNTL, DPORT and the SPI controllers now cover the registers they
+left alone, as TRM 7.1.1 says for a system and a core reset, and a power cycle
+clears the CPU registers and restarts the cycle counter.
+---
+ hw/gpio/esp32_gpio.c                 | 112 +++++++--
+ hw/misc/esp32_dport.c                |   8 +
+ hw/misc/esp32_rtc_cntl.c             |  22 +-
+ hw/ssi/esp32_spi.c                   |   8 +
+ hw/xtensa/esp32.c                    | 133 +++++++++-
+ hw/xtensa/esp32_fault.c              |   5 +
+ include/hw/gpio/esp32_gpio.h         |  19 +-
+ include/hw/misc/esp32_rtc_cntl.h     |   6 +
+ include/hw/xtensa/esp32.h            |   8 +
+ tests/qtest/esp32-lab.h              | 191 ++++++++++++++
+ tests/qtest/meson.build              |   1 +
+ tests/qtest/trace-esp32-power-test.c | 361 +++++++++++++++++++++++++++
+ 12 files changed, 845 insertions(+), 29 deletions(-)
+ create mode 100644 tests/qtest/esp32-lab.h
+ create mode 100644 tests/qtest/trace-esp32-power-test.c
+
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index f239aee..ca9cbf9 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -750,10 +750,19 @@ static bool esp32_gpio_is_gpio_func(unsigned mcu_sel)
+ static const uint8_t esp32_gpio_iomux_reset_pull[ESP_GPIO_MAX_PINS];
+ 
+ /*
+- * The pull a pad has at reset, from the reset table of the IO_MUX registers:
+- * up for 3, down for 2, none otherwise. Every reset that resets the GPIO model
+- * gives the pads this pull.
++ * The pull of a pad while the chip is held in reset: ESP32 datasheet v5.3,
++ * appendix A.4 (IO_MUX), column "At Reset". GPIO13 and GPIO14 get the pull of
++ * the reset table (up for 3, down for 2) only after the reset.
+  */
++static char esp32_gpio_held_pull(unsigned pad)
++{
++    if (pad == 13 || pad == 14) {
++        return 'N';
++    }
++    return esp32_gpio_pull_of(esp32_gpio_iomux_reset_pull[pad] == 3,
++                              esp32_gpio_iomux_reset_pull[pad] == 2);
++}
++
+ /*
+  * Resolves one pad's output: a visible hold, then its RTC routing, then its
+  * IO_MUX function, then the GPIO matrix. The pull is reported with the drive
+@@ -776,6 +785,12 @@ static void esp32_gpio_resolve_pad(Esp32GpioState *s, unsigned pad)
+                  esp32_gpio_no_output_state(pad));
+         return;
+     }
++    if (s->chip_off) {
++        /* Datasheet, appendix A.1, note 9: "During reset, all pins are output-disabled" */
++        snprintf(state, ESP32_GPIO_STATE_LEN, "Z %c %s", esp32_gpio_held_pull(pad),
++                 s->reset_pad_iomux & BIT_ULL(pad) ? "reset-pad" : "reset-oe");
++        return;
++    }
+ 
+     n = esp32_gpio_route_cands(pad, cands);
+     route = esp32_gpio_route(s, cands, n);
+@@ -1946,17 +1961,22 @@ static void esp32_gpio_reset_hold(Object *obj, ResetType type)
+ /* ADC1 is on GPIO32 to GPIO39; a pad takes no more than its supply */
+ #define LAB_FIRST_ANALOG_PIN 32
+ #define LAB_MAX_MV 3300
++/* A circuit may overshoot the chip's rating: that is a finding of the circuit's side */
++#define LAB_MAX_SUPPLY_MV 10000
++#define LAB_MAX_NS 60000000000ULL
+ 
+ /* Digital contact harness. External levels never modify the output tap. */
+ typedef struct {
+     int64_t deadline;
+     int source;
+     unsigned pin;
+-    char level;             /* LAB_ANALOG: the edge sets a voltage */
+-    unsigned mv;
++    char level;             /* a logic level, or one of the kinds below */
++    unsigned value;         /* of the kinds below: millivolts, or the enable level */
+ } LabEdge;
+ 
+ #define LAB_ANALOG 'A'
++#define LAB_ENABLE 'E'
++#define LAB_SUPPLY 'V'
+ 
+ typedef struct {
+     int source;
+@@ -1977,6 +1997,7 @@ typedef struct Esp32Lab {
+     char command[32];
+     unsigned used;
+     unsigned emitted;
++    bool applying;
+ } Esp32Lab;
+ 
+ static void lab_invalid(void)
+@@ -2001,12 +2022,34 @@ static void lab_apply_voltage(Esp32GpioState *s, LabEdge edge, int64_t now)
+     char line[80];
+ 
+     input->has_voltage = true;
+-    input->mv = edge.mv;
++    input->mv = edge.value;
+     snprintf(line, sizeof(line), "A %" PRId64 " %u %u\n", now, edge.pin,
+-             edge.mv);
++             edge.value);
+     lab_emit(s, line);
+ }
+ 
++void esp32_gpio_set_lab_power(Esp32GpioState *s, const Esp32LabPowerOps *ops,
++                              void *opaque)
++{
++    s->lab_power = ops;
++    s->lab_power_opaque = opaque;
++}
++
++static void lab_apply_power(Esp32GpioState *s, LabEdge edge, int64_t now)
++{
++    char line[80];
++
++    snprintf(line, sizeof(line), "%c %" PRId64 " %u\n", edge.level, now,
++             edge.value);
++    lab_emit(s, line);
++    if (edge.level == LAB_SUPPLY) {
++        s->lab_power->set_supply(s->lab_power_opaque, edge.value);
++    } else {
++        s->chip_off = !edge.value;
++        s->lab_power->set_enable(s->lab_power_opaque, edge.value);
++    }
++}
++
+ bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv)
+ {
+     Esp32GpioState *s = opaque;
+@@ -2032,6 +2075,10 @@ static void lab_apply(Esp32GpioState *s, LabEdge edge, int64_t now)
+         lab_apply_voltage(s, edge, now);
+         return;
+     }
++    if (level == LAB_ENABLE || level == LAB_SUPPLY) {
++        lab_apply_power(s, edge, now);
++        return;
++    }
+     if (level == 'Z' && s->lab->inputs[edge.pin].pull) {
+         level = s->lab->inputs[edge.pin].pull;
+     }
+@@ -2050,26 +2097,41 @@ static void lab_apply(Esp32GpioState *s, LabEdge edge, int64_t now)
+     lab_emit(s, line);
+ }
+ 
+-static void lab_dispatch(void *opaque)
++/*
++ * Applies the edges that are due, in order. An enable edge resets the chip. The
++ * reset resolves the pads and so comes back here, where the outer call goes on
++ * with what it scheduled. A register write comes here from inside a CPU's
++ * translated code, where no reset can run: it stops in front of an enable edge
++ * and leaves it to the timer (may_reset).
++ */
++static void lab_run(Esp32GpioState *s, bool may_reset)
+ {
+-    Esp32GpioState *s = opaque;
+     Esp32Lab *lab = s->lab;
+     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     LabEdge *head;
+ 
+-    if (!esp32_trace_in_window(now)) {
++    if (lab->applying || !esp32_trace_in_window(now)) {
+         return;
+     }
+     while ((head = g_queue_peek_head(&lab->pending))) {
+-        if (head->deadline > now) {
+-            timer_mod_ns(lab->timer, head->deadline);
++        LabEdge edge = *head;
++
++        if (edge.deadline > now || (edge.level == LAB_ENABLE && !may_reset)) {
++            timer_mod_ns(lab->timer, edge.deadline);
+             break;
+         }
+-        lab_apply(s, *head, now);
+         g_free(g_queue_pop_head(&lab->pending));
++        lab->applying = true;
++        lab_apply(s, edge, now);
++        lab->applying = false;
+     }
+ }
+ 
++static void lab_timer(void *opaque)
++{
++    lab_run(opaque, true);
++}
++
+ static void lab_schedule(Esp32GpioState *s, LabEdge edge)
+ {
+     GQueue *queue = &s->lab->pending;
+@@ -2111,7 +2173,7 @@ static void lab_sample(Esp32GpioState *s, int64_t now)
+         lab_schedule(s, (LabEdge){ now + input->delay, input->source,
+                                    i, level });
+     }
+-    lab_dispatch(s);
++    lab_run(s, false);
+ }
+ 
+ static uint64_t lab_number(const char *field, uint64_t max)
+@@ -2161,11 +2223,11 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+             lab_invalid();
+         }
+         input->source = source;
+-        input->delay = lab_number(fields[3], 60000000000ULL);
++        input->delay = lab_number(fields[3], LAB_MAX_NS);
+         input->inverted = lab_number(fields[4], 1);
+     } else if (count == (live ? 3 : 4) && !strcmp(fields[0], "I")) {
+         int64_t when = live ? qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)
+-                            : lab_number(fields[1], 60000000000ULL);
++                            : lab_number(fields[1], LAB_MAX_NS);
+         char level = '0' + lab_number(fields[count - 1], 1);
+ 
+         pin = lab_pin(fields[count - 2]);
+@@ -2176,8 +2238,16 @@ static void lab_line(Esp32GpioState *s, const char *line, bool live)
+         }
+         input->scripted = !live;
+         lab_schedule(s, (LabEdge){ when, -1, pin, level });
++    } else if (!live && count == 3 && s->lab_power &&
++               (!strcmp(fields[0], "E") || !strcmp(fields[0], "V"))) {
++        char kind = fields[0][0];
++        int64_t when = lab_number(fields[1], LAB_MAX_NS);
++
++        lab_schedule(s, (LabEdge){ when, -1, 0, kind,
++                                   lab_number(fields[2], kind == LAB_ENABLE ? 1
++                                              : LAB_MAX_SUPPLY_MV) });
+     } else if (!live && count == 4 && !strcmp(fields[0], "A")) {
+-        int64_t when = lab_number(fields[1], 60000000000ULL);
++        int64_t when = lab_number(fields[1], LAB_MAX_NS);
+ 
+         pin = lab_pin(fields[2]);
+         input = &s->lab->inputs[pin];
+@@ -2208,7 +2278,7 @@ static void lab_read(void *opaque, const uint8_t *buf, int size)
+             lab->command[lab->used] = 0;
+             lab_line(s, lab->command, true);
+             lab->used = 0;
+-            lab_dispatch(s);
++            lab_run(s, false);
+         } else if (!buf[i] || lab->used >= sizeof(lab->command) - 1) {
+             lab_invalid();
+         } else {
+@@ -2235,7 +2305,7 @@ static void lab_init(Esp32GpioState *s)
+     for (unsigned i = 0; i < ESP_GPIO_MAX_PINS; i++) {
+         s->lab->inputs[i].source = -1;
+     }
+-    s->lab->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lab_dispatch, s);
++    s->lab->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lab_timer, s);
+     lab_emit(s, "trace-lab 1\n");
+     file = fopen(s->lab_script, "r");
+     if (!file) {
+@@ -2253,7 +2323,9 @@ static void lab_init(Esp32GpioState *s)
+     if (ferror(file) || fclose(file)) {
+         lab_invalid();
+     }
+-    lab_sample(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    /* The edges at time zero come first: the enable decides what the pads show */
++    lab_run(s, true);
++    esp32_gpio_resolve_all(s, false);
+     qemu_chr_fe_set_handlers(&s->lab_control, lab_can_read, lab_read, NULL,
+                              NULL, s, NULL, true);
+ }
+diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
+index 4935ed1..6c12fbe 100644
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -394,6 +394,10 @@ static void esp32_cache_reset(Esp32CacheState *cs)
+ {
+     esp32_cache_region_reset(&cs->drom0);
+     esp32_cache_region_reset(&cs->iram0);
++    /* The registers of the machine's start: both caches are off */
++    cs->cache_ctrl_reg = 0;
++    cs->cache_ctrl1_reg = 0;
++    esp32_cache_state_update(cs);
+ }
+ 
+ static uint64_t esp32_cache_ill_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -458,6 +462,10 @@ static void esp32_dport_reset_hold(Object *obj, ResetType type)
+     s->perip_clk_en = ESP32_DPORT_PERIP_CLK_EN_RESET;
+     s->perip_rst_en = ESP32_DPORT_PERIP_RST_EN_RESET;
+     esp32_dport_drive_periph(s);
++    s->cpuperiod_sel = 0;
++    s->slave_spi_config_reg = 0;
++    qemu_irq_lower(s->flash_enc_en_gpio);
++    qemu_irq_lower(s->flash_dec_en_gpio);
+     esp32_cache_reset(&s->cache_state[0]);
+     esp32_cache_reset(&s->cache_state[1]);
+     qemu_irq_lower(s->appcpu_stall_req);
+diff --git a/hw/misc/esp32_rtc_cntl.c b/hw/misc/esp32_rtc_cntl.c
+index cc91c9d..8ef9f1e 100644
+--- a/hw/misc/esp32_rtc_cntl.c
++++ b/hw/misc/esp32_rtc_cntl.c
+@@ -436,6 +436,12 @@ bool esp32_rtc_cntl_brownout(Esp32RtcCntlState *s)
+     return true;
+ }
+ 
++void esp32_rtc_cntl_set_supply(Esp32RtcCntlState *s, unsigned mv)
++{
++    s->supply_known = true;
++    s->supply_mv = mv;
++}
++
+ /*
+  * A reset that includes the RTC domain puts the clock selection back to its
+  * reset value (the crystal; TRM 7.2.3, SOC_CLK_SEL) and reapplies the clock
+@@ -455,16 +461,24 @@ static void esp32_rtc_clock_power_on(Esp32RtcCntlState *s)
+ }
+ 
+ /*
+- * The RTC domain's reset returns the clock selects to power-on and clears the
+- * BB_PLL force-down bit (its reset value 0). Other OPTIONS0 bits are not reset
+- * here; a digital reset does not come here, so it keeps the bit.
++ * The RTC domain's reset resets every register of the block (TRM 7.1.1: a
++ * system reset "resets all the registers on the chip, including those of the
++ * RTC"), to the values of the machine's start. A digital reset does not come
++ * here: the RTC keeps its registers.
+  */
+ static void esp32_rtc_cntl_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32RtcCntlState *s = ESP32_RTC_CNTL(obj);
+ 
+     s->time_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    s->options0_reg &= ~ESP32_RTC_OPTIONS0_BBPLL_FORCE_PD;
++    s->time_reg = 0;
++    s->options0_reg = 0;
++    s->sw_cpu_stall_reg = 0;
++    memset(s->scratch_reg, 0, sizeof(s->scratch_reg));
++    for (int i = 0; i < ESP32_CPU_COUNT; i++) {
++        s->stat_vector_sel[i] = true;
++    }
++    esp32_rtc_update_cpu_stall(s);
+     esp32_rtc_clock_power_on(s);
+     esp32_rtc_update_clk(s);
+     /* The RTC domain's brown-out registers reset with it (the SDK reset value) */
+diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
+index 0878c44..61c3731 100644
+--- a/hw/ssi/esp32_spi.c
++++ b/hw/ssi/esp32_spi.c
+@@ -399,6 +399,14 @@ static const MemoryRegionOps esp32_spi_ops = {
+ static void esp32_spi_reset_hold(Object *obj, ResetType type)
+ {
+     Esp32SpiState *s = ESP32_SPI(obj);
++    s->addr_reg = 0;
++    s->ctrl_reg = 0;
++    s->ctrl1_reg = 0;
++    s->ctrl2_reg = 0;
++    s->user_reg = 0;
++    s->mosi_dlen_reg = 0;
++    s->miso_dlen_reg = 0;
++    memset(s->data_reg, 0, sizeof(s->data_reg));
+     s->pin_reg = 0x6;
+     s->user1_reg = FIELD_DP32(0, SPI_USER1, ADDR_BITLEN, 23);
+     s->user1_reg = FIELD_DP32(s->user1_reg, SPI_USER1, DUMMY_CYCLELEN, 7);
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index 7999364..1cbaa45 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -217,6 +217,100 @@ void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
+     esp32_soc_reset_with(soc, &esp32_reset_specs[kind]);
+ }
+ 
++/* CHIP_PU has to stay low this long to reset the chip (ESP32 datasheet v5.3, table 2-4, tRST) */
++#define ESP32_CHIP_PU_MIN_LOW_NS 50000
++
++/*
++ * The chip enable, CHIP_PU (E lines of the lab script). A low level powers the
++ * chip down (ESP32 datasheet v5.3, section 2.5.3 and table 4-2): the whole chip
++ * resets with cause power-on at the fall, and is held there. At the rise it
++ * boots. Before the machine's first reset the level is only noted: that reset
++ * takes it.
++ */
++static void esp32_set_chip_enable(void *opaque, bool enabled)
++{
++    Esp32SocState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    if (enabled == !s->chip_off) {
++        return;
++    }
++    s->chip_off = !enabled;
++    if (!s->reset_done) {
++        return;
++    }
++    if (s->chip_off) {
++        s->chip_off_ns = now;
++    } else if (s->chip_off_ns && now - s->chip_off_ns < ESP32_CHIP_PU_MIN_LOW_NS) {
++        /* The chip may not have been reset by this pulse; the model has */
++        esp32_trace_unmodelled("chip_pu", 0, now - s->chip_off_ns);
++    }
++    esp32_soc_reset_with(s, &esp32_reset_specs[ESP32_RESET_POWERON]);
++}
++
++/* The supply voltage of the chip (V lines of the lab script) */
++static void esp32_set_supply(void *opaque, unsigned mv)
++{
++    Esp32SocState *s = opaque;
++
++    esp32_rtc_cntl_set_supply(&s->rtc_cntl, mv);
++}
++
++static const Esp32LabPowerOps esp32_lab_power_ops = {
++    .set_enable = esp32_set_chip_enable,
++    .set_supply = esp32_set_supply,
++};
++
++/*
++ * The on-chip memories without power. They read zero at the next power-up, as
++ * at the start of the machine; the chip does not define their contents.
++ */
++static void esp32_clear_memories(Esp32SocState *s)
++{
++    static const int regions[] = {
++        ESP32_MEMREGION_DRAM, ESP32_MEMREGION_IRAM, ESP32_MEMREGION_ICACHE0,
++        ESP32_MEMREGION_ICACHE1, ESP32_MEMREGION_RTCSLOW, ESP32_MEMREGION_RTCFAST_I,
++    };
++
++    for (size_t i = 0; i < ARRAY_SIZE(regions); i++) {
++        const struct MemmapEntry *region = &esp32_memmap[regions[i]];
++
++        /* The PRO CPU's view: the RTC fast memory is in no other */
++        address_space_set(CPU(&s->cpu[0])->as, region->base, 0, region->size,
++                          MEMTXATTRS_UNSPECIFIED);
++    }
++    if (s->dport.has_psram) {
++        memset(memory_region_get_ram_ptr(&s->dport.psram), 0,
++               memory_region_size(&s->dport.psram));
++        memory_region_set_dirty(&s->dport.psram, 0,
++                                memory_region_size(&s->dport.psram));
++    }
++}
++
++/*
++ * A CPU that gets power back: its registers, its cycle counter and the compare
++ * timers start over, as at the start of the machine. A reset alone keeps them.
++ */
++static void esp32_power_up_cpu(XtensaCPU *cpu)
++{
++    CPUXtensaState *env = &cpu->env;
++    const uint32_t prid = env->sregs[PRID];
++
++    memset(env->regs, 0, sizeof(env->regs));
++    memset(env->sregs, 0, sizeof(env->sregs));
++    memset(env->uregs, 0, sizeof(env->uregs));
++    memset(env->phys_regs, 0, sizeof(env->phys_regs));
++    memset(env->fregs, 0, sizeof(env->fregs));
++    env->windowbase_next = 0;
++    env->sregs[PRID] = prid;
++    for (unsigned i = 0; i < env->config->nccompare; i++) {
++        timer_del(env->ccompare[i].timer);
++    }
++    env->ccount_base = 0;
++    env->time_base = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    env->ccount_time = env->time_base;
++}
++
+ static void esp32_dig_reset(void *opaque, int n, int level)
+ {
+     if (level) {
+@@ -263,6 +357,15 @@ static void esp32_reset_check_clock(int64_t record_ns)
+ static void esp32_soc_reset(DeviceState *dev)
+ {
+     Esp32SocState *s = ESP32_SOC(dev);
++    bool power_down = s->chip_off && !s->chip_held;
++    bool power_up = s->chip_held && !s->chip_off;
++
++    s->reset_done = true;
++    if (s->chip_off && s->chip_held) {
++        /* A reset requested before the enable fell finds the chip in reset */
++        s->requested_reset = 0;
++        return;
++    }
+ 
+     uint32_t strap_mode = s->gpio.strap_mode;
+ 
+@@ -273,8 +376,14 @@ static void esp32_soc_reset(DeviceState *dev)
+         s->requested_reset = ESP32_SOC_RESET_ALL;
+     }
+     int64_t record_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+-    esp32_trace_reset(s->requested_reset, s->rtc_cntl.reset_cause[0],
+-                      s->rtc_cntl.reset_cause[1]);
++    /* The enable's fall wrote the record of the reset that its rise ends */
++    if (!power_up) {
++        esp32_trace_reset(s->requested_reset, s->rtc_cntl.reset_cause[0],
++                          s->rtc_cntl.reset_cause[1]);
++    }
++    if (power_down) {
++        esp32_clear_memories(s);
++    }
+     /*
+      * A reset that includes the peripherals ends their transmissions before the
+      * clock and gate changes it makes: those are not guest writes.
+@@ -308,10 +417,14 @@ static void esp32_soc_reset(DeviceState *dev)
+         for (int i = 0; i < ESP32_FRC_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->frc_timer[i]));
+         }
++        if (power_down || power_up) {
++            /* The boot watchdog starts with the boot, not while the chip is held */
++            s->timg[0].flash_boot_mode = flash_boot_mode && power_up;
++        }
+         for (int i = 0; i < ESP32_TIMG_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->timg[i]));
+         }
+-        s->timg[0].flash_boot_mode = flash_boot_mode;
++        s->timg[0].flash_boot_mode = flash_boot_mode && !s->chip_off;
+         for (int i = 0; i < ESP32_SPI_COUNT; ++i) {
+             device_cold_reset(DEVICE(&s->spi[i]));
+         }
+@@ -328,6 +441,17 @@ static void esp32_soc_reset(DeviceState *dev)
+ 
+         device_cold_reset(DEVICE(&s->rgb));
+     }
++    /*
++     * The hold begins or ends with the resets of the CPUs, the last step. Held
++     * earlier, both CPUs would be idle inside the reset, and the clock would
++     * skip ahead there (see esp32_soc_reset_with).
++     */
++    s->chip_held = s->chip_off;
++    if (power_up) {
++        for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
++            esp32_power_up_cpu(&s->cpu[i]);
++        }
++    }
+     if (s->requested_reset & ESP32_SOC_RESET_PROCPU) {
+         xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
+         remove_cpu_watchpoints(&s->cpu[0]);
+@@ -358,7 +482,7 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+     } else {
+         stall = s->rtc_cntl.cpu_stall_state[1] || s->dport.appcpu_stall_state || (!s->dport.appcpu_clkgate_state);
+     }
+-    stall = stall || s->fault_stall[n];
++    stall = stall || s->fault_stall[n] || s->chip_held;
+ 
+     if (stall != s->cpu[n].env.runstall) {
+         if (!stall) {
+@@ -845,6 +969,7 @@ static void esp32_soc_init(Object *obj)
+     object_property_add_alias(obj, "serial2", OBJECT(&s->uart[2]), "chardev");
+ 
+     object_initialize_child(obj, "gpio", &s->gpio, TYPE_ESP32_GPIO);
++    esp32_gpio_set_lab_power(&s->gpio, &esp32_lab_power_ops, s);
+     object_initialize_child(obj, "rmt", &s->rmt, TYPE_ESP32_RMT);
+     object_initialize_child(obj, "apbctrl", &s->apbctrl, TYPE_ESP32_APB_CTRL);
+ 
+diff --git a/hw/xtensa/esp32_fault.c b/hw/xtensa/esp32_fault.c
+index 85925b6..5063a28 100644
+--- a/hw/xtensa/esp32_fault.c
++++ b/hw/xtensa/esp32_fault.c
+@@ -465,6 +465,11 @@ static void fault_fire(void *opaque)
+     if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) == 0) {
+         return;
+     }
++    /* A chip that is held in reset (the lab script's enable) takes no action */
++    if (e->soc->chip_off) {
++        fault_fail(e->soc, e->index, "the chip enable is low");
++        return;
++    }
+     /*
+      * A reset that is already pending when the entry fires (the global request,
+      * or the SoC's pending scope) refuses the entry before its begin record. The
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 72bf9f4..967b50d 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -70,6 +70,17 @@ typedef enum Esp32MatrixLevel {
+ /* rise_ns: the time the pass read once, before its records; the pass does not step the clock */
+ typedef void (*Esp32GpioPadHighFn)(void *opaque, unsigned pad, int64_t rise_ns);
+ 
++/*
++ * What the lab script says about the whole chip: its enable (E lines) and its
++ * supply voltage in millivolts (V lines). Lines at time zero arrive while the
++ * GPIO device is realized. Every later enable edge comes from the lab's own
++ * timer, with no CPU inside translated code, so the chip can be reset at once.
++ */
++typedef struct Esp32LabPowerOps {
++    void (*set_enable)(void *opaque, bool enabled);
++    void (*set_supply)(void *opaque, unsigned mv);
++} Esp32LabPowerOps;
++
+ typedef struct Esp32GpioState {
+     SysBusDevice parent_obj;
+ 
+@@ -98,6 +109,10 @@ typedef struct Esp32GpioState {
+     CharBackend lab_events;
+     CharBackend lab_control;
+     struct Esp32Lab *lab;
++    const Esp32LabPowerOps *lab_power;
++    void *lab_power_opaque;
++    /* The chip enable is low: every pad is released, whatever is configured */
++    bool chip_off;
+     uint32_t out_off;       /* GPIO_OUT_REG offset */
+     uint32_t out_w1ts_off;  /* GPIO_OUT_W1TS_REG offset */
+     uint32_t out_w1tc_off;  /* GPIO_OUT_W1TC_REG offset */
+@@ -167,7 +182,9 @@ void esp32_gpio_set_pad_high_notify(Esp32GpioState *s, Esp32GpioPadHighFn fn,
+  */
+ bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv);
+ 
+-/* Releases (or restores) every pad, as EN low does; a model rule, see the .c file */
++/* Sets the receiver of the script's E and V lines, before the device is realized */
++void esp32_gpio_set_lab_power(Esp32GpioState *s, const Esp32LabPowerOps *ops,
++                              void *opaque);
+ 
+ typedef struct Esp32GpioClass {
+     SysBusDeviceClass parent_class;
+diff --git a/include/hw/misc/esp32_rtc_cntl.h b/include/hw/misc/esp32_rtc_cntl.h
+index 544d327..00d948b 100644
+--- a/include/hw/misc/esp32_rtc_cntl.h
++++ b/include/hw/misc/esp32_rtc_cntl.h
+@@ -75,6 +75,9 @@ typedef struct Esp32RtcCntlState {
+     uint32_t int_ena_reg;
+     uint32_t int_raw_reg;
+     uint32_t brown_out_reg;
++    /* The chip's supply, in millivolts, once the lab script has declared one */
++    bool supply_known;
++    unsigned supply_mv;
+     uint32_t scratch_reg[ESP32_RTC_CNTL_SCRATCH_REG_COUNT];
+     Esp32ResetCause reset_cause[ESP32_CPU_COUNT];
+     bool stat_vector_sel[ESP32_CPU_COUNT];
+@@ -127,5 +130,8 @@ REG32(RTC_CNTL_DATE,   0x13c)
+  */
+ bool esp32_rtc_cntl_brownout(Esp32RtcCntlState *s);
+ 
++/* The supply voltage from now on: a property of the circuit, which no reset changes */
++void esp32_rtc_cntl_set_supply(Esp32RtcCntlState *s, unsigned mv);
++
+ /* Drives the RTC interrupt level again (after the matrix reset) */
+ void esp32_rtc_cntl_redrive_irq(Esp32RtcCntlState *s);
+diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
+index 17dbff1..2c4c923 100644
+--- a/include/hw/xtensa/esp32.h
++++ b/include/hw/xtensa/esp32.h
+@@ -71,6 +71,14 @@ typedef struct Esp32SocState {
+ 
+     uint32_t requested_reset;
+ 
++    /* The chip enable (lab script, E lines) is low */
++    bool chip_off;
++    /* The whole-chip reset of the low level is done: nothing runs until it rises */
++    bool chip_held;
++    /* The machine's first reset has run; the time the enable last fell */
++    bool reset_done;
++    int64_t chip_off_ns;
++
+     /* Stall levels of scheduled faults (ESP32_FAULT_STALL_GPIO), per CPU */
+     bool fault_stall[ESP32_CPU_COUNT];
+     /* The first error of the scheduled faults: the device's own callbacks stop */
+diff --git a/tests/qtest/esp32-lab.h b/tests/qtest/esp32-lab.h
+new file mode 100644
+index 0000000..6589095
+--- /dev/null
++++ b/tests/qtest/esp32-lab.h
+@@ -0,0 +1,191 @@
++/*
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Helpers of the qtests that run the classic ESP32 machine with a lab script. A
++ * test program has one machine at a time. Its files are in the directory of the
++ * tap: the script, the event stream, and what a test adds.
++ */
++
++#ifndef TESTS_QTEST_ESP32_LAB_H
++#define TESTS_QTEST_ESP32_LAB_H
++
++#include "qemu/bitops.h"
++#include "esp32-tap.h"
++
++/* The bound of a test's run, 20 s: every record of a test lies before it */
++#define END_NS "20000000000"
++
++#define FLASH_BYTES (4 * 1024 * 1024)
++
++#define SPI1_BASE 0x3ff42000
++#define SPI_CMD 0x00
++#define SPI_ADDR 0x04
++#define SPI_MISO_DLEN 0x2c
++#define SPI_W0 0x80
++#define SPI_READ BIT(31)
++#define SPI_WREN BIT(30)
++#define SPI_PP BIT(25)
++
++#define TIMG1_BASE 0x3ff60000
++#define TIMG_WDTCONFIG0 0x48
++#define TIMG_WDTCONFIG1 0x4c
++#define TIMG_WDTCONFIG2 0x50
++#define WDT_RESETS_SYSTEM (BIT(31) | 3u << 29)
++
++static Esp32TapFile tap;
++
++static inline char *lab_arguments(const char *script, const char *extra)
++{
++    g_autofree char *script_path = g_build_filename(tap.dir, "script", NULL);
++    g_autofree char *events_path = g_build_filename(tap.dir, "events", NULL);
++
++    g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
++    return g_strdup_printf(
++        "%s -global driver=esp32.gpio,property=lab-script,value=%s "
++        "-chardev file,id=events,path=%s "
++        "-global driver=esp32.gpio,property=lab-events,value=events "
++        "-chardev null,id=control "
++        "-global driver=esp32.gpio,property=lab-control,value=control",
++        extra, script_path, events_path);
++}
++
++/* Starts the machine with a tap and a lab script */
++static inline QTestState *start_with(const char *script, const char *machine,
++                                     const char *extra)
++{
++    g_autofree char *arguments = NULL;
++
++    esp32_tap_open(&tap);
++    arguments = lab_arguments(script, extra);
++    return esp32_tap_start_args(&tap, machine, arguments);
++}
++
++static inline QTestState *start(const char *script)
++{
++    return start_with(script, "esp32,trace-end-ns=" END_NS, "");
++}
++
++/* As start, with an erased flash */
++static inline QTestState *start_with_flash(const char *script)
++{
++    g_autofree char *flash = NULL;
++    g_autofree char *drive = NULL;
++    g_autofree char *arguments = NULL;
++    g_autofree char *erased = g_malloc(FLASH_BYTES);
++
++    esp32_tap_open(&tap);
++    flash = g_build_filename(tap.dir, "flash", NULL);
++    memset(erased, 0xff, FLASH_BYTES);
++    g_assert_true(g_file_set_contents(flash, erased, FLASH_BYTES, NULL));
++    drive = g_strdup_printf("-drive file=%s,if=mtd,format=raw", flash);
++    arguments = lab_arguments(script, drive);
++    return esp32_tap_start_args(&tap, "esp32,trace-end-ns=" END_NS, arguments);
++}
++
++static inline void remove_files(void)
++{
++    static const char *const names[] = { "script", "events", "flash", "qemu.sh",
++                                         "stderr" };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(names); i++) {
++        g_autofree char *path = g_build_filename(tap.dir, names[i], NULL);
++
++        g_unlink(path);
++    }
++    esp32_tap_close(&tap);
++}
++
++static inline void stop(QTestState *qts)
++{
++    qtest_quit(qts);
++    remove_files();
++}
++
++static inline char *read_file(const char *name)
++{
++    g_autofree char *path = g_build_filename(tap.dir, name, NULL);
++    char *text = NULL;
++
++    g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
++    return text;
++}
++
++static inline void expect_events(const char *expected)
++{
++    g_autofree char *text = read_file("events");
++    g_autofree char *all = g_strconcat("trace-lab 1\n", expected, NULL);
++
++    g_assert_cmpstr(text, ==, all);
++}
++
++/* The records of one kind, one per line, after the start of the run */
++static inline char *records_of(char kind)
++{
++    g_autofree char *text = read_file("tap.txt");
++    g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
++    GString *found = g_string_new(NULL);
++    bool started = false;
++
++    for (char **line = lines; *line; line++) {
++        if (started && **line == kind) {
++            g_string_append_printf(found, "%s\n", *line);
++        }
++        started = started || g_str_equal(*line, "R 0 f 1 1");
++    }
++    g_assert_true(started);
++    return g_string_free(found, FALSE);
++}
++
++static inline void expect_records(char kind, const char *expected)
++{
++    g_autofree char *found = records_of(kind);
++
++    g_assert_cmpstr(found, ==, expected);
++}
++
++static inline void expect_pad(QTestState *qts, unsigned pad,
++                              const char *expected)
++{
++    g_autofree char *name = g_strdup_printf("pad%u", pad);
++    QDict *response = qtest_qmp(qts,
++        "{'execute': 'qom-get', 'arguments': "
++        "{'path': '/machine/soc/gpio', 'property': %s}}", name);
++
++    g_assert_cmpstr(qdict_get_try_str(response, "return"), ==, expected);
++    qobject_unref(response);
++}
++
++/* A watchdog of timer group 1 that resets the system after ticks of 25 ns */
++static inline void start_watchdog(QTestState *qts, uint32_t ticks)
++{
++    qtest_writel(qts, TIMG1_BASE + TIMG_WDTCONFIG1, 1u << 16);
++    qtest_writel(qts, TIMG1_BASE + TIMG_WDTCONFIG2, ticks);
++    qtest_writel(qts, TIMG1_BASE + TIMG_WDTCONFIG0, WDT_RESETS_SYSTEM);
++}
++
++/* The main loop applies a requested reset after the clock step that caused it */
++static inline void wait_for_resets(QTestState *qts, unsigned count)
++{
++    while (count--) {
++        qtest_qmp_eventwait(qts, "RESET");
++    }
++}
++
++static inline uint32_t flash_word(QTestState *qts, uint32_t address)
++{
++    qtest_writel(qts, SPI1_BASE + SPI_ADDR, address);
++    qtest_writel(qts, SPI1_BASE + SPI_MISO_DLEN, 31);
++    qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_READ);
++    return qtest_readl(qts, SPI1_BASE + SPI_W0);
++}
++
++static inline void program_flash_word(QTestState *qts, uint32_t address,
++                                      uint32_t value)
++{
++    qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_WREN);
++    qtest_writel(qts, SPI1_BASE + SPI_W0, value);
++    qtest_writel(qts, SPI1_BASE + SPI_ADDR, address | 4u << 24);
++    qtest_writel(qts, SPI1_BASE + SPI_CMD, SPI_PP);
++}
++
++#endif
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 53fda72..1881f23 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -282,6 +282,7 @@ qtests_xtensa = \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-rmt-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-clock-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-sens-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['trace-esp32-power-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp-periph-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32') ? ['esp32-intmatrix-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
+diff --git a/tests/qtest/trace-esp32-power-test.c b/tests/qtest/trace-esp32-power-test.c
+new file mode 100644
+index 0000000..110ca57
+--- /dev/null
++++ b/tests/qtest/trace-esp32-power-test.c
+@@ -0,0 +1,361 @@
++/*
++ * The lab script's chip enable (E lines) and supply voltage (V lines) on the
++ * classic ESP32 machine: what the pin tap, the event stream and the registers
++ * show. QTest runs no guest code; reset-loop.py shows that no CPU runs while
++ * the enable is low.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include <sys/wait.h>
++#include "libqtest.h"
++#include "esp32-lab.h"
++
++#define GPIO_BASE 0x3ff44000
++#define OUT_W1TS_REG 0x08
++#define ENABLE_W1TS_REG 0x24
++#define PIN_REG(pad) (0x88 + 4 * (pad))
++#define FUNC_OUT_SEL_REG(pad) (0x530 + 4 * (pad))
++#define IO_MUX_GPIO5 0x3ff4906c
++#define GPIO_FUNCTION 0x2000
++#define SIG_GPIO 256
++
++#define RTC_BASE 0x3ff48000
++#define RTC_INT_ENA 0x3c
++#define RTC_STORE0 0x4c
++#define RTC_SW_CPU_STALL 0xac
++#define RTC_STORE6 0xb8
++#define RTC_BROWN_OUT 0xd4
++#define BROWN_OUT_RESET 0x13ff0000
++#define BROWN_OUT_ENA BIT(30)
++
++#define DRAM_WORD 0x3ffb0000
++#define IRAM_WORD 0x40080400
++#define RTC_SLOW_WORD 0x50000100
++
++/* The boot watchdog of timer group 0: 26000000 ticks of the 40 MHz APB clock */
++#define BOOT_WATCHDOG_NS 650000000LL
++
++static void drive_pad5_high(QTestState *qts)
++{
++    qtest_writel(qts, IO_MUX_GPIO5, GPIO_FUNCTION);
++    qtest_writel(qts, GPIO_BASE + FUNC_OUT_SEL_REG(5), SIG_GPIO);
++    qtest_writel(qts, GPIO_BASE + PIN_REG(5), 0);
++    qtest_writel(qts, GPIO_BASE + OUT_W1TS_REG, BIT(5));
++    qtest_writel(qts, GPIO_BASE + ENABLE_W1TS_REG, BIT(5));
++    expect_pad(qts, 5, "H N gpio");
++}
++
++/* A script that names neither line changes nothing */
++static void test_no_line(void)
++{
++    QTestState *qts = start("I 100 27 1\n");
++
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    expect_pad(qts, 5, "H N gpio");
++    expect_records('R', "");
++    expect_events("I 100 27 1\n");
++    stop(qts);
++}
++
++/* Low: one power-on reset record, and every pad released with its pull at reset */
++static void test_low_resets_the_chip(void)
++{
++    QTestState *qts = start("E 1000 0\n");
++
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    expect_events("E 1000 0\n");
++    expect_records('R', "R 1000 f 1 1\n");
++    expect_pad(qts, 5, "Z U reset-oe");
++    expect_pad(qts, 4, "Z D reset-oe");
++    expect_pad(qts, 13, "Z N reset-oe");
++    expect_pad(qts, 14, "Z N reset-oe");
++    expect_pad(qts, 16, "Z N reset-oe");
++    expect_pad(qts, 25, "Z N reset-pad");
++    expect_pad(qts, 27, "Z N reset-pad");
++    expect_pad(qts, 32, "Z N reset-pad");
++    expect_pad(qts, 34, "Z N input-only");
++    stop(qts);
++}
++
++/* High again: the pads go to their state after a reset, with no second reset record */
++static void test_high_releases_the_chip(void)
++{
++    g_autofree char *pads = NULL;
++    QTestState *qts = start("E 1000 0\nE 200000 1\n");
++
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 200000);
++    expect_events("E 1000 0\nE 200000 1\n");
++    expect_records('R', "R 1000 f 1 1\n");
++    expect_records('U', "");
++    expect_pad(qts, 5, "X U iomux0");
++    expect_pad(qts, 4, "X D iomux0");
++    expect_pad(qts, 13, "X D iomux0");
++    expect_pad(qts, 25, "Z N reset-pad");
++    pads = records_of('P');
++    g_assert_nonnull(strstr(pads, "P 200000 5 X U iomux0 c\n"));
++    g_assert_null(strstr(pads, "P 200000 25 "));
++    stop(qts);
++}
++
++/* Low at time zero: the initial block shows the released pads, and nothing runs until the rise */
++static void test_low_from_the_start(void)
++{
++    QTestState *qts = start("E 0 0\nE 3000000 1\n");
++    g_autofree char *text = read_file("tap.txt");
++
++    g_assert_nonnull(strstr(text, "P 0 5 Z U reset-oe c\n"));
++    g_assert_nonnull(strstr(text, "P 0 25 Z N reset-pad c\n"));
++    expect_records('P', "");
++    qtest_clock_step(qts, 3000000);
++    expect_events("E 0 0\nE 3000000 1\n");
++    expect_records('R', "");
++    expect_pad(qts, 5, "X U iomux0");
++    stop(qts);
++}
++
++/* No watchdog counts while the enable is low; the boot watchdog starts at the rise */
++static void test_no_watchdog_while_low(void)
++{
++    QTestState *qts = start("E 1000000 0\nE 9000000000 1\n");
++
++    start_watchdog(qts, 80000);         /* would expire at 2 ms */
++    qtest_clock_step(qts, 8999999999LL);
++    expect_records('R', "R 1000000 f 1 1\n");
++    qtest_clock_step(qts, 1 + BOOT_WATCHDOG_NS - 1);
++    expect_records('R', "R 1000000 f 1 1\n");
++    qtest_clock_step(qts, 1);
++    wait_for_resets(qts, 3);
++    expect_records('R', "R 1000000 f 1 1\nR 9650000000 7 7 7\n");
++    stop(qts);
++}
++
++/* A reset that was requested when the enable fell, and not yet applied, does not reset the held chip */
++static void test_pending_reset_is_dropped(void)
++{
++    QTestState *qts = start("E 2000000 0\n");
++
++    start_watchdog(qts, 79999);         /* 25 ns earlier, in the same clock step */
++    qtest_clock_step(qts, 2000000);
++    wait_for_resets(qts, 2);
++    expect_records('R', "R 2000000 f 1 1\n");
++    stop(qts);
++}
++
++static void monitor_reset(QTestState *qts)
++{
++    qtest_qmp_assert_success(qts, "{'execute': 'system_reset'}");
++    wait_for_resets(qts, 1);
++}
++
++/* The monitor's reset finds no running chip either */
++static void test_monitor_reset_while_low(void)
++{
++    QTestState *qts = start("E 1000 0\nE 200000 1\n");
++
++    qtest_clock_step(qts, 1000);
++    wait_for_resets(qts, 1);
++    monitor_reset(qts);
++    expect_records('R', "R 1000 f 1 1\n");
++    qtest_clock_step(qts, 199000);
++    wait_for_resets(qts, 1);
++    monitor_reset(qts);
++    expect_records('R', "R 1000 f 1 1\nR 200000 f 1 1\n");
++    stop(qts);
++}
++
++/* The RTC domain and the memories lose their contents, at every cycle */
++static void test_contents_are_lost(void)
++{
++    static const uint32_t words[] = { DRAM_WORD, IRAM_WORD, RTC_SLOW_WORD,
++                                      RTC_BASE + RTC_STORE0,
++                                      RTC_BASE + RTC_STORE6,
++                                      RTC_BASE + RTC_SW_CPU_STALL };
++    QTestState *qts = start("E 1000 0\nE 100000 1\nE 200000 0\nE 300000 1\n");
++
++    for (unsigned cycle = 0; cycle < 2; cycle++) {
++        for (size_t i = 0; i < G_N_ELEMENTS(words); i++) {
++            qtest_writel(qts, words[i], 0x12345678);
++            g_assert_cmphex(qtest_readl(qts, words[i]), ==, 0x12345678);
++        }
++        qtest_writel(qts, RTC_BASE + RTC_BROWN_OUT, BROWN_OUT_ENA);
++        qtest_writel(qts, RTC_BASE + RTC_INT_ENA, BIT(7));
++        qtest_clock_step(qts, cycle ? 200000 : 100000);
++        for (size_t i = 0; i < G_N_ELEMENTS(words); i++) {
++            g_assert_cmphex(qtest_readl(qts, words[i]), ==, 0);
++        }
++        g_assert_cmphex(qtest_readl(qts, RTC_BASE + RTC_BROWN_OUT), ==,
++                        BROWN_OUT_RESET);
++        g_assert_cmphex(qtest_readl(qts, RTC_BASE + RTC_INT_ENA), ==, 0);
++    }
++    expect_records('R', "R 1000 f 1 1\nR 200000 f 1 1\n");
++    stop(qts);
++}
++
++/* The flash is a chip of its own: its contents stay */
++static void test_flash_persists(void)
++{
++    QTestState *qts = start_with_flash("E 10000000 0\nE 10200000 1\n");
++
++    g_assert_cmphex(flash_word(qts, 0x9000), ==, 0xffffffff);
++    program_flash_word(qts, 0x9000, 0x0badcafe);
++    g_assert_cmphex(flash_word(qts, 0x9000), ==, 0x0badcafe);
++    qtest_clock_step(qts, 10200000);
++    g_assert_cmphex(flash_word(qts, 0x9000), ==, 0x0badcafe);
++    expect_records('U', "");
++    stop(qts);
++}
++
++/* A repeated level is echoed and changes nothing */
++static void test_repeated_level(void)
++{
++    QTestState *qts = start("E 500 1\nE 1000 0\nE 2000 0\nE 200000 1\nE 200500 1\n");
++
++    qtest_clock_step(qts, 300000);
++    expect_events("E 500 1\nE 1000 0\nE 2000 0\nE 200000 1\nE 200500 1\n");
++    expect_records('R', "R 1000 f 1 1\n");
++    stop(qts);
++}
++
++/*
++ * ESP32 datasheet, table 2-4: CHIP_PU has to stay low for 50 us to reset the
++ * chip. A shorter pulse resets the model, and the record says that the chip may differ.
++ */
++static void test_short_low_is_reported(void)
++{
++    QTestState *qts = start("E 1000 0\nE 50999 1\nE 100000 0\nE 150000 1\n");
++
++    qtest_clock_step(qts, 200000);
++    expect_records('R', "R 1000 f 1 1\nR 100000 f 1 1\n");
++    expect_records('U', "U 50999 chip_pu 0 c34f\n");
++    stop(qts);
++}
++
++/* Lines at one time apply in the order of the script, with the other inputs */
++static void test_same_time_keeps_order(void)
++{
++    QTestState *qts = start("V 0 3300\nV 1000 2500\nE 1000 0\nI 1000 27 1\nV 1000 0\n"
++                            "V 200000 3300\nE 200000 1\n");
++
++    qtest_clock_step(qts, 200000);
++    expect_events("V 0 3300\nV 1000 2500\nE 1000 0\nI 1000 27 1\nV 1000 0\n"
++                  "V 200000 3300\nE 200000 1\n");
++    expect_records('R', "R 1000 f 1 1\n");
++    stop(qts);
++}
++
++/* A feedback input follows its released source, after the enable's own line */
++static void test_feedback_follows_the_release(void)
++{
++    QTestState *qts = start("P 27 0\nF 5 27 0 0\nE 1000 0\n");
++
++    drive_pad5_high(qts);
++    qtest_clock_step(qts, 1000);
++    expect_events("I 0 27 0\nF 0 5 27 X\nF 0 5 27 1\nE 1000 0\nF 1000 5 27 0\n");
++    stop(qts);
++}
++
++/* Runs the emulator until it stops by itself; its error text is returned */
++static char *run_until_exit(const char *script, const char *machine,
++                            uint64_t step_ns, int expected_status)
++{
++    g_autofree char *wrapper = NULL;
++    g_autofree char *body = NULL;
++    g_autofree char *arguments = NULL;
++    g_autofree char *all = NULL;
++    QTestState *qts;
++
++    esp32_tap_open(&tap);
++    wrapper = g_build_filename(tap.dir, "qemu.sh", NULL);
++    body = g_strdup_printf("#!/bin/sh\nexec '%s' \"$@\" 2>'%s/stderr'\n",
++                           g_getenv("QTEST_QEMU_BINARY"), tap.dir);
++    g_assert_true(g_file_set_contents(wrapper, body, -1, NULL));
++    g_assert_cmpint(g_chmod(wrapper, 0755), ==, 0);
++    arguments = lab_arguments(script, "");
++    all = g_strdup_printf("-machine %s -smp 2 %s -chardev file,id=tap,path=%s "
++                          "-global driver=esp32.gpio,property=tap,value=tap",
++                          machine, arguments, tap.path);
++    g_setenv("ESP32_POWER_TEST_QEMU", wrapper, TRUE);
++    qts = qtest_init_with_env("ESP32_POWER_TEST_QEMU", all);
++    g_unsetenv("ESP32_POWER_TEST_QEMU");
++    qtest_clock_step(qts, step_ns);
++    qtest_set_expected_status(qts, expected_status);
++    qtest_wait_qemu(qts);
++    qtest_quit(qts);
++    return read_file("stderr");
++}
++
++/* A scheduled fault acts on a running chip only */
++static void test_fault_while_low_fails(void)
++{
++    g_autofree char *errors = run_until_exit("E 1000 0\n",
++        "esp32,trace-end-ns=" END_NS ",trace-faults=t=2000:reset=dig", 2000, 1);
++
++    g_assert_nonnull(strstr(errors, "the chip enable is low"));
++    expect_records('F', "");
++    expect_records('R', "R 1000 f 1 1\n");
++    remove_files();
++}
++
++/* A line that breaks the format stops the start */
++static void test_malformed_lines(void)
++{
++    static const char *const bad[] = {
++        "E 0", "E 0 2", "E 0 0 0", "E 01 1", "E -1 0", "E 60000000001 0", "E x 0", "E 0 ",
++        "V 0", "V 0 10001", "V 0 -1", "V 0 03300", "V 0 3.3", "V 60000000001 3300", "V 0 3300 0",
++        "e 0 1", "v 0 1",
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(bad); i++) {
++        g_autofree char *script = g_strconcat(bad[i], "\n", NULL);
++        g_autofree char *arguments = NULL;
++        g_autofree char *command = NULL;
++        g_autofree char *errors = NULL;
++        int status = 0;
++
++        esp32_tap_open(&tap);
++        arguments = lab_arguments(script, "");
++        command = g_strdup_printf("timeout 30 %s -machine esp32 -accel qtest -display none "
++                                  "-monitor none -serial null -nic none %s",
++                                  g_getenv("QTEST_QEMU_BINARY"), arguments);
++        g_assert_true(g_spawn_command_line_sync(command, NULL, &errors, &status, NULL));
++        g_assert_true(WIFEXITED(status));
++        g_assert_cmpint(WEXITSTATUS(status), ==, 1);
++        g_assert_nonnull(strstr(errors, "ESP32 lab stream"));
++        remove_files();
++    }
++}
++
++int main(int argc, char **argv)
++{
++    static const struct {
++        const char *path;
++        void (*run)(void);
++    } tests[] = {
++        { "enable/no-line", test_no_line },
++        { "enable/low-resets-the-chip", test_low_resets_the_chip },
++        { "enable/high-releases-the-chip", test_high_releases_the_chip },
++        { "enable/low-from-the-start", test_low_from_the_start },
++        { "enable/no-watchdog-while-low", test_no_watchdog_while_low },
++        { "enable/pending-reset-is-dropped", test_pending_reset_is_dropped },
++        { "enable/monitor-reset-while-low", test_monitor_reset_while_low },
++        { "enable/contents-are-lost", test_contents_are_lost },
++        { "enable/flash-persists", test_flash_persists },
++        { "enable/repeated-level", test_repeated_level },
++        { "enable/short-low-is-reported", test_short_low_is_reported },
++        { "enable/same-time-keeps-order", test_same_time_keeps_order },
++        { "enable/feedback-follows-the-release", test_feedback_follows_the_release },
++        { "enable/fault-while-low-fails", test_fault_while_low_fails },
++        { "script/malformed-lines", test_malformed_lines },
++    };
++
++    g_test_init(&argc, &argv, NULL);
++    for (size_t i = 0; i < G_N_ELEMENTS(tests); i++) {
++        g_autofree char *path = g_strconcat("/xtensa/trace/esp32/power/", tests[i].path, NULL);
++
++        g_test_add_func(path, tests[i].run);
++    }
++    return g_test_run();
++}
+-- 
+2.54.0 (Apple Git-157)
+

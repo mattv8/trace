@@ -1,0 +1,169 @@
+From f6bf2b53d3a0465cb374a496a12caae1c3c3d83e Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Wed, 23 Dec 2026 17:19:25 -0700
+Subject: [PATCH] accel/tcg: icount: give the CPUs fixed turns on the virtual
+ clock
+
+In round-robin icount QEMU divides the time to the next timer among the CPUs.
+A timer far in the future therefore decides how the instructions of two busy
+CPUs interleave now. On the ESP32 machine one more event in the lab script, even
+one without any effect, moved records of the pin tap that lie before it: a
+supply line at 363.2 ms moved the start of the APP CPU from 363.1 ms to
+344.7 ms, and 400 such lines moved the end of the boot by 394 ms. A circuit
+simulation that adds events to a script and runs it again needs the past to
+stay as it was.
+
+Let the CPUs take turns on the virtual clock itself: slot n of 10 us belongs to
+CPU n modulo their number, and an idle CPU leaves its slot to the next one that
+is not idle. A timer only interrupts a turn, which then goes on. A CPU that is
+the only one to run is not limited by its slot.
+
+One thread runs every CPU, so an interrupt from one CPU to another did not end
+the slice of the sender: the receiver waited until the sender had used up half
+of the time to the next timer. End the slice when a CPU wakes another one, as
+the budget was measured for a CPU that runs alone.
+
+Record and replay keep the schedule that their logs were made with.
+---
+ accel/tcg/tcg-accel-ops-icount.c | 16 ++++++++++
+ accel/tcg/tcg-accel-ops-icount.h |  3 ++
+ accel/tcg/tcg-accel-ops-rr.c     | 54 ++++++++++++++++++++++++++++++++
+ 3 files changed, 73 insertions(+)
+
+diff --git a/accel/tcg/tcg-accel-ops-icount.c b/accel/tcg/tcg-accel-ops-icount.c
+index 9e1ae66..d64a8a4 100644
+--- a/accel/tcg/tcg-accel-ops-icount.c
++++ b/accel/tcg/tcg-accel-ops-icount.c
+@@ -102,6 +102,14 @@ int64_t icount_percpu_budget(int cpu_count)
+     return timeslice;
+ }
+ 
++/* The instructions left of the turn that runs now (see rr_icount_turn) */
++int64_t icount_turn_budget(void)
++{
++    int64_t left = ICOUNT_TURN_NS - icount_get() % ICOUNT_TURN_NS;
++
++    return MIN(icount_get_limit(), icount_round(left));
++}
++
+ void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget)
+ {
+     int insns_left;
+@@ -152,6 +160,14 @@ void icount_handle_interrupt(CPUState *cpu, int mask)
+     int old_mask = cpu->interrupt_request;
+ 
+     tcg_handle_interrupt(cpu, mask);
++    /*
++     * One thread runs every CPU, so the call above takes an interrupt to
++     * another CPU for one to the running CPU, which then keeps a budget that
++     * was measured for the case that it runs alone. It ends here instead.
++     */
++    if (replay_mode == REPLAY_MODE_NONE && current_cpu && current_cpu != cpu) {
++        cpu_exit(current_cpu);
++    }
+     if (qemu_cpu_is_self(cpu) &&
+         !cpu->neg.can_do_io
+         && (mask & ~old_mask) != 0) {
+diff --git a/accel/tcg/tcg-accel-ops-icount.h b/accel/tcg/tcg-accel-ops-icount.h
+index 16a301b..aba83f8 100644
+--- a/accel/tcg/tcg-accel-ops-icount.h
++++ b/accel/tcg/tcg-accel-ops-icount.h
+@@ -13,6 +13,9 @@
+ void icount_handle_deadline(void);
+ void icount_prepare_for_run(CPUState *cpu, int64_t cpu_budget);
+ int64_t icount_percpu_budget(int cpu_count);
++/* The turn of one CPU while others wait to run, in nanoseconds of virtual time */
++#define ICOUNT_TURN_NS 10000
++int64_t icount_turn_budget(void);
+ void icount_process_data(CPUState *cpu);
+ 
+ void icount_handle_interrupt(CPUState *cpu, int mask);
+diff --git a/accel/tcg/tcg-accel-ops-rr.c b/accel/tcg/tcg-accel-ops-rr.c
+index 87d3e2e..59f4b45 100644
+--- a/accel/tcg/tcg-accel-ops-rr.c
++++ b/accel/tcg/tcg-accel-ops-rr.c
+@@ -170,6 +170,42 @@ static int rr_cpu_count(void)
+     return cpu_count;
+ }
+ 
++/*
++ * The CPU that runs next under icount, and whether another one waits to run.
++ *
++ * QEMU divides the time to the next timer among the CPUs. A timer far in the
++ * future then decides how the instructions of two busy CPUs interleave now: a
++ * run with one more event later, even one without any effect, differs from the
++ * run without it long before that event. Here the CPUs take turns on the
++ * virtual clock itself: slot n of ICOUNT_TURN_NS belongs to CPU n modulo their
++ * number, and an idle CPU leaves its slot to the next one that is not. A timer
++ * only interrupts a turn, which then goes on.
++ */
++static CPUState *rr_icount_turn(int cpu_count, bool *contended)
++{
++    CPUState *cpu = first_cpu;
++    CPUState *next = NULL;
++
++    *contended = false;
++    for (int i = icount_get() / ICOUNT_TURN_NS % cpu_count; i > 0; i--) {
++        cpu = CPU_NEXT(cpu);
++    }
++    for (int i = 0; i < cpu_count; i++) {
++        if (!cpu_thread_is_idle(cpu)) {
++            if (next) {
++                *contended = true;
++                break;
++            }
++            next = cpu;
++        }
++        cpu = CPU_NEXT(cpu);
++        if (!cpu) {
++            cpu = first_cpu;
++        }
++    }
++    return next;
++}
++
+ /*
+  * In the single-threaded case each vCPU is simulated in turn. If
+  * there is more than a single vCPU we create a simple timer to kick
+@@ -218,6 +254,7 @@ static void *rr_cpu_thread_fn(void *arg)
+     while (1) {
+         /* Only used for icount_enabled() */
+         int64_t cpu_budget = 0;
++        bool turns = false;
+ 
+         bql_unlock();
+         replay_mutex_lock();
+@@ -235,6 +272,19 @@ static void *rr_cpu_thread_fn(void *arg)
+             icount_handle_deadline();
+ 
+             cpu_budget = icount_percpu_budget(cpu_count);
++            /* Record and replay keep the schedule their logs were made with */
++            if (replay_mode == REPLAY_MODE_NONE) {
++                bool contended;
++                CPUState *next = rr_icount_turn(cpu_count, &contended);
++
++                if (next) {
++                    turns = true;
++                    cpu = next;
++                    if (contended) {
++                        cpu_budget = icount_turn_budget();
++                    }
++                }
++            }
+         }
+ 
+         replay_mutex_unlock();
+@@ -290,6 +340,10 @@ static void *rr_cpu_thread_fn(void *arg)
+                 break;
+             }
+ 
++            if (turns) {
++                /* Serve the timers, then see whose turn it is */
++                break;
++            }
+             cpu = CPU_NEXT(cpu);
+         } /* while (cpu && !cpu->exit_request).. */
+ 
+-- 
+2.54.0 (Apple Git-157)
+

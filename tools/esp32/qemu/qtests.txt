@@ -8,3 +8,5 @@ trace-esp32-rmt-test
 trace-esp32-clock-test
 esp32-faults-test
 trace-esp32-sens-test
+trace-esp32-power-test
+trace-esp32-brownout-test

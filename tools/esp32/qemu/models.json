@@ -1,7 +1,7 @@
 [
   {
     "name": "base-machine",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -17,10 +17,10 @@
         "text": "A digital reset (mask 7) resets, in esp32_soc_reset, the peripherals of the peripheral block, which runs when the peripheral bit is set: the DPORT, the interrupt matrix, AES, RSA, GPIO, the RMT (patch 0008), the APB control (patch 0009), every UART, every FRC timer, every timer group, every SPI controller, every I2C controller, TWAI, eFuse, WiFi, the Ethernet device when one is present, and RGB. If this assumption is wrong, a peripheral the chip resets keeps its state across a digital reset, silently."
       },
       {
-        "id": "rtc-watchdog-brownout-not-dispatched",
+        "id": "rtc-watchdog-not-dispatched",
         "basis": "assumed",
         "reference": "none: project assumption",
-        "text": "The unpatched base dispatches these resets: power-on (mask f, at start or on a monitor system_reset), the software system reset and the timer-group watchdog system reset (digital, mask 7, causes 3, 7 and 8), CPU resets (masks 1 and 2, causes 11 and 12), and the APP CPU start (mask 2). It dispatches no RTC watchdog, brown-out or deep-sleep reset. If this assumption is wrong, a run could miss a reset that happened or show one that did not."
+        "text": "The unpatched base dispatches these resets: power-on (mask f, at start or on a monitor system_reset), the software system reset and the timer-group watchdog system reset (digital, mask 7, causes 3, 7 and 8), CPU resets (masks 1 and 2, causes 11 and 12), and the APP CPU start (mask 2). Patch 0020 adds the power-on reset of the chip enable, and patch 0021 the brown-out reset (mask f, cause 15). No RTC watchdog and no deep-sleep reset is dispatched. If this assumption is wrong, a run could miss a reset that happened or show one that did not."
       },
       {
         "id": "app-cpu-start-reset-cause",
@@ -467,7 +467,7 @@
   },
   {
     "name": "trace-rmt-tx",
-    "version": "1",
+    "version": "3",
     "validation": "self-authored",
     "rules": [
       {
@@ -489,22 +489,34 @@
         "text": "The divider's phase starts at the start write. The chip's divider free-runs unless REF_CNT_RST is written, so its first tick can be shorter by up to one tick. If this assumption is wrong, each pulse would be off by less than one tick (3.1 µs at divider 250 on 80 MHz), with no record."
       },
       {
-        "id": "memory-read-timing",
+        "id": "word-read-once",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30 (Remote Control Peripheral), section 30.2.4 (transmitter)",
+        "text": "The transmitter reads the channel memory one 32-bit word at a time and sends the word's low entry, then its high entry. Both come from that one read, so a write to a word after it was read does not change what is sent of it in this pass."
+      },
+      {
+        "id": "read-ahead-one-word",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "Each entry is read when the previous entry ends, so a guest write to channel memory during a transmission takes effect from the next entry. If this assumption is wrong, the chip may already have read ahead, and the pulse it sends would differ from the model's; the write is reported, so the run fails."
+        "reference": "none: project assumption (ESP32 Technical Reference Manual v5.9, section 30.4, Register 30.5, gives sending and reading memory as separate states; ESP-IDF v4.4.7, components/driver/rmt.c, refills 32 words ahead of the transmitter)",
+        "text": "A word is read when the previous one has been sent, and the chip may have read it up to one word earlier. A write to a word that comes after the next one takes effect when that word is read, with no record. A write and a read at the same virtual time take effect in the order the emulator runs them, which is the order of the tap. If this assumption is wrong, the chip reads further ahead: a write two words ahead or more can then come too late, and the model sends the new value where the chip sends the old one, silently."
       },
       {
         "id": "end-interrupt",
         "basis": "documented",
-        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.2.4 (end marker, TX_END and idle output)",
-        "text": "At the end marker the transmission ends, the output goes to the idle level, and the channel's TX_END bit of INT_RAW is set. A stop by MEM_RD_RST, a halt at the region end, and a reset set no TX_END bit. The line to the interrupt matrix is INT_RAW and INT_ENA; only the TX_END bits are modelled."
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.2.4 (end marker, TX_END and idle output) and section 30.4 (INT_RAW, INT_ENA)",
+        "text": "At the end marker the transmission ends: the state returns to idle, the output goes to the idle level, and the channel's TX_END bit of INT_RAW is set. A region that runs out and a reset set no TX_END bit. The line to the interrupt matrix is INT_RAW and INT_ENA. The transmitter's bits are modelled: TX_END, TX_THR_EVENT and ERR."
       },
       {
-        "id": "wrap-bit-stored",
+        "id": "wraparound",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.2.4 (wraparound mode)",
+        "text": "With MEM_TX_WRAP_EN at 1 the region's first word follows its last one, until an end marker is read. Words that were sent may be replaced before the transmitter returns to them."
+      },
+      {
+        "id": "wrap-bit-change-reported",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "With MEM_TX_WRAP_EN set the manual returns to the start of the region; the model stops at the region end whether or not the bit is set, and reports it. The bit itself is stored without a report, because the vendor's driver sets it in every channel configuration. If this assumption is wrong, the chip would wrap and continue while the model stops and reports at the region end; the run fails on the report, so it is not silent."
+        "reference": "none: project assumption (function esp32_rmt_write_apb_conf in hw/misc/esp32_rmt.c)",
+        "text": "The bit is used when the transmitter comes to the end of its region. A change is reported while a channel sends the last word of its region, and is quiet otherwise. If this assumption is wrong, the chip samples the bit earlier, and a change made earlier in the region applies in a later pass on the chip, silently."
       },
       {
         "id": "end-marker-latency",
@@ -531,16 +543,28 @@
         "text": "While idle, a channel's output is its idle level when IDLE_OUT_EN is 1."
       },
       {
-        "id": "idle-output-disabled-low",
+        "id": "idle-level-from-marker",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.2.4 (idle output); ESP-IDF v5.3.2, components/hal/esp32/include/hal/rmt_ll.h (rmt_ll_tx_fix_idle_level)",
+        "text": "With IDLE_OUT_EN at 0 the idle level is that of the end marker, so a marker of level 0 leaves the output low."
+      },
+      {
+        "id": "idle-high-marker-reported",
         "basis": "assumed",
-        "reference": "none: project assumption (TRM 30.2.4 gives the level at the end mark as 0 when IDLE_OUT_EN is 0; the comment in esp32_rmt_start, hw/misc/esp32_rmt.c)",
-        "text": "With IDLE_OUT_EN at 0 the model holds the output low while idle, and a channel that has never had IDLE_OUT_EN set is assumed to drive low. If this assumption is wrong, a channel with idle output disabled holds a different level between transmissions, and the record shows the low level, silently."
+        "reference": "none: project assumption (function esp32_rmt_end in hw/misc/esp32_rmt.c)",
+        "text": "With IDLE_OUT_EN at 0 the manual says that the output defaults to end-mark 0, and ESP-IDF that the end marker determines it. They differ for a marker of level 1: it is reported with the channel's CONF1, and the output is unknown. If this assumption is wrong, the chip drives one of the two levels; the report fails the run, so the difference is not silent."
+      },
+      {
+        "id": "idle-level-after-reset",
+        "basis": "assumed",
+        "reference": "none: project assumption (function esp32_rmt_reset_hold in hw/misc/esp32_rmt.c)",
+        "text": "A channel that has sent nothing since a reset, with IDLE_OUT_EN at 0, is assumed to drive low. If this assumption is wrong, the channel holds a different level before its first transmission, and the record shows the low level, silently."
       },
       {
         "id": "idle-disable-reported",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "Clearing IDLE_OUT_EN from set is reported at the write, transmitting or idle, and a start with IDLE_OUT_EN clear is reported. If this assumption is wrong, the chip's output after the bit is cleared differs from the model's; the report fails the run, so the difference is not silent."
+        "reference": "none: project assumption (function esp32_rmt_conf1_is_unmodelled in hw/misc/esp32_rmt.c)",
+        "text": "Clearing IDLE_OUT_EN from set on an idle channel is reported, because nothing says that the output returns to the last marker's level. During a transmission it is quiet: the bit acts when the transmission ends. If this assumption is wrong, the chip's output after the bit is cleared differs from the model's; on an idle channel the report fails the run, and during a transmission the difference is silent."
       },
       {
         "id": "region-size",
@@ -549,10 +573,16 @@
         "text": "A channel's memory region is MEM_SIZE blocks, starting at its own block. The blocks wrap modulo eight, so a region of MEM_SIZE 2 on channel 7 continues in block 0."
       },
       {
-        "id": "region-end-stops",
+        "id": "region-end-error",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.2.6 (RMT_CHn_ERR_INT) and section 30.4, Register 30.5 (MEM_EMPTY)",
+        "text": "With MEM_TX_WRAP_EN at 0, a transmitter that reads past its region without an end marker reads an empty memory: the channel's ERR bit of INT_RAW is set, and STATUS reads MEM_EMPTY."
+      },
+      {
+        "id": "region-end-output-unknown",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "A transmission that reads past its region without an end marker stops at the first word past the region: it reports that word, keeps its output at the last level and sets no TX_END bit. The manual does not describe this stop. If this assumption is wrong, the chip would keep transmitting past the region end; the report fails the run, so the difference is not silent."
+        "reference": "none: project assumption (function esp32_rmt_run_out in hw/misc/esp32_rmt.c)",
+        "text": "What the chip does with its output after that is not documented. The model reports the first word past the region, the output is unknown from there, and no TX_END bit is set. If this assumption is wrong, the chip holds a level or keeps transmitting; the report fails the run, so the difference is not silent."
       },
       {
         "id": "start-bit",
@@ -573,16 +603,22 @@
         "text": "A start while a transmission is active is reported as unmodelled, is ignored, and the running transmission continues. The manual does not describe this case. If this assumption is wrong, the chip would restart the transmission; the run fails on the report, so it is not silent."
       },
       {
-        "id": "read-pointer-reset-stops",
+        "id": "read-pointer-reset",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "Writing MEM_RD_RST during a transmission cancels it with no TX_END bit, and the output goes to the idle level at that write. The manual does not describe the stop, and the driver's stop sequence depends on it. If this assumption is wrong, the chip keeps transmitting, so the pad holds its level longer or shorter than the model shows, with no unmodelled record: silent."
+        "reference": "none: project assumption (ESP32 Technical Reference Manual v5.9, section 30.4, Register 30.4, gives MEM_RD_RST as a reset of the read address; ESP-IDF v5.3.2, components/esp_driver_rmt/src/rmt_tx.c, rmt_tx_disable, stops this chip with an end marker in the first word and waits for the end interrupt)",
+        "text": "Writing MEM_RD_RST during a transmission does not end it. The word being sent is completed and the region's first word is next, so the driver's rmt_tx_stop, which clears that word, ends the transmission there with its TX_END bit. The write is reported when the chip may have read the word that would have followed and sending it would make a difference. If this assumption is wrong, the chip ends the transmission at the write, and the pad returns to idle earlier than the model shows, by up to one word, silently when the write was not reported."
       },
       {
-        "id": "read-pointer-moves-with-entries",
+        "id": "read-pointer-reset-bit",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "The read pointer moves only when an entry is read or MEM_RD_RST is written, and it stays at the end marker after a transmission. A start without a pointer reset after a completed transmission reads the marker again and ends at once, with no pulse, no unmodelled record and TX_END set. If this assumption is wrong, a later transmission could start from the wrong entry, silently."
+        "reference": "none: project assumption (Arduino-ESP32 1.0.6, cores/esp32/esp32-hal-rmt.c, _rmtSendOnce, starts every transmission with the bit left at 1)",
+        "text": "MEM_RD_RST acts at every write that has it at 1, and holds nothing between writes. If this assumption is wrong, a CONF1 write that repeats the bit during a transmission does not move the chip's read address. The model reports that write wherever the move makes a difference, so it is not silent."
+      },
+      {
+        "id": "start-without-pointer-reset",
+        "basis": "assumed",
+        "reference": "none: project assumption (ESP-IDF v4.4.7, components/driver/include/driver/rmt.h, rmt_tx_start: the transmitter continues from the last index in memory)",
+        "text": "A start after a completed transmission, without a read-pointer reset, is reported. The model goes on with the word after the end marker's. If this assumption is wrong, the chip reads the marker's word again and ends at once; the report fails the run, so the difference is not silent."
       },
       {
         "id": "output-enable-constant",
@@ -611,20 +647,38 @@
       {
         "id": "status-fields",
         "basis": "documented",
-        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.4 (STATUS); ESP-IDF v4.4.7, rmt_reg.h",
-        "text": "STATUS bits 21 to 12 hold the read pointer, and bits 26 to 24 hold the transmitter state."
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.4, Register 30.5 (STATUS); ESP-IDF v4.4.7, rmt_reg.h",
+        "text": "STATUS bits 21 to 12 hold the read address, and bits 26 to 24 the transmitter state: 0 is idle and 1 is send. Bit 29 is MEM_EMPTY: without the wraparound, the read address is at the end of the configured range or past it."
       },
       {
         "id": "state-encoding",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "STATUS bit 24 reads 1 while the channel transmits and 0 when it does not; bits 25 and 26 read 0, so the other state values are not reported. The read pointer in bits 21 to 12 is the channel's entry index in its region. If this assumption is wrong, a driver that polls the state sees a different value, silently, and may take a different action."
+        "reference": "none: project assumption (function esp32_rmt_read_status in hw/misc/esp32_rmt.c; ESP-IDF v5.3.2, components/hal/esp32/include/hal/rmt_ll.h, rmt_ll_rx_get_memory_writer_offset, for the write address in the same register)",
+        "text": "The state reads 1 for the whole transmission, never 2 (read memory). The read address is that of the next word to read, counted over the whole RAM as ESP-IDF counts the write address, and is 0 from a reset to the first pointer reset or read. A read of STATUS is reported with tag 1004 while the transmitter's state is unknown. If this assumption is wrong, a driver that polls the state or the address sees a different value, silently, and may take a different action."
       },
       {
         "id": "apb-frequency-from-clock",
         "basis": "assumed",
         "reference": "ESP32 Technical Reference Manual v5.9, chapter 7 (Reset and Clock), clock tree; the model's default follows the crystal",
-        "text": "The APB frequency is 40 MHz at reset. The SoC sets it from the clock configuration: 80 MHz while the PLL is the clock source, and 40 MHz otherwise. A zero frequency is refused, and a change while a channel transmits is reported with tag 1000. Clock sources and dividers the model does not implement are reported by patch 0009. If this assumption is wrong, pulse widths are off by the frequency ratio, silently, unless the frequency changes during a transmission."
+        "text": "The APB frequency is 40 MHz at reset. The SoC sets it from the clock configuration: 80 MHz while the PLL is the clock source, and 40 MHz otherwise. A zero frequency is refused. Clock sources and dividers the model does not implement are reported by patch 0009. If this assumption is wrong, pulse widths are off by the frequency ratio, silently."
+      },
+      {
+        "id": "apb-change-in-a-transmission",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.2.3 (the channel clock is generated from the APB clock or REF_TICK), and chapter 7, sections 7.2.4.1 and 7.2.4.2; ESP-IDF v4.4.7, components/driver/include/driver/rmt.h, line 23 (RMT_CHANNEL_FLAGS_AWARE_DFS)",
+        "text": "A channel that transmits on the APB clock goes on at the new frequency when the APB clock changes, so the rest of its pulse becomes longer or shorter. A channel on REF_TICK keeps its timing."
+      },
+      {
+        "id": "apb-switch-takes-no-time",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rmt_follow_apb in hw/misc/esp32_rmt.c)",
+        "text": "The switch itself costs no time, and the cycle of the APB clock that is in progress starts again. If this assumption is wrong, the end of the pulse is off by the cycles that the chip's switch takes, silently."
+      },
+      {
+        "id": "restart-stretches-a-pulse",
+        "basis": "assumed",
+        "reference": "ESP-IDF v4.4.7, components/esp_system/port/soc/esp32/system_internal.c (esp_restart_noos selects the crystal and does not reset the RMT); boot logs in the ESP-IDF v4.4.7 flash encryption guide (the bootloader's first line at 28 to 60 ms)",
+        "text": "A pulse that is being sent when ESP-IDF restarts the chip goes on at 40 MHz until the bootloader selects the PLL, and lasts longer by half of that time. That time is 301 ms in the emulator, the length of its ROM phase, and 28 to 60 ms by the boot logs of boards. A pulse that is still being sent when the application sets up the RMT again is cut there, with U records. If this assumption is wrong, as it is in these times, such a pulse ends up to about 135 ms later here than on the chip, or later still where the chip's application starts sooner and cuts it, silently."
       },
       {
         "id": "edge-timing-dispatch",
@@ -663,10 +717,10 @@
         "text": "A delivered write narrower than a word is reported with its own address and value and has no effect in any state. An outer transfer may split into several accesses, and each is handled this way. A narrow read returns the addressed bytes of the aligned word it reads. If this assumption is wrong, a narrow store would change a register or RAM that the chip changes; the report fails the run, so the difference is not silent."
       },
       {
-        "id": "ram-write-pending-reported",
+        "id": "active-write-may-come-too-late",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "A RAM word write that changes an entry an active channel has not read yet is reported once for the write, and the new value is read at that entry's boundary. If this assumption is wrong, the chip would read the value at a different entry, and the record would show a pulse the chip does not make; the report fails the run, so the difference is not silent."
+        "reference": "none: project assumption (function esp32_rmt_write_is_ambiguous in hw/misc/esp32_rmt.c)",
+        "text": "A memory write while a channel transmits is reported, once for the write, when it changes an entry the chip may have read already: in the next word, where the model sends the new value, or in the word being sent with that entry still to come, where the model sends the value it read. A write to a word that is never read, because the transmission ends before it, is quiet. If this assumption is wrong, the chip sends the other value; the report fails the run, so the difference is not silent."
       },
       {
         "id": "fifo-path-reported",
@@ -675,22 +729,28 @@
         "text": "A RAM write while FIFO_MASK is clear is reported and stored. A write to the FIFO data path is reported and ignored. A read of the FIFO data path is reported with tag 1004 and returns 0; a RAM read returns the stored word, because FIFO-mode access is not modelled. If this assumption is wrong, a FIFO write would move data the model does not carry, and a FIFO read would return data the model does not have; the report fails the run, so the difference is not silent."
       },
       {
-        "id": "threshold-report",
+        "id": "threshold-event",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.2.6 (RMT_CHn_TX_THR_EVENT_INT); ESP-IDF v4.4.7, components/driver/include/driver/rmt.h (rmt_set_tx_thr_intr_en) and components/driver/rmt.c (rmt_write_items, rmt_driver_isr_default); Arduino-ESP32 1.0.6, cores/esp32/esp32-hal-rmt.c (rmtWrite)",
+        "text": "The channel's TX_THR_EVENT bit of INT_RAW is set when TX_LIM 32-bit items have been sent, and again after as many more. The driver sets TX_LIM to half of its region and refills that half at every event. The manual's Register 30.12 counts entries, its word for the 16-bit halves of an item; the driver could not work with that unit. Neither could that of Arduino-ESP32 1.0.6, which sets TX_LIM to 33 and refills 31 items at the event."
+      },
+      {
+        "id": "threshold-moment",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "Within one transmission, the first fetch that reaches TX_LIM is reported once, with tag 1003 and the limit masked to nine bits. Every fetched entry counts, including an end marker, and a limit of 0 is reached at the first fetch. The report does not end the transmission, and no threshold event is raised. If this assumption is wrong, the chip fires its event at a different fetch, so the report is at the wrong place; the report fails the run, so the difference is not silent."
+        "reference": "none: project assumption (function esp32_rmt_count_sent in hw/misc/esp32_rmt.c)",
+        "text": "The bit is set when the last of those items has been sent, at the moment the next word is read. An item whose high entry is the end marker is not counted, and each transmission counts from zero. If this assumption is wrong, the event comes up to one item earlier or later, silently; what the pad shows stays the same as long as the refill comes in time."
+      },
+      {
+        "id": "threshold-limit-zero-reported",
+        "basis": "assumed",
+        "reference": "none: project assumption (function esp32_rmt_start in hw/misc/esp32_rmt.c)",
+        "text": "A start with a TX_LIM of 0 is reported with tag 1003, and no threshold event comes. If this assumption is wrong, the chip raises events that the model does not; the report fails the run, so the difference is not silent."
       },
       {
         "id": "threshold-live-limit",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "A change to the stored TX_LIM word while the channel transmits is reported at the write, once for that transmission, under the same report as a fetch. Reserved high bits alone also report, with the same nine-bit value. The new word is stored. If this assumption is wrong, the chip would apply the new limit at its next fetch, and the report is at the wrong time; the run fails on the report, so it is not silent."
-      },
-      {
-        "id": "threshold-enable-quiet",
-        "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "Enabling the threshold interrupt alone is quiet, and the model does not set the threshold bit in the raw status. If this assumption is wrong, a driver waiting on the interrupt sees no event where the chip raises one; any use of the limit is still reported, so the run fails."
+        "reference": "none: project assumption (function esp32_rmt_report_threshold in hw/misc/esp32_rmt.c)",
+        "text": "A change to the stored TX_LIM word while the channel transmits is reported at the write, once for that transmission, with tag 1003 and the limit masked to nine bits. Reserved high bits alone also report, with the same nine-bit value. The new limit applies to the items counted so far. If this assumption is wrong, the event comes at a different item on the chip; the run fails on the report, so it is not silent."
       },
       {
         "id": "mem-size-refused",
@@ -705,10 +765,34 @@
         "text": "Receive mode, continuous transmission and channel 0 memory power-down are reported and refuse a start. The carrier bit is refused as well (carrier-refused). If this assumption is wrong, the chip would produce a pulse the model does not show; the refusal and the report fail the run, so nothing passes silently."
       },
       {
-        "id": "device-reset-keeps-ram",
+        "id": "device-reset",
         "basis": "assumed",
-        "reference": "none: project assumption",
-        "text": "A device reset restores the registers and channel state to their reset values, cancels any transmission, drives the output low and the output enable high, and keeps the channel memory, because the manual gives no reset value for memory. If this assumption is wrong, a transmission after reset reads stale entries, and the pulse the model shows is wrong, silently."
+        "reference": "none: project assumption (function esp32_rmt_reset_hold in hw/misc/esp32_rmt.c)",
+        "text": "A device reset restores the registers and channel state to their reset values, cancels any transmission, and drives the output low and the output enable high. If this assumption is wrong, a channel keeps a setting or a level that the chip loses in a reset, or the reverse, silently."
+      },
+      {
+        "id": "memory-unknown-until-written",
+        "basis": "assumed",
+        "reference": "none: project assumption (ESP32 Technical Reference Manual v5.9, section 30.2.2, gives the channel memory no reset value)",
+        "text": "No word of the channel memory has a known value until it is written, and nothing says that the words survive a reset of the block. A transmitter that reads a word not written since the last such reset is reported with tag 1005 and the word's offset. From there its output is unknown, no interrupt comes, and only a reset of the block ends that state. If this assumption is wrong, the chip sends a value it holds; the report fails the run, so the difference is not silent."
+      },
+      {
+        "id": "unwritten-memory-read",
+        "basis": "assumed",
+        "reference": "none: project assumption (function esp32_rmt_read_word in hw/misc/esp32_rmt.c)",
+        "text": "A firmware's read of a word that was never written returns the stored value, zero after power-on, without a record. If the firmware writes that value back, the word counts as written. If this assumption is wrong, the firmware acts on a value that the chip does not hold, silently."
+      },
+      {
+        "id": "unknown-output-level",
+        "basis": "assumed",
+        "reference": "none: project assumption (function esp32_gpio_matrix_level_in in hw/gpio/esp32_gpio.c)",
+        "text": "An output whose level is not known is given to the GPIO matrix as a negative level, and every pad that drives the channel's signal reads X. If this assumption is wrong, the chip drives one of the two levels; the record never shows a guessed one."
+      },
+      {
+        "id": "memory-owner",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 30, section 30.4, Registers 30.4 and 30.5 (MEM_OWNER, MEM_OWNER_ERR); ESP-IDF v4.4.7, components/driver/rmt.c (rmt_internal_config); Arduino-ESP32 1.0.6, cores/esp32/esp32-hal-rmt.c (rmtInit)",
+        "text": "MEM_OWNER does not refuse a transmission. After a reset it is 1, the receiver, and ESP-IDF's driver leaves it there for transmit channels; that of Arduino-ESP32 1.0.6 sets it to 0. The ownership error is defined for receive mode only."
       },
       {
         "id": "changes-while-active-reported",
@@ -731,8 +815,8 @@
       {
         "id": "report-offsets",
         "basis": "assumed",
-        "reference": "none: project assumption (the comment above RMT_TAG_APB_FREQ in hw/misc/esp32_rmt.c states the report convention)",
-        "text": "A report whose offset is below 0x1000 names a guest address of the block, and such a report includes applied or ignored writes, refused starts and region exhaustion, so it is not always a write that was not applied. Offsets 0x1000 and above are synthetic tags: 1000 for an APB frequency change, 1001 for a clock gate off, 1002 for a peripheral reset, 1003 for the threshold and 1004 for an unmodelled read. A guest write to offset 0xffd is reported as ffd, not as the tag 1002 report. If this assumption is wrong, a record at a guest offset could be read as a synthetic event, and the run would name the wrong cause; the run still fails on the record."
+        "reference": "none: project assumption (the comment above RMT_TAG_PERIP_CLK in hw/misc/esp32_rmt.c states the report convention)",
+        "text": "A report whose offset is below 0x1000 names a guest address of the block, and such a report includes applied or ignored writes, refused starts and region exhaustion, so it is not always a write that was not applied. Offsets 0x1000 and above are synthetic tags: 1001 for a clock gate off, 1002 for a peripheral reset, 1003 for the threshold, 1004 for an unmodelled read and 1005 for memory that was never written. A guest write to offset 0xffd is reported as ffd, not as the tag 1002 report. If this assumption is wrong, a record at a guest offset could be read as a synthetic event, and the run would name the wrong cause; the run still fails on the record."
       },
       {
         "id": "unmodelled-reads",
@@ -1120,7 +1204,7 @@
   },
   {
     "name": "trace-brownout",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -1145,7 +1229,7 @@
         "id": "int-clear-write-one",
         "basis": "documented",
         "reference": "ESP-IDF v4.4.7 soc/esp32/include/soc/rtc_cntl_reg.h, as cited in the comment above RTC_INT_ENA_OFF in hw/misc/esp32_rtc_cntl.c; the RTC_INT_CLR_OFF case of esp32_rtc_cntl_write",
-        "text": "A write to INT_CLR clears each raw bit that it sets to 1."
+        "text": "A write to INT_CLR clears each raw bit that it sets to 1. The brown-out's bit is set again at once while the supply is low (raw-follows-level)."
       },
       {
         "id": "int-st-masked",
@@ -1178,46 +1262,112 @@
         "text": "A narrow store to a modelled register is reported as a guest write and has no effect. A narrow read returns the addressed bytes of the register's word. If this assumption is wrong, a narrow store would change the register in the chip and not in the model; the report fails the run's modelled check, so the difference is not silent."
       },
       {
+        "id": "detector-output-live",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 9, section 9.3.5 with figure 9.3-4, and Register 9.39 (RTC_CNTL_BROWN_OUT_REG)",
+        "text": "DET, bit 31, is the detector's output: it is high while the supply on VDD3P3_RTC is below the selected level, and low again when the supply is back. It is not latched, and a write does not change it."
+      },
+      {
+        "id": "detector-levels",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 9, Register 9.39 (RTC_CNTL_DBROWN_OUT_THRES)",
+        "text": "The threshold codes 0 to 7 select 2.43, 2.48, 2.58, 2.62, 2.67, 2.70, 2.77 and 2.80 V. The manual gives each level with a spread of 0.05 V to both sides."
+      },
+      {
+        "id": "detector-nominal-level",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_supply_low in hw/misc/esp32_rtc_cntl.c)",
+        "text": "The model compares the supply with the nominal level, without spread, hysteresis or delay. If this assumption is wrong, a chip trips up to 50 mV away from the model's level, or later, silently. Running a script again with its voltages 50 mV lower and 50 mV higher brackets every chip."
+      },
+      {
+        "id": "supply-from-script",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_rtc_cntl_set_supply, called for the V lines of the lab script)",
+        "text": "The supply is the voltage that a V line declares, until the next one. Without a V line no supply is known, and only a scheduled brown-out trips the detector. If this assumption is wrong, a run without V lines hides a dip that the chip's circuit has, silently."
+      },
+      {
         "id": "brownout-detector-off",
         "basis": "assumed",
-        "reference": "none: project assumption (esp32_rtc_cntl_brownout in hw/misc/esp32_rtc_cntl.c)",
-        "text": "With the detector disabled (enable bit clear) the brown-out event is a stimulus with no response: nothing is set. If this assumption is wrong, the chip raises the brown-out interrupt with the detector disabled, and the model shows no interrupt, silently."
+        "reference": "none: project assumption; ESP32 Technical Reference Manual v5.9, chapter 9, figure 9.3-4 draws the comparator without an enable",
+        "text": "With the detector disabled (enable bit clear) its output is low, whatever the supply: no interrupt, no reset, and no effect on the flash or the radio. A scheduled brown-out has no effect then. If this assumption is wrong, firmware that reads DET with the detector disabled sees a low supply on the chip and none here, silently."
       },
       {
-        "id": "brownout-reset-enabled-refused",
+        "id": "raw-follows-level",
         "basis": "assumed",
-        "reference": "none: project assumption (esp32_rtc_cntl_brownout, the reset-enable branch, and the brownout case of fault_fire in hw/xtensa/esp32_fault.c)",
-        "text": "With the detector's own reset enabled, the event is not applied: the register is reported as unmodelled, the event is refused, and the entry fails with no end record. If this assumption is wrong, the chip resets at the event, and the model refuses it; the run fails visibly, so the difference is not silent."
+        "reference": "ESP-IDF pull request 5913 (an ESP32 on a low battery runs the interrupt handler again after every restart); ESP-IDF v4.4.7, components/driver/rtc_module.c (rtc_isr_ensure_installed clears the raw bit at each start)",
+        "text": "The raw interrupt bit is set as long as DET is high: a clear lasts only once the supply is back. The manual does not say this. It follows from boards that restart again and again while the supply stays low, although the start-up code clears the bit and the detector's enable, in the RTC domain, does not change. If this assumption is wrong, firmware that clears the bit while the supply is low gets one interrupt on the chip and more here, silently."
       },
       {
-        "id": "brownout-sets-raw-and-detect",
-        "basis": "assumed",
-        "reference": "none: project assumption (esp32_rtc_cntl_brownout in hw/misc/esp32_rtc_cntl.c)",
-        "text": "Otherwise the event sets the detect bit and the brown-out raw bit, and the interrupt path goes on. If this assumption is wrong, the chip's detect bit or raw bit differs from the model's, and an interrupt or a read of BROWN_OUT differs, silently."
+        "id": "detector-reset",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 7, section 7.1.1 and Table 7.1-1 (cause 0x0F); chapter 9, Register 9.39 (RTC_CNTL_BROWN_OUT_RST_ENA)",
+        "text": "With RST_ENA set, a brown-out resets the chip: a system reset, mask f, with cause 15 for both CPUs. It resets the RTC registers too, so the detector is disabled after it. The memories keep their contents."
       },
       {
-        "id": "detect-cleared-by-rtc-reset",
+        "id": "detector-reset-wait",
         "basis": "assumed",
-        "reference": "none: project assumption (esp32_rtc_cntl_reset_hold in hw/misc/esp32_rtc_cntl.c; the write case of BROWN_OUT in esp32_rtc_cntl_write)",
-        "text": "The detect bit is cleared only by an RTC-domain reset, and a write to BROWN_OUT keeps it. An RTC-domain reset also clears INT_ENA and INT_RAW. If this assumption is wrong, a detect bit that the chip clears by another route stays set in the model, silently."
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 9, Register 9.39 (\"Brownout reset wait cycles\"), and chapter 7, section 7.2.6 (RTC_SLOW_CLK clocks the power management)",
+        "text": "The reset comes RST_WAIT cycles of the RTC slow clock after DET went high: 6.82 ms for the reset value 0x3ff at 150 kHz. The manual names no clock for the field. If this assumption is wrong, the reset comes earlier or later by the ratio of the two clocks, silently."
       },
       {
-        "id": "flash-radio-unmodelled",
+        "id": "detector-reset-wait-cut",
         "basis": "assumed",
-        "reference": "none: project assumption (esp32_rtc_cntl_brownout, the close-flash and radio branch, in hw/misc/esp32_rtc_cntl.c)",
-        "text": "With the close-flash or radio power-down bit set, the register is reported as unmodelled and the interrupt path is still taken: the flash and the radio are not modelled. If this assumption is wrong, the chip closes the flash or powers the radio down and the model does not, silently; the report fails the run's modelled check."
+        "reference": "none: project assumption (esp32_rtc_cntl_count_brownout_reset in hw/misc/esp32_rtc_cntl.c)",
+        "text": "When the supply is back before the end of the wait, the model does not reset, and writes a U record at offset d4 of block rtc_cntl. If this assumption is wrong, the chip resets where the model goes on; the record fails the run's modelled check, so the difference is not silent."
       },
       {
-        "id": "threshold-reset-wait-stored",
+        "id": "detector-wait-minimum",
         "basis": "assumed",
-        "reference": "none: project assumption (the BROWN_OUT write case of esp32_rtc_cntl_write, which stores the threshold and reset-wait fields)",
-        "text": "The threshold and reset-wait fields are stored and have no effect on the model. If this assumption is wrong, the trip point of the detector in the chip differs from the model's, and no brown-out is shown at the right level, silently."
+        "reference": "ESP-IDF v3.3.6, components/esp32/brownout.c, line 55 (\"Reset timeout must be set to >1 even if BOR feature is not used\")",
+        "text": "A brown-out with a RST_WAIT of 0 or 1 gives a U record at offset d4 of block rtc_cntl, since ESP-IDF rules these values out without saying what they do. If this assumption is wrong, the record is needless, and the run fails visibly."
+      },
+      {
+        "id": "close-flash-suspends",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 9, Register 9.39 (RTC_CNTL_BROWN_OUT_CLOSE_FLASH_ENA, corrected in v4.1); ESP-IDF v5.5.5, components/hal/esp32/include/hal/brownout_ll.h (brownout_ll_enable_flash_suspend); GigaDevice GD25Q32C datasheet rev. 4.1, section 7.29",
+        "text": "CLOSE_FLASH_ENA sends a suspend command to the flash when DET goes high. It does not take the flash's power, as the name of the field in ESP-IDF v4.4.7 suggests. A flash that is not writing ignores the command and goes on answering reads, so ESP-IDF's handler, which lies in the flash, runs."
+      },
+      {
+        "id": "flash-cut-in-a-write",
+        "basis": "assumed",
+        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, AC characteristics (tPP, tSE, tBE1, tBE2, tCE and tW, maximum values)",
+        "text": "The model's flash finishes every program and erase at once. One that a flash of the slowest kind may still be doing when the suspend command comes, or when the chip enable falls, gives a U record of block spi_flash, with the command and the longest time left in microseconds. The longest times are 2.4 ms for a page, 0.3, 1.6 and 2 s for an erase of 4, 32 and 64 KB, 30 s for the whole chip and 30 ms for a status register, and they add up. A fault that is timed from a pad's rise takes a write as finished if the guest saw it finished before the rise. If this assumption is wrong, a flash slower than that is cut in a write with no record, silently."
+      },
+      {
+        "id": "flash-below-its-range",
+        "basis": "assumed",
+        "reference": "none: project assumption; GigaDevice GD25Q32C datasheet rev. 4.1, features (full voltage range 2.7 to 3.6 V)",
+        "text": "The CPUs and the flash work at every supply from 2.3 V on. The flash's own minimum, 2.7 V, lies above the detector's levels 0 to 4. If this assumption is wrong, the chip may read wrong code or data from the flash before the detector trips, and the model goes on correctly, silently."
+      },
+      {
+        "id": "radio-off-while-low",
+        "basis": "documented",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 9, Register 9.39 (RTC_CNTL_BROWN_OUT_PD_RF_ENA) and section 9.3.5",
+        "text": "With PD_RF_ENA set, the radio has no power while DET is high: the WiFi sends and receives no frame."
+      },
+      {
+        "id": "radio-mac-goes-on",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_wifi_transmit in hw/net/esp32_wifi.c)",
+        "text": "The WiFi MAC still reports every frame as sent while the radio is off. If this assumption is wrong, the driver sees missing acknowledgements on the chip and none here, silently."
+      },
+      {
+        "id": "radio-after-a-dip",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_wifi_radio_passes in hw/net/esp32_wifi.c)",
+        "text": "Whether the radio works again when the supply is back, with what the firmware set up before, is not documented. If the firmware had written to a radio block by then, the radio stays silent until the next reset of the WiFi MAC, and the first frame it loses gives a U record of block wifi: the offset is d20 for a frame sent and 88 for one received, and the value is the frame's type. If this assumption is wrong, the chip's radio works where the model's is silent; the record fails the run's modelled check, so the difference is not silent."
+      },
+      {
+        "id": "supply-range-reported",
+        "basis": "assumed",
+        "reference": "ESP32 Series Datasheet v5.3, section 2.5.3 (\"The operating voltage of ESP32 ranges from 2.3 V to 3.6 V\")",
+        "text": "A chip that is on while its declared supply is outside 2.3 to 3.6 V gives a U record of block supply, with the voltage in millivolts, each time the supply leaves the range. The model itself goes on as before. If this assumption is wrong, a chip that works there is reported needlessly, and the run fails visibly."
       }
     ]
   },
   {
     "name": "trace-faults",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -1267,6 +1417,12 @@
         "basis": "documented",
         "reference": "ESP32 Technical Reference Manual v5.9, chapter 7, table 7.1-1 (reset reasons), as the comment above esp32_reset_specs in hw/xtensa/esp32.c cites it; the enum Esp32ResetCause in include/hw/misc/esp32_rtc_cntl.h",
         "text": "The causes the reset kinds record are the reset reasons of table 7.1-1: 3 for the digital reset, 7 and 8 for the timer group system resets, 9 for the RTC watchdog system reset, 11 for the timer group CPU reset, 16 for the RTC reset, and 1 for power-on."
+      },
+      {
+        "id": "reset-of-the-pro-cpu-alone",
+        "basis": "assumed",
+        "reference": "ESP32 Technical Reference Manual v5.9, chapter 7, section 7.1.1 (a CPU reset resets one CPU); ESP-IDF v4.4.7, components/bootloader_support/src/esp32/bootloader_esp32.c (bootloader_reset_mmu switches off the flash caches of both CPUs)",
+        "text": "After reset=mwdt0-cpu the APP CPU goes on with its program, while the ROM loads the bootloader over a part of it and the bootloader switches its flash cache off. From there on it executes what the memory holds, and can write to any register. The model follows it instruction by instruction and reports the writes that it does not implement. If this assumption is wrong, as it is wherever the memory or the timing of the chip differs, the APP CPU does something else there. The records fail the run's modelled check, so the difference is not silent for a run that has them."
       },
       {
         "id": "watchdog-kinds-scope",
@@ -1332,19 +1488,19 @@
         "id": "rmt-end-marker-poke",
         "basis": "assumed",
         "reference": "project assumption (esp32_rmt_poke_end_marker in hw/misc/esp32_rmt.c)",
-        "text": "An end-marker poke finds the first zero-period entry from the transmitter's read position, sets its period to 1 and keeps its level, with a RAM write that reports a U rmt record for the word; the transmission goes on. If this assumption is wrong, the transmission ends at a different entry, or continues in the chip, and the run fails its modelled check, visibly."
+        "text": "An end-marker poke finds the first zero-period entry the transmitter comes to, in the rest of the word being sent and then in the words it reads next, sets its period to 1 and keeps its level, with a RAM write. Rule active-write-may-come-too-late of trace-rmt-tx decides whether that write is reported. The transmission goes on to the next marker. The driver's stop word holds two, so a transmission of the driver ends one tick later. If this assumption is wrong, the transmission ends at a different entry, or continues in the chip, silently when the write is not reported."
       },
       {
         "id": "poke-refusals",
         "basis": "assumed",
         "reference": "project assumption (esp32_rmt_poke_refusal and esp32_rmt_poke_end_marker in hw/misc/esp32_rmt.c; the poke case of fault_fire in hw/xtensa/esp32_fault.c)",
-        "text": "A poke is refused, and its entry fails, when the RMT clock is gated or its reset is held (every RMT poke), when the channel is not transmitting (an end-marker poke), and when no end marker lies ahead of the read position (an end-marker poke). If this assumption is wrong, the chip applies the poke where the model refuses it, and the run fails visibly."
+        "text": "A poke is refused, and its entry fails, when the RMT clock is gated or its reset is held (every RMT poke), when the channel is not transmitting (an end-marker poke), and when no end marker lies ahead of the read position, or a word that was never written comes before one (an end-marker poke). If this assumption is wrong, the chip applies the poke where the model refuses it, and the run fails visibly."
       },
       {
         "id": "brownout-action",
         "basis": "assumed",
-        "reference": "none: project assumption (the brownout case of fault_fire, which calls esp32_rtc_cntl_brownout in hw/misc/esp32_rtc_cntl.c)",
-        "text": "The brownout action calls the brown-out event of the RTC model. If this assumption is wrong, the pair records an action the chip does not take, silently; the rules of the trace-brownout entry say what the event does."
+        "reference": "none: project assumption (esp32_rtc_cntl_brownout and esp32_rtc_cntl_restart in hw/misc/esp32_rtc_cntl.c; the brownout case of fault_fire in hw/xtensa/esp32_fault.c)",
+        "text": "The brownout action makes the output of an enabled detector go high, as if the supply had fallen below every level. It goes low at the next reset of the PRO CPU, the restart of the chip, whatever caused it. The effects are those of the trace-brownout entry. It stands for a dip that the restart ends, because it takes the load of the radio and the clocks away; a dip of a known depth and length is written with V lines. If this assumption is wrong, a supply that stays low trips the detector again in the next boot, and the run does not show it, silently."
       },
       {
         "id": "failure-latch-tap-first",
@@ -1365,10 +1521,10 @@
         "text": "Every record between an entry's begin and end lines carries the pair's time. Records after the pair are not the entry's effect. A pair with no record shows that the action wrote nothing; it does not show that the action had no effect on the firmware. If this assumption is wrong, a record that the entry did not cause is read as its effect, silently."
       },
       {
-        "id": "poweron-hold-not-modelled",
+        "id": "poweron-has-no-hold",
         "basis": "assumed",
         "reference": "none: project assumption (esp32_reset_specs in hw/xtensa/esp32.c: poweron is the whole chip with cause 1 on both CPUs)",
-        "text": "reset=poweron stands for a reset through the enable pin: the whole chip, RTC domain included, with cause POWERON on both CPUs. The time the pin is held low is not modelled, and from the reset on the pads are in their reset state until the firmware configures them. If this assumption is wrong, a run that depends on the hold time sees a reset the chip delays, silently."
+        "text": "reset=poweron is a reset of the whole chip, RTC domain included, with cause POWERON on both CPUs, and the boot starts at once. A time in which the enable pin is held low is written with E lines instead (trace-supply-enable). If this assumption is wrong, a run that depends on the hold time sees the boot too early, silently."
       },
       {
         "id": "icount-precise-required",
@@ -1442,6 +1598,92 @@
         "basis": "assumed",
         "reference": "none: project assumption (the GPIO_IN read in hw/gpio/esp32_gpio.c)",
         "text": "A declared voltage has no effect on the digital input level of its pin, which reads as it does for an undriven pin. If this assumption is wrong, a firmware that also reads the pin as a digital input gets a level that does not follow the voltage, silently."
+      }
+    ]
+  },
+  {
+    "name": "trace-supply-enable",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "enable-low-powers-down",
+        "basis": "documented",
+        "reference": "ESP32 Series Datasheet v5.3, section 2.5.3 and table 4-2 (power mode Power off); ESP32 Technical Reference Manual v5.9, chapter 7, Table 7.1-1 (cause 1)",
+        "text": "A low CHIP_PU, an E line with level 0, powers the chip down. The whole chip is reset with cause POWERON, the RTC domain included. The boot starts when the level is high again."
+      },
+      {
+        "id": "enable-holds-everything",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_set_chip_enable and esp32_soc_reset in hw/xtensa/esp32.c)",
+        "text": "While the enable is low no CPU executes, no watchdog counts and no peripheral runs. The reset is applied at the fall and gives one R record there; the rise gives none, and its time is in the event stream. If this assumption is wrong, a reader that takes the R record as the start of the boot is early by the time the enable was low; the event stream shows it."
+      },
+      {
+        "id": "enable-pads",
+        "basis": "assumed",
+        "reference": "ESP32 Series Datasheet v5.3, appendix A.4 (IO_MUX), column At Reset; ESP32 Technical Reference Manual v5.9, chapter 6, Table 6.10-1",
+        "text": "While the enable is low every pad's output is disabled, and it has the pull that the datasheet gives for the time of a reset: up on GPIO0, 1, 3, 5 to 11 and 15, down on GPIO2, 4 and 12, none on the others. If this assumption is wrong, a pull is missing in a chip without power, and an external part sets the level where the model shows a pull, silently."
+      },
+      {
+        "id": "enable-memories-read-zero",
+        "basis": "assumed",
+        "reference": "none: project assumption (esp32_clear_memories in hw/xtensa/esp32.c)",
+        "text": "After a power cycle the internal RAM, the RTC memories and the PSRAM read zero, as at the start of the emulator. A chip's memories hold no defined contents then. If this assumption is wrong, firmware that reads memory it never wrote finds other values on the chip, silently."
+      },
+      {
+        "id": "enable-minimum-low",
+        "basis": "documented",
+        "reference": "ESP32 Series Datasheet v5.3, table 2-4 (tRST); the reset it asks for is a power-on reset, ESP32 Technical Reference Manual v5.9, Table 7.1-1",
+        "text": "CHIP_PU has to stay low for 50 us to reset the chip. A shorter pulse resets the model all the same, and gives a U record of block chip_pu with its length in nanoseconds, since the chip may not have been reset."
+      },
+      {
+        "id": "enable-is-an-ideal-edge",
+        "basis": "assumed",
+        "reference": "none: project assumption (the E lines of the lab script)",
+        "text": "The enable changes at once, and the boot starts at the rise. The threshold of the pin, its filter and the start-up of the chip's regulators belong to the circuit that produces the E lines. If this assumption is wrong, the chip starts later than the model by its start-up time, silently."
+      },
+      {
+        "id": "flash-keeps-its-contents",
+        "basis": "assumed",
+        "reference": "none: project assumption (the flash is a device of its own)",
+        "text": "The flash keeps its contents over a power cycle, and a write that the fall may have cut is reported (the rule flash-cut-in-a-write of trace-brownout). If this assumption is wrong, the chip boots from damaged contents where the model boots normally, silently."
+      },
+      {
+        "id": "events-on-time",
+        "basis": "assumed",
+        "reference": "none: project assumption (lab_run in hw/gpio/esp32_gpio.c; the runner sets the fixed instruction-count shift of 3)",
+        "text": "An E or V line is applied at its time, or up to 7 ns after it while a CPU runs. Lines of one time are applied in the order of the script. If this assumption is wrong, an event reaches the chip at another instruction than the event stream says, silently."
+      },
+      {
+        "id": "no-fault-while-low",
+        "basis": "assumed",
+        "reference": "none: project assumption (fault_fire in hw/xtensa/esp32_fault.c)",
+        "text": "A scheduled fault that is due while the enable is low fails the run, since a chip without power takes no action. If this assumption is wrong, a run is refused that the chip would survive, visibly."
+      }
+    ]
+  },
+  {
+    "name": "trace-cpu-turns",
+    "version": "1",
+    "validation": "self-authored",
+    "rules": [
+      {
+        "id": "cpus-take-turns",
+        "basis": "assumed",
+        "reference": "none: project assumption (rr_icount_turn in accel/tcg/tcg-accel-ops-rr.c)",
+        "text": "One host thread runs both CPUs, one at a time. While both are busy, slot n of 10 us of virtual time belongs to CPU n modulo 2, and a CPU that waits leaves its slot to the other one. An interrupt from one CPU to the other ends the sender's slot. If this assumption is wrong, as it is on the chip, where both CPUs run at the same time, two busy CPUs progress at half speed here, and events less than 10 us apart can come in another order, silently."
+      },
+      {
+        "id": "later-events-move-nothing",
+        "basis": "assumed",
+        "reference": "none: project assumption (accel/tcg/tcg-accel-ops-rr.c and icount-common.c)",
+        "text": "The records before an event do not depend on it, and a script gives the same records at every run: whose turn it is follows from the virtual time alone. If this assumption is wrong, a circuit simulation that adds events and runs the script again gets another past, which its own comparison of the runs reports."
+      },
+      {
+        "id": "instruction-time-fixed",
+        "basis": "assumed",
+        "reference": "none: project assumption (the runner sets -icount shift=3). Boards: https://oit.cloud/posts/2020-02-13-esp32-startup-time (326 ms from the reset pin to the first output); ESP-IDF v4.4.7, flash encryption guide, boot logs (the bootloader's first line at 28, 30, 56 and 60 ms) and components/esp_hw_support/port/esp32/rtc_clk_init.c (rtc_clk_init scales the cycle count to the new clock, so the logs count milliseconds from the reset)",
+        "text": "Every instruction takes 8 ns, at every clock frequency of the CPU, and reads from the flash take no time. A boot takes 347 ms of virtual time from the reset to the setup of a 260 kB Arduino application, 301 ms of it in the ROM, where the emulator's eFuse takes 100 ms for each of three reads. If this assumption is wrong, as it is on the chip, the time of every step of the firmware differs: the total was measured as 326 ms on a board with a small application, but the boot logs of boards show 28 to 60 ms for the ROM. The difference is silent."
       }
     ]
   }

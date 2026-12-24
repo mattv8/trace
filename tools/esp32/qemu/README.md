@@ -45,7 +45,9 @@ and runs, one name per line; a failing qtest fails the build. `unittests.txt`
 lists the QEMU unit tests the test stage builds with `ninja` and runs with the
 build's own `meson test`, one name per line, in the same format. The file is
 optional: a missing or empty `unittests.txt` runs no unit tests. The stage ends
-with `reset-loop.py`, which checks watchdog, software and APP CPU reset programs.
+with `reset-loop.py`, which boots small programs and checks their watchdog, software and
+APP CPU resets, the chip enable, the brown-out detector's reset, and that a later event of
+the lab script does not move an earlier record.
 A qtest binary that runs longer than ten minutes fails the stage.
 On the arm64 build, the configure, compilation and both qtests completed in
 those network-disabled steps. A whole-build `docker build --network none`
@@ -516,26 +518,26 @@ signals 87 to 94. A transmission is timed from the RMT registers. The divider an
 clock source are read when it starts (in `esp32_rmt_start`). The APB frequency is
 40 MHz at reset, and the SoC sets 80 MHz while the PLL is the clock source
 (`APB_FREQ_RESET` in `esp32_rmt_init`; `esp32_clk_update` in `hw/xtensa/esp32.c`).
+A transmission follows a change of it (patch 0024).
 
 Timing. Each edge is scheduled at its deadline. Deadlines are counted from the
-start of the transmission and are not accumulated (`esp32_rmt_edge_ns`, the comment above `esp32_rmt_tx_step`, and `esp32_rmt_tx_step`). Each edge is recorded at the virtual clock its callback reads,
+start of the transmission and are not accumulated (`esp32_rmt_edge_ns`, and `esp32_rmt_send_entry` with the comment above it). Each edge is recorded at the virtual clock its callback reads,
 never at the deadline. The tap's header describes that clock: under fixed
 `-icount shift=3` the instruction budget adds 0 to 7 ns, which is not a bound on
 callback dispatch; with `sleep=off` and every CPU idle, the clock reaches the next
 eligible deadline exactly; with `sleep=on` there is no bound (the header comment of `hw/misc/esp32_trace.c`).
 The width error due to dispatch is the closing edge's lateness minus the opening
 edge's. A networked run gives no width verdict. The first entry is applied by the
-start write, so its start latency is zero (the comment above `esp32_rmt_tx_step`; `esp32_rmt_start`). Later
+start write, so its start latency is zero (the comment above `esp32_rmt_send_entry`; `esp32_rmt_start`). Later
 levels and the end are applied by a timer callback inside a peripheral section, so
 the tap records them with cause `p` (`esp32_rmt_timer_cb`).
 
-Threshold. The first fetch that reaches TX_LIM is reported once per transmission,
-with tag `1003` and the limit masked to nine bits (`esp32_rmt_threshold_use`). Every
-fetch counts, including an end marker (in `esp32_rmt_tx_step`), and a limit of 0 is reached by
-the first fetch. A write that changes the stored TX_LIM word while the channel
-transmits is reported at the write, under the same once-per-transmission report.
+Threshold. Reaching TX_LIM raises the threshold interrupt (patch 0019). Two uses are
+reported, once per transmission, with tag `1003` and the limit masked to nine bits
+(`esp32_rmt_report_threshold`): a limit of 0, at the start, and a write that changes the
+stored TX_LIM word while the channel transmits.
 Reserved high bits alone also report, with the same nine-bit value (the `RMT_TX_LIM_BASE` case of `esp32_rmt_write`).
-Neither report ends the transmission, and no threshold interrupt is raised.
+Neither report ends the transmission.
 Enabling the threshold interrupt is quiet (the `RMT_INT_ENA` case of `esp32_rmt_write`).
 
 Gate and reset. A write while the clock is gated or the reset is held is reported
@@ -548,10 +550,9 @@ and a guest write at offset `ffd` are told apart.
 
 Report offsets. A report with an offset below `0x1000` names a guest address of the
 block. Such a report includes applied or ignored writes, refused starts and region
-exhaustion, so it is not always a write that was not applied (the comment above `RMT_TAG_APB_FREQ`).
-Offsets `0x1000` and above are synthetic tags: `1000` for an APB frequency change
-during a transmission (`esp32_rmt_set_apb_freq`), `1001`, `1002` and `1003` as described above,
-and `1004` for a read, below.
+exhaustion, so it is not always a write that was not applied (the comment above `RMT_TAG_PERIP_CLK`).
+Offsets `0x1000` and above are synthetic tags: `1001`, `1002` and `1003` as described above,
+`1004` for a read, below, and `1005` for memory that was never written (patch 0019).
 
 Reads. A read of a location the model holds no value for is reported with tag
 `1004`, and its value is the aligned word offset read. Those locations are the FIFO
@@ -560,8 +561,8 @@ default (the FIFO branch and the default of `esp32_rmt_read_word`). Such a read 
 once per delivered access, and it returns zero. Reads of modelled registers and of
 RAM are not reported (the RAM branch of `esp32_rmt_read_word`). RAM reads return the stored word; this does not claim that FIFO-mode
 reads are implemented. Reads of APB_MEM_ADDR return zero, because no write stores that
-field and reset clears it (`esp32_rmt_read_word`; `esp32_rmt_reset_hold`). STATUS reports only the transmit state and
-the read pointer (`esp32_rmt_read_status`). The tests
+field and reset clears it (`esp32_rmt_read_word`; `esp32_rmt_reset_hold`). STATUS holds only the transmit state,
+the read address and the empty flag (`esp32_rmt_read_status`, patch 0019). The tests
 `/trace/esp32/rmt/read-report/fifo-word` and
 `/trace/esp32/rmt/read-report/default-word` check the report and the zero; the
 `conf-quiet`, `status-quiet` and `ram-quiet` cases check that modelled reads are
@@ -591,15 +592,14 @@ What is assumed: REF_TICK is 1 MHz (`REF_TICK_HZ`). The divider, clock
 source and region size are latched at the start write, and the divider's phase starts
 there (the comment above `esp32_rmt_start`). TX_START reads back 0 after a start (`esp32_rmt_write_conf1`). A start while a
 transmission is active is ignored and reported, and the transmission continues
-(the start step of `esp32_rmt_write_conf1`). Reading past a region without an end marker stops the transmission,
-with no end interrupt (the region check in `esp32_rmt_tx_step`). MEM_RD_RST cancels a transmission and drives the
-idle level (the MEM_RD_RST step of `esp32_rmt_write_conf1`). Carrier modulation is not modelled: a start with the carrier
+(`esp32_rmt_conf1_is_unmodelled` and the start step of `esp32_rmt_write_conf1`). Patch 0019 describes the end of a region, and
+MEM_RD_RST during a transmission. Carrier modulation is not modelled: a start with the carrier
 enabled is refused, and that includes the carrier's reset value 1 (the carrier check in `esp32_rmt_start`). The
 consequence of each assumption is stated in `models.json`.
 
-Reported and not refused: a change of divider, clock source, carrier enable, MEM_SIZE
-or APB frequency during a transmission (the transmission keeps the settings it
-started with, and the run fails on the report) (`esp32_rmt_write_conf0`, `esp32_rmt_write_conf1`, `esp32_rmt_set_apb_freq`),
+Reported and not refused: a change of divider, clock source, carrier enable or MEM_SIZE
+during a transmission (the transmission keeps the settings it
+started with, and the run fails on the report) (`esp32_rmt_write_conf0`, `esp32_rmt_write_conf1`),
 and writes to the FIFO data path, or to RAM while the FIFO mask is clear
 (`esp32_rmt_write_ram`, and the FIFO path of `esp32_rmt_write`). Refused and reported: receive mode, continuous transmission,
 memory power-down, carrier modulation, and a MEM_SIZE of 0 or above 8 (the refusal checks of `esp32_rmt_start`).
@@ -688,16 +688,14 @@ at `0x44` and INT_CLR at `0x48`, and BROWN_OUT is at `0xd4`. INT_ST is INT_RAW a
 INT_ENA ANDed together. A write to INT_CLR clears each raw bit that it sets to 1. The
 brown-out source is bit 7 of the interrupt registers. The RTC core interrupt goes to
 interrupt matrix source 46 (ETS_RTC_CORE_INTR_SOURCE). The line is raised when any raw
-bit and its enable bit are both set. The brown-out event sets the raw bit, so the line
-follows raw and enable. After the matrix's own reset the line is driven again, so a
-pending level reaches the matrix (`esp32_rtc_cntl_redrive_irq`, called from
+bit and its enable bit are both set. After the matrix's own reset the line is driven
+again, so a pending level reaches the matrix (`esp32_rtc_cntl_redrive_irq`, called from
 `esp32_soc_reset`).
 
-BROWN_OUT holds the detector's enable at bit 30, the detector's own reset enable at
-bit 26, the close-flash enable at bit 14 and the radio power-down enable at bit 15.
-The detect bit is bit 31: it is read-only, and a write keeps its value. The
-threshold and reset-wait fields are stored and have no effect. The reset value is
-`0x13ff0000`, the SDK's value, and an RTC-domain reset writes it back
+BROWN_OUT holds the detector's enable at bit 30, its threshold in bits 29 to 27, its own
+reset enable at bit 26, the reset wait in bits 25 to 16, the radio power-down enable at
+bit 15 and the close-flash enable at bit 14. The detect bit is bit 31 and read-only. The
+reset value is `0x13ff0000`, the SDK's value, and an RTC-domain reset writes it back
 (`esp32_rtc_cntl_reset_hold`).
 
 Other interrupt sources are not modelled. Their enable bits are stored and read back,
@@ -706,19 +704,16 @@ and a write that enables one of them is reported as an unmodelled record.
 A narrow store to one of these registers is reported as a guest write and has no
 effect. A narrow read returns the addressed bytes of the register's word.
 
-The brown-out event is the fault action `brownout` of patch 0012. With the detector
-disabled it changes nothing. With the detector's own reset enabled the event is not
-applied: the register is reported as unmodelled, and the event is refused. Otherwise
-it sets the detect bit and the brown-out raw bit. With the close-flash or radio
-power-down bit set, the register is reported as unmodelled and the interrupt path is
-still taken. The flash and the radio are not modelled.
+What the detector does is [patch 0021](#patch-0021-the-brown-out-detector). Before that
+patch the detect bit stayed set until an RTC-domain reset, the threshold and the wait had
+no effect, and the flash and the radio were reported as unmodelled.
 
-What is assumed: the detect bit is cleared only by an RTC-domain reset. The
-threshold and reset-wait fields have no effect. The flash and the radio are not
-modelled. The consequence of each assumption is stated in `models.json`, entry
-`trace-brownout`.
-
-The tests of this behaviour are in `tests/qtest/esp32-faults-test.c`, under `/xtensa/trace/esp32/faults/`: `brownout-detector-off`, `brownout-raises-and-clears`, `rtc-other-source-unmodelled`, `brownout-reset-value`, `brownout-sets-detect-bit`, `brownout-close-flash-reported`, `rtc-narrow-store-reported`, `rtc-level-redriven-after-digital-reset`, `brownout-reset-enabled-aborts`, `brownout-detect-survives-int-clear`, `brownout-detect-survives-rewrite`, `brownout-detect-survives-digital-reset`, `brownout-detect-cleared-by-system-reset` and `rtc-narrow-reads-return-bytes`. The detect bit is cleared by a whole-machine reset requested through the monitor (`system_reset`), which `brownout-detect-cleared-by-system-reset` asserts; a digital reset leaves it set, as `brownout-detect-survives-digital-reset` asserts.
+The tests of the registers are in `tests/qtest/esp32-faults-test.c`, under
+`/xtensa/trace/esp32/faults/`: `brownout-detector-off`, `brownout-raises-and-clears`,
+`rtc-other-source-unmodelled`, `brownout-reset-value`, `brownout-sets-detect-bit`,
+`rtc-narrow-store-reported`, `rtc-level-redriven-after-digital-reset`,
+`brownout-detect-survives-int-clear`, `brownout-detect-survives-rewrite`,
+`brownout-detect-cleared-by-system-reset` and `rtc-narrow-reads-return-bytes`.
 
 ## Patch 0012: scheduled faults (`trace-faults`)
 
@@ -735,8 +730,8 @@ Actions. `reset=<kind>`, with kind `dig`, `mwdt0-sys`, `mwdt1-sys`, `mwdt0-cpu`,
 `rtcwdt-rtc` or `poweron` (`reset_names`). `stall=<cpu>`, with cpu `pro`, `app` or `both`. `poke=<target>=<value>`,
 with the targets of `parse_poke`: `gpio.out.<P>` and `gpio.enable.<P>` (value 0 or 1); `gpio.out_sel.<P>`
 (value 0 to 511); `rmt.idle_level.<C>` and `rmt.idle_enable.<C>` (value 0 or 1); and `rmt.end_marker.<C>`
-(value 0 only); with `<C>` from 0 to 7. A GPIO target needs a pad that has an output register. `brownout` is
-the brown-out action of Patch 0011.
+(value 0 only); with `<C>` from 0 to 7. A GPIO target needs a pad that has an output register. `brownout` trips
+the brown-out detector (patch 0021).
 
 Firing. An entry fires in its own timer callback, `fault_timer`, which calls `fault_fire`. The begin record
 `F <t> <index> begin` and the end record `F <t> <index> end` bracket the action, and both carry the time the
@@ -792,28 +787,32 @@ Pokes. A GPIO output or enable poke is a W1TS or W1TC register write through the
 keeps the known state of the other fields (tests `poke-out-sel-keeps-other-fields` and
 `poke-out-sel-keeps-unknown-neighbours`). An RMT idle level or idle enable poke goes through the channel's CONF1
 path (`esp32_rmt_poke_conf1`), which clears the strobe bits in the value it writes, so the RMT's own reports
-apply. An end-marker poke (`esp32_rmt_poke_end_marker`) finds the first zero-period entry from the transmitter's
-read position, sets its period to 1 and keeps its level, with a RAM write. That write reports
-`U rmt <offset> <word>` in the tap. Test `poke-rmt-end-marker-continues` asserts `U 5000 rmt 804 80060001`
-inside the pair, and that the transmit-end interrupt is raised at 14000 and not before.
+apply. An end-marker poke (`esp32_rmt_poke_end_marker`) finds the first zero-period entry the transmitter comes
+to, sets its period to 1 and keeps its level, with a RAM write. The tap records `U rmt <offset> <word>` for it only
+when that entry is in the word being sent or in the next one, where the write may come too late (patch 0019). Test
+`poke-rmt-end-marker-continues` asserts `U 5000 rmt 804 80060001` inside the pair for the next word, and that the
+transmit-end interrupt is raised at 14000 and not before. The driver's stop word has two zero-period entries, and the
+poke clears one of them: the transmission then ends one tick later, at the other (test
+`poke-rmt-end-marker-two-ahead`).
 
 A poke is refused, and its entry fails, when the RMT clock is gated or its reset is held (`esp32_rmt_poke_refusal`,
 for every RMT poke; tests `poke-rmt-gated-refused` and `poke-rmt-reset-held-refused`). An end-marker poke is also
-refused when the channel is not transmitting, and when no end marker lies ahead of the read position (test
-`rmt-end-marker-no-marker-ahead-refused`).
+refused when the channel is not transmitting, when no end marker lies ahead of the read position (test
+`rmt-end-marker-no-marker-ahead-refused`), and when the transmitter comes to a word that was never written before
+one (test `rmt-end-marker-unwritten-refused`).
 
-Brown-out. `brownout` calls `esp32_rtc_cntl_brownout` (Patch 0011). With the detector disabled nothing is set.
-With the detector's own reset enabled the event is refused and the entry fails: test
-`brownout-reset-enabled-aborts` asserts a begin record, no end record, the `U <t> rtc_cntl d4` record, and the
-refusal text. With the close-flash or radio bit set, the tap records `U <t> rtc_cntl d4` and the interrupt path
-is still taken (test `brownout-close-flash-reported`).
+Brown-out. `brownout` makes the output of an enabled detector go high, as if the supply had fallen below every
+level. It stays high until the next reset of the PRO CPU, which is the restart of the chip: a digital reset, or the
+CPU resets with which ESP-IDF restarts (test `brownout-ends-with-a-restart`). The effects are those of patch 0021,
+the detector's own reset among them. With the detector disabled nothing happens. A dip of a known depth and length is
+written with `V` lines of the lab script.
 
 Failure. An entry fails, and writes no `F end` record, in these cases:
 
 - a reset is already requested. This is checked before the begin record, with the reason
   `a reset is already requested` (test `reset-refused-when-watchdog-requested` asserts that text);
 - the tap failed on the begin record;
-- the detector's own reset is enabled, for a brown-out entry;
+- the chip enable is low (patch 0020), with the reason `the chip enable is low`;
 - a poke is refused;
 - the clock moved between the begin record and the end of the action, with the reason
   `the clock moved while the fault was applied`.
@@ -848,13 +847,13 @@ Clock. Three measures keep one time on an entry's records.
 The comments in the code say that under the test accelerator an idle step does not move the clock, so the failing
 branches of measures 2 and 3 are reached only by fixture runs. No test in the file asserts either branch.
 
-Limits. `poweron` stands for a reset through the enable pin. The time the pin is held low is not modelled. The
-watchdog kinds select a scope and a cause; no countdown runs. A stalled CPU executes nothing until a reset of that
+Limits. `poweron` is a reset of the whole chip with no hold time; `E` lines of the lab script (patch 0020) hold the
+enable pin low. The watchdog kinds select a scope and a cause; no countdown runs. A stalled CPU executes nothing until a reset of that
 CPU lowers its line. A completed run is an observation of the model and the fixture, not a safety result; the
 rules of `trace-faults` in `models.json` say what each assumption is.
 
 Tests. The names below are registered in `tests/qtest/esp32-faults-test.c`, under `/xtensa/trace/esp32/faults/`. They are the
-registered names of this patch; the brown-out and RTC names are listed under Patch 0011.
+registered names of this patch; the brown-out and RTC names are listed under Patches 0011 and 0021.
 
 `refusals`, `refused-comma`, `icount-required`, `dig-input-records-sw-reset-cause`, `reset-kinds`, `reset-pad-inside-pair`, `pad-trigger-first`, `pad-trigger-occurrence`, `pad-trigger-never`, `poke-gpio-out`, `poke-gpio-enable`, `poke-gpio-out-sel`, `poke-gpio26-only`, `rise-after-select-no-refire`, `pad-deadline-at-bound-not-armed`, `schedule-limit-accepted`, `property-after-start-refused`, `poke-rmt-idle-level`, `poke-rmt-idle-enable`, `poke-rmt-end-marker-aborts-idle`, `poke-rmt-end-marker-continues`, `stall-lines-app-only`, `stall-lines-pro-only`, `stall-survives-other-cpu-reset`, `stall-released-by-own-cpu-reset`, `stall-both-dig-reset-releases-pro`, `stall-both-pro-reset-releases-pro-only`, `pad-rise-at-zero-does-not-fire`, `poke-out-sel-keeps-other-fields`, `poke-out-sel-input-only-refused`, `failure-and-bound-one-drain`, `rmt-idle-poke-keeps-cursor`, `failed-entry-then-bound-no-certificate`, `reset-dig-keeps-rtc-clears-gpio`, `rmt-idle-poke-sets-no-strobe`, `poke-rmt-end-marker-upper-half`, `rmt-end-marker-no-marker-ahead-refused`, `poke-rmt-gated-refused`, `poke-rmt-reset-held-refused`, `entry-due-at-bound-does-not-fire`, `rmt-end-marker-after-wrap`, `reset-poweron-whole-chip`, `nothing-fires-after-tap-failed`, `refused-second-entry`, `reset-refused-when-watchdog-requested`, `watchdog-request-after-entry-taken`, `bound-without-tap-after-refused-poke`, `bound-with-tap-refusal-at-edge`, `icount-auto-refused` and `poke-out-sel-keeps-unknown-neighbours`
 
@@ -932,6 +931,255 @@ A declared voltage does not change the digital level of its pin: `GPIO_IN` reads
 read before this patch.
 
 The tests are in `tests/qtest/trace-esp32-sens-test.c`, under `/xtensa/trace/esp32/sens/`.
+
+## Patch 0019: RMT memory written while a channel transmits
+
+ESP-IDF's driver writes a channel's memory while the channel transmits whenever a frame fills
+that memory, 64 items for each block, and the end-marker poke of patch 0012 does the same.
+Before this patch the model reported those writes and stopped at the end of the channel's
+memory. The patch models them, with the wraparound and the threshold interrupt, in
+`hw/misc/esp32_rmt.c`.
+
+Reading. The transmitter reads one 32-bit word when the previous one has been sent, and sends
+its low entry, then its high entry (TRM 30.2.4). What a write does depends on where it lands:
+
+| The write changes | The model | Record |
+|---|---|---|
+| a word that is read after the next one | sends the new value | none |
+| the next word | sends the new value | `U`: the chip may have read it already |
+| the entry still to come of the word being sent | sends the value it read | `U` |
+| an entry already sent, or a word after the end of the transmission | changes nothing in this pass | none |
+
+That the chip reads at most one word ahead is assumed. The driver stays far from that limit:
+it replaces the half block that was just sent, 32 words before its turn. A write and a read at
+the same virtual time take effect in the order the emulator runs them, which is the order of
+the tap's records.
+
+End markers follow from this. A transmission whose marker is removed in time goes on with the
+words stored after it, and one that gets a new marker ends there.
+
+Memory that was never written. The manual gives the memory no reset value, so the model keeps
+track of the words written since the last reset of the block. When the transmitter reads
+another one, the tap has `U <t_ns> rmt 1005 <offset>`, every pad routed to the channel reads
+`X`, and no interrupt comes. Only a reset of the block ends that state; until then a start is
+reported and ignored. The GPIO model takes an unknown level as a negative value on its
+`matrix-level` input.
+
+Wraparound and threshold. With MEM_TX_WRAP_EN the first word of the channel's memory follows
+the last one. TX_LIM counts 32-bit items: the threshold interrupt is raised when that many
+have been sent, and again after as many more. The manual's register text counts "entries",
+its word for the halves of an item. ESP-IDF counts items (v4.4.7, `driver/rmt.h`) or symbols
+(v5.3.2, `rmt_ll.h`), and its refill works only with that unit; so does the refill in the
+separate driver of Arduino-ESP32 1.0.6 (`esp32-hal-rmt.c`). The exact moment is assumed
+and can be off by one item, which does not change what the pad shows while refills come in
+time.
+
+End of the memory. Without the wraparound, a transmitter that finds no marker reads an empty
+memory. The error interrupt is raised and STATUS reads MEM_EMPTY, as documented. What the
+output does then is not documented: the record of patch 0008 stays, and the pads read `X`.
+
+End of a transmission. At the marker the state returns to idle, the output takes the idle level
+and the end interrupt is raised, all at one virtual time. With IDLE_OUT_EN clear, the idle
+level is the marker's. The manual ("defaults to end-mark 0") and ESP-IDF ("determined by EOF")
+agree for a marker of level 0. A marker of level 1 is reported, and the pads read `X`.
+
+Read-pointer reset. MEM_RD_RST resets the read address, and the manual says no more of it. The
+model used to end a transmission at that write, with no end interrupt. Now the word being sent
+is completed, and the first word of the memory is next. ESP-IDF v5.3.2 knows no immediate stop
+for this chip either: its `rmt_tx_disable` puts a marker in the first word and waits for the end
+event. So the pad does not return to idle when a firmware calls `rmt_tx_stop`, but when the word
+being sent ends, up to 65534 ticks later. The write is reported where the chip may have read the
+word that would have followed, and sending it would make a difference. A start after a completed
+transmission, without a pointer reset, is reported as well: its position is uncertain by one word.
+
+Evidence. The guest [`lab_rmt_stream`](../../../firmware/esp32_guest/lab_rmt_stream/README.md)
+sends frames of 63 to 480 items on two channels with ESP-IDF's unmodified driver, and its
+`run.py` compares every edge with a calculation made on the host. Its second build overruns a
+stop word, refills too late and stops a frame in the middle, and must fail that comparison.
+
+Limits. Receive mode, FIFO access, continuous transmission and carrier modulation are still
+refused or reported, and so are changes of the divider, clock source, memory size, owner or
+threshold limit during a transmission. Arduino-ESP32 1.0.6 sends more than 62 items with
+continuous transmission, so its long frames are reported. In a networked run the host paces the
+clock (`sleep=on`), and a refill can come too late for a long frame: that is reported too. A
+firmware that reads memory nobody wrote gets the stored value without a record. `models.json`
+states what follows if an assumption is wrong.
+
+Tests. The cases are in `tests/qtest/trace-esp32-rmt-test.c`, under `/xtensa/trace/esp32/rmt/`, in
+the groups `active`, `marker`, `unwritten`, `wrap`, `threshold`, `pointer`, `end` and
+`idle/disabled-*`; in `esp32-faults-test.c`, `poke-rmt-end-marker-*`, `poke-rmt-idle-level-at-end`
+and `rmt-end-marker-*`; and in `trace-esp32-gpio-test.c`, `matrix/unknown-level` and
+`matrix/known-levels`. The patch also changes the cases of patches 0008 and 0012 that expected
+the earlier behaviour; its message lists them.
+
+## Patch 0020: chip enable and supply (`E` and `V` lines of the lab script)
+
+Two lines of the lab script of patch 0013 describe the whole chip, so that a circuit
+simulation can switch its power:
+
+```text
+E <time_ns> <0|1>   the chip enable, CHIP_PU; 1 from time 0 without a line
+V <time_ns> <mv>    the supply on VDD3P3_RTC, 0 to 10000 mV, until the next line
+```
+
+They are not accepted on the live control stream. The event stream gets each line with the
+time at which it was applied, 0 to 7 ns after its own time while a CPU runs. Lines of one
+time are applied in the order of the script; when the supply collapses, write the `E` line
+before the `V` line.
+
+Low. The chip powers down (datasheet v5.3, section 2.5.3). The whole chip is reset with
+cause POWERON, the RTC domain included, and is held there: no CPU executes, no watchdog
+counts and no peripheral runs. Every pad's output is disabled, with the pull of the
+datasheet's column "At Reset". The internal memories read zero afterwards. The flash keeps
+its contents.
+
+High. The chip boots from the beginning. The tap has one `R <t> f 1 1` record for the cycle,
+at the fall, because that is when the pads change. The rise is in the event stream only.
+`E 0 0` delays the first boot, and the initial block then shows the released pads.
+
+Reported: a low pulse shorter than 50 µs, as `U <t> chip_pu 0 <ns>`, because the datasheet asks
+for 50 µs (table 2-4), and a write that the flash may still be doing at the fall (patch 0021).
+A scheduled fault that is due while the enable is low fails the run.
+
+An edge of the enable comes from the lab's own timer, with no CPU in the middle of an
+instruction. A reset that was requested before it, and not applied yet, is covered by it.
+
+The tests are in `tests/qtest/trace-esp32-power-test.c`, under
+`/xtensa/trace/esp32/power/`. `reset-loop.py` shows that no CPU executes while the enable is
+low, and that each rise boots.
+
+## Patch 0021: the brown-out detector
+
+The detector compares the supply of the `V` lines with its level. Its output is the detect
+bit of BROWN_OUT, high while the supply is lower. It follows the supply in both directions
+(TRM v5.9, 9.3.5), and each change gives a line in the event stream:
+
+```text
+B <time_ns> <0|1> <threshold code>
+```
+
+The codes 0 to 7 select 2.43, 2.48, 2.58, 2.62, 2.67, 2.70, 2.77 and 2.80 V (Register 9.39).
+These are nominal levels, and a chip's own is up to 50 mV off. To cover every chip, run the
+script again with its voltages 50 mV lower and 50 mV higher. Without a `V` line there is no
+supply to compare, and only the fault action `brownout` trips the detector.
+
+| Setting | While the output is high | Basis |
+|---|---|---|
+| always | the raw interrupt bit is set; a clear lasts only once the supply is back | assumed, from boards that restart in a loop on a low battery |
+| `RST_ENA` | after RST_WAIT cycles of the slow clock (6.82 ms for `0x3ff`), a reset of the whole chip: `R <t> f 15 15` | documented; the clock is assumed |
+| `CLOSE_FLASH_ENA` | one suspend command to the flash, as the output goes high | documented |
+| `PD_RF_ENA` | the WiFi sends and receives nothing | documented |
+
+The suspend command. The register's name, and ESP-IDF v4.4.7, speak of closing the flash or of
+taking its power. The TRM says since v4.1 that the bit "sends suspend command to flash", and
+ESP-IDF v5.5 renamed its function to match. A flash that is not writing ignores the command.
+So ESP-IDF's handler, which lies in the flash, runs, prints its message and restarts the
+chip. The model's flash finishes a write at once. A write that a real flash may still be doing
+when the command comes gives `U <t> spi_flash <command> <longest time left in µs>`.
+
+After a dip. Whether the radio works again without a new set-up is not documented. It stays
+silent, and the first frame it loses gives `U <t> wifi <d20 sent, 88 received> <frame type>`.
+A reset of the WiFi MAC, which every restart makes, ends that.
+
+Also reported, because no reference says what the chip does: a supply that is back before
+RST_WAIT is over and a RST_WAIT below 2 (`U <t> rtc_cntl d4 <register>`), and a chip that is on
+outside 2.3 to 3.6 V (`U <t> supply 0 <mv>`).
+
+A supply that stays low restarts the chip again and again with ESP-IDF's handler: the start-up
+code enables the interrupt, and it comes at once. Boards on a weak supply do the same.
+
+The guest [`lab_brownout`](../../../firmware/esp32_guest/lab_brownout/README.md) shows all of
+this with ESP-IDF's unmodified handler and drivers. The tests are in
+`tests/qtest/trace-esp32-brownout-test.c`, under `/xtensa/trace/esp32/brownout/`, and in
+`esp32-faults-test.c`: `brownout-idf-detector-is-modelled`, `brownout-reset-after-the-wait`,
+`brownout-ends-with-a-restart`, `brownout-wait-ends-with-a-restart` and
+`brownout-after-a-rise-and-a-flash-write`. The patch replaces the cases of patch 0011 that
+expected a latched detect bit, a refused reset and unmodelled effects; its message says why.
+
+## Patches 0022 and 0023: the same records at every run
+
+QEMU runs both CPUs in one host thread and counts their instructions as time. Two of its
+rules made the records of one script differ, between runs and when a script got one more event:
+
+- The time to the next timer was divided among the CPUs. A timer in the future therefore
+  decided how two busy CPUs interleave now: one more `V` line, without any effect, moved an
+  earlier record by 18 ms. An interrupt from one CPU to the other also waited for the end of
+  that slice.
+- When every CPU is idle the clock steps to the next timer. It could do so before the last
+  instructions were counted, and the timer then came that much late, 976 ns in one case.
+
+With patch 0022 the CPUs take turns on the virtual clock itself: slot n of 10 µs belongs to CPU
+n modulo 2, an idle CPU leaves its slot to the other one, and waking the other CPU ends the
+slot. With patch 0023 the clock steps only when every instruction is counted. A circuit
+simulation can now add events to a script and run it again, and the past stays as it was.
+
+Every guest boots faster than on older images, because a CPU that waits for the other one is
+served at once: 346 ms to the `setup()` of the diagnostic guest instead of 801 ms. Times recorded
+on older images do not carry over. `reset-loop.py` keeps both CPUs busy and checks that one more
+event moves no record.
+
+A boot repeats an earlier one to the nanosecond when the flash holds the same and the two rises
+of the enable are a multiple of 20 µs apart, one turn of each CPU. With another distance it has
+the same records, but some come up to 0.3 ms earlier or later (7 distances, two guests), because
+the CPUs meet their turns elsewhere. The first boot of an Arduino guest marks the application as
+valid and formats NVS, so the second differs from it, by up to 20 µs, and the third equals the
+second.
+
+## Patch 0024: RMT transmissions follow the APB clock
+
+A channel that runs on the APB clock counts that clock (TRM 30.2.3), and the APB clock drops
+from 80 to 40 MHz while the crystal clocks the CPU (table 7.2-4). ESP-IDF does that at every
+restart and leaves the RMT running, so a pulse that is being sent goes on more slowly until the
+bootloader selects the PLL again. Before this patch the channel kept its first clock, and the
+change was reported with tag `1000`. Now the cycles before the change are counted, and the rest
+of the pulse is timed at the new frequency. A channel on REF_TICK keeps its timing, because its
+divider is set for each clock source.
+
+A relay pulse that a brown-out interrupts therefore does not stop at the restart. It ends in one
+of two ways:
+
+- By itself, later than programmed by half of the time at 40 MHz. That time is the ROM's part of
+  the start, 301 ms in the emulator, where each of the ROM's three eFuse reads takes 100 ms. Boot
+  logs of boards show the bootloader's first line 28 to 60 ms after the reset, which makes 14 to
+  30 ms.
+- When the application sets up the RMT again, which resets the block. The tap then has
+  `U <t> rmt 1001` and `U <t> rmt 1002`.
+
+In the emulator that set-up comes 347 ms after the restart, and the rest of a 250 ms pulse has
+ended by then. With eFuse reads of 10 ms it comes after 65 ms: a pulse that is interrupted half
+way then ends after 190 ms, with the two records. On a board the rest of such a pulse takes 139 to
+155 ms from the restart. The one measured start at hand took longer, 326 ms from the reset pin to
+the first output of a small program
+([source](https://oit.cloud/posts/2020-02-13-esp32-startup-time)), which speaks for a pulse that
+ends by itself after 264 to 280 ms. Only a measurement on the board settles it.
+
+The tests are `apb-changes-while-active`, `apb-change-in-mid-cycle` and `apb-change-and-ref-tick`
+in `tests/qtest/trace-esp32-rmt-test.c`, under `/xtensa/trace/esp32/rmt/`. They replace
+`apb-change-active`, which expected the report.
+
+## Patches 0025 and 0026: a runaway CPU does not stop the emulator
+
+The fault action `reset=mwdt0-cpu` resets the PRO CPU alone, and the APP CPU goes on with its
+program. The ROM then loads the bootloader over a part of that program, and the bootloader
+switches off the flash cache of the APP CPU too (`bootloader_reset_mmu` in ESP-IDF v4.4.7). From
+there on the APP CPU executes what the memory holds. Its exceptions nest, and its stack runs down
+through the RAM and into the peripheral registers. Two defects of the base ended such a run:
+
+- A store to a word with a data watchpoint, while debug exceptions were masked, was made again
+  without end, and the virtual clock stood still. ESP-IDF sets such a watchpoint at the end of each
+  task's stack. These exceptions are disabled at that interrupt level (Xtensa ISA Reference
+  Manual, 4.7.6.4), so the store now goes on.
+- A store to the random number register crashed the emulator. The register is read-only (TRM
+  register 18.1), so the store is ignored.
+
+The run now ends, and the tap shows what the runaway CPU did: `U` records for the writes that the
+model does not implement, and pads that read `X`. The program `watch` of `reset-loop.py` tests
+the first patch, and `esp32/rng/write-is-ignored` in `tests/qtest/esp-machine-test.c` the second.
+
+A few writes can still stop the emulator, and no scenario makes them: a start of the AES unit
+before its mode is set, a start of the RSA unit in a mode that does not exist, and a prescaler of
+zero for a timer group's watchdog. Such a run ends with an error or at its time limit. It does
+not pass.
 
 ## Model rules
 

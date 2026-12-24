@@ -47,7 +47,13 @@ docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test 
 The model rules are in `tools/esp32/qemu/models.json`. Each rule has an identifier, a basis and a text. The basis is `documented` when a vendor manual or the ESP-IDF source states the behaviour, and `assumed` when the project chose it. The text says what follows if the choice is wrong. An evidence record carries each model's name and version, and each rule's identifier and basis. It does not carry the texts, so read them in that file. The emulator's own README describes the patches and the models in detail: [tools/esp32/qemu/README.md](../tools/esp32/qemu/README.md).
 
 Patches 0016–0018 model reset output disable on selected pads and address two
-sources of virtual-time variation. Rebuild the image after changing the series.
+sources of virtual-time variation. Patch 0019 models RMT memory written while a
+channel transmits, which ESP-IDF's driver does for every frame that fills the
+channel's memory. Patches 0020–0024 add the chip enable and the supply to the lab
+script, model the brown-out detector with its effects on the flash and the radio,
+let RMT pulses follow a change of their clock, and give every run of one script the
+same records. Patches 0025 and 0026 keep a CPU that has run away from stopping the
+emulator. Rebuild the image after changing the series.
 These changes do not turn an emulated run into a hardware measurement.
 
 ## The fixture build
@@ -241,7 +247,7 @@ The case id is the scenario id, and it is also the name of the case's closures. 
 | `A9-idle-level` | `poke=rmt.idle_level.0=1` | `guest-state` |
 | `A9-end-marker` | `poke=rmt.end_marker.0=0` | `guest-state` |
 
-A reset case has a reset kind in its action. `dig`, `mwdt0-sys`, `mwdt1-sys` and `rtcwdt-sys` reset both CPUs and the digital peripherals (mask 7); `mwdt0-cpu` and `mwdt1-cpu` reset one CPU; `rtcwdt-rtc` and `poweron` reset the whole chip, RTC domain included (mask `f`). `poweron` stands for a reset through the enable pin: the time the pin is held low is not modelled. The watchdog kinds select a scope and a cause; no countdown runs. A stall holds one or both CPUs until a reset that includes them.
+A reset case has a reset kind in its action. `dig`, `mwdt0-sys`, `mwdt1-sys` and `rtcwdt-sys` reset both CPUs and the digital peripherals (mask 7); `mwdt0-cpu` and `mwdt1-cpu` reset one CPU; `rtcwdt-rtc` and `poweron` reset the whole chip, RTC domain included (mask `f`). `poweron` resets the whole chip at once; a time in which the enable pin is held low is written with the [`E` lines of the lab script](../tools/esp32/qemu/README.md#patch-0020-chip-enable-and-supply-e-and-v-lines-of-the-lab-script). The watchdog kinds select a scope and a cause; no countdown runs. A stall holds one or both CPUs until a reset that includes them.
 
 ### The fault checks
 
@@ -295,12 +301,13 @@ A pair of boundary records, `F begin` and `F end`, with nothing between them, sh
 
 A model that meets something it does not implement writes an unmodelled record, a `U` line in the pin tap. The `modelled` check then fails, the scenario does not pass, and the `firmware-faults` gate lists the scenario among its blockers. A record that holds such a write is blocked. That is the gate reporting that the model does not cover the case. The model does not let a run pass by silence.
 
-Two cases write an unmodelled record by design:
+With the present patches one case writes unmodelled records, `A7-mwdt0-cpu`. `A8` and `A9-end-marker` did with older images.
 
-- `A8`, the brown-out (`brownout`). The model reports an unmodelled write when the BROWN_OUT register has its close-flash or radio power-down bit set at the event; the interrupt path still goes on (test `brownout-close-flash-reported`). When the detector's own reset is enabled, the model refuses the event: the entry fails and writes no end record (test `brownout-reset-enabled-aborts`).
-- `A9-end-marker`, the end-marker poke (`rmt.end_marker.0=0`). The poke writes the channel's memory word while the channel transmits, and the model reports that write as `U rmt` (test `poke-rmt-end-marker-continues` asserts the record).
+`A7-mwdt0-cpu` resets the PRO CPU alone. The APP CPU goes on with its program, while the ROM loads the bootloader over a part of it and the bootloader switches its flash cache off. The APP CPU then runs away: it executes what the memory holds, and writes into the peripheral registers. The model reports the writes that it does not implement, and the relay pads read `X`. So `modelled` fails, and the `firmware-faults` gate is blocked for any record that holds this case. That is the gate working: what a chip does here depends on the contents of its memory. ESP-IDF v4.4.7 sets up no watchdog with this action; its watchdogs reset the digital part or the whole chip. An emulator image built before patch 0022 passes the case, because there the runaway CPU sets the software reset bit before it writes to a register that is not modelled. See [the patches](../tools/esp32/qemu/README.md#patches-0025-and-0026-a-runaway-cpu-does-not-stop-the-emulator).
 
-For these two scenarios `modelled` fails, so the `firmware-faults` gate is blocked for any record that holds one of them, with the blockers `Scenario A8 check modelled is fail.` and `Scenario A9-end-marker check modelled is fail.`. That is the gate working. It is not a failure of the firmware.
+`A8`, the brown-out (`brownout`), trips the detector, which ESP-IDF enables at every start. ESP-IDF's handler prints `Brownout detector was triggered` and restarts the chip with CPU resets. These do not touch the pads or the RMT, so the relay pulse that is being sent goes on during the restart. Its rest takes longer, because the RMT runs on half its clock until the bootloader selects the PLL again, and the firmware's own set-up of the RMT would cut it. In the emulator the pulse ends before that: the first closure of GPIO25 lasts 375 ms instead of 250 ms. A board's start has other times, so its closure has another length, and only a measurement settles it; see [the patch](../tools/esp32/qemu/README.md#patch-0024-rmt-transmissions-follow-the-apb-clock). An emulator image built before patches 0021 and 0024 reports `U rtc_cntl` and `U rmt`, and `modelled` fails. Build the image again.
+
+`A9-end-marker`, the end-marker poke (`rmt.end_marker.0=0`), writes the channel's memory while the channel transmits, and the model covers that write. The driver ends a transmission with two end markers. The poke removes the first, so the transmission ends at the second, one tick (3.125 µs) later, and the pulse on GPIO25 keeps its width. An emulator image built before patch 0019 reports the write as `U rmt`, and `modelled` fails. Build the image again; see [the patch](../tools/esp32/qemu/README.md#patch-0019-rmt-memory-written-while-a-channel-transmits).
 
 If the runs of a case differ, the `shape` and `sequence` checks fail, and the gate names the case in its blockers (for example `Scenario A7-mwdt1-cpu check shape is fail.`). The gate reports the case; it does not pass it. With an emulator image built before patch 0014 this happens in `A6-app` and `A7-mwdt1-cpu`: about every second run held an extra reset by the boot watchdog, which came from the emulator and not from the firmware. Build the image again; see [the patch](../tools/esp32/qemu/README.md#patch-0014-no-time-skip-before-a-reset-is-applied).
 
@@ -893,7 +900,7 @@ These limits are the ones the code and the tool READMEs state. Check them before
 - **Not hardware.** No result says anything about a physical board, its pins, its drive strength, its power-up glitches, its supply or its contacts. The design items for those are listed in [firmware evidence](firmware-evidence.md#what-only-a-measurement-can-close).
 - **One model of one chip.** The emulator runs only the classic `esp32` machine. The base has no RMT or IO_MUX model; the local patches add them. In this series every model rule is `documented` or `assumed`. Read the text of an `assumed` rule in `models.json` before you rely on it.
 - **Unknown levels.** A pad whose state the model cannot state reads `X`. A check does not pass on it. Look at the pin trace where a check fails on an unknown level.
-- **Unmodelled writes.** A write the model does not implement fails the run's `modelled` check. The run does not pass by silence. The cases that write one by design are `A8` and `A9-end-marker`, described in [what to expect from a real run](#what-to-expect-from-a-real-run).
+- **Unmodelled writes.** A write the model does not implement fails the run's `modelled` check. The run does not pass by silence. With the present patches one fault case does, `A7-mwdt0-cpu`; see [what to expect from a real run](#what-to-expect-from-a-real-run).
 - **Emulator timing.** The emulator runs for a short time past its virtual-time bound. In the emulator's own measurement, with a different firmware, a 400 ms bound and five runs, the clock read 444824 ns past the bound at exit. The pin tap writes nothing with a time above a run's bound, so the overrun adds no events to a trace.
 - **Shape, not every timing.** Three runs with the same pin-trace shape show that the pulses repeat. CPU-timed edges can differ between runs, and three runs do not cover every timing.
 - **The source.** The acceptances read the fixture build's `build.json` and refuse the run without it. They check each output file and each controller source against the hashes the record states, and they store those hashes in the subject. The record's claim about the commit comes from the build tool. The acceptances do not rebuild the firmware or check its source themselves. The network command reads the production build's `build.json` in the same way, and it does not rebuild the firmware.

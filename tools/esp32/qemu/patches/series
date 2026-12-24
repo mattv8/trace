@@ -16,3 +16,11 @@
 0016-esp32-reset-pads.patch
 0017-icount-fence-pending-reset.patch
 0018-xtensa-compare-epoch.patch
+0019-esp32-rmt-active-memory.patch
+0020-esp32-supply-enable-inputs.patch
+0021-esp32-brownout-effects.patch
+0022-icount-fixed-cpu-turns.patch
+0023-icount-count-before-the-clock-steps.patch
+0024-esp32-rmt-follows-the-apb-clock.patch
+0025-xtensa-masked-watchpoint.patch
+0026-esp32-rng-write.patch
