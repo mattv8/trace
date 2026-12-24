@@ -1,18 +1,20 @@
-"""A net without charge between inductances starts at its exact first instant, whatever else touches it.
+"""A net without charge between inductances starts where it stands after the first picosecond, whatever else touches it.
 
 Every combination of what reaches the net and of what leads out of it, and a random campaign over whole circuits. The truth
-comes from `first_instant`, which knows neither the solver nor the rules of the start.
+comes from `first_instant`, which knows neither the solver nor the rules of the start. From 10 ps on it does not know of a
+first picosecond either.
 """
 
 from dataclasses import dataclass, field
 from random import Random
 
 import pytest
-from first_instant import Element, voltages
-from power_transients_reference import circuit, part, run, voltage
+from first_instant import Element, later, voltages
+from power_transients_reference import Run, circuit, part, run, voltage
 
 SUPPLY_V, HELD_V, OUT_V = 12.0, 2.0, 1.0
-WITHIN_V = 2e-3
+MOMENTS_S = (10e-12, 100e-12, 1e-9)
+WITHIN_V, LATER_WITHIN_V = 2e-3, 10e-3  # Per volt of the largest one in the circuit, but at least of 1 V.
 LATE = {"closed_s": [[0.5, 1.0]], "closed_ohm": 0.02, "open_ohm": 1e9, "transition_s": 1e-8}
 CLOSED = LATE | {"closed_s": [[0.0, 1.0]]}
 
@@ -31,11 +33,11 @@ def _coil(ref: str, first: str, second: str, microhenry: float) -> Piece:
     return Piece({ref: part("inductor", f"{microhenry:g}uH", p=first, n=second)}, elements=(Element("coil", first, second, microhenry * 1e-6),))
 
 
-def _lead(**contact) -> Piece:
-    """5 V behind 0.5 ohm and 20 uH. An open contact takes all of it out of the exact circuit."""
-    source = {"id": "lead", "net": "AUX", "kind": "dc", "value": 5.0, "resistance_ohm": 0.5, "inductance_h": 20e-6, **contact}
-    elements = (Element("voltage", "SRC", "0", 5.0), Element("resistor", "SRC", "LEAD", 0.5), Element("coil", "LEAD", "AUX", 20e-6))
-    return Piece(sources=(source,), elements=() if contact.get("contact") == LATE else elements)
+def _lead(contact: dict = CLOSED) -> Piece:
+    """5 V behind 0.5 ohm, 20 uH and a contact."""
+    source = {"id": "lead", "net": "AUX", "kind": "dc", "value": 5.0, "resistance_ohm": 0.5, "inductance_h": 20e-6, "contact": contact}
+    return Piece(sources=(source,), elements=(Element("voltage", "SRC", "0", 5.0), Element("resistor", "SRC", "LEAD", 0.5), Element("coil", "LEAD", "GAP", 20e-6),
+                                              Element("resistor", "GAP", "AUX", 1e9 if contact is LATE else 0.02)))
 
 
 def _pin(low: str) -> Piece:
@@ -44,59 +46,77 @@ def _pin(low: str) -> Piece:
     return Piece(pads=(pad,), elements=(Element("resistor", "AUX", low, 1e9),))
 
 
-def _out(conducting: dict, low: str) -> Piece:
-    """A part that conducts from AUX to another net, perhaps next to nothing. Without a current both have the same voltage."""
-    return Piece({"W1": conducting}, elements=(Element("resistor", "AUX", low, 1e3),))
+def _out(conducting: dict, low: str, ohm: float) -> Piece:
+    """A part that conducts from AUX to another net, perhaps next to nothing."""
+    return Piece({"W1": conducting}, elements=(Element("resistor", "AUX", low, ohm),))
 
 
 REACHING = {
     "coil": [_coil("L1", "VIN", "AUX", 10)], "two-coils": [_coil("L1", "VIN", "AUX", 10), _coil("L2", "AUX", "OUT", 30)],
-    "lead": [_lead()], "lead-with-contact": [_lead(contact=CLOSED)], "lead-behind-open-contact": [_lead(contact=LATE)],
+    "lead": [_lead()], "lead-behind-open-contact": [_lead(LATE)],
     "coil-and-lead": [_coil("L1", "VIN", "AUX", 10), _lead()],
-    "coil-and-lead-behind-open-contact": [_coil("L1", "VIN", "AUX", 10), _coil("L2", "AUX", "OUT", 30), _lead(contact=LATE)]}
+    "coil-and-lead-behind-open-contact": [_coil("L1", "VIN", "AUX", 10), _coil("L2", "AUX", "OUT", 30), _lead(LATE)]}
 JUNCTION_V = 0.5  # At the most, for the nanoamperes that a tie lets through.
 LEAVING = {
     "nothing": Piece(),
-    **{f"{name}-to-{low}": _out(make(low), low) for low in ("GND", "REF", "VIN") for name, make in {
-        "resistor": lambda low: part("resistor", "1k", p="AUX", n=low), "100-megohm": lambda low: part("resistor", "100meg", p="AUX", n=low),
-        "open-switch": lambda low: part("switch", p="AUX", n=low, cp="GND", cn="GND"),
-        "open-relay": lambda low: part("aqy212sx", a="AUX", b=low, anode="GND", cathode="GND")}.items()},
+    **{f"{name}-to-{low}": _out(make(low), low, ohm) for low in ("GND", "REF", "VIN") for name, (ohm, make) in {
+        "resistor": (1e3, lambda low: part("resistor", "1k", p="AUX", n=low)), "100-megohm": (1e8, lambda low: part("resistor", "100meg", p="AUX", n=low)),
+        "open-switch": (1e9, lambda low: part("switch", p="AUX", n=low, cp="GND", cn="GND")),
+        "open-relay": (6e7, lambda low: part("aqy212sx", a="AUX", b=low, anode="GND", cathode="GND"))}.items()},
     **{f"pin-to-{low}": _pin(low) for low in ("GND", "REF")}}
 
 
-def _first_sample(pieces: list[Piece], declared: dict[str, float], nets: list[str]) -> dict[str, float]:
+def _started(pieces: list[Piece], declared: dict[str, float], nets: list[str]) -> Run:
+    """The first nanosecond in steps of a picosecond."""
     parts = {ref: item for piece in pieces for ref, item in piece.parts.items()}
     sources = [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}, *(source for piece in pieces for source in piece.sources)]
     pads = [pad for piece in pieces for pad in piece.pads]
-    parts |= {f"C{net}": part("capacitor", "1uF", p=net, n="GND") for net in declared} | {"RVIN": part("resistor", "1k", p="VIN", n="GND")}
-    bench = {"duration_s": 1e-15, "step_s": 1e-15, "initial_v": declared, "sources": sources, "probes": [voltage(net) for net in nets]}
-    traces = run(circuit(parts, bench | ({"pads": pads} if pads else {}))).traces
+    parts |= {f"C{net}": part("capacitor", "100nF", p=net, n="GND") for net in declared if net != "BARE"} | {"RVIN": part("resistor", "1k", p="VIN", n="GND")}
+    bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": declared, "sources": sources, "probes": [voltage(net) for net in nets]}
+    return run(circuit(parts, bench | ({"pads": pads} if pads else {})))
+
+
+def _first_sample(pieces: list[Piece], declared: dict[str, float], nets: list[str]) -> dict[str, float]:
+    traces = _started(pieces, declared, nets).traces
     return {net: traces[net][0] for net in nets}
 
 
-def _exact(pieces: list[Piece], declared: dict[str, float]) -> dict[str, float]:
-    known = {"VIN": SUPPLY_V, **declared}
-    elements = [*(Element("voltage", net, "0", volts) for net, volts in known.items()), *(item for piece in pieces for item in piece.elements)]
-    return voltages([item._replace(first=item.first.replace("GND", "0"), second=item.second.replace("GND", "0")) for item in elements])
+def _elements(pieces: list[Piece], declared: dict[str, float]) -> list[Element]:
+    elements = [Element("voltage", "VIN", "0", SUPPLY_V), *(Element("capacitor", net, "0", 100e-9, volts) for net, volts in declared.items()),
+                *(item for piece in pieces for item in piece.elements)]
+    return [item._replace(first=item.first.replace("GND", "0"), second=item.second.replace("GND", "0")) for item in elements]
+
+
+def _off(pieces: list[Piece], declared: dict[str, float], nets: list[str], started: Run) -> list[str]:
+    """Where the first sample or a later one differs from the exact circuit."""
+    elements = _elements(pieces, declared)
+    first = voltages(elements)
+    scale = max(1.0, *map(abs, first.values()))
+    samples = [("first sample", WITHIN_V, {net: started.traces[net][0] for net in nets}, first)]
+    samples += [(f"{moment:g} s", LATER_WITHIN_V, {net: started.at(net, moment) for net in nets}, exact)
+                for moment, exact in zip(MOMENTS_S, later(elements, MOMENTS_S), strict=True)]
+    return [f"{net} at {when}: {volts[net]:.5g} V instead of {exact.get(net, 0.0):.5g} V"
+            for when, within, volts, exact in samples for net in nets if abs(volts[net] - exact.get(net, 0.0)) > within * scale]
 
 
 @pytest.mark.parametrize("inside", ["one-net", "two-nets"])
 @pytest.mark.parametrize("leaving", LEAVING)
 @pytest.mark.parametrize("reaching", REACHING)
-def test_a_net_without_charge_starts_at_its_exact_first_instant(reaching, leaving, inside):
-    """A gate sits on the net. It takes no current, but its transistor belongs to the section of a declared net.
-
-    Where nothing at all reaches the net, it starts at ground.
-    """
+def test_a_net_without_charge_starts_where_it_stands_after_a_picosecond(reaching, leaving, inside):
+    """A gate sits on the net. It takes no current, but its transistor belongs to the section of a declared net."""
     pieces = [*REACHING[reaching], LEAVING[leaving], *_gate(inside)]
     declared = {"OUT": OUT_V, "REF": HELD_V}
     nets = ["AUX"] if inside == "one-net" else ["AUX", "FAR"]
-    try:
-        exact = _exact(pieces, declared)
-    except ValueError:
-        exact = {}
-    first = _first_sample(pieces, declared, nets)
-    assert first == pytest.approx({net: exact.get(net, 0.0) for net in nets}, abs=WITHIN_V)
+    assert not _off(pieces, declared, nets, _started(pieces, declared, nets))
+
+
+@pytest.mark.parametrize("reaching", REACHING)
+def test_the_leakage_to_a_declared_net_without_a_capacitor_counts_like_any_other(reaching):
+    """A voltage without charge is held at the net itself. Once the run begins, nothing holds it any more."""
+    declared = {"OUT": OUT_V, "REF": 0.0, "BARE": HELD_V}
+    pieces = [*REACHING[reaching], *_gate("one-net"), _pin("BARE"), Piece({"Q2": part("nmos", d="D", g="BARE", s="GND")})]
+    exact = voltages(_elements(pieces, declared))["AUX"]
+    assert _first_sample(pieces, declared, ["AUX"])["AUX"] == pytest.approx(exact, abs=WITHIN_V * SUPPLY_V)
 
 
 @pytest.mark.parametrize("inside", ["one-net", "two-nets"])
@@ -108,10 +128,7 @@ def test_a_junction_at_a_net_without_charge_counts_only_while_it_conducts(reachi
              "transistor": {"W1": part("npn", c="NC", b=low, e="AUX"), "RC": part("resistor", "1k", p="NC", n="AUX")}}[junction]
     declared = {"OUT": OUT_V, "REF": HELD_V}
     pieces = [*REACHING[reaching], *_gate(inside)]
-    try:
-        alone = _exact(pieces, declared)["AUX"]
-    except (KeyError, ValueError):
-        alone = 0.0
+    alone = voltages(_elements(pieces, declared))["AUX"]
     start = _first_sample([*pieces, Piece(parts)], declared, ["AUX"])["AUX"]
     other = {"GND": 0.0, "REF": HELD_V, "VIN": SUPPLY_V}[low]
     conducts = alone > other if junction == "diode" else alone < other
@@ -119,7 +136,8 @@ def test_a_junction_at_a_net_without_charge_counts_only_while_it_conducts(reachi
         assert abs(start - other) < JUNCTION_V
         assert min(alone, other) <= start <= max(alone, other)
     else:
-        assert start == pytest.approx(alone, rel=1e-3, abs=5e-3)
+        # The solver gives every junction 1e-12 S, next to the 1e-9 S of an open contact.
+        assert start == pytest.approx(alone, rel=5e-3, abs=2e-3)
 
 
 def _gate(inside: str) -> list[Piece]:
@@ -132,8 +150,89 @@ def _gate(inside: str) -> list[Piece]:
 def test_a_floating_supply_whose_contact_closes_later_does_not_stop_the_start(far):
     """Only nodes inside its lead lie between the lead and the open contact. Nobody sees them, and nothing needs them."""
     source = {"id": "cell", "net": far, "return_net": "OUT", "kind": "dc", "value": 5.0, "inductance_h": 10e-6, "contact": LATE}
-    pieces = [Piece(sources=(source,)), _coil("L1", "AUX", "OUT", 10)]
-    assert _first_sample(pieces, {"OUT": -2.0, "REF": HELD_V}, ["OUT", "AUX"]) == pytest.approx({"OUT": -2.0, "AUX": -2.0}, abs=WITHIN_V)
+    elements = (Element("voltage", "LEAD", "OUT", 5.0), Element("coil", "LEAD", "GAP", 10e-6), Element("resistor", "GAP", far, 1e9))
+    pieces, declared = [Piece(sources=(source,), elements=elements), _coil("L1", "AUX", "OUT", 10)], {"OUT": -2.0, "REF": HELD_V}
+    assert not _off(pieces, declared, ["OUT", "AUX"], _started(pieces, declared, ["OUT", "AUX"]))
+
+
+# --- Parts at a net without charge ---
+
+BEAD = {"L1": part("inductor", "10uH", p="DRIVE", n="GATE")}
+FOLLOWER = {"Q1": part("nmos", d="DRAIN", g="GATE", s="GND", parameters={"vto": 3.0, "kp": 1e-3}), "RD": part("resistor", "100k", p="VIN", n="DRAIN")}
+
+
+@pytest.mark.parametrize(("parts", "driver_v", "declared", "expected"), [
+    # The current through the regulator says nothing about its input: 10 uH and 30 uH share 12 V.
+    ({"L1": part("inductor", "10uH", p="VIN", n="IN"), "L2": part("inductor", "30uH", p="IN", n="LOW"), "U1": part("regulator", "3.3", **{"in": "IN", "gnd": "GND", "out": "RAIL"})},
+     None, {"LOW": 0.0, "RAIL": 3.3}, {"IN": 9.0}),
+    # Nothing but the leakage of the diode reaches the gate, so it follows the rail, and the transistor conducts 45 uA.
+    ({"L1": part("inductor", "10uH", p="GATE", n="NEAR"), "R1": part("resistor", "1k", p="GATE", n="NEAR"), "D1": part("diode", a="RAIL", k="NEAR"), **FOLLOWER},
+     None, {"RAIL": 3.3}, {"GATE": 3.3, "NEAR": 3.3, "DRAIN": 7.5}),
+    ({**BEAD, "D1": part("diode", a="GATE", k="RAIL"), **FOLLOWER}, 0.0, {"RAIL": 3.3}, {"GATE": 0.0, "DRAIN": SUPPLY_V}),
+    # The bead lets 0.13 uA into the clamp, and 25.9 mV * ln(0.13 uA / 10 fA) are 0.42 V.
+    ({**BEAD, "D1": part("diode", a="GATE", k="RAIL"), **FOLLOWER}, 5.0, {"RAIL": 3.3}, {"GATE": 3.723, "DRAIN": 0.17}),
+    # The body diode blocks.
+    ({"L1": part("inductor", "10uH", p="DRIVE", n="SW"), "Q1": part("nmos", d="SW", g="GND", s="GND"), "RG": part("resistor", "1M", p="SW", n="RAIL")}, 5.0, {"RAIL": 0.0}, {"SW": 5.0 / 11}),
+], ids=["regulator-input", "leakage-turns-a-transistor-on", "clamp-blocks", "clamp-conducts", "body-diode-blocks"])
+def test_what_a_part_does_to_the_net_follows_from_the_part(parts, driver_v, declared, expected):
+    drive = () if driver_v is None else ({"id": "drive", "net": "DRIVE", "kind": "dc", "value": driver_v},)
+    first = _first_sample([Piece(parts, sources=drive)], declared, list(expected))
+    assert first == pytest.approx(expected, abs=0.02)
+
+
+# --- Charge that nobody declared ---
+
+CHARGED_V = 5.0
+
+
+@pytest.mark.parametrize("microhenry", [1e-3, 0.1, 10.0])
+@pytest.mark.parametrize("between", ["itself", "resistor", "conducting-diode", "closed-switch", "closed-relay", "supply-switch"])
+def test_an_inductance_does_not_charge_a_net_that_something_else_feeds(between, microhenry):
+    """5 V through 1 kohm at 1 uF, which stays there. The inductance from 12 V ends at that net, or at one next to it."""
+    links = {"itself": {}, "resistor": {"W1": part("resistor", "1k", p="NEXT", n="STORE")}, "conducting-diode": {"W1": part("diode", a="NEXT", k="STORE")},
+             "closed-switch": {"W1": part("switch", p="NEXT", n="STORE", cp="VIN", cn="GND")},
+             "closed-relay": {"W1": part("aqy212sx", a="NEXT", b="STORE", anode="LIT", cathode="GND"), "RL": part("resistor", "1k", p="VIN", n="LIT")},
+             "supply-switch": {"W1": part("pmos", d="STORE", g="GND", s="NEXT", parameters={"vto": -1.0, "kp": 1.0})}}
+    parts = {"R1": part("resistor", "1k", p="RAIL", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND"), "L2": part("inductor", "10uH", p="STORE", n="OUT"), **links[between]}
+    pieces = [Piece(parts), _coil("L1", "VIN", "STORE" if between == "itself" else "NEXT", microhenry), _rail(CHARGED_V)]
+    assert _first_sample(pieces, {"OUT": 0.0}, ["STORE"])["STORE"] == pytest.approx(CHARGED_V, abs=1e-3)
+
+
+@pytest.mark.parametrize("coil_at", ["STORE", "NEXT"])
+def test_an_inductance_does_not_even_move_a_charge_that_is_fed_through_100_megohm(coil_at):
+    parts = {"R1": part("resistor", "100meg", p="RAIL", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND"), "L2": part("inductor", "10uH", p="STORE", n="OUT"),
+             "W1": part("resistor", "1k", p="NEXT", n="STORE")}
+    first = _first_sample([Piece(parts), _coil("L1", "VIN", coil_at, 10), _rail(CHARGED_V)], {"OUT": 0.0}, ["STORE"])
+    assert first["STORE"] == pytest.approx(CHARGED_V, abs=1e-3)
+
+
+def test_charge_behind_a_declared_net_does_not_concern_a_net_before_it():
+    """The declared net takes every current. So the net before it follows its coil against 1 Gohm of leakage, and the diode blocks."""
+    parts = {"D1": part("diode", a="REF", k="AUX"), "R1": part("resistor", "1k", p="REF", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND")}
+    pieces, declared = [_coil("L1", "VIN", "AUX", 10), _pin("GND"), Piece(parts)], {"REF": HELD_V}
+    assert _first_sample(pieces, declared, ["AUX", "STORE"]) == pytest.approx({"AUX": SUPPLY_V * 1e9 / (1e9 + 1e7), "STORE": HELD_V}, abs=0.02)
+
+
+@pytest.mark.parametrize("ends", [{"a": "RAIL", "k": "STORE"}, {"a": "STORE", "k": "RAIL"}])
+def test_an_inductance_does_not_charge_a_net_past_its_clamp(ends):
+    pieces = [Piece({"D1": part("diode", **ends), "C1": part("capacitor", "1uF", p="STORE", n="GND"), "L2": part("inductor", "10uH", p="STORE", n="OUT")}),
+              _coil("L1", "VIN", "STORE", 10), _rail(3.0)]
+    assert _first_sample(pieces, {"OUT": 0.0}, ["STORE"])["STORE"] == pytest.approx(3.0, abs=1e-3)
+
+
+@pytest.mark.parametrize(("driver_v", "drain_v"), [(0.0, CHARGED_V), (12.0, 0.0)])
+def test_a_gate_behind_a_bead_and_a_clamp_to_charge_follows_its_driver(driver_v, drain_v):
+    """The clamp leads to a net with charge that nobody declared. The gate decides what charge the drain starts with."""
+    parts = {"R1": part("resistor", "1k", p="RAIL", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND"), "D1": part("diode", a="GATE", k="STORE"),
+             "L1": part("inductor", "1uH", p="DRIVE", n="GATE"), "Q1": part("nmos", d="DRAIN", g="GATE", s="GND", parameters={"vto": 3.0, "kp": 1.0}),
+             "RD": part("resistor", "10k", p="RAIL", n="DRAIN"), "C2": part("capacitor", "1uF", p="DRAIN", n="GND"), "L2": part("inductor", "10uH", p="DRAIN", n="OUT")}
+    drive = Piece({"RDRIVE": part("resistor", "1k", p="DRIVE", n="GND")}, sources=({"id": "drive", "net": "DRIVE", "kind": "dc", "value": driver_v},))
+    first = _first_sample([Piece(parts), drive, _rail(CHARGED_V)], {"OUT": 0.0}, ["DRAIN", "STORE"])
+    assert first == pytest.approx({"DRAIN": drain_v, "STORE": CHARGED_V}, abs=5e-3)
+
+
+def _rail(volts: float) -> Piece:
+    return Piece({"RRAIL": part("resistor", "1k", p="RAIL", n="GND")}, sources=({"id": "rail", "net": "RAIL", "kind": "dc", "value": volts},))
 
 
 # --- Whole circuits ---
@@ -179,7 +278,7 @@ def _random_source(random: Random, number: int, net: str, back: str) -> Piece:
         end = f"GAP{number}"
     if random.random() < 0.7:
         source["inductance_h"] = random.choice([1e-7, 1e-6, 2e-5])
-        elements += [] if late else [Element("coil", f"LEAD{number}", end, source["inductance_h"])]
+        elements.append(Element("coil", f"LEAD{number}", end, source["inductance_h"]))
         if random.random() < 0.2:
             source["damping_ohm"] = 5.0
             elements.append(Element("resistor", f"LEAD{number}", end, 5.0))
@@ -216,21 +315,17 @@ def _loops_of_settled_coils(pieces: list[Piece], live: set[str]) -> bool:
 
 
 @pytest.mark.parametrize("batch", range(4))
-def test_random_circuits_start_at_their_exact_first_instant(batch):
+def test_random_circuits_start_where_they_stand_after_a_picosecond(batch):
     compared = refused = 0
     for seed in range(batch * 100, batch * 100 + 100):
         pieces, declared = _random_pieces(Random(seed))
         nets = sorted(_live(pieces, declared))
         try:
-            first = _first_sample(pieces, declared, nets)
+            started = _started(pieces, declared, nets)
         except ValueError as refusal:
             refused += 1
             assert "OPERATING_POINT" not in str(refusal) or _loops_of_settled_coils(pieces, set(nets)), seed
             continue
-        try:
-            exact = _exact(pieces, declared)
-        except ValueError:
-            continue  # An open contact leaves a net without any way.
         compared += 1
-        assert first == pytest.approx({net: exact.get(net, 0.0) for net in nets}, abs=WITHIN_V * max(1.0, *map(abs, exact.values()))), seed
+        assert not _off(pieces, declared, nets, started), seed
     assert compared > 25, refused

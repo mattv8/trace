@@ -38,15 +38,13 @@ class StartFacts:
     """What a start from declared voltages has to know about a part, and its connections do not show.
 
     `feeds`: terminals that together define the voltage of another one once a supply reaches one of them. A chip feeds
-    none of its own supply pins, although its model may draw or return a current there. Such a way always conducts at
-    least 1 nS, also while the part is off, unless its output is among `blocks`. `rests`: terminals that the part
+    none of its own supply pins, although its model may draw or return a current there. `rests`: terminals that the part
     holds near its ground until it runs, so that is where they start. `sides`: terminals that share a current, where
     something else couples them with the others. `opened` and `shorted`: the faults that open or short a side, by its
     place. `settled_delays`: its delays start as if the voltages at time zero had stood for long.
     """
 
     feeds: tuple[tuple[tuple[str, ...], str], ...] = ()
-    blocks: tuple[str, ...] = ()
     rests: tuple[str, ...] = ()
     sides: tuple[tuple[str, ...], ...] = ()
     opened: dict[str, int] = field(default_factory=dict)
@@ -63,14 +61,12 @@ _SWITCHING_START = StartFacts(rests=("sw",))
 _AVERAGED_START = StartFacts(feeds=((("vin",), "sw"), (("gnd",), "sw")))  # It bleeds its switch pin to its ground pin.
 _SUPERVISOR_START = StartFacts(feeds=((("gnd",), "reset"),), settled_delays=True)
 _AMPLIFIER_START = StartFacts(feeds=((("vp", "vn"), "out"),))
-_CHANNEL_START = StartFacts(feeds=_among("d", "s"), blocks=("d", "s"))
-_JUNCTIONS_START = StartFacts(feeds=_among("c", "b", "e"), blocks=("c", "b", "e"))
 _START_FACTS = {
-    "aqy212sx": StartFacts(feeds=(*_among("anode", "cathode"), *_among("a", "b")), blocks=("anode", "cathode"),
-                           sides=(("anode", "cathode"), ("a", "b")), opened={"led_open": 0, "contact_open": 1}, shorted={"contact_short": 1}, settled_delays=True),
+    "aqy212sx": StartFacts(feeds=(*_among("anode", "cathode"), *_among("a", "b")), sides=(("anode", "cathode"), ("a", "b")),
+                           opened={"led_open": 0, "contact_open": 1}, shorted={"contact_short": 1}, settled_delays=True),
     "lmr36510a": _AVERAGED_START, "lmr36510a_switching": _SWITCHING_START,
     "buck_averaged": _AVERAGED_START, "buck_switching": _SWITCHING_START,
-    "power_mux": StartFacts(feeds=((("in1",), "out"), (("in2",), "out")), blocks=("out",)),
+    "power_mux": StartFacts(feeds=((("in1",), "out"), (("in2",), "out"))),
     "tps2116": StartFacts(feeds=((("in1",), "out1"), (("in2",), "out1"), *_among("out1", "out2"))),
     "ap2112": StartFacts(feeds=((("vin", "gnd"), "out"),)),
     "tlv803ea29": _SUPERVISOR_START, "tps3808g01": _SUPERVISOR_START,
@@ -78,7 +74,8 @@ _START_FACTS = {
     "regulator": StartFacts(feeds=((("in", "gnd"), "out"),)),
     "opamp": _AMPLIFIER_START, "comparator": _AMPLIFIER_START,
     "switch": StartFacts(feeds=_among("p", "n")),
-    "nmos": _CHANNEL_START, "pmos": _CHANNEL_START, "npn": _JUNCTIONS_START, "pnp": _JUNCTIONS_START,
+    "nmos": StartFacts(feeds=_among("d", "s")), "pmos": StartFacts(feeds=_among("d", "s")),
+    "npn": StartFacts(feeds=_among("c", "b", "e")), "pnp": StartFacts(feeds=_among("c", "b", "e")),
 }
 
 

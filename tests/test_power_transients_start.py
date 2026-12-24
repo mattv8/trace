@@ -34,6 +34,7 @@ SATURATION = [[0.0, 1.0], [4.0, 0.9], [8.0, 0.5], [30.0, 0.3]]
 CERAMIC = [[0.0, 1.0], [5.0, 0.8], [12.0, 0.4], [30.0, 0.2]]
 CONSTANT = [[0.0, 1.0], [1000.0, 1.0]]
 DELIVERED = {"id": "supply", "kind": "current", "source": "supply"}
+PICOSECOND_A = 2e-6  # 12 V drive 1.2 uA into 10 uH within a picosecond. With that current a coil starts.
 
 
 def _supply(net: str, **lead) -> dict:
@@ -77,12 +78,12 @@ def _peaks(start_v: float, saturation: list, ceramic: list) -> tuple[float, floa
     (False, {}, {"bias": CERAMIC}),
     (True, {}, {"bias": CERAMIC, "esl_h": 1e-10, "esr_ohm": 1e-6}),
 ], ids=["coil", "lead", "constant-curves", "saturating-coil", "ceramic", "lead-ceramic-with-strays"])
-def test_an_inductance_starts_without_current(start_v, lead, coil, capacitor):
+def test_an_inductance_starts_almost_without_current(start_v, lead, coil, capacitor):
     variations = {ref: value for ref, value in (("L1", coil), ("C1", capacitor)) if value}
     result = run(_charging({"OUT": start_v}, lead=lead, variations=variations))
     amps = [-value for value in result.traces["supply"]]
     peak_a, peak_v = _peaks(start_v, coil.get("bias", CONSTANT), capacitor.get("bias", CONSTANT))
-    assert abs(amps[0]) < 1e-6
+    assert abs(amps[0]) < PICOSECOND_A
     assert result.traces["OUT"][0] == pytest.approx(start_v, abs=1e-6)
     assert max(amps) == pytest.approx(peak_a, rel=2e-3)
     assert max(result.traces["OUT"]) == pytest.approx(peak_v, rel=2e-3)
@@ -111,7 +112,7 @@ def test_no_start_shows_a_voltage_that_the_circuit_cannot_produce(coil, strays):
              "sources": [{"id": "supply", "net": "IN", "kind": "dc", "value": 5.0, "resistance_ohm": 1.0}],
              "corners": [{"id": "c", "variations": variations}]}
     result = run(circuit(parts, bench))
-    assert result.traces["supply"][0] == pytest.approx(0.0, abs=1e-8)
+    assert result.traces["supply"][0] == pytest.approx(0.0, abs=PICOSECOND_A)
     assert result.traces["OUT"][0] == pytest.approx(4.0, abs=1e-6)
     assert 4.0 < max(result.traces["OUT"]) < 6.0
     assert min(result.traces["OUT"]) > -1e-3
@@ -141,11 +142,11 @@ def test_without_declared_voltages_the_circuit_starts_settled():
 
 # --- A voltage belongs to the charge ---
 
-def _copper(terminals: dict[str, str], branches: list[tuple[str, str, float, float]], anchor: str) -> dict:
-    """An extracted network of OUT: the part at each of its nodes, and resistance and inductance between them."""
+def _copper(terminals: dict[str, str], branches: list[tuple[str, str, float, float]], anchor: str, net: str = "OUT") -> dict:
+    """An extracted network: the part, and perhaps its pad, at each of its nodes, and resistance and inductance between them."""
     entry = deepcopy(ENTRY)
-    entry |= {"net": "OUT", "return_net": "GND", "anchor": anchor, "couplings": [], "shunts": [],
-              "terminals": [{"node": node, "ref": ref, "pad": "1"} for node, ref in terminals.items()],
+    entry |= {"net": net, "return_net": "GND", "anchor": anchor, "couplings": [], "shunts": [],
+              "terminals": [{"node": node, "ref": place.partition(".")[0], "pad": place.partition(".")[2] or "1"} for node, place in terminals.items()],
               "branches": [{"id": f"b{number}", "start": start, "end": end, "resistance_ohm": ohm, "inductance_h": henry}
                            for number, (start, end, ohm, henry) in enumerate(branches)]}
     return entry
@@ -233,7 +234,7 @@ def test_a_source_with_resistance_connects_what_it_feeds():
         run(_two_sections(supply, {"OUT": 0.0}))
     result = run(_two_sections(supply, {"OUT": 0.0, "AUX": 11.0}))
     assert result.traces["AUX"][0] == pytest.approx(11.0, abs=1e-9)
-    assert result.traces["branch"][0] == pytest.approx(0.0, abs=1e-8)
+    assert result.traces["branch"][0] == pytest.approx(0.0, abs=PICOSECOND_A)
     assert result.traces["melting"][0] == pytest.approx(0.0, abs=1e-9)
 
 
@@ -273,9 +274,8 @@ def test_a_net_that_any_resistor_joins_to_a_declared_one_starts_there(ohm):
     design = circuit(parts, {"duration_s": 1e-6, "step_s": 1e-9, "initial_v": {"OUT": 4.0}, "sources": [_supply("IN")],
                              "probes": [voltage("OUT"), voltage("FAR"), DELIVERED]})
     result = run(design)
-    # Through the opened coil of 1 Gohm and the largest resistor 0.08 V may leak in.
-    assert result.traces["FAR"][0] == pytest.approx(4.0, abs=0.09)
-    assert abs(result.traces["supply"][0]) < 1e-7
+    assert result.traces["FAR"][0] == pytest.approx(4.0, abs=1e-6)
+    assert abs(result.traces["supply"][0]) < PICOSECOND_A
     assert "initial_v does not name every net that stores charge: FAR. They start" in " ".join(report(design, {})["limitations"])
 
 
@@ -392,31 +392,53 @@ def test_coils_in_a_row_share_the_voltage_by_their_inductance():
     assert max(joint) - min(joint) < 2e-3 * SUPPLY_V
 
 
+def test_coils_on_copper_share_the_voltage_like_coils_at_one_net():
+    parts = {"L1": part("inductor", "10uH", p="VIN", n="JOINT"), "L2": part("inductor", "30uH", p="JOINT", n="OUT"), "C1": part("capacitor", "10uF", p="OUT", n="GND"), "R1": part("resistor", "1meg", p="JOINT", n="GND")}
+    entry = _copper({"near": "L1.2", "middle": "R1", "far": "L2"}, [("near", "middle", 0.2, 30e-9), ("middle", "far", 0.2, 30e-9)], "middle", "JOINT")
+    result = run(_on_copper(parts, entry, duration_s=1e-9, step_s=1e-12, initial_v={"OUT": 0.0}, sources=[{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}], probes=[voltage("JOINT")]))
+    assert result.traces["JOINT"][0] == pytest.approx(9.0 / (1 + 7.5e-6 / 1e-12 / 1e6), abs=1e-3)
+    assert result.traces["JOINT"][-1] == pytest.approx(9.0, abs=0.02)
+
+
+def test_coils_share_the_voltage_by_the_inductance_that_they_have_in_the_corner():
+    """The one saturates, but not without current. The other has 20 % more than its value."""
+    parts = {"L1": part("inductor", "10uH", p="VIN", n="JOINT"), "L2": part("inductor", "30uH", p="JOINT", n="OUT"), "C1": part("capacitor", "10uF", p="OUT", n="GND")}
+    bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": {"OUT": 0.0}, "sources": [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}],
+             "probes": [voltage("JOINT")], "corners": [{"id": "c", "variations": {"L1": {"bias": SATURATION}, "L2": {"tolerance_pct": 20.0}}}]}
+    joint = run(circuit(parts, bench)).traces["JOINT"]
+    assert joint[0] == pytest.approx(SUPPLY_V * 36 / 46, rel=1e-4)
+    assert joint[-1] == pytest.approx(SUPPLY_V * 36 / 46, rel=2e-3)
+
+
 @pytest.mark.parametrize(("lead", "expected"), [
     ({"inductance_h": 10e-6}, 9.0), ({"inductance_h": 10e-6, "resistance_ohm": 0.5}, 9.0),
     ({"inductance_h": 10e-6, "contact": {"closed_s": [[0.0, 1.0]], "closed_ohm": 0.02, "open_ohm": 1e9, "transition_s": 1e-8}}, 9.0),
-    ({"inductance_h": 10e-6, "contact": {"closed_s": [[0.5, 1.0]], "closed_ohm": 0.02, "open_ohm": 1e9, "transition_s": 1e-8}}, 0.0)],
+    ({"inductance_h": 10e-6, "contact": {"closed_s": [[0.5, 1.0]], "closed_ohm": 0.02, "open_ohm": 1e9, "transition_s": 1e-8}}, 12.0 * 30e6 / (10e6 + 1e9 + 30e6))],
     ids=["lead", "with-resistance", "closed-contact", "open-contact"])
 def test_a_lead_shares_the_voltage_like_a_coil_on_the_board(lead, expected):
-    """12 V behind 10 uH, then 30 uH to an empty output. An open contact leaves the joint with the output alone."""
+    """12 V behind 10 uH, then 30 uH to an empty output. An open contact of 1 Gohm soon leaves the joint to the output."""
     parts = {"L2": part("inductor", "30uH", p="JOINT", n="OUT"), "C1": part("capacitor", "10uF", p="OUT", n="GND")}
     source = {"id": "s", "net": "JOINT", "kind": "dc", "value": SUPPLY_V, **lead}
     result = run(circuit(parts, {"duration_s": 5e-9, "step_s": 10e-12, "initial_v": {"OUT": 0.0}, "sources": [source], "probes": [voltage("JOINT")]}))
     assert result.traces["JOINT"][0] == pytest.approx(expected, abs=1e-3)
-    assert result.at("JOINT", 1e-9) == pytest.approx(expected, abs=0.02)
+    assert result.at("JOINT", 1e-9) == pytest.approx(expected if expected > 1 else 0.0, abs=0.02)
 
 
-@pytest.mark.parametrize("ohm", ["1k", "100meg"])
-def test_a_resistor_settles_a_net_that_only_opened_coils_supply(ohm):
-    """No coil carries a current yet, so none flows through the resistor either."""
+@pytest.mark.parametrize(("ohm", "value"), [("1k", 1e3), ("100k", 1e5), ("100meg", 1e8)])
+def test_a_resistor_at_a_joint_of_coils_holds_against_them_for_its_time_constant(ohm, value):
+    """10 uH and 30 uH in parallel are 7.5 uH. The joint rises to 9 V within 7.5 uH / R, from a picosecond on."""
     parts = {"L1": part("inductor", "10uH", p="VIN", n="JOINT"), "L2": part("inductor", "30uH", p="JOINT", n="OUT"), "C1": part("capacitor", "10uF", p="OUT", n="GND"),
-             "R1": part("resistor", ohm, p="JOINT", n="MID"), "R2": part("resistor", "1", p="MID", n="GND")}
-    bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": {"OUT": 0.0}, "sources": [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}]}
-    assert run(circuit(parts, bench | {"probes": [voltage("JOINT")]})).traces["JOINT"][0] == pytest.approx(0.0, abs=1e-6)
+             "R1": part("resistor", ohm, p="JOINT", n="GND")}
+    bench = {"duration_s": 1e-9, "step_s": 1e-12, "initial_v": {"OUT": 0.0}, "sources": [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}], "probes": [voltage("JOINT")]}
+    result = run(circuit(parts, bench))
+    assert result.traces["JOINT"][0] == pytest.approx(9.0 / (1 + 7.5e-6 / 1e-12 / value), abs=1e-3)
+    # Nothing falls back when the coils take over.
+    assert result.traces["JOINT"][1] == pytest.approx(result.traces["JOINT"][0], rel=0.02)
+    assert result.traces["JOINT"][-1] == pytest.approx(-9.0 * math.expm1(-1e-9 * value / 7.5e-6), abs=0.02)
 
 
-def test_the_joint_of_many_coils_and_leads_starts_at_its_exact_first_instant():
-    """The reference solves the linear circuit at time 0+ in fractions and knows nothing of the solver or the rule."""
+def test_the_joint_of_many_coils_and_leads_starts_where_it_stands_after_a_picosecond():
+    """The reference solves the linear circuit in fractions and knows nothing of the solver or the rule."""
     coils = {"L1": ("VIN", "A", 10e-6), "L2": ("A", "B", 22e-6), "L3": ("B", "OUT", 4.7e-6), "L4": ("A", "OUT", 1e-3)}
     parts = {ref: part("inductor", f"{henry * 1e6:g}uH", p=first, n=second) for ref, (first, second, henry) in coils.items()}
     parts |= {"C1": part("capacitor", "1uF", p="OUT", n="GND"), "R1": part("resistor", "50", p="B", n="D"), "L5": part("inductor", "1uH", p="D", n="GND")}
@@ -428,6 +450,17 @@ def test_the_joint_of_many_coils_and_leads_starts_at_its_exact_first_instant():
     assert {net: result.traces[net][0] for net in "ABD"} == pytest.approx({net: exact[net] for net in "ABD"}, abs=1e-3)
 
 
+def test_a_net_that_no_coil_touches_starts_as_in_a_settled_run():
+    """Two diodes in series from 12 V to a declared net. Nothing was opened there, so nothing may be added there."""
+    parts = {"D1": part("diode", a="VIN", k="MID"), "D2": part("diode", a="OUT", k="MID"), "C1": part("capacitor", "1uF", p="OUT", n="GND"), "R1": part("resistor", "1k", p="OUT", n="GND"),
+             "L1": part("inductor", "10uH", p="VIN", n="OUT")}
+    bench = {"duration_s": 1e-9, "step_s": 1e-9, "sources": [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}], "probes": [voltage("MID")]}
+    without_coil = {ref: item for ref, item in parts.items() if ref != "L1"}
+    settled = run(circuit(without_coil, bench)).traces["MID"][0]
+    assert 11.5 < settled < SUPPLY_V
+    assert run(circuit(parts, bench | {"initial_v": {"OUT": 0.0}})).traces["MID"][0] == pytest.approx(settled, abs=1e-3)
+
+
 def test_a_net_inside_an_imported_model_cannot_be_declared(tmp_path, monkeypatch):
     monkeypatch.setenv("TRACE_MODEL_DIR", str(tmp_path))
     split = models.import_model({"mpn": "X1", "manufacturer": "maker", "footprint": "X:Y", "source": "local", "license": "MIT", "version": "1",
@@ -436,21 +469,6 @@ def test_a_net_inside_an_imported_model_cannot_be_declared(tmp_path, monkeypatch
     bench = {"duration_s": 1e-6, "step_s": 1e-9, "initial_v": {"OUT": 0.0}, "sources": [_supply("IN")], "probes": [voltage("OUT")]}
     with pytest.raises(ValueError, match=r"INITIAL_V: the voltage of X1 \(OUT to X1: middle\), .* Leave initial_v out: X1: middle lies inside an imported model"):
         _started(circuit(parts, bench))
-
-
-@pytest.mark.parametrize("conducts", [True, False])
-def test_the_number_for_an_open_coil_charges_nothing_behind_a_blocking_part(conducts, monkeypatch):
-    """A clamp diode from AUX to a 3 V rail, and a filter coil from 12 V. The coil must not charge AUX before it conducts."""
-    ends = {"a": "RAIL", "k": "AUX"} if conducts else {"a": "AUX", "k": "RAIL"}
-    parts = {"D1": part("diode", **ends), "L1": part("inductor", "10uH", p="VIN", n="AUX"), "C1": part("capacitor", "1uF", p="AUX", n="GND"),
-             "L2": part("inductor", "10uH", p="AUX", n="OUT"), "C2": part("capacitor", "1uF", p="OUT", n="GND")}
-    supplies = [{"id": net.lower(), "net": net, "kind": "dc", "value": volts} for net, volts in (("VIN", SUPPLY_V), ("RAIL", 3.0))]
-    starts = []
-    for open_ohm in (1e18, 1e19):
-        monkeypatch.setattr("tracecad.sim.compiler.start._OPEN_OHM", open_ohm)
-        starts.append(run(circuit(parts, {"duration_s": 1e-6, "step_s": 1e-9, "initial_v": {"OUT": 0.0}, "sources": supplies, "probes": [voltage("AUX")]})).traces["AUX"][0])
-    # Its own leakage settles the diode, which then carries nothing.
-    assert starts == pytest.approx([3.0, 3.0], abs=1e-3)
 
 
 def _fed_by_a_current(declared: dict, *, store: bool, bleed: bool = False, kind: str = "source") -> dict:
@@ -628,7 +646,7 @@ def test_light_does_not_carry_a_start_across_a_relay(declared):
                                                "initial_v": {"LED": 0.0} if declared == "light" else {"PANEL": 1.0}}))
     coils = {"light": "L1", "contact": "L2"}
     lines = [f"lx{index} a b 1u" for index, element in enumerate(elements.values()) if element.kind == "inductor"]
-    opened = [line for line in start.lower(lines) if line.startswith("bstart")]
+    opened = [line for line in start.lower(lines) if line.startswith("bstart") and " v=" in line]
     assert len(lines) == 2 and len(opened) == 1
     assert opened[0].startswith(f"bstartlx{list(elements).index(coils[declared])} ")
 
@@ -667,14 +685,21 @@ def test_an_imported_model_with_an_inductance_is_refused(tmp_path, monkeypatch):
     _started(design)
 
 
+def test_an_inductance_of_which_the_start_knows_nothing_is_refused(monkeypatch):
+    """It would silently start with its settled current."""
+    monkeypatch.setattr("tracecad.sim.compiler.start.inductances", lambda part, index: {})
+    with pytest.raises(ValueError, match="INITIAL_V: the start of the inductance lx1 is not known"):
+        run(_charging({"OUT": 0.0}))
+
+
 # --- Leads, stray inductance, and what devices are told ---
 
-def test_a_lead_behind_a_resistor_starts_without_current_and_without_a_refusal():
+def test_a_lead_behind_a_resistor_starts_with_the_current_of_a_picosecond_and_without_a_refusal():
     """The far side of the resistor has no charge, so it simply follows the declared net until the lead delivers."""
     parts = {"R1": part("resistor", "100", p="IN", n="OUT"), "C1": part("capacitor", "1uF", p="OUT", n="GND")}
     result = run(circuit(parts, {"duration_s": 0.5e-3, "step_s": 0.5e-6, "probes": [voltage("OUT"), DELIVERED], "initial_v": {"OUT": 0.0},
                                  "sources": [_supply("IN", inductance_h=1e-6)]}))
-    assert abs(result.traces["supply"][0]) < 1e-7
+    assert abs(result.traces["supply"][0]) == pytest.approx(SUPPLY_V * 1e-12 / 1e-6, rel=0.01)
     for moment in (50e-6, 150e-6):
         assert result.at("OUT", moment) == pytest.approx(SUPPLY_V * -math.expm1(-moment / (100.5 * 1e-6)), rel=2e-3)
 
@@ -684,7 +709,7 @@ def test_a_fuse_between_the_lead_and_the_declared_net_changes_nothing():
     result = run(circuit(parts, {"duration_s": 100e-6, "step_s": 50e-9, "initial_v": {"OUT": 0.0},
                                  "probes": [voltage("OUT"), DELIVERED], "sources": [_supply("IN", inductance_h=HENRY)]}))
     expected = SeriesRlc(SUPPLY_V, OHM + 0.106, HENRY, FARAD)
-    assert abs(result.traces["supply"][0]) < 1e-6
+    assert abs(result.traces["supply"][0]) < PICOSECOND_A
     assert -min(result.traces["supply"]) == pytest.approx(expected.peak_current()[1], rel=5e-3)
 
 
