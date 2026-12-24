@@ -226,16 +226,16 @@ def test_a_private_model_without_a_settled_state_shows_none_of_its_text(monkeypa
     assert "secret_node" not in str(error.value)
 
 
-ENDLESS = "#!/bin/sh\n[ \"$1\" = rm ] && exit 0\necho 'secret_node {}' >&2\nexec sleep 30\n"
-
-
 @pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("ending", ["exec sleep 30", "exit 1"])
 @pytest.mark.parametrize(("printed", "message"), [
-    ("Warning: True gmin stepping failed", "^OPERATING_POINT: "), ("Doing analysis at TEMP = 27", "imulation failed or exceeded its limits$")])
-def test_a_search_for_a_start_that_never_ends_is_named_too(monkeypatch, tmp_path, private, printed, message):
-    """The clock stops the solver. What it had printed until then still tells why."""
+    ("Warning: True gmin stepping failed", "^OPERATING_POINT: "),
+    ("Warning: source stepping failed; doAnalyses: TRAN:  Timestep too small; time = 0.00042", "^OPERATING_POINT: "),
+    ("doAnalyses: TRAN:  Timestep too small; time = 0.00042", "imulation failed or exceeded its limits$")])
+def test_a_failed_search_for_a_start_is_named_however_the_run_ends(monkeypatch, tmp_path, private, ending, printed, message):
+    """The clock stops the solver, or it gives up later. What it had printed about the start still tells why."""
     script = tmp_path / "solver"
-    script.write_text(ENDLESS.format(printed))
+    script.write_text(f"#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\necho 'secret_node {printed}' >&2\n{ending}\n")
     script.chmod(0o755)
     monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 1)
     monkeypatch.setattr(ngspice, "_version", lambda _: "47")

@@ -25,10 +25,10 @@ FAILURE_DIAGNOSTIC = re.compile(
     rb"fail(?:ed|ure)?[^\r\n]*converg|no\s+convergence|"
     rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail"
 )
-# The steppings are ways to an operating point. One that failed refuses the run, even if the next one got there.
+# The steppings are ways to an operating point. One that failed refuses the run, even if the next one got there, so it
+# stays the reason if the run also dies later.
 START_DIAGNOSTIC = re.compile(rb"(?i)operating point could not be simulated|finding the operating point|initial timepoint|"
                               rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail")
-LATER_DIAGNOSTIC = re.compile(rb"(?i)timestep too small; *time *=")
 UNSAFE_NATIVE_LINE = re.compile(r"(?i)^\s*(?:\+|a\S*(?:\s|$)|\.(?:control|endc|inc|include|lib)\b)")
 COMPILER_TITLE = "Trace electrical analysis"
 LIMITED_EXEC = (
@@ -49,13 +49,9 @@ class NoSettledState(ValueError):
                          "transient, declare the voltage of that supply's output with initial_v, for example 0 V, to see how it behaves")
 
 
-def _stopped_at_the_start(diagnostic: bytes) -> bool:
-    return bool(START_DIAGNOSTIC.search(diagnostic)) and not LATER_DIAGNOSTIC.search(diagnostic)
-
-
 def _failure(diagnostic: bytes) -> ValueError:
     """Why a failed run failed, as far as the user can act on it."""
-    return NoSettledState() if _stopped_at_the_start(diagnostic) else ValueError()
+    return NoSettledState() if START_DIAGNOSTIC.search(diagnostic) else ValueError()
 
 
 def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
@@ -198,7 +194,7 @@ def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, by
         completed = True
         return bytes(stdout), bytes(stderr)
     except (TimeoutError, subprocess.TimeoutExpired):
-        if _stopped_at_the_start(stdout + stderr):
+        if START_DIAGNOSTIC.search(stdout + stderr):
             raise NoSettledState from None
         raise
     finally:
