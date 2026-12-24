@@ -260,6 +260,8 @@ class _Resets:
         origin = self._origin(at_ns, mask, cause)
         name, scope = RESET_CAUSES.get(cause, f"UNKNOWN_{cause}"), _SCOPES.get(mask, f"mask-{mask:x}")
         known = all(code in RESET_CAUSES for bit, code in ((_PRO_CPU_BIT, pro_cause), (_APP_CPU_MASK, app_cause)) if mask & bit)
+        # Power-on resets both CPUs, so one that only one of them names is none.
+        known &= mask != _CHIP_MASK or (pro_cause == _POWER_ON) == (app_cause == _POWER_ON)
         if origin == _UNKNOWN or not known or mask not in _SCOPES:
             self.doubts.append(Doubt(at_ns / NS, f"nobody can say what caused a reset: {name}, {scope}"))
         if (mask, cause) == (_CHIP_MASK, _POWER_ON):

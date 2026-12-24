@@ -117,6 +117,23 @@ def test_a_level_inside_the_band_at_the_start_is_read_both_ways():
     assert read(eager, times, values, 2, 8) == (1, [])
 
 
+@pytest.mark.parametrize("reading, level, changes", [
+    (settled, 0, [(13, 1, False)]), (settled, 1, [(6, 1, True)]),
+    (eager, 0, [(0.4, 1, False), (6, 0, True), (13, 1, False)]), (eager, 1, [(0.4, 1, False)])])
+def test_level_that_is_set_holds_until_the_net_leaves_the_band_the_other_way(reading, level, changes):
+    times, values = triangle([(0, 0.0), (1, 5.0), (10, 5.0), (20, 15.0)])
+    initial, found = reading(times, [v - 2 for v in values], [v - 8 for v in values], [(6.0, level)])
+    assert initial == 0
+    assert [(pytest.approx(change.crossing.time_s), change.value, change.was_set) for change in found] == changes
+
+
+def test_level_that_is_set_at_the_beginning_is_the_first_one():
+    times, values = triangle([(0, 5.0), (10, 5.0), (20, 15.0)])
+    margins = [v - 2 for v in values], [v - 8 for v in values]
+    assert [settled(times, *margins, [(0.0, level)])[0] for level in (0, 1)] == [0, 1]
+    assert settled(times, *margins, [(0.0, 1)])[1] == []
+
+
 def test_one_solver_step_across_the_whole_band_switches_once():
     times, values = triangle([(0, 0.0), (1, 10.0), (2, 0.0)])
     assert read(settled, times, values, 2, 8) == (0, [(0.8, 1), (1.8, 0)])
@@ -131,7 +148,7 @@ def test_equal_levels_make_both_readings_a_plain_comparator():
 def test_band_visits_say_which_way_the_input_can_switch():
     """Up, down, up again, a dip that returns, and one that the run ends in."""
     times, values = triangle([(0, 0.0), (10, 10.0), (20, 0.0), (30, 10.0), (35, 5.0), (40, 10.0), (46, 4.0)])
-    visits = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
+    visits = band_visits(times, [v - 2 for v in values], [v - 8 for v in values], 0.0)
     assert [(round(v.start_s, 9), round(v.end_s, 9), v.entered, v.left, v.turns) for v in visits] == [
         (2, 8, 0, 1, False), (12, 18, 1, 0, False), (22, 28, 0, 1, False), (32, 38, 1, 1, True), (42, 46, 1, None, False)]
     assert [v.directions for v in visits if not v.turns] == [("rising",), ("falling",), ("rising",), ("falling",)]
@@ -140,12 +157,13 @@ def test_band_visits_say_which_way_the_input_can_switch():
 @pytest.mark.parametrize("points, turns", [
     ([(0, 0.0), (5, 5.0), (10, 0.0)], True),  # Half a pulse.
     ([(0, 0.0), (10, 6.8), (14, 3.8), (20, 10.0)], True),  # A ripple on the way up.
-    ([(0, 10.0), (6, 4.97), (6.1, 5.0), (12, 0.0)], False),  # One below the solver's noise.
-    ([(0, 0.0), (5, 2.05), (10, 0.0)], False),  # It only touches the range.
+    ([(0, 10.0), (6, 4.97), (6.1, 5.0), (12, 0.0)], False),  # One of 30 mV.
+    ([(0, 10.0), (6, 4.95), (6.1, 5.0), (12, 0.0)], True),  # One of 50 mV.
+    ([(0, 0.0), (5, 2.03), (10, 0.0)], False),  # It only touches the range.
     ([(0, 0.0), (10, 5.0), (20, 4.0)], True)])  # The run ends on the way back.
-def test_band_visit_turns_around_if_the_net_goes_both_ways_by_more_than_the_noise(points, turns):
+def test_band_visit_turns_around_if_the_net_goes_both_ways_by_more_than_the_solver_error(points, turns):
     times, values = triangle(points)
-    (visit,) = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
+    (visit,) = band_visits(times, [v - 2 for v in values], [v - 8 for v in values], 0.04)
     assert visit.turns is turns
 
 
@@ -159,7 +177,7 @@ def test_input_that_starts_or_ends_between_the_levels_can_have_either_value(ente
 
 def test_band_visit_open_at_the_start():
     times, values = triangle([(0, 5.0), (10, 10.0)])
-    (visit,) = band_visits(times, [v - 2 for v in values], [v - 8 for v in values])
+    (visit,) = band_visits(times, [v - 2 for v in values], [v - 8 for v in values], 0.0)
     assert visit == Visit(0, pytest.approx(6), None, 1, turns=False)
 
 

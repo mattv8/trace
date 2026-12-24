@@ -61,9 +61,11 @@ corner. It returns 0 only if each loop is closed and verified and each check pas
 | The solver's steps are too long to see every pulse | Use a shorter `step_s`. If pulses that short cannot matter to the board, raise `shortest_pulse_s`. |
 | A finer solver moves an input event by more than the tolerance | Use a shorter `step_s` or a larger `tolerance_s`. |
 | The loop with, for example, `gpio34 rising late` leads to another conclusion | The result depends on where a real chip switches. Make the edge steeper, or change the circuit or the firmware. |
+| The loop with, for example, `gpio34 found high at start 1` leads to another conclusion | The input is not settled when the chip starts, so the chip can find either level. Hold the enable low until the input is settled. |
 | The loop with, for example, `gpio34 before enable` leads to another conclusion | The firmware sees two changes closer than twice the tolerance. If the circuit really orders them, a smaller `tolerance_s` shows it. |
 | More than two inputs change at nearly the same time | The same. A slow edge counts as long as it takes: make it steeper, or move the others away from it. |
 | An input turns around between its guaranteed levels | Nobody can say how often a real input switches there. Filter the net or give the circuit hysteresis of its own. |
+| A check has no margin for the time to which every time is known | The reason says for which error the check would still hold. Use a shorter `step_s` and a smaller `tolerance_s`, or give the check more room. |
 | `gpio18 unknown as high` changes what the chip sees at its inputs | A pad that nobody can state reaches the chip. Give the net a pull or a filter, so that it does not. |
 | A change so close to the end of the run | Let the bench run a little longer or shorter. |
 | The chip runs outside its operating range | Reset the chip earlier. If it only runs on for a moment before its reset, you can [assume that it keeps working](#what-a-verdict-assumes). |
@@ -82,14 +84,14 @@ corner. It returns 0 only if each loop is closed and verified and each check pas
 | `rising`, `falling` | Where the input is assumed to switch between them. |
 | `unknown` | The longest time a pad's drive may be unknown while the firmware configures it, with a reason. |
 | `ignored` | Each connected GPIO that the loop leaves out, with a reason. |
-| `tolerance_s` | How far a finer solver may move an event. Compare it with the shortest time your circuit cares about. |
+| `tolerance_s` | How far any time in the result may be off. Every check has to hold for errors up to this, so choose it well below the margins of your checks and well above what the solver's steps allow. |
 | `shortest_pulse_s` | The shortest pulse on an input, or dip of the supply, that matters. The finer solver must take at least two steps in it. |
 | `corners` | Chip spread of one bench corner: `drive_scale`, `pull_scale`, `detector_offset_v`. |
 | `prior_run_s` | How long the device has run before. Without it every run starts from a blank flash, and the first boot formats its storage. |
 | `fault` | One [scheduled fault](esp32-lab.md#fault-acceptance), such as `t=2000000000:stall=pro`. |
 | `image_sha256` | Pins the flash image. |
 | `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats, and how much finer the verifying solver is. |
-| `budget` | What the loop may cost: `rounds`, `events` and `emulated_s` limit each loop. `variants` limits the loops that settle other valid outcomes (64), and `chips` is the size of the sample (8). |
+| `budget` | What the loop may cost: `rounds`, `events` and `emulated_s` limit each loop. `variants` limits the loops and solutions that settle other valid outcomes (1024), and `chips` is the size of the sample (8). `solvers` is how many circuit solutions may run at the same time (1); it changes no result. |
 
 ## Read the result
 
@@ -108,7 +110,8 @@ and `ends_off` says whether it was switched off at the end. `events_sha256` is t
 `variants` lists every verifying loop, how far it moved the events, and its `problem` if it does not confirm the
 conclusion. Trace stops at the first kind of problem, so more can follow once you have solved it. `unknown_states`
 lists every time the emulator cannot state what a pad does. `verified` means that neither the chip nor a check
-noticed which level it had.
+noticed which level it had. `effort` counts loops, solutions and emulator runs. `margin_runs` are the solutions with
+[outputs that come a little earlier or later](#times-are-not-exact).
 
 `estimates` states how good the numbers are. They come from solving again and are not proven bounds:
 
@@ -120,39 +123,75 @@ noticed which level it had.
 | `shortest_seen_s` | Two of the finer solver's largest steps. A shorter pulse can go unnoticed. |
 | `switching_s` | How much too early a comparator or switch can flip. It must stay below the tolerance too. It equals the solver's step if the solver could not look closer at all of them. |
 | `interpolation_s` | The error of placing a crossing between two solver samples. |
+| `known_to_s` | How far any time in the result can be off: the tolerance, or what the finer solver shows if that is more. |
+| `smallest_turn_v` | The error of the finer solver in volts, twice `reltol` times the supply plus `vntol`. If a net turns around between its guaranteed levels by less than this, it counts as one edge. |
 
 ## What `closed` covers
 
-A datasheet leaves some things about a chip open, and a solver has errors. Trace settles each of these things in the
-ways that this table lists, and requires the same conclusion each time:
+A datasheet leaves some things about a chip open, and a solver has errors. `closed` speaks for every valid chip and every
+valid solver, as far as the table and the list below it say:
+
+- A **valid chip** switches each input, in each direction, at one point between its guaranteed levels, and keeps this point
+  during a run. An input that lies between the two points when the chip starts can come up either way. The chip takes its own
+  time to notice a low enable, and has a level of its own each time nobody can state a pad.
+- A **valid solver** shows every time within `known_to_s` of the true one, with errors as described under
+  [times are not exact](#times-are-not-exact).
+
+Trace settles what is uncertain in the ways that this table lists, and requires the same conclusion each time:
 
 | What is uncertain | What Trace tries |
 |---|---|
 | Where an input or the enable switches | The earliest and the latest valid point. Every direction of every input varies on its own. |
+| What the chip finds at an input that lies between its two switching points when it starts | Low and high, for every input and every start on its own. Nothing of what the input was before counts, because it was off. |
 | How soon the chip notices a low enable | At once, and after `minimum_low_s`. |
 | Which of two changes comes first, if they are closer than twice the tolerance | Either one. At a start, the chip finds the new value or sees it change just after. At a switch-off, it misses the change or has had twice the tolerance to answer it. |
-| A pad the emulator cannot state | Low and high. Neither the chip's inputs nor a check may notice the difference. |
+| A pad the emulator cannot state | Low and high, for every time at which this happens on its own. Neither the chip's inputs nor a check may notice the difference. |
 | Every output while the chip runs below its range | All low, and all high, in the nominal loop. This is a sensitivity test and proves nothing about what the chip does then. |
-| Chips between the extremes | A sample of `budget.chips` chips, each with its own switching points and its own time to notice a low enable. |
+| Chips between the extremes | A sample of `budget.chips` chips, each with its own switching points, its own time to notice a low enable and its own levels on unknown pads. |
 | The error of the solver | Steps `step_ratio` times shorter, with the same outputs and in a loop of its own. This is done for the nominal loop. |
+| The exact time of every change | Every check is judged with the [worst sum of errors](#times-are-not-exact) in every one of these loops. |
 
-The first four settle each other in all combinations: a loop that opens something new is followed by loops that settle
-that, too. Each loop is judged like the first one, by its circuit, its checks, its doubts and its resets.
+The first five settle each other in all combinations: a loop that opens something new is followed by loops that settle
+that, too, with everything else as it is there. At the end Trace compares what the loops left open with what was settled,
+and a rest makes the result inconclusive. Each loop is judged like the first one, by its circuit, its checks, its doubts
+and its resets.
 
 What has no such list of outcomes makes the result inconclusive at once: more than two changes at nearly the same time,
 an input that turns around between its guaranteed levels, a pulse shorter than twice the tolerance, and a change within
 the tolerance of the end of the run. So does a range in which an input may switch, or the chip may start, that holds two
 other changes: a chip in the middle would see an order that no extreme shows.
 
+### Times are not exact
+
+Every time in a result can be off by `known_to_s`. Trace takes the error of an output's change to depend on the output, on
+its direction, and on whether it is an odd or an even one, and to stay the same during a run. So two outputs, or two
+pulses of one output, can be off in different ways. A check has to hold for the worst sum of such errors:
+
+1. A check that is a time or a frequency (`delay`, `longest_above`, `longest_below`, `settling_time`, `frequency`) is
+   compared with its limit. The time between two changes is off by up to twice the error.
+2. Trace solves the circuit again with several changes moved at once: all earlier, all later, all pulses longer, all
+   shorter, every other pulse against the rest, and each output against all others. Two changes that follow each other within
+   twice the error also move towards each other on their own, which can close a dead time or lose a pulse. A pulse that a move
+   would remove is also tried at its shortest. No check may change.
+3. Each kind of change moves alone, earlier and later, and the largest effects on the value of the check are added up. If the
+   sum reaches the limit, the check has no margin.
+
+This is done for the nominal loop, for every loop that settles something, for the sample, and for every level of an unknown
+pad. It is not a proof. A check that only fails if several pulses appear or vanish at the same time can be missed.
+
 `closed` does not cover:
 
-- firmware that only reacts to a narrow range of times, for example one that reads an input just as it changes. An event
-  time is off by up to the tolerance, a chip between the extremes switches at some other time, and the sample can miss
-  both. An input that passes its undefined range within `tolerance_s` counts as certain.
-- an unknown pad that changes in a way that low and high do not bound, for example into a check that counts pulses.
-- pulses shorter than `shortest_pulse_s`.
-- the phase of a loop that runs free for many edges. Small errors add up there, so compare `loop_shift_s` with the
-  margins of your checks.
+- firmware, or a check, that only reacts to a narrow range of times, for example firmware that reads an input just as it
+  changes. An event time is off by up to the tolerance, a chip between the extremes switches at some other time, and the
+  sample can miss both. An input that passes its undefined range within `tolerance_s` counts as certain.
+- an unknown pad that changes while it is unknown, for example into a check that counts pulses.
+- pulses shorter than `shortest_pulse_s`, and turns of a net smaller than `smallest_turn_v`.
+- an output that changes within twice the tolerance before a switch-off. It may be missing. Such a pulse is at most twice
+  the tolerance long, also if `shortest_pulse_s` is smaller.
+- errors that differ from pulse to pulse in any other way than odd and even, or that grow from edge to edge. An oscillator
+  whose every period passes its error on to the next one, and more of it each time, is an example. The finer solver's own
+  loop shows such a growth in `loop_shift_s`, but only at the size that it has there.
+- errors in the times at which the chip's own supply current (`supply.current`) switches on and off.
 - anything that no check of the bench asks for. Only without checks must every event stay the same.
 
 ### What a verdict assumes
@@ -170,8 +209,12 @@ the chip survives by even a microsecond.
 Each simulator is deterministic and causal: a later input does not change what it did before. So Trace runs the
 firmware with a complete history of inputs, solves the whole circuit with the resulting outputs, and looks for
 the first input the firmware was not told about, or was told in another order. Everything before that moment is
-final. The new event joins the history, and both run again from power-on. When a round finds no difference, the two
-histories solve the whole system. There is no time step between the two sides and no added delay.
+final. The new event joins the history, and both run again from power-on. When a round finds no difference beyond the
+tolerance, the firmware is told the circuit's exact times, until all moves together are below a tenth of the tolerance. The
+two histories then solve the whole system. There is no time step between the two sides and no added delay.
+
+The circuit and the firmware run for one tolerance longer than the bench, to find what comes just after its end and may as
+well come just before it. The checks and the report end with the bench.
 
 The chip is off while its supply is below `on_v` or its enable is low. Its pads then float, and it boots again
 when both return. Its flash keeps its contents. The chip's own current is a load on its supply pad.

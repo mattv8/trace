@@ -135,7 +135,7 @@ class Esp32Guest:
             raise ValueError("FLASH: the firmware is assembled for another target")
         if coupling.get("image_sha256", firmware.image_sha256) != firmware.image_sha256:
             raise ValueError("FLASH: the image is not the one whose digest the coupling pins")
-        self._firmware, self._horizon_ns = firmware, round(horizon_s * NS)
+        self._firmware, self._horizon_ns = firmware, round((horizon_s + coupling["tolerance_s"]) * NS)
         self._pins = frozenset(pin["gpio"] for pin in coupling["pins"])
         self.idle = GuestRun(tuple(PadChange(0, gpio, "Z", held_pull(gpio)) for gpio in sorted(self._pins)))
 

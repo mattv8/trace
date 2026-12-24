@@ -11,7 +11,7 @@ import re
 import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import pairwise
 
 from tracecad import lab_garage
@@ -22,7 +22,7 @@ from tracecad.lab_rmt import PINS
 
 from ..compiler.pads import emit_pads
 from .chip import ChipBoundary, Waveforms, value_at
-from .circuit import pad_corners
+from .circuit import error_v, pad_corners, until
 from .corner import Setup, limits
 from .couple import couple_corners
 from .coupling_contracts import MAX_HORIZON_S, Coupling
@@ -65,6 +65,7 @@ _MOST_SAMPLES = 10_000
 SCHEMA = "trace.garage-coupling/2"
 _TRANSIENT = re.compile(r"(?m)^(tran \S+ \S+ 0 )(\S+)( uic)$")
 _RELTOL = re.compile(r"(options reltol=)(\S+)()")
+_VNTOL = 1e-6  # Of the deck.
 
 Steps = list[tuple[float, int]]
 
@@ -153,21 +154,27 @@ class GarageSolution:
 
     def _contact_check(self, name: str) -> dict:
         """Every contact closure follows one driven pulse within the relay's switching times, on every solver sample."""
-        relay = PARTS["AQY212S"]
+        relay, end_s = PARTS["AQY212S"], self.run.time[-1]
         closing, release = relay["turn_on_time"].max + 5e-4, relay["turn_off_time"].max + 5e-4
         closures, highs = self.run.contact(name), self.highs[name]
-        end_s = self.run.time[-1]
-        unexplained = [(start, stop) for start, stop in closures if not any(
-            high <= start <= high + closing and (stop <= low + release or stop == end_s) for high, low in highs)]
-        missed = [(high, low) for high, low in highs if low - high > closing and not any(
-            high <= start <= high + closing for start, _ in closures)]
+
+        def room(start: float, stop: float, high: float, low: float) -> float:
+            """How much later or earlier this closure could be and still follow this pulse. Below zero it does not."""
+            return min(start - high, high + closing - start, math.inf if stop == end_s else low + release - stop)
+
+        explained = {start: max((room(start, stop, *pulse) for pulse in highs), default=-math.inf) for start, stop in closures}
+        # A pulse can be too short to close anything, or else a contact has to close in time.
+        answered = {high: max((min(start - high, high + closing - start) for start, _ in closures), default=closing - (low - high))
+                    for high, low in highs if low - high > closing or closures}
+        problems = [f"closure at {start:.6f} s follows no pulse" for start, spare in explained.items() if spare < 0]
+        problems += [f"pulse at {high:.6f} s closed nothing" for high, low in highs if low - high > closing and answered[high] < 0]
         spans = ", ".join(f"{start:.6f}–{stop:.6f} s{' (still closed at the end)' if stop == end_s else ''}"
                           for start, stop in closures) or "never closed"
-        problems = [f"closure at {start:.6f} s follows no pulse" for start, _ in unexplained]
-        problems += [f"pulse at {high:.6f} s closed nothing" for high, _ in missed]
+        times = [*explained.values(), *(answered[high] for high, low in highs if low - high > closing)]
+        times += [low - high - closing for high, low in highs]
         return {"name": f"{name} contact follows its pad", "status": "fail" if problems else "pass",
                 "detail": "; ".join([*problems, f"contact {spans}"])[:900],
-                "closures_s": [list(closure) for closure in closures]}
+                "margin_s": min(map(abs, times), default=math.inf), "closures_s": [list(closure) for closure in closures]}
 
 
 class GarageCircuit:
@@ -183,7 +190,7 @@ class GarageCircuit:
         self._stimulus = self._sources()
         self._end_s = fixture.horizon_s + coupling["tolerance_s"]  # To see what is about to happen when the run ends.
         tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
-        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE_S, _written)
+        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE_S, _written, _written(fixture.horizon_s))
         self._rounds = Rounds()
 
     def _pads(self, run: GuestRun) -> tuple[dict[str, list[tuple[float, int | str]]], list[dict]]:
@@ -228,32 +235,34 @@ class GarageCircuit:
         scheduled += [corner for pad in pulls for corner in pad_corners(pad)]
 
         def solved(stops: Sequence[float]) -> Observation:
-            button = _with_stops(self._stimulus["button"], stops)
+            button = _with_stops(self._stimulus["button"], [*stops, self._fixture.horizon_s])
             deck = self._deck(self._stimulus | {"button": button}, pads)
             return self._observe(pads, deck.replace(".control", "\n".join([*lines, ".control"]), 1))
 
-        return self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs))
+        return replace(self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs)), pads=run.pads)
 
     def _observe(self, pads: dict, deck: str) -> Observation:
         try:
             data = lab_garage._solve_robustly(deck, self._end_s, time.monotonic() + lab_garage._TIMEOUT_S)
         except lab_garage.LabUnavailable as error:
             raise SolverFailure(f"the garage solver failed: {error}") from error
-        view = self._boundary.observe(self._waveforms(data))
+        view = self._boundary.observe(self._waveforms(data, float(_RELTOL.search(deck)[2])))
+        times, columns = until(self._fixture.horizon_s, data["time"], [data[name] for name in data if name != "time"])
+        ended = {"time": times, **dict(zip((name for name in data if name != "time"), columns, strict=True))}
         highs = {name: [(max(start, 0.0), stop) for start, stop in _high_spans(pads[str(gpio)], self._fixture.horizon_s)]
                  for name, gpio in PINS.items()}
-        solution = GarageSolution(lab_garage._Run(self._corner, data, self._parameters), highs,
+        solution = GarageSolution(lab_garage._Run(self._corner, ended, self._parameters), highs,
                                   hashlib.sha256(deck.encode()).hexdigest())
-        return Observation(view.events, view, solution, data["time"])
+        return Observation(view.events, view, solution, data["time"], end_s=times[-1])
 
-    def _waveforms(self, data: dict) -> Waveforms:
+    def _waveforms(self, data: dict, reltol: float) -> Waveforms:
         rail, pins = data["v(3V3)"], {}
         # A contact reads as the share of its fixture current that flows; half of it counts as closed.
         full = _full_current(self._parameters)
         for gpio, relay in self._fixture.feedback.items():
             pins[gpio] = [volts * min(abs(current) / full, 1.0)
                           for volts, current in zip(rail, data[f"i(Vloop_{relay})"], strict=True)]
-        return _with_inputs(Waveforms(data["time"], rail, data["v(EN)"], pins), self._fixture.inputs)
+        return _with_inputs(Waveforms(data["time"], rail, data["v(EN)"], pins, error_v(reltol, _VNTOL, rail)), self._fixture.inputs)
 
 
 def _full_current(parameters: dict) -> float:
@@ -302,7 +311,7 @@ def _with_inputs(waves: Waveforms, inputs: dict[int, Steps]) -> Waveforms:
     for gpio, steps in inputs.items():
         starts = [0.0] + [moment + _EDGE_S for moment, _ in steps[1:]]
         found[gpio] = [volts * steps[bisect_right(starts, moment) - 1][1] for moment, volts in zip(times, supply, strict=True)]
-    return Waveforms(times, supply, enable, found)
+    return Waveforms(times, supply, enable, found, waves.error_v)
 
 
 def _setup(design: dict, firmware, fixture: Fixture, corner: str, **options) -> Setup:
@@ -383,7 +392,7 @@ def run_coupled(design: dict, settings: dict, firmware, *, duration_s: float, st
 def _drive_events(closure: Closure) -> list[dict]:
     levels = {"0": 0, "1": 1}
     return [{"pin": str(change.gpio), "time_s": change.at_ns / NS, "level": levels.get(change.drive, change.drive)}
-            for change in closure.run.pads if any(change.gpio == gpio for gpio in PINS.values())]
+            for change in closure.shown.pads if any(change.gpio == gpio for gpio in PINS.values())]
 
 
 def _samples(closure: Closure, fixture: Fixture, step_s: float, duration_s: float) -> list[dict]:
@@ -402,7 +411,7 @@ def _samples(closure: Closure, fixture: Fixture, step_s: float, duration_s: floa
         track = tracks[name]
         return track[bisect_right(track, moment, key=lambda item: item[0]) - 1][1]
 
-    data, parameters = closure.observation.solution.run.data, closure.observation.solution.run.p
+    data, parameters = closure.solution.run.data, closure.solution.run.p
     samples = []
     for index in range(math.ceil(duration_s / step_s - 1e-9) + 1):
         moment = min(index * step_s, duration_s)

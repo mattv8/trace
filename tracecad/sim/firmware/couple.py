@@ -24,6 +24,7 @@ LIMITATIONS = (
     "An input switches once each time it passes its undefined range. Noise can make a real one switch several times.",
     "Only a sample of chips between the extremes was tried. Firmware that reacts to a narrow range of times can still differ.",
     "An unknown pad was tried low and high. A net that it moves both ways can still do something else when the pad changes.",
+    "Times were taken to be off by the same amount in every other pulse of an output. Errors that grow were not tried.",
     "Estimates come from solving again with a finer solver. They are not proven bounds.",
 )
 _WORST_FIRST = ("failed", "unfinished", "inconclusive", "closed")
@@ -34,12 +35,12 @@ def _row(event: Event, **state) -> dict:
 
 
 def _history(closure: Closure) -> dict:
-    solution = closure.observation.solution
+    solution, run = closure.solution, closure.shown
     return {
         "events_sha256": digest(closure),
         "inputs": [_row(event, channel=event.channel, value=event.value) for event in closure.inputs],
-        "outputs": [_row(change, gpio=change.gpio, drive=change.drive, pull=change.pull) for change in closure.run.pads],
-        "resets": [_row(reset, origin=reset.origin, cause=reset.cause, scope=reset.scope) for reset in closure.run.resets],
+        "outputs": [_row(change, gpio=change.gpio, drive=change.drive, pull=change.pull) for change in run.pads],
+        "resets": [_row(reset, origin=reset.origin, cause=reset.cause, scope=reset.scope) for reset in run.resets],
         "compiled_sha256": solution.compiled_sha256, "waveform_sha256": solution.waveform_sha256,
         "guest": closure.run.evidence,
     }
@@ -67,7 +68,8 @@ def _assumes(loops: Loops) -> list[dict]:
 
 def _effort(loops: Loops) -> dict:
     runs = loops.guest.runs
-    return {"loops": loops.count, "solver_runs": loops.solves, "guest_runs": runs, "emulated_s": runs * loops.horizon_s}
+    return {"loops": loops.count, "solver_runs": loops.solves, "margin_runs": loops.moved, "guest_runs": runs,
+            "emulated_s": runs * loops.horizon_s}
 
 
 def _variant(item: Comparison) -> dict:
@@ -78,11 +80,11 @@ def _variant(item: Comparison) -> dict:
 
 def _unknown_states(loops: Loops) -> list[dict]:
     """Every unknown state of the nominal loop, and whether the result is the same for all its outcomes."""
-    tests = [item for item in loops.compared if item.variant.pads and not item.variant.spells]
-    disproved = {gpio for item in tests if item.problem for gpio in item.variant.pads}
-    tried = {gpio for item in tests for gpio in item.variant.pads}
-    return [{"gpio": item.gpio, "what": item.what, "start_s": item.start_s, "end_s": item.end_s,
-             "verified": item.accepted and item.gpio in tried - disproved}
+    tests = [item for item in loops.compared if item.variant.pads and not item.variant.settled]
+    disproved = {period for item in tests if item.problem for period in item.variant.pads}
+    tried = {period for item in tests for period in item.variant.pads}
+    return [{"gpio": item.period.gpio, "what": item.what, "start_s": item.start_s, "end_s": item.end_s,
+             "verified": item.accepted and item.period in tried - disproved}
             for item in unknown_states(loops.coupling["pins"], loops.nominal.closure.run, loops.horizon_s)]
 
 

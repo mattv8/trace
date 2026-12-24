@@ -324,19 +324,25 @@ def replayed(firmware: Firmware, inputs) -> list[PadChange]:
 
 
 def noticed(inputs) -> tuple[tuple, ...]:
-    """What a chip notices of an input history, in its order, as the oracle lists it."""
-    found, on, start_ns = [], False, 0
-    for event in inputs:
-        if event.channel == "enable":
-            if event.value and not on:
-                found.append(("on",))
-            elif on and not event.value and found[-1] == ("on",) and event.at_ns - start_ns < Firmware.BOOT * 1000:
+    """What a chip notices of an input history, in its order, as the oracle lists it. A start comes with what it finds."""
+    found, levels, on, start_ns = [], {}, False, 0
+    for at_ns, events in groupby(inputs, key=lambda event: event.at_ns):
+        changes = {event.channel: event.value for event in events}
+        enable = changes.pop("enable", None)
+        starts = bool(enable) and not on
+        if starts:
+            on, start_ns = True, at_ns
+        elif on:
+            found += changes.items()
+        levels |= changes
+        if starts:
+            found.append(("on", *sorted(levels.items())))
+        elif on and enable == 0:
+            on = False
+            if found[-1][0] == "on" and at_ns - start_ns < Firmware.BOOT * 1000:
                 found.pop()
-            elif on and not event.value:
+            else:
                 found.append(("off",))
-            on, start_ns = bool(event.value), event.at_ns
-        elif on and event.at_ns != start_ns:
-            found.append((event.channel, event.value))
     return tuple(found)
 
 
@@ -347,7 +353,6 @@ class Verdict:
     status: str
     expected: tuple[bool, ...] = ()
     orders: frozenset[tuple] = frozenset()
-    pads: dict[int, list[tuple[float, str]]] | None = None
     assumes: bool = False
 
 
@@ -373,7 +378,6 @@ def verified(case: Case) -> Verdict:
     return Verdict(
         "inconclusive" if loops.reasons else "closed", tuple(status == "pass" for status in verdicts(closure)),
         frozenset(noticed(item.closure.inputs) for item in (loops.nominal, *loops.compared) if item.finished),
-        {gpio: [(change.at_ns / 1000, change.drive) for change in closure.run.pads if change.gpio == gpio] for gpio in case.firmware.rules},
         bool(loops.assumed))
 
 
@@ -402,12 +406,15 @@ def small_errors_explain(case: Case, chip: Chip, truth: Truth, expected: tuple[b
     It must still see the same events in the same order, because an order has no tolerance. Only in a loop with many
     edges can the delays of its feedback add up and change even that. The engine reports how far such a loop drifts.
     """
+    if len(truth.noticed) > 8:
+        drifts = (Truth(case.world.moved(draw, TOLERANCE, nets=Follower), chip, case.firmware.moved(draw, TOLERANCE)) for _ in range(100))
+        if any(judged(drift.pads, case.requirements) == expected for drift in drifts):
+            return True
     for _ in range(300):
         other = Truth(case.world.moved(draw, TOLERANCE), chip, case.firmware.moved(draw, TOLERANCE))
         if truth.noticed == other.noticed and judged(other.pads, moved(case.requirements, draw)) == expected:
             return True
-    drifts = (Truth(case.world.moved(draw, TOLERANCE, nets=Follower), chip, case.firmware.moved(draw, TOLERANCE)) for _ in range(100))
-    return len(truth.noticed) > 8 and any(judged(drift.pads, case.requirements) == expected for drift in drifts)
+    return False
 
 
 def contradiction(case: Case, verdict: Verdict) -> tuple[str, Chip] | None:
@@ -424,12 +431,6 @@ def contradiction(case: Case, verdict: Verdict) -> tuple[str, Chip] | None:
     return None
 
 
-def hangs_on_the_tolerance(case: Case, verdict: Verdict) -> bool:
-    """Whether the engine's own outputs meet other requirements once these move by twice the tolerance."""
-    draw = Random(0)
-    return any(judged(verdict.pads, moved(case.requirements, draw)) != verdict.expected for _ in range(50))
-
-
 @dataclass
 class Tally:
     """How the cases of a campaign end, and the chips that contradict a closed one, by kind and number of the case."""
@@ -444,7 +445,7 @@ def campaign(family, cases: int) -> Tally:
         case = draw_case(family, number)
         verdict = verified(case)
         tally.statuses[verdict.status] += 1
-        if verdict.status == "closed" and not hangs_on_the_tolerance(case, verdict) and (found := contradiction(case, verdict)):
+        if verdict.status == "closed" and (found := contradiction(case, verdict)):
             kind, chip = found
             tally.contradictions[kind][number] = chip
     return tally
@@ -491,17 +492,14 @@ def without_other_switching_points(monkeypatch):
     monkeypatch.setattr(ChipBoundary, "_crowded", lambda *_: [])
 
 
-def without_a_look_at_the_steps(monkeypatch):
-    monkeypatch.setattr(Verification, "_check_steps", lambda *_: None)
-
-
 def without_other_pad_levels(monkeypatch):
     monkeypatch.setattr(Outcomes, "_try_unknown_pads", lambda *_: None)
+    monkeypatch.setattr(Outcomes, "_balance", lambda *_: None)  # The books show it at once.
 
 
 @pytest.mark.parametrize("family, sabotage", [
     (starts, without_assumptions), (crossings, without_orders), (ramps, without_other_switching_points),
-    (spikes, without_a_look_at_the_steps), (unknown_pads, without_other_pad_levels)], ids=lambda item: item.__name__)
+    (unknown_pads, without_other_pad_levels)], ids=lambda item: item.__name__)
 def test_campaign_finds_what_a_missing_safeguard_lets_through(family, sabotage, monkeypatch):
     sabotage(monkeypatch)
     tally = campaign(family, 100)

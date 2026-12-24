@@ -8,7 +8,7 @@ resistances all come from the declaration.
 import math
 from bisect import bisect_right
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import groupby, pairwise
 
@@ -22,9 +22,19 @@ from .history import (
     PadChange,
     PadLevel,
     gpio_channel,
+    unknown_periods,
 )
-from .levels import Crossing, Visit, band_visits, crossings, eager, settled, spans
-from .variants import NOMINAL, Change, Fact, Pair, Switching, Variant, listed
+from .levels import Change as Turn
+from .levels import (
+    Crossing,
+    Visit,
+    band_visits,
+    crossings,
+    eager,
+    settled,
+    spans,
+)
+from .variants import NOMINAL, Change, Fact, Found, Pair, Switching, Variant, listed
 
 # Floating-point slack, so that a crossing at a whole nanosecond is not sent one later.
 _ROUNDING_NS = 1e-3
@@ -38,12 +48,14 @@ class Waveforms:
     """Solver samples of the pins the coupling watches, against the chip's ground.
 
     They last one tolerance longer than the run, because an event just after its end could as well come just before it.
+    A net that turns around by less than error_v may only show the solver's error.
     """
 
     times: Sequence[float]
     supply: Sequence[float]
     enable: Sequence[float] | None
     pins: dict[int, Sequence[float]]
+    error_v: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -116,7 +128,8 @@ def matched(inputs: Iterable[InputEvent], view: ChipView) -> list[Exchange]:
 class _Switch:
     """A new value of a track, the waveform that causes it, and when a chip with other valid levels switches.
 
-    If variants try these times, only its own one counts in the loop it belongs to.
+    If variants try these times, only its own one counts in the loop it belongs to. A value that was set while the chip was
+    off, for its next start, is no change to it.
     """
 
     time_s: float
@@ -126,6 +139,7 @@ class _Switch:
     earliest_s: float
     latest_s: float
     tried: bool = False
+    was_set: bool = False
 
     @property
     def from_s(self) -> float:
@@ -201,13 +215,14 @@ def _unsure(one: _Track, other: _Track, slack_s: float, end_s: float) -> list[fl
     return met + [stop for (_, stop), (start, _) in pairwise(_both(one, other).intervals(end_s)) if start - stop < slack_s]
 
 
-def _switch(value: int, crossing: Crossing, source: str, visits: Sequence[Visit] = (), tried: Collection[Visit] = ()) -> _Switch:
+def _switch(change: Turn, source: str, visits: Sequence[Visit] = (), tried: Collection[Visit] = ()) -> _Switch:
     """A switch with the stay between the guaranteed levels that contains it."""
+    crossing = change.crossing
     index = bisect_right(visits, crossing.time_s, key=lambda visit: visit.start_s)
-    if not index or visits[index - 1].end_s < crossing.time_s:
-        return _Switch(crossing.time_s, value, crossing, source, crossing.time_s, crossing.time_s)
+    if change.was_set or not index or visits[index - 1].end_s < crossing.time_s:
+        return _Switch(crossing.time_s, change.value, crossing, source, crossing.time_s, crossing.time_s, was_set=change.was_set)
     visit = visits[index - 1]
-    return _Switch(crossing.time_s, value, crossing, source, visit.start_s, visit.end_s, visit in tried)
+    return _Switch(crossing.time_s, change.value, crossing, source, visit.start_s, visit.end_s, visit in tried)
 
 
 def _whole_ns(time_s: float) -> int:
@@ -218,21 +233,21 @@ def _exchange(channel: str, switch: _Switch, value: int) -> Exchange:
     return Exchange(InputEvent(_whole_ns(switch.time_s), channel, value), switch.time_s, switch.crossing, switch.earliest_s, switch.latest_s)
 
 
-def _stated(changes: Sequence[PadChange], level: PadLevel | None,
-            spells: Sequence[tuple[int, int]]) -> list[tuple[int, str, str]]:
-    """Drive and pull of one pad over time.
+def _stated(changes: Sequence[PadChange], levels: Mapping[int, PadLevel]) -> list[tuple[int, str, str]]:
+    """Drive and pull of one pad over time, with these levels in its unknown periods. Without one it is released."""
+    return [(change.at_ns, *change.assumed(levels.get(number)))
+            for change, number in zip(changes, unknown_periods(changes), strict=True)]
 
-    A level takes the place of everything nobody can state: unknown states, and all states during a spell.
-    """
-    if level is None:
-        return [(change.at_ns, *change.assumed(None)) for change in changes]
+
+def _held(states: Sequence[tuple[int, str, str]], level: PadLevel, spells: Sequence[tuple[int, int]]) -> list[tuple[int, str, str]]:
+    """The same pad at one level during these spells."""
     found = []
-    for at_ns in sorted({change.at_ns for change in changes} | {edge for spell in spells for edge in spell}):
-        index = bisect_right(changes, at_ns, key=lambda change: change.at_ns)
+    for at_ns in sorted({at_ns for at_ns, _, _ in states} | {edge for spell in spells for edge in spell}):
+        index = bisect_right(states, at_ns, key=lambda state: state[0])
         if any(start <= at_ns < end for start, end in spells):
             found.append((at_ns, level, "N"))
         elif index:
-            found.append((at_ns, *changes[index - 1].assumed(level)))
+            found.append((at_ns, *states[index - 1][1:]))
     return found
 
 
@@ -323,23 +338,51 @@ class ChipBoundary:
         """When an input switches, and what about that is open while the chip is running."""
         margins = {name: _above(values, level) for name, level in self._levels(waves.supply, thresholds).items()}
         rising, falling = (self._margin(margins, Switching(channel, direction)) for direction in ("rising", "falling"))
+        starts, stays = self._starts(running), self._stays(waves, rising, falling)
+        between = {Found(channel, number): from_s for number, (start_s, from_s) in enumerate(starts)
+                   if any(self._contains(stay, start_s) for stay in stays)}
+        uncertain.update(between)
+        found = [(from_s, level) for fact, from_s in between.items() if (level := self._variant.settled.get(fact)) is not None]
         # A rising level below the falling one is no single chip. It stands for the earliest switching of any chip.
         if any(up > down for up, down in zip(rising, falling, strict=True)):
-            initial, changes = eager(waves.times, rising, falling)
+            initial, changes = eager(waves.times, rising, falling, found)
         else:
-            initial, changes = settled(waves.times, falling, rising)
+            initial, changes = settled(waves.times, falling, rising, found)
         spells = [(start - self._slack_s, end + self._slack_s) for start, end in running.intervals(self._horizon_s)]
         tried = set()
-        visits = band_visits(waves.times, margins["low"], margins["high"])
+        visits = band_visits(waves.times, margins["low"], margins["high"], waves.error_v)
         for visit in visits:
             noticed = any(start < visit.end_s and visit.start_s < end for start, end in spells)
             if noticed and visit.turns:
                 doubts.append(Doubt(visit.start_s, f"{channel} turns around between its guaranteed levels, so nobody can say how "
                                                    "often it switches"))
             elif noticed and visit.end_s - visit.start_s > self._tolerance_s:
-                uncertain |= {Switching(channel, direction) for direction in visit.directions}
+                # Whether a chip that starts in this stay finds either level depends on both of its switching points.
+                either = any(self._contains(visit, start_s) for start_s, _ in starts)
+                uncertain |= {Switching(channel, direction) for direction in (("falling", "rising") if either else visit.directions)}
                 tried.add(visit)
-        return _Track(initial, [_switch(change.value, change.crossing, channel, visits, tried) for change in changes])
+        return _Track(initial, [_switch(change, channel, visits, tried) for change in changes])
+
+    def _starts(self, running: _Track) -> list[tuple[float, float]]:
+        """Every start, and a time from which what an input does already counts for it, because the solver may be off."""
+        found, off_s = [], 0.0
+        for start, end in running.intervals(self._horizon_s):
+            found.append((start, max(start - self._slack_s, (off_s + start) / 2)))
+            off_s = end
+        return found
+
+    def _contains(self, visit: Visit, moment: float) -> bool:
+        return visit.start_s - self._slack_s < moment < visit.end_s + self._slack_s
+
+    def _stays(self, waves: Waveforms, rising: Sequence[float], falling: Sequence[float]) -> list[Visit]:
+        """When a net lies between the switching points of this chip, or closer to one than the solver can tell.
+
+        If it only passes them, the chip starts either before or after that change, and the two are a pair.
+        """
+        above_lower = [max(up, down) + waves.error_v for up, down in zip(rising, falling, strict=True)]
+        above_upper = [min(up, down) - waves.error_v for up, down in zip(rising, falling, strict=True)]
+        return [visit for visit in band_visits(waves.times, above_lower, above_upper, waves.error_v)
+                if visit.end_s - visit.start_s > self._tolerance_s]
 
     def _margin(self, margins: dict[str, list[float]], fact: Switching) -> list[float]:
         share = self._variant.settled.get(fact)
@@ -350,7 +393,7 @@ class ChipBoundary:
     def _power(self, waves: Waveforms) -> _Track:
         margins = ([value - self._supply[name] for value in waves.supply] for name in ("off_v", "on_v"))
         initial, changes = settled(waves.times, *margins)
-        return _Track(initial, [_switch(change.value, change.crossing, _SUPPLY) for change in changes])
+        return _Track(initial, [_switch(change, _SUPPLY) for change in changes])
 
     def _enabled(self, waves: Waveforms, power: _Track, doubts: list[Doubt], uncertain: set[Fact]) -> _Track:
         """When the chip obeys its enable. With power it may take the whole minimum low time to switch off."""
@@ -414,7 +457,7 @@ class ChipBoundary:
                  for crossing in crossings(waves.times, [level - value for value in waves.supply])]
         found.sort(key=lambda item: item[0].time_s)
         return _Track(sum(waves.supply[0] >= level for level in levels),
-                      [_switch(index + (not below.rising), below, _SUPPLY) for below, index in found])
+                      [_switch(Turn(index + (not below.rising), below), _SUPPLY) for below, index in found])
 
     # What the solver cannot tell.
 
@@ -430,8 +473,8 @@ class ChipBoundary:
                         for moment in (lambda switch: switch.earliest_s, lambda switch: switch.latest_s))
         spells = [(starts.get(start, start), ends.get(end, end)) for start, end in tracks[ENABLE].intervals(self._horizon_s)]
         found = [(Change(channel, number), switch) for channel, track in tracks.items() for number, switch in enumerate(track.switches)
-                 if channel == ENABLE or any(start - self._slack_s <= switch.latest_s and switch.earliest_s <= end + self._slack_s
-                                             for start, end in spells)]
+                 if channel == ENABLE or not switch.was_set and any(
+                     start - self._slack_s <= switch.latest_s and switch.earliest_s <= end + self._slack_s for start, end in spells)]
         return sorted(found, key=lambda item: (item[1].time_s, item[0]))
 
     def _too_short(self, tracks: dict[str, _Track], seen: Iterable[_Seen]) -> list[Doubt]:
@@ -441,7 +484,8 @@ class ChipBoundary:
             track, number = tracks[change.channel], change.number
             before = track.switches[number - 1].value if number else track.initial
             fall = track.switches[number + 1] if number + 1 < len(track.switches) else None
-            if change.channel != ENABLE and fall and fall.value == before and fall.from_s - rise.to_s < self._slack_s:
+            ends = fall and fall.value == before and not fall.was_set
+            if change.channel != ENABLE and ends and fall.from_s - rise.to_s < self._slack_s:
                 found.append(Doubt(rise.time_s, f"{change.channel} changes and returns in less time than the solver can resolve"))
         return found
 
@@ -540,8 +584,10 @@ class ChipBoundary:
     def _pad(self, run: GuestRun, pin: dict) -> list[tuple[int, str, str]]:
         """The states of a pad, with the variant's level where nobody can state them."""
         changes = [change for change in run.pads if change.gpio == pin["gpio"]]
+        levels = {period.number: level for period, level in self._variant.pads.items() if period.gpio == pin["gpio"]}
+        states = _stated(changes, levels)
         # Only a pad that can drive does so when the chip is out of its range.
-        return _stated(changes, self._variant.pads.get(pin["gpio"]), self._variant.spells if "output" in pin else ())
+        return _held(states, self._variant.held, self._variant.spells) if self._variant.held and "output" in pin else states
 
     def _driver(self, name: str, nets: dict, ohms: dict, states: list[dict]) -> dict:
         gap = min((later["time_s"] - earlier["time_s"] for earlier, later in pairwise(states)), default=math.inf)

@@ -70,9 +70,12 @@ class Locator:
     """
 
     def __init__(self, largest_step_s: float, tolerance_s: float, closest_s: float,
-                 written: Callable[[float], float] = float):
-        """`closest_s` is how close stops can be. `written` is the time a deck states for one, if not to all digits."""
-        self._largest_step_s, self._tolerance_s = largest_step_s, tolerance_s
+                 written: Callable[[float], float] = float, end_s: float = math.inf):
+        """`closest_s` is how close stops can be. `written` is the time a deck states for one, if not to all digits.
+
+        The solver stops at the end of the run, too. What it shows after that needs no close look.
+        """
+        self._largest_step_s, self._tolerance_s, self._end_s = largest_step_s, tolerance_s, end_s
         self._closest_s, self._written = closest_s, written
         self._same_s = _SAME * largest_step_s
         wanted = math.ceil(math.log(max(_FINENESS * largest_step_s / tolerance_s, 1.0), _GAPS))
@@ -115,7 +118,7 @@ class Locator:
 
         The solver lands on the scheduled edges by itself. Nothing before changed_s differs from the last round.
         """
-        scheduled = list(scheduled_s)
+        scheduled = [*scheduled_s, self._end_s]
         if not self._follows:
             self._stops = [stop for stop in self._stops if stop < changed_s]
             if self._coarse_from_s >= changed_s:
@@ -125,7 +128,7 @@ class Locator:
         unresolved = self._unresolved(observation, scheduled, changed_s)
         for _ in range(MOST_SOLUTIONS - 1):
             kept = list(self._stops)
-            self._add_stops(unresolved, changed_s, observation.times[-1])
+            self._add_stops(unresolved, changed_s, min(self._end_s, observation.times[-1]))
             if self._stops == kept:
                 break
             try:
@@ -175,7 +178,7 @@ class Locator:
             if end - start < _HALVED * least_s and not _near(breaks, end, self._same_s):
                 lengths[start] = max(most_s, lengths.get(start, 0.0))
         return [_Window(start, length) for start, length in sorted(lengths.items())
-                if changed_s - self._same_s <= start < self._coarse_from_s]
+                if changed_s - self._same_s <= start < min(self._coarse_from_s, self._end_s - self._same_s)]
 
     def _proposals(self, times: Sequence[float], breaks: Sequence[float]) -> tuple[float, float]:
         """The shortest and the longest step the solver can have proposed after these three accepted times."""

@@ -12,6 +12,7 @@ from tracecad.sim.firmware.history import (
     PadChange,
     first_difference,
     history_digest,
+    shifts,
 )
 from tracecad.sim.firmware.loop import GuestFailure, HistoryChanged, Limits, close
 
@@ -109,8 +110,9 @@ def test_guest_is_told_what_another_circuit_moves_by_less_than_the_tolerance(mov
     guest.histories.clear()
     closure = close(guest, Moved(), LIMITS, start)
     assert [history[1].at_ns for history in guest.histories] == [100 + moved_ns] * runs
-    # It does the same, so the solution stands as it is.
-    assert (closure.inputs, closure.rounds) == (inputs, 1)
+    # What it does then is the result, and the circuit is solved with that.
+    assert closure.inputs[1].at_ns == 100 + moved_ns * runs
+    assert (closure.run, closure.rounds) == (guest.run(closure.inputs), 1 + runs)
 
 
 def test_guest_is_told_the_time_of_an_event_that_it_only_guessed():
@@ -294,16 +296,18 @@ def test_an_answered_event_that_the_solver_places_coarsely_ends_the_loop_there(c
     assert "only within 5 µs" in closure.unfinished
 
 
-def test_small_replay_differences_keep_the_first_time():
+@pytest.mark.parametrize("delay_ns, closes", [(200_000, True), (9_900, False)])
+def test_solver_that_wavers_far_below_the_tolerance_closes_a_loop_of_few_events(delay_ns, closes):
+    """Every solution moves every event by up to 2 ns, and the tolerance is 10 ns. A hundred moves could add up to more."""
     class Jitter(Delay):
         def solve(self, run, inputs):
             events = super().solve(run, inputs).events
             wobble = self.solves % 3
             return Observation(events=tuple(level(e.at_ns + (wobble if e.at_ns else 0), e.value) for e in events))
 
-    closure = close(Inverter(), Jitter(), LIMITS)
-    assert closure.unfinished is None
-    assert max(abs(a.at_ns - b.at_ns) for a, b in zip(closure.inputs, closure.observation.events, strict=True)) <= 10
+    closure = close(Inverter(), Jitter(delay_ns), LIMITS)
+    assert (closure.unfinished is None) is closes
+    assert (sum(map(abs, shifts(closure.inputs, closure.observation.events))) <= 10) is closes
 
 
 def test_simultaneous_events_on_two_channels_do_not_depend_on_their_order():

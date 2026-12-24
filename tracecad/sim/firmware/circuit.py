@@ -2,15 +2,16 @@
 
 import math
 from bisect import bisect_left
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from copy import deepcopy
+from dataclasses import replace
 from itertools import accumulate, pairwise
 
 from pydantic import ValidationError
 
 from .. import service
 from ..contracts import MAX_SAMPLES
-from .chip import ChipBoundary, Waveforms
+from .chip import ChipBoundary, Waveforms, value_at
 from .coupling_contracts import MAX_HORIZON_S
 from .history import GuestRun, InputEvent, Observation, Rounds, gpio_channel
 from .locate import Locator, SolverFailure
@@ -18,6 +19,8 @@ from .variants import NOMINAL, Variant
 
 _SUPPLY, _ENABLE = "chip-supply", "chip-enable"
 _LOOSEST_RELTOL, _TIGHTEST_RELTOL = 1e-3, 1e-7
+_USUAL_VNTOL = 1e-6
+_ROUNDING_S = 1e-12  # Two solver samples are never closer.
 _SMALLEST_REFINEMENT = 1.5
 MOST_PAD_STATES = 4096  # Of the bench contract.
 _CLEARANCE = 2  # A pad's states have to be further apart than its edge.
@@ -60,6 +63,17 @@ def _edges(stimulus: dict, duration_s: float, step_s: float) -> Iterator[float]:
             yield from (corner + number * stimulus["period_s"] for corner in corners)
 
 
+def until(end_s: float, times: Sequence[float], columns: Iterable[Sequence[float]]) -> tuple[list[float], list[list[float]]]:
+    """The samples of a run that ends at end_s. The solver has stopped there, or within an edge of a pad."""
+    kept = bisect_left(times, end_s - _ROUNDING_S)
+    return [*times[:kept], end_s], [[*values[:kept], value_at(times, values, end_s)] for values in columns]
+
+
+def error_v(reltol: float, vntol: float, supply: Sequence[float]) -> float:
+    """What a solver with these tolerances can make of a voltage up to the supply, in either direction."""
+    return 2 * (reltol * max(map(abs, supply)) + vntol)
+
+
 def pad_corners(pad: dict) -> Iterator[float]:
     """Both ends of every edge of a pad."""
     for earlier, later in pairwise(pad["states"]):
@@ -89,7 +103,7 @@ class BenchCircuit:
         self._bench["duration_s"] += coupling["tolerance_s"]  # To see what is about to happen when the run ends.
         self._largest_step_s = (self._bench.get("solver") or {}).get("max_step_s", self._bench["step_s"])
         tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
-        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE * coupling["edge_s"])
+        self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE * coupling["edge_s"], end_s=self.horizon_s)
         self._rounds = Rounds()
         self._pads = self._connections()
         chip_corner = (coupling.get("corners") or {}).get(corner)
@@ -154,6 +168,9 @@ class BenchCircuit:
         if pads:
             bench["pads"] = pads
         profile = self._boundary.current(inputs)
+        if profile is None and not drivers:
+            # A corner at the end of the run makes the solver stop there. Otherwise a pad of the chip has one.
+            profile = {"kind": "pwl", "value": 0.0, "knee_v": 1.0, "points": [[0.0, 0.0], [self.horizon_s, 0.0]]}
         if profile:
             bench["loads"] = [*self._bench.get("loads", []),
                               {"id": "chip-current", **supply, **self._returns, "current": profile}]
@@ -171,11 +188,12 @@ class BenchCircuit:
         def solved(stops: Sequence[float]) -> Observation:
             if stops and (host is None or len(host["states"]) + len(stops) > MOST_PAD_STATES):
                 raise SolverFailure("STOPS: no pad of the chip has room for solver stops")
-            stopping = [_with_stops(pad, stops) if pad is host else pad for pad in drivers]
+            stopping = [_with_stops(pad, [*stops, self.horizon_s]) if pad is host else pad for pad in drivers]
             return self._observe(self._driven_bench(stopping, inputs))
 
         scheduled = _scheduled(self._driven_bench(drivers, inputs), self._largest_step_s)
-        return self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs))
+        found = self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs))
+        return replace(found, pads=run.pads)
 
     def _observe(self, bench: dict) -> Observation:
         benches = [bench if item["id"] == bench["id"] else item for item in self._spec["testbenches"]]
@@ -187,8 +205,18 @@ class BenchCircuit:
         except ValueError as error:
             raise SolverFailure(str(error)) from error
         traces = {trace["name"]: trace["values"] for trace in solution.wave["traces"]}
+        solver = bench.get("solver") or {}
         waves = Waveforms(solution.wave["x"], traces[_SUPPLY], traces.get(_ENABLE), {
             pin["gpio"]: traces[f"chip-{gpio_channel(pin['gpio'])}"]
-            for pin in self._coupling["pins"] if "input" in pin})
+            for pin in self._coupling["pins"] if "input" in pin},
+            error_v(solver.get("reltol", _LOOSEST_RELTOL), solver.get("vntol_v", _USUAL_VNTOL), traces[_SUPPLY]))
         view = self._boundary.observe(waves)
-        return Observation(view.events, view, solution, waves.times)
+        ended = self._ended(solution)
+        return Observation(view.events, view, ended, waves.times, end_s=ended.wave["x"][-1])
+
+    def _ended(self, solution: service.Solution) -> service.Solution:
+        """The solution of the bench as it is declared, without the look past its end."""
+        wave = solution.wave
+        times, columns = until(self.horizon_s, wave["x"], [trace["values"] for trace in wave["traces"]])
+        traces = [{**trace, "values": values} for trace, values in zip(wave["traces"], columns, strict=True)]
+        return replace(solution, bench={**solution.bench, "duration_s": self.horizon_s}, wave={**wave, "x": times, "traces": traces})

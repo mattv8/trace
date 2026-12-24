@@ -22,7 +22,7 @@ from tracecad.sim.firmware.circuit import BenchCircuit
 from tracecad.sim.firmware.corner import limits
 from tracecad.sim.firmware.couple import couple
 from tracecad.sim.firmware.coupling_contracts import Coupling
-from tracecad.sim.firmware.history import Doubt, GuestRun, PadChange
+from tracecad.sim.firmware.history import Doubt, GuestRun, PadChange, shifts
 from tracecad.sim.firmware.locate import SolverFailure
 from tracecad.sim.firmware.loop import close
 
@@ -84,6 +84,24 @@ def test_closed_loop_reports_every_event_with_its_error_estimates():
     assert corner["estimates"]["residual_s"] <= 2e-9
     assert corner["estimates"]["tolerance_s"] == 1e-6
     assert [change["drive"] for change in corner["outputs"]] == ["Z", "1", "0", "1"]
+
+
+@pytest.mark.parametrize("late_us, status", [(0.5, "fail"), (-20, "pass")])
+def test_checks_end_with_the_run(late_us, status):
+    """Found in review: the circuit is solved a little further than the bench declares, and a net that only rose there passed."""
+    at_s = HORIZON_S + late_us * 1e-6
+    raw = design(probes=[{"id": "late", "kind": "voltage", "net": "LATE"}], assertions=[
+        {"id": "reaches", "requirement": "r", "probe": "late", "metric": "max", "minimum": 2.0},
+        {"id": "ends", "requirement": "r", "probe": "late", "metric": "last", "minimum": 2.0}])
+    spec = raw["simulation_spec"]
+    spec["requirements"] = {"r": "test"}
+    raw["components"].append({"ref": "R9", "value": "1k", "pins": {"1": "LATE", "2": "GND"}})
+    spec["bindings"]["R9"] = {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+    # The solver has no reason of its own to stop at the end of the run: this edge begins before it and ends after it.
+    spec["testbenches"][0]["sources"].append({"id": "late", "net": "LATE", "kind": "pwl", "value": 0, "points": [
+        [0, 0], [at_s - 1e-7, 0], [at_s, 3.3], [HORIZON_S + 1e-3, 3.3]]})
+    corner = only(couple(raw, slow()))
+    assert [check["status"] for check in corner["checks"]] == [status] * 2, corner["checks"]
 
 
 def test_repeats_must_give_the_same_histories():
@@ -204,7 +222,7 @@ def unknown_guest(length_ns):
             pads.insert(1, PadChange(pads[1].at_ns - length_ns, 18, "X", "N"))
             return GuestRun(pads=tuple(pads))
 
-    return Unknown(horizon_ns=2_000_000)
+    return Unknown(horizon_ns=2_000_000, latency_ns=200_000)
 
 
 def test_unknown_drive_is_inconclusive_unless_declared_and_verified():
@@ -229,20 +247,34 @@ def test_unknown_drive_longer_than_declared_is_not_accepted():
     assert corner["unknown_states"][0]["verified"] is False
 
 
-@pytest.mark.parametrize("length_ns, highest_v, words", [
-    (900, 0.2, None), (900, 0.0995, "leads to another conclusion"), (9000, 0.2, "changes what the chip sees at its inputs")])
-def test_unknown_drive_must_not_reach_a_check_or_the_chip(length_ns, highest_v, words):
-    """30 us into the 1 ms ramp the capacitor is at 98 mV, and 3 mV higher if the pad was high for 0.9 us before it. The
-    input then rises 0.9 us earlier, less than the tolerance, and 9 us earlier after ten times as long."""
+@pytest.mark.parametrize("length_ns, words", [(900, None), (9000, "changes what the chip sees at its inputs")])
+def test_unknown_drive_must_not_reach_the_chip(length_ns, words):
+    """The pad charges the capacitor before the 1 ms ramp, so the input rises as much earlier. The tolerance is 1 us."""
     allowed = {"gpio": 18, "pad": "30", "output": DRIVE, "unknown": {"longest_s": 1e-5, "reason": "configuration order"}}
     chip = coupling(pins=[allowed, {"gpio": 34, "pad": "9", "input": EXACT_LEVELS}])
-    corner = only(couple(sensing(chip, metric="at", at=4e-5, maximum=highest_v), unknown_guest(length_ns)))
+    corner = only(couple(sensing(chip, metric="at", at=4e-5, maximum=0.2), unknown_guest(length_ns)))
     assert corner["status"] == ("inconclusive" if words else "closed"), corner["reasons"]
     assert corner["unknown_states"][0]["verified"] is (words is None)
     assert [reason["text"] for reason in corner["reasons"]] == [f"the loop with gpio18 unknown as high {words}"] * bool(words)
-    if length_ns < 1000:
+    if words is None:
         shift = max(variant["largest_shift_s"] for variant in corner["variants"] if "unknown" in variant["name"])
         assert shift == pytest.approx(length_ns / 1e9, rel=0.05)
+
+
+def test_unknown_drive_must_not_reach_a_check():
+    """The pad is low all the time, but for 900 ns nobody knows it. As high it charges the capacitor by only 3 mV."""
+    class Glitch(Slow):
+        def run(self, inputs):
+            return GuestRun(tuple(PadChange(at_ns, 18, drive, "N") for at_ns, drive in ((0, "Z"), (10_000, "0"), (1_000_000, "X"), (1_000_900, "0"))))
+
+    allowed = {"gpio": 18, "pad": "30", "output": DRIVE, "unknown": {"longest_s": 1e-6, "reason": "configuration order"}}
+    raw = design(coupling(pins=[allowed, {"gpio": 34, "pad": "9", "input": EXACT_LEVELS}]), probes=[{"id": "out", "kind": "voltage", "net": "OUT"}],
+                 assertions=[{"id": "quiet", "requirement": "r", "probe": "out", "metric": "max", "maximum": 1.0}])
+    raw["simulation_spec"]["requirements"] = {"r": "test"}
+    corner = only(couple(raw, Glitch(horizon_ns=2_000_000)))
+    assert corner["status"] == "inconclusive"
+    assert [reason["text"] for reason in corner["reasons"]] == ["the loop with gpio18 unknown as high leads to another conclusion"]
+    assert corner["unknown_states"][0]["verified"] is False
 
 
 @pytest.mark.parametrize("highest_v, status", [(2.0, "closed"), (0.5, "inconclusive")])
@@ -380,9 +412,9 @@ def comparator_loop(tolerance_s, duration_s):
     return only(couple(raw, InvertingGuest(boot_ns=10_000_000, latency_ns=500, horizon_ns=round(duration_s * 1e9))))
 
 
-def test_loop_that_only_moves_within_the_tolerance_is_not_solved_again():
-    """The guest was told times that are off by a third of the tolerance, so in the end it hears the exact ones, and does the
-    same. A new look at the circuit would be a coarse one, that reaches the chip's answer before the comparator flips."""
+def test_loop_that_starts_with_slightly_wrong_times_ends_with_its_own():
+    """The guest was told times that are off by a third of the tolerance. A coarse look at the circuit would then reach the
+    chip's answer before the comparator flips, and lose every later edge."""
     raw = schmitt_design(5e-5, duration_s=0.05)
     chip = Coupling.model_validate(coupling(tolerance_s=2e-6)).model_dump(exclude_none=True)
     guest = InvertingGuest(boot_ns=10_000_000, latency_ns=500, horizon_ns=50_000_000)
@@ -392,8 +424,10 @@ def test_loop_that_only_moves_within_the_tolerance_is_not_solved_again():
     again = BenchCircuit(raw, chip, "nominal")
     again.follow(first)
     found = close(guest, again, limits(chip, 0.05), replace(closed, inputs=late, run=guest.run(late)))
-    assert (found.unfinished, found.rounds, found.guest_runs) == (None, 1, 1)
-    assert len(found.observation.events) == len(closed.inputs) >= 6
+    assert found.unfinished is None
+    assert len(found.inputs) == len(closed.inputs) >= 6
+    assert sum(map(abs, shifts(found.inputs, found.observation.events))) <= 200
+    assert max(map(abs, shifts(closed.inputs, found.inputs))) < 300
 
 
 def test_tolerance_below_what_the_solver_can_place_is_a_reason():

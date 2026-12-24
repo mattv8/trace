@@ -153,14 +153,15 @@ class ExactCircuit:
     """Every pin follows a polyline that may depend on what the pads drive.
 
     `lines` gives the polylines by name, `supply`, `enable` or a GPIO, for the drives of all outputs. `checks` judges
-    the same drives. The samples lie on a grid and, like those of a solver, at every corner unless told otherwise.
+    the same drives, up to the end of the run. The samples lie on a grid and, like those of a solver, at every corner
+    unless told otherwise. A turn of less than error_v is none.
     """
 
-    def __init__(self, chip, horizon_s, lines, variant=NOMINAL, *, samples=200, corners=True, checks=None):
+    def __init__(self, chip, horizon_s, lines, variant=NOMINAL, *, samples=200, corners=True, checks=None, error_v=0.0):
         self._boundary = ChipBoundary(chip, horizon_s, variant)
         self._chip, self._horizon_s, self._lines = chip, horizon_s, lines
         self._samples, self._corners = round(samples * (chip["step_ratio"] if variant.refined else 1)), corners
-        self._checks = checks
+        self._checks, self._error_v = checks, error_v
 
     def follow(self, other):
         """Nothing to follow: every solution is exact."""
@@ -181,10 +182,11 @@ class ExactCircuit:
         times = sorted(times)
         waves = {name: [value_of(line, time) for time in times] for name, line in lines.items()}
         supply, enable = waves.pop("supply"), waves.pop("enable", None)
-        view = self._boundary.observe(Waveforms(times, supply, enable, waves))
-        found = self._checks(drives) if self._checks else []
-        solution = SimpleNamespace(checks=lambda: found, compiled_sha256="c" * 64, waveform_sha256="w" * 64)
-        return Observation(view.events, view, solution, times)
+        view = self._boundary.observe(Waveforms(times, supply, enable, waves, self._error_v))
+        shown = {gpio: [state for state in states if state[0] < self._horizon_s] for gpio, states in drives.items()}
+        solution = SimpleNamespace(checks=lambda: self._checks(shown) if self._checks else [], compiled_sha256="c" * 64,
+                                   waveform_sha256="w" * 64)
+        return Observation(view.events, view, solution, times, pads=run.pads, end_s=self._horizon_s)
 
 
 class ScriptedGuest:

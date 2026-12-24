@@ -106,7 +106,7 @@ def test_pump_that_resets_its_own_controller_never_runs(tmp_path):
         assert min(reset - start for reset in resets if reset > start) < 1e-3
     assert closure.run.serial.count(b"LAB_PUMP STARTING") == len(starts)
     assert b"RUNNING" not in closure.run.serial
-    checks = {check["name"]: check["status"] for check in closure.observation.solution.checks()}
+    checks = {check["name"]: check["status"] for check in closure.solution.checks()}
     assert checks["unbroken"] == checks["lowest"] == "fail"
 
 

@@ -7,8 +7,9 @@ times in ways that no extreme shows, so some chips in between are tried on top. 
 proves nothing about the others.
 """
 
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import product
 from typing import Literal
 
@@ -43,6 +44,27 @@ class Switching:
 
 
 @dataclass(frozen=True, order=True)
+class Found:
+    """The level that the chip finds at an input when it starts, if the net then lies between the two switching points.
+
+    The input stage was off before, so it can come up either way. An outcome is the level. Starts are counted from power-on.
+    """
+
+    channel: str
+    start: int
+
+    @property
+    def outcomes(self) -> tuple[int, int]:
+        return 0, 1
+
+    def named(self, level: int) -> str:
+        return f"{self.channel} found {'high' if level else 'low'} at start {self.start + 1}"
+
+    def __str__(self) -> str:
+        return f"the level of {self.channel} at start {self.start + 1}"
+
+
+@dataclass(frozen=True, order=True)
 class Change:
     """One change of a channel, counted from power-on, also while the chip is off."""
 
@@ -72,7 +94,18 @@ class Pair:
         return f"the order of {self.one.channel} and {self.two.channel} at {self.at_s:.7g} s"
 
 
-Fact = Switching | Pair
+Fact = Switching | Found | Pair
+
+
+@dataclass(frozen=True, order=True)
+class Period:
+    """A time during which nobody can state a pad, counted from power-on. It has one level for as long as it lasts."""
+
+    gpio: int
+    number: int
+
+    def __str__(self) -> str:
+        return f"the unknown level of gpio{self.gpio}" + (f", period {self.number + 1}" if self.number else "")
 
 
 @dataclass(frozen=True)
@@ -80,12 +113,13 @@ class Variant:
     """How one loop settles what is not certain, and how fine its solver is.
 
     An input whose switching point stays open switches where the declaration assumes it, and an unknown pad without a
-    level is released. During the spells, in ns, a pad with a level has that level whatever the firmware does.
+    level is released. During the spells, in ns, all outputs are held at one level, whatever the firmware does.
     """
 
     name: str
     settled: Mapping[Fact, float | Change] = field(default_factory=dict)
-    pads: Mapping[int, PadLevel] = field(default_factory=dict)
+    pads: Mapping[Period, PadLevel] = field(default_factory=dict)
+    held: PadLevel | None = None
     spells: tuple[tuple[int, int], ...] = ()
     refined: bool = False
 
@@ -108,31 +142,43 @@ def _settled(settled: Mapping[Fact, float | Change]) -> Variant:
 def settlings(base: Variant, facts: Collection[Fact]) -> Iterator[Variant]:
     """One variant for every combination of the outcomes of these facts, on top of what the base settles."""
     for outcomes in product(*(fact.outcomes for fact in facts)):
-        yield _settled({**base.settled, **dict(zip(facts, outcomes, strict=True))})
+        chip = _settled({**base.settled, **dict(zip(facts, outcomes, strict=True))})
+        yield replace(chip, name=", ".join(filter(None, (chip.name, _pads_named(base.pads)))), pads=base.pads)
 
 
-def chips_between(facts: Iterable[Switching], count: int) -> Iterator[Variant]:
-    """Chips whose inputs switch at points spread over everything between the extremes, always the same ones."""
-    ordered = sorted(facts)
-    for shares in latin_hypercube([Axis(str(fact), ()) for fact in ordered], count, seed=0) if ordered else ():
-        chosen = dict(zip(ordered, shares, strict=True))
+def _pads_named(pads: Mapping[Period, PadLevel]) -> str:
+    levels = defaultdict(list)
+    for period in sorted(pads):
+        levels[period.gpio].append("high" if pads[period] == "1" else "low")
+    return ", ".join(f"gpio{gpio} unknown as {', then as '.join(names)}" for gpio, names in levels.items())
+
+
+def chips_between(facts: Iterable[Switching], periods: Iterable[Period], count: int) -> Iterator[Variant]:
+    """Chips whose inputs switch at points spread over everything between the extremes, always the same ones.
+
+    Each has levels of its own on the pads that nobody can state.
+    """
+    ordered, unknown = sorted(facts), sorted(periods)
+    axes = [Axis(str(name), ()) for name in (*ordered, *unknown)]
+    for shares in latin_hypercube(axes, count, seed=0) if ordered else ():
+        chosen = dict(zip(ordered, shares, strict=False))
+        pads = {period: "01"[share >= 0.5] for period, share in zip(unknown, shares[len(ordered):], strict=True)}
         for channel in {fact.channel for fact in ordered}:
             both = [Switching(channel, "falling"), Switching(channel, "rising")]
             if all(fact in chosen for fact in both):  # No input falls above the level at which it rises.
                 chosen |= zip(both, sorted(chosen[fact] for fact in both), strict=True)
-        yield _settled(chosen)
+        chip = _settled(chosen)
+        yield replace(chip, name=", ".join(filter(None, (chip.name, _pads_named(pads)))), pads=pads)
 
 
-def pad_levels(base: Variant, gpios: Iterable[int]) -> Iterator[Variant]:
-    """The base with every combination of levels on the pads that nobody can state."""
-    ordered = sorted(gpios)
+def pad_levels(base: Variant, periods: Iterable[Period]) -> Iterator[Variant]:
+    """The base with every combination of levels in the periods in which nobody can state a pad."""
+    ordered = sorted(periods)
     for levels in product("01", repeat=len(ordered)):
-        pads = dict(zip(ordered, levels, strict=True))
-        names = ", ".join(f"gpio{gpio} unknown as {'high' if level == '1' else 'low'}" for gpio, level in pads.items())
-        yield Variant(f"{base.name}; {names}" if base.settled else names, base.settled, pads)
+        pads = {**base.pads, **dict(zip(ordered, levels, strict=True))}
+        yield Variant(f"{base.name}; {_pads_named(pads)}" if base.settled else _pads_named(pads), base.settled, pads)
 
 
-def outputs_below_range(gpios: Iterable[int], spells: tuple[tuple[int, int], ...]) -> list[Variant]:
+def outputs_below_range(spells: tuple[tuple[int, int], ...]) -> list[Variant]:
     """A chip whose outputs all have one level while it is below its operating range."""
-    return [Variant(f"all outputs {name} below its range", pads=dict.fromkeys(gpios, level), spells=spells)
-            for level, name in (("0", "low"), ("1", "high"))]
+    return [Variant(f"all outputs {name} below its range", held=level, spells=spells) for level, name in (("0", "low"), ("1", "high"))]

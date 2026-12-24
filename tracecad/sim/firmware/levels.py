@@ -6,15 +6,16 @@ so that a level may itself move with the supply. A margin of zero is not above.
 
 import math
 from bisect import bisect_left, bisect_right
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from .variants import Direction
 
 # A waveform this many times steeper inside a step than on both sides of it jumped somewhere within the step.
 _JUMP = 4.0
-# Voltages that differ by less than this share of the undefined range are one. The solver is not better.
-RIPPLE = 0.01
+_ROUNDING_V = 1e-9
+
+Setting = tuple[float, int]  # A time, and the level that an input has from then on, whatever it had before.
 
 
 @dataclass(frozen=True)
@@ -30,8 +31,11 @@ class Crossing:
 
 @dataclass(frozen=True)
 class Change:
+    """A new level, because the waveform crossed one, or because it was set."""
+
     value: int
     crossing: Crossing
+    was_set: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,43 +122,45 @@ def _band_crossings(times: Sequence[float], above_low: Sequence[float],
     return sorted(marked, key=lambda item: (item[0].time_s, item[1] == item[0].rising))
 
 
-def settled(times: Sequence[float], above_low: Sequence[float],
-            above_high: Sequence[float]) -> tuple[int, list[Change]]:
+def _switched(initial: int, found: Iterable[Crossing], levels: Sequence[Setting], begins_s: float) -> tuple[int, list[Change]]:
+    """Every crossing sets the level to its direction, and a setting to its own. One at the beginning is the first level."""
+    value = initial = next((level for time_s, level in levels if time_s <= begins_s), initial)
+    changes = [Change(int(crossing.rising), crossing) for crossing in found]
+    changes += [Change(level, Crossing(time_s, time_s, time_s, 0.0, bool(level)), was_set=True) for time_s, level in levels if time_s > begins_s]
+    kept = []
+    for change in sorted(changes, key=lambda item: item.crossing.time_s):
+        if change.value != value:
+            value = change.value
+            kept.append(change)
+    return initial, kept
+
+
+def settled(times: Sequence[float], above_low: Sequence[float], above_high: Sequence[float],
+            levels: Sequence[Setting] = ()) -> tuple[int, list[Change]]:
     """Keep the last guaranteed level until the other one is reached: the latest possible switching."""
-    value = initial = int(above_high[0] > 0)
-    changes = []
-    for crossing, upper in _band_crossings(times, above_low, above_high):
-        if crossing.rising == upper and crossing.rising != bool(value):
-            value = int(crossing.rising)
-            changes.append(Change(value, crossing))
-    return initial, changes
+    acting = (crossing for crossing, upper in _band_crossings(times, above_low, above_high) if crossing.rising == upper)
+    return _switched(int(above_high[0] > 0), acting, levels, times[0])
 
 
-def eager(times: Sequence[float], above_low: Sequence[float],
-          above_high: Sequence[float]) -> tuple[int, list[Change]]:
+def eager(times: Sequence[float], above_low: Sequence[float], above_high: Sequence[float],
+          levels: Sequence[Setting] = ()) -> tuple[int, list[Change]]:
     """Take the other level as soon as the last guaranteed one is left: the earliest possible switching."""
-    value = initial = int(above_low[0] > 0)
-    changes = []
-    for crossing, _ in _band_crossings(times, above_low, above_high):
-        if crossing.rising != bool(value):
-            value = int(crossing.rising)
-            changes.append(Change(value, crossing))
-    return initial, changes
+    return _switched(int(above_low[0] > 0), (crossing for crossing, _ in _band_crossings(times, above_low, above_high)), levels, times[0])
 
 
-def _turns(shares: Sequence[float]) -> bool:
-    """Whether a curve goes both ways by more than the solver's noise."""
+def _turns(shares: Sequence[float], widths: Sequence[float], error_v: float) -> bool:
+    """Whether a curve goes both ways by more than the solver's error. It is a share of a range with these widths."""
     lowest = highest = shares[0]
     rises = falls = False
-    for share in shares[1:]:
-        rises |= share - lowest > RIPPLE
-        falls |= highest - share > RIPPLE
+    for share, width in zip(shares, widths, strict=True):
+        rises |= (share - lowest) * width > error_v + _ROUNDING_V
+        falls |= (highest - share) * width > error_v + _ROUNDING_V
         lowest, highest = min(lowest, share), max(highest, share)
     return rises and falls
 
 
-def band_visits(times: Sequence[float], above_low: Sequence[float], above_high: Sequence[float]) -> list[Visit]:
-    """Every stay between the two levels."""
+def band_visits(times: Sequence[float], above_low: Sequence[float], above_high: Sequence[float], error_v: float) -> list[Visit]:
+    """Every stay between the two levels. A turn that the solver's error could make is none."""
     widths = [low - high for low, high in zip(above_low, above_high, strict=True)]
     shares = [min(max(low / width, 0.0), 1.0) if width > 0 else 0.0 for low, width in zip(above_low, widths, strict=True)]
     # Every crossing enters or leaves the range between the levels, from or to the level it crosses.
@@ -165,9 +171,10 @@ def band_visits(times: Sequence[float], above_low: Sequence[float], above_high: 
         ends.append((times[-1], None))
     visits = []
     for (start_s, entered), (end_s, left) in zip(ends[::2], ends[1::2], strict=True):
-        inside = shares[bisect_right(times, start_s):bisect_left(times, end_s)]
-        curve = [shares[0] if entered is None else entered, *inside, shares[-1] if left is None else left]
-        visits.append(Visit(start_s, end_s, entered, left, _turns(curve)))
+        first, last = bisect_right(times, start_s), bisect_left(times, end_s)
+        curve = [shares[0] if entered is None else entered, *shares[first:last], shares[-1] if left is None else left]
+        turns = _turns(curve, [widths[max(first - 1, 0)], *widths[first:last], widths[min(last, len(widths) - 1)]], error_v)
+        visits.append(Visit(start_s, end_s, entered, left, turns))
     return visits
 
 

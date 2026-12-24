@@ -4,6 +4,8 @@ The circuits here are exact polylines, so only the boundary and the verification
 """
 
 from dataclasses import replace
+from itertools import pairwise
+from types import SimpleNamespace
 
 import pytest
 from coupling_fixtures import (
@@ -32,8 +34,10 @@ from tracecad.sim.firmware.history import (
     Reset,
     first_difference,
 )
-from tracecad.sim.firmware.loop import GuestFailure, Limits, close
+from tracecad.sim.firmware.loop import GuestFailure, Inconsistent, Limits, close
 from tracecad.sim.firmware.outcomes import Outcomes
+from tracecad.sim.firmware.variants import Switching
+from tracecad.sim.firmware.verify import Verification
 
 US = 1e-6
 STEADY = [(0.0, 3.3), (1.0, 3.3)]
@@ -96,6 +100,459 @@ def always(_):
     return [{"id": "always", "status": "pass"}]
 
 
+def two_outputs(*inputs, **changes):
+    """GPIO18 and GPIO19 out, and inputs without undefined levels unless they are given."""
+    pins = [OUTPUT, {"gpio": 19, "pad": "31", "output": DRIVE}]
+    pins += [{"gpio": gpio, "pad": pad, "input": levels} for gpio, pad, levels in
+             inputs or ((34, "9", EXACT_LEVELS), (35, "10", EXACT_LEVELS))]
+    return coupling(**{"pins": pins, "shortest_pulse_s": 3 * US, **changes})
+
+
+def driven(drives, gpio):
+    """When a pad goes high, in microseconds."""
+    return [time / US for time, level in drives[gpio] if level == "1"]
+
+
+def by(deadline_us, gpio=19):
+    """A check that a pad goes high before this time."""
+    return lambda drives: [{"id": "deadline", "status": "pass" if any(time < deadline_us for time in driven(drives, gpio)) else "fail"}]
+
+
+# What is judged is what is shown
+
+def answer_after(delay_us, gpio=19, channel="gpio34", helper=None):
+    """The firmware raises a pad this long after an input rose. A helper pad goes high soon after the start."""
+    def answer(inputs):
+        rise_ns = rises(inputs).get(channel)
+        return [*([PadChange(30_000, helper, "1", "N")] if helper else []),
+                *([PadChange(rise_ns + round(delay_us * 1000), gpio, "1", "N")] if rise_ns else [])]
+    return answer
+
+
+def later_once_helped(late_us):
+    """GPIO34 rises at 100 us, and this much later once GPIO18 is high. That is less than the tolerance."""
+    return lambda drives: {"supply": STEADY, 34: edge((100 + late_us * bool(driven(drives, 18))) * US), 35: LOW}
+
+
+def test_report_shows_the_answer_to_the_exact_times():
+    """Found in review: the last run of the guest was thrown away, because it differed by less than the tolerance."""
+    corner = exact_loop(two_outputs(), answer_after(100, helper=18), 500 * US, later_once_helped(0.6), checks=by(210))
+    assert corner["status"] == "closed", corner["reasons"]
+    assert [row["at_ns"] for row in corner["inputs"] if row["channel"] == "gpio34" and row["value"]] == [100_600]
+    assert [row["at_ns"] for row in corner["outputs"] if row["gpio"] == 19 and row["drive"] == "1"] == [200_600]
+    assert corner["estimates"]["residual_s"] < 1e-9
+
+
+def test_loop_whose_last_run_the_budget_does_not_cover_is_unfinished():
+    """Found in review: it was closed, for times that the guest had never been told."""
+    corner = exact_loop(two_outputs(budget={"rounds": 2}), answer_after(100, helper=18), 500 * US, later_once_helped(0.6), checks=by(210))
+    assert corner["status"] == "unfinished"
+    assert corner["agreed_until_s"] == pytest.approx(100 * US, abs=1e-9)
+    assert corner["checks"] == []
+
+
+@pytest.mark.parametrize("wrong", ["drives", "end"])
+def test_solution_of_other_drives_or_another_end_is_never_judged(wrong):
+    """The code requires this itself, before it reads a check or a digest."""
+    class Careless(ExactCircuit):
+        def solve(self, run, inputs):
+            found = super().solve(run, inputs)
+            return replace(found, pads=found.pads[:-1]) if wrong == "drives" else replace(found, end_s=501 * US)
+
+    device = two_outputs()
+    lines = later_once_helped(0.0)
+    setup = Setup(device, ScriptedGuest(device, answer_after(100)), lambda variant: Careless(device, 500 * US, lines, variant, checks=by(210)))
+    with pytest.raises(Inconsistent):
+        couple_corners({"nominal": setup}, 500 * US)
+
+
+# Times are known to the tolerance
+
+@pytest.mark.parametrize("deadline_us, status", [(198.9, "closed"), (199.1, "inconclusive"), (200.9, "inconclusive"), (201.1, "closed")])
+def test_check_has_to_hold_for_outputs_that_come_a_tolerance_earlier_or_later(deadline_us, status):
+    corner = exact_loop(two_outputs(), answer_after(100), 500 * US, later_once_helped(0.0), checks=by(deadline_us))
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        way = "earlier" if deadline_us < 200 else "later"
+        assert texts(corner) == [f"the check deadline has no margin for the 1 µs to which every time is known: it changes if all outputs come {way}"]
+
+
+@pytest.mark.parametrize("least_us, status", [(47.9, "closed"), (49, "inconclusive"), (51, "inconclusive"), (52.1, "closed")])
+def test_check_of_a_pulse_has_to_hold_if_both_its_edges_move_apart_or_together(least_us, status):
+    def pulse(inputs):
+        rise_ns = rises(inputs).get("gpio34")
+        return [PadChange(rise_ns + 100_000, 19, "1", "N"), PadChange(rise_ns + 150_000, 19, "0", "N")] if rise_ns else []
+
+    def long_enough(drives):
+        states = drives[19]
+        return [{"id": "width", "status": "pass" if any(level == "1" and end - start >= least_us * US for (start, level), (end, _)
+                                                        in pairwise(states)) else "fail"}]
+
+    corner = exact_loop(two_outputs(), pulse, 500 * US, later_once_helped(0.0), checks=long_enough)
+    assert corner["status"] == status, corner["reasons"]
+
+
+@pytest.mark.parametrize("gap_us, status", [(1.5, "inconclusive"), (2.5, "closed")])
+def test_check_of_two_outputs_has_to_hold_if_they_move_against_each_other(gap_us, status):
+    """GPIO19 goes high after GPIO18 has gone low. If both move by the tolerance, 2 us are used up."""
+    def handover(inputs):
+        rise_ns = rises(inputs).get("gpio34")
+        return [PadChange(20_000, 18, "1", "N"), *([PadChange(rise_ns + 100_000, 18, "0", "N"), PadChange(
+            rise_ns + 100_000 + round(gap_us * 1000), 19, "1", "N")] if rise_ns else [])]
+
+    def never_both(drives):
+        falls = next((time for time, level in drives[18] if level == "0"), 1.0)
+        return [{"id": "never-both", "status": "fail" if any(time * US < falls for time in driven(drives, 19)) else "pass"}]
+
+    corner = exact_loop(two_outputs(), handover, 500 * US, lambda _: {"supply": STEADY, 34: edge(100 * US), 35: LOW}, checks=never_both)
+    assert corner["status"] == status, corner["reasons"]
+
+
+def test_unknown_pad_that_only_delays_an_input_counts_like_any_time_error():
+    """Found in review: the firmware passes on a delay that is less than the tolerance, and then misses a deadline."""
+    pads = two_outputs()["pins"]
+    device = two_outputs()
+    device["pins"] = [{**pads[0], "unknown": ACCEPTED}, *pads[1:]]
+    unknown = [PadChange(30_000, 18, "X", "N"), PadChange(160_000, 18, "Z", "N")]
+    for deadline_us, status in ((200.3, "inconclusive"), (202, "closed")):
+        corner = exact_loop(device, lambda inputs: [*unknown, *answer_after(100)(inputs)], 500 * US, later_once_helped(0.6), checks=by(deadline_us))
+        assert corner["status"] == status, corner["reasons"]
+
+
+def test_loops_with_other_outcomes_need_the_same_margins():
+    """Found by the second campaign: only the nominal loop had them. GPIO34 rises slowly, and the firmware answers after 100 us.
+    A late chip answers at 230 us, 0.5 us before the deadline. The usual one has 10 us left."""
+    device = two_outputs((34, "9", BAND))
+    lines = {"supply": STEADY, 34: ramp(100 * US, 140 * US)}
+    for deadline_us, status in ((230.5, "inconclusive"), (231.5, "closed")):
+        corner = exact_loop(device, answer_after(100), 500 * US, lambda _: lines, checks=by(deadline_us))
+        assert corner["status"] == status, corner["reasons"]
+        if status == "inconclusive":
+            assert texts(corner) == [("the check deadline has no margin for the 1 µs to which every time is known: in the loop with "
+                                      "gpio34 rising late it changes if all outputs come later")]
+
+
+def test_answer_just_before_the_end_of_the_run_may_come_after_it():
+    """Found by the second campaign: the late chip raises its pad 0.6 us before the end, where a check looks at it."""
+    def high_at_the_end(drives):
+        return [{"id": "end", "status": "pass" if drives[19][-1][1] == "1" else "fail"}]
+
+    corner = exact_loop(two_outputs((34, "9", BAND)), answer_after(5), 500 * US, lambda _: {"supply": STEADY, 34: ramp(464.4 * US, 504.4 * US)},
+                        checks=high_at_the_end)
+    assert corner["status"] == "inconclusive"
+    assert "in the loop with gpio34 rising late it changes if all outputs come later" in texts(corner)[0]
+
+
+def test_small_moves_that_add_up_in_a_feedback_are_followed():
+    """Found by the second campaign: every slow edge of the net moves the late chip by 0.9 us, less than the tolerance. After
+    three edges the last answer comes 2.7 us later, at 461.1 us, and the edge that it causes 3.6 us later."""
+    def lines(drives):
+        net, volts, since, target = [(0.0, 0.0)], 0.0, 0.0, 0.0
+        for time, level in [*drives[18], (1.0, None)]:
+            arrives = since + abs(target - volts) / (1.65 / 1.8) * US
+            volts = target if arrives <= time else volts + (time - since) / US * (1.65 / 1.8) * (1 if target > volts else -1)
+            net += [(arrives, target)] * (since < arrives < time) + [(time, volts)] * (time > net[-1][0])
+            since, target = time, target if level is None else 3.3 * (level == "1")
+        return {"supply": STEADY, 34: net}
+
+    def inverted(inputs):
+        """Low 150 us after its input rose, high 150 us after it fell, and high 3 us after the start."""
+        return [PadChange(3000, 18, "1", "N"), *(PadChange(event.at_ns + 150_000, 18, str(1 - event.value), "N") for event in inputs
+                                                 if event.channel == "gpio34" and 3000 < event.at_ns < 350_000)]
+
+    def last_change_by(limit_us):
+        return lambda drives: [{"id": "last", "status": "pass" if drives[18][-1][0] < limit_us * US else "fail"}]
+
+    device = coupling(pins=[OUTPUT, {"gpio": 34, "pad": "9", "input": BAND}], shortest_pulse_s=3 * US)
+    corner = exact_loop(device, inverted, 500 * US, lines, checks=last_change_by(460))
+    assert corner["status"] == "inconclusive", corner["checks"]
+    late = next(item for item in corner["variants"] if item["name"] == "gpio34 falling late, gpio34 rising late")
+    assert late["largest_shift_s"] == pytest.approx(3.6 * US, abs=0.02 * US)
+
+
+def widths(drives, gpio):
+    return [(end - start) / US for (start, level), (end, _) in pairwise([*drives[gpio], (500 * US, "")]) if level == "1"]
+
+
+def limited(name, value, **limits):
+    """A check as the bench reports it: with its value and the signed distance from the nearest limit."""
+    margin = min(value - limits.get("minimum", -1e9), limits.get("maximum", 1e9) - value)
+    return [{"id": name, "status": "pass" if margin >= 0 else "fail", "value": value, "margin": margin}]
+
+
+def rhythm(*at_us, gpio=18):
+    return [PadChange(round(time * 1000), gpio, "10"[index % 2], "N") for index, time in enumerate(at_us)]
+
+
+@pytest.mark.parametrize("room_us, status", [(1.9, "inconclusive"), (2.1, "closed")])
+def test_time_between_two_pulses_is_off_by_the_errors_of_both(room_us, status):
+    """Found by the second campaign: moves of all pulses together never change a period. Each rise can be off by 1 us."""
+    def period(drives):
+        first, second = driven(drives, 18)
+        return limited("period", second - first, maximum=100 + room_us)
+
+    corner = exact_loop(chip(), lambda _: rhythm(100, 150, 200, 250), 500 * US, lambda _: {"supply": STEADY, 34: LOW, 35: LOW}, checks=period)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        assert texts(corner) == [("the check period has no margin for the 1 µs to which every time is known: it changes if every other pulse "
+                                  "comes later and the rest earlier")]
+
+
+@pytest.mark.parametrize("room_us, status", [(3.9, "inconclusive"), (4.1, "closed")])
+def test_pulse_inside_another_is_off_by_four_errors(room_us, status):
+    """Found by the second campaign: moving one output against the other helps on one side what it costs on the other."""
+    def alone(drives):
+        return limited("alone", widths(drives, 18)[0] - widths(drives, 19)[0], maximum=50 + room_us)
+
+    corner = exact_loop(two_outputs(), lambda _: [*rhythm(100, 200), *rhythm(125, 175, gpio=19)], 500 * US, lambda _: {
+        "supply": STEADY, 34: LOW, 35: LOW}, checks=alone)
+    assert corner["status"] == status, corner["reasons"]
+
+
+@pytest.mark.parametrize("shortest_us", [0.5, 5])
+def test_pulse_that_an_error_can_remove_is_also_tried_at_its_shortest(shortest_us):
+    """Found by the second campaign: the move removed the short pulse, and no pulse is no short one."""
+    def long_enough(drives):
+        return [{"id": "width", "status": "pass" if all(width >= shortest_us for width in widths(drives, 18)) else "fail"}]
+
+    corner = exact_loop(chip(), lambda _: rhythm(100, 101.5), 500 * US, lambda _: {"supply": STEADY, 34: LOW, 35: LOW}, checks=long_enough)
+    assert corner["status"] == "inconclusive"
+    assert "it changes if all pulses are" in texts(corner)[0]
+
+
+@pytest.mark.parametrize("room_us, status", [(1.9, "inconclusive"), (2.1, "closed")])
+def test_unknown_period_begins_and_ends_with_errors_of_its_own(room_us, status):
+    """Found by the second campaign: GPIO19 is unknown for 80 us, and only as high does it change at all. Both edges can be off."""
+    def longest(drives):
+        return limited("longest", max(widths(drives, 19), default=0.0), maximum=80 + room_us)
+
+    device = two_outputs()
+    device["pins"][1] |= {"unknown": ACCEPTED}
+    unknown = [PadChange(200_000, 19, "X", "N"), PadChange(280_000, 19, "Z", "N")]
+    corner = exact_loop(device, lambda _: unknown, 500 * US, lambda _: {"supply": STEADY, 34: LOW, 35: LOW}, checks=longest)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        assert "in the loop with gpio19 unknown as high it changes if all pulses are longer" in texts(corner)[0]
+
+
+@pytest.mark.parametrize("room_us, status", [(2.9, "inconclusive"), (3.1, "closed")])
+def test_effect_that_only_one_direction_has_counts_too(room_us, status):
+    """Found by the second campaign. GPIO19 falls when GPIO18 rises. Only an earlier rise or a later fall makes them overlap,
+    and GPIO18 may end 1 us later, too."""
+    def used(drives):
+        rise, fall = driven(drives, 18)[0], next(time / US for time, level in drives[18] if level == "0" and time > 200 * US)
+        other = next(time / US for time, level in drives[19] if level == "0" and time > 100 * US)
+        return limited("used", fall - 300 + max(other - rise, 0.0), maximum=room_us)
+
+    corner = exact_loop(two_outputs(), lambda _: [*rhythm(200, 300), *rhythm(100, 200, gpio=19)], 500 * US, lambda _: {
+        "supply": STEADY, 34: LOW, 35: LOW}, checks=used)
+    assert corner["status"] == status, corner["reasons"]
+
+
+def falls(drives, gpio):
+    return [time / US for time, level in drives[gpio] if level == "0" and time]
+
+
+@pytest.mark.parametrize("gap_us, status", [(1.5, "inconclusive"), (2.5, "closed")])
+@pytest.mark.parametrize("valued", [False, True])
+def test_dead_time_between_two_outputs_of_opposite_effect_has_to_hold(gap_us, status, valued):
+    """GPIO18 going high switches the upper transistor off, and GPIO19 going high the lower one on. Both changes rise, so no move
+    of all outputs or pulses alike shortens the dead time, and neither change uses it up alone."""
+    def never_both(drives):
+        overlap_us = max(driven(drives, 18)[0] - driven(drives, 19)[0], 0.0)
+        return limited("overlap", overlap_us, maximum=0.1) if valued else [{"id": "never-both", "status": "fail" if overlap_us else "pass"}]
+
+    corner = exact_loop(two_outputs(), lambda _: [*rhythm(200), *rhythm(200 + gap_us, gpio=19)], 500 * US, lambda _: {
+        "supply": STEADY, 34: LOW, 35: LOW}, checks=never_both)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        assert "it changes if gpio18 comes later and all other outputs earlier" in texts(corner)[0]
+
+
+@pytest.mark.parametrize("gap_us, status", [(1.5, "inconclusive"), (2.5, "closed")])
+def test_time_on_a_net_of_two_outputs_can_jump(gap_us, status):
+    """Either output holds the net high, first GPIO18 and then GPIO19. Without the gap it is high for twice as long."""
+    def longest(drives):
+        times = widths(drives, 18)[0], widths(drives, 19)[0]
+        value = sum(times) if driven(drives, 19)[0] <= falls(drives, 18)[-1] else max(times)
+        return [{"id": "longest", "metric": "longest_above", "minimum": None, "maximum": 150 * US, "value": value * US,
+                 "margin": 150 * US - value * US, "status": "pass" if value <= 150 else "fail"}]
+
+    corner = exact_loop(two_outputs(), lambda _: [*rhythm(100, 200), *rhythm(200 + gap_us, 300, gpio=19)], 500 * US, lambda _: {
+        "supply": STEADY, 34: LOW, 35: LOW}, checks=longest)
+    assert corner["status"] == status, corner["reasons"]
+
+
+@pytest.mark.parametrize("gap_us, status", [(1.5, "inconclusive"), (2.5, "closed")])
+def test_neighbours_also_move_alone_towards_each_other(gap_us, status):
+    """The first pulse can vanish, and then the shortest one is the second. If all pulses get shorter, that one does, too, and
+    hides what the first one did."""
+    def shortest(drives):
+        return limited("shortest", min(widths(drives, 18), default=0.0), maximum=21)
+
+    corner = exact_loop(chip(), lambda _: rhythm(100, 100 + gap_us, 200, 222), 500 * US, lambda _: {"supply": STEADY, 34: LOW, 35: LOW},
+                        checks=shortest)
+    assert corner["status"] == status, corner["reasons"]
+    if status == "inconclusive":
+        assert "it changes if gpio18 rises later and gpio18 falls earlier" in texts(corner)[0]
+
+
+@pytest.mark.parametrize("least_us, most_us, status", [(2.5, 2.9, "inconclusive"), (4.1, 4.5, "closed")])
+def test_effect_towards_the_further_of_two_limits_counts_in_full(least_us, most_us, status):
+    """Both outputs switch at once, twice. Each of the four changes can make them differ by 1 us, in the same sense, and nothing
+    leads towards the nearer limit."""
+    def differ(drives):
+        rises, ends = ([edge_us(drives, gpio)[0] for gpio in (18, 19)] for edge_us in (driven, falls))
+        return limited("differ", max(rises[0] - rises[1], 0.0) + max(ends[1] - ends[0], 0.0), minimum=-least_us, maximum=most_us)
+
+    corner = exact_loop(two_outputs(), lambda _: [*rhythm(200, 300), *rhythm(200, 300, gpio=19)], 500 * US, lambda _: {
+        "supply": STEADY, 34: LOW, 35: LOW}, checks=differ)
+    assert corner["status"] == status, corner["reasons"]
+
+
+def test_loop_that_differs_only_in_the_chips_own_current_has_margins_of_its_own():
+    """The chip notices the low enable at 300 or at 350 us. Its pads do the same, but its current stops at another time. That
+    may come up to 200.5 us after the pulse has ended, and for the later one only 0.5 us are left."""
+    class Loaded(ExactCircuit):
+        def solve(self, run, inputs):
+            solved = super().solve(run, inputs)
+            ends_us = max(change.at_ns for change in run.pads) / 1000
+            return replace(solved, solution=replace_checks(solved.solution, limited("lasts", switched_off(inputs) / 1000 - ends_us, maximum=200.5)))
+
+    def replace_checks(solution, found):
+        return SimpleNamespace(**{**vars(solution), "checks": lambda: found})
+
+    def pulse(_):
+        return [PadChange(100_000, 18, "1", "N"), PadChange(150_000, 18, "Z", "N")]
+
+    device = chip(EXACT_LEVELS, EXACT_LEVELS, enable={"pad": "8", "minimum_low_s": 50 * US, "thresholds": EXACT_LEVELS}, budget={"chips": 0})
+    lines = {"supply": STEADY, "enable": edge(300 * US, before=3.3, after=0.0), 34: LOW, 35: LOW}
+    setup = Setup(device, ScriptedGuest(device, pulse), lambda variant: Loaded(device, 500 * US, lambda _: lines, variant))
+    (corner,) = couple_corners({"nominal": setup}, 500 * US)["corners"]
+    assert corner["status"] == "inconclusive"
+    assert "in the loop with enable falling late it changes if all outputs come earlier" in texts(corner)[0]
+
+
+# Nothing found gets lost
+
+def order_that_only_the_declared_chip_leaves_open():
+    """GPIO36 rises slowly. Only a chip that switches in its middle gets GPIO34 and GPIO35 at 300 and 300.5 us."""
+    def in_the_middle(at_ns):
+        return at_ns is not None and 90_000 < at_ns < 110_000
+
+    def answer(inputs):
+        seen = rises(inputs)
+        return [*([PadChange(170_000, 18, "1", "N")] if in_the_middle(seen.get("gpio36")) else []),
+                *([PadChange(420_000, 19, "1", "N")] if seen.get("gpio35", 10**9) < seen.get("gpio34", 10**9) else [])]
+
+    def lines(drives):
+        return {"supply": STEADY, 34: edge((300 if driven(drives, 18) else 280) * US), 35: edge(300.5 * US), 36: ramp(50 * US, 150 * US)}
+
+    device = two_outputs((34, "9", EXACT_LEVELS), (35, "10", EXACT_LEVELS), (36, "11", BAND))
+    return exact_loop(device, answer, 500 * US, lines, checks=lambda drives: stays_low({18: drives[19]}))
+
+
+def test_order_is_settled_where_it_is_found():
+    """Found in review: both extremes of GPIO36 keep the two events apart, and the order was only settled there."""
+    corner = order_that_only_the_declared_chip_leaves_open()
+    assert corner["status"] == "inconclusive"
+    assert "gpio35 before gpio34 at 0.0003 s leads to another conclusion" in texts(corner)[0]
+
+
+def test_unknown_pad_is_tried_where_it_is_found():
+    """The pad is only unknown for a chip that switches in its middle, and then it reaches a check."""
+    def answer(inputs):
+        middle = 90_000 < rises(inputs).get("gpio36", 0) < 110_000
+        return [PadChange(200_000, 18, "X", "N"), PadChange(300_000, 18, "0", "N")] if middle else []
+
+    device = two_outputs((34, "9", EXACT_LEVELS), (36, "11", BAND))
+    device["pins"] = [{**OUTPUT, "unknown": ACCEPTED}, *device["pins"][1:]]
+    corner = exact_loop(device, answer, 500 * US, lambda _: {"supply": STEADY, 34: LOW, 36: ramp(50 * US, 150 * US)}, checks=stays_low)
+    assert corner["status"] == "inconclusive"
+    assert "gpio18 unknown as high leads to another conclusion" in texts(corner)[0]
+
+
+def test_fact_that_no_loop_settles_is_named():
+    """Whatever the search forgets, the books at its end show it."""
+    settle = Outcomes._settle
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Outcomes, "_settle", lambda search, base, facts: settle(search, base, [fact for fact in facts if isinstance(fact, Switching)]))
+        corner = order_that_only_the_declared_chip_leaves_open()
+    assert corner["status"] == "inconclusive"
+    assert "the order of gpio34 and gpio35 at 0.0003 s" in texts(corner)[0]
+    assert "is not settled" in texts(corner)[0]
+
+
+def test_pad_can_have_another_level_every_time_nobody_knows_it():
+    """Found by the second campaign. GPIO19 is unknown from 20 to 60 and from 150 to 190 us, and GPIO18 high from 3 to 100 us.
+    They differ for 97 us if GPIO19 has the same level both times, and for 137 us if it is first low and then high."""
+    def answer(_):
+        times = {18: ((3, "1"), (100, "0")), 19: ((3, "0"), (20, "X"), (60, "0"), (150, "X"), (190, "0"))}
+        return [PadChange(at_us * 1000, gpio, level, "N") for gpio, changes in times.items() for at_us, level in changes]
+
+    def alike(drives):
+        edges = sorted({time for gpio in (18, 19) for time, _ in drives[gpio]} | {500 * US})
+        high = [[next(level for time, level in reversed(drives[gpio]) if time <= start) == "1" for gpio in (18, 19)] for start in edges[:-1]]
+        differ_s = sum(end - start for (one, other), (start, end) in zip(high, pairwise(edges), strict=True) if one != other)
+        return [{"id": "alike", "status": "pass" if differ_s < 120 * US else "fail"}]
+
+    device = two_outputs((34, "9", EXACT_LEVELS))
+    device["pins"][1] |= {"unknown": ACCEPTED}
+    corner = exact_loop(device, answer, 500 * US, lambda _: {"supply": STEADY, 34: LOW}, checks=alike)
+    assert corner["status"] == "inconclusive"
+    assert texts(corner) == ["the loop with gpio19 unknown as low, then as high leads to another conclusion"]
+    assert [item["verified"] for item in corner["unknown_states"]] == [False, False]
+
+
+# Levels at a start
+
+def between_at_the_start(at_v, **changes):
+    """The enable starts the chip at 100 us. GPIO34 then rests at this voltage, is high from 150 to 200 us, and rises slowly from
+    300 to 400 us. GPIO18 answers the first rise that the chip sees 5 us later."""
+    net = [(0.0, at_v), (150 * US, at_v), (150.1 * US, 3.3), (200 * US, 3.3), (200.1 * US, 0.0), (300 * US, 0.0), (400 * US, 3.3), (1.0, 3.3)]
+
+    def answer(inputs):
+        start_ns = next((event.at_ns for event in inputs if event.channel == "enable" and event.value), 10**9)
+        # What comes with the start is found and is no rise.
+        rise_ns = next((event.at_ns for event in inputs if event.channel == "gpio34" and event.value and event.at_ns > start_ns), None)
+        return [PadChange(rise_ns + 5000, 18, "1", "N")] if rise_ns else []
+
+    device = coupling(pins=[OUTPUT, {"gpio": 34, "pad": "9", "input": BAND}], enable=AT_ONCE, shortest_pulse_s=3 * US, **changes)
+    return exact_loop(device, answer, 500 * US, lambda _: {"supply": STEADY, "enable": edge(100 * US), 34: net}, checks=by(350, gpio=18))
+
+
+@pytest.mark.parametrize("at_v, status", [(0.4 * 3.3, "inconclusive"), (0.2 * 3.3, "closed")])
+def test_chip_can_find_either_level_at_an_input_between_its_switching_points(at_v, status):
+    """Found by the second campaign. A chip that falls at 25 % and rises at 75 % can find a high level. Then it misses the first
+    rise, and the slow one comes to it at 375 us."""
+    corner = between_at_the_start(at_v)
+    assert corner["status"] == status, corner["reasons"]
+    why = "the loop with gpio34 falling late, gpio34 rising late, gpio34 found high at start 1 leads to another conclusion"
+    assert texts(corner) == [why] * (status == "inconclusive")
+
+
+def test_every_start_finds_its_levels_anew():
+    """GPIO34 was high before the enable fell, and rests at 40 % when the chip starts again. It may then find it low."""
+    def low_at_a_start(inputs):
+        found = [event for event in inputs if event.channel == "gpio34" and event.at_ns > 210_000]
+        starts = [event.at_ns for event in inputs if event.channel == "enable" and event.value]
+        low = len(starts) > 1 and any(not event.value and event.at_ns == starts[1] for event in found)
+        return [PadChange(400_000, 18, "1", "N")] if low else []
+
+    enable = [(0.0, 3.3), (200 * US, 3.3), (200.1 * US, 0.0), (300 * US, 0.0), (300.1 * US, 3.3), (1.0, 3.3)]
+    net = [(0.0, 3.3), (250 * US, 3.3), (250.1 * US, 0.4 * 3.3), (1.0, 0.4 * 3.3)]
+    device = coupling(pins=[OUTPUT, {"gpio": 34, "pad": "9", "input": BAND}], enable=AT_ONCE, shortest_pulse_s=3 * US)
+    corner = exact_loop(device, low_at_a_start, 500 * US, lambda _: {"supply": STEADY, "enable": enable, 34: net}, checks=stays_low)
+    assert corner["status"] == "inconclusive", corner["variants"]
+
+
+def test_levels_at_a_start_beyond_the_budget_come_with_advice():
+    corner = between_at_the_start(0.4 * 3.3, budget={"variants": 4})
+    assert corner["status"] == "inconclusive"
+    assert "the level of gpio34 at start 1 can be settled in 2 ways" in texts(corner)[0]
+    assert "Hold the enable low until the inputs are settled" in texts(corner)[0]
+
+
 # Order
 
 def swapped_by_the_chip(drives):
@@ -139,14 +596,14 @@ def test_events_in_one_nanosecond_are_tried_in_both_orders():
 
 
 def output_that_moves_with_the_order():
-    """The other order moves an output edge from 401 to 400 us, less than the tolerance, and a check looks at 400.5 us."""
+    """The other order moves an output edge from 402.2 to 400 us, and a check looks at 401.1 us, just out of its reach."""
     def answer(inputs):
         seen = rises(inputs)
         early = seen.get("gpio35", 1e9) < seen.get("gpio34", 1e9)
-        return [PadChange(400_000 if early else 401_000, 18, "1", "N")] if len(seen) == 2 else []
+        return [PadChange(400_000 if early else 402_200, 18, "1", "N")] if len(seen) == 2 else []
 
     def low_at_the_look(drives):
-        level = [level for time, level in drives[18] if time <= 400.5 * US][-1]
+        level = [level for time, level in drives[18] if time <= 401.1 * US][-1]
         return [{"id": "low", "status": "fail" if level == "1" else "pass"}]
 
     return exact_loop(chip(), answer, 500 * US, lambda _: {"supply": STEADY, 34: edge(100 * US), 35: edge(100.5 * US)},
@@ -394,13 +851,22 @@ def shares(*points):
     ((0, 0.3, 0), True), ((0, 0.4, 0, 0.3, 0), True),  # Some chips notice both pulses, some one, some none.
     ((0, 0.35, 0.3, 1), True),  # A ripple on a slow edge. A chip that switches at 32 % notices the way back, too.
     ((0, 1, 0.7, 1), True),
-    ((0, 0.35, 0.349, 1), False),  # Less than the solver's noise.
+    ((0, 0.35, 0.349, 1), True),  # 3.3 mV, and these circuits have no error.
     ((0, 1, 0.2, 1, 0.2, 1), False)])  # Every chip notices both dips.
 def test_net_that_turns_around_between_the_levels_has_no_certain_edges(net, turns):
     """Found by the random campaign: a chip in the middle of the range can count other edges than one at either end."""
     corner = exact_loop(chip(BAND), lambda _: [], 500 * US, lambda _: {"supply": STEADY, 34: shares(*net), 35: LOW})
     assert corner["status"] == ("inconclusive" if turns else "closed"), corner["variants"]
     assert all("gpio34 turns around between its guaranteed levels" in text for text in texts(corner))
+
+
+@pytest.mark.parametrize("error_v, status", [(3e-3, "inconclusive"), (4e-3, "closed")])
+def test_turn_below_the_error_of_the_solver_is_none_and_the_report_says_how_small_that_is(error_v, status):
+    """Found in review: turns of up to 1 % of the undefined range went unnoticed, and nobody was told. This one has 3.3 mV."""
+    lines = {"supply": STEADY, 34: shares(0, 0.35, 0.349, 1), 35: LOW}
+    corner = exact_loop(chip(BAND), lambda _: [], 500 * US, lambda _: lines, error_v=error_v)
+    assert corner["status"] == status, corner["reasons"]
+    assert corner["estimates"]["smallest_turn_v"] == error_v
 
 
 def test_net_that_turns_around_while_the_chip_is_off_does_not_matter():
@@ -433,6 +899,27 @@ def test_more_combinations_than_the_budget_leave_the_result_open():
         corner = exact_loop(chip(budget={"variants": variants}), lambda _: [], 500 * US, lambda _: pair)
         assert len(corner["variants"]) == 1 + tried
         assert (corner["status"] == "closed") is bool(tried)
+
+
+def test_too_many_open_orders_are_counted_before_anything_is_tried():
+    """Found by the second campaign: forty pairs of close events have 10^12 orders, and the engine made a list of them."""
+    pairs = [(10 * index, 10 * index + 5) for index in range(1, 21)]
+    lines = {"supply": STEADY, 34: pulses(*pairs), 35: pulses(*((start + 0.5, end + 0.5) for start, end in pairs))}
+    corner = exact_loop(chip(EXACT_LEVELS, EXACT_LEVELS), lambda _: [], 500 * US, lambda _: lines)
+    assert corner["status"] == "inconclusive"
+    assert "can be settled in more than 1000000 ways" in texts(corner)[0]
+
+
+def test_several_solvers_at_the_same_time_give_the_same_report():
+    def answer(inputs):
+        return [PadChange(20_000, 18, "X", "N"), PadChange(30_000, 18, "0", "N"), *answer_after(100, gpio=18)(inputs)]
+
+    device = [{**OUTPUT, "unknown": ACCEPTED}, {"gpio": 34, "pad": "9", "input": BAND}]
+    reports = [exact_loop(coupling(pins=device, shortest_pulse_s=3 * US, budget={"solvers": solvers}), answer, 500 * US,
+                          lambda _: {"supply": STEADY, 34: ramp(100 * US, 140 * US)}, checks=lambda drives: by(300, gpio=18)(drives))
+               for solvers in (1, 4)]
+    assert reports[0]["effort"]["margin_runs"] > 20
+    assert reports[0] == reports[1]
 
 
 def test_chips_between_the_extremes_are_sampled():
@@ -480,7 +967,7 @@ def test_facts_of_an_alternative_are_settled_too():
 
     corner = exact_loop(chip(second=BAND, enable=enable), answer, 500 * US, lambda _: lines)
     assert corner["status"] == "inconclusive"
-    assert any(item["name"] == "enable rising early, gpio35 rising late" and item["problem"] for item in corner["variants"])
+    assert any("enable rising early" in item["name"] and "gpio35 rising late" in item["name"] and item["problem"] for item in corner["variants"])
 
 
 def test_order_that_is_only_open_for_a_late_chip_is_tried_too():
@@ -584,16 +1071,19 @@ def test_enable_that_is_low_before_the_power_comes_holds_the_chip_from_the_start
 
 # What the solver could have missed
 
+def pulse_between_two_samples(shortest_us=1.0):
+    pulse = [(0.0, 0.0), (101 * US, 0.0), (101.001 * US, 3.3), (102 * US, 3.3), (102.001 * US, 0.0), (1.0, 0.0)]
+    return exact_loop(chip(shortest_pulse_s=shortest_us * US), lambda _: [], 500 * US, lambda _: {"supply": STEADY, 34: pulse, 35: LOW},
+                      samples=50, corners=False)
+
+
 def test_pulse_between_two_samples_is_not_certified():
     """Found in review: neither the first nor the finer solver sees it, so both agree that nothing happened."""
-    pulse = [(0.0, 0.0), (101 * US, 0.0), (101.001 * US, 3.3), (102 * US, 3.3), (102.001 * US, 0.0), (1.0, 0.0)]
-    options = {"samples": 50, "corners": False}
-    lines = {"supply": STEADY, 34: pulse, 35: LOW}
-    corner = exact_loop(chip(shortest_pulse_s=1e-6), lambda _: [], 500 * US, lambda _: lines, **options)
+    corner = pulse_between_two_samples()
     assert corner["status"] == "inconclusive"
     assert texts(corner) == ["the solver's steps are too long to see every pulse of 1 µs"]
     # With 2.5 us steps nothing shorter than 5 us is claimed, and the report says so.
-    corner = exact_loop(chip(shortest_pulse_s=5e-6), lambda _: [], 500 * US, lambda _: lines, **options)
+    corner = pulse_between_two_samples(shortest_us=5.0)
     assert corner["status"] == "closed"
     assert corner["estimates"]["shortest_seen_s"] == pytest.approx(5e-6)
 
@@ -645,6 +1135,18 @@ def test_doubt_that_only_a_verifying_run_raises_counts(only_in, words):
     assert f"{words} raises a new doubt: an access that no model covers" in texts(corner)
 
 
+def test_doubt_that_a_repeat_raises_earlier_counts_from_then_on():
+    """Found in review: the repeat's doubt has the words of the first one, so its earlier time was lost."""
+    runs = []
+
+    def answer(inputs):
+        runs.append(inputs)
+        return silent(Doubt((100 if len(runs) == 2 else 300) * US, "an access that no model covers"))
+
+    corner = exact_loop(chip(), answer, 500 * US, lambda _: {"supply": STEADY, 34: LOW, 35: LOW})
+    assert corner["reasons"] == [{"time_s": pytest.approx(1e-4), "text": "an access that no model covers"}]
+
+
 def test_reason_starts_at_the_earliest_time_at_which_it_matters():
     """Found in review: of two doubts in the same words the first one found was kept, not the earliest."""
     doubts = [Doubt(at_us * US, "an access that no model covers") for at_us in (400, 200, 300)]
@@ -671,10 +1173,11 @@ def test_every_loop_is_judged_by_the_same_rules(late, words):
     assert corner["checks"] == [{"id": "always", "status": "unknown"}]
 
 
-@pytest.mark.parametrize("restart_us, status", [(99.9, "closed"), (99.0, "inconclusive")])
-def test_restart_just_before_the_chip_switches_off_ends_with_that(restart_us, status):
-    """The chip switches off at 98.5 to 101.5 us, depending on its enable level. Its restart is then lost or not."""
-    enable = {"pad": "8", "minimum_low_s": 0.0, "thresholds": BAND}
+@pytest.mark.parametrize("restart_us, minimum_low_us, status", [(99.9, 0, "closed"), (99.0, 0, "inconclusive"), (110, 40, "closed")])
+def test_restart_just_before_the_chip_switches_off_ends_with_that(restart_us, minimum_low_us, status):
+    """The chip switches off at 98.5 to 101.5 us, depending on its enable level. Its restart is then lost or not. If it may
+    take 40 us to notice its enable, it may also restart in that time, as the pump example does in its brown-out."""
+    enable = {"pad": "8", "minimum_low_s": minimum_low_us * US, "thresholds": BAND}
     lines = {"supply": STEADY, "enable": ramp(97 * US, 103 * US, 3.3, 0.0), 34: LOW, 35: LOW}
 
     def answer(inputs):
@@ -861,7 +1364,7 @@ def judged_by_outputs(monkeypatch):
 
     def lenient(loops, variant, closure):
         old, new = loops.nominal.closure.run.pads, closure.run.pads
-        same = variant.settled and first_difference(old, new, 2 * loops.limits.tolerance_ns) is None
+        same = variant.settled and first_difference(old, new, 3 * loops.limits.tolerance_ns) is None
         return None if same else contradicts(loops, variant, closure)
 
     monkeypatch.setattr(Loops, "_contradicts", lenient)
@@ -871,6 +1374,7 @@ def one_fact_at_a_time(monkeypatch):
     settle = Outcomes._settle
     monkeypatch.setattr(Outcomes, "_settle", lambda outcomes, base, facts: [
         settle(outcomes, base, [fact]) for fact in facts] and [])
+    monkeypatch.setattr(Outcomes, "_balance", lambda *_: None)  # The books show it at once.
 
 
 def blind_to_what_a_pad_opens(monkeypatch):
@@ -891,15 +1395,19 @@ def blind_to_crowds(monkeypatch):
     monkeypatch.setattr(ChipBoundary, "_crowded", lambda *_: [])
 
 
+def blind_to_long_steps(monkeypatch):
+    monkeypatch.setattr(Verification, "_check_steps", lambda *_: None)
+
+
 def without_a_budget(monkeypatch):
-    monkeypatch.setattr(Outcomes, "_affordable", lambda *_: True)
+    monkeypatch.setattr(Outcomes, "_affordable", lambda *_, **__: True)
 
 
 @pytest.mark.parametrize("scenario, sabotage", [
     (output_that_moves_with_the_order, judged_by_outputs), (two_close_pairs, one_fact_at_a_time),
     (divided_pad, blind_to_what_a_pad_opens), (pulse_until_the_start, blind_while_the_chip_is_off),
     (edge_at_the_end, blind_at_the_end), (more_ways_than_the_budget, without_a_budget),
-    (pulse_inside_a_range, blind_to_crowds)], ids=lambda item: item.__name__)
+    (pulse_inside_a_range, blind_to_crowds), (pulse_between_two_samples, blind_to_long_steps)], ids=lambda item: item.__name__)
 def test_without_the_safeguard_the_same_loop_closes(scenario, sabotage, monkeypatch):
     assert scenario()["status"] == "inconclusive"
     sabotage(monkeypatch)

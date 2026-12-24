@@ -11,7 +11,7 @@ neither in time nor in order. There is no sampling step and no added latency.
 import math
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from .history import (
@@ -24,9 +24,10 @@ from .history import (
     first_difference,
     first_disorder,
     in_time,
+    shifts,
 )
 
-# Share of the tolerance to which the times that the guest was told should be those of the circuit.
+# Share of the tolerance that the moves nobody followed should add up to at most.
 _SETTLED = 0.1
 
 
@@ -38,10 +39,15 @@ class HistoryChanged(ValueError):
     """A replay contradicts what it already showed, so it is not deterministic and causal."""
 
 
+class Inconsistent(RuntimeError):
+    """A solution does not belong to the loop it stands beside. That is an error of this engine and never a verdict."""
+
+
 class Guest(Protocol):
     idle: GuestRun  # Before anything is applied: every pad in its reset state.
 
-    def run(self, inputs: tuple[InputEvent, ...]) -> GuestRun: ...
+    def run(self, inputs: tuple[InputEvent, ...]) -> GuestRun:
+        """What the firmware does up to one tolerance after the end of the run. A change right after it may come before it."""
 
     def doubts(self, inputs: tuple[InputEvent, ...], observation: Observation) -> list[Doubt]:
         """What the adapter knows about the chip and its emulator does not see."""
@@ -75,7 +81,24 @@ class Closure:
     rounds: int
     guest_runs: int
     agreed_ns: int
+    horizon_ns: int
     unfinished: str | None = None
+
+    @property
+    def shown(self) -> GuestRun:
+        """What the firmware does up to the end of the run."""
+        pads, resets = ([event for event in events if event.at_ns < self.horizon_ns] for events in (self.run.pads, self.run.resets))
+        return replace(self.run, pads=tuple(pads), resets=tuple(resets))
+
+    @property
+    def solution(self):
+        """What the checks judge and the report shows: the circuit with exactly the outputs of this run, up to its end."""
+        found = self.observation
+        if found.pads != self.run.pads:
+            raise Inconsistent("the circuit was solved with other outputs than those of the run")
+        if not math.isclose(found.end_s * NS, self.horizon_ns, abs_tol=0.5):
+            raise Inconsistent(f"the solution ends at {found.end_s:g} s, not with the run")
+        return found.solution
 
 
 def _exhausted(limits: Limits, rounds: int, events: int) -> str | None:
@@ -135,44 +158,53 @@ def _split(sent: Sequence[InputEvent], observed: Sequence[InputEvent],
     return tuple(in_time(certain)), tuple(guess)
 
 
-def _same(one: GuestRun, other: GuestRun, tolerance_ns: float) -> bool:
-    """Whether the guest did the same twice, within the tolerance."""
-    agree = all(first_difference(old, new, tolerance_ns) is None for old, new in ((one.pads, other.pads), (one.resets, other.resets)))
-    return agree and {doubt.text for doubt in one.doubts} == {doubt.text for doubt in other.doubts}
+def _unfollowed(told: Sequence[InputEvent], observed: Sequence[InputEvent]) -> tuple[float, int]:
+    """When the first event is that moved since the guest was told, and how far all of them moved together.
+
+    Moves add up in a feedback, because each one also moves whatever the firmware answers.
+    """
+    moves = [(event.at_ns, abs(shift)) for event, shift in zip(told, shifts(told, observed), strict=True) if shift]
+    return min((at_ns for at_ns, _ in moves), default=math.inf), sum(shift for _, shift in moves)
 
 
 def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None = None) -> Closure:
     """Close the loop from the chip's reset state, or faster from another circuit's solution that is probably near.
 
     The tolerance is for the solver's error. A guess, or an event of the start, can be off by as much and still agree. So
-    at the end the guest is told the circuit's own times, once. Only if it then does something else does the loop go on.
+    the guest is then told the circuit's own times, and the circuit is solved with what it does, until next to nothing
+    moves any more. Each such round settles at least one more event, because later ones do not change it. If the solver
+    wavers instead, all moves together have to stay within the tolerance.
     """
     inputs, run = (start.inputs, start.run) if start else ((), guest.idle)
     rounds = guest_runs = 0
-    frozen_ns = ordered_ns = -1
-    settled = False
+    frozen_ns = ordered_ns = settled_ns = -1
+
+    def ended(agreed_ns: int, unfinished: str | None = None) -> Closure:
+        return Closure(inputs, run, observation, rounds, guest_runs, agreed_ns, limits.horizon_ns, unfinished)
+
     while True:
         observation = circuit.solve(run, inputs)
         rounds += 1
         parting = _parting(inputs, observation.events, limits.tolerance_ns, ordered_ns)
         if parting is None:
-            moved = None if settled else first_difference(inputs, observation.events, _SETTLED * limits.tolerance_ns)
-            if moved is None or _exhausted(limits, rounds, len(inputs)) or _no_time_left(limits, guest_runs):
-                return Closure(inputs, run, observation, rounds, guest_runs, limits.horizon_ns)
-            settled = True
+            moved_ns, together_ns = _unfollowed(inputs, observation.events)
+            if together_ns <= limits.tolerance_ns * (1 if moved_ns <= settled_ns else _SETTLED):
+                return ended(limits.horizon_ns)
+            reason = _exhausted(limits, rounds, len(inputs)) or _no_time_left(limits, guest_runs)
+            if reason:
+                return ended(moved_ns, reason)
+            settled_ns = moved_ns
             guest_runs += 1
-            exact = _checked_run(guest, observation.events, run, moved.at_ns, limits.tolerance_ns)
-            if _same(run, exact, limits.tolerance_ns):
-                return Closure(inputs, run, observation, rounds, guest_runs, limits.horizon_ns)
-            # The circuit finds the events before that where it just found them.
+            run = _checked_run(guest, observation.events, run, moved_ns, limits.tolerance_ns)
+            inputs, frozen_ns, ordered_ns = observation.events, -1, -1
+            # The circuit finds its events where it just found them.
             circuit.follow(circuit)
-            inputs, run, frozen_ns, ordered_ns = observation.events, exact, -1, -1
             continue
         difference, ordered_until_ns = parting
         if difference.at_ns <= frozen_ns:
             coarse_ns = observation.coarse_from_s * NS
             if difference.at_ns >= coarse_ns - limits.tolerance_ns:
-                return Closure(inputs, run, observation, rounds, guest_runs, int(min(coarse_ns, difference.at_ns)), (
+                return ended(int(min(coarse_ns, difference.at_ns)), (
                     f"from here on the solver places abrupt events only within {observation.resolution_s * 1e6:.3g} µs, "
                     "too coarse for a chip that answers them"))
             raise HistoryChanged(f"the circuit's inputs changed at {difference.at_ns} ns, inside the history that was "
@@ -181,7 +213,7 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
         certain, guess = _split(inputs, observation.events, difference)
         reason = _exhausted(limits, rounds, len(certain)) or _no_time_left(limits, guest_runs)
         if reason:
-            return Closure(inputs, run, observation, rounds, guest_runs, difference.at_ns, reason)
+            return ended(difference.at_ns, reason)
         frozen_ns, ordered_ns = difference.at_ns, max(ordered_ns, ordered_until_ns)
         # A guess that was not observed shows that guessing leads astray here; take one plain step.
         attempt = tuple(in_time((*certain, *guess))) if difference.observed else certain
@@ -195,7 +227,7 @@ def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None 
                 raise
             reason = _no_time_left(limits, guest_runs)
             if reason:
-                return Closure(inputs, run, observation, rounds, guest_runs, difference.at_ns, reason)
+                return ended(difference.at_ns, reason)
             attempt = certain
             guest_runs += 1
             run = _checked_run(guest, attempt, run, difference.at_ns, limits.tolerance_ns)

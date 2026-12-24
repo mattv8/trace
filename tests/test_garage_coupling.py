@@ -20,7 +20,7 @@ RELAYS = frozenset({25, 27, 32})
 SETTINGS = {"scenario": "door"}
 # Tests of the adapter need no closely located events, which would take several solutions per round, and no sample of chips
 # between the extremes.
-QUICK = {"step_s": 5e-4, "tolerance_s": 4e-3, "step_ratio": 2.0, "shortest_pulse_s": 5e-4, "budget": {"chips": 0}}
+QUICK = {"step_s": 5e-4, "tolerance_s": 1e-4, "step_ratio": 2.0, "shortest_pulse_s": 5e-4, "budget": {"chips": 0}}
 
 
 @dataclass
@@ -146,17 +146,24 @@ def test_report_grid_has_its_own_budget():
 
 
 def test_command_at_every_corner_follows_the_pad_for_its_whole_length():
-    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.37, 0.07)), horizon_s=0.46, **QUICK)
-    assert [corner["corner"] for corner in report["corners"]] == ["nominal", "low", "high"]
-    for corner in report["corners"]:
-        assert corner["status"] == "closed", corner["reasons"]
-        door, light, lock = corner["checks"]
+    """One closed loop per corner. How a loop is verified does not depend on the corner."""
+    options = {name: value for name, value in QUICK.items() if name != "step_s"}
+    fixture, starts = garage.Fixture(GarageSettings(**SETTINGS).model_dump(), 0.46, QUICK["step_s"]), set()
+    for corner in garage.CORNERS:
+        loops = Loops(garage._setup(example("garage-controller"), StandIn(pulse(0.37, 0.07)), fixture, corner, **options), fixture.horizon_s)
+        closure = loops.nominal.closure
+        assert (closure.unfinished, loops.doubts(closure)) == (None, [])
+        door, light, lock = closure.solution.checks()
         ((closed, opened),) = door["closures_s"]
-        assert opened - closed == pytest.approx(0.07, abs=1.5e-3)
+        assert (door["status"], opened - closed) == ("pass", pytest.approx(0.07, abs=1.5e-3))
         assert light["closures_s"] == lock["closures_s"] == []
-        assert corner["estimates"]["residual_s"] < 2e-9
-    starts = [corner["chip_on"][0]["start_s"] for corner in report["corners"]]
-    assert len(set(starts)) == 3
+        starts.add(closure.observation.view.on[0][0])
+    assert len(starts) == 3
+
+
+def test_every_corner_is_verified_unless_told_otherwise(monkeypatch):
+    monkeypatch.setattr(garage, "couple_corners", lambda setups, horizon_s: [*setups])
+    assert garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(pulse(0.37)), horizon_s=0.46) == ["nominal", "low", "high"]
 
 
 LOSS = {"accessory": [(0.0, 0.0), (1e-6, 20.0), (0.32, 20.0), (0.320001, 0.0), (0.35, 0.0), (0.350001, 20.0), (0.6, 20.0)]}
@@ -192,7 +199,7 @@ def test_every_part_of_a_variant_reaches_the_deck():
     coupling = garage.declaration(firmware, lab_garage._parameters(design, fixture.settings, "nominal"), **{
         key: value for key, value in QUICK.items() if key != "step_s"})
     run = GuestRun(tuple(PadChange(0, gpio, "0", "N") for gpio in sorted(RELAYS)))
-    other = Variant("other", {Switching("enable", "rising"): 0.0}, {25: "1"}, ((300_000_000, 310_000_000),))
+    other = Variant("other", {Switching("enable", "rising"): 0.0}, held="1", spells=((300_000_000, 310_000_000),))
     starts, drives = [], []
     for variant in (NOMINAL, other):
         observation = garage.GarageCircuit(design, fixture, coupling, "nominal", variant).solve(run, ())
@@ -204,23 +211,28 @@ def test_every_part_of_a_variant_reaches_the_deck():
     assert starts[0] - starts[1] == pytest.approx(7e-3 * math.log((3.36 - 0.6) / (0.25 * 3.36)), rel=0.05)
 
 
-def test_unknown_pad_is_bounded_by_both_levels():
+@pytest.fixture(scope="module")
+def verified_corner():
+    """A jig drives the free GPIO34. Nobody can state the drive of GPIO25 just before the boot ends, nor the pull of GPIO27 from
+    0.3 s on: a watchdog resets the digital part of the chip only, so an RTC pad keeps its pull until the next setup."""
     def behave(inputs, boot_ns):
-        return [PadChange(boot_ns - 100_000, 25, "X", "N")]
+        return [PadChange(boot_ns - 100_000, 25, "X", "N"), PadChange(300_000_000, 27, "Z", "X")]
 
-    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(behave), horizon_s=0.4, corners=["nominal"],
-                                  **QUICK)
+    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(behave, inputs=frozenset({34})), horizon_s=0.4,
+                                  corners=["nominal"], inputs={34: [(0.0, 0), (0.3, 1), (0.35, 0)]}, **QUICK)
     (corner,) = report["corners"]
-    assert corner["status"] == "closed", corner["reasons"]
-    assert corner["unknown_states"][0]["verified"] is True
+    return corner
 
 
-def test_jig_input_on_a_free_gpio_reaches_the_firmware_at_its_exact_time():
-    requested = StandIn(pulse(0.45), inputs=frozenset({34}))
-    report = garage.couple_garage(example("garage-controller"), SETTINGS, requested, horizon_s=0.4, corners=["nominal"],
-                                  inputs={34: [(0.0, 0), (0.3, 1), (0.35, 0)]}, **QUICK)
-    (corner,) = report["corners"]
-    steps = [(row["at_ns"], row["value"]) for row in corner["inputs"] if row["channel"] == "gpio34"]
+@pytest.mark.parametrize("gpio, what", [(25, "drive"), (27, "pull")])
+def test_unknown_pad_is_bounded_by_both_levels(verified_corner, gpio, what):
+    assert verified_corner["status"] == "closed", verified_corner["reasons"]
+    (state,) = [state for state in verified_corner["unknown_states"] if state["gpio"] == gpio]
+    assert (state["what"], state["verified"]) == (what, True)
+
+
+def test_jig_input_on_a_free_gpio_reaches_the_firmware_at_its_exact_time(verified_corner):
+    steps = [(row["at_ns"], row["value"]) for row in verified_corner["inputs"] if row["channel"] == "gpio34"]
     assert steps == [(0, 0), (300_000_001, 1), (350_000_001, 0)]
 
 
@@ -247,19 +259,6 @@ def test_internal_pull_of_a_released_pad_is_in_the_circuit(pull, volts):
     observation = circuit.solve(GuestRun(pads), ())
     assert observation.solution.run.data["v(gpio_door)"][-1] == pytest.approx(volts, abs=0.02)
     assert observation.solution.checks()[0]["closures_s"] == []
-
-
-def test_unknown_pull_after_a_watchdog_reset_is_bounded():
-    """A watchdog resets the digital part of the chip only, so the pull of an RTC pad is unknown until the next setup."""
-    def behave(inputs, boot_ns):
-        return [PadChange(300_000_000, 27, "Z", "X")]
-
-    report = garage.couple_garage(example("garage-controller"), SETTINGS, StandIn(behave), horizon_s=0.4, corners=["nominal"],
-                                  **QUICK)
-    (corner,) = report["corners"]
-    assert corner["status"] == "closed", corner["reasons"]
-    (pull,) = corner["unknown_states"]
-    assert (pull["gpio"], pull["what"], pull["verified"]) == (27, "pull", True)
 
 
 def test_wrong_circuit_direction_scenario_and_budget_are_refused():

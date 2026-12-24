@@ -152,10 +152,13 @@ class Budget(Contract):
     rounds: Annotated[int, Field(ge=1, le=1024)] = 128
     events: Annotated[int, Field(ge=1, le=4096)] = 2048
     emulated_s: Annotated[FiniteFloat, Field(gt=0, le=36_000)] = 3600.0
-    # Loops and guest runs that try the other outcomes of what is not certain. Every uncertain thing doubles them.
-    variants: Annotated[int, Field(ge=0, le=4096)] = 64
+    # Loops, and circuit solutions for unknown pads, that try the other outcomes of what is not certain. Every uncertain
+    # thing doubles them.
+    variants: Annotated[int, Field(ge=0, le=4096)] = 1024
     # Loops with chips whose inputs switch between those outcomes. They are a sample.
     chips: Annotated[int, Field(ge=0, le=1024)] = 8
+    # How many circuit solutions that do not depend on each other may run at the same time.
+    solvers: Annotated[int, Field(ge=1, le=64)] = 1
 
 
 class Coupling(Contract):

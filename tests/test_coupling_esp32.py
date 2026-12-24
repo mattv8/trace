@@ -26,6 +26,7 @@ from tracecad.sim.firmware.history import InputEvent, Observation, PadChange
 from tracecad.sim.firmware.loop import GuestFailure
 
 END_NS = 1_000_000_000
+GUEST_END_NS = END_NS + 1000  # One tolerance later. A change right after the end may as well come before it.
 POWER_ON = "R 0 f 1 1\n"
 
 
@@ -245,6 +246,13 @@ def test_switched_off_chip_must_have_been_reset():
             decode(records, ["E 6000 0"], inputs)
 
 
+@pytest.mark.parametrize("causes, doubtful", [("1 1", False), ("1 3", True), ("1 99", True)])
+def test_reset_of_a_switched_off_chip_names_power_on_for_both_cpus(causes, doubtful):
+    """Found in review: only the cause of the PRO CPU was read."""
+    run = decode([f"R 6000 f {causes}"], ["E 6000 0"], (InputEvent(0, "enable", 1), InputEvent(6000, "enable", 0)))
+    assert [(doubt.start_s, "nobody can say what caused a reset" in doubt.text) for doubt in run.doubts] == [(6e-6, True)] * doubtful
+
+
 @pytest.mark.parametrize("first", ["R 0 f 99 99\n", "R 0 7 1 1\n", ""])
 def test_run_must_begin_with_a_power_on_reset(first):
     with pytest.raises(GuestFailure, match="no power-on reset at 0 ns|invalid pin tap"):
@@ -353,7 +361,7 @@ def test_guest_runs_the_whole_history_and_keeps_the_evidence(tmp_path, monkeypat
     def execute(folder, _image, end_ns, *_):
         scripts.append(Path(folder.path, "lab.script").read_text())
         records(folder, pads="P 800000000 25 L N gpio c", events=("E 0 0", "E 300000000 1"), serial=b"hello\n")
-        assert end_ns == END_NS
+        assert end_ns == GUEST_END_NS
         return "engine-1"
 
     guest = esp32.Esp32Guest(fake_firmware(monkeypatch, tmp_path, execute), garage_coupling(), 1.0)
@@ -436,7 +444,7 @@ def test_device_that_ran_before_starts_every_run_from_the_flash_it_left(tmp_path
                                    fault="t=5000:stall=pro", prior_run_s=2.0)
     guest = esp32.Esp32Guest(firmware, garage_coupling(), 1.0)
     first, second = guest.run(()), guest.run(())
-    assert starts == [(2 * END_NS, bytes(4), ""), (END_NS, b"0001", ""), (END_NS, b"0001", "")]
+    assert starts == [(2 * END_NS, bytes(4), ""), (GUEST_END_NS, b"0001", ""), (GUEST_END_NS, b"0001", "")]
     assert backend.options == [{}, {"faults": "t=5000:stall=pro"}, {"faults": "t=5000:stall=pro"}]
     assert first.evidence["flash_sha256"] == second.evidence["flash_sha256"] != first.evidence["image_sha256"]
     assert first.evidence["prior_run_s"] == 2.0

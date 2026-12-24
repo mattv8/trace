@@ -13,7 +13,14 @@ from tracecad.sim.firmware.chip import (
 )
 from tracecad.sim.firmware.coupling_contracts import Coupling, check_links
 from tracecad.sim.firmware.history import GuestRun, InputEvent, PadChange
-from tracecad.sim.firmware.variants import Change, Pair, Switching, Variant
+from tracecad.sim.firmware.variants import (
+    Change,
+    Found,
+    Pair,
+    Period,
+    Switching,
+    Variant,
+)
 
 US = 1e-6
 HORIZON_S = 0.1
@@ -47,9 +54,10 @@ def boundary(extreme=None, corner=None, **changes):
     return ChipBoundary(declaration(**changes), HORIZON_S, Variant("test", settled), corner)
 
 
-def assuming(pads, spells=()):
-    """The chip with these levels on its unknown pads."""
-    return ChipBoundary(declaration(), HORIZON_S, Variant("test", pads=pads, spells=spells))
+def assuming(level, spells=()):
+    """The chip with this level on GPIO18 while nobody can state it, or during these spells."""
+    pads = {Period(18, 0): level} if level and not spells else {}
+    return ChipBoundary(declaration(), HORIZON_S, Variant("test", pads=pads, held=level if spells else None, spells=spells))
 
 
 def piecewise(times, points):
@@ -234,7 +242,8 @@ def test_each_direction_of_an_input_switches_at_its_own_level(switching, rise, f
 
 
 @pytest.mark.parametrize("rises_at, open_facts", [
-    (0.045, {Switching("enable", "rising"), Switching("gpio34", "rising")}),  # The chip starts while the input is on its way.
+    # The chip starts while the input is on its way. It can find either level, and for that both switching points matter.
+    (0.045, {Switching("enable", "rising"), Switching("gpio34", "rising"), Switching("gpio34", "falling"), Found("gpio34", 0)}),
     (0.030, {Switching("enable", "rising")})])
 def test_only_what_a_running_chip_could_notice_is_open(rises_at, open_facts):
     enable = [(0, 0.0), (0.05, 0.0), (0.05001, 3.3), (HORIZON_S, 3.3)]
@@ -389,7 +398,7 @@ def test_corner_scales_the_chip_resistances():
 def test_unknown_drive_takes_the_assumed_level():
     run = GuestRun(pads=(PadChange(0, 18, "X", "N"), PadChange(100, 18, "1", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
-    for unknown, level in (({}, "Z"), ({18: "0"}, "0"), ({18: "1"}, "1"), ({34: "1"}, "Z")):
+    for unknown, level in ((None, "Z"), ("0", "0"), ("1", "1")):
         (driver,) = assuming(unknown).drivers(run, nets)
         assert driver["states"][0]["level"] == level
 
@@ -399,7 +408,7 @@ def test_pads_of_a_chip_outside_its_range_take_the_assumed_level():
     run = GuestRun(pads=(PadChange(0, 18, "0", "N"), PadChange(100, 18, "1", "U"), PadChange(500, 18, "Z", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
     found = {level: [(round(state["time_s"] * 1e9), state["level"]) for state in
-                     assuming({18: level} if level else {}, ((200, 400),)).drivers(run, nets)[0]["states"]]
+                     assuming(level, ((200, 400),)).drivers(run, nets)[0]["states"]]
              for level in (None, "0", "1")}
     assert found == {None: [(0, "0"), (100, "1"), (500, "Z")], "0": [(0, "0"), (100, "1"), (200, "0"), (400, "1"), (500, "Z")],
                      "1": [(0, "0"), (100, "1"), (500, "Z")]}
@@ -408,7 +417,7 @@ def test_pads_of_a_chip_outside_its_range_take_the_assumed_level():
 def test_partly_known_drive_is_released_or_driven_to_its_only_level():
     run = GuestRun(pads=(PadChange(0, 18, "Z0", "N"), PadChange(100, 18, "Z1", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
-    found = {level: [state["level"] for state in assuming({18: level} if level else {}).drivers(run, nets)[0]["states"]]
+    found = {level: [state["level"] for state in assuming(level).drivers(run, nets)[0]["states"]]
              for level in (None, "0", "1")}
     assert found == {None: ["Z"], "0": ["0", "1"], "1": ["0", "1"]}
 
@@ -417,7 +426,7 @@ def test_unknown_pull_is_bounded_by_both_pulls_and_leaves_the_drive_alone():
     run = GuestRun(pads=(PadChange(0, 18, "Z", "N"), PadChange(1000, 18, "Z", "X"), PadChange(2000, 18, "0", "N")))
     nets = {"18": {"net": "OUT", "supply_net": "3V3"}}
     states = {level: {pad["id"]: [state["level"] for state in pad["states"]]
-                      for pad in assuming({18: level} if level else {}).drivers(run, nets)}
+                      for pad in assuming(level).drivers(run, nets)}
               for level in (None, "0", "1")}
     assert states == {None: {"chip-gpio18": ["Z", "0"]},
                       "0": {"chip-gpio18": ["Z", "0"], "chip-gpio18-pull": ["Z", "0", "Z"]},

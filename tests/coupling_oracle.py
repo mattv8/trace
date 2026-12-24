@@ -386,11 +386,11 @@ class Truth:
         if on == self._on:
             return
         self._on = on
-        self._notice_power(on)
         if on:
             self._levels = {channel: self._level_now(channel, line) for channel, line in self._lines.items()}
             self._firmware.boot(self._now, self._levels)
-        else:
+        self._notice_power(on)
+        if not on:
             self._firmware.stop()
             self._wanted = dict.fromkeys(self._wanted, "Z")
         for gpio in self._wanted:
@@ -400,10 +400,10 @@ class Truth:
         """List a start or a switch-off. A start that ends before the firmware runs changes nothing, so it is none."""
         if on:
             self._on_since = self._now
-        elif self.noticed[-1] == ("on",) and self._now - self._on_since < Firmware.BOOT:
+        elif self.noticed[-1][0] == "on" and self._now - self._on_since < Firmware.BOOT:
             self.noticed.pop()
             return
-        self.noticed.append(("on",) if on else ("off",))
+        self.noticed.append(("on", *sorted(self._levels.items())) if on else ("off",))
 
     def _drive(self, gpio: int) -> None:
         level = self._wanted[gpio]

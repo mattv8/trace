@@ -3,6 +3,7 @@
 import math
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from .history import (
@@ -46,12 +47,16 @@ def limits(coupling: dict, horizon_s: float) -> Limits:
                   events=budget["events"], emulated_ns=round(budget["emulated_s"] * NS))
 
 
+def _solved(circuit: Circuit, closure: Closure) -> Closure:
+    return replace(closure, observation=circuit.solve(closure.run, closure.inputs))
+
+
 def digest(closure: Closure) -> str:
-    return history_digest(closure.inputs, closure.run.pads, closure.run.resets)
+    return history_digest(closure.inputs, closure.shown.pads, closure.shown.resets)
 
 
 def checks(closure: Closure) -> list[dict]:
-    return closure.observation.solution.checks()
+    return closure.solution.checks()
 
 
 def verdicts(closure: Closure) -> list[str]:
@@ -108,10 +113,17 @@ class Comparison:
         return max(map(abs, (*self.input_shifts, *self.pad_shifts)), default=0) / NS if self.same_events else None
 
     @property
+    def found_facts(self) -> frozenset[Fact]:
+        """Everything that a valid chip or the solver's error can settle in more than one way in this loop."""
+        return self.closure.observation.view.uncertain if self.finished else frozenset()
+
+    @property
     def open_facts(self) -> list[Fact]:
         """What nothing settles in this loop, always in the same order."""
-        uncertain = self.closure.observation.view.uncertain if self.finished else ()
-        return sorted((fact for fact in uncertain if fact not in self.variant.settled), key=str)
+        return sorted((fact for fact in self.found_facts if fact not in self.variant.settled), key=str)
+
+
+Attempt = tuple[Circuit | None, Closure | ValueError]  # A loop, or why there is none.
 
 
 class Loops:
@@ -120,8 +132,11 @@ class Loops:
     def __init__(self, setup: Setup, horizon_s: float):
         self.coupling, self.horizon_s, self._new_circuit = setup.coupling, horizon_s, setup.circuit_for
         self.limits = limits(setup.coupling, horizon_s)
+        # A chip may take its time to notice a low enable, and may reset itself in that time. Then the enable resets it anyway.
+        notices_s = setup.coupling.get("enable", {}).get("minimum_low_s", 0.0)
+        self._lost_ns = 2 * self.limits.tolerance_ns + notices_s * NS
         self.guest = CountedGuest(setup.guest)
-        self.count = self.solves = 0
+        self.count = self.solves = self.moved = 0
         self.compared: list[Comparison] = []
         self.assumed: list[Assumed] = []
         self._reasons: dict[str, float] = {}
@@ -155,28 +170,49 @@ class Loops:
         return closure
 
     def solve(self, circuit: Circuit, closure: Closure) -> Closure:
-        """The same histories with another solution of the circuit."""
+        """The same histories with the solution of another circuit, or of the same one again."""
         self.solves += 1
-        return replace(closure, observation=circuit.solve(closure.run, closure.inputs))
+        return _solved(circuit, closure)
 
     def compare(self, variant: Variant, base: Comparison | None = None) -> Comparison:
         """Close the loop another way, from the start or from a loop that is probably near."""
-        return self._compared(variant, base, lambda circuit: self.close(circuit, base.closure if base else None),
-                              lambda closure: self._contradicts(variant, closure))
+        attempt = self._attempt(variant, base, lambda circuit: self.close(circuit, base.closure if base else None))
+        return self._held(variant, attempt, lambda closure: self._contradicts(variant, closure))
 
-    def disturb(self, variant: Variant, base: Comparison) -> Comparison:
+    def disturb(self, variants: Iterable[Variant], base: Comparison) -> list[Comparison]:
         """Change the circuit under a closed loop. The chip must not see anything of it, so it does the same."""
-        return self._compared(variant, base, lambda circuit: self.solve(circuit, base.closure),
-                              lambda closure: self._disturbed(closure, base.closure))
+        variants = [*variants]
+        self.solves += len(variants)
+        attempts = self._side_by_side(lambda variant: self._attempt(
+            variant, base, lambda circuit: _solved(circuit, base.closure)), variants)
+        return [self._held(variant, attempt, lambda closure: self._disturbed(closure, base.closure))
+                for variant, attempt in zip(variants, attempts, strict=True)]
 
-    def _compared(self, variant: Variant, base: Comparison | None, run: Callable[[Circuit], Closure],
-                  problem: Callable[[Closure], str | None]) -> Comparison:
-        nominal = self.nominal.closure
+    def rejudged(self, item: Comparison, runs: Iterable[GuestRun]) -> list[list[dict]]:
+        """The checks of a loop for slightly other outputs. What the chip sees of them does not count."""
+        runs = [*runs]
+        self.solves += len(runs)
+        self.moved += len(runs)
+        return self._side_by_side(lambda run: checks(_solved(
+            self.circuit_for(item.variant, item.circuit), replace(item.closure, run=run))), runs)
+
+    def _side_by_side[A, B](self, work: Callable[[A], B], items: Sequence[A]) -> list[B]:
+        """Solutions that do not depend on each other, as many at the same time as the declaration allows."""
+        with ThreadPoolExecutor(self.coupling["budget"]["solvers"]) as pool:
+            return [*pool.map(work, items)]
+
+    def _attempt(self, variant: Variant, base: Comparison | None, run: Callable[[Circuit], Closure]) -> Attempt:
         try:
             circuit = self.circuit_for(variant, base.circuit if base else None)
-            closure = run(circuit)
+            return circuit, run(circuit)
         except (SolverFailure, GuestFailure, HistoryChanged) as error:
-            found = Comparison(variant, f"failed: {error}")
+            return None, error
+
+    def _held(self, variant: Variant, attempt: Attempt, problem: Callable[[Closure], str | None]) -> Comparison:
+        """Hold a loop against the nominal one."""
+        nominal, (circuit, closure) = self.nominal.closure, attempt
+        if isinstance(closure, ValueError):
+            found = Comparison(variant, f"failed: {closure}")
         else:
             new = [] if closure.unfinished else self.new_doubts(closure)
             parting = first_difference(nominal.inputs, closure.observation.events, self.limits.tolerance_ns)
@@ -192,8 +228,7 @@ class Loops:
     # Judgement
 
     def _same_resets(self, closure: Closure) -> bool:
-        slack_ns = 2 * self.limits.tolerance_ns
-        return lasting_resets(closure.run, slack_ns) == lasting_resets(self.nominal.closure.run, slack_ns)
+        return lasting_resets(closure.run, self._lost_ns) == lasting_resets(self.nominal.closure.run, self._lost_ns)
 
     def _contradicts(self, variant: Variant, closure: Closure) -> str | None:
         """Why a loop does not confirm the conclusion: the checks, or without any checks the events."""
@@ -227,7 +262,12 @@ class Loops:
         return found
 
     def new_doubts(self, closure: Closure) -> list[Doubt]:
-        return [doubt for doubt in self.doubts(closure) if doubt.text not in self._known]
+        """The doubts that the nominal loop does not have. Of its own ones only an earlier time is new."""
+        found = self.doubts(closure)
+        for doubt in found:
+            if doubt.text in self._known:
+                self.add(doubt.start_s, doubt.text)
+        return [doubt for doubt in found if doubt.text not in self._known]
 
     def add_doubts(self, who: str, doubts: Iterable[Doubt]) -> None:
         for doubt in doubts:

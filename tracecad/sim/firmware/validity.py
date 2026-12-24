@@ -6,14 +6,15 @@ from itertools import groupby
 from typing import Literal
 
 from .chip import ChipView, Excursion, undeclared_states
-from .history import NS, Doubt, GuestRun, Observation
+from .history import NS, Doubt, GuestRun, Observation, unknown_periods
+from .variants import Period
 
 
 @dataclass(frozen=True)
 class UnknownState:
     """A time for which the emulator cannot state what a pad does, or whether a released pad is pulled."""
 
-    gpio: int
+    period: Period
     what: Literal["drive", "pull"]
     start_s: float
     end_s: float
@@ -26,14 +27,14 @@ def unknown_states(pins: Sequence[dict], run: GuestRun, horizon_s: float) -> Ite
     for pin in pins:
         changes = [change for change in run.pads if change.gpio == pin["gpio"]]
         ends = [change.at_ns for change in changes[1:]] + [horizon_ns] * bool(changes)
-        for what, group in groupby(zip(changes, ends, strict=True), key=lambda item: item[0].unknown):
+        for what, group in groupby(zip(changes, ends, unknown_periods(changes), strict=True), key=lambda item: item[0].unknown):
             spell = list(group)
-            start_s, end_s = spell[0][0].at_ns / NS, spell[-1][1] / NS
+            start_s, end_s, period = spell[0][0].at_ns / NS, spell[-1][1] / NS, Period(pin["gpio"], spell[0][2] or 0)
             if what == "drive" and "output" in pin:
                 accepted = end_s - start_s <= pin.get("unknown", {}).get("longest_s", 0.0)
-                yield UnknownState(pin["gpio"], what, start_s, end_s, accepted)
+                yield UnknownState(period, what, start_s, end_s, accepted)
             elif what == "pull" and "pull_ohm" in pin:
-                yield UnknownState(pin["gpio"], what, start_s, end_s, True)
+                yield UnknownState(period, what, start_s, end_s, True)
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,6 @@ def problems(coupling: dict, run: GuestRun, observation: Observation, own: Itera
     low, high = supply["operating_v"]
     found += [Doubt(item.start_s, f"the chip runs outside its operating range of {low:g} to {high:g} V")
               for item in view.outside(low, high) if item not in spells]
-    found += [Doubt(item.start_s, f"GPIO{item.gpio} has an unknown drive for longer than the declaration accepts")
+    found += [Doubt(item.start_s, f"GPIO{item.period.gpio} has an unknown drive for longer than the declaration accepts")
               for item in unknown_states(coupling["pins"], run, horizon_s) if not item.accepted]
     return found, assumed

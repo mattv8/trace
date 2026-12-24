@@ -78,6 +78,16 @@ class PadChange:
         return self.drive, self.pull
 
 
+def unknown_periods(changes: Iterable[PadChange]) -> list[int | None]:
+    """For every change of one pad the number of the period in which nobody can state it, or nothing if anybody can."""
+    found, number, unknown = [], -1, False
+    for change in changes:
+        number += change.unknown is not None and not unknown
+        unknown = change.unknown is not None
+        found.append(number if unknown else None)
+    return found
+
+
 @dataclass(frozen=True)
 class Reset:
     at_ns: int
@@ -119,6 +129,9 @@ class GuestRun:
 class Observation:
     """The input events that a circuit solution causes, how the chip saw them, and the solution itself.
 
+    The circuit is solved a little further than the run lasts, to find the events around its end. `solution` stops at end_s.
+    `pads` are the outputs it was made with.
+
     An abrupt event of the circuit, such as a comparator that flips, can come up to resolution_s too early.
     From coarse_from_s on that is more than the solver was asked for.
     """
@@ -129,6 +142,8 @@ class Observation:
     times: Sequence[float] = ()
     resolution_s: float = 0.0
     coarse_from_s: float = math.inf
+    pads: tuple[PadChange, ...] = ()
+    end_s: float = math.nan
 
 
 Event = InputEvent | PadChange | Reset
@@ -196,21 +211,26 @@ def first_disorder(old: Sequence[Event], new: Sequence[Event], before_ns: float)
     return None
 
 
+Acts = tuple[GuestRun, Sequence[InputEvent]]  # What a chip does, and the inputs that it does it for.
+
+
+def acts_apart_ns(one: Acts, other: Acts, tolerance_ns: float) -> float:
+    """When a chip first acts on its circuit in another way: through a pad, or through its supply current."""
+    pads, currents = zip(*((run.pads, [event for event in inputs if event.channel == ENABLE]) for run, inputs in (one, other)), strict=True)
+    found = (first_difference(*pads, tolerance_ns), first_difference(*currents, tolerance_ns))
+    return min((difference.at_ns for difference in found if difference), default=math.inf)
+
+
 class Rounds:
     """Compares each round of a loop with the one before it."""
 
     def __init__(self):
-        self._pads: tuple[PadChange, ...] | None = None
-        self._enables: list[InputEvent] = []
+        self._last: Acts | None = None
 
     def changed_s(self, run: GuestRun, inputs: Sequence[InputEvent]) -> float:
-        """When the chip first acts on the circuit in another way than in the last round: through a pad or its current."""
-        pads, enables = self._pads, self._enables
-        self._pads, self._enables = run.pads, [event for event in inputs if event.channel == ENABLE]
-        if pads is None:
-            return 0.0
-        found = (first_difference(pads, self._pads, 0), first_difference(enables, self._enables, 0))
-        return min((difference.at_ns for difference in found if difference), default=math.inf) / NS
+        """When the chip first acts in another way than in the last round."""
+        last, self._last = self._last, (run, inputs)
+        return acts_apart_ns(last, self._last, 0) / NS if last else 0.0
 
 
 def common_shifts(old: Sequence[Event], new: Sequence[Event]) -> list[int | None]:
