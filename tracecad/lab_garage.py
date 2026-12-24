@@ -65,6 +65,7 @@ USB_SCENARIOS = ("usb", "both", "handover", "handover_command")
 _MAX_POINTS = 1001
 _TIMEOUT_S = 12
 _BUDGET_S = 40
+_CLAMP_ERROR = 1e-4  # Ten times the relative tolerance of the solver.
 # Gear is tried first; backward Euler is slower to converge on accuracy but never rings or stalls here.
 _INTEGRATION = ("method=gear", "method=gear maxord=1")
 _RISE_THRESHOLD = 0.55
@@ -881,7 +882,9 @@ def _check_stress(runs: list[_Run]) -> dict:
         ("inductor current", lambda run: run.peak("i(Vl1)"),
          min(_limit(buck["current_limit"].max), _limit(PARTS["SRP7028A-220M"]["saturation_current"].typ)), "A"),
         ("buck output current", lambda run: run.data["i(Vl1)"][-1], _limit(buck["output_current"].max), "A"),
-        ("LDO current", lambda run: run.peak("i(Vldo)"), _limit(PARTS["AP2112K-3.3"]["output_current"].min), "A"),
+        # The deck clamps this current at the same value, so solver error alone can lift a sample above it.
+        ("LDO current", lambda run: run.peak("i(Vldo)"),
+         _limit(PARTS["AP2112K-3.3"]["output_current"].min) * (1 + _CLAMP_ERROR), "A"),
         ("fuse I2t", _fuse_energy, _limit(fuse["melting_i2t"].typ), "A2s"),
         ("fuse steady current", lambda run: -run.data["i(Vacc)"][-1], _limit(fuse["rated_current"].max), "A"),
     )

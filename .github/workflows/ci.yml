@@ -201,7 +201,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tracecad examples firmware/rmt_host firmware/esp32_guest/lab_diagnostic firmware/esp32_guest/lab_analog tests/stack tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tracecad examples firmware/rmt_host firmware/esp32_guest/lab_diagnostic firmware/esp32_guest/lab_analog firmware/esp32_guest/lab_rmt_stream firmware/esp32_guest/lab_brownout tests/stack tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -333,9 +333,69 @@ jobs:
             jq -e '[.services.web.image, .services.worker.image, .services.emulator.image] | all(. == "trace:ci")'
       - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh
 
+  # All 108 cases of docs/transfer-gate.md. Two workers leave each solver a physical core.
+  transfer-cases:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        with:
+          version: "0.9.18"
+      - run: sudo apt-get update && sudo apt-get install -y ngspice
+      - run: uv sync --frozen
+      - name: Solve a part of the supply transfer cases
+        run: uv run --frozen python -m tracecad.garage_transfer --workers 2 --shard ${{ matrix.shard }}/${{ strategy.job-total }} --out transfer-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: transfer-part-${{ matrix.shard }}
+          path: transfer-${{ matrix.shard }}.json
+          if-no-files-found: error
+          overwrite: true
+
+  transfer-gate:
+    if: always()
+    needs: transfer-cases
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        with:
+          version: "0.9.18"
+      - run: uv sync --frozen
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: transfer-part-*
+          merge-multiple: true
+      - name: Require every declared case
+        run: uv run --frozen python -m tracecad.garage_transfer --merge transfer-*.json --out transfer-gate.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: transfer-gate
+          path: transfer-gate.json
+          if-no-files-found: error
+          overwrite: true
+
   required:
     if: always()
-    needs: [backend, web, mcu, renode, netsim, esp32-emulator, image, stack]
+    needs: [backend, web, mcu, renode, netsim, esp32-emulator, image, stack, transfer-cases, transfer-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Require all CI jobs
