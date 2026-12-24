@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
+from coupling_fixtures import coupling
 
 from tracecad import jobs as jobs_module
 from tracecad import manufacturing, pcbway
@@ -227,6 +228,26 @@ def test_firmware_is_unsupported(policy, service):
     design = base_design()
     design["simulation_spec"]["firmware"] = {"events": []}
     policy([approval(design)])
+    assert not gate.approved(design)
+
+
+def test_firmware_in_a_closed_loop_is_unsupported(policy, service):
+    """The same design qualifies without the loop, so nothing else blocks it."""
+    design = base_design()
+    spec = design["simulation_spec"]
+    [bench] = spec["testbenches"]
+    bench.update(analysis="tran", duration_s=1e-3, step_s=1e-5)
+    bench["assertions"][0]["effect"] = "tran"
+    pads = {"1": "GND", "3": "VIN", "30": "OUT", "9": "OUT"}
+    design["components"].append({"ref": "U1", "value": "port", "pins": pads})
+    spec["bindings"]["U1"] = {"model": "port", "pin_map": {f"p{pad}": pad for pad in pads}}
+    lock_bindings(design)
+    policy([approval(design, boundary_refs=["U1"])])
+    assert gate.approved(design)
+    spec["couplings"] = [coupling(bench=bench["id"])]
+    policy([approval(design, boundary_refs=["U1"])])
+    report = assert_blocked(design)
+    assert report["blockers"] == ["firmware coupling is exploratory and unsupported for qualification"]
     assert not gate.approved(design)
 
 

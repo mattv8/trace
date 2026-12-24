@@ -9,7 +9,7 @@ import { LabStimulusLine, stimulusSummary } from './LabFirmware.tsx'
 import { CheckRows, LabDiagnostics } from './LabReview.tsx'
 import { LabCircuitModel } from './LabCircuitModel'
 import { LabResultList } from './LabResultList'
-import { cacheReport, firstResult, freshResults, matchRun } from './labCircuitState'
+import { cacheReport, firstResult, freshResults, matchRun, reportDiagnostics } from './labCircuitState'
 import { checkWords, comparisonLine, faultReplayNotice, previousResult, resultTitle, SOURCE_WORDS } from './labResults'
 import { relativeTime } from './labRuns'
 import { readLabState, writeLabState } from './labPart'
@@ -311,7 +311,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const statusLabel = report && (report.status === 'simulated' && general && unverifiedModels ? 'Simulated (unverified models)' : statusLabels[report.status] ?? report.status)
   const statusTone = report && (report.status === 'simulated' ? (general ? 'warning' : 'pass') : report.status === 'partial' ? 'warning' : 'neutral')
   const shown = (key: string) => String(report?.settings[key] ?? result?.sent[key] ?? '—')
-  const diagnostics = (running ? info?.diagnostics : (report?.diagnostics ?? info?.diagnostics ?? [])) ?? []
+  const diagnostics = (info && report && !running ? reportDiagnostics(report, info) : info?.diagnostics) ?? []
   const shownDiagnostics = diagnostics.filter(item => !(noBenches && item.code === 'NO_BENCH'))
   const shownLimitations = !report ? [] : general && report.status === 'unavailable' ? report.limitations.filter(item => !shownDiagnostics.some(diagnostic => diagnostic.message === item)) : report.limitations
   const hasLimitations = !running && shownLimitations.length > 0

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { firstResult, freshResults, matchRun, cacheReport } from './labCircuitState'
+import { firstResult, freshResults, matchRun, cacheReport, reportDiagnostics } from './labCircuitState'
 
 const rows = [
   { id: 'a', revision: 'current', source: 'agent' as const, created: '2026-01-02T00:00:00Z', settings: { b: 2, a: 1 } },
@@ -19,6 +19,17 @@ describe('circuit results state', () => {
   it('marks only results newer than the last visit and not made here', () => {
     expect([...freshResults(rows, '2026-01-01T12:00:00Z', new Set(['a']))]).toEqual(['c'])
     expect([...freshResults(rows, undefined, new Set())]).toEqual(['a', 'b', 'c'])
+  })
+  it('shows faults of the parts that became known after a result was stored', () => {
+    const fault = { code: 'KNOWN_FAULT', ref: 'U3', message: 'U3: tps2116 version 1: It has no gap. Version 3 cures it.' }
+    const unverified = { code: 'UNVERIFIED', message: 'Model approximations are exploratory.' }
+    const info = { revision: 'current', diagnostics: [fault, unverified] }
+    const stored = { revision: 'current', diagnostics: [unverified] }
+    expect(reportDiagnostics(stored, info)).toEqual([unverified, fault])
+    expect(reportDiagnostics({ ...stored, diagnostics: [fault] }, info)).toEqual([fault])
+    expect(reportDiagnostics({ ...stored, diagnostics: [] }, info)).toEqual([fault])
+    expect(reportDiagnostics({ ...stored, revision: 'old' }, info)).toEqual([unverified])
+    expect(reportDiagnostics({ revision: 'current' }, info)).toEqual([fault, unverified])
   })
   it('retains only the ten most recently cached reports', () => {
     let cache = new Map<string, number>()

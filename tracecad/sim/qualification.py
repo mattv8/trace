@@ -223,6 +223,8 @@ def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None
     reasons = []
     if spec.firmware is not None:
         reasons.append("firmware is unsupported for qualification")
+    if spec.couplings is not None:
+        reasons.append("firmware coupling is exploratory and unsupported for qualification")
     if spec.interconnect is not None:
         reasons.append("extracted interconnect is exploratory and unsupported for qualification")
     if not spec.testbenches:

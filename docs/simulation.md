@@ -425,7 +425,8 @@ references, not registry files.
 General designs are blocked by default. Independent engineering review is
 required for the **specific mathematical scope** of the circuit, model
 approximations and requirements. Qualification cannot verify omitted physics.
-Private models, digital or mixed benches, and firmware replay are exploratory.
+Private models, digital or mixed benches, firmware replay, closed loops with
+firmware and extracted copper are exploratory.
 The built-in garage model's three-corner suite remains separate; the general drive comparison
 in the regression tests covers only a powered LED input.
 
