@@ -1,12 +1,28 @@
-import type { ReactNode } from 'react'
+import { useRef, type CSSProperties, type ReactNode } from 'react'
 import type { FirmwareRun, FirmwareTimes } from './firmwareLive'
 import { evidenceLine, relativeTime, runBadge, runTitle, sessionEnd } from './labRuns'
 import { MetaRow } from './MetaRow'
+import { labIoBounds, labRunColumnsBounds } from './panelSizes'
+import { ResizeHandle } from './ResizeHandle'
+import { useResizablePane } from './useResizablePane'
 import './LabRunDetail.css'
 
 type Props = { run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode }
 
 export function LabRunDetail({ run, times, now, revision, history, problem, onRetry, io, serial, pins, experiment }: Props) {
+  const detailRef = useRef<HTMLElement>(null)
+  const columnsRef = useRef<HTMLDivElement>(null)
+  const ioSplit = useResizablePane({
+    id: 'lab-io-resize', unit: 'percent', enabled: Boolean(io), containerRef: columnsRef,
+    measureBounds: () => labIoBounds({ containerWidth: columnsRef.current?.clientWidth ?? 0 }),
+  })
+  const columnsHeightSplit = useResizablePane({
+    id: 'lab-run-columns-resize', unit: 'pixels', enabled: true, containerRef: detailRef,
+    measureCurrent: () => (detailRef.current?.clientWidth ?? 0) < 600
+      ? (columnsRef.current?.querySelector('.lab-serial-terminal')?.getBoundingClientRect().height ?? 0)
+      : (columnsRef.current?.getBoundingClientRect().height ?? 0),
+    measureBounds: () => labRunColumnsBounds({ containerWidth: detailRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }),
+  })
   const badge = runBadge(run)
   const date = times?.finished ?? times?.submitted
   const ending = sessionEnd(run)
@@ -16,7 +32,9 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
   const isOlder = runIndex >= 0 && revisionIndex >= 0 && runIndex > revisionIndex
   const checks = run.checks.filter(check => check.kind !== 'session')
   const detail = run.checks[0]?.detail.replace(/\.+$/, '')
-  return <section id="firmware-run-detail" aria-labelledby="firmware-run-title" className="lab-run-detail">
+  return <section id="firmware-run-detail" ref={detailRef} aria-labelledby="firmware-run-title" className="lab-run-detail"
+    data-columns-resized={columnsHeightSplit.hasCustomSize || undefined}
+    style={columnsHeightSplit.hasCustomSize ? { '--lab-run-columns-height': `${columnsHeightSplit.value}px` } as CSSProperties : undefined}>
     <header id="firmware-run-summary" className="panel">
       <h2 id="firmware-run-title" className="section-title" tabIndex={-1}>{runTitle(run)}</h2>
       <div className="toolbar"><span className="badge" data-status={badge.tone} data-variant="tag">{badge.word}</span>
@@ -29,7 +47,18 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
     {problem && <div role="alert" className="banner" data-tone="error"><span>{problem}</span> <button className="btn" data-variant="link" type="button" onClick={onRetry}>Retry</button></div>}
     {!io && <p className="muted">Lamps, buttons and relays are shown only for runs of this revision.</p>}
     </header>
-    <div className={`lab-run-columns${io ? '' : ' lab-run-columns-single'}`} data-firmware-run-columns>{io}{serial}</div>
+    <div id="firmware-run-columns" ref={columnsRef} className={`lab-run-columns${io ? '' : ' lab-run-columns-single'}`} data-firmware-run-columns
+      data-resizable={io && ioSplit.active ? 'true' : undefined}
+      style={io && ioSplit.hasCustomSize ? { '--lab-io-split': `${ioSplit.value}` } as CSSProperties : undefined}>
+      {io}
+      {Boolean(io) && ioSplit.active && <ResizeHandle id="lab-io-resize" controls="lab-io" direction="horizontal" ariaLabel="Resize board I/O and serial"
+        value={ioSplit.value} defaultValue={ioSplit.defaultValue} min={ioSplit.min} max={ioSplit.max} valueUnit="percent"
+        onResize={ioSplit.onResize} onResizeTo={ioSplit.onResizeTo} onResizeEnd={ioSplit.onResizeEnd} onResizeCancel={ioSplit.onResizeCancel} onResizeReset={ioSplit.onResizeReset} stickyGrip />}
+      {serial}
+    </div>
+    {columnsHeightSplit.active && <ResizeHandle id="lab-run-columns-resize" controls="firmware-run-columns" direction="vertical" ariaLabel="Resize board I/O and serial height"
+      value={columnsHeightSplit.value} defaultValue={columnsHeightSplit.defaultValue} min={columnsHeightSplit.min} max={columnsHeightSplit.max} valueUnit="pixels"
+      onResize={columnsHeightSplit.onResize} onResizeTo={columnsHeightSplit.onResizeTo} onResizeEnd={columnsHeightSplit.onResizeEnd} onResizeCancel={columnsHeightSplit.onResizeCancel} onResizeReset={columnsHeightSplit.onResizeReset} flexGutter />}
     {pins}
     {run.kind !== 'start' && run.kind !== 'live' && run.status !== 'error' && <section id="firmware-checks" className="panel">
       <h3 className="section-title">Checks</h3>

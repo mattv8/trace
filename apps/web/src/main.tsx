@@ -2,7 +2,7 @@ import './styles/fonts.css'
 import './styles/tokens.css'
 import './styles/base.css'
 import './styles/primitives.css'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
 import { initTheme, setThemePreference, useTheme } from './theme'
 import Viewer from './Viewer'
@@ -12,6 +12,9 @@ import { Notes } from './Notes'
 import { DesignTable } from './DesignTable'
 import { MetaRow } from './MetaRow'
 import { Drawers, Icon, Inspector, ToolRail, ViewTabs, extraTabs, fixedTabs, orderedTabs, tabLabel } from './EditorShell'
+import { ResizeHandle } from './ResizeHandle'
+import { drawersBounds, inspectorBounds, readTokenPx } from './panelSizes'
+import { useResizablePane } from './useResizablePane'
 import { Lab } from './Lab.tsx'
 import { FilesPanel } from './FilesPanel'
 import { useFirmwareQualification } from './FirmwareExceptions'
@@ -33,6 +36,9 @@ import { AdminPanel } from './accounts/AdminPanel'
 import { SharePanel } from './accounts/SharePanel'
 import { ArchivedPanel } from './accounts/ArchivedPanel'
 import './style.css'
+
+const DEFAULT_RAIL_WIDTH_PX = 40
+const DEFAULT_DRAWER_WIDTH_PX = 274
 
 const REFRESH_INTERVAL_MS = 5000
 const accountPanelLabels = { account: 'Account', share: 'Share project', archived: 'Project archived', admin: 'Administration' }
@@ -405,6 +411,27 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Notes') setNotesVisited(true); if (item === 'Files') setPackageVisited(true) }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
+  const drawersOpen = canvasActive && (objectsOpen || viewOpen)
+  const inspectorVisible = Boolean(name && inspectorOpen && !accountPanel && tab !== 'Lab' && !showOnboarding)
+  const workspaceRef = useRef<HTMLElement>(null)
+  const mainViewRef = useRef<HTMLElement>(null)
+  const drawersSplit = useResizablePane({
+    id: 'drawers-resize', unit: 'pixels', enabled: drawersOpen, containerRef: mainViewRef,
+    measureBounds: () => drawersBounds({
+      mainViewWidth: mainViewRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth,
+      railWidth: mainViewRef.current?.querySelector('#tool-rail')?.getBoundingClientRect().width || readTokenPx('--w-rail', DEFAULT_RAIL_WIDTH_PX),
+    }),
+  })
+  const inspectorSplit = useResizablePane({
+    id: 'inspector-resize', unit: 'pixels', invert: true, enabled: inspectorVisible, containerRef: workspaceRef,
+    measureKey: `${canvasActive}:${drawersOpen}:${Math.round(drawersSplit.hasCustomSize ? drawersSplit.value : readTokenPx('--w-drawer', DEFAULT_DRAWER_WIDTH_PX))}`,
+    measureBounds: () => inspectorBounds({
+      workspaceWidth: workspaceRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth,
+      isCanvas: canvasActive, drawersOpen,
+      railWidth: mainViewRef.current?.querySelector('#tool-rail')?.getBoundingClientRect().width || readTokenPx('--w-rail', DEFAULT_RAIL_WIDTH_PX),
+      drawerWidth: drawersSplit.hasCustomSize ? drawersSplit.value : readTokenPx('--w-drawer', DEFAULT_DRAWER_WIDTH_PX),
+    }),
+  })
   const closeAccountPanel = () => { setAccountPanel(null); (panelOpener.current === 'share-trigger' ? document.getElementById('share-trigger') ?? document.getElementById('menu-trigger') : document.getElementById('menu-trigger'))?.focus() }
   const goHome = () => {
     setOnboardingOpen(false); setAccountPanel(null); setMenuOpen(false); setHomeNotice(''); setHomeNoticeTone('warning')
@@ -645,8 +672,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     {error && <div id="error-banner" className="banner" data-tone="error" role="alert"><span>{error}</span><button className="btn" data-variant="ghost" onClick={() => setError('')}>Dismiss</button></div>}
     {!!name && <div id="render-status-banner" className={hasRenderNotice(noticeProps) ? 'banner' : 'sr-only'} data-tone={unreachable || state === 'failed' ? 'error' : state === 'ready' ? 'warning' : 'info'} role="status"><RenderNotice {...noticeProps} /></div>}
     {authRequired && <form id="auth-form" className="banner" data-tone="info" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); dismissAuth() } }} onSubmit={(event) => { event.preventDefault(); setToken(tokenDraft); setAuthRequired(false); setRefresh((n) => n + 1) }}><label>Bearer token <input type="password" value={tokenDraft} onChange={(e) => setTokenDraft(e.target.value)} autoComplete="off" /></label><button className="btn" data-variant="primary" type="submit">Connect</button><button className="btn" data-variant="ghost" type="button" onClick={dismissAuth}>Cancel</button></form>}
-    <main id="workspace">
-      <section id="main-view" data-canvas={canvasActive} aria-label={accountPanel ? accountPanelLabels[accountPanel] : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
+    <main id="workspace" ref={workspaceRef} style={inspectorSplit.hasCustomSize ? { '--inspector-size': `${inspectorSplit.value}px` } as CSSProperties : undefined}>
+      <section id="main-view" ref={mainViewRef} style={drawersSplit.hasCustomSize ? { '--drawer-size': `${drawersSplit.value}px` } as CSSProperties : undefined} data-canvas={canvasActive} aria-label={accountPanel ? accountPanelLabels[accountPanel] : showOnboarding ? projects.length ? 'Connect AI harness' : 'Welcome to Trace' : !name ? 'Projects' : `${tab} view`}>
         {!name && projects.length > 0 && <ProjectHome accountMode={!!user} noticeTone={homeNoticeTone} projects={projects} load={loadPreview} focusName={focusName} focusOnMount={focusHome && !accountPanel && !showOnboarding} onFocusConsumed={() => { setFocusName(''); setFocusHome(true) }} notice={homeNotice} hidden={!!accountPanel || showOnboarding} />}
         {accountPanel === 'account' && user && <AccountPanel email={user.email} onClose={closeAccountPanel} onProjectRestored={projectRestored} />}
         {accountPanel === 'admin' && user && <AdminPanel currentUserId={user.id} onClose={closeAccountPanel} />}
@@ -660,6 +687,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {canvasActive && <Drawers objectsOpen={objectsOpen} viewOpen={viewOpen} components={components}
           filtered={filtered} selected={selected} selectedNet={selectedNet} search={search} nets={nets} onSearch={setSearch}
           onSelect={selectRef} onNet={selectNet} onViewPanel={setViewPanel} onCloseObjects={() => { setObjectsOpen(false); document.getElementById('objects-trigger')?.focus() }} onCloseView={() => { setViewOpen(false); document.getElementById('view-trigger')?.focus() }} />}
+        {drawersOpen && drawersSplit.active && <ResizeHandle id="drawers-resize" controls="drawers" direction="horizontal" ariaLabel="Resize drawers" value={drawersSplit.value} defaultValue={drawersSplit.defaultValue} min={drawersSplit.min} max={drawersSplit.max} valueUnit="pixels" onResize={drawersSplit.onResize} onResizeTo={drawersSplit.onResizeTo} onResizeEnd={drawersSplit.onResizeEnd} onResizeCancel={drawersSplit.onResizeCancel} onResizeReset={drawersSplit.onResizeReset} />}
         {showOnboarding && <>{!projects.length && homeNotice && <div className="banner" data-tone={homeNoticeTone} role="status">{homeNotice}</div>}<Onboarding info={onboardingInfo} infoStatus={onboardingInfoStatus} signInAvailable={!!user} checkingProjects={checkingProjects} browserOrigin={window.location.origin} onRetryInfo={() => setOnboardingRetry(value => value + 1)} onRefreshProjects={() => void checkProjectsSilently(true)} onClose={onboardingOpen && !autoOnboarding && projects.length > 0 ? () => { setOnboardingOpen(false); requestAnimationFrame(() => document.getElementById('menu-trigger')?.focus()) } : undefined} /></>}
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
@@ -686,7 +714,8 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`} /></div>}
         {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} /></div>}
       </section>
-      {!!name && inspectorOpen && !accountPanel && tab !== 'Lab' && !showOnboarding && <Inspector project={project} part={part} selected={selected}
+      {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
+      {inspectorVisible && <Inspector project={project} part={part} selected={selected}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
         onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision} />}

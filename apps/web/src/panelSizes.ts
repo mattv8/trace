@@ -1,0 +1,173 @@
+export const PANEL_SIZES_STORAGE_KEY = 'trace-panel-sizes';
+export const GUTTER_PX = 9;
+export const MIN_USABLE_RESIZE_RANGE_PX = 64;
+
+export type ResizeUnit = 'pixels' | 'percent';
+export interface SplitBounds {
+  active: boolean;
+  defaultValue: number;
+  min: number;
+  max: number;
+  spanPx: number;
+}
+
+export function readPanelSizes(): Record<string, number> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(PANEL_SIZES_STORAGE_KEY) ?? '{}');
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || Object.getPrototypeOf(parsed) !== Object.prototype) return {};
+    return Object.fromEntries(Object.entries(parsed).filter(([, value]) => typeof value === 'number' && Number.isFinite(value) && value > 0));
+  } catch {
+    return {};
+  }
+}
+
+export function readPanelSize(id: string): number | undefined {
+  return readPanelSizes()[id];
+}
+
+export function writePanelSize(id: string, value: number): void {
+  if (!Number.isFinite(value) || value <= 0) return;
+  try {
+    localStorage.setItem(PANEL_SIZES_STORAGE_KEY, JSON.stringify({ ...readPanelSizes(), [id]: value }));
+  } catch {
+    // Storage can be unavailable or disabled.
+  }
+}
+
+export function clearPanelSize(id: string): void {
+  try {
+    const sizes = readPanelSizes();
+    delete sizes[id];
+    localStorage.setItem(PANEL_SIZES_STORAGE_KEY, JSON.stringify(sizes));
+  } catch {
+    // Storage can be unavailable or disabled.
+  }
+}
+
+export function readTokenPx(name: string, fallback: number): number {
+  if (typeof window === 'undefined' || typeof getComputedStyle === 'undefined') return fallback;
+  const parsed = parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name));
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function clampSize(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.max(min, Math.min(value, Math.max(min, max)));
+}
+
+export function hasUsableRange(minPx: number, maxPx: number): boolean {
+  return maxPx - minPx >= MIN_USABLE_RESIZE_RANGE_PX;
+}
+
+export function applyResizeDelta({ current, deltaPx, min, max, unit, spanPx, invert }: {
+  current: number; deltaPx: number; min: number; max: number; unit: ResizeUnit; spanPx: number; invert?: boolean;
+}): number {
+  if (unit === 'percent' && spanPx <= 0) return clampSize(current, min, max);
+  const delta = (invert ? -deltaPx : deltaPx) * (unit === 'percent' ? 100 / spanPx : 1);
+  return clampSize(unit === 'percent' ? current + delta : Math.round(current + delta), min, max);
+}
+
+function pixelBounds({ available, min, rawMax, defaultValue, spanPx }: {
+  available: boolean; min: number; rawMax: number; defaultValue: number; spanPx: number;
+}): SplitBounds {
+  return { active: available && hasUsableRange(min, rawMax), min, max: Math.max(min, rawMax), defaultValue, spanPx };
+}
+
+function percentBounds({ available, spanPx, minPx, maxPx }: {
+  available: boolean; spanPx: number; minPx: number; maxPx: number;
+}): SplitBounds {
+  const min = spanPx > 0 ? minPx / spanPx * 100 : 0;
+  const rawMax = spanPx > 0 ? maxPx / spanPx * 100 : 100;
+  const max = Math.max(min, rawMax);
+  return { active: available && spanPx > 0 && hasUsableRange(minPx, maxPx), min, max, defaultValue: clampSize(41.7, min, max), spanPx };
+}
+
+export function inspectorBounds({ workspaceWidth, viewportWidth, isCanvas, drawersOpen, railWidth, drawerWidth }: {
+  workspaceWidth: number; viewportWidth: number; isCanvas: boolean; drawersOpen: boolean; railWidth: number; drawerWidth: number;
+}): SplitBounds {
+  const mainMin = isCanvas ? railWidth + (drawersOpen ? GUTTER_PX + drawerWidth + GUTTER_PX : GUTTER_PX) + 360 : 480;
+  return pixelBounds({ available: viewportWidth >= 1024 && workspaceWidth > 0, min: 240, rawMax: Math.min(560, workspaceWidth - GUTTER_PX * 3 - mainMin), defaultValue: 275, spanPx: workspaceWidth });
+}
+
+export function drawersBounds({ mainViewWidth, viewportWidth, railWidth }: { mainViewWidth: number; viewportWidth: number; railWidth: number }): SplitBounds {
+  return pixelBounds({ available: viewportWidth >= 1024 && mainViewWidth > 0, min: 220, rawMax: Math.min(440, mainViewWidth - railWidth - GUTTER_PX * 2 - 360), defaultValue: 274, spanPx: mainViewWidth });
+}
+
+export function viewPanelBounds({ drawersHeight, viewportWidth }: { drawersHeight: number; viewportWidth: number }): SplitBounds {
+  const max = drawersHeight - GUTTER_PX - 180;
+  return pixelBounds({ available: viewportWidth >= 720 && drawersHeight > 0, min: 120, rawMax: max, defaultValue: clampSize(Math.round(drawersHeight * 0.5), 120, max), spanPx: drawersHeight });
+}
+
+export function packagePanelBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
+  const spanPx = containerWidth - GUTTER_PX;
+  return percentBounds({ available: containerWidth >= 1100, spanPx, minPx: Math.max(400, spanPx * 0.33), maxPx: spanPx - 360 });
+}
+
+export function designNotesBounds({ panelHeight, toolbarHeight, summaryHeight, viewportWidth }: {
+  panelHeight: number; toolbarHeight: number; summaryHeight: number; viewportWidth: number;
+}): SplitBounds {
+  const max = panelHeight - toolbarHeight - summaryHeight - GUTTER_PX * 2 - 260 - 2;
+  return pixelBounds({ available: viewportWidth >= 720 && panelHeight > 0, min: 120, rawMax: max, defaultValue: clampSize(Math.round(panelHeight * 0.45), 120, max), spanPx: panelHeight });
+}
+
+export function labFirmwareBenchBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
+  return pixelBounds({ available: containerWidth >= 960, min: 280, rawMax: Math.min(480, containerWidth - GUTTER_PX - 520), defaultValue: 320, spanPx: containerWidth });
+}
+
+export function labIoBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
+  const spanPx = containerWidth - GUTTER_PX;
+  return percentBounds({ available: containerWidth >= 600, spanPx, minPx: 220, maxPx: spanPx - 320 });
+}
+
+export function labCircuitSidebarBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
+  return pixelBounds({ available: containerWidth >= 960, min: 280, rawMax: Math.min(420, containerWidth - GUTTER_PX - 520), defaultValue: 300, spanPx: containerWidth });
+}
+
+export function labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight }: { containerWidth: number; budgetHeight: number; summaryHeight: number }): SplitBounds {
+  const max = budgetHeight - summaryHeight - GUTTER_PX - 160;
+  return pixelBounds({ available: containerWidth >= 960 && budgetHeight > 0, min: 160, rawMax: max, defaultValue: clampSize(Math.round(budgetHeight * 0.58), 160, max), spanPx: budgetHeight });
+}
+
+export function labEventsBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
+  return pixelBounds({ available: containerWidth >= 880, min: 220, rawMax: Math.min(420, containerWidth - GUTTER_PX - 480), defaultValue: 260, spanPx: containerWidth });
+}
+
+export function packagePanelStackBounds({ containerWidth, panelHeight, viewportWidth }: {
+  containerWidth: number; panelHeight: number; viewportWidth: number;
+}): SplitBounds {
+  const min = 180;
+  const rawMax = panelHeight - GUTTER_PX - 180;
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 1100 && panelHeight > 0, min, rawMax, defaultValue: clampSize(Math.round(panelHeight * 0.5), min, Math.max(min, rawMax)), spanPx: panelHeight });
+}
+
+export function notesComposerBounds({ panelHeight, toolbarHeight, viewportWidth }: {
+  panelHeight: number; toolbarHeight: number; viewportWidth: number;
+}): SplitBounds {
+  const min = 160;
+  const rawMax = panelHeight - toolbarHeight - GUTTER_PX * 2 - 180;
+  return pixelBounds({ available: viewportWidth >= 720 && panelHeight > 0, min, rawMax, defaultValue: clampSize(240, min, Math.max(min, rawMax)), spanPx: panelHeight });
+}
+
+export function labFirmwareRunsBounds({ containerWidth, budgetHeight }: { containerWidth: number; budgetHeight: number }): SplitBounds {
+  const min = 160;
+  const rawMax = budgetHeight - GUTTER_PX - 160;
+  return pixelBounds({ available: containerWidth >= 960 && budgetHeight > 0, min, rawMax, defaultValue: clampSize(Math.round(budgetHeight * 0.5), min, Math.max(min, rawMax)), spanPx: budgetHeight });
+}
+
+export function labRunColumnsBounds({ containerWidth, viewportWidth, viewportHeight }: { containerWidth: number; viewportWidth: number; viewportHeight: number }): SplitBounds {
+  const min = 220;
+  const rawMax = Math.min(760, Math.max(480, Math.round(viewportHeight * 0.75)));
+  return pixelBounds({ available: containerWidth > 0 && viewportWidth >= 720 && viewportHeight > 0, min, rawMax, defaultValue: clampSize(380, min, Math.max(min, rawMax)), spanPx: viewportHeight });
+}
+
+export function labScopeHeightBounds({ containerWidth, viewportWidth, viewportHeight }: {
+  containerWidth: number; viewportWidth: number; viewportHeight: number;
+}): SplitBounds {
+  const min = 240;
+  const rawMax = Math.min(820, Math.max(520, Math.round(viewportHeight * 0.78)));
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth >= 880 && viewportHeight > 0, min, rawMax, defaultValue: clampSize(480, min, Math.max(min, rawMax)), spanPx: viewportHeight });
+}
+
+export function labEventsStackBounds({ containerWidth, viewportWidth }: { containerWidth: number; viewportWidth: number }): SplitBounds {
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 880, min: 140, rawMax: 480, defaultValue: 220, spanPx: 480 });
+}

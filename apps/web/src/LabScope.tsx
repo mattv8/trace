@@ -1,6 +1,9 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent } from 'react'
 import type { LabReport } from './lab'
 import { format, formatSi, groupTraces, initialTraceNames, nearestIndex, SI_UNITS, tracePoints } from './labScope'
+import { ResizeHandle } from './ResizeHandle'
+import { labEventsBounds, labEventsStackBounds } from './panelSizes'
+import { useResizablePane } from './useResizablePane'
 import './LabScope.css'
 
 const TRACE_COLORS = ['var(--scope-1)', 'var(--scope-2)', 'var(--scope-3)', 'var(--scope-4)']
@@ -21,6 +24,16 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
   const [cursor, setCursor] = useState(0)
   const [pinned, setPinned] = useState(false)
   const scope = useRef<HTMLElement>(null)
+  const gridRef = useRef<HTMLDivElement>(null)
+  const eventsSplit = useResizablePane({
+    id: 'lab-events-resize', unit: 'pixels', invert: true, enabled: true, containerRef: gridRef,
+    measureBounds: () => labEventsBounds({ containerWidth: gridRef.current?.clientWidth ?? 0 }),
+  })
+  const eventsStackSplit = useResizablePane({
+    id: 'lab-events-stack-resize', unit: 'pixels', invert: true, enabled: true, containerRef: gridRef,
+    measureCurrent: () => gridRef.current?.querySelector('#lab-events')?.getBoundingClientRect().height ?? 0,
+    measureBounds: () => labEventsStackBounds({ containerWidth: gridRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth }),
+  })
   const [width, setWidth] = useState(800)
   const plotWidth = width - LEFT - RIGHT
   useEffect(() => {
@@ -74,7 +87,14 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
     return { color: TRACE_COLORS[index % TRACE_COLORS.length], dash: index >= TRACE_COLORS.length ? `${4 + Math.floor(index / TRACE_COLORS.length) * 2} 4` : undefined }
   }
 
-  return <div id="lab-scope-grid" className="lab-scope-grid">
+  return <div id="lab-scope-grid" className="lab-scope-grid" ref={gridRef}
+    data-resizable={eventsSplit.active || undefined}
+    data-stack-resizable={eventsStackSplit.active || undefined}
+    data-stack-resized={eventsStackSplit.hasCustomSize || undefined}
+    style={eventsSplit.hasCustomSize || eventsStackSplit.hasCustomSize ? {
+      ...(eventsSplit.hasCustomSize && { '--lab-events-size': `${eventsSplit.value}px` }),
+      ...(eventsStackSplit.hasCustomSize && { '--lab-events-stack-height': `${eventsStackSplit.value}px` }),
+    } as CSSProperties : undefined}>
     <section id="lab-scope" className="panel" ref={scope} aria-label="Waveform scope">
       <h2 className="section-title">Scope</h2>
       <div className="toolbar muted"><span>{visible.length} of {validTraces.length} traces</span><span>{pinned ? 'Cursor pinned' : 'Click to pin the cursor'}</span>{pinned && <span>click to release</span>}<span>← → to step</span></div>
@@ -141,6 +161,8 @@ export function LabScope({ report, general = false }: { report: LabReport; gener
         </>}
       </>}
     </section>
+    {eventsSplit.active && <ResizeHandle id="lab-events-resize" controls="lab-events" direction="horizontal" ariaLabel="Resize scope and events" value={eventsSplit.value} defaultValue={eventsSplit.defaultValue} min={eventsSplit.min} max={eventsSplit.max} valueUnit="pixels" onResize={eventsSplit.onResize} onResizeTo={eventsSplit.onResizeTo} onResizeEnd={eventsSplit.onResizeEnd} onResizeCancel={eventsSplit.onResizeCancel} onResizeReset={eventsSplit.onResizeReset} stickyGrip />}
+    {eventsStackSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize scope and events" value={eventsStackSplit.value} defaultValue={eventsStackSplit.defaultValue} min={eventsStackSplit.min} max={eventsStackSplit.max} valueUnit="pixels" onResize={eventsStackSplit.onResize} onResizeTo={eventsStackSplit.onResizeTo} onResizeEnd={eventsStackSplit.onResizeEnd} onResizeCancel={eventsStackSplit.onResizeCancel} onResizeReset={eventsStackSplit.onResizeReset} />}
     <section id="lab-events" className="panel" aria-label="Events">
       <h2 className="section-title">Events</h2>
       {events.length === 0 ? <p className="empty-state" data-inline>No events.</p> : <ul id="lab-event-list">

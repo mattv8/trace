@@ -44,13 +44,15 @@
 .share-trigger[aria-pressed='true'] svg { color: var(--color-link); }
 #inspector-toggle:disabled { background: transparent; border-color: transparent; }
 
-#workspace { position: relative; display: flex; flex: 1; min-height: 0; overflow: hidden; padding: var(--gutter); gap: var(--gutter); background: var(--color-desk); }
-#main-view { position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: transparent; gap: var(--gutter); }
+#workspace { --inspector-size: var(--w-inspector); position: relative; display: flex; flex: 1; min-height: 0; overflow: hidden; padding: var(--gutter); gap: var(--gutter); background: var(--color-desk); }
+#main-view { --drawer-size: var(--w-drawer); position: relative; display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; overflow: hidden; background: transparent; gap: var(--gutter); }
 #lab-view:not([hidden]), #notes-view:not([hidden]) { display: flex; flex: 1; min-width: 0; min-height: 0; }
 #main-view[data-canvas='true'] { padding-left: calc(var(--w-rail) + var(--gutter)); }
-#main-view[data-canvas='true']:has(#drawers) { padding-left: calc(var(--w-rail) + var(--gutter) + var(--w-drawer) + var(--gutter)); }
+#main-view[data-canvas='true']:has(#drawers) { padding-left: calc(var(--w-rail) + var(--gutter) + var(--drawer-size) + var(--gutter)); }
 #tool-rail { position: absolute; z-index: var(--z-rail); inset: 0 auto 0 0; width: var(--w-rail); display: flex; flex-direction: column; align-items: center; padding-top: var(--space-2); gap: var(--space-1); background: var(--color-chrome); border: 1px solid var(--color-border); border-radius: var(--radius-pane); }
-#drawers { position: absolute; z-index: var(--z-drawer); left: calc(var(--w-rail) + var(--gutter)); top: 0; bottom: 0; width: var(--w-drawer); display: flex; flex-direction: column; gap: var(--gutter); background: transparent; border: 0; }
+#drawers { position: absolute; z-index: var(--z-drawer); left: calc(var(--w-rail) + var(--gutter)); top: 0; bottom: 0; width: var(--drawer-size); display: flex; flex-direction: column; gap: var(--gutter); background: transparent; border: 0; }
+#drawers-resize { position: absolute; z-index: var(--z-drawer); top: 0; bottom: 0; left: calc(var(--w-rail) + var(--gutter) + var(--drawer-size)); }
+#view-panel-resize { --resize-gutter: var(--gutter); }
 #objects-panel, #view-panel { display: flex; flex-direction: column; min-height: 0; flex: 1; background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-pane); overflow: hidden; }
 #objects-panel .search { padding: var(--space-2); }
 #component-list { overflow: auto; flex: 0 1 auto; min-height: 72px; }
@@ -60,10 +62,11 @@
 #net-list { overflow: auto; flex: 0 1 auto; min-height: 72px; }
 #view-panel { flex: none; max-height: 50%; }
 #view-panel:only-child { flex: 1; max-height: none; }
+#drawers[data-view-resized='true'] #view-panel { height: var(--view-panel-height); max-height: none; }
 #view-options { min-height: 0; overflow: auto; padding: var(--space-3); }
 #view-options > p:not(:only-child) { display: none; }
 
-#inspector { width: var(--w-inspector); flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-pane); overflow: hidden; }
+#inspector { width: var(--inspector-size); flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-pane); overflow: hidden; }
 #inspector-body { flex: 1; min-height: 0; overflow: auto; }
 #inspector-peek { position: absolute; z-index: var(--z-overlay); right: calc(var(--gutter) * 2); bottom: calc(var(--gutter) * 2); display: inline-flex; gap: var(--space-2); max-width: calc(100% - 72px); background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); }
 #component-details, #project-details, #net-details { overflow-wrap: anywhere; }
@@ -85,6 +88,8 @@
 #auth-form label { display: flex; align-items: center; gap: var(--space-2); }
 
 @media (max-width: 1023px) {
+  /* Hide handles while resize state catches up to the viewport. */
+  #drawers-resize, #inspector-resize { display: none; }
   .tab-item > [role='tab']:not(.active) > span:not(.badge) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .tab-item > [role='tab']:not(.active) { padding-inline-end: var(--space-2); }
   .tab-item > [role='tab']:not(.active) + .icon-btn { display: none; }
@@ -96,9 +101,11 @@
   #drawers > section { box-shadow: var(--shadow-overlay); }
 }
 @media (min-width: 720px) and (max-width: 1023px) {
-  #main-view:not([data-canvas='true']) + #inspector { position: static; box-shadow: none; border: 1px solid var(--color-border); }
+  #main-view:not([data-canvas='true']) ~ #inspector { position: static; box-shadow: none; border: 1px solid var(--color-border); }
 }
 @media (max-width: 719px) {
+  /* Hide the handle while resize state catches up to the viewport. */
+  #view-panel-resize { display: none; }
   #app-bar { gap: var(--space-1); }
   #mobile-revision { display: grid; gap: var(--space-1); padding: var(--space-2); }
   #app-bar .separator, #app-bar .revision-label { display: none; }
