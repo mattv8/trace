@@ -43,6 +43,8 @@ def execute(problem: "Problem", options: argparse.Namespace) -> int:
         repeated = replay(problem, recorded_case(options.report.read_text(encoding="utf-8"), options.replay), execution)
         print(repeated.summary())
         return 0 if repeated.identical else 1
+    if options.report:
+        options.report.open("a").close()  # A path that nobody can write to is refused now, not after hours of runs.
     report = run_study(problem, execution)
     if options.report:
         options.report.write_text(report.to_json(), encoding="utf-8")

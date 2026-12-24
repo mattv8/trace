@@ -2,13 +2,14 @@
 
 import itertools
 import math
+import random
 import re
 from statistics import NormalDist, fmean, pvariance
 
 import pytest
 from pydantic import ValidationError
 
-from tracecad.sim.study import designs
+from tracecad.sim.study import designs, reach
 from tracecad.sim.study.reach import refuse_idle
 from tracecad.sim.study.search import Descent, starting_points
 from tracecad.sim.study.space import Space
@@ -88,12 +89,13 @@ def test_a_curve_must_cover_everything_its_condition_can_reach():
 def test_orderings_replace_forbidden_corners_by_the_admissible_ones_next_to_them():
     space = Space(plan(parameter("falling", 3.3, 3.1, 3.7), parameter("rising", 3.8, 3.6, 4.0), parameter("other"),
                        orderings=[{"lower": "falling", "upper": "rising", "gap": 0.05}]))
-    forbidden = (1.0, -1.0, 1.0)
+    assert [axis.id for axis in space.axes] == ["falling", "other", "rising"]  # In the order of their names.
+    forbidden = (1.0, 1.0, -1.0)
     admitted = [space.vector(position) for position in space.admit(forbidden)]
     assert [(vector["falling"], vector["rising"]) for vector in admitted] == [
         (pytest.approx(3.55), 3.6), (3.7, pytest.approx(3.75))]
     assert all(vector["other"] == 1.0 and vector["falling"] + 0.05 <= vector["rising"] for vector in admitted)
-    assert space.admit((-1.0, 1.0, -1.0)) == [(-1.0, 1.0, -1.0)]
+    assert space.admit((-1.0, -1.0, 1.0)) == [(-1.0, -1.0, 1.0)]
 
 
 def test_nominal_values_must_respect_the_orderings():
@@ -188,12 +190,53 @@ def test_a_member_of_a_group_that_only_feeds_a_flat_curve_is_idle():
     assert idle_among(plan(parameter("a"), parameter("b"), derived=[flat], **LOT), lambda levels: levels, ["result"]) == ("a",)
 
 
-def test_only_allowed_inputs_show_that_something_acts():
+@pytest.mark.parametrize("methods", [{}, {"search": {"max_runs": 200}}, {"sampling": {"kind": "latin_hypercube", "samples": 40, "seed": 1}}])
+def test_only_allowed_inputs_show_that_something_acts(methods):
     """The falling threshold only decides whether the part refuses the pair, and the ordering rules that out."""
     declared = plan(parameter("falling", 3.3, 3.1, 3.7), parameter("rising", 3.8, 3.6, 4.0),
-                    orderings=[{"lower": "falling", "upper": "rising", "gap": 0.05}])
+                    orderings=[{"lower": "falling", "upper": "rising", "gap": 0.05}], **methods)
     assert idle_among(declared, lambda levels: "refused" if levels[0] + 0.05 > levels[1] else levels[1],
                       ["falling", "rising"]) == ("falling",)
+
+
+@pytest.mark.parametrize("methods", [{"sampling": {"kind": "monte_carlo", "samples": 64, "seed": 11}}, {"search": {"max_runs": 200}}])
+def test_an_input_may_act_only_where_two_orderings_leave_it_a_narrow_band(methods):
+    """x and y stay within 0.08 of each other. So x can move only a little from anywhere, and it acts only around 0.5."""
+    above = [curve(f"above-{name}", name, [[-1.0, -0.92], [1.0, 1.08]]) for name in "xy"]
+    bump = curve("bump", "x", [[-1.0, 0.0], [0.25, 0.0], [0.5, 1.0], [0.75, 0.0], [1.0, 0.0]])
+    drawn = {"distribution": {"kind": "uniform", "justification": "invented for this test"}} if "sampling" in methods else {}
+    declared = plan(parameter("x", **drawn), parameter("y", **drawn), derived=[*above, bump], one_at_a_time=None, **methods,
+                    orderings=[{"lower": "x", "upper": "above-y"}, {"lower": "y", "upper": "above-x"}])
+    assert idle_among(declared, lambda levels: levels, ["bump", "y"]) == ()
+    assert idle_among(declared, lambda levels: levels[1], ["bump", "y"]) == ("bump",)
+
+
+@pytest.mark.parametrize("drawn, follow", [
+    ({}, lambda x: 2 ** x), ({"distribution": {"kind": "uniform", "justification": "invented for this test"}}, lambda x: 1.25 + 0.75 * x)],
+    ids=["positions", "shares of distributions"])
+def test_the_members_of_an_axis_stay_together_wherever_the_check_looks(drawn, follow):
+    """x is linear and y logarithmic, and an ordering often ends their way. Drawn from distributions, both lie at the same share."""
+    declared = plan(parameter("x", **drawn), parameter("y", 1.0, 0.5, 2.0, scale="log", **drawn), parameter("cap", 0.5, -0.2, 0.9, **drawn),
+                    correlations=[{"id": "lot", "together": ["x", "y"], "reason": "one reel"}], orderings=[{"lower": "x", "upper": "cap"}],
+                    one_at_a_time=None, sampling={"kind": "monte_carlo", "samples": 50, "seed": 1})
+    space = Space(declared)
+    moves = list(reach._moves(space, lambda index: True))
+    from_samples = moves[-len([*reach._visited(space)]):]
+    assert len(from_samples) > 10 and all(vector["x"] <= vector["cap"] for _, *pair in moves for vector in pair)
+    assert all(vector["y"] == pytest.approx(follow(vector["x"])) for _, *pair in from_samples for vector in pair)
+    assert all(vector["y"] == pytest.approx(2 ** vector["x"]) for _, *pair in moves[:4] for vector in pair)  # The first ones go to the bounds.
+
+
+def test_an_input_may_act_only_at_its_nominal_value_while_another_one_is_away_from_its_own():
+    declared = plan(parameter("a"), parameter("b"), one_at_a_time=None, search={"max_runs": 200})
+    assert idle_among(declared, lambda levels: (levels[0] == 0 and levels[1] > 0.3, levels[1]), ["a", "b"]) == ()
+
+
+def test_the_refusal_also_lists_how_far_an_ordering_lets_the_input_go():
+    """From the single change of b to 0.75, a can go up to there."""
+    declared = plan(parameter("a", -0.5), parameter("b", 0.5), orderings=[{"lower": "a", "upper": "b"}], one_at_a_time={"levels_per_side": 2})
+    with pytest.raises(ValueError, match=r"a changed nothing through target of a at any of the \d+ levels tried: .*, 0\.75, "):
+        refuse_idle(Space(declared), [("a", "target of a"), ("b", "target of b")], lambda levels: levels[1])
 
 
 def test_the_refusal_counts_and_lists_the_levels_that_were_tried():
@@ -239,7 +282,7 @@ def test_samples_repeat_by_seed_and_ignore_added_axes(kind):
     three = Space(plan(parameter("a"), parameter("new"), parameter("b"))).axes
     draw = designs.SAMPLERS[kind]
     assert draw(two, 20, 3) == draw(two, 20, 3) != draw(two, 20, 4)
-    assert [(a, b) for a, _, b in draw(three, 20, 3)] == draw(two, 20, 3)
+    assert [(a, b) for a, b, _ in draw(three, 20, 3)] == draw(two, 20, 3)  # The axes are in the order of their names.
 
 
 # Distributions and estimates
@@ -370,6 +413,40 @@ def test_a_descent_asks_for_every_allowed_neighbour(sign):
     assert descend(space, one_step_along, space.nominal, finest_step=step)[0].margin == -1.0
 
 
+@pytest.mark.parametrize("seed", range(40))
+def test_a_descent_that_is_not_blind_ends_where_every_neighbour_was_measured(seed):
+    """Rough ground with holes: whatever the way there was like, no neighbour of the end is lower by more than the resolution."""
+    draw = random.Random(seed)
+    space, step, resolution = Space(plan(parameter("a"), parameter("b"))), 1 / 16, draw.choice([1e-9, 0.02, 0.3])
+    waves = [(draw.uniform(-6, 6), draw.uniform(-6, 6), draw.uniform(0, 6)) for _ in range(3)]
+    known = {}
+
+    def ground(position):
+        if random.Random(f"{seed} {position}").random() < 0.1:
+            return None
+        return known.setdefault(position, sum(math.sin(a * position[0] + b * position[1] + c) for a, b, c in waves))
+
+    descent = Descent(space, (0.0, 0.0), sum(math.sin(c) for *_, c in waves), finest_step=step, resolution=resolution)
+    known[0.0, 0.0] = descent.margin
+    while not descent.converged:
+        rated = {position: ground(position) for position in descent.wanted}
+        descent.learn({position: margin for position, margin in rated.items() if margin is not None})
+    neighbours = {tuple(max(-1.0, min(1.0, value + change)) for value, change in zip(descent.position, moved, strict=True))
+                  for moved in ((step, 0), (-step, 0), (0, step), (0, -step))} - {descent.position}
+    assert descent.blind == any(position not in known for position in neighbours)
+    assert all(known[position] >= known[descent.position] - resolution for position in neighbours & known.keys())
+    assert descent.margin == min(known.values())
+
+
+@pytest.mark.parametrize("start", [math.nextafter(0.5, 1), math.nextafter(0.5, 0), 0.5000000000000003])
+def test_a_descent_that_only_repeats_itself_ends(start):
+    """Steps finer than floating point never bring the points of the simplex together. The contract refuses such steps as well."""
+    descent = Descent(Space(plan(parameter("a"))), (start,), 0.0, finest_step=1e-20, resolution=1e-3)
+    for _ in range(400):
+        descent.learn({position: float(position != (start,)) for position in descent.wanted})
+    assert descent.converged
+
+
 def test_descent_survives_cases_that_could_not_be_observed():
     space = Space(plan(parameter("a"), parameter("b")))
     descent = Descent(space, (0.0, 0.0), 0.0, finest_step=1 / 16, resolution=1e-9)
@@ -402,6 +479,7 @@ def test_starting_points_are_not_neighbours():
     ({"orderings": [{"lower": "a", "upper": "missing"}]}, "two declared values"),
     ({"parameters": [parameter("a"), parameter("b", unit="A")], "orderings": [{"lower": "a", "upper": "b"}]}, "one unit"),
     ({"one_at_a_time": None}, "at least one method"),
+    ({"search": {"finest_step": 1e-7}}, "finest_step"),
 ])
 def test_contradictory_plans_are_refused(change, message):
     with pytest.raises(ValidationError, match=message):

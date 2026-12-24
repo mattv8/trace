@@ -35,8 +35,8 @@ class _Suspect:
         subject = f"{self.name} changed nothing{self.through}"
         if not self.tried:
             return f"{subject}, because no input moved it"
-        shown = [" with ".join(f"{member} {value:g}".strip() for member, value in zip(self.members or ("",), level, strict=True))
-                 for level in sorted(self.tried)]
+        shown = [*dict.fromkeys(" with ".join(f"{member} {value:g}".strip() for member, value in zip(self.members or ("",), level, strict=True))
+                                for level in sorted(self.tried))]
         hidden = len(shown) - _SHOWN_LEVELS
         return (f"{subject} at {f'any of the {len(shown)} levels' if len(shown) > 1 else 'the only level'} tried: "
                 f"{', '.join(shown[:_SHOWN_LEVELS])}{f' and {hidden} more' if hidden > 0 else ''}")
@@ -50,7 +50,7 @@ def refuse_idle(space: Space, targets: Sequence[tuple[str, str]], circuit: Calla
     the study, so they may not cancel each other. Every member and every target also has to change the circuit
     alone, so that one with an effect cannot hide another one without.
     """
-    build = cache(circuit)
+    build, nominal = cache(circuit), space.vector(space.nominal)
     suspects = _suspects(space, targets)
 
     def is_open(axis: int) -> bool:
@@ -62,7 +62,7 @@ def refuse_idle(space: Space, targets: Sequence[tuple[str, str]], circuit: Calla
             if any(build(first) != build(second) for first, second in pairs):
                 suspects.remove(suspect)
             elif pairs or not suspect.through:  # A curve can leave a target where it was. Then nothing was tried.
-                suspect.tried.add(suspect.level(after))
+                suspect.tried |= {suspect.level(before), suspect.level(after)} - {suspect.level(nominal)}
         if not suspects:
             return
     explained = set().union(*(suspect.axes for suspect in suspects if suspect.through))
@@ -103,8 +103,8 @@ def _suspects(space: Space, targets: Sequence[tuple[str, str]]) -> list[_Suspect
 def _moves(space: Space, is_open: Callable[[int], bool]) -> Iterator[Move]:
     """The vectors before and after an axis that is still open moves alone, both allowed by the orderings.
 
-    It moves to its bounds first, and then to the bends of the curves that follow it and to the levels that the
-    study visits.
+    It moves to its bounds first, and then to the bends of the curves that follow it. Last it moves to the levels that
+    the study visits, from nominal and from both bounds, or from as near to these as the orderings allow.
     """
     for before in _surroundings(space):
         for index, axis in enumerate(space.axes):
@@ -116,11 +116,11 @@ def _moves(space: Space, is_open: Callable[[int], bool]) -> Iterator[Move]:
             for before in _surroundings(space):
                 if is_open(index):
                     yield from _moves_of(space, index, before, bends)
-    for after in _visited(space):
-        for index, axis in enumerate(space.axes):
-            before = after | {parameter.id: parameter.nominal for parameter, _ in axis.members}
-            if is_open(index) and before != after and not space.violated(space.values(before)):
-                yield index, before, after
+    for produce, point, ends in _visited(space):
+        for index, coordinates in enumerate(ends):
+            for end in coordinates:
+                if is_open(index) and (moved := _toward(space, produce, point, index, end)) != point:
+                    yield index, produce(moved), produce(point)
 
 
 def _surroundings(space: Space) -> Iterator[Position]:
@@ -137,6 +137,17 @@ def _moves_of(space: Space, index: int, before: Position, coordinates: Iterable[
         for after in space.admit(replaced(before, index, coordinate)):
             if after != before and after == replaced(before, index, after[index]):
                 yield index, space.vector(before), space.vector(after)
+
+
+def _toward(space: Space, produce: planned.Produce, point: Position, index: int, end: float) -> Position:
+    """An allowed point with one axis moved to this end, or as far toward it as the orderings allow.
+
+    Only the coordinate of the axis moves, so that its members stay together as they do in the study.
+    """
+    def is_allowed(coordinate: float) -> bool:
+        return not space.violated(space.values(produce(replaced(point, index, coordinate))))
+
+    return replaced(point, index, end if is_allowed(end) else _crossing(is_allowed, True, end, point[index]))
 
 
 def _bends(space: Space, index: int) -> list[float]:
@@ -163,10 +174,18 @@ def _crossing(function: Callable[[float], float], level: float, left: float, rig
     return right
 
 
-def _visited(space: Space) -> Iterator[Vector]:
-    """Inputs between the bounds that the study runs itself, or some of them where there are many."""
+def _visited(space: Space) -> Iterator[tuple[planned.Produce, Position, list[tuple[float, ...]]]]:
+    """Points between the bounds that the study runs itself, or some of them where there are many.
+
+    Each comes with what makes inputs of it and with the ends of every axis: nominal and both bounds, or the lowest and
+    the highest share that the samples draw from the distributions.
+    """
+    bounds = [(0.0, axis.low, axis.high) for axis in space.axes]
     for found in planned.single_changes(space).values():
-        yield from map(space.vector, found)
-    yield from (vector for vector, _ in islice(planned.samples(space), _MOST_POINTS))
+        yield from ((space.vector, position, bounds) for position in found)
+    produce, drawn = planned.draws(space)
+    ends = bounds if space.undistributed else [(min(shares), max(shares)) for shares in zip(*drawn, strict=True)]
+    yield from ((produce, point, ends) for point in islice(drawn, _MOST_POINTS))
     if search := space.plan.search:
-        yield from map(space.vector, islice(planned.scattered(space, planned.batch(search), search.seed), _MOST_POINTS))
+        scattered = planned.scattered(space, planned.batch(search), search.seed)
+        yield from ((space.vector, position, bounds) for position in islice(scattered, _MOST_POINTS))

@@ -14,7 +14,7 @@ import pytest
 
 from tracecad.sim import matrix
 from tracecad.sim.matrix import CaseResult, MatrixReport, Unavailable
-from tracecad.sim.study import engine
+from tracecad.sim.study import designs, engine, planned
 from tracecad.sim.study import replay as replaying
 from tracecad.sim.study.command import execute
 from tracecad.sim.study.engine import REFINEMENT, Problem, run_study
@@ -140,6 +140,18 @@ def test_the_headline_shows_the_lowest_margin_of_all_runs(fine, lowest, case):
     assert json.loads(report.to_json())["findings"][0]["lowest"]["margin"] == lowest
 
 
+def only_finer(case):
+    """The normal runs give a value that is too large to compare, and the finer one breaks the bound."""
+    return {"a": 2 + case.axes["x"], "b": -1.0 if REFINEMENT in case.axes else 1e308}, [], solved(case)
+
+
+def test_a_margin_that_only_a_finer_run_shows_is_shown():
+    report = study(only_finer, objectives=[Objective("a", "minimum", 0.0), Objective("b", "minimum", 0.0)], refinable=True)
+    finding = report.finding("b.minimum")
+    assert report.status == "fail" and (finding.worst, finding.lowest.margin, finding.lowest.case) == (None, -1.0, "refinement-one-at-a-time-0001")
+    assert "FAIL b.minimum" in report.summary() and "never measured" not in report.summary()
+
+
 def two_bounds(case):
     """`a` is worst at x = -1 and `b` at x = 1, where only finer steps show that `a` breaks its bound too."""
     x, fine = case.axes["x"], REFINEMENT in case.axes
@@ -154,13 +166,14 @@ def test_a_finer_run_is_judged_by_every_bound():
 
 
 def one_deck(case, digests=(None, None), value=1.0):
-    """The same result every time, with the digest for normal or that for finer settings."""
+    """Lowest at nominal, with the digest for normal or that for finer settings."""
     digest = digests[REFINEMENT in case.axes]
-    return {"out": value}, [], SOLVER if digest is None else {**SOLVER, "compiled_sha256": digest}
+    return {"out": value + abs(case.axes["x"])}, [], SOLVER if digest is None else {**SOLVER, "compiled_sha256": digest}
 
 
 @pytest.mark.parametrize("digests, is_shown", [
-    (("deck", "finer deck"), True), (("deck", "deck"), False), ((None, None), False), (("deck", None), False)])
+    (("deck", "finer deck"), True), (("deck", "deck"), False), ((None, None), False), (("deck", None), False),
+    ((None, "finer deck"), False), (("", "finer deck"), False), (("deck", ""), False)])
 def test_a_finer_run_has_to_show_that_its_settings_differ(digests, is_shown):
     """An evaluator can promise finer settings and ignore them. Then both runs agree, which says nothing about the solver."""
     report = study(partial(one_deck, digests=digests), parameter("x", **UNIFORM), refinable=True, **DRAWN)
@@ -229,6 +242,7 @@ def test_only_a_finding_that_names_its_assertion_and_a_colon_is_missing_evidence
 
 WRONG_BOUNDS = [
     ("limit", math.nan), ("limit", math.inf), ("limit", -math.inf), ("limit", "0"), ("limit", None), ("limit", True), ("limit", 10 ** 400),
+    ("limit", 2 ** 53 + 1), ("limit", -2 ** 53 - 1),  # A float rounds these, and so would every comparison.
     ("bound", "min"), ("bound", ""), ("bound", None), ("assertion", ""), ("assertion", "out: low"), ("assertion", None), ("unit", None)]
 
 
@@ -236,6 +250,11 @@ WRONG_BOUNDS = [
 def test_a_bound_that_nothing_can_break_is_refused(name, value):
     with pytest.raises((ValueError, TypeError)):
         replace(OUT, **{name: value})
+
+
+@pytest.mark.parametrize("limit", [0, 3, -2 ** 53, 2 ** 53 + 2, 0.1, 1e308])
+def test_a_limit_that_a_float_holds_exactly_is_accepted(limit):
+    assert replace(OUT, limit=limit).limit == limit and isinstance(replace(OUT, limit=limit).limit, float)
 
 
 def test_every_field_of_a_bound_is_checked():
@@ -278,19 +297,33 @@ def test_values_too_large_to_add_up_are_missing_evidence():
     assert report.status == "incomplete" and report.sampling.failing is None and json.loads(report.to_json())
 
 
+def rounded(case, value):
+    return {"out": value}, [], SOLVER
+
+
+@pytest.mark.parametrize("bound, limit, value, status", [
+    ("maximum", 2 ** 53, 2 ** 53 + 1, "incomplete"), ("minimum", -2 ** 53, -2 ** 53 - 1, "incomplete"),
+    ("maximum", 2 ** 53, 2 ** 53 - 1, "pass"), ("maximum", 2 ** 53, 2 ** 53 + 2, "fail"), ("maximum", 2 ** 53 - 1, 2 ** 53 - 1, "pass"),
+    ("minimum", 2 ** 60, 2 ** 60 + 1, "incomplete")])
+def test_a_value_that_was_rounded_onto_its_limit_shows_nothing(bound, limit, value, status):
+    """The case matrix keeps metrics as floats. One of these can stand for a whole number on the wrong side of its limit."""
+    report = study(partial(rounded, value=value), objectives=[Objective("out", bound, limit)])
+    assert report.status == status
+
+
 def enormous(case, stage, value):
     """Every case has a margin of its own, except that those of one stage return this value."""
     return {"out": value if case.id.startswith(stage) else 2.0 + case.axes["x"]}, [], solved(case)
 
 
 @pytest.mark.parametrize("stage", ["nominal", "one-at-a-time", "sampling", "search", "refinement"])
-@pytest.mark.parametrize("value, limit", [(1e308, -1e308), (-1e308, 1e308), (1.5e308, 1.0), (1.5e308, 1.5e308)])
+@pytest.mark.parametrize("value, limit", [(1e308, -1e308), (-1e308, 1e308), (1.5e308, 1.0), (1.5e308, 1.5e308), (2e300, 1.5e300)])
 def test_a_margin_too_large_to_compare_is_missing_evidence(stage, value, limit):
     """Its size, or the sums that a report needs, do not fit into a float, so it shows nothing."""
     report = study(partial(enormous, stage=stage, value=value), parameter("x", **UNIFORM), objectives=(replace(OUT, limit=limit),),
                    refinable=True, one_at_a_time={}, sampling={"kind": "monte_carlo", "samples": 4, "seed": 1}, search={"max_runs": 8})
     named = stage if runs(report, stage) else "nominal"  # Without any usable margin there is no worst case to solve again.
-    assert report.status != "pass" and any(named in problem and "out.minimum" in problem for problem in report.problems)
+    assert report.status != "pass" and any(problem.startswith(f"{named}-") and "out.minimum" in problem for problem in report.problems)
     assert "  ok " not in report.summary() and json.loads(report.to_json())["status"] == report.status
     assert stage != "sampling" or report.sampling.failing is None
 
@@ -345,28 +378,36 @@ def rightful(seen, refinable):
     return "pass"
 
 
+@pytest.mark.parametrize("entry", [MISSING, UNMEASURED, REFUSED])
+def test_without_a_nominal_result_a_study_is_incomplete_and_stops(entry):
+    """A case that shows another metric is a result, so the study goes on. Without any it would explore nothing known."""
+    report = study(partial(answer, coarse={0.0: entry, -1.0: 1.0, 1.0: 3.0}, fine={-1.0: 1.0}), refinable=True, one_at_a_time={}, search={"max_runs": 8})
+    assert report.status == "incomplete" and any("nominal-0001" in problem for problem in report.problems)
+    assert (len(report.records) == 1) == (entry is REFUSED) and report.summary().startswith("INCOMPLETE")
+    assert json.loads(report.to_json())["status"] == "incomplete"
+
+
 def test_random_studies_get_the_verdict_of_an_independent_rule():
     bounds = [Objective(name, side, limit) for (name, side), limit in LIMITS.items()]
     methods = ({"one_at_a_time": {}}, {"extremes": {}}, {"sampling": {"kind": "monte_carlo", "samples": 5, "seed": 1}},
                {"extremes": {}, "search": {"max_runs": 12}})
     trapped = {"orderings": [{"lower": "x", "upper": "y"}, {"lower": "y", "upper": "x"}]}
-    counted, seeds = Counter(), itertools.count()
+    inputs = (("x", "y"), (parameter("x", **UNIFORM), parameter("y", **UNIFORM)))
+    counted, seeds, estimated = Counter(), itertools.count(), 0
     while counted.total() < 500:
         seed = next(seeds)
         draw = random.Random(seed)
         kind, noise, refinable = draw.choice(list(CHANCES)), draw.choice([0.001, 0.05, 0.3]), draw.random() < 0.7
         plan, seen = draw.choice(methods) | (trapped if draw.random() < 0.05 else {}), []
         evaluate = partial(made_up, seed=seed, kind=kind, noise=noise, seen=seen)
-        try:
-            report = study(evaluate, "x", "y", objectives=bounds, refinable=refinable, **plan)
-        except ValueError:
-            assert [metrics for _, _, metrics, _ in seen] == [None]  # Without a nominal result a study stops at once.
-            continue
+        report = study(evaluate, *draw.choice(inputs), objectives=bounds, refinable=refinable, **plan)
         assert report.status == rightful(seen, refinable), (seed, kind, noise, plan, report.summary())
+        estimated += bool(report.sampling and report.sampling.failing)
+        assert not (report.problems and report.sampling and report.sampling.failing), "an estimate next to missing evidence"
         assert (report.status == "pass") == (not report.failures and not report.problems)
         assert (report.status == "fail") == bool(report.failures)
         counted[report.status] += 1
-    assert min(counted[status] for status in ("pass", "fail", "incomplete")) > 80, counted
+    assert min(counted[status] for status in ("pass", "fail", "incomplete")) > 80 and estimated > 20, (counted, estimated)
 
 
 # What a method says it ran
@@ -476,6 +517,31 @@ def test_samples_that_are_all_rejected_show_nothing(distribution):
     assert report.status == "incomplete" and any("sampling" in problem for problem in report.problems)
 
 
+def test_samples_without_distributions_are_coverage_only():
+    report = study(partial(linear, weights=(1.0,), offset=9.0), sampling={"kind": "monte_carlo", "samples": 20, "seed": 3})
+    assert report.status == "pass" and report.sampling.failing is None and report.sampling.interpretation == "coverage"
+    assert "20 samples cover the ranges" in report.sampling.statement and "no probability" in report.sampling.statement
+
+
+@pytest.mark.parametrize("distribution", [{}, UNIFORM])
+def test_a_sample_without_a_result_is_told_with_or_without_distributions(distribution):
+    """Then the samples do not cover the ranges either."""
+    report = study(partial(enormous, stage="sampling-0002", value=1e308), parameter("x", **distribution),
+                   sampling={"kind": "monte_carlo", "samples": 8, "seed": 1})
+    statement = report.sampling.statement
+    assert report.status == "incomplete" and report.problems[0] in statement and "sampling-0002" in statement and "cover" not in statement
+    assert ("declare no distribution: x" in statement) == (not distribution) and report.sampling.failing is None
+
+
+def test_a_single_sample_is_too_little_for_an_estimate():
+    for seed in itertools.count():
+        report = study(partial(linear, weights=(1.0, 1.0), offset=9.0), *({**item, **UNIFORM} for item in HALVES), one_at_a_time={},
+                       sampling={"kind": "monte_carlo", "samples": 4, "seed": seed}, **narrow(0.3, "x"))
+        if report.sampling.samples == 1:
+            break
+    assert report.status == "pass" and report.sampling.failing is None and "too few" in report.sampling.statement
+
+
 def half_answered(case, otherwise):
     """Only inputs below their nominal value have a result."""
     if case.axes["x"] <= 0:
@@ -491,7 +557,7 @@ def test_samples_without_a_result_give_no_probability(otherwise):
                    sampling={"kind": "monte_carlo", "samples": 8, "seed": 1})
     silent = sum(record.vector["x"] > 0 for record in report.records)
     assert 0 < silent < 8 and report.sampling.failing is None and report.sampling.unmeasured == silent
-    assert report.status == "incomplete" and f"{silent} of them were not measured" in report.sampling.statement
+    assert report.status == "incomplete" and report.problems[0] in report.sampling.statement
 
 
 def shifted(case, by, spare=()):
@@ -556,7 +622,20 @@ def test_an_error_that_nobody_measured_leaves_no_probability():
     """The finer runs show `out` but not `steady`, so nobody knows how exact that bound's margins are."""
     report = study(partial(shifted, by=0.0, spare=("steady",)), parameter("x", **UNIFORM), refinable=True, objectives=TWO_BOUNDS, **DRAWN)
     assert report.status != "pass" and report.sampling.failing is None
-    assert "steady.minimum" in report.sampling.statement and "%" not in report.sampling.statement
+    assert report.problems[0] in report.sampling.statement and "steady" in report.sampling.statement and "%" not in report.sampling.statement
+
+
+def test_an_estimate_does_not_stand_next_to_missing_evidence():
+    """The finer run of the worst case of `a` has no result. That of `b` measures `a` too, but at another case."""
+    def evaluate(case):
+        x = case.axes["x"]
+        if REFINEMENT in case.axes and x < 0:
+            raise Unavailable("no licence")
+        return {"a": 2 + x, "b": 2 - x}, [], solved(case)
+
+    report = study(evaluate, parameter("x", **UNIFORM), objectives=(Objective("a", "minimum", 0.0), Objective("b", "minimum", 0.0)),
+                   refinable=True, one_at_a_time={}, **DRAWN)
+    assert report.status == "incomplete" and report.sampling.failing is None and report.problems[0] in report.sampling.statement
 
 
 def test_a_latin_hypercube_claims_no_interval():
@@ -608,10 +687,10 @@ def blind(case):
     return bowl(case)
 
 
-def half_blind(case, everywhere=False):
+def half_blind(case):
     """The bowl without its margin next to its lowest point, where the descents end, and with that of `flat`."""
     metrics, findings, provenance = bowl(case)
-    if everywhere or 0 < metrics["out"] + 0.004 < 1e-3:
+    if 0 < metrics["out"] + 0.004 < 1e-3:
         del metrics["out"]
     return metrics, findings, provenance
 
@@ -621,6 +700,12 @@ def narrow(share, *names):
     depths = [{"id": f"depth-{name}", "of": name, "curve": [[0.0, 0.5], [0.5, 0.0], [1.0, 0.5]], **SOURCED} for name in names]
     window = {"id": "window", "of": names[0], "curve": [[0.0, share / 2], [1.0, share / 2]], **SOURCED}
     return {"derived": [*depths, window], "orderings": [{"lower": depth["id"], "upper": "window"} for depth in depths]}
+
+
+def unseen(case):
+    """The bowl, but no case at all shows its margin."""
+    metrics, findings, provenance = bowl(case)
+    return {"flat": metrics["flat"]}, findings, provenance
 
 
 def far_blind(case):
@@ -644,7 +729,8 @@ ENDINGS = [
     (bowl, {"search": {"max_runs": 200}}, "nothing worse nearby", "nothing to follow"),
     (blind, {"extremes": {}, "search": {"max_runs": 200}}, "a neighbour could not be measured", "nothing to follow"),
     (half_blind, {"search": {"max_runs": 200}}, "a neighbour could not be measured", "nothing to follow"),
-    (partial(half_blind, everywhere=True), {"search": {"max_runs": 200}}, "no measured point", "nothing to follow"),
+    (unseen, {"search": {"max_runs": 200}}, "no measured point", "nothing to follow"),
+    (unseen, {"search": {"max_runs": 200}, **narrow(0.0, "x", "y")}, "no measured point", "no new admissible point"),
     (bowl, {"search": {"max_runs": 200}, **narrow(0.0, "x", "y")}, "no new admissible point", "no new admissible point")]
 
 
@@ -669,10 +755,41 @@ def test_a_batch_without_an_allowed_point_does_not_end_the_search(seed):
     assert report.search.runs == runs(report, "search") == 8 and report.search.endings == {"out.minimum": "nothing to follow"}
 
 
-def test_a_search_that_finds_no_allowed_point_says_how_many_it_drew():
+@pytest.mark.parametrize("plan, is_told", [
+    ({"search": {"max_runs": 8}}, False), ({"one_at_a_time": {}}, False), ({"one_at_a_time": {}, "search": {"max_runs": 8}}, True)])
+def test_a_study_says_that_other_methods_change_the_way_of_its_search(plan, is_told):
+    report = study(partial(linear, weights=(1.0,), offset=9.0), **plan)
+    assert any("max_runs" in limitation for limitation in report.limitations) == is_told
+    assert ("can find a case that this one missed" in report.summary()) == is_told
+
+
+def test_a_search_that_finds_no_allowed_point_says_how_many_it_drew(monkeypatch):
+    drawn, scattered = [], planned.scattered
+    monkeypatch.setattr(planned, "scattered", lambda space, count, seed: drawn.append(count) or scattered(space, count, seed))
     report = study(partial(linear, weights=(0.0, 0.0)), *HALVES, search={"max_runs": 8}, **narrow(0.0, "x", "y"))
-    assert report.search.runs == 0 and report.search.draws >= 1000
+    assert report.search.runs == 0 and report.search.draws == sum(drawn) == 1000
     assert f"in {report.search.draws} draws" in report.search.statement and report.status == "incomplete"
+    assert "0 of 0 descents reached a local minimum. Why" in report.search.statement  # Nothing to explain about steps.
+
+
+def gentle(case):
+    """Next to x = -1 the margin is lower by less than the search resolves, and the point after that has no result."""
+    x = case.axes["x"]
+    if x == -0.96875:
+        raise Unavailable("no licence")
+    return {"out": {-1.0: 1.0, -0.984375: 0.9995}.get(x, 2.0)}, [], SOLVER
+
+
+def test_a_descent_that_ends_with_a_small_step_names_what_it_resolves():
+    report = study(gentle, one_at_a_time={}, search={"max_runs": 8, "starts": 1})
+    assert report.finding("out.minimum").lowest.margin == 0.9995 and report.search.endings == {"out.minimum": "nothing worse nearby"}
+    assert report.search.resolution == 1e-3 and "0.1%" in report.search.statement and "0.015625" in report.search.statement
+
+
+def test_a_trapped_search_still_follows_what_the_other_methods_have_found():
+    """Only x = 0.5 is allowed for x, so no draw gives a new point. The single changes of y are there to descend from."""
+    report = study(partial(linear, weights=(0.0, 1.0), offset=9.0), *HALVES, one_at_a_time={}, search={"max_runs": 80}, **narrow(0.0, "x"))
+    assert report.search.draws == 1000 and report.search.descents > 0 and report.search.endings == {"out.minimum": "nothing worse nearby"}
 
 
 def test_all_allowed_neighbours_are_measured_before_a_descent_ends():
@@ -729,6 +846,7 @@ def test_moving_inputs_alone_does_not_turn_into_a_search():
     report = study_of_a_sum(one_at_a_time={})
     assert {record.stage for record in report.records} == {"nominal", "one-at-a-time"}
     assert len(report.records) == 1 + 2 * INPUTS and report.finding("out.minimum").worst.margin == -0.5
+    assert report.finding("out.minimum").explained is None and "margin regained" not in report.summary()
 
 
 def test_explaining_a_worst_case_has_a_fixed_cost():
@@ -784,6 +902,292 @@ def test_the_report_records_derived_values_too():
         ({"x": 0.0}, {"volts": 5.0}), ({"x": -1.0}, {"volts": 4.0}), ({"x": 1.0}, {"volts": 6.0})]
 
 
+# Another method, or another order of the inputs, never makes a study look better
+
+def against(case, corner):
+    """Only this corner, which no row of the design holds, breaks the bound."""
+    return {"out": 4 - sum(case.axes[name] * sign for name, sign in zip("abcde", corner, strict=True))}, [], SOLVER
+
+
+@pytest.mark.parametrize("more", [{}, {"sampling": {"kind": "monte_carlo", "samples": 8, "seed": 1}}, {"one_at_a_time": {}, "search": {"max_runs": 8}}])
+def test_rows_that_another_method_has_run_still_count_for_the_prediction(more):
+    """Five of the eight samples are rows of the design. The corner that breaks the bound is found through the effects alone."""
+    inputs = [two_valued(name) for name in "abcde"]
+    space = Space(Plan.model_validate({"parameters": inputs, "extremes": {"max_runs": 17}}))
+    corner = next(corner for corner in itertools.product((-1.0, 1.0), repeat=5) if corner not in planned.corners(space) and corner[0] > 0)
+    report = study(partial(against, corner=corner), *inputs, extremes={"max_runs": 17}, **more)
+    finding = report.finding("out.minimum")
+    assert report.status == "fail" and finding.lowest.margin == -1.0 and report.combination.predicted == ("out.minimum",)
+    assert report.combination.balanced and "All 16 rows" in report.combination.statement
+    assert finding.worst_by_stage["extremes"].margin == -1.0 and finding.main_effects and finding.explained
+
+
+TIED = {(-1.0, -1.0): 1.0, (1.0, 1.0): 1.0, (0.0, -1.0): -2.5}
+
+
+def tied(case, finer=None):
+    """Two corners share the lowest margin of all corners. Only what explains the first one finds the failure."""
+    margin = TIED.get((case.axes["x"], case.axes["y"]), 2.0)
+    if finer and REFINEMENT in case.axes:
+        margin = finer.get((case.axes["x"], case.axes["y"]), margin)
+    return {"out": margin}, [], solved(case)
+
+
+@pytest.mark.parametrize("samples", [0, 2, 40])
+def test_of_equal_worst_cases_none_is_left_out_whichever_ran_first(samples):
+    more = {"sampling": {"kind": "monte_carlo", "samples": samples, "seed": 1}} if samples else {}
+    report = study(tied, two_valued("x"), two_valued("y"), extremes={"max_runs": 4}, **more)
+    finding = report.finding("out.minimum")
+    assert report.status == "fail" and finding.lowest.margin == -2.5
+    assert {tuple(record.vector.values()) for record in report.records} >= {(0.0, -1.0), (-1.0, 0.0), (0.0, 1.0), (1.0, 0.0)}
+
+
+@pytest.mark.parametrize("samples", [0, 2, 40])
+@pytest.mark.parametrize("broken", [(-1.0, -1.0), (1.0, 1.0)])
+def test_equal_worst_cases_are_all_solved_again(samples, broken):
+    more = {"sampling": {"kind": "monte_carlo", "samples": samples, "seed": 1}} if samples else {}
+    plain = partial(tied, finer={broken: -0.5, (0.0, -1.0): 2.0})
+    report = study(lambda case: plain(case) if case.axes["x"] else ({"out": 2.0}, [], solved(case)), two_valued("x"), two_valued("y"),
+                   refinable=True, extremes={"max_runs": 4}, **more)
+    finding = report.finding("out.minimum")
+    assert report.status == "fail" and finding.lowest.margin == -0.5 and finding.worst.margin == 1.0 and finding.sharing == 2
+    assert "2 cases share the worst margin exactly, and 2 of them were" in report.summary()
+
+
+def test_at_most_four_of_many_equal_worst_cases_are_looked_at():
+    """Every corner is clipped to the same margin. The order in which they are taken is that of their inputs by name."""
+    report = study(lambda case: ({"out": 1.0 if case.axes["x"] else 2.0}, [], solved(case)), "z", "y", "x", refinable=True, extremes={"max_runs": 8})
+    finding = report.finding("out.minimum")
+    finer = [record.vector for record in report.records if record.stage == "refinement"]
+    first = [{"x": -1.0, "y": y, "z": z} for y in (-1.0, 0.0) for z in (-1.0, 0.0, 1.0)][:4]
+    assert finding.sharing >= 8 and len(finer) == 4 and all(vector in finer for vector in first)
+    assert f"{finding.sharing} cases share the worst margin exactly, and 4 of them were" in report.summary() and report.status == "pass"
+
+
+def test_the_verdict_misses_the_finer_run_of_any_of_four_equal_worst_cases():
+    report = study(tied, "x", "y", refinable=True, extremes={"max_runs": 4})
+    normal = tuple(record for record in report.records if record.stage != "refinement" and record.vector != {"x": 0.0, "y": -1.0})
+    corner = next(record for record in normal if record.vector == {"x": 1.0, "y": 1.0})
+    other = next(record for record in normal if record.vector == {"x": -1.0, "y": -1.0})
+    finer = {}
+    for record in (corner, other):
+        name = f"refinement-{record.id}"
+        result = replace(record.result, case=matrix.Case(name, record.vector), provenance={**record.result.provenance, "compiled_sha256": "finer"})
+        finer[record.id] = replace(record, id=name, result=result)
+    evidence = Evidence((OUT,), (), normal, finer, {"extremes": 4})
+    assert judge(evidence).status == "pass"
+    for missing in finer:
+        verdict = judge(replace(evidence, refined={case: record for case, record in finer.items() if case != missing}))
+        assert verdict.status == "incomplete" and any(missing in gap and "not solved again" in gap for gap in verdict.gaps)
+
+
+PLATEAU = {(-1.0, -1.0, -1.0): 1.0, (0.0, -1.0, -1.0): 1.0, (0.0, 0.0, -1.0): -2.5}
+
+
+@pytest.mark.parametrize("more", [{}, {"one_at_a_time": {}}, {"sampling": {"kind": "monte_carlo", "samples": 9, "seed": 2}}])
+def test_an_explanation_goes_on_over_a_plateau(more):
+    """Putting x back changes nothing. From there, putting y back finds the failure."""
+    def evaluate(case):
+        return {"out": PLATEAU.get(tuple(case.axes[name] for name in "xyz"), 2.0)}, [], solved(case)
+
+    report = study(evaluate, *map(two_valued, "xyz"), refinable=True, extremes={"max_runs": 8}, **more)
+    assert report.status == "fail" and report.finding("out.minimum").lowest.margin == -2.5
+
+
+def test_an_explanation_goes_two_rounds_deep_and_no_further():
+    """Only x acts, so putting other inputs back leads from one worst case to the next."""
+    report = study(lambda case: ({"out": 2.0 + case.axes["x"]}, [], solved(case)), "x", *"pqrs", extremes={"max_runs": 32})
+    back = {list(record.vector.values()).count(0.0) for record in report.records if record.stage == "attribution"}
+    assert report.finding("out.minimum").sharing > 16 and back == {1, 2}
+
+
+def test_the_finer_details_name_the_same_case_whichever_ran_first():
+    """Two corners share the worst margin, also with finer settings."""
+    def evaluate(case):
+        is_worst = case.axes["x"] == case.axes["y"] != 0
+        return {"out": (0.5 if REFINEMENT in case.axes else 1.0) if is_worst else 2.0}, [], solved(case)
+
+    reports = [study(evaluate, two_valued("x"), two_valued("y"), refinable=True, extremes={"max_runs": 4}, **more)
+               for more in ({}, {"sampling": {"kind": "monte_carlo", "samples": 2, "seed": 1}})]
+    named = [report.record(report.finding("out.minimum").refined.case).vector for report in reports]
+    assert named[0] == named[1]
+
+
+def test_drawn_samples_leave_room_for_the_cases_that_can_be_explained():
+    """Half of the box is clipped to the same margin. Samples from distributions have no position, so nothing explains them."""
+    drawn = [parameter(name, **UNIFORM) for name in ("a", "x")]
+    report = study(lambda case: ({"out": max(1.0, 1.0 + case.axes["x"])}, [], solved(case)), *drawn,
+                   sampling={"kind": "monte_carlo", "samples": 200, "seed": 1}, search={"max_runs": 8})
+    finding = report.finding("out.minimum")
+    assert finding.sharing > 90 and finding.explained is not None and report.record(finding.explained).stage != "sampling"
+    unique = study(lambda case: ({"out": 9.0 + case.axes["a"] + case.axes["x"] / 3}, [], solved(case)), *drawn, extremes={"max_runs": 4})
+    assert unique.finding("out.minimum").sharing == 1 and "share the worst" not in unique.summary()
+
+
+def test_a_failure_names_the_same_case_whichever_ran_first():
+    report = study(lambda case: ({"out": -abs(case.axes["x"])}, [], solved(case)), "x", "y", extremes={"max_runs": 4})
+    told = {judge(Evidence((OUT,), (), records, None, {"extremes": 4})).failures for records in (report.records, report.records[::-1])}
+    assert len(told) == 1 and report.failures in told and report.finding("out.minimum").lowest.case in report.failures[0]
+
+
+def test_a_search_starts_from_the_worst_corner_whoever_has_run_it():
+    """Two-valued samples run all corners first. They add nothing, so the search has to take the same way."""
+    declared, evaluate = {"parameters": [two_valued(name) for name in "xyz"]}, landscape(4, "xyz")
+    methods = {"extremes": {"max_runs": 8}, "search": {"max_runs": 40, "starts": 1}}
+    sampled = {"sampling": {"kind": "monte_carlo", "samples": 60, "seed": 1}}
+    without, with_samples = (outcome(declared, evaluate, chosen, False) for chosen in (methods, methods | sampled))
+    assert runs(with_samples, "extremes") == 0 and runs(with_samples, "sampling") == 8 and runs(without, "search") > 20
+    assert solved_inputs(without) == solved_inputs(with_samples) and without.search == with_samples.search
+
+
+def test_samples_do_not_replace_the_points_that_a_search_looks_at_first():
+    inputs = [parameter(name) for name in "xy"]
+    plan = {"parameters": inputs, "search": {"max_runs": 40, "seed": 3}, "sampling": {"kind": "monte_carlo", "samples": 5, "seed": 1}}
+    space = Space(Plan.model_validate(plan))
+    own = [space.vector(position) for position in planned.scattered(space, planned.batch(space.plan.search), 3)]
+    ran = [record.vector for record in outcome({"parameters": inputs}, landscape(5, "xy"), {name: plan[name] for name in ("search", "sampling")}, False).records]
+    assert len(own) == 10 and all(vector in ran for vector in own)
+
+
+def hollow(case):
+    """Lowest inside, at (0.4, 0.4). The bounds of a search's worst case are run only to explain it."""
+    return {"out": sum((case.axes[name] - 0.4) ** 2 for name in "xy") - 0.1}, [], SOLVER
+
+
+def test_the_explained_case_is_the_worst_one_and_a_search_also_tries_its_bounds():
+    search = study(hollow, "x", "y", search={"max_runs": 60}).finding("out.minimum")
+    assert search.explained == search.worst.case and set(search.interior) == {"x", "y"}
+    sampled = study(hollow, "x", "y", sampling={"kind": "monte_carlo", "samples": 30, "seed": 1}, extremes={"max_runs": 4}).finding("out.minimum")
+    assert sampled.explained == sampled.worst.case and sampled.worst.margin < 0 < sampled.worst_by_stage["extremes"].margin
+
+
+def test_a_prediction_that_is_a_row_already_leaves_room_for_the_next_one():
+    """Two bounds, 16 rows and a budget of 17. The effects for the first bound lead to one of the rows."""
+    space = Space(Plan.model_validate({"parameters": [parameter(name) for name in "abcde"], "extremes": {"max_runs": 17}}))
+    rows = planned.corners(space)
+    other = next(corner for corner in itertools.product((-1.0, 1.0), repeat=5) if corner not in rows)
+
+    def evaluate(case):
+        return {name: 4 - sum(case.axes[axis] * sign for axis, sign in zip("abcde", corner, strict=True)) for name, corner in (("a", rows[3]), ("b", other))}, [], SOLVER
+
+    report = study(evaluate, *"abcde", objectives=[Objective("a", "minimum", -9.0), Objective("b", "minimum", 0.0)], extremes={"max_runs": 17})
+    assert report.combination.predicted == ("a.minimum", "b.minimum") and report.combination.runs == 17 and report.status == "fail"
+
+
+def test_the_nominal_case_costs_no_method_anything():
+    """No input can go below nominal, so one of the 16 rows is the nominal case. That leaves room for the prediction."""
+    inputs = [parameter(name, 0.0, 0.0, 1.0) for name in "abcde"]
+    space = Space(Plan.model_validate({"parameters": inputs, "extremes": {"max_runs": 16}}))
+    corner = next(corner for corner in itertools.product((0.0, 1.0), repeat=5) if corner not in planned.corners(space) and sum(corner) == 3)
+    report = study(partial(against, corner=[1 if high else -1 for high in corner]), *inputs, extremes={"max_runs": 16})
+    assert (runs(report, "nominal"), runs(report, "extremes")) == (1, 16) and report.combination.predicted == ("out.minimum",)
+    assert set(planned.fixed_cases(space)) == {"nominal-0001", *(f"extremes-{number:04d}" for number in range(1, 16))}
+    # Of four corners one is nominal, and one is forbidden with two ways around it. The budget of four pays for all of them.
+    total = {"id": "total", "of": "x", "curve": [[0.0, 0.0], [1.0, 1.0]], "plus": "y", **SOURCED}
+    cap = {"id": "cap", "of": "x", "curve": [[0.0, 1.5], [1.0, 1.5]], **SOURCED}
+    moved = study(partial(linear, weights=(1.0, 1.0), offset=9.0), *(parameter(name, 0.0, 0.0, 1.0) for name in "xy"), derived=[total, cap],
+                  orderings=[{"lower": "total", "upper": "cap"}], extremes={"max_runs": 4}).combination
+    assert (moved.as_planned, moved.replacements_found, moved.replacements_run, moved.runs) == (3, 2, 2, 4)
+
+
+def landscape(seed, names):
+    """A rough response of two metrics to any inputs, with holes. Finer settings shift it a little. The order of the inputs does not matter."""
+    names = sorted(names)
+    draw = random.Random(seed)
+    bends = [[(draw.uniform(-1, 1), draw.uniform(-1, 1), draw.uniform(2, 7)) for _ in names] for _ in range(2)]
+    pairs = [{pair: draw.uniform(-1, 1) for pair in itertools.combinations(range(len(names)), 2)} for _ in range(2)]
+    levels, holes, shift = [draw.uniform(0.5, 2.5) * len(names) ** 0.5 for _ in range(2)], draw.choice([0, 0, 0, 0.02]), draw.choice([0, 0.05, 0.5])
+    # Half of the responses have few levels and an end, like a counted result or a clipped margin, so many cases are equal.
+    step, end = (draw.choice([0.5, 1.0, 2.0]), draw.choice([-0.5, 0.5, 1.0, 2.0])) if seed % 2 else (0.0, -math.inf)
+    is_plateau = seed % 4 == 1  # Every margin is one of three. Most are equal, and a few holes lie anywhere between.
+
+    def respond(case):
+        values = [case.axes[name] for name in names]
+        chance = random.Random(f"{seed} {values}")
+        if chance.random() < holes:
+            raise Unavailable("no licence")
+        found = [level + sum(a * x + b * math.sin(c * x) for x, (a, b, c) in zip(values, bend, strict=True))
+                 + sum(weight * values[i] * values[j] for (i, j), weight in pair.items()) for level, bend, pair in zip(levels, bends, pairs, strict=True)]
+        if REFINEMENT in case.axes:
+            found = [margin + chance.uniform(-shift, shift) for margin in found]
+        if step:
+            found = [max(end, step * round(margin / step)) for margin in found]
+        if is_plateau:
+            place = random.Random(f"{seed} {[round(value) for value in values]}")
+            found = [place.choice([1.0] * 12 + [2.0] * 4 + [-2.5]) for _ in found]
+        return {"a": found[0], "b": -found[1]}, [], solved(replace(case, axes=dict(sorted(case.axes.items()))))
+    return respond
+
+
+def random_problem(draw):
+    """The declaration of a study without its methods, and the methods that fit it, with small budgets."""
+    names = draw.sample("pqrstuvwxyz", draw.randint(2, 6))
+    nominal = {name: draw.choice([-0.5, 0.0, 0.5]) for name in names}
+    grades = draw.random() < 0.3  # Then every input has only two values in a sample, and samples are corners.
+    inputs = [parameter(name, nominal[name], **({"distribution": two_valued(name)["distribution"]} if grades else draw.choice([{}, UNIFORM]))) for name in names]
+    low, high = sorted(names[:2], key=nominal.get)
+    orderings = [{"lower": low, "upper": high, "gap": 0.2}] if nominal[low] < nominal[high] and draw.random() < 0.5 else []
+    lot = [{"id": "lot", "together": [names[0]], "opposed": [names[-1]], "reason": "one reel"}] if draw.random() < 0.3 and len(names) > 2 else []
+    declared = {"parameters": inputs, "orderings": orderings, "correlations": lot}
+    axes = len(names) - len(lot)
+    budgets = {2 ** axes, designs.screening_runs(axes), designs.screening_runs(axes) + 1, designs.screening_runs(axes) + 3}
+    return declared, {
+        "one_at_a_time": {"levels_per_side": draw.choice([1, 2])},
+        "sampling": {"kind": draw.choice(["monte_carlo", "latin_hypercube"]), "samples": draw.randint(2, 12), "seed": draw.randrange(99)},
+        "extremes": {"max_runs": draw.choice(sorted(budget for budget in budgets if budget >= 4))},
+        "search": {"max_runs": draw.choice([8, 20, 60]), "seed": draw.randrange(99)}}
+
+
+def outcome(declared, evaluate, methods, refinable):
+    bounds = (Objective("a", "minimum", 0.0), Objective("b", "maximum", 0.0))
+    return run_study(Problem("made-up", Plan.model_validate(declared | methods), bounds, evaluate, refinable=refinable))
+
+
+def solved_inputs(report):
+    """All inputs that were solved, with the settings of the solver, whatever the order of the inputs."""
+    return {frozenset(record.result.case.axes.items()) for record in report.records}
+
+
+def test_an_additional_method_never_makes_a_study_look_better():
+    """All that the smaller plan runs belongs to the larger one as well: rows, predictions, explanations and finer runs.
+
+    That cannot hold for a search in the smaller plan. It has a fixed budget and starts from the worst points known,
+    which another method changes.
+    """
+    counted = Counter()
+    for seed in range(260):
+        draw = random.Random(seed)
+        declared, methods = random_problem(draw)
+        larger = draw.sample(sorted(methods), draw.randint(2, 4))
+        smaller = [method for method in larger if method != "search"][:draw.randint(1, len(larger) - 1)]
+        evaluate, refinable = landscape(seed, [item["id"] for item in declared["parameters"]]), draw.random() < 0.5
+        less, more = (outcome(declared, evaluate, {name: methods[name] for name in chosen}, refinable) for chosen in (smaller, larger))
+        told = (seed, smaller, larger, less.status, more.status)
+        assert solved_inputs(less) <= solved_inputs(more), told
+        assert more.status == "fail" or less.status != "fail" and (less.status, more.status) != ("incomplete", "pass"), told
+        for before, after in zip(less.findings, more.findings, strict=True):
+            assert before.lowest is None or after.lowest.margin <= before.lowest.margin, told
+            assert before.explained is None or after.explained is not None, told
+            assert before.main_effects == after.main_effects or not before.main_effects, told
+            assert all(after.worst_by_stage[method].margin <= worst.margin for method, worst in before.worst_by_stage.items()), told
+        predicted = [set(getattr(report.combination, "predicted", ())) for report in (less, more)]
+        assert predicted[0] <= predicted[1], told
+        counted.update([(less.status, more.status), *(["predicted"] if predicted[0] else [])])
+    assert min(counted["pass", "pass"], counted["pass", "fail"], counted["fail", "fail"], counted["predicted"]) >= 15, counted
+
+
+def test_the_order_of_the_inputs_in_the_file_changes_nothing():
+    for seed in range(120):
+        draw = random.Random(seed)
+        declared, methods = random_problem(draw)
+        chosen = {name: methods[name] for name in draw.sample(sorted(methods), draw.randint(1, 4))}
+        evaluate = landscape(seed, [item["id"] for item in declared["parameters"]])
+        first, second = (outcome(declared | {"parameters": inputs}, evaluate, chosen, seed % 2 == 0)
+                         for inputs in (declared["parameters"], draw.sample(declared["parameters"], len(declared["parameters"]))))
+        assert solved_inputs(first) == solved_inputs(second) and first.verdict == second.verdict, (seed, sorted(chosen))
+        assert [finding.lowest for finding in first.findings] == [finding.lowest for finding in second.findings], (seed, sorted(chosen))
+
+
 # Replay
 
 def replayable(case, waveform="wave"):
@@ -832,6 +1236,10 @@ def test_a_replay_in_another_study_is_only_a_comparison(problem, difference):
     (lambda report, case: report["identity"].pop("design_sha256"), "design"),
     (lambda report, case: report["identity"].update(settings="12 V"), "design"),
     (lambda report, case: report["study"]["parameters"][0].update(source="another data sheet"), "study"),
+    (lambda report, case: report["study"]["parameters"][0].pop("source"), "study"),
+    (lambda report, case: report["study"].update(note="new"), "study"), (lambda report, case: report["unbounded"].append("free"), "bounds"),
+    (lambda report, case: case.update(position=None), "inputs"), (lambda report, case: case.update(position={"y": -1.0}), "inputs"),
+    (lambda report, case: case.update(position={"x": -1.0, "y": 0.0}), "inputs"), (lambda report, case: case.update(stage="sampling"), "inputs"),
 ])
 def test_an_edited_report_does_not_replay_identically(change, difference):
     again = replayed(problem_of(), change)
@@ -851,7 +1259,7 @@ def test_inputs_of_another_study_are_refused(inputs):
         replayed(problem_of(), lambda report, case: case.update(inputs=inputs))
 
 
-@pytest.mark.parametrize("value", ["bad", "1.0", None, True, math.nan, math.inf, [1.0]])
+@pytest.mark.parametrize("value", ["bad", "1.0", None, True, math.nan, math.inf, [1.0], 10 ** 400, 2 ** 53 + 1])
 def test_an_input_that_is_no_number_is_refused_by_name_before_anything_runs(value):
     seen = []
     with pytest.raises(ValueError, match="inputs.x"):
@@ -893,10 +1301,10 @@ def edited(data, path, value):
 
 
 def followed(case):
-    """The derived values reach an evaluator only through the design, as they do on a bench."""
+    """The derived values reach an evaluator only through the design, as they do on a bench. The order of the inputs may matter."""
     x, y, z, w = (case.axes[name] for name in "xyzw")
     return {"out": x + 2 * y + z + w + 9, "free": x}, ["free: no acceptance bounds"], {
-        **solved(case), "waveform_sha256": f"{x}, {y}, {z}, {w}", "samples": "7"}
+        **solved(case), "waveform_sha256": f"{[*case.axes.items()]}", "samples": "7"}
 
 
 def rich_problem(**extra):
@@ -942,7 +1350,10 @@ def test_any_changed_value_that_makes_a_case_what_it_is_keeps_its_replay_from_be
 @pytest.mark.parametrize("stage, divisor", [("refinement", 1), ("refinement", 8), ("refinement", None), ("one-at-a-time", 4)])
 def test_a_finer_run_with_other_settings_is_not_identical(stage, divisor):
     """The evaluator tells finer runs from others, but not how much finer they are."""
+    seen = []
+
     def evaluate(case):
+        seen.append(case.axes.get(REFINEMENT))
         return {"out": 1.0}, [], {**SOLVER, "compiled_sha256": str(REFINEMENT in case.axes), "waveform_sha256": "wave"}
 
     problem = replace(problem_of(evaluate), refinable=True)
@@ -953,6 +1364,7 @@ def test_a_finer_run_with_other_settings_is_not_identical(stage, divisor):
     case["inputs"] |= {} if divisor is None else {REFINEMENT: divisor}
     case["provenance"]["compiled_sha256"] = str(divisor is not None)
     assert replaying.replay(problem, replaying.recorded_case(json.dumps(report), case["id"])).differences == ("inputs",)
+    assert seen[-1] == divisor  # What is compared was solved as recorded.
 
 
 def test_a_point_that_the_orderings_forbid_is_not_identical_in_a_search_either():
@@ -986,23 +1398,171 @@ def test_a_case_that_the_report_has_twice_is_refused():
         replaying.recorded_case(json.dumps(data), "one-at-a-time-0001")
 
 
-def moved_as_a_whole(stage, x):
-    """A case whose inputs, position and derived values fit together, under the name of this stage."""
-    def change(report, case):
-        case.update(id=f"{stage}-0001", stage=stage, inputs={"x": x}, position={"x": x}, metrics={"out": x + 2})
-    return change
+def renamed(problem, name, x):
+    """The replay of a case whose inputs, position and derived values fit together, under this name."""
+    report = json.loads(run_study(problem).to_json())
+    case = report["cases"][0]
+    case.update(id=name, stage="refinement" if name.startswith("refinement") else name.rpartition("-")[0],
+                inputs={"x": x}, position={"x": x}, metrics={"out": x + 2})
+    if name.startswith("refinement"):
+        case["inputs"][REFINEMENT] = 4
+    report["cases"] = [case]
+    return replaying.replay(problem, replaying.recorded_case(json.dumps(report), name))
 
 
-@pytest.mark.parametrize("stage, x, chosen", [
-    ("nominal", 0.0, True), ("nominal", 0.5, False), ("one-at-a-time", 1.0, True), ("one-at-a-time", 0.5, False), ("one-at-a-time", 0.0, False),
-    ("extremes", 1.0, False), ("search", 0.5, False), ("sampling", 0.5, False), ("attribution", 0.5, False), ("made-up", 1.0, False)])
-def test_a_case_that_the_study_would_not_run_is_not_identical(stage, x, chosen):
-    """The study only moves its input alone, to both bounds."""
-    report = json.loads(run_study(problem_of()).to_json())
-    moved_as_a_whole(stage, x)(report, report["cases"][1])
-    del report["cases"][0]
-    again = replaying.replay(problem_of(), replaying.recorded_case(json.dumps(report), f"{stage}-0001"))
-    assert again.identical == chosen and again.differences == (() if chosen else ("inputs",))
+ALONE, SEARCHED = {"one_at_a_time": {}}, {"search": {"max_runs": 8}}
+
+
+@pytest.mark.parametrize("plan, name, x, choice", [
+    (ALONE, "nominal-0001", 0.0, "listed"), (ALONE, "one-at-a-time-0001", -1.0, "listed"), (ALONE, "one-at-a-time-0002", 1.0, "listed"),
+    *((ALONE, name, x, "impossible") for name, x in [
+        ("nominal-0001", 0.5), ("nominal-0002", 0.0), ("one-at-a-time-0001", 1.0), ("one-at-a-time-0001", 0.5), ("one-at-a-time-0001", 0.0),
+        ("one-at-a-time-0000", -1.0), ("one-at-a-time-1", -1.0), ("one-at-a-time-0003", 1.0), ("extremes-0001", 1.0), ("search-0001", 0.5),
+        ("sampling-0001", 0.5), ("attribution-0001", 0.5), ("made-up-0001", 1.0), ("refinement-search-0001", 0.5), ("refinement-0001", 0.0),
+        ("refinement-refinement-nominal-0001", 0.0)]),
+    (ALONE, "refinement-nominal-0001", 0.0, "possible"), (SEARCHED, "nominal-0001", 0.0, "listed"),
+    *((SEARCHED, name, 0.123, "possible") for name in ("search-0001", "search-0008", "attribution-0001", "refinement-search-0002")),
+    *((SEARCHED, name, x, "impossible") for name, x in [
+        ("search-0009", 0.123), ("search-0000", 0.123), ("search-00001", 0.123), ("search-0001", 1.5), ("search-0001", 0.0),
+        ("one-at-a-time-0001", -1.0), ("extremes-0001", 1.0)])])
+def test_a_replay_tells_a_case_of_the_study_from_an_invented_one(plan, name, x, choice):
+    """Which way a search takes depends on its results. Such a case can be made up, and still its evaluation is the recorded one."""
+    problem = replace(problem_of(), plan=Plan.model_validate({"parameters": [parameter("x")], **plan}), refinable=True)
+    again = renamed(problem, name, x)
+    assert again.choice == choice and again.identical == (choice != "impossible")
+    assert again.differences == (() if again.identical else ("inputs",))
+    assert ("was not checked" in again.summary()) == (choice == "possible")
+
+
+def random_plan(draw):
+    """Two or six inputs with any methods, some of them correlated, drawn from distributions or in each other's way."""
+    names = draw.choice(["xy", SIX])
+    group = [{"id": "lot", "together": ["x"], "opposed": ["y"], "reason": "one reel"}] if names == "xy" and draw.random() < 0.3 else []
+    ordered = [{"lower": names[0], "upper": names[1], "gap": draw.choice([0.0, 0.5])}] if not group and draw.random() < 0.5 else []
+    methods = {"one_at_a_time": {"levels_per_side": draw.choice([1, 2])}, "extremes": {"max_runs": draw.choice([4, 6]) if names == "xy" else draw.choice([16, 18, 64])},
+               "sampling": {"kind": draw.choice(["monte_carlo", "latin_hypercube"]), "samples": 6, "seed": draw.randrange(99)}, "search": {"max_runs": 12}}
+    chosen = draw.sample(sorted(methods), draw.choice([1, 2, 4]))
+    return Plan.model_validate({
+        "parameters": [parameter(name, 0.5 if name == names[1] else 0.0, **draw.choice([{}, UNIFORM])) for name in names],
+        "correlations": group, "orderings": ordered, **{method: methods[method] for method in chosen}})
+
+
+def two_valued(name):
+    """An input that is at one of its bounds, half of the time each."""
+    return parameter(name, distribution={"kind": "quantiles", "justification": "invented", "quantiles": [[0.0, -1.0], [0.499999, -1.0], [0.500001, 1.0], [1.0, 1.0]]})
+
+
+def plan_of_two_values(_):
+    """Its samples are corners, and one of them can be the corner that the screening design predicts."""
+    return Plan.model_validate({"parameters": [two_valued(name) for name in SIX], "extremes": {"max_runs": 18},
+                                "sampling": {"kind": "monte_carlo", "samples": 60, "seed": 3}})
+
+
+def plan_that_does_not_fit(_):
+    """An ordering leaves three corners, which are samples, and two ways around the fourth. The budget pays for one of these."""
+    grades = {"kind": "quantiles", "justification": "invented", "quantiles": [[0.0, -0.5], [0.499999, -0.5], [0.500001, 1.5], [1.0, 1.5]]}
+    inputs = [two_valued("x"), parameter("y", 0.5, -0.5, 1.5, distribution=grades)]
+    return Plan.model_validate({"parameters": inputs, "extremes": {"max_runs": 4}, "orderings": [{"lower": "x", "upper": "y"}],
+                                "sampling": {"kind": "monte_carlo", "samples": 20, "seed": 3}})
+
+
+@pytest.mark.parametrize("make, seed", [*((random_plan, seed) for seed in range(40)), *((plan_of_two_values, seed) for seed in range(6)),
+                                        (plan_that_does_not_fit, 0)])
+def test_the_cases_that_the_plan_fixes_are_those_that_the_study_runs(make, seed):
+    draw = random.Random(seed)
+    plan = make(draw)
+    weights = [draw.uniform(-1, 1) for _ in plan.parameters]
+    report = run_study(Problem("made-up", plan, (OUT,), partial(linear, weights=weights, offset=9.0)))
+    ran = {record.id: (record.vector, record.position) for record in report.records}
+    space, fixed = Space(plan), planned.fixed_cases(Space(plan))
+    assert fixed == {name: ran.get(name) for name in fixed}
+    depending = [name for name in ran if name not in fixed]
+    assert {name.rpartition("-")[0] for name in depending} <= {"extremes", "search", "attribution"}
+    for name in draw.sample(sorted(ran), min(8, len(ran))):
+        assert planned.choice(space, name, ran[name], bounds=1) == ("listed" if name in fixed else "possible"), name
+        other = draw.choice([known for known in fixed if known != name] or ["nominal-0002"])
+        assert planned.choice(space, other, ran[name], bounds=1) == "impossible", (name, other)
+
+
+def test_the_corner_that_a_design_predicts_cannot_be_proven_either():
+    """Six inputs take a screening design. Two corners outside of it are run, one for each bound, because of its results."""
+    def evaluate(case):
+        total = sum(case.axes.values())
+        return {"out": 9 + 2 * case.axes["f"] - total, "other": 9 + 2 * case.axes["e"] - total}, [], {**solved(case), "waveform_sha256": "wave"}
+
+    problem = Problem("made-up", Plan.model_validate({"parameters": [parameter(name) for name in SIX], "extremes": {"max_runs": 18}}),
+                      (OUT, Objective("other", "minimum", 0.0)), evaluate, {"design": "d"})
+    report = run_study(problem)
+    names = [record.id for record in report.records if record.stage == "extremes"]
+    replays = [replaying.replay(problem, replaying.recorded_case(report.to_json(), name)) for name in names]
+    assert all(again.identical for again in replays) and len(replays) == 18
+    assert ["was not checked" in again.summary() for again in replays] == [False] * 16 + [True] * 2
+
+
+@pytest.mark.parametrize("name, share, bounds, choice", [
+    ("extremes-0017", 1.0, 1, "possible"), ("extremes-0018", 1.0, 1, "impossible"), ("extremes-0018", 1.0, 2, "possible"),
+    ("extremes-0019", 1.0, 3, "impossible"), ("extremes-0017", 0.5, 1, "impossible"), ("extremes-0016", 1.0, 1, "impossible"),
+    ("sampling-0001", 1.0, 1, "impossible")])
+def test_only_a_corner_within_the_budget_can_be_the_predicted_one(name, share, bounds, choice):
+    """The design has 16 rows, the budget leaves room for two corners besides, and each bound has one prediction."""
+    space = Space(Plan.model_validate({"parameters": [parameter(name) for name in SIX], "extremes": {"max_runs": 18}}))
+    rows = planned.corners(space)
+    corner = next(corner for corner in itertools.product((-1.0, 1.0), repeat=6) if corner not in rows)
+    position = tuple(share * coordinate for coordinate in corner)
+    assert len(rows) == 16 and planned.choice(space, name, (space.vector(position), position), bounds) == choice
+
+
+def shuffled(value):
+    """The same JSON with the keys of every object in another order."""
+    if isinstance(value, dict):
+        return {key: shuffled(item) for key, item in reversed(value.items())}
+    return [shuffled(item) for item in value] if isinstance(value, list) else value
+
+
+@pytest.mark.parametrize("extra", [{}, UNIFORM], ids=["with positions", "drawn from distributions"])
+def test_the_order_of_keys_and_the_spelling_of_whole_numbers_do_not_matter(extra):
+    """JSON knows no order of keys, and 1 and 1.0 are one number. A programme that reads and writes a report may change both."""
+    problem = rich_problem(**extra)
+    text = run_study(problem).to_json()
+    respelled = json.dumps(shuffled(json.loads(text, parse_float=lambda digits: int(float(digits)) if float(digits).is_integer() else float(digits))))
+    assert '"nominal": 0,' in respelled
+    for case in {case["stage"]: case["id"] for case in json.loads(text)["cases"]}.values():
+        assert replaying.replay(problem, replaying.recorded_case(respelled, case)).identical, case
+
+
+@pytest.mark.parametrize("change, difference", [
+    (lambda report, case: report["bounds"][0].update(limit=False), "bounds"), (lambda report, case: report.update(refinement=False), "refinement"),
+    (lambda report, case: report["study"]["parameters"][0].update(nominal=False), "study")])
+def test_a_value_of_another_type_is_not_the_same(change, difference):
+    """In Python false equals 0. In a report it does not."""
+    assert replayed(problem_of(), change).differences == (difference,)
+
+
+def test_a_report_that_cannot_be_written_is_refused_before_anything_runs(tmp_path):
+    seen = []
+    problem = problem_of(lambda case: seen.append(case) or replayable(case))
+    for path in (tmp_path, tmp_path / "missing" / "report.json"):
+        with pytest.raises(OSError):
+            execute(problem, argparse.Namespace(workers=1, timeout=1.0, report=path, replay=None))
+    assert not seen
+
+
+def test_a_study_that_is_refused_leaves_the_earlier_report_alone(tmp_path):
+    earlier, options = tmp_path / "report.json", {"workers": 1, "timeout": 1.0, "replay": None}
+    execute(problem_of(), argparse.Namespace(report=earlier, **options))
+    text = earlier.read_text()
+    trapped = {"parameters": [parameter("x"), parameter("y")], "one_at_a_time": {}, "orderings": [{"lower": "x", "upper": "y", "gap": 0.1}]}
+    with pytest.raises(ValueError, match="nominal values break the ordering"):
+        execute(replace(problem_of(), plan=Plan.model_validate(trapped)), argparse.Namespace(report=earlier, **options))
+    assert earlier.read_text() == text and json.loads(text)["status"] == "pass"
+
+
+@pytest.mark.parametrize("execution", [{"workers": 0}, {"timeout_s": math.nan}])
+def test_a_replay_refuses_an_impossible_execution(execution, monkeypatch):
+    monkeypatch.setattr(replaying, "run_matrix", matrix.run_matrix)
+    recorded = replaying.recorded_case(run_study(problem_of()).to_json(), "nominal-0001")
+    with pytest.raises(ValueError, match="workers|case limit"):
+        replaying.replay(problem_of(), recorded, engine.Execution(**execution))
 
 
 def test_inputs_outside_the_ranges_of_the_study_are_not_identical():

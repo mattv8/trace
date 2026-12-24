@@ -1,8 +1,9 @@
 """Decide what the runs of a study have shown. Nothing else may call a study passed."""
 
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from reprlib import repr as shortened
 from typing import Literal, get_args
 
 from ..matrix import CaseResult, MatrixReport
@@ -11,6 +12,14 @@ from .space import Position, Vector
 Bound = Literal["minimum", "maximum"]
 _CIRCUIT = "compiled_sha256"
 _LARGEST = 1e300  # Differences and sums of such numbers, which a report is made of, still fit into a float.
+_FIRST_ROUNDED = 2.0 ** 53  # From here on a float can stand for a whole number next to it.
+MOST_SHARING = 4  # Of the cases that share the worst margin exactly, so many are explained and solved again.
+
+
+def is_exact(value: object) -> bool:
+    """Whether this is a finite number that a float holds without rounding."""
+    return (isinstance(value, int | float) and not isinstance(value, bool)
+            and -sys.float_info.max <= value <= sys.float_info.max and float(value) == value)
 
 
 @dataclass(frozen=True)
@@ -27,11 +36,11 @@ class Objective:
             raise ValueError(f"an assertion needs a name without a colon, not {self.assertion!r}")
         if self.bound not in get_args(Bound):
             raise ValueError(f"{self.assertion}: a bound is a minimum or a maximum, not {self.bound!r}")
-        is_number = isinstance(self.limit, int | float) and not isinstance(self.limit, bool)
-        if not is_number or not -sys.float_info.max <= self.limit <= sys.float_info.max:
-            raise ValueError(f"{self.id}: a limit is a finite number, not {self.limit!r}")
+        if not is_exact(self.limit):
+            raise ValueError(f"{self.id}: a limit is a finite number that a float holds exactly, not {shortened(self.limit)}")
         if not isinstance(self.unit, str):
             raise TypeError(f"{self.id}: a unit is a text, not {self.unit!r}")
+        object.__setattr__(self, "limit", float(self.limit))
 
     @property
     def id(self) -> str:
@@ -43,7 +52,8 @@ class Objective:
             return None
         value = metrics[self.assertion]
         margin = value - self.limit if self.bound == "minimum" else self.limit - value
-        return margin if max(abs(value), abs(margin)) <= _LARGEST else None
+        is_known = max(abs(value), abs(margin)) <= _LARGEST and (margin != 0 or abs(value) < _FIRST_ROUNDED)
+        return margin if is_known else None
 
 
 @dataclass(frozen=True)
@@ -95,11 +105,22 @@ class Verdict:
         return "incomplete" if self.gaps else "pass"
 
 
+def sharing_the_worst[Case](margins: Mapping[Case, float], vector: Callable[[Case], Vector]) -> list[Case]:
+    """All cases that have exactly the lowest margin, in the order of their inputs by name.
+
+    Clipped margins, counted results and inputs without an effect make cases equal. Then neither the time at which a
+    case ran nor the method that ran it may decide which of them counts as the worst.
+    """
+    lowest = min(margins.values(), default=None)
+    return sorted((case for case, margin in margins.items() if margin == lowest), key=lambda case: sorted(vector(case).items()))
+
+
 def judge(evidence: Evidence) -> Verdict:
     """Name every bound and case that failed and everything that a pass would need besides.
 
     A pass means that a case matrix of all runs passes, that no margin is as small as its numerical
-    change, that every method ran cases of its own and that every assertion has a bound.
+    change, that every method ran cases of its own and that every assertion has a bound. Of cases that
+    share the worst margin exactly, the first few have to be solved again.
     """
     objections = [(run, finding) for run in evidence.runs for finding in run.result.findings if run.observed]
     failures = [*_broken_bounds(evidence),
@@ -122,32 +143,37 @@ def numerical_change(evidence: Evidence, objective: Objective) -> float | None:
     It stands for the error of all its margins, because only the worst cases are solved again. It is None if
     no case has a margin in both runs, or if nothing shows that their settings differ.
     """
-    normal = _margins(evidence.records, objective)
-    return max((abs(margin - normal[case]) for case, run in (evidence.refined or {}).items() if case in normal
-                for margin in _margins((run,), objective).values() if _why_not_finer(evidence, case) is None), default=None)
+    normal, margins = {run.id: run for run in evidence.records}, usable_margins(evidence.records, objective)
+    return max((abs(margin - margins[case]) for case, finer in (evidence.refined or {}).items() if case in margins
+                for margin in usable_margins((finer,), objective).values() if _why_not_finer(normal[case], finer) is None), default=None)
 
 
-def _why_not_finer(evidence: Evidence, case: str) -> str | None:
+def _why_not_finer(normal: Record, finer: Record) -> str | None:
     """Why the run that repeats a case shows nothing about the solver, although it has a result."""
-    [normal] = [run for run in evidence.records if run.id == case]
-    circuit = evidence.refined[case].result.provenance.get(_CIRCUIT)
-    if circuit is None:
-        return "no digest of its circuit was recorded, so nothing shows that its solver settings are finer"
-    if circuit == normal.result.provenance.get(_CIRCUIT):
-        return f"its circuit and solver settings are those of {case}, so it shows nothing about the solver"
+    circuits = [run.result.provenance.get(_CIRCUIT) for run in (normal, finer)]
+    if not all(circuits):
+        return f"without a digest of both circuits nothing shows that its solver settings are finer than those of {normal.id}"
+    if len(set(circuits)) == 1:
+        return f"its circuit and solver settings are those of {normal.id}, so it shows nothing about the solver"
     return None
 
 
-def _margins(runs: tuple[Record, ...], objective: Objective) -> dict[str, float]:
+def usable_margins(runs: Iterable[Record], objective: Objective) -> dict[str, float]:
+    """The margin of every run that shows one, by the name of the run."""
     return {run.id: margin for run in runs
             if run.observed and (margin := objective.margin(run.result.metrics)) is not None}
 
 
+def _worst(runs: tuple[Record, ...], margins: Mapping[str, float]) -> list[str]:
+    vectors = {run.id: run.vector for run in runs}
+    return sharing_the_worst(margins, vectors.__getitem__)
+
+
 def _broken_bounds(evidence: Evidence) -> Iterator[str]:
     for objective in evidence.objectives:
-        broken = {run: margin for run, margin in _margins(evidence.runs, objective).items() if margin < 0}
+        broken = {run: margin for run, margin in usable_margins(evidence.runs, objective).items() if margin < 0}
         if broken:
-            worst = min(broken, key=broken.__getitem__)
+            worst = _worst(evidence.runs, broken)[0]
             others = f" and in {len(broken) - 1} more runs" if len(broken) > 1 else ""
             yield f"{objective.id}: broken by {-broken[worst]:.4g} {objective.unit} in {worst}{others}"
 
@@ -198,19 +224,20 @@ def _numerical_gaps(evidence: Evidence) -> Iterator[str]:
     """Which margins are not known to be larger than the error of the solver, whichever run they come from."""
     if evidence.refined is None:
         return
+    normal = {run.id: run for run in evidence.records}
     for case, finer in evidence.refined.items():
-        if finer.observed and (reason := _why_not_finer(evidence, case)):
+        if finer.observed and (reason := _why_not_finer(normal[case], finer)):
             yield f"{finer.id}: {reason}"
     for objective in evidence.objectives:
-        margins = _margins(evidence.records, objective)
+        margins = usable_margins(evidence.records, objective)
         if not margins:
             continue  # Each case without this metric is named already.
-        worst = min(margins, key=margins.__getitem__)
-        if worst not in evidence.refined:
-            yield f"{objective.id}: its worst case {worst} was not solved again with finer solver settings"
+        missing = [worst for worst in _worst(evidence.records, margins)[:MOST_SHARING] if worst not in evidence.refined]
+        yield from (f"{objective.id}: its worst case {worst} was not solved again with finer solver settings" for worst in missing)
+        if missing:
             continue
         change = numerical_change(evidence, objective)
-        lowest = min(_margins(evidence.runs, objective).values())
+        lowest = min(usable_margins(evidence.runs, objective).values())
         if change is not None and 0 <= lowest <= change:
             yield (f"{objective.id}: not resolved, because finer solver settings change a margin by {change:.3g} "
                    f"{objective.unit} and the smallest margin is {lowest:.3g} {objective.unit}")

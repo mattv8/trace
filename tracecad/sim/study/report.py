@@ -6,9 +6,9 @@ from dataclasses import asdict, dataclass
 from typing import Literal
 
 from .statistics import Fraction, Moments
-from .verdict import Objective, Record, Verdict
+from .verdict import MOST_SHARING, Objective, Record, Verdict
 
-SCHEMA = "trace-study/3"
+SCHEMA = "trace-study/4"
 Ending = Literal["budget used", "nothing worse nearby", "a neighbour could not be measured", "no measured point",
                  "no new admissible point", "nothing to follow"]
 _PLANNED = {"one-at-a-time": "single changes", "vertices": "combinations of the bounds",
@@ -54,8 +54,9 @@ class Effect:
 class Finding:
     """Everything a study found out about one bound.
 
-    `worst` is the lowest margin with normal solver settings, `lowest` that of all runs. The verdict and the
-    estimates take `numerical_change`, the largest one that finer settings showed, for the error of every margin.
+    `worst` is the lowest margin with normal solver settings, `lowest` that of all runs, and `sharing` counts the
+    cases that have exactly the margin of `worst`. The verdict and the estimates take `numerical_change`, the
+    largest one that finer settings showed, for the error of every margin.
     `restored` and `interior` describe the case `explained`. That is the worst one, unless explaining
     it led to a worse case that nothing explains.
     """
@@ -64,6 +65,7 @@ class Finding:
     nominal_margin: float | None
     lowest: Worst | None
     worst: Worst | None
+    sharing: int
     refined: Refined | None
     numerical_change: float | None
     worst_by_stage: dict[str, Worst]
@@ -131,10 +133,9 @@ class Screening(Design):
 
 @dataclass(frozen=True)
 class SampleSummary:
-    """Probabilities appear only when every parameter declares its distribution and every sample was measured.
+    """Probabilities appear only when every parameter declares its distribution and the verdict misses nothing.
 
-    `unresolved` names the bounds whose numerical error should have been measured and was not. They rule out a
-    probability as well, because nobody knows which samples count.
+    `gap` is the first thing that it does miss.
     """
 
     kind: Literal["latin_hypercube", "monte_carlo"]
@@ -144,7 +145,7 @@ class SampleSummary:
     ordered: bool
     unmeasured: int
     undistributed: tuple[str, ...]
-    unresolved: tuple[str, ...] = ()
+    gap: str | None = None
     failing: Fraction | None = None
     failing_by_assertion: dict[str, Fraction] | None = None
     metrics: dict[str, Moments] | None = None
@@ -159,14 +160,12 @@ class SampleSummary:
             return f"The orderings forbid all {self.rejected} draws, so there is no sample."
         drawn = f"{self.samples} of {self.samples + self.rejected} draws"
         samples = f"The {drawn} that the orderings allow" if self.ordered else f"{self.samples} samples"
+        undistributed = f"{len(self.undistributed)} parameters declare no distribution: {', '.join(self.undistributed)}"
+        if self.gap:
+            also = f" Also, {undistributed}." if self.undistributed else ""
+            return f"{samples} were run, but no probability is estimated, because evidence is missing: {self.gap}.{also}"
         if self.undistributed:
-            return (f"{samples} cover the ranges. They give no probability or yield, because {len(self.undistributed)} "
-                    f"parameters declare no distribution: {', '.join(self.undistributed)}.")
-        if self.unmeasured:
-            return f"{samples} were run, but {self.unmeasured} of them were not measured, so no probability is estimated."
-        if self.unresolved:
-            return (f"{samples} were run, but no finer run shows how exact the margins of {', '.join(self.unresolved)} are, "
-                    "so no probability is estimated.")
+            return f"{samples} cover the ranges. They give no probability or yield, because {undistributed}."
         if self.failing is None:
             return f"{samples} are too few to estimate a probability."
         circuits = f"the circuits that the orderings allow ({drawn})" if self.ordered else "all circuits"
@@ -186,7 +185,9 @@ class SampleSummary:
 class SearchSummary:
     """`endings` says for each bound why the search went no further.
 
-    `draws` counts the seeded points of the last round, in which a search without a direction looks for new ones.
+    A descent reaches a local minimum where no step of `finest_step` lowers the margin by more than `resolution`, a
+    share of its whole spread. `draws` counts the seeded points of the last round, in which a search without a
+    direction looks for new ones.
     """
 
     runs: int
@@ -194,6 +195,7 @@ class SearchSummary:
     descents: int
     converged: int
     finest_step: float
+    resolution: float
     draws: int
     endings: dict[str, Ending]
 
@@ -201,7 +203,11 @@ class SearchSummary:
     def statement(self) -> str:
         endings = "; ".join(f"{objective}: {self._reason(ending)}" for objective, ending in self.endings.items())
         text = (f"The search spent {self.runs} of {self.budget} runs. {self.converged} of {self.descents} descents reached a "
-                f"local minimum at steps of {self.finest_step:g}. Why it ended: {endings}.")
+                "local minimum")
+        if self.converged:
+            text += (f", where no step of {self.finest_step:g} lowers the margin by more than {100 * self.resolution:g}% of "
+                     "its spread")
+        text += f". Why it ended: {endings}."
         if "nothing to follow" in self.endings.values():
             text += " Where every measured margin was the same, it looked at seeded points spread over the box."
         return f"{text} A worse point may still exist."
@@ -294,11 +300,13 @@ class StudyReport:
                 "sampling": self.sampling, "search": self.search}
 
 
-def limitations(refinable: bool) -> tuple[str, ...]:
+def limitations(refinable: bool, search_has_company: bool) -> tuple[str, ...]:
     """What no study shows, and what this one does not."""
     general = f"{_CAUTION} Nothing outside the declared ranges, inputs and models was examined."
     unrefined = "Nothing was solved again with finer solver settings, so the numerical error of the margins is not known."
-    return (general,) if refinable else (general, unrefined)
+    guided = ("The search also started from what the other methods found. That mostly helps, but alone it takes another way and can "
+              "find a case that this one missed. A larger max_runs makes that less likely, leaving out methods does not.")
+    return (general, *([] if refinable else [unrefined]), *([guided] if search_has_company else []))
 
 
 def _listed(label: str, reasons: Sequence[str]) -> list[str]:
@@ -310,12 +318,14 @@ def _listed(label: str, reasons: Sequence[str]) -> list[str]:
 def _describe(finding: Finding, complete: bool) -> list[str]:
     """The lines about one bound. It is `ok` only in a study that misses nothing, and otherwise still open."""
     objective, unit = finding.objective, finding.objective.unit
-    if finding.worst is None:
-        return [f"  open {objective.id} {objective.limit:g} {unit}: never measured"]
     shown = finding.lowest
+    if shown is None:
+        return [f"  open {objective.id} {objective.limit:g} {unit}: never measured"]
     label = "FAIL" if shown.margin < 0 else "ok" if complete else "open"
     lines = [(f"  {label:<4} {objective.id} {objective.limit:g} {unit}: margin {shown.margin:+.4g} {unit}, "
               f"at {shown.value:.6g} {unit} in {shown.case}")]
+    if finding.sharing > 1:
+        lines.append(f"       {finding.sharing} cases share the worst margin exactly, and {min(finding.sharing, MOST_SHARING)} of them were looked at")
     if finding.numerical_change is not None:
         lines.append(f"       finer solver settings changed a margin by up to {finding.numerical_change:.3g} {unit}")
     if finding.nominal_margin is not None:

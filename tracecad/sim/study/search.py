@@ -29,8 +29,9 @@ class Descent:
 
     Moving inputs from bound to bound finds the worst corner of a monotone circuit. Nelder and
     Mead's simplex then follows minima between the bounds, including ridges on which one input makes
-    up for another. The descent has converged when no input alone, moved by `finest_step`, lowers the
-    margin by more than `resolution`. It is `blind` if one of these last neighbours had no margin.
+    up for another. The descent has converged when no input alone, moved from `position` by `finest_step`,
+    lowers the margin by more than `resolution`. It is `blind` if one of these last neighbours had no margin.
+    `margin` is the lowest one on the way, which a neighbour can have by less than that.
     """
 
     def __init__(self, space: Space, start: Position, margin: float, *, finest_step: float, resolution: float):
@@ -63,9 +64,13 @@ class Descent:
         return self.margin < before - self._resolution
 
     def _neighbour_improves(self) -> Generator[list[Position], Margins, bool]:
+        centre = self.position
         moved = (self._with({index: coordinate + direction * self._finest_step})
-                 for index, coordinate in enumerate(self.position) for direction in (-1, 1))
-        return (yield from self._improves(self._rate([position for position in moved if position != self.position])))
+                 for index, coordinate in enumerate(centre) for direction in (-1, 1))
+        improves = yield from self._improves(self._rate([position for position in moved if position != centre]))
+        if not improves:
+            self.position = centre  # Nobody has looked around the neighbour.
+        return improves
 
     def _rate(self, positions: Sequence[Position]) -> Generator[list[Position], Margins, list[Rated]]:
         """Ask for margins, keep the lowest and return the best allowed substitute of each position with its margin."""
@@ -105,8 +110,12 @@ class Descent:
                 for index, (axis, coordinate) in enumerate(zip(self._space.axes, self.position, strict=True))}
         points = [(self.margin, self.position)]
         points += yield from self._rate([self._with({index: end}) for index, end in away.items()])
+        seen = set()
         while self._extent(points) > self._finest_step:
             points.sort()
+            if tuple(points) in seen:
+                return  # It would go on in circles, because rounding keeps the points apart.
+            seen.add(tuple(points))
             best, (margin, worst) = points[0], points[-1]
             if margin - best[0] <= self._resolution:
                 return

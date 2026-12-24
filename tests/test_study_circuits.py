@@ -103,7 +103,7 @@ def test_vertices_reach_the_closed_form_extremes_that_single_changes_miss():
 def test_dependence_between_parts_decides_the_worst_case(together, opposed, lowest):
     report = run(divider({"extremes": {}, "correlations": [
         {"id": "lot", "together": together, "opposed": opposed, "reason": "one reel"}]}))
-    assert report.axes == ("reference", "lot") and report.combination.runs == 4
+    assert report.axes == ("lot", "reference") and report.combination.runs == 4  # In the order of their names.
     assert report.finding("out.minimum").worst.value == pytest.approx(lowest, abs=1e-9)
 
 
@@ -389,13 +389,41 @@ def nothing_to_see(case):
     raise Unavailable("the licence server is down")
 
 
+@pytest.mark.parametrize("methods", [{}, {"search": {"max_runs": 40}}, {"sampling": {"kind": "monte_carlo", "samples": 20, "seed": 1}}])
+@pytest.mark.parametrize("cap", [1.25, 1.37])
+def test_inputs_that_always_make_up_for_each_other_are_refused(methods, cap):
+    """A source and its scale follow opposite curves, so their product stays 1, also where the ordering ends their way. Rounding is no effect."""
+    source, scale = {"kind": "source", "id": "ref"}, {"kind": "source_scale", "id": "ref"}
+    design = divider({"one_at_a_time": {}, **methods})
+    [study] = design["simulation_spec"]["studies"]
+    study["parameters"] = [parameter("source", 1.0, 0.5, 2.0, source, scale="log"), parameter("factor", 1.0, 0.5, 2.0, scale, scale="log"),
+                           parameter("cap", cap, cap - 0.05, cap + 0.05, variation("R1"))]
+    study["orderings"] = [{"lower": "source", "upper": "cap"}]
+    study["correlations"] = [{"id": "calibrated", "together": ["source"], "opposed": ["factor"], "reason": "one calibrated set point"}]
+    with pytest.raises(ValueError, match="circuit: calibrated changed nothing at any of") as refused:
+        bench_problem(design, "study")
+    levels = str(refused.value).partition("tried: ")[2].partition(" and ")[0].split(", ")
+    assert len(levels) == len(set(levels)) >= 4 and "source 0.5 with factor 2" in levels
+    study["correlations"][0] = {"id": "calibrated", "together": ["source", "factor"], "reason": "both of one lot"}
+    assert bench_problem(design, "study").name == "study"
+
+
+def test_an_input_that_changes_a_millionth_still_counts():
+    design = divider({"one_at_a_time": {}})
+    design["simulation_spec"]["studies"][0]["parameters"] = [parameter("top", 0.12345, 0.12335, 0.12355, variation("R1"))]
+    assert bench_problem(design, "study").name == "study"
+    design["simulation_spec"]["studies"][0]["parameters"] = [parameter("top", 0.12345, 0.12345 - 1e-11, 0.12345 + 1e-11, variation("R1"))]
+    with pytest.raises(ValueError, match=r"top changed nothing.*\. A change of a number in the circuit counts from its 12th digit on$"):
+        bench_problem(design, "study")
+
+
 def test_a_study_stops_at_once_when_its_nominal_case_shows_nothing(monkeypatch):
     seen = []
     monkeypatch.setattr(engine, "run_matrix", lambda cases, *args, **rules: seen.extend(cases) or run_matrix(cases, *args, **rules))
     problem = bench_problem(divider({"extremes": {}, "search": {}}), "study")
-    with pytest.raises(ValueError, match="nominal case.*licence server"):
-        run_study(replace(problem, evaluate=nothing_to_see))
-    assert [case.id for case in seen] == ["nominal-0001"]
+    report = run_study(replace(problem, evaluate=nothing_to_see))
+    assert [case.id for case in seen] == ["nominal-0001"] and report.status == "incomplete"
+    assert any("nominal-0001" in problem and "licence server" in problem for problem in report.problems)
 
 
 def test_the_nominal_case_is_solved_once_and_under_the_time_limit(monkeypatch):
@@ -404,8 +432,8 @@ def test_the_nominal_case_is_solved_once_and_under_the_time_limit(monkeypatch):
     with monkeypatch.context() as nowhere:
         nowhere.setenv("PATH", "")  # Without a solver, so nothing can be solved before the study runs.
         problem = bench_problem(design, "study")
-    with pytest.raises(ValueError, match="case limit of 0.05 s"):
-        run_study(problem, Execution(timeout_s=0.05))
+    report = run_study(problem, Execution(timeout_s=0.05))
+    assert report.status == "incomplete" and any("case limit of 0.05 s" in problem for problem in report.problems)
 
 
 def test_command_line_reports_replays_and_notices_a_changed_circuit(tmp_path, capsys):
@@ -438,7 +466,8 @@ def test_command_line_reports_replays_and_notices_a_changed_circuit(tmp_path, ca
         case["provenance"].update(solver="ngspice-0", waveform_sha256="fake")
     replays_with_a_difference(design, forged, "solver", "waveform")
     (tmp_path / "bare.json").write_text("{}")
-    for refused in (["--study", "missing"], ["--study", "study", "--replay", "extremes-0001"]):
+    for refused in (["--study", "missing"], ["--study", "study", "--replay", "extremes-0001"],
+                    ["--study", "study", "--report", str(tmp_path / "missing" / "report.json")], ["--study", "study", "--report", str(tmp_path)]):
         with pytest.raises(SystemExit) as stop:
             main([str(design_file), *refused])
         assert stop.value.code == 2

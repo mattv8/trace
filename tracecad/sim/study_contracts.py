@@ -184,7 +184,7 @@ class Search(Contract):
 
     max_runs: Annotated[int, Field(ge=8, le=10_000)] = 400
     starts: Annotated[int, Field(ge=1, le=16)] = 3
-    finest_step: Annotated[FiniteFloat, Field(gt=0, le=0.5)] = 0.015625
+    finest_step: Annotated[FiniteFloat, Field(ge=1e-6, le=0.5)] = 0.015625
     seed: Annotated[int, Field(ge=0)] = 0
 
 

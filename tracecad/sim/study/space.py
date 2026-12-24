@@ -101,7 +101,8 @@ class Space:
                                   *((parameters[name], -1) for name in group.opposed)))
                   for group in plan.correlations]
         single = [Axis(name, ((parameter, 1),)) for name, parameter in parameters.items() if name not in grouped]
-        self.axes: tuple[Axis, ...] = (*single, *groups)
+        # In the order of their names, so that a study does not depend on the order in which its inputs are declared.
+        self.axes: tuple[Axis, ...] = tuple(sorted((*single, *groups), key=lambda axis: axis.id))
         self.plan = plan
         self._axis_of = {parameter.id: index for index, axis in enumerate(self.axes) for parameter, _ in axis.members}
         self._check_curves()

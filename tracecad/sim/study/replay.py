@@ -3,7 +3,7 @@
 import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from math import isfinite
+from reprlib import repr as shortened
 from typing import Annotated, Any
 
 from pydantic import PlainValidator, TypeAdapter, ValidationError
@@ -13,14 +13,15 @@ from . import planned
 from .engine import OBSERVED, REFINED_BY, REFINED_STAGE, REFINEMENT, Execution, Problem
 from .report import SCHEMA
 from .space import Space
+from .verdict import is_exact
 
 _PROVENANCE = {"solver": "solver", "circuit": "compiled_sha256", "waveform": "waveform_sha256"}
 
 
-def _number(value: object) -> object:
-    if isinstance(value, bool) or not isinstance(value, int | float) or not isfinite(value):
-        raise ValueError(f"{value!r} is not a number")
-    return value
+def _number(value: object) -> float:
+    if not is_exact(value):
+        raise ValueError(f"{shortened(value)} is not a number that a float holds exactly")
+    return float(value)
 
 
 Numbers = dict[str, Annotated[Any, PlainValidator(_number)]]
@@ -58,11 +59,13 @@ class Recorded:
 class Replay:
     """`same` tells for everything that makes a case what it is whether record and repetition share it.
 
-    It does not vouch for what the report concludes from all its cases.
+    It does not vouch for what the report concludes from all its cases. If `choice` is `possible`, it vouches for the
+    evaluation only: whether the study ran this case depends on the results of others.
     """
 
     recorded: Recorded
     result: CaseResult
+    choice: planned.Choice
     same: Mapping[str, bool]
 
     @property
@@ -78,6 +81,8 @@ class Replay:
         now, before = (item.get("solver", "an unknown solver") for item in (self.result.provenance, case.provenance))
         lines = [f"{case.id} replayed with {now}, recorded with {before}: {self.result.status}",
                  *(f"  {name} {'identical' if same else 'DIFFERENT'}" for name, same in self.same.items())]
+        if self.choice == "possible":
+            lines.append("  that the study chose this case was not checked, because it depends on the results of others")
         lines += [f"  {name} {value:.9g}, recorded {case.metrics.get(name, float('nan')):.9g}"
                   for name, value in self.result.metrics.items()]
         return "\n".join([*lines, *(f"  {finding}" for finding in self.result.findings)])
@@ -102,21 +107,24 @@ def recorded_case(report: str, case: str) -> Recorded:
 
 def replay(problem: Problem, recorded: Recorded, execution: Execution | None = None) -> Replay:
     """Evaluate the recorded inputs with the present design, models and solver."""
-    case = recorded.case
-    if case.inputs.keys() - {REFINEMENT} != {parameter.id for parameter in problem.plan.parameters} or (
-            REFINEMENT in case.inputs and not problem.refinable):
+    case, execution, names = recorded.case, execution or Execution(), [parameter.id for parameter in problem.plan.parameters]
+    if case.inputs.keys() - {REFINEMENT} != set(names) or (REFINEMENT in case.inputs and not problem.refinable):
         raise ValueError(f"the case sets other inputs than the study {problem.name}")
-    limit = (execution or Execution()).timeout_s
-    [result] = run_matrix([Case(case.id, case.inputs)], problem.evaluate, workers=1, timeout_s=limit).results
+    # In the order and with the types of the study, which JSON does not keep.
+    inputs = {name: case.inputs[name] for name in names}
+    if REFINEMENT in case.inputs:
+        inputs[REFINEMENT] = REFINED_BY if case.inputs[REFINEMENT] == REFINED_BY else case.inputs[REFINEMENT]
+    [result] = run_matrix([Case(case.id, inputs)], problem.evaluate, workers=execution.workers, timeout_s=execution.timeout_s).results
+    choice = _choice(problem, case)
     stated = {name: text for name, text in recorded.identity.items() if name not in OBSERVED}
     same = {name: bool(result.provenance.get(key)) and result.provenance[key] == case.provenance.get(key)
             for name, key in _PROVENANCE.items()}
-    return Replay(recorded, result, {
+    return Replay(recorded, result, choice, {
         "design": bool(problem.identity) and problem.identity == stated,
-        "study": (recorded.name, recorded.study) == (problem.name, json.loads(problem.plan.model_dump_json(exclude_none=True))),
-        "bounds": (recorded.bounds, recorded.unbounded) == ([*map(asdict, problem.objectives)], [*problem.unbounded]),
-        "refinement": recorded.refinement == (REFINED_BY if problem.refinable else None),
-        "inputs": _is_chosen(problem, case),
+        "study": _same([recorded.name, recorded.study], [problem.name, problem.plan.model_dump(mode="json", exclude_none=True)]),
+        "bounds": _same([recorded.bounds, recorded.unbounded], [[*map(asdict, problem.objectives)], [*problem.unbounded]]),
+        "refinement": _same(recorded.refinement, REFINED_BY if problem.refinable else None),
+        "inputs": choice != "impossible",
         **same, "solver": same["solver"] and case.provenance["solver"] == recorded.identity.get("solver"),
         "outcome": (case.status, case.metrics, case.findings, _other(case.provenance))
                    == (result.status, result.metrics, [*result.findings], _other(result.provenance))})
@@ -127,14 +135,26 @@ def _other(provenance: Mapping[str, str]) -> dict[str, str]:
     return {key: text for key, text in provenance.items() if key not in (*_PROVENANCE.values(), "environment")}
 
 
-def _is_chosen(problem: Problem, case: RecordedCase) -> bool:
-    """Whether the study runs this very case: its name, inputs, position and derived values belong together."""
+def _same(first: object, second: object) -> bool:
+    """Whether two values of JSON are equal. Python alone would take false for 0."""
+    if isinstance(first, dict) and isinstance(second, dict):
+        return first.keys() == second.keys() and all(_same(first[key], second[key]) for key in first)
+    if isinstance(first, list) and isinstance(second, list):
+        return len(first) == len(second) and all(map(_same, first, second))
+    return isinstance(first, bool) == isinstance(second, bool) and first == second
+
+
+def _choice(problem: Problem, case: RecordedCase) -> planned.Choice:
+    """Whether the study runs this very case: its name, stage, inputs, position and derived values belong together."""
     space, vector = Space(problem.plan), {name: value for name, value in case.inputs.items() if name != REFINEMENT}
-    is_finer = case.stage == REFINED_STAGE
-    stage, _, number = case.id.removeprefix(f"{REFINED_STAGE}-" if is_finer else "").rpartition("-")
-    position = case.position and tuple(case.position.values())
-    return ((is_finer or stage == case.stage) and number.isdecimal()
-            and case.inputs.get(REFINEMENT) == (REFINED_BY if is_finer else None)
-            and (position is None or list(case.position) == [axis.id for axis in space.axes])
-            and planned.is_chosen(space, stage, vector, position)
-            and case.derived == space.derived(vector))
+    name = case.id.removeprefix(f"{REFINED_STAGE}-")
+    is_finer, axes = name != case.id, [axis.id for axis in space.axes]
+    if (case.stage != (REFINED_STAGE if is_finer else name.rpartition("-")[0])
+            or case.inputs.get(REFINEMENT) != (REFINED_BY if is_finer else None)
+            or case.position is not None and case.position.keys() != set(axes)):
+        return "impossible"
+    drawn = (vector, case.position and tuple(case.position[axis] for axis in axes))
+    choice = planned.choice(space, name, drawn, bounds=len(problem.objectives))
+    if choice == "impossible" or case.derived != space.derived(vector):
+        return "impossible"
+    return "possible" if is_finer else choice  # Only the worst cases are solved again.

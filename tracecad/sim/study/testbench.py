@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping, Sequence
 from functools import partial
 
@@ -23,6 +24,7 @@ _SOURCE_LEVELS = ("value", "low", "amplitude", "ac")
 _PROBE_UNITS = {"voltage": "V", "current": "A", "device_current": "A", "phase": "deg", "power": "W"}
 _DEFAULT_RELTOL, _FINEST_RELTOL = 1e-3, 1e-7
 _RELTOL_SHRINK = 10
+_NUMBER, _DIGITS = re.compile(r"\d+\.\d+(?:e[+-]?\d+)?|\d+e[+-]?\d+"), 12  # Of the 17 digits that a deck states.
 
 
 def bench_problem(design: dict, study_id: str) -> Problem:
@@ -154,12 +156,19 @@ def _silence(bench: dict, source: dict) -> None:
 def _refuse_idle_targets(design: dict, study: Study, space: Space) -> None:
     targets = _targets(study)
     described = [(name, " ".join(filter(None, (target.kind, target.id, target.ref, target.name)))) for name, target in targets]
-    refuse_idle(space, described, lambda levels: _solver_input(
-        _varied(design, study, [(target, level) for (_, target), level in zip(targets, levels, strict=True)])))
+    try:
+        refuse_idle(space, described, lambda levels: _solver_input(
+            _varied(design, study, [(target, level) for (_, target), level in zip(targets, levels, strict=True)])))
+    except ValueError as idle:
+        raise ValueError(f"{idle}. A change of a number in the circuit counts from its {_DIGITS}th digit on") from None
 
 
 def _solver_input(design: dict) -> str:
-    """What the solver would get, or why it would get nothing. Source levels that this analysis ignores do not count."""
+    """What the solver would get, or why it would get nothing.
+
+    Source levels that this analysis ignores do not count, and neither do differences that are only rounding, such as
+    those that two inputs leave when they make up for each other.
+    """
     [bench] = design["simulation_spec"]["testbenches"]
     for source in bench["sources"]:
         _silence(bench, source)
@@ -167,4 +176,4 @@ def _solver_input(design: dict) -> str:
         compiled = _compile(design, {})[2]
     except ValueError as error:
         return str(error)
-    return json.dumps([compiled.get("deck"), compiled.get("guards")])
+    return _NUMBER.sub(lambda number: f"{float(number[0]):.{_DIGITS}g}", json.dumps([compiled.get("deck"), compiled.get("guards")]))

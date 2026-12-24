@@ -150,7 +150,7 @@ def test_cutoff_study_finds_the_extremes_of_the_divider_equation():
     assert early.worst_by_stage["one-at-a-time"].margin > 0 > early.worst.margin
     assert late.worst.margin > 0 and report.finding("release.maximum").worst.margin > 0
     # Drift matters only away from 25 °C. Screening sees each input's mean effect and misses that; the search does not.
-    assert late.worst_by_stage["extremes"].margin > 1.2 * late.worst.margin
+    assert early.worst_by_stage["extremes"].value > early.worst.value + 2.5e-5
 
 
 # Input filter: phasors, with the capacitance that the supply voltage leaves
