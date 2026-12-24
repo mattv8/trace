@@ -46,9 +46,9 @@ def valid_command(command: object) -> bool:
             and int(command.split()[1]) <= 39)
 
 
-def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False) -> list[str]:
+def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: str | None = None) -> list[str]:
     """QEMU arguments for a run whose files are under `root`, as the process sees them."""
-    qemu = arguments(Launch(workdir=Path(root), end_ns=end_ns), root)
+    qemu = arguments(Launch(workdir=Path(root), end_ns=end_ns, faults=faults), root)
     if realtime:
         qemu[qemu.index("-icount") + 1] = "shift=3,align=off,sleep=on"
     return qemu + [
@@ -264,7 +264,7 @@ def _check_diagnostics(diagnostics) -> None:
 
 
 def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str, cidfile: Path,
-             *, realtime: bool = False) -> list[str]:
+             *, realtime: bool = False, faults: str | None = None) -> list[str]:
     return [
         "docker", "run", "-i", "--pull", "never", "--cidfile", str(cidfile), "--name", container_name(run_id),
         "--label", "trace.firmware.run=" + run_id, "--label", "trace.firmware.store=" + store_label,
@@ -275,7 +275,7 @@ def _command(root: Path, image: str, end_ns: int, run_id: str, store_label: str,
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--mount", f"type=bind,src={root},dst=/work", "--entrypoint", "timeout",
         image, "--foreground", "-k", "5", str(_WALL_SECONDS + 10), "qemu-system-xtensa",
-        *qemu_arguments("/work", end_ns, realtime=realtime),
+        *qemu_arguments("/work", end_ns, realtime=realtime, faults=faults),
     ]
 
 
@@ -311,8 +311,8 @@ class DockerBackend:
         yield marker
 
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False) -> str:
-        """Run one QEMU process and return its immutable Docker image ID on completion."""
+                *, realtime: bool = False, faults: str | None = None) -> str:
+        """Run one QEMU process, with at most one scheduled fault, and return its immutable Docker image ID."""
         _check_parameters(run_id, end_ns, pump)
         _validate_stage(stage)
         env = _environment()
@@ -324,7 +324,8 @@ class DockerBackend:
             try:
                 try:
                     process = subprocess.Popen(
-                        _command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime),
+                        _command(stage.path, identity, end_ns, run_id, self.store_label, cidfile, realtime=realtime,
+                                 faults=faults),
                         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=diagnostics, env=env,
                     )
                     status = _supervise(process, stage, diagnostics, pump)

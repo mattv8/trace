@@ -29,6 +29,8 @@ def _window(x, y, assertion, *, digital=False):
         start = x[0]
     if stop is None:
         stop = x[-1]
+    # The solver's last sample can be a rounding error before the declared end.
+    start, stop = (min(edge, x[-1]) if math.isclose(edge, x[-1], rel_tol=1e-9) else edge for edge in (start, stop))
     if start > stop or start < x[0] or stop > x[-1]:
         raise ValueError("window outside waveform")
     sample = _step_value if digital else _interpolate

@@ -17,6 +17,7 @@ from .contract_base import (
     increasing,
 )
 from .digital_contracts import DigitalSpec, FirmwareSpec
+from .firmware.coupling_contracts import Coupling, check_links
 from .interconnect_contracts import Interconnects, InterconnectScale
 from .study_contracts import Study
 
@@ -380,6 +381,7 @@ class SimulationSpec(Contract):
     firmware: FirmwareSpec | None = None
     interconnect: Interconnects | None = None
     studies: list[Study] | None = Field(default=None, min_length=1, max_length=16)
+    couplings: list[Coupling] | None = Field(default=None, min_length=1, max_length=8)
 
     @field_validator("version", mode="before")
     @classmethod
@@ -410,6 +412,8 @@ class SimulationSpec(Contract):
                    if probe.kind in ("device_current", "device_state")):
                 raise ValueError("unknown probe binding")
         self._check_studies()
+        check_links(self.couplings or [], {bench.id: [corner.id for corner in bench.corners] for bench in self.testbenches},
+                    self.bindings)
         return self
 
     def _check_studies(self) -> None:

@@ -333,6 +333,22 @@ def test_esp32_accept_network_turns_a_termination_signal_into_system_exit(tmp_pa
         signal.signal(signum, previous)
 
 
+def test_couple_runs_the_stored_revision_and_returns_its_verdict(tmp_path, monkeypatch):
+    from tracecad import cli
+    from tracecad.store import Store
+
+    seen = []
+    monkeypatch.setenv("TRACE_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(Store, "inspect", lambda self, name, revision=None: {"design": {"name": name, "revision": revision}})
+    monkeypatch.setattr(cli, "run_coupling", lambda design, args: seen.append((design, args.corner, args.image)) or 1)
+    monkeypatch.setattr(sys, "argv", ["tracecad", "couple", "pump", "--revision", "r2", "--flash", "flash.bin",
+                                      "--image", "trace-emulator:local", "--corner", "cold", "--corner", "weak"])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    assert caught.value.code == 1
+    assert seen == [({"name": "pump", "revision": "r2"}, ["cold", "weak"], "trace-emulator:local")]
+
+
 def test_esp32_help_texts_say_what_the_commands_do(monkeypatch, capsys):
     import sys as _sys
 

@@ -56,6 +56,13 @@ def test_command_has_run_identity_labels_and_inner_timeout(tmp_path):
     assert timeout[4] == "qemu-system-xtensa"
 
 
+def test_command_carries_at_most_one_valid_scheduled_fault(tmp_path):
+    command = execution._command(tmp_path, IMAGE_ID, 100, RUN, STORE, tmp_path / "cid", faults="t=50:stall=pro")
+    assert "esp32,trace-end-ns=100,trace-faults=t=50:stall=pro" in command
+    with pytest.raises(ValueError):
+        execution.qemu_arguments("/work", 100, faults="t=50:stall=pro,extra=1")
+
+
 def test_qemu_arguments_are_the_same_for_both_back_ends():
     arguments = execution.qemu_arguments("/work", 100)
     assert "file=/work/flash.bin,if=mtd,format=raw" in arguments

@@ -201,7 +201,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tracecad examples firmware/rmt_host firmware/esp32_guest/lab_diagnostic firmware/esp32_guest/lab_analog firmware/esp32_guest/lab_rmt_stream firmware/esp32_guest/lab_brownout tests/stack tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/coupling_fixtures.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -303,6 +303,19 @@ jobs:
             cp "$build"/{bootloader,partitions,firmware}.bin "$destination/"
           done
           bash tests/stack/run.sh "$RUNNER_TEMP/lab-build"
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+        if: steps.changes.outputs.changed == 'true'
+        with:
+          version: "0.9.18"
+      - name: Couple firmware with circuits
+        if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 25
+        env:
+          TRACE_EMULATOR_IMAGE: trace:ci
+          TRACE_GUEST_DIR: ${{ runner.temp }}/lab-build
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ngspice
+          uv run --frozen pytest -q tests/test_coupling_native.py --durations=0
       - name: Report unchanged image inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Image inputs unchanged; build not needed."

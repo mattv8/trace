@@ -483,16 +483,13 @@ and fall after feedback. **The garage board instead uses GPIO25, 27 and 32
 as door, light and lock outputs.** For that mapping omit `command_s`, set
 `inputs=set()` and `outputs={25, 27, 32}`, and use compatible firmware.
 
-The adapter re-executes the guest from flash with the input history up to
-each sample. Power loss or asserted reset ends the current execution.
-The nominal circuit feeds back power, EN and pin state with up to one step
-of sampling latency plus emulator latency. The run allows at most 16 steps
-and requires `duration_s * steps <= 59`. An undriven output with an active
-or unknown pull stops replay. Where present, boot `X` is provisionally undriven;
-that assumption or observed boot jitter makes timing inconclusive. Replay
-rejects changed event order, changed relative pad timing, movement across
-sample boundaries or boot skew above 5 µs. Use the full electrical trace
-for short supply interruptions. Sampled feedback cannot establish continuity.
+The guest and the nominal circuit run again with complete histories until both
+agree on every event. The feedback has no sampling step and no added delay:
+`step_s` only sets the times in `samples`. A run lasts at most 60 s.
+
+For all three corners, supply interruptions and a verified error, use
+`couple_garage` from the same module. For any other circuit, or to read such a
+result, see [firmware in closed loop with a circuit](firmware-coupling.md).
 
 ## Networked runs
 

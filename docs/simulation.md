@@ -203,6 +203,10 @@ accepts stateful firmware and electrical adapters with bounded virtual-time
 steps and up to one step of feedback latency. The local garage adapter can
 [replay stored faults or couple a trusted ESP32 guest](esp32-lab.md#scheduled-faults).
 
+To run ESP32 firmware and a transient bench as one system, with exact event times
+and verified errors, declare a coupling. See
+[firmware in closed loop with a circuit](firmware-coupling.md).
+
 ## Garage supply transfer
 
 Run the built-in garage model with ngspice and the saved example project:
