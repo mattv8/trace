@@ -5,8 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar
 
-from tracecad.lab_garage_parts import Assumption, Limit
-
+from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
 
 _SWITCH_WIDTH_V = 0.05  # Numerical interpolation, not device hysteresis.

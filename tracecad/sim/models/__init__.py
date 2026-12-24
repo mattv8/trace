@@ -370,7 +370,8 @@ def resolve(component: dict, binding: dict) -> dict:
     for key, value in parameters.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > 1e100:
             raise ValueError("invalid model parameter")
-        if key not in {"vto", "vh"} and value <= 0:
+        # Packaged devices check their own ranges below; some of their settings may be zero.
+        if name not in DEVICES and key not in {"vto", "vh"} and value <= 0:
             raise ValueError("invalid model parameter")
         manifest["parameters"][key] = float(value)
     if name == "pmos" and manifest["parameters"]["vto"] >= 0:

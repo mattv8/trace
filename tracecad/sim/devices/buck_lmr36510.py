@@ -5,8 +5,7 @@ from a published curve or equation, or chosen, and carries a range. None of them
 TI's simulation model; docs/buck-model.md compares the two.
 """
 
-from tracecad.lab_garage_parts import Assumption, Limit
-
+from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
 from . import buck_average, buck_controller, switching
 from .buck_controller import Pins, number

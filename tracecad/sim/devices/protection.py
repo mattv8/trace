@@ -3,10 +3,8 @@
 import math
 from typing import ClassVar
 
-from tracecad.lab_garage_parts import Assumption, Limit
-
+from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
-from .fuse import FUSE0466  # noqa: F401 - until the registry imports the fuse from its own module
 from .thermal import heat_path
 
 _REFERENCE_C = 25.0

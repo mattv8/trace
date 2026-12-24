@@ -5,24 +5,8 @@ A missing limit is None and must make any check that depends on it unknown.
 """
 
 import re
-from typing import NamedTuple
 
-
-class Limit(NamedTuple):
-    min: float | None
-    typ: float | None
-    max: float | None
-    unit: str
-    source: str
-
-
-class Assumption(NamedTuple):
-    low: float
-    nominal: float
-    high: float
-    unit: str
-    rationale: str
-
+from .sim.characterization.records import Assumption, Limit
 
 _AQY = "Panasonic AQY21*S catalog ASCTB136E 202306, https://industry.panasonic.com/ac/cdn/e/control/relay/photomos/catalog/semi_eng_gu1a_aqy21_s.pdf"
 _LMR = "TI LMR36510 datasheet SNVSBD7B, https://www.ti.com/lit/ds/symlink/lmr36510.pdf"

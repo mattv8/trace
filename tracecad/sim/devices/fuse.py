@@ -7,8 +7,7 @@ and the board, each with a share of the final temperature rise and a time consta
 import math
 from typing import ClassVar
 
-from tracecad.lab_garage_parts import Assumption, Limit
-
+from ..characterization.records import Assumption, Limit
 from ..connectivity import Element
 from .thermal import heat_path
 
