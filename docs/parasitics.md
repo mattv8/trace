@@ -82,8 +82,8 @@ resistance. The range contains the true value. Judge a bench that depends on
 the copper between two neighbouring capacitors by the range, not by the value.
 
 `extract` refuses copper it cannot represent and says why. This is its answer
-for `3V3` on the garage controller, with the stack ordered for that board
-(copper layers 0.225, 1.065 and 0.225 mm apart):
+for `3V3` on the garage controller from `U3.7` to `U1.3` and `C28.1`, with the
+stack ordered for that board (copper layers 0.225, 1.065 and 0.225 mm apart):
 
 ```text
 loop to C28.1: copper beside the route could take 49% of its inductance,
@@ -362,10 +362,11 @@ capacitance per length. Pads count as short lines with two open ends
 (Kirschning, Jansen and Koster 1981). The rings of a via or a plated pad on the
 outer layers see a hole in the plane. They count half, with a range from
 nothing to all. The network has capacitance only at the anchor and the listed
-pads. Their total is exact while the whole net moves against its return, which
-is what charges it. A voltage between two pads of the net also drives the
-capacitors at both ends. On `plane-feed` at 10 MHz this misplaces less than
-0.01 % of the current in the copper between them.
+pads. Moving the capacitance there keeps the calculated total, which charges
+the net when all of it moves against its return. It does not make that total
+exact: the stated range still applies. A voltage between two pads of the net
+also drives the capacitors at both ends. On `plane-feed` at 10 MHz this
+misplaces less than 0.01 % of the current in the copper between them.
 
 The upper end of the range adds up areas. All copper of the net on one layer is
 one shape. Whatever other copper lies next above and below cuts it into plates,
@@ -430,6 +431,12 @@ plane unless noted.
 | pads 1.2 to 4 mm wide, joined by a track 0.4 to 6 mm long, with either return | mesh of filaments, 0.48 to 0.81 of the value | the lower range of the inductance holds |
 | closed turns 2 to 8 mm long, between and beside | meshed plane | the lower range of the inductance holds |
 | 51 close track pairs without a plane | current filaments | lower range of inductance holds; resistance at 10 MHz −1 to +57 % |
+
+The raster of the 18 boards does not judge the resistance of the return path,
+plane included, because the comparison takes it from the extraction. Nor does
+it judge the loss at 10 MHz. Its inductance and capacitance are estimates
+themselves: two rasters, of 0.2 and 0.1 mm, are extrapolated to one without a
+pitch.
 
 The mesh of the plane adds its own error, for which the range allows 12 % above
 the higher and 5 % below the lower of both calculations. These margins are

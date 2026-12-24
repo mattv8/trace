@@ -162,7 +162,7 @@ def to_copper(forward: list[Edge], pads: list[Pad], back: list[Edge], back_pads:
 def at_terminals(nodes: dict[Node, float], edges: tuple[Edge, ...], anchor: Node, terminals: list[Node]) -> list[float]:
     """Move every node's capacitance to the terminals, in the shares with which they set its voltage.
 
-    The total is exact while all pads of the net move together. A voltage between two pads also drives the shunts at both,
+    The total stays the same, for all pads of the net moving together. A voltage between two pads also drives the shunts at both,
     which a junction between them would not: at most like a quarter of the total capacitance, beside copper of far lower
     impedance. The result lists the anchor first.
     """
