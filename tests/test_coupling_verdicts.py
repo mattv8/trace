@@ -1448,11 +1448,20 @@ def test_a_pulse_inside_another_has_a_margin_on_both_sides():
     assert verdict(case)["status"] == "inconclusive"
 
 
+LATER = script((0.0, "0"), (300.0, "1"), (350.0, "0")), OPTIONS  # What is left to measure once an earlier pulse is gone.
+
+
 def test_a_short_pulse_does_not_escape_by_vanishing():
-    """GPIO18 is high between the two inputs, for 0.4 us, and seems to be for 0.9 us."""
-    rules = {18: (While, {**OPTIONS, "b": B, "latency": 5.0})}
-    case = two_inputs(((100.25,), (100.65,)), ((100.0,), (100.9,)), rules, Check(ShortestHigh(18), 0.5, at_most=False))
-    assert [seen_as(case, view) for view in ({}, case.coarse, case.finer)] == pytest.approx([0.4, 0.9, 0.525], abs=0.001)
+    """GPIO18 is high for 0.9 us, and both edges are known to 1 us. So it can be high for less than the 0.5 us that are asked for.
+
+    If both are off by all of that, there is no such pulse, and the shortest one has 50 us.
+    """
+    case = Case({A: steps(Random(0), [])}, {A: EXACT}, {18: (script((0.0, "0"), (100.0, "1"), (100.9, "0")), OPTIONS), 19: LATER},
+                check=Check(ShortestHigh(Joined(18, 19, "or")), 0.5, at_most=False))
+    pads = case.course(middle(case)).pads
+    for by, shortest in ((0.0, 0.9), (0.3, 0.3), (1.0, 50.0)):
+        edges_off = Counter({(18, 1, 1): by, (18, -1, 0): -by})  # Its first falling edge is that at the start.
+        assert case.check.quantity.of(misplaced(pads, edges_off), HORIZON) == pytest.approx(shortest)
     assert verdict(case)["status"] == "inconclusive"
 
 
@@ -1673,14 +1682,14 @@ def test_a_pulse_that_is_gone_at_the_corrected_times_still_counts():
     """GPIO19 rises with the first of two inputs and falls with the second. GPIO36 seems to be the first by 1.6 us, and is the second by 0.3 us.
 
     The finer loop points to a rise at 126.3 and a fall at 126.0 us, and that is no pulse. In truth GPIO19 rises at 126.0 us, known
-    to 1 us, and may not do so before 125.5 us.
+    to 1 us, and nothing may rise before 125.5 us. Without this pulse GPIO21 is the first, at 303 us.
     """
     def nets(share: float) -> Nets:
         return {**chain_shown_late(share * 0.7), C: ramp(121.3 - share * 0.5, STEEP)}
 
     toggles = Toggle, {**OPTIONS, "a": B, "b": C, "latency": 5.0}
-    case = Case(nets(0), dict.fromkeys((A, B, C), EXACT), {18: CHAIN[18], 19: toggles}, check=Check(FirstRise(19), 125.5, at_most=False),
-                timed="margin", coarse=nets(1), finer=nets(1 / FINER))
+    case = Case(nets(0), dict.fromkeys((A, B, C), EXACT), {18: CHAIN[18], 19: toggles, 21: LATER}, timed="margin",
+                check=Check(FirstRise(Joined(19, 21, "or")), 125.5, at_most=False), coarse=nets(1), finer=nets(1 / FINER))
     true, shown = (case.course(middle(case), view).pads[19][-2:] for view in ({}, case.coarse))
     assert [time for time, _ in (*true, *shown)] == pytest.approx([126.0, 126.3, 125.8, 127.4], abs=0.001)
     assert [shown_errors(case)[19, number] for number in (2, 3)] == pytest.approx([0.5, -1.4], abs=0.001)

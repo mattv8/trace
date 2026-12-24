@@ -572,9 +572,11 @@ class OfThree:
 
 
 def _together(pads: Pads, gpios: tuple[int, ...], rule: Callable[..., bool]) -> States:
+    """What the rule makes of these pads. If a pad changes twice at one moment, its last level counts."""
     high, found = [False] * len(gpios), []
-    for time, number, level in sorted((time, number, level in _HIGH) for number, gpio in enumerate(gpios) for time, level in pads[gpio]):
-        high[number] = level
+    changes = [(time, number, level) for number, gpio in enumerate(gpios) for time, level in pads[gpio]]
+    for time, number, level in sorted(changes, key=lambda change: change[0]):
+        high[number] = level in _HIGH
         if found and found[-1][0] == time:
             found.pop()
         found.append((time, "1" if rule(*high) else "0"))
