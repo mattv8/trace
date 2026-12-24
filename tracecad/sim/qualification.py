@@ -227,6 +227,8 @@ def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None
         reasons.append("firmware coupling is exploratory and unsupported for qualification")
     if spec.interconnect is not None:
         reasons.append("extracted interconnect is exploratory and unsupported for qualification")
+    for study in spec.studies or []:
+        reasons.append(f"study {study.id} is exploratory and unsupported for qualification")
     if not spec.testbenches:
         reasons.append("no testbenches to qualify")
     plan = inventory(spec)

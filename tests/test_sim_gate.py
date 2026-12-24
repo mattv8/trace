@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import shutil
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -149,8 +150,10 @@ def test_exploratory_variations_block_even_with_matching_digest(policy, service,
     assert_blocked(design)
 
 
-def test_approved_general_design_qualifies(policy, service):
+@pytest.mark.parametrize("studies_field", [{}, {"studies": None}], ids=["absent", "null"])
+def test_approved_general_design_qualifies(policy, service, studies_field):
     design = base_design()
+    design["simulation_spec"].update(studies_field)
     policy([approval(design)])
     assert gate.approved(design)
     report = gate.qualify(design, REVISION)
@@ -164,6 +167,51 @@ def test_approved_general_design_qualifies(policy, service):
     }]
     assert gate.reasons(report, design, REVISION) == []
     assert gate.recheck(design) == []
+
+
+def test_empty_studies_are_invalid(policy, service):
+    design = base_design()
+    design["simulation_spec"]["studies"] = []
+    policy([approval(design)])
+    assert assert_blocked(design)["blockers"] == ["simulation_spec is invalid"]
+
+
+def supply_study():
+    return {
+        "id": "supply-range", "bench": "dc",
+        "parameters": [{
+            "id": "supply", "unit": "V", "nominal": 3.3, "low": 1.5, "high": 3.5,
+            "targets": [{"kind": "source", "id": "VS"}],
+            "provenance": "assumption", "source": "Test input range",
+        }],
+        "one_at_a_time": {},
+    }
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_qualification_refuses_a_declared_study_even_with_matching_approval(policy):
+    from tracecad.sim import service as solver
+    from tracecad.sim.study.engine import Execution, run_study
+    from tracecad.sim.study.testbench import bench_problem
+
+    design = base_design()
+    nominal = solver.run(design, {"bench": "dc"})
+    assert nominal["status"] == "simulated", nominal
+    assert nominal["checks"][0]["status"] == "pass"
+    design["simulation_spec"]["studies"] = [supply_study()]
+    study = run_study(bench_problem(design, "supply-range"), Execution(workers=1))
+    assert study.status == "fail"
+    worst = study.finding("out-level.minimum").worst
+    assert study.record(worst.case).vector["supply"] == 1.5
+    assert worst.value == pytest.approx(0.75)
+    policy([approval(design, compiled_sha256=[nominal["compiled_sha256"]], solver_version=nominal["version"])])
+
+    report = assert_blocked(design)
+    assert len(report["blockers"]) == 1
+    assert "supply-range" in report["blockers"][0]
+    assert "unsupported for qualification" in report["blockers"][0]
+    assert report["runs"] == []
+    assert not gate.approved(design)
 
 
 def test_missing_policy_fails_closed(service):
@@ -613,7 +661,7 @@ class JobStore:
         yield self.design
 
 
-def general_download(tmp_path, design):
+def general_download(tmp_path, design, *, archived_report=None):
     """A ready manufacturing job whose archived report and gate were produced together."""
     import hashlib
 
@@ -625,7 +673,8 @@ def general_download(tmp_path, design):
     archive = folder / "files" / "pcbway-submission.zip"
     archive.write_bytes(b"fixture")
     report = folder / "files" / "simulation.json"
-    report.write_text(json.dumps(gate.qualify(design, REVISION), allow_nan=False, indent=2))
+    simulation = gate.qualify(design, REVISION) if archived_report is None else archived_report
+    report.write_text(json.dumps(simulation, allow_nan=False, indent=2))
     firmware = jobs._firmware("project", store.revision)
     assert firmware["evaluation"]["status"] == "not-applicable"
     steps = ["checks", "simulation", "firmware", "pcbway_rules", "review_package", "submission_package"]
@@ -639,7 +688,8 @@ def general_download(tmp_path, design):
     }
     job.update(status="ready", files=[archive.name, report.name], gate=gate_record)
     (folder / "job.json").write_text(json.dumps(job))
-    assert jobs.file("project", job["id"], archive.name) == archive
+    if archived_report is None:
+        assert jobs.file("project", job["id"], archive.name) == archive
     return jobs, job, archive, report, gate_record
 
 
@@ -648,6 +698,22 @@ def test_general_download_succeeds_when_archive_is_current(policy, service, tmp_
     policy([approval(design)])
     jobs, job, archive, _, _ = general_download(tmp_path, design)
     assert jobs.file("project", job["id"], archive.name) == archive
+
+
+def test_open_submission_refuses_archive_approved_before_studies_were_blocked(policy, service, tmp_path):
+    design = base_design()
+    policy([approval(design)])
+    archived_report = gate.qualify(design, REVISION)
+    assert archived_report["passed"], archived_report["blockers"]
+
+    design["simulation_spec"]["studies"] = [supply_study()]
+    policy([approval(design)])
+    # The old gate approved the exact design digest but recorded only its nominal bench run.
+    archived_report["design_sha256"] = design_digest(design)
+    jobs, job, _, _, _ = general_download(tmp_path, design, archived_report=archived_report)
+
+    with pytest.raises(FileNotFoundError, match=r"pcbway-submission\.zip"), jobs.open_submission("project", job["id"]):
+        pass
 
 
 def test_download_rejects_a_solver_version_change_alone(policy, service, tmp_path):

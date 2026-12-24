@@ -428,7 +428,11 @@ General designs are blocked by default. Independent engineering review is
 required for the **specific mathematical scope** of the circuit, model
 approximations and requirements. Qualification cannot verify omitted physics.
 Private models, digital or mixed benches, firmware replay, closed loops with
-firmware and extracted copper are exploratory.
+firmware and extracted copper are exploratory. So are [studies](variability.md).
+The qualification runs cover the declared corners, which can pass even when a
+study finds a failure between them or beyond them. A declared study blocks
+qualification and the download of a manufacturing submission, even if the
+archived report passed and the operator's approval still matches.
 The built-in garage model's three-corner suite remains separate; the general drive comparison
 in the regression tests covers only a powered LED input.
 
