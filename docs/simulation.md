@@ -146,17 +146,23 @@ that a model predicts physical temperature behavior.
   Neither a shorter `max_step_s` nor `gear` reliably cures that failure.
   Check the actual lead resistance, damping and local capacitance. Adding
   a capacitor or damping changes the circuit. A stopped run gives no verdict.
+  In a check of 169 leads at default tolerances, 54 had no local capacitor.
+  Of those 54, the solver stopped on 12 with ngspice 45.2 and 10 with 47,
+  up from nine on each before the reset timing correction. Two other runs
+  on each solver were `UNDECIDED` because the voltage crossed the threshold
+  too often.
 - Version 2 of the TLV803EA29 and TPS3808G01 takes extra steps to count a
-  dip and follow recovery. A long train of dips can exceed 100,000 samples
-  or 16 MiB of solver output. In a 14-run stress check on each of ngspice
-  45.2 and 47, four runs were unavailable, up from none: both supervisors
-  at 300 and 500 cycles. For example, give the TPS3808G01 3.3 V, a 10 kΩ
-  RESET pull-up and a 46,446.91 Hz sine on SENSE (0.43 V centre, 0.12625 V
-  amplitude). With `gear`, `step_s` a quarter period and `max_step_s` a
-  fortieth, the 300-cycle run exceeded 16 MiB. A point-limit refusal may
-  say “Invalid or incomplete simulation output”. Neither refusal gives a
-  waveform or verdict. Shorten the run only if it still covers the event
-  and the history that determines RESET.
+  dip and follow recovery. Even with a local capacitor, a ringing supply
+  can take more than 100,000 samples or 16 MiB of solver output. One of
+  the 115 leads with a capacitor exceeded the sample limit on both solvers:
+  a TLV803EA29 with 100 nF across its supply, a 28.44 µH lead and a pulsed
+  130 mA load. On ngspice 45.2 the count rose from 99,823 to 135,378;
+  on 47 it rose from 99,557 to 135,328. Both runs returned “Invalid or
+  incomplete simulation output”, with no waveform or verdict.
+  In a separate stress check, all 14 runs on each solver returned results:
+  six long pulses and eight sine trains of 100, 200, 300 or 500 cycles.
+  Shorten a run only if it still covers the event and the history that
+  determines RESET.
 - Sources support `dc`, `current`, `pulse`, `sine` and `pwl`. Connect
   `net` to `return_net` (defaults to the explicit ground). PWL points
   are increasing `[seconds, volts]` pairs. A PWL corner value changes

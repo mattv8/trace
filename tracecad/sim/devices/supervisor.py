@@ -150,13 +150,14 @@ def delayed_reset(index: int, monitor: Monitor) -> tuple[list[str], str]:
 def _in_small_parts(dip: str) -> list[str]:
     """Resolve a curved valley while the count fills, even without a source corner at its deepest point.
 
-    The step limiter of a switch adds 50 mV to its allowance. Keep this a tenth of the spacing (0.5 V) as
-    well as spacing the crossings by 1/32 of a count.
+    Space the crossings by one switch step allowance (50 mV in ngspice SWtrunc). A larger scale also
+    restricts emptying: at 1.1 counts the smallest allowance is then less than 1/(1.1 * 32) of its lag.
     """
     part = f"{dip}part"
     divisions = 32
-    levels = [f"{n / 2:g}" for n in range(1, divisions)]
-    return [f"b{part} {part} 0 v=v({dip})*{divisions / 2 / _FULL_V:g}",
+    spacing = 0.05
+    levels = [f"{n * spacing:g}" for n in range(1, divisions)]
+    return [f"b{part} {part} 0 v=v({dip})*{divisions * spacing / _FULL_V:g}",
             *(line for number, level in enumerate(levels) for line in (
                 f".model {part}{number} sw(ron=1e12 roff=1e12 vt={level} vh=0)", f"s{part}{number} 0 0 {part} 0 {part}{number}"))]
 
