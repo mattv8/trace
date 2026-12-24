@@ -1,0 +1,300 @@
+{
+  "name": "undervoltage-cutoff",
+  "width": 40,
+  "height": 26,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "U1 compares a divided 24 V battery with a 1.24 V reference and switches the load off at 19.8 V, on again at 21.5 V.",
+    "The battery falls and rises by 1 V per ms, so 1 ms of delay means 1 V at the battery.",
+    "The study joint fails on purpose: resistor drift and temperature are harmless alone and move the threshold together."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "24 V battery",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 4,
+      "y": 8,
+      "pins": {"1": "BATT", "2": "GND"}
+    },
+    {
+      "ref": "J2",
+      "value": "Logic supply",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 4,
+      "y": 18,
+      "pins": {"1": "VCC", "2": "GND"}
+    },
+    {
+      "ref": "U1",
+      "footprint": "Package_TO_SOT_SMD:SOT-23-5",
+      "value": "TLV7011DBVR",
+      "mpn": "TLV7011DBVR",
+      "non_programmable": {
+        "mpn": "TLV7011DBVR",
+        "reason": "Single comparator. It runs no firmware.",
+        "source": "https://www.ti.com/lit/ds/symlink/tlv7011.pdf"
+      },
+      "x": 22,
+      "y": 12,
+      "pins": {"1": "OUT", "2": "GND", "3": "SENSE", "4": "REF", "5": "VCC"}
+    },
+    {
+      "ref": "U2",
+      "footprint": "Package_TO_SOT_SMD:SOT-23",
+      "value": "TLV431AIDBZR",
+      "mpn": "TLV431AIDBZR",
+      "non_programmable": {
+        "mpn": "TLV431AIDBZR",
+        "reason": "Shunt voltage reference. It runs no firmware.",
+        "source": "https://www.ti.com/lit/ds/symlink/tlv431.pdf"
+      },
+      "x": 14,
+      "y": 20,
+      "pins": {"1": "REF", "2": "REF", "3": "GND"}
+    },
+    {
+      "ref": "R1",
+      "value": "160k",
+      "mpn": "RC0603FR-07160KL",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x": 12,
+      "y": 6,
+      "pins": {"1": "BATT", "2": "SENSE"}
+    },
+    {
+      "ref": "R2",
+      "value": "10k",
+      "mpn": "RC0603FR-0710KL",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x": 16,
+      "y": 10,
+      "pins": {"1": "SENSE", "2": "GND"}
+    },
+    {
+      "ref": "R3",
+      "value": "470k",
+      "mpn": "RC0603FR-07470KL",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x": 22,
+      "y": 6,
+      "pins": {"1": "OUT", "2": "SENSE"}
+    },
+    {
+      "ref": "R4",
+      "value": "10k",
+      "mpn": "RC0603FR-0710KL",
+      "footprint": "Resistor_SMD:R_0603_1608Metric",
+      "x": 10,
+      "y": 20,
+      "pins": {"1": "VCC", "2": "REF"}
+    },
+    {
+      "ref": "C1",
+      "value": "1nF 50V",
+      "footprint": "Capacitor_SMD:C_0603_1608Metric",
+      "x": 16,
+      "y": 14,
+      "pins": {"1": "SENSE", "2": "GND"}
+    },
+    {
+      "ref": "J3",
+      "value": "Load switch",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 36,
+      "y": 12,
+      "pins": {"1": "OUT", "2": "GND"}
+    }
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"battery": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "J3": {"model": "port", "pin_map": {"enable": "1", "ground": "2"}},
+      "U1": {
+        "model": "comparator",
+        "pin_map": {"out": "1", "vn": "2", "plus": "3", "minus": "4", "vp": "5"},
+        "parameters": {"gain": 100000.0}
+      },
+      "U2": {"model": "port", "pin_map": {"reference": "1", "cathode": "2", "anode": "3"}},
+      "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R3": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R4": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "cut-off": "Assumed: the load goes off between 20.5 and 18.0 V of falling battery voltage, 3.5 to 6 ms after 24 V.",
+      "release": "Assumed: the load comes back below 23.5 V, 6.5 ms after the battery has turned at 17 V."
+    },
+    "testbenches": [
+      {
+        "id": "discharge",
+        "analysis": "tran",
+        "duration_s": 0.015,
+        "step_s": 1e-05,
+        "sources": [
+          {
+            "id": "battery",
+            "net": "BATT",
+            "kind": "pwl",
+            "value": 25.0,
+            "points": [[0.0, 25.0], [0.008, 17.0], [0.015, 24.0]]
+          },
+          {"id": "logic", "net": "VCC", "kind": "dc", "value": 5.0},
+          {"id": "reference", "net": "REF", "kind": "dc", "value": 1.24, "resistance_ohm": 0.25}
+        ],
+        "loads": [{"net": "OUT", "resistance_ohm": 1000000.0, "capacitance_f": 1e-11}],
+        "probes": [
+          {"id": "output", "kind": "voltage", "net": "OUT"},
+          {"id": "battery", "kind": "voltage", "net": "BATT"}
+        ],
+        "corners": [{"id": "nominal", "temperature_c": 25.0}],
+        "assertions": [
+          {
+            "id": "cut-off",
+            "requirement": "cut-off",
+            "probe": "output",
+            "metric": "delay",
+            "threshold": 2.5,
+            "direction": "falling",
+            "reference": "battery",
+            "reference_threshold": 24.0,
+            "reference_direction": "falling",
+            "minimum": 0.0035,
+            "maximum": 0.006
+          },
+          {
+            "id": "release",
+            "requirement": "release",
+            "probe": "output",
+            "metric": "delay",
+            "threshold": 2.5,
+            "direction": "rising",
+            "reference": "battery",
+            "reference_threshold": 17.001,
+            "reference_direction": "rising",
+            "maximum": 0.0065
+          }
+        ]
+      }
+    ],
+    "studies": [
+      {
+        "id": "joint",
+        "bench": "discharge",
+        "corner": "nominal",
+        "parameters": [
+          {
+            "id": "top-tolerance",
+            "unit": "%",
+            "nominal": 0.0,
+            "low": -1.0,
+            "high": 1.0,
+            "targets": [{"kind": "variation", "ref": "R1", "name": "tolerance_pct"}],
+            "provenance": "datasheet",
+            "source": "Yageo RC_L series datasheet V.14, table 2, RC0603, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf: 1 % (F)."
+          },
+          {
+            "id": "bottom-tolerance",
+            "unit": "%",
+            "nominal": 0.0,
+            "low": -1.0,
+            "high": 1.0,
+            "targets": [{"kind": "variation", "ref": "R2", "name": "tolerance_pct"}],
+            "provenance": "datasheet",
+            "source": "Yageo RC_L series datasheet V.14, table 2, RC0603, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf: 1 % (F)."
+          },
+          {
+            "id": "feedback-tolerance",
+            "unit": "%",
+            "nominal": 0.0,
+            "low": -1.0,
+            "high": 1.0,
+            "targets": [{"kind": "variation", "ref": "R3", "name": "tolerance_pct"}],
+            "provenance": "datasheet",
+            "source": "Yageo RC_L series datasheet V.14, table 2, RC0603, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf: 1 % (F)."
+          },
+          {
+            "id": "top-drift",
+            "unit": "ppm/K",
+            "nominal": 0.0,
+            "low": -100.0,
+            "high": 100.0,
+            "targets": [{"kind": "variation", "ref": "R1", "name": "tempco_ppm"}],
+            "provenance": "datasheet",
+            "source": "Yageo RC_L series datasheet V.14, table 2, RC0603, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf: 100 ppm per degC from 10 ohm to 10 Mohm. Tracking between two resistors is not specified."
+          },
+          {
+            "id": "bottom-drift",
+            "unit": "ppm/K",
+            "nominal": 0.0,
+            "low": -100.0,
+            "high": 100.0,
+            "targets": [{"kind": "variation", "ref": "R2", "name": "tempco_ppm"}],
+            "provenance": "datasheet",
+            "source": "Yageo RC_L series datasheet V.14, table 2, RC0603, https://yageogroup.com/content/Resource%20Library/Datasheet/PYU-RC_GROUP_51_ROHS_L.pdf: 100 ppm per degC from 10 ohm to 10 Mohm. Tracking between two resistors is not specified."
+          },
+          {
+            "id": "ambient",
+            "unit": "degC",
+            "nominal": 25.0,
+            "low": -20.0,
+            "high": 70.0,
+            "targets": [{"kind": "temperature_c"}],
+            "provenance": "assumption",
+            "source": "Indoor equipment next to a battery."
+          },
+          {
+            "id": "reference",
+            "unit": "V",
+            "nominal": 1.24,
+            "low": 1.215,
+            "high": 1.265,
+            "targets": [],
+            "provenance": "datasheet",
+            "source": "TI TLV431A datasheet SLVS139Z, section 5.6, TLV431AI over its full temperature range, https://www.ti.com/lit/ds/symlink/tlv431.pdf"
+          },
+          {
+            "id": "offset",
+            "unit": "V",
+            "nominal": 0.0,
+            "low": -0.015,
+            "high": 0.015,
+            "targets": [],
+            "provenance": "calculation",
+            "source": "TI TLV7011 datasheet SLVSDM5F, section 7: offset 8 mV plus half of the largest internal hysteresis of 14 mV, https://www.ti.com/lit/ds/symlink/tlv7011.pdf"
+          },
+          {
+            "id": "logic",
+            "unit": "V",
+            "nominal": 5.0,
+            "low": 4.75,
+            "high": 5.25,
+            "targets": [{"kind": "source", "id": "logic"}],
+            "provenance": "assumption",
+            "source": "A 5 V supply with 5 % tolerance."
+          }
+        ],
+        "derived": [
+          {
+            "id": "trip-level",
+            "unit": "V",
+            "of": "reference",
+            "plus": "offset",
+            "curve": [[1.0, 1.0], [1.5, 1.5]],
+            "targets": [{"kind": "source", "id": "reference"}],
+            "provenance": "calculation",
+            "source": "The comparator tips where the divided battery equals the reference plus the offset."
+          }
+        ],
+        "one_at_a_time": {},
+        "extremes": {"max_runs": 64},
+        "search": {"max_runs": 400}
+      }
+    ]
+  }
+}

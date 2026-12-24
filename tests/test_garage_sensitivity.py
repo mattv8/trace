@@ -4,11 +4,22 @@ from dataclasses import replace
 
 import pytest
 
+from tracecad import garage_sensitivity
 from tracecad.cli import example
 from tracecad.garage_characterization import Point, Series
-from tracecad.garage_sensitivity import Input, predict
-from tracecad.lab_garage import GarageSettings
+from tracecad.garage_sensitivity import (
+    Input,
+    _refined,
+    predict,
+    solve_transfer,
+    transfer_problem,
+)
+from tracecad.lab_garage import GarageSettings, _parameters, netlist
+from tracecad.lab_garage_parts import PARTS
 from tracecad.lab_rmt import pulses
+from tracecad.sim.matrix import Case, solver_build
+from tracecad.sim.study.engine import REFINEMENT
+from tracecad.sim.study.space import Space
 
 
 def efficiency():
@@ -148,3 +159,70 @@ def test_below_floor_hysteresis_is_reported_and_keyword_is_not_supported():
     assert "0.002" in run.numerical_note and "0.004" in run.numerical_note
     with pytest.raises(TypeError):
         predict(design, settings, pulses(), [mux], hysteresis_floor_v=0.001)
+
+
+# Joint study of the supply transfer
+
+TRANSFER = GarageSettings(scenario="handover_command", voltage=12, load_ma=500)
+GATE_TOLERANCE_V = 0.5e-3
+
+
+def corner_values(corner):
+    parameters = _parameters(example("garage-controller"), TRANSFER.model_dump(), corner)
+    return {**{name: value for name, value in parameters.items() if name != "r"}, **parameters["r"]}
+
+
+def test_joint_study_contains_every_corner_of_the_lab():
+    parameters = transfer_problem(TRANSFER).plan.parameters
+    studied = {parameter.id: parameter for parameter in parameters}
+    nominal = corner_values("nominal")
+    for corner in ("nominal", "low", "high"):
+        for name, value in corner_values(corner).items():
+            if name in studied:
+                assert studied[name].low <= value <= studied[name].high
+            else:
+                assert value == nominal[name]
+    assert {name: studied[name].nominal for name in studied} == {name: nominal[name] for name in studied}
+    assert studied["mux_switchover"].high == 2 * PARTS["TPS2116"]["switchover_time"].typ
+
+
+def test_joint_study_refuses_an_input_that_the_deck_ignores(monkeypatch):
+    """Such an input would make the study look more thorough than it is."""
+    idle = garage_sensitivity.Parameter(id="paint", unit="", nominal=1.0, low=0.5, high=2.0, provenance="assumption", source="test")
+    monkeypatch.setattr(garage_sensitivity, "_typical_only", lambda: [idle])
+    with pytest.raises(ValueError, match="paint changed nothing"):
+        transfer_problem(TRANSFER)
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_joint_study_repeats_the_known_worst_corner_of_the_transfer_gate():
+    """3.04408 V: 12 V, 500 mA, low corner and twice the switchover delay, see docs/transfer-gate.md."""
+    problem = transfer_problem(TRANSFER)
+    names = Space(problem.plan).vector(Space(problem.plan).nominal)
+    vector = {name: corner_values("low")[name] for name in names}
+    vector["mux_switchover"] *= 2
+    metrics, findings, provenance = problem.evaluate(Case("low", vector))
+    assert metrics["rail-lowest"] == pytest.approx(3.04408096, abs=GATE_TOLERANCE_V)
+    assert not findings and provenance["solver"].startswith("ngspice-") and provenance["solver"].endswith(solver_build())
+
+    finer, _, refined = problem.evaluate(Case("finer", {**vector, REFINEMENT: 4}))
+    assert finer["rail-lowest"] == pytest.approx(metrics["rail-lowest"], abs=GATE_TOLERANCE_V)
+    assert refined["compiled_sha256"] != provenance["compiled_sha256"]
+
+
+def test_a_finer_garage_deck_changes_only_the_step_and_the_tolerance():
+    deck, _ = netlist(example("garage-controller"), TRANSFER.model_dump(), pulses(), "low")
+    changed = [(before, after) for before, after in zip(deck.splitlines(), _refined(deck, 4).splitlines(), strict=True)
+               if before != after]
+    assert [(before.split()[0], after.split()[0]) for before, after in changed] == [(".options", ".options"), ("tran", "tran")]
+    assert "reltol=1e-06 " in changed[0][1] and changed[1][1].split()[4] == "0.000125"
+    with pytest.raises(ValueError, match="one longest step"):
+        _refined("* no transient", 4)
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_a_stopped_controller_is_a_finding_even_if_the_rail_holds():
+    """The supervisor threshold above the rail keeps the MCU in reset, although the rail stays within its limits."""
+    metrics, findings, _ = solve_transfer(example("garage-controller"), TRANSFER.model_dump(),
+                                          Case("reset", {"supervisor_v": 3.5}))
+    assert metrics["rail-lowest"] > 3.0 and findings == ["the MCU stops during the command or the transfer"]

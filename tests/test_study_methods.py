@@ -1,13 +1,15 @@
-"""Study inputs, designs and estimates against their mathematical definitions; no solver runs here."""
+"""Study inputs, designs, estimates and descents against their mathematical definitions; no solver runs here."""
 
 import itertools
 import math
+import re
 from statistics import NormalDist, fmean, pvariance
 
 import pytest
 from pydantic import ValidationError
 
 from tracecad.sim.study import designs
+from tracecad.sim.study.reach import refuse_idle
 from tracecad.sim.study.search import Descent, starting_points
 from tracecad.sim.study.space import Space
 from tracecad.sim.study.statistics import fraction, moments
@@ -62,6 +64,21 @@ def test_derived_values_follow_temperature_and_another_parameter():
     assert values["winding"] == pytest.approx(0.11 * (0.764 + (1.393 - 0.764) * 125 / 160))
 
 
+def test_derived_values_can_add_an_offset_and_feed_each_other():
+    """A trip level: a drifting reference plus an offset, seen through a divider ratio."""
+    trip = {"id": "trip", "unit": "V", "of": "ambient", "curve": [[0.0, 0.99], [25.0, 1.0], [70.0, 1.01]],
+            "times": "reference", "plus": "offset", **SOURCED}
+    seen = {"id": "seen", "unit": "V", "of": "trip", "curve": [[1.0, 10.0], [1.5, 15.0]], **SOURCED}
+    space = Space(plan(parameter("ambient", 25.0, 0.0, 70.0, unit="C"), parameter("reference", 1.24, 1.22, 1.26),
+                       parameter("offset", 0.0, -0.01, 0.01), derived=[trip, seen]))
+    values = space.values({"ambient": 70.0, "reference": 1.26, "offset": -0.01})
+    assert values["trip"] == pytest.approx(1.26 * 1.01 - 0.01) and values["seen"] == pytest.approx(10 * values["trip"])
+    narrow = {**seen, "curve": [[1.2, 12.0], [1.28, 12.8]]}
+    with pytest.raises(ValueError, match="seen.*trip from 1.1978 to 1.2826"):
+        Space(plan(parameter("ambient", 25.0, 0.0, 70.0, unit="C"), parameter("reference", 1.24, 1.22, 1.26),
+                   parameter("offset", 0.0, -0.01, 0.01), derived=[trip, narrow]))
+
+
 def test_a_curve_must_cover_everything_its_condition_can_reach():
     short = {"id": "ratio", "unit": "", "of": "ambient", "curve": [[0.0, 1.0], [70.0, 0.9]], **SOURCED}
     with pytest.raises(ValueError, match="ratio.*-40"):
@@ -83,6 +100,106 @@ def test_nominal_values_must_respect_the_orderings():
     with pytest.raises(ValueError, match="falling below rising"):
         Space(plan(parameter("falling", 1.0, 0.0, 2.0), parameter("rising", 1.0, 0.0, 2.0),
                    orderings=[{"lower": "falling", "upper": "rising", "gap": 0.1}]))
+
+
+# Inputs without an effect
+
+NAMES = ("a", "b", "c")
+
+
+@pytest.mark.parametrize("circuit, idle", [
+    (lambda levels: levels, ()), (lambda levels: levels[:2], ("c",)), (lambda levels: math.prod(levels[:2]), ("c",)),
+    (math.prod, ()), (lambda levels: max(levels), ()), (lambda levels: "refused" if levels[2] > 0 else levels[:2], ()),
+    (lambda levels: "always refused", NAMES)],
+    ids=["all alone", "one missing", "two only together", "all only together", "the largest", "refused at a bound", "no circuit"])
+def test_every_input_has_to_change_the_circuit_somewhere(circuit, idle):
+    assert idle_among(plan(*map(parameter, NAMES)), circuit, NAMES) == idle
+
+
+def idle_among(declared, circuit, targets):
+    """The targets, inputs and groups that are refused; each target is called after its value."""
+    try:
+        refuse_idle(Space(declared), [(name, f"target of {name}") for name in targets], circuit)
+    except ValueError as refused:
+        return tuple(re.findall(r"(\w+) changed nothing", str(refused)))
+    return ()
+
+
+def test_an_input_that_only_feeds_a_flat_curve_is_idle():
+    flat = {"id": "result", "unit": "V", "of": "a", "curve": [[-1.0, 2.0], [1.0, 2.0]], "plus": "b", **SOURCED}
+    assert idle_among(plan(parameter("a"), parameter("b"), derived=[flat]), lambda levels: levels, ["result"]) == ("a",)
+
+
+def curve(name, of, points, **extra):
+    return {"id": name, "unit": "V", "of": of, "curve": points, **SOURCED, **extra}
+
+
+BUMP = [[-1.0, 5.0], [-0.6, 4.0], [0.0, 5.0], [1.0, 5.0]]
+
+
+@pytest.mark.parametrize("derived, level", [
+    ([curve("volts", "a", BUMP)], "4"), ([curve("volts", "a", [[-1.0, 5.0], [0.0, 5.0], [0.3, 5.1], [0.35, 5.0], [1.0, 5.0]])], "5.1"),
+    # The second curve bends where the first one passes 7, which is at a = 0.4 and at no bend of the first.
+    ([curve("way", "a", [[-1.0, 0.0], [1.0, 10.0]]), curve("volts", "way", [[0.0, 5.0], [6.5, 5.0], [7.0, 4.0], [7.5, 5.0], [10.0, 5.0]])], "4"),
+    ([curve("volts", "a", BUMP, times="b")], "8")], ids=["one bend", "a narrow one", "bends of a second curve", "times another input"])
+def test_an_input_that_acts_only_between_its_bounds_is_accepted(derived, level):
+    others = [parameter("b", 1.0, 0.5, 2.0)] if derived[-1].get("times") else []
+    declared = plan(parameter("a"), *others, derived=derived)
+    assert idle_among(declared, lambda levels: levels, ["volts"]) == ()
+    with pytest.raises(ValueError, match=rf"volts changed nothing through target of volts at .* tried: (.*, )?{level}(,|$)"):
+        refuse_idle(Space(declared), [("volts", "target of volts")], lambda levels: 5.0)
+
+
+@pytest.mark.parametrize("methods", [
+    {"one_at_a_time": {"levels_per_side": 4}}, {"sampling": {"kind": "latin_hypercube", "samples": 40, "seed": 1}}, {"search": {"max_runs": 200}}])
+def test_the_levels_that_the_study_visits_count_as_well(methods):
+    """Between -0.6 and -0.4 the circuit differs, but no bound and no curve of the plan says so."""
+    declared = plan(parameter("a"), parameter("b"), **{"one_at_a_time": None, **methods})
+    assert idle_among(declared, lambda levels: (-0.6 < levels[0] < -0.4, levels[1]), ["a", "b"]) == ()
+    assert idle_among(declared, lambda levels: levels[1], ["a", "b"]) == ("a",)
+
+
+def test_a_bend_between_the_bounds_counts_with_declared_distributions_too():
+    drawn = {"distribution": {"kind": "uniform", "justification": "invented for this test"}}
+    declared = plan(parameter("a", **drawn), sampling={"kind": "monte_carlo", "samples": 50, "seed": 1}, one_at_a_time=None)
+    assert idle_among(declared, lambda levels: -0.6 < levels[0] < -0.4, ["a"]) == ()
+
+
+LOT = {"correlations": [{"id": "lot", "together": ["a"], "opposed": ["b"], "reason": "one set point"}]}
+
+
+@pytest.mark.parametrize("circuit, idle", [
+    (sum, ("lot",)), (lambda levels: levels, ()), (lambda levels: levels[0], ("b",)), (max, ()),
+    (lambda levels: "always refused", ("a", "b"))],
+    ids=["they cancel", "both act", "one acts", "the larger one acts", "none acts"])
+def test_inputs_that_move_together_have_to_change_the_circuit_together(circuit, idle):
+    assert idle_among(plan(parameter("a"), parameter("b"), **LOT), circuit, ["a", "b"]) == idle
+
+
+def test_a_target_cannot_hide_behind_another_one_of_the_same_input():
+    twin = curve("twin", "a", [[-1.0, 4.0], [1.0, 6.0]])
+    declared = plan(parameter("a"), derived=[twin])
+    assert idle_among(declared, lambda levels: levels, ["a", "twin"]) == ()
+    assert idle_among(declared, lambda levels: levels[0], ["a", "twin"]) == ("twin",)
+
+
+def test_a_member_of_a_group_that_only_feeds_a_flat_curve_is_idle():
+    flat = curve("result", "a", [[-1.0, 2.0], [1.0, 2.0]], plus="b")
+    assert idle_among(plan(parameter("a"), parameter("b"), derived=[flat], **LOT), lambda levels: levels, ["result"]) == ("a",)
+
+
+def test_only_allowed_inputs_show_that_something_acts():
+    """The falling threshold only decides whether the part refuses the pair, and the ordering rules that out."""
+    declared = plan(parameter("falling", 3.3, 3.1, 3.7), parameter("rising", 3.8, 3.6, 4.0),
+                    orderings=[{"lower": "falling", "upper": "rising", "gap": 0.05}])
+    assert idle_among(declared, lambda levels: "refused" if levels[0] + 0.05 > levels[1] else levels[1],
+                      ["falling", "rising"]) == ("falling",)
+
+
+def test_the_refusal_counts_and_lists_the_levels_that_were_tried():
+    declared = plan(parameter("a", 0.0, -2.0, 1.0), parameter("b"), one_at_a_time={"levels_per_side": 2})
+    with pytest.raises(ValueError, match=r"a changed nothing through target of a at any of the 4 levels tried: -2, -1, 0\.5, 1$"):
+        refuse_idle(Space(declared), [("a", "target of a"), ("b", "target of b")], lambda levels: levels[1])
 
 
 # Designs
@@ -161,8 +278,15 @@ def test_opposed_parameters_take_mirrored_shares():
     (1, 100, 0.000253146033, 0.0544593854), (30, 2000, 0.0101427183, 0.0213446675)])
 def test_interval_of_a_fraction_matches_an_independent_implementation(count, samples, low, high):
     """References: SciPy 1.16.3, beta.ppf(0.025, k, n - k + 1) and beta.ppf(0.975, k + 1, n - k)."""
-    found = fraction(count, samples)
+    found = fraction(count, count, samples)
     assert (found.low, found.high) == (pytest.approx(low, abs=1e-9), pytest.approx(high, abs=1e-9))
+    assert (fraction(0, count, samples).high, fraction(count, samples, samples).low) == (found.high, found.low)
+
+
+@pytest.mark.parametrize("least, most, samples", [(-1, 0, 5), (3, 2, 5), (0, 6, 5), (0, 0, 0)])
+def test_a_fraction_of_impossible_counts_is_refused(least, most, samples):
+    with pytest.raises(ValueError, match="hits"):
+        fraction(least, most, samples)
 
 
 def test_moments_carry_the_error_of_the_mean():
@@ -182,6 +306,23 @@ def descend(space, function, start, **options):
     return descent, runs
 
 
+def test_descent_follows_a_curved_ridge_to_its_end():
+    """A resonance: detuning by one input is undone by another, and only the third says which end is worse."""
+    space = Space(plan(*(parameter(name) for name in "abcd")))
+
+    def resonance(position):
+        a, b, c, d = position
+        detuning = (1 + 0.2 * a) * (1 + 0.5 * b) * (1 + 0.1 * c) - 1.1
+        return -1 / math.hypot(detuning, 0.05 * (1 - 0.3 * a + 0.1 * d))
+
+    best = 1 / (0.05 * 0.6)
+    # Moving one input at a time takes over 750 runs from the worst of these starts.
+    for start in ((0.0, 0.0, 0.0, 0.0), (-1.0, 0.6, 0.2, 0.3), (0.1, -0.4, 0.9, 0.8)):
+        descent, runs = descend(space, resonance, start, finest_step=1 / 64, resolution=1e-3)
+        assert descent.margin < -0.99 * best and runs < 375
+        assert descent.position[0] == 1.0 and descent.position[3] == -1.0
+
+
 def test_descent_finds_an_inner_minimum_that_no_corner_shows():
     space = Space(plan(*(parameter(name) for name in "abcd")))
     target = (0.31, -0.62, 0.05, 0.9)
@@ -196,9 +337,11 @@ def test_descent_finds_an_inner_minimum_that_no_corner_shows():
 
 
 def test_descent_stops_in_the_corner_that_is_worst():
-    space = Space(plan(*(parameter(name) for name in "abc")))
-    descent, _ = descend(space, lambda position: position[0] - 2 * position[1] + 0.5 * position[2], (0.0, 0.0, 0.0))
-    assert descent.position == (-1.0, 1.0, -1.0) and descent.margin == -3.5
+    """A monotone circuit costs little: both bounds of every input, the joint move and the closing check."""
+    space = Space(plan(*(parameter(name) for name in "abcd")))
+    descent, runs = descend(space, lambda position: position[0] - 2 * position[1] + 0.5 * position[2], (0.0, 0.0, 0.0, 0.0))
+    assert descent.position == (-1.0, 1.0, -1.0, 0.0) and descent.margin == -3.5
+    assert runs <= 4 * 2 * len(space.axes)
 
 
 def test_descent_slides_along_an_ordering():
@@ -214,6 +357,17 @@ def test_descent_slides_along_an_ordering():
     values = space.vector(descent.position)
     assert values["high"] - values["low"] == pytest.approx(0.2, abs=1e-3)
     assert descent.margin == pytest.approx(2 * 0.05 ** 2, rel=0.05)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_a_descent_asks_for_every_allowed_neighbour(sign):
+    """The orderings forbid either input to pass the other one, so it can stay behind or push it along. Only pushing helps."""
+    space, step = Space(plan(parameter("low"), parameter("high"), orderings=[{"lower": "low", "upper": "high"}])), 1 / 16
+
+    def one_step_along(position):
+        return -1.0 if all(step / 2 < sign * coordinate < 2 * step for coordinate in position) else 0.0
+
+    assert descend(space, one_step_along, space.nominal, finest_step=step)[0].margin == -1.0
 
 
 def test_descent_survives_cases_that_could_not_be_observed():
@@ -234,6 +388,7 @@ def test_starting_points_are_not_neighbours():
 @pytest.mark.parametrize("change, message", [
     ({"parameters": [parameter("a", 2.0)]}, "contains its nominal"),
     ({"parameters": [parameter("a", 0.0, 0.0, 0.0)]}, "contains its nominal"),
+    ({"parameters": [parameter("a", math.nan)]}, "finite number"),
     ({"parameters": [parameter("a", scale="log")]}, "positive bounds"),
     ({"parameters": [parameter("a"), parameter("a")]}, "duplicate parameter"),
     ({"parameters": [parameter("a", source=" ")]}, "source"),

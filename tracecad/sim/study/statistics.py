@@ -11,20 +11,26 @@ _BISECTIONS = 60
 
 @dataclass(frozen=True)
 class Fraction:
-    """A share of samples with its two-sided Clopper-Pearson interval."""
+    """A share of samples, from the fewest to the most hits among them.
 
-    count: int
+    Independent samples also have a two-sided interval, after Clopper and Pearson.
+    """
+
+    least: int
+    most: int
     samples: int
-    estimate: float
-    low: float
-    high: float
-    confidence: float = CONFIDENCE
+    estimate: tuple[float, float]
+    low: float | None = None
+    high: float | None = None
+    confidence: float | None = None
 
 
 @dataclass(frozen=True)
 class Moments:
+    """The standard error of the mean holds for independent samples only."""
+
     mean: float
-    mean_error: float
+    mean_error: float | None
     deviation: float
 
 
@@ -47,14 +53,17 @@ def _crossing(falling: Callable[[float], float], level: float) -> float:
     return (low + high) / 2
 
 
-def fraction(count: int, samples: int) -> Fraction:
-    """Estimate a probability from independent samples without assuming a normal error."""
-    if not 0 <= count <= samples or samples < 1:
+def fraction(least: int, most: int, samples: int) -> Fraction:
+    """Estimate a probability from independent samples without assuming a normal error.
+
+    The interval holds for every number of hits from `least` to `most`.
+    """
+    if not 0 <= least <= most <= samples or samples < 1:
         raise ValueError("a fraction needs samples and at most that many hits")
     tail = (1 - CONFIDENCE) / 2
-    low = 0.0 if count == 0 else _crossing(lambda p: _share_at_most(count - 1, samples, p), 1 - tail)
-    high = 1.0 if count == samples else _crossing(lambda p: _share_at_most(count, samples, p), tail)
-    return Fraction(count, samples, count / samples, low, high)
+    low = 0.0 if least == 0 else _crossing(lambda p: _share_at_most(least - 1, samples, p), 1 - tail)
+    high = 1.0 if most == samples else _crossing(lambda p: _share_at_most(most, samples, p), tail)
+    return Fraction(least, most, samples, (least / samples, most / samples), low, high, CONFIDENCE)
 
 
 def moments(values: Sequence[float]) -> Moments:

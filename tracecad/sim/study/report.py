@@ -1,50 +1,21 @@
-"""What a study observed, written so that every statement points at a recorded case."""
+"""What a study observed, written so that every statement follows from its runs and points at a recorded case."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from ..matrix import CaseResult
-from .space import Position, Vector
 from .statistics import Fraction, Moments
+from .verdict import Objective, Record, Verdict
 
-SCHEMA = "trace-study/1"
-
-
-@dataclass(frozen=True)
-class Objective:
-    """One bound of an assertion; its margin is negative where the bound is broken."""
-
-    assertion: str
-    bound: Literal["minimum", "maximum"]
-    limit: float
-    unit: str = ""
-
-    @property
-    def id(self) -> str:
-        return f"{self.assertion}.{self.bound}"
-
-    def margin(self, metrics: Mapping[str, float]) -> float | None:
-        if self.assertion not in metrics:
-            return None
-        value = metrics[self.assertion]
-        return value - self.limit if self.bound == "minimum" else self.limit - value
-
-
-@dataclass(frozen=True)
-class Record:
-    """One evaluated vector of inputs. Sampled vectors have no position on the axes."""
-
-    id: str
-    stage: str
-    position: Position | None
-    vector: Vector
-    result: CaseResult
-
-    @property
-    def observed(self) -> bool:
-        return self.result.status in ("pass", "fail")
+SCHEMA = "trace-study/3"
+Ending = Literal["budget used", "nothing worse nearby", "a neighbour could not be measured", "no measured point",
+                 "no new admissible point", "nothing to follow"]
+_PLANNED = {"one-at-a-time": "single changes", "vertices": "combinations of the bounds",
+            "screening": "rows of a screening design"}
+_CAUTION = "Worst case found, not a limit on how bad it can get."
+_SHOWN_REASONS = 8
+_SHOWN_EFFECTS = 5
 
 
 @dataclass(frozen=True)
@@ -52,6 +23,13 @@ class Worst:
     case: str
     value: float
     margin: float
+
+
+@dataclass(frozen=True)
+class Refined(Worst):
+    """The lowest margin with finer solver settings; `change` is how far these moved the margin of `case`."""
+
+    change: float
 
 
 @dataclass(frozen=True)
@@ -74,75 +52,207 @@ class Effect:
 
 @dataclass(frozen=True)
 class Finding:
-    """Everything a study found out about one bound."""
+    """Everything a study found out about one bound.
+
+    `worst` is the lowest margin with normal solver settings, `lowest` that of all runs. The verdict and the
+    estimates take `numerical_change`, the largest one that finer settings showed, for the error of every margin.
+    `restored` and `interior` describe the case `explained`. That is the worst one, unless explaining
+    it led to a worse case that nothing explains.
+    """
 
     objective: Objective
     nominal_margin: float | None
+    lowest: Worst | None
     worst: Worst | None
+    refined: Refined | None
+    numerical_change: float | None
     worst_by_stage: dict[str, Worst]
     sensitivities: tuple[Sensitivity, ...]
     main_effects: tuple[Effect, ...]
+    explained: str | None
     restored: tuple[Effect, ...]
     interior: tuple[str, ...]
     improvements: tuple[tuple[int, float], ...]
-    refined_margin: float | None
 
 
 @dataclass(frozen=True)
-class Combination:
-    """How the bounds were combined, and what that design cannot tell apart."""
+class Design:
+    """The inputs that a method planned, and what the orderings and its budget left of them.
 
-    kind: Literal["vertices", "screening"]
-    runs: int
+    Of the inputs that the orderings forbid, `moved` have allowed ones nearby and `forbidden` have none.
+    Several can share a replacement, and `max_runs` can keep some of the replacements from being run.
+    """
+
+    kind: Literal["one-at-a-time", "vertices", "screening"]
+    planned: int
+    as_planned: int
     moved: int
-    statement: str
+    forbidden: int
+    replacements_found: int
+    replacements_run: int
+    runs: int
+
+    @property
+    def statement(self) -> str:
+        if self.as_planned == self.planned > 1:
+            return f"All {self.planned} {_PLANNED[self.kind]} were run."
+        text = f"{self.as_planned} of {self.planned} {_PLANNED[self.kind]} were run as planned."
+        if self.moved:
+            text += (f" The orderings forbid {self.moved}. The study found {self.replacements_found} allowed inputs near them "
+                     f"and ran {self.replacements_run}.")
+        if self.replacements_run < self.replacements_found:
+            text += " max_runs left no room for the others."
+        if self.forbidden:
+            text += f" The orderings forbid {self.forbidden}, and the study found no allowed inputs near them."
+        return text
+
+
+@dataclass(frozen=True)
+class Screening(Design):
+    """A two-level design in place of all combinations. It tells effects apart only while every row is in place."""
+
+    replaced: int
+    balanced: bool
+    predicted: tuple[str, ...]
+    unpredicted: tuple[str, ...]
+
+    @property
+    def statement(self) -> str:
+        text = f"{super().statement} The design stands for {self.replaced} combinations of the bounds."
+        if not self.balanced:
+            return f"{text} Some of its rows were moved or not measured, so no effect of a single input is given."
+        text += " Main effects are clear of two-axis interactions, which are confounded with each other."
+        if self.predicted:
+            text += f" The corner that the main effects predict was run for {', '.join(self.predicted)}."
+        if self.unpredicted:
+            text += f" It was not run for {', '.join(self.unpredicted)}, because of max_runs or an ordering."
+        return text
 
 
 @dataclass(frozen=True)
 class SampleSummary:
-    """Probabilities appear only when every parameter declares its distribution."""
+    """Probabilities appear only when every parameter declares its distribution and every sample was measured.
 
-    kind: str
+    `unresolved` names the bounds whose numerical error should have been measured and was not. They rule out a
+    probability as well, because nobody knows which samples count.
+    """
+
+    kind: Literal["latin_hypercube", "monte_carlo"]
+    seed: int
     samples: int
     rejected: int
-    seed: int
-    interpretation: Literal["coverage", "probability"]
-    statement: str
-    failing: Fraction | None
-    failing_by_assertion: dict[str, Fraction]
-    metrics: dict[str, Moments]
+    ordered: bool
+    unmeasured: int
+    undistributed: tuple[str, ...]
+    unresolved: tuple[str, ...] = ()
+    failing: Fraction | None = None
+    failing_by_assertion: dict[str, Fraction] | None = None
+    metrics: dict[str, Moments] | None = None
+
+    @property
+    def interpretation(self) -> Literal["coverage", "probability"]:
+        return "coverage" if self.failing is None else "probability"
+
+    @property
+    def statement(self) -> str:
+        if not self.samples:
+            return f"The orderings forbid all {self.rejected} draws, so there is no sample."
+        drawn = f"{self.samples} of {self.samples + self.rejected} draws"
+        samples = f"The {drawn} that the orderings allow" if self.ordered else f"{self.samples} samples"
+        if self.undistributed:
+            return (f"{samples} cover the ranges. They give no probability or yield, because {len(self.undistributed)} "
+                    f"parameters declare no distribution: {', '.join(self.undistributed)}.")
+        if self.unmeasured:
+            return f"{samples} were run, but {self.unmeasured} of them were not measured, so no probability is estimated."
+        if self.unresolved:
+            return (f"{samples} were run, but no finer run shows how exact the margins of {', '.join(self.unresolved)} are, "
+                    "so no probability is estimated.")
+        if self.failing is None:
+            return f"{samples} are too few to estimate a probability."
+        circuits = f"the circuits that the orderings allow ({drawn})" if self.ordered else "all circuits"
+        least, most = self.failing.estimate
+        text = f"Under the declared distributions an estimated {least:.3g} of {circuits} break a bound."
+        if most > least:
+            text = (f"Under the declared distributions an estimated {least:.3g} to {most:.3g} of {circuits} break a bound. "
+                    f"{self.failing.most - self.failing.least} of these samples can count either way, because finer solver "
+                    "settings changed a margin by at least as much as they have.")
+        if self.failing.low is None:
+            return f"{text} There is no interval, because the samples of a Latin hypercube depend on each other."
+        return (f"{text} The exact {self.failing.confidence:.0%} interval for these is "
+                f"{self.failing.low:.3g} to {self.failing.high:.3g}.")
 
 
 @dataclass(frozen=True)
 class SearchSummary:
+    """`endings` says for each bound why the search went no further.
+
+    `draws` counts the seeded points of the last round, in which a search without a direction looks for new ones.
+    """
+
     runs: int
     budget: int
     descents: int
     converged: int
-    statement: str
+    finest_step: float
+    draws: int
+    endings: dict[str, Ending]
+
+    @property
+    def statement(self) -> str:
+        endings = "; ".join(f"{objective}: {self._reason(ending)}" for objective, ending in self.endings.items())
+        text = (f"The search spent {self.runs} of {self.budget} runs. {self.converged} of {self.descents} descents reached a "
+                f"local minimum at steps of {self.finest_step:g}. Why it ended: {endings}.")
+        if "nothing to follow" in self.endings.values():
+            text += " Where every measured margin was the same, it looked at seeded points spread over the box."
+        return f"{text} A worse point may still exist."
+
+    def _reason(self, ending: Ending) -> str:
+        return f"{ending} in {self.draws} draws" if ending == "no new admissible point" else ending
 
 
 @dataclass(frozen=True)
 class StudyReport:
-    """The outcome of a study. Missing evidence keeps it from passing."""
+    """The outcome of a study. Its verdict comes from `judge` alone.
+
+    `unbounded` names the assertions without a bound, and `refinement` is the divisor of the finer solver
+    settings, or None if nothing was solved with them.
+    """
 
     name: str
     study: dict
     identity: dict[str, str]
+    unbounded: tuple[str, ...]
+    refinement: int | None
     axes: tuple[str, ...]
     records: tuple[Record, ...]
     findings: tuple[Finding, ...]
-    combination: Combination | None
+    one_at_a_time: Design | None
+    combination: Design | None
     sampling: SampleSummary | None
     search: SearchSummary | None
-    problems: tuple[str, ...]
+    verdict: Verdict
     limitations: tuple[str, ...]
 
     @property
     def status(self) -> Literal["pass", "fail", "incomplete"]:
-        if any(finding.worst is not None and finding.worst.margin < 0 for finding in self.findings):
-            return "fail"
-        return "incomplete" if self.problems else "pass"
+        return self.verdict.status
+
+    @property
+    def failures(self) -> tuple[str, ...]:
+        return self.verdict.failures
+
+    @property
+    def problems(self) -> tuple[str, ...]:
+        """What the study did not show, although a pass would need it."""
+        return self.verdict.gaps
+
+    @property
+    def without_effect(self) -> tuple[str, ...]:
+        """The axes that changed no margin on their own, neither from the nominal case nor in an explained one."""
+        alone = {item.axis for finding in self.findings for item in finding.sensitivities}
+        acting = {item.axis for finding in self.findings for item in finding.sensitivities if item.swing}
+        acting |= {effect.axis for finding in self.findings for effect in finding.restored if effect.change}
+        return tuple(axis for axis in self.axes if axis in alone - acting)
 
     def record(self, case: str) -> Record:
         return next(record for record in self.records if record.id == case)
@@ -151,46 +261,70 @@ class StudyReport:
         return next(finding for finding in self.findings if finding.objective.id == objective)
 
     def to_json(self) -> str:
-        cases = [{"id": record.id, "stage": record.stage, "inputs": record.result.case.axes,
+        cases = [{"id": record.id, "stage": record.stage, "inputs": record.result.case.axes, "derived": record.derived,
                   "position": None if record.position is None else dict(zip(self.axes, record.position, strict=True)),
                   **{key: value for key, value in asdict(record.result).items() if key != "case"}}
                  for record in self.records]
-        findings = [{"id": finding.objective.id, **asdict(finding)} for finding in self.findings]
-        summaries = {name: value and asdict(value) for name, value in (
-            ("combination", self.combination), ("sampling", self.sampling), ("search", self.search))}
+        findings = [{"id": finding.objective.id, **{key: value for key, value in asdict(finding).items() if key != "objective"}}
+                    for finding in self.findings]
+        methods = {name: part and {**asdict(part), "statement": part.statement} for name, part in self._methods.items()}
+        if self.sampling:
+            methods["sampling"]["interpretation"] = self.sampling.interpretation
         return json.dumps({
-            "schema": SCHEMA, "name": self.name, "status": self.status, "problems": self.problems, "identity": self.identity,
-            "study": self.study, "axes": self.axes, "findings": findings, **summaries,
+            "schema": SCHEMA, "name": self.name, "status": self.status, "failures": self.failures, "problems": self.problems,
+            "identity": self.identity, "study": self.study, "bounds": [asdict(finding.objective) for finding in self.findings],
+            "unbounded": self.unbounded, "refinement": self.refinement, "axes": self.axes, "findings": findings, **methods,
             "limitations": self.limitations, "cases": cases,
         }, indent=1, allow_nan=False) + "\n"
 
     def summary(self) -> str:
-        lines = [f"{self.status.upper()}: {self.name}, {len(self.axes)} independent axes, {len(self.records)} runs"]
-        lines += [f"  {problem}" for problem in self.problems]
+        lines = [f"{self.status.upper()}: {self.name}, {len(self.axes)} independent axes, {len(self.records)} runs",
+                 *_listed("failed", self.failures), *_listed("missing", self.problems)]
         for finding in self.findings:
-            lines += _describe(finding)
-        for part in (self.combination, self.sampling, self.search):
-            if part is not None:
-                lines.append(f"  {part.statement}")
-        return "\n".join(lines)
+            lines += _describe(finding, complete=not self.problems)
+        if self.without_effect:
+            lines.append(f"  Inputs that changed no margin on their own: {', '.join(self.without_effect)}. "
+                         "They can still act together.")
+        lines += [f"  {part.statement}" for part in self._methods.values() if part]
+        return "\n".join([*lines, *(f"  {limitation}" for limitation in self.limitations)])
+
+    @property
+    def _methods(self) -> dict[str, Design | SampleSummary | SearchSummary | None]:
+        return {"one_at_a_time": self.one_at_a_time, "combination": self.combination,
+                "sampling": self.sampling, "search": self.search}
 
 
-def _describe(finding: Finding) -> list[str]:
+def limitations(refinable: bool) -> tuple[str, ...]:
+    """What no study shows, and what this one does not."""
+    general = f"{_CAUTION} Nothing outside the declared ranges, inputs and models was examined."
+    unrefined = "Nothing was solved again with finer solver settings, so the numerical error of the margins is not known."
+    return (general,) if refinable else (general, unrefined)
+
+
+def _listed(label: str, reasons: Sequence[str]) -> list[str]:
+    hidden = len(reasons) - _SHOWN_REASONS
+    more = [f"  {label}: {hidden} more reasons, listed in the JSON report"] if hidden > 0 else []
+    return [f"  {label}: {reason}" for reason in reasons[:_SHOWN_REASONS]] + more
+
+
+def _describe(finding: Finding, complete: bool) -> list[str]:
+    """The lines about one bound. It is `ok` only in a study that misses nothing, and otherwise still open."""
     objective, unit = finding.objective, finding.objective.unit
     if finding.worst is None:
-        return [f"  {objective.id}: never observed"]
-    verdict = "FAIL" if finding.worst.margin < 0 else "ok"
-    lines = [(f"  {verdict:<4} {objective.id} {objective.limit:g} {unit}: worst {finding.worst.value:.6g} {unit}, "
-              f"margin {finding.worst.margin:+.4g} {unit} in {finding.worst.case}")]
+        return [f"  open {objective.id} {objective.limit:g} {unit}: never measured"]
+    shown = finding.lowest
+    label = "FAIL" if shown.margin < 0 else "ok" if complete else "open"
+    lines = [(f"  {label:<4} {objective.id} {objective.limit:g} {unit}: margin {shown.margin:+.4g} {unit}, "
+              f"at {shown.value:.6g} {unit} in {shown.case}")]
+    if finding.numerical_change is not None:
+        lines.append(f"       finer solver settings changed a margin by up to {finding.numerical_change:.3g} {unit}")
     if finding.nominal_margin is not None:
-        stages = ", ".join(f"{stage} {worst.margin:+.4g}" for stage, worst in finding.worst_by_stage.items())
-        lines.append(f"       margins: nominal {finding.nominal_margin:+.4g}, {stages}")
+        stages = "".join(f", {stage} {worst.margin:+.4g}" for stage, worst in finding.worst_by_stage.items()
+                         if stage != "attribution")
+        lines.append(f"       margins by method: nominal {finding.nominal_margin:+.4g}{stages}")
     if finding.restored:
-        effects = ", ".join(f"{effect.axis} {effect.change:+.3g}" for effect in finding.restored[:5])
-        lines.append(f"       margin regained by one input back at nominal: {effects}")
+        effects = ", ".join(f"{effect.axis} {effect.change:+.3g}" for effect in finding.restored[:_SHOWN_EFFECTS])
+        lines.append(f"       margin regained in {finding.explained} by one input back at nominal: {effects}")
     if finding.interior:
-        lines.append(f"       worst between the bounds of: {', '.join(finding.interior)}")
-    if finding.refined_margin is not None:
-        lines.append(f"       with finer solver steps the margin changes by "
-                     f"{finding.refined_margin - finding.worst.margin:+.2g} {unit}")
+        lines.append(f"       worst between the bounds in {finding.explained}: {', '.join(finding.interior)}")
     return lines

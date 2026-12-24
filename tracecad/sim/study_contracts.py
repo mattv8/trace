@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Collection, Mapping
+from math import isfinite
 from typing import Annotated, Literal
 
 from pydantic import Field, FiniteFloat, model_validator
@@ -20,21 +21,24 @@ from .contract_base import (
 Text = Annotated[str, Field(min_length=1, max_length=2048, pattern=r"\S")]
 Unit = Annotated[str, Field(max_length=32)]
 Provenance = Literal["datasheet", "typical_curve", "measurement", "calculation", "assumption"]
-PASSIVE_VARIATIONS = ("tolerance_pct", "derating", "tempco_ppm", "esr_ohm", "esl_h", "bias_change", "temperature_change")
-_ADDRESS = {"temperature_c": set(), "parameter": {"ref", "name"}, "variation": {"ref", "name"}}
+_ADDRESS = {"temperature_c": set(), "parameter": {"ref", "name"}, "variation": {"ref", "name"},
+            "interconnect_scale": {"id", "name"}}
+_NAMES = {"variation": ("tolerance_pct", "derating", "tempco_ppm", "esr_ohm", "esl_h", "bias_change", "temperature_change"),
+          "interconnect_scale": ("resistance", "inductance", "capacitance")}
 
 
 class Target(Contract):
     """One value of the simulated corner that a study sets.
 
-    A source, load or `source_scale` target needs `id`. A model parameter or a passive `variation`
-    needs `ref` and `name`. `source_scale` multiplies every level of a source, including its points.
-    The variations `bias_change` and `temperature_change` multiply how far the corner's own curve
-    moves the value away from its unbiased or 25 °C state.
+    A source or load target needs `id`, extracted copper (`interconnect_scale`) also `name`. A model
+    parameter or a passive `variation` needs `ref` and `name`. `source_scale` multiplies every level
+    of a source, its points and small signal included, after the corner and the study have set its
+    value. The variations `bias_change` and `temperature_change` multiply how far the corner's own
+    curve moves the value away from its unbiased or 25 °C state.
     """
 
     kind: Literal["temperature_c", "source", "source_scale", "source_resistance_ohm", "source_inductance_h",
-                  "load_scale", "parameter", "variation"]
+                  "load_scale", "parameter", "variation", "interconnect_scale"]
     id: Identifier | None = None
     ref: Name | None = None
     name: Identifier | None = None
@@ -45,8 +49,8 @@ class Target(Contract):
         needed = _ADDRESS.get(self.kind, {"id"})
         if given != needed:
             raise ValueError(f"a {self.kind} target needs {' and '.join(sorted(needed)) or 'no address'}")
-        if self.kind == "variation" and self.name not in PASSIVE_VARIATIONS:
-            raise ValueError(f"unknown variation {self.name}")
+        if self.name not in _NAMES.get(self.kind, (self.name,)):
+            raise ValueError(f"unknown {self.kind} {self.name}")
         return self
 
 
@@ -94,6 +98,8 @@ class Parameter(Contract):
             raise ValueError("a parameter needs a range that contains its nominal value")
         if self.scale == "log" and self.low <= 0:
             raise ValueError("a logarithmic scale needs positive bounds")
+        if not isfinite(self.high / self.low if self.scale == "log" else self.high - self.low):
+            raise ValueError(f"the range of {self.id} is too wide for floating point")
         quantiles = self.distribution.quantiles if self.distribution else None
         if quantiles and not self.low <= quantiles[0][1] <= quantiles[-1][1] <= self.high:
             raise ValueError("quantiles must lie within the bounds")
@@ -103,7 +109,8 @@ class Parameter(Contract):
 class Derived(Contract):
     """A value that follows another one, such as copper resistance from temperature.
 
-    The curve lists [value of `of`, result] and is never extrapolated. `times` multiplies the result.
+    The curve lists [value of `of`, result] and is never extrapolated. The values named by `times`
+    and `plus` then multiply the result and add to it.
     """
 
     id: Identifier
@@ -112,8 +119,13 @@ class Derived(Contract):
     of: Identifier
     curve: list[Pair] = Field(min_length=2, max_length=256)
     times: Identifier | None = None
+    plus: Identifier | None = None
     provenance: Provenance
     source: Text
+
+    @property
+    def inputs(self) -> tuple[str, ...]:
+        return tuple(name for name in (self.of, self.times, self.plus) if name is not None)
 
     @model_validator(mode="after")
     def validate_curve(self):
@@ -193,13 +205,11 @@ class Plan(Contract):
         if not any((self.one_at_a_time, self.extremes, self.sampling, self.search)):
             raise ValueError("a study needs at least one method")
         parameters = [parameter.id for parameter in self.parameters]
-        known, used = set(parameters), set()
+        known = set(parameters)
         for derived in self.derived:
-            sources = {derived.of} | ({derived.times} if derived.times else set())
-            if not sources <= known or derived.id in known:
+            if not set(derived.inputs) <= known or derived.id in known:
                 raise ValueError(f"{derived.id} must be new and follow values declared before it")
             known.add(derived.id)
-            used |= sources
         if len(set(parameters)) != len(parameters):
             raise ValueError("duplicate parameter identifier")
         members = [member for group in self.correlations for member in (*group.together, *group.opposed)]
@@ -227,7 +237,7 @@ class Study(Plan):
     @model_validator(mode="after")
     def validate_targets(self):
         varied = [*self.parameters, *self.derived]
-        consumed = {source for item in self.derived for source in (item.of, item.times)}
+        consumed = {name for item in self.derived for name in item.inputs}
         idle = [item.id for item in varied if not item.targets and item.id not in consumed]
         if idle:
             raise ValueError(f"{idle[0]} changes nothing")
@@ -237,8 +247,8 @@ class Study(Plan):
         return self
 
     def check_circuit(self, corners: Collection[str], sources: Collection[str], loads: Collection[str],
-                      models: Mapping[str, str]) -> None:
-        """Refuse a study of a corner, source, load or part that its bench does not have."""
+                      models: Mapping[str, str], networks: Collection[str] | None = None) -> None:
+        """Refuse a study of a corner, source, load, part or extracted network that its circuit does not have."""
         if self.corner is not None and self.corner not in corners:
             raise ValueError("unknown study corner")
         for target in (target for item in (*self.parameters, *self.derived) for target in item.targets):
@@ -246,6 +256,8 @@ class Study(Plan):
                 raise ValueError("unknown study load")
             if target.kind.startswith("source") and target.id not in sources:
                 raise ValueError("unknown study source")
+            if target.kind == "interconnect_scale" and networks is not None and target.id not in networks:
+                raise ValueError("unknown study interconnect")
             if target.ref is not None and target.ref not in models:
                 raise ValueError("unknown study binding")
             if target.kind == "variation" and models[target.ref] not in ("resistor", "capacitor", "inductor"):

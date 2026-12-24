@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from math import isfinite
 from statistics import NormalDist
 
 from ..study_contracts import Ordering, Parameter, Plan
@@ -10,6 +11,7 @@ from ..study_contracts import Ordering, Parameter, Plan
 Position = tuple[float, ...]
 Vector = dict[str, float]
 _BISECTIONS = 48
+_LEAST_SHARE = 1e-9  # Of a normal distribution between the bounds. With less, its quantiles have too few digits.
 
 
 @dataclass(frozen=True)
@@ -47,6 +49,11 @@ def _value_at(parameter: Parameter, coordinate: float) -> float:
     return parameter.nominal + weight * (bound - parameter.nominal)
 
 
+def replaced(values: tuple[float, ...], index: int, value: float) -> tuple[float, ...]:
+    """The same position or levels with another value in one place."""
+    return (*values[:index], value, *values[index + 1:])
+
+
 def interpolate(curve: Sequence[Sequence[float]], x: float) -> float:
     """Read a curve between its points; a value outside them is refused."""
     if not curve[0][0] <= x <= curve[-1][0]:
@@ -74,6 +81,16 @@ def _quantile(parameter: Parameter, share: float) -> float:
     return min(max(normal.inv_cdf(below + share * (above - below)), low), high)
 
 
+def _resolves(parameter: Parameter) -> bool:
+    """Whether floating point can tell values of the parameter's declared distribution apart."""
+    if parameter.distribution.kind == "normal":
+        normal = NormalDist(parameter.nominal, parameter.distribution.deviation)
+        if normal.cdf(parameter.high) - normal.cdf(parameter.low) < _LEAST_SHARE:
+            return False
+    lower, median, upper = (_quantile(parameter, share) for share in (0.25, 0.5, 0.75))
+    return lower < median < upper
+
+
 class Space:
     """Maps positions on the independent axes to complete parameter vectors and dependent values."""
 
@@ -88,6 +105,7 @@ class Space:
         self.plan = plan
         self._axis_of = {parameter.id: index for index, axis in enumerate(self.axes) for parameter, _ in axis.members}
         self._check_curves()
+        self._check_distributions()
         broken = self.violated(self.values(self.vector(self.nominal)))
         if broken:
             raise ValueError(f"the nominal values break the ordering of {broken[0].lower} below {broken[0].upper}")
@@ -116,9 +134,26 @@ class Space:
         """Add the derived values to a vector of independent parameters."""
         values = dict(vector)
         for derived in self.plan.derived:
-            result = interpolate(derived.curve, values[derived.of])
-            values[derived.id] = result * (values[derived.times] if derived.times else 1.0)
+            values[derived.id] = (interpolate(derived.curve, values[derived.of])
+                                  * (values[derived.times] if derived.times else 1.0)
+                                  + (values[derived.plus] if derived.plus else 0.0))
         return values
+
+    def axes_behind(self, name: str) -> set[int]:
+        """The axes that a parameter or derived value depends on."""
+        if name in self._axis_of:
+            return {self._axis_of[name]}
+        derived = next(item for item in self.plan.derived if item.id == name)
+        return set().union(*map(self.axes_behind, derived.inputs))
+
+    def derived(self, vector: Mapping[str, float]) -> Vector:
+        """Only the values that follow from a vector."""
+        return {name: value for name, value in self.values(vector).items() if name not in vector}
+
+    def contains(self, position: Position) -> bool:
+        """Whether a position lies inside the box and the orderings allow it."""
+        return (all(axis.low <= coordinate <= axis.high for axis, coordinate in zip(self.axes, position, strict=True))
+                and not self.violated(self.values(self.vector(position))))
 
     def violated(self, values: Mapping[str, float]) -> list[Ordering]:
         return [ordering for ordering in self.plan.orderings
@@ -134,7 +169,7 @@ class Space:
                 if not broken:
                     found.append(candidate)
                     continue
-                axes = sorted(self._axes_behind(broken[0].lower) | self._axes_behind(broken[0].upper))
+                axes = sorted(self.axes_behind(broken[0].lower) | self.axes_behind(broken[0].upper))
                 moved = (self._slide(candidate, axis, broken[0]) for axis in axes)
                 open_ends += [end for end in moved if end is not None]
         return list(dict.fromkeys(found))
@@ -150,17 +185,21 @@ class Space:
                        *(result for condition, result in derived.curve if low < condition < high)]
             products = [result * factor for result in (min(results), max(results))
                         for factor in (ranges[derived.times] if derived.times else (1.0,))]
-            ranges[derived.id] = (min(products), max(products))
+            least, most = ranges[derived.plus] if derived.plus else (0.0, 0.0)
+            ranges[derived.id] = (min(products) + least, max(products) + most)
+            if not all(map(isfinite, ranges[derived.id])):
+                raise ValueError(f"{derived.id} can become too large for floating point")
+
+    def _check_distributions(self) -> None:
+        """Refuse a distribution that would give nearly the same value for every share. Declared quantiles may do that."""
+        for parameter in self.plan.parameters:
+            distribution = parameter.distribution
+            if distribution is not None and distribution.kind != "quantiles" and not _resolves(parameter):
+                raise ValueError(f"{parameter.id}: floating point cannot resolve its {distribution.kind} distribution "
+                                 f"between {parameter.low:g} and {parameter.high:g}")
 
     def _in_declared_order(self, vector: Vector) -> Vector:
         return {parameter.id: vector[parameter.id] for parameter in self.plan.parameters}
-
-    def _axes_behind(self, name: str) -> set[int]:
-        """The axes that a parameter or derived value depends on."""
-        if name in self._axis_of:
-            return {self._axis_of[name]}
-        derived = next(item for item in self.plan.derived if item.id == name)
-        return set().union(*(self._axes_behind(source) for source in (derived.of, derived.times) if source))
 
     def _slide(self, position: Position, axis: int, ordering: Ordering) -> Position | None:
         """Move one coordinate just far enough to satisfy an ordering, if that is possible."""

@@ -1,13 +1,16 @@
-"""Pattern search for the lowest margin inside the box of admissible inputs."""
+"""Search for the lowest margin inside the box of admissible inputs."""
 
 from collections.abc import Generator, Mapping, Sequence
+from math import inf
+from statistics import fmean
 
 from .space import Position, Space
 
 Margins = Mapping[Position, float]
-_FIRST_STEP = 0.5
-_SHRINK = 4.0
+Rated = tuple[float, Position]
 _START_DISTANCE = 0.5
+_SIMPLEX_SIZES = (0.5, 0.25)
+_POLISHING_STEPS = 4
 
 
 def starting_points(margins: Margins, count: int) -> list[Position]:
@@ -22,70 +25,112 @@ def starting_points(margins: Margins, count: int) -> list[Position]:
 
 
 class Descent:
-    """One descent towards a local minimum; `wanted` lists the positions it needs next.
+    """One descent to a local minimum; `wanted` lists the positions whose margins it needs next.
 
-    Each round polls both directions of every axis, then tries the combined moves that the poll
-    suggests. The step shrinks when neither lowers the margin by more than `resolution`.
+    Moving inputs from bound to bound finds the worst corner of a monotone circuit. Nelder and
+    Mead's simplex then follows minima between the bounds, including ridges on which one input makes
+    up for another. The descent has converged when no input alone, moved by `finest_step`, lowers the
+    margin by more than `resolution`. It is `blind` if one of these last neighbours had no margin.
     """
 
     def __init__(self, space: Space, start: Position, margin: float, *, finest_step: float, resolution: float):
-        self.position, self.margin, self.converged = start, margin, False
+        self.position, self.margin, self.converged, self.blind = start, margin, False, False
         self._space, self._finest_step, self._resolution = space, finest_step, resolution
-        self._rounds = self._run()
-        self.wanted = next(self._rounds, [])
+        self._inside = False  # Whether an input is worst between its bounds.
+        self._steps = self._run()
+        self.wanted = next(self._steps, [])
 
     def learn(self, margins: Margins) -> None:
         """Take the margins of the wanted positions; a missing one could not be observed."""
         try:
-            self.wanted = self._rounds.send(margins)
+            self.wanted = self._steps.send(margins)
         except StopIteration:
             self.wanted, self.converged = [], True
 
     def _run(self) -> Generator[list[Position], Margins, None]:
-        step, previous = _FIRST_STEP, None
-        while step >= self._finest_step:
-            polled = yield [position for index in range(len(self.position)) for position in self._around(index, step)]
-            tried = yield self._combined(polled, step, previous)
-            found = {**polled, **tried}
-            best = min(found, key=lambda item: (found[item], item), default=None)
-            if best is not None and found[best] < self.margin - self._resolution:
-                previous, self.position, self.margin = self.position, best, found[best]
+        while (yield from self._improves(self._move_between_bounds())):
+            pass
+        if not self._inside and not (yield from self._neighbour_improves()):
+            return
+        for size in _SIMPLEX_SIZES:
+            yield from self._shrink_simplex(size)
+        while (yield from self._neighbour_improves()):
+            yield from self._shrink_simplex(_POLISHING_STEPS * self._finest_step)
+
+    def _improves(self, stage: Generator) -> Generator[list[Position], Margins, bool]:
+        before = self.margin
+        yield from stage
+        return self.margin < before - self._resolution
+
+    def _neighbour_improves(self) -> Generator[list[Position], Margins, bool]:
+        moved = (self._with({index: coordinate + direction * self._finest_step})
+                 for index, coordinate in enumerate(self.position) for direction in (-1, 1))
+        return (yield from self._improves(self._rate([position for position in moved if position != self.position])))
+
+    def _rate(self, positions: Sequence[Position]) -> Generator[list[Position], Margins, list[Rated]]:
+        """Ask for margins, keep the lowest and return the best allowed substitute of each position with its margin."""
+        substitutes = [self._space.admit(position) for position in positions]
+        asked = list(dict.fromkeys(position for found in substitutes for position in found))
+        margins = (yield asked) if asked else {}
+        self.blind = any(position not in margins for position in asked)
+        rated = [min(((margins.get(position, inf), position) for position in found), default=(inf, self.position))
+                 for found in substitutes]
+        lowest = min(rated, default=(inf, self.position))
+        if lowest[0] < self.margin:
+            self.margin, self.position = lowest
+        return rated
+
+    def _with(self, moves: Mapping[int, float]) -> Position:
+        return tuple(axis.clip(moves.get(index, coordinate))
+                     for index, (axis, coordinate) in enumerate(zip(self._space.axes, self.position, strict=True)))
+
+    def _move_between_bounds(self) -> Generator[list[Position], Margins, None]:
+        """Try both bounds of every axis, then all moves together that helped alone."""
+        start, margin = self.position, self.margin
+        ends = [(index, end) for index, axis in enumerate(self._space.axes) for end in (axis.low, axis.high)
+                if end != start[index]]
+        rated = yield from self._rate([self._with({index: end}) for index, end in ends])
+        better: dict[int, tuple[float, float]] = {}
+        for (index, end), (rating, _) in zip(ends, rated, strict=True):
+            better[index] = min(better.get(index, (inf, 0.0)), (rating, end))
+        self._inside = any(rating > margin + self._resolution and axis.low < start[index] < axis.high
+                           for (index, (rating, _)), axis in zip(better.items(), self._space.axes, strict=True))
+        helpful = {index: end for index, (rating, end) in better.items() if rating < margin}
+        if len(helpful) > 1:
+            yield from self._rate([tuple(helpful.get(index, coordinate) for index, coordinate in enumerate(start))])
+
+    def _shrink_simplex(self, size: float) -> Generator[list[Position], Margins, None]:
+        """Replace the worst of k + 1 points until they lie within the finest step of each other."""
+        away = {index: coordinate + (size if coordinate + size <= axis.high else -size)
+                for index, (axis, coordinate) in enumerate(zip(self._space.axes, self.position, strict=True))}
+        points = [(self.margin, self.position)]
+        points += yield from self._rate([self._with({index: end}) for index, end in away.items()])
+        while self._extent(points) > self._finest_step:
+            points.sort()
+            best, (margin, worst) = points[0], points[-1]
+            if margin - best[0] <= self._resolution:
+                return
+            centre = [fmean(column) for column in zip(*(position for _, position in points[:-1]), strict=True)]
+            reflected = yield from self._beyond(centre, worst, 1.0)
+            if reflected < best:
+                points[-1] = min(reflected, (yield from self._beyond(centre, worst, 2.0)))
+            elif reflected < points[-2]:
+                points[-1] = reflected
             else:
-                step /= _SHRINK
+                contracted = yield from self._beyond(centre, worst, 0.5 if reflected[0] < margin else -0.5)
+                if contracted < min(reflected, points[-1]):
+                    points[-1] = contracted
+                else:
+                    halved = [tuple(fmean(pair) for pair in zip(position, best[1], strict=True)) for _, position in points[1:]]
+                    points[1:] = yield from self._rate(halved)
 
-    def _shifted(self, moves: Sequence[float]) -> Position:
-        return tuple(axis.clip(coordinate + move)
-                     for axis, coordinate, move in zip(self._space.axes, self.position, moves, strict=True))
+    def _beyond(self, centre: Sequence[float], worst: Position, factor: float) -> Generator[list[Position], Margins, Rated]:
+        moves = {index: middle + factor * (middle - coordinate)
+                 for index, (middle, coordinate) in enumerate(zip(centre, worst, strict=True))}
+        [rated] = yield from self._rate([self._with(moves)])
+        return rated
 
-    def _alone(self, index: int, move: float) -> Position:
-        return self._shifted([move if axis == index else 0.0 for axis in range(len(self.position))])
-
-    def _around(self, index: int, step: float) -> list[Position]:
-        moved = (self._alone(index, direction * step) for direction in (-1, 1))
-        return [admitted for position in moved if position != self.position for admitted in self._space.admit(position)]
-
-    def _combined(self, polled: Margins, step: float, previous: Position | None) -> list[Position]:
-        """Join the best move of each axis, and extend the last successful move."""
-        moves = [_best_move(self._profile(index, step, polled)) for index in range(len(self.position))]
-        trials = [self._shifted(moves)]
-        if previous is not None:
-            trials.append(self._shifted([now - before for now, before in zip(self.position, previous, strict=True)]))
-        admitted = [position for trial in trials for position in self._space.admit(trial)]
-        return [position for position in dict.fromkeys(admitted) if position != self.position and position not in polled]
-
-    def _profile(self, index: int, step: float, polled: Margins) -> list[tuple[float, float]]:
-        """The observed changes of the margin along one axis, as (move, change)."""
-        neighbours = (self._alone(index, direction * step) for direction in (-1, 1))
-        return [(neighbour[index] - self.position[index], polled[neighbour] - self.margin)
-                for neighbour in neighbours if neighbour in polled and neighbour != self.position]
-
-
-def _best_move(profile: Sequence[tuple[float, float]]) -> float:
-    """The lowest point of the parabola through both neighbours, or the better neighbour if it has none inside."""
-    if len(profile) == 2:
-        (left, below), (right, above) = profile
-        curvature = (above / right - below / left) / (right - left)
-        if curvature > 0:
-            return min(max(-(above / right - curvature * right) / (2 * curvature), left), right)
-    move, change = min(profile, key=lambda item: item[1], default=(0.0, 0.0))
-    return move if change < 0 else 0.0
+    @staticmethod
+    def _extent(points: Sequence[Rated]) -> float:
+        [_, best], *others = points
+        return max(abs(a - b) for _, position in others for a, b in zip(position, best, strict=True))

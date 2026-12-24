@@ -10,9 +10,9 @@ MEASURED_S = {
     "test_garage_coupling.py": 130, "test_esp32_accept_network.py": 110, "test_opener_simulation.py": 110,
     "test_opener_stress.py": 100, "test_converter_averaged.py": 90, "test_esp32_netrun.py": 90,
     "test_lab_garage.py": 90, "test_qualification.py": 80, "test_coupling_locate.py": 60,
-    "test_esp32_accept_faults.py": 60, "test_converter_loop.py": 50,
+    "test_esp32_accept_faults.py": 60, "test_study_examples.py": 60, "test_converter_loop.py": 50,
     "test_converter_switching.py": 50, "test_coupling_report.py": 50, "test_mux_lab_parity.py": 50,
-    "test_firmware_emulator_service.py": 40, "test_firmware_ledger.py": 40,
+    "test_study_circuits.py": 50, "test_firmware_emulator_service.py": 40, "test_firmware_ledger.py": 40,
     "test_garage_transfer.py": 40, "test_sim_matrix.py": 40, "test_parasitics_plane.py": 30, "test_pcbway.py": 30,
 }
 _OTHER_S = 3.0  # the mean of all other files

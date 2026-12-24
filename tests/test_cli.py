@@ -333,20 +333,34 @@ def test_esp32_accept_network_turns_a_termination_signal_into_system_exit(tmp_pa
         signal.signal(signum, previous)
 
 
-def test_couple_runs_the_stored_revision_and_returns_its_verdict(tmp_path, monkeypatch):
+@pytest.mark.parametrize("command, function, arguments, options", [
+    ("couple", "run_coupling", ["--flash", "flash.bin", "--image", "trace-emulator:local", "--corner", "cold", "--corner", "weak"],
+     {"corner": ["cold", "weak"], "image": "trace-emulator:local"}),
+    ("study", "run_study", ["--study", "joint", "--workers", "2", "--report", "report.json"],
+     {"study": "joint", "workers": 2, "report": Path("report.json")}),
+])
+def test_solver_commands_run_the_stored_revision_and_return_its_verdict(tmp_path, monkeypatch, command, function, arguments, options):
     from tracecad import cli
     from tracecad.store import Store
 
     seen = []
     monkeypatch.setenv("TRACE_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(Store, "inspect", lambda self, name, revision=None: {"design": {"name": name, "revision": revision}})
-    monkeypatch.setattr(cli, "run_coupling", lambda design, args: seen.append((design, args.corner, args.image)) or 1)
-    monkeypatch.setattr(sys, "argv", ["tracecad", "couple", "pump", "--revision", "r2", "--flash", "flash.bin",
-                                      "--image", "trace-emulator:local", "--corner", "cold", "--corner", "weak"])
+    monkeypatch.setattr(cli, function, lambda design, args: seen.append((design, vars(args))) or 1)
+    monkeypatch.setattr(sys, "argv", ["tracecad", command, "pump", "--revision", "r2", *arguments])
     with pytest.raises(SystemExit) as caught:
         cli.main()
     assert caught.value.code == 1
-    assert seen == [({"name": "pump", "revision": "r2"}, ["cold", "weak"], "trace-emulator:local")]
+    ((design, given),) = seen
+    assert design == {"name": "pump", "revision": "r2"}
+    assert options.items() <= given.items()
+
+
+def test_study_of_a_design_without_one_is_explained(tmp_path):
+    assert invoke(tmp_path, "demo").returncode == 0
+    result = invoke(tmp_path, "study", "led-circuit", "--study", "joint")
+    assert result.returncode == 2
+    assert result.stderr.endswith("error: the design has no simulation_spec\n")
 
 
 def test_esp32_help_texts_say_what_the_commands_do(monkeypatch, capsys):

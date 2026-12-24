@@ -18,6 +18,8 @@ from .jobs import Jobs
 from .logs import RequestIdMiddleware, configure_logging
 from .sim.firmware.command import add_arguments as add_coupling_arguments
 from .sim.firmware.command import run as run_coupling
+from .sim.study.command import add_design_arguments as add_study_arguments
+from .sim.study.command import run as run_study
 from .store import Store
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -244,6 +246,10 @@ def main() -> None:
     coupled.add_argument("name")
     coupled.add_argument("--revision", help="Defaults to the current revision")
     add_coupling_arguments(coupled)
+    varied = commands.add_parser("study", help="Vary a testbench's uncertain inputs together and report the worst margins found")
+    varied.add_argument("name")
+    varied.add_argument("--revision", help="Defaults to the current revision")
+    add_study_arguments(varied)
     esp32 = commands.add_parser("esp32", help="Firmware emulation evidence")
     esp32_commands = esp32.add_subparsers(dest="esp32_command", required=True)
     accept_parser = esp32_commands.add_parser("accept", help="Run the emulator 3 to 5 times (default 3) and store pulse evidence")
@@ -367,9 +373,10 @@ def main() -> None:
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))
-        case "couple":
+        case "couple" | "study":
+            run = run_coupling if args.command == "couple" else run_study
             try:
-                status = run_coupling(store.inspect(args.name, args.revision)["design"], args)
+                status = run(store.inspect(args.name, args.revision)["design"], args)
             except (ValueError, OSError) as error:
                 parser.error(str(error))
             raise SystemExit(status)
