@@ -109,7 +109,7 @@ time. Declaring other nets does not change that.
   input has to stay above its lockout under load, and the other one may not lead by its margin.
 - If one of them is high, the [comparison of the inputs](#which-input-counts-in-highest-input-mode) has a first
   result all the same: IN1 for two valid inputs within the margins. It can change until both pins are low. If
-  IN2 leads by more than its margin for a moment before that, IN2 is the choice.
+  IN2 leads by its margin for a moment before that, it becomes the choice, until IN1 leads by its own margin.
 
 If `initial_v` declares the output, no path carries current at time zero. The switchover delay counts as
 over, and the soft start goes on where the output stands: half done at half the input voltage. At no more
@@ -218,9 +218,10 @@ Two questions tell a false current from a real one:
    source, a coil, or storage that a higher input has charged. Nothing does so in the examples above, so their
    amperes are false. From 3.33 to 3.30 V with 66 Ω and 330 µF the storage does, and 0.39 A really flow back.
 2. **Is the value resolved?** Refine `reltol` and `max_step_s` together until the peak and a late value stay the
-   same. Before that a real current changes too, so a change proves nothing but a coarse solution. A false one
-   vanishes in the end, though not at once: with a `max_step_s` of 0.1 µs the 1.3 A above become 2.0, 2.3, 0.14
-   and 0.012 A at a `reltol` of 1e-3, 1e-4, 1e-5 and 1e-6.
+   same. That is a sign that they are resolved, not a proof. Before that a real current changes too, so a change
+   proves nothing but a coarse solution. A false one gets smaller as both get finer, though not at every step,
+   and it need not reach zero: with a `max_step_s` of 0.1 µs the 1.3 A above become 2.0, 2.3, 0.14 and 0.012 A
+   at a `reltol` of 1e-3, 1e-4, 1e-5 and 1e-6.
 
 ## Limits
 
