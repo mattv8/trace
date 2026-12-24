@@ -98,7 +98,7 @@ npm --prefix apps/web run build
 
 CI runs the test suite in three parts side by side. `uv run pytest --shard 1/3`
 runs the first one. If the parts take very different times, update the measured
-times in `tests/shards.py`.
+times in `tests/shards.py`. Every part lists its slowest tests at the end.
 
 Set `TRACE_TEST_DATABASE_URL` to a disposable PostgreSQL 16 database to run
 the account integration tests. The test role needs permission to create and
