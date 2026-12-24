@@ -128,7 +128,9 @@ circuit in full: two 24 V supplies with OR-ing diodes and a hold-up capacitor.
   `tracecad` must therefore have this function, even if it returns nothing.
 - To bind values to `evaluate`, use `functools.partial` with plain JSON data or
   with pydantic models that hold nothing else. For any other value, `identity`
-  must return a fact named `bound`.
+  must return a fact named `bound`. Bound values count as the same if their type
+  and their JSON are the same, so `evaluate` must not change what is bound to it
+  or depend on how it was built.
 - All cases must record the same `solver`. `solve_case` records its version and
   build. `recorded` lists what else must not be missing. `expected` returns, for
   one case, the values that only its own inputs can produce, such as a deck
@@ -172,7 +174,7 @@ need an explanation:
 
 | Metric | Meaning |
 |---|---|
-| `source_gap_s` | Time from the last sample with more than 1 mA in the old path to the first in the new one. The mux delay and `takeover_delay_s` lie within it. |
+| `source_gap_s` | Time between two samples whose current exceeds 1 mA in either direction: the last one of the old path and the first one of the new path |
 | `takeover_delay_s` | Time that the new source waits for the rail to fall |
 | `break_step_s` | Longest time between two samples while the mux keeps both paths off |
 | `rail_dip_indicator_v` | Lowest point where the slopes beside two samples meet, a hint at a missed dip |

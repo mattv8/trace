@@ -330,6 +330,8 @@ def matrix_identity(evaluate: Evaluate, facts: Mapping[str, str] | None = None) 
     The digests also cover uncommitted changes. They cannot see what an evaluator outside this
     package reads or imports, so its caller must add that to `facts`. Values bound to the evaluator
     are identified if they or their pydantic models hold only JSON data; others need a fact named `bound`.
+    Bound values are the same if their type and their JSON are the same, so an evaluator must not
+    change what is bound to it or depend on how it was built.
     """
     stated, call, source = dict(facts or {}), partial(evaluate), _source(evaluate)
     code = hashlib.sha256()
