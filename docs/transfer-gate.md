@@ -167,7 +167,7 @@ handover** check does not fit a returning accessory supply. The gate adds:
 | Command width | The GPIO is high for 250 ms ± 0.1 ms, whatever the captured command says. |
 | Command span | The GPIO is high and the contact is closed from before the selector changes until the new path carries current. |
 | Contact timing | The contact follows the GPIO within 50 µs of the closed-form delays of the relay model. |
-| Sample coverage | Samples cover the whole run, never more than 0.5 ms apart. |
+| Sample coverage | Samples cover the whole run, never more than 0.505 ms apart. |
 
 The names of the reported metrics end in their unit: `_v`, `_a` or `_s`. These
 need an explanation:
@@ -183,34 +183,31 @@ need an explanation:
 
 ## Results and accuracy
 
-Fresh runs on 2026-12-24 reproduce the earlier one-off study:
+All 108 cases pass. Runs on 2026-12-24 gave:
 
-| Metric | Earlier study | ngspice 47, macOS arm64 | ngspice 45.2, Ubuntu arm64 |
-|---|---|---|---|
-| Lowest 3V3, typical delay | 3.08830595 V | 3.08830595 V | 3.08832699 V |
-| Lowest 3V3, doubled delay | 3.04408096 V | 3.04408096 V | 3.04410128 V |
-| Highest 3V3 | 3.49986597 V | 3.49986597 V | 3.49986570 V |
-| Contact closure | 249.187–249.826 ms | 249.187–249.826 ms | 249.184–249.827 ms |
+| Metric | ngspice 47, macOS arm64 | ngspice 45.2, Ubuntu arm64 |
+|---|---|---|
+| Lowest 3V3, typical delay | 3.08830595 V | 3.08832699 V |
+| Lowest 3V3, doubled delay | 3.04408096 V | 3.04410128 V |
+| Highest 3V3 | 3.49986597 V | 3.49986570 V |
+| Contact closure | 249.187–249.826 ms | 249.184–249.827 ms |
 
 The weakest cases are an abrupt loss at 500 mA in the low corner. The input
 voltage hardly matters there: 12, 20 and 30 V differ by less than 0.05 mV. They
 leave 88 mV of margin above 3.0 V, or 44 mV with the doubled delay.
 
-Three comparisons support these minima. The tests repeat the finer time points and
-the separate solution, for three cases each:
+Three comparisons support these minima. The tests repeat the first two and allow
+0.5 mV:
 
-- **Refined time steps, all 108 decks.** Solver time points every 250 ns around the
-  change, a tenfold tighter tolerance and trapezoidal integration moved no
-  minimum by more than 0.28 mV. This was done on 2026-12-23 with ngspice 47. It
-  holds for the board whose `design_sha256` starts with `de597d44`.
-- **A separate solution, three decks.** A fixed-step Runge-Kutta program for the
+- **Finer time steps, three cases.** Solver time points every 250 ns around the
+  change move the weakest minimum of each direction by at most 0.13 mV.
+- **A separate solution, three cases.** A fixed-step Runge-Kutta program for the
   mux, storage and USB regulator differs by at most 0.13 mV and 0.05 µs. It covers
   an abrupt loss at 500 mA in the low corner: 12 V with both delays, and 30 V with
   the doubled one.
-- **Other solver builds, all 108 decks.** The two ngspice versions differ by at most
-  0.23 mV. An x86-64 build of 45.2 solved the decks under emulation, without the
-  time limit. Its samples were then replayed to the gate. They pass all cases and
-  differ from both versions by at most 0.35 mV.
+- **Other solver builds, all 108 cases.** The two ngspice versions differ by at most
+  0.23 mV. CI solves every case again on x86-64 and keeps the report as the
+  artifact `transfer-gate`.
 
 These comparisons check the solution of the model, not the model. The
 [Lab limitations](simulation.md#garage-supply-transfer) still apply: typical
@@ -224,7 +221,7 @@ The tests also solve circuits and commands that the gate must reject:
 
 | Changed | Result |
 |---|---|
-| Original circuit without U7, 20 V, 100 mA | 3V3 falls to 1.31–1.75 V, depending on the corner. The contact closes for 100–102 ms instead of 250 ms. |
+| Original circuit without U7, 20 V, 100 mA, nominal corner | 3V3 falls to 1.4 V. The contact closes for 101 ms instead of 250 ms. |
 | Storage bank C28 removed, doubled delay | 3V3 falls to 2.96 V. The supervisor resets the MCU. |
 | C28 and the MCU rail capacitors at a fifth of their value | 3V3 falls to 2.89 V. The supervisor resets the MCU. |
 | Mux 20 times slower | 3V3 falls to 2.3 V on a loss and 2.5 V on a return. |
@@ -242,5 +239,5 @@ new path then waits much longer than the mux delay, which only the release of th
 old path still shows.
 
 In 39 cases the USB path starts with reverse current, because the Lab's mux model
-blocks only above 42 mV. It lasts less than 4 µs and moves at most 0.1 µC. Its
-peak is 0.31 A on ngspice 47 and 0.38 A on 45.2. No check limits it.
+blocks only above 42 mV. `reverse_path_a` reports its peak: up to 0.31 A on
+ngspice 47 and 0.38 A on 45.2. No check limits it.

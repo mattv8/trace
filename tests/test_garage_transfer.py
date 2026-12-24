@@ -32,7 +32,7 @@ requires_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requi
 ROOT = Path(__file__).resolve().parents[1]
 WEAKEST = {"direction": "loss", "input_v": 12, "load_ma": 500, "corner": "low", "switchover": "typical"}
 USUAL = {"direction": "loss", "input_v": 20, "load_ma": 100, "corner": "nominal", "switchover": "typical"}
-# Twice the largest change that finer time steps made to any of the 108 minima (docs/transfer-gate.md).
+# Finer time steps and a separate solution move the minima by up to 0.13 mV (docs/transfer-gate.md).
 RAIL_TOLERANCE_V = 5e-4
 
 
@@ -404,8 +404,8 @@ def mislabelled(axes, **claimed):
     return replace(gate.set_up(axes), axes={**axes, **claimed})
 
 
-def without_bank():
-    transfer = gate.set_up({**WEAKEST, "switchover": "doubled"})
+def without_bank(switchover="doubled"):
+    transfer = gate.set_up({**WEAKEST, "switchover": switchover})
     return replace(transfer, parameters={name: value for name, value in transfer.parameters.items() if name != "bank_c"})
 
 
@@ -481,6 +481,13 @@ def test_controls_fail_by_the_amount_that_their_defect_explains(controls):
                          "second pulse": "2 GPIO pulses and 2 contact closures",
                          "loss instead of return": "saw to USB at", "return instead of loss": "saw to buck at"}.items():
         assert any(reason in finding for finding in controls[name].findings), controls[name].findings
+
+
+@requires_ngspice
+def test_a_pass_does_not_prove_that_every_part_is_necessary():
+    metrics, findings, _ = gate.assess(without_bank("typical"))
+    assert not findings
+    assert metrics["rail_min_v"] == pytest.approx(3.037, abs=RAIL_TOLERANCE_V)
 
 
 @requires_ngspice
