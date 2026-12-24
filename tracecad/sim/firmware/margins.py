@@ -137,12 +137,49 @@ def _lost(before: dict, after: dict) -> list[float]:
     return [max(0.0, abs(one) - abs(other)) if (one < 0) == (before["status"] == "fail") else 0.0 for one, other in zip(was, now, strict=True)]
 
 
+def _frequency(check: dict) -> bool:
+    return check.get("metric") == "frequency" and "lengths" not in check and "margin_s" not in check
+
+
+def _period_change(first: dict, second: dict) -> float:
+    """Cancel the common limit before subtraction. Its reciprocal can overflow or round away part of the change."""
+    if not (_frequency(first) and _frequency(second)):
+        return math.inf
+    limits = (first.get("minimum"), first.get("maximum"))
+    if limits == (None, None) or limits != (second.get("minimum"), second.get("maximum")):
+        return math.inf
+    if any(type(limit) not in (int, float) or not -math.inf < limit < math.inf for limit in limits if limit is not None):
+        return math.inf
+    a, b = first.get("value"), second.get("value")
+    if any(type(rate) not in (int, float) or not 0 < rate < math.inf for rate in (a, b)):
+        return math.inf
+    before, after = 1 / a, 1 / b
+    if not (0 < before < math.inf and 0 < after < math.inf):
+        return math.inf
+    return abs(before - after)
+
+
+def _length_error(nominal: dict, finer: dict, ratio: float) -> float:
+    if _frequency(nominal) or _frequency(finer):
+        return whole_error(_period_change(nominal, finer), ratio)
+    return _changed(lambda check: [length for length, *_ in _lengths(check)], nominal, finer, ratio)
+
+
 def _changed(distances: Callable[[dict], list[float]], nominal: dict, finer: dict, ratio: float) -> float:
     """How far the distances of a check are off, as far as a finer solver with the same outputs shows it."""
     was, now = distances(nominal), distances(finer)
     if len(was) != len(now):
         return math.inf if "lengths" in nominal else 0.0
-    return max((whole_error(abs(one - other), ratio) for one, other in zip(was, now, strict=True)), default=0.0)
+    largest = 0.0
+    for one, other in zip(was, now, strict=True):
+        if one == other == -math.inf and "lengths" in nominal and nominal["status"] == finer["status"] == "fail":
+            # Both checks already failed for a missing counterpart. Still compare every other length.
+            continue
+        change = abs(one - other)
+        if not math.isfinite(change):
+            return math.inf
+        largest = max(largest, whole_error(change, ratio))
+    return largest
 
 
 def _us(time_s: float) -> str:
@@ -267,11 +304,24 @@ class Margins:
         usual, finer = (spells_below_range(supply, closure.observation.view) for closure in (nominal, self._finer))
         self._spells_s = {one: whole_error((other - one) / NS, self._ratio) for spell, its in zip(usual, finer, strict=False)
                           for one, other in zip(spell, its, strict=True)} if len(usual) == len(finer) else {}
-        both = [*zip(checks(nominal), checks(solved_finer or nominal), strict=True)]
-        self._length_errors_s = [_changed(lambda check: [length for length, *_ in _lengths(check)], *pair, self._ratio) for pair in both]
-        self._value_errors = [_changed(_distances, *pair, self._ratio) for pair in both]
+        usual_checks = checks(nominal)
+        fixed = checks(solved_finer) if solved_finer else usual_checks
+        both = [*zip(usual_checks, fixed, strict=True)]
+        self._rates = {index: one for index, (one, other) in enumerate(both) if _frequency(one) or _frequency(other)}
+        self._length_errors_s = [_length_error(*pair, self._ratio) for pair in both]
+        self._value_errors = [_changed(_distances, *pair, self._ratio) if index not in self._rates or math.isfinite(self._length_errors_s[index])
+                              else math.inf for index, pair in enumerate(both)]
+        if self._rates:
+            self._check_rates(fixed if solved_finer else [])
+            self._check_rates(checks(self._finer) if refined.finished else [])
         self._judged: list[Variant] = []
         self._histories: set[Hashable] = set()  # What the circuits got that were judged, and how far that was off.
+
+    def _check_rates(self, found: list[dict]) -> None:
+        """Even an identical status or a reused pad schedule needs a comparable measurement."""
+        for index, rate in self._rates.items():
+            if index >= len(found) or not math.isfinite(_period_change(rate, found[index])):
+                self._loops.add(0.0, f"the check {rate.get('name') or rate['id']} has no comparable frequency measurement")
 
     def judge(self, items: Sequence[Comparison], base: Comparison | None = None) -> None:
         """Judge loops by what they show, and by what the errors of their times can make of it.
@@ -345,6 +395,7 @@ class Margins:
 
         Only checks that state their margins do without circuits whose pads move. Without any check every event has to hold.
         """
+        self._check_rates(loop.usual)
         timed = bool(loop.usual) and all("margin_s" in check for check in loop.usual)
         view = loop.item.closure.observation.view
         acts_s = sorted({change.at_ns / NS for change in loop.item.closure.run.pads} | {edge for on in view.on for edge in on}) if timed else None
@@ -399,6 +450,9 @@ class Margins:
 
     def _judge_lengths(self, loop: _Loop, check: dict, corrected: dict, error_s: float) -> None:
         """Compare what is made of times with its limits, at the corrected times."""
+        if _frequency(check) and not math.isfinite(error_s):
+            self._add(check, loop, "the change in timing cannot be bounded")
+            return
         stated = "lengths" in check
         everywhere_s = max((loop.pads.unseen_s, *(around_ns / NS for around_ns in loop.around_ns.values()))) if "margin_s" in check else loop.pads.unseen_s
         for (shown_s, start, end), (length_s, *_) in zip(_lengths(check), _lengths(check if stated else corrected), strict=False):
@@ -464,7 +518,9 @@ class Margins:
         if other and not self._loops.reasons:
             self._loops.add(0.0, f"{self._where(loop)}{listed(other)} may see other edges, because times can be {_us(loop.pads.unseen_s)} off: "
                                  f"they change if {word}{self._quick_answer(loop, other)}")
-        for check, moved_check in zip(loop.usual, checks(after), strict=True):
+        moved = checks(after)
+        self._check_rates(moved)
+        for check, moved_check in zip(loop.usual, moved, strict=True):
             if check["status"] != moved_check["status"] and not self._loops.reasons:
                 self._add(check, loop, f"it changes if {word}")
 
