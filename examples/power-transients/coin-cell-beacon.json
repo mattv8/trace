@@ -38,6 +38,8 @@
       "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
     "requirements": {
+      "burst-drawn": "A condition of the case, not a limit of the design: the radio has transmitted. From the stronger cell its burst takes the supply down to 2.45 V. The margin is 0.1 V.",
+      "cell-out": "A condition of the case, not a limit of the design: the cell was out. Within 10 s sleep current and leakage take 0.31 V from C1. The margin is 0.1 V.",
       "radio-supply": "2.0 V minimum supply of the radio, as in TI SWRA349.",
       "cell-change": "The radio keeps its memory at 2.0 V or more while the cell is out for 10 s. Sleep current of a Nordic nRF52832: 1.9 uA (product specification v1.9)."
     },
@@ -86,7 +88,10 @@
           {"id": "flat-cell", "source_resistance_ohm": {"cell": 1000.0}, "variations": {"C1": {"esr_ohm": 0.1}}},
           {"id": "flat-cell-swra349", "source_resistance_ohm": {"cell": 1000.0}, "variations": {"C1": {"esr_ohm": 0.1, "derating": 0.58}}}
         ],
-        "assertions": [{"id": "supply-minimum", "requirement": "radio-supply", "probe": "supply", "metric": "min", "minimum": 2.0}]
+        "assertions": [
+          {"id": "burst-visible", "requirement": "burst-drawn", "probe": "supply", "metric": "min", "maximum": 2.55},
+          {"id": "supply-minimum", "requirement": "radio-supply", "probe": "supply", "metric": "min", "minimum": 2.0}
+        ]
       },
       {
         "id": "cell-change",
@@ -109,7 +114,10 @@
         ],
         "probes": [{"id": "supply", "kind": "voltage", "net": "VBAT"}],
         "corners": [{"id": "nominal"}],
-        "assertions": [{"id": "memory-kept", "requirement": "cell-change", "probe": "supply", "metric": "min", "minimum": 2.0}]
+        "assertions": [
+          {"id": "cell-was-out", "requirement": "cell-out", "probe": "supply", "metric": "min", "maximum": 2.7},
+          {"id": "memory-kept", "requirement": "cell-change", "probe": "supply", "metric": "min", "minimum": 2.0}
+        ]
       }
     ]
   }

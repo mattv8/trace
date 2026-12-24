@@ -157,6 +157,34 @@ def test_the_solver_shows_every_way_that_the_table_claims(kind, way, monkeypatch
     assert any(_refusal(net, cells[net]) for net, volts in settled.items() if abs(volts) > FED_V)
 
 
+@pytest.mark.parametrize("kind", [kind for kind in KINDS if start_facts(kind).feeds])
+def test_a_way_always_conducts_a_little_unless_the_table_says_that_it_blocks(kind):
+    """The least conductance of each output over all its cases, from 0.1 nA in and out. The line is at 1 nS."""
+    facts, (cases, cells, _) = start_facts(kind), _settled_cells(kind)
+    outputs = {output for _, output in facts.feeds}
+    chosen = {net: parts for net, (parts, _) in cells.items() if cases[net][0] in outputs}
+    pushed = [_pushed(chosen, amps) for amps in (1e-10, -1e-10)]
+    least = dict.fromkeys(outputs, float("inf"))
+    for net in set(pushed[0]) & set(pushed[1]):
+        output = cases[net][0]
+        least[output] = min(least[output], 2e-10 / max(abs(pushed[0][net] - pushed[1][net]), 1e-15))
+    assert {output for output, siemens in least.items() if siemens < 0.9e-9} == set(facts.blocks)
+
+
+def _pushed(cells: dict[str, dict], amps: float) -> dict[str, float]:
+    """The voltage of each net while this current flows into it and nothing but the part takes it. Cells that do not solve are left out."""
+    bench = _bench({ref: item for parts in cells.values() for ref, item in parts.items()}, list(cells), None,
+                   sources=[{"id": net.lower(), "net": "GND", "return_net": net, "kind": "current", "value": amps} for net in cells])
+    bench["components"] = [item for item in bench["components"] if item["ref"][1:] not in cells or item["ref"][0] != "R"]
+    bench["simulation_spec"]["bindings"] = {ref: item for ref, item in bench["simulation_spec"]["bindings"].items() if ref[1:] not in cells or ref[0] != "R"}
+    try:
+        return _at_time_zero(bench)
+    except ValueError:
+        halves = list(cells.items())
+        middle = len(halves) // 2
+        return _pushed(dict(halves[:middle]), amps) | _pushed(dict(halves[middle:]), amps) if middle else {}
+
+
 @pytest.mark.parametrize(("kind", "terminal"), [(kind, terminal) for kind in KINDS for terminal in start_facts(kind).rests])
 def test_a_part_holds_what_it_states_to_rest(kind, terminal):
     """Nothing but the part and an opened coil touches the pin. It starts near ground, and 1 uA hardly moves it."""
@@ -212,7 +240,7 @@ def test_the_table_of_the_devices_knows_every_part_and_only_real_terminals(kind)
     facts, manifest = start_facts(kind), models.inspect(kind)
     terminals, faults = set(manifest["terminals"]), set(manifest.get("faults", ()))
     assert kind in _START_FACTS or len(terminals) == 2, "State in StartFacts what the part feeds."
-    assert set(facts.rests) <= terminals
+    assert set(facts.rests) | set(facts.blocks) <= terminals
     assert {terminal for supplies, output in facts.feeds for terminal in (*supplies, output)} | {t for side in facts.sides for t in side} <= terminals
     assert set(facts.opened) | set(facts.shorted) <= faults
     assert all(place < len(facts.sides) for place in (*facts.opened.values(), *facts.shorted.values()))

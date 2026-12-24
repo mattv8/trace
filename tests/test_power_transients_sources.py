@@ -38,11 +38,12 @@ def _inrush(result) -> list[float]:
     return result.traces["inrush"]
 
 
+@pytest.mark.parametrize("method", ["trap", "gear"])
 @pytest.mark.parametrize("damping_ratio", [0.15, 1.0, 4.0])
-def test_insertion_matches_the_series_rlc_closed_form(damping_ratio):
+def test_insertion_matches_the_series_rlc_closed_form(damping_ratio, method):
     ohm = damping_ratio * CRITICAL_OHM
     expected = SeriesRlc(12.0, ohm, HENRY, FARAD)
-    result = run(_hot_plug(ohm, 50e-9))
+    result = run(_hot_plug(ohm, 50e-9, solver={"method": method}))
     _inrush(result)
     peak_time, peak = result.peak("inrush")
     expected_time, expected_peak = expected.peak_current()
@@ -63,6 +64,22 @@ def test_underdamped_insertion_overshoots_and_rings_as_calculated():
     falling = result.crossing("VIN", 12.0, after=INSERTION_S + 20e-6)
     rising = result.crossing("VIN", 12.0, after=falling + 1e-6)
     assert math.pi / (rising - falling) == pytest.approx(math.sqrt(expected.split), rel=2e-3)
+
+
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_a_hundredth_of_the_ring_period_is_a_fine_enough_step(method):
+    """The guide promises the overshoot within 0.2 %."""
+    ohm, step = 0.15 * CRITICAL_OHM, 2 * math.pi * math.sqrt(HENRY * FARAD) / 100
+    overshoot = run(_hot_plug(ohm, step, solver={"method": method})).peak("VIN")[1] - 12.0
+    assert overshoot == pytest.approx(SeriesRlc(12.0, ohm, HENRY, FARAD).peak_voltage()[1] - 12.0, rel=2e-3)
+
+
+@pytest.mark.parametrize(("millimetres", "microhenry", "milliohm"), [(1.024, 0.69, 42), (0.812, 0.74, 67), (0.644, 0.80, 106)])
+def test_the_starting_values_for_a_lead_follow_from_its_wire(millimetres, microhenry, milliohm):
+    """AWG 18, 20 and 22, two wires side by side with 0.6 mm of insulation: Rosa's formula, and copper at 20 °C."""
+    radius = millimetres / 2
+    assert 0.4 * (math.log((millimetres + 2 * 0.6) / radius) + 0.25) == pytest.approx(microhenry, abs=5e-3)
+    assert 2 * 1.724e-8 / (math.pi * (radius * 1e-3)**2) * 1e3 == pytest.approx(milliohm, abs=0.5)
 
 
 def test_insertion_converges_with_a_finer_step_and_does_not_depend_on_the_method():

@@ -34,16 +34,17 @@ from .stimuli import in_corner
 
 # Numerical: an interrupted inductance at the operating point. It has to leak less than any part that blocks.
 _OPEN_OHM = 1e18
-_TIE_OHM = 1e9  # Numerical: how firmly a group without charge follows what lies behind its opened inductances.
+_TIE_OHM = 1e8  # Numerical: how firmly a net without charge follows what lies behind its opened inductances.
 _LISTED = 12  # The nets that a note names before it only counts the others.
 _GROUND = "0"
 # The roles of a branch that join two nodes, that let a direct current pass for certain, and that may let it pass.
 _JOINING = {"resistor", "link", "contact", "ideal"}
 _CERTAIN = {"resistor", "ideal", "pin"}
 _POSSIBLE = _CERTAIN | {"link", "device"}
-# The roles that define the voltage of a node by themselves, and that pass on what the other node has.
+# The roles that define the voltage of a node by themselves, that pass on what the other node has, and that never block.
 _FEEDING = {"ideal", "forced"}
 _PASSING = _JOINING | {"pin", "demand"}
+_LEAKING = _CERTAIN | {"contact", "leak"}
 # What the letters and sorts of an imported model are called here.
 _PRIMITIVES = {"r": "resistor", "c": "capacitor", "l": "inductor", "d": "diode"}
 # Why a branch is no certain way for a forced current.
@@ -117,23 +118,30 @@ class DeclaredStart:
         return lowered + list(self._ties())
 
     def _ties(self) -> Iterable[str]:
-        """What gives a voltage to the groups without charge that only opened inductances touch, such as a pin behind a bead.
+        """What gives a voltage to the nets without charge that nothing but opened inductances reaches, such as a gate behind a bead.
 
-        No current flows there at time zero, and none begins to flow if the inductances share the voltages around the
-        group in proportion to their size. A source into the group sees to that, and does not load what lies behind them.
-        A resistor that leads to a fixed node settles the matter without it. A lead behind an open contact takes no part.
+        No current flows there at time zero, and none begins to flow if the inductances share the voltages around the net
+        in proportion to their size. A source into it sees to that, and does not load what lies behind them. A lead behind
+        an open contact takes no part. A net that nothing else reaches starts at ground.
+
+        A way that never blocks settles a net without a tie, however little it conducts: a resistor, the leakage of a pin
+        or of an open switch. A junction takes the current of a tie while it conducts, and does not count while it blocks.
         """
         nets, down = set(self._nodes.values()), {node for group in self._fallen for node in group}
+        parts = list(self._passed_on(always=True))
+        leaking = [set(branch.nodes) for branch in self._branches if branch.role in _LEAKING]
+        settled = _settled(self._fixed | set(self._volts), leaking, parts)
+        charged = {node for branch in self._charges() for node in branch.nodes}
         gaps = {node for branch in self._branches if branch.role == "contact" for node in branch.nodes} - nets
-        settled = _spread(self._fixed, [set(branch.nodes) for branch in self._branches if branch.role in _CERTAIN | {"leak"}])
-        for group in self._joined(_JOINING | {"pin"}):
-            around = [(behind, node, 1 / branch.henry, gaps.isdisjoint(branch.nodes)) for branch in self._opened()
-                      for node, behind in permutations(branch.nodes) if node in group and behind not in group]
-            if not group & down or group & settled or not around:
+        opened = [branch for branch in self._opened() if gaps.isdisjoint(branch.nodes)]
+        concerned = down | {node for branch in self._opened() for node in branch.nodes}
+        for group in self._merged([*leaking, *(supplies | {output} for supplies, output in parts)]):
+            around = [(behind, node, 1 / branch.henry) for branch in opened for node, behind in permutations(branch.nodes)
+                      if node in group and behind not in group]
+            if group & (settled | charged) or not group & nets or not group & concerned:
                 continue
-            taking_part = [end for end in around if end[3]] or around
-            node, whole = min(group & nets, key=int), sum(share for _, _, share, _ in taking_part)
-            balance = "+".join(f"{share / whole:.9g}*v({behind},{inner})" for behind, inner, share, _ in taking_part)
+            node, whole = min(group & nets, key=int), sum(share for *_, share in around)
+            balance = "+".join(f"{share / whole:.9g}*v({behind},{inner})" for behind, inner, share in around) or f"0-v({node})"
             yield f"btie{node} 0 {node} i=(time>0) ? 0 : ({balance})/{_TIE_OHM:g}"
 
     def hold(self, parts: list[Element], loads: list[dict], located: dict) -> str:
@@ -201,14 +209,14 @@ class DeclaredStart:
                 role = "resistor" if facts.shorted.get(fault) == place else "device"
                 yield _Branch(role, tuple(nodes[terminal] for terminal in side), part.ref)
 
-    def _passed_on(self) -> Iterable[tuple[set[str], str]]:
-        """Which nodes of a part together define the voltage of which other one."""
+    def _passed_on(self, *, always: bool = False) -> Iterable[tuple[set[str], str]]:
+        """Which nodes of a part together define the voltage of which other one, or only those that never block."""
         for part in self._present():
             facts, nodes = start_facts(part.kind), dict(zip(part.manifest["terminals"], part.nodes, strict=True))
             place = facts.opened.get(self._fault(part))
             opened = set(facts.sides[place]) if place is not None else set()
             yield from (({nodes[supply] for supply in supplies}, nodes[output]) for supplies, output in facts.feeds
-                        if opened.isdisjoint(supplies))
+                        if opened.isdisjoint(supplies) and not (always and output in facts.blocks))
 
     def _source_branches(self) -> Iterable[_Branch]:
         """The elements of the sources, between the nodes that the compiler puts into their leads."""
@@ -264,11 +272,14 @@ class DeclaredStart:
 
     def _joined(self, roles: set[str]) -> list[set[str]]:
         """The sets of nodes that branches of these roles connect without passing a fixed node."""
+        return self._merged(set(branch.nodes) for branch in self._branches if branch.role in roles)
+
+    def _merged(self, ways: Iterable[set[str]]) -> list[set[str]]:
+        """The sets of nodes that these ways connect without passing a fixed node."""
         found = [{node} for node in self._names if node not in self._fixed]
-        for branch in self._branches:
-            if branch.role in roles:
-                touched = [nodes for nodes in found if not nodes.isdisjoint(branch.nodes)]
-                found = [nodes for nodes in found if nodes not in touched] + ([set().union(*touched)] if touched else [])
+        for ends in ways:
+            touched = [nodes for nodes in found if not nodes.isdisjoint(ends)]
+            found = [nodes for nodes in found if nodes not in touched] + ([set().union(*touched)] if touched else [])
         return found
 
     def _opened(self) -> list[_Branch]:
@@ -337,7 +348,7 @@ class DeclaredStart:
         ways = [set(branch.nodes) for branch in self._branches if branch.role in _PASSING]
         parts, pins = list(self._passed_on()), [branch.nodes for branch in self._branches if branch.role == "pin"]
         sources = {node for branch in self._branches if branch.role in _FEEDING for node in branch.nodes}
-        fed = (set(self._volts) | sources & _spread(self._fixed, ways)) - {_GROUND}
+        fed = (set(self._volts) | sources & _settled(self._fixed, ways, [])) - {_GROUND}
         while True:
             fallen = [group for group in suspects if not group & fed]
             down = {node for group in fallen for node in group}
@@ -416,10 +427,11 @@ def _elements(part: Element) -> list[Element]:
     return found
 
 
-def _spread(start: set[str], ways: list[set[str]]) -> set[str]:
-    """The nodes that these ways reach from any of the start nodes."""
+def _settled(start: set[str], ways: list[set[str]], parts: list[tuple[set[str], str]]) -> set[str]:
+    """The nodes that these ways reach from the start nodes, also through parts whose supplies are all reached."""
     reached = set(start)
-    while grown := {node for ends in ways if ends & reached for node in ends} - reached:
+    while grown := ({node for ends in ways if ends & reached for node in ends}
+                    | {output for supplies, output in parts if supplies <= reached}) - reached:
         reached |= grown
     return reached
 

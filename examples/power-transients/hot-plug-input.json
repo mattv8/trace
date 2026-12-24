@@ -64,6 +64,7 @@
       "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
     },
     "requirements": {
+      "plugged-in": "A condition of the case, not a limit of the design: the 12 V of the adapter have arrived, less the 0.12 V that 0.5 A drop in the longest lead, contact and fuse, and a margin of 0.38 V.",
       "converter-input": "Assumed 17 V recommended input limit of the converter behind J2.",
       "converter-fault": "Assumed 28 V absolute maximum of the same converter, for the wrong adapter only.",
       "fuse-insertion": "Littelfuse Fuseology: 100 000 pulses of 22 % of the melting I2t, at least 10 s apart. For F1 that is a melting fraction of 0.127.",
@@ -99,6 +100,7 @@
           {"id": "clamp-stress", "kind": "device_state", "ref": "D1", "observable": "stress"}
         ],
         "assertions": [
+          {"id": "adapter-arrived", "requirement": "plugged-in", "probe": "input", "metric": "last", "minimum": 11.5},
           {"id": "converter-limit", "requirement": "converter-input", "probe": "input", "metric": "max", "maximum": 17.0},
           {"id": "fuse-margin", "requirement": "fuse-insertion", "probe": "fuse-melting", "metric": "max", "maximum": 0.127},
           {"id": "clamp-rating", "requirement": "clamp-within-rating", "probe": "clamp-stress", "metric": "max", "maximum": 0.5}
@@ -141,6 +143,7 @@
           {"id": "clamp-stress", "kind": "device_state", "ref": "D1", "observable": "stress"}
         ],
         "assertions": [
+          {"id": "adapter-arrived", "requirement": "plugged-in", "probe": "input", "metric": "last", "minimum": 11.5},
           {"id": "converter-limit", "requirement": "converter-input", "probe": "input", "metric": "max", "maximum": 17.0},
           {"id": "fuse-margin", "requirement": "fuse-insertion", "probe": "fuse-melting", "metric": "max", "maximum": 0.127},
           {"id": "clamp-rating", "requirement": "clamp-within-rating", "probe": "clamp-stress", "metric": "max", "maximum": 0.5}

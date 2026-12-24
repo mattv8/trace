@@ -72,7 +72,7 @@
     },
     "requirements": {
       "selective": "A short in branch A opens F2 and leaves F1 intact.",
-      "healthy-branch": "Branch B returns to at least 10.8 V (12 V - 10 %) within 100 us of the short, and never exceeds the 25 V rating of C2.",
+      "healthy-branch": "Branch B has at least 10.8 V (12 V - 10 %), returns to it within 100 us of the short, and never exceeds the 25 V rating of C2.",
       "insertion": "Littelfuse Fuseology: 100 000 pulses of 22 % of the melting I2t, at least 10 s apart. That is a melting fraction of 0.127 for F1 and 0.168 for F2 and F3.",
       "overload": "Littelfuse 466 datasheet: 200 % of the rating opens the fuse within 5 s.",
       "rated-current": "Littelfuse 466 datasheet: 100 % of the rating for at least 4 hours."
@@ -166,6 +166,7 @@
           {"id": "branch-melting", "kind": "device_state", "ref": "F2", "observable": "melting"}
         ],
         "assertions": [
+          {"id": "branch-b-supplied", "requirement": "healthy-branch", "probe": "branch-b", "metric": "last", "minimum": 10.8},
           {"id": "main-margin", "requirement": "insertion", "probe": "main-melting", "metric": "max", "maximum": 0.127},
           {"id": "branch-margin", "requirement": "insertion", "probe": "branch-melting", "metric": "max", "maximum": 0.168}
         ],
@@ -196,7 +197,8 @@
         ],
         "assertions": [
           {"id": "branch-fuse-opens", "requirement": "overload", "probe": "branch-opened", "metric": "last", "minimum": 0.99},
-          {"id": "main-fuse-holds", "requirement": "selective", "probe": "main-opened", "metric": "max", "maximum": 0.01}
+          {"id": "main-fuse-holds", "requirement": "selective", "probe": "main-opened", "metric": "max", "maximum": 0.01},
+          {"id": "branch-b-holds", "requirement": "healthy-branch", "probe": "branch-b", "metric": "min", "minimum": 10.8}
         ],
         "corners": [{"id": "nominal", "variations": {"C1": {"esr_ohm": 0.05}, "C2": {"esr_ohm": 0.05}}}]
       },
@@ -219,7 +221,10 @@
           {"id": "main-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
           {"id": "branch-melting", "kind": "device_state", "ref": "F2", "observable": "melting"}
         ],
-        "assertions": [{"id": "branch-fuse-holds", "requirement": "rated-current", "probe": "branch-opened", "metric": "max", "maximum": 0.01}],
+        "assertions": [
+          {"id": "rated-current-flows", "requirement": "rated-current", "probe": "branch-current", "metric": "last", "minimum": 0.7499},
+          {"id": "branch-fuse-holds", "requirement": "rated-current", "probe": "branch-opened", "metric": "max", "maximum": 0.01}
+        ],
         "corners": [{"id": "nominal", "variations": {"C1": {"esr_ohm": 0.05}, "C2": {"esr_ohm": 0.05}}}]
       }
     ]

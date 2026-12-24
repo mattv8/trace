@@ -117,6 +117,48 @@ def test_pulses_that_are_harmless_alone_open_the_fuse_together():
     assert opened > 2 * period
 
 
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_the_error_of_three_hundred_pulses_does_not_add_up(method):
+    """10 us at 4 A every 25 us. The element forgets little between the pulses, and the solver could err at each edge."""
+    amps, width, edge, period, count = 4.0, 10e-6, 1e-6, 25e-6, 300
+    levels = [(0.0, 0.0), (edge, 1.0), (width, 1.0), (width + edge, 0.0)]
+    points = [[index * period + time, level * COMPLIANCE_V] for index in range(count) for time, level in levels]
+
+    def current(time: float) -> float:
+        since = time % period
+        return amps * max(0.0, min(since / edge, 1.0, (width + edge - since) / edge))
+
+    expected = max(level for _, level in MODEL.melting(current, count * period, 2.5e-7))
+    result = run(_driven(amps, count * period, steps=300, points=points, solver={"method": method}))
+    assert 0.6 < expected < 0.95
+    assert result.peak("melting")[1] == pytest.approx(expected, abs=PEAK_ERROR)
+
+
+@pytest.mark.parametrize(("share", "melting"), [(0.48, 0.40), (0.38, 0.31), (0.29, 0.23), (0.22, 0.17)])
+def test_a_short_pulse_heats_the_element_as_the_guide_calculates(share, melting):
+    """Littelfuse's shares of the melting I2t for 100 to 100 000 pulses, and the guide's formula for what they heat."""
+    assert (1.9**share - 1) / 0.9 == pytest.approx(melting, abs=5e-3)
+    amps = 100.0
+    pulse = share * MELTING_I2T / amps**2
+    points = [[0.0, 0.0], [1e-8, COMPLIANCE_V], [pulse, COMPLIANCE_V], [pulse + 1e-8, 0.0]]
+    result = run(_driven(amps, 2 * pulse, points=points))
+    carried = result.integral("fuse", of=lambda value: value**2) / MELTING_I2T
+    assert carried == pytest.approx(share, rel=0.05)  # The hot element takes a little of the driving voltage.
+    assert result.peak("melting")[1] == pytest.approx((1.9**carried - 1) / 0.9, abs=5e-3)
+
+
+def test_the_limit_for_continuous_loading_is_a_melting_of_14_percent():
+    settled = run(_driven(0.75 * RATED_A, 300.0)).traces["melting"][-1]
+    assert settled == pytest.approx(0.14, abs=5e-3)
+
+
+def test_a_second_at_a_harmless_current_exceeds_the_melting_i2t():
+    """0.6 A for one second. The integral says that the fuse melts 13 times over, and the element stays cool."""
+    result = run(_driven(0.6, 1.0))
+    assert result.integral("fuse", of=lambda amps: amps**2) / MELTING_I2T == pytest.approx(13.0, abs=0.1)
+    assert result.peak("melting")[1] == pytest.approx(0.11, abs=5e-3)
+
+
 def test_an_opened_fuse_stays_open_and_leaks():
     """The element cools long before the supply returns, and still does not conduct again."""
     points = [[0.0, 0.0], [1e-6, 12.0], [20e-3, 12.0], [21e-3, 0.0], [1.0, 0.0], [1.001, 12.0], [1.5, 12.0]]

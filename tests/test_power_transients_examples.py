@@ -108,11 +108,11 @@ def _plugged_in(ohm: float, henry: float, *, damped: bool) -> list[tuple[float, 
 def test_insertion_matches_a_separate_solver(corner, ohm, henry):
     result, checks = solved("hot-plug-input", "plug-in", corner)
     expected = _plugged_in(ohm, henry, damped=corner != "damping-missing")
-    assert result.peak("fuse-current")[1] == pytest.approx(max(amps for _, amps, _ in expected), rel=0.01)
-    assert result.peak("input")[1] == pytest.approx(max(volts for _, _, volts in expected), rel=0.005)
+    assert result.peak("fuse-current")[1] == pytest.approx(max(amps for _, amps, _ in expected), rel=1e-3)
+    assert result.peak("input")[1] == pytest.approx(max(volts for _, _, volts in expected), rel=1e-3)
     pulse = [amps for _, amps, _ in expected]
     melting = FUSE_3A.melting(lambda time: pulse[min(round(time / REFERENCE_STEP_S), len(pulse) - 1)], 3.8e-4, 2e-7)
-    assert checks["fuse-margin"]["value"] == pytest.approx(max(level for _, level in melting), rel=0.03)
+    assert checks["fuse-margin"]["value"] == pytest.approx(max(level for _, level in melting), rel=1e-3)
 
 
 def test_the_wrong_adapter_is_a_race_between_suppressor_and_fuse():

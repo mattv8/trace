@@ -72,24 +72,27 @@ constant current:  t = C (V1 − V2) / I        constant power:  t = C (V1² −
 `"initial_v": {"VIN": 0, "3V3": 2.9}` gives nets a voltage at time zero. These voltages are then the only past
 that the run knows. Without `initial_v` a run starts settled, as if its supplies had been on for ever.
 
-What a declaration changes follows from the connections, never from a value. Ground and nets at an ideal source
-divide the circuit into sections. A section without a declared net starts settled, with the currents of its coils
-and its heat. In a section with a declared net:
+What a declaration changes follows from the connections, never from the size of a part. Ground and nets at an ideal
+source divide the circuit into sections. A section without a declared net starts settled, with the currents of its
+coils and its heat. In a section with a declared net:
 
 | Part or net | Starts |
 |---|---|
 | Declared net | At its voltage, at each of its capacitors. This is the voltage at the terminals before any current flows |
 | Coil, lead of a source | Open and without current |
-| Copper, stray inductance of a resistor | With the current that flows at these voltages |
+| Copper with its capacitance, stray inductance of a resistor | With the current that flows at these voltages |
 | Fuse, suppressor | At ambient temperature, the fuse intact |
 | Soft start of a converter or supply switch that has power and is enabled | Where its output stands. At 0 V it starts from the beginning, at the final voltage it has finished. A part that is off starts at zero |
 | Fault timers and latches | Not tripped |
 | Delay of a relay or supervisor | As if the voltages at time zero had stood for long. The report names these parts |
 | Any other net | Where the declared nets and the sources leave it. The report names each one that stores charge |
+| Net without a capacitor between coils | Where the coils divide the voltage by their inductance |
 
-A run is refused, and names the nets or parts, if:
+A run is refused, and names the parts or nets, if:
 
-- a net stores charge and only a coil or a lead that starts open connects it to a source. Declare its voltage too.
+- the voltage of a capacitor is not known, because only coils, leads or other capacitors connect one of its ends to a
+  source. Coils start without current, and a resistor to ground does not tell how the net was charged. Declare the
+  voltage of that net. A net inside an imported model cannot be declared: leave `initial_v` out.
 - the current of a source or a load has no certain way at time zero, for example only through a coil or a relay
   contact. Give its net a capacitor to a fixed net and declare its voltage.
 - an imported model of such a section contains an inductance.
@@ -129,8 +132,8 @@ fuse holds: let it run longer, or change the surge. For this accuracy Trace sets
   published rerating curve above 40 °C; the model is milder there.
 
 Use the metric `i2t` only for pulses up to about 1 ms. Over longer times the element loses heat while the
-integral keeps growing. A 10 s supply decay in the [garage circuit](../examples/garage-controller/simulation/README.md#failing-checks-in-detail)
-integrates to 15 times the melting I²t, while the element reaches 10 % of its melting rise.
+integral keeps growing: 0.6 A for one second is 13 times the melting I²t of the 0466.750 and heats its element to
+0.11. The [garage circuit](../examples/garage-controller/simulation/README.md#failing-checks-in-detail) has such a case.
 
 ## Judge a surge suppressor
 
@@ -228,13 +231,14 @@ from a long one.
 | Compared with | Result |
 |---|---|
 | Closed form of a series RLC insertion, three damping ratios, trapezoidal and gear | Peak current 0.1 %, voltage 6 mV of 12 V, ring frequency 0.2 % |
-| Separate integrator for the example with fuse, suppressor and damping | Current and voltage 0.05 %, fuse heating 0.1 %. It uses the same heat law, so it checks the solver and not the law |
+| Separate integrator for the example with fuse, suppressor and damping | Current, voltage and fuse heating 0.1 %. It uses the same heat law, so it checks the solver and not the law |
+| First instant of circuits that start from declared voltages, solved in fractions | 2 mV |
 | Separate integrator for coils, leads, and coils and capacitors with bias curves that start from declared voltages | Peak current and voltage 0.2 % |
 | Refined run or exact integrator for the peak heat of a fuse: surges, overloads and trains of up to 300 pulses, every allowed step, tolerance and method | 0.5 % of the melting heat |
 | Droop, recovery and hold-up of constant-current and constant-power loads | 0.4 mV of 3.6 V, 1.5 mV while starting into a load, hold-up time 0.2 % |
 | Decay through leakage, regulator discharge, a converter's body diode and a blocked multiplexer | 8 mV of 3.3 V, charge balance 0.2 % |
 | Published time-current curve of the 0466.750, 16 points from 1 ms to 100 s | Within 2.5 % of the current, [half of them fitted](#what-the-fuse-curve-shows) |
-| The same for the 3 A rating with `thermal_fuse` | 3.5 % at the fitted points, 6 % at the others |
+| The same for the 0.5, 1, 2 and 3 A ratings, with `thermal_fuse` | 2.2, 1.8, 6.9 and 2.3 % at the fitted points; 4.4, 5.3, 12.7 and 4.8 % at the others |
 | Published rerating of the fusing current, −60 to 40 °C | 3.5 % |
 | Clamping voltages of the 56 Bourns SMAJ parts, with `tvs` and the two rules above | 10/1000 µs within 2 %, 8/20 µs within 6 % |
 | Clamping voltage of the SMAJ33A for 8/20 µs in STMicroelectronics' datasheet | 6 % lower than published |
@@ -243,10 +247,9 @@ from a long one.
 ### What the fuse curve shows
 
 Eight of the 16 points were used to fit the model. The other eight lie between them on the same printed curve, and
-which eight to fit was decided after a first attempt had missed others by up to 3.4 %. So they show that the shape
+which eight to fit was decided after a first attempt had missed some of the others. So they show that the shape
 fits, not how another fuse behaves. The datasheet gives no spread of real fuses along its average curve. It bounds
-only 100, 200 and 300 % of the rating. With the same method, other ratings of the series miss by up to 4.4 %
-(0.5 A), 5.2 % (1 A), 12.7 % (2 A) and 4.8 % (3 A).
+only 100, 200 and 300 % of the rating.
 
 ### Measured hot-plug traces
 
@@ -263,7 +266,8 @@ fitted to the first trace. The loss of capacitance with voltage is an assumption
 | 10 µF ceramic alone | 57 V | 46 to 48 V, too low |
 | 22 µF ceramic behind 10 µH | 41 V | 54 to 61 V, too high |
 
-The last two rows are misses. The note names neither the capacitors nor the losses of its 10 µH inductor.
+The last two rows are misses. The note names neither the capacitors nor the losses of its 10 µH inductor. A seventh
+trace, 10 µF behind 10 µH with 50 V, is left out: a MOSFET clipped it.
 With a constant capacitance the model overestimates the damped peaks by 12 and 25 %. Declare the loss with
 voltage of your ceramic when a peak decides something.
 
