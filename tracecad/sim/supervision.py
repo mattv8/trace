@@ -139,28 +139,25 @@ class _Guard(threading.Thread):
         self._lock = threading.Lock()
         self._began: float | None = None
 
-    def begin(self) -> None:
-        with self._lock:
-            self._tell(0.0)
-            self._began = time.monotonic()
-
-    def finish(self, reply: Any) -> None:
-        with self._lock:  # Otherwise the guard could end work that this measurement finds in time.
-            elapsed_s, self._began = time.monotonic() - self._began, None
-            self._tell(elapsed_s, reply)
+    def measure(self, work: Callable[[Any], Any], item: Any) -> None:
+        self._tell(0.0)
+        began = self._began = time.monotonic()
+        reply = work(item)
+        elapsed_s, self._began = time.monotonic() - began, None  # Before anything else, so that no later pause counts.
+        self._tell(elapsed_s, reply)
 
     def run(self) -> None:
         while not self._lifeline.poll(_GUARD_PERIOD_S):
-            with self._lock:
-                elapsed_s = 0.0 if self._began is None else time.monotonic() - self._began
-                if elapsed_s > self._timeout_s:
-                    self._tell(elapsed_s)
-                    os.killpg(0, signal.SIGKILL)
+            now, began = time.monotonic(), self._began
+            # The extra period is for work that has ended in time but not yet cleared its mark.
+            if began is not None and now - began > self._timeout_s + _GUARD_PERIOD_S:
+                self._tell(now - began)
+                os.killpg(0, signal.SIGKILL)
         shutil.rmtree(self._scratch, ignore_errors=True)  # The coordinator can no longer do it.
         os.killpg(0, signal.SIGKILL)
 
     def _tell(self, elapsed_s: float, reply: Any = None) -> None:
-        with suppress(OSError):  # Without a coordinator, `run` ends this process.
+        with self._lock, suppress(OSError):  # Without a coordinator, `run` ends this process.
             self._link.send((elapsed_s, reply))
 
 
@@ -175,6 +172,5 @@ def _serve(work: Callable[[Any], Any], link: Connection, lifeline: Connection, s
             item = link.recv()
         except (EOFError, OSError):
             break
-        guard.begin()
-        guard.finish(work(item))
+        guard.measure(work, item)
     guard.join()  # It cleans up and ends this process.

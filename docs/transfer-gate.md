@@ -126,8 +126,9 @@ circuit in full: two 24 V supplies with OR-ing diodes and a hold-up capacitor.
   always includes the evaluator's file, the values bound to it, Trace's own code
   and `uv.lock`, but it cannot see what your file reads or imports. A gate outside
   `tracecad` must therefore have this function, even if it returns nothing.
-- To bind values to `evaluate`, use `functools.partial` with JSON data or pydantic
-  models. For any other value, `identity` must return a fact named `bound`.
+- To bind values to `evaluate`, use `functools.partial` with plain JSON data or
+  with pydantic models that hold nothing else. For any other value, `identity`
+  must return a fact named `bound`.
 - All cases must record the same `solver`. `solve_case` records its version and
   build. `recorded` lists what else must not be missing. `expected` returns, for
   one case, the values that only its own inputs can produce, such as a deck
@@ -149,10 +150,10 @@ The 108 cases cross these axes. Each case starts one 250 ms door command at
 | `switchover` | `typical`: 6.2 µs with both mux paths off. `doubled`: 12.4 µs, a sensitivity study, not a guaranteed worst case. |
 
 All checks use the solver's own samples. Every case is tied to the digest of the
-deck that the present code builds for it, and the tests compare every value of
-the three corners with the number from its source. The Lab's checks for this
-scenario apply, except that its **Source handover** check does not fit a
-returning accessory supply. The gate adds:
+deck that the present code builds for it. The tests compare every value of the
+three corners with the number from its source, and pin the decks that hold these
+values. The Lab's checks for this scenario apply, except that its **Source
+handover** check does not fit a returning accessory supply. The gate adds:
 
 | Check | Requirement |
 |---|---|
@@ -171,7 +172,7 @@ need an explanation:
 
 | Metric | Meaning |
 |---|---|
-| `source_gap_s` | Time without current in either path: the mux delay and `takeover_delay_s` |
+| `source_gap_s` | Time from the last sample with more than 1 mA in the old path to the first in the new one. The mux delay and `takeover_delay_s` lie within it. |
 | `takeover_delay_s` | Time that the new source waits for the rail to fall |
 | `break_step_s` | Longest time between two samples while the mux keeps both paths off |
 | `rail_dip_indicator_v` | Lowest point where the slopes beside two samples meet, a hint at a missed dip |
@@ -205,8 +206,9 @@ the separate solution, for three cases each:
   an abrupt loss at 500 mA in the low corner: 12 V with both delays, and 30 V with
   the doubled one.
 - **Other solver builds, all 108 decks.** The two ngspice versions differ by at most
-  0.23 mV. An x86-64 build of 45.2, solved under emulation, passes all cases too
-  and differs from both by at most 0.35 mV.
+  0.23 mV. An x86-64 build of 45.2 solved the decks under emulation, without the
+  time limit. Its samples were then replayed to the gate. They pass all cases and
+  differ from both versions by at most 0.35 mV.
 
 These comparisons check the solution of the model, not the model. The
 [Lab limitations](simulation.md#garage-supply-transfer) still apply: typical

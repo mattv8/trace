@@ -329,7 +329,7 @@ def matrix_identity(evaluate: Evaluate, facts: Mapping[str, str] | None = None) 
 
     The digests also cover uncommitted changes. They cannot see what an evaluator outside this
     package reads or imports, so its caller must add that to `facts`. Values bound to the evaluator
-    are identified if they are JSON data or pydantic models; others need a fact named `bound`.
+    are identified if they or their pydantic models hold only JSON data; others need a fact named `bound`.
     """
     stated, call, source = dict(facts or {}), partial(evaluate), _source(evaluate)
     code = hashlib.sha256()
@@ -512,8 +512,8 @@ def _source(evaluate: Evaluate) -> Path:
 
 
 def _bound_identity(call: partial, stated: Mapping[str, str]) -> dict[str, str]:
-    try:
-        texts = [*map(_spelled, call.args), *(f"{name}={_spelled(value)}" for name, value in sorted(call.keywords.items()))]
+    try:  # Nothing is sorted, because an evaluator can see the order of a mapping and of its keyword arguments.
+        texts = [*map(_spelled, call.args), *(f"{name}={_spelled(value)}" for name, value in call.keywords.items())]
     except (TypeError, ValueError) as error:
         if "bound" in stated:
             return {}
@@ -522,14 +522,19 @@ def _bound_identity(call: partial, stated: Mapping[str, str]) -> dict[str, str]:
 
 
 def _spelled(value: object) -> str:
-    """Write a bound value as text that reads back equal, so that no different value shares it, or refuse it."""
-    if isinstance(value, BaseModel):
-        text, read = value.model_dump_json(), type(value).model_validate_json
-    else:
-        text, read = json.dumps(value, sort_keys=True, allow_nan=False), json.loads
-    if read(text) != value:
+    """Write a bound value as text that no different value shares, or refuse it."""
+    data = value.model_dump() if isinstance(value, BaseModel) else value
+    text = json.dumps(data, allow_nan=False)
+    if not _is_json(data) or (data is not value and type(value).model_validate_json(text) != value):
         raise TypeError(f"JSON does not hold all of {value!r:.80}")
     return f"{type(value).__module__}.{type(value).__qualname__} {text}"
+
+
+def _is_json(value: object) -> bool:
+    """Tell whether a value consists of exactly the types that JSON has, without subclasses."""
+    if type(value) is dict:
+        return all(type(key) is str for key in value) and all(map(_is_json, value.values()))
+    return all(map(_is_json, value)) if type(value) is list else type(value) in (str, int, float, bool, type(None))
 
 
 def _joined(stated: Mapping[str, str], determined: Mapping[str, str]) -> dict[str, str]:

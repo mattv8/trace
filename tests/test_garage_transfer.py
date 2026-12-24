@@ -122,6 +122,22 @@ def test_no_value_of_a_corner_lacks_a_source(corners):
     assert corners[0].keys() - corners[0]["r"].keys() - {"r", "load"} | moved == CORNER_VALUES.keys()
 
 
+# The decks of the weakest loss in each corner. All their numbers were compared with the values above on 2026-12-24:
+# a list written by hand named the values that each line must hold, the nominal deck showed them there, and the low and
+# high values in the same places gave the other two decks to the last character. If a digest changes, compare again.
+CORNER_DECKS = {
+    "nominal": "c486f1d5ed61ad53165ad48ee2fbb612b9e60f292157d68131349b8d200cbd54",
+    "low": "97c4c7c18a85f643c0e1fe6159efe581c1be2bfe933027cadc9b32a8be29098b",
+    "high": "32d72e9753d1478deb49966da33c9242231b926ea23a234a3c40da35e005de2d",
+}
+
+
+@pytest.mark.parametrize("corner", CORNER_DECKS)
+def test_the_solver_gets_the_compared_deck_of_each_corner(corner):
+    deck = gate.deck(gate.set_up({**WEAKEST, "corner": corner}))
+    assert hashlib.sha256(deck.encode()).hexdigest() == CORNER_DECKS[corner]
+
+
 def test_the_change_windows_follow_the_datasheet_limits():
     # U7 releases after 12 to 28 ms, and the buck starts within 6 ms.
     assert gate.CHANGE_WINDOW_S["return"] == pytest.approx((0.012, 0.035))

@@ -11,11 +11,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import OrderedDict
 from dataclasses import replace
 from functools import partial
 from operator import itemgetter
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from pydantic import BaseModel, Field
@@ -104,6 +106,17 @@ def endless_solver(case):
     Path(case.axes["note"]).write_text(json.dumps({"solver": solver.pid, "worker": os.getpid(), "scratch": str(scratch)}))
     ctypes.PyDLL(None).sleep(case.axes.get("holds_lock_s", 0))
     solver.wait()
+    return {"y": 1.0}, (), ARITHMETIC
+
+
+def return_before_a_pause(case):
+    """Finish at once, but let the supervisor stall as soon as it takes over, like a preempted process."""
+    def stall(frame, event, _):
+        if frame.f_code.co_filename == supervision.__file__:
+            sys.settrace(None)
+            time.sleep(0.5)
+
+    sys.settrace(stall)
     return {"y": 1.0}, (), ARITHMETIC
 
 
@@ -315,6 +328,11 @@ def test_a_case_that_needs_longer_than_its_limit_never_passes():
     assert late.status == "timeout" and late.elapsed_s > 0.01
 
 
+def test_a_pause_after_the_evaluation_does_not_count_as_its_time():
+    [result] = run_matrix([Case("stalled", {})], return_before_a_pause, workers=1, timeout_s=0.1).results
+    assert result.status == "pass" and result.elapsed_s < 0.1, result
+
+
 def test_a_case_in_time_counts_however_late_its_result_is_read(tmp_path, monkeypatch):
     """The listener of the first case returns long after every deadline of the second, which has ended in time."""
     note, delay = tmp_path / "note.json", [0.0]
@@ -522,13 +540,26 @@ def test_evaluators_with_different_bound_values_do_not_make_one_run():
 def test_the_identity_tells_every_bound_value_apart():
     bound = [partial(scaled, *args, **extra) for args, extra in (
         ((1,), {}), ((1.0,), {}), ((True,), {}), (("1",), {}), (([1],), {}), (({"volts": 1.0},), {}), ((Setting(volts=1.0),), {}),
-        ((Setting(volts=2.0),), {}), ((Rating(volts=1.0),), {}), (("a", 1), {}), (("a",), {"a": 1}), ((), {"factor": 1}), ((), {"factor": 2}))]
+        ((Setting(volts=2.0),), {}), ((Rating(volts=1.0),), {}), (("a", 1), {}), (("a",), {"a": 1}), ((), {"factor": 1}), ((), {"factor": 2}),
+        (({"a": 1, "b": 2},), {}), (({"b": 2, "a": 1},), {}), (([{"a": 1, "b": 2}],), {}), (([{"b": 2, "a": 1}],), {}),
+        ((Anything(value={"a": 1, "b": 2}),), {}), ((Anything(value={"b": 2, "a": 1}),), {}),
+        ((), {"a": 1, "b": 2}), ((), {"b": 2, "a": 1}))]
     assert len({json.dumps(matrix_identity(evaluate)) for evaluate in (scaled, *bound)}) == len(bound) + 1
-    assert matrix_identity(partial(scaled, {"a": 1, "b": 2})) == matrix_identity(partial(partial(scaled), {"b": 2, "a": 1}))
+    assert matrix_identity(partial(scaled, {"a": 1, "b": 2})) == matrix_identity(partial(partial(scaled), {"a": 1, "b": 2}))
     assert matrix_identity(partial(scaled))["evaluator"] == "test_sim_matrix.py:scaled"
 
 
-@pytest.mark.parametrize("value", [object(), (1, 2), {1: 2}, {1, 2}, math.nan, [Setting(volts=1.0)], Setting(volts=1.0, note="a")])
+class Volts(float):
+    """Equal to a float in every comparison and in JSON."""
+
+
+class Anything(BaseModel):
+    value: Any
+
+
+@pytest.mark.parametrize("value", [
+    object(), (1, 2), {1: 2}, {1, 2}, math.nan, [Setting(volts=1.0)], Setting(volts=1.0, note="a"),
+    Volts(1.0), {"a": [Volts(1.0)]}, {"a": OrderedDict(b=1)}, [signal.SIGTERM], Anything(value=Volts(1.0))])
 def test_a_bound_value_that_cannot_be_identified_needs_a_stated_fact(value):
     with pytest.raises(ValueError, match="bound"):
         matrix_identity(partial(scaled, value))
