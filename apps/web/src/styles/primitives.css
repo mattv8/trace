@@ -1,4 +1,37 @@
 @layer primitives {
+  .resize-handle { --resize-gutter: var(--gap-panel); position: relative; flex: none; z-index: var(--z-sash); display: flex; align-items: center; justify-content: center; background: transparent; color: var(--color-text-secondary); border: 0; padding: 0; border-radius: var(--radius-control); user-select: none; touch-action: none; }
+  .resize-handle-horizontal { inline-size: var(--sash-size); align-self: stretch; flex-direction: column; cursor: col-resize; }
+  .resize-handle-vertical { block-size: var(--sash-size); align-self: stretch; flex-direction: row; cursor: row-resize; }
+  .resize-handle-horizontal[data-flex-gutter='true'] { margin-inline: calc(var(--gutter) * -1); }
+  .resize-handle-vertical[data-flex-gutter='true'] { margin-block: calc(var(--resize-gutter) * -1); }
+  .resize-handle-horizontal[data-sticky-grip='true'] { justify-content: center; padding-block: var(--radius-pane); }
+  .resize-handle-horizontal[data-sticky-grip='true'] .resize-handle-grip { position: sticky; top: var(--space-6); bottom: var(--space-6); }
+  .resize-handle::after { content: ''; position: absolute; z-index: 0; background: var(--color-sash-hover); border-radius: 999px; opacity: 0; pointer-events: none; transition: opacity 120ms; }
+  .resize-handle-horizontal::after { inset-block: var(--radius-pane); left: 50%; inline-size: var(--sash-bar); transform: translateX(-50%); }
+  .resize-handle-vertical::after { inset-inline: var(--radius-pane); top: 50%; block-size: var(--sash-bar); transform: translateY(-50%); }
+  .resize-handle:hover, .resize-handle[data-dragging='true'], .resize-handle:focus-visible { color: var(--color-sash-hover); }
+  .resize-handle:hover::after, .resize-handle[data-dragging='true']::after { opacity: 1; }
+  .resize-handle:focus-visible:where(:not(:hover):not([data-dragging='true']))::after { opacity: 0; }
+  .resize-handle-grip { position: relative; z-index: var(--z-sash); display: flex; gap: var(--sash-dot); pointer-events: none; }
+  .resize-handle-horizontal .resize-handle-grip { flex-direction: column; }
+  .resize-handle-vertical .resize-handle-grip { flex-direction: row; }
+  .resize-handle-grip-dot { width: var(--sash-dot); height: var(--sash-dot); border-radius: 50%; background: currentColor; }
+  @media (prefers-reduced-motion: reduce) { .resize-handle::after { transition: none; } }
+  @media (pointer: coarse) {
+    .resize-handle::before { content: ''; position: absolute; inset: 0; z-index: var(--z-sash); pointer-events: auto; }
+    .resize-handle-horizontal::before { inset-inline: calc((var(--sash-hit-coarse) - var(--sash-size)) / -2); }
+    .resize-handle-vertical::before { inset-block: calc((var(--sash-hit-coarse) - var(--sash-size)) / -2); }
+    .resize-handle::after { opacity: 0.55; }
+    .resize-handle:hover::after, .resize-handle[data-dragging='true']::after { opacity: 1; }
+    .resize-handle:focus-visible:where(:not(:hover):not([data-dragging='true']))::after { opacity: 0.55; }
+  }
+  @media (forced-colors: active) {
+    .resize-handle { forced-color-adjust: none; color: ButtonText; }
+    .resize-handle::after { background: CanvasText; opacity: 1; }
+    .resize-handle:hover, .resize-handle[data-dragging='true'], .resize-handle:focus-visible { color: Highlight; }
+    .resize-handle:hover::after, .resize-handle[data-dragging='true']::after, .resize-handle:focus-visible::after { background: Highlight; opacity: 1; }
+    .resize-handle:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+  }
   .btn { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); height: var(--h-control); border-radius: var(--radius-control); padding: 0 var(--space-3); white-space: nowrap; color: inherit; text-decoration: none; }
   .btn[data-variant='primary'] { background: var(--color-accent); color: var(--color-on-accent); font-weight: 400; }
   .btn[data-variant='primary']:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-accent-hover); }
