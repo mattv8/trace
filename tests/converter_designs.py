@@ -2,12 +2,17 @@
 
 import math
 import random
+import re
+import subprocess
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
-from converter_reference import Control, Plant
+from converter_reference import Control, Plant, dropout_voltage
 
 from tracecad.sim import models, service
+from tracecad.sim.compiler import compile_circuit
+from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import buck_loop
 from tracecad.sim.devices.buck_loop import LoopGain
 
@@ -128,30 +133,43 @@ def reference_plant(converter: Converter, load_ohm: float) -> Plant:
                  low_ohm=converter.value("low_resistance"), diode_v=converter.value("diode_voltage"), **optional)
 
 
+def settled_output(converter: Converter, vin: float, load_a: float) -> float:
+    """The regulated output, or the dropout voltage of the input that the converter really gets."""
+    lowest = dropout_voltage(vin, load_a, reference_plant(converter, 1.0), reference_control(converter))
+    return min(converter.output_v, lowest)
+
+
+def with_parts(circuit: dict, *parts: tuple[dict, dict]) -> dict:
+    spec = circuit["simulation_spec"]
+    bindings = {component["ref"]: binding for component, binding in parts}
+    return {"components": [*circuit["components"], *(component for component, _ in parts)],
+            "simulation_spec": {**spec, "bindings": {**spec["bindings"], **bindings}}}
+
+
 def design(converter: Converter, bench: dict, input_capacitor: dict | None = None) -> dict:
     """A board with this converter and one testbench; pad numbers and net names are arbitrary."""
     model = models.inspect(converter.model)
     roles = {"vin": "FEED", "en": "START", "fb": "TAP", "sw": "PHASE", "boot": "PHASE", "vcc": "BIAS"}
     nets = {role: "RETURN" if role in _GROUND_ROLES else roles[role] for role in model["terminals"]}
     pads = model["pin_map"] or {role: str(11 - 2 * n) for n, role in enumerate(model["terminals"])}
-    parts = [_part("U4", nets, pads, converter.model, converter.parameters, mpn=model["mpn"], footprint=model["footprint"])]
+    parts = [part("U4", nets, pads, converter.model, converter.parameters, mpn=model["mpn"], footprint=model["footprint"])]
     parts += [
-        _passive("L9", "inductor", "PHASE", "RAIL", converter.inductance),
-        _passive("C6", "capacitor", "RAIL", "RETURN", converter.capacitance),
-        _passive("R3", "resistor", "SENSE", "TAP", converter.top_ohm),
-        _passive("R8", "resistor", "TAP", "RETURN", converter.bottom_ohm),
-        _passive("R5", "resistor", "RAIL", "SENSE", INJECTION_OHM),
-        _passive("R7", "resistor", "FEED", "START", 1e3),
+        passive("L9", "inductor", "PHASE", "RAIL", converter.inductance),
+        passive("C6", "capacitor", "RAIL", "RETURN", converter.capacitance),
+        passive("R3", "resistor", "SENSE", "TAP", converter.top_ohm),
+        passive("R8", "resistor", "TAP", "RETURN", converter.bottom_ohm),
+        passive("R5", "resistor", "RAIL", "SENSE", INJECTION_OHM),
+        passive("R7", "resistor", "FEED", "START", 1e3),
     ]
     if converter.feedforward_f:
-        parts.append(_passive("C2", "capacitor", "SENSE", "TAP", converter.feedforward_f))
+        parts.append(passive("C2", "capacitor", "SENSE", "TAP", converter.feedforward_f))
     if "BIAS" in nets.values():
-        parts.append(_passive("C1", "capacitor", "BIAS", "RETURN", 1e-6))
+        parts.append(passive("C1", "capacitor", "BIAS", "RETURN", 1e-6))
     variations = {"L9": {"esr_ohm": converter.winding_ohm}, "C6": {"esr_ohm": converter.esr_ohm}}
     if converter.inductance_curve:
         variations["L9"]["bias"] = converter.inductance_curve
     if input_capacitor:
-        parts.append(_passive("C4", "capacitor", "FEED", "RETURN", input_capacitor["value"]))
+        parts.append(passive("C4", "capacitor", "FEED", "RETURN", input_capacitor["value"]))
         variations["C4"] = {key: value for key, value in input_capacitor.items() if key != "value"}
     nominal = {"id": "nominal", "variations": variations}
     return {
@@ -165,13 +183,35 @@ def design(converter: Converter, bench: dict, input_capacitor: dict | None = Non
     }
 
 
-def _part(ref: str, nets: dict, pads: dict, model: str, parameters: dict, **identity) -> tuple[dict, dict]:
+def raised_return(circuit: dict, volts: float) -> dict:
+    """The same circuit, with its return and every voltage in it held this far above the simulation ground.
+
+    The source that holds it carries no current. Without a resistance the solver would take the rounding of the output
+    capacitor for an error of that current and might stop.
+    """
+    link, binding = passive("R99", "resistor", "RETURN", "EARTH", 1e6)
+    spec = circuit["simulation_spec"]
+    bench = spec["testbenches"][0]
+    raised = {
+        **bench,
+        "sources": [*({"return_net": "RETURN", **source} for source in bench["sources"]),
+                    {"id": "raise", "net": "RETURN", "kind": "dc", "value": volts, "resistance_ohm": 1e-3}],
+        "loads": [{"return_net": "RETURN", **load} for load in bench.get("loads", [])],
+        "probes": [{"return_net": "RETURN", **probe} if probe["kind"] == "voltage" else probe for probe in bench["probes"]],
+        **({"initial_v": {net: value + volts for net, value in bench["initial_v"].items()}} if "initial_v" in bench else {}),
+    }
+    return {"components": [*circuit["components"], link],
+            "simulation_spec": {**spec, "ground": "EARTH", "bindings": {**spec["bindings"], "R99": binding},
+                                "testbenches": [raised]}}
+
+
+def part(ref: str, nets: dict, pads: dict, model: str, parameters: dict, **identity) -> tuple[dict, dict]:
     component = {"ref": ref, "pins": {pads[role]: net for role, net in nets.items()}, **identity}
     return component, {"model": model, "pin_map": {role: pads[role] for role in nets}, "parameters": parameters}
 
 
-def _passive(ref: str, kind: str, first: str, second: str, value: float) -> tuple[dict, dict]:
-    return _part(ref, {"p": first, "n": second}, {"p": "1", "n": "2"}, kind, {}, value=f"{value:.9g}")
+def passive(ref: str, kind: str, first: str, second: str, value: float) -> tuple[dict, dict]:
+    return part(ref, {"p": first, "n": second}, {"p": "1", "n": "2"}, kind, {}, value=f"{value:.9g}")
 
 
 def injection(**wave) -> dict:
@@ -188,11 +228,31 @@ PROBES = [
 
 
 def solve(converter: Converter, bench: dict, input_capacitor: dict | None = None) -> dict[str, np.ndarray]:
+    return waveforms(design(converter, {"probes": PROBES, "sources": [converter.supply()], **bench}, input_capacitor))
+
+
+def waveforms(circuit: dict) -> dict[str, np.ndarray]:
     """Every solver sample by probe name; `x` is the axis."""
-    bench = {"probes": PROBES, "sources": [converter.supply()], **bench}
-    solution = service.solve(design(converter, bench, input_capacitor), {})
+    solution = service.solve(circuit, {})
     traces = {trace["name"]: np.array(trace["values"]) for trace in solution.wave["traces"]}
     return {"x": np.array(solution.wave["x"]), **traces}
+
+
+def inner_states(circuit: dict, labels: tuple[str, ...], folder: Path, currents: tuple[str, ...] = ()) -> dict[str, np.ndarray]:
+    """Nodes inside the only converter of a circuit, which no probe shows, at every solver sample; `x` is the time.
+
+    `currents` adds its observable currents, so that all of them belong to the same samples.
+    """
+    spec = SimulationSpec.model_validate(circuit["simulation_spec"]).model_dump(exclude_none=True)
+    bench = spec["testbenches"][0]
+    deck = compile_circuit({**circuit, "simulation_spec": spec}, bench, bench["corners"][0])["deck"]
+    index = re.search(r"^bbuckrunz(\d+) ", deck, re.MULTILINE)[1]
+    vectors = " ".join([*(f"v(buck{label}z{index})" for label in labels), *(f"i(v{name}z{index})" for name in currents)])
+    control = [".control", "set wr_singlescale", "run", f"wrdata states.txt {vectors}", "quit", ".endc", ".end"]
+    (folder / "circuit.cir").write_text("\n".join([deck, *control]))
+    subprocess.run(["ngspice", "-n", "-b", "circuit.cir"], cwd=folder, capture_output=True, check=False, timeout=60)
+    samples = np.loadtxt(folder / "states.txt")
+    return dict(zip(("x", *labels, *currents), samples.T, strict=True))
 
 
 def small_signal_loop(converter: Converter, load: dict, *, start: float, stop: float, points: int = 400) -> LoopGain:

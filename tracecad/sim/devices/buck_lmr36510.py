@@ -61,6 +61,9 @@ ASSUMPTIONS = {
         0.28, 0.40, 0.45, "A", "Closed-loop curve in figure 6-2; table 6.5 gives 0.28 A for the open-loop comparator."),
     "light_load_rise": Assumption(
         0.0045, 0.0054, 0.0060, "ratio", "No-load rise in figures 8-5, 8-7 and 8-9 less half of the calculated ripple."),
+    "hiccup_delay": Assumption(
+        3e-3, 4e-3, 5e-3, "s", "Width of the first current burst in figure 7-5, where a short meets a converter in "
+        "regulation; one pixel is 1 ms. The later bursts follow a restart and last hiccup_on."),
     "overlap_time": Assumption(5.1e-9, 7.7e-9, 10.5e-9, "s", "Loss fit to figures 8-4, 8-6 and 8-8 above 0.3 A."),
     "switch_capacitance": Assumption(171e-12, 186e-12, 218e-12, "F", "Loss fit to figures 8-4, 8-6 and 8-8 above 0.3 A."),
     "gate_charge": Assumption(10.5e-9, 11.1e-9, 11.2e-9, "C", "Loss fit to figures 8-4, 8-6 and 8-8 above 0.3 A."),
@@ -109,7 +112,7 @@ class SwitchingLMR36510A:
     LIMITATIONS = SWITCHING_LIMITATIONS
     VERSIONS = {  # noqa: RUF012 - registry constant
         "1": {
-            "digest": "e1c2a896613f62439b2db2db64051d7d4c9f8256c19a6e14c1ee9f5a53dff366",
+            "digest": "edebb8d5d2a0dfc91bd330f0d4c7bc3c5e478995725a992110fa4e953b2d667c",
             "characterization": CHARACTERIZATION,
             "effects": ["tran"],
         },

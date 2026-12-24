@@ -52,7 +52,7 @@ class Control:
     valley_limit: float
     minimum_peak: float
     zero_cross: float
-    minimum_on: float
+    minimum_on: float  # Shortest and longest time the switch node is high, and the shortest time it is low.
     minimum_off: float
     maximum_on: float
     rise_delay: float  # From the request of a pulse to the rise of the switch node.
@@ -225,7 +225,7 @@ def simulate(schedule: list[tuple[float, Plant]], control: Control, *, duration:
         run.follow("high", began + control.maximum_on, headroom)
         pulses.append(Pulse(began, run.time, valley, float(run.state[_CURRENT])))
         clock += control.period
-        resume = max(clock, run.time + control.minimum_off - control.fall_delay)
+        resume = max(clock, run.time + control.minimum_off - control.rise_delay)
         while clock + control.period <= resume:
             clock += control.period
         run.freewheel(run.time + control.fall_delay)
@@ -236,6 +236,19 @@ def simulate(schedule: list[tuple[float, Plant]], control: Control, *, duration:
             clock += control.period
     table = np.array(run.samples)
     return Trajectory(pulses, table[:, 0], table[:, 1])
+
+
+def dropout_voltage(vin: float, load_a: float, plant: Plant, control: Control) -> float:
+    """Output when the switch node is high for the longest and low for the shortest time.
+
+    The two times make up one period. The body diode conducts until the low side takes over, and
+    again from the request of the next pulse until the node rises.
+    """
+    period = control.maximum_on + control.minimum_off
+    share = control.maximum_on / period
+    diode_v = plant.diode_v * (control.fall_delay + control.rise_delay) / period
+    resistance = share * plant.high_ohm + (1 - share) * plant.low_ohm + plant.winding_ohm
+    return share * vin - diode_v - load_a * resistance
 
 
 def ripple_current(vin: float, output_v: float, inductance: float, frequency: float) -> float:

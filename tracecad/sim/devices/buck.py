@@ -34,8 +34,13 @@ _ASSUMED_LOOP_LIMITATIONS = [
      "Otherwise set feedback_ratio to match the static external divider; that fallback does not track divider dynamics."),
     "EN threshold and auxiliary pin behavior are approximations; PG, VCC and BOOT functionality is not modelled.",
 ]
+_ASSUMED_LOOP_FAULT = ("With an input between 3.3 and 3.8 V it can stop without having fallen to its stop voltage, for example "
+                       "after a step from 8 V to 3.4 V, or run without having reached its start voltage, and a run that "
+                       "declares `initial_v` skips its soft start.")
 VERSIONS = {
     "1": {
+        "known_fault": _ASSUMED_LOOP_FAULT,
+        "cured_by": "3",
         "digest": "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
         "parameters": _ASSUMED_LOOP,
         "currents": ["input"],
@@ -47,13 +52,15 @@ VERSIONS = {
         ],
     },
     "2": {
+        "known_fault": _ASSUMED_LOOP_FAULT,
+        "cured_by": "3",
         "digest": "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0",
         "parameters": _ASSUMED_LOOP,
         "currents": ["input"],
         "limitations": _ASSUMED_LOOP_LIMITATIONS,
     },
     "3": {
-        "digest": "28f1361ce84358239c64b1c3f9f3987e3554fdb6156c76bb097d83731623e3fb",
+        "digest": "2bbcb5b69cff540779bbf223ab410e67180cb5d5ad874ae20709c0d7879aa464",
         "characterization": buck_lmr36510.CHARACTERIZATION,
         "effects": ["op", "tran", "ac"],
     },
@@ -98,7 +105,11 @@ def context(part: Element, parts: list[Element], corner: dict) -> dict:
     switch = part.nodes[TERMINALS.index("sw")]
     if part.manifest.get("version") in {"1", "2"}:
         return {"output_node": _output_node(switch, parts, corner)}
-    return {"inductor": buck_average.switch_inductor(switch, parts, corner)}
+    return buck_average.surroundings(part, switch, parts, corner)
+
+
+def guards(part: Element, index: int) -> list[dict]:
+    return [] if part.manifest.get("version") in {"1", "2"} else buck_average.guards(part, index)
 
 
 def _output_node(switch: str, parts: list[Element], corner: dict) -> str | None:
@@ -118,14 +129,15 @@ def _smooth(first: str, second: str, sign: str) -> str:
 
 
 def emit(part: Element, index: int, fault: str | None, *, output_node: str | None = None,
-         inductor: Element | None = None) -> list[str]:
+         inductor: Element | None = None, output_held: bool = False) -> list[str]:
     if fault is not None:
         raise ValueError("unsupported buck fault")
     validate(part.parameters)
     if part.manifest.get("version") in {"1", "2"}:
         return _assumed_loop_lines(part, index, output_node)
     buck_average.require_inductor(part, inductor)
-    lines = buck_average.average_lines(index, buck_lmr36510.functional_pins(part), DEFAULTS | part.parameters, inductor)
+    lines = buck_average.average_lines(index, buck_lmr36510.functional_pins(part), DEFAULTS | part.parameters, inductor,
+                                       output_held=output_held)
     return [*lines, *buck_lmr36510.passive_pins(part, index)]
 
 

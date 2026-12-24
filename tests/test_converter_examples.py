@@ -26,6 +26,13 @@ def runs() -> list:
             for bench in load(name)["simulation_spec"]["testbenches"] for corner in bench["corners"]]
 
 
+@pytest.mark.parametrize("name", sorted(path.stem for path in EXAMPLES.glob("*.json")))
+def test_every_bench_would_notice_a_converter_that_never_starts(name):
+    """A dead output has no ripple and no overshoot, so one check of each bench asks for at least something."""
+    for bench in load(name)["simulation_spec"]["testbenches"]:
+        assert any(check.get("minimum", 0) > 0 for check in bench["assertions"]), bench["id"]
+
+
 @pytest.mark.parametrize(("name", "bench", "corner"), runs())
 def test_every_bench_runs_and_meets_its_targets(name, bench, corner):
     result = service.run(load(name), {"bench": bench, "corner": corner})
@@ -52,7 +59,7 @@ def test_both_forms_describe_the_same_board(name):
 
 def test_the_invented_controller_shows_every_value_a_user_has_to_replace():
     declared = load("step-down-1v8")["simulation_spec"]["bindings"]["U7"]["parameters"]
-    assert set(buck_controller.DEFAULTS) - set(declared) == {"forced_pwm", "short_circuit_voltage", "hiccup_on", "hiccup_off"}
+    assert set(buck_controller.DEFAULTS) - set(declared) == {"forced_pwm", "short_circuit_voltage", "hiccup_delay", "hiccup_on", "hiccup_off"}
 
 
 @pytest.mark.parametrize("name", CONVERTERS)

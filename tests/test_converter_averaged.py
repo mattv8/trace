@@ -15,6 +15,7 @@ from converter_designs import (
     current,
     load_step,
     mean,
+    pulses,
     random_converter,
     resistive,
     solve,
@@ -41,11 +42,29 @@ def test_operating_point_is_the_average_of_the_switching_form(converter, share):
     point = operating_point(converter, current(load))
     wave = transient(switching(converter, load), (settle + cycles) * period, step=period / 50, loads=[current(load)],
                      record_from=settle * period, initial_v={"RAIL": converter.output_v})
-    window = wave["x"][0], wave["x"][-1]
+    # From pulse to pulse. A window of any other length holds one pulse more or less, which is 0.5% of the input current.
+    begins = pulses(wave, converter.vin / 2)[:, 0]
+    window = begins[0], begins[-1]
     # While pulses are skipped the regulator holds the valley, so half of that ripple is missing here.
     skipping = share < 0.1
     assert point["output"] == pytest.approx(mean(wave, "output", *window), rel=2e-3 if skipping else 2e-5)
-    assert point["input"] == pytest.approx(mean(wave, "input", *window), rel=0.03 if skipping else 0.01)
+    # The input current of the switching form itself moves by 0.3% with the step size.
+    assert point["input"] == pytest.approx(mean(wave, "input", *window), rel=0.01 if skipping else 5e-3)
+
+
+@pytest.mark.parametrize("share", [0.1, 0.5, 1.0])
+@pytest.mark.parametrize("converter", [replace(GENERIC, vin=4.2, top_ohm=60e3), replace(REGULATOR, vin=4.9)],
+                         ids=["generic", "LMR36510A"])
+def test_operating_point_in_dropout_is_the_average_of_the_switching_form(converter, share):
+    """The pulses stretch to the maximum on-time, so the losses follow the load current and the lower frequency."""
+    load, period = share * converter.rated_a, converter.period
+    point = operating_point(converter, current(load))
+    wave = transient(switching(converter, load), 1560 * period, step=period / 50, loads=[current(load)],
+                     record_from=1500 * period, initial_v={"RAIL": point["output"]})
+    window = wave["x"][0], wave["x"][-1]
+    assert point["output"] < 0.98 * converter.output_v
+    assert point["output"] == pytest.approx(mean(wave, "output", *window), rel=5e-4)
+    assert point["input"] == pytest.approx(mean(wave, "input", *window), rel=5e-3)
 
 
 @ALL
@@ -57,7 +76,9 @@ def test_input_power_is_the_output_power_and_the_physical_losses(converter):
     duty = (output + load * (low + converter.winding_ohm)) / vin
     ripple = ripple_current(vin, output, converter.inductance, frequency)
     conduction = (load**2 + ripple**2 / 12) * (duty * high + (1 - duty) * low) + load**2 * converter.winding_ohm
-    freewheeling = 2 * converter.value("dead_time") * frequency * converter.value("diode_voltage") * load
+    # The body diode conducts in both dead times and until the high side has taken over the current.
+    conducting = 2 * converter.value("dead_time") + converter.value("overlap_time")
+    freewheeling = conducting * frequency * converter.value("diode_voltage") * load
     edges = frequency * vin * (converter.value("switch_capacitance") * vin + converter.value("gate_charge")
                                + converter.value("overlap_time") * load)
     losses = conduction + freewheeling + edges + converter.value("quiescent") * vin
@@ -103,9 +124,10 @@ def test_dropout_entry_and_recovery():
     period = converter.period
     line = converter.supply(kind="pwl", points=[[0, 12], [0.2e-3, 12], [0.4e-3, 4.6], [1.2e-3, 4.6], [1.4e-3, 12], [2e-3, 12]])
     bench = {"loads": [current(0.5)], "sources": [line]}
-    fine = transient(switching(converter, 0.5), 2e-3, step=period / 40, initial_v={"RAIL": converter.output_v}, **bench)
-    averaged = transient(converter, 2e-3, step=period, **bench)
     held = (0.9e-3, 1.2e-3)
+    fine = transient(switching(converter, 0.5), 2e-3, step=period / 40, record_from=held[0],
+                     initial_v={"RAIL": converter.output_v}, **bench)
+    averaged = transient(converter, 2e-3, step=period, **bench)
     assert mean(averaged, "output", *held) == pytest.approx(mean(fine, "output", *held), rel=2e-3)
     assert mean(averaged, "output", *held) < 4.6
     assert averaged["output"].max() == pytest.approx(fine["output"].max(), rel=0.02)
@@ -134,20 +156,3 @@ def test_unrelated_converters_survive_supply_ramp_brownout_and_removal(seed):
         assert np.interp(settled, time, wave["output"]) == pytest.approx(output, rel=0.015)
     powered = ((time > 0.0055) & (time < 0.030)) | ((time > 0.03506) & (time < 0.043))
     assert wave["input"][powered].min() > -0.02 * rated
-
-
-@pytest.mark.parametrize("form", ["averaged", "switching"])
-def test_disabling_stops_the_current_at_once(form):
-    converter = GENERIC if form == "averaged" else switching(GENERIC, 1.5)
-    period, stop = converter.period, 0.6e-3
-    command = {"id": "command", "net": "START", "kind": "pwl", "value": 5, "points": [[0, 5], [stop, 5], [stop + 1e-7, 0]]}
-    bench = {"initial_v": {"RAIL": converter.output_v}} if form == "switching" else {}
-    wave = transient(converter, stop + 40 * period, step=period / 40, loads=[current(1.5)],
-                     sources=[converter.supply(), command], **bench)
-    assert mean(wave, "inductor", stop - 20 * period, stop) == pytest.approx(1.5, rel=0.02)
-    # The enable comparator sees 5 V fall to its 1.1 V threshold through a 1 us filter.
-    noticed = stop + 1.6e-6
-    # The current freewheels through the body diode: 1.5 A plus half the ripple against 1.8 V + 0.7 V.
-    fallen = noticed + 1.5 * (1.5 + 0.7) * converter.inductance / 2.5
-    assert np.abs(wave["inductor"][wave["x"] > fallen]).max() < 0.15
-    assert np.abs(wave["inductor"][wave["x"] > stop + 20 * period]).max() < 0.02

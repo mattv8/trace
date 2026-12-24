@@ -61,7 +61,7 @@ def test_startup_dropout_and_shutdown(tmp_path, version):
     samples = simulate(tmp_path, version, "PWL(0 0 1u 12 0.02 12 0.02001 3.38 0.04 3.38 0.04001 0 0.06 0)")
     assert at(samples, 0.001) < 2
     assert 3.1 < at(samples, 0.018) < 3.5
-    assert 2.8 < at(samples, 0.038) < 3.35
+    assert 2.8 < at(samples, 0.038) < 3.3
     assert at(samples, 0.058) < 0.2
     assert at(samples, 0.018, 3) > 0
 

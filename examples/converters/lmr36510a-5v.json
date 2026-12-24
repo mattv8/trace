@@ -104,7 +104,7 @@
           {"id": "nominal", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}},
           {"id": "aged-output", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.45, "esr_ohm": 0.008}, "C6": {"derating": 0.45, "esr_ohm": 0.008}}}
         ],
-        "assertions": [{"id": "undershoot", "requirement": "transient", "probe": "output", "metric": "min", "minimum": 4.8}, {"id": "overshoot", "requirement": "transient", "probe": "output", "metric": "max", "maximum": 5.2}]
+        "assertions": [{"id": "step-happens", "requirement": "transient", "probe": "inductor", "metric": "max", "minimum": 1.0}, {"id": "undershoot", "requirement": "transient", "probe": "output", "metric": "min", "minimum": 4.8}, {"id": "overshoot", "requirement": "transient", "probe": "output", "metric": "max", "maximum": 5.2}]
       },
       {
         "id": "start-up",

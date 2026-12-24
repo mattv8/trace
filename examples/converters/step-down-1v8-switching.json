@@ -79,7 +79,7 @@
       "R23": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
       "R24": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
     },
-    "requirements": {"transient": "Source: illustrative target of 5 % for a step between 1.5 A and 3 A at 1.5 A/us.", "ripple": "Source: illustrative target of 15 mV peak to peak."},
+    "requirements": {"regulation": "Source: illustrative target of 2 % around 1.79 V, the value set by the divider and the 0.8 V reference.", "transient": "Source: illustrative target of 5 % for a step between 1.5 A and 3 A at 1.5 A/us.", "ripple": "Source: illustrative target of 15 mV peak to peak."},
     "testbenches": [
       {
         "id": "ripple",
@@ -106,7 +106,7 @@
             "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}
           }
         ],
-        "assertions": [{"id": "output-ripple", "requirement": "ripple", "probe": "output", "metric": "peak_to_peak", "start": 0.000602, "maximum": 0.015}]
+        "assertions": [{"id": "regulated", "requirement": "regulation", "probe": "output", "metric": "mean", "start": 0.000602, "minimum": 1.76, "maximum": 1.83}, {"id": "output-ripple", "requirement": "ripple", "probe": "output", "metric": "peak_to_peak", "start": 0.000602, "maximum": 0.015}]
       },
       {
         "id": "load-step",
@@ -123,7 +123,7 @@
           {"id": "input", "kind": "device_current", "ref": "U7", "observable": "input"}
         ],
         "corners": [{"id": "nominal", "parameters": {"U7": {"initial_load": 1.5}}, "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}}],
-        "assertions": [{"id": "undershoot", "requirement": "transient", "probe": "output", "metric": "min", "minimum": 1.71}, {"id": "overshoot", "requirement": "transient", "probe": "output", "metric": "max", "maximum": 1.88}]
+        "assertions": [{"id": "step-happens", "requirement": "transient", "probe": "inductor", "metric": "max", "minimum": 3.0}, {"id": "undershoot", "requirement": "transient", "probe": "output", "metric": "min", "minimum": 1.71}, {"id": "overshoot", "requirement": "transient", "probe": "output", "metric": "max", "maximum": 1.88}]
       },
       {
         "id": "loop-injection",
@@ -135,7 +135,8 @@
         "sources": [{"id": "supply", "net": "BUS12", "kind": "dc", "value": 12}, {"id": "inject", "net": "TAP", "return_net": "CORE", "kind": "sine", "value": 0, "resistance_ohm": 0.001, "amplitude": 0.0072, "frequency_hz": 25000}],
         "loads": [{"id": "load", "net": "CORE", "current": {"kind": "dc", "value": 3.0, "knee_v": 0.3}}],
         "probes": [{"id": "returned", "kind": "voltage", "net": "CORE"}, {"id": "injected", "kind": "voltage", "net": "TAP"}],
-        "corners": [{"id": "full-load", "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}}]
+        "corners": [{"id": "full-load", "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}}],
+        "assertions": [{"id": "regulated", "requirement": "regulation", "probe": "returned", "metric": "mean", "start": 0.000522, "minimum": 1.76, "maximum": 1.83}]
       }
     ]
   }

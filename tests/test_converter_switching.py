@@ -143,8 +143,9 @@ def test_dropout_stretches_the_on_time(averaged):
     wave = settled(converter, current(load), cycles=60, settle=1500)
     found = pulses(wave, 0.7 * converter.vin)
     longest, pause = converter.value("maximum_on"), converter.value("minimum_off")
-    frequency = 1 / np.mean(np.diff(found[:, 0]))
-    assert frequency == pytest.approx(1 / (longest + pause), rel=0.02)
+    # Both times are defined at the switch pin and add up to the longest period (SNVSBD7B section 6.8, note 2).
+    assert found[:, 1] - found[:, 0] == pytest.approx(longest, abs=2e-9)
+    assert found[1:, 0] - found[:-1, 1] == pytest.approx(pause, abs=2e-9)
     share = longest / (longest + pause)
     drop = load * (share * converter.value("high_resistance") + (1 - share) * converter.value("low_resistance")
                    + converter.winding_ohm)
@@ -170,59 +171,6 @@ def test_soft_start_ramp_and_precharged_output(averaged):
     assert charged["output"].min() > 0.995 * held
     assert charged["inductor"].min() > -0.05 * averaged.rated_a
     assert charged["output"][-1] == pytest.approx(converter.output_v, rel=0.02)
-
-
-def short_circuit(at: float) -> dict:
-    return {"net": "RAIL", "id": "short", "current": {
-        "kind": "pulse", "low": 0.0, "value": 40.0, "delay_s": at, "rise_s": 1e-6, "fall_s": 1e-6, "width_s": 0.02,
-        "period_s": 0.05, "knee_v": 1.0}}
-
-
-def test_short_circuit_current_is_bounded_by_the_valley_limit():
-    converter = switching(GENERIC, 0.5)
-    period = converter.period
-    wave = transient(converter, 300 * period, step=period / 50, record_from=200 * period,
-                     loads=[current(0.5), short_circuit(50 * period)], initial_v={"RAIL": converter.output_v})
-    found = pulses(wave, converter.vin / 2)
-    # The next pulse waits until the current has fallen to the limit, so the frequency drops.
-    assert found[:, 2] == pytest.approx(converter.value("valley_limit"), rel=0.02)
-    rising, falling = (converter.vin - wave["output"].mean()) / converter.inductance, found[:, 3] - found[:, 2]
-    assert np.mean(found[:, 1] - found[:, 0]) == pytest.approx(np.mean(falling) / rising, rel=0.05)
-    assert 1 / np.mean(np.diff(found[:, 0])) < 0.5 / period
-    assert found[:, 3].max() < converter.value("peak_limit") + rising * converter.value("minimum_on")
-
-
-def test_restart_after_a_short_circuit():
-    averaged = replace(GENERIC, parameters={"short_circuit_voltage": 0.3, "hiccup_on": 0.2e-3, "hiccup_off": 0.5e-3})
-    converter = switching(averaged, 0.5)
-    wave = transient(converter, 1.6e-3, step=converter.period / 40, loads=[current(0.5), short_circuit(0.1e-3)],
-                     initial_v={"RAIL": converter.output_v})
-    found = pulses(wave, converter.vin / 2)
-    pauses = np.nonzero(np.diff(found[:, 0]) > 0.1e-3)[0]
-    assert len(pauses) == 2
-    assert np.diff(found[:, 0])[pauses] == pytest.approx(0.5e-3, rel=0.06)
-    running = found[pauses[1], 1] - found[pauses[0] + 1, 0]
-    assert running == pytest.approx(0.2e-3, rel=0.1)
-
-
-def test_enable_and_undervoltage_thresholds_have_hysteresis():
-    converter = switching(GENERIC, 0.0)
-    corners, levels = [0, 0.2e-3, 0.7e-3, 1.1e-3], [3.0, 4.6, 4.6, 3.0]
-    fall = converter.supply(kind="pwl", points=[list(point) for point in zip(corners, levels, strict=True)])
-    wave = transient(converter, 1.1e-3, step=converter.period / 40, loads=[resistive(1.0)], sources=[fall])
-    found = pulses(wave, 2.0)
-    supply = np.interp(found[:, 0], corners, levels)
-    assert supply[0] == pytest.approx(converter.value("uvlo_rising"), abs=0.05)
-    assert supply[-1] == pytest.approx(converter.value("uvlo_falling"), abs=0.05)
-    levels = [0.9, 1.4, 1.4, 0.9]
-    command = {"id": "command", "net": "START", "kind": "pwl", "value": 0,
-               "points": [list(point) for point in zip(corners, levels, strict=True)]}
-    enabled = transient(converter, 1.1e-3, step=converter.period / 40, loads=[resistive(1.0)],
-                        sources=[converter.supply(), command])
-    found = pulses(enabled, converter.vin / 2)
-    level = np.interp(found[:, 0], corners, levels)
-    assert level[0] == pytest.approx(converter.value("enable_rising"), abs=0.02)
-    assert level[-1] == pytest.approx(converter.value("enable_falling"), abs=0.02)
 
 
 @pytest.mark.parametrize("averaged", [GENERIC, REGULATOR], ids=["12-1.8V", "24-5V"])

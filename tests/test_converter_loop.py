@@ -147,9 +147,9 @@ def test_phase_margin_predicts_ringing_after_a_load_step():
 def test_a_saturating_inductor_lowers_the_loop_gain():
     """A higher peak also raises the ripple, so the average current follows the command less than one to one."""
     converter = replace(GENERIC, inductance_curve=[[0.0, 1.0], [1.0, 1.0], [5.0, 0.4]])
-    load, frequency = resistive(converter.output_v / converter.rated_a), 1 / (50 * GENERIC.period)
+    load, frequency = resistive(converter.output_v / converter.rated_a), 1 / (25 * GENERIC.period)
     measured = abs(injected_loop(switching(converter, converter.rated_a), load, frequency))
     sweep = {"start": frequency, "stop": 2 * frequency, "points": 3}
     followed, ignored = (abs(small_signal_loop(item, load, **sweep).gain[0]) for item in (converter, GENERIC))
-    assert followed == pytest.approx(measured, rel=0.1)
+    assert followed == pytest.approx(measured, rel=0.05)
     assert ignored > 1.25 * measured
