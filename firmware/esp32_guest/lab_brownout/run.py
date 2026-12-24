@@ -97,6 +97,11 @@ def restarted_by_enable(**changes) -> Seen:
     return Seen(started(1, "POWERON", 0) * 2, (POWER_CYCLE,), pad=("low", "hiz", "unknown", "low"))._replace(**changes)
 
 
+# ESP-IDF's handler reads the flash in the dip, and so do the first two of the three starts. Each start also sends what
+# does not only read: the ROM ends the flash's power-down, and the bootloader disables writing. The first bootloader
+# writes the status register before that, because the emulated flash keeps its write-enable bit after a write.
+START_IN_A_DIP = ("flash_supply", "spi_flash", "spi_flash")
+RESTARTS_IN_A_DIP = ("flash_supply", *START_IN_A_DIP, *("spi_flash",) * 3, *START_IN_A_DIP)
 WRITE_REQUEST = f"I {DIP_MS * MS} {WRITE} 1\n"
 # The request is still there after the restart, and the guest writes again.
 WRITTEN_TWICE = (*started(1, "POWERON", HIGHEST), "WRITE OK", HANDLER_MESSAGE, *started(2, "BROWNOUT", HIGHEST), "WRITE OK")
@@ -110,7 +115,7 @@ CASES = (
            handled(code, unmodelled=flash_doubt(mv - 1))) for code, mv in enumerate(LEVELS_MV)),
     Case("a supply that stays low restarts the chip in a loop, before setup()", inputs(0) + dip(DEEP_DIP_MV, 1000),
          handled(0, says=(*started(1, "POWERON", 0), *(HANDLER_MESSAGE,) * 3, *started(2, "BROWNOUT", 0)),
-                 resets=(IDF_RESTART,) * 3, unmodelled=flash_doubt(DEEP_DIP_MV)), run_ms=2700),
+                 resets=(IDF_RESTART,) * 3, unmodelled=RESTARTS_IN_A_DIP), run_ms=2700),
     Case("the detector resets the chip itself", inputs(HIGHEST, OWN_RESET) + dip(DIP_MV, 20),
          Seen((*started(1, "POWERON", HIGHEST, "own-reset"), *started(2, "BROWNOUT", HIGHEST, "own-reset")), (DETECTOR_RESET,),
               ("1 7", "0 2"), pad=("low", "unknown", "low"))),

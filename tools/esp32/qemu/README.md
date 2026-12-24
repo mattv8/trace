@@ -848,7 +848,7 @@ Clock. Three measures keep one time on an entry's records.
 The comments in the code say that under the test accelerator an idle step does not move the clock, so the failing
 branches of measures 2 and 3 are reached only by fixture runs. No test in the file asserts either branch.
 
-Limits. `poweron` is a reset of the whole chip with no hold time; `E` lines of the lab script (patch 0020) hold the
+Limits. `poweron` is a reset of the whole chip with no hold time, with which the flash starts up again (patch 0021); `E` lines of the lab script (patch 0020) hold the
 enable pin low. The watchdog kinds select a scope and a cause; no countdown runs. A stalled CPU executes nothing until a reset of that
 CPU lowers its line. A completed run is an observation of the model and the fixture, not a safety result; the
 rules of `trace-faults` in `models.json` say what each assumption is.
@@ -1039,8 +1039,9 @@ High. The chip boots from the beginning. The tap has one `R <t> f 1 1` record fo
 at the fall, because that is when the pads change. The rise is in the event stream only.
 `E 0 0` delays the first boot, and the initial block then shows the released pads.
 
-Reported: an enable that is low for less than 50 µs, as `U <t> chip_pu 0 <ns>`, and a write that
-the flash may still be doing at the fall (patch 0021). The datasheet asks for 50 µs to reset the
+Reported: an enable that is low for less than 50 µs, as `U <t> chip_pu 0 <ns>`, a write that the
+flash may still be doing at the fall, and a use of the flash within 1.8 ms after the rise (both in
+patch 0021). The datasheet asks for 50 µs to reset the
 chip, and for 50 µs before the first rise for the supply to settle (table 2-4, tRST and tSTBL), so
 the time counts from the start of the run too.
 A scheduled fault that is due while the enable is low fails the run.
@@ -1078,24 +1079,68 @@ The suspend command. The register's name, and ESP-IDF v4.4.7, speak of closing t
 taking its power. The TRM says since v4.1 that the bit "sends suspend command to flash", and
 ESP-IDF v5.5 renamed its function to match. A flash that is not writing ignores the command
 (GD25Q32C datasheet, 7.29). The model's flash finishes a write at once, and its status register
-reads idle at once. A write that a real flash may still be doing when the command comes gives
-`U <t> spi_flash <command> <longest time left in µs>`. Only the time ends that doubt: a guest that
+reads idle at once. A change is an erase, a program or a write of a status register. One that a
+real flash may still be doing when the command comes gives
+`U <t> spi_flash <opcode> <longest time left in µs>`. Only the time ends that doubt: a guest that
 read the status register need not have waited.
 
-The flash's supply. ESP-IDF's handler lies in the flash, and the flash is specified from 2.7 V
-(GD25Q32C). The levels 0 to 5 trip only below that. Below 2.5 V the flash may stop taking
-commands, and it then needs up to 1.8 ms from 2.7 V until it is ready (table 6 there). The model
-goes on as if the flash worked, and reports the first use in such a time, once for each time the
-supply leaves the range and for each start of the chip:
+The flash's supply. ESP-IDF's handler lies in the flash, and the flash is specified from 2.7 to
+3.6 V (GD25Q32C). The levels 0 to 5 trip only below that. The flash also has to start up: it takes
+no command for 1.8 ms from when its supply reaches 2.7 V (tVSL, section 8.1 there). It starts up:
+
+- when it gets its power. The chip feeds it (VDD_SDIO), so that is at the start of a run, at a rise
+  of the enable, and at a power-on reset by the fault action `reset=poweron`. The other resets
+  leave the flash its power.
+- when the supply comes back from below 2.5 V, where the flash may have stopped (VWI).
+
+The model answers as if the flash always worked. It reports the first use of the flash while its
+supply is out of the range or while it starts up:
 
 ```text
-U <time_ns> flash_supply <0 through a cache, 1 by a command> <mv>
+U <time_ns> flash_supply <0 for a cache, 1 for a command> <mv>
 ```
 
-A dip that stays at 2.7 V or above has no such record, and nor has one in which nothing uses the
-flash. A write that may still be going on when the supply leaves the range is reported as above.
-Until that first use, reads through the caches come to the model instead of to the memory behind
-them (`esp32_dport_watch_flash`).
+The voltage is the declared one, 0 without a `V` line. The next use is reported when the supply
+leaves the range again, and after every reset that restarts the PRO CPU, because its start-up code
+reads the flash. A reset of the APP CPU alone starts nothing new.
+
+A use is a command of the flash's controller, a read of code or data through a cache, or a read of
+the flash that fills a cache, also when the supply is back before anyone reads the cache. The model
+does not tell hits from misses, and it fills a whole cache when that is switched on, unmasked or
+flushed. So it may report a read that the chip does not make. Until the first use, reads through the
+caches come to the model instead of to the memory behind them (`esp32_dport_watch_flash`), and a
+fill announces itself (`esp32_cache_data_sync`).
+
+While the flash is out of its range or starts up, nobody knows what the chip makes of a command, or
+what it missed before. So every command that does not only read is reported then as `spi_flash`
+too, also after the first use, whether the model's flash carries it out, refuses it or does not
+know it. The time is 0 if no change was started. What the flash holds, and how it is set up, is in
+doubt from then on, over every reset. A list of the commands that can do harm would never be
+complete, so the list is that of the reads: the commands of the GD25Q32C (table 2 there) that read
+the memory (03, 0B, 3B, BB, 6B, EB, E7), the status registers (05, 35, 15), the identifiers (9F,
+90, 92, 94, 4B), the SFDP table (5A) and the security registers (48). ABh reads an identifier too,
+but it also ends the deep power-down, so it is none of them.
+
+A change that began before is reported when the supply leaves the range, as above. The model of the
+flash (`hw/block/m25p80.c`) tells of a change where it makes it, so it does not matter which part of
+a transaction carried the opcode. The chip has four more commands that take time, 11, 42, 44 and F2.
+QEMU's flash does not carry them out, and their time counts from their last byte. The time stops at
+the largest 32-bit value. The decoder of `tracecad` refuses a tap with more than 1024 `U` records,
+so a run with more of them in a dip fails. A guest that suspends a change itself at a good supply
+(75), or resets the flash during one (66, 99), is not followed: the time goes on as if it had not.
+ESP-IDF v4.4.7 offers its automatic suspend only on other chips.
+
+The emulated flash keeps its write-enable bit after a change, where a real one clears it. So at a
+good supply it carries out a change that the guest did not enable: a forgotten write-enable is not
+found. It is also why ESP-IDF's bootloader writes the status register at the first restart after a
+change. A start in a dip therefore has `spi_flash` records for `ab`, from the ROM, and `4`, a
+write-disable, and the first one for `6`, `1` and `4` as well.
+
+Once the flash has started up, a supply that stays between 2.7 and 3.6 V gives no `flash_supply`
+record, and nor does a dip in which nothing uses the flash. An ordinary start has none: the ROM's
+first command to the flash comes 300.1 ms after the power. The three eFuse reads take 300 ms of
+these (see [patch 0024](#patch-0024-rmt-transmissions-follow-the-apb-clock)). With reads below
+0.56 ms every start would have the record.
 
 So a brown-out that `V` lines describe fails the `modelled` check, unless a level above 2.7 V trips
 and the supply stays there too. The fault action `brownout` (A8) declares no voltage and has no
@@ -1116,9 +1161,9 @@ The guest [`lab_brownout`](../../../firmware/esp32_guest/lab_brownout/README.md)
 this with ESP-IDF's unmodified handler and drivers. The tests are in
 `tests/qtest/trace-esp32-brownout-test.c`, under `/xtensa/trace/esp32/brownout/`, and in
 `esp32-faults-test.c`: `brownout-idf-detector-is-modelled`, `brownout-reset-after-the-wait`,
-`brownout-ends-with-a-restart`, `brownout-wait-ends-with-a-restart` and
-`brownout-after-a-rise-and-a-flash-write`. The patch replaces the cases of patch 0011 that
-expected a latched detect bit, a refused reset and unmodelled effects; its message says why.
+`brownout-ends-with-a-restart` and `brownout-wait-ends-with-a-restart`. The patch replaces the
+cases of patch 0011 that expected a latched detect bit, a refused reset and unmodelled effects; its
+message says why.
 
 ## Patches 0022 and 0023: the same records at every run
 

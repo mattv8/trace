@@ -59,7 +59,9 @@ describe the script lines and the records.
   detector's own reset and a power cycle release every pad.
 - Only dips that stay at 2.70 V or above are free of doubt. The flash is specified from
   there, and the firmware runs from it, ESP-IDF's handler included. Below, the emulator
-  goes on as if the flash worked, and reports `flash_supply`.
+  goes on as if the flash worked, and reports `flash_supply`: once for the dip, and once for
+  each restart that reads the flash in it. A command that does not only read is reported as
+  `spi_flash`, and every start sends some.
 - A supply that stays low restarts the chip in a loop, before `setup()` runs. Boards on a
   weak supply do the same.
 - With the radio's power off no scan hears the access point. After a restart it does;

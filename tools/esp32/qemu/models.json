@@ -1204,7 +1204,7 @@
   },
   {
     "name": "trace-brownout",
-    "version": "3",
+    "version": "4",
     "validation": "self-authored",
     "rules": [
       {
@@ -1330,20 +1330,32 @@
       {
         "id": "flash-cut-in-a-write",
         "basis": "assumed",
-        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, AC characteristics (tPP, tSE, tBE1, tBE2, tCE and tW, maximum values)",
-        "text": "The model's flash finishes every program and erase at once, and its status register reads idle at once. One that a flash of the slowest kind may still be doing when the suspend command comes, when the supply leaves the flash's range or when the chip enable falls, gives a U record of block spi_flash, with the command and the longest time left in microseconds. The longest times are 2.4 ms for a page, 0.3, 1.6 and 2 s for an erase of 4, 32 and 64 KB, 30 s for the whole chip and 30 ms for a status register, and they add up. Only the time ends the doubt, since a guest that read the status register need not have waited. If this assumption is wrong, a flash slower than that is cut in a write with no record, silently."
+        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, AC characteristics (tPP, tSE, tBE1, tBE2, tCE and tW, maximum values); flash_announce_change in hw/block/m25p80.c, esp32_spi_flash_changes and esp32_spi_flash_cut in hw/ssi/esp32_spi.c",
+        "text": "The model's flash finishes every erase, program and write of a status register at once, and its status register reads idle at once. One that a flash of the slowest kind may still be doing when the suspend command comes, when the supply leaves the flash's range, or when a power-on reset or a fall of the chip enable takes the flash's power, gives a U record of block spi_flash, with the opcode and the longest time left in microseconds, up to the largest 32-bit value. The flash tells of a change where it makes it, whichever part of a transaction carried the opcode. The longest times are 2.4 ms for a page, 0.3, 1.6 and 2 s for an erase of 4, 32 and 64 KB, 30 s for the whole chip and 30 ms for a status register, and they add up. They count too for the chip's commands 11, 42, 44 and F2, which QEMU's flash does not carry out. Only the time ends the doubt, since a guest that read the status register need not have waited. The model's flash keeps its write enable latch after a change, where the chip's clears it, so at a good supply it carries out a change that the guest did not enable. A guest that suspends a change itself, or resets the flash during one, is not followed. If this assumption is wrong, a flash slower than that, or a change that the guest suspended, is cut with no record, silently, and a guest that forgets a write enable works here and not on the chip, silently."
       },
       {
-        "id": "flash-used-below-its-range",
+        "id": "flash-used-outside-its-range",
         "basis": "assumed",
-        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, features (full voltage range 2.7 to 3.6 V) and Table 6 (VWI 1.5 to 2.5 V, tVSL 1.8 ms); esp32_flash_used and esp32_check_flash_supply in hw/xtensa/esp32.c",
-        "text": "The model answers every use of the flash, at every supply, and ESP-IDF's brown-out handler runs from the flash. The flash is specified from 2.7 V. Below 2.5 V it may stop taking commands, and it then needs up to 1.8 ms from 2.7 V until it is ready. The first use in such a time gives a U record of block flash_supply, once for each time the supply leaves the range and for each start of the chip: the offset is 0 for a read of code or data through a cache and 1 for a command, and the value is the declared voltage in millivolts. The model cannot tell a cache hit from a miss, and takes every read as a use. If this assumption is wrong, a read that the chip's cache answered is reported needlessly, and the run fails visibly."
+        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, features (full voltage range 2.7 to 3.6 V) and section 8.1 (chip selection is not allowed before tVSL, 1.8 ms from the lowest supply); esp32_flash_used in hw/xtensa/esp32.c, esp32_cache_data_sync and esp32_dport_watch_flash in hw/misc/esp32_dport.c, esp32_spi_transaction in hw/ssi/esp32_spi.c",
+        "text": "The model answers every use of the flash, at every supply, and ESP-IDF's brown-out handler runs from the flash. The flash is specified from 2.7 to 3.6 V, and it takes no command while it starts up. The first use while the supply is out of the range or while the flash starts up gives a U record of block flash_supply, once for each time the supply leaves the range and for each reset that restarts the PRO CPU: the offset is 0 for a cache and 1 for a command, and the value is the declared voltage in millivolts, 0 without a V line. The model cannot tell a cache hit from a miss, and takes every read as a use. It fills a whole cache when that is switched on, unmasked or flushed, and takes the fill as a use, where the chip reads a line at its first miss. If this assumption is wrong, a read that the chip does not make is reported needlessly, and the run fails visibly."
+      },
+      {
+        "id": "flash-commands-in-doubt",
+        "basis": "assumed",
+        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, table 2 (all commands) and section 8.1; esp32_flash_only_reads and esp32_flash_command in hw/xtensa/esp32.c",
+        "text": "While the supply is out of the flash's range or the flash starts up, nobody knows what the chip makes of a command, or what it missed before. So every command that reaches the flash then and does not only read gives a U record of block spi_flash, whether the model's flash carries it out, refuses it or does not know it, with the opcode and the longest time that a change can still take, 0 if none was started. The commands that only read are those of the GD25Q32C that read the memory (03, 0B, 3B, BB, 6B, EB, E7), the status registers (05, 35, 15), the identifiers (9F, 90, 92, 94, 4B), the SFDP table (5A) and the security registers (48). If this assumption is wrong, a command that did nothing is reported needlessly, and the run fails visibly."
       },
       {
         "id": "flash-supply-is-the-chips",
         "basis": "assumed",
         "reference": "ESP32 Series Datasheet v5.3, section 2.5.2, figure 2-3 (VDD_SDIO from VDD3P3_RTC through 6 ohm); GigaDevice GD25Q32C datasheet rev. 4.1, features",
-        "text": "The flash has the range of a GD25Q32C, and the declared supply is taken as its own. The chip feeds a 3.3 V flash from VDD3P3_RTC through about 6 ohm, so the flash gets less while it draws current. If this assumption is wrong, the flash leaves its range earlier on the chip, by that drop, or has another range, such as that of a 1.8 V flash, and a use of it is reported late, needlessly or not at all, silently."
+        "text": "The flash has the range of a GD25Q32C, and the declared supply is taken as its own. The chip feeds a 3.3 V flash from VDD3P3_RTC through about 6 ohm, so the flash gets less while it draws current. If this assumption is wrong, the flash leaves its range earlier on the chip, by that drop, or has another range, such as that of a 1.8 V flash, and a use of it is reported late, needlessly or not at all, silently. A PSRAM on the same supply is not judged."
+      },
+      {
+        "id": "flash-starts-with-the-chip",
+        "basis": "assumed",
+        "reference": "ESP32 Series Datasheet v5.3, section 2.5.2 (the chip feeds the flash through VDD_SDIO); GigaDevice GD25Q32C datasheet rev. 4.1, section 8.1 (tVSL 1.8 ms, VWI 1.5 to 2.5 V); esp32_power_cycle_flash and esp32_set_flash_supply in hw/xtensa/esp32.c",
+        "text": "The flash gets its power from the chip, and starts up when the chip does: at the start of a run, at a rise of the chip enable, and at a power-on reset by the fault action reset=poweron. It also starts up when the supply comes back from below 2.5 V, where it may have stopped. The start-up takes 1.8 ms from when its supply is in the range. Every other reset leaves the flash its power, those of the whole chip included. If this assumption is wrong, a flash with a supply of its own is reported needlessly, visibly, and a flash that loses its power at another reset, or whose supply rises later than the chip's, is not reported, silently."
       },
       {
         "id": "radio-off-while-low",
@@ -1373,7 +1385,7 @@
   },
   {
     "name": "trace-faults",
-    "version": "3",
+    "version": "4",
     "validation": "self-authored",
     "rules": [
       {
@@ -1530,7 +1542,7 @@
         "id": "poweron-has-no-hold",
         "basis": "assumed",
         "reference": "none: project assumption (esp32_reset_specs in hw/xtensa/esp32.c: poweron is the whole chip with cause 1 on both CPUs)",
-        "text": "reset=poweron is a reset of the whole chip, RTC domain included, with cause POWERON on both CPUs, and the boot starts at once. A time in which the enable pin is held low is written with E lines instead (trace-supply-enable). If this assumption is wrong, a run that depends on the hold time sees the boot too early, silently."
+        "text": "reset=poweron is a reset of the whole chip, RTC domain included, with cause POWERON on both CPUs, and the boot starts at once. The flash starts up again with it, and a write in progress is cut (the rules flash-starts-with-the-chip and flash-cut-in-a-write of trace-brownout). A time in which the enable pin is held low is written with E lines instead (trace-supply-enable). If this assumption is wrong, a run that depends on the hold time sees the boot too early, silently."
       },
       {
         "id": "icount-precise-required",
