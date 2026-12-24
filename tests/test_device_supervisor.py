@@ -326,19 +326,20 @@ def test_many_short_visits_below_the_threshold_add_up(model, method, visits, fra
 @requires_ngspice
 @pytest.mark.parametrize(("model", "exponent"), [("tlv803ea29", 0.6), ("tps3808g01", 0.85)])
 @pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize(("pieces", "steps"), [(6, 10), (1, 0.1)])
 @pytest.mark.parametrize(("share", "resets"), [(0.985, False), (1.015, True)])
-def test_a_dip_in_pieces_with_slopes_counts_within_1_percent(model, exponent, method, share, resets):
-    """Six triangles from between the thresholds to half the threshold and back, with ten steps for each slope."""
+def test_a_dip_with_slopes_counts_within_1_percent(model, exponent, method, pieces, steps, share, resets):
+    """Triangles from between the thresholds to half the threshold and back. Six need ten steps for each slope, one needs no such care."""
     part = PARTS[model]
     top, bottom, shape = 1.005 * part.falling, 0.5 * part.falling, exponent + 1
     # The mean speed on a slope from the threshold to 50 % overdrive, relative to 5 % overdrive.
     mean = 0.065 / shape * ((0.515 / 0.065) ** shape - (0.015 / 0.065) ** shape) / 0.5
-    slope = share * part.shortest_dip / mean / 12 * (top - bottom) / (part.falling - bottom)
+    slope = share * part.shortest_dip / mean / (2 * pieces) * (top - bottom) / (part.falling - bottom)
     points, time = [[0.0, part.good], [1e-3, part.good], [1e-3 + 1e-9, top]], 1e-3 + 1e-9
-    for _ in range(6):
+    for _ in range(pieces):
         points += [[time + 1e-7, top], [time + 1e-7 + slope, bottom], [time + 1e-7 + 2 * slope, top]]
         time += 1e-7 + 2 * slope
-    design = _supervised(model, [(0.0, part.good)], duration_s=1.1e-3, step_s=slope / 10, solver={"method": method})
+    design = _supervised(model, [(0.0, part.good)], duration_s=1.1e-3, step_s=slope / steps, solver={"method": method})
     design["simulation_spec"]["testbenches"][0]["sources"][0]["points"] = [*points, [time + 1e-7, top], [time + 2e-7, part.good], [1.0, part.good]]
     assert bool(_resets(design)) is resets
 

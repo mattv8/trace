@@ -1247,6 +1247,17 @@ What no record tells of:
   and the clock are not checked. A mode byte that the guest leaves to the dummy phase is 00. If one
   transaction both sends and receives data, the received data can be wrong.
 
+Patch 0021 also changes QEMU's flash itself where the datasheet leaves no doubt. It takes one
+command each time it is selected. An erase takes the whole sector or block around its address (7.17
+to 7.19). A write of the status register without data does nothing (7.5). These three hold for every
+chip of QEMU's model. A program that goes beyond the end of its page goes on at the start of the
+page (7.14), and quad enable outlasts the flash's own reset (7.34 and section 6): these two hold for
+GigaDevice chips only.
+
+A start in a dip has `spi_flash` records for `ab`, from the ROM, and `4`, a write disable, and the
+first one after a change also for `6`, `1` and `4`. The decoder of `tracecad` refuses a tap with
+more than 1024 `U` records, so a run with more of them in a dip fails.
+
 #### The registers of the flash's controller
 
 SPI1 has 4 bytes of registers for an address in the model, and 64 for data. A guest can ask for a
@@ -1258,27 +1269,18 @@ U <time_ns> spi1 <20 for an address, 28 for data sent, 2c for data received> <by
 ```
 
 The offset is that of the register which sets the length: SPI_USER1, SPI_MOSI_DLEN, SPI_MISO_DLEN. A
-program by the controller's own command counts as data sent. The manual allows 64 bytes in one burst
-without DMA (TRM v5.9, 20.3). "If the data length is over 64 bytes, the extra part will be written
-from SPI_W0_REG", it says of received data (20.3.4). The rest of a longer address comes from
-SPI_SLV_WR_STATUS_REG (register 20.13). Nobody has checked here in which order a chip does that, so
-the model does not imitate it. Before patch 0021 it sent what lay behind the registers in the memory
-of the host, and wrote a longer answer there.
+program by the controller's own command counts as data sent too, though the top byte of SPI_ADDR sets
+its length. If a dummy phase follows a cut address, the flash gets 00 for what is missing.
+
+The manual allows 64 bytes in one burst without DMA (TRM v5.9, 20.3). "If the data length is over 64
+bytes, the extra part will be written from SPI_W0_REG", it says of received data (20.3.4). The rest
+of a longer address comes from SPI_SLV_WR_STATUS_REG (register 20.13). Nobody has checked here in
+which order a chip does that, so the model does not imitate it. Before patch 0021 it sent what lay
+behind the registers in the memory of the host, and wrote a longer answer there.
 
 The other controllers have the same limit without a record. They have no device in the lab, and with
 DMA, which the model does not have, a longer phase is ordinary there. Before patch 0021, 4 KB on SPI2
 ended the emulator with a segmentation fault.
-
-Patch 0021 also changes QEMU's flash itself where the datasheet leaves no doubt. It takes one
-command each time it is selected. An erase takes the whole sector or block around its address (7.17
-to 7.19). A write of the status register without data does nothing (7.5). These three hold for every
-chip of QEMU's model. A program that goes beyond the end of its page goes on at the start of the
-page (7.14), and quad enable outlasts the flash's own reset (7.34 and section 6): these two hold for
-GigaDevice chips only.
-
-A start in a dip has `spi_flash` records for `ab`, from the ROM, and `4`, a write disable, and the
-first one after a change also for `6`, `1` and `4`. The decoder of `tracecad` refuses a tap with
-more than 1024 `U` records, so a run with more of them in a dip fails.
 
 ## Patches 0022 and 0023: the same records at every run
 
