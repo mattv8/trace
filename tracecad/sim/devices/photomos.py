@@ -30,10 +30,13 @@ LIMITATIONS = [
      "real part spreads far more."),
     "The switching times are those at 5 mA of LED current. At another current, declare the times of its datasheet curve.",
     ("The contact conducts fully only 0.2 % of the turn-on time after it closes, and begins to open 0.2 % of the turn-off "
-     "time early. This is an assumption, no datasheet value. The current peak into an empty capacitor of less than about "
-     "10 uF depends on it."),
-    ("A contact that takes away the current of its own LED rests partly closed, as a real one can. With a capacitor at the "
-     "LED it chatters, at a pace that is indicative only."),
+     "time early. This is an assumption, no datasheet value. It lowers the current peak into a capacitor, unless that time "
+     "is short against the resistance of the loop times the capacitance. If the LED current enters the band between release "
+     "and operate within that time, the contact stays partly closed until the current leaves the band. The accuracy of the "
+     "switching times does not cover the shape of this edge."),
+    ("A contact that takes away the current of its own LED can rest partly closed, as a real one can, or chatter at a pace "
+     "that is indicative only, or the run is refused, not always with the relay's name. Which of them happens depends on "
+     "the capacitance at the LED and on the solver settings."),
     "No output capacitance, thermal behavior, isolation breakdown or LED reverse breakdown.",
 ]
 VERSIONS = {
