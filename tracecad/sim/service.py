@@ -123,8 +123,9 @@ def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
         from .backends import digital
 
         parts = resolve_elements(design, corner)
-        if not gates or any(p.kind not in {"port", "digital"} for p in parts) or bench["sources"] or bench["loads"]:
-            raise ValueError("DIGITAL_ONLY: use transient analysis for electrical components")
+        if (not gates or any(p.kind not in {"port", "digital"} for p in parts) or bench["sources"] or bench["loads"]
+                or spec.get("interconnect")):
+            raise ValueError("DIGITAL_ONLY: use transient analysis for electrical components and extracted copper")
         nets = {net for c in design["components"] for net in c["pins"].values() if net}
         if any(i.get("net") not in nets for i in bench["digital"]["events"] + bench["probes"]):
             raise ValueError("UNKNOWN_NET: every digital event and probe must target a circuit net")
