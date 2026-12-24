@@ -96,7 +96,7 @@ npm --prefix apps/web test
 npm --prefix apps/web run build
 ```
 
-CI runs the test suite in three parts side by side. `uv run pytest --shard 1/3`
+CI runs the test suite in four parts side by side. `uv run pytest --shard 1/4`
 runs the first one. If the parts take very different times, update the measured
 times in `tests/shards.py`. Every part lists its slowest tests at the end.
 
