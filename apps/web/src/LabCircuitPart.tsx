@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import type { CSSProperties, FormEvent } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import { LabFields } from './LabFields.tsx'
 import { numberRows, retainGeneralSettings, validSettings } from './labFields'
 import { LabScope } from './LabScope.tsx'
+import { ResizeHandle } from './ResizeHandle'
+import { GUTTER_PX, labCircuitSidebarBounds, labNewSimulationBounds, labScopeHeightBounds } from './panelSizes'
+import { useResizablePane } from './useResizablePane'
 import { LabStimulusLine, stimulusSummary } from './LabFirmware.tsx'
 import { CheckRows, LabDiagnostics } from './LabReview.tsx'
 import { LabCircuitModel } from './LabCircuitModel'
@@ -97,6 +100,10 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const detailEpoch = useRef(0)
   const rootRef = useRef<HTMLDivElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
+  const layoutRef = useRef<HTMLDivElement>(null)
+  const sidebarRef = useRef<HTMLDivElement>(null)
+  const simSummaryRef = useRef<HTMLElement>(null)
+  const resultContentRef = useRef<HTMLDivElement>(null)
   const focusAfterRun = useRef<HTMLElement | null>(null)
   const info = infoState?.identity === identity ? infoState.info : null
   const result = resultState?.identity === identity ? resultState : null
@@ -322,6 +329,28 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const comparison = selectedSummary && selectedSummary.revision === revision ? comparisonLine(previousResult(list, selectedSummary), selectedSummary) : ''
   const fresh = freshResults(list, seen, madeHere.current)
   const noSidebar = info?.profile === 'unsupported' && !list.length && !listLoading && !listError
+  const sidebarSplit = useResizablePane({
+    id: 'lab-circuit-sidebar-resize', unit: 'pixels', enabled: Boolean(info) && !noSidebar, containerRef: layoutRef,
+    measureBounds: () => labCircuitSidebarBounds({ containerWidth: layoutRef.current?.clientWidth ?? 0 }),
+  })
+  const simSplit = useResizablePane({
+    id: 'lab-new-simulation-resize', unit: 'pixels', enabled: Boolean(info) && !noSidebar && info?.profile !== 'unsupported' && formOpen === true,
+    containerRef: layoutRef, observeRef: sidebarRef, measureKey: formOpen === true,
+    measureCurrent: () => sidebarRef.current?.querySelector('#lab-settings')?.getBoundingClientRect().height ?? 0,
+    measureBounds: () => {
+      const panel = layoutRef.current?.closest('#lab-panel')
+      const header = panel?.querySelector('#lab-header')
+      const headerHeight = header instanceof HTMLElement ? header.offsetHeight + GUTTER_PX : 0
+      const budgetHeight = panel instanceof HTMLElement ? Math.max(0, panel.clientHeight - headerHeight) : 0
+      return labNewSimulationBounds({ containerWidth: layoutRef.current?.clientWidth ?? 0, budgetHeight, summaryHeight: simSummaryRef.current?.offsetHeight ?? 35 })
+    },
+  })
+  const scopeHeightSplit = useResizablePane({
+    id: 'lab-scope-height-resize', unit: 'pixels', enabled: Boolean(info && report && report.status !== 'unavailable'), containerRef: resultContentRef,
+    measureKey: `${Boolean(info)}:${report?.revision ?? ''}:${report?.status ?? ''}`,
+    measureCurrent: () => resultContentRef.current?.querySelector('#lab-scope-grid')?.getBoundingClientRect().height ?? 0,
+    measureBounds: () => labScopeHeightBounds({ containerWidth: resultContentRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }),
+  })
   const checks = checkWords((report?.checks ?? []).reduce((counts, check) => {
     counts[check.status]++
     return counts
@@ -330,11 +359,18 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   return <div ref={rootRef}>
     {!info && <div id="lab-run-summary" aria-live="polite" />}
     {inspectError ? <div role="alert" className="banner" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
-      <div id="lab-layout" className="lab-layout" data-single-column={noSidebar || undefined}>
-        {!noSidebar && <div id="lab-circuit-sidebar" className="lab-circuit-sidebar">
-        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary>New simulation</summary><form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || running || staleRevision || !validSettings(info, settings, nets)} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}</div></form></details>}
+      <div id="lab-layout" className="lab-layout" ref={layoutRef} data-single-column={noSidebar || undefined}
+        data-resizable={!noSidebar && sidebarSplit.active ? 'true' : undefined}
+        style={!noSidebar && sidebarSplit.hasCustomSize ? { '--lab-sidebar-size': `${sidebarSplit.value}px` } as CSSProperties : undefined}>
+        {!noSidebar && <div id="lab-circuit-sidebar" className="lab-circuit-sidebar" ref={sidebarRef}
+          data-sim-resizable={info.profile !== 'unsupported' && formOpen === true && simSplit.active ? 'true' : undefined}
+          data-sim-resized={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? 'true' : undefined}
+          style={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? { '--lab-settings-height': `${simSplit.value}px` } as CSSProperties : undefined}>
+        {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary ref={simSummaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || running || staleRevision || !validSettings(info, settings, nets)} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}</div></form></details>}
+        {info.profile !== 'unsupported' && formOpen === true && simSplit.active && <ResizeHandle id="lab-new-simulation-resize" controls="lab-new-simulation" direction="vertical" ariaLabel="Resize new simulation and results" value={simSplit.value} defaultValue={simSplit.defaultValue} min={simSplit.min} max={simSplit.max} valueUnit="pixels" onResize={simSplit.onResize} onResizeTo={simSplit.onResizeTo} onResizeEnd={simSplit.onResizeEnd} onResizeCancel={simSplit.onResizeCancel} onResizeReset={simSplit.onResizeReset} />}
         <LabResultList results={list} revision={revision} selected={selected} fresh={fresh} loading={listLoading} error={listError} unsupported={info.profile === 'unsupported'} onSelect={id => { pendingRun.current = null; initialized.current = true; setMadeRun(false); setSelected(id) }} onRetry={() => setListRetry(value => value + 1)} />
         </div>}
+        {!noSidebar && sidebarSplit.active && <ResizeHandle id="lab-circuit-sidebar-resize" controls="lab-circuit-sidebar" direction="horizontal" ariaLabel="Resize simulation sidebar" value={sidebarSplit.value} defaultValue={sidebarSplit.defaultValue} min={sidebarSplit.min} max={sidebarSplit.max} valueUnit="pixels" onResize={sidebarSplit.onResize} onResizeTo={sidebarSplit.onResizeTo} onResizeEnd={sidebarSplit.onResizeEnd} onResizeCancel={sidebarSplit.onResizeCancel} onResizeReset={sidebarSplit.onResizeReset} stickyGrip />}
         <div id="lab-results" ref={resultsRef} aria-busy={running || detailBusy}>
           <section id="lab-result-header" className="panel" hidden={!running && !report && !comparison}>
             <div id="lab-run-summary" aria-live="polite">
@@ -370,10 +406,13 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
           {detailError && <div role="alert" className="banner" data-tone="error">{detailError} <button className="btn" data-variant="link" type="button" onClick={() => setDetailRetry(value => value + 1)}>Retry</button></div>}
           {runError && <div role="alert" className="banner" data-tone="error">{runError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRunError('')}>Dismiss</button></div>}
           <LabDiagnostics diagnostics={shownDiagnostics} />
-          <div id="lab-result-content" className={running ? 'lab-previous' : undefined}>
+          <div id="lab-result-content" ref={resultContentRef} className={running ? 'lab-previous' : undefined}
+            data-scope-resized={Boolean(report && report.status !== 'unavailable') && scopeHeightSplit.hasCustomSize ? 'true' : undefined}
+            style={Boolean(report && report.status !== 'unavailable') && scopeHeightSplit.hasCustomSize ? { '--lab-scope-height': `${scopeHeightSplit.value}px` } as CSSProperties : undefined}>
             {report ? <>
               {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
               {report.status !== 'unavailable' && <LabScope report={report} general={general} />}
+              {report.status !== 'unavailable' && scopeHeightSplit.active && <ResizeHandle id="lab-scope-height-resize" controls="lab-scope-grid" direction="vertical" ariaLabel="Resize scope and checks" value={scopeHeightSplit.value} defaultValue={scopeHeightSplit.defaultValue} min={scopeHeightSplit.min} max={scopeHeightSplit.max} valueUnit="pixels" onResize={scopeHeightSplit.onResize} onResizeTo={scopeHeightSplit.onResizeTo} onResizeEnd={scopeHeightSplit.onResizeEnd} onResizeCancel={scopeHeightSplit.onResizeCancel} onResizeReset={scopeHeightSplit.onResizeReset} flexGutter />}
               <section id="lab-checks" className="panel"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
             </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}
             <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} />

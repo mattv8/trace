@@ -29,6 +29,8 @@
   .lab-runs-header { display: flex; }
   .lab-run-list-toggle { display: none; }
   .lab-run-list-items[data-expanded='false'] { display: block; }
+  #firmware-run-list { display: flex; flex-direction: column; min-height: 0; }
+  .lab-run-list-items { overflow-y: auto; min-height: 0; flex: 1; }
 }
 #firmware-run-list { padding: 0; overflow: hidden; }
 .lab-runs-header { display: none; }
