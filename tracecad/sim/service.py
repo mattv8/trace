@@ -10,7 +10,7 @@ from . import models
 from .bench import evaluate
 from .connectivity import resolve_elements
 from .contracts import SimulationSpec
-from .devices import known_fault
+from .devices import known_fault, versions
 from .firmware import replay
 
 DISPLAY_POINTS = 2000
@@ -53,6 +53,57 @@ def _known_faults(models_by_ref: dict[str, dict]) -> list[dict]:
     return [{"code": "KNOWN_FAULT", "ref": ref,
              "message": f"{ref}: {models_by_ref[ref]['id']} version {models_by_ref[ref]['version']}: {fault}"}
             for ref, fault in faults.items() if fault]
+
+
+def _legacy_digests(design: dict, report: dict) -> dict[str, str] | None:
+    """Check the whole compilation, never a solver or a product of per-part versions."""
+    spec = design["simulation_spec"]
+    bindings = spec["bindings"]
+    if not report.get("compiled_sha256") or any(b["model"].startswith("private-") for b in bindings.values()):
+        return None
+    # The current and two previous releases cover the three generations of packaged devices.
+    for age in range(3):
+        candidate = dict(bindings)
+        for ref, binding in bindings.items():
+            if binding.get("digest") or binding["model"] not in models.DEVICES:
+                continue
+            releases = list(versions(binding["model"]).values())
+            if age and len(releases) > age:
+                candidate[ref] = {**binding, "digest": releases[-1 - age]["digest"]}
+        if age and candidate == bindings:
+            break
+        try:
+            _, _, compiled = _compile({**design, "simulation_spec": {**spec, "bindings": candidate}}, report["settings"])
+        except (ValueError, ArithmeticError):
+            continue
+        if _hash(compiled) == report["compiled_sha256"]:
+            return {ref: model["digest"] for ref, model in compiled["models"].items()}
+    return None
+
+
+def archived_diagnostics(report: dict, design: dict | None) -> list[dict]:
+    """Later notices only. A revision pins bindings, but does not pin their defaults."""
+    digests = report.get("models")
+    uncertain = False
+    if digests is None:
+        bindings = ((design or {}).get("simulation_spec") or {}).get("bindings", {})
+        digests = {ref: binding["digest"] for ref, binding in bindings.items() if binding.get("digest")}
+        uncertain = design is None
+        if any(ref not in digests and b["model"] in models.DEVICES and len(versions(b["model"])) > 1
+               for ref, b in bindings.items()):
+            reproduced = _legacy_digests(design, report)
+            uncertain = reproduced is None
+            if reproduced is not None:
+                digests = reproduced
+    released = {entry["digest"]: {"id": name, "kind": name, "version": version}
+                for name in models.DEVICES for version, entry in versions(name).items() if entry.get("digest")}
+    identified = {ref: released[digest] for ref, digest in digests.items() if digest in released}
+    stored = {(item["code"], item.get("ref")) for item in report.get("diagnostics", [])}
+    notices = [item for item in _known_faults(identified) if (item["code"], item["ref"]) not in stored]
+    if uncertain:
+        notices.append({"code": "UNKNOWN_MODEL_VERSION",
+                        "message": "Some model versions could not be recovered. Later fault notices may be missing."})
+    return notices
 
 
 def inspect_design(design: dict) -> dict:
@@ -250,6 +301,7 @@ def run(design: dict, settings: dict) -> dict:
         limitations.append("Unverified models: results apply to the declared approximations only.")
     return _display({**wave, "status": "simulated", "waveform_sha256": solution.waveform_sha256,
                      "compiled_sha256": solution.compiled_sha256,
+                     "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
                      "checks": solution.checks(), "limitations": list(dict.fromkeys(limitations)),
                      "settings": {"bench": solution.bench["id"], "corner": solution.corner["id"]},
                      "coverage": info["coverage"], "diagnostics": info["diagnostics"]})

@@ -48,6 +48,16 @@ results. Each result records its revision, so the page marks results from an
 older revision. The legacy resistor-capacitor analysis that `simulation_run`
 uses for a design without `simulation_spec` is not stored.
 
+The Lab shows the original diagnostics and adds any `KNOWN_FAULT` notices
+for the models that ran. The notices don't change the saved report or its ID.
+New general simulations record each part's model digest, because even the
+same revision can use a different default model later.
+
+For an older result the Lab reads the bindings of the saved revision. For
+unlocked parts it tries up to three compilations (no solver run) and requires
+an exact match to the saved compilation digest. If it can't recover the
+versions, `UNKNOWN_MODEL_VERSION` means later notices may be missing.
+
 ## Agent workflow
 
 1. Call `design_schema`, `simulation_capabilities` and `project_inspect`.

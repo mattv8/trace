@@ -16,13 +16,11 @@ export function freshResults(results: Result[], seen: string | undefined, madeHe
   return new Set(results.filter(result => !madeHere.has(result.id) && (!seen || Date.parse(result.created) > Date.parse(seen))).map(result => result.id))
 }
 
-/** The notes stored with a report, and the faults of its parts that became known since. */
-export function reportDiagnostics(report: Pick<LabReport, 'revision' | 'diagnostics'>, info: Pick<LabInfo, 'revision' | 'diagnostics'>): LabDiagnostic[] {
-  const present = info.diagnostics ?? []
-  const stored = report.diagnostics
-  if (!stored) return present
-  if (report.revision !== info.revision) return stored
-  return [...stored, ...present.filter(item => item.code === 'KNOWN_FAULT' && !stored.some(note => note.message === item.message))]
+type ResultNotes = { report: Pick<LabReport, 'revision' | 'diagnostics'>; additional_diagnostics?: LabDiagnostic[] }
+
+export function reportDiagnostics(result: ResultNotes | null, info: Pick<LabInfo, 'revision' | 'diagnostics'> | null): LabDiagnostic[] {
+  if (!result) return info?.diagnostics ?? []
+  return [...(result.report.diagnostics ?? []), ...(result.additional_diagnostics ?? [])]
 }
 
 export function cacheReport<T>(cache: Map<string, T>, id: string, report: T): Map<string, T> {

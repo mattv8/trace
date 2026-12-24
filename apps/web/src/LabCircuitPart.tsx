@@ -70,7 +70,7 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const previous = useRef<{ profile: LabInfo['profile']; settings: LabSettings } | null>(null)
   const [infoState, setInfoState] = useState<{ identity: string; info: LabInfo } | null>(null)
   const [settings, setSettings] = useState<LabSettings>({})
-  const [resultState, setResultState] = useState<{ identity: string; report: LabReport; sent: LabSettings; limitationsOpen?: boolean } | null>(null)
+  const [resultState, setResultState] = useState<{ identity: string; report: LabReport; additional_diagnostics?: LabReport['diagnostics']; sent: LabSettings; limitationsOpen?: boolean } | null>(null)
   const [noticeState, setNoticeState] = useState<{ identity: string; text: string } | null>(null)
   const [inspectError, setInspectError] = useState('')
   const [runError, setRunError] = useState('')
@@ -190,20 +190,21 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
       setDetailBusy(false)
       return
     }
+    function show(stored: LabStoredResult) {
+      cache.current = cacheReport(cache.current, selected, stored)
+      setResultState({ ...stored, identity, sent: stored.report.settings })
+      setDisplayedId(selected)
+    }
     const cached = cache.current.get(selected)
     if (cached) {
-      cache.current = cacheReport(cache.current, selected, cached)
-      setResultState({ identity, report: cached.report, sent: cached.report.settings })
-      setDisplayedId(selected)
+      show(cached)
       setDetailBusy(false)
       return
     }
     setDetailBusy(true)
     api.labResult(project.name, selected).then(stored => {
       if (request !== detailEpoch.current || current.current !== identity) return
-      cache.current = cacheReport(cache.current, selected, stored)
-      setResultState({ identity, report: stored.report, sent: stored.report.settings })
-      setDisplayedId(selected)
+      show(stored)
     }).catch((error: unknown) => {
       if (request !== detailEpoch.current || current.current !== identity) return
       setDetailError(error instanceof ApiError && error.status === 404 ? 'This result is no longer stored.' : error instanceof Error ? error.message : 'Request failed')
@@ -311,8 +312,8 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const statusLabel = report && (report.status === 'simulated' && general && unverifiedModels ? 'Simulated (unverified models)' : statusLabels[report.status] ?? report.status)
   const statusTone = report && (report.status === 'simulated' ? (general ? 'warning' : 'pass') : report.status === 'partial' ? 'warning' : 'neutral')
   const shown = (key: string) => String(report?.settings[key] ?? result?.sent[key] ?? '—')
-  const diagnostics = (info && report && !running ? reportDiagnostics(report, info) : info?.diagnostics) ?? []
-  const shownDiagnostics = diagnostics.filter(item => !(noBenches && item.code === 'NO_BENCH'))
+  const diagnostics = reportDiagnostics(running ? null : result, info)
+  const shownDiagnostics = diagnostics.filter(item => !((running || !result) && noBenches && item.code === 'NO_BENCH'))
   const shownLimitations = !report ? [] : general && report.status === 'unavailable' ? report.limitations.filter(item => !shownDiagnostics.some(diagnostic => diagnostic.message === item)) : report.limitations
   const hasLimitations = !running && shownLimitations.length > 0
   const limitationsOpen = result?.limitationsOpen ?? (report?.status === 'unavailable')

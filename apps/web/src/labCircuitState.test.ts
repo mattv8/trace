@@ -20,16 +20,24 @@ describe('circuit results state', () => {
     expect([...freshResults(rows, '2026-01-01T12:00:00Z', new Set(['a']))]).toEqual(['c'])
     expect([...freshResults(rows, undefined, new Set())]).toEqual(['a', 'b', 'c'])
   })
-  it('shows faults of the parts that became known after a result was stored', () => {
+  it('shows inspection notes only when no result is on display', () => {
     const fault = { code: 'KNOWN_FAULT', ref: 'U3', message: 'U3: tps2116 version 1: It has no gap. Version 3 cures it.' }
     const unverified = { code: 'UNVERIFIED', message: 'Model approximations are exploratory.' }
     const info = { revision: 'current', diagnostics: [fault, unverified] }
-    const stored = { revision: 'current', diagnostics: [unverified] }
-    expect(reportDiagnostics(stored, info)).toEqual([unverified, fault])
-    expect(reportDiagnostics({ ...stored, diagnostics: [fault] }, info)).toEqual([fault])
-    expect(reportDiagnostics({ ...stored, diagnostics: [] }, info)).toEqual([fault])
-    expect(reportDiagnostics({ ...stored, revision: 'old' }, info)).toEqual([unverified])
-    expect(reportDiagnostics({ revision: 'current' }, info)).toEqual([fault, unverified])
+    expect(reportDiagnostics({ report: { revision: 'old' } }, info)).toEqual([])
+    expect(reportDiagnostics({ report: { revision: 'current', diagnostics: [] } }, info)).toEqual([])
+    expect(reportDiagnostics({ report: { revision: 'current', diagnostics: [fault] } }, info)).toEqual([fault])
+    expect(reportDiagnostics(null, info)).toEqual([fault, unverified])
+    expect(reportDiagnostics(null, null)).toEqual([])
+  })
+  it.each(['current', 'old'])('keeps archived notes and the %s result’s own later notices together', revision => {
+    const stored = { code: 'UNVERIFIED', message: 'Model approximations are exploratory.' }
+    const fault = { code: 'KNOWN_FAULT', ref: 'U1', message: 'U1: lmr36510a version 2: Version 3 cures it.' }
+    const result = { report: { revision, diagnostics: [stored] }, additional_diagnostics: [fault] }
+    const cache = cacheReport(new Map(), 'run', result)
+    expect(reportDiagnostics(result, null)).toEqual([stored, fault])
+    expect(reportDiagnostics(cache.get('run'), { revision: 'current', diagnostics: [] })).toEqual([stored, fault])
+    expect(result.report.diagnostics).toEqual([stored])
   })
   it('retains only the ten most recently cached reports', () => {
     let cache = new Map<string, number>()

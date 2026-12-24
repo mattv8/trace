@@ -11,8 +11,87 @@ from fastapi.testclient import TestClient
 from tracecad import cli, lab, lab_results
 from tracecad.api import create_app
 from tracecad.cli import example
-from tracecad.sim import tools
+from tracecad.sim import service, tools
+from tracecad.sim.devices import versions
 from tracecad.store import Store
+
+
+def converter():
+    design = json.loads((Path(__file__).resolve().parents[1] / "examples/converters/lmr36510a-5v.json").read_text())
+    # Only the voltage probe is common to the old and new default.
+    design["simulation_spec"]["testbenches"] = [{
+        "id": "dc", "analysis": "op", "sources": [{"id": "supply", "kind": "dc", "net": "VIN24", "value": 24}],
+        "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}],
+    }]
+    return design
+
+
+def archived(store, name, revision, report):
+    body = json.dumps(report)
+    lab_results.remember(store, name, revision, "page", body)
+    digest = hashlib.sha256(f"{revision}\n{body}".encode()).hexdigest()
+    result = lab_results.get_result(store, name, digest)
+    assert result["id"] == digest
+    assert result["report"] == {**report, "revision": revision}
+    return result.get("additional_diagnostics", [])
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_stored_run_keeps_the_solved_models_when_the_default_changes(tmp_path, monkeypatch):
+    store, design = Store(tmp_path), converter()
+    name = design["name"]
+    revision = store.save(design, None)["revision"]
+    releases = versions("lmr36510a")
+    with monkeypatch.context() as old:
+        old.delitem(releases, "3")
+        old.delitem(releases["2"], "known_fault")
+        report = lab.run_lab(store, name, lab.Run(revision=revision, settings={}))
+        assert report["status"] == "simulated"
+        assert report["models"] == service.compile_report(design, {})["models"]
+        assert report["models"]["U1"] == releases["2"]["digest"]
+    assert service.compile_report(design, {})["models"]["U1"] == releases["3"]["digest"]
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost")
+    client.headers["Authorization"] = "Bearer secret"
+    url = f"/api/projects/{name}/lab/results"
+    summary, = client.get(url).json()["results"]
+    result = client.get(f"{url}/{summary['id']}").json()
+    assert result["report"] == report
+    notice, = result["additional_diagnostics"]
+    assert notice["code"] == "KNOWN_FAULT" and "U1: lmr36510a version 2:" in notice["message"]
+
+
+def test_archived_faults_use_the_pins_of_the_saved_revision_only_once(tmp_path):
+    store, design = Store(tmp_path), converter()
+    name = design["name"]
+    binding = design["simulation_spec"]["bindings"]["U1"]
+    binding["digest"] = versions("lmr36510a")["2"]["digest"]
+    old = store.save(design, None)["revision"]
+    binding["digest"] = versions("lmr36510a")["3"]["digest"]
+    current = store.save(design, old)["revision"]
+    report = {"status": "simulated", "settings": {"bench": "dc"}, "diagnostics": []}
+    notice, = archived(store, name, old, report)
+    assert notice["code"] == "KNOWN_FAULT" and "U1: lmr36510a version 2:" in notice["message"]
+    assert not archived(store, name, old, {**report, "diagnostics": [notice]})
+    assert not archived(store, name, current, report)
+    binding["digest"] = versions("lmr36510a")["1"]["digest"]
+    store.save(design, current)
+    assert not archived(store, name, current, {"status": "simulated", "settings": {"bench": "dc"}})
+
+
+def test_legacy_unlocked_result_needs_an_exact_compiled_match_without_running_a_solver(tmp_path, monkeypatch):
+    store, design = Store(tmp_path), converter()
+    name = design["name"]
+    revision = store.save(design, None)["revision"]
+    design["simulation_spec"]["bindings"]["U1"]["digest"] = versions("lmr36510a")["2"]["digest"]
+    compiled = service.compile_report(design, {})
+    report = {"status": "simulated", "settings": compiled["settings"], "compiled_sha256": compiled["compiled_sha256"]}
+    monkeypatch.setattr(service, "solve", lambda *_: pytest.fail("readback ran a solver"))
+    notice, = archived(store, name, revision, report)
+    assert notice["code"] == "KNOWN_FAULT" and "U1: lmr36510a version 2:" in notice["message"]
+    for missing in (revision, "b" * 32):
+        limitation, = archived(store, name, missing, {**report, "compiled_sha256": "0" * 64})
+        assert limitation["code"] == "UNKNOWN_MODEL_VERSION"
+        assert "version 2" not in limitation["message"]
 
 
 def test_identical_reports_of_different_revisions_are_independently_readable(tmp_path, monkeypatch):
