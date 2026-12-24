@@ -1,6 +1,7 @@
-"""Joint study of the supply transfer with physical storage capacitors, extracted copper and pinned models.
+"""Joint studies of the supply transfer with physical storage capacitors, extracted copper and pinned models.
 
-Print the design, then run its study `transfer` with `python -m tracecad.sim.study`. See docs/variability.md.
+Print the design, then run its study `every-range` or `rated-converter` with `python -m tracecad.sim.study`. See
+docs/variability.md.
 """
 
 import json
@@ -16,10 +17,18 @@ from tracecad.sim.contracts import SimulationSpec
 MODELS = {"lmr36510a": "3", "tps2116": "3", "fuse0466": "2", "smaj33a": "2", "tps3808g01": "2", "tlv803ea29": "2", "aqy212sx": "2"}
 LOSS_S, STOP_S = 0.1, 0.13
 ACCESSORY_V, MCU_A = 12.0, 0.5
+RATED_OUTPUT_A = 1.0
 COPPER = Path(__file__).with_name("copper.json")
 SMALL_CERAMICS = ("C14", "C15", "C19", "C20", "C21", "C22", "C23", "C26")
 INPUT_CERAMICS = ("C10", "C18")
 LARGEST_DRIFT_K = 55  # From 25 °C to the end of the Lab's temperature range that is further away.
+
+# Inputs that take the range of the converter's record as it is, with the name of the value there.
+CONVERTER_RECORD = {
+    "buck-high-side": "high_resistance", "buck-low-side": "low_resistance", "buck-clock": "switching_frequency",
+    "buck-peak-limit": "peak_limit", "buck-valley-limit": "valley_limit", "buck-smallest-peak": "minimum_peak",
+    "buck-off-time": "minimum_off", "buck-on-time": "maximum_on", "buck-soft-start": "soft_start", "buck-start": "uvlo_rising",
+    "buck-quiescent": "quiescent", "buck-gain": "amplifier_gm", "buck-dc-gain": "amplifier_resistance"}
 
 # Typical share of the marked value that is left at a bias, at 25 °C and 0.5 Vrms, from the charts on Murata's public product
 # pages (pim.murata.com, read 2026-12-24). Straight lines between these points stay within 0.2 % of the marked value.
@@ -77,6 +86,17 @@ def either_way(size: float) -> tuple[float, float, float]:
     return 0.0, -size, size
 
 
+def recorded(name: str, ref: str, value: str, record: dict) -> dict:
+    """An input with the range that a model's record gives for one of its values."""
+    if value in record["assumptions"]:
+        item = record["assumptions"][value]
+        return parameter(name, item["unit"], fitted(item), device(ref, value), "calculation",
+                         "Range of the converter model. " + item["rationale"])
+    fact = record["facts"][value]
+    low, high = (fact["typ"] if fact[end] is None else fact[end] for end in ("min", "max"))
+    return parameter(name, fact["unit"], (fact["typ"], low, high), device(ref, value), "datasheet", fact["source"])
+
+
 def storage_parameters() -> list[dict]:
     bulk = tuple(BULK_STORAGE)
     same_part = tuple(ref for ref in bulk if ref != "C17")
@@ -115,9 +135,13 @@ def converter_parameters() -> list[dict]:
     feedback, regulation = buck["feedback_voltage"], buck["output_regulation"]
     divider = 100 * (0.001 + PARTS["RT0402"]["temperature_coefficient"].max * LARGEST_DRIFT_K)
     stop, drop = buck["uvlo_falling"], buck["input_voltage"].min - buck["uvlo_rising"].max
-    model = models.inspect("lmr36510a")["characterization"]["assumptions"]
-    rise, slope, zero = (model[name] for name in ("light_load_rise", "slope_compensation", "compensation_capacitance"))
+    record = models.inspect("lmr36510a")["characterization"]
+    rise, slope, zero = (record["assumptions"][name] for name in ("light_load_rise", "slope_compensation", "compensation_capacitance"))
+    from_record = [recorded(name, "U2", value, record) for name, value in CONVERTER_RECORD.items()]
+    # The derived `start-threshold` carries this one into the circuit.
+    next(item for item in from_record if item["id"] == "buck-start")["targets"] = []
     return [
+        *from_record,
         parameter("buck-reference", "V", published(feedback), device("U2", "reference"), "datasheet",
                   f"{feedback.source}. The output regulation of section 6.8 contains it: footnote 1 states it against the nominal "
                   "output, and sister parts with the same reference list 1.5 % both ways in forced PWM."),
@@ -128,13 +152,14 @@ def converter_parameters() -> list[dict]:
         parameter("feedback-divider", "%", either_way(divider), variation(("R10",), "tolerance_pct"), "datasheet",
                   f"{PARTS['RT0402']['temperature_coefficient'].source}: 0.1 % and 25 ppm/K over 55 K, R10 and R11 in opposite "
                   "directions."),
-        parameter("buck-slope", "A/s", fitted(slope), device("U2", "slope_compensation"), "calculation",
-                  "Range of the converter model. " + slope["rationale"]),
+        parameter("buck-slope", "A/s", fitted(slope), [], "calculation", "Range of the converter model. " + slope["rationale"]),
         parameter("buck-zero", "F", fitted(zero), device("U2", "compensation_capacitance"), "calculation",
                   "Range of the converter model. " + zero["rationale"]),
         parameter("buck-shutdown", "V", (stop.typ, stop.min, stop.max + drop), device("U2", "uvlo_falling"), "calculation",
                   f"{stop.source}, stated for VCC. The input lies higher by the drop of the internal regulator, assumed to be up to "
                   f"{drop:.1f} V: the part has to start at 4.2 V (section 6.3) with a threshold of up to 4.0 V."),
+        parameter("feedforward", "%", (0.0, -23.5, 26.5), variation(("C27",), "tolerance_pct"), "datasheet",
+                  "Murata GRM155R71H822KA88: 10 %, and X7R: within 15 % of the value at 25 degC."),
         parameter("inductor", "%", either_way(20.0), variation(("L1",), "tolerance_pct"), "datasheet", winding.source),
         parameter("winding-at-25", "ohm", typical_to_maximum(winding), [], "datasheet", winding.source)]
 
@@ -142,6 +167,8 @@ def converter_parameters() -> list[dict]:
 def transfer_parameters() -> list[dict]:
     mux, monitor, regulator = (PARTS[name] for name in ("TPS2116", "TPS3808G01", "AP2112K-3.3"))
     delay, response = mux["switchover_time"], monitor["assert_delay"]
+    blocking, response_to_reverse = mux["reverse_blocking_threshold"], 2e-6
+    dropout, dropout_a = regulator["dropout_600ma"], 0.6
     release, volts = 0.017, regulator["output_voltage"].typ
     regulation = 0.015 + 0.01 * 0.52 + 0.001 * 0.6 + 100e-6 * LARGEST_DRIFT_K
     divider = 100 * (0.01 + PARTS["RC0402"]["temperature_coefficient"].max * LARGEST_DRIFT_K)
@@ -154,6 +181,14 @@ def transfer_parameters() -> list[dict]:
                   "assumption", f"{response.source}: no limit, and two typical values at 5 % overdrive, 20 us in table 6.6 and 9.9 us in "
                   "figure 6-5. Half of the smaller to twice the larger is assumed. The model shortens it at larger overdrive as in "
                   "the figure."),
+        parameter("monitor-hysteresis", "", typical_to_maximum(monitor["hysteresis"]), device("U7", "hysteresis"), "datasheet",
+                  monitor["hysteresis"].source),
+        parameter("monitor-release", "s", published(monitor["release_delay"]), device("U7", "release_delay"), "datasheet",
+                  monitor["release_delay"].source),
+        parameter("priority-pull-up", "%", either_way(divider), variation(("R14",), "tolerance_pct"), "datasheet",
+                  f"{PARTS['RC0402']['temperature_coefficient'].source}: 1 % and 100 ppm/K over 55 K."),
+        parameter("priority-transistor", "V", published(PARTS["PMZ290UNE"]["threshold"]), device("Q3", "vto"), "datasheet",
+                  PARTS["PMZ290UNE"]["threshold"].source),
         parameter("mux-delay", "", (1.0, 1.0, 2.0), [], "assumption",
                   f"{delay.source}: typical values only. Twice them is assumed, as in the transfer gate."),
         parameter("mux-resistance", "ohm", typical_to_maximum(mux["on_resistance"]), device("U3", "on_resistance"), "datasheet",
@@ -161,10 +196,29 @@ def transfer_parameters() -> list[dict]:
         parameter("mux-priority", "V", published(mux["priority_reference"]), device("U3", "priority_reference"), "datasheet",
                   mux["priority_reference"].source),
         parameter("mux-release", "V", (release, release, 0.040), device("U3", "reverse_release"), "datasheet",
-                  mux["reverse_blocking_threshold"].source + ", RCB release threshold: 17 mV typical, 40 mV maximum."),
+                  blocking.source + ", RCB release threshold: 17 mV typical, 40 mV maximum."),
+        parameter("mux-blocking", "V", typical_to_maximum(blocking), device("U3", "reverse_blocking"), "datasheet", blocking.source),
+        parameter("mux-response", "s", (response_to_reverse, response_to_reverse, 2 * response_to_reverse),
+                  device("U3", "reverse_response"), "assumption",
+                  f"{blocking.source}, RCB response time: 2 us typical, no limit. Twice that is assumed."),
         parameter("usb-regulator", "V", (volts, volts * (1 - regulation), volts * (1 + regulation)), device("U5", "output_voltage"),
                   "datasheet", f"{regulator['output_voltage'].source}: 1.5 % up to 30 mA at 25 degC, and on top 1 %/A over 0.52 A, "
-                  "0.1 %/V over 0.6 V and the typical 100 ppm/K over 55 K.")]
+                  "0.1 %/V over 0.6 V and the typical 100 ppm/K over 55 K."),
+        parameter("usb-regulator-dropout", "ohm", (dropout.typ / dropout_a, dropout.typ / dropout_a, dropout.max / dropout_a),
+                  device("U5", "dropout_resistance"), "datasheet", dropout.source + ", at 600 mA.")]
+
+
+def supply_parameters() -> list[dict]:
+    fuse, source = PARTS["0466.750NR"]["cold_resistance"], ASSUMPTIONS["accessory_source_resistance"]
+    return [
+        parameter("fuse", "ohm", (fuse.typ, 0.8 * fuse.typ, 1.2 * fuse.typ), device("F1", "cold_resistance"), "assumption",
+                  f"{fuse.source}: typical value only. 20 % either way is assumed."),
+        parameter("accessory-source", "ohm", (source.nominal, *sorted((source.low, source.high))),
+                  [{"kind": "source_resistance_ohm", "id": "accessory"}], "assumption", source.rationale, scale="log"),
+        parameter("usb-voltage", "", (1.0, 0.9, 1.05), [{"kind": "source_scale", "id": "usb"}], "assumption",
+                  "4.5 to 5.25 V. The upper end is the limit of USB, the lower one is assumed for a weak port."),
+        parameter("usb-source", "ohm", (0.25, 0.05, 0.5), [{"kind": "source_resistance_ohm", "id": "usb"}], "assumption",
+                  "The Lab takes 0.25 ohm for a cable with its connectors. A fifth and twice of it are assumed.")]
 
 
 def board_parameters(networks: list[dict]) -> list[dict]:
@@ -185,6 +239,8 @@ def board_parameters(networks: list[dict]) -> list[dict]:
                   "Declared range of the extraction in copper.json. An estimate, because the extraction had to open its limits for copper "
                   "beside the route."),
         parameter("buck-copper", "", span("buck-3v3", "resistance"), copper("buck-3v3", "resistance"), "calculation", origin),
+        parameter("usb-copper", "", span("usb-3v3", "resistance"), copper("usb-3v3", "resistance"), "calculation",
+                  "Declared range of the extraction in copper.json, for direct current, from the USB regulator to the multiplexer."),
         parameter("mcu-load", "", (1.0, 0.2, 1.0), [{"kind": "load_scale", "id": "mcu"}], "assumption",
                   "100 to 500 mA, the loads of the transfer gate; the board has not been measured."),
         parameter("bridge-load", "", (1.0, 1.0, bridge.max / bridge.typ), [{"kind": "load_scale", "id": "bridge"}], "assumption",
@@ -198,11 +254,31 @@ def derived(name: str, unit: str, of: str, curve: list[list[float]], targets: li
             **extra}
 
 
+def ramp_values(clock: dict) -> list[dict]:
+    """The slope compensation as the current that it takes off the peak limit within one period, and back.
+
+    The curve of 1/f is straight between its points, which makes the slope up to 0.02 % larger.
+    """
+    points = [clock["low"] + step * 10e3 for step in range(round((clock["high"] - clock["low"]) / 10e3) + 1)]
+    return [
+        derived("buck-ramp", "A", "buck-clock", [[hertz, 1 / hertz] for hertz in points], [],
+                "Slope compensation over one period of the clock.", times="buck-slope"),
+        derived("buck-slope-set", "A/s", "buck-clock", [[hertz, hertz] for hertz in (clock["low"], clock["high"])],
+                device("U2", "slope_compensation"), "The declared slope again, from its ramp in one period.", times="buck-ramp")]
+
+
 def derived_values(parameters: list[dict]) -> list[dict]:
-    highs = {item["id"]: item["high"] for item in parameters}
+    inputs = {item["id"]: item for item in parameters}
+    highs = {name: item["high"] for name, item in inputs.items()}
+    stop, highest_stop = inputs["buck-shutdown"], PARTS["LMR36510A"]["uvlo_falling"].max
     lower_arms = {"feedback-divider": ("R11",), "monitor-divider": ("R13", "R15")}
     typical_delays = {"switchover_delay_1v8": 17.7e-6, "switchover_delay": 6.2e-6, "switchover_delay_5v": 8e-6}
     return [
+        *ramp_values(inputs["buck-clock"]),
+        derived("start-threshold", "V", "buck-shutdown",
+                [[stop["low"], 0.0], [highest_stop, 0.0], [stop["high"], stop["high"] - highest_stop]], device("U2", "uvlo_rising"),
+                "Both thresholds belong to VCC. A drop of the internal regulator that raises the stop level raises the start level too.",
+                plus="buck-start"),
         derived("storage-left", "", "ageing", [[0.82, 0.82], [1.0, 1.0]], variation(tuple(BULK_STORAGE), "derating"),
                 "Ageing and test condition act independently.", times="test-condition"),
         *(derived(f"{divider}-lower", "%", divider, [[-highs[divider], highs[divider]], [highs[divider], -highs[divider]]],
@@ -241,16 +317,34 @@ def transfer_bench() -> dict:
             {**window, "id": "usb-carries-load", "probe": "from-usb", "metric": "last", "minimum": 0.05}]}
 
 
+def transfer_studies(networks: list[dict]) -> list[dict]:
+    """The same inputs twice: every range combined freely, and only with converters that carry their rated current.
+
+    The model takes the slope compensation off the peak limit from the start of a pulse on. With the ends of the ranges
+    together, less than 0.4 A is left of the limit in a long pulse. TI rules such a converter out: it supplies 1 A from an
+    input of 4.2 V on (SNVSBD7B, section 6.3) and in dropout (figures 8-10 and 8-11), and the low side sets its largest
+    load current (section 7.3.3). The rule was written down after such converters had broken the 3.0 V, and before any run
+    with it.
+    """
+    parameters = [*storage_parameters(), *converter_parameters(), *transfer_parameters(), *supply_parameters(),
+                  *board_parameters(networks)]
+    every_range = {
+        "id": "every-range", "bench": "transfer", "corner": "typical", "parameters": parameters,
+        "derived": derived_values(parameters),
+        "correlations": [{"id": "buck-limits", "together": ["buck-peak-limit", "buck-valley-limit"],
+                          "reason": "Limits of one die. The model refuses a valley limit that reaches the peak limit, and the ends "
+                                    "of the two ranges meet at 1.6 A."}],
+        "one_at_a_time": {}, "extremes": {"max_runs": 128}, "search": {"max_runs": 2000}}
+    carries_rated_current = {"lower": "buck-ramp", "upper": "buck-peak-limit", "gap": RATED_OUTPUT_A}
+    return [every_range, every_range | {"id": "rated-converter", "orderings": [carries_rated_current]}]
+
+
 def load_design() -> dict:
     networks = json.loads(COPPER.read_text())
     design = core_design(MODELS)
     design["name"] = "garage-simulation-joint"
-    parameters = [*storage_parameters(), *converter_parameters(), *transfer_parameters(), *board_parameters(networks)]
-    study = {"id": "transfer", "bench": "transfer", "corner": "typical", "parameters": parameters,
-             "derived": derived_values(parameters),
-             "one_at_a_time": {}, "extremes": {"max_runs": 128}, "search": {"max_runs": 700}}
     spec = design["simulation_spec"] | {
-        "testbenches": [transfer_bench()], "interconnect": networks, "studies": [study],
+        "testbenches": [transfer_bench()], "interconnect": networks, "studies": transfer_studies(networks),
         "requirements": {"supply": "ESP32 supply of 3.0 to 3.6 V at the module's own pad while the board changes to USB."}}
     design["simulation_spec"] = SimulationSpec.model_validate(spec).model_dump(exclude_none=True)
     return design

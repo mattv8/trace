@@ -1,12 +1,14 @@
-"""The joint study of the packaged garage model: its inputs, its pinned models and some of its corners."""
+"""The two joint studies of the packaged garage model: their inputs, their pinned models and some of their corners."""
 
 import importlib
 import json
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from converter_designs import REGULATOR, current, solve
 
 from tracecad.engine import Design
 from tracecad.lab_garage_parts import BULK_STORAGE
@@ -18,6 +20,8 @@ from tracecad.sim.study.testbench import case_design
 from tracecad.sim.study_contracts import Study
 
 SIMULATION_DIR = Path(__file__).resolve().parents[1] / "examples/garage-controller/simulation"
+STUDIES = ("every-range", "rated-converter")
+
 
 @pytest.fixture(scope="module")
 def joint():
@@ -33,9 +37,8 @@ def design(joint):
     return joint.load_design()
 
 
-def study_of(design):
-    [study] = design["simulation_spec"]["studies"]
-    return Study.model_validate(study)
+def study_of(design, name="every-range"):
+    return Study.model_validate(next(study for study in design["simulation_spec"]["studies"] if study["id"] == name))
 
 
 def case_with(design, **changes):
@@ -52,10 +55,46 @@ def solved(design, vector):
 
 def test_study_belongs_to_a_valid_design_with_pinned_models(joint, design):
     stored = Design.model_validate(json.loads(json.dumps(design))).model_dump(mode="json", exclude_none=True)
-    assert stored["simulation_spec"]["studies"][0]["id"] == "transfer"
+    assert tuple(study["id"] for study in stored["simulation_spec"]["studies"]) == STUDIES
     bindings = {binding["model"]: binding["digest"] for binding in design["simulation_spec"]["bindings"].values()}
     for kind, release in joint.MODELS.items():
         assert bindings[kind] == (versions(kind)[release].get("digest") or models.inspect(kind)["digest"])
+
+
+def test_the_studies_differ_only_in_the_rated_current(joint, design):
+    free, rated = (study_of(design, name) for name in STUDIES)
+    assert free.model_dump(exclude={"id", "orderings"}) == rated.model_dump(exclude={"id", "orderings"})
+    assert not free.orderings and [rule.gap for rule in rated.orderings] == [joint.RATED_OUTPUT_A]
+
+
+# At the edge of the rule: peak limit, slope compensation and clock of a converter, and whether the rule allows it.
+CONVERTERS = [(2.0, 0.32e6, 340e3, True), (2.4, 0.60e6, 460e3, True), (1.6, 0.32e6, 400e3, False), (2.4, 0.64e6, 400e3, False)]
+
+
+@pytest.mark.parametrize("peak, slope, clock, allowed", CONVERTERS)
+def test_the_rule_reads_the_limit_that_a_whole_period_leaves(design, peak, slope, clock, allowed):
+    space = Space(study_of(design, "rated-converter"))
+    changes = {"buck-peak-limit": peak, "buck-slope": slope, "buck-clock": clock}
+    assert (peak - slope / clock >= 1.0) == allowed == (not space.violated(space.values(space.vector(space.nominal) | changes)))
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize("peak, slope, clock, allowed", CONVERTERS)
+def test_the_rule_keeps_the_converters_that_reach_the_published_dropout(peak, slope, clock, allowed):
+    """Figure 8-10 of TI's data sheet SNVSBD7B: at 1 A and an input of 4.51 V the 5 V output still has 4.095 V."""
+    parameters = {**REGULATOR.parameters, "peak_limit": peak, "slope_compensation": slope, "switching_frequency": clock}
+    output = solve(replace(REGULATOR, vin=4.51, parameters=parameters), {"analysis": "op", "loads": [current(1.0)]})["output"][0]
+    assert output == pytest.approx(4.095, rel=0.006) if allowed else output < 0.9 * 4.095
+
+
+def test_every_corner_describes_a_converter_that_can_exist(design):
+    """The declared slope arrives in the circuit, and the start threshold stays above the stop threshold."""
+    space = Space(study_of(design))
+    for row in screening(space.axes):
+        values = space.values(space.vector(row))
+        assert values["buck-slope-set"] == pytest.approx(values["buck-slope"], rel=1e-9)
+        assert values["buck-ramp"] == pytest.approx(values["buck-slope"] / values["buck-clock"], rel=1e-9)
+        assert values["start-threshold"] >= values["buck-shutdown"] + 0.1 - 1e-9
 
 
 def test_copper_moves_through_the_range_that_its_extraction_declares(design):
@@ -63,10 +102,10 @@ def test_copper_moves_through_the_range_that_its_extraction_declares(design):
     parameters = {parameter.id: parameter for parameter in study_of(design).parameters}
     networks = {network["id"]: network["provenance"] for network in design["simulation_spec"]["interconnect"]}
     for name, network, quantity in (("feed-resistance", "3v3", "resistance"), ("feed-inductance", "3v3", "inductance"),
-                                    ("buck-copper", "buck-3v3", "resistance")):
+                                    ("buck-copper", "buck-3v3", "resistance"), ("usb-copper", "usb-3v3", "resistance")):
         span = networks[network][quantity]
         assert (parameters[name].low, parameters[name].nominal, parameters[name].high) == (span["low"], 1.0, span["high"])
-    for name, network in (("feed-resistance", "3v3"), ("buck-copper", "buck-3v3")):
+    for name, network in (("feed-resistance", "3v3"), ("buck-copper", "buck-3v3"), ("usb-copper", "usb-3v3")):
         assert 1.5 * parameters[name].high < networks[network]["fast_resistance"]
 
 
@@ -100,8 +139,8 @@ def test_typical_board_changes_to_usb_within_its_limits(design):
     study = study_of(design)
     checks = solved(design, Space(study).vector(Space(study).nominal))
     assert {check["status"] for check in checks.values()} == {"pass"}
-    # 3.30 V from the USB regulator less 0.51 A through 40 mohm of the multiplexer and 96 mohm of copper.
-    assert checks["rail-lowest"]["value"] == pytest.approx(3.30 - 0.5095 * 0.1364, abs=3e-3)
+    # 3.30 V from the USB regulator less 0.51 A through 40 mohm of the multiplexer and 51 and 96 mohm of copper.
+    assert checks["rail-lowest"]["value"] == pytest.approx(3.30 - 0.5095 * 0.1874, abs=3e-3)
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -109,4 +148,4 @@ def test_typical_board_changes_to_usb_within_its_limits(design):
 def test_corners_of_the_study_can_be_solved(design, row):
     space = Space(study_of(design))
     checks = solved(design, space.vector(list(screening(space.axes))[row]))
-    assert checks["usb-carries-load"]["status"] == "pass" and 2.8 < checks["rail-lowest"]["value"] < 3.5
+    assert checks["usb-carries-load"]["status"] == "pass" and 2.9 < checks["rail-lowest"]["value"] < 3.5

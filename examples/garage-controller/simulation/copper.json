@@ -539,5 +539,122 @@
    ],
    "doubts": []
   }
+ },
+ {
+  "id": "usb-3v3",
+  "net": "USB_3V3",
+  "return_net": "GND",
+  "anchor": "anchor",
+  "terminals": [
+   {
+    "node": "anchor",
+    "ref": "U5",
+    "pad": "5",
+    "returns_at": {
+     "ref": "U5",
+     "pad": "2"
+    }
+   },
+   {
+    "node": "U3-6",
+    "ref": "U3",
+    "pad": "6",
+    "returns_at": {
+     "ref": "U3",
+     "pad": "1"
+    }
+   }
+  ],
+  "branches": [
+   {
+    "id": "U3-6",
+    "start": "anchor",
+    "end": "U3-6",
+    "resistance_ohm": 0.050983854649730855,
+    "inductance_h": 1.4816672423736256e-08,
+    "damping_ohm": 21.679545494906343
+   }
+  ],
+  "couplings": [],
+  "shunts": [
+   {
+    "node": "anchor",
+    "capacitance_f": 2.003135393701574e-12
+   },
+   {
+    "node": "U3-6",
+    "capacitance_f": 8.957812563388218e-13
+   }
+  ],
+  "provenance": {
+   "board_sha256": "d4ffbd381c2138b738175af8350659b6d083faed26acf5808baaaaf0b78dacaf",
+   "stack_sha256": "7eee8a346726a0a32936e3ec63b98b98f9df53c5bd231a290ed707e58458dcb3",
+   "stack": {
+    "layers": {
+     "F.Cu": [
+      0.0,
+      0.035
+     ],
+     "In1.Cu": [
+      0.225,
+      0.035
+     ],
+     "In2.Cu": [
+      1.29,
+      0.035
+     ],
+     "B.Cu": [
+      1.515,
+      0.035
+     ]
+    },
+    "resistivity_ohm_m": 1.758e-08,
+    "temperature_c": 25.0,
+    "via_plating_mm": 0.025,
+    "relative_uncertainty": 0.25,
+    "permittivity": [
+     4.4,
+     4.4,
+     4.4
+    ]
+   },
+   "method": "trace-parasitics-6",
+   "opened_limits": {
+    "neighbour_share": 0.5
+   },
+   "temperature_c": 25.0,
+   "resistance": {
+    "low": 0.5425351118859798,
+    "high": 1.2521054257843434
+   },
+   "fast_resistance": 2.8823872212953066,
+   "inductance": {
+    "low": 0.36728022745287536,
+    "high": 1.2111996171104042
+   },
+   "capacitance": {
+    "low": 0.6168023084930774,
+    "high": 2.062477100552582
+   },
+   "lowest_hz": 1130937.4021792368,
+   "highest_hz": 10000000.0,
+   "assumptions": [
+    "The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad can shape its zones differently.",
+    "Limits were opened (neighbour_share 0.5): all ranges are estimates, and so is the resistance at high frequency.",
+    "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 1131 kHz it spreads and the loop inductance rises.",
+    "Plane holes and edges could add up to 13.5% to an inductance. Other copper on the route's side of the plane could take up to 46.5% if all of it formed closed loops.",
+    "Only the shortest ground copper from each return pad to the plane counts. More of it lowers the loop.",
+    "Copper that touches away from track ends could shorten the loops by up to 0.7%.",
+    "Pads are ideal. The component between a pad and its return pad is not part of the loop.",
+    "Pads left on the anchor: Q3.1, C14.1, C21.1.",
+    "Parity warning: J1 has pads that the design does not list: MP. They are unconnected; give each an empty net if that is intended.",
+    "Parity warning: J2 has pads that the design does not list: MP. They are unconnected; give each an empty net if that is intended.",
+    "Parity warning: J3 has pads that the design does not list: A8, B8. They are unconnected; give each an empty net if that is intended.",
+    "Parity warning: U1 has pads that the design does not list: 4, 5, 6, 7, 9, 10, 12, 14, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 28, 29, 30, 31, 32, 33, 34, 37. They are unconnected; give each an empty net if that is intended.",
+    "Parity warning: U4 has pads that the design does not list: 1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 22, 24. They are unconnected; give each an empty net if that is intended.",
+    "Parity warning: U5 has pads that the design does not list: 4. They are unconnected; give each an empty net if that is intended."
+   ],
+   "doubts": []
+  }
  }
 ]
