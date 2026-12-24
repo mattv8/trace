@@ -139,8 +139,10 @@ void sendFrames() {
   }
   report("remote", kRemoteItems, sendItems(kRemoteChannel, remote_items, kRemoteItems));
 
-  // Both channels at once: each refills its own block from the shared interrupt.
+  // Both channels at once. The strip starts just before the first refill of the remote frame,
+  // which comes 66.3 ms after its start, so the shared interrupt refills both blocks in turn.
   esp_err_t result = rmt_write_items(kRemoteChannel, remote_items, kRemoteItems, false);
+  delay(66);
   if (result == ESP_OK) result = sendStrip();
   if (result == ESP_OK) result = sendItems(kStripChannel, ramp_items, kLongestRamp);
   if (result == ESP_OK) result = rmt_wait_tx_done(kRemoteChannel, kEndTimeout);

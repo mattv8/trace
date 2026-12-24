@@ -42,23 +42,29 @@ uv run python firmware/esp32_guest/lab_brownout/run.py \
 ```
 
 `run.py` prints one JSON line for each case, and exits with 1 if a case shows
-something else than it states or if its runs differ. A case states the reset
-reasons that the guest prints, the resets, the detector's output with its
+something else than it states or if its runs differ. A case states the messages of
+the guest and of ESP-IDF's handler, the resets, the detector's output with its
 threshold code, the blocks that report something unmodelled, and the states of
-GPIO17. `docs/esp32-lab.md` and the
+GPIO17. A run counts only when its pin tap is whole and the emulator applied every
+line of the script, in order and on time. `docs/esp32-lab.md` and the
 [emulator's README](../../../tools/esp32/qemu/README.md#patch-0021-the-brown-out-detector)
 describe the script lines and the records.
 
 ## What the cases show
 
 - A dip trips the detector 1 mV below a level, and not at the level, for all eight
-  levels. The same dip restarts the chip at one level and leaves it alone at another.
+  levels. A dip to 2.75 V restarts the chip at the level 2.80 V and leaves it alone at 2.70 V.
 - ESP-IDF's handler prints its message and restarts the chip with CPU resets. These do
   not touch the pads: an output stays as it was until the firmware sets it up again. The
   detector's own reset and a power cycle release every pad.
+- Only dips that stay at 2.70 V or above are free of doubt. The flash is specified from
+  there, and the firmware runs from it, ESP-IDF's handler included. Below, the emulator
+  goes on as if the flash worked, and reports `flash_supply`.
 - A supply that stays low restarts the chip in a loop, before `setup()` runs. Boards on a
   weak supply do the same.
 - With the radio's power off no scan hears the access point. After a restart it does;
   without one the model reports that it does not know.
 - A dip in a flash write is reported, because the emulated flash finishes at once and a real
   one does not. The first start formats the NVS partition, which counts as such a write.
+- An enable that is low for less than 50 µs is reported, in a run and at its start: the chip
+  may not have been reset.

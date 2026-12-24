@@ -10,7 +10,7 @@ import json
 import shutil
 import tempfile
 from collections.abc import Sequence
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from pathlib import Path
 from typing import NamedTuple
 
@@ -49,17 +49,50 @@ class Frame(NamedTuple):
     def items(self) -> int:
         return len(self.entries) // 2
 
+    @property
+    def item_ends_ns(self) -> list[int]:
+        """When each item has been sent, from the start of the frame."""
+        return [ticks * self.tick_ns for ticks in accumulate(entry.ticks for entry in self.entries)][1::2]
+
+    @property
+    def interrupts_ns(self) -> list[int]:
+        """When the driver is interrupted: after each half block, and at the end unless that is the same moment.
+
+        The driver leaves the threshold interrupt on after its first long frame, so the shorter ramps have it too.
+        """
+        ends = self.item_ends_ns
+        refills = ends[HALF_BLOCK_ITEMS - 1::HALF_BLOCK_ITEMS]
+        return refills if len(ends) % HALF_BLOCK_ITEMS == 0 else [*refills, ends[-1]]
+
 
 class Edge(NamedTuple):
     t_ns: int
     level: int
 
 
-class Comparison(NamedTuple):
-    frame: str
-    items: int
+class Transmission(NamedTuple):
+    """A recorded frame that agrees with the calculated one."""
+
+    frame: Frame
+    start_ns: int
     edges: int
     max_error_ns: int
+
+    @property
+    def end_ns(self) -> int:
+        return self.start_ns + self.frame.item_ends_ns[-1]
+
+    @property
+    def interrupts_ns(self) -> list[int]:
+        return [self.start_ns + time for time in self.frame.interrupts_ns]
+
+
+class Report(NamedTuple):
+    """What the guest prints after it has sent `items` items, and how many interrupts it may have counted."""
+
+    label: str
+    items: int
+    interrupts: range
 
 
 def strip_frame() -> Frame:
@@ -91,10 +124,14 @@ def remote_frame() -> Frame:
     return Frame("remote", REMOTE_GPIO, 1, REMOTE_TICK_NS, entries)
 
 
-def expected_frames() -> list[Frame]:
-    """Every frame in the order the guest starts it. The last three overlap: remote, strip and the longest ramp."""
-    return [strip_frame(), *(ramp_frame(items) for items in RAMP_LENGTHS), remote_frame(),
-            remote_frame(), strip_frame(), ramp_frame(RAMP_LENGTHS[-1])]
+def single_frames() -> list[Frame]:
+    """The frames that the guest sends one after the other."""
+    return [strip_frame(), *(ramp_frame(items) for items in RAMP_LENGTHS), remote_frame()]
+
+
+def overlapping_frames() -> list[Frame]:
+    """The frames that the guest sends last: the other two go out during the first one."""
+    return [remote_frame(), strip_frame(), ramp_frame(RAMP_LENGTHS[-1])]
 
 
 def frame_edges(frame: Frame) -> list[Edge]:
@@ -109,15 +146,6 @@ def frame_edges(frame: Frame) -> list[Edge]:
     return edges
 
 
-def interrupts(frame: Frame) -> int:
-    """One threshold interrupt for each half block sent, and one for the end unless it falls on the last of them.
-
-    The driver leaves the threshold interrupt on after its first long frame, so the shorter ramps have it too.
-    """
-    halves, rest = divmod(frame.items, HALF_BLOCK_ITEMS)
-    return halves + (rest != 0)
-
-
 def recorded_frames(events: Sequence[PinEvent], gpio: int) -> list[list[Edge]]:
     """Split a pad's changes into transmissions: the driver's start makes the first edge, the peripheral the rest."""
     frames: list[list[Edge]] = []
@@ -130,11 +158,16 @@ def recorded_frames(events: Sequence[PinEvent], gpio: int) -> list[list[Edge]]:
         if event.timed_by == "cpu" or not frames:
             frames.append([])
         frames[-1].append(Edge(event.t_ns, int(event.drive == "high")))
-    # The idle level set while the driver configures the channel is an edge that nothing follows.
-    return [frame for frame in frames if len(frame) > 1]
+    # Until the first frame the driver configures the channel: its idle level is an edge that nothing follows.
+    while frames and len(frames[0]) == 1:
+        del frames[0]
+    for frame in frames:
+        if len(frame) == 1:
+            raise ValueError(f"GPIO{gpio} changes outside a transmission at {frame[0].t_ns} ns")
+    return frames
 
 
-def compare(frame: Frame, recorded: Sequence[Edge]) -> Comparison:
+def compare(frame: Frame, recorded: Sequence[Edge]) -> Transmission:
     """Compare every edge by its distance from the frame's first one. Any extra, missing or inverted edge refuses."""
     expected = frame_edges(frame)
     if [edge.level for edge in recorded] != [edge.level for edge in expected]:
@@ -144,48 +177,84 @@ def compare(frame: Frame, recorded: Sequence[Edge]) -> Comparison:
     worst = max(errors, key=abs)
     if abs(worst) >= EDGE_LIMIT_NS:
         raise ValueError(f"{frame.name}: edge {errors.index(worst)} is {worst} ns off")
-    return Comparison(frame.name, frame.items, len(expected), abs(worst))
+    return Transmission(frame, origin, len(expected), abs(worst))
 
 
-def compare_pads(events: Sequence[PinEvent]) -> list[Comparison]:
-    results = []
-    for gpio in (STRIP_GPIO, REMOTE_GPIO):
-        frames = [frame for frame in expected_frames() if frame.gpio == gpio]
-        recorded = recorded_frames(events, gpio)
-        if len(recorded) != len(frames):
-            raise ValueError(f"GPIO{gpio}: {len(recorded)} transmissions recorded, {len(frames)} expected")
-        results += [compare(frame, edges) for frame, edges in zip(frames, recorded, strict=True)]
-    return results
+def compare_pads(events: Sequence[PinEvent], frames: Sequence[Frame]) -> list[Transmission]:
+    """The transmission of each frame. The frames of one pad go out in the order given."""
+    recorded = {gpio: recorded_frames(events, gpio) for gpio in SIGNALS}
+    for gpio, transmissions in recorded.items():
+        wanted = sum(frame.gpio == gpio for frame in frames)
+        if len(transmissions) != wanted:
+            raise ValueError(f"GPIO{gpio}: {len(transmissions)} transmissions recorded, {wanted} expected")
+    remaining = {gpio: iter(transmissions) for gpio, transmissions in recorded.items()}
+    return [compare(frame, next(remaining[frame.gpio])) for frame in frames]
 
 
-def check_guest_report(uart: str) -> dict[str, int]:
-    """The interrupts the guest counted per frame, checked against the driver's refill scheme."""
+def check_sequence(sent: Sequence[Transmission]) -> None:
+    for earlier, later in pairwise(sent):
+        if later.start_ns <= earlier.end_ns:
+            raise ValueError(f"{later.frame.name} starts before {earlier.frame.name} has ended")
+
+
+def check_overlap(longest: Transmission, others: Sequence[Transmission]) -> None:
+    """The other frames go out during the longest one, and one of its refills falls among theirs."""
+    names = " and ".join(item.frame.name for item in others)
+    if others[0].start_ns <= longest.start_ns or longest.end_ns <= others[-1].end_ns:
+        raise ValueError(f"{names} are not sent during {longest.frame.name}")
+    refills = [time for item in others for time in item.interrupts_ns]
+    if not any(refills[0] < time < refills[-1] for time in longest.interrupts_ns):
+        raise ValueError(f"no refill of {longest.frame.name} falls among those of {names}")
+
+
+def overlapping_interrupts(longest: Transmission, others: Sequence[Transmission]) -> range:
+    """How many interrupts the overlapping frames can take.
+
+    Two channels can share one when their events are close together. The strip shows how long an event waits at
+    most: each of its refills came before the next half block was sent, or the pad would differ. Events at least
+    that far apart need an interrupt each.
+    """
+    theirs = [time for item in others for time in item.interrupts_ns]
+    half_block_ns = min(later - earlier for earlier, later in pairwise(strip_frame().interrupts_ns))
+    shared = sum(any(abs(time - other) < half_block_ns for other in theirs) for time in longest.interrupts_ns)
+    events = len(theirs) + len(longest.interrupts_ns)
+    return range(events - shared, events + 1)
+
+
+def check_guest_report(uart: str, expected: Sequence[Report]) -> dict[str, int]:
+    """The interrupts that the guest counted for each report, checked against the driver's refill scheme."""
     lines = [line.split() for line in uart.splitlines() if line.startswith(MARKER)]
     if not lines or lines[-1] != [MARKER, "DONE"]:
         raise ValueError("the guest did not finish")
-    alone, overlapping = expected_frames()[:-3], expected_frames()[-3:]
     counts = {}
-    for frame, (_, name, items, result, count) in zip([*alone, None], lines[:-1], strict=True):
-        label = "both" if frame is None else frame.name
-        wanted = sum(part.items for part in overlapping) if frame is None else frame.items
-        if label.partition("-")[0] != name or int(items) != wanted or result != "0":
-            raise ValueError(f"unexpected guest report for {label}")
-        if frame is not None and int(count) != interrupts(frame):
-            raise ValueError(f"{label}: {count} interrupts, {interrupts(frame)} expected")
-        counts[label] = int(count)
-    if counts["both"] > sum(interrupts(frame) for frame in overlapping):
-        raise ValueError("both: more interrupts than events")
+    for report, (_, name, items, result, count) in zip(expected, lines[:-1], strict=True):
+        if report.label.partition("-")[0] != name or int(items) != report.items or result != "0":
+            raise ValueError(f"unexpected guest report for {report.label}")
+        if int(count) not in report.interrupts:
+            wanted = " or ".join(str(number) for number in report.interrupts)
+            raise ValueError(f"{report.label}: {count} interrupts, {wanted} expected")
+        counts[report.label] = int(count)
     return counts
 
 
 def check_run(tap_text: str, uart: str) -> dict:
     decoded = tap.decode(tap_text, pins=[STRIP_GPIO, REMOTE_GPIO], duration_ns=RUN_NS, method="emulated-peripheral")
-    if decoded.truncated or decoded.unmodelled:
+    if decoded.truncated:
+        raise ValueError("incomplete tap: its last record is cut off")
+    if decoded.unmodelled:
         raise ValueError(f"unmodelled records: {[tuple(record.model_dump().values()) for record in decoded.unmodelled]}")
-    comparisons = compare_pads(decoded.trace.events)
-    return {"interrupts": check_guest_report(uart), "edges": sum(item.edges for item in comparisons),
-            "max_error_ns": max(item.max_error_ns for item in comparisons),
-            "frames": [item._asdict() for item in comparisons]}
+    singles, overlapping = single_frames(), overlapping_frames()
+    sent = compare_pads(decoded.trace.events, [*singles, *overlapping])
+    check_sequence(sent[:len(singles)])
+    longest, *others = sent[len(singles):]
+    check_overlap(longest, others)
+    reports = [Report(frame.name, frame.items, range(len(frame.interrupts_ns), len(frame.interrupts_ns) + 1))
+               for frame in singles]
+    reports.append(Report("both", sum(frame.items for frame in overlapping), overlapping_interrupts(longest, others)))
+    return {"interrupts": check_guest_report(uart, reports), "edges": sum(item.edges for item in sent),
+            "max_error_ns": max(item.max_error_ns for item in sent),
+            "frames": [{"frame": item.frame.name, "items": item.frame.items, "start_ns": item.start_ns,
+                        "edges": item.edges, "max_error_ns": item.max_error_ns} for item in sent]}
 
 
 def assemble(build: Path, workdir: Path) -> None:
@@ -204,11 +273,18 @@ def launch(build: Path, image: str, workdir: Path) -> tuple[str, str]:
     return (workdir / "tap.txt").read_text(), (workdir / "uart.log").read_text(errors="replace")
 
 
+def positive(text: str) -> int:
+    count = int(text)
+    if count < 1:
+        raise argparse.ArgumentTypeError("at least one run is needed")
+    return count
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True, help="the emulator image, for example trace-emulator:local")
     parser.add_argument("--build", required=True, type=Path, help="directory with the three .bin files of the guest")
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--runs", type=positive, default=3)
     parser.add_argument("--save", type=Path, help="directory that receives each run's tap and UART log")
     args = parser.parse_args()
     digests = []

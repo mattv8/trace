@@ -8,7 +8,7 @@ load:0x3fff0030,len:1344
 load:0x40078000,len:13964
 load:0x40080400,len:3600
 entry 0x400805f0
-E (517) psram: PSRAM ID read error: 0x00000000
+E (225) psram: PSRAM ID read error: 0x00000000
 LAB_RMT_STREAM strip 480 0 15
 LAB_RMT_STREAM ramp 63 0 2
 LAB_RMT_STREAM ramp 64 0 2

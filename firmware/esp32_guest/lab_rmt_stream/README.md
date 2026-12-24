@@ -18,13 +18,14 @@ idle high, with 1 µs ticks. An item is two levels with a duration each.
 | `strip` | GPIO18 | 480 | An addressable-LED frame of 60 bytes, `(37 i + 11) mod 256`, most significant bit first. A 0 is 16 ticks high and 34 low, a 1 is 32 high and 18 low. The driver calls the guest's translator at every refill. |
 | `ramp` | GPIO18 | 63, 64, 65, 96, 128, 200 | Item `i` is `40 + i` ticks high and `240 - i` low, so a lost, repeated or moved item shows. The lengths cover each way a refill can end. |
 | `remote` | GPIO19 | 102 | Three NEC messages as an infrared receiver gives them, a mark being low: 9000 and 4500 µs; 32 bits of `0x10EF8877 xor (m 0x01010101)`, least significant first, 560 µs and 560 or 1690 µs; 560 and 20000 µs. |
-| `both` | both | 782 | `remote`, with `strip` and the ramp of 200 items sent meanwhile. |
+| `both` | both | 782 | `remote`, with `strip` and the ramp of 200 items sent meanwhile. They start 66 ms after it, so that its first refill, at 66.3 ms, falls among theirs. |
 
 After each frame the guest prints `LAB_RMT_STREAM <frame> <items> <result>
 <interrupts>`, and `LAB_RMT_STREAM DONE` at the end. The result is the driver's
 `esp_err_t`. The interrupts are counted by a wrapper around the handler that the
 driver registers. The driver takes one for every 32 items sent and one for the end
-of the frame, or a single one when the two coincide.
+of the frame, or a single one when the two coincide. In `both`, the channels may also
+share one when their events are less than 40 µs apart, the time of 32 items of `strip`.
 
 ## Run it
 
@@ -38,10 +39,11 @@ uv run python firmware/esp32_guest/lab_rmt_stream/run.py \
   --build firmware/esp32_guest/lab_rmt_stream/.pio/build/lab-rmt-stream
 ```
 
-`run.py` runs the guest three times. It prints one JSON line for each run, and
-exits with 1 at the first run that has an edge missing, added, inverted or 25 ns
-off, a frame with another number of interrupts, or an unmodelled record, and when
-the runs differ. `max_error_ns` is the largest distance of an edge from its
+`run.py` runs the guest three times, or as often as `--runs` says. It prints one
+JSON line for each run, and exits with 1 at the first run that has an edge missing,
+added, inverted or 25 ns off, frames that do not follow or overlap each other as
+stated above, a frame with another number of interrupts, or an unmodelled record,
+and when the runs differ. `max_error_ns` is the largest distance of an edge from its
 calculated time, counted from the first edge of its frame. The emulator's
 instruction clock adds up to 7 ns.
 

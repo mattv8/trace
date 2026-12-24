@@ -467,7 +467,7 @@
   },
   {
     "name": "trace-rmt-tx",
-    "version": "3",
+    "version": "4",
     "validation": "self-authored",
     "rules": [
       {
@@ -677,8 +677,8 @@
       {
         "id": "restart-stretches-a-pulse",
         "basis": "assumed",
-        "reference": "ESP-IDF v4.4.7, components/esp_system/port/soc/esp32/system_internal.c (esp_restart_noos selects the crystal and does not reset the RMT); boot logs in the ESP-IDF v4.4.7 flash encryption guide (the bootloader's first line at 28 to 60 ms)",
-        "text": "A pulse that is being sent when ESP-IDF restarts the chip goes on at 40 MHz until the bootloader selects the PLL, and lasts longer by half of that time. That time is 301 ms in the emulator, the length of its ROM phase, and 28 to 60 ms by the boot logs of boards. A pulse that is still being sent when the application sets up the RMT again is cut there, with U records. If this assumption is wrong, as it is in these times, such a pulse ends up to about 135 ms later here than on the chip, or later still where the chip's application starts sooner and cuts it, silently."
+        "reference": "ESP-IDF v4.4.7, components/esp_system/port/soc/esp32/system_internal.c (esp_restart_noos selects the crystal and does not reset the RMT) and clk.c (esp_perip_clk_init switches off the RMT's clock and resets the block at every start); boot logs in the ESP-IDF v4.4.7 flash encryption guide (the bootloader's first line at 28 to 60 ms)",
+        "text": "A pulse that is being sent when ESP-IDF restarts the chip goes on at 40 MHz until the bootloader selects the PLL, and lasts longer by half of that time. That time is 301 ms in the emulator, the length of its ROM phase, and 28 to 60 ms by the boot logs of boards. A pulse that is still being sent when ESP-IDF's start-up code resets the RMT, before the application's own code, is cut there, with U records. If this assumption is wrong, as it is in these times, such a pulse ends up to about 135 ms later here than on the chip, or later still where the chip's start-up code comes sooner and cuts it, silently."
       },
       {
         "id": "edge-timing-dispatch",
@@ -726,7 +726,7 @@
         "id": "fifo-path-reported",
         "basis": "assumed",
         "reference": "none: project assumption",
-        "text": "A RAM write while FIFO_MASK is clear is reported and stored. A write to the FIFO data path is reported and ignored. A read of the FIFO data path is reported with tag 1004 and returns 0; a RAM read returns the stored word, because FIFO-mode access is not modelled. If this assumption is wrong, a FIFO write would move data the model does not carry, and a FIFO read would return data the model does not have; the report fails the run, so the difference is not silent."
+        "text": "A RAM access while FIFO_MASK is clear is reported, because FIFO-mode access is not modelled: a write is stored, and a read, with tag 1004, returns the stored word. A write to the FIFO data path is reported and ignored. A read of the FIFO data path is reported with tag 1004 and returns 0. If this assumption is wrong, a FIFO write would move data the model does not carry, and a FIFO read would return data the model does not have; the report fails the run, so the difference is not silent."
       },
       {
         "id": "threshold-event",
@@ -779,8 +779,8 @@
       {
         "id": "unwritten-memory-read",
         "basis": "assumed",
-        "reference": "none: project assumption (function esp32_rmt_read_word in hw/misc/esp32_rmt.c)",
-        "text": "A firmware's read of a word that was never written returns the stored value, zero after power-on, without a record. If the firmware writes that value back, the word counts as written. If this assumption is wrong, the firmware acts on a value that the chip does not hold, silently."
+        "reference": "none: project assumption (function esp32_rmt_read_ram in hw/misc/esp32_rmt.c; ESP-IDF v4.4.7, components/driver/rmt.c and components/hal/rmt_hal.c, read the channel memory only to receive)",
+        "text": "A firmware's read of a word that was not written since the last reset of the block is reported with tag 1004 and the word's offset, at every width, and returns the stored value, zero after power-on. Writing that value back makes the word a written one, so this record is the only trace of where its value came from. If this assumption is wrong, the chip holds a value there that the firmware may rely on; the report fails the run, so the difference is not silent."
       },
       {
         "id": "unknown-output-level",
@@ -822,7 +822,7 @@
         "id": "unmodelled-reads",
         "basis": "assumed",
         "reference": "none: project assumption (function esp32_rmt_read_word in hw/misc/esp32_rmt.c)",
-        "text": "A read of a FIFO data offset (0x00 to 0x1f), or of an offset the model holds no value for (the default of the read switch, which includes INT_CLR at 0xac and every offset from 0x100 to 0x7ff), is reported with tag 1004 and the aligned word offset as its value, at every width, once per delivered access. Such a read returns zero. Reads of modelled registers and of RAM are not reported. If this assumption is wrong, firmware that acts on the zero takes a different path than the chip; the report fails the run, so the difference is not silent."
+        "text": "A read of a FIFO data offset (0x00 to 0x1f), or of an offset the model holds no value for (the default of the read switch, which includes INT_CLR at 0xac and every offset from 0x100 to 0x7ff), is reported with tag 1004 and the aligned word offset as its value, at every width, once per delivered access. Such a read returns zero. Reads of modelled registers are not reported, and reads of RAM only as the rules unwritten-memory-read and fifo-path-reported say. If this assumption is wrong, firmware that acts on the zero takes a different path than the chip; the report fails the run, so the difference is not silent."
       },
       {
         "id": "other-writes-ignored",
@@ -1204,7 +1204,7 @@
   },
   {
     "name": "trace-brownout",
-    "version": "2",
+    "version": "3",
     "validation": "self-authored",
     "rules": [
       {
@@ -1229,7 +1229,7 @@
         "id": "int-clear-write-one",
         "basis": "documented",
         "reference": "ESP-IDF v4.4.7 soc/esp32/include/soc/rtc_cntl_reg.h, as cited in the comment above RTC_INT_ENA_OFF in hw/misc/esp32_rtc_cntl.c; the RTC_INT_CLR_OFF case of esp32_rtc_cntl_write",
-        "text": "A write to INT_CLR clears each raw bit that it sets to 1. The brown-out's bit is set again at once while the supply is low (raw-follows-level)."
+        "text": "A write to INT_CLR clears each raw bit that it sets to 1."
       },
       {
         "id": "int-st-masked",
@@ -1295,7 +1295,7 @@
         "id": "raw-follows-level",
         "basis": "assumed",
         "reference": "ESP-IDF pull request 5913 (an ESP32 on a low battery runs the interrupt handler again after every restart); ESP-IDF v4.4.7, components/driver/rtc_module.c (rtc_isr_ensure_installed clears the raw bit at each start)",
-        "text": "The raw interrupt bit is set as long as DET is high: a clear lasts only once the supply is back. The manual does not say this. It follows from boards that restart again and again while the supply stays low, although the start-up code clears the bit and the detector's enable, in the RTC domain, does not change. If this assumption is wrong, firmware that clears the bit while the supply is low gets one interrupt on the chip and more here, silently."
+        "text": "The raw interrupt bit is set as long as DET is high: a clear by INT_CLR is undone at once, and lasts only once the supply is back. The manual does not say this. It follows from boards that restart again and again while the supply stays low, although the start-up code clears the bit and the detector's enable, in the RTC domain, does not change. If this assumption is wrong, firmware that clears the bit while the supply is low gets one interrupt on the chip and more here, silently."
       },
       {
         "id": "detector-reset",
@@ -1325,19 +1325,25 @@
         "id": "close-flash-suspends",
         "basis": "documented",
         "reference": "ESP32 Technical Reference Manual v5.9, chapter 9, Register 9.39 (RTC_CNTL_BROWN_OUT_CLOSE_FLASH_ENA, corrected in v4.1); ESP-IDF v5.5.5, components/hal/esp32/include/hal/brownout_ll.h (brownout_ll_enable_flash_suspend); GigaDevice GD25Q32C datasheet rev. 4.1, section 7.29",
-        "text": "CLOSE_FLASH_ENA sends a suspend command to the flash when DET goes high. It does not take the flash's power, as the name of the field in ESP-IDF v4.4.7 suggests. A flash that is not writing ignores the command and goes on answering reads, so ESP-IDF's handler, which lies in the flash, runs."
+        "text": "CLOSE_FLASH_ENA sends a suspend command to the flash when DET goes high. It does not take the flash's power, as the name of the field in ESP-IDF v4.4.7 suggests. A flash that is not writing ignores the command."
       },
       {
         "id": "flash-cut-in-a-write",
         "basis": "assumed",
         "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, AC characteristics (tPP, tSE, tBE1, tBE2, tCE and tW, maximum values)",
-        "text": "The model's flash finishes every program and erase at once. One that a flash of the slowest kind may still be doing when the suspend command comes, or when the chip enable falls, gives a U record of block spi_flash, with the command and the longest time left in microseconds. The longest times are 2.4 ms for a page, 0.3, 1.6 and 2 s for an erase of 4, 32 and 64 KB, 30 s for the whole chip and 30 ms for a status register, and they add up. A fault that is timed from a pad's rise takes a write as finished if the guest saw it finished before the rise. If this assumption is wrong, a flash slower than that is cut in a write with no record, silently."
+        "text": "The model's flash finishes every program and erase at once, and its status register reads idle at once. One that a flash of the slowest kind may still be doing when the suspend command comes, when the supply leaves the flash's range or when the chip enable falls, gives a U record of block spi_flash, with the command and the longest time left in microseconds. The longest times are 2.4 ms for a page, 0.3, 1.6 and 2 s for an erase of 4, 32 and 64 KB, 30 s for the whole chip and 30 ms for a status register, and they add up. Only the time ends the doubt, since a guest that read the status register need not have waited. If this assumption is wrong, a flash slower than that is cut in a write with no record, silently."
       },
       {
-        "id": "flash-below-its-range",
+        "id": "flash-used-below-its-range",
         "basis": "assumed",
-        "reference": "none: project assumption; GigaDevice GD25Q32C datasheet rev. 4.1, features (full voltage range 2.7 to 3.6 V)",
-        "text": "The CPUs and the flash work at every supply from 2.3 V on. The flash's own minimum, 2.7 V, lies above the detector's levels 0 to 4. If this assumption is wrong, the chip may read wrong code or data from the flash before the detector trips, and the model goes on correctly, silently."
+        "reference": "GigaDevice GD25Q32C datasheet rev. 4.1, features (full voltage range 2.7 to 3.6 V) and Table 6 (VWI 1.5 to 2.5 V, tVSL 1.8 ms); esp32_flash_used and esp32_check_flash_supply in hw/xtensa/esp32.c",
+        "text": "The model answers every use of the flash, at every supply, and ESP-IDF's brown-out handler runs from the flash. The flash is specified from 2.7 V. Below 2.5 V it may stop taking commands, and it then needs up to 1.8 ms from 2.7 V until it is ready. The first use in such a time gives a U record of block flash_supply, once for each time the supply leaves the range and for each start of the chip: the offset is 0 for a read of code or data through a cache and 1 for a command, and the value is the declared voltage in millivolts. The model cannot tell a cache hit from a miss, and takes every read as a use. If this assumption is wrong, a read that the chip's cache answered is reported needlessly, and the run fails visibly."
+      },
+      {
+        "id": "flash-supply-is-the-chips",
+        "basis": "assumed",
+        "reference": "ESP32 Series Datasheet v5.3, section 2.5.2, figure 2-3 (VDD_SDIO from VDD3P3_RTC through 6 ohm); GigaDevice GD25Q32C datasheet rev. 4.1, features",
+        "text": "The flash has the range of a GD25Q32C, and the declared supply is taken as its own. The chip feeds a 3.3 V flash from VDD3P3_RTC through about 6 ohm, so the flash gets less while it draws current. If this assumption is wrong, the flash leaves its range earlier on the chip, by that drop, or has another range, such as that of a 1.8 V flash, and a use of it is reported late, needlessly or not at all, silently."
       },
       {
         "id": "radio-off-while-low",
@@ -1367,7 +1373,7 @@
   },
   {
     "name": "trace-faults",
-    "version": "2",
+    "version": "3",
     "validation": "self-authored",
     "rules": [
       {
@@ -1500,7 +1506,7 @@
         "id": "brownout-action",
         "basis": "assumed",
         "reference": "none: project assumption (esp32_rtc_cntl_brownout and esp32_rtc_cntl_restart in hw/misc/esp32_rtc_cntl.c; the brownout case of fault_fire in hw/xtensa/esp32_fault.c)",
-        "text": "The brownout action makes the output of an enabled detector go high, as if the supply had fallen below every level. It goes low at the next reset of the PRO CPU, the restart of the chip, whatever caused it. The effects are those of the trace-brownout entry. It stands for a dip that the restart ends, because it takes the load of the radio and the clocks away; a dip of a known depth and length is written with V lines. If this assumption is wrong, a supply that stays low trips the detector again in the next boot, and the run does not show it, silently."
+        "text": "The brownout action makes the output of an enabled detector go high. It goes low at the next reset of the PRO CPU, the restart of the chip, whatever caused it. The effects are those of the trace-brownout entry. It stands for a dip that the restart ends, because it takes the load of the radio and the clocks away, and it declares no voltage: the flash's supply is not judged, although a real trip of a level up to 2.70 V means that the flash is out of its range. A dip of a known depth and length is written with V lines. If this assumption is wrong, a supply that stays low trips the detector again in the next boot, or the flash fails while the handler runs from it, and the run does not show it, silently."
       },
       {
         "id": "failure-latch-tap-first",
@@ -1603,7 +1609,7 @@
   },
   {
     "name": "trace-supply-enable",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -1633,8 +1639,8 @@
       {
         "id": "enable-minimum-low",
         "basis": "documented",
-        "reference": "ESP32 Series Datasheet v5.3, table 2-4 (tRST); the reset it asks for is a power-on reset, ESP32 Technical Reference Manual v5.9, Table 7.1-1",
-        "text": "CHIP_PU has to stay low for 50 us to reset the chip. A shorter pulse resets the model all the same, and gives a U record of block chip_pu with its length in nanoseconds, since the chip may not have been reset."
+        "reference": "ESP32 Series Datasheet v5.3, table 2-4 (tRST and tSTBL); the reset it asks for is a power-on reset, ESP32 Technical Reference Manual v5.9, Table 7.1-1",
+        "text": "CHIP_PU has to stay low for 50 us to reset the chip, and for 50 us before its first rise for the supply to settle. A shorter low, from the start of the run too, resets the model all the same, and gives a U record of block chip_pu with its length in nanoseconds, since the chip may not have been reset."
       },
       {
         "id": "enable-is-an-ideal-edge",
@@ -1664,7 +1670,7 @@
   },
   {
     "name": "trace-cpu-turns",
-    "version": "1",
+    "version": "2",
     "validation": "self-authored",
     "rules": [
       {
@@ -1677,13 +1683,13 @@
         "id": "later-events-move-nothing",
         "basis": "assumed",
         "reference": "none: project assumption (accel/tcg/tcg-accel-ops-rr.c and icount-common.c)",
-        "text": "The records before an event do not depend on it, and a script gives the same records at every run: whose turn it is follows from the virtual time alone. If this assumption is wrong, a circuit simulation that adds events and runs the script again gets another past, which its own comparison of the runs reports."
+        "text": "The records before an event do not depend on it, and a script gives the same records at every run: whose turn it is follows from the virtual time alone. This has been tried with this project's ESP32 guests, with one CPU instruction in 8 ns and sleep=off. A networked run follows the clock of the host and has no such claim. If this assumption is wrong, a circuit simulation that adds events and runs the script again gets another past, which its own comparison of the runs reports."
       },
       {
         "id": "instruction-time-fixed",
         "basis": "assumed",
         "reference": "none: project assumption (the runner sets -icount shift=3). Boards: https://oit.cloud/posts/2020-02-13-esp32-startup-time (326 ms from the reset pin to the first output); ESP-IDF v4.4.7, flash encryption guide, boot logs (the bootloader's first line at 28, 30, 56 and 60 ms) and components/esp_hw_support/port/esp32/rtc_clk_init.c (rtc_clk_init scales the cycle count to the new clock, so the logs count milliseconds from the reset)",
-        "text": "Every instruction takes 8 ns, at every clock frequency of the CPU, and reads from the flash take no time. A boot takes 347 ms of virtual time from the reset to the setup of a 260 kB Arduino application, 301 ms of it in the ROM, where the emulator's eFuse takes 100 ms for each of three reads. If this assumption is wrong, as it is on the chip, the time of every step of the firmware differs: the total was measured as 326 ms on a board with a small application, but the boot logs of boards show 28 to 60 ms for the ROM. The difference is silent."
+        "text": "Every instruction takes 8 ns, at every clock frequency of the CPU, and reads from the flash take no time. A boot takes 347 ms of virtual time from the reset to the setup of a 260 kB Arduino application, 301 ms of it in the ROM, where the emulator's eFuse takes 100 ms for each of three reads. If this assumption is wrong, as it is on the chip, the time of every step of the firmware differs: the total was measured as 326 ms on a board with a small application, but the boot logs of boards show 28 to 60 ms for the ROM. Fault case A8, a brown-out in the middle of a relay pulse, passes only because this start is slow: with eFuse reads of 10 ms ESP-IDF's start-up code resets the RMT while the pulse is still being sent, and the case fails the modelled check. The difference is silent."
       }
     ]
   }

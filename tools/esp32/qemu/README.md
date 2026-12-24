@@ -558,9 +558,10 @@ Reads. A read of a location the model holds no value for is reported with tag
 `1004`, and its value is the aligned word offset read. Those locations are the FIFO
 data ports at offsets `0x00` to `0x1f`, and every offset that falls to the read's
 default (the FIFO branch and the default of `esp32_rmt_read_word`). Such a read is reported at every width,
-once per delivered access, and it returns zero. Reads of modelled registers and of
-RAM are not reported (the RAM branch of `esp32_rmt_read_word`). RAM reads return the stored word; this does not claim that FIFO-mode
-reads are implemented. Reads of APB_MEM_ADDR return zero, because no write stores that
+once per delivered access, and it returns zero. Reads of modelled registers are not reported. A
+RAM read returns the stored word. It is reported with the same tag when FIFO_MASK is clear, because
+FIFO-mode access is not modelled, and when the word was never written (`esp32_rmt_read_ram`,
+patch 0019). Reads of APB_MEM_ADDR return zero, because no write stores that
 field and reset clears it (`esp32_rmt_read_word`; `esp32_rmt_reset_hold`). STATUS holds only the transmit state,
 the read address and the empty flag (`esp32_rmt_read_status`, patch 0019). The tests
 `/trace/esp32/rmt/read-report/fifo-word` and
@@ -801,11 +802,11 @@ refused when the channel is not transmitting, when no end marker lies ahead of t
 `rmt-end-marker-no-marker-ahead-refused`), and when the transmitter comes to a word that was never written before
 one (test `rmt-end-marker-unwritten-refused`).
 
-Brown-out. `brownout` makes the output of an enabled detector go high, as if the supply had fallen below every
-level. It stays high until the next reset of the PRO CPU, which is the restart of the chip: a digital reset, or the
-CPU resets with which ESP-IDF restarts (test `brownout-ends-with-a-restart`). The effects are those of patch 0021,
-the detector's own reset among them. With the detector disabled nothing happens. A dip of a known depth and length is
-written with `V` lines of the lab script.
+Brown-out. `brownout` makes the output of an enabled detector go high. It stays high until the next reset of the
+PRO CPU, which is the restart of the chip: a digital reset, or the CPU resets with which ESP-IDF restarts (test
+`brownout-ends-with-a-restart`). The effects are those of patch 0021, the detector's own reset among them. With the
+detector disabled nothing happens. The action declares no supply voltage, so it says nothing about the flash. A dip of
+a known depth and length is written with `V` lines of the lab script.
 
 Failure. An entry fails, and writes no `F end` record, in these cases:
 
@@ -963,7 +964,9 @@ track of the words written since the last reset of the block. When the transmitt
 another one, the tap has `U <t_ns> rmt 1005 <offset>`, every pad routed to the channel reads
 `X`, and no interrupt comes. Only a reset of the block ends that state; until then a start is
 reported and ignored. The GPIO model takes an unknown level as a negative value on its
-`matrix-level` input.
+`matrix-level` input. A firmware's read of such a word is reported as well, `U <t_ns> rmt 1004
+<offset>`: the firmware could act on the value, or write it back, and the word would count as
+written. ESP-IDF's driver reads this memory only to receive.
 
 Wraparound and threshold. With MEM_TX_WRAP_EN the first word of the channel's memory follows
 the last one. TX_LIM counts 32-bit items: the threshold interrupt is raised when that many
@@ -1001,9 +1004,8 @@ Limits. Receive mode, FIFO access, continuous transmission and carrier modulatio
 refused or reported, and so are changes of the divider, clock source, memory size, owner or
 threshold limit during a transmission. Arduino-ESP32 1.0.6 sends more than 62 items with
 continuous transmission, so its long frames are reported. In a networked run the host paces the
-clock (`sleep=on`), and a refill can come too late for a long frame: that is reported too. A
-firmware that reads memory nobody wrote gets the stored value without a record. `models.json`
-states what follows if an assumption is wrong.
+clock (`sleep=on`), and a refill can come too late for a long frame: that is reported too.
+`models.json` states what follows if an assumption is wrong.
 
 Tests. The cases are in `tests/qtest/trace-esp32-rmt-test.c`, under `/xtensa/trace/esp32/rmt/`, in
 the groups `active`, `marker`, `unwritten`, `wrap`, `threshold`, `pointer`, `end` and
@@ -1037,8 +1039,10 @@ High. The chip boots from the beginning. The tap has one `R <t> f 1 1` record fo
 at the fall, because that is when the pads change. The rise is in the event stream only.
 `E 0 0` delays the first boot, and the initial block then shows the released pads.
 
-Reported: a low pulse shorter than 50 µs, as `U <t> chip_pu 0 <ns>`, because the datasheet asks
-for 50 µs (table 2-4), and a write that the flash may still be doing at the fall (patch 0021).
+Reported: an enable that is low for less than 50 µs, as `U <t> chip_pu 0 <ns>`, and a write that
+the flash may still be doing at the fall (patch 0021). The datasheet asks for 50 µs to reset the
+chip, and for 50 µs before the first rise for the supply to settle (table 2-4, tRST and tSTBL), so
+the time counts from the start of the run too.
 A scheduled fault that is due while the enable is low fails the run.
 
 An edge of the enable comes from the lab's own timer, with no CPU in the middle of an
@@ -1072,10 +1076,30 @@ supply to compare, and only the fault action `brownout` trips the detector.
 
 The suspend command. The register's name, and ESP-IDF v4.4.7, speak of closing the flash or of
 taking its power. The TRM says since v4.1 that the bit "sends suspend command to flash", and
-ESP-IDF v5.5 renamed its function to match. A flash that is not writing ignores the command.
-So ESP-IDF's handler, which lies in the flash, runs, prints its message and restarts the
-chip. The model's flash finishes a write at once. A write that a real flash may still be doing
-when the command comes gives `U <t> spi_flash <command> <longest time left in µs>`.
+ESP-IDF v5.5 renamed its function to match. A flash that is not writing ignores the command
+(GD25Q32C datasheet, 7.29). The model's flash finishes a write at once, and its status register
+reads idle at once. A write that a real flash may still be doing when the command comes gives
+`U <t> spi_flash <command> <longest time left in µs>`. Only the time ends that doubt: a guest that
+read the status register need not have waited.
+
+The flash's supply. ESP-IDF's handler lies in the flash, and the flash is specified from 2.7 V
+(GD25Q32C). The levels 0 to 5 trip only below that. Below 2.5 V the flash may stop taking
+commands, and it then needs up to 1.8 ms from 2.7 V until it is ready (table 6 there). The model
+goes on as if the flash worked, and reports the first use in such a time, once for each time the
+supply leaves the range and for each start of the chip:
+
+```text
+U <time_ns> flash_supply <0 through a cache, 1 by a command> <mv>
+```
+
+A dip that stays at 2.7 V or above has no such record, and nor has one in which nothing uses the
+flash. A write that may still be going on when the supply leaves the range is reported as above.
+Until that first use, reads through the caches come to the model instead of to the memory behind
+them (`esp32_dport_watch_flash`).
+
+So a brown-out that `V` lines describe fails the `modelled` check, unless a level above 2.7 V trips
+and the supply stays there too. The fault action `brownout` (A8) declares no voltage and has no
+such record. It shows what the firmware does when the detector trips, and nothing about the flash.
 
 After a dip. Whether the radio works again without a new set-up is not documented. It stays
 silent, and the first frame it loses gives `U <t> wifi <d20 sent, 88 received> <frame type>`.
@@ -1118,6 +1142,11 @@ served at once: 346 ms to the `setup()` of the diagnostic guest instead of 801 m
 on older images do not carry over. `reset-loop.py` keeps both CPUs busy and checks that one more
 event moves no record.
 
+This holds for what was tried: the ESP32 guests of this project, one instruction in 8 ns and
+`sleep=off` (120 runs of one script, six at a time, and 44 scripts with a later event). A networked
+run follows the clock of the host (`sleep=on`), and its records come at other times in each run.
+Record and replay keep the schedule of QEMU, and no other machine was tried.
+
 A boot repeats an earlier one to the nanosecond when the flash holds the same and the two rises
 of the enable are a multiple of 20 µs apart, one turn of each CPU. With another distance it has
 the same records, but some come up to 0.3 ms earlier or later (7 distances, two guests), because
@@ -1142,16 +1171,54 @@ of two ways:
   the start, 301 ms in the emulator, where each of the ROM's three eFuse reads takes 100 ms. Boot
   logs of boards show the bootloader's first line 28 to 60 ms after the reset, which makes 14 to
   30 ms.
-- When the application sets up the RMT again, which resets the block. The tap then has
-  `U <t> rmt 1001` and `U <t> rmt 1002`.
+- Cut by ESP-IDF's start-up code. At every start, before the application's own code, it switches
+  off the clock of the RMT and resets the block (`esp_perip_clk_init` in ESP-IDF v4.4.7,
+  `components/esp_system/port/soc/esp32/clk.c`). The tap then has `U <t> rmt 1001` and
+  `U <t> rmt 1002`.
 
-In the emulator that set-up comes 347 ms after the restart, and the rest of a 250 ms pulse has
-ended by then. With eFuse reads of 10 ms it comes after 65 ms: a pulse that is interrupted half
-way then ends after 190 ms, with the two records. On a board the rest of such a pulse takes 139 to
-155 ms from the restart. The one measured start at hand took longer, 326 ms from the reset pin to
-the first output of a small program
-([source](https://oit.cloud/posts/2020-02-13-esp32-startup-time)), which speaks for a pulse that
-ends by itself after 264 to 280 ms. Only a measurement on the board settles it.
+So the result of fault case A8, a brown-out half way through a 250 ms relay pulse, depends on how
+long the start takes. **A8 passes only because the emulator starts slowly. With the two faster
+starts of this table it fails `modelled`:**
+
+| eFuse read | Emulator | RMT reset, after the restart | First closure of GPIO25 | A8 |
+|---|---|---|---|---|
+| 100 ms | as shipped | 335 ms | 374.978 ms, ends by itself | passes |
+| 10 ms | modified build | 65 ms | 189.899 ms, cut | fails `modelled`: `U rmt 1001`, `U rmt 1002` |
+| 1 ms | modified build | 38 ms | 162.899 ms, cut | fails `modelled`: the same two records |
+
+The 335 ms are calculated from the rows below, because the reset of an idle block leaves no
+record. The modified builds are of 23 December 2026, before patches 0025 and 0026 and the last
+changes to 0019, 0020 and 0021. The shipped read time gave the same closure then as now.
+
+The emulator keeps the 100 ms, although the comment in its source says 10 ms, because the total is
+what counts here. The application's first output comes 347 ms after the reset, and 77 ms with
+reads of 10 ms. The one measured start at hand took 326 ms from the reset pin to the first output
+of a small program ([source](https://oit.cloud/posts/2020-02-13-esp32-startup-time)). On a board
+the rest of such a pulse takes 139 to 155 ms from the restart, so that start speaks for a pulse
+that ends by itself after 264 to 280 ms. Only a measurement on the board settles it.
+
+To repeat the check, build the emulator with another read time. It is `interval_ns` in
+`esp32_efuse_op_timer_start`, in `hw/nvram/esp32_efuse.c` of the pinned base, and no patch of the
+series changes it.
+
+1. In a copy of `docker/Dockerfile`, add this line below the one that runs `apply-series.sh`:
+
+   ```dockerfile
+   RUN sed -i 's/interval_ns = 100000000;/interval_ns = 10000000;/' hw/nvram/esp32_efuse.c
+   ```
+
+2. Build the copy from the repository root:
+
+   ```sh
+   docker build -f <copy> --target emulator -t trace-emulator:efuse-10ms .
+   ```
+
+3. Run the [fault command](../../../docs/esp32-lab.md#the-fault-command) with
+   `--image trace-emulator:efuse-10ms --case A8`. Its blockers then name
+   `Scenario A8 check modelled is fail.`
+
+The record of such a run is not evidence. It names the shipped patch series, although its binary
+is another one.
 
 The tests are `apb-changes-while-active`, `apb-change-in-mid-cycle` and `apb-change-and-ref-tick`
 in `tests/qtest/trace-esp32-rmt-test.c`, under `/xtensa/trace/esp32/rmt/`. They replace

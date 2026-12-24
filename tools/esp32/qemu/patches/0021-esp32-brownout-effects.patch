@@ -1,4 +1,4 @@
-From 6f65faa68e2cf2113361291f30bb69c829d27204 Mon Sep 17 00:00:00 2001
+From 2c59655acab5aef1116e28e8ec4205d7ec5b51b8 Mon Sep 17 00:00:00 2001
 From: Trace <trace@example.invalid>
 Date: Wed, 23 Dec 2026 17:56:42 -0700
 Subject: [PATCH] esp32: the brown-out detector against the declared supply
@@ -19,40 +19,51 @@ follow the references:
   RST_WAIT cycles of the slow clock after the fall.
 - CLOSE_FLASH_ENA sends the flash a suspend command. The TRM says so since v4.1,
   and ESP-IDF v5.5 renamed its function to match. An idle flash ignores the
-  command and goes on answering reads. The model's flash finishes a program or an
-  erase at once; one that the chip's flash may still be doing when the command
-  comes is reported as a U record of block spi_flash. So is one that the chip
-  enable's fall cuts.
+  command. The model's flash finishes a program or an erase at once; one that the
+  chip's flash may still be doing when the command comes is reported as a U record
+  of block spi_flash. So is one that the chip enable's fall cuts. Only the time
+  ends that doubt: the model's status register reads idle at once, and a guest that
+  read it need not have waited.
 - PD_RF_ENA takes the power from the radio: no frame passes while the supply is
   low. Whether the radio works again afterwards, with no new set-up, is not
   documented. It stays silent, and its first frame is reported as a U record of
   block wifi.
 
+The flash is specified from 2.7 V (GigaDevice GD25Q32C), above the levels 0 to 4,
+and ESP-IDF's handler lies in it. Below 2.5 V it may stop taking commands, and it
+then needs up to 1.8 ms from 2.7 V until it is ready. The model answers every use
+of the flash, and reports the first one in such a time as a U record of block
+flash_supply. The caches' regions leave ROM mode until then, so that a fetch or a
+read of flash contents reaches the model.
+
 What the references leave open is reported too: a supply that returns within
 RST_WAIT, a RST_WAIT below 2, and a chip that runs outside 2.3 V to 3.6 V.
 
-The scheduled brown-out acts as a supply below every level, from its time until
-the PRO CPU's next reset, which is the restart of the chip. It is applied with the
-detector's reset enabled too.
+The scheduled brown-out makes the output go high, from its time until the PRO
+CPU's next reset, which is the restart of the chip. It is applied with the
+detector's reset enabled too. It declares no voltage, and says nothing about the
+flash.
 
 A reset that the guest requested and that an enable edge or the detector's reset
 has covered since does not reset the chip a second time.
 ---
  hw/gpio/esp32_gpio.c                    |  14 +-
- hw/misc/esp32_rtc_cntl.c                | 142 +++--
+ hw/misc/esp32_dport.c                   |  43 +-
+ hw/misc/esp32_rtc_cntl.c                | 142 +++-
  hw/net/esp32_wifi.c                     |  40 +-
- hw/ssi/esp32_spi.c                      |  68 +++
- hw/xtensa/esp32.c                       |  72 ++-
- hw/xtensa/esp32_fault.c                 |  10 +-
+ hw/ssi/esp32_spi.c                      |  64 ++
+ hw/xtensa/esp32.c                       | 154 ++++-
+ hw/xtensa/esp32_fault.c                 |   9 +-
  include/hw/gpio/esp32_gpio.h            |   3 +
+ include/hw/misc/esp32_dport.h           |   4 +
  include/hw/misc/esp32_rtc_cntl.h        |  25 +-
  include/hw/net/esp32_wifi.h             |   7 +
- include/hw/ssi/esp32_spi.h              |  22 +
- include/hw/xtensa/esp32.h               |   8 +
- tests/qtest/esp32-faults-test.c         | 238 +++++++--
+ include/hw/ssi/esp32_spi.h              |  18 +
+ include/hw/xtensa/esp32.h               |  11 +
+ tests/qtest/esp32-faults-test.c         | 242 +++++--
  tests/qtest/meson.build                 |   1 +
- tests/qtest/trace-esp32-brownout-test.c | 681 ++++++++++++++++++++++++
- 14 files changed, 1220 insertions(+), 111 deletions(-)
+ tests/qtest/trace-esp32-brownout-test.c | 851 ++++++++++++++++++++++++
+ 16 files changed, 1513 insertions(+), 115 deletions(-)
  create mode 100644 tests/qtest/trace-esp32-brownout-test.c
 
 diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
@@ -87,6 +98,82 @@ index ca9cbf9..b378787 100644
  bool esp32_gpio_lab_voltage(void *opaque, unsigned gpio, unsigned *mv)
  {
      Esp32GpioState *s = opaque;
+diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
+index 6c12fbe..24d6f7c 100644
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -316,6 +316,18 @@ static const MemoryRegionOps esp32_dport_ops = {
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
++/* The flush asks for ROM mode, in which the region of a watched flash is not */
++static void esp32_cache_flush_region(Esp32CacheRegionState *crs)
++{
++    bool watched = !memory_region_is_romd(&crs->mem);
++
++    memory_region_transaction_begin();
++    memory_region_rom_device_set_romd(&crs->mem, true);
++    memory_region_flush_rom_device(&crs->mem, 0, ESP32_CACHE_REGION_SIZE);
++    memory_region_rom_device_set_romd(&crs->mem, !watched);
++    memory_region_transaction_commit();
++}
++
+ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
+ {
+     if (crs->cache->dport->flash_blk == NULL) {
+@@ -347,7 +359,7 @@ static void esp32_cache_data_sync(Esp32CacheRegionState* crs)
+         }
+         crs->mmu_table[i] &= ~ESP32_CACHE_MMU_ENTRY_CHANGED;
+     }
+-    memory_region_flush_rom_device(&crs->mem, 0, ESP32_CACHE_REGION_SIZE);
++    esp32_cache_flush_region(crs);
+ }
+ 
+ static void esp32_cache_invalidate_all_entries(Esp32CacheRegionState* crs)
+@@ -437,7 +449,35 @@ void esp32_dport_clear_ill_trap_state(Esp32DportState* s)
+     qemu_irq_lower(s->cache_ill_irq);
+ }
+ 
++/* Answers a read through a cache while the flash is watched, and announces it */
++static uint64_t esp32_cache_watched_read(void *opaque, hwaddr addr,
++                                         unsigned int size)
++{
++    Esp32CacheRegionState *crs = opaque;
++    const uint8_t *data = memory_region_get_ram_ptr(&crs->mem);
++
++    if (!(crs->mmu_table[addr / ESP32_CACHE_PAGE_SIZE] & ESP32_CACHE_MMU_INVALID_VAL)) {
++        qemu_irq_pulse(crs->cache->dport->flash_used_gpio);
++    }
++    return ldn_le_p(data + addr, size);
++}
++
++/*
++ * Whether each read of code and data through the caches is announced. The memory
++ * behind the regions serves them otherwise, where nothing sees them.
++ */
++void esp32_dport_watch_flash(Esp32DportState *s, bool watched)
++{
++    memory_region_transaction_begin();
++    for (int i = 0; i < ESP32_CPU_COUNT; i++) {
++        memory_region_rom_device_set_romd(&s->cache_state[i].drom0.mem, !watched);
++        memory_region_rom_device_set_romd(&s->cache_state[i].iram0.mem, !watched);
++    }
++    memory_region_transaction_commit();
++}
++
+ static const MemoryRegionOps esp32_cache_ops = {
++    .read = esp32_cache_watched_read,
+     .write = NULL,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid.accepts = esp32_cache_ill_accepts,
+@@ -534,6 +574,7 @@ static void esp32_dport_init(Object *obj)
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->appcpu_reset_req, ESP32_DPORT_APPCPU_RESET_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->clk_update_req, ESP32_DPORT_CLK_UPDATE_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->cache_ill_irq, ESP32_DPORT_CACHE_ILL_IRQ_GPIO, 1);
++    qdev_init_gpio_out_named(DEVICE(sbd), &s->flash_used_gpio, ESP32_DPORT_FLASH_USED_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->flash_enc_en_gpio, ESP32_DPORT_FLASH_ENC_EN_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->wifi_mac_rst_gpio,
+                              ESP32_DPORT_WIFI_MAC_RST_GPIO, 1);
 diff --git a/hw/misc/esp32_rtc_cntl.c b/hw/misc/esp32_rtc_cntl.c
 index 8ef9f1e..2175564 100644
 --- a/hw/misc/esp32_rtc_cntl.c
@@ -427,7 +514,7 @@ index 9d128cf..f38dad3 100644
  }
  
 diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
-index 61c3731..93a5591 100644
+index 61c3731..963c99d 100644
 --- a/hw/ssi/esp32_spi.c
 +++ b/hw/ssi/esp32_spi.c
 @@ -11,6 +11,7 @@
@@ -446,7 +533,7 @@ index 61c3731..93a5591 100644
  
  
  
-@@ -181,8 +183,72 @@ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
+@@ -181,8 +183,67 @@ static void esp32_spi_cs_set(Esp32SpiState *s, int value)
      }
  }
  
@@ -454,7 +541,8 @@ index 61c3731..93a5591 100644
 + * The commands that change the flash, with the longest time each takes
 + * (GigaDevice GD25Q32C datasheet rev. 4.1, AC characteristics up to 85 C). The
 + * model's flash is ready at once and the guest goes on earlier than on the chip,
-+ * so the times add up. A read of the status register finds it idle.
++ * so the times add up. The status register reads idle at once too: a guest that
++ * read it need not have waited, and only the time shows that the flash is done.
 + */
 +static void esp32_spi_note_flash_command(Esp32SpiState *s, uint8_t command)
 +{
@@ -470,22 +558,13 @@ index 61c3731..93a5591 100644
 +        { 0x01, 30000 }, { 0x11, 30000 }, { 0x31, 30000 }, /* status registers */
 +    };
 +
-+    s->flash_seen_idle |= command == CMD_RDSR;
 +    for (size_t i = 0; i < ARRAY_SIZE(writes); i++) {
 +        if (writes[i].command == command) {
-+            s->flash_seen_idle = false;
 +            s->flash_write = command;
 +            s->flash_busy_until_ns = MAX(s->flash_busy_until_ns,
 +                                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) +
 +                                     writes[i].longest_us * SCALE_US;
 +        }
-+    }
-+}
-+
-+void esp32_spi_flash_awaited(Esp32SpiState *s)
-+{
-+    if (s->flash_seen_idle) {
-+        s->flash_busy_until_ns = 0;
 +    }
 +}
 +
@@ -513,23 +592,27 @@ index 61c3731..93a5591 100644
  static void esp32_spi_transaction(Esp32SpiState *s, Esp32SpiTransaction *t)
  {
 +    /* PIN bit 0 disables CS0, the flash's; CS1 selects a PSRAM */
-+    if (s->main_flash && t->cmd_bytes && !(s->pin_reg & 1)) {
-+        esp32_spi_note_flash_command(s, t->cmd);
++    if (s->main_flash && !(s->pin_reg & 1)) {
++        qemu_irq_pulse(s->flash_used);
++        if (t->cmd_bytes) {
++            esp32_spi_note_flash_command(s, t->cmd);
++        }
 +    }
      esp32_spi_cs_set(s, 0);
      esp32_spi_txrx_buffer(s, &t->cmd, t->cmd_bytes, 0);
      esp32_spi_txrx_buffer(s, &t->addr, t->addr_bytes, 0);
-@@ -436,6 +502,8 @@ static void esp32_spi_init(Object *obj)
+@@ -436,6 +497,9 @@ static void esp32_spi_init(Object *obj)
  
      s->spi = ssi_create_bus(DEVICE(s), "spi");
      qdev_init_gpio_out_named(DEVICE(s), &s->cs_gpio[0], SSI_GPIO_CS, ESP32_SPI_CS_COUNT);
 +    qdev_init_gpio_in_named(DEVICE(s), esp32_spi_flash_suspend,
 +                            ESP32_SPI_FLASH_SUSPEND_GPIO, 1);
++    qdev_init_gpio_out_named(DEVICE(s), &s->flash_used, ESP32_SPI_FLASH_USED_GPIO, 1);
  }
  
  static Property esp32_spi_properties[] = {
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index 1cbaa45..0fa3db8 100644
+index 5c2d417..c454b30 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
 @@ -180,11 +180,15 @@ static const Esp32ResetSpec esp32_reset_specs[] = {
@@ -558,7 +641,7 @@ index 1cbaa45..0fa3db8 100644
  }
  
  void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
-@@ -217,6 +222,25 @@ void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
+@@ -217,6 +222,91 @@ void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
      esp32_soc_reset_with(soc, &esp32_reset_specs[kind]);
  }
  
@@ -581,18 +664,91 @@ index 1cbaa45..0fa3db8 100644
 +    s->supply_outside = outside;
 +}
 +
- /* CHIP_PU has to stay low this long to reset the chip (ESP32 datasheet v5.3, table 2-4, tRST) */
- #define ESP32_CHIP_PU_MIN_LOW_NS 50000
- 
-@@ -241,19 +265,28 @@ static void esp32_set_chip_enable(void *opaque, bool enabled)
++/* The controller of the main flash's programs and erases */
++#define ESP32_MAIN_FLASH_SPI 1
++
++/*
++ * The flash has a narrower range than the chip: 2.7 V to 3.6 V. Below 2.5 V it
++ * may ignore commands, and then takes up to 1.8 ms from 2.7 V until it is ready
++ * (GigaDevice GD25Q32C datasheet rev. 4.1, features and table 6, VWI and tVSL).
++ * The chip feeds it from its own supply, which is taken as the flash's.
++ */
++#define FLASH_SUPPLY_MIN_MV 2700
++#define FLASH_WRITE_INHIBIT_MAX_MV 2500
++#define FLASH_POWER_UP_NS 1800000
++
++/* Inputs that pulse at each use of the flash. A record has the input's number as its offset. */
++#define ESP32_FLASH_USED_GPIO "flash-used"
++enum {
++    FLASH_USED_THROUGH_CACHE,
++    FLASH_USED_BY_COMMAND,
++    FLASH_USERS,
++};
++
++static void esp32_watch_flash(Esp32SocState *s, bool watched)
++{
++    s->flash_watched = watched;
++    esp32_dport_watch_flash(&s->dport, watched);
++}
++
++/*
++ * The model answers every use of the flash. The first one while the flash may not
++ * be able to is reported, once for each time the supply leaves the range and for
++ * each start of the chip.
++ */
++static void esp32_flash_used(void *opaque, int user, int level)
++{
++    Esp32SocState *s = ESP32_SOC(opaque);
++
++    if (!level || !s->flash_watched) {
++        return;
++    }
++    esp32_watch_flash(s, false);
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < s->flash_ready_ns) {
++        esp32_trace_unmodelled("flash_supply", user, s->rtc_cntl.supply_mv);
++    }
++}
++
++static void esp32_check_flash_supply(Esp32SocState *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    unsigned mv = s->rtc_cntl.supply_mv;
++    bool was_low = s->flash_ready_ns == INT64_MAX;
++
++    if (mv >= FLASH_SUPPLY_MIN_MV) {
++        if (was_low) {
++            s->flash_ready_ns = now + (s->flash_starts_up ? FLASH_POWER_UP_NS : 0);
++        }
++        return;
++    }
++    if (!was_low) {
++        s->flash_starts_up = now < s->flash_ready_ns;
++        s->flash_ready_ns = INT64_MAX;
++        esp32_spi_flash_cut(&s->spi[ESP32_MAIN_FLASH_SPI]);
++        esp32_watch_flash(s, true);
++    }
++    s->flash_starts_up |= mv < FLASH_WRITE_INHIBIT_MAX_MV;
++}
++
+ /*
+  * CHIP_PU has to stay low this long to reset the chip, and before its first rise
+  * for the supply to settle (ESP32 datasheet v5.3, table 2-4, tRST and tSTBL)
+@@ -245,19 +335,33 @@ static void esp32_set_chip_enable(void *opaque, bool enabled)
+     if (!s->reset_done) {
+         return;
      }
-     if (s->chip_off) {
-         s->chip_off_ns = now;
+-    if (enabled && now - s->chip_off_ns < ESP32_CHIP_PU_MIN_LOW_NS) {
+-        /* The chip may not have been reset by this pulse; the model has */
+-        esp32_trace_unmodelled("chip_pu", 0, now - s->chip_off_ns);
++    if (s->chip_off) {
 +        /* The chip powers the flash, from VDD_SDIO (datasheet, section 2.5.3) */
 +        esp32_spi_flash_cut(&s->spi[ESP32_MAIN_FLASH_SPI]);
-     } else if (s->chip_off_ns && now - s->chip_off_ns < ESP32_CHIP_PU_MIN_LOW_NS) {
-         /* The chip may not have been reset by this pulse; the model has */
-         esp32_trace_unmodelled("chip_pu", 0, now - s->chip_off_ns);
++    } else {
++        if (now - s->chip_off_ns < ESP32_CHIP_PU_MIN_LOW_NS) {
++            /* The chip may not have been reset by this pulse; the model has */
++            esp32_trace_unmodelled("chip_pu", 0, now - s->chip_off_ns);
++        }
++        esp32_watch_flash(s, now < s->flash_ready_ns);
      }
      esp32_soc_reset_with(s, &esp32_reset_specs[ESP32_RESET_POWERON]);
 +    esp32_check_supply(s);
@@ -608,13 +764,14 @@ index 1cbaa45..0fa3db8 100644
      Esp32SocState *s = opaque;
  
      esp32_rtc_cntl_set_supply(&s->rtc_cntl, mv);
++    esp32_check_flash_supply(s);
 +    if (s->reset_done) {
 +        esp32_check_supply(s);
 +    }
  }
  
  static const Esp32LabPowerOps esp32_lab_power_ops = {
-@@ -311,6 +344,14 @@ static void esp32_power_up_cpu(XtensaCPU *cpu)
+@@ -315,6 +419,14 @@ static void esp32_power_up_cpu(XtensaCPU *cpu)
      env->ccount_time = env->time_base;
  }
  
@@ -629,7 +786,7 @@ index 1cbaa45..0fa3db8 100644
  static void esp32_dig_reset(void *opaque, int n, int level)
  {
      if (level) {
-@@ -359,10 +400,13 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -363,10 +475,13 @@ static void esp32_soc_reset(DeviceState *dev)
      Esp32SocState *s = ESP32_SOC(dev);
      bool power_down = s->chip_off && !s->chip_held;
      bool power_up = s->chip_held && !s->chip_off;
@@ -645,7 +802,7 @@ index 1cbaa45..0fa3db8 100644
          s->requested_reset = 0;
          return;
      }
-@@ -381,6 +425,9 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -385,6 +500,9 @@ static void esp32_soc_reset(DeviceState *dev)
          esp32_trace_reset(s->requested_reset, s->rtc_cntl.reset_cause[0],
                            s->rtc_cntl.reset_cause[1]);
      }
@@ -655,7 +812,7 @@ index 1cbaa45..0fa3db8 100644
      if (power_down) {
          esp32_clear_memories(s);
      }
-@@ -453,6 +500,8 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -457,6 +575,8 @@ static void esp32_soc_reset(DeviceState *dev)
          }
      }
      if (s->requested_reset & ESP32_SOC_RESET_PROCPU) {
@@ -664,7 +821,7 @@ index 1cbaa45..0fa3db8 100644
          xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
          remove_cpu_watchpoints(&s->cpu[0]);
          cpu_reset(CPU(&s->cpu[0]));
-@@ -711,6 +760,14 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -715,6 +835,18 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_DIG_RESET_GPIO, 0));
      qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CLK_UPDATE_GPIO, 0,
                                  qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
@@ -673,13 +830,17 @@ index 1cbaa45..0fa3db8 100644
 +    qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_FLASH_SUSPEND_GPIO, 0,
 +                                qdev_get_gpio_in_named(DEVICE(&s->spi[ESP32_MAIN_FLASH_SPI]),
 +                                                       ESP32_SPI_FLASH_SUSPEND_GPIO, 0));
++    qdev_connect_gpio_out_named(DEVICE(&s->spi[ESP32_MAIN_FLASH_SPI]), ESP32_SPI_FLASH_USED_GPIO, 0,
++                                qdev_get_gpio_in_named(dev, ESP32_FLASH_USED_GPIO, FLASH_USED_BY_COMMAND));
++    qdev_connect_gpio_out_named(DEVICE(&s->dport), ESP32_DPORT_FLASH_USED_GPIO, 0,
++                                qdev_get_gpio_in_named(dev, ESP32_FLASH_USED_GPIO, FLASH_USED_THROUGH_CACHE));
 +    qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_RF_POWER_DOWN_GPIO, 0,
 +                                qdev_get_gpio_in_named(DEVICE(&s->wifi),
 +                                                       ESP32_WIFI_RF_POWER_DOWN_GPIO, 0));
      for (int i = 0; i < ms->smp.cpus; ++i) {
          qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_RTC_CPU_RESET_GPIO, i,
                                      qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_RESET_GPIO, i));
-@@ -791,8 +848,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+@@ -795,8 +927,8 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
          const hwaddr spi_base[] = {
              DR_REG_SPI0_BASE, DR_REG_SPI1_BASE, DR_REG_SPI2_BASE, DR_REG_SPI3_BASE
          };
@@ -690,16 +851,17 @@ index 1cbaa45..0fa3db8 100644
          qdev_realize(DEVICE(&s->spi[i]), &s->periph_bus, &error_fatal);
  
          esp32_soc_add_periph_device(sys_mem, &s->spi[i], spi_base[i]);
-@@ -1027,6 +1084,7 @@ static void esp32_soc_init(Object *obj)
+@@ -1031,6 +1163,8 @@ static void esp32_soc_init(Object *obj)
      object_initialize_child(obj, "rgb", &s->rgb, TYPE_ESP_RGB);
  
      qdev_init_gpio_in_named(DEVICE(s), esp32_dig_reset, ESP32_RTC_DIG_RESET_GPIO, 1);
 +    qdev_init_gpio_in_named(DEVICE(s), esp32_brownout_reset, ESP32_RTC_BROWN_OUT_RESET_GPIO, 1);
++    qdev_init_gpio_in_named(DEVICE(s), esp32_flash_used, ESP32_FLASH_USED_GPIO, FLASH_USERS);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_stall, ESP32_RTC_CPU_STALL_GPIO, ESP32_CPU_COUNT);
      qdev_init_gpio_in_named(DEVICE(s), esp32_fault_stall, ESP32_FAULT_STALL_GPIO, ESP32_CPU_COUNT);
 diff --git a/hw/xtensa/esp32_fault.c b/hw/xtensa/esp32_fault.c
-index 5063a28..93514f5 100644
+index 5063a28..8490594 100644
 --- a/hw/xtensa/esp32_fault.c
 +++ b/hw/xtensa/esp32_fault.c
 @@ -18,7 +18,9 @@
@@ -707,9 +869,9 @@ index 5063a28..93514f5 100644
   *                                     rmt.idle_level.<C>, rmt.idle_enable.<C>,
   *                                     rmt.end_marker.<C> (channels 0 to 7)
 - *           | brownout
-+ *           | brownout                the enabled detector's output goes high as if
-+ *                                     the supply had fallen below every level; it
-+ *                                     goes low at the PRO CPU's next reset
++ *           | brownout                the enabled detector's output goes high, and
++ *                                     low again at the PRO CPU's next reset; the
++ *                                     supply stays what the lab script declares
   *
   * poweron is a reset of the whole chip, RTC domain included, with cause POWERON
   * for both CPUs, through the same path, pending-reset rule and F pair as the
@@ -725,14 +887,6 @@ index 5063a28..93514f5 100644
          break;
      case ACTION_POKE:
          refusal = fault_poke(e);
-@@ -545,6 +544,7 @@ static void fault_pad_high(void *opaque, unsigned pad, int64_t rise_ns)
-         return;
-     }
-     if (++e->rises == e->occurrence && (uint64_t)rise_ns + e->ns < sched->end_ns) {
-+        esp32_spi_flash_awaited(&e->soc->spi[ESP32_MAIN_FLASH_SPI]);
-         e->pending = true;
-         e->rise_ns = rise_ns;
-         timer_mod_ns(&e->timer, rise_ns);
 diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
 index 967b50d..b74bc01 100644
 --- a/include/hw/gpio/esp32_gpio.h
@@ -747,6 +901,32 @@ index 967b50d..b74bc01 100644
  typedef struct Esp32GpioClass {
      SysBusDeviceClass parent_class;
  } Esp32GpioClass;
+diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
+index b9d5538..e3a806d 100644
+--- a/include/hw/misc/esp32_dport.h
++++ b/include/hw/misc/esp32_dport.h
+@@ -64,6 +64,7 @@ typedef struct Esp32DportState {
+     qemu_irq appcpu_reset_req;
+     qemu_irq clk_update_req;
+     qemu_irq cache_ill_irq;
++    qemu_irq flash_used_gpio;
+     qemu_irq flash_enc_en_gpio;
+     qemu_irq flash_dec_en_gpio;
+     qemu_irq wifi_mac_rst_gpio;
+@@ -85,10 +86,13 @@ typedef struct Esp32DportState {
+ } Esp32DportState;
+ 
+ void esp32_dport_clear_ill_trap_state(Esp32DportState* s);
++void esp32_dport_watch_flash(Esp32DportState *s, bool watched);
+ 
+ #define ESP32_DPORT_APPCPU_STALL_GPIO   "appcpu-stall"
+ #define ESP32_DPORT_APPCPU_RESET_GPIO   "appcpu-reset"
+ #define ESP32_DPORT_CLK_UPDATE_GPIO     "clk-update"
++/* Pulses at each read through a cache while the flash is watched */
++#define ESP32_DPORT_FLASH_USED_GPIO     "flash-used"
+ #define ESP32_DPORT_CACHE_ILL_IRQ_GPIO  "cache-ill-irq"
+ #define ESP32_DPORT_FLASH_ENC_EN_GPIO   "flash-enc-en"
+ #define ESP32_DPORT_FLASH_DEC_EN_GPIO   "flash-dec-en"
 diff --git a/include/hw/misc/esp32_rtc_cntl.h b/include/hw/misc/esp32_rtc_cntl.h
 index 00d948b..cbacfd8 100644
 --- a/include/hw/misc/esp32_rtc_cntl.h
@@ -841,52 +1021,48 @@ index 47d2fe5..643cc75 100644
  
  #endif
 diff --git a/include/hw/ssi/esp32_spi.h b/include/hw/ssi/esp32_spi.h
-index 143cb21..67cad05 100644
+index 143cb21..c39c2d4 100644
 --- a/include/hw/ssi/esp32_spi.h
 +++ b/include/hw/ssi/esp32_spi.h
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,11 @@
  #define ESP32_SPI_CS_COUNT      3
  #define ESP32_SPI_BUF_WORDS     16
  
 +/* Input of the main flash's controller: its rise sends the flash a suspend command */
 +#define ESP32_SPI_FLASH_SUSPEND_GPIO "flash-suspend"
++/* Output of the main flash's controller: pulses at each command to the flash */
++#define ESP32_SPI_FLASH_USED_GPIO "flash-used"
 +
  typedef struct Esp32SpiState {
      SysBusDevice parent_obj;
  
-@@ -34,8 +37,27 @@ typedef struct Esp32SpiState {
+@@ -34,8 +39,21 @@ typedef struct Esp32SpiState {
      /* SPI1, the main flash controller: its receive path has input latency */
      bool main_flash;
      uint32_t data_reg[ESP32_SPI_BUF_WORDS];
 +    /* The flash's last program or erase command, and until when a slow flash is busy */
 +    uint8_t flash_write;
 +    int64_t flash_busy_until_ns;
-+    bool flash_seen_idle;       /* the guest has read the status register since then */
 +    bool flash_suspend;
++    qemu_irq flash_used;
  } Esp32SpiState;
  
 +/*
-+ * Something stops the flash in what it is doing: a suspend command, or the loss
-+ * of its power. A program or an erase that it may not have finished is reported
-+ * with its command and the longest time left in microseconds, since the model's
-+ * flash finishes each one at once.
++ * Something stops the flash in what it is doing: a suspend command, or a supply
++ * that leaves its range or fails. A program or an erase that it may not have
++ * finished is reported with its command and the longest time left in
++ * microseconds, since the model's flash finishes each one at once.
 + */
 +void esp32_spi_flash_cut(Esp32SpiState *s);
-+
-+/*
-+ * What follows is timed from an action of the guest. A program or an erase that
-+ * the guest saw finished before that action is finished on the chip too.
-+ */
-+void esp32_spi_flash_awaited(Esp32SpiState *s);
 +
  
  REG32(SPI_CMD, 0x00)
      FIELD(SPI_CMD, READ, 31, 1)
 diff --git a/include/hw/xtensa/esp32.h b/include/hw/xtensa/esp32.h
-index 2c4c923..1896667 100644
+index 2c4c923..e10b511 100644
 --- a/include/hw/xtensa/esp32.h
 +++ b/include/hw/xtensa/esp32.h
-@@ -78,6 +78,10 @@ typedef struct Esp32SocState {
+@@ -78,6 +78,16 @@ typedef struct Esp32SocState {
      /* The machine's first reset has run; the time the enable last fell */
      bool reset_done;
      int64_t chip_off_ns;
@@ -894,20 +1070,16 @@ index 2c4c923..1896667 100644
 +    bool reset_covered;
 +    /* The chip runs at a supply it is not specified for, which has been reported */
 +    bool supply_outside;
++    /* From when the flash takes commands, INT64_MAX while its supply is too low for them */
++    int64_t flash_ready_ns;
++    /* The supply was so low that the flash has to start up again */
++    bool flash_starts_up;
++    /* The next use of the flash is checked against that time */
++    bool flash_watched;
  
      /* Stall levels of scheduled faults (ESP32_FAULT_STALL_GPIO), per CPU */
      bool fault_stall[ESP32_CPU_COUNT];
-@@ -85,6 +89,9 @@ typedef struct Esp32SocState {
-     bool fault_failed;
- } Esp32SocState;
- 
-+/* The controller of the main flash's programs and erases */
-+#define ESP32_MAIN_FLASH_SPI 1
-+
- /* The largest virtual time the machine accepts for its bound and a schedule (900 s) */
- #define ESP32_TRACE_END_NS_MAX 900000000000ULL
- 
-@@ -104,6 +111,7 @@ typedef enum Esp32ResetKind {
+@@ -104,6 +114,7 @@ typedef enum Esp32ResetKind {
      ESP32_RESET_RTCWDT_SYS,
      ESP32_RESET_RTCWDT_RTC,
      ESP32_RESET_POWERON,
@@ -916,7 +1088,7 @@ index 2c4c923..1896667 100644
  
  /*
 diff --git a/tests/qtest/esp32-faults-test.c b/tests/qtest/esp32-faults-test.c
-index 33f5bdb..000a4c1 100644
+index 33f5bdb..9aa22c7 100644
 --- a/tests/qtest/esp32-faults-test.c
 +++ b/tests/qtest/esp32-faults-test.c
 @@ -36,7 +36,17 @@
@@ -994,7 +1166,7 @@ index 33f5bdb..000a4c1 100644
      g_ptr_array_unref(records);
      qtest_quit(qts);
      esp32_tap_close(&tap);
-@@ -1586,36 +1600,121 @@ static void test_poke_rmt_end_marker_upper_half(void)
+@@ -1586,36 +1600,125 @@ static void test_poke_rmt_end_marker_upper_half(void)
  
  
  /*
@@ -1050,43 +1222,47 @@ index 33f5bdb..000a4c1 100644
 +}
 +
 +/*
-+ * A brown-out timed from a pad's rise, and a page program. The guest reads the
-+ * flash as idle and raises the pad afterwards: the chip's flash is idle then too,
-+ * so the suspend command meets nothing. Without that read, or with a program after
-+ * the rise, the flash may be busy, and the record has the longest time left.
++ * A brown-out timed from a pad's rise, and a page program. The model's flash is
++ * idle at once, and the chip's may need 2.4 ms: neither a read of the status
++ * register nor the rise proves that it has finished, since the guest need not
++ * have waited. Only the time does.
 + */
 +static void test_brownout_after_a_rise_and_a_flash_write(void)
 +{
 +    static const struct {
-+        bool sees_idle;
++        bool reads_status;
 +        bool writes_after;
++        const char *delay_ns;
 +        const char *record;
 +    } cases[] = {
-+        { true, false, NULL },
-+        { false, false, "U 101000 spi_flash 2 8fc" },
-+        { true, true, "U 101000 spi_flash 2 8fc" },
++        { false, false, "100000", "U 101000 spi_flash 2 8fc" },
++        { true, false, "100000", "U 101000 spi_flash 2 8fc" },
++        { true, true, "100000", "U 101000 spi_flash 2 125c" },
++        { true, false, "2399999", "U 2400999 spi_flash 2 1" },
++        { true, false, "2400000", NULL },
 +    };
 +
 +    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
++        g_autofree char *schedule = g_strdup_printf("gpio5=H+%s:brownout", cases[i].delay_ns);
 +        Esp32TapFile tap;
 +        QTestState *qts;
 +        GPtrArray *records;
 +
 +        esp32_tap_open(&tap);
-+        qts = start_faults(&tap, "gpio5=H+100000:brownout");
++        qts = start_faults(&tap, schedule);
 +        qtest_writel(qts, RTCCNTL_BASE + RTC_BROWN_OUT, BROWN_OUT_IDF);
 +        qtest_clock_step(qts, 1000);
 +        flash_command(qts, SPI_PAGE_PROGRAM);
-+        if (cases[i].sees_idle) {
++        if (cases[i].reads_status) {
 +            flash_command(qts, SPI_READ_STATUS);
 +        }
 +        drive_pad5_high(qts);
 +        if (cases[i].writes_after) {
 +            flash_command(qts, SPI_PAGE_PROGRAM);
 +        }
-+        qtest_clock_step(qts, 100000);
++        qtest_clock_step(qts, 2400000);
 +        records = esp32_tap_records(&tap);
-+        g_assert_cmpint(find_line(records, "F 101000 0 end", 0), >=, 0);
++        g_assert_true(has_line_prefix(records, 0, records->len, "F "));
 +        if (cases[i].record) {
 +            g_assert_cmpint(find_line(records, cases[i].record, 0), >=, 0);
 +        } else {
@@ -1136,7 +1312,7 @@ index 33f5bdb..000a4c1 100644
      esp32_tap_close(&tap);
  }
  
-@@ -2062,7 +2161,7 @@ static void test_bound_with_tap_after_refusal_at_edge(void)
+@@ -2062,7 +2165,7 @@ static void test_bound_with_tap_after_refusal_at_edge(void)
      esp32_tap_close(&tap);
  }
  
@@ -1145,7 +1321,7 @@ index 33f5bdb..000a4c1 100644
  static void test_brownout_detect_survives_int_clear(void)
  {
      Esp32TapFile tap;
-@@ -2074,59 +2173,80 @@ static void test_brownout_detect_survives_int_clear(void)
+@@ -2074,59 +2177,80 @@ static void test_brownout_detect_survives_int_clear(void)
      qtest_writel(qts, RTCCNTL_BASE + RTC_INT_ENA, BROWNOUT_INT);
      qtest_clock_step(qts, 1000000);
      qtest_writel(qts, RTCCNTL_BASE + RTC_INT_CLR, BROWNOUT_INT);
@@ -1253,7 +1429,7 @@ index 33f5bdb..000a4c1 100644
      qtest_quit(qts);
      esp32_tap_close(&tap);
  }
-@@ -2357,7 +2477,7 @@ int main(int argc, char **argv)
+@@ -2357,7 +2481,7 @@ int main(int argc, char **argv)
      g_test_add_func("/xtensa/trace/esp32/faults/poke-out-sel-input-only-refused", test_poke_out_sel_input_only_refused);
      g_test_add_func("/xtensa/trace/esp32/faults/brownout-reset-value", test_brownout_reset_value);
      g_test_add_func("/xtensa/trace/esp32/faults/brownout-sets-detect-bit", test_brownout_sets_detect_bit);
@@ -1262,7 +1438,7 @@ index 33f5bdb..000a4c1 100644
      g_test_add_func("/xtensa/trace/esp32/faults/failure-and-bound-one-drain", test_failure_and_bound_one_drain);
      g_test_add_func("/xtensa/trace/esp32/faults/rmt-idle-poke-keeps-cursor", test_rmt_idle_poke_keeps_cursor);
      g_test_add_func("/xtensa/trace/esp32/faults/failed-entry-then-bound-no-certificate", test_failed_entry_then_bound_no_certificate);
-@@ -2373,7 +2493,9 @@ int main(int argc, char **argv)
+@@ -2373,7 +2497,9 @@ int main(int argc, char **argv)
      g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-end-marker-at-end", test_poke_rmt_end_marker_at_end);
      g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-end-marker-in-word-sent", test_poke_rmt_end_marker_in_word_sent);
      g_test_add_func("/xtensa/trace/esp32/faults/rmt-end-marker-unwritten-refused", test_rmt_end_marker_unwritten_refused);
@@ -1273,7 +1449,7 @@ index 33f5bdb..000a4c1 100644
      g_test_add_func("/xtensa/trace/esp32/faults/rmt-end-marker-no-marker-ahead-refused", test_rmt_end_marker_no_marker_ahead_refused);
      g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-gated-refused", test_poke_rmt_gated_refused);
      g_test_add_func("/xtensa/trace/esp32/faults/poke-rmt-reset-held-refused", test_poke_rmt_reset_held_refused);
-@@ -2388,7 +2510,7 @@ int main(int argc, char **argv)
+@@ -2388,7 +2514,7 @@ int main(int argc, char **argv)
      g_test_add_func("/xtensa/trace/esp32/faults/bound-with-tap-refusal-at-edge", test_bound_with_tap_after_refusal_at_edge);
      g_test_add_func("/xtensa/trace/esp32/faults/brownout-detect-survives-int-clear", test_brownout_detect_survives_int_clear);
      g_test_add_func("/xtensa/trace/esp32/faults/brownout-detect-survives-rewrite", test_brownout_detect_survives_rewrite);
@@ -1296,10 +1472,10 @@ index 1881f23..cce85bd 100644
    (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
 diff --git a/tests/qtest/trace-esp32-brownout-test.c b/tests/qtest/trace-esp32-brownout-test.c
 new file mode 100644
-index 0000000..b539780
+index 0000000..859e3bf
 --- /dev/null
 +++ b/tests/qtest/trace-esp32-brownout-test.c
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,851 @@
 +/*
 + * The brown-out detector of the classic ESP32 machine against the supply that
 + * the lab script declares (V lines): its output, its interrupt, its reset, and
@@ -1329,6 +1505,8 @@ index 0000000..b539780
 +#define BROWN_OUT_RESET_VALUE (LEVEL(2) | RST_WAIT(0x3ff))
 +/* The register as ESP-IDF v4.4.7 writes it for level 0 (brownout_hal_config) */
 +#define IDF_DETECTOR (ENA | RST_WAIT(0x3ff) | PD_RF_ENA | CLOSE_FLASH_ENA)
++/* The same at the highest level: 2.75 V trips it, and the flash is still in its range */
++#define HIGHEST_DETECTOR (IDF_DETECTOR | LEVEL(7))
 +
 +/* The longest RST_WAIT: 1023 cycles of the 150 kHz slow clock */
 +#define LONGEST_WAIT_NS 6820000
@@ -1347,6 +1525,17 @@ index 0000000..b539780
 +#define SPI_CE BIT(22)
 +#define SPI_PIN 0x34
 +#define SPI_PIN_CS1_ONLY 5
++/* GD25Q32C, table 6: from the lowest supply until the flash takes a command, tVSL */
++#define FLASH_POWER_UP_NS 1800000
++
++/* The PRO CPU's cache: its enable, entries of the data and the instruction bus, and their addresses */
++#define DPORT_PRO_CACHE_CTRL 0x3ff00040
++#define CACHE_ENA BIT(3)
++#define PRO_DROM0_ENTRIES 0x3ff10000
++#define PRO_IRAM0_ENTRY_0D 0x3ff10134
++#define DROM0 0x3f400000
++#define IRAM0_PAGE_0D 0x400d0000
++#define CACHE_PAGE_BYTES 0x10000
 +
 +#define FE_BASE 0x3ff46000
 +#define WIFI_BASE 0x3ff73000
@@ -1677,10 +1866,10 @@ index 0000000..b539780
 +/* CLOSE_FLASH_ENA sends a suspend command, which an idle flash ignores: reads go on */
 +static void test_idle_flash_answers(void)
 +{
-+    QTestState *qts = start_with_flash("V 5000000 2400\nV 6000000 3300\n");
++    QTestState *qts = start_with_flash("V 5000000 2750\nV 6000000 3300\n");
 +
 +    program_flash_word(qts, 0x9000, 0x0badcafe);
-+    write_detector(qts, IDF_DETECTOR);
++    write_detector(qts, HIGHEST_DETECTOR);
 +    qtest_clock_step(qts, 5000000);
 +    g_assert_true(detected(qts));
 +    g_assert_cmphex(flash_word(qts, 0x9000), ==, 0x0badcafe);
@@ -1709,16 +1898,16 @@ index 0000000..b539780
 +        int64_t low_ns;
 +        const char *records;
 +    } cases[] = {
-+        { false, IDF_DETECTOR, 1000000, "U 1000000 spi_flash 2 578\n" },
-+        { false, IDF_DETECTOR, LONGEST_PROGRAM_NS - 1, "U 2399999 spi_flash 2 1\n" },
-+        { false, IDF_DETECTOR, LONGEST_PROGRAM_NS, "" },
-+        { false, IDF_DETECTOR & ~CLOSE_FLASH_ENA, 1000000, "" },
-+        { true, IDF_DETECTOR, LONGEST_ERASE_NS - 1, "U 299999999 spi_flash 20 1\n" },
-+        { true, IDF_DETECTOR, LONGEST_ERASE_NS, "" },
++        { false, HIGHEST_DETECTOR, 1000000, "U 1000000 spi_flash 2 578\n" },
++        { false, HIGHEST_DETECTOR, LONGEST_PROGRAM_NS - 1, "U 2399999 spi_flash 2 1\n" },
++        { false, HIGHEST_DETECTOR, LONGEST_PROGRAM_NS, "" },
++        { false, HIGHEST_DETECTOR & ~CLOSE_FLASH_ENA, 1000000, "" },
++        { true, HIGHEST_DETECTOR, LONGEST_ERASE_NS - 1, "U 299999999 spi_flash 20 1\n" },
++        { true, HIGHEST_DETECTOR, LONGEST_ERASE_NS, "" },
 +    };
 +
 +    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
-+        g_autofree char *script = g_strdup_printf("V %" PRId64 " 2400\n", cases[i].low_ns);
++        g_autofree char *script = g_strdup_printf("V %" PRId64 " 2750\n", cases[i].low_ns);
 +        QTestState *qts = start_with_flash(script);
 +
 +        write_detector(qts, cases[i].detector);
@@ -1734,7 +1923,7 @@ index 0000000..b539780
 +    }
 +}
 +
-+/* A program command for the PSRAM's chip select is none of the flash's */
++/* A program command for the PSRAM's chip select is none of the flash's, before the dip and in it */
 +static void test_suspend_and_another_chip(void)
 +{
 +    QTestState *qts = start_with_flash("V 1000000 2400\n");
@@ -1744,6 +1933,7 @@ index 0000000..b539780
 +    program_flash_word(qts, 0x9000, 0x0badcafe);
 +    qtest_clock_step(qts, 1000000);
 +    g_assert_true(detected(qts));
++    program_flash_word(qts, 0x9000, 0x0badcafe);
 +    expect_records('U', "");
 +    stop(qts);
 +}
@@ -1782,6 +1972,155 @@ index 0000000..b539780
 +    program_flash_word(qts, 0x9000, 0x0badcafe);
 +    qtest_clock_step(qts, 2000000);
 +    expect_records('U', "U 1000000 spi_flash 2 578\n");
++    stop(qts);
++}
++
++/*
++ * The flash is specified from 2.7 V. The model answers a read at a lower supply as
++ * usual, and reports the first use of each dip with the voltage: here a command of
++ * the controller, 1.
++ */
++static void test_flash_used_below_its_range(void)
++{
++    QTestState *qts = start_with_flash("V 0 3300\nV 1000 2700\nV 2000 2699\nV 3000 2600\n"
++                                       "V 4000 3300\nV 5000 2600\n");
++
++    program_flash_word(qts, 0x9000, 0x0badcafe);
++    for (unsigned line = 0; line < 6; line++) {
++        g_assert_cmphex(flash_word(qts, 0x9000), ==, 0x0badcafe);
++        g_assert_cmphex(flash_word(qts, 0x9000), ==, 0x0badcafe);
++        qtest_clock_step(qts, 1000);
++    }
++    expect_records('U', "U 2000 spi_flash 2 95e\nU 2000 flash_supply 1 a8b\n"
++                        "U 5000 flash_supply 1 a28\n");
++    stop(qts);
++}
++
++/* A dip in which nothing uses the flash is none of its concern, and nor is a run without a V line */
++static void test_flash_unused_below_its_range(void)
++{
++    static const char *const scripts[] = { "V 1000 2600\nV 2000 3300\n", "" };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(scripts); i++) {
++        QTestState *qts = start_with_flash(scripts[i]);
++
++        g_assert_cmphex(flash_word(qts, 0x9000), ==, UINT32_MAX);
++        qtest_clock_step(qts, 2000);
++        g_assert_cmphex(flash_word(qts, 0x9000), ==, UINT32_MAX);
++        expect_records('U', "");
++        stop(qts);
++    }
++}
++
++/*
++ * Below 2.5 V the flash may stop taking commands (VWI), and then it needs tVSL from
++ * 2.7 V until it is ready. A dip in that time starts it again.
++ */
++static void test_flash_is_not_ready_after_a_deep_dip(void)
++{
++    static const struct {
++        const char *script;
++        int64_t used_ns;
++        const char *records;
++    } cases[] = {
++        { "V 1000 2500\nV 2000 3300\n", 2000, "" },
++        { "V 1000 2499\nV 2000 3300\n",
++          2000 + FLASH_POWER_UP_NS - 1, "U 1801999 flash_supply 1 ce4\n" },
++        { "V 1000 2499\nV 2000 3300\n", 2000 + FLASH_POWER_UP_NS, "" },
++        { "V 1000 2499\nV 2000 3300\nV 3000 2600\nV 4000 3300\n",
++          2000 + FLASH_POWER_UP_NS, "U 1802000 flash_supply 1 ce4\n" },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
++        QTestState *qts = start_with_flash(cases[i].script);
++
++        qtest_clock_step(qts, cases[i].used_ns);
++        flash_word(qts, 0x9000);
++        expect_records('U', cases[i].records);
++        stop(qts);
++    }
++}
++
++/* A read through the cache, 0, of data or code. A page that no entry maps is no use of the flash. */
++static void test_flash_read_through_the_cache(void)
++{
++    static const struct {
++        uint32_t address;
++        uint32_t expected;
++        const char *records;
++    } cases[] = {
++        { DROM0 + 0x9000, 0x0badcafe, "U 3000000 flash_supply 0 a28\n" },
++        { IRAM0_PAGE_0D + 0x9000, 0x0badcafe, "U 3000000 flash_supply 0 a28\n" },
++        { DROM0 + CACHE_PAGE_BYTES, 0xbaadbaad, "" },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
++        QTestState *qts = start_with_flash("V 3000000 2600\nV 4000000 3300\n");
++
++        program_flash_word(qts, 0x9000, 0x0badcafe);
++        qtest_writel(qts, PRO_DROM0_ENTRIES, 0);
++        qtest_writel(qts, PRO_DROM0_ENTRIES + 4, BIT(8));
++        qtest_writel(qts, PRO_IRAM0_ENTRY_0D, 0);
++        qtest_writel(qts, DPORT_PRO_CACHE_CTRL, CACHE_ENA);
++        g_assert_cmphex(qtest_readl(qts, cases[i].address), ==, cases[i].expected);
++        for (unsigned step = 0; step < 4; step++) {
++            qtest_clock_step(qts, 1000000);
++            g_assert_cmphex(qtest_readl(qts, cases[i].address), ==, cases[i].expected);
++            g_assert_cmphex(qtest_readl(qts, cases[i].address), ==, cases[i].expected);
++        }
++        expect_records('U', cases[i].records);
++        stop(qts);
++    }
++}
++
++/* The guest switches its cache off and on to write the flash: it is filled again in the dip */
++static void test_flash_cache_filled_below_its_range(void)
++{
++    QTestState *qts = start_with_flash("V 3000000 2600\nV 4000000 3300\n");
++
++    program_flash_word(qts, 0x9000, 0x0badcafe);
++    program_flash_word(qts, 0x19000, 0x0badbeef);
++    qtest_writel(qts, PRO_DROM0_ENTRIES, 0);
++    qtest_writel(qts, DPORT_PRO_CACHE_CTRL, CACHE_ENA);
++    g_assert_cmphex(qtest_readl(qts, DROM0 + 0x9000), ==, 0x0badcafe);
++    qtest_clock_step(qts, 3000000);
++    qtest_writel(qts, DPORT_PRO_CACHE_CTRL, 0);
++    qtest_writel(qts, PRO_DROM0_ENTRIES, 1);
++    qtest_writel(qts, DPORT_PRO_CACHE_CTRL, CACHE_ENA);
++    qtest_clock_step(qts, 1000);
++    g_assert_cmphex(qtest_readl(qts, DROM0 + 0x9000), ==, 0x0badbeef);
++    qtest_clock_step(qts, 1000000);
++    g_assert_cmphex(qtest_readl(qts, DROM0 + 0x9000), ==, 0x0badbeef);
++    expect_records('U', "U 3000000 spi_flash 2 708\nU 3001000 flash_supply 0 a28\n");
++    stop(qts);
++}
++
++/* Each start of the chip is judged anew: the ROM reads the flash first */
++static void test_flash_used_after_a_start_below_its_range(void)
++{
++    QTestState *qts = start_with_flash("V 0 2600\nE 2000 0\nE 100000 1\n"
++                                       "E 200000 0\nV 250000 3300\nE 300000 1\n");
++
++    qtest_clock_step(qts, 1000);
++    flash_word(qts, 0x9000);
++    flash_word(qts, 0x9000);
++    qtest_clock_step(qts, 100000);
++    flash_word(qts, 0x9000);
++    flash_word(qts, 0x9000);
++    qtest_clock_step(qts, 200000);
++    flash_word(qts, 0x9000);
++    expect_records('U', "U 1000 flash_supply 1 a28\nU 101000 flash_supply 1 a28\n");
++    stop(qts);
++}
++
++/* A write that the flash may still be doing when its supply leaves the range, with the detector off */
++static void test_flash_range_left_in_a_write(void)
++{
++    QTestState *qts = start_with_flash("V 1000000 2700\nV 1100000 2699\nV 1200000 2600\n");
++
++    program_flash_word(qts, 0x9000, 0x0badcafe);
++    qtest_clock_step(qts, 2000000);
++    expect_records('U', "U 1100000 spi_flash 2 514\n");
 +    stop(qts);
 +}
 +
@@ -1965,6 +2304,13 @@ index 0000000..b539780
 +        { "flash/suspend-and-another-chip", test_suspend_and_another_chip },
 +        { "flash/writes-add-up", test_flash_writes_add_up },
 +        { "flash/power-cut-in-a-write", test_power_cut_in_a_write },
++        { "flash/used-below-its-range", test_flash_used_below_its_range },
++        { "flash/unused-below-its-range", test_flash_unused_below_its_range },
++        { "flash/not-ready-after-a-deep-dip", test_flash_is_not_ready_after_a_deep_dip },
++        { "flash/read-through-the-cache", test_flash_read_through_the_cache },
++        { "flash/cache-filled-below-its-range", test_flash_cache_filled_below_its_range },
++        { "flash/used-after-a-start-below-its-range", test_flash_used_after_a_start_below_its_range },
++        { "flash/range-left-in-a-write", test_flash_range_left_in_a_write },
 +        { "radio/off-while-low", test_radio_is_off_while_low },
 +        { "radio/used-after-a-dip", test_radio_used_after_a_dip },
 +        { "radio/sends-after-a-dip", test_radio_sends_after_a_dip },

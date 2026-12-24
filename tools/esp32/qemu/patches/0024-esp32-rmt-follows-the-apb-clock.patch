@@ -25,7 +25,7 @@ the cycle in progress starts again.
  3 files changed, 127 insertions(+), 26 deletions(-)
 
 diff --git a/hw/misc/esp32_rmt.c b/hw/misc/esp32_rmt.c
-index 8abcd37..858cd87 100644
+index 6e64c8b..14aead3 100644
 --- a/hw/misc/esp32_rmt.c
 +++ b/hw/misc/esp32_rmt.c
 @@ -21,6 +21,8 @@
@@ -37,7 +37,7 @@ index 8abcd37..858cd87 100644
   * FIFO data writes are reported and ignored. Live divider, source, carrier,
   * ownership and threshold limit changes, and disabling the idle output of an
   * idle channel, are reported. Unsupported reads return zero and are reported
-@@ -131,7 +133,6 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
+@@ -132,7 +134,6 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
   * synthetic tags. Reports at guest addresses include applied or ignored
   * writes, start refusals, and transmission region exhaustion.
   */
@@ -45,7 +45,7 @@ index 8abcd37..858cd87 100644
  /* The clock gate turned off, and the reset asserted, during a transmission */
  #define RMT_TAG_PERIP_CLK 0x1001
  #define RMT_TAG_PERIP_RST 0x1002
-@@ -217,8 +218,37 @@ void esp32_rmt_cancel_for_reset(Esp32RmtState *s)
+@@ -218,8 +219,37 @@ void esp32_rmt_cancel_for_reset(Esp32RmtState *s)
   */
  static int64_t esp32_rmt_edge_ns(const Esp32RmtChannel *c, uint64_t ticks)
  {
@@ -85,7 +85,7 @@ index 8abcd37..858cd87 100644
  }
  
  /* RAM index of a word of channel ch's region: the RAM is a ring (TRM 30.2.2) */
-@@ -349,8 +379,8 @@ static void esp32_rmt_end(Esp32RmtState *s, unsigned ch, unsigned marker_level)
+@@ -350,8 +380,8 @@ static void esp32_rmt_end(Esp32RmtState *s, unsigned ch, unsigned marker_level)
   * CPU idle, arming the timer can step the clock (see esp32_fault.c).
   *
   * The first entry is read in the tx_start write, so its start latency is zero.
@@ -96,7 +96,7 @@ index 8abcd37..858cd87 100644
   * backdated to the deadline. See esp32_trace.c for the tap clock's behaviour:
   * fixed shift 3 instruction-budget rounding adds 0 to 7 ns, not a bound on
   * dispatch; idle sleep=off advances exactly to the next eligible deadline,
-@@ -476,7 +506,8 @@ static void esp32_rmt_start(Esp32RmtState *s, unsigned ch)
+@@ -477,7 +507,8 @@ static void esp32_rmt_start(Esp32RmtState *s, unsigned ch)
      c->latched_mem = mem;
      c->tick_div = div ? div : 256;
      c->tick_hz = ref_apb ? s->apb_freq : REF_TICK_HZ;
@@ -106,7 +106,7 @@ index 8abcd37..858cd87 100644
      c->ticks = 0;
      c->tx_state = ESP32_RMT_TX_SEND;
      if ((c->tx_lim & RMT_TX_LIM_MASK) == 0) {
-@@ -971,8 +1002,7 @@ static void esp32_rmt_get_apb_freq(Object *obj, Visitor *v, const char *name,
+@@ -985,8 +1016,7 @@ static void esp32_rmt_get_apb_freq(Object *obj, Visitor *v, const char *name,
  
  /*
   * The APB frequency follows the clock configuration. A zero frequency would
@@ -116,7 +116,7 @@ index 8abcd37..858cd87 100644
   */
  static void esp32_rmt_set_apb_freq(Object *obj, Visitor *v, const char *name,
                                     void *opaque, Error **errp)
-@@ -987,10 +1017,10 @@ static void esp32_rmt_set_apb_freq(Object *obj, Visitor *v, const char *name,
+@@ -1001,10 +1031,10 @@ static void esp32_rmt_set_apb_freq(Object *obj, Visitor *v, const char *name,
          error_setg(errp, "RMT apb_freq must not be zero");
          return;
      }
@@ -149,7 +149,7 @@ index 40ed633..3cdad8b 100644
      QEMUTimer timer;
  } Esp32RmtChannel;
 diff --git a/tests/qtest/trace-esp32-rmt-test.c b/tests/qtest/trace-esp32-rmt-test.c
-index 9f2bfe6..42bea22 100644
+index 39c138c..c57c019 100644
 --- a/tests/qtest/trace-esp32-rmt-test.c
 +++ b/tests/qtest/trace-esp32-rmt-test.c
 @@ -1578,28 +1578,93 @@ static void test_carrier_enable_while_active(void)
@@ -257,7 +257,7 @@ index 9f2bfe6..42bea22 100644
      stop(qts);
  }
  
-@@ -4616,8 +4681,12 @@ int main(int argc, char **argv)
+@@ -4673,8 +4738,12 @@ int main(int argc, char **argv)
                     test_change_source_while_active);
      qtest_add_func("/trace/esp32/rmt/carrier-enable-active",
                     test_carrier_enable_while_active);

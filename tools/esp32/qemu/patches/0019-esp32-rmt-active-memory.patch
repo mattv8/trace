@@ -19,11 +19,16 @@ threshold event each time TX_LIM 32-bit items have been sent. Report a
 limit of 0 at the start, and a limit changed during a transmission.
 
 Keep track of the words written since the last reset of the block: the
-manual gives the memory no reset value. Reading any other word is reported
-with tag 0x1005 and the word's offset. The output is unknown from there, no
-interrupt comes, and only a reset of the block ends that state. The GPIO
-matrix input takes a negative level as unknown, and each pad that drives
-the signal reads x; nothing else in the GPIO model changes.
+manual gives the memory no reset value. A transmitter that reads any other
+word is reported with tag 0x1005 and the word's offset. Its output is
+unknown from there, no interrupt comes, and only a reset of the block ends
+that state. The GPIO matrix input takes a negative level as unknown, and
+each pad that drives the signal reads x; nothing else in the GPIO model
+changes.
+
+Firmware that reads such a word could act on the value, or write it back,
+and the word would count as written: the read is reported with tag 0x1004.
+So is a read of any word while FIFO_MASK is clear, as a write already is.
 
 Running past the region without the wraparound stays reported. It now
 raises the error interrupt and MEM_EMPTY, and the output is unknown. With
@@ -53,6 +58,8 @@ Cases of patches 0008 and 0012 that expected the earlier behaviour, below
 - threshold/report-at-count, report-unmasked, second-tx, limit-one and
   nonzero-marker expected a report where the event was due; threshold/repeats,
   enable-gates-line, second-transmission and marker-word replace them.
+- ram-fifo-mask-clear, gated/ and held/writes-no-effect, narrow/held-ram-*: a
+  read of memory is reported where its value is not known.
 - idle/disabled-reported and idle/live-clear-transmitting expected a report
   where the marker's level applies; idle/disabled-* replace them.
 - rmt-end-marker-after-wrap: an overwrite many words ahead is not reported.
@@ -80,10 +87,10 @@ index 4b3aba9..f239aee 100644
  }
  
 diff --git a/hw/misc/esp32_rmt.c b/hw/misc/esp32_rmt.c
-index 03d9dbb..8abcd37 100644
+index 03d9dbb..6e64c8b 100644
 --- a/hw/misc/esp32_rmt.c
 +++ b/hw/misc/esp32_rmt.c
-@@ -3,22 +3,28 @@
+@@ -3,22 +3,29 @@
   * SPDX-License-Identifier: GPL-2.0-or-later
   *
   * Modelled: transmission of channel memory through each channel's matrix
@@ -119,11 +126,12 @@ index 03d9dbb..8abcd37 100644
 + * FIFO data writes are reported and ignored. Live divider, source, carrier,
 + * ownership and threshold limit changes, and disabling the idle output of an
 + * idle channel, are reported. Unsupported reads return zero and are reported
-+ * because firmware could act on the invented value.
++ * because firmware could act on the invented value. So are reads of memory that
++ * was never written, which return what the emulator holds.
   *
   * Delivered aligned writes narrower than a word are reported and ignored;
   * an outer transfer may split into several accesses, each handled separately.
-@@ -76,6 +82,13 @@ FIELD(RMT_CONF1, REF_ALWAYS_ON, 17, 1)
+@@ -76,6 +83,13 @@ FIELD(RMT_CONF1, REF_ALWAYS_ON, 17, 1)
  FIELD(RMT_CONF1, IDLE_OUT_LV, 18, 1)
  FIELD(RMT_CONF1, IDLE_OUT_EN, 19, 1)
  
@@ -137,7 +145,7 @@ index 03d9dbb..8abcd37 100644
  FIELD(RMT_APB_CONF, FIFO_MASK, 0, 1)
  FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
  
-@@ -83,8 +96,10 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
+@@ -83,8 +97,10 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
  #define RMT_ENTRY_LEVEL_BIT 15
  #define RMT_ENTRY_PERIOD_MASK 0x7fff
  
@@ -149,7 +157,7 @@ index 03d9dbb..8abcd37 100644
  /* RMT_TX_LIM_CHn is 9 bits (bits 8 to 0; SDK rmt_reg.h) */
  #define RMT_TX_LIM_MASK 0x1ffu
  
-@@ -107,8 +122,10 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
+@@ -107,8 +123,10 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
   * APB_CTRL tick configuration, which the model does not hold.
   */
  #define REF_TICK_HZ 1000000ULL
@@ -161,14 +169,15 @@ index 03d9dbb..8abcd37 100644
  /*
   * Report offsets below 0x1000 identify guest addresses; 0x1000 and above are
   * synthetic tags. Reports at guest addresses include applied or ignored
-@@ -118,15 +135,23 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
+@@ -118,15 +136,23 @@ FIELD(RMT_APB_CONF, MEM_TX_WRAP_EN, 1, 1)
  /* The clock gate turned off, and the reset asserted, during a transmission */
  #define RMT_TAG_PERIP_CLK 0x1001
  #define RMT_TAG_PERIP_RST 0x1002
 -/* A threshold use (TX_LIM reached by the fetches of one transmission) */
 +/* A threshold limit of 0, or one changed during a transmission: its value */
  #define RMT_TAG_THRESHOLD 0x1003
- /* A read of an unmodelled location, with the aligned word offset as value */
+-/* A read of an unmodelled location, with the aligned word offset as value */
++/* A read of a value the model does not know: the aligned word offset */
  #define RMT_TAG_READ 0x1004
 +/* The transmitter read a word that was never written: its RAM offset is the value */
 +#define RMT_TAG_UNWRITTEN 0x1005
@@ -188,7 +197,7 @@ index 03d9dbb..8abcd37 100644
              return true;
          }
      }
-@@ -148,17 +173,21 @@ static void esp32_rmt_signal_config(unsigned ch)
+@@ -148,17 +174,21 @@ static void esp32_rmt_signal_config(unsigned ch)
      esp32_trace_signal_config(ESP32_RMT_SIG_OUT0 + ch);
  }
  
@@ -214,7 +223,7 @@ index 03d9dbb..8abcd37 100644
  {
      Esp32RmtChannel *c = &s->chan[ch];
  
-@@ -168,27 +197,6 @@ static void esp32_rmt_set_level(Esp32RmtState *s, unsigned ch, unsigned level)
+@@ -168,27 +198,6 @@ static void esp32_rmt_set_level(Esp32RmtState *s, unsigned ch, unsigned level)
      }
  }
  
@@ -242,7 +251,7 @@ index 03d9dbb..8abcd37 100644
  /*
   * A machine reset that includes the peripherals: every transmission stops at
   * once, without a report. The R record has already named the reset, and the
-@@ -197,9 +205,8 @@ static void esp32_rmt_halt(Esp32RmtState *s, unsigned ch)
+@@ -197,9 +206,8 @@ static void esp32_rmt_halt(Esp32RmtState *s, unsigned ch)
  void esp32_rmt_cancel_for_reset(Esp32RmtState *s)
  {
      for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
@@ -254,7 +263,7 @@ index 03d9dbb..8abcd37 100644
      }
  }
  
-@@ -214,47 +221,134 @@ static int64_t esp32_rmt_edge_ns(const Esp32RmtChannel *c, uint64_t ticks)
+@@ -214,47 +222,134 @@ static int64_t esp32_rmt_edge_ns(const Esp32RmtChannel *c, uint64_t ticks)
                                    NANOSECONDS_PER_SECOND, c->tick_hz);
  }
  
@@ -293,15 +302,10 @@ index 03d9dbb..8abcd37 100644
 +
 +/* The first entry sent of a word is its low half (TRM 30.2.4) */
 +static uint32_t esp32_rmt_entry(uint32_t word, bool second)
- {
--    uint32_t word = s->ram[(ch * ESP32_RMT_BLOCK_WORDS + index / 2) %
--                           ESP32_RMT_RAM_WORDS];
--    uint32_t entry = (index & 1) ? word >> 16 : word & 0xffff;
++{
 +    return second ? word >> 16 : word & 0xffff;
 +}
- 
--    *period = entry & RMT_ENTRY_PERIOD_MASK;
--    *level = (entry >> RMT_ENTRY_LEVEL_BIT) & 1;
++
 +/* A zero period is the end marker, in either entry of a word (TRM 30.2.2) */
 +static bool esp32_rmt_is_marker(uint32_t entry)
 +{
@@ -310,10 +314,25 @@ index 03d9dbb..8abcd37 100644
 +
 +/* Whether the transmitter reads another word when it has sent this one */
 +static bool esp32_rmt_reads_on(const Esp32RmtChannel *c)
-+{
+ {
+-    uint32_t word = s->ram[(ch * ESP32_RMT_BLOCK_WORDS + index / 2) %
+-                           ESP32_RMT_RAM_WORDS];
+-    uint32_t entry = (index & 1) ? word >> 16 : word & 0xffff;
 +    return c->tx_state == ESP32_RMT_TX_SEND &&
 +           (c->second_entry ||
 +            !esp32_rmt_is_marker(esp32_rmt_entry(c->word, true)));
++}
+ 
+-    *period = entry & RMT_ENTRY_PERIOD_MASK;
+-    *level = (entry >> RMT_ENTRY_LEVEL_BIT) & 1;
++/*
++ * The transmitter goes on from here in a way that is not known. Nothing it does
++ * is modelled any more: its timer is not armed again, and no interrupt comes.
++ */
++static void esp32_rmt_lose_track(Esp32RmtState *s, unsigned ch)
++{
++    s->chan[ch].tx_state = ESP32_RMT_TX_UNKNOWN;
++    esp32_rmt_set_level(s, ch, RMT_LEVEL_UNKNOWN);
  }
  
  /*
@@ -325,22 +344,12 @@ index 03d9dbb..8abcd37 100644
 - * first fetch. A change to the stored limit word during transmission uses the
 - * same report latch: reserved high bits alone also trigger it, with the same
 - * nine-bit reported value.
-+ * The transmitter goes on from here in a way that is not known. Nothing it does
-+ * is modelled any more: its timer is not armed again, and no interrupt comes.
-  */
--static void esp32_rmt_threshold_use(Esp32RmtState *s, unsigned ch)
-+static void esp32_rmt_lose_track(Esp32RmtState *s, unsigned ch)
-+{
-+    s->chan[ch].tx_state = ESP32_RMT_TX_UNKNOWN;
-+    esp32_rmt_set_level(s, ch, RMT_LEVEL_UNKNOWN);
-+}
-+
-+/*
 + * The transmitter has read past its region without the wraparound: the error
 + * interrupt (TRM 30.2.6: "tries to read data from RAM when the RAM is empty").
 + * What it does then is not documented. Reported at the first word beyond the
 + * region, with the number of entries sent.
-+ */
+  */
+-static void esp32_rmt_threshold_use(Esp32RmtState *s, unsigned ch)
 +static void esp32_rmt_run_out(Esp32RmtState *s, unsigned ch)
 +{
 +    uint32_t region = esp32_rmt_region_words(&s->chan[ch]);
@@ -376,18 +385,15 @@ index 03d9dbb..8abcd37 100644
 +        esp32_rmt_report(RMT_TAG_UNWRITTEN, RMT_RAM_BASE + 4 * index);
 +        esp32_rmt_lose_track(s, ch);
 +        return false;
-     }
++    }
 +    c->current = word;
 +    c->word = s->ram[index];
 +    c->next = word + 1;
 +    c->read_address = ch * ESP32_RMT_BLOCK_WORDS + c->next;
 +    return true;
- }
- 
- /*
-- * Applies the next entry's level and arms the end of that entry. A zero
-- * period is the end marker: the channel goes idle and raises tx end. The
-- * first entry is read in the tx_start write, so its start latency is zero.
++}
++
++/*
 + * The end marker: the channel returns to idle and raises its end interrupt (TRM
 + * 30.2.4). With IDLE_OUT_EN clear, a marker of level 1 is reported: the two
 + * sources of esp32_rmt_idle_level differ on the level that follows it.
@@ -398,16 +404,19 @@ index 03d9dbb..8abcd37 100644
 +
 +    if (marker_level && !FIELD_EX32(c->conf1, RMT_CONF1, IDLE_OUT_EN)) {
 +        esp32_rmt_report(RMT_CONF1(ch), c->conf1);
-+    }
+     }
 +    c->tx_state = ESP32_RMT_TX_IDLE;
 +    c->next_certain = false;
 +    c->marker_level = marker_level ? RMT_LEVEL_UNKNOWN : 0;
 +    esp32_rmt_set_level(s, ch, esp32_rmt_idle_level(c));
 +    s->int_raw |= RMT_TX_END_INT(ch);
 +    esp32_rmt_update_irq(s);
-+}
-+
-+/*
+ }
+ 
+ /*
+- * Applies the next entry's level and arms the end of that entry. A zero
+- * period is the end marker: the channel goes idle and raises tx end. The
+- * first entry is read in the tx_start write, so its start latency is zero.
 + * Applies an entry's level and arms its end, the last thing it does: with every
 + * CPU idle, arming the timer can step the clock (see esp32_fault.c).
 + *
@@ -415,7 +424,7 @@ index 03d9dbb..8abcd37 100644
   * Deadlines are absolute from the start of the transmission and do not
   * accumulate. Edges are recorded at the clock read by their callback, never
   * backdated to the deadline. See esp32_trace.c for the tap clock's behaviour:
-@@ -269,49 +363,77 @@ static void esp32_rmt_threshold_use(Esp32RmtState *s, unsigned ch)
+@@ -269,49 +364,77 @@ static void esp32_rmt_threshold_use(Esp32RmtState *s, unsigned ch)
   * an explicit low entry, so its closing edge does not depend on marker latency.
   * Absolute times need not be multiples of 8 ns.
   */
@@ -439,8 +448,10 @@ index 03d9dbb..8abcd37 100644
 -                         ESP32_RMT_BLOCK_WORDS * c->latched_mem) %
 -                         ESP32_RMT_RAM_WORDS), c->entry);
 -        esp32_rmt_halt(s, ch);
--        return;
--    }
++    if (esp32_rmt_is_marker(entry)) {
++        esp32_rmt_end(s, ch, level);
+         return;
+     }
 -    esp32_rmt_fetch(s, ch, c->entry, &period, &level);
 -    c->fetched++;
 -    esp32_rmt_threshold_use(s, ch);
@@ -448,10 +459,8 @@ index 03d9dbb..8abcd37 100644
 -        esp32_rmt_stop(s, ch);
 -        s->int_raw |= RMT_TX_END_INT(ch);
 -        esp32_rmt_update_irq(s);
-+    if (esp32_rmt_is_marker(entry)) {
-+        esp32_rmt_end(s, ch, level);
-         return;
-     }
+-        return;
+-    }
 -    c->entry++;
 -    c->ticks += period;
 +    c->second_entry = second;
@@ -519,7 +528,7 @@ index 03d9dbb..8abcd37 100644
  /*
   * An unsupported start is reported and refused; a separate idle change in the
   * same write is still applied. The divider phase starts at this write;
-@@ -347,25 +469,20 @@ static void esp32_rmt_start(Esp32RmtState *s, unsigned ch)
+@@ -347,25 +470,20 @@ static void esp32_rmt_start(Esp32RmtState *s, unsigned ch)
          esp32_rmt_report(RMT_CONF0(0), s->chan[0].conf0);
          return;
      }
@@ -551,7 +560,7 @@ index 03d9dbb..8abcd37 100644
  }
  
  /*
-@@ -382,11 +499,10 @@ static void esp32_rmt_write_conf0(Esp32RmtState *s, unsigned ch,
+@@ -382,11 +500,10 @@ static void esp32_rmt_write_conf0(Esp32RmtState *s, unsigned ch,
      if (ch == 0 && FIELD_EX32(value, RMT_CONF0, MEM_PD)) {
          esp32_rmt_report(RMT_CONF0(ch), value);
      }
@@ -567,7 +576,7 @@ index 03d9dbb..8abcd37 100644
          esp32_rmt_report(RMT_CONF0(ch), value);
      }
      /* CARRIER_OUT_LV has no effect while carrier modulation is off */
-@@ -395,76 +511,101 @@ static void esp32_rmt_write_conf0(Esp32RmtState *s, unsigned ch,
+@@ -395,76 +512,101 @@ static void esp32_rmt_write_conf0(Esp32RmtState *s, unsigned ch,
  }
  
  /*
@@ -605,10 +614,10 @@ index 03d9dbb..8abcd37 100644
 -        esp32_rmt_report(RMT_CONF1(ch), value);
 +    if (!esp32_rmt_reads_on(c)) {
 +        return false;
-     }
++    }
 +    if (!esp32_rmt_word_ahead(s, c, 0, &next)) {
 +        return true;
-+    }
+     }
 +    next = esp32_rmt_ram_index(ch, next);
 +    if (next == first) {
 +        return false;
@@ -719,7 +728,7 @@ index 03d9dbb..8abcd37 100644
  /*
   * Word offset of RAM word `index` inside channel ch's region. The RAM is a ring
   * of ESP32_RMT_RAM_WORDS words, so the offset is taken modulo the ring size; the
-@@ -477,44 +618,47 @@ static uint32_t esp32_rmt_ring_offset(uint32_t index, unsigned ch)
+@@ -477,44 +619,47 @@ static uint32_t esp32_rmt_ring_offset(uint32_t index, unsigned ch)
  }
  
  /*
@@ -793,10 +802,25 @@ index 03d9dbb..8abcd37 100644
      for (unsigned ch = 0; ch < ESP32_RMT_CHANNELS; ch++) {
          uint32_t blocks = MAX(FIELD_EX32(s->chan[ch].conf0, RMT_CONF0,
                                           MEM_SIZE), 1);
-@@ -524,6 +668,26 @@ static void esp32_rmt_write_ram(Esp32RmtState *s, uint32_t index,
+@@ -524,6 +669,41 @@ static void esp32_rmt_write_ram(Esp32RmtState *s, uint32_t index,
      }
  }
  
++/*
++ * Nobody knows the value of a word that was not written since the last reset of
++ * the block. Firmware could act on the one stored here, or write it back, and the
++ * word would count as written. With FIFO_MASK clear the memory is not accessed
++ * directly, as for a write. Both reads are reported.
++ */
++static uint32_t esp32_rmt_read_ram(const Esp32RmtState *s, uint32_t index)
++{
++    if (!FIELD_EX32(s->apb_conf, RMT_APB_CONF, FIFO_MASK) ||
++        !test_bit(index, s->ram_written)) {
++        esp32_rmt_report(RMT_TAG_READ, RMT_RAM_BASE + 4 * index);
++    }
++    return s->ram[index];
++}
++
 +/*
 + * The wraparound bit decides what follows the last word of a region. A change
 + * while a channel sends that word may come too late for it.
@@ -820,7 +844,7 @@ index 03d9dbb..8abcd37 100644
  static uint64_t esp32_rmt_read_conf(Esp32RmtState *s, hwaddr addr)
  {
      unsigned ch = (addr - RMT_CONF_BASE) / 8;
-@@ -545,12 +709,27 @@ static void esp32_rmt_write_conf(Esp32RmtState *s, hwaddr addr, uint32_t value)
+@@ -545,21 +725,34 @@ static void esp32_rmt_write_conf(Esp32RmtState *s, hwaddr addr, uint32_t value)
      }
  }
  
@@ -851,7 +875,18 @@ index 03d9dbb..8abcd37 100644
  }
  
  static uint32_t esp32_rmt_read_word(Esp32RmtState *s, hwaddr addr)
-@@ -651,9 +830,8 @@ static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
+ {
+     if (addr >= RMT_RAM_BASE) {
+-        uint32_t index = ((addr - RMT_RAM_BASE) / 4) % ESP32_RMT_RAM_WORDS;
+-
+-        /* Backing RAM only; FIFO-mode access semantics are not modelled. */
+-        return s->ram[index];
++        return esp32_rmt_read_ram(s, ((addr - RMT_RAM_BASE) / 4) %
++                                  ESP32_RMT_RAM_WORDS);
+     }
+     if (addr < RMT_DATA_CH_LIMIT) {
+         esp32_rmt_report(RMT_TAG_READ, addr);
+@@ -651,9 +844,8 @@ static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
      {
          Esp32RmtChannel *c = &s->chan[(addr - RMT_TX_LIM_BASE) / 4];
  
@@ -863,7 +898,7 @@ index 03d9dbb..8abcd37 100644
          }
          c->tx_lim = v;
          break;
-@@ -665,12 +843,7 @@ static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -665,12 +857,7 @@ static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
          s->int_raw &= ~v;
          break;
      case RMT_APB_CONF:
@@ -877,7 +912,7 @@ index 03d9dbb..8abcd37 100644
          break;
      default:
          break;
-@@ -684,10 +857,6 @@ static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
+@@ -684,10 +871,6 @@ static void esp32_rmt_write(void *opaque, hwaddr addr, uint64_t value,
                             R_RMT_CONF1_APB_MEM_RST_MASK | \
                             R_RMT_CONF1_REF_CNT_RST_MASK)
  
@@ -888,7 +923,7 @@ index 03d9dbb..8abcd37 100644
  /*
   * The reason a poke is refused while the module's clock is gated or its reset is
   * held: the write would have no effect there, so nothing is written. NULL when
-@@ -704,6 +873,10 @@ static const char *esp32_rmt_poke_refusal(const Esp32RmtState *s)
+@@ -704,6 +887,10 @@ static const char *esp32_rmt_poke_refusal(const Esp32RmtState *s)
      return NULL;
  }
  
@@ -899,7 +934,7 @@ index 03d9dbb..8abcd37 100644
  static const char *esp32_rmt_poke_conf1(Esp32RmtState *s, unsigned ch,
                                          uint32_t field_mask, bool set)
  {
-@@ -730,35 +903,48 @@ const char *esp32_rmt_poke_idle_enable(Esp32RmtState *s, unsigned ch, bool enabl
+@@ -730,35 +917,48 @@ const char *esp32_rmt_poke_idle_enable(Esp32RmtState *s, unsigned ch, bool enabl
  }
  
  /*
@@ -966,7 +1001,7 @@ index 03d9dbb..8abcd37 100644
              return NULL;
          }
      }
-@@ -801,7 +987,7 @@ static void esp32_rmt_set_apb_freq(Object *obj, Visitor *v, const char *name,
+@@ -801,7 +1001,7 @@ static void esp32_rmt_set_apb_freq(Object *obj, Visitor *v, const char *name,
          error_setg(errp, "RMT apb_freq must not be zero");
          return;
      }
@@ -975,7 +1010,7 @@ index 03d9dbb..8abcd37 100644
          esp32_rmt_report(RMT_TAG_APB_FREQ, hz);
      }
      s->apb_freq = hz;
-@@ -819,7 +1005,7 @@ static void esp32_rmt_periph_in(void *opaque, int n, int level)
+@@ -819,7 +1019,7 @@ static void esp32_rmt_periph_in(void *opaque, int n, int level)
      Esp32RmtState *s = opaque;
  
      if (n == ESP32_RMT_IN_CLK) {
@@ -984,7 +1019,7 @@ index 03d9dbb..8abcd37 100644
              esp32_rmt_report(RMT_TAG_PERIP_CLK, 0);
          }
          s->clk_en = level;
-@@ -827,7 +1013,7 @@ static void esp32_rmt_periph_in(void *opaque, int n, int level)
+@@ -827,7 +1027,7 @@ static void esp32_rmt_periph_in(void *opaque, int n, int level)
      }
      if (level && !s->rst_in) {
          s->rst_in = level;
@@ -993,7 +1028,7 @@ index 03d9dbb..8abcd37 100644
              esp32_rmt_report(RMT_TAG_PERIP_RST, 1);
          }
          device_cold_reset(DEVICE(s));
-@@ -837,9 +1023,11 @@ static void esp32_rmt_periph_in(void *opaque, int n, int level)
+@@ -837,9 +1037,11 @@ static void esp32_rmt_periph_in(void *opaque, int n, int level)
  }
  
  /*
@@ -1008,7 +1043,7 @@ index 03d9dbb..8abcd37 100644
   */
  static void esp32_rmt_reset_hold(Object *obj, ResetType type)
  {
-@@ -848,18 +1036,22 @@ static void esp32_rmt_reset_hold(Object *obj, ResetType type)
+@@ -848,18 +1050,22 @@ static void esp32_rmt_reset_hold(Object *obj, ResetType type)
      s->int_raw = 0;
      s->int_ena = 0;
      s->apb_conf = 0;
@@ -1034,7 +1069,7 @@ index 03d9dbb..8abcd37 100644
          esp32_rmt_set_level(s, ch, 0);
          qemu_set_irq(s->outputs[ESP32_RMT_OUT_OE(ch)], 1);
      }
-@@ -886,7 +1078,7 @@ static void esp32_rmt_init(Object *obj)
+@@ -886,7 +1092,7 @@ static void esp32_rmt_init(Object *obj)
  
          c->parent = s;
          c->index = ch;
@@ -1507,7 +1542,7 @@ index 6c10bb7..d126ac0 100644
      qtest_add_func("/trace/esp32/gpio/matrix/input-only",
                     test_matrix_input_only);
 diff --git a/tests/qtest/trace-esp32-rmt-test.c b/tests/qtest/trace-esp32-rmt-test.c
-index d756e92..9f2bfe6 100644
+index d756e92..39c138c 100644
 --- a/tests/qtest/trace-esp32-rmt-test.c
 +++ b/tests/qtest/trace-esp32-rmt-test.c
 @@ -83,6 +83,21 @@
@@ -1802,7 +1837,45 @@ index d756e92..9f2bfe6 100644
  /* A change to the divider while transmitting is reported; timing unchanged */
  static void test_change_div_while_active(void)
  {
-@@ -1981,8 +1905,7 @@ static void test_region_marker_outside(void)
+@@ -1679,7 +1603,10 @@ static void test_apb_change_while_active(void)
+     stop(qts);
+ }
+ 
+-/* RAM with the FIFO mask clear is FIFO access: reported; with it set, quiet */
++/*
++ * RAM with the FIFO mask clear is FIFO access, a read as well as a write: reported;
++ * with it set, quiet
++ */
+ static void test_ram_fifo_mask_clear(void)
+ {
+     QTestState *qts = start();
+@@ -1689,17 +1616,20 @@ static void test_ram_fifo_mask_clear(void)
+     log = tap_log();
+     g_assert_cmpuint(count_u(log, "rmt 800 "), ==, 1);
+     g_free(log);
+-    /* RAM reads return backing storage even when FIFO mode is unmodelled. */
+-    (void)read_reg(qts, RMT_RAM + 8);
+-    log = tap_log();
+-    g_assert_cmpuint(count_u(log, NULL), ==, 1);
+-    g_free(log);
+     write_reg(qts, RMT_APB_CONF, APB_CONF_FIFO_MASK);
+     write_reg(qts, RMT_RAM + 4, 0x5678);
++    g_assert_cmphex(read_reg(qts, RMT_RAM + 4), ==, 0x5678);
+     log = tap_log();
+     g_assert_cmpuint(count_u(log, "rmt 804 "), ==, 0);
+     g_assert_cmpuint(count_u(log, NULL), ==, 1);
+     g_free(log);
++    /* The word is known, but direct access is off */
++    write_reg(qts, RMT_APB_CONF, 0);
++    (void)read_reg(qts, RMT_RAM + 4);
++    log = tap_log();
++    g_assert_cmpuint(count_u(log, "rmt 1004 804"), ==, 1);
++    g_assert_cmpuint(count_u(log, NULL), ==, 2);
++    g_free(log);
+     stop(qts);
+ }
+ 
+@@ -1981,8 +1911,7 @@ static void test_region_marker_outside(void)
      write_reg(qts, RMT_RAM + 4 * RMT_BLOCK_WORDS, 0);
      transmit(qts, 0);
      advance_to(qts, now_ns(qts) + 128 * 25 + 1000);
@@ -1812,7 +1885,7 @@ index d756e92..9f2bfe6 100644
      log = tap_log();
      g_assert_cmpuint(count_u(log, "rmt 900 "), ==, 1);
      g_free(log);
-@@ -2036,9 +1959,10 @@ static void test_apb_freq_zero_rejected(void)
+@@ -2036,9 +1965,10 @@ static void test_apb_freq_zero_rejected(void)
  
  /*
   * Memory writes during a transmission. Entry k of channel 0 is word k / 2 of
@@ -1826,7 +1899,7 @@ index d756e92..9f2bfe6 100644
   * changed while the channel transmits is reported (MEM_OWNER is bit 5 of
   * CONF1; the driver leaves it set, so the reset value is not a change).
   */
-@@ -2067,7 +1991,7 @@ static void test_ram_write_ahead_reported(void)
+@@ -2067,7 +1997,7 @@ static void test_ram_write_ahead_reported(void)
      transmit(qts, 0);
      advance_to(qts, now_ns(qts) + 1000000);
      before = tap_count_u("rmt");
@@ -1835,7 +1908,7 @@ index d756e92..9f2bfe6 100644
      ram_entry_write(qts, 2, 0x0005);
      g_assert_cmpuint(tap_count_u("rmt"), ==, before + 1);
      log = tap_log();
-@@ -2272,76 +2196,42 @@ static void test_refused_start_keeps_idle_level(void)
+@@ -2272,76 +2202,42 @@ static void test_refused_start_keeps_idle_level(void)
      stop(qts);
  }
  
@@ -1930,7 +2003,7 @@ index d756e92..9f2bfe6 100644
      stop(qts);
  }
  
-@@ -2598,29 +2488,33 @@ static void test_ram_odd_pointer_halves(void)
+@@ -2598,29 +2494,33 @@ static void test_ram_odd_pointer_halves(void)
  }
  
  /*
@@ -1975,7 +2048,7 @@ index d756e92..9f2bfe6 100644
      write_reg(qts, RMT_RAM, (read_reg(qts, RMT_RAM) & 0xffff0000u) | 2u);
      g_assert_cmpuint(tap_count_u("rmt 800 "), ==, before + 1);
      /* Both channels match; the one word write still produces one report. */
-@@ -2630,24 +2524,27 @@ static void test_ram_shared_word_one_report(void)
+@@ -2630,24 +2530,27 @@ static void test_ram_shared_word_one_report(void)
  }
  
  /*
@@ -2008,7 +2081,7 @@ index d756e92..9f2bfe6 100644
      before = tap_count_u("rmt 900 ");
      write_reg(qts, RMT_RAM + 4 * 64, 0x0002u);
      g_assert_cmpuint(tap_count_u("rmt 900 "), ==, before);
-@@ -2683,7 +2580,6 @@ typedef enum ThresholdBoundaryCase {
+@@ -2683,7 +2586,6 @@ typedef enum ThresholdBoundaryCase {
      THRESHOLD_LOWER_STOP,
      THRESHOLD_RAISE,
      THRESHOLD_ZERO_MARKER,
@@ -2016,7 +2089,7 @@ index d756e92..9f2bfe6 100644
      THRESHOLD_UNCHANGED,
  } ThresholdBoundaryCase;
  
-@@ -2693,8 +2589,7 @@ static void test_threshold_boundary(gconstpointer data)
+@@ -2693,8 +2595,7 @@ static void test_threshold_boundary(gconstpointer data)
      QTestState *qts = start();
      const Seg segs[] = { { 1, 1000 } };
      int64_t start_ns, report_ns;
@@ -2026,7 +2099,7 @@ index d756e92..9f2bfe6 100644
      uint32_t reported = initial;
  
      route(qts, 25, 0);
-@@ -2706,10 +2601,7 @@ static void test_threshold_boundary(gconstpointer data)
+@@ -2706,10 +2607,7 @@ static void test_threshold_boundary(gconstpointer data)
      transmit(qts, 0);
      report_ns = start_ns;
  
@@ -2038,7 +2111,29 @@ index d756e92..9f2bfe6 100644
          advance_to(qts, start_ns + 1000000);
          if (which == THRESHOLD_UNCHANGED) {
              write_reg(qts, RMT_TX_LIM(0), initial);
-@@ -2965,8 +2857,8 @@ static void test_release_reset_first(void)
+@@ -2820,9 +2718,10 @@ static void test_narrow_write(gconstpointer data)
+         qtest_writew(qts, RMT_BASE + test->offset, value);
+     }
+     advance_to(qts, now_ns(qts) + 1000);
++    /* Before the word is read back: memory in reset holds no known word */
++    log = tap_log();
+     g_assert_cmphex(read_reg(qts, word_offset), ==, before_word);
+     g_assert_cmphex(read_reg(qts, RMT_STATUS(0)), ==, before_status);
+-    log = tap_log();
+     lines = g_strsplit(log + mark, "\n", -1);
+     for (char **line = lines; *line; line++) {
+         unsigned long long ns, offset, reported_value;
+@@ -2878,7 +2777,8 @@ static void gated_writes(QTestState *qts, bool gate)
+     write_reg(qts, RMT_CONF1(0), CONF1_TX_START | CONF1_IDLE_OUT_LV |
+               CONF1_IDLE_OUT_EN);
+     g_assert_cmphex(read_reg(qts, RMT_CONF1(0)), ==, CONF1_RESET);
+-    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 3);
++    /* The three writes, and the read of a word that is still not written */
++    g_assert_cmpuint(tap_count_u("rmt"), ==, before + 4);
+     g_assert_cmpuint(pad_changes_since(mark, 25, changes, MAX_CHANGES),
+                      ==, 0);
+     expect_level(qts, 25, 0);
+@@ -2965,8 +2865,8 @@ static void test_release_reset_first(void)
  
  /*
   * Channel 7 with a two-block region: its relative words 64 and up are RAM
@@ -2049,7 +2144,7 @@ index d756e92..9f2bfe6 100644
   */
  static void test_ch7_block0_write_pending(void)
  {
-@@ -2975,16 +2867,18 @@ static void test_ch7_block0_write_pending(void)
+@@ -2975,16 +2875,18 @@ static void test_ch7_block0_write_pending(void)
      Seg many[130];
      uint32_t word0;
      unsigned before;
@@ -2070,7 +2165,7 @@ index d756e92..9f2bfe6 100644
      word0 = read_reg(qts, RMT_RAM);
      before = tap_count_u("rmt");
      write_reg(qts, RMT_RAM, (word0 & 0xffff0000u) | 0x0002u);
-@@ -2996,28 +2890,12 @@ static void test_ch7_block0_write_pending(void)
+@@ -2996,28 +2898,12 @@ static void test_ch7_block0_write_pending(void)
  }
  
  /*
@@ -2103,7 +2198,7 @@ index d756e92..9f2bfe6 100644
  static void test_idle_live_clear_with_stop(void)
  {
      QTestState *qts = start();
-@@ -3352,68 +3230,1164 @@ static void test_driver_startup_quiet(void)
+@@ -3352,73 +3238,1214 @@ static void test_driver_startup_quiet(void)
      stop(qts);
  }
  
@@ -2205,6 +2300,14 @@ index d756e92..9f2bfe6 100644
  
 -        qtest_add_data_func(path, &watchdog_cases[i], test_watchdog_reset_order);
 -        g_free(path);
+-    }
+-    static const NarrowReadCase narrow_reads[] = {
+-        { RMT_CONF0(0), 0, 1 }, { RMT_CONF0(0), 1, 1 },
+-        { RMT_CONF0(0), 2, 1 }, { RMT_CONF0(0), 3, 1 },
+-        { RMT_CONF0(0), 0, 2 }, { RMT_CONF0(0), 2, 2 },
+-        { RMT_RAM, 0, 1 }, { RMT_RAM, 1, 1 },
+-        { RMT_RAM, 2, 1 }, { RMT_RAM, 3, 1 },
+-        { RMT_RAM, 0, 2 }, { RMT_RAM, 2, 2 },
 +static void begin(QTestState *qts, Run *run)
 +{
 +    reset_read_pointer(qts, run->ch);
@@ -2240,9 +2343,7 @@ index d756e92..9f2bfe6 100644
 +
 +    for (size_t i = 0; i < n; i++) {
 +        us += segs[i].ticks;
-     }
--    static const NarrowReadCase narrow_reads[] = {
--        { RMT_CONF0(0), 0, 1 }, { RMT_CONF0(0), 1, 1 },
++    }
 +    advance_to(qts, run->t0 + us * US - 1);
 +    g_assert_cmphex(read_reg(qts, RMT_INT_RAW) & INT_TX_END(run->ch), ==, 0);
 +    advance_us(qts, run, us);
@@ -2491,6 +2592,49 @@ index d756e92..9f2bfe6 100644
 +    stop(qts);
 +}
 +
++/*
++ * Firmware does not know the value of such a word either. Each read of one is
++ * reported, at every width; a read of a word that was written is not.
++ */
++static void test_unwritten_cpu_read(void)
++{
++    QTestState *qts = start();
++    Run run = prepare(qts, 0, 25, 1, false);
++    const uint64_t word = RMT_BASE + RAM_OFFSET(0, 3);
++
++    write_word(qts, &run, 2, PULSE(3, 4));
++    g_assert_cmphex(read_reg(qts, RAM_OFFSET(0, 2)), ==, PULSE(3, 4));
++    g_assert_cmpuint(tap_count_u(NULL), ==, 0);
++    (void)qtest_readl(qts, word);
++    (void)qtest_readw(qts, word + 2);
++    (void)qtest_readb(qts, word + 1);
++    g_assert_cmpuint(tap_count_u("rmt 1004 80c"), ==, 3);
++    g_assert_cmpuint(tap_count_u(NULL), ==, 3);
++    write_word(qts, &run, 3, 0);
++    (void)read_reg(qts, RAM_OFFSET(0, 3));
++    g_assert_cmpuint(tap_count_u(NULL), ==, 3);
++    stop(qts);
++}
++
++/*
++ * A word that is read and written back counts as written, so the transmission ends
++ * at a marker that only the emulator's zero put there. The read has reported it.
++ */
++static void test_unwritten_written_back(void)
++{
++    const Seg want[] = { { 1, 10 }, { 0, 10 } };
++    QTestState *qts = start();
++    Run run = prepare(qts, 0, 25, 1, false);
++
++    write_word(qts, &run, 0, PULSE(10, 10));
++    write_word(qts, &run, 1, read_reg(qts, RAM_OFFSET(0, 1)));
++    begin(qts, &run);
++    expect_sent(qts, &run, want, G_N_ELEMENTS(want));
++    g_assert_cmpuint(tap_count_u("rmt 1004 804"), ==, 1);
++    g_assert_cmpuint(tap_count_u(NULL), ==, 1);
++    stop(qts);
++}
++
 +/* The state after such a word stays unknown until the block is reset */
 +static void test_unwritten_until_reset(void)
 +{
@@ -2570,6 +2714,8 @@ index d756e92..9f2bfe6 100644
 +    load_words(qts, &run, words, G_N_ELEMENTS(words));
 +    reset_for_memory(qts, kind);
 +    run = prepare(qts, 0, 25, 1, false);
++    (void)read_reg(qts, RMT_RAM);
++    g_assert_cmpuint(tap_count_u("rmt 1004 800"), ==, kind != MEMORY_RESET_CPU);
 +    begin(qts, &run);
 +    if (kind == MEMORY_RESET_CPU) {
 +        expect_sent(qts, &run, want, G_N_ELEMENTS(want));
@@ -3321,10 +3467,15 @@ index d756e92..9f2bfe6 100644
 +    }
 +    static const NarrowReadCase narrow_reads[] = {
 +        { RMT_CONF0(0), 0, 1 }, { RMT_CONF0(0), 1, 1 },
-         { RMT_CONF0(0), 2, 1 }, { RMT_CONF0(0), 3, 1 },
-         { RMT_CONF0(0), 0, 2 }, { RMT_CONF0(0), 2, 2 },
-         { RMT_RAM, 0, 1 }, { RMT_RAM, 1, 1 },
-@@ -3457,6 +4431,53 @@ int main(int argc, char **argv)
++        { RMT_CONF0(0), 2, 1 }, { RMT_CONF0(0), 3, 1 },
++        { RMT_CONF0(0), 0, 2 }, { RMT_CONF0(0), 2, 2 },
++        { RMT_RAM, 0, 1 }, { RMT_RAM, 1, 1 },
++        { RMT_RAM, 2, 1 }, { RMT_RAM, 3, 1 },
++        { RMT_RAM, 0, 2 }, { RMT_RAM, 2, 2 },
+     };
+     static const char *const narrow_read_names[] = {
+         "conf-byte0", "conf-byte1", "conf-byte2", "conf-byte3",
+@@ -3457,6 +4484,57 @@ int main(int argc, char **argv)
          g_free(path);
      }
  
@@ -3336,6 +3487,10 @@ index d756e92..9f2bfe6 100644
 +                   test_marker_one_entry_removed);
 +    qtest_add_func("/trace/esp32/rmt/unwritten/word",
 +                   test_unwritten_word);
++    qtest_add_func("/trace/esp32/rmt/unwritten/cpu-read",
++                   test_unwritten_cpu_read);
++    qtest_add_func("/trace/esp32/rmt/unwritten/written-back",
++                   test_unwritten_written_back);
 +    qtest_add_func("/trace/esp32/rmt/unwritten/next-word",
 +                   test_unwritten_next_word);
 +    qtest_add_func("/trace/esp32/rmt/unwritten/until-reset",
@@ -3378,7 +3533,7 @@ index d756e92..9f2bfe6 100644
      qtest_add_func("/trace/esp32/rmt/reset-values", test_reset_values);
      qtest_add_func("/trace/esp32/rmt/fifo-data-access", test_fifo_data_access);
      qtest_add_func("/trace/esp32/rmt/mem-size-above-eight",
-@@ -3482,8 +4503,6 @@ int main(int argc, char **argv)
+@@ -3482,8 +4560,6 @@ int main(int argc, char **argv)
                     test_digital_reset_keeps_pll);
      qtest_add_func("/trace/esp32/rmt/reset/full-returns-crystal",
                     test_full_reset_returns_crystal);
@@ -3387,7 +3542,7 @@ index d756e92..9f2bfe6 100644
      qtest_add_func("/trace/esp32/rmt/power/ch1-with-ch0-down",
                     test_start_ch1_with_ch0_powered_down);
      qtest_add_func("/trace/esp32/rmt/power/refused-keeps-idle",
-@@ -3508,9 +4527,6 @@ int main(int argc, char **argv)
+@@ -3508,9 +4584,6 @@ int main(int argc, char **argv)
      qtest_add_data_func("/trace/esp32/rmt/threshold/zero-immediate-marker",
                          GINT_TO_POINTER(THRESHOLD_ZERO_MARKER),
                          test_threshold_boundary);
@@ -3397,7 +3552,7 @@ index d756e92..9f2bfe6 100644
      qtest_add_data_func("/trace/esp32/rmt/threshold/idle-unchanged-quiet",
                          GINT_TO_POINTER(THRESHOLD_UNCHANGED),
                          test_threshold_boundary);
-@@ -3530,8 +4546,6 @@ int main(int argc, char **argv)
+@@ -3530,8 +4603,6 @@ int main(int argc, char **argv)
                     test_gated_writes_no_effect);
      qtest_add_func("/trace/esp32/rmt/held/writes-no-effect",
                     test_held_reset_writes_no_effect);
@@ -3406,7 +3561,7 @@ index d756e92..9f2bfe6 100644
      qtest_add_func("/trace/esp32/rmt/idle/live-clear-with-stop",
                     test_idle_live_clear_with_stop);
      qtest_add_func("/trace/esp32/rmt/idle/live-clear-idle",
-@@ -3590,18 +4604,10 @@ int main(int argc, char **argv)
+@@ -3590,18 +4661,10 @@ int main(int argc, char **argv)
      qtest_add_func("/trace/esp32/rmt/mem-size-two", test_mem_size_two_crossing);
      qtest_add_func("/trace/esp32/rmt/threshold-enable",
                     test_threshold_enable_quiet);

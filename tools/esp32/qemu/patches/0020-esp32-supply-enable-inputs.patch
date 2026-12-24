@@ -1,4 +1,4 @@
-From 0423dd94a136357edadeac672688e2c6f0410709 Mon Sep 17 00:00:00 2001
+From bba4c9f95c6304690598fe49b7fc7f558daaffe9 Mon Sep 17 00:00:00 2001
 From: Trace <trace@example.invalid>
 Date: Wed, 23 Dec 2026 17:03:55 -0700
 Subject: [PATCH] esp32: chip enable and supply voltage from the lab script
@@ -18,7 +18,8 @@ Reset". At the rise the chip boots. The tap has one R record for the cycle, at
 the fall. The flash is a chip of its own and keeps its contents. A low level at
 time 0 delays the first boot. A pulse shorter than the 50 us that the datasheet
 asks for (table 2-4, tRST) resets the model and is reported as a U record of
-block chip_pu.
+block chip_pu. So is one from the start of the run: the supply needs the same
+time to settle before the first rise (tSTBL).
 
 An enable edge resets the chip from the lab's own timer, never from a register
 write, which runs inside a CPU's translated code. A reset that was requested
@@ -30,19 +31,19 @@ resets of RTC_CNTL, DPORT and the SPI controllers now cover the registers they
 left alone, as TRM 7.1.1 says for a system and a core reset, and a power cycle
 clears the CPU registers and restarts the cycle counter.
 ---
- hw/gpio/esp32_gpio.c                 | 112 +++++++--
+ hw/gpio/esp32_gpio.c                 | 112 ++++++--
  hw/misc/esp32_dport.c                |   8 +
  hw/misc/esp32_rtc_cntl.c             |  22 +-
  hw/ssi/esp32_spi.c                   |   8 +
- hw/xtensa/esp32.c                    | 133 +++++++++-
+ hw/xtensa/esp32.c                    | 137 +++++++++-
  hw/xtensa/esp32_fault.c              |   5 +
  include/hw/gpio/esp32_gpio.h         |  19 +-
  include/hw/misc/esp32_rtc_cntl.h     |   6 +
  include/hw/xtensa/esp32.h            |   8 +
- tests/qtest/esp32-lab.h              | 191 ++++++++++++++
+ tests/qtest/esp32-lab.h              | 191 +++++++++++++
  tests/qtest/meson.build              |   1 +
- tests/qtest/trace-esp32-power-test.c | 361 +++++++++++++++++++++++++++
- 12 files changed, 845 insertions(+), 29 deletions(-)
+ tests/qtest/trace-esp32-power-test.c | 389 +++++++++++++++++++++++++++
+ 12 files changed, 877 insertions(+), 29 deletions(-)
  create mode 100644 tests/qtest/esp32-lab.h
  create mode 100644 tests/qtest/trace-esp32-power-test.c
 
@@ -377,14 +378,17 @@ index 0878c44..61c3731 100644
      s->user1_reg = FIELD_DP32(0, SPI_USER1, ADDR_BITLEN, 23);
      s->user1_reg = FIELD_DP32(s->user1_reg, SPI_USER1, DUMMY_CYCLELEN, 7);
 diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
-index 7999364..1cbaa45 100644
+index 7999364..5c2d417 100644
 --- a/hw/xtensa/esp32.c
 +++ b/hw/xtensa/esp32.c
-@@ -217,6 +217,100 @@ void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
+@@ -217,6 +217,104 @@ void esp32_soc_reset_kind(Esp32SocState *soc, Esp32ResetKind kind)
      esp32_soc_reset_with(soc, &esp32_reset_specs[kind]);
  }
  
-+/* CHIP_PU has to stay low this long to reset the chip (ESP32 datasheet v5.3, table 2-4, tRST) */
++/*
++ * CHIP_PU has to stay low this long to reset the chip, and before its first rise
++ * for the supply to settle (ESP32 datasheet v5.3, table 2-4, tRST and tSTBL)
++ */
 +#define ESP32_CHIP_PU_MIN_LOW_NS 50000
 +
 +/*
@@ -403,12 +407,13 @@ index 7999364..1cbaa45 100644
 +        return;
 +    }
 +    s->chip_off = !enabled;
++    if (s->chip_off) {
++        s->chip_off_ns = now;
++    }
 +    if (!s->reset_done) {
 +        return;
 +    }
-+    if (s->chip_off) {
-+        s->chip_off_ns = now;
-+    } else if (s->chip_off_ns && now - s->chip_off_ns < ESP32_CHIP_PU_MIN_LOW_NS) {
++    if (enabled && now - s->chip_off_ns < ESP32_CHIP_PU_MIN_LOW_NS) {
 +        /* The chip may not have been reset by this pulse; the model has */
 +        esp32_trace_unmodelled("chip_pu", 0, now - s->chip_off_ns);
 +    }
@@ -481,7 +486,7 @@ index 7999364..1cbaa45 100644
  static void esp32_dig_reset(void *opaque, int n, int level)
  {
      if (level) {
-@@ -263,6 +357,15 @@ static void esp32_reset_check_clock(int64_t record_ns)
+@@ -263,6 +361,15 @@ static void esp32_reset_check_clock(int64_t record_ns)
  static void esp32_soc_reset(DeviceState *dev)
  {
      Esp32SocState *s = ESP32_SOC(dev);
@@ -497,7 +502,7 @@ index 7999364..1cbaa45 100644
  
      uint32_t strap_mode = s->gpio.strap_mode;
  
-@@ -273,8 +376,14 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -273,8 +380,14 @@ static void esp32_soc_reset(DeviceState *dev)
          s->requested_reset = ESP32_SOC_RESET_ALL;
      }
      int64_t record_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -514,7 +519,7 @@ index 7999364..1cbaa45 100644
      /*
       * A reset that includes the peripherals ends their transmissions before the
       * clock and gate changes it makes: those are not guest writes.
-@@ -308,10 +417,14 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -308,10 +421,14 @@ static void esp32_soc_reset(DeviceState *dev)
          for (int i = 0; i < ESP32_FRC_COUNT; ++i) {
              device_cold_reset(DEVICE(&s->frc_timer[i]));
          }
@@ -530,7 +535,7 @@ index 7999364..1cbaa45 100644
          for (int i = 0; i < ESP32_SPI_COUNT; ++i) {
              device_cold_reset(DEVICE(&s->spi[i]));
          }
-@@ -328,6 +441,17 @@ static void esp32_soc_reset(DeviceState *dev)
+@@ -328,6 +445,17 @@ static void esp32_soc_reset(DeviceState *dev)
  
          device_cold_reset(DEVICE(&s->rgb));
      }
@@ -548,7 +553,7 @@ index 7999364..1cbaa45 100644
      if (s->requested_reset & ESP32_SOC_RESET_PROCPU) {
          xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
          remove_cpu_watchpoints(&s->cpu[0]);
-@@ -358,7 +482,7 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
+@@ -358,7 +486,7 @@ static void esp32_cpu_stall(void* opaque, int n, int level)
      } else {
          stall = s->rtc_cntl.cpu_stall_state[1] || s->dport.appcpu_stall_state || (!s->dport.appcpu_clkgate_state);
      }
@@ -557,7 +562,7 @@ index 7999364..1cbaa45 100644
  
      if (stall != s->cpu[n].env.runstall) {
          if (!stall) {
-@@ -845,6 +969,7 @@ static void esp32_soc_init(Object *obj)
+@@ -845,6 +973,7 @@ static void esp32_soc_init(Object *obj)
      object_property_add_alias(obj, "serial2", OBJECT(&s->uart[2]), "chardev");
  
      object_initialize_child(obj, "gpio", &s->gpio, TYPE_ESP32_GPIO);
@@ -878,10 +883,10 @@ index 53fda72..1881f23 100644
    (config_all_devices.has_key('CONFIG_XTENSA_ESP32S3') ? ['esp32s3-intmatrix-test'] : []) + \
 diff --git a/tests/qtest/trace-esp32-power-test.c b/tests/qtest/trace-esp32-power-test.c
 new file mode 100644
-index 0000000..110ca57
+index 0000000..f9850e9
 --- /dev/null
 +++ b/tests/qtest/trace-esp32-power-test.c
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,389 @@
 +/*
 + * The lab script's chip enable (E lines) and supply voltage (V lines) on the
 + * classic ESP32 machine: what the pin tap, the event stream and the registers
@@ -1117,6 +1122,33 @@ index 0000000..110ca57
 +    stop(qts);
 +}
 +
++/*
++ * The same time counts from the start of the run: the datasheet asks for it before
++ * the first rise too, for the supply to settle (table 2-4, tSTBL). An enable that
++ * is up again at time 0 was never low.
++ */
++static void test_short_low_from_the_start_is_reported(void)
++{
++    static const struct {
++        const char *script;
++        const char *records;
++    } cases[] = {
++        { "E 0 0\nE 1000 1\n", "U 1000 chip_pu 0 3e8\n" },
++        { "E 0 0\nE 49999 1\n", "U 49999 chip_pu 0 c34f\n" },
++        { "E 0 0\nE 50000 1\n", "" },
++        { "E 0 0\nE 0 1\n", "" },
++    };
++
++    for (size_t i = 0; i < G_N_ELEMENTS(cases); i++) {
++        QTestState *qts = start(cases[i].script);
++
++        qtest_clock_step(qts, 100000);
++        expect_records('R', "");
++        expect_records('U', cases[i].records);
++        stop(qts);
++    }
++}
++
 +/* Lines at one time apply in the order of the script, with the other inputs */
 +static void test_same_time_keeps_order(void)
 +{
@@ -1229,6 +1261,7 @@ index 0000000..110ca57
 +        { "enable/flash-persists", test_flash_persists },
 +        { "enable/repeated-level", test_repeated_level },
 +        { "enable/short-low-is-reported", test_short_low_is_reported },
++        { "enable/short-low-from-the-start-is-reported", test_short_low_from_the_start_is_reported },
 +        { "enable/same-time-keeps-order", test_same_time_keeps_order },
 +        { "enable/feedback-follows-the-release", test_feedback_follows_the_release },
 +        { "enable/fault-while-low-fails", test_fault_while_low_fails },

@@ -32,6 +32,29 @@ UART = (DATA / "uart.log").read_text()
 LAST_NS = int(TAP.splitlines()[-1].split()[1])
 
 
+# Two changes for each item. The guest sends strip and ramp-200 last on GPIO18, during the last remote frame.
+STRIP_AND_RAMP = slice(-2 * (480 + 200), None)
+FIRST_REMOTE = slice(-2 * 2 * 102, -2 * 102)
+LAST_REMOTE = slice(-2 * 102, None)
+
+
+def pad_times(gpio: int) -> list[int]:
+    """The times of the changes that the pulse generator makes on a pad."""
+    return [int(line.split()[1]) for line in TAP.splitlines() if re.match(rf"P \d+ {gpio} [HL] N sig", line)]
+
+
+def tap_with_changes_moved(gpio: int, changes: slice, by_ns: int) -> str:
+    """The recorded tap with some changes of one pad earlier or later."""
+    moved = set(pad_times(gpio)[changes])
+    header, *records = TAP.splitlines(keepends=True)
+    timed = []
+    for record in records:
+        kind, time, rest = record.split(" ", 2)
+        concerned = kind == "P" and rest.startswith(f"{gpio} ") and int(time) in moved
+        timed.append((int(time) + (by_ns if concerned else 0), kind, rest))
+    return header + "".join(f"{kind} {time} {rest}" for time, kind, rest in sorted(timed, key=lambda item: item[0]))
+
+
 def edge(offset_ns: int, level: int):
     return stream.Edge(offset_ns, level)
 
@@ -42,7 +65,7 @@ def shifted(edges, index: int, by_ns: int):
 
 def test_recorded_run_matches_the_calculated_frames():
     result = stream.check_run(TAP, UART)
-    assert [frame["items"] for frame in result["frames"]] == [480, 63, 64, 65, 96, 128, 200, 480, 200, 102, 102]
+    assert [frame["items"] for frame in result["frames"]] == [480, 63, 64, 65, 96, 128, 200, 102, 102, 480, 200]
     # Every item has two edges on the pad, because both of its levels differ from their neighbours.
     assert result["edges"] == 2 * sum(frame["items"] for frame in result["frames"])
     assert result["max_error_ns"] <= 7
@@ -67,7 +90,7 @@ def test_remote_edges_are_low_marks_on_an_idle_high_line():
 @pytest.mark.parametrize(("items", "count"), [(63, 2), (64, 2), (65, 3), (96, 3), (128, 4), (200, 7), (480, 15)])
 def test_interrupts_follow_the_drivers_refills(items, count):
     entries = [stream.Entry(1, 1), stream.Entry(0, 1)] * items
-    assert stream.interrupts(stream.Frame("any", stream.STRIP_GPIO, 0, 25, entries)) == count
+    assert len(stream.Frame("any", stream.STRIP_GPIO, 0, 25, entries).interrupts_ns) == count
 
 
 def test_comparison_measures_from_the_first_edge():
@@ -109,6 +132,12 @@ def test_recorded_run_with_a_foreign_record_is_refused(record, reason):
         stream.check_run(TAP + record, UART)
 
 
+def test_tap_that_ends_in_the_middle_of_a_record_is_refused():
+    # The recording ends after the last frame, so that only its last line tells.
+    with pytest.raises(ValueError, match="incomplete tap"):
+        stream.check_run(TAP[:-1], UART)
+
+
 def test_run_without_one_frame_is_refused():
     lines = TAP.splitlines(keepends=True)
     first = next(index for index, line in enumerate(lines) if re.fullmatch(r"P \d+ 19 L N sig91 p\n", line))
@@ -120,13 +149,74 @@ def test_run_without_one_frame_is_refused():
 @pytest.mark.parametrize(("old", "new", "reason"), [
     ("strip 480 0 15", "strip 480 0 14", "14 interrupts, 15 expected"),
     ("ramp 96 0 3", "ramp 96 263 3", "unexpected guest report for ramp-96"),
-    ("both 782 0 26", "both 782 0 99", "more interrupts than events"),
+    ("both 782 0 26", "both 782 0 27", "both: 27 interrupts, 25 or 26 expected"),
+    ("both 782 0 26", "both 782 0 24", "both: 24 interrupts, 25 or 26 expected"),
+    ("both 782 0 26", "both 782 0 0", "both: 0 interrupts, 25 or 26 expected"),
     ("LAB_RMT_STREAM DONE", "", "did not finish"),
 ])
 def test_guest_report_that_does_not_fit_is_refused(old, new, reason):
     assert UART.count(old) == 1
     with pytest.raises(ValueError, match=reason):
         stream.check_run(TAP, UART.replace(old, new))
+
+
+def test_moving_nothing_leaves_a_run_that_passes():
+    assert stream.check_run(tap_with_changes_moved(18, STRIP_AND_RAMP, 0), UART)["edges"] == 3960
+
+
+def test_frames_sent_one_after_the_other_are_refused():
+    # The last item of the remote frame ends without a change of the pad.
+    remote_end = pad_times(19)[LAST_REMOTE][0] + stream.remote_frame().item_ends_ns[-1]
+    after_remote = remote_end - pad_times(18)[STRIP_AND_RAMP][0] + 1000
+    with pytest.raises(ValueError, match="strip and ramp-200 are not sent during remote"):
+        stream.check_run(tap_with_changes_moved(18, STRIP_AND_RAMP, after_remote), UART)
+
+
+def test_frames_that_start_before_the_remote_frame_are_refused():
+    before_remote = pad_times(19)[LAST_REMOTE][0] - pad_times(18)[STRIP_AND_RAMP][0] - 1000
+    with pytest.raises(ValueError, match="strip and ramp-200 are not sent during remote"):
+        stream.check_run(tap_with_changes_moved(18, STRIP_AND_RAMP, before_remote), UART)
+
+
+def test_overlap_without_a_common_refill_is_refused():
+    # 20 ms earlier both frames still go out during the remote frame, but long before its first refill.
+    with pytest.raises(ValueError, match="no refill of remote falls among those of strip and ramp-200"):
+        stream.check_run(tap_with_changes_moved(18, STRIP_AND_RAMP, -20_000_000), UART)
+
+
+def test_single_frames_that_overlap_are_refused():
+    before_ramp_ends = pad_times(18)[STRIP_AND_RAMP.start - 1] - pad_times(19)[FIRST_REMOTE][0] - 1000
+    with pytest.raises(ValueError, match="remote starts before ramp-200 has ended"):
+        stream.check_run(tap_with_changes_moved(19, FIRST_REMOTE, before_ramp_ends), UART)
+
+
+@pytest.mark.parametrize(("apart_ns", "fewest"), [(0, 25), (39_999, 25), (-39_999, 25), (40_000, 26), (-40_000, 26)])
+def test_events_closer_than_a_half_block_may_share_an_interrupt(apart_ns, fewest):
+    remote, strip, ramp = stream.overlapping_frames()
+    ramp_refill = ramp.interrupts_ns[2]
+    sent = [stream.Transmission(remote, 0, 0, 0),
+            stream.Transmission(strip, 0, 0, 0),
+            stream.Transmission(ramp, remote.interrupts_ns[0] - ramp_refill + apart_ns, 0, 0)]
+    assert stream.overlapping_interrupts(sent[0], sent[1:]) == range(fewest, 27)
+
+
+def test_pulse_between_two_frames_is_refused():
+    # The processor drives the pad high and low again while the channel is idle.
+    after = pad_times(18)[2 * 480 - 1] + 100_000
+    lines = TAP.splitlines(keepends=True)
+    index = next(i for i, line in enumerate(lines[1:], 1) if int(line.split()[1]) > after + 1000)
+    pulse = [f"P {after} 18 H N sig90 c\n", f"P {after + 1000} 18 L N sig90 c\n"]
+    with pytest.raises(ValueError, match="GPIO18 changes outside a transmission"):
+        stream.check_run("".join([*lines[:index], *pulse, *lines[index:]]), UART)
+
+
+@pytest.mark.parametrize("runs", ["0", "-1"])
+def test_command_without_a_run_is_refused(runs, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["run.py", "--image", "none", "--build", "none", "--runs", runs])
+    with pytest.raises(SystemExit) as stopped:
+        stream.main()
+    assert stopped.value.code == 2
+    assert "--runs" in capsys.readouterr().err
 
 
 def test_edges_before_the_first_frame_are_configuration():
