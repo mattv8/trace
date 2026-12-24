@@ -4,6 +4,7 @@ Soft start stands where the output is, the amplifier rests, the inductor is empt
 been timed. The counterparts are runs that need no such rule, because their supply starts at zero.
 """
 
+import random
 import shutil
 from dataclasses import replace
 
@@ -18,6 +19,7 @@ from converter_designs import (
     current,
     design,
     inner_states,
+    random_converter,
     resistive,
     switching,
     transient,
@@ -128,6 +130,19 @@ def test_the_reverse_limit_holds_for_the_current_that_flows(step_s, method):
                         parameters={"forced_pwm": 1.0, "soft_start": 0.8e-3})
     wave = transient(converter, 0.4e-3, step=step_s, method=method, loads=[resistive(1e4)], initial_v={"RAIL": 3.3})
     assert -PASSES_LIMIT["averaged"] * 0.5 * converter.value("peak_limit") < wave["inductor"].min() < -0.35 * converter.value("peak_limit")
+    assert wave["output"][-1] == pytest.approx(converter.output_v, rel=0.01)
+
+
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize("reltol", [1e-3, 1e-5])
+def test_forced_pwm_begins_without_a_load(method, reltol):
+    """The current reverses at once there, and the peak of its ripple passes zero. The duty cycle may not jump at that moment."""
+    source = random.Random(230)
+    base = random_converter(source)
+    converter = replace(base, parameters={**base.parameters, "forced_pwm": 1.0, "soft_start": 5e-3})
+    wave = transient(converter, 0.4e-3, step=25e-6, loads=[], sources=[converter.supply(resistance_ohm=3e-3)],
+                     initial_v={"RAIL": 0.99 * converter.output_v}, solver={"method": method, "reltol": reltol, "max_step_s": 25e-6})
+    assert wave["inductor"].min() < 0
     assert wave["output"][-1] == pytest.approx(converter.output_v, rel=0.01)
 
 

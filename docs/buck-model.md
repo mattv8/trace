@@ -224,7 +224,7 @@ At the reverse limit the low side turns off at a fixed current, without slope
 compensation. Below a duty cycle of 50 % its pulses then alternate, and an average
 of regular pulses is up to 60 % beside the real one. The averaged form shows this
 limit only for a short time, for example while it pulls down a charged output.
-Below that duty cycle it takes 16 to 42 % less time for that than the pulses do,
+Below that duty cycle it takes 15 to 40 % less time for that than the pulses do,
 measured in 13 runs of both forms. Its average current passes the limit by up to
 6 %. A run in which the converter stays there for more than 100 periods is refused
 with `REVERSE_LIMIT`. Then another source holds the output up, or the output was
@@ -371,9 +371,13 @@ processor time of version 2, and in a sixth one a tenth of it.
   with an error. The solver holds the current of every voltage source to 1 pA, and
   the rounding of the capacitor's current is more. Give the source a resistance of
   1 mΩ or a load.
-- With forced PWM and almost no load, a start of the averaged form can end with an
-  error, as 1 of 160 random starts did. A load of 5 % of the rated current got past
-  it at every solver setting, and so does the switching form.
+- With forced PWM another source may push a current back into the output. A step of
+  that current moves the output less in the averaged form than with the pulses, by
+  4 % on average and by up to 13 %, most at duty cycles below about 30 %. Use the
+  switching form for such a step. The settled values agree, output and inductor
+  current within 0.01 % and input current within 2 %. The same step of an ordinary
+  load agrees within 2.1 %. These are 10 random converters with this version,
+  measured on 2026-12-24.
 - Near a crossover of a fifth of the switching frequency and a phase margin
   below about 10°, the averaged form is slightly optimistic. Confirm such a
   design with the switching form.

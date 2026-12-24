@@ -241,7 +241,10 @@ def _conduction(scope: Scope, p: dict, inductor: Element) -> list[str]:
     high, low = number(p["high_resistance"]), number(p["low_resistance"])
     diode, stretched = _diode_drop(scope, p, inductor), number(_diode_volt_seconds(p) / p["minimum_off"])
     if p["forced_pwm"]:
-        stretched = _once_forced(scope, p, stretched, f"{_reversible_volt_seconds(scope, p)}*{number(1 / p['minimum_off'])}")
+        # A reversed current turns the sign of the drop. Without the maximum, the smaller duty cycle in `volt_seconds`
+        # would then be that of dropout everywhere.
+        reversible = f"max({_reversible_volt_seconds(scope, p)}*{number(1 / p['minimum_off'])},{scope.state('drop')})"
+        stretched = _once_forced(scope, p, stretched, reversible)
     slope, fine, lead = number(p["slope_compensation"] * cycle), 1e-3 * p["peak_limit"], pulse_lead(p)
     highest = f"{number(p['current_gain'])}*min({scope.state('cmp')},{number(highest_command(p))})"
     # What is left of the command when the current begins to rise.
