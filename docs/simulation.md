@@ -124,7 +124,9 @@ that a model predicts physical temperature behavior.
   for more than the voltages resolve. By default it wants currents to within 1 pA,
   but the last digit of 3.3 V across 100 µF is 90 pA in a step of 1 ns. Set
   `abstol_a` to 1e-9 for 100 µF, or to 1e-6 for 1 F, if no current that matters is
-  that small.
+  that small. An ideal source on a net with a large capacitor and no current of
+  its own can stop a run for the same reason. Give the net a load, or the source
+  1 mΩ. Whether that happens can depend on the processor.
 - Sources support `dc`, `current`, `pulse`, `sine` and `pwl`. Connect
   `net` to `return_net` (defaults to the explicit ground). PWL points
   are increasing `[seconds, volts]` pairs. A PWL corner value changes
@@ -323,7 +325,7 @@ With USB absent, a separate 20 V, 150 ms shutdown at zero programmed MCU
 load left EN above 0.6 V while the rail was below 3 V for up to 2.94 ms,
 beyond the 1 ms allowance. This observes levels, not the execution of code. At
 100 and 500 mA the longest times were 0.50 and 0.27 ms. The packaged board with
-an assumed load of 29.5 mA takes 1.2 ms, which still fails. Nobody has measured
+an assumed load of 29.5 mA takes 1.3 ms, which still fails. Nobody has measured
 what the board draws while its supply fades. See
 [failing checks in detail](../examples/garage-controller/simulation/README.md#failing-checks-in-detail)
 for this case, the fuse and the unloaded buck. In Lab, open **Simulation limitations**

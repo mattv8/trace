@@ -263,8 +263,9 @@ def _typical_only() -> list[Parameter]:
     return [
         Parameter(id="mux_switchover", unit="s", nominal=delay.typ, low=delay.typ, high=2 * delay.typ, provenance="assumption",
                   source=f"{delay.source}: typical value only. Twice that is assumed, as in the transfer gate."),
-        Parameter(id="sense_assert", unit="s", nominal=response.typ, low=response.typ / 2, high=2 * response.typ,
-                  provenance="assumption", source=f"{response.source}: typical value only. Half to twice that is assumed."),
+        Parameter(id="sense_assert", unit="s", nominal=response.typ, low=5e-6, high=2 * response.typ, provenance="assumption",
+                  source=(f"{response.source}: no limit, and two typical values at 5 % overdrive, 20 us in table 6.6 and 9.9 us in "
+                          "figure 6-5. Half of the smaller to twice the larger is assumed, at any overdrive.")),
         Parameter(id="mux_blocking", unit="V", nominal=blocking.typ, low=blocking.typ, high=blocking.max,
                   provenance="datasheet", source=blocking.source),
         Parameter(id="sense_hysteresis", unit="ratio", nominal=hysteresis.typ, low=hysteresis.typ, high=hysteresis.max,

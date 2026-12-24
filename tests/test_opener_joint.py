@@ -1,0 +1,112 @@
+"""The joint study of the packaged garage model: its inputs, its pinned models and some of its corners."""
+
+import importlib
+import json
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+
+from tracecad.engine import Design
+from tracecad.lab_garage_parts import BULK_STORAGE
+from tracecad.sim import models, service
+from tracecad.sim.devices import versions
+from tracecad.sim.study.designs import screening
+from tracecad.sim.study.space import Space
+from tracecad.sim.study.testbench import case_design
+from tracecad.sim.study_contracts import Study
+
+SIMULATION_DIR = Path(__file__).resolve().parents[1] / "examples/garage-controller/simulation"
+
+@pytest.fixture(scope="module")
+def joint():
+    sys.path.insert(0, str(SIMULATION_DIR))
+    try:
+        return importlib.import_module("joint")
+    finally:
+        sys.path.remove(str(SIMULATION_DIR))
+
+
+@pytest.fixture(scope="module")
+def design(joint):
+    return joint.load_design()
+
+
+def study_of(design):
+    [study] = design["simulation_spec"]["studies"]
+    return Study.model_validate(study)
+
+
+def case_with(design, **changes):
+    """The simulated design with all inputs at nominal except these."""
+    space = Space(study_of(design))
+    return case_design(design, space.plan, space.values(space.vector(space.nominal) | changes))
+
+
+def solved(design, vector):
+    study = study_of(design)
+    solution = service.solve(case_design(design, study, Space(study).values(vector)), {})
+    return {check["name"]: check for check in solution.checks()}
+
+
+def test_study_belongs_to_a_valid_design_with_pinned_models(joint, design):
+    stored = Design.model_validate(json.loads(json.dumps(design))).model_dump(mode="json", exclude_none=True)
+    assert stored["simulation_spec"]["studies"][0]["id"] == "transfer"
+    bindings = {binding["model"]: binding["digest"] for binding in design["simulation_spec"]["bindings"].values()}
+    for kind, release in joint.MODELS.items():
+        assert bindings[kind] == (versions(kind)[release].get("digest") or models.inspect(kind)["digest"])
+
+
+def test_copper_moves_through_the_range_that_its_extraction_declares(design):
+    """The supply path carries direct current. The resistance at the highest frequency is about twice as large and not in it."""
+    parameters = {parameter.id: parameter for parameter in study_of(design).parameters}
+    networks = {network["id"]: network["provenance"] for network in design["simulation_spec"]["interconnect"]}
+    for name, network, quantity in (("feed-resistance", "3v3", "resistance"), ("feed-inductance", "3v3", "inductance"),
+                                    ("buck-copper", "buck-3v3", "resistance")):
+        span = networks[network][quantity]
+        assert (parameters[name].low, parameters[name].nominal, parameters[name].high) == (span["low"], 1.0, span["high"])
+    for name, network in (("feed-resistance", "3v3"), ("buck-copper", "buck-3v3")):
+        assert 1.5 * parameters[name].high < networks[network]["fast_resistance"]
+
+
+def test_published_bias_curves_agree_with_the_value_that_the_lab_uses(design):
+    [corner] = design["simulation_spec"]["testbenches"][0]["corners"]
+    for ref, limit in BULK_STORAGE.items():
+        assert dict(corner["variations"][ref]["bias"])[3.3] == pytest.approx(limit.nominal, abs=0.01)
+
+
+@pytest.mark.parametrize("ambient, change, temperature", [(80.0, 1.0, 0.85), (-20.0, 1.0, 0.85), (80.0, -1.0, 1.15), (25.0, 1.0, 1.0)])
+def test_every_loss_of_the_storage_multiplies_its_marked_value(design, ambient, change, temperature):
+    case = case_with(design, ambient=ambient, **{"storage-220uf": -20.0, "storage-100uf": 20.0, "storage-temperature": change,
+                                                 "ageing": 0.82, "test-condition": 0.81})
+    compiled = service._compile(case, {})[2]["models"]
+    left = temperature * 0.82 * 0.81
+    for ref, marked in {"C16": 0.8 * 220e-6, "C25": 0.8 * 220e-6, "C28": 0.8 * 220e-6, "C17": 1.2 * 100e-6}.items():
+        assert compiled[ref]["parameters"]["value"] == pytest.approx(marked * left, rel=1e-6, abs=0)
+
+
+@pytest.mark.parametrize("divider, percent, upper, lower", [
+    ("feedback-divider", 0.2375, {"R10": 100e3}, {"R11": 42.2e3}), ("monitor-divider", 1.55, {"R12": 100e3}, {"R13": 13.3e3, "R15": 51e3})])
+def test_the_arms_of_a_divider_move_apart(design, divider, percent, upper, lower):
+    compiled = service._compile(case_with(design, **{divider: percent}), {})[2]["models"]
+    for arm, sign in ((upper, 1), (lower, -1)):
+        for ref, marked in arm.items():
+            assert compiled[ref]["parameters"]["value"] == pytest.approx(marked * (1 + sign * percent / 100), rel=1e-6, abs=0)
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_typical_board_changes_to_usb_within_its_limits(design):
+    study = study_of(design)
+    checks = solved(design, Space(study).vector(Space(study).nominal))
+    assert {check["status"] for check in checks.values()} == {"pass"}
+    # 3.30 V from the USB regulator less 0.51 A through 40 mohm of the multiplexer and 96 mohm of copper.
+    assert checks["rail-lowest"]["value"] == pytest.approx(3.30 - 0.5095 * 0.1364, abs=3e-3)
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize("row", [0, 7, 20, 41])
+def test_corners_of_the_study_can_be_solved(design, row):
+    space = Space(study_of(design))
+    checks = solved(design, space.vector(list(screening(space.axes))[row]))
+    assert checks["usb-carries-load"]["status"] == "pass" and 2.8 < checks["rail-lowest"]["value"] < 3.5

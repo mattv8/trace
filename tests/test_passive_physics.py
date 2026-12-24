@@ -378,7 +378,7 @@ def test_a_solution_outside_the_bias_data_is_refused(kind, value, curve, end, un
 def test_the_end_of_the_data_counts_in_volts_and_amperes(kind, value, quantity, sign):
     """On a steep tail the charge and the flux hardly grow, although the voltage or the current is far outside.
 
-    With coarser steps the solver itself overshoots the end of the data by some 0.1 %, and the run is refused.
+    With coarser steps the solver itself overshoots the end of the data by a few tenths of a percent, and the run is refused.
     """
     def run(level: float):
         return _solve({"X1": (kind, value, "OUT", "GND"), "R1": ("resistor", "1", "IN", "OUT")},
@@ -392,6 +392,20 @@ def test_the_end_of_the_data_counts_in_volts_and_amperes(kind, value, quantity, 
     for level in (1.002, 1.25):
         with pytest.raises(ValueError, match="BIAS: X1"):
             run(level)
+
+
+def test_a_smaller_step_resolves_a_run_that_overshoots_the_end_of_the_data():
+    """The exact solution stays at 0.999 V. At a steep end the default steps overshoot 1 V, as docs/simulation.md says."""
+    def run(**solver):
+        return _solve({"C1": ("capacitor", "10uF", "OUT", "GND"), "R1": ("resistor", "1", "IN", "OUT")},
+                      {"analysis": "tran", "duration_s": 1e-3, "step_s": 1e-6, "probes": [OUT], **solver,
+                       "sources": [_drive("pwl", value=0.0, points=[[0.0, 0.0], [1e-5, 0.999], [1.0, 0.999]])]},
+                      {"variations": {"C1": {"bias": [[0.0, 1.0], [1.0, 1e-3]], "esr_ohm": 1e-3}}})
+
+    with pytest.raises(ValueError, match="BIAS: C1"):
+        run()
+    _, traces = run(solver={"max_step_s": 1e-7})
+    assert traces["v"][-1] == pytest.approx(0.999, rel=1e-3)
 
 
 @pytest.mark.parametrize("solver", [{}, {"solver": {"record_from_s": 5e-6}}])

@@ -83,224 +83,224 @@
     "id": "U1-3",
     "start": "anchor",
     "end": "U1-3",
-    "resistance_ohm": 0.09775900965307965,
-    "inductance_h": 2.9145735594146768e-08,
-    "damping_ohm": 130.4894759990597
+    "resistance_ohm": 0.09982896016319567,
+    "inductance_h": 2.5486759488965622e-08,
+    "damping_ohm": 81.24230345796808
    },
    {
     "id": "C28-1",
     "start": "anchor",
     "end": "C28-1",
-    "resistance_ohm": 0.036864793665131707,
-    "inductance_h": 1.4491705828843173e-08,
-    "damping_ohm": 36.62185663429287
+    "resistance_ohm": 0.037190045623212285,
+    "inductance_h": 1.3384411745719912e-08,
+    "damping_ohm": 27.8730600311333
    },
    {
     "id": "C25-1",
     "start": "anchor",
     "end": "C25-1",
-    "resistance_ohm": 0.08102178333573017,
-    "inductance_h": 2.4495779500521945e-08,
-    "damping_ohm": 122.27397324537428
+    "resistance_ohm": 0.0823210568724062,
+    "inductance_h": 2.041566127890287e-08,
+    "damping_ohm": 69.72854743118042
    },
    {
     "id": "C26-1",
     "start": "anchor",
     "end": "C26-1",
-    "resistance_ohm": 0.09556999691455383,
-    "inductance_h": 2.8631721960905236e-08,
-    "damping_ohm": 132.0422589354541
+    "resistance_ohm": 0.09759373155587789,
+    "inductance_h": 2.5035976491186047e-08,
+    "damping_ohm": 82.45426146496655
    },
    {
     "id": "C15-1",
     "start": "anchor",
     "end": "C15-1",
-    "resistance_ohm": 0.007617142857142871,
-    "inductance_h": 1.7670835048429218e-09,
-    "damping_ohm": 13.447520931803899
+    "resistance_ohm": 0.007785428571428764,
+    "inductance_h": 1.4425741534105345e-09,
+    "damping_ohm": 6.641223057047572
    },
    {
     "id": "C22-1",
     "start": "anchor",
     "end": "C22-1",
-    "resistance_ohm": 0.03621077566742135,
-    "inductance_h": 9.555286596865673e-09,
-    "damping_ohm": 45.528967030537196
+    "resistance_ohm": 0.03663781362670229,
+    "inductance_h": 7.097789891847592e-09,
+    "damping_ohm": 20.12590735099323
    },
    {
     "id": "C23-1",
     "start": "anchor",
     "end": "C23-1",
-    "resistance_ohm": 0.027294038480074046,
-    "inductance_h": 7.262549989019545e-09,
-    "damping_ohm": 47.42504906755995
+    "resistance_ohm": 0.0275225189417335,
+    "inductance_h": 5.4247936841675416e-09,
+    "damping_ohm": 20.811549356559784
    }
   ],
   "couplings": [
    {
     "first": "C28-1",
     "second": "U1-3",
-    "resistance_ohm": 0.004761523772504444,
-    "inductance_h": 1.3614305849821382e-09
+    "resistance_ohm": 0.004680019870365104,
+    "inductance_h": 1.0503498282423442e-09
    },
    {
     "first": "C25-1",
     "second": "U1-3",
-    "resistance_ohm": 0.0752194213537668,
-    "inductance_h": 2.291024591849676e-08
+    "resistance_ohm": 0.07657867139033239,
+    "inductance_h": 1.9261099036453656e-08
    },
    {
     "first": "C25-1",
     "second": "C28-1",
-    "resistance_ohm": 0.004695088128106942,
-    "inductance_h": 1.3606864487421702e-09
+    "resistance_ohm": 0.004611587222207244,
+    "inductance_h": 1.0494568304665966e-09
    },
    {
     "first": "C26-1",
     "second": "U1-3",
-    "resistance_ohm": 0.09158568469239949,
-    "inductance_h": 2.755349738000046e-08
+    "resistance_ohm": 0.09370795337706697,
+    "inductance_h": 2.4309324522242578e-08
    },
    {
     "first": "C26-1",
     "second": "C28-1",
-    "resistance_ohm": 0.004755821740919675,
-    "inductance_h": 1.3613615642779307e-09
+    "resistance_ohm": 0.0046741463939671555,
+    "inductance_h": 1.0503358154528485e-09
    },
    {
     "first": "C26-1",
     "second": "C25-1",
-    "resistance_ohm": 0.0752318532521258,
-    "inductance_h": 2.2911638499891665e-08
+    "resistance_ohm": 0.07659143299363372,
+    "inductance_h": 1.926137913900383e-08
    },
    {
     "first": "C15-1",
     "second": "U1-3",
-    "resistance_ohm": 0.007617142857141858,
-    "inductance_h": 1.8433353735534499e-09
+    "resistance_ohm": 0.007785428571430365,
+    "inductance_h": 1.4835472769771646e-09
    },
    {
     "first": "C15-1",
     "second": "C28-1",
-    "resistance_ohm": 0.0030304761904762115,
-    "inductance_h": 8.337376465909573e-10
+    "resistance_ohm": 0.003097428571428632,
+    "inductance_h": 6.687907141189299e-10
    },
    {
     "first": "C15-1",
     "second": "C25-1",
-    "resistance_ohm": 0.0076171428571420565,
-    "inductance_h": 1.8433324891436375e-09
+    "resistance_ohm": 0.0077854285714298345,
+    "inductance_h": 1.483546720368623e-09
    },
    {
     "first": "C15-1",
     "second": "C26-1",
-    "resistance_ohm": 0.007617142857141842,
-    "inductance_h": 1.8433400994634377e-09
+    "resistance_ohm": 0.007785428571429898,
+    "inductance_h": 1.483548227059678e-09
    },
    {
     "first": "C22-1",
     "second": "U1-3",
-    "resistance_ohm": 0.02699195862728694,
-    "inductance_h": 7.438248664636425e-09
+    "resistance_ohm": 0.02740123993813004,
+    "inductance_h": 5.555596331010952e-09
    },
    {
     "first": "C22-1",
     "second": "C28-1",
-    "resistance_ohm": 0.00460461924871034,
-    "inductance_h": 1.346248081003064e-09
+    "resistance_ohm": 0.004518301944341551,
+    "inductance_h": 1.0285183446191394e-09
    },
    {
     "first": "C22-1",
     "second": "C25-1",
-    "resistance_ohm": 0.027063649636316384,
-    "inductance_h": 7.439292448056543e-09
+    "resistance_ohm": 0.02747513669726677,
+    "inductance_h": 5.555807569214851e-09
    },
    {
     "first": "C22-1",
     "second": "C26-1",
-    "resistance_ohm": 0.026996347432401244,
-    "inductance_h": 7.438416918101113e-09
+    "resistance_ohm": 0.02740576198408633,
+    "inductance_h": 5.555630234053211e-09
    },
    {
     "first": "C22-1",
     "second": "C15-1",
-    "resistance_ohm": 0.007617142857142845,
-    "inductance_h": 1.8432429288105635e-09
+    "resistance_ohm": 0.007785428571429279,
+    "inductance_h": 1.4835289690392286e-09
    },
    {
     "first": "C23-1",
     "second": "U1-3",
-    "resistance_ohm": 0.02394964089981408,
-    "inductance_h": 6.646988074890751e-09
+    "resistance_ohm": 0.024290658716432434,
+    "inductance_h": 4.967043811906373e-09
    },
    {
     "first": "C23-1",
     "second": "C28-1",
-    "resistance_ohm": 0.004551708709780566,
-    "inductance_h": 1.3454456196233889e-09
+    "resistance_ohm": 0.004463689889158467,
+    "inductance_h": 1.0283529359596708e-09
    },
    {
     "first": "C23-1",
     "second": "C25-1",
-    "resistance_ohm": 0.023987526462051448,
-    "inductance_h": 6.647586122243976e-09
+    "resistance_ohm": 0.02432964830656042,
+    "inductance_h": 4.967164912372193e-09
    },
    {
     "first": "C23-1",
     "second": "C26-1",
-    "resistance_ohm": 0.02395214642697848,
-    "inductance_h": 6.64707841142052e-09
+    "resistance_ohm": 0.02429323637054886,
+    "inductance_h": 4.967062037806285e-09
    },
    {
     "first": "C23-1",
     "second": "C15-1",
-    "resistance_ohm": 0.007617142857142862,
-    "inductance_h": 1.843203447628315e-09
+    "resistance_ohm": 0.007785428571429195,
+    "inductance_h": 1.483519802755837e-09
    },
    {
     "first": "C23-1",
     "second": "C22-1",
-    "resistance_ohm": 0.024108779257005112,
-    "inductance_h": 6.610356562915838e-09
+    "resistance_ohm": 0.02445450967153054,
+    "inductance_h": 4.957315568116958e-09
    }
   ],
   "shunts": [
    {
     "node": "anchor",
-    "capacitance_f": 6.308784209582616e-13
+    "capacitance_f": 7.670234686940886e-13
    },
    {
     "node": "U1-3",
-    "capacitance_f": 3.050842579071559e-13
+    "capacitance_f": 3.8535917302873304e-13
    },
    {
     "node": "C28-1",
-    "capacitance_f": 8.048895010160852e-13
+    "capacitance_f": 1.1037583916951123e-12
    },
    {
     "node": "C25-1",
-    "capacitance_f": 1.9785766243659575e-12
+    "capacitance_f": 2.8888805030447945e-12
    },
    {
     "node": "C26-1",
-    "capacitance_f": 5.623182631530556e-13
+    "capacitance_f": 6.887237898655937e-13
    },
    {
     "node": "C15-1",
-    "capacitance_f": 6.743898509972775e-13
+    "capacitance_f": 1.0301249236220898e-12
    },
    {
     "node": "C22-1",
-    "capacitance_f": 8.145920340930771e-13
+    "capacitance_f": 1.1736559438240387e-12
    },
    {
     "node": "C23-1",
-    "capacitance_f": 1.314600504287135e-12
+    "capacitance_f": 1.888524808176848e-12
    }
   ],
   "provenance": {
    "board_sha256": "d4ffbd381c2138b738175af8350659b6d083faed26acf5808baaaaf0b78dacaf",
-   "stack_sha256": "b36ff08428b8f73bff6b446c15f0e9fef85a567a0b4b0039745b394d7d43db1d",
+   "stack_sha256": "7eee8a346726a0a32936e3ec63b98b98f9df53c5bd231a290ed707e58458dcb3",
    "stack": {
     "layers": {
      "F.Cu": [
@@ -308,53 +308,53 @@
       0.035
      ],
      "In1.Cu": [
-      0.5,
+      0.225,
       0.035
      ],
      "In2.Cu": [
-      1.0,
+      1.29,
       0.035
      ],
      "B.Cu": [
-      1.6,
+      1.515,
       0.035
      ]
     },
-    "resistivity_ohm_m": 1.72e-08,
+    "resistivity_ohm_m": 1.758e-08,
     "temperature_c": 25.0,
     "via_plating_mm": 0.025,
-    "relative_uncertainty": 0.1,
+    "relative_uncertainty": 0.25,
     "permittivity": [
      4.4,
      4.4,
      4.4
     ]
    },
-   "method": "trace-parasitics-4",
+   "method": "trace-parasitics-6",
    "opened_limits": {
-    "neighbour_share": 0.6
+    "neighbour_share": 0.5
    },
    "temperature_c": 25.0,
    "resistance": {
-    "low": 0.8388490282208371,
-    "high": 1.1087833823061093
+    "low": 0.38834813899208326,
+    "high": 1.2603952535112113
    },
-   "fast_resistance": 1.986744194119609,
+   "fast_resistance": 4.830977194793621,
    "inductance": {
-    "low": 0.406186811072079,
-    "high": 1.158086809198616
+    "low": 0.24163912557494016,
+    "high": 1.357443038489144
    },
    "capacitance": {
-    "low": 0.7417850014536003,
-    "high": 2.8487276477288472
+    "low": 0.6601180804368298,
+    "high": 1.6324481614501998
    },
-   "lowest_hz": 497921.24532806,
+   "lowest_hz": 1130937.4021792368,
    "highest_hz": 10000000.0,
    "assumptions": [
     "The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad can shape its zones differently.",
-    "Limits were opened (neighbour_share 0.6): all ranges are estimates, and so is the resistance at high frequency.",
-    "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 498 kHz it spreads and the loop inductance rises.",
-    "Plane holes and edges could add up to 12.4% to an inductance. Copper beside the route could take up to 51.0% if it formed closed loops.",
+    "Limits were opened (neighbour_share 0.5): all ranges are estimates, and so is the resistance at high frequency.",
+    "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 1131 kHz it spreads and the loop inductance rises.",
+    "Plane holes and edges could add up to 13.9% to an inductance. Other copper on the route's side of the plane could take up to 49.0% if all of it formed closed loops.",
     "Only the shortest ground copper from each return pad to the plane counts. More of it lowers the loop.",
     "Copper that touches away from track ends could shorten the loops by up to 2.7%.",
     "Pads are ideal. The component between a pad and its return pad is not part of the loop.",
@@ -413,68 +413,68 @@
     "id": "U3-5",
     "start": "anchor",
     "end": "U3-5",
-    "resistance_ohm": 0.03601335621751073,
-    "inductance_h": 1.0767467217816016e-08,
-    "damping_ohm": 18.685358273469348
+    "resistance_ohm": 0.037022836358557576,
+    "inductance_h": 1.240963211228184e-08,
+    "damping_ohm": 25.12451765970363
    },
    {
     "id": "C16-1",
     "start": "anchor",
     "end": "C16-1",
-    "resistance_ohm": 0.009838344840068961,
-    "inductance_h": 2.677507121142419e-09,
-    "damping_ohm": 5.285604492245756
+    "resistance_ohm": 0.009867261077154507,
+    "inductance_h": 1.930288543240933e-09,
+    "damping_ohm": 2.12064829103666
    },
    {
     "id": "C17-1",
     "start": "anchor",
     "end": "C17-1",
-    "resistance_ohm": 0.0072003101106414315,
-    "inductance_h": 1.956010884283165e-09,
-    "damping_ohm": 4.477756001455772
+    "resistance_ohm": 0.007170648614233136,
+    "inductance_h": 1.3825493791189094e-09,
+    "damping_ohm": 1.752993638039979
    }
   ],
   "couplings": [
    {
     "first": "C16-1",
     "second": "U3-5",
-    "resistance_ohm": 2.421380675108529e-05,
-    "inductance_h": -6.890190063631599e-11
+    "resistance_ohm": 2.49283958317329e-05,
+    "inductance_h": -3.27132062456049e-11
    },
    {
     "first": "C17-1",
     "second": "U3-5",
-    "resistance_ohm": 3.905883055444155e-05,
-    "inductance_h": -6.807286332220235e-11
+    "resistance_ohm": 4.0073378597840836e-05,
+    "inductance_h": -3.254384543047365e-11
    },
    {
     "first": "C17-1",
     "second": "C16-1",
-    "resistance_ohm": 0.004777182940348173,
-    "inductance_h": 1.3662263695271638e-09
+    "resistance_ohm": 0.0048829395326265585,
+    "inductance_h": 9.980523676995755e-10
    }
   ],
   "shunts": [
    {
     "node": "anchor",
-    "capacitance_f": 3.3780438170090954e-12
+    "capacitance_f": 4.6468632787689815e-12
    },
    {
     "node": "U3-5",
-    "capacitance_f": 3.1840523411198547e-12
+    "capacitance_f": 3.224670699611964e-12
    },
    {
     "node": "C16-1",
-    "capacitance_f": 3.315658186199088e-13
+    "capacitance_f": 5.926287054624998e-13
    },
    {
     "node": "C17-1",
-    "capacitance_f": 3.502947546933113e-13
+    "capacitance_f": 6.224417420930668e-13
    }
   ],
   "provenance": {
    "board_sha256": "d4ffbd381c2138b738175af8350659b6d083faed26acf5808baaaaf0b78dacaf",
-   "stack_sha256": "b36ff08428b8f73bff6b446c15f0e9fef85a567a0b4b0039745b394d7d43db1d",
+   "stack_sha256": "7eee8a346726a0a32936e3ec63b98b98f9df53c5bd231a290ed707e58458dcb3",
    "stack": {
     "layers": {
      "F.Cu": [
@@ -482,51 +482,51 @@
       0.035
      ],
      "In1.Cu": [
-      0.5,
+      0.225,
       0.035
      ],
      "In2.Cu": [
-      1.0,
+      1.29,
       0.035
      ],
      "B.Cu": [
-      1.6,
+      1.515,
       0.035
      ]
     },
-    "resistivity_ohm_m": 1.72e-08,
+    "resistivity_ohm_m": 1.758e-08,
     "temperature_c": 25.0,
     "via_plating_mm": 0.025,
-    "relative_uncertainty": 0.1,
+    "relative_uncertainty": 0.25,
     "permittivity": [
      4.4,
      4.4,
      4.4
     ]
    },
-   "method": "trace-parasitics-4",
+   "method": "trace-parasitics-6",
    "temperature_c": 25.0,
    "resistance": {
-    "low": 0.7655098729127564,
-    "high": 1.1122370458319586
+    "low": 0.16775561228629465,
+    "high": 1.2646837113434832
    },
-   "fast_resistance": 1.868550773522436,
+   "fast_resistance": 2.822906093369232,
    "inductance": {
-    "low": 0.5562209574387538,
-    "high": 1.1420422759821665
+    "low": 0.06660889135152757,
+    "high": 1.1997535179400483
    },
    "capacitance": {
-    "low": 0.7362062969571745,
-    "high": 2.009833869529177
+    "low": 0.6477559421055953,
+    "high": 1.8644486714639206
    },
-   "lowest_hz": 497921.24532806,
+   "lowest_hz": 1130937.4021792368,
    "highest_hz": 10000000.0,
    "assumptions": [
     "The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad can shape its zones differently.",
-    "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 498 kHz it spreads and the loop inductance rises.",
-    "Plane holes and edges could add up to 10.9% to an inductance. Copper beside the route could take up to 29.3% if it formed closed loops.",
+    "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 1131 kHz it spreads and the loop inductance rises.",
+    "Plane holes and edges could add up to 14.8% to an inductance. Other copper on the route's side of the plane could take up to 25.5% if all of it formed closed loops.",
     "Only the shortest ground copper from each return pad to the plane counts. More of it lowers the loop.",
-    "Copper that touches away from track ends could shorten the loops by up to 10.3%.",
+    "Copper that touches away from track ends could shorten the loops by up to 10.5%.",
     "Pads are ideal. The component between a pad and its return pad is not part of the loop.",
     "Without a return pad of their own, these return into the plane beneath them: L1.2.",
     "Pads left on the anchor: U3.3, R10.1, R14.1, C19.1, U7.3, U7.6, C27.1.",

@@ -2,15 +2,17 @@
 
 import json
 import math
-import sys
 from copy import deepcopy
 
 from loader import (
     accessory_startup,
     apply_winding_resistance,
     bulk_storage_derating,
+    check_controller,
+    check_fuse_heating,
     power_bench,
     relay_bench,
+    requested_releases,
     source,
 )
 from loader import load_design as core_design
@@ -21,9 +23,24 @@ from tracecad.garage_characterization import (
     independent_variants,
     resolve,
 )
-from tracecad.lab_garage_parts import ASSUMPTIONS
+from tracecad.lab_garage_parts import ASSUMPTIONS, BULK_STORAGE, PARTS
+from tracecad.sim.connectivity import resolve_elements
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import buck
+from tracecad.sim.loads import ESP32_CHIP
+
+# The lower and the upper end of what Espressif publishes for a dual-core ESP32 with its radio off, at 80 and 240 MHz.
+# Neither is a limit for the chip in a brown-out, for which nothing is published.
+IDLE_MCU_A = ESP32_CHIP["modem_sleep_80mhz"].minimum_a
+BUSY_MCU_A = ESP32_CHIP["modem_sleep_240mhz"].maximum_a
+# Two metres of AWG 20 two-wire lead: 0.74 µH/m by Rosa's formula and 67 mohm/m, plus an assumed 0.1 ohm supply.
+LEAD_H, LEAD_AND_SUPPLY_OHM = 1.5e-6, 0.23
+
+
+# What 20 V leave behind fuse and diode 80 us after the last bounce of an insertion, seven time constants of its slowest
+# corner. The 7 mA that still flow then take 0.33 V in the diode and 0.02 V in lead, contact and fuse. The margin of 0.65 V
+# covers the spread of the diode.
+INSERTED_V = 20.0 - 0.35 - 0.65
 
 
 def remove_idle_relay_observations(bench: dict) -> None:
@@ -34,8 +51,122 @@ def remove_idle_relay_observations(bench: dict) -> None:
                            if assertion["requirement"] != "relay-idle"]
 
 
-def load_design() -> dict:
-    design = core_design()
+def large_storage() -> dict:
+    """Rail capacitors at the upper bias estimate, which keep the rail up longest."""
+    return {ref: {"derating": bias.high} for ref, bias in BULK_STORAGE.items()}
+
+
+def draw_mcu_current(bench: dict) -> None:
+    """Replace the resistive rail load by an assumed 20 mA for the MCU and the typical current of the USB bridge.
+
+    The bridge is assumed to draw its current from the rail although no USB cable is connected.
+    """
+    currents = {"mcu": IDLE_MCU_A, "bridge": PARTS["CP2102N"]["supply_current"].typ}
+    bench["loads"] = [load for load in bench["loads"] if load["net"] != "3V3"] + [
+        {"id": name, "net": "3V3", "current": {"kind": "dc", "value": amps, "knee_v": 1.8}}
+        for name, amps in currents.items()]
+
+
+def weak_start(releases: dict[str, str]) -> dict:
+    """Start from 20 V behind 100 ohm, as in `tvs-disturbance`, but without its surge.
+
+    The inrush of the converter pulls the input of U7 below its threshold for up to 10.6 us at a time. TI states twice how
+    long such a dip has to last until U7 notices it: 20 us in table 6.6, which the model takes, and 9.9 us in figure 6-5,
+    both at 5 % overdrive. A dip counts less while it is shallower, so neither value resets the board here. Behind
+    110 ohm the shorter one does, again and again.
+    """
+    bench = power_bench("weak-start", [[0, 0], [0.01, 20], [0.11, 20]], [[0, 0], [0.11, 0]])
+    bench["duration_s"] = 0.11
+    remove_idle_relay_observations(bench)
+    bench["probes"] += [{"id": "monitor", "kind": "voltage", "net": "MUX_PR1"}, {"id": "sense", "kind": "voltage", "net": "ACC_SENSE"}]
+    bench["corners"] = [{"id": "nominal", "source_resistance_ohm": {"accessory": 100.0}}]
+    if releases.get("tps3808g01") != "1":
+        bench["corners"].append({**bench["corners"][0], "id": "fast-monitor", "parameters": {"U7": {"assertion_delay": 9.9e-6}}})
+    bench["assertions"].append({"id": "rail-up-within-90-ms", "requirement": "stress-start", "probe": "rail",
+                                "metric": "at", "at": 0.1, "minimum": 3.0, "maximum": 3.6})
+    return bench
+
+
+def idle_decay() -> dict:
+    """The accessory supply fades over 150 ms, as in the built-in Lab, while the rail carries an explicit, assumed load."""
+    bench = power_bench("idle-decay", [*accessory_startup(20.0), [0.25, 20.0], [0.4, 0.0], [0.5, 0.0]],
+                        [[0.0, 0.0], [0.5, 0.0]])
+    remove_idle_relay_observations(bench)
+    draw_mcu_current(bench)
+    bench["duration_s"] = 0.5
+    late_reset = {"parameters": {"U6": {"threshold": PARTS["TLV803EA29"]["threshold"].min}}, "variations": large_storage()}
+    bench["corners"] = [
+        {"id": "nominal", "variations": bulk_storage_derating("nominal")},
+        {"id": "late-reset", **deepcopy(late_reset)},
+        {"id": "late-reset-busy", **deepcopy(late_reset), "load_scale": {"mcu": BUSY_MCU_A / IDLE_MCU_A}},
+    ]
+    # An unpowered board would spend zero time below minimum with EN high.
+    bench["assertions"].append({"id": "rail-before-cutoff", "requirement": "supply", "probe": "rail", "metric": "at",
+                                "at": 0.24, "minimum": 3.0, "maximum": 3.6})
+    check_controller(bench, stays_on=False)
+    return bench
+
+
+def accessory_insertion() -> dict:
+    """A live accessory lead is plugged into the unpowered board and bounces twice."""
+    bench = power_bench("accessory-insertion", [[0.0, 0.0], [1.0, 0.0]], [[0.0, 0.0], [1.0, 0.0]])
+    remove_idle_relay_observations(bench)
+    live = {**source("accessory", "ACC_IN", 20.0, LEAD_AND_SUPPLY_OHM), "inductance_h": LEAD_H, "contact": {
+        "closed_s": [[1e-5, 3e-5], [6e-5, 8e-5], [1.2e-4, 1.0]], "closed_ohm": 0.02, "open_ohm": 1e9,
+        "transition_s": 1e-8}}
+    bench["sources"] = [live if item["id"] == "accessory" else item for item in bench["sources"]]
+    bench |= {"duration_s": 2e-4, "step_s": 5e-8, "corners": [
+        {"id": "nominal"},
+        {"id": "stiff-30v", "sources": {"accessory": 30.0}, "source_resistance_ohm": {"accessory": 0.05},
+         "source_inductance_h": {"accessory": 0.4e-6}},
+        {"id": "weak-supply", "source_resistance_ohm": {"accessory": 2.0}, "source_inductance_h": {"accessory": 5e-6}},
+    ]}
+    bench["assertions"] = [
+        {"id": "insertion-arrived", "requirement": "insertion-condition", "probe": "protected", "metric": "last", "minimum": INSERTED_V},
+        {"id": "insertion-i2t", "requirement": "stress-insertion", "probe": "fuse", "metric": "i2t",
+         "maximum": 0.38 * PARTS["0466.750NR"]["melting_i2t"].typ},
+        {"id": "converter-input", "requirement": "stress-insertion", "probe": "protected", "metric": "max",
+         "maximum": PARTS["LMR36510A"]["input_voltage"].max},
+    ]
+    return bench
+
+
+def usb_retention() -> dict:
+    """USB powers the board; only leakage paths discharge the converter output that the accessory left charged.
+
+    The converter's body diode keeps its input charged from there, one junction below the output.
+    """
+    stop = 6.0
+    bench = power_bench("usb-retention", [[0.0, 0.0], [stop, 0.0]], [[0.0, 0.0], [0.002, 5.0], [stop, 5.0]])
+    remove_idle_relay_observations(bench)
+    bench |= {"duration_s": stop, "step_s": 1e-3, "initial_v": {"BUCK_3V3": 3.37, "ACC_PROTECTED": 2.81}, "corners": [
+        {"id": "nominal", "variations": bulk_storage_derating("nominal")},
+        {"id": "large-storage", "variations": large_storage()}]}
+    bench["assertions"].append({"id": "buck-discharged", "requirement": "stress-retention", "probe": "buck",
+                                "metric": "last", "maximum": 1.0})
+    check_controller(bench)
+    return bench
+
+
+def powered_bridge() -> dict:
+    """The auto-reset lines idle high, driven by a USB bridge that is itself powered from the 3V3 rail."""
+    bench = power_bench("powered-bridge", [*accessory_startup(20.0), [0.4, 20.0]], [[0.0, 0.0], [0.002, 5.0], [0.4, 5.0]])
+    remove_idle_relay_observations(bench)
+    bench["sources"] = [item for item in bench["sources"] if item["id"] not in {"dtr", "rts"}]
+    bench["pads"] = [{"id": line, "net": f"USB_{line.upper()}", "supply_net": "3V3", "return_net": "GND",
+                      "high_ohm": 25.0, "low_ohm": 25.0, "edge_s": 1e-6, "states": [{"time_s": 0.0, "level": "1"}]}
+                     for line in ("dtr", "rts")]
+    bench["corners"] = [{"id": "nominal"}]
+    bench["assertions"] += [{"id": f"{probe}-level", "requirement": "reset-levels", "probe": probe, "metric": "last",
+                             "minimum": 2.475} for probe in ("en", "boot")]
+    check_controller(bench)
+    return bench
+
+
+def load_design(releases: dict[str, str] | None = None) -> dict:
+    """The stress fixture; `releases` selects released device models as in the core fixture."""
+    releases = releases or {}
+    design = core_design(releases)
     spec = design["simulation_spec"]
     spec["requirements"]["stress-handover"] = (
         "Assumed 3.0 V minimum after startup; checks repeated USB and accessory transitions "
@@ -43,7 +174,8 @@ def load_design() -> dict:
     )
     spec["requirements"]["reset-latency"] += (
         " Stress corners use the supervisor minimum 2.871 V and buck minimum "
-        "3.6 V rising / 3.1 V falling UVLO; loads are 6.6 or 33 ohm."
+        "3.6 V rising / 3.1 V falling UVLO; loads are 6.6 or 33 ohm. The idle-decay bench draws the 20 to 68 mA "
+        "that Espressif publishes for a running ESP32 without radio, and 9.5 mA for the USB bridge."
     )
     spec["requirements"]["stress-fuse"] = (
         "Illustrative 2 A peak current observation, not a validated fuse or wire rating."
@@ -52,10 +184,23 @@ def load_design() -> dict:
         "Assumed 5 V through 56 kohm CC pull-ups; VBUS divider expected near 3.4 V."
     )
     spec["requirements"]["stress-reverse"] = (
-        "Assumed 1 mA reverse current limit; behavioural mux ideally blocks reverse current."
+        "Assumed 1 mA reverse current limit into the unpowered accessory side."
     )
     spec["requirements"]["stress-clamp"] = (
         "Illustrative current-limited 60 V, 1 ms pulse through 100 ohm; clamp current is not surge qualification."
+    )
+    spec["requirements"]["stress-insertion"] = (
+        "For 1000 pulses at least 10 s apart Littelfuse allows 38 % of the fuse's melting I²t each. The bench shows one "
+        "insertion that bounces twice. The converter accepts 65 V. "
+        "Lead and supply are assumptions: 2 m of AWG 20 on 0.1 ohm, a short lead on a stiff 30 V supply, and 2 ohm."
+    )
+    spec["requirements"]["insertion-condition"] = (
+        "A condition of the case, not a limit of the design: the plugged voltage has arrived behind fuse and diode, less "
+        "what they drop and a margin of 0.65 V. Without an insertion the other checks would pass too."
+    )
+    spec["requirements"]["stress-retention"] = (
+        "Documents how long an unloaded BUCK_3V3 keeps its charge: 1 V is reached within 6 s, not within the "
+        "150 ms assumed for usb-handover."
     )
     off = [[0.0, 0.0], [1.0, 0.0]]
     stresses = []
@@ -101,6 +246,7 @@ def load_design() -> dict:
                     "id": "rail-before-cutoff", "requirement": "supply", "probe": "rail",
                     "metric": "at", "at": 0.24, "minimum": 3.0, "maximum": 3.6,
                 })
+            check_controller(bench, stays_on=False)
             benches.append(bench)
     usb_only = power_bench("usb-only", [[0, 0], [0.4, 0]], [[0, 0], [0.002, 5], [0.4, 5]])
     remove_idle_relay_observations(usb_only)
@@ -125,6 +271,7 @@ def load_design() -> dict:
         "id": "mux-primary-reverse", "requirement": "stress-reverse", "probe": "mux-primary",
         "metric": "min", "minimum": -0.001,
     })
+    check_controller(usb_only)
     benches.append(usb_only)
     clamp = power_bench(
         "tvs-disturbance",
@@ -142,6 +289,9 @@ def load_design() -> dict:
         {"id": "fuse-peak", "requirement": "stress-fuse", "probe": "fuse",
          "metric": "peak_abs", "maximum": 2.0},
     ])
+    # Through 100 ohm the controller starts later, and the surge has passed by then.
+    check_controller(clamp, released_by=0.3)
+    spec["requirements"]["stress-start"] = "3V3 has reached 3.0 V 90 ms after a supply behind 100 ohm is up."
     benches.append(clamp)
     spec["requirements"]["stress-relay"] = (
         "Assumed GPIO pulse levels 3.0–3.6 V and illustrative 12–30 V panel sources; "
@@ -164,7 +314,10 @@ def load_design() -> dict:
         relay["corners"] = [{"id": "nominal", "variations": {"R1": {"tolerance_pct": tolerance}}}]
         relay["assertions"][0]["requirement"] = "stress-relay"
         benches.append(relay)
+    benches += [weak_start(releases), idle_decay(), accessory_insertion(), usb_retention(), powered_bridge()]
     apply_winding_resistance(benches)
+    if releases.get("fuse0466") != "1":
+        check_fuse_heating(benches, spec["requirements"])
     spec["testbenches"] = benches
     design["name"] = "garage-simulation-stress"
     design["simulation_spec"] = SimulationSpec.model_validate(spec).model_dump(exclude_none=True)
@@ -188,13 +341,19 @@ def example_inputs() -> list[tuple[Series, dict[str, float]]]:
     ]
 
 
-def sensitivity_design(inputs: list[tuple[Series, dict[str, float]]]) -> dict:
+def takes_efficiency(design: dict) -> bool:
+    """Whether the bound converter model imposes an efficiency instead of computing its losses."""
+    converter = next(part for part in resolve_elements(design, {}) if part.ref == "U2")
+    return "efficiency" in converter.parameters
+
+
+def sensitivity_design(inputs: list[tuple[Series, dict[str, float]]], releases: dict[str, str] | None = None) -> dict:
     """Add one-at-a-time input bounds to the existing door stress bench.
 
     Conditions describe the supplied point, not the entire transient. All runs
     remain exploratory; changing conditions can invalidate a constant parameter.
     """
-    design = load_design()
+    design = load_design(releases)
     bench = next(b for b in design["simulation_spec"]["testbenches"] if b["id"] == "door-stress")
     sources = {source["id"]: source for source in bench["sources"]}
     accessory = sources["accessory"]["value"]
@@ -209,8 +368,12 @@ def sensitivity_design(inputs: list[tuple[Series, dict[str, float]]]) -> dict:
     for series, conditions in inputs:
         if series.parameter not in {"capacitance_ratio", "efficiency", "gpio_r"}:
             raise ValueError(f"unsupported sensitivity parameter: {series.parameter}")
-        if series.parameter == "efficiency" and series.ref != "U2":
-            raise ValueError("efficiency requires U2")
+        if series.parameter == "efficiency":
+            if series.ref != "U2":
+                raise ValueError("efficiency requires U2")
+            if not takes_efficiency(design):
+                raise ValueError("the bound converter model computes its efficiency; "
+                                 "select release 2 of lmr36510a to impose one")
         if series.parameter == "gpio_r" and series.ref != "U1":
             raise ValueError("GPIO resistance requires U1")
         if series.parameter == "capacitance_ratio" and (
@@ -272,6 +435,4 @@ def sensitivity_design(inputs: list[tuple[Series, dict[str, float]]]) -> dict:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 1:
-        raise SystemExit("stress.py takes no arguments")
-    print(json.dumps(load_design(), indent=2))
+    print(json.dumps(load_design(requested_releases("Print the garage stress fixture.")), indent=2))
