@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { firstResult, freshResults, matchRun, cacheReport, reportDiagnostics } from './labCircuitState'
+import type { LabDiagnostic, LabReport } from './lab'
+import { firstResult, freshResults, matchRun, cacheReport, loadReport, reportDiagnostics } from './labCircuitState'
 
 const rows = [
   { id: 'a', revision: 'current', source: 'agent' as const, created: '2026-01-02T00:00:00Z', settings: { b: 2, a: 1 } },
@@ -38,6 +39,43 @@ describe('circuit results state', () => {
     expect(reportDiagnostics(result, null)).toEqual([stored, fault])
     expect(reportDiagnostics(cache.get('run'), { revision: 'current', diagnostics: [] })).toEqual([stored, fault])
     expect(result.report.diagnostics).toEqual([stored])
+  })
+  it('refreshes later notices on A/B/A and keeps only the saved notes offline', async () => {
+    const original = { code: 'UNVERIFIED', message: 'Original note' }
+    const fault = { code: 'KNOWN_FAULT', ref: 'U1', message: 'Newly identified fault' }
+    const report: LabReport = {
+      revision: 'current', settings: {}, status: 'simulated', engine: 'ngspice', axis: 's',
+      x: [], traces: [], checks: [], limitations: [], events: [], diagnostics: [original],
+    }
+    let cache = new Map<string, LabReport>()
+    let notices: LabDiagnostic[] = []
+    let offline = false
+    const displayed: LabDiagnostic[][] = []
+    const select = (id: string) => loadReport(id, {
+      cached: cache.get(id),
+      fetch: async selected => {
+        if (offline) throw new Error('offline')
+        return { id: selected, report: { ...report, settings: { bench: selected } },
+          additional_diagnostics: selected === 'A' ? notices : [] }
+      },
+      show: result => {
+        cache = cacheReport(cache, id, result.report)
+        displayed.push(reportDiagnostics(result, null))
+      },
+    })
+    await select('A')
+    await select('B')
+    notices = [fault]
+    await select('A')
+    expect(displayed.at(-1)).toEqual([original, fault])
+    await select('B')
+    expect(displayed.at(-1)).toEqual([original])
+    offline = true
+    await expect(select('A')).rejects.toThrow('offline')
+    expect(displayed.at(-1)).toEqual([original])
+    offline = false
+    await select('A')
+    expect(displayed.at(-1)).toEqual([original, fault])
   })
   it('retains only the ten most recently cached reports', () => {
     let cache = new Map<string, number>()

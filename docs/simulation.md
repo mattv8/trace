@@ -56,7 +56,11 @@ same revision can use a different default model later.
 For an older result the Lab reads the bindings of the saved revision. For
 unlocked parts it tries up to three compilations (no solver run) and requires
 an exact match to the saved compilation digest. If it can't recover the
-versions, `UNKNOWN_MODEL_VERSION` means later notices may be missing.
+versions, for example because the old revision is missing or unreadable,
+the report still opens. `UNKNOWN_MODEL_VERSION` means later notices may be
+missing. Selecting a result again checks for new notices. If that check
+fails, the Lab identifies the cached report, shows only its original notes
+and offers **Retry**.
 
 ## Agent workflow
 

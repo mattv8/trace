@@ -88,7 +88,7 @@ def get_result(store, name: str, digest: str) -> dict:
         if "models" not in report:
             try:
                 design = store.inspect(name, revision)["design"]
-            except (FileNotFoundError, ValueError):
+            except (OSError, ValueError):
                 pass
         additional = archived_diagnostics(report, design)
     return {"id": result_id, "revision": revision, "created": _created(created), "source": source,

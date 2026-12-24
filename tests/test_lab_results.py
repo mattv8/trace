@@ -94,6 +94,31 @@ def test_legacy_unlocked_result_needs_an_exact_compiled_match_without_running_a_
         assert "version 2" not in limitation["message"]
 
 
+@pytest.mark.parametrize("manifest_state", ["missing", "directory"])
+def test_unreadable_historical_manifest_keeps_the_report_readable(tmp_path, manifest_state):
+    store, design = Store(tmp_path), converter()
+    name = design["name"]
+    revision = store.save(design, None)["revision"]
+    store.save(design, revision)
+    report = {"status": "simulated", "settings": {"bench": "dc"},
+              "diagnostics": [{"code": "UNVERIFIED", "message": "Original note"}]}
+    lab_results.remember(store, name, revision, "page", json.dumps(report))
+    summary, = lab_results.list_results(store, name)
+    manifest = tmp_path / "projects" / name / "revisions" / revision / "manifest.json"
+    manifest.unlink()
+    if manifest_state == "directory":
+        manifest.mkdir()
+
+    client = TestClient(create_app(store, "secret"), base_url="http://localhost", raise_server_exceptions=False)
+    response = client.get(f"/api/projects/{name}/lab/results/{summary['id']}", headers={"Authorization": "Bearer secret"})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["id"] == summary["id"]
+    assert result["report"] == {**report, "revision": revision}
+    notice, = result["additional_diagnostics"]
+    assert notice["code"] == "UNKNOWN_MODEL_VERSION"
+
+
 def test_identical_reports_of_different_revisions_are_independently_readable(tmp_path, monkeypatch):
     store = Store(tmp_path)
     first = store.save(example("led-circuit"), None)["revision"]
