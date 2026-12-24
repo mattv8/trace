@@ -13,7 +13,7 @@ from tracecad.sim.parasitics.layout import Track
 from tracecad.sim.parasitics.loops import Conductors
 from tracecad.sim.parasitics.network import Edge
 from tracecad.sim.parasitics.partial import Piece, mutual
-from tracecad.sim.parasitics.returns import edge_allowance
+from tracecad.sim.parasitics.voids import edge_allowance
 
 
 def _bar(length, width, thickness, shift=0.0, depth=0.0):

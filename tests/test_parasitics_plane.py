@@ -1,0 +1,233 @@
+"""The return plane where it ends, narrows or has holes, against exact solutions, rasters, filaments and a mesh."""
+
+import math
+
+import numpy as np
+import parasitics_reference as reference
+import pytest
+from parasitics_boards import FOUR_LAYERS, BoardText
+from shapely import affinity, contains_xy
+from shapely.geometry import LineString, Point, box
+from shapely.ops import unary_union
+
+from tracecad.sim.parasitics.extraction import extract
+from tracecad.sim.parasitics.lines import (
+    MU0,
+    CrossSection,
+    Side,
+    mean_log_distance,
+    plane_loss,
+)
+from tracecad.sim.parasitics.ranges import SHEET_MARGIN, Limits
+from tracecad.sim.parasitics.returns import Plane
+from tracecad.sim.parasitics.sheet import Landing, sheet_resistance
+from tracecad.sim.parasitics.voids import (
+    Line,
+    Voids,
+    edge_allowance,
+    strip_inductance,
+    strip_loss,
+)
+
+RHO, COPPER = 1.72e-8, 0.035
+SHEET_OHM = RHO / 35e-6
+ABOVE = 0.5  # Middle of the front copper from the middle of the In1 plane.
+UNLIMITED = Limits.without_shares(10e6)
+PADS = [("J1", "1"), ("U7", "A")]
+
+
+# --- Direct current in the plane ---
+
+@pytest.mark.parametrize("distance", [1.0, 5.0, 30.0])
+def test_two_vias_in_a_wide_plane_have_the_exact_spreading_resistance(distance):
+    ends = [Landing((sign * distance / 2, 0.0), 0.175, 0.3) for sign in (-1, 1)]
+    (squares,), = sheet_resistance(box(-200, -200, 200, 200), ends, 1.0)
+    # Two equal cylinders in a conducting sheet.
+    assert squares == pytest.approx(math.acosh(distance / 0.35) / math.pi, rel=0.045)
+
+
+WIDE = box(-14, -9, 14, 9)
+NARROWED = {
+    "neck": unary_union([box(-14, -9, -1, 9), box(1, -9, 14, 9), box(-1, -0.25, 1, 0.25)]),
+    "short neck": unary_union([box(-14, -9, -0.15, 9), box(0.15, -9, 14, 9), box(-0.15, -0.25, 0.15, 0.25)]),
+    "slit": WIDE.difference(box(-0.1, -9, 0.1, 7)),
+    "row of clearance holes": WIDE.difference(unary_union([Point(0, 1.27 * k).buffer(0.515) for k in range(-7, 8)])),
+}
+
+
+@pytest.mark.parametrize("copper", NARROWED.values(), ids=NARROWED)
+def test_narrow_copper_keeps_its_resistance_at_any_angle(copper):
+    ends = [Point(x, 2) for x in (-9, 9)]
+    exact = reference.sheet_squares(copper, *(end.buffer(0.5) for end in ends), pitch=0.05)
+    for angle, shift in ((0, (0.0, 0.0)), (20, (0.13, 0.57)), (45, (0.4, 0.2))):
+        turned = [affinity.translate(affinity.rotate(shape, angle, origin=(0, 0)), *shift) for shape in (copper, *ends)]
+        (squares,), = sheet_resistance(turned[0], [Landing((end.x, end.y), 0.5, 0.5) for end in turned[1:]], 1.0)
+        # Finite elements come out low, never high.
+        assert exact / (1 + SHEET_MARGIN) < squares < exact * 1.01
+
+
+def test_loops_share_the_plane_between_their_landings():
+    anchor, first, second = (Landing(at, 0.175, 0.3) for at in ((-8.0, 0.0), (8.0, 1.0), (3.0, -4.0)))
+    matrix = np.array(sheet_resistance(WIDE, [anchor, first, second, anchor, first], 1.0))
+    assert matrix == pytest.approx(matrix.T, rel=1e-9)
+    assert np.all(matrix[2] == 0)  # A return through the anchor's own via uses no plane.
+    assert np.array_equal(matrix[0], matrix[3])
+    direct, = sheet_resistance(WIDE, [first, second], 1.0)
+    assert matrix[0, 0] + matrix[1, 1] - 2 * matrix[0, 1] == pytest.approx(direct[0], rel=0.02)
+
+
+def test_landings_without_common_copper_are_refused():
+    apart = unary_union([box(-14, -9, -1, 9), box(1, -9, 14, 9)])
+    with pytest.raises(ValueError, match="no copper between two of its connections"):
+        sheet_resistance(apart, [Landing((x, 0.0), 0.175, 0.3) for x in (-5.0, 5.0)], 1.0)
+
+
+# --- Fast current beside the ends of a plane ---
+
+@pytest.mark.parametrize("width, height, left, right", [
+    (0.2, 0.2, 0.25, 0.25), (0.2, 0.5, 0.5, 0.5), (0.2, 1.5, 0.05, 3.0), (0.2, 0.2, 0.05, 3.0), (1.0, 0.2, 0.5, 0.5),
+    (1.0, 0.5, 0.25, 3.0), (1.0, 1.5, 1.0, 1.0), (3.0, 0.5, 1.0, 6.0), (3.0, 1.5, 2.0, 2.0), (3.0, 0.2, 2.0, 2.0),
+])
+def test_strip_solution_encloses_a_line_over_a_plane_that_ends(width, height, left, right):
+    """Two-dimensional filaments whose current divides freely within the track and the plane."""
+    track = reference._split(reference.Strip(-width / 2, width / 2, height - COPPER / 2, height + COPPER / 2), 50, 3)
+    plane = reference._split(reference.Strip(-left, right, -COPPER / 2, COPPER / 2), 90, 3)
+    (resistance, inductance), = reference.line_impedance([track], [plane], RHO, [10e6])
+    line = Line(LineString([(0, 0), (1, 0)]), height, width)
+    sides = [(left + offset, right - offset) for offset, _ in line.offsets]
+    own = mean_log_distance(0.0, 0.0, width + COPPER, width + COPPER)
+    even = MU0 / (2 * math.pi) * (mean_log_distance(0.0, 2 * height, width, width) - own)
+    highest = even + line.shared(strip_inductance(*side, height) for side in sides)
+    assert inductance < highest < 1.10 * inductance
+    assert even < 1.10 * inductance  # The even current of a wide plane is no upper bound here.
+    crowded = line.shared(strip_loss(*side, height, COPPER / 10) - 1 / (2 * math.pi * height) for side in sides)
+    squares = max(plane_loss(width, height, 1.0) * 1e-3 + crowded, 1 / (left + right)) * 1e3
+    section = CrossSection(width, COPPER, Side(((height - COPPER, 1.0),), True), Side((), False))
+    surface = math.sqrt(math.pi * 10e6 * MU0 * RHO)
+    fast = math.hypot(RHO / (width * COPPER) * 1e6 + squares * SHEET_OHM,
+                      section.skin_resistance(RHO, 10e6) + (squares - plane_loss(width, height, 1.0)) * surface)
+    assert resistance < fast < 1.40 * resistance
+
+
+def test_strip_solution_has_the_known_limits():
+    # One far edge leaves the half plane. Two edges in the middle leave mu0 / (4 pi) ln(1 + (h / a)^2).
+    assert strip_inductance(0.3, 1e6, 0.5) == pytest.approx(edge_allowance(0.5, 0.3, 1e3), rel=1e-5)
+    assert strip_inductance(-0.3, 1e6, 0.5) == pytest.approx(edge_allowance(0.5, -0.3, 1e3), rel=1e-5)
+    assert strip_inductance(0.4, 0.4, 0.5) == pytest.approx(MU0 / (4 * math.pi) * math.log(1 + (0.5 / 0.4)**2), rel=1e-9)
+    # Far from every edge the return spreads over pi times the height, with a loss of 1 / (2 pi h).
+    assert strip_loss(400.0, 400.0, 0.5, 0.0035) == pytest.approx(1 / (2 * math.pi * 0.5), rel=1e-3)
+    # The density squared, summed over the strip by brute force.
+    half, place = 1.75, complex(-1.25, 0.8)
+    x = np.linspace(-(half - 0.0035), half - 0.0035, 2_000_001)
+    root = np.sqrt(place**2 - half**2)
+    density = np.real(root / (place - x)) / (math.pi * np.sqrt(half**2 - x**2))
+    assert strip_loss(0.5, 3.0, 0.8, 0.0035) == pytest.approx(float(np.trapezoid(density**2, x)), rel=1e-3)
+
+
+GRID = reference.Sheet((-10.25, 10.25), (-7.25, 7.25), 0.5)
+
+
+@pytest.mark.parametrize("width, height, diameter, offset", [
+    (0.3, 0.5, 3.0, 0.0), (0.3, 0.5, 3.0, 2.0), (3.0, 0.5, 1.5, 0.0), (3.0, 0.5, 1.5, 1.5), (3.0, 1.0, 3.0, 1.5),
+])
+def test_holes_beside_and_under_a_wide_track_stay_within_their_allowance(width, height, diameter, offset):
+    wires = [reference.Wire((-8, 0, 0), (-8, 0, height), 0.15),
+             reference.Wire((-8, 0, height), (8, 0, height), math.exp(-1.5) * (width + COPPER), width),
+             reference.Wire((8, 0, height), (8, 0, 0), 0.15)]
+
+    def void(x, y):
+        return math.hypot(x, y - offset) < diameter / 2
+
+    cells = [box(x - 0.25, y - 0.25, x + 0.25, y + 0.25) for x in GRID.cells()[0] for y in GRID.cells()[1] if void(x, y)]
+    whole = box(-10.25, -7.25, 10.25, 7.25)
+    line = Line(LineString([(-8, 0), (8, 0)]), height, width)
+    voids = Voids(Plane("GND", "In1.Cu", 0.0, whole.difference(unary_union(cells))), [], COPPER)
+    border = Voids(Plane("GND", "In1.Cu", 0.0, whole), [], COPPER).beside(line).added
+    allowed = voids.holes([line], []) + voids.beside(line).added - border
+    added = reference.sheet_loop(wires, GRID, void) - reference.sheet_loop(wires, GRID)
+    assert 0 < added < allowed < 5 * added
+
+
+# --- Whole boards ---
+
+def _narrow_board(neck, length=20.0, track=0.3):
+    """A feed over a plane that narrows between its two parts."""
+    board = BoardText().part("J1", p1=("OUT", 2, 4), p2=("GND", 2, 6)).part("U7", pA=("OUT", 30, 4), pB=("GND", 30, 6))
+    board.track("OUT", (2, 4), (30, 4), width=track)
+    for x in (2, 30):
+        board.track("GND", (x, 6), (x, 8), width=1.0).via("GND", x, 8)
+    copper = unary_union([box(-2, 0, 16 - length / 2, 10), box(16 + length / 2, 0, 34, 10),
+                          box(16 - length / 2, 4 - neck / 2, 16 + length / 2, 4 + neck / 2)])
+    return board.pour("GND", copper), copper
+
+
+def _wire(start, end, width=0.3):
+    upright = start[2] != end[2]
+    return reference.Wire(start, end, 0.1625 if upright else math.exp(-1.5) * (width + COPPER), 0.0 if upright else width)
+
+
+def _closed(points, widths):
+    return [_wire(start, end, width) for start, end, width in zip(points, points[1:], widths)]
+
+
+def _extracted(board, tmp_path, limits=UNLIMITED):
+    return extract(board.design, board.write(tmp_path), "OUT", PADS, FOUR_LAYERS, return_net="GND", limits=limits)
+
+
+@pytest.mark.parametrize("neck", [0.5, 2.0])
+def test_a_narrow_plane_confines_the_return_current(tmp_path, neck):
+    board, copper = _narrow_board(neck)
+    result = _extracted(board, tmp_path)
+    vias = [Point(x, 8) for x in (2, 30)]
+    around = unary_union([copper, *(via.buffer(0.3) for via in vias)])
+    exact = SHEET_OHM * reference.sheet_squares(around, *(via.buffer(0.175) for via in vias), pitch=0.05)
+    tracks = sum(element.resistance_ohm for element in result.elements)
+    assert result.resistance_ohm[0][0] - tracks == pytest.approx(exact, rel=0.03)
+    # The meshed plane has copper's resistance at 10 MHz. Its current finds its own way through the neck.
+    points = [(2, 8, 0), (2, 8, ABOVE), (2, 6, ABOVE), (2, 4, ABOVE), (30, 4, ABOVE), (30, 6, ABOVE), (30, 8, ABOVE), (30, 8, 0)]
+    loop = _closed(points, [0.3, 1.0, 0.8, 0.3, 0.8, 1.0, 0.3])
+    sheet = reference.Sheet((-2.25, 34.25), (-0.25, 10.25), 0.5, SHEET_OHM)
+    inside = copper.buffer(1e-9)
+    meshed = reference.sheet_loop(loop, sheet, lambda x, y: not contains_xy(inside, x, y), 10e6)
+    inductance = meshed.imag / (2 * math.pi * 10e6)
+    widened = result.inductance_h[0][0] * (result.inductance.high - 1)
+    assert result.closed_inductance_h[0][0] < inductance < result.closed_inductance_h[0][0] + widened
+    assert result.fast_resistance_ohm[0][0] > tracks + meshed.real
+    highest = result.resistance_ohm[0][0] * result.resistance.high
+    assert highest >= result.fast_resistance_ohm[0][0] * (1 + FOUR_LAYERS.relative_uncertainty) * (1 - 1e-9)
+
+
+def test_a_neck_that_dominates_a_feed_is_refused_or_counted(tmp_path):
+    board, _ = _narrow_board(0.15, track=1.0)
+    with pytest.raises(ValueError, match=r"loop to U7.A: holes and edges of the In1.Cu plane could add \d+% to its inductance"):
+        _extracted(board, tmp_path, Limits())
+    result = _extracted(board, tmp_path)
+    tracks = sum(element.resistance_ohm for element in result.elements)
+    neck = SHEET_OHM * 20 / 0.15
+    assert neck < result.resistance_ohm[0][0] - tracks < 1.05 * neck
+
+
+def test_a_gap_between_the_pads_of_a_part_is_refused_and_a_slot_widens_the_range(tmp_path):
+    def board(*cuts):
+        text = BoardText().part("J1", p1=("OUT", 2, 4), p2=("GND", 2, 6)).part("U7", pA=("OUT", 14, 4), pB=("GND", 14, 6))
+        for x in (2, 14):
+            text.track("GND", (x, 6), (x, 8)).via("GND", x, 8)
+        return text.track("OUT", (2, 4), (14, 4)).pour("GND", box(-3, -1, 19, 12).difference(unary_union(cuts)))
+
+    with pytest.raises(ValueError, match=r"the return plane has a gap under the return of U7.A near \(14, 5"):
+        _extracted(board(box(10, 4.75, 19, 5.25)), tmp_path)
+    slot = box(10, 4.75, 17, 5.25)
+    whole, slotted = (_extracted(board(*cuts), tmp_path) for cuts in ((), (slot,)))
+    assert slotted.inductance_h == whole.inductance_h and slotted.inductance.high > whole.inductance.high + 0.1
+    points = [(2, 8, 0), (2, 8, ABOVE), (2, 6, ABOVE), (2, 4, ABOVE), (14, 4, ABOVE), (14, 6, ABOVE), (14, 8, ABOVE), (14, 8, 0)]
+    loop = _closed(points, [0.3, 0.3, 0.8, 0.3, 0.8, 0.3, 0.3])
+    meshed = reference.sheet_loop(loop, reference.Sheet((-3.25, 19.25), (-1.25, 12.25), 0.5),
+                                  lambda x, y: 10 < x < 17 and 4.75 < y < 5.25)
+    closed = slotted.closed_inductance_h[0][0]
+    assert closed * 1.03 < meshed < closed + slotted.inductance_h[0][0] * (slotted.inductance.high - 1)
+
+
+def test_missing_plane_lowers_the_least_capacitance(tmp_path):
+    wide, narrow = (_extracted(_narrow_board(neck)[0], tmp_path) for neck in (9.0, 0.5))
+    assert narrow.capacitance_f == wide.capacitance_f
+    assert narrow.capacitance.low < 0.85 * wide.capacitance.low

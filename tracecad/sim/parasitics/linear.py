@@ -2,6 +2,8 @@
 
 import math
 
+Matrix = list[list[float]]
+
 
 def solve(matrix: list[list[float]], columns: list[list[float]]) -> list[list[float]]:
     """Solve for several right-hand sides, given as columns, by elimination with partial pivoting."""

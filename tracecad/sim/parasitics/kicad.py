@@ -14,6 +14,9 @@ from .stack import Stackup, number
 Point = tuple[float, float]
 
 PAD_SHAPES = {"circle", "rect", "roundrect", "oval"}
+# Items on copper that the layout reads, or that KiCad never plots.
+_KNOWN_COPPER = {"segment", "arc", "via", "zone", "footprint", "pad", "generated", "group", "point", "image"}
+_VARYING = ("padstack", "backdrill", "tertiary_drill", "front_post_machining", "back_post_machining")
 _KEEPOUT_RULES = {"tracks", "vias", "pads", "copperpour", "footprints"}
 _THICKNESS_TOLERANCE = 0.1  # Usual finished-thickness tolerance of board manufacturers.
 
@@ -48,6 +51,23 @@ def layer(node: list) -> str:
     return item[1]
 
 
+def copper_layers(node: list, names: list[str]) -> list[str]:
+    """Copper layers of a pad or zone, with KiCad's wildcards spelled out. `names` lists the board's from the top."""
+    listed = {str(name) for child in _children(node, "layers") + _children(node, "layer") for name in child[1:]}
+    outer = {names[0], names[-1]} if "F&B.Cu" in listed else set()
+    return [name for name in names if "*.Cu" in listed or name in listed | outer]
+
+
+def is_set(node: list, flag: str) -> bool:
+    """Whether a flag is on. Older files write its name alone."""
+    return any(len(child) == 1 or str(child[1]) == "yes" for child in _children(node, flag))
+
+
+def varies_by_layer(plated: list) -> bool:
+    """Whether a pad or via has other rings or drills on some of its layers."""
+    return any(_children(plated, name) for name in _VARYING)
+
+
 def routed_net(node: list, nets: dict) -> str:
     item = only(node, "net")
     if len(item) == 2:
@@ -68,47 +88,46 @@ def pad_center(footprint: list, pad: list) -> Point:
             round(oy - x * math.sin(radians) + y * math.cos(radians), 6))
 
 
-def pad_shape(pad: list, center: Point) -> BaseGeometry:
-    """KiCad pad angles are absolute; the footprint rotates the offset only."""
+def pad_size(pad: list) -> tuple[float, float]:
     size = only(pad, "size")
     if len(size) != 3 or number(size[1]) <= 0 or number(size[2]) <= 0:
         raise ValueError("invalid pad size")
     width, height = size[1:]
-    kind = str(pad[3])
-    if kind == "circle" and width != height:
+    if str(pad[3]) == "circle" and width != height:
         raise ValueError("invalid circular pad")
+    return width, height
+
+
+def pad_shape(pad: list, center: Point) -> BaseGeometry:
+    """KiCad pad angles are absolute; the footprint rotates the offset only."""
+    (width, height), kind = pad_size(pad), str(pad[3])
     ratio = 0 if kind == "rect" else 0.5
     if kind == "roundrect" and _children(pad, "roundrect_rratio"):
         ratio = number(only(pad, "roundrect_rratio")[1])
     if not 0 <= ratio <= 0.5 or _children(pad, "chamfer"):
         raise ValueError("unsupported pad corners")
-    radius = ratio * min(width, height)
+    return rounded_box(center, width, height, ratio * min(width, height), placement(pad)[2])
+
+
+def rounded_box(center: Point, width: float, height: float, radius: float, angle: float) -> BaseGeometry:
     x, y = center
     dx, dy = width / 2 - radius, height / 2 - radius
     shape = box(x - dx, y - dy, x + dx, y + dy)
     if radius:
         shape = shape.buffer(radius)
-    return affinity.rotate(shape, -placement(pad)[2], origin=center)
+    return affinity.rotate(shape, -angle, origin=center)
 
 
-def pad_area(pad: list, center: Point) -> BaseGeometry:
-    """Outline of any pad that is only a neighbour: a bounding rectangle where its shape is unsupported."""
-    try:
-        if str(pad[3]) in PAD_SHAPES:
-            return pad_shape(pad, center)
-    except ValueError:
-        pass
-    width, height = (number(value) / 2 for value in only(pad, "size")[1:3])
-    x, y = center
-    return affinity.rotate(box(x - width, y - height, x + width, y + height), -placement(pad)[2], origin=center)
+def corners(node: list) -> list[Point]:
+    points = only(node, "pts")[1:]
+    if any(not isinstance(point, list) or len(point) != 3 or str(point[0]) != "xy" for point in points):
+        raise ValueError("curved zone outlines are unsupported")
+    return [(number(x), number(y)) for _, x, y in points]
 
 
 def solid(polygon: list) -> BaseGeometry:
     """A filled polygon. KiCad joins its holes to the outline with zero-width cuts, which this undoes."""
-    points = only(polygon, "pts")[1:]
-    if any(not isinstance(point, list) or len(point) != 3 or str(point[0]) != "xy" for point in points):
-        raise ValueError("curved zone outlines are unsupported")
-    cut = Polygon([(number(x), number(y)) for _, x, y in points])
+    cut = Polygon(corners(polygon))
     shape = cut.buffer(0)
     if shape.is_empty or not math.isclose(shape.area, cut.area, rel_tol=1e-6):
         raise ValueError("invalid zone fill")
@@ -131,6 +150,15 @@ def zone_net(zone: list, nets: dict) -> str:
     return net
 
 
+def forbids_copper(zone: list) -> bool:
+    """Whether a rule area keeps copper fills out."""
+    return any(str(rule[0]) == "copperpour" and str(rule[1]) == "not_allowed" for rule in only(zone, "keepout")[1:])
+
+
+def priority(zone: list) -> int:
+    return int(number(only(zone, "priority")[1])) if _children(zone, "priority") else 0
+
+
 def is_teardrop(zone: list) -> bool:
     return any(_children(attribute, "teardrop") for attribute in _children(zone, "attr"))
 
@@ -149,6 +177,15 @@ def reject_copper_artwork(container: list, prefix: str) -> None:
         for names in _children(item, "layer") + _children(item, "layers"):
             if any(str(name).endswith(".Cu") or str(name) == "*.Cu" for name in names[1:]):
                 raise ValueError("unassigned copper artwork is unsupported")
+
+
+def reject_other_copper(container: list) -> None:
+    """Visible fields, dimensions, tables or images on copper, which KiCad stores apart from its drawn shapes."""
+    for item in container:
+        if (isinstance(item, list) and item and str(item[0]) not in _KNOWN_COPPER and not is_set(item, "hide")
+                and any(str(name).endswith(".Cu") for names in _children(item, "layer") + _children(item, "layers")
+                        for name in names[1:])):
+            raise ValueError("unassigned copper artwork is unsupported")
 
 
 def compare_stack(root: list, stack: Stackup) -> None:

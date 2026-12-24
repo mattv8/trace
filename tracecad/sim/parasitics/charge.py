@@ -50,7 +50,7 @@ def to_plane(edges: list[Edge], pads: list[Pad], stack: Stackup, plane: Plane) -
     for pad in pads:
         for layer in pad.layers:
             if layer != plane.layer and (pad.drill is None or layer == pad.layers[0]):
-                length, width = pad_sides(pad)
+                length, width = pad.sides
                 value = _patch(length, width, layer, stack, plane)
                 if width < _SMALL_PAD * abs(stack.middle(layer) - plane.depth):
                     uncertain += value * _SMALL_PAD_EXCESS
@@ -99,9 +99,11 @@ def to_copper(forward: list[Edge], pads: list[Pad], back: list[Edge], back_pads:
 
 
 def at_terminals(nodes: dict[Node, float], edges: tuple[Edge, ...], anchor: Node, terminals: list[Node]) -> list[float]:
-    """Move every node's capacitance to the terminals so that slow voltage differences store the same charge.
+    """Move every node's capacitance to the terminals, in the shares with which they set its voltage.
 
-    The result lists the anchor first.
+    The total is exact while all pads of the net move together. A voltage between two pads also drives the shunts at both,
+    which a junction between them would not: at most like a quarter of the total capacitance, beside copper of far lower
+    impedance. The result lists the anchor first.
     """
     voltages = potentials(edges, anchor, terminals)
     ports = [[voltages[node][k] for k in range(len(terminals))] for node in terminals]
@@ -113,14 +115,6 @@ def at_terminals(nodes: dict[Node, float], edges: tuple[Edge, ...], anchor: Node
         for k, part in enumerate(parts, 1):
             result[k] += value * part
     return result
-
-
-def pad_sides(pad: Pad) -> tuple[float, float]:
-    """Length and width of the rectangle with the pad's area and proportions."""
-    corners = list(pad.shape.minimum_rotated_rectangle.exterior.coords)
-    first, second = math.dist(corners[0], corners[1]), math.dist(corners[1], corners[2])
-    shrink = math.sqrt(pad.shape.area / (first * second))
-    return max(first, second) * shrink, min(first, second) * shrink
 
 
 def _patch(length: float, width: float, layer: str, stack: Stackup, plane: Plane) -> float:
@@ -141,7 +135,7 @@ def _charged(edges: list[Edge], pads: list[Pad], stack: Stackup, spacing: float)
             node = edge.first if index < parts / 2 else edge.second
             result.append((node, Piece(*ends, whole.width, whole.thickness, whole.radius)))
     for pad in pads:
-        length, width = pad_sides(pad)
+        length, width = pad.sides
         depth = stack.middle(pad.layers[0])
         corners = list(pad.shape.minimum_rotated_rectangle.exterior.coords)
         a, b = max(pairwise(corners[:3]), key=lambda ends: math.dist(*ends))

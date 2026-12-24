@@ -17,6 +17,7 @@ from shapely.geometry import Polygon, box
 
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
+from .sim.parasitics.binding import board_findings
 from .sim.parity import board_parity
 
 TIMEOUT_SECONDS = 45
@@ -491,7 +492,8 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             if not any(finding["code"] == "simulation_parity_unavailable" for finding in parity_findings):
                 job.checks()
             if design.get("simulation_spec") is not None and job.board_filled:
-                for finding in board_parity(design, work / "board.kicad_pcb"):
+                filled = work / "board.kicad_pcb"
+                for finding in (*board_parity(design, filled), *board_findings(design, filled)):
                     if finding not in job.findings:
                         job.findings.append(finding)
                     if finding["severity"] == "error":

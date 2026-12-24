@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .charge import at_terminals, pad_sides
+from .charge import at_terminals
 from .contacts import networks
 from .layout import Layout, Pad, Pin, Track
 from .loops import Conductors, Matrix, closed_inductance, conductors
@@ -18,6 +18,7 @@ from .network import Network, Node
 from .partial import Piece
 from .ranges import Bounds, CopperLoops, Limits, PlaneLoops
 from .returns import (
+    End,
     Plane,
     ReturnPath,
     find_plane,
@@ -27,7 +28,7 @@ from .returns import (
 )
 from .stack import Stackup, checked
 
-METHOD = "trace-parasitics-1"
+METHOD = "trace-parasitics-2"
 
 _SHOWN_PADS = 12
 
@@ -71,11 +72,10 @@ class Extraction:
     capacitance: Bounds
     lowest_hz: float
     highest_hz: float
-    temperature_c: float
     elements: tuple[Element, ...]
     assumptions: tuple[str, ...]
     board_sha256: str
-    stack_sha256: str
+    stack: Stackup
 
 
 def extract(design: dict, board: Path, net: str, pads: list[Pin], stack: Stackup, *, return_net: str,
@@ -93,6 +93,7 @@ def extract(design: dict, board: Path, net: str, pads: list[Pin], stack: Stackup
     pins = _terminals(design, net, pads, return_net)
     chosen = _chosen_returns(pins, returns or {})
     layout = Layout(design, board, stack)
+    layout.refuse_unknown_copper()
     layout.refuse_zones(net)
     for own in (net, return_net):
         layout.refuse_shorts(own)
@@ -105,26 +106,27 @@ def extract(design: dict, board: Path, net: str, pads: list[Pin], stack: Stackup
         if (other := nodes.setdefault(network.pads[pin], pin)) != pin:
             raise ValueError(f"{'.'.join(pin)} shares its copper with {'.'.join(other)}; list one of them")
     back_pads = return_pads(layout, return_net, {pin: placed[pin].center for pin in pins}, chosen)
-    current, model = _trace(layout, paths, net, return_net, pins, back_pads, limits)
+    ends = [(placed[pin], back) for pin, back in zip(pins, back_pads)]
+    current, model = _trace(layout, paths, net, return_net, ends, limits)
     charge, capacitance_bounds = model.capacitance(network.edges, list(placed.values()))
-    bridges = _bridges([placed[pin] for pin in pins], back_pads, stack, model.plane)
+    bridges = _bridges(ends, stack, model.plane)
     anchor, *terminals = (network.pads[pin] for pin in pins)
     own = [resistance if index < current.outward else 0.0 for index, resistance in enumerate(current.resistances)]
     return Extraction(
         net=net, return_net=return_net, anchor=pins[0], terminals=tuple(pins[1:]),
         returns=tuple(pad.pin if pad else None for pad in back_pads),
-        resistance_ohm=_frozen(current.combined(current.resistances, current.direct)),
+        resistance_ohm=_frozen(model.direct_resistance()),
         fast_resistance_ohm=_frozen(model.fast_resistance()),
         net_resistance_ohm=_frozen(current.combined(own, current.direct)),
         inductance_h=_frozen(current.inductance(current.fast)),
         closed_inductance_h=_frozen(closed_inductance(current, bridges, model.plane)),
         capacitance_f=tuple(at_terminals(charge, network.edges, anchor, terminals)),
         resistance=model.resistance_bounds(), inductance=model.inductance_bounds(), capacitance=capacitance_bounds,
-        lowest_hz=model.lowest_hz, highest_hz=limits.highest_hz, temperature_c=stack.temperature_c,
+        lowest_hz=model.lowest_hz, highest_hz=limits.highest_hz,
         elements=_elements(current, model.heights),
         assumptions=(*model.assumptions(), *_pad_notes(design, net, pins, back_pads),
                      *(f"Parity warning: {message}" for message in layout.warnings)),
-        board_sha256=layout.sha256, stack_sha256=stack.digest)
+        board_sha256=layout.sha256, stack=stack)
 
 
 def _terminals(design: dict, net: str, pads: list[Pin], return_net: str) -> list[Pin]:
@@ -147,41 +149,40 @@ def _chosen_returns(pins: list[Pin], returns: Mapping[Pin, Pin]) -> dict[Pin, Pi
     return chosen
 
 
-def _trace(layout: Layout, paths: tuple[Network, Network], net: str, return_net: str, pins: list[Pin],
-           back_pads: list[Pad | None], limits: Limits) -> tuple[Conductors, PlaneLoops | CopperLoops]:
+def _trace(layout: Layout, paths: tuple[Network, Network], net: str, return_net: str, ends: list[End],
+           limits: Limits) -> tuple[Conductors, PlaneLoops | CopperLoops]:
     """Follow the current through the net and back, over a plane where the return net has one."""
     fills = layout.fills()
     tracks = [edge.piece for edge in paths[0].edges if isinstance(edge.piece, Track)]
     plane = find_plane(layout, fills, return_net, tracks)
     if plane:
-        backs = through_plane(layout, return_net, plane, back_pads)
+        backs = through_plane(layout, return_net, plane, ends)
     else:
-        backs = through_copper(layout, return_net, back_pads, pins)
+        backs = through_copper(layout, return_net, ends)
 
     def currents(network: Network, back: ReturnPath) -> Conductors:
-        anchor, *terminals = pins
+        anchor, *terminals = (terminal.pin for terminal, _ in ends)
         nodes = {".".join(pin): network.pads[pin] for pin in terminals}
         return conductors(network.edges, network.pads[anchor], nodes, back.edges, back.nodes, layout.stack, plane)
 
     longest = currents(paths[0], backs[0])
     shortest = longest if (paths[0], backs[0]) == (paths[1], backs[1]) else currents(paths[1], backs[1])
     if plane:
-        return longest, PlaneLoops(layout, net, fills, longest, shortest, backs[0], limits)
-    distinct = {pad.pin: pad for pad in back_pads}
+        return longest, PlaneLoops(layout, net, fills, longest, shortest, backs[0], ends, limits)
+    distinct = {pad.pin: pad for _, pad in ends}
     return longest, CopperLoops(layout, fills, longest, shortest, backs[0], list(distinct.values()), limits)
 
 
-def _bridges(pads: list[Pad], back_pads: list[Pad | None], stack: Stackup, plane: Plane | None) -> list[Piece]:
+def _bridges(ends: list[End], stack: Stackup, plane: Plane | None) -> list[Piece]:
     """A strip as wide as the pad from each terminal to its return, and the other way at the anchor."""
     result = []
-    for index, (pad, back) in enumerate(zip(pads, back_pads)):
+    for index, (pad, back) in enumerate(ends):
         depth, layer = stack.middle(pad.layers[0]), stack.layers[pad.layers[0]]
-        _, width = pad_sides(pad)
+        _, width = pad.sides
         start = (*pad.center, depth)
-        if back is None:
-            bridge = Piece(start, (*pad.center, plane.depth), radius=width / 2)
-        else:
-            bridge = Piece(start, (*back.center, stack.middle(back.layers[0])), width, layer[1])
+        end = (*pad.center, plane.depth) if back is None else (*back.center, stack.middle(back.layers[0]))
+        upright = start[:2] == end[:2]
+        bridge = Piece(start, end, radius=width / 2) if upright else Piece(start, end, width, layer[1])
         result.append(bridge if index else replace(bridge, start=bridge.end, end=bridge.start))
     return result
 

@@ -16,9 +16,12 @@ from .contacts import loose_networks, networks
 from .kicad import Point
 from .layout import Layout, Pad, Pin, Shape, Track
 from .lines import MU0
-from .network import Edge, Node
+from .network import Barrel, Edge, Node
+from .sheet import Landing
 
 PLANE = "plane"
+
+End = tuple[Pad, Pad | None]  # A terminal's pad and its return pad.
 
 _REACH = 3.0  # Plane heights beside a track within which its return current matters.
 _SAMPLE_MM = 0.25
@@ -28,6 +31,7 @@ _SAMPLE_MM = 0.25
 class Plane:
     """Filled return copper on one layer. `depth` is the middle of its thickness."""
 
+    net: str
     layer: str
     depth: float
     copper: BaseGeometry
@@ -35,11 +39,16 @@ class Plane:
 
 @dataclass(frozen=True)
 class ReturnPath:
-    """Return copper as network edges, with the node where each terminal's return enters it."""
+    """Return copper as network edges, with the node where each terminal's return enters it.
+
+    Over a plane, `landings` tells where each current reaches it, and `trails` the way there from the terminal's pad.
+    """
 
     edges: tuple[Edge, ...]
     nodes: tuple[Node, ...]
-    plane: Plane | None
+    plane: Plane | None = None
+    landings: tuple[Landing, ...] = ()
+    trails: tuple[tuple[Point, ...], ...] = ()
 
 
 def return_pads(layout: Layout, return_net: str, terminals: dict[Pin, Point],
@@ -68,102 +77,74 @@ def find_plane(layout: Layout, fills: list[Shape], return_net: str, tracks: list
         raise ValueError(f"the route shares {fill.layer} with its return plane")
     for piece in getattr(fill.area, "geoms", [fill.area]):
         if all(Polygon(piece.exterior).covers(track.line) for track in tracks):
-            return Plane(fill.layer, depth, piece)
+            return Plane(return_net, fill.layer, depth, piece)
     gap = next((track for track in tracks if not _filled(fill.area).covers(track.line)), None)
     where = f"ends under the route on {gap.layer} near ({gap.start[0]:g}, {gap.start[1]:g})" if gap else "is split"
     raise ValueError(f"the {return_net} plane on {fill.layer} {where}")
 
 
-def through_plane(layout: Layout, return_net: str, plane: Plane,
-                  pads: list[Pad | None]) -> tuple[ReturnPath, ReturnPath]:
-    """The shortest copper from each return pad to the plane, without and with contacts that merely touch.
+def through_plane(layout: Layout, return_net: str, plane: Plane, ends: list[End]) -> tuple[ReturnPath, ReturnPath]:
+    """The shortest copper from each terminal's return pad to the plane, without and with contacts that merely touch.
 
-    Parallel ground copper would only lower the loop.
+    Parallel ground copper would only lower the loop. A terminal without a return pad feeds the plane beneath it.
     """
-    longest, shortest = (_to_plane([_settle(edge, plane) for edge in edges], name, plane, pads, return_net)
+    longest, shortest = (_to_plane([_settle(edge, plane) for edge in edges], name, plane, ends, layout.stack.via_plating_mm)
                          for edges, name in loose_networks(layout, return_net))
     return longest, shortest
 
 
-def _to_plane(edges: list[Edge], name: Callable[[Node], Node], plane: Plane, pads: list[Pad | None],
-              return_net: str) -> ReturnPath:
+def _to_plane(edges: list[Edge], name: Callable[[Node], Node], plane: Plane, ends: list[End], plating: float) -> ReturnPath:
     steps: dict[Node, list[tuple[Node, Edge]]] = {}
     for edge in edges:
         if edge.first != edge.second:
             steps.setdefault(edge.first, []).append((edge.second, edge))
             steps.setdefault(edge.second, []).append((edge.first, edge))
     used: dict[int, Edge] = {}
-    nodes: list[Node] = []
+    nodes, landings, trails = [], [], []
     towards = _shortest_paths(steps)
-    for pad in pads:
-        node: Node = PLANE
+    for terminal, pad in ends:
+        step: Node = PLANE
         if pad is not None:
-            node = _settled(name((pad.center, pad.layers[0])), plane, 0.0)
-            if node not in towards:
-                raise ValueError(f"{pad.pin[0]}.{pad.pin[1]} has no routed connection to the {return_net} plane")
-            step = node
-            while step != PLANE:
-                step, edge = towards[step]
-                used[id(edge)] = edge
-        nodes.append(node)
-    return ReturnPath(tuple(used.values()), tuple(nodes), plane)
+            step = _settled(name((pad.center, pad.layers[0])), plane, 0.0)
+            if step not in towards:
+                raise ValueError(f"{'.'.join(pad.pin)} has no routed connection to the {plane.net} plane")
+        nodes.append(step)
+        landing = _pad_landing(pad, plating) if pad else _landing_beneath(terminal, plane)
+        trail = [terminal.center, landing.at]
+        while step != PLANE:
+            trail.append(step[0])
+            step, edge = towards[step]
+            used[id(edge)] = edge
+            if isinstance(edge.piece, Barrel):
+                landing = Landing(edge.piece.at, edge.piece.drill / 2 + plating, edge.piece.size / 2)
+            elif edge.piece.layer == plane.layer:
+                raise ValueError(f"{'.'.join(pad.pin)} reaches the {plane.net} plane over a track in its own layer")
+        landings.append(landing)
+        trails.append((*trail, landing.at))
+    return ReturnPath(tuple(used.values()), tuple(nodes), plane, tuple(landings), tuple(trails))
 
 
-def through_copper(layout: Layout, return_net: str, pads: list[Pad | None],
-                   terminals: list[Pin]) -> tuple[ReturnPath, ReturnPath]:
+def _pad_landing(pad: Pad, plating: float) -> Landing:
+    half = pad.sides[1] / 2
+    return Landing(pad.center, pad.drill / 2 + plating if pad.drill else half, half)
+
+
+def _landing_beneath(terminal: Pad, plane: Plane) -> Landing:
+    """The plane under a pad, or around the hole that keeps it clear of the pad."""
+    half = terminal.sides[1] / 2
+    radius = max(half, plane.copper.distance(Location(terminal.center)) + half / 2)
+    return Landing(terminal.center, radius, radius)
+
+
+def through_copper(layout: Layout, return_net: str, ends: list[End]) -> tuple[ReturnPath, ReturnPath]:
     """A return net made of tracks only, with its longest and shortest paths. Every terminal needs its own pad on it."""
-    for pad, terminal in zip(pads, terminals):
+    for terminal, pad in ends:
         if pad is None:
-            raise ValueError(f"{terminal[0]}.{terminal[1]} needs a declared {return_net} pad: "
+            raise ValueError(f"{'.'.join(terminal.pin)} needs a declared {return_net} pad: "
                              "the board has no plane for its return")
-    longest, shortest = (ReturnPath(network.edges, tuple(network.pads[pad.pin] for pad in pads), None)
+    longest, shortest = (ReturnPath(network.edges, tuple(network.pads[pad.pin] for _, pad in ends))
                          for network in networks(layout, return_net))
     return longest, shortest
-
-
-def edge_allowance(height: float, distance: float, extent: float) -> float:
-    """Most a straight plane edge can add to a loop, in H, along `extent` mm of track.
-
-    Exact for a filament over a half plane (conformal map w = sqrt(z)). `distance` is negative beyond the edge.
-    """
-    return -MU0 / (2 * math.pi) * extent * 1e-3 * math.log(math.cos(math.atan2(height, distance) / 2))
-
-
-def void_allowance(plane: Plane, tracks: Iterable[Track], heights: dict[str, float], drops: Iterable[Point]) -> float:
-    """Upper allowance in H for holes in the plane and its edge near these tracks.
-
-    `heights` are signed: positive above the plane. A hole counts as a plane edge as long as the hole's largest
-    extent. The return current can always take that detour, so the true loop is smaller. Where the net itself `drops`
-    through a hole, each of its tracks there ends halfway across.
-    """
-    tracks, drops = list(tracks), [Location(drop) for drop in drops]
-    border = plane.copper.exterior
-    total = 0.0
-    for track in tracks:
-        height = abs(heights[track.layer])
-        near = track.line.intersection(border.buffer(_REACH * height))
-        if near.length:
-            total += edge_allowance(height, near.distance(border), near.length)
-    for ring in plane.copper.interiors:
-        hole, extent = Polygon(ring), _extent(ring)
-        own = any(hole.contains(drop) for drop in drops)
-        for above in (True, False):
-            side = [track for track in tracks if (heights[track.layer] > 0) == above]
-            total += _hole_allowance(hole, extent, own, side, heights)
-    return total
-
-
-def _hole_allowance(hole: Polygon, extent: float, own: bool, tracks: list[Track], heights: dict[str, float]) -> float:
-    """The worst track beside a hole, or the tracks across it."""
-    beside, across = [0.0], [0.0]
-    for track in tracks:
-        height, distance = abs(heights[track.layer]), track.line.distance(hole)
-        if distance == 0:
-            across.append(edge_allowance(height, -extent / 2, extent))
-        elif distance < _REACH * height:
-            beside.append(edge_allowance(height, distance, extent))
-    share = min(1.0, (len(across) - 1) / 2) if own else 1.0
-    return max(share * max(across), max(beside))
 
 
 def neighbour_share(track: Track, height: float, inductance: float, neighbours: BaseGeometry) -> float:
@@ -203,12 +184,6 @@ def refuse_other_planes(track: Track, plane: Plane, fills: Iterable[Shape], dept
 
 def _filled(area: BaseGeometry) -> BaseGeometry:
     return unary_union([Polygon(piece.exterior) for piece in getattr(area, "geoms", [area])])
-
-
-def _extent(ring: BaseGeometry) -> float:
-    """Diagonal of the smallest rectangle around a hole."""
-    corners = list(ring.minimum_rotated_rectangle.exterior.coords)
-    return math.dist(corners[0], corners[2])
 
 
 def _settle(edge: Edge, plane: Plane) -> Edge:

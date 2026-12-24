@@ -32,14 +32,12 @@ def feed_resistance(design: dict, board: Path, source: tuple[str, str],
     except KeyError:
         raise ValueError("missing endpoint") from None
     layout = Layout(design, board, stack)
-    pads = layout.distinct_pads(_NET)
-    if any(pad.drill for pad in pads.values()):
-        raise ValueError(f"unsupported {_NET} pad")
-    if not {source, destination} <= set(pads):
-        raise ValueError("missing endpoints")
     try:
+        pads = layout.surface_pads(_NET)
+        if not {source, destination} <= set(pads):
+            raise ValueError("missing endpoints")
         layout.refuse_zones(_NET)
-        network = connect(layout, _NET)
+        network = connect(layout, _NET, pads)
     except UnsupportedCopper:
         raise ValueError("unsupported arc or plane") from None
     start = network.pads[source]

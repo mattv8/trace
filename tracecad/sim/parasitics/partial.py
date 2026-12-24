@@ -56,6 +56,8 @@ class Piece:
 
 def mutual(first: Piece, second: Piece) -> float:
     """Partial mutual inductance in H; the self inductance when both are the same piece."""
+    if not first.length or not second.length:
+        return 0.0
     along = _difference(first.end, first.start), _difference(second.end, second.start)
     cosine = _dot(*along) / (first.length * second.length)
     if abs(cosine) < 1e-12:

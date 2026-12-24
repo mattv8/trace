@@ -5,8 +5,17 @@ from typing import Annotated
 
 from pydantic import AfterValidator, Field, FiniteFloat, model_validator
 
-from .contract_base import Contract, Identifier, Name, Number, PinRef, Positive
+from .contract_base import (
+    Contract,
+    Identifier,
+    Name,
+    Number,
+    Pair,
+    PinRef,
+    Positive,
+)
 from .parasitics.linear import positive_definite
+from .parasitics.stack import Stackup, checked
 
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Ratio = Annotated[FiniteFloat, Field(gt=0, le=100)]
@@ -70,11 +79,30 @@ class Range(Contract):
         return self
 
 
+class DeclaredStack(Contract):
+    """The layer stack of an extraction, as in `Stackup`."""
+
+    layers: dict[Name, Pair] = Field(min_length=1, max_length=64)
+    resistivity_ohm_m: Number
+    temperature_c: Number
+    via_plating_mm: Number
+    relative_uncertainty: Number
+    permittivity: list[Number] | None = Field(default=None, max_length=63)
+    solder_mask: Pair | None = None
+
+    def stackup(self) -> Stackup:
+        return checked(Stackup(**self.model_dump()))
+
+
 class Provenance(Contract):
-    """What the values were extracted from and how far they can be trusted."""
+    """What the values were extracted from and how far they can be trusted.
+
+    With its `stack`, an entry can be checked against any filled board of its design.
+    """
 
     board_sha256: Digest
     stack_sha256: Digest
+    stack: DeclaredStack | None = None
     method: Name
     temperature_c: Annotated[FiniteFloat, Field(gt=-273.15, le=1000)]
     resistance: Range
@@ -83,6 +111,12 @@ class Provenance(Contract):
     lowest_hz: Annotated[FiniteFloat, Field(ge=0)]
     highest_hz: Positive
     assumptions: list[Annotated[str, Field(min_length=1, max_length=512)]] = Field(max_length=32)
+
+    @model_validator(mode="after")
+    def names_its_own_stack(self):
+        if self.stack and (self.stack.stackup().digest, self.stack.temperature_c) != (self.stack_sha256, self.temperature_c):
+            raise ValueError("the declared stack has another digest or temperature")
+        return self
 
 
 class Interconnect(Contract):
@@ -169,11 +203,16 @@ def _require_unique(items) -> None:
         raise ValueError("duplicate pad, branch, shunt or coupling")
 
 
-def _distinct_nets(entries: list[Interconnect]) -> list[Interconnect]:
+def _separate_copper(entries: list[Interconnect]) -> list[Interconnect]:
     for values in ([entry.id for entry in entries], [entry.net for entry in entries]):
         if len(set(values)) != len(values):
             raise ValueError("each interconnect needs its own id and net")
+    owners = {entry.net: entry.id for entry in entries}
+    for entry in entries:
+        if entry.return_net in owners:
+            # A loop's values contain its return, so another network of that net would count the copper twice.
+            raise ValueError(f"{entry.id} returns through {entry.return_net}, whose copper {owners[entry.return_net]} describes again")
     return entries
 
 
-Interconnects = Annotated[list[Interconnect], Field(min_length=1, max_length=32), AfterValidator(_distinct_nets)]
+Interconnects = Annotated[list[Interconnect], Field(min_length=1, max_length=32), AfterValidator(_separate_copper)]

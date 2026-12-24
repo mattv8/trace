@@ -1,8 +1,10 @@
 """Small boards in the syntax KiCad 10 saves, for testing the extractor without KiCad."""
 
-import math
 from itertools import pairwise
 from pathlib import Path
+
+from shapely.geometry import Point, Polygon
+from shapely.geometry.polygon import orient
 
 from tracecad.sim.parasitics.stack import Stackup
 
@@ -39,18 +41,32 @@ class BoardText:
         self.items.append(f'(via (at {x} {y}) (size 0.6) (drill 0.3) (layers {ends}) (net "{net}"))')
         return self
 
-    def plane(self, net: str, corners: tuple[float, float, float, float], *holes: tuple[float, float, float],
+    def plane(self, net: str, corners: tuple[float, float, float, float], *holes: tuple[float, float, float] | Polygon,
               layer: str = "In1.Cu", extra: str = "") -> "BoardText":
-        """A filled rectangle x0, y0, x1, y1 with round holes (x, y, diameter), cut open the way KiCad stores them."""
+        """A filled rectangle x0, y0, x1, y1 with round holes (x, y, diameter) or other ones."""
         x0, y0, x1, y1 = corners
-        ring = [(x0, y0)]
-        for x, y, diameter in sorted(holes, key=lambda hole: hole[1]):
-            circle = [(x - diameter / 2 * math.cos(k * math.pi / 16), y - diameter / 2 * math.sin(k * math.pi / 16))
-                      for k in range(33)]
-            ring += [(x0, y), *circle, (x0, y)]
-        ring += [(x0, y1), (x1, y1), (x1, y0)]
-        outline = " ".join(f"(xy {x} {y})" for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)))
-        filled = " ".join(f"(xy {x:.6f} {y:.6f})" for x, y in ring)
+        cut = [hole if isinstance(hole, Polygon) else Point(hole[:2]).buffer(hole[2] / 2, quad_segs=8) for hole in holes]
+        outline = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        return self.pour(net, Polygon(outline, [hole.exterior for hole in cut]), layer, extra)
+
+    def pour(self, net: str, copper: Polygon, layer: str = "In1.Cu", extra: str = "") -> "BoardText":
+        """Filled copper of any outline. Cuts from the left border open its holes, the way KiCad stores them."""
+        ring = list(orient(copper).exterior.coords)[:-1]
+        left = min(x for x, _ in ring)
+        top = ring.index(max((point for point in ring if point[0] == left), key=lambda point: point[1]))
+        first, *others = ring[top:] + ring[:top]
+        cuts = []
+        for hole in copper.interiors:
+            points = list(orient(Polygon(hole), -1).exterior.coords)[:-1]
+            nearest = points.index(min(points))
+            cuts.append([*points[nearest:], *points[:nearest + 1]])
+        # Down the left border, into every hole and back.
+        ring = [first]
+        for points in sorted(cuts, key=lambda points: -points[0][1]):
+            ring += [(left, points[0][1]), *points, (left, points[0][1])]
+        ring += others
+        outline, filled = (" ".join(f"(xy {x:.6f} {y:.6f})" for x, y in points)
+                           for points in (list(copper.exterior.coords)[:-1], ring))
         self.items.append(f'(zone (net "{net}") (layer "{layer}") {extra} (fill yes) (polygon (pts {outline})) '
                           f'(filled_polygon (layer "{layer}") (pts {filled})))')
         return self

@@ -7,17 +7,24 @@ import json
 import math
 import os
 import re
+import subprocess
 from pathlib import Path
 
 import numpy as np
 import parasitics_reference as reference
 import pytest
+from parasitics_boards import FOUR_LAYERS, BoardText
 from shapely import contains_xy
-from shapely.geometry import Polygon
+from shapely.geometry import Polygon, box
 
-from tracecad.sim.parasitics.binding import interconnect, verify
+from tracecad.sim.parasitics.binding import board_findings, interconnect, verify
+from tracecad.sim.parasitics.charge import at_terminals, to_plane
+from tracecad.sim.parasitics.contacts import networks
 from tracecad.sim.parasitics.extraction import extract
-from tracecad.sim.parasitics.stack import Stackup
+from tracecad.sim.parasitics.layout import Layout, Track
+from tracecad.sim.parasitics.loops import conductors
+from tracecad.sim.parasitics.returns import PLANE, find_plane
+from tracecad.sim.parasitics.stack import Stackup, checked
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples" / "interconnect"
 PINS = {"plane-feed": ("V5", [("J1", "1"), ("J2", "1"), ("C1", "1")]),
@@ -118,6 +125,100 @@ def test_native_kicad_rebuilds_the_same_network_without_findings(tmp_path, name)
     entry, = design["simulation_spec"]["interconnect"]
     verify(circuit, {**entry, "provenance": {**entry["provenance"], "board_sha256": rebuilt["provenance"]["board_sha256"]}},
            board, stack)
+    assert board_findings(design, board) == []
     # KiCad writes new identifiers on every save, so an entry belongs to one saved file.
     with pytest.raises(ValueError, match="extracted from another board"):
         verify(circuit, entry, board, stack)
+
+
+def test_shunts_at_the_pads_stand_for_the_capacitance_along_the_net():
+    """The port model against the same copper with every junction and its capacitance kept."""
+    design, board, stack = _example("plane-feed")
+    layout, stack = Layout(design, board, checked(stack)), checked(stack)
+    network, pins = networks(layout, "V5")[0], PINS["plane-feed"][1]
+    tracks = [edge.piece for edge in network.edges if isinstance(edge.piece, Track)]
+    plane = find_plane(layout, layout.fills(), "GND", tracks)
+    charge, _ = to_plane(list(network.edges), list(layout.distinct_pads("V5").values()), stack, plane)
+    anchor, *terminals = ports = [network.pads[pin] for pin in pins]
+    loops = conductors(network.edges, anchor, dict(zip("ab", terminals)), (), (PLANE,) * 3, stack, plane)
+    nodes = [*ports, *dict.fromkeys(node for edge in loops.edges for node in (edge.first, edge.second) if node not in ports)]
+    ends = np.array([[float(edge.first == node) - float(edge.second == node) for edge in loops.edges] for node in nodes])
+    omega = 2 * math.pi * 10e6
+    copper = ends @ np.linalg.inv(np.diag(loops.resistances) + 1j * omega * np.array(loops.partial)) @ ends.T
+
+    def at_ports(admittance):
+        own, shared, inner = admittance[:3, :3], admittance[:3, 3:], admittance[3:, 3:]
+        return own - shared @ np.linalg.solve(inner, shared.T)
+
+    whole = at_ports(copper + 1j * omega * np.diag([charge.get(node, 0.0) for node in nodes]))
+    shunts = at_terminals(charge, loops.edges, anchor, terminals)
+    reduced = at_ports(copper) + 1j * omega * np.diag(shunts)
+    together = np.ones(3)
+    assert np.abs(reduced @ together) == pytest.approx(np.abs(whole @ together), rel=0.07)
+    assert np.sum(reduced @ together) == pytest.approx(np.sum(whole @ together), rel=1e-3)
+    # Between two pads, a shunt at either end draws current that the junction between them would not. It is at most what
+    # a quarter of the capacitance takes, beside copper of far lower impedance.
+    for one, other in ((0, 1), (0, 2), (1, 2)):
+        apart = np.zeros(3)
+        apart[one], apart[other] = 0.5, -0.5
+        through = (whole @ apart)[one]
+        extra = np.abs((reduced - whole) @ apart).max()
+        assert 0 < extra < 1.05 * omega * sum(shunts) / 4
+        assert extra < 2e-4 * abs(through)
+
+
+def _unfilled(net, x0, y0, x1, y1, more=""):
+    corners = f"(xy {x0} {y0}) (xy {x1} {y0}) (xy {x1} {y1}) (xy {x0} {y1})"
+    return (f'(zone (net "{net}") (layer "In1.Cu") {more} (hatch edge 0.5) (connect_pads (clearance 0.2)) (min_thickness 0.25) '
+            f'(fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3)) (polygon (pts {corners})))')
+
+
+@pytest.mark.skipif(not os.getenv("KICAD_CLI"), reason="requires native KiCad")
+def test_native_fill_keeps_clear_of_everything_the_extractor_checks(tmp_path):
+    board = BoardText().part("J1", p1=("GND", 2, 6), p2=("NEXT", 24, 16)).via("GND", 2, 8).track("GND", (2, 6), (2, 8))
+    board.raw(_unfilled("GND", 0, 0, 34, 20)).raw(_unfilled("NEXT", 22, 10, 31, 14, "(priority 1)"))
+    board.via("NEXT", 24, 12).track("NEXT", (24, 12), (24, 16)).track("NEXT", (11, 14), (11, 16), layer="In1.Cu")
+    board.raw('(arc (start 11 10) (mid 12 12) (end 11 14) (width 0.3) (layer "In1.Cu") (net "NEXT"))')
+    board.raw('(zone (layers "*.Cu") (hatch edge 0.5) (connect_pads (clearance 0)) (min_thickness 0.25) (keepout (tracks allowed) '
+              '(vias allowed) (pads allowed) (copperpour not_allowed) (footprints allowed)) (fill (thermal_gap 0.5) '
+              '(thermal_bridge_width 0.5)) (polygon (pts (xy 5 9) (xy 9 9) (xy 9 19) (xy 5 19))))')
+    for shape in ("(gr_rect (start 0 0) (end 34 20)", "(gr_rect (start 15 10) (end 16 18)", "(gr_circle (center 19 12) (end 20 12)"):
+        board.raw(f'{shape} (stroke (width 0.05) (type default)) (fill no) (layer "Edge.Cuts"))')
+    pads = ('(pad "" np_thru_hole circle (at 19 16) (size 2 2) (drill 2) (layers "*.Cu"))'
+            '(pad "" thru_hole oval (at 13 17 30) (size 1 2) (drill oval 0.6 1.6) (layers "*.Cu"))'
+            '(pad "" thru_hole circle (at 32.5 17) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (remove_unused_layers yes) '
+            '(keep_end_layers yes))')
+    board.components.append({"ref": "H1", "pins": {}})
+    board.raw(f'(footprint "Test:H1" (layer "F.Cu") (at 0 0) (property "Reference" "H1") {pads})')
+    path = board.write(tmp_path)
+    subprocess.run([os.environ["KICAD_CLI"], "pcb", "drc", "--refill-zones", "--save-board", "--output", str(tmp_path / "drc.rpt"),
+                    str(path)], check=True, capture_output=True)
+    layout = Layout(board.design, path, checked(FOUR_LAYERS))
+    layout.refuse_unknown_copper()
+    areas = {fill.net: fill.area for fill in layout.fills()}
+    assert areas.keys() == {"GND", "NEXT"}
+    assert areas["GND"].intersection(box(22, 10, 31, 14)).area == 0
+    # KiCad cuts the plane exactly at the rule area and leaves out the ring that nothing uses.
+    assert areas["GND"].distance(box(5, 9, 9, 19)) < 1e-3
+    assert areas["GND"].distance(box(32.5, 17, 32.5001, 17.0001)) < 0.8
+
+
+@pytest.mark.skipif(not os.getenv("KICAD_CLI") or not os.getenv("KICAD10_FOOTPRINT_DIR"),
+                    reason="requires native KiCad and footprint libraries")
+def test_native_checks_report_a_network_that_the_board_does_not_give(tmp_path):
+    from tracecad.jobs import Jobs
+    from tracecad.store import Store
+
+    design, _, _ = _example("plane-feed")
+    store = Store(tmp_path / "store")
+    jobs, findings = Jobs(store), []
+    for factor in (1.0, 1.01):
+        design["simulation_spec"]["interconnect"][0]["branches"][0]["resistance_ohm"] *= factor
+        project = store.save(design, store.inspect(design["name"])["revision"] if findings else None)
+        queued = jobs.submit(project["name"], project["revision"], "checks")
+        assert jobs.run_once()
+        findings.append([item for item in jobs.get(project["name"], queued["id"])["findings"] if item["code"] == "interconnect_stale"])
+    fitting, stale = findings
+    assert fitting == []
+    assert [item["severity"] for item in stale] == ["warning"]
+    assert "a network of V5 that this board does not confirm" in stale[0]["message"]

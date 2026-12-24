@@ -3,6 +3,7 @@
 import copy
 import json
 import math
+import re
 import shutil
 import subprocess
 import sys
@@ -16,9 +17,10 @@ from pydantic import ValidationError
 
 from tracecad.engine import Design
 from tracecad.sim import qualification
+from tracecad.sim.compiler import compile_circuit
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.interconnect_contracts import Interconnect
-from tracecad.sim.parasitics.binding import interconnect, verify
+from tracecad.sim.parasitics.binding import board_findings, interconnect, verify
 from tracecad.sim.parasitics.extraction import extract
 from tracecad.sim.parasitics.stack import Stackup
 from tracecad.sim.service import run, solve
@@ -115,6 +117,10 @@ def _changed(path, value):
     (("shunts", 0, "node"), "nowhere", "connect to the anchor"),
     (("provenance", "board_sha256"), "unknown", "board_sha256"),
     (("provenance", "resistance", "low"), 1.1, "contain the declared value"),
+    (("provenance", "stack"), {"layers": {"F.Cu": [0.0, 0.035]}, "resistivity_ohm_m": 1.72e-8, "temperature_c": 25.0,
+                               "via_plating_mm": 0.025, "relative_uncertainty": 0.1}, "another digest or temperature"),
+    (("provenance", "stack"), {"layers": {"F.Cu": [0.0, 0.0]}, "resistivity_ohm_m": 1.72e-8, "temperature_c": 25.0,
+                               "via_plating_mm": 0.025, "relative_uncertainty": 0.1}, "invalid stack dimensions"),
 ])
 def test_networks_that_cannot_exist_are_refused(path, value, reason):
     assert Interconnect.model_validate(ENTRY)
@@ -130,6 +136,18 @@ def test_each_net_has_one_network_and_corners_name_known_ones():
     spec["testbenches"][0]["corners"] = [{"id": "c", "interconnect_scale": {"other": {"inductance": 1.1}}}]
     with pytest.raises(ValidationError, match="unknown corner interconnect"):
         SimulationSpec.model_validate(spec)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_return_copper_cannot_have_a_network_of_its_own(swap):
+    """The return's resistance is part of the feed's branches already."""
+    bench = {"analysis": "op", "probes": PROBES, "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}]}
+    spec = _circuit(bench)["simulation_spec"]
+    back = {**ENTRY, "id": "back", "net": "RET", "return_net": "OTHER",
+            "terminals": [{"node": node, "ref": ref, "pad": "2"} for node, ref in (("supply", "J1"), ("near", "R1"), ("far", "R2"))]}
+    entries = [back, ENTRY] if swap else [ENTRY, back]
+    with pytest.raises(ValidationError, match="feed returns through RET, whose copper back describes again"):
+        SimulationSpec.model_validate({**spec, "interconnect": entries})
 
 
 def test_designs_without_a_network_keep_their_saved_form():
@@ -187,7 +205,10 @@ def test_bench_loads_attach_behind_the_network_and_the_rest_stays_on_the_anchor(
     ({"terminals": [*ENTRY["terminals"][:2], {"node": "far", "ref": "R2", "pad": "1", "returns_at": {"ref": "R2", "pad": "1"}}]},
      {}, "UNKNOWN_PAD: R2.1 is not on RET"),
     ({}, {"interconnect_scale": {"feed": {"inductance": 1.6}}}, "INTERCONNECT_SCALE: feed: inductance factor 1.6 is outside"),
-    ({}, {"temperature_c": -260.0}, "INTERCONNECT_TEMPERATURE"),
+    ({}, {"temperature_c": -260.0}, "INTERCONNECT_TEMPERATURE: copper resistance is undefined at -260"),
+    ({"provenance": {**ENTRY["provenance"], "temperature_c": -250.0}}, {"temperature_c": 25.0},
+     "INTERCONNECT_TEMPERATURE: copper resistance is undefined at -250"),
+    ({"provenance": {**ENTRY["provenance"], "temperature_c": -250.0}}, {"temperature_c": -260.0}, "INTERCONNECT_TEMPERATURE"),
 ])
 def test_networks_that_do_not_fit_the_circuit_are_refused(change, corner, reason):
     bench = {"analysis": "op", "probes": PROBES, "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}],
@@ -195,6 +216,39 @@ def test_networks_that_do_not_fit_the_circuit_are_refused(change, corner, reason
     report = run(_circuit(bench, {**ENTRY, **change}), {})
     assert report["status"] == "unavailable"
     assert reason in report["limitations"][0]
+
+
+@needs_ngspice
+def test_a_run_never_presents_declared_values_as_those_of_a_board():
+    """A run has only the design, so it cannot know whether an entry still describes the layout."""
+    design, _, _ = _example("routed-return")
+    entry, = design["simulation_spec"]["interconnect"]
+    entry["provenance"]["board_sha256"] = "0" * 64
+    report = run(design, {})
+    assert report["status"] == "simulated"
+    note, = (note for note in report["limitations"] if note.startswith("Interconnect feed:"))
+    assert "declared values" in note and "This run did not check them against a board" in note
+    assert "from board" not in note
+
+
+def test_networks_with_a_common_return_state_that_they_do_not_share_its_drop():
+    bench = {"analysis": "op", "probes": PROBES, "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0}]}
+    design = _circuit(bench)
+    design["components"] += [{"ref": ref, "value": "5", "pins": {"1": "AUX", "2": "RET"}} for ref in ("R3", "R4")]
+    spec = design["simulation_spec"]
+    spec["bindings"].update({ref: {"model": "resistor", "pin_map": {"p": "1", "n": "2"}} for ref in ("R3", "R4")})
+    branch = {"id": "b", "start": "x", "end": "y", "resistance_ohm": 0.1}
+    second = {**ENTRY, "id": "aux", "net": "AUX", "anchor": "x", "branches": [branch], "couplings": [], "shunts": [],
+              "terminals": [{"node": "x", "ref": "R3", "pad": "1"}, {"node": "y", "ref": "R4", "pad": "1"}]}
+
+    def notes():
+        info = compile_circuit(design, SimulationSpec.model_validate(spec).model_dump(exclude_none=True)["testbenches"][0], {})
+        return [note for note in info["limitations"] if "return through RET" in note]
+
+    assert notes() == []
+    spec["interconnect"].append(second)
+    note, = notes()
+    assert note.startswith("Interconnects feed, aux return through RET.") and "does not reach the others" in note
 
 
 def test_a_digital_gate_cannot_leave_its_net():
@@ -214,6 +268,7 @@ def test_example_networks_belong_to_their_native_boards(name):
     assert Design.model_validate(design).simulation_spec.interconnect
     entry, = design["simulation_spec"]["interconnect"]
     verify(design, entry, board, stack)
+    verify(design, entry, board)
 
 
 def test_a_changed_layout_stack_or_value_makes_a_network_stale(tmp_path):
@@ -235,6 +290,27 @@ def test_a_changed_layout_stack_or_value_makes_a_network_stale(tmp_path):
         verify(design, edited, board, stack)
     with pytest.raises(ValueError, match="extract it again"):
         verify(design, {**entry, "provenance": {**entry["provenance"], "method": "trace-parasitics-0"}}, board, stack)
+
+
+def test_native_checks_can_name_networks_that_their_board_does_not_give(tmp_path):
+    design, board, _ = _example("plane-feed")
+    text = board.read_text()
+    saved_again, moved = tmp_path / "again.kicad_pcb", tmp_path / "moved.kicad_pcb"
+    saved_again.write_text(text.replace("(uuid ", "(uuid  "))
+    moved.write_text(text.replace("(start 30 10)", "(start 30 10.1)").replace("(end 30 10)", "(end 30 10.1)"))
+    # Only the copper counts: every native save writes a new file.
+    assert board_findings(design, board) == board_findings(design, saved_again) == []
+    finding, = board_findings(design, moved)
+    assert (finding["severity"], finding["code"]) == ("warning", "interconnect_stale")
+    assert re.search(r"a network of V5 that this board does not confirm: feed differs from its board in branches", finding["message"])
+    entry, = design["simulation_spec"]["interconnect"]
+    with pytest.raises(ValidationError, match="another digest or temperature"):
+        Interconnect.model_validate({**entry, "provenance": {**entry["provenance"], "temperature_c": 85.0}})
+    for change, reason in (({"stack": None}, "feed does not contain its stack"), ({"method": "by hand"}, "extracted by by hand")):
+        changed = copy.deepcopy(design)
+        changed["simulation_spec"]["interconnect"] = [{**entry, "provenance": {**entry["provenance"], **change}}]
+        assert reason in board_findings(changed, board)[0]["message"]
+    assert board_findings({"components": []}, board) == []
 
 
 def test_extraction_of_the_same_copper_ignores_file_formatting(tmp_path):

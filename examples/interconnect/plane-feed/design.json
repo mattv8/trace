@@ -232,7 +232,7 @@
             "id": "least-damped",
             "interconnect_scale": {
               "feed": {
-                "inductance": 1.159
+                "inductance": 1.16
               }
             }
           },
@@ -339,7 +339,7 @@
             "id": "least-damped",
             "interconnect_scale": {
               "feed": {
-                "inductance": 1.159
+                "inductance": 1.16
               }
             }
           },
@@ -405,24 +405,24 @@
             "id": "J2-1",
             "start": "anchor",
             "end": "J2-1",
-            "resistance_ohm": 0.06609524402648573,
+            "resistance_ohm": 0.06908281651935812,
             "inductance_h": 1.787385756832752e-08,
-            "damping_ohm": 30.760170169969342
+            "damping_ohm": 31.36449883837948
           },
           {
             "id": "C1-1",
             "start": "anchor",
             "end": "C1-1",
-            "resistance_ohm": 0.06014243435376307,
+            "resistance_ohm": 0.062006877297780594,
             "inductance_h": 1.6529170147175727e-08,
-            "damping_ohm": 30.919801594521537
+            "damping_ohm": 30.73274130673479
           }
         ],
         "couplings": [
           {
             "first": "C1-1",
             "second": "J2-1",
-            "resistance_ohm": 0.0431117015786181,
+            "resistance_ohm": 0.04455994990869227,
             "inductance_h": 1.2733359650174846e-08
           }
         ],
@@ -443,24 +443,53 @@
         "provenance": {
           "board_sha256": "5feebcaee7009f8cb574080be9e102d085e49e6748f515ad1a9195c07ac32941",
           "stack_sha256": "1d1370e5553d891750ce698e906f4fa2d26965561f5c9af0cb668b2f059a2a07",
-          "method": "trace-parasitics-1",
+          "stack": {
+            "layers": {
+              "F.Cu": [
+                0.0,
+                0.035
+              ],
+              "In1.Cu": [
+                0.235,
+                0.0175
+              ],
+              "In2.Cu": [
+                1.3475,
+                0.0175
+              ],
+              "B.Cu": [
+                1.565,
+                0.035
+              ]
+            },
+            "resistivity_ohm_m": 1.72e-08,
+            "temperature_c": 25.0,
+            "via_plating_mm": 0.025,
+            "relative_uncertainty": 0.1,
+            "permittivity": [
+              4.4,
+              4.6,
+              4.4
+            ]
+          },
+          "method": "trace-parasitics-2",
           "temperature_c": 25.0,
           "resistance": {
             "low": 0.9,
-            "high": 2.128707458124106
+            "high": 2.09209147755268
           },
           "inductance": {
             "low": 0.8374703287303579,
-            "high": 1.1597863994240132
+            "high": 1.160102093096522
           },
           "capacitance": {
-            "low": 0.8750232683754473,
+            "low": 0.7768919406231289,
             "high": 1.3981467495408162
           },
           "lowest_hz": 2200756.885427889,
           "highest_hz": 10000000.0,
           "assumptions": [
-            "Return current flows in the In1.Cu plane. Below 2201 kHz it spreads and the loop inductance rises.",
+            "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 2201 kHz it spreads and the loop inductance rises.",
             "Plane holes and edges could add up to 12.6% to an inductance. Copper beside the route could take up to 4.4% if it formed closed loops.",
             "Only the shortest ground copper from each return pad to the plane counts. More of it lowers the loop.",
             "Pads are ideal. The component between a pad and its return pad is not part of the loop."

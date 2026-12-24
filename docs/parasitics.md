@@ -32,8 +32,8 @@ What the extracted copper changes at the load pad of `plane-feed`:
 
 | Bench | Ideal net | With the extracted feed |
 |---|---|---|
-| 1 A load step with 50 ns edges, lowest voltage | 4.978 V | 4.792 V |
-| 5 V supply plugged in live over 0.5 µH, highest voltage | 8.87 V | 7.51 V |
+| 1 A load step with 50 ns edges, lowest voltage | 4.978 V | 4.790 V |
+| 5 V supply plugged in live over 0.5 µH, highest voltage | 8.87 V | 7.47 V |
 
 ## Extract a net
 
@@ -83,7 +83,7 @@ Leave out the pad if it does not matter. If you accept a wider range, import
 - A pad's voltage is relative to its own return pad. Drops in the ground
   copper are part of the network.
 - Resolve the edges you apply. In the load step above, a 1 ns step is within
-  0.4 mV of an independent solution from 3 ns after each corner of a 50 ns
+  0.3 mV of an independent solution from 3 ns after each corner of a 50 ns
   ramp.
 - Give capacitors their own series resistance and inductance
   (`variations`). The network ends at the pads.
@@ -96,21 +96,34 @@ Leave out the pad if it does not matter. If you accept a wider range, import
   instantly at a threshold. Behind a few nanohenries this can force the solver
   into steps far below a nanosecond until it exceeds its time limit.
 
+Do not give a return net an entry of its own. Its copper is part of every loop
+that returns through it, so Trace refuses the second entry. Several nets may
+return through the same ground, but a current in one does not shift the ground
+of another. A run with such entries says so.
+
 A design with an extracted network stays exploratory. Manufacturing
 qualification refuses it.
 
 ## Check that an entry still fits its board
 
+A simulation run has only the design. It cannot tell whether the layout has
+changed since the extraction, and its limitations say so. Check the entries
+yourself after every change of the layout:
+
 ```python
-from tracecad.sim.parasitics.binding import verify
+from tracecad.sim.parasitics.binding import board_findings, verify
+
+board = folder / "board.kicad_pcb"
+print(board_findings(design, board))  # [] when every entry fits
 
 entry, = design["simulation_spec"]["interconnect"]
-verify(design, entry, folder / "board.kicad_pcb", stack)
+verify(design, entry, board)
 ```
 
-`verify` raises an error if the board file, the stack or any value differs.
-KiCad writes new identifiers on every save, so an entry belongs to one saved
-file, even if a new file has the same copper. Extract again after a change.
+`board_findings` extracts every entry again from a filled board and reports
+those whose values differ. It accepts any file with the same copper: KiCad
+writes new identifiers on every save. `verify` checks one entry and also
+requires the very file it came from. Both use the stack stored in the entry.
 
 ## Reference
 
@@ -118,7 +131,7 @@ file, even if a new file has the same copper. Extract again after a change.
 
 | Field | Meaning |
 |---|---|
-| `resistance_ohm` | loop resistance between terminals at direct current, including ground copper |
+| `resistance_ohm` | loop resistance between terminals at direct current, including ground copper and the plane |
 | `fast_resistance_ohm` | the same at `highest_hz`, an upper estimate |
 | `net_resistance_ohm` | the net's own copper only |
 | `inductance_h` | the copper's share of each loop inductance |
@@ -137,7 +150,7 @@ that two loops share.
 | Field | Default | Refuses when |
 |---|---|---|
 | `highest_hz` | 10 MHz | the route is longer than 1/20 wavelength, or its return needs a higher frequency to gather in the plane |
-| `void_share` | 0.25 | holes and edges of the plane could add more to a loop inductance |
+| `void_share` | 0.25 | holes, edges and narrow parts of the plane could add more to a loop inductance |
 | `neighbour_share` | 0.35 | copper beside the route could take more of it, if every piece formed a closed loop |
 | `parallel_share` | 0.10 | parallel paths divide direct and fast current more differently |
 | `crowding_share` | 0.50 | current gathering between close tracks of a routed loop could take more of it |
@@ -147,11 +160,18 @@ that two loops share.
 
 - a net or return net whose copper touches another net
 - curved tracks, teardrops and copper zones on the net itself
-- zones that are not filled, not solid, or older than the copper around them
-- a return plane that ends under the route, or return copper on two layers
+- zones that are not filled or not solid
+- a fill that is out of date: it touches another net's copper or fill, enters a
+  rule area without copper or a zone that comes first, or covers the board
+  edge, a cut-out or an unplated hole
+- a cut-out or an unplated hole through a track of the net
+- text or drawings on copper, anywhere on the board
+- a return plane that ends under the route or has a notch between a part's
+  pads, or return copper on two layers
+- a return pad that reaches the plane over a track in the plane's own layer
 - a zone of another net near the route on the same side of its return plane,
   or in a loop without a plane
-- vias with rings that differ by layer, or backdrilled vias
+- pads or vias with rings or drills that differ by layer, anywhere on the board
 - pads other than circles, rectangles, rounded rectangles and ovals, and
   parts on the back
 - tracks narrower than twice their copper thickness
@@ -165,7 +185,8 @@ that two loops share.
 defines the fields. An entry names its net, return net, anchor, terminals,
 branches, couplings, shunt capacitances and provenance. You can also write one
 by hand. Trace checks that every node connects to the anchor, that pads belong
-to the net, and that the resistance and inductance matrices are passive.
+to the net, that no return net has its own entry, and that the resistance and
+inductance matrices are passive.
 
 ## How the values are calculated
 
@@ -176,19 +197,29 @@ up partial inductances of straight tracks and via barrels (Rosa 1908; Grover,
 counts in the branch of the net.
 
 **Return path.** A filled plane on one layer carries the return where it lies
-under the whole route. Its effect equals mirror images of the tracks. Below
-`lowest_hz` the plane's resistance spreads the return current and the loop
-inductance rises. Without a plane, the return net's own tracks close the loop.
-Trace never assumes a plane.
+under the whole route. For fast current its effect equals mirror images of the
+tracks. Below `lowest_hz` the plane's resistance spreads the return current and
+the loop inductance rises. For direct current, finite elements on the real fill
+give the resistance between the places where ground vias and pads feed the
+plane. Without a plane, the return net's own tracks close the loop. Trace never
+assumes a plane.
 
-**Holes in the plane.** The values assume a plane without holes. Each hole
-counts in the upper range as a plane edge as long as the hole. An exact
-solution exists for that case.
+**Edges, holes and necks of the plane.** The inductance assumes a plane without
+them. What they add is in the upper range. Where the plane ends on one or both
+sides of a track, an exact solution for a strip of copper gives the amount, at
+several positions across a wide track. Each hole counts as an edge as long as
+the hole. The same solution gives the higher loss of the crowded return
+current. A plane that is so narrow, or so full of holes, that it could add more
+than `void_share` is refused.
 
 **Capacitance.** A quasi-static solution of the layered cross-section gives
 the capacitance per length. Pads count as short lines with two open ends
 (Kirschning, Jansen and Koster 1981). The rings of a via count half, with a
-range from nothing to all.
+range from nothing to all. The network has capacitance only at the anchor and
+the listed pads. Their total is exact while the whole net moves against its
+return, which is what charges it. A voltage between two pads of the net also
+drives the capacitors at both ends. On `plane-feed` at 10 MHz this misplaces
+less than 0.01 % of the current in the copper between them.
 
 **High frequency.** Fast current gathers at edges and between close tracks.
 This lowers the inductance and raises the resistance, and both ends are in the
@@ -221,9 +252,14 @@ plane unless noted.
 | straight bars, square of bars | Rosa 1908, printed examples | within 0.03 % |
 | any two straight pieces | numerical integration | within 10⁻⁶ |
 | straight, via, branched and parallel routes over a plane | meshed plane | within 1.5 % |
+| resistance of a plane, with necks, slits and rows of holes at any angle | exact solution and fine raster | −10 to +1 % |
+| tracks up to 3 mm wide over a plane that ends beside them, upper range | current filaments | +1 to +12 % where accepted |
+| round holes beside and under tracks up to 3 mm wide, upper range | meshed plane | 1.2 to 4 times the effect |
+| slots across a track, upper range | meshed plane | 4 to 13 times the effect |
 | loops of the `plane-feed` board | meshed plane without holes | −0.4 to −0.5 % |
 | loop of the `routed-return` board | numerical integration | within 1 % |
 | resistance over a plane, 3 to 30 MHz | current filaments | −1 to +21 % |
+| resistance at 10 MHz over a plane that ends beside the track | current filaments | +9 to +36 % where accepted |
 | 51 close track pairs without a plane | current filaments | lower range of inductance holds; resistance at 10 MHz −1 to +57 % |
 
 KiCad's real clearance holes raise the two `plane-feed` loops by 7.4 % and
@@ -231,7 +267,13 @@ KiCad's real clearance holes raise the two `plane-feed` loops by 7.4 % and
 
 Both transients in the examples agree with an independent integration of the
 same network: the lowest voltage of the load step to 1 µV at a 1 ns step, and
-the peak current of the hot plug to 2 parts per million at a 20 ns step.
+the peak current of the hot plug to 4 parts per million at a 20 ns step.
+
+These comparisons confirm the calculation for the shapes they contain. Some
+inductance references share assumptions with the code: round conductors stand
+for tracks and barrels at the same effective radius, and a flat strip stands
+for each component that closes a loop. An error in those assumptions would not
+show. Copper unlike these shapes is less certain than the table suggests.
 
 Not covered:
 
@@ -241,4 +283,5 @@ Not covered:
   belong in the stack's `relative_uncertainty`
 - dielectric loss, radiation and anything above `highest_hz`
 - currents in other nets' copper beyond the stated range
-- coupling between two extracted nets
+- coupling between two extracted nets, including the drop in ground copper they
+  share

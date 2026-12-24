@@ -3,13 +3,11 @@
 from dataclasses import dataclass
 
 from .layout import Track
-from .linear import solve
+from .linear import Matrix, solve
 from .network import Edge, Node, potentials
 from .partial import Piece, mutual
 from .returns import Plane
 from .stack import Stackup
-
-Matrix = list[list[float]]
 
 _NO_CURRENT = 1e-9
 

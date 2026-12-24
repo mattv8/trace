@@ -2,6 +2,7 @@
 
 import math
 import random
+import re
 from collections import Counter
 from dataclasses import replace
 from itertools import pairwise
@@ -10,7 +11,7 @@ import numpy as np
 import parasitics_reference as reference
 import pytest
 from parasitics_boards import FOUR_LAYERS, TWO_LAYERS, BoardText
-from shapely.geometry import LineString, box
+from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
 from tracecad.sim.parasitics.contacts import networks
@@ -65,12 +66,20 @@ def _get(board, tmp_path, pads, stack=FOUR_LAYERS, **options):
     return extract(board.design, board.write(tmp_path), "OUT", pads, stack, return_net="GND", **options)
 
 
+def _track_and_via_ohm(result):
+    """Resistance of a single loop without its plane."""
+    return sum(element.resistance_ohm for element in result.elements)
+
+
 def test_straight_track_over_a_plane(tmp_path):
     board = _plane_board().track("OUT", (2, 4), (14, 4))
     result = _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
     ground = 2 * (2 * TRACK_OHM_PER_MM + 0.5 * BARREL_OHM_PER_MM)
+    vias = [Point(x, 8).buffer(0.175) for x in (2, 14)]
+    plane = RHO / 35e-6 * reference.sheet_squares(box(-3, -1, 19, 12), *vias, pitch=0.05)
     assert result.net_resistance_ohm[0][0] == pytest.approx(12 * TRACK_OHM_PER_MM, rel=1e-9)
-    assert result.resistance_ohm[0][0] == pytest.approx(12 * TRACK_OHM_PER_MM + ground, rel=1e-9)
+    assert _track_and_via_ohm(result) == pytest.approx(12 * TRACK_OHM_PER_MM + ground, rel=1e-9)
+    assert result.resistance_ohm[0][0] == pytest.approx(12 * TRACK_OHM_PER_MM + ground + plane, rel=2e-3)
     assert result.returns == (("J1", "2"), ("U7", "B"))
     expected, = _meshed([_supply() + _wires((2, 4, ABOVE), (14, 4, ABOVE)) + _load(14)])
     assert result.closed_inductance_h[0][0] == pytest.approx(expected[0], rel=0.015)
@@ -209,6 +218,93 @@ def test_through_hole_pads_reach_every_layer_and_the_plane(tmp_path):
     assert result.returns[0] == ("J1", "2")
 
 
+def _hole_part(board, ref, x):
+    """Two plated holes: the first or A on OUT, the second or B on GND."""
+    first, second = ("1", "2") if ref.startswith("J") else ("A", "B")
+    pads = "".join(f'(pad "{number}" thru_hole circle (at {x} {y}) (size 1.6 1.6) (drill 0.9) (layers "*.Cu" "*.Mask") (net "{net}"))'
+                   for number, net, y in ((first, "OUT", 4), (second, "GND", 6.5)))
+    board.components.append({"ref": ref, "pins": {first: "OUT", second: "GND"}})
+    return board.raw(f'(footprint "Test:{ref}" (layer "F.Cu") (at 0 0) (property "Reference" "{ref}") {pads})')
+
+
+def test_a_plane_above_the_route_mirrors_one_below(tmp_path):
+    results = []
+    for route, plane in (("F.Cu", "B.Cu"), ("B.Cu", "F.Cu")):
+        board = _hole_part(_hole_part(BoardText(("F.Cu", "B.Cu")), "J1", 2), "U7", 14)
+        board.track("OUT", (2, 4), (14, 4), layer=route).plane("GND", (-3, -1, 19, 12), (2, 4, 2.2), (14, 4, 2.2), layer=plane)
+        results.append(_get(board, tmp_path, [("J1", "1"), ("U7", "A")], TWO_LAYERS))
+    below, above = results
+    assert above.resistance_ohm[0] == pytest.approx(below.resistance_ohm[0], rel=1e-9)
+    assert above.inductance_h[0] == pytest.approx(below.inductance_h[0], rel=1e-9)
+    assert above.capacitance_f == pytest.approx(below.capacitance_f, rel=1e-9)
+    assert (above.inductance.low, above.inductance.high) == pytest.approx((below.inductance.low, below.inductance.high), rel=1e-9)
+
+
+def test_blind_vias_conduct_between_their_own_layers_only(tmp_path):
+    def board(*ends):
+        text = BoardText().part("J1", p1=("OUT", 2, 4), p2=("GND", 2, 6)).part("U7", pA=("OUT", 14, 4), pB=("GND", 14, 6))
+        for x in (2, 14):
+            text.track("GND", (x, 6), (x, 8)).via("GND", x, 8, *ends)
+        return text
+
+    pads = [("J1", "1"), ("U7", "A")]
+    through, blind = (_get(board(*ends).plane("GND", (-3, -1, 19, 12)).track("OUT", (2, 4), (14, 4)), tmp_path, pads)
+                      for ends in ((), ("F.Cu", "In1.Cu")))
+    # Beyond the plane a through via carries no return current.
+    assert blind.resistance_ohm == through.resistance_ohm and blind.inductance_h == through.inductance_h
+    lower = board("F.Cu", "In1.Cu").plane("GND", (-3, -1, 19, 12), (5, 4, 1.0), (11, 4, 1.0)).track("OUT", (2, 4), (5, 4))
+    lower.track("OUT", (5, 4), (11, 4), layer="In2.Cu").track("OUT", (11, 4), (14, 4))
+    for x in (5, 11):
+        lower.via("OUT", x, 4, "F.Cu", "In2.Cu")
+    result = _get(lower, tmp_path, pads)
+    assert result.net_resistance_ohm[0][0] == pytest.approx(12 * TRACK_OHM_PER_MM + 2 * 1.0 * BARREL_OHM_PER_MM, rel=1e-9)
+    lower.raw('(segment (start 5 1) (end 5 7) (width 0.3) (layer "B.Cu") (net "NEXT"))').part("R9", p1=("NEXT", 17, 10))
+    assert _get(lower, tmp_path, pads).net_resistance_ohm == result.net_resistance_ohm  # Copper below a blind via is clear of it.
+
+
+@pytest.mark.parametrize("plane, route", [("B.Cu", "F.Cu"), ("F.Cu", "B.Cu")])
+def test_a_plated_terminal_without_ground_returns_around_its_own_clearance_hole(tmp_path, plane, route):
+    board = _hole_part(BoardText(("F.Cu", "B.Cu")), "J1", 2).track("OUT", (2, 4), (14, 4), layer=route)
+    board.components.append({"ref": "L9", "pins": {"1": "OUT", "2": "NEXT"}})
+    pads = "".join(f'(pad "{number}" thru_hole circle (at 14 {y}) (size 1.6 1.6) (drill 0.9) (layers "*.Cu") (net "{net}"))'
+                   for number, net, y in (("1", "OUT", 4), ("2", "NEXT", 8)))
+    board.raw(f'(footprint "Test:L9" (layer "F.Cu") (at 0 0) (property "Reference" "L9") {pads})')
+    board.plane("GND", (-3, -1, 19, 12), (2, 4, 2.2), (14, 4, 2.2), (14, 8, 2.2), layer=plane)
+    result = _get(board, tmp_path, [("J1", "1"), ("L9", "1")], TWO_LAYERS)
+    assert result.returns == (("J1", "2"), None)
+    ends = Point(2, 6.5).buffer(0.475), Point(14, 4).buffer(1.5)
+    copper = box(-3, -1, 19, 12).difference(unary_union([Point(at).buffer(1.1) for at in ((2, 4), (14, 8))]))
+    expected = RHO / 35e-6 * reference.sheet_squares(copper, *ends, pitch=0.05)
+    assert result.resistance_ohm[0][0] - _track_and_via_ohm(result) == pytest.approx(expected, rel=0.05)
+
+
+def test_returns_in_unusual_places(tmp_path):
+    pads = [("J1", "1"), ("U7", "A")]
+    layers = ("F.Cu", "B.Cu")
+    contacts = BoardText(layers).part("J1", p1=("OUT", 2, 4), p2=("GND", 2, 6)).track("GND", (2, 6), (2, 8)).via("GND", 2, 8)
+    contacts.components.append({"ref": "U7", "pins": {"A": "OUT", "B": "GND"}})
+    faces = "".join(f'(pad "{number}" smd rect (at 14 4) (size 0.8 0.8) (layers "{layer}") (net "{net}"))'
+                    for number, layer, net in (("A", "F.Cu", "OUT"), ("B", "B.Cu", "GND")))
+    contacts.raw(f'(footprint "Test:U7" (layer "F.Cu") (at 0 0) (property "Reference" "U7") {faces})')
+    contacts.track("OUT", (2, 4), (14, 4)).plane("GND", (-3, -1, 19, 12), layer="B.Cu")
+    back_to_back = _get(contacts, tmp_path, pads, TWO_LAYERS)
+    assert back_to_back.returns == (("J1", "2"), ("U7", "B"))
+    assert back_to_back.inductance_h[0][0] < back_to_back.closed_inductance_h[0][0]
+
+    def border(edge):
+        board = _plane_board().track("OUT", (2, 4), (14, 4))
+        board.items = [item for item in board.items if not item.startswith("(zone")]
+        return _get(board.plane("GND", (-3, -1, 19, edge)), tmp_path, pads)
+
+    # Rings that overhang the plane's border still feed it, over less copper.
+    assert border(12).resistance_ohm[0][0] < border(7.9).resistance_ohm[0][0] < 1.1 * border(12).resistance_ohm[0][0]
+    island = BoardText(layers).part("J1", p1=("OUT", 2, 4), p2=("GND", 2, 6)).part("U7", pA=("OUT", 14, 4), pB=("GND", 14, 6))
+    island.track("OUT", (2, 4), (14, 4), layer="B.Cu").via("OUT", 2, 4).via("OUT", 14, 4).track("GND", (14, 6), (14, 8))
+    island.plane("GND", (-3, -1, 19, 12), (2, 4, 1.6), (14, 4, 1.6), (14, 6, 1.6), layer="F.Cu")
+    with pytest.raises(ValueError, match="U7.B reaches the GND plane over a track in its own layer"):
+        _get(island, tmp_path, pads, TWO_LAYERS)
+
+
 def test_declared_return_pads_replace_the_nearest_one(tmp_path):
     board = _plane_board().track("OUT", (2, 4), (14, 4)).part("R8", p1=("GND", 17, 4), p2=("GND", 17, 8))
     board.track("GND", (17, 4), (16, 4)).via("GND", 16, 4)
@@ -216,7 +312,7 @@ def test_declared_return_pads_replace_the_nearest_one(tmp_path):
     nearest = _get(board, tmp_path, pads)
     declared = _get(board, tmp_path, pads, returns={("U7", "A"): ("R8", "1")})
     assert declared.returns == (("J1", "2"), ("R8", "1"))
-    assert declared.resistance_ohm[0][0] == pytest.approx(nearest.resistance_ohm[0][0] - TRACK_OHM_PER_MM, rel=1e-6)
+    assert _track_and_via_ohm(declared) == pytest.approx(_track_and_via_ohm(nearest) - TRACK_OHM_PER_MM, rel=1e-6)
     with pytest.raises(ValueError, match="R8.9 is not a GND pad"):
         _get(board, tmp_path, pads, returns={("U7", "A"): ("R8", "9")})
 
@@ -232,9 +328,9 @@ def test_a_part_without_ground_returns_into_the_plane_beneath_it(tmp_path):
 def test_provenance_and_elements_describe_the_board(tmp_path):
     board = _plane_board().track("OUT", (2, 4), (14, 4))
     result = _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
-    assert result.board_sha256 != result.stack_sha256 and len(result.board_sha256) == 64
-    assert result.stack_sha256 != _get(board, tmp_path, [("J1", "1"), ("U7", "A")],
-                                       replace(FOUR_LAYERS, permittivity=(4.4, 4.6, 4.5))).stack_sha256
+    assert result.board_sha256 != result.stack.digest and len(result.board_sha256) == 64
+    assert result.stack.digest != _get(board, tmp_path, [("J1", "1"), ("U7", "A")],
+                                       replace(FOUR_LAYERS, permittivity=(4.4, 4.6, 4.5))).stack.digest
     tracks = [element for element in result.elements if element.role == "net"]
     assert [(element.start_mm, element.end_mm) for element in tracks] == [((2, 4), (14, 4))]
     assert tracks[0].height_mm == pytest.approx(0.5)
@@ -301,7 +397,7 @@ def test_random_routes_never_get_shorter_paths_longer_than_the_longest(tmp_path)
             continue
         assert ohms[1] <= ohms[0] * (1 + 1e-9)
         try:
-            assert _between(connect(layout, "OUT")) == pytest.approx(ohms[0], rel=1e-12)
+            assert _between(connect(layout, "OUT", layout.distinct_pads("OUT"))) == pytest.approx(ohms[0], rel=1e-12)
             assert ohms[0] == pytest.approx(ohms[1], rel=1e-12)
             outcomes["clear"] += 1
         except ValueError:
@@ -344,6 +440,18 @@ def test_a_contact_that_could_shorten_a_loop_much_is_refused(tmp_path):
         _get(board, tmp_path, [("J1", "1"), ("U7", "A")], limits=replace(RELAXED, contact_share=0.1))
 
 
+def _mechanical(content):
+    """A part without connections."""
+    return f'(footprint "Test:H1" (layer "F.Cu") (at 0 0) (property "Reference" "H1") {content})'
+
+
+def _pad(kind, x, y, size, layers, more=""):
+    return f'(pad "" {kind} (at {x} {y}) {size} (layers "{layers}") {more})'
+
+
+CUSTOM = "(primitives (gr_poly (pts (xy -0.5 0) (xy 0.5 0) (xy 0 -2.5)) (width 0.1) (fill yes)))"
+
+
 def _filled(net, layer, corners):
     return (f'(zone (net "{net}") (layer "{layer}") (fill yes) (polygon (pts {corners})) '
             f'(filled_polygon (layer "{layer}") (pts {corners})))')
@@ -362,9 +470,25 @@ UNSUPPORTED = {
     "short to another net": ('(segment (start 8 3) (end 8 9) (width 0.3) (layer "F.Cu") (net "NEXT"))', "OUT touches NEXT on F.Cu"),
     "backdrilled via": ('(via (at 8 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (backdrill (size 0.5)) (net "OUT"))',
                         "unsupported via geometry"),
+    "countersunk via": ('(via (at 8 4) (size 0.6) (drill 0.3) (front_post_machining countersink) (layers "F.Cu" "B.Cu") (net "OUT"))',
+                        "unsupported via geometry"),
+    "pad with varying copper": (_mechanical(_pad("thru_hole circle", 8, 9, "(size 1 1) (drill 0.5)", "*.Cu", "(padstack (mode custom))")),
+                                "unsupported pad geometry"),
     "via with varying rings": ('(via (at 8 4) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (padstack (mode custom)) (net "OUT"))',
                                "unsupported via geometry"),
     "detached copper": ('(segment (start 2 10) (end 4 10) (width 0.3) (layer "F.Cu") (net "OUT"))', "disconnected route"),
+    "curved track of another net": ('(arc (start 8 2) (mid 8.1 4) (end 8 6) (width 0.3) (layer "F.Cu") (net "NEXT"))',
+                                    "OUT touches NEXT on F.Cu"),
+    "drawn field on copper": (_mechanical('(property "Value" "text" (at 8 4 0) (layer "F.Cu"))'), "unassigned copper artwork"),
+    "pad ring of another net": (_mechanical(_pad("thru_hole circle", 8, 4.6, "(size 1.4 1.4) (drill 0.6)", "*.Cu")),
+                                "OUT touches a loose pad on F.Cu"),
+    "shifted pad": (_mechanical(_pad("smd rect", 8, 6, "(size 1 1) (drill (offset 0 -1.6))", "F.Cu")), "OUT touches a loose pad on F.Cu"),
+    "edge contact": (_mechanical(_pad("connect rect", 8, 4, "(size 1 1)", "F.Cu")), "OUT touches a loose pad on F.Cu"),
+    "custom pad": (_mechanical(_pad("smd custom", 8, 6, "(size 0.2 0.2)", "F.Cu", CUSTOM)), "OUT touches a loose pad on F.Cu"),
+    "hole through the route": (_mechanical(_pad("np_thru_hole circle", 8, 4, "(size 1 1) (drill 1)", "*.Cu")),
+                               "an unplated hole cuts through OUT"),
+    "slot through the route": ('(gr_line (start 8 -1) (end 8 5) (stroke (width 0.05)) (layer "Edge.Cuts"))',
+                               "the board edge cuts through OUT"),
 }
 
 
@@ -372,8 +496,71 @@ UNSUPPORTED = {
 def test_copper_outside_the_model_is_refused(tmp_path, extra, reason):
     board = _plane_board().track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10))
     assert _get(board, tmp_path, [("J1", "1"), ("U7", "A")])
+    if '"H1"' in extra:
+        board.components.append({"ref": "H1", "pins": {}})
     with pytest.raises(ValueError, match=reason):
         _get(board.raw(extra), tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+ACROSS = "(xy 7 -1) (xy 9 -1) (xy 9 12) (xy 7 12)"  # A band across the plane of _plane_board.
+
+
+def _rule_area(corners, pour="not_allowed", layers="*.Cu"):
+    return (f'(zone (layers "{layers}") (keepout (tracks allowed) (vias allowed) (pads allowed) (copperpour {pour}) '
+            f'(footprints allowed)) (polygon (pts {corners})))')
+
+
+# Whatever a current fill of the plane would have kept clear of.
+STALE = {
+    "rule area": (_rule_area(ACROSS), "covers a rule area without copper"),
+    "fill of another net": (_filled("NEXT", "In1.Cu", ACROSS).replace("(fill yes)", "(priority 1) (fill yes)"), "touches NEXT"),
+    "curved track": ('(arc (start 8 9) (mid 9 10) (end 10 9) (width 0.3) (layer "In1.Cu") (net "NEXT"))', "touches NEXT"),
+    "almost straight track": ('(arc (start 8 9) (mid 9 9.000001) (end 10 9) (width 0.3) (layer "In1.Cu") (net "NEXT"))', "touches NEXT"),
+    "milled slot": ('(gr_rect (start 7 -3) (end 9 3) (stroke (width 0.1)) (layer "Edge.Cuts"))', "covers the board edge"),
+    "round cut-out": ('(gr_circle (center 8 9) (end 9 9) (stroke (width 0.1)) (layer "Edge.Cuts"))', "covers the board edge"),
+    "cut-out in a part": (_mechanical('(fp_line (start 8 6) (end 8 8) (stroke (width 0.1)) (layer "Edge.Cuts"))'),
+                          "covers the board edge"),
+    "unplated hole": (_mechanical(_pad("np_thru_hole circle", 8, 8, "(size 3 3) (drill 3)", "*.Cu")), "covers an unplated hole"),
+    "ring of a loose pad": (_mechanical(_pad("thru_hole oval", 8, 8, "(size 1 2) (drill oval 0.6 1.6)", "*.Cu")),
+                            "touches a loose pad"),
+}
+
+
+@pytest.mark.parametrize("extra, reason", STALE.values(), ids=STALE)
+def test_a_fill_that_ignores_its_surroundings_is_refused(tmp_path, extra, reason):
+    board = _plane_board().track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10))
+    if '"H1"' in extra:
+        board.components.append({"ref": "H1", "pins": {}})
+    with pytest.raises(ValueError, match=f"the GND fill on In1.Cu {reason}"):
+        _get(board.raw(extra), tmp_path, [("J1", "1"), ("U7", "A")])
+
+
+def test_zones_that_fill_first_keep_others_out_of_their_outline(tmp_path):
+    def get(priority):
+        board = _plane_board((8, 9, 2.0)).track("OUT", (2, 4), (14, 4)).part("R9", p1=("NEXT", 17, 10))
+        island = _filled("NEXT", "In1.Cu", "(xy 7.8 8.8) (xy 8.2 8.8) (xy 8.2 9.2) (xy 7.8 9.2)")
+        outline = "(polygon (pts (xy 6 7) (xy 10 7) (xy 10 11) (xy 6 11)))"
+        return _get(board.raw(re.sub(r"\(polygon .*?\)\)\)", f"{priority} {outline}", island)), tmp_path, [("J1", "1"), ("U7", "A")])
+
+    # The plane reaches into the outline of a zone that is almost empty.
+    with pytest.raises(ValueError, match="the GND fill on In1.Cu enters the NEXT zone, which comes first"):
+        get("(priority 1)")
+    with pytest.raises(ValueError, match="the GND and NEXT zones overlap on In1.Cu with the same priority"):
+        get("")
+
+
+def test_surroundings_that_a_current_fill_respects_are_accepted(tmp_path):
+    pads = [("J1", "1"), ("U7", "A")]
+    board = _plane_board((8, 8, 3.4), (12, 10, 1.4)).track("OUT", (2, 4), (14, 4))
+    plain = _get(board, tmp_path, pads)
+    board.components.append({"ref": "H1", "pins": {}})
+    slot = _pad("np_thru_hole oval", 8, 8, "(size 1 3) (drill oval 1 3)", "*.Cu").replace("(at 8 8)", "(at 8 8 30)")
+    ringless = _pad("thru_hole circle", 12, 10, "(size 1.8 1.8) (drill 1)", "*.Cu", "(remove_unused_layers yes) (keep_end_layers yes)")
+    board.raw(_mechanical(slot + ringless + '(property "Value" "text" (at 8 4 0) (layer "F.Cu") (hide yes))'))
+    board.raw(_rule_area(ACROSS, pour="allowed")).raw(_rule_area(ACROSS, layers="B.Cu"))
+    board.raw('(gr_rect (start -4 -2) (end 20 13) (stroke (width 0.1)) (layer "Edge.Cuts"))')
+    crowded = _get(board, tmp_path, pads)
+    assert (crowded.resistance_ohm, crowded.inductance) == (plain.resistance_ohm, plain.inductance)
 
 
 def test_a_plane_that_does_not_carry_the_return_is_refused(tmp_path):

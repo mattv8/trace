@@ -33,6 +33,7 @@ def apply(design: dict, parts: list[Element], nodes: dict, corner: dict | None =
         links.extend((located[branch["start"]], located[branch["end"]]) for branch in entry["branches"])
         lines.extend(_lower(index, entry, located, nodes[entry["return_net"]], _factors(entry, scales, corner)))
         limitations.append(_scope(entry))
+    limitations.extend(_shared_returns(entries))
     return Wiring([_split(design, part, pins) for part in parts], lines, pins, links, limitations)
 
 
@@ -64,12 +65,16 @@ def _factors(entry: dict, scales: dict, corner: dict) -> dict[str, float]:
             raise ValueError(f"INTERCONNECT_SCALE: {entry['id']}: {quantity} factor {factor:g} is outside "
                              f"the extracted range {limits['low']:g} to {limits['high']:g}")
     if "temperature_c" in corner:
-        warm, extracted = (1 + _COPPER_PER_K * (celsius - _COPPER_REFERENCE_C)
-                           for celsius in (corner["temperature_c"], provenance["temperature_c"]))
-        if warm <= 0:
-            raise ValueError("INTERCONNECT_TEMPERATURE: copper resistance is undefined at this temperature")
-        scale["resistance"] *= warm / extracted
+        scale["resistance"] *= _copper_factor(corner["temperature_c"]) / _copper_factor(provenance["temperature_c"])
     return scale
+
+
+def _copper_factor(celsius: float) -> float:
+    """Resistance of copper relative to that at 20 °C. The linear law ends where it reaches zero."""
+    factor = 1 + _COPPER_PER_K * (celsius - _COPPER_REFERENCE_C)
+    if not 0 < factor < math.inf:
+        raise ValueError(f"INTERCONNECT_TEMPERATURE: copper resistance is undefined at {celsius:g} °C")
+    return factor
 
 
 def _lower(index: int, entry: dict, located: dict, ground: str, scale: dict[str, float]) -> list[str]:
@@ -116,7 +121,15 @@ def _scope(entry: dict) -> str:
     provenance = entry["provenance"]
     ranges = ", ".join(f"{quantity} {provenance[quantity]['low']:.2f}–{provenance[quantity]['high']:.2f}"
                        for quantity in ("resistance", "inductance", "capacitance"))
-    return (f"Interconnect {entry['id']}: {len(entry['terminals'])} pads of {entry['net']} against "
-            f"{entry['return_net']} from board {provenance['board_sha256'][:12]}. Expected range of the declared "
-            f"values up to {provenance['highest_hz'] / 1e6:g} MHz as ratios: {ranges}. Other pads stay on the "
-            "network's anchor.")
+    return (f"Interconnect {entry['id']}: declared values for {len(entry['terminals'])} pads of {entry['net']} against "
+            f"{entry['return_net']}. This run did not check them against a board; the entry names board "
+            f"{provenance['board_sha256'][:12]} as its source. Their expected range up to "
+            f"{provenance['highest_hz'] / 1e6:g} MHz, as ratios: {ranges}. Other pads stay on the network's anchor.")
+
+
+def _shared_returns(entries: list[dict]) -> list[str]:
+    users: dict[str, list[str]] = {}
+    for entry in entries:
+        users.setdefault(entry["return_net"], []).append(entry["id"])
+    return [f"Interconnects {', '.join(names)} return through {net}. Each counts its own ground copper; the drop that one "
+            "causes in copper they share does not reach the others." for net, names in users.items() if len(names) > 1]

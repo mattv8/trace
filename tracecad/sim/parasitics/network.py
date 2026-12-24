@@ -57,9 +57,8 @@ class Land:
     shape: BaseGeometry
 
 
-def connect(layout: Layout, net: str) -> Network:
+def connect(layout: Layout, net: str, pads: dict[Pin, Pad]) -> Network:
     """Connect a net whose every contact has one unambiguous current path, or refuse it."""
-    pads = layout.distinct_pads(net)
     tracks = layout.tracks(net)
     if len(tracks) > MAX_EDGES:
         raise ValueError("route size unsupported")

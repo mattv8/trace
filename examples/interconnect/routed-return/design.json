@@ -167,7 +167,26 @@
         "provenance": {
           "board_sha256": "660dd0f7e43482b3df29d22c142d3d8ec53b78d408d4524372191421692dcf37",
           "stack_sha256": "669356552632824034f09f1840f00fe34c2d9d18f57e1ae45ce4413261224669",
-          "method": "trace-parasitics-1",
+          "stack": {
+            "layers": {
+              "F.Cu": [
+                0.0,
+                0.035
+              ],
+              "B.Cu": [
+                1.565,
+                0.035
+              ]
+            },
+            "resistivity_ohm_m": 1.72e-08,
+            "temperature_c": 25.0,
+            "via_plating_mm": 0.025,
+            "relative_uncertainty": 0.1,
+            "permittivity": [
+              4.5
+            ]
+          },
+          "method": "trace-parasitics-2",
           "temperature_c": 25.0,
           "resistance": {
             "low": 0.9,
