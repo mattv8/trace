@@ -1,0 +1,108 @@
+"""Real firmware in the emulator, in closed loop with real ngspice circuits.
+
+CI runs these in the job that builds the emulator and the guests. Locally, set TRACE_EMULATOR_IMAGE to the image and
+TRACE_GUEST_DIR to a directory with the three binaries of each PlatformIO environment in a folder of its name.
+"""
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+from coupling_fixtures import coupling, later_edges, schmitt_design
+
+from tracecad.cli import example
+from tracecad.sim.firmware.circuit import BenchCircuit, select
+from tracecad.sim.firmware.couple import limits
+from tracecad.sim.firmware.coupling_contracts import Coupling
+from tracecad.sim.firmware.esp32 import (
+    Esp32Firmware,
+    Esp32Guest,
+    assemble_flash,
+    qemu_adapter,
+)
+from tracecad.sim.firmware.garage import couple_garage
+from tracecad.sim.firmware.loop import close
+
+IMAGE, GUESTS = os.environ.get("TRACE_EMULATOR_IMAGE"), os.environ.get("TRACE_GUEST_DIR")
+pytestmark = pytest.mark.skipif(not (IMAGE and GUESTS and shutil.which("ngspice")),
+                                reason="requires TRACE_EMULATOR_IMAGE, TRACE_GUEST_DIR and ngspice")
+EXAMPLES = Path(__file__).parents[1] / "examples" / "coupling"
+
+
+def one_loop(design, corner, environment, work):
+    """Close one loop of a declared coupling, without the loops that verify it."""
+    chip = Coupling.model_validate(select(design)).model_dump(exclude_none=True)
+    circuit = BenchCircuit(design, chip, corner)
+    flash = assemble_flash(Path(GUESTS) / environment, chip["target"])
+    firmware = Esp32Firmware(flash, chip["target"], image=IMAGE, work=work, prior_run_s=chip.get("prior_run_s"))
+    guest = Esp32Guest(firmware, chip, circuit.horizon_s)
+    closure = close(guest, circuit, limits(chip, circuit.horizon_s))
+    assert closure.unfinished is None
+    assert not closure.run.doubts
+    return closure
+
+
+def drives(closure, gpio):
+    return [(change.at_ns / 1e9, change.drive) for change in closure.run.pads if change.gpio == gpio]
+
+
+def test_oscillator_edges_match_the_closed_form(tmp_path):
+    """The firmware drives the opposite of what it reads, so every edge causes the next one through the network."""
+    design = schmitt_design(5e-5, duration_s=0.42)
+    design["simulation_spec"]["couplings"] = [coupling(target="esp32-mini-1-n4", tolerance_s=5e-6)]
+    closure = one_loop(design, "nominal", "lab-oscillator", tmp_path)
+    edges = [event.at_ns / 1e9 for event in closure.inputs if event.channel == "gpio34" and event.at_ns]
+    answers = [time for time, drive in drives(closure, 18) if drive in ("0", "1")][-len(edges):]
+    assert len(edges) >= 8
+    assert all(1e-7 < answer - edge < 5e-6 for edge, answer in zip(edges, answers, strict=True))
+    # The comparator starts at its unstable balance, so its state is only known from the first full swing on.
+    # Its finite gain leaves 33 uV open, 0.5 us on this ramp, and ngspice 45 and 47 leave that band at different ends.
+    assert edges[3:] == pytest.approx(later_edges(edges[2], answers[2:-1]), abs=2e-6)
+
+
+def test_firmware_stops_a_pump_that_draws_no_current(tmp_path):
+    design = json.loads((EXAMPLES / "pump.json").read_text())
+    closure = one_loop(design, "unplugged", "lab-pump", tmp_path)
+    (started,) = [time for time, drive in drives(closure, 26) if drive == "1"]
+    stopped = drives(closure, 26)[-1]
+    # Its deadline is 50 ms and it looks once per millisecond.
+    assert stopped[1] == "0"
+    assert 0.049 < stopped[0] - started < 0.053
+    assert b"FAULT NO_CURRENT" in closure.run.serial
+
+
+def test_pump_that_resets_its_own_controller_never_runs(tmp_path):
+    """The weak battery sags under the pump, and the supervisor resets the chip. After each boot this starts again."""
+    design = json.loads((EXAMPLES / "pump.json").read_text())
+    closure = one_loop(design, "weak", "lab-pump", tmp_path)
+    resets = [reset.at_ns / 1e9 for reset in closure.run.resets if reset.origin == "enable"]
+    starts = [time for time, drive in drives(closure, 26) if drive == "1"]
+    assert len(starts) >= 2
+    for start in starts:
+        assert min(reset - start for reset in resets if reset > start) < 1e-3
+    assert closure.run.serial.count(b"LAB_PUMP STARTING") == len(starts)
+    assert b"RUNNING" not in closure.run.serial
+    checks = {check["name"]: check["status"] for check in closure.observation.solution.checks()}
+    assert checks["unbroken"] == checks["lowest"] == "fail"
+
+
+def test_pinned_controller_presses_for_its_whole_pulse_on_the_garage_circuit(tmp_path):
+    """The unmodified controller sources of the garage firmware, verified completely at one corner.
+
+    They hold every relay for two seconds after the boot, and then take the request on GPIO34.
+    """
+    flash = assemble_flash(Path(GUESTS) / "lab-controller", "esp32-mini-1-n4")
+    firmware = qemu_adapter(tmp_path, IMAGE, flash, target="esp32-mini-1-n4", inputs={34}, outputs={25, 27, 32},
+                            prior_run_s=1.5)
+    report = couple_garage(example("garage-controller"), {"scenario": "door"}, firmware, horizon_s=3.2, corners=["nominal"],
+                           inputs={34: [(0.0, 0), (1.0, 1), (1.1, 0), (2.8, 1), (2.9, 0)]})
+    (corner,) = report["corners"]
+    assert corner["status"] == "closed", corner["reasons"]
+    door, light, lock = corner["checks"]
+    assert [check["status"] for check in (door, light, lock)] == ["pass", "pass", "pass"]
+    ((closed, opened),) = door["closures_s"]
+    assert closed == pytest.approx(2.8, abs=3e-3)
+    assert opened - closed == pytest.approx(0.25, abs=1e-3)
+    assert light["closures_s"] == lock["closures_s"] == []

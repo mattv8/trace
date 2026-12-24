@@ -1,0 +1,109 @@
+{
+  "name": "coupled-oscillator",
+  "width": 45,
+  "height": 35,
+  "layers": 2,
+  "notes": [
+    "Exploratory closed-loop example, not a physical design or fabrication approval. Firmware: firmware/esp32_guest/lab_oscillator, environment lab-oscillator.",
+    "GPIO18 charges C4 through R2. U2 squares the capacitor voltage with hysteresis and drives GPIO34. The firmware drives the opposite of what it reads, so the period follows from R2, C4 and the U2 thresholds. The ESP32 input has no guaranteed hysteresis, so the design does not rely on it.",
+    "Thresholds: R5 and R6 set half the supply, R3 and R4 add hysteresis. The capacitor switches U2 at 2/3 and 1/3 of the supply. C6 is the filter at the comparator input.",
+    "U2 is a TLV3201AIDBVR in SOT-23-5: 1 output, 2 ground, 3 non-inverting input, 4 inverting input, 5 supply (datasheet SBOS561C, figure 5-1). The simulation uses an ideal comparator without its 40 ns delay.",
+    "U1 pads: 3 supply, 8 enable, 30 GPIO18, 9 GPIO34 (ESP32-MINI-1 datasheet v1.8, table 3). R1 and C3 delay the enable as Espressif recommends."
+  ],
+  "components": [
+    {"ref": "J1", "value": "3.3 V", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 5, "pins": {"1": "3V3", "2": "GND"}},
+    {"ref": "U1", "value": "ESP32-MINI-1-N4", "mpn": "ESP32-MINI-1-N4", "footprint": "Espressif:ESP32-MINI-1", "x": 18, "y": 14, "pins": {"1": "GND", "2": "GND", "3": "3V3", "8": "EN", "9": "SENSE", "27": "GND", "30": "DRIVE", "49": "GND"}},
+    {"ref": "C1", "value": "22uF", "footprint": "Capacitor_SMD:C_0805_2012Metric", "x": 6, "y": 12, "pins": {"1": "3V3", "2": "GND"}},
+    {"ref": "C2", "value": "100nF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 6, "y": 15, "pins": {"1": "3V3", "2": "GND"}},
+    {"ref": "R1", "value": "10k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 6, "y": 18, "pins": {"1": "3V3", "2": "EN"}},
+    {"ref": "C3", "value": "1uF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 6, "y": 21, "pins": {"1": "EN", "2": "GND"}},
+    {"ref": "R2", "value": "10k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 32, "y": 8, "pins": {"1": "DRIVE", "2": "CAP"}},
+    {"ref": "C4", "value": "1uF", "footprint": "Capacitor_SMD:C_0603_1608Metric", "x": 32, "y": 11, "pins": {"1": "CAP", "2": "GND"}},
+    {"ref": "R3", "value": "100k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 32, "y": 14, "pins": {"1": "CAP", "2": "PLUS"}},
+    {"ref": "R4", "value": "300k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 32, "y": 17, "pins": {"1": "SENSE", "2": "PLUS"}},
+    {"ref": "C6", "value": "10pF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 32, "y": 20, "pins": {"1": "PLUS", "2": "GND"}},
+    {"ref": "R5", "value": "100k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 40, "y": 8, "pins": {"1": "3V3", "2": "HALF"}},
+    {"ref": "R6", "value": "100k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 40, "y": 11, "pins": {"1": "HALF", "2": "GND"}},
+    {"ref": "C5", "value": "10nF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 40, "y": 14, "pins": {"1": "HALF", "2": "GND"}},
+    {"ref": "U2", "value": "TLV3201", "mpn": "TLV3201AIDBVR", "non_programmable": {"mpn": "TLV3201AIDBVR", "reason": "Single push-pull comparator. It runs no firmware.", "source": "https://www.ti.com/lit/ds/symlink/tlv3201.pdf"}, "footprint": "Package_TO_SOT_SMD:SOT-23-5", "x": 40, "y": 19, "pins": {"1": "SENSE", "2": "GND", "3": "PLUS", "4": "HALF", "5": "3V3"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "U1": {"model": "port", "pin_map": {"gnd1": "1", "gnd2": "2", "vdd": "3", "en": "8", "gpio34": "9", "gnd27": "27", "gpio18": "30", "epad": "49"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C3": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C4": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C5": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C6": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R3": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R4": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R5": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R6": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "U2": {"model": "comparator", "pin_map": {"out": "1", "vn": "2", "plus": "3", "minus": "4", "vp": "5"}}
+    },
+    "requirements": {
+      "period": "Source: closed form of the network with the declared values, not a device specification. It gives 69.8, 62.8, 78.3 and 54.0 Hz for the four corners. Each should oscillate within 5 % of that range, 51 to 83 Hz.",
+      "swing": "Source: thresholds from R3 to R6 with 1 % margin. The capacitor should stay between 0.24 and 0.76 of the 3.3 V supply once it oscillates."
+    },
+    "testbenches": [
+      {
+        "id": "power-on",
+        "analysis": "tran",
+        "duration_s": 0.5,
+        "step_s": 5e-05,
+        "sources": [{"id": "supply", "net": "3V3", "kind": "pwl", "value": 0, "points": [[0, 0], [0.002, 3.3], [0.5, 3.3]], "resistance_ohm": 0.1}],
+        "probes": [
+          {"id": "capacitor", "kind": "voltage", "net": "CAP"},
+          {"id": "drive", "kind": "voltage", "net": "DRIVE"},
+          {"id": "rail", "kind": "voltage", "net": "3V3"}
+        ],
+        "corners": [
+          {"id": "nominal"},
+          {"id": "slow", "variations": {"R2": {"tolerance_pct": 1}, "C4": {"tolerance_pct": 10}}},
+          {"id": "fast", "variations": {"R2": {"tolerance_pct": -1}, "C4": {"tolerance_pct": -10}}},
+          {"id": "wide", "parameters": {"R4": {"value": 200000}}, "variations": {"C4": {"tolerance_pct": -20}}}
+        ],
+        "assertions": [
+          {"id": "frequency", "requirement": "period", "probe": "drive", "metric": "frequency", "threshold": 1.65, "start": 0.4, "stop": 0.49, "minimum": 51, "maximum": 83},
+          {"id": "upper", "requirement": "swing", "probe": "capacitor", "metric": "max", "start": 0.42, "stop": 0.49, "maximum": 2.51},
+          {"id": "lower", "requirement": "swing", "probe": "capacitor", "metric": "min", "start": 0.42, "stop": 0.49, "minimum": 0.79}
+        ]
+      }
+    ],
+    "couplings": [
+      {
+        "id": "oscillator",
+        "bench": "power-on",
+        "ref": "U1",
+        "target": "esp32-mini-1-n4",
+        "prior_run_s": 1.5,
+        "tolerance_s": 5e-06,
+        "supply": {
+          "pad": "3", "ground_pad": "1", "on_v": 2.3, "off_v": 2.3, "operating_v": [3.0, 3.6], "settle_s": 5e-05,
+          "detector_v": [2.43, 2.48, 2.58, 2.62, 2.67, 2.70, 2.77, 2.80],
+          "current": {"on_a": 0.05, "off_a": 1e-05, "knee_v": 1.0}
+        },
+        "enable": {
+          "pad": "8", "minimum_low_s": 5e-05,
+          "thresholds": {"low": {"volts": 0.6}, "high": {"supply_fraction": 0.75}, "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5}}
+        },
+        "pins": [
+          {
+            "gpio": 18, "pad": "30", "output": {"high_ohm": 33, "low_ohm": 33}, "pull_ohm": 45000,
+            "unknown": {"longest_s": 1e-05, "reason": "ESP-IDF gpio_config enables an output before it gives the pad to the GPIO matrix."}
+          },
+          {
+            "gpio": 34, "pad": "9",
+            "input": {"low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75}, "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5}}
+          }
+        ]
+      }
+    ]
+  }
+}

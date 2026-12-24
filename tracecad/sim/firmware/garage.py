@@ -1,157 +1,373 @@
-"""Experimental sampled coupling of trusted ESP32 firmware to the garage model."""
+"""The built-in garage circuit as one user of the general closed loop.
 
-import bisect
-import itertools
+Only this module knows the garage: its deck, its relay pads and its test fixture. The
+engine, the chip boundary and the verification are the general ones.
+"""
+
+import hashlib
+import json
 import math
-from copy import deepcopy
+import re
+import time
+from bisect import bisect_left, bisect_right
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from itertools import pairwise
 
-from tracecad.lab_garage import GarageSettings, _parameters, solve_pads
-from tracecad.sim.firmware.protocol import FEEDBACK_CAPABILITIES, couple
+from tracecad import lab_garage
+from tracecad.firmware.inventory import EMULATOR_PARTS
+from tracecad.lab_garage import CORNERS, GarageSettings
+from tracecad.lab_garage_parts import PARTS
+from tracecad.lab_rmt import PINS
 
-_PINS = ("25", "27", "32")
-_MAX_STEPS = 16
-_MAX_REPLAY_SECONDS = 59.0
+from ..compiler.pads import emit_pads
+from .chip import ChipBoundary, Waveforms
+from .circuit import pad_corners
+from .couple import NOMINAL, Setup, Variant, couple_corners, limits
+from .coupling_contracts import MAX_HORIZON_S, Coupling
+from .esp32 import check_mapping
+from .esp32_lab import DETECTOR_MV
+from .history import (
+    ENABLE,
+    NS,
+    GuestRun,
+    InputEvent,
+    Observation,
+    Rounds,
+    gpio_channel,
+)
+from .locate import Locator, SolverFailure
+from .loop import Closure, close
 
+COMMAND_GPIO, CONTACT_GPIO = 27, 32  # Only the diagnostic fixture reads these. On the board they are relay outputs.
+SOURCES = ("accessory", "usb", "button")
+_REF, _SUPPLY_PAD, _ENABLE_PAD = "U1", "3", "8"
+_BENCH = "garage-built-in"
+_EDGE_S = 1e-9
+_CLEARANCE_S = 1e-7  # More than the last of the nine digits with which the deck writes the times of its sources.
+# Datasheet v5.3 section 2.5.3: hold the chip off below 2.3 V. Taken as its power-on level; its real reset level is not stated.
+_POWER_ON_V = 2.3
+_PULL_OHM = 45e3  # Datasheet v5.3, table 5-3: typical internal pull-up and pull-down.
+_RAIL = "3V3"
+_TRANSIENT = re.compile(r"(?m)^(tran \S+ \S+ 0 )(\S+)( uic)$")
 
-def _at(times: list, values: list, moment: float) -> float:
-    index = bisect.bisect_left(times, moment)
-    if index == 0:
-        return values[0]
-    if index == len(times):
-        return values[-1]
-    lo, hi = times[index - 1], times[index]
-    return values[index - 1] + (values[index] - values[index - 1]) * (moment - lo) / (hi - lo)
-
-
-class _GarageElectrical:
-    def __init__(self, design: dict, settings: dict, duration: float, command: float | None):
-        self.capabilities = set(FEEDBACK_CAPABILITIES)
-        self.design, self.settings, self.duration, self.command = deepcopy(design), settings, duration, command
-        self.parameters = _parameters(design, settings, "nominal")
-        self.drives = {pin: "Z" for pin in _PINS}
-        self.output_pins = {"25"} if command is not None else set(_PINS)
-        self.events = [{"pin": pin, "time_s": 0.0, "level": "Z"} for pin in _PINS]
-        self.previous = None
-        self.last_time = 0.0
-        self.limitations = []
-
-    def _uncertain(self, text: str) -> None:
-        if text not in self.limitations:
-            self.limitations.append(text)
-
-    def advance_until(self, time_s: float, events: list[dict]) -> dict:
-        if time_s == 0 and {event["pin"] for event in events} != self.output_pins:
-            self._uncertain("Unknown boot pad assumed undriven in the fixture; result is inconclusive.")
-        for event in events:
-            pin, moment, level = event["pin"], event["time_s"], event["level"]
-            if self.command is not None and pin != "25":
-                raise ValueError("Fixture input GPIO cannot drive a relay pad")
-            if level == "X":
-                if self.drives[pin] != "Z":
-                    raise ValueError("Unknown drive after a known pad state")
-                self._uncertain("Unknown boot pad assumed undriven in the fixture; result is inconclusive.")
-                continue
-            if moment == 0:
-                self.events[_PINS.index(pin)]["level"] = level
-            elif level != self.drives[pin]:
-                self.events.append(dict(event))
-            self.drives[pin] = level
-        data = solve_pads(self.design, self.settings, "nominal", self.events, self.duration)
-        times = data["time"]
-        keys = ("v(3V3)", "v(EN)", "i(Vloop_door)")
-        if (len(times) < 2 or any(not math.isfinite(t) for t in times)
-                or any(a >= b for a, b in itertools.pairwise(times))
-                or times[0] > 1e-8 or times[-1] < self.duration - 1e-8
-                or any(len(data[key]) != len(times) or any(not math.isfinite(v) for v in data[key])
-                       for key in keys)):
-            raise ValueError("Invalid or incomplete electrical vectors")
-        if self.previous is not None:
-            prior = self.previous
-            for key in keys:
-                old_changed = any(
-                    not math.isclose(value, _at(times, data[key], t), rel_tol=0.005, abs_tol=1e-5)
-                    for t, value in zip(prior["time"], prior[key]) if t <= self.last_time
-                )
-                new_changed = any(
-                    not math.isclose(value, _at(prior["time"], prior[key], t), rel_tol=0.005, abs_tol=1e-5)
-                    for t, value in zip(times, data[key]) if t <= self.last_time
-                )
-                if old_changed or new_changed:
-                    self._uncertain("Electrical replay prefix changed; timing is inconclusive.")
-                    break
-        p = self.parameters
-
-        def states(moment):
-            rail = _at(times, data["v(3V3)"], moment)
-            en = _at(times, data["v(EN)"], moment)
-            power = rail >= p["brownout"]
-            return power, not power or en < p["enable_high"] * rail
-
-        power, reset = states(time_s)
-        moments = [self.last_time, *(t for t in times if self.last_time < t < time_s), time_s]
-        states_in_interval = [states(moment) for moment in moments]
-        if any(sum(a[index] != b[index] for a, b in itertools.pairwise(states_in_interval)) > 1
-               for index in (0, 1)):
-            self._uncertain("Power or EN excursion occurred between samples; timing is inconclusive.")
-            power, reset = False, True
-        pins = dict(self.drives)
-        if self.command is not None:
-            pins["27"] = int(time_s >= self.command)
-            current = abs(_at(times, data["i(Vloop_door)"], time_s))
-            pins["32"] = int(current >= p["fixture_v"] / (2 * (p["fixture_r"] + p["contact_r"])))
-        self.previous, self.last_time = data, time_s
-        return {"time_s": time_s, "pins": pins, "power": power, "reset": reset}
+Steps = list[tuple[float, int]]
 
 
-def run_coupled(design: dict, settings: dict, firmware, *, duration_s: float, step_s: float,
-                command_s: float | None = None) -> dict:
-    """Run a bounded nominal-corner simulation, never a hardware qualification."""
-    for value in (duration_s, step_s):
-        if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
-            raise ValueError("Invalid coupling time budget")
-    if step_s > duration_s or duration_s >= 60 or step_s < 1e-9:
-        raise ValueError("Coupling time or replay budget exceeded")
-    duration_ns, step_ns = round(duration_s * 1e9), round(step_s * 1e9)
-    steps = (duration_ns + step_ns - 1) // step_ns
-    if (steps > _MAX_STEPS or duration_s * steps > _MAX_REPLAY_SECONDS
-            or any(abs(value * 1e9 - round(value * 1e9)) > 1e-5 for value in (duration_s, step_s))):
-        raise ValueError("Coupling time or replay budget exceeded")
-    if command_s is not None and (type(command_s) not in (float, int) or not math.isfinite(command_s)
-                                  or not 0 <= command_s <= duration_s):
-        raise ValueError("Invalid fixture command time")
-    expected_inputs = {27, 32} if command_s is not None else set()
-    if firmware.inputs != expected_inputs or firmware.outputs != set(map(int, _PINS)) - expected_inputs:
-        raise ValueError("Firmware GPIO directions do not match fixture mapping")
+def declaration(firmware, parameters: dict, **options) -> dict:
+    """The garage's chip in the general contract, with the levels the garage deck uses at one corner."""
+    mcu = PARTS["ESP32-MINI-1"]
+    pads = next((part["pads"] for part in EMULATOR_PARTS.values() if part["target"] == firmware.target), {})
+    low, high = {"volts": mcu["enable_low"].max}, {"supply_fraction": mcu["enable_high_ratio"].min}
+    middle = {name: {"supply_fraction": 0.5} for name in ("low", "high", "rising", "falling")}
+    pins = [{"gpio": gpio, "pad": pads.get(str(gpio), "unknown"),
+             "output": dict.fromkeys(("high_ohm", "low_ohm"), parameters["gpio_r"]), "pull_ohm": _PULL_OHM,
+             "unknown": {"longest_s": 2e-4, "reason": "ESP-IDF enables an output before it selects the pad's GPIO function"}}
+            for gpio in sorted(firmware.outputs)]
+    # The fixture drives its inputs with clean logic levels, so where between them the pin switches does not matter.
+    pins += [{"gpio": gpio, "pad": pads.get(str(gpio), "unknown"), "input": middle} for gpio in sorted(firmware.inputs)]
+    raw = {
+        "id": "garage", "bench": _BENCH, "ref": _REF, "target": firmware.target, "tolerance_s": 2e-5,
+        "readings": ["declared"],
+        "supply": {"pad": _SUPPLY_PAD, "on_v": _POWER_ON_V, "off_v": _POWER_ON_V, "settle_s": mcu["supply_stable_before_enable"].min,
+                   "operating_v": [mcu["supply_voltage"].min, mcu["supply_voltage"].max],
+                   "detector_v": [mv / 1000 for mv in DETECTOR_MV]},
+        "enable": {"pad": _ENABLE_PAD, "minimum_low_s": mcu["enable_low_time"].min,
+                   "thresholds": {"low": low, "falling": low, "rising": high, "high": high}},
+        "pins": pins, **options}
+    return Coupling.model_validate(raw).model_dump(exclude_none=True)
+
+
+@dataclass(frozen=True)
+class Fixture:
+    """What surrounds the firmware during a run.
+
+    Sources are lists of (time_s, volts) that replace the scenario's own. Inputs are lists of (time_s, level) that a
+    test jig applies to a GPIO. A GPIO named in `feedback` reads whether that relay's contact conducts.
+    """
+
+    settings: dict
+    horizon_s: float
+    sources: dict[str, list[tuple[float, float]]] = field(default_factory=dict)
+    inputs: dict[int, Steps] = field(default_factory=dict)
+    feedback: dict[int, str] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.settings["scenario"] in ("sweep", "crash") or self.settings["fault"] != "none":
+            raise ValueError("Unsupported garage coupling scenario or fault")
+        if type(self.horizon_s) not in (float, int) or not 0 < self.horizon_s <= MAX_HORIZON_S:
+            raise ValueError(f"A coupled garage run lasts at most {MAX_HORIZON_S:g} s")
+        for name, points in self.sources.items():
+            times = [moment for moment, _ in points]
+            if name not in SOURCES or not _timed(times) or times[-1] < self.horizon_s:
+                raise ValueError(f"Source {name} needs increasing times from zero to the end of the run")
+        for gpio, steps in self.inputs.items():
+            if not _timed([moment for moment, _ in steps]) or any(level not in (0, 1) for _, level in steps):
+                raise ValueError(f"Input GPIO{gpio} needs levels at increasing times from zero")
+        if not set(self.feedback.values()) <= set(PINS) or set(self.feedback) & set(self.inputs):
+            raise ValueError("Contact feedback needs a relay and a GPIO of its own")
+
+    @property
+    def gpios(self) -> set[int]:
+        return {*self.inputs, *self.feedback}
+
+
+def _timed(times: Sequence[float]) -> bool:
+    return bool(times) and times[0] == 0 and all(earlier < later for earlier, later in pairwise(times))
+
+
+@dataclass(frozen=True)
+class GarageSolution:
+    """One solved garage deck, with the digests and checks a coupled report needs."""
+
+    run: lab_garage._Run
+    highs: dict[str, list[tuple[float, float]]]
+    compiled_sha256: str
+
+    @property
+    def waveform_sha256(self) -> str:
+        return hashlib.sha256(json.dumps(self.run.data).encode()).hexdigest()
+
+    def checks(self) -> list[dict]:
+        return [self._contact_check(name) for name in PINS]
+
+    def _contact_check(self, name: str) -> dict:
+        """Every contact closure follows one driven pulse within the relay's switching times, on every solver sample."""
+        relay = PARTS["AQY212S"]
+        closing, release = relay["turn_on_time"].max + 5e-4, relay["turn_off_time"].max + 5e-4
+        closures, highs = self.run.contact(name), self.highs[name]
+        end_s = self.run.time[-1]
+        unexplained = [(start, stop) for start, stop in closures if not any(
+            high <= start <= high + closing and (stop <= low + release or stop == end_s) for high, low in highs)]
+        missed = [(high, low) for high, low in highs if low - high > closing and not any(
+            high <= start <= high + closing for start, _ in closures)]
+        spans = ", ".join(f"{start:.6f}–{stop:.6f} s{' (still closed at the end)' if stop == end_s else ''}"
+                          for start, stop in closures) or "never closed"
+        problems = [f"closure at {start:.6f} s follows no pulse" for start, _ in unexplained]
+        problems += [f"pulse at {high:.6f} s closed nothing" for high, _ in missed]
+        return {"name": f"{name} contact follows its pad", "status": "fail" if problems else "pass",
+                "detail": "; ".join([*problems, f"contact {spans}"])[:900],
+                "closures_s": [list(closure) for closure in closures]}
+
+
+class GarageCircuit:
+    """One corner of the garage deck, for one closed loop. Every call solves it from time zero."""
+
+    def __init__(self, design: dict, fixture: Fixture, coupling: dict, corner: str, variant: Variant):
+        self._fixture, self._variant, self._corner = fixture, variant, corner
+        self._coupling = coupling
+        self._parameters = lab_garage._parameters(design, fixture.settings, corner)
+        detector = {"detector_offset_v": self._parameters["brownout"] - DETECTOR_MV[0] / 1000}
+        self._boundary = ChipBoundary(coupling, fixture.horizon_s, reading=variant.reading, corner=detector)
+        self._outputs = {pin["gpio"] for pin in coupling["pins"] if "output" in pin}
+        self._stimulus = self._sources()
+        released = {str(gpio): [(0.0, "Z")] for gpio in PINS.values()}
+        largest_step_s = float(_TRANSIENT.search(self._deck(self._stimulus, released))[2])
+        tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
+        self._locator = Locator(largest_step_s, tolerance_s, _CLEARANCE_S, _written)
+        self._rounds = Rounds()
+
+    def _pads(self, run: GuestRun) -> dict[str, list[tuple[float, int | str]]]:
+        """States of all three relay pads; one the guest does not drive stays released."""
+        pads = {}
+        for gpio in PINS.values():
+            states: dict[float, int | str] = {}
+            for change in run.pads:
+                if change.gpio == gpio and gpio in self._outputs:
+                    level, _ = change.assumed(self._variant.assume)
+                    states[change.at_ns / NS] = "Z" if level == "Z" else int(level)
+            pads[str(gpio)] = list(states.items()) or [(0.0, "Z")]
+        return pads
+
+    def _pulls(self, run: GuestRun) -> list[dict]:
+        """The internal pulls of the relay pads, which the deck itself does not have."""
+        nets = {str(gpio): {"net": f"gpio_{name}", "supply_net": _RAIL} for name, gpio in PINS.items()}
+        return self._boundary.pulls(run, nets, self._variant.assume)
+
+    def _sources(self) -> dict[str, list[tuple[float, float]]]:
+        stop = self._fixture.horizon_s
+        return lab_garage._stimulus(self._fixture.settings, {}, stop) | {
+            name: [*points, (stop + 1, points[-1][1])] if points[-1][0] <= stop else points
+            for name, points in self._fixture.sources.items()}
+
+    def _deck(self, stimulus: dict, pads: dict) -> str:
+        deck = lab_garage._deck(self._fixture.settings, self._parameters, stimulus, self._fixture.horizon_s, pads)
+        return self._finer(deck) if self._variant.refined else deck
+
+    def _finer(self, deck: str) -> str:
+        def divided(match: re.Match, ratio: float) -> str:
+            return f"{match[1]}{float(match[2]) / ratio:.9g}{match[3]}"
+
+        ratios = ((re.compile(r"(options reltol=)(\S+)()"), self._coupling["reltol_ratio"]),
+                  (_TRANSIENT, self._coupling["step_ratio"]))
+        for pattern, ratio in ratios:
+            deck, count = pattern.subn(lambda match, ratio=ratio: divided(match, ratio), deck)
+            if count != 1:
+                raise ValueError("The garage deck has no solver settings to refine")
+        return deck
+
+    def follow(self, other: "GarageCircuit") -> None:
+        """Look for abrupt events where the other circuit found them first."""
+        self._locator.start_from(other._locator)
+
+    def solve(self, run: GuestRun, inputs: tuple[InputEvent, ...]) -> Observation:
+        pads, pulls = self._pads(run), self._pulls(run)
+        lines = emit_pads(pulls, {net: net for net in (_RAIL, *(pad["net"] for pad in pulls))})
+        scheduled = [_written(moment) for points in self._stimulus.values() for moment, _ in points]
+        scheduled += [moment + offset for states in pads.values() for moment, _ in states for offset in (0.0, _EDGE_S)]
+        scheduled += [corner for pad in pulls for corner in pad_corners(pad)]
+
+        def solved(stops: Sequence[float]) -> Observation:
+            button = _with_stops(self._stimulus["button"], stops)
+            deck = self._deck(self._stimulus | {"button": button}, pads)
+            return self._observe(pads, deck.replace(".control", "\n".join([*lines, ".control"]), 1))
+
+        return self._locator.observe(solved, scheduled, self._rounds.changed_s(run, inputs))
+
+    def _observe(self, pads: dict, deck: str) -> Observation:
+        try:
+            data = lab_garage._solve_robustly(deck, self._fixture.horizon_s, time.monotonic() + lab_garage._TIMEOUT_S)
+        except lab_garage.LabUnavailable as error:
+            raise SolverFailure(f"the garage solver failed: {error}") from error
+        view = self._boundary.observe(self._waveforms(data))
+        highs = {name: [(max(start, 0.0), stop) for start, stop in _high_spans(pads[str(gpio)], self._fixture.horizon_s)]
+                 for name, gpio in PINS.items()}
+        solution = GarageSolution(lab_garage._Run(self._corner, data, self._parameters), highs,
+                                  hashlib.sha256(deck.encode()).hexdigest())
+        return Observation(view.events, view, solution, data["time"])
+
+    def _waveforms(self, data: dict) -> Waveforms:
+        rail, pins = data["v(3V3)"], {}
+        # A contact reads as the share of its fixture current that flows; half of it counts as closed.
+        full = self._parameters["fixture_v"] / (self._parameters["fixture_r"] + self._parameters["contact_r"])
+        for gpio, relay in self._fixture.feedback.items():
+            pins[gpio] = [volts * min(abs(current) / full, 1.0)
+                          for volts, current in zip(rail, data[f"i(Vloop_{relay})"], strict=True)]
+        return _with_inputs(Waveforms(data["time"], rail, data["v(EN)"], pins), self._fixture.inputs)
+
+
+def _written(moment_s: float) -> float:
+    """The time the deck states for a corner of a source: nine digits."""
+    return float(f"{moment_s:.9g}")
+
+
+def _with_stops(points: list[tuple[float, float]], stops: Sequence[float]) -> list[tuple[float, float]]:
+    """Points on the straight lines of a piecewise linear source, clear of its corners. The solver stops at each."""
+    corners = [moment for moment, _ in points]
+    found = list(points)
+    for stop in stops:
+        index = bisect_right(corners, stop)
+        (start, before), (end, after) = points[index - 1:index + 1]
+        if min(stop - start, end - stop) > _CLEARANCE_S:
+            found.append((stop, before + (after - before) * (stop - start) / (end - start)))
+    return sorted(found)
+
+
+def _high_spans(states: Sequence[tuple[float, int | str]], horizon_s: float) -> list[tuple[float, float]]:
+    ends = [moment for moment, _ in states[1:]] + [horizon_s]
+    return [(start, end) for (start, level), end in zip(states, ends, strict=True) if level == 1]
+
+
+def _with_inputs(waves: Waveforms, inputs: dict[int, Steps]) -> Waveforms:
+    """Add the jig's inputs at supply level, with every step as two samples of its own."""
+    times = list(waves.times)
+    names = ["supply", "enable", *waves.pins]
+    columns = [list(waves.supply), list(waves.enable), *(list(values) for values in waves.pins.values())]
+    moments = {moment + offset for steps in inputs.values() for moment, _ in steps[1:] for offset in (0.0, _EDGE_S)}
+    for moment in sorted(moments - set(times)):
+        index = bisect_left(times, moment)
+        if not 0 < index < len(times):
+            continue
+        share = (moment - times[index - 1]) / (times[index] - times[index - 1])
+        for values in columns:
+            values.insert(index, values[index - 1] + share * (values[index] - values[index - 1]))
+        times.insert(index, moment)
+    found = dict(zip(names, columns, strict=True))
+    supply, enable = found.pop("supply"), found.pop("enable")
+    for gpio, steps in inputs.items():
+        starts = [0.0] + [moment + _EDGE_S for moment, _ in steps[1:]]
+        found[gpio] = [volts * steps[bisect_right(starts, moment) - 1][1] for moment, volts in zip(times, supply, strict=True)]
+    return Waveforms(times, supply, enable, found)
+
+
+def _setup(design: dict, firmware, fixture: Fixture, corner: str, **options) -> Setup:
     from tracecad import lab
 
     if lab.circuit_model(design) is not lab.GARAGE:
         raise ValueError("Garage circuit or pad mapping does not match the model")
-    settings = GarageSettings.model_validate(settings).model_dump()
-    if settings["scenario"] in ("sweep", "crash") or settings["fault"] != "none":
-        raise ValueError("Unsupported garage coupling scenario or fault")
-    electrical = _GarageElectrical(design, settings, duration_s, command_s)
-    initial_pins = {pin: (0 if int(pin) in expected_inputs else "X") for pin in _PINS}
-    scenario = {
-        "target": firmware.target, "image_sha256": firmware.image_sha256,
-        "pins": list(_PINS), "duration_s": duration_s, "step_s": step_s,
-        "initial_inputs": {"pins": initial_pins, "power": False, "reset": True},
-        "required_capabilities": {"firmware": [], "electrical": []},
+    relays = set(PINS.values())
+    if set(firmware.inputs) != fixture.gpios or set(firmware.outputs) != relays - fixture.gpios:
+        raise ValueError("Firmware GPIO directions do not match fixture mapping")
+    coupling = declaration(firmware, lab_garage._parameters(design, fixture.settings, corner), **options)
+    check_mapping(design, coupling)
+    return Setup(coupling, firmware.guest(coupling, fixture.horizon_s),
+                 lambda variant: GarageCircuit(design, fixture, coupling, corner, variant))
+
+
+def couple_garage(design: dict, settings: dict, firmware, *, horizon_s: float, corners: Sequence[str] = CORNERS,
+                  sources: dict | None = None, inputs: dict[int, Steps] | None = None,
+                  feedback: dict[int, str] | None = None, **options) -> dict:
+    """Close and verify the loop of trusted firmware and the garage circuit, on its own at every corner."""
+    if not corners or not set(corners) <= set(CORNERS):
+        raise ValueError("UNKNOWN_CORNER: the garage has a nominal, a low and a high corner")
+    fixture = Fixture(GarageSettings.model_validate(settings).model_dump(), horizon_s, sources or {}, inputs or {}, feedback or {})
+    return couple_corners({corner: _setup(design, firmware, fixture, corner, **options) for corner in corners}, horizon_s)
+
+
+def run_coupled(design: dict, settings: dict, firmware, *, duration_s: float, step_s: float,
+                command_s: float | None = None) -> dict:
+    """One nominal closed loop, reported as before on a grid of step_s. The grid does not affect the feedback."""
+    if type(step_s) not in (float, int) or not math.isfinite(step_s) or not 1e-6 <= step_s <= duration_s:
+        raise ValueError("Invalid coupling report step")
+    if command_s is not None and (type(command_s) not in (float, int) or not 0 <= command_s <= duration_s):
+        raise ValueError("Invalid fixture command time")
+    command = {} if command_s is None else {COMMAND_GPIO: [(0.0, 0), (command_s, 1)] if command_s else [(0.0, 1)]}
+    fixture = Fixture(GarageSettings.model_validate(settings).model_dump(), duration_s, inputs=command,
+                      feedback={CONTACT_GPIO: "door"} if command else {})
+    setup = _setup(design, firmware, fixture, "nominal")
+    closure = close(setup.guest, setup.circuit_for(NOMINAL), limits(setup.coupling, fixture.horizon_s))
+    doubts = [*closure.run.doubts, *closure.observation.view.doubts]
+    limitations = [f"From {doubt.start_s:.6f} s: {doubt.text}." for doubt in doubts]
+    if closure.unfinished:
+        limitations.insert(0, f"Unfinished: {closure.unfinished}.")
+    if any(change.unknown for change in closure.run.pads):
+        limitations.append("A pad with an unknown state is taken as released; couple_garage bounds its effect.")
+    return {
+        "status": "inconclusive" if limitations else "simulated", "qualifying": False, "target": firmware.target,
+        "image_sha256": firmware.image_sha256, "events": _drive_events(closure), "samples": _samples(closure, step_s, duration_s),
+        "boot_resets_ns": [reset.at_ns for reset in closure.run.resets if reset.origin == "second core start"],
+        "limitations": [
+            "Nominal-corner behavioral simulation is nonqualifying, not a physical measurement.",
+            "GPIO27 command and GPIO32 door-contact feedback, when enabled, are fixture-only and not board wiring.",
+            "Contact feedback uses an assumed midpoint fixture-current threshold.",
+            *limitations],
     }
-    result = couple(firmware, electrical, scenario)
-    result["qualifying"] = False
-    result["target"] = firmware.target
-    result["image_sha256"] = firmware.image_sha256
-    result["boot_resets_ns"] = list(getattr(firmware, "boot_resets", ()))
-    skew = getattr(firmware, "max_boot_skew_ns", 0)
-    if skew:
-        electrical._uncertain(f"Guest timings shifted by up to {skew} ns from boot reset; timing is inconclusive.")
-    result["limitations"].extend([
-        "Nominal-corner behavioral simulation is nonqualifying, not a physical measurement.",
-        f"Feedback is sampled with up to {step_s:g} s plus emulator scheduling latency.",
-        "GPIO27 command and GPIO32 door-contact feedback, when enabled, are fixture-only and not board wiring.",
-        "Contact feedback uses an assumed midpoint fixture-current threshold.",
-        "Power and EN feedback use simplified nominal thresholds, without hysteresis or brownout timing.",
-    ])
-    result["limitations"].extend(electrical.limitations)
-    result["status"] = "inconclusive" if electrical.limitations else "simulated"
-    return result
+
+
+def _drive_events(closure: Closure) -> list[dict]:
+    levels = {"0": 0, "1": 1}
+    return [{"pin": str(change.gpio), "time_s": change.at_ns / NS, "level": levels.get(change.drive, change.drive)}
+            for change in closure.run.pads if any(change.gpio == gpio for gpio in PINS.values())]
+
+
+def _samples(closure: Closure, step_s: float, duration_s: float) -> list[dict]:
+    """The exact state of every pin, the supply and the enable at each point of the report grid."""
+    tracks: dict[str, list[tuple[int, int | str]]] = {}
+    for event in _drive_events(closure):
+        tracks.setdefault(event["pin"], []).append((round(event["time_s"] * NS), event["level"]))
+    for event in closure.inputs:
+        if event.channel != "detector":
+            tracks.setdefault(event.channel.removeprefix(gpio_channel("")), []).append((event.at_ns, event.value))
+
+    def at(name: str, moment_ns: int) -> int | str:
+        track = tracks[name]
+        return track[bisect_right(track, moment_ns, key=lambda item: item[0]) - 1][1]
+
+    samples = []
+    for index in range(math.ceil(duration_s / step_s - 1e-9) + 1):
+        moment = min(index * step_s, duration_s)
+        moment_ns = round(moment * NS)
+        on = bool(at(ENABLE, moment_ns))
+        samples.append({"time_s": moment, "pins": {name: at(name, moment_ns) for name in sorted(tracks) if name != ENABLE},
+                        "power": on, "reset": not on})
+    return samples

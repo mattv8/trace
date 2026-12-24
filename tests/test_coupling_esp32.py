@@ -1,0 +1,347 @@
+"""The ESP32 guest: script lines out, pad states, resets and doubts in, and nothing assumed silently."""
+
+from pathlib import Path
+
+import pytest
+from coupling_fixtures import DRIVE, LEVELS, SUPPLY, initial_block
+from firmware_fakes import FakeBackend
+
+from tracecad.cli import example
+from tracecad.sim.firmware import esp32
+from tracecad.sim.firmware.coupling_contracts import Coupling
+from tracecad.sim.firmware.esp32_lab import decode_run, lab_script
+from tracecad.sim.firmware.history import InputEvent, PadChange
+from tracecad.sim.firmware.loop import GuestFailure
+
+END_NS = 1_000_000_000
+POWER_ON = "R 0 f 1 1\n"
+
+
+def tap(*records, initial=None, sources=None):
+    block = initial_block(initial or {}, sources or {})
+    return "trace-tap 1\n" + block + POWER_ON + "".join(f"{record}\n" for record in records)
+
+
+def lab(*records):
+    return "trace-lab 1\n" + "".join(f"{record}\n" for record in records)
+
+
+def decode(records=(), events=(), inputs=(), pins=(18,), initial=None, sources=None):
+    return decode_run(tap(*records, initial=initial, sources=sources), lab(*events), inputs, frozenset(pins), END_NS)
+
+
+def states(run, gpio=18):
+    return [(pad.at_ns, pad.drive, pad.pull) for pad in run.pads if pad.gpio == gpio]
+
+
+# Script
+
+def test_script_carries_enable_supply_and_levels_in_time_order():
+    inputs = (InputEvent(0, "detector", 0), InputEvent(0, "enable", 0), InputEvent(0, "gpio34", 0),
+              InputEvent(1000, "detector", 8), InputEvent(1000, "enable", 1), InputEvent(5000, "gpio34", 1),
+              InputEvent(7000, "detector", 3))
+    assert lab_script(inputs).splitlines() == [
+        "E 0 0", "V 0 2330", "I 0 34 0", "V 1000 3300", "E 1000 1", "I 5000 34 1", "V 7000 2600"]
+
+
+def test_chip_switches_off_before_and_on_after_its_supply_changes_in_the_same_nanosecond():
+    """Otherwise the brown-out detector of a chip that is off would still, or already, see the low supply."""
+    inputs = (InputEvent(500, "detector", 0), InputEvent(500, "enable", 0), InputEvent(500, "gpio34", 0),
+              InputEvent(900, "detector", 8), InputEvent(900, "enable", 1))
+    assert lab_script(inputs).splitlines() == ["E 500 0", "V 500 2330", "I 500 34 0", "V 900 3300", "E 900 1"]
+
+
+def test_every_supply_line_lies_between_the_levels_it_stands_for():
+    levels = [2430, 2480, 2580, 2620, 2670, 2700, 2770, 2800]
+    for count in range(9):
+        mv = int(lab_script((InputEvent(5, "detector", count),)).split()[2])
+        assert sum(mv > level for level in levels) == count
+        assert mv not in levels
+
+
+def test_chip_that_is_on_from_the_start_needs_no_enable_line():
+    assert lab_script((InputEvent(0, "enable", 1), InputEvent(0, "gpio34", 1))) == "I 0 34 1\n"
+
+
+# Pad states
+
+def test_driven_and_released_states_are_taken_from_the_tap():
+    run = decode(["P 100 18 Z N gpio c", "P 200 18 L N gpio c", "P 300 18 H U sig87 p", "P 400 18 Z U gpio c"])
+    assert states(run) == [(0, "Z", "N"), (200, "0", "N"), (300, "1", "U"), (400, "Z", "U")]
+
+
+@pytest.mark.parametrize("gpio, pull", [(18, "N"), (5, "U"), (4, "D"), (13, "D"), (27, "N"), (33, "N")])
+def test_reset_state_of_any_pad_is_the_documented_one(gpio, pull):
+    """The emulator says X for function 0. The datasheet disables every output at reset and lists the pulls."""
+    run = decode([f"P 500 {gpio} L N gpio c"], pins=(gpio,), initial={gpio: "X X"}, sources={gpio: "iomux0"})
+    assert states(run, gpio) == [(0, "Z", pull), (500, "0", "N")]
+
+
+def test_pad_that_function_zero_drives_stays_unknown():
+    run = decode(pins=(1,), initial={1: "X U"}, sources={1: "iomux0"})
+    assert states(run, 1) == [(0, "X", "U")]
+
+
+def test_output_being_configured_is_released_or_at_its_latched_level():
+    """As ESP-IDF does it: latch, enable, select the output, and only then give the pad to the GPIO matrix."""
+    run = decode(["W 1000 18 out", "W 1100 18 iomux", "W 1200 18 enable", "W 1300 18 out_sel", "P 9000 18 L N gpio c"],
+                 initial={18: "X N"}, sources={18: "iomux0"})
+    assert states(run) == [(0, "Z", "N"), (1200, "X", "N"), (1300, "Z0", "N"), (9000, "0", "N")]
+    assert [change.unknown for change in run.pads] == [None, "drive", "drive", None]
+
+
+@pytest.mark.parametrize("record, reason", [
+    ("W 1400 18 out", "the latch changed after the output was selected"),
+    ("", "a peripheral drives the pad"),
+])
+def test_configuration_without_a_proven_latch_stays_unknown(record, reason):
+    driven = "P 9000 18 L N gpio c" if record else "P 9000 18 L N sig87 c"
+    writes = ["W 1200 18 enable", "W 1300 18 out_sel", *([record] if record else []), driven]
+    run = decode(writes, initial={18: "X N"}, sources={18: "iomux0"})
+    assert states(run) == [(0, "Z", "N"), (1200, "X", "N"), (9000, "0", "N")], reason
+
+
+def test_one_enable_write_that_leaves_the_pad_released_proves_it_never_drove():
+    run = decode(["W 1200 18 enable", "W 1300 18 out_sel", "P 9000 18 Z N gpio c"], initial={18: "X N"}, sources={18: "iomux0"})
+    assert states(run) == [(0, "Z", "N")]
+
+
+def test_input_with_a_pull_is_never_reported_as_driven():
+    """The pull changes while the pad is being set up. That says nothing new about its drive, which one write settles."""
+    setup = ["W 500 18 pin", "W 520 18 enable", "W 530 18 out_sel", "W 890 18 iomux", "P 900 18 X D iomux0 c",
+             "W 950 18 pin", "W 990 18 iomux", "P 1000 18 Z D gpio c"]
+    run = decode(setup, initial={18: "X N"}, sources={18: "iomux0"})
+    assert states(run) == [(0, "Z", "N"), (900, "Z", "D")]
+
+
+def test_pull_that_changes_during_an_unknown_drive_is_kept():
+    setup = ["W 520 18 enable", "W 525 18 enable", "W 530 18 out_sel", "P 900 18 X U iomux0 c", "P 1000 18 Z U gpio c"]
+    run = decode(setup, initial={18: "X N"}, sources={18: "iomux0"})
+    assert states(run) == [(0, "Z", "N"), (520, "X", "N"), (900, "X", "U"), (1000, "Z", "U")]
+
+
+def test_a_second_enable_write_could_have_been_a_pulse():
+    run = decode(["W 1200 18 enable", "W 1250 18 enable", "P 9000 18 Z N gpio c"], initial={18: "X N"}, sources={18: "iomux0"})
+    assert states(run) == [(0, "Z", "N"), (1200, "X", "N"), (9000, "Z", "N")]
+
+
+def test_held_or_routed_pads_stay_unknown():
+    run = decode(["P 700 18 X X hold c"])
+    assert states(run) == [(0, "Z", "N"), (700, "X", "X")]
+
+
+def test_digital_reset_returns_the_pad_to_its_reset_state():
+    run = decode(["P 100 18 H N gpio c", "R 5000 7 7 7", "P 5000 18 X N iomux0 c", "P 9000 18 L N gpio c"])
+    assert states(run) == [(0, "Z", "N"), (100, "1", "N"), (5000, "Z", "N"), (9000, "0", "N")]
+
+
+def test_pull_set_by_firmware_survives_a_digital_reset_as_unknown():
+    """RTC pulls keep their value over a digital reset, so the reset table no longer applies to them."""
+    run = decode(["W 50 27 rtcio", "P 60 27 L X gpio c", "R 5000 7 7 7", "P 5000 27 Z X reset-oe c"], pins=(27,))
+    assert states(run, 27)[-1] == (5000, "Z", "X")
+
+
+# Resets and doubts
+
+def test_every_reset_names_its_origin():
+    inputs = (InputEvent(0, "enable", 1), InputEvent(6000, "enable", 0), InputEvent(90_000, "enable", 1))
+    run = decode(["R 1000 2 1 12", "R 2000 7 7 7", "R 3000 2 7 12", "R 4000 2 7 12", "R 4500 7 15 15", "R 5000 7 3 3",
+                  "F 5500 0 begin", "R 5500 1 11 3", "F 5500 0 end", "R 6000 f 1 1"],
+                 ["E 6000 0", "E 90000 1"], inputs)
+    assert [reset.origin for reset in run.resets] == [
+        "second core start", "watchdog", "second core start", "software", "brown-out detector", "software",
+        "scheduled fault", "enable"]
+
+
+def test_software_reset_during_a_brown_out_says_so():
+    inputs = (InputEvent(0, "detector", 8), InputEvent(1000, "detector", 0), InputEvent(9000, "detector", 8))
+    run = decode(["R 5000 7 3 3", "R 20000 7 3 3"], ["V 0 3300", "V 1000 2330", "B 1000 1 0", "V 9000 3300", "B 9000 0 0"],
+                 inputs)
+    assert [reset.origin for reset in run.resets] == ["software during brown-out", "software"]
+
+
+def test_unmodelled_access_is_a_doubt_from_its_time_on():
+    run = decode(["U 700 rtc_cntl 30 1", "U 900 rtc_cntl 30 1", "U 950 sens 54 0"])
+    assert [(doubt.start_s, doubt.covered) for doubt in run.doubts] == [(7e-7, False), (9.5e-7, False)]
+    assert "rtc_cntl" in run.doubts[0].text
+
+
+@pytest.mark.parametrize("record, words", [
+    ("U 700 spi_flash 75 9c40", "flash may still have been writing"),
+    ("U 700 rtc_cntl d4 1", "brown-out detector's own reset"),
+    ("U 700 wifi 88 80", "radio"),
+    ("U 700 sens 54 0", "does not model an access of sens"),
+])
+def test_doubt_says_what_is_not_known(record, words):
+    (doubt,) = decode([record]).doubts
+    assert words in doubt.text
+
+
+def test_restart_by_the_idf_handler_and_reset_by_the_detector_name_the_supply():
+    """The handler of ESP-IDF restarts the CPUs by software, and then the second core starts again like at power-on."""
+    inputs = (InputEvent(1000, "detector", 0), InputEvent(20_000, "detector", 8))
+    events = ["V 1000 2330", "B 1000 1 0", "V 20000 3300", "B 20000 0 0"]
+    handler = decode(["R 500 2 1 12", "R 9000 2 1 12", "R 9100 2 1 12", "R 9200 1 12 12", "R 90000 2 12 12"], events, inputs)
+    assert [reset.origin for reset in handler.resets] == [
+        "second core start", "software during brown-out", "software during brown-out", "software during brown-out",
+        "second core start"]
+    own = decode(["R 500 2 1 12", "R 9000 f 15 15", "R 90000 2 15 12"], events, inputs)
+    assert [reset.origin for reset in own.resets] == ["second core start", "brown-out detector", "second core start"]
+
+
+def test_short_enable_pulse_reported_by_the_emulator_is_covered_by_the_readings():
+    inputs = (InputEvent(0, "enable", 1), InputEvent(1000, "enable", 0), InputEvent(21_000, "enable", 1))
+    run = decode(["R 1000 f 1 1", "U 21000 chip_pu 0 4e20"], ["E 1000 0", "E 21000 1"], inputs)
+    assert [doubt.covered for doubt in run.doubts] == [True]
+
+
+# Refusals
+
+@pytest.mark.parametrize("events, message", [
+    ([], "did not apply"),
+    (["I 5000 34 0"], "did not apply"),
+    (["I 5020 34 1"], "late"),
+    (["I 5000 34 1", "I 6000 34 0"], "unexpected"),
+    (["Q 5000 34 1"], "invalid"),
+    (["I 5000 34 1 9"], "invalid"),
+    (["I 6000 34 1", "V 5000 3300"], "invalid"),
+])
+def test_every_scripted_line_must_be_applied_once_and_on_time(events, message):
+    with pytest.raises(GuestFailure, match=message):
+        decode(events=events, inputs=(InputEvent(5000, "gpio34", 1),))
+
+
+@pytest.mark.parametrize("text", ["trace-tap 1\n", "", "trace-tap 1\nP 0 18 Z N gpio c"])
+def test_incomplete_tap_is_refused(text):
+    with pytest.raises(GuestFailure):
+        decode_run(text, lab(), (), frozenset({18}), END_NS)
+
+
+# The guest
+
+def garage_coupling(**changes):
+    raw = {"id": "c", "bench": "b", "ref": "U1", "target": "esp32-mini-1-n4", "tolerance_s": 1e-6,
+           "supply": SUPPLY, "enable": {"pad": "8", "minimum_low_s": 5e-5, "thresholds": LEVELS},
+           "pins": [{"gpio": 25, "pad": "13", "output": DRIVE}], **changes}
+    return Coupling.model_validate(raw).model_dump(exclude_none=True)
+
+
+def test_mapping_is_checked_against_the_reviewed_module():
+    design = example("garage-controller")
+    esp32.check_mapping(design, garage_coupling())
+    for change, message in (
+            ({"target": "tinypico"}, "UNSUPPORTED_TARGET"),
+            ({"ref": "R1"}, "UNSUPPORTED_TARGET"),
+            ({"pins": [{"gpio": 25, "pad": "15", "output": DRIVE}]}, "UNSUPPORTED_MAPPING"),
+            ({"pins": [{"gpio": 34, "pad": "9", "output": DRIVE}]}, "input-only"),
+            ({"supply": {**SUPPLY, "pad": "4"}}, "supply"),
+            ({"enable": {"pad": "7", "minimum_low_s": 5e-5, "thresholds": LEVELS}}, "enable"),
+            ({"supply": {**SUPPLY, "detector_v": [2.43, 2.8]}}, "eight")):
+        with pytest.raises(ValueError, match=message):
+            esp32.check_mapping(design, garage_coupling(**change))
+
+
+def fake_firmware(monkeypatch, work, execute, flash=bytes(4 * 1024 * 1024), **options):
+    monkeypatch.setattr(esp32, "DockerBackend", lambda *_: FakeBackend(execute))
+    return esp32.Esp32Firmware(flash, "esp32-mini-1-n4", image="trace-emulator:test", work=work, **options)
+
+
+def records(folder, *, pads="", events="", serial=b""):
+    folder.create("tap.txt", tap(*([pads] if pads else [])).encode())
+    folder.create("lab.events", lab(*events).encode())
+    folder.create("uart.log", serial)
+
+
+def test_guest_runs_the_whole_history_and_keeps_the_evidence(tmp_path, monkeypatch):
+    scripts = []
+
+    def execute(folder, _image, end_ns, *_):
+        scripts.append(Path(folder.path, "lab.script").read_text())
+        records(folder, pads="P 800000000 25 L N gpio c", events=("E 0 0", "E 300000000 1"), serial=b"hello\n")
+        assert end_ns == END_NS
+        return "engine-1"
+
+    guest = esp32.Esp32Guest(fake_firmware(monkeypatch, tmp_path, execute), garage_coupling(), 1.0)
+    assert guest.idle.pads == (PadChange(0, 25, "Z", "N"),)
+    run = guest.run((InputEvent(0, "enable", 0), InputEvent(300_000_000, "enable", 1)))
+    assert scripts == ["E 0 0\nE 300000000 1\n"]
+    assert states(run, 25) == [(0, "Z", "N"), (800_000_000, "0", "N")]
+    assert run.serial == b"hello\n"
+    assert run.evidence["engine"] == "engine-1"
+    assert len(run.evidence["tap_sha256"]) == 64
+
+
+def test_a_changed_emulator_or_failed_run_is_a_guest_failure(tmp_path, monkeypatch):
+    engines = iter(["one", "two"])
+
+    def execute(folder, *_):
+        records(folder)
+        return next(engines)
+
+    guest = esp32.Esp32Guest(fake_firmware(monkeypatch, tmp_path, execute), garage_coupling(), 1.0)
+    guest.run(())
+    with pytest.raises(GuestFailure, match="emulator changed"):
+        guest.run(())
+
+    def broken(*_):
+        raise ValueError("QEMU exited unsuccessfully")
+
+    guest = esp32.Esp32Guest(fake_firmware(monkeypatch, tmp_path, broken), garage_coupling(), 1.0)
+    with pytest.raises(GuestFailure, match="exited"):
+        guest.run(())
+
+
+def test_wrong_flash_target_digest_and_missing_image_are_refused(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="FLASH"):
+        fake_firmware(monkeypatch, tmp_path, None, flash=b"short")
+    firmware = fake_firmware(monkeypatch, tmp_path, None)
+    with pytest.raises(ValueError, match="digest"):
+        esp32.Esp32Guest(firmware, garage_coupling(image_sha256="0" * 64), 1.0)
+    with pytest.raises(ValueError, match="another target"):
+        esp32.Esp32Guest(firmware, garage_coupling(target="tinypico"), 1.0)
+    monkeypatch.setattr(esp32, "DockerBackend", lambda *_: FakeBackend(None, ready=False))
+    with pytest.raises(ValueError, match="EMULATOR"):
+        esp32.Esp32Firmware(bytes(4 * 1024 * 1024), "esp32-mini-1-n4", image="missing", work=tmp_path)
+
+
+@pytest.mark.parametrize("fault", ["", "t=5:explode", "t=5:stall=pro;t=6:stall=app"])
+def test_malformed_fault_schedule_is_refused(tmp_path, monkeypatch, fault):
+    with pytest.raises(ValueError, match="fault|FAULT"):
+        fake_firmware(monkeypatch, tmp_path, None, fault=fault)
+
+
+def test_fault_schedule_reaches_the_emulator(tmp_path, monkeypatch):
+    def execute(folder, *_):
+        records(folder)
+        return "engine"
+
+    backend = FakeBackend(execute)
+    monkeypatch.setattr(esp32, "DockerBackend", lambda *_: backend)
+    firmware = esp32.Esp32Firmware(bytes(4 * 1024 * 1024), "esp32-mini-1-n4", image="trace-emulator:test", work=tmp_path,
+                                   fault="t=5000:stall=pro")
+    esp32.Esp32Guest(firmware, garage_coupling(), 1.0).run(())
+    assert backend.options == [{"faults": "t=5000:stall=pro"}]
+
+
+def test_device_that_ran_before_starts_every_run_from_the_flash_it_left(tmp_path, monkeypatch):
+    """The first boot formats storage in the flash. A device in use has done that long ago."""
+    starts = []
+
+    def execute(folder, _image, end_ns, *_):
+        flash = Path(folder.path, "flash.bin")
+        starts.append((end_ns, flash.read_bytes()[:4], Path(folder.path, "lab.script").read_text()))
+        with flash.open("r+b") as content:
+            content.write(b"%04d" % len(starts))
+        records(folder)
+        return "engine"
+
+    backend = FakeBackend(execute)
+    monkeypatch.setattr(esp32, "DockerBackend", lambda *_: backend)
+    firmware = esp32.Esp32Firmware(bytes(4 * 1024 * 1024), "esp32-mini-1-n4", image="trace-emulator:test", work=tmp_path,
+                                   fault="t=5000:stall=pro", prior_run_s=2.0)
+    guest = esp32.Esp32Guest(firmware, garage_coupling(), 1.0)
+    first, second = guest.run(()), guest.run(())
+    assert starts == [(2 * END_NS, bytes(4), ""), (END_NS, b"0001", ""), (END_NS, b"0001", "")]
+    assert backend.options == [{}, {"faults": "t=5000:stall=pro"}, {"faults": "t=5000:stall=pro"}]
+    assert first.evidence["flash_sha256"] == second.evidence["flash_sha256"] != first.evidence["image_sha256"]
+    assert first.evidence["prior_run_s"] == 2.0

@@ -1,206 +1,176 @@
-"""Trusted, nonqualifying ESP32 feedback by deterministic QEMU prefix execution."""
+"""Trusted ESP32 firmware as the guest of a closed loop, in the local, offline emulator image."""
 
 import hashlib
-import math
+import tempfile
 import uuid
-from bisect import bisect_left
-from collections.abc import Callable
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
-from tracecad.esp32.flash import efuse
-from tracecad.firmware.adapter import lab_script
-from tracecad.firmware.execution import DockerBackend
-from tracecad.firmware.inventory import target_module
-from tracecad.firmware.models import MAX_DURATION_NS, Input, Scenario
+from tracecad.esp32 import faults
+from tracecad.esp32.flash import assemble, efuse
+from tracecad.firmware.execution import (
+    OUTPUT_LIMIT,
+    OUTPUTS,
+    ContainerCleanupError,
+    DockerBackend,
+    RunFolder,
+)
+from tracecad.firmware.inventory import EMULATOR_PARTS, inventory, target_module
 from tracecad.firmware.runner import staging, store_label
-from tracecad.firmware.stream import Stream
-from tracecad.sim.firmware.protocol import FEEDBACK_CAPABILITIES, MAX_EVENTS
 
-MAX_RUNS = 32
-_NS = 1_000_000_000
-_MAX_BOOT_SKEW_NS = 5000
-_GPIO = set(range(20)) | {21, 22, 23, 25, 26, 27} | set(range(32, 40))
+from .esp32_lab import DETECTOR_MV, decode_run, held_pull, lab_script
+from .history import NS, GuestRun, InputEvent, PadChange
+from .loop import GuestFailure
 
-
-class Esp32Adapter:
-    """One experiment. Pin names are decimal GPIO numbers. A reset starts a fresh flash epoch."""
-
-    def __init__(self, target: str, image_sha256: str, *, inputs: set[int], outputs: set[int],
-                 execute: Callable[[Scenario], list[dict]]):
-        if (not target_module(target) or not outputs or inputs & outputs or not (inputs | outputs) <= _GPIO
-                or any(type(pin) is not int for pin in inputs | outputs) or max(outputs) >= 34):
-            raise ValueError("unsupported ESP32 target or GPIO direction")
-        self.target = target
-        self.capabilities = set(FEEDBACK_CAPABILITIES)
-        self.image_sha256 = image_sha256
-        self.inputs = frozenset(inputs)
-        self.outputs = frozenset(outputs)
-        self._execute = execute
-        self._previous = -1
-        self._epoch = None
-        self._schedule = []
-        self._prefix = []
-        self._runs = 0
-        self._spent_ns = 0
-        self.boot_resets: list[int] = []
-        self.max_boot_skew_ns = 0
-        self._boundaries = []
-        self._prior_times = []
-
-    def step_until(self, time_s: float, inputs: dict) -> list[dict]:
-        ns = time_s * _NS
-        if (not math.isfinite(ns) or not 0 <= ns < MAX_DURATION_NS or abs(ns - round(ns)) > 1e-5
-                or round(ns) <= self._previous or (self._previous == -1 and ns != 0)):
-            raise ValueError("expected increasing integer nanosecond boundaries from zero")
-        now = round(ns)
-        pins = inputs["pins"]
-        if (set(pins) != {str(pin) for pin in self.inputs | self.outputs}
-                or type(inputs["power"]) is not bool or type(inputs["reset"]) is not bool):
-            raise ValueError("invalid ESP32 feedback")
-        active = inputs["power"] and not inputs["reset"]
-        if not now or not active:
-            # The initial pad state, and the state while EN is held low, is undriven.
-            changed = not now or self._epoch is not None
-            release = [{"pin": str(pin), "time_s": (self._previous + 1) / _NS, "level": "Z"}
-                       for pin in sorted(self.outputs)] if changed else []
-            self._epoch = 1 if active else None
-            self._prefix = []
-            self._boundaries = []
-            self._prior_times = []
-            self._schedule = []
-            self._previous = now
-            return release
-
-        epoch = self._previous + 1 if self._epoch is None else self._epoch
-        end = now - epoch + 1  # QEMU excludes its endpoint; the coupling protocol includes it.
-        if self._runs >= MAX_RUNS or self._spent_ns + end > MAX_DURATION_NS:
-            raise ValueError("ESP32 replay budget exhausted")
-        levels = {event.gpio: event.level for event in self._schedule}
-        schedule = self._schedule.copy()
-        for pin in sorted(self.inputs):
-            level = pins[str(pin)]
-            if type(level) is not int or level not in (0, 1):
-                raise ValueError("ESP32 requires binary input feedback")
-            if levels.get(pin) != level:
-                at = self._previous + 1 - epoch if self._prefix else 0
-                schedule.append(Input(at_ns=at, gpio=pin, level=level))
-        scenario = Scenario(id="coupling", end_ns=end, inputs=schedule)
-        self._runs += 1
-        self._spent_ns += end
-        events = self._execute(scenario)
-        prefix = [e for e in events if e["kind"] != "uart"]
-        drives = self._validate(prefix, scenario)
-        self._check_prefix(prefix, epoch)
-        fresh = [{"pin": str(e["gpio"]), "time_s": (epoch + e["at_ns"]) / _NS, "level": e["level"]}
-                 for e in drives if e["at_ns"] + epoch > self._previous]
-        self.boot_resets.extend(epoch + e["at_ns"] for e in prefix
-                                if e["kind"] == "reset" and epoch + e["at_ns"] > self._previous)
-        # Preserve the original observation at each boundary, rather than
-        # allowing small offsets to accumulate over successive replays.
-        self._prefix.extend(prefix[len(self._prefix):])
-        self._prior_times = [event["at_ns"] for event in prefix]
-        self._boundaries.append(now - epoch)
-        self._epoch, self._schedule, self._previous = epoch, schedule, now
-        return fresh
-
-    def _check_prefix(self, events: list[dict], epoch: int) -> None:
-        """Bound CPU boot jitter without accepting changed pad order or pulse lengths."""
-        past = [event for event in events if epoch + event["at_ns"] <= self._previous]
-        if len(past) != len(self._prefix):
-            raise ValueError("ESP32 replay crossed a synchronization boundary")
-        booted = False
-        skew = 0
-        # Bootloader reset and application startup vary independently. Compare
-        # pad timing to the previous execution, and bound against the first
-        # observation of each event as well.
-        pad_shift = None
-        for old, new, prior_time in zip(self._prefix, past, self._prior_times, strict=True):
-            if new["kind"] == "reset":
-                booted = True
-            delta = new["at_ns"] - old["at_ns"]
-            if new != {**old, "at_ns": new["at_ns"]}:
-                raise ValueError("ESP32 replay changed previously observed events")
-            if delta and (not booted or new["kind"] == "input"
-                          or bisect_left(self._boundaries, old["at_ns"]) != bisect_left(self._boundaries, new["at_ns"])):
-                raise ValueError("ESP32 replay changed input or synchronization time")
-            if booted and new["kind"] == "gpio":
-                change = new["at_ns"] - prior_time
-                if pad_shift is None:
-                    pad_shift = change
-                if change != pad_shift:
-                    raise ValueError("ESP32 replay changed relative pad timing")
-            skew = max(skew, abs(delta))
-        if skew > _MAX_BOOT_SKEW_NS:
-            raise ValueError("ESP32 replay exceeded boot timing budget")
-        self.max_boot_skew_ns = max(self.max_boot_skew_ns, skew)
-
-    def _validate(self, events: list[dict], scenario: Scenario) -> list[dict]:
-        if len(events) > MAX_EVENTS:
-            raise ValueError("ESP32 event budget exhausted")
-        observed = [e for e in events if e["kind"] == "input"]
-        if len(observed) != len(scenario.inputs):
-            raise ValueError("missing or extra ESP32 input")
-        for event, requested in zip(observed, scenario.inputs, strict=True):
-            # icount shift=3: one virtual CPU tick spans eight nanoseconds.
-            if (event["gpio"] != requested.gpio or event["level"] != requested.level
-                    or not 0 <= event["at_ns"] - requested.at_ns <= 7):
-                raise ValueError("ESP32 input timing or level mismatch")
-        levels, drives = {}, []
-        last = 0
-        boot_reset = False
-        for event in events:
-            if not last <= event["at_ns"] < scenario.end_ns or event["kind"] not in ("gpio", "input", "reset"):
-                raise ValueError("unmodelled ESP32 event, reset or time outside epoch")
-            last = event["at_ns"]
-            if event["kind"] == "input":
-                continue
-            if event["kind"] == "reset":
-                if (boot_reset or event.get("detail") != "SW_CPU" or event.get("scope") != "app-cpu"
-                        or levels.keys() != self.inputs | self.outputs
-                        or any(drive["level"] in (0, 1) for drive in drives)):
-                    raise ValueError("unexpected ESP32 reset")
-                boot_reset = True
-                continue
-            pin, level = event["gpio"], event["level"]
-            if (pin not in self.inputs | self.outputs or level not in (0, 1, "Z", "X")
-                    or (pin in self.inputs and level in (0, 1))
-                    or (level == "X" and levels.get(pin, "X") != "X")):
-                raise ValueError("ambiguous or conflicting ESP32 drive")
-            if pin not in levels and (last or level not in ("X", "Z")):
-                raise ValueError("missing initial ESP32 pad")
-            if pin in self.outputs and levels.get(pin, "Z") != level:
-                if last == 0 and pin in levels:
-                    raise ValueError("drive conflicts with initial undriven ESP32 pad")
-                drives.append(event)
-            levels[pin] = level
-        if levels.keys() != self.inputs | self.outputs:
-            raise ValueError("missing ESP32 pad")
-        return drives
+_FIRST_INPUT_ONLY_GPIO = 34
+_SYNTHETIC_MAC = b"\x02\x00\x00\x00\x00\x01"
+_BUILD_FILES = ("bootloader.bin", "partitions.bin", "firmware.bin")
+_FLASH = "flash.bin"
+# Supply and enable pads: ESP32-MINI-1 datasheet v1.8 table 3; ESP32-WROOM-32E and -32UE datasheet v2.1 table 3.
+_POWER_PADS = {"esp32-mini-1": ("3", "8"), "esp32-wroom-32e": ("2", "3"), "esp32-wroom-32ue": ("2", "3")}
 
 
-def qemu_adapter(root: Path, image: str, flash: bytes, *, target: str, inputs: set[int],
-                 outputs: set[int]) -> Esp32Adapter:
-    """Run a trusted assembled flash in the existing isolated, local-only Firmware Lab backend."""
-    part = target_module(target)
-    if not part or type(flash) is not bytes or len(flash) != part["flash_bytes"]:
-        raise ValueError("invalid ESP32 image or target")
-    backend = DockerBackend(image, store_label(root))
-    pins = inputs | outputs
-    mcu = {"pins": {str(pin): f"GPIO{pin}" for pin in pins}}
-    fuse = efuse(b"\x02\x00\x00\x00\x00\x01", part["package"])
-    engine = None
+def check_mapping(design: dict, coupling: dict) -> None:
+    """Refuse a chip, target or pad that differs from the reviewed module table."""
+    ref, target = coupling["ref"], coupling["target"]
+    row = next((row for row in inventory(design) if row["ref"] == ref), None)
+    module = next((part for part in EMULATOR_PARTS.values() if part["target"] == target), None)
+    if row is None or module is None or row["target"] != target or row["issues"]:
+        raise ValueError(f"UNSUPPORTED_TARGET: {ref} is not a reviewed {target} module")
+    for pin in coupling["pins"]:
+        gpio, pad = pin["gpio"], pin["pad"]
+        if module["pads"].get(str(gpio)) != pad:
+            raise ValueError(f"UNSUPPORTED_MAPPING: GPIO{gpio} is not pad {pad} of {target}")
+        if "output" in pin and gpio >= _FIRST_INPUT_ONLY_GPIO:
+            raise ValueError(f"UNSUPPORTED_MAPPING: GPIO{gpio} is an input-only pin")
+    supply, enable = coupling["supply"], coupling.get("enable")
+    reviewed = next((pads for family, pads in _POWER_PADS.items() if target.startswith(f"{family}-n")), None)
+    if reviewed and supply["pad"] != reviewed[0]:
+        raise ValueError(f"UNSUPPORTED_MAPPING: pad {supply['pad']} is not the supply of {target}")
+    if reviewed and enable and enable["pad"] != reviewed[1]:
+        raise ValueError(f"UNSUPPORTED_MAPPING: pad {enable['pad']} is not the enable of {target}")
+    if len(supply.get("detector_v", DETECTOR_MV)) != len(DETECTOR_MV):
+        raise ValueError("UNSUPPORTED_MAPPING: the ESP32 brown-out detector has eight levels")
 
-    def execute(scenario: Scenario) -> list[dict]:
-        nonlocal engine
+
+def assemble_flash(build: Path, target: str) -> bytes:
+    """The raw flash image of a PlatformIO build directory, for the target's flash size."""
+    module = target_module(target)
+    if module is None:
+        raise ValueError(f"UNSUPPORTED_TARGET: {target}")
+    paths = [build / name for name in _BUILD_FILES]
+    boot, table, firmware = (hashlib.sha256(path.read_bytes()).hexdigest() for path in paths)
+    with tempfile.TemporaryDirectory() as directory:
+        image = Path(directory) / _FLASH
+        assemble(image, *paths, bootloader_sha256=boot, partitions_sha256=table, firmware_sha256=firmware,
+                 size=module["flash_bytes"])
+        return image.read_bytes()
+
+
+def _read(folder: RunFolder, name: str) -> bytes:
+    with folder.open(name) as source:
+        data = source.read(OUTPUT_LIMIT + 1)
+    if len(data) > OUTPUT_LIMIT:
+        raise ValueError(f"oversized {name}")
+    return data
+
+
+class Esp32Firmware:
+    """One flash image of a supported module, and the trusted emulator image that runs it.
+
+    With prior_run_s the device has run alone for that time before, so its first boot has set up the flash.
+    """
+
+    def __init__(self, flash: bytes, target: str, *, image: str, work: Path, fault: str | None = None,
+                 prior_run_s: float | None = None):
+        module = target_module(target)
+        if not module or type(flash) is not bytes or len(flash) != module["flash_bytes"]:
+            raise ValueError("FLASH: the image does not fit the flash of a supported target")
+        if fault is not None and not faults.parse(fault):
+            raise ValueError("FAULT: the fault schedule is empty")
+        self.target, self.image_sha256 = target, hashlib.sha256(flash).hexdigest()
+        self.engine: str | None = None
+        self._files = {_FLASH: flash, "efuse.bin": efuse(_SYNTHETIC_MAC, module["package"])}
+        self._work, self._backend = work, DockerBackend(image, store_label(work))
+        if not self._backend.ready():
+            raise ValueError(f"EMULATOR: there is no local image {image}")
+        if prior_run_s:
+            self._files[_FLASH] = self._launch("", round(prior_run_s * NS), (_FLASH,), {})[_FLASH]
+        self._options = {"faults": fault} if fault else {}
+        self._prior_run_s = prior_run_s
+
+    @property
+    def evidence(self) -> dict:
+        """What every run starts from."""
+        return {"engine": self.engine, "image_sha256": self.image_sha256, "prior_run_s": self._prior_run_s,
+                "flash_sha256": hashlib.sha256(self._files[_FLASH]).hexdigest()}
+
+    def execute(self, script: str, horizon_ns: int) -> dict[str, bytes]:
+        """Power on the same flash every time, run it to the horizon and return the emulator's records."""
+        return self._launch(script, horizon_ns, OUTPUTS, self._options)
+
+    def _launch(self, script: str, horizon_ns: int, wanted: Sequence[str], options: dict) -> dict[str, bytes]:
         run_id = uuid.uuid4().hex
-        with staging(root, run_id) as marker, backend.stage(run_id, marker) as folder:
-            folder.create("flash.bin", flash)
-            folder.create("efuse.bin", fuse)
-            folder.create("lab.script", lab_script(scenario, mcu).encode("ascii"))
-            identity = backend.execute(run_id, folder, scenario.end_ns, list)
-            if engine is not None and engine != identity:
-                raise ValueError("ESP32 emulator changed during coupling")
-            engine = identity
-            return Stream(folder, scenario, pins, output_pins=outputs).finish()
+        with staging(self._work, run_id) as marker, self._backend.stage(run_id, marker) as folder:
+            for name, data in {**self._files, "lab.script": script.encode("ascii")}.items():
+                folder.create(name, data)
+            engine = self._backend.execute(run_id, folder, horizon_ns, list, **options)
+            if self.engine not in (None, engine):
+                raise ValueError("the emulator changed during the coupling")
+            self.engine = engine
+            return {name: _read(folder, name) for name in wanted}
 
-    return Esp32Adapter(target, hashlib.sha256(flash).hexdigest(), inputs=inputs, outputs=outputs, execute=execute)
+
+class Esp32Guest:
+    """The declared chip of one coupling. Every run powers it on with a whole input history."""
+
+    def __init__(self, firmware: Esp32Firmware, coupling: dict, horizon_s: float):
+        if firmware.target != coupling["target"]:
+            raise ValueError("FLASH: the firmware is assembled for another target")
+        if coupling.get("image_sha256", firmware.image_sha256) != firmware.image_sha256:
+            raise ValueError("FLASH: the image is not the one whose digest the coupling pins")
+        self._firmware, self._horizon_ns = firmware, round(horizon_s * NS)
+        self._pins = frozenset(pin["gpio"] for pin in coupling["pins"])
+        self.idle = GuestRun(tuple(PadChange(0, gpio, "Z", held_pull(gpio)) for gpio in sorted(self._pins)))
+
+    def run(self, inputs: Sequence[InputEvent]) -> GuestRun:
+        try:
+            records = self._firmware.execute(lab_script(inputs), self._horizon_ns)
+            run = decode_run(records["tap.txt"].decode("ascii"), records["lab.events"].decode("ascii"), inputs,
+                             self._pins, self._horizon_ns)
+        except (GuestFailure, ContainerCleanupError):
+            raise
+        except ValueError as error:
+            raise GuestFailure(f"the emulator run failed: {error}") from error
+        digests = {f"{name.partition('.')[0]}_sha256": hashlib.sha256(data).hexdigest() for name, data in records.items()}
+        return replace(run, serial=records["uart.log"], evidence={**self._firmware.evidence, **digests})
+
+
+@dataclass(frozen=True)
+class Esp32Adapter:
+    """Trusted firmware and the GPIO directions of the fixture it was written for."""
+
+    firmware: Esp32Firmware
+    inputs: frozenset[int]
+    outputs: frozenset[int]
+
+    @property
+    def target(self) -> str:
+        return self.firmware.target
+
+    @property
+    def image_sha256(self) -> str:
+        return self.firmware.image_sha256
+
+    def guest(self, coupling: dict, horizon_s: float) -> Esp32Guest:
+        return Esp32Guest(self.firmware, coupling, horizon_s)
+
+
+def qemu_adapter(root: Path, image: str, flash: bytes, *, target: str, inputs: set[int], outputs: set[int],
+                 fault: str | None = None, prior_run_s: float | None = None) -> Esp32Adapter:
+    """Trusted assembled firmware in the local, offline emulator image."""
+    if inputs & outputs or not outputs or max(outputs) >= _FIRST_INPUT_ONLY_GPIO:
+        raise ValueError("unsupported ESP32 GPIO direction")
+    firmware = Esp32Firmware(flash, target, image=image, work=root, fault=fault, prior_run_s=prior_run_s)
+    return Esp32Adapter(firmware, frozenset(inputs), frozenset(outputs))
