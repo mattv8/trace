@@ -156,10 +156,10 @@ def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
 
 
 def _blocked(error: ValueError, info: dict) -> dict:
-    message = str(error)[:500]
+    message, notes = str(error)[:500], getattr(error, "__notes__", [])
     code = message.partition(":")[0]
     return {"status": "unavailable", "engine": "none", "settings": {}, "axis": "s", "x": [],
-            "events": [], "checks": [], "traces": [], "limitations": [message, LIMIT],
+            "events": [], "checks": [], "traces": [], "limitations": [message, *notes, LIMIT],
             "coverage": info["coverage"], "diagnostics": [*info["diagnostics"], {
                 "code": code if code.isupper() else "SIMULATION_ERROR", "message": message}]}
 
@@ -228,6 +228,11 @@ def solve(design: dict, settings: dict) -> Solution:
         return Solution(bench, corner, compiled, wave, _hash(wave))
     except ArithmeticError as error:
         raise ValueError(str(error)) from error
+    except ValueError as error:
+        # What the compiler noted often says why the solver stopped.
+        for note in compiled.get("limitations", []):
+            error.add_note(note)
+        raise
 
 
 def run(design: dict, settings: dict) -> dict:

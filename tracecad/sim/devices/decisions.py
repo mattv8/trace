@@ -32,6 +32,12 @@ def reference(node: str, within_s: float) -> list[str]:
     ]
 
 
+def shortest_decision(lines: list[str]) -> float | None:
+    """The shortest `within_s` among the references in these lines, or None if there is no decision in them."""
+    corners = [float(line.split()[5]) for line in lines if f" 0 pwl(0 {_REFERENCE_V:.17g} " in line]
+    return min(corners) / _FIRST_STEPS if corners else None
+
+
 def state(node: str, shared: str, rate: str, at_start: str) -> list[str]:
     """A voltage that changes by `rate` volts per second. An operating point finds it at `at_start`."""
     return [f"c{node} {node} {shared} {_FARAD:.17g}",

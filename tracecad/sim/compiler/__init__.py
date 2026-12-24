@@ -5,11 +5,12 @@ from itertools import combinations
 
 from ..connectivity import Element, Wiring, graph, resolve_elements
 from ..devices import DEVICES
+from ..devices.decisions import shortest_decision
 from .guards import lower_guards
 from .pads import emit_pads
 from .passives import PASSIVES, bias_guard, check_series, emit_passive
 from .start import DeclaredStart
-from .stimuli import assumptions, emit, tightened
+from .stimuli import assumptions, coarse, emit, tightened
 
 
 def _device(part: Element, index: int, fault: str | None, **context) -> list[str]:
@@ -209,12 +210,15 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     models = {part.ref: part.manifest for part in parts}
     start = DeclaredStart(joined, bench, corner, nodes) if bench.get("initial_v") else None
     surroundings = _surroundings(start, corner)
-    lines = ["Trace electrical analysis"]
+    lines, decides = ["Trace electrical analysis"], {}
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
         # Neighbours share a net, whatever wiring lies between their pads.
-        lines.extend(_device(part, index, faults.get(part.ref), **_context(joined[index], joined, surroundings)))
+        emitted = _device(part, index, faults.get(part.ref), **_context(joined[index], joined, surroundings))
+        lines.extend(emitted)
+        if within := shortest_decision(emitted):
+            decides[part.ref] = within
     lines.extend(wiring.lines)
     if "temperature_c" in corner:
         lines.append(f".temp {corner['temperature_c']:.17g}")
@@ -236,7 +240,7 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     deck = "\n".join([*circuit, directive])
     if len(deck) > 1_048_576 or any(not math.isfinite(v) for p in parts for v in p.parameters.values()):
         raise ValueError("BUDGET: invalid or excessive deck")
-    limitations = [*wiring.limitations, *assumptions(bench, corner), *tolerances, *(start.notes() if start else []),
+    limitations = [*wiring.limitations, *assumptions(bench, corner), *tolerances, *coarse(bench, decides), *(start.notes() if start else []),
                    *(["Short faults use 1 µΩ."] if "short" in faults.values() else [])]
     compiled = {"deck": deck, "vectors": vectors, "models": models, "nodes": nodes,
                 "private": any(m["private"] for m in models.values()), "limitations": limitations}

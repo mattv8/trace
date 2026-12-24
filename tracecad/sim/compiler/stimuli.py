@@ -10,6 +10,8 @@ from ..devices import DEVICES
 AIR_BREAKDOWN_V = 327
 _BREAKDOWN_SLOPE_OHM = 1  # Numerical: how far the gap voltage rises with the current above the onset.
 _DEFAULT_RELTOL = 1e-3  # Of ngspice, when a bench does not ask for another one.
+# The solver stops when it needs a step below 1e-11 of the longest one. Single short events solved up to ten times this ratio.
+_LONGEST_STEP = 5e8  # In units of the time in which a part decides.
 
 
 def _number(value):
@@ -174,6 +176,16 @@ def tightened(bench: dict, parts: list[Element]) -> tuple[dict, list[str]]:
     reltol = min(needs.values())
     return {**bench, "solver": {**solver, "reltol": reltol}}, [
         f"Solver tolerance: {reltol:g} instead of {asked:g}, which the heat of {', '.join(needs)} needs."]
+
+
+def coarse(bench: dict, decides: dict[str, float]) -> list[str]:
+    """A note for each part that needs shorter steps than the solver can take beside the longest step of this bench."""
+    if bench["analysis"] != "tran":
+        return []
+    longest = bench.get("solver", {}).get("max_step_s", bench["step_s"])
+    return [f"{ref}: the solver may stop at a short event here, because {ref} decides within {within:.2g} s and a step may last "
+            f"{longest:g} s. If it does, set max_step_s to {10 ** math.floor(math.log10(_LONGEST_STEP * within)):g} s or less."
+            for ref, within in decides.items() if longest > _LONGEST_STEP * within]
 
 
 _SOLVER_OPTIONS = {"method": "method", "reltol": "reltol", "abstol_a": "abstol", "vntol_v": "vntol"}
