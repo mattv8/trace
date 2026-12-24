@@ -17,7 +17,7 @@ def test_device_discovery_exposes_exact_pinout_and_exploratory_scope(ref, model)
     assert manifest["manufacturer"] and manifest["footprint"] == component["footprint"]
     assert manifest["characterization"] and manifest["currents"]
     assert not manifest["verified"] and not manifest["qualification_eligible"]
-    assert manifest["effects"] == ["op", "tran"]
+    assert manifest["effects"] == (["op", "tran", "ac"] if model == "lmr36510a" else ["op", "tran"])
     binding = {"model": model, "pin_map": manifest["pin_map"], "digest": manifest["digest"]}
     design = {"components": [component], "simulation_spec": {"bindings": {ref: binding}}}
     assert service.inspect_design(design)["models"][0]["fidelity"] == "behavioral"

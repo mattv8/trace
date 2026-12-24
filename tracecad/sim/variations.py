@@ -2,8 +2,40 @@
 
 import math
 from copy import deepcopy
+from itertools import pairwise
 
-from .contracts import Corner
+from .contracts import Corner, Variation
+
+NOMINAL_TEMPERATURE_C = 25
+_BIAS_LIMITATION = {
+    "capacitor": "Capacitance follows the supplied DC-bias curve only: no hysteresis, frequency or AC-level dependence.",
+    "inductor": "Inductance follows the supplied DC-current curve only: no core loss, hysteresis or frequency dependence.",
+}
+
+
+def _ratio_at(curve: list[list[float]], celsius: float) -> float:
+    """Interpolate a temperature curve, refusing to extrapolate it."""
+    if not curve[0][0] <= celsius <= curve[-1][0]:
+        raise ValueError(f"{celsius:g} °C is outside the supplied temperature curve")
+    (left, low), (right, high) = next(pair for pair in pairwise(curve) if celsius <= pair[1][0])
+    return low + (high - low) * (celsius - left) / (right - left)
+
+
+def _apply_bias(manifest: dict, variation: Variation) -> None:
+    kind = manifest.get("kind")
+    if kind not in _BIAS_LIMITATION:
+        raise ValueError(f"a {kind} has no bias curve")
+    manifest["bias_curve"] = [list(point) for point in variation.bias]
+    manifest["limitations"] = [*manifest.get("limitations", []), _BIAS_LIMITATION[kind]]
+
+
+def _models_saturation(manifest: dict, variation: Variation) -> bool:
+    """Whether an inductance curve replaces the saturation rating that a linear inductor cannot honor."""
+    if manifest.get("kind") != "inductor" or variation.bias is None:
+        return False
+    if variation.saturation_a is not None and variation.bias[-1][0] < variation.saturation_a:
+        raise ValueError("the inductance curve must reach the saturation current")
+    return True
 
 
 def apply_variations(ref: str, manifest: dict, corner: Corner | dict) -> dict:
@@ -14,15 +46,15 @@ def apply_variations(ref: str, manifest: dict, corner: Corner | dict) -> dict:
     variation = corner.variations.get(ref)
     if variation is None:
         return result
-    unsupported = [name for name in ("esl_h", "bias", "temperature") if getattr(variation, name) is not None]
-    if unsupported:
-        raise ValueError(f"no model for the variation: {', '.join(unsupported)}")
-    temperature = corner.temperature_c if corner.temperature_c is not None else 25
+    temperature = corner.temperature_c if corner.temperature_c is not None else NOMINAL_TEMPERATURE_C
     factor = (1 + (variation.tolerance_pct or 0) / 100) * (variation.derating or 1)
-    factor *= 1 + (variation.tempco_ppm or 0) * (temperature - 25) / 1_000_000
+    factor *= 1 + (variation.tempco_ppm or 0) * (temperature - NOMINAL_TEMPERATURE_C) / 1_000_000
+    if variation.temperature is not None:
+        factor *= _ratio_at(variation.temperature, temperature)
     if factor <= 0 or not math.isfinite(factor):
         raise ValueError("invalid effective variation factor")
-    if any(value is not None for value in (variation.tolerance_pct, variation.derating, variation.tempco_ppm)):
+    scales = (variation.tolerance_pct, variation.derating, variation.tempco_ppm, variation.temperature)
+    if any(scale is not None for scale in scales):
         value = result.get("parameters", {}).get("value")
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
             raise ValueError("variation requires a positive nominal value")
@@ -30,7 +62,10 @@ def apply_variations(ref: str, manifest: dict, corner: Corner | dict) -> dict:
         if not math.isfinite(effective) or effective <= 0:
             raise ValueError("invalid effective value")
         result["parameters"]["value"] = effective
-    for name in ("esr_ohm", "saturation_a"):
+    if variation.bias is not None:
+        _apply_bias(result, variation)
+    series = ("esr_ohm", "esl_h") if _models_saturation(result, variation) else ("esr_ohm", "esl_h", "saturation_a")
+    for name in series:
         value = getattr(variation, name)
         if value is not None:
             result[name] = value

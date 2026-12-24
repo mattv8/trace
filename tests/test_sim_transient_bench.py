@@ -131,13 +131,16 @@ def test_a_single_recorded_sample_is_not_a_transient():
 
 @pytest.mark.parametrize("variation", [
     {"bias": [[0.0, 1.0], [5.0, 0.01]]}, {"temperature": [[-40.0, 0.9], [85.0, 0.8]]}, {"esl_h": 1e-9}])
-@pytest.mark.parametrize("fault", [None, "open"])
-def test_a_variation_without_a_lowering_never_runs_as_nominal(variation, fault):
-    corner = {"id": "c", "temperature_c": 60.0, "variations": {"C1": variation}, "faults": {"C1": fault} if fault else {}}
-    bench = {"duration_s": 1e-3, "step_s": 1e-5, "probes": [VOLTAGE], "corners": [corner],
-             "sources": [{"id": "s", "net": "OUT", "kind": "dc", "value": 1.0, "resistance_ohm": 10.0}]}
-    circuit = {"C1": ("capacitor", "1uF", "OUT", "GND"), "R1": ("resistor", "1k", "OUT", "GND")}
-    assert run(_design(circuit, bench), {})["status"] == "unavailable"
+def test_every_capacitor_variation_changes_the_solved_circuit(variation):
+    bench = {"duration_s": 1e-3, "step_s": 1e-5, "probes": [VOLTAGE],
+             "corners": [{"id": "varied", "temperature_c": 60.0, "variations": {"C1": variation}},
+                         {"id": "nominal", "temperature_c": 60.0}],
+             "sources": [{"id": "s", "net": "OUT", "kind": "pwl", "value": 0.0, "resistance_ohm": 10.0,
+                          "points": [[0.0, 0.0], [1e-6, 1.0], [1.0, 1.0]]}]}
+    design = _design({"C1": ("capacitor", "1uF", "OUT", "GND"), "R1": ("resistor", "1k", "OUT", "GND")}, bench)
+    varied, nominal = (solve(design, {"corner": corner}) for corner in ("varied", "nominal"))
+    assert varied.compiled["deck"] != nominal.compiled["deck"]
+    assert varied.waveform_sha256 != nominal.waveform_sha256
 
 
 def test_a_pad_alone_connects_its_net():

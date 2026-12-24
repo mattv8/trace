@@ -110,6 +110,9 @@ that a model predicts physical temperature behavior.
 - Voltage and phase probes name nets; current and power probes name voltage
   sources. Positive current flows into the positive source terminal.
   Power is signed absorbed power. Check the sign before integrating energy.
+- `interconnect` replaces an ideal net by the resistance, inductance and
+  capacitance of its routed copper. See
+  [Simulate the copper of a routed net](parasitics.md).
 - `requirements` maps IDs to source descriptions. Each assertion identifies
   a requirement, probe, metric and acceptance bounds. Time windows use
   seconds, AC positions use Hz. Timing metrics use interpolated crossings;
@@ -123,7 +126,9 @@ that a model predicts physical temperature behavior.
 Use `model_search` with the exact MPN, then inspect `pin_map`, `currents`,
 `faults`, `characterization` and `limitations`. The following behavioral
 models require the listed device's MPN, footprint and package pad mapping.
-They support `op` and `tran` only. Their digests cover the model version,
+`buck_averaged` and `buck_switching` describe no product and accept any pads.
+The models support `op` and `tran`. Averaged converters also support `ac`,
+switching converters only `tran`. Their digests cover the model version,
 default parameters, pinout, limitations and source records. The compiled
 digest also covers the emitted circuit, including overrides.
 
@@ -132,7 +137,8 @@ digest also covers the emitted circuit, including overrides.
 | `aqy212sx` | `led`, `contact` | LED and isolated contacts with hysteresis and delay; `led_open`, `contact_open`, `contact_short` |
 | `ss110`, `smaj33a` | `junction` | Forward junction and approximate reverse behavior |
 | `fuse0466` | `fuse` | Cold resistance, forced open/short; no melting model |
-| `lmr36510a` | `input` | Averaged converter with external inductor and divider; set `feedback_ratio` to VOUT/VFB |
+| `lmr36510a`, `buck_averaged` | `input`, `inductor` | Averaged step-down converter: losses, dropout, start-up and loop response. Needs one inductor at the switch pin |
+| `lmr36510a_switching`, `buck_switching` | `input`, `inductor` | The same converters pulse by pulse, for short windows: ripple, peak current and input current edges |
 | `tps2116` | `primary`, `secondary` | Supply selection, cold-start slew and idealized reverse blocking |
 | `tps3808g01` | `sink` | Adjustable supervisor with CT open and MR tied to VDD |
 | `ap2112` | `output` | Load-dependent dropout and shutdown discharge |
@@ -141,11 +147,11 @@ digest also covers the emitted circuit, including overrides.
 For example, `{"id":"button","kind":"device_current","ref":"K1","observable":"contact"}`
 measures current entering terminal `a`. A contact circuit needs its own
 return and reference path. Relay isolation does not establish dielectric
-withstand. The buck model cannot establish ripple, loop stability or EMI.
+withstand. The [converter models](buck-model.md) show the loop response or the
+ripple, depending on the form, but not EMI.
 
-New `lmr36510a` and `tps2116` bindings use version 2. The buck senses
-the far end of a single unfaulted inductor at SW, falling back to the
-divider estimate if that node is ambiguous. The mux uses the MODE voltage
+New `lmr36510a` bindings use version 3. New `tps2116` bindings use version 2.
+The mux uses the MODE voltage
 and PR1 decision even when VIN2 is absent. Its cold-start ramp uses typical
 10–90% rise times. It does not model the break between sources. Saved
 version 1 digests select the original emitters; regenerate a fixture to
@@ -240,14 +246,15 @@ calculated feed resistance is 90.6 mΩ. The separate C28 branch uses
 Changing the layout leaves the electrical model available for exploration,
 but blocks qualification with those extracted resistances.
 
-In a separate ngspice 47 study, the 250 ms door command ran through abrupt
-loss, a 150 ms ramp down and accessory return with USB already powering the
-board. The 108 cases covered 12, 20 and 30 V, 100 and 500 mA, three component
-corners and two mux delays. The minimum rail was 3.088 V at 6.2 µs and
-3.044 V at 12.4 µs. Both minima occurred on abrupt loss at 12 V and 500 mA.
-EN stayed valid and the MCU kept running. The command is open-loop replay;
-turn-on and release delays yielded 249.19–249.83 ms of contact closure.
-Doubling a typical delay tests sensitivity, not a guaranteed worst case.
+The [transfer gate](transfer-gate.md) runs the 250 ms door command through
+abrupt loss, a 150 ms ramp down and accessory return with USB already powering
+the board. CI requires all 108 cases: 12, 20 and 30 V, 100 and 500 mA, three
+component corners and two mux delays. The minimum rail is 3.088 V at 6.2 µs and
+3.044 V at 12.4 µs, both on abrupt loss at 500 mA. EN stays valid and the MCU
+keeps running. The command is open-loop replay; turn-on and release delays
+yield 249.18–249.83 ms of contact closure. Doubling a typical delay tests
+sensitivity, not a guaranteed worst case. The gate does not change
+qualification. Its engine runs [case matrices of any design](transfer-gate.md#build-a-gate-for-another-circuit).
 
 With USB absent, a separate 20 V, 150 ms shutdown at zero programmed MCU
 load left the MCU running below 3 V for up to 2.94 ms, beyond the 1 ms
@@ -335,7 +342,7 @@ The importer accepts a single numeric D, BJT or MOS `.model`, or a flat
 `.subckt` containing R/L/C and those devices with local model definitions.
 It rejects external dependencies, control commands, encrypted files and
 unsupported syntax. There is no automatic vendor translation. See the
-[buck compatibility result](buck-model.md). Pin the returned private ID and
+[LMR36510A example](buck-model.md#tis-simulation-model). Pin the returned private ID and
 digest, then characterize the model against independent known points.
 
 Private execution requires Docker and `TRACE_NGSPICE_IMAGE` set to the full

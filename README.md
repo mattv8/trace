@@ -359,8 +359,8 @@ simulations and exports are not safety certification.
 
 The included garage controller is a draft: **do not fabricate or energize it**.
 Its power, USB, contacts, RF clearance, placement and routing require review.
-The [buck model note](docs/buck-model.md) describes a failed compatibility
-test, not a validated converter simulation.
+The [converter models](docs/buck-model.md) are checked against an exact solver
+and published curves, not against this board.
 
 ## More information
 

@@ -1,5 +1,6 @@
 """Independent ngspice checks for the exploratory power-path models."""
 
+import hashlib
 import math
 import re
 import subprocess
@@ -7,7 +8,12 @@ import subprocess
 import pytest
 
 from tracecad.sim.connectivity import Element
-from tracecad.sim.devices.power_path import AP2112, TPS2116
+from tracecad.sim.devices.power_path import AP2112, TPS2116, PowerMux
+
+
+def mux(version, nodes=("0", "out", "in1", "pr", "mode", "in2", "out")):
+    parameters = TPS2116.VERSIONS[version].get("parameters", TPS2116.DEFAULTS)
+    return Element("U1", "device", nodes, dict(parameters), {"version": version})
 
 
 def solve(device, nodes, sources, load, vectors):
@@ -79,10 +85,8 @@ def test_mux_blocks_reverse_current():
 
 @pytest.mark.parametrize("version", ["1", "2"])
 def test_mux_transient_handover(version):
-    part = Element("U1", "device", ("0", "out", "in1", "pr", "mode", "in2", "out"),
-                   dict(TPS2116.DEFAULTS), {"version": version})
     deck = "\n".join([
-        "priority handover", *TPS2116.emit(part, 0, None),
+        "priority handover", *TPS2116.emit(mux(version), 0, None),
         "v1 in1 0 5", "v2 in2 0 4", "vm mode 0 5",
         "vp pr 0 pwl(0 2 1m 2 1.01m 0 2m 0)", "rload out 0 100",
         ".control", "tran 1u 2m", "meas tran before find v(out) at=0.5m",
@@ -97,14 +101,14 @@ def test_mux_transient_handover(version):
     assert float(values["after"]) == pytest.approx(4, abs=0.01)
 
 
-def test_mux_starts_from_current_limited_input():
-    part = Element("U1", "device", ("0", "out", "in1", "pr", "mode", "in2", "out"),
-                   dict(TPS2116.DEFAULTS), {})
+@pytest.mark.parametrize(("version", "stop_ms"), [("1", 3), ("2", 6), ("3", 6)])
+def test_mux_starts_from_current_limited_input(version, stop_ms):
+    """Version 2 adds the soft start and version 3 the turn-on delay ahead of it."""
     deck = "\n".join([
-        "mux startup", *TPS2116.emit(part, 0, None),
-        "v1 src 0 pwl(0 0 1m 0 2m 5 3m 5)", "rsrc src in1 0.25", "v2 in2 0 0",
+        "mux startup", *TPS2116.emit(mux(version), 0, None),
+        f"v1 src 0 pwl(0 0 1m 0 2m 5 {stop_ms}m 5)", "rsrc src in1 0.25", "v2 in2 0 0",
         "vp pr 0 2", "vm mode 0 5", "cout out 0 22u", "rload out 0 33",
-        ".control", "tran 1u 3m", "meas tran settled find v(out) at=2.9m",
+        ".control", f"tran 1u {stop_ms}m", f"meas tran settled find v(out) at={stop_ms - 0.1}m",
         "quit", ".endc", ".end",
     ])
     result = subprocess.run(["ngspice", "-b"], input=deck, text=True,
@@ -162,20 +166,74 @@ def test_ldo_regulation_and_load_dropout(vin, load, expected):
     assert current == pytest.approx(out / load, rel=0.02)
 
 
-@pytest.mark.parametrize("device", [TPS2116, AP2112])
+@pytest.mark.parametrize("device", [TPS2116, AP2112, PowerMux])
 def test_parameter_validation(device):
     device.validate(device.DEFAULTS)
-    for value in (0, -1, math.nan, math.inf):
-        with pytest.raises(ValueError):
-            device.validate({**device.DEFAULTS, next(iter(device.DEFAULTS)): value})
+    for name in device.DEFAULTS:
+        for value in (0, -1, math.nan, math.inf, True, "1"):
+            with pytest.raises(ValueError):
+                device.validate({**device.DEFAULTS, name: value})
+    with pytest.raises(ValueError):
+        device.validate({**device.DEFAULTS, "unknown": 1.0})
+
+
+@pytest.mark.parametrize(("device", "name", "value", "limit"), [
+    (TPS2116, "reverse_release", 0.042, "reverse_blocking"),
+    (TPS2116, "uvlo_hysteresis", 1.0, "uvlo"),
+    (PowerMux, "priority_hysteresis", 1.0, "priority_reference"),
+    (PowerMux, "mode_low", 1.0, "mode_high"),
+])
+def test_mux_thresholds_have_to_be_in_order(device, name, value, limit):
+    with pytest.raises(ValueError, match=f"{name} must be below {limit}"):
+        device.validate({**device.DEFAULTS, limit: value, name: value})
+
+
+def test_generic_mux_rejects_a_ramp_that_starts_before_the_input():
+    with pytest.raises(ValueError, match="startup_rise"):
+        PowerMux.validate({**PowerMux.DEFAULTS, "startup_delay": 1e-4, "startup_rise": 1e-3})
+
+
+@pytest.mark.parametrize("device", [TPS2116, PowerMux])
+def test_mux_has_no_fault_modes(device):
+    nodes = ("0", "out", "in1", "pr", "mode", "in2", "out")[:len(device.TERMINALS)]
+    with pytest.raises(ValueError, match="fault"):
+        device.emit(Element("U1", "device", nodes, dict(device.DEFAULTS), {}), 0, "short")
+
+
+@pytest.mark.parametrize("version", ["1", "2"])
+def test_earlier_mux_versions_keep_their_parameters(version):
+    TPS2116.validate(TPS2116.VERSIONS[version]["parameters"])
+    with pytest.raises(ValueError, match="parameters"):
+        TPS2116.emit(Element("U1", "device", mux(version).nodes, dict(TPS2116.DEFAULTS), {"version": version}), 0, None)
+
+
+@pytest.mark.parametrize(("version", "nodes", "digest"), [
+    ("1", ("0", "out", "in1", "pr", "mode", "in2", "out"), "f56d1e2c2754fc4ef7189afcd1a78b2e40752b59f78114ec9be7f4c3235104b5"),
+    ("1", ("gnd", "out", "in1", "pr", "in1", "in2", "pad"), "557ab239cdeb16683b4fb861a404cf5d292e827d48b14f9966097497412ea7bc"),
+    ("2", ("0", "out", "in1", "pr", "mode", "in2", "out"), "240ba091b46492f6578732711ebabe1836b706d162792a962dd463b7499893ed"),
+    ("2", ("gnd", "out", "in1", "pr", "in1", "in2", "pad"), "604e799fcc059bf851f9c8b09d50c8fe02ad84b8140613ddcaf3eeea771d1b73"),
+])
+def test_earlier_mux_versions_emit_the_same_text(version, nodes, digest):
+    """Hashes of commit 013cc2e, so saved designs keep reproducing their results."""
+    lines = TPS2116.emit(mux(version, nodes), 3, None)
+    assert hashlib.sha256("\n".join(lines).encode()).hexdigest() == digest
+
+
+def test_mux_defaults_are_the_typical_values_of_its_sources():
+    characterization = TPS2116.VERSIONS["3"]["characterization"]
+    typical = {name: fact["typ"] for name, fact in characterization["facts"].items()}
+    typical |= {name: assumption["nominal"] for name, assumption in characterization["assumptions"].items()}
+    assert TPS2116.DEFAULTS.items() <= typical.items()
+    for name, fact in characterization["facts"].items():
+        bounds = [fact[key] for key in ("min", "typ", "max") if fact[key] is not None]
+        assert bounds == sorted(bounds), name
+        assert "SLVSFG1A" in fact["source"], name
 
 
 @pytest.mark.parametrize(("vin", "rise_ms"), [(1.8, 0.9), (3.3, 1.3), (5.0, 1.7)])
 def test_v2_mux_soft_start_matches_typical_output_rise(vin, rise_ms):
-    part = Element("U1", "device", ("0", "out", "in1", "pr", "mode", "in2", "out"),
-                   dict(TPS2116.DEFAULTS), {"version": "2"})
     deck = "\n".join([
-        "mux cold start", *TPS2116.emit(part, 0, None),
+        "mux cold start", *TPS2116.emit(mux("2"), 0, None),
         f"v1 in1 0 pwl(0 0 1m 0 1.001m {vin})", "v2 in2 0 0", "vp pr 0 2", "vm mode 0 5",
         "cout out 0 10u", "rload out 0 100",
         ".control", "tran 1u 5m",
@@ -188,10 +246,8 @@ def test_v2_mux_soft_start_matches_typical_output_rise(vin, rise_ms):
 
 
 def test_v2_mux_soft_start_limits_inrush_into_heavy_load():
-    part = Element("U1", "device", ("0", "out", "in1", "pr", "mode", "in2", "out"),
-                   dict(TPS2116.DEFAULTS), {"version": "2"})
     deck = "\n".join([
-        "mux loaded cold start with settled source", *TPS2116.emit(part, 0, None),
+        "mux loaded cold start with settled source", *TPS2116.emit(mux("2"), 0, None),
         "v1 src 0 3.3", "rsrc src in1 0.2", "cin in1 0 160u", "v2 in2 0 0", "vm mode 0 5",
         "vp pr 0 pwl(0 0 1m 0 1.001m 2)", "cout out 0 110u", "rload out 0 6.6",
         ".control", "tran 1u 5m", "meas tran peak_input max i(vprimaryz0)",

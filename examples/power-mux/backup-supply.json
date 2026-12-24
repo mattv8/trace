@@ -1,0 +1,198 @@
+{
+  "name": "backup-supply-mux",
+  "width": 34,
+  "height": 24,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "U4 runs in priority mode: MODE follows the main rail. R5 and R6 request the backup when the main rail falls below about 2.86 V.",
+    "C10 filters regulator ripple because PR1 has no hysteresis of its own.",
+    "The coin cell is a 3 V source with an assumed 15 ohm internal resistance.",
+    "The cases aged-cell, divider-too-low, no-cell and filter-missing fail on purpose. They show what the parts are there for."
+  ],
+  "components": [
+    {"ref": "J4", "value": "Main 3.3 V", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 6, "pins": {"1": "V3V3", "2": "GND"}},
+    {"ref": "BT1", "value": "CR2032 holder", "footprint": "Battery:BatteryHolder_Keystone_1066_1x2032", "x": 6, "y": 17, "pins": {"1": "VBAK", "2": "GND"}},
+    {"ref": "J5", "value": "Logger", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 31, "y": 12, "pins": {"1": "VLOG", "2": "GND"}},
+    {
+      "ref": "U4",
+      "value": "TPS2116",
+      "mpn": "TPS2116DRLR",
+      "non_programmable": {"mpn": "TPS2116DRLR", "reason": "Power multiplexer set by its pin wiring. It runs no firmware.", "source": "https://www.ti.com/lit/ds/symlink/tps2116.pdf"},
+      "footprint": "Package_TO_SOT_SMD:SOT-583-8",
+      "x": 19,
+      "y": 11,
+      "pins": {"1": "GND", "2": "VLOG", "3": "V3V3", "4": "PRI_SENSE", "5": "V3V3", "6": "VBAK", "7": "VLOG", "8": ""}
+    },
+    {"ref": "R5", "value": "187k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 14, "y": 5, "pins": {"1": "V3V3", "2": "PRI_SENSE"}},
+    {"ref": "R6", "value": "100k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 18, "y": 5, "pins": {"1": "PRI_SENSE", "2": "GND"}},
+    {"ref": "C10", "value": "1nF 50V", "footprint": "Capacitor_SMD:C_0603_1608Metric", "x": 22, "y": 5, "pins": {"1": "PRI_SENSE", "2": "GND"}},
+    {"ref": "C7", "value": "100uF 6.3V", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 10, "y": 9, "pins": {"1": "V3V3", "2": "GND"}},
+    {"ref": "C8", "value": "10uF 10V", "footprint": "Capacitor_SMD:C_0805_2012Metric", "x": 14, "y": 17, "pins": {"1": "VBAK", "2": "GND"}},
+    {"ref": "C9", "value": "22uF 10V", "footprint": "Capacitor_SMD:C_0805_2012Metric", "x": 25, "y": 15, "pins": {"1": "VLOG", "2": "GND"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J4": {"model": "port", "pin_map": {"main": "1", "ground": "2"}},
+      "BT1": {"model": "port", "pin_map": {"cell": "1", "ground": "2"}},
+      "J5": {"model": "port", "pin_map": {"logger": "1", "ground": "2"}},
+      "U4": {"model": "tps2116", "pin_map": {"gnd": "1", "out1": "2", "in1": "3", "pr1": "4", "mode": "5", "in2": "6", "out2": "7"}},
+      "R5": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R6": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "C10": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C7": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C8": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C9": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "retention": "Assumed retention limit of the logger: VLOG stays at or above 2.4 V while the main supply fails or returns.",
+      "source-use": "The backup carries the load only while the main supply is low. Charging a coin cell is limited to an assumed 1 mA.",
+      "single-transfer": "Dips of the main rail shorter than 30 us must not move the load to the backup.",
+      "soft-start": "TI SLVSFG1A section 6.6: typical 10 to 90 % rise of 1.3 ms at 3.3 V. The band allows 25 %."
+    },
+    "testbenches": [
+      {
+        "id": "main-lost",
+        "analysis": "tran",
+        "duration_s": 0.012,
+        "step_s": 5e-05,
+        "sources": [
+          {
+            "id": "main",
+            "net": "V3V3",
+            "kind": "dc",
+            "value": 3.3,
+            "resistance_ohm": 0.05,
+            "contact": {"closed_s": [[0, 0.002]], "closed_ohm": 0.05, "open_ohm": 10000000.0, "transition_s": 1e-06}
+          },
+          {"id": "backup", "net": "VBAK", "kind": "dc", "value": 3.0, "resistance_ohm": 15.0}
+        ],
+        "loads": [{"id": "logger", "net": "VLOG", "current": {"kind": "dc", "value": 0.008, "knee_v": 1.0}}, {"id": "other-loads", "net": "V3V3", "resistance_ohm": 100.0}],
+        "probes": [
+          {"id": "logger-rail", "kind": "voltage", "net": "VLOG"},
+          {"id": "main-rail", "kind": "voltage", "net": "V3V3"},
+          {"id": "sense", "kind": "voltage", "net": "PRI_SENSE"},
+          {"id": "main-current", "kind": "device_current", "ref": "U4", "observable": "primary"},
+          {"id": "backup-current", "kind": "device_current", "ref": "U4", "observable": "secondary"},
+          {"id": "cell", "kind": "current", "source": "backup"}
+        ],
+        "corners": [
+          {"id": "nominal"},
+          {"id": "aged-cell", "sources": {"backup": 2.6}, "source_resistance_ohm": {"backup": 80.0}},
+          {"id": "divider-too-low", "parameters": {"R5": {"value": 60400.0}}},
+          {"id": "no-cell", "sources": {"backup": 0.0}, "source_resistance_ohm": {"backup": 1000000.0}}
+        ],
+        "assertions": [
+          {"id": "rail-minimum", "requirement": "retention", "probe": "logger-rail", "metric": "min", "minimum": 2.4},
+          {"id": "backup-carries-load", "requirement": "source-use", "probe": "backup-current", "metric": "last", "minimum": 0.0079, "maximum": 0.0081},
+          {"id": "cell-not-charged", "requirement": "source-use", "probe": "cell", "metric": "max", "maximum": 0.001}
+        ]
+      },
+      {
+        "id": "main-returns",
+        "analysis": "tran",
+        "duration_s": 0.02,
+        "step_s": 5e-05,
+        "sources": [
+          {"id": "main", "net": "V3V3", "kind": "pwl", "value": 0.0, "points": [[0, 0.0], [0.002, 0.0], [0.012, 3.3], [0.02, 3.3]], "resistance_ohm": 0.05},
+          {"id": "backup", "net": "VBAK", "kind": "dc", "value": 3.0, "resistance_ohm": 15.0}
+        ],
+        "loads": [{"id": "logger", "net": "VLOG", "current": {"kind": "dc", "value": 0.008, "knee_v": 1.0}}, {"id": "other-loads", "net": "V3V3", "resistance_ohm": 100.0}],
+        "probes": [
+          {"id": "logger-rail", "kind": "voltage", "net": "VLOG"},
+          {"id": "main-rail", "kind": "voltage", "net": "V3V3"},
+          {"id": "sense", "kind": "voltage", "net": "PRI_SENSE"},
+          {"id": "main-current", "kind": "device_current", "ref": "U4", "observable": "primary"},
+          {"id": "backup-current", "kind": "device_current", "ref": "U4", "observable": "secondary"},
+          {"id": "cell", "kind": "current", "source": "backup"}
+        ],
+        "assertions": [
+          {"id": "rail-minimum", "requirement": "retention", "probe": "logger-rail", "metric": "min", "minimum": 2.4},
+          {"id": "backup-released", "requirement": "source-use", "probe": "backup-current", "metric": "peak_abs", "start": 0.015, "maximum": 1e-06},
+          {"id": "main-carries-load", "requirement": "source-use", "probe": "main-current", "metric": "last", "minimum": 0.0079, "maximum": 0.0081}
+        ]
+      },
+      {
+        "id": "short-main-dips",
+        "analysis": "tran",
+        "duration_s": 0.004,
+        "step_s": 5e-06,
+        "sources": [
+          {
+            "id": "main",
+            "net": "V3V3",
+            "kind": "pulse",
+            "low": 2.95,
+            "value": 2.83,
+            "delay_s": 0.001,
+            "rise_s": 1e-06,
+            "fall_s": 1e-06,
+            "width_s": 2.5e-05,
+            "period_s": 5e-05,
+            "resistance_ohm": 0.05
+          },
+          {"id": "backup", "net": "VBAK", "kind": "dc", "value": 3.0, "resistance_ohm": 15.0}
+        ],
+        "loads": [{"id": "logger", "net": "VLOG", "current": {"kind": "dc", "value": 0.008, "knee_v": 1.0}}, {"id": "other-loads", "net": "V3V3", "resistance_ohm": 100.0}],
+        "probes": [
+          {"id": "logger-rail", "kind": "voltage", "net": "VLOG"},
+          {"id": "main-rail", "kind": "voltage", "net": "V3V3"},
+          {"id": "sense", "kind": "voltage", "net": "PRI_SENSE"},
+          {"id": "main-current", "kind": "device_current", "ref": "U4", "observable": "primary"},
+          {"id": "backup-current", "kind": "device_current", "ref": "U4", "observable": "secondary"},
+          {"id": "cell", "kind": "current", "source": "backup"}
+        ],
+        "corners": [{"id": "filtered"}, {"id": "filter-missing", "variations": {"C10": {"derating": 0.001}}}],
+        "assertions": [
+          {"id": "rail-minimum", "requirement": "retention", "probe": "logger-rail", "metric": "min", "minimum": 2.4},
+          {"id": "no-takeover", "requirement": "single-transfer", "probe": "backup-current", "metric": "pulse_count", "threshold": 0.004, "maximum": 0}
+        ]
+      },
+      {
+        "id": "start-on-main",
+        "analysis": "tran",
+        "duration_s": 0.01,
+        "step_s": 5e-05,
+        "sources": [
+          {"id": "main", "net": "V3V3", "kind": "pwl", "value": 0.0, "points": [[0, 0.0], [0.001, 0.0], [0.0011, 3.3], [0.01, 3.3]], "resistance_ohm": 0.05},
+          {"id": "backup", "net": "VBAK", "kind": "dc", "value": 0.0, "resistance_ohm": 1000000.0}
+        ],
+        "loads": [{"id": "logger", "net": "VLOG", "current": {"kind": "dc", "value": 0.008, "knee_v": 1.0}}, {"id": "other-loads", "net": "V3V3", "resistance_ohm": 100.0}],
+        "probes": [
+          {"id": "logger-rail", "kind": "voltage", "net": "VLOG"},
+          {"id": "main-rail", "kind": "voltage", "net": "V3V3"},
+          {"id": "sense", "kind": "voltage", "net": "PRI_SENSE"},
+          {"id": "main-current", "kind": "device_current", "ref": "U4", "observable": "primary"},
+          {"id": "backup-current", "kind": "device_current", "ref": "U4", "observable": "secondary"},
+          {"id": "cell", "kind": "current", "source": "backup"}
+        ],
+        "assertions": [
+          {"id": "rise", "requirement": "soft-start", "probe": "logger-rail", "metric": "rise_time", "minimum": 0.00098, "maximum": 0.00163},
+          {"id": "rail-up", "requirement": "retention", "probe": "logger-rail", "metric": "last", "minimum": 3.2, "maximum": 3.3}
+        ]
+      },
+      {
+        "id": "start-on-backup",
+        "analysis": "tran",
+        "duration_s": 0.01,
+        "step_s": 5e-05,
+        "sources": [
+          {"id": "main", "net": "V3V3", "kind": "dc", "value": 0.0, "resistance_ohm": 0.05},
+          {"id": "backup", "net": "VBAK", "kind": "pwl", "value": 0.0, "points": [[0, 0.0], [0.001, 0.0], [0.0011, 3.0], [0.01, 3.0]], "resistance_ohm": 15.0}
+        ],
+        "loads": [{"id": "logger", "net": "VLOG", "current": {"kind": "dc", "value": 0.008, "knee_v": 1.0}}, {"id": "other-loads", "net": "V3V3", "resistance_ohm": 100.0}],
+        "probes": [
+          {"id": "logger-rail", "kind": "voltage", "net": "VLOG"},
+          {"id": "main-rail", "kind": "voltage", "net": "V3V3"},
+          {"id": "sense", "kind": "voltage", "net": "PRI_SENSE"},
+          {"id": "main-current", "kind": "device_current", "ref": "U4", "observable": "primary"},
+          {"id": "backup-current", "kind": "device_current", "ref": "U4", "observable": "secondary"},
+          {"id": "cell", "kind": "current", "source": "backup"}
+        ],
+        "assertions": [{"id": "rail-up", "requirement": "retention", "probe": "logger-rail", "metric": "last", "minimum": 2.8, "maximum": 3.0}]
+      }
+    ]
+  }
+}

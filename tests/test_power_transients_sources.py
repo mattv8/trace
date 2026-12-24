@@ -1,0 +1,234 @@
+"""Insertion, inrush, ringing and removal of a supply through its lead, against independent references."""
+
+import math
+
+import pytest
+from power_transients_reference import SeriesRlc, circuit, integrate, part, run, voltage
+
+INSERTION_S = 2e-6
+CLOSED_OHM = 1e-3
+AIR_BREAKDOWN_V = 327.0
+HENRY, FARAD = 1.2e-6, 47e-6
+CRITICAL_OHM = 2 * math.sqrt(HENRY / FARAD)
+
+
+def _contact(closed: list[list[float]], transition: float = 1e-9) -> dict:
+    return {"closed_s": closed, "closed_ohm": CLOSED_OHM, "open_ohm": 1e9, "transition_s": transition}
+
+
+def _supply(volts: float, ohm: float, **lead) -> dict:
+    return {"id": "supply", "net": "VIN", "kind": "dc", "value": volts, "resistance_ohm": ohm, **lead}
+
+
+def _hot_plug(ohm: float, step: float, *, initial_v: float = 0.0, solver: dict | None = None,
+              duration: float = 150e-6) -> dict:
+    """A live 12 V supply plugged into a bulk capacitor through a cable."""
+    bench = {
+        "duration_s": duration, "step_s": step,
+        "probes": [voltage("VIN"), {"id": "lead", "kind": "current", "source": "supply"}],
+        "initial_v": {"VIN": initial_v},
+        "sources": [_supply(12.0, ohm - CLOSED_OHM, inductance_h=HENRY, contact=_contact([[INSERTION_S, 1.0]]))]}
+    bench |= {"solver": solver} if solver else {}
+    return circuit({"C1": part("capacitor", "47uF", p="VIN", n="GND")}, bench)
+
+
+def _inrush(result) -> list[float]:
+    """The lead current flowing towards the load."""
+    result.traces["inrush"] = [-value for value in result.traces["lead"]]
+    return result.traces["inrush"]
+
+
+@pytest.mark.parametrize("damping_ratio", [0.15, 1.0, 4.0])
+def test_insertion_matches_the_series_rlc_closed_form(damping_ratio):
+    ohm = damping_ratio * CRITICAL_OHM
+    expected = SeriesRlc(12.0, ohm, HENRY, FARAD)
+    result = run(_hot_plug(ohm, 50e-9))
+    _inrush(result)
+    peak_time, peak = result.peak("inrush")
+    expected_time, expected_peak = expected.peak_current()
+    assert peak == pytest.approx(expected_peak, rel=1e-3)
+    # A flat maximum fixes its value far better than its instant.
+    assert peak_time - INSERTION_S == pytest.approx(expected_time, rel=2e-2, abs=5e-8)
+    for moment in (5e-6, 20e-6, 60e-6, 120e-6):
+        assert result.at("VIN", INSERTION_S + moment) == pytest.approx(expected.voltage(moment), abs=6e-3)
+
+
+def test_underdamped_insertion_overshoots_and_rings_as_calculated():
+    expected = SeriesRlc(12.0, 0.15 * CRITICAL_OHM, HENRY, FARAD)
+    result = run(_hot_plug(expected.ohm, 50e-9))
+    time, overshoot = result.peak("VIN")
+    assert overshoot == pytest.approx(expected.peak_voltage()[1], rel=1e-3)
+    assert overshoot > 1.6 * 12.0
+    assert time - INSERTION_S == pytest.approx(expected.peak_voltage()[0], rel=1e-2)
+    falling = result.crossing("VIN", 12.0, after=INSERTION_S + 20e-6)
+    rising = result.crossing("VIN", 12.0, after=falling + 1e-6)
+    assert math.pi / (rising - falling) == pytest.approx(math.sqrt(expected.split), rel=2e-3)
+
+
+def test_insertion_converges_with_a_finer_step_and_does_not_depend_on_the_method():
+    expected = SeriesRlc(12.0, 0.15 * CRITICAL_OHM, HENRY, FARAD).peak_voltage()[1]
+    errors = [abs(run(_hot_plug(0.15 * CRITICAL_OHM, step)).peak("VIN")[1] - expected) / expected
+              for step in (400e-9, 100e-9, 25e-9)]
+    assert max(errors) < 2e-3
+    assert errors[-1] < 3e-4
+    gear = run(_hot_plug(0.15 * CRITICAL_OHM, 25e-9, solver={"method": "gear", "reltol": 1e-5}))
+    assert gear.peak("VIN")[1] == pytest.approx(expected, rel=1e-3)
+
+
+def test_a_partly_charged_capacitor_takes_the_remaining_step():
+    expected = SeriesRlc(12.0, 0.15 * CRITICAL_OHM, HENRY, FARAD, initial_v=7.0)
+    result = run(_hot_plug(expected.ohm, 50e-9, initial_v=7.0))
+    _inrush(result)
+    assert result.at("VIN", 1e-6) == pytest.approx(7.0, abs=1e-3)
+    assert result.peak("inrush")[1] == pytest.approx(expected.peak_current()[1], rel=2e-3)
+    assert result.peak("VIN")[1] == pytest.approx(expected.peak_voltage()[1], rel=1e-3)
+
+
+def test_charge_and_energy_of_an_insertion_balance():
+    """Whatever the lead resistance, half the energy a stiff supply delivers ends in the capacitor."""
+    for ratio in (0.5, 4.0):
+        result = run(_hot_plug(ratio * CRITICAL_OHM, 50e-9, duration=1e-3))
+        _inrush(result)
+        charge = result.integral("inrush")
+        final = result.traces["VIN"][-1]
+        assert final == pytest.approx(12.0, abs=1e-3)
+        assert charge == pytest.approx(FARAD * final, rel=2e-3)
+        dissipated = result.integral("inrush", of=lambda amps, ohm=ratio * CRITICAL_OHM: amps**2 * ohm)
+        assert dissipated == pytest.approx(FARAD * final**2 / 2, rel=3e-3)
+
+
+def test_bounce_restarts_the_inrush_from_the_charge_already_stored():
+    """Contact bounce splits one surge into several; each closure adds the step that is left.
+
+    The lead current does not stop when the contact opens. The gap opposes it with its breakdown
+    voltage, and the capacitor still takes the charge that flows until the lead flux is gone.
+    """
+    closures = [[2e-6, 6e-6], [40e-6, 43e-6], [90e-6, 1.0]]
+    design = _hot_plug(0.15 * CRITICAL_OHM, 25e-9, duration=300e-6)
+    design["simulation_spec"]["testbenches"][0]["sources"][0]["contact"] = _contact(closures, 10e-9)
+    result = run(design)
+    _inrush(result)
+    level = 0.0
+    for (start, end), hold in zip(closures[:2], (39e-6, 89e-6), strict=True):
+        expected = SeriesRlc(12.0, 0.15 * CRITICAL_OHM, HENRY, FARAD, initial_v=level)
+        level = expected.voltage(end - start)
+        level += HENRY * expected.current(end - start)**2 / (2 * FARAD * (AIR_BREAKDOWN_V + level - 12.0))
+        assert result.at("VIN", hold) == pytest.approx(level, rel=1e-2)
+    last = SeriesRlc(12.0, 0.15 * CRITICAL_OHM, HENRY, FARAD, initial_v=level)
+    assert result.peak("VIN")[1] == pytest.approx(last.peak_voltage()[1], rel=5e-3)
+
+
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_interrupting_a_loaded_lead_leaves_no_artefact(method):
+    """The gap holds off its breakdown voltage at most, so an ideal opening cannot create gigavolts."""
+    design = _hot_plug(0.15 * CRITICAL_OHM, 50e-9, duration=400e-6, solver={"method": method})
+    bench = design["simulation_spec"]["testbenches"][0]
+    del bench["initial_v"]
+    bench["sources"][0]["contact"] = _contact([[0.0, 200e-6]])
+    bench["loads"] = [{"net": "VIN", "resistance_ohm": 6.0}]
+    result = run(design)
+    _inrush(result)
+    # The divider of lead and load, then the capacitor alone feeding the load.
+    loaded = 12.0 * 6.0 / (6.0 + 0.15 * CRITICAL_OHM)
+    assert result.at("VIN", 199e-6) == pytest.approx(loaded, rel=1e-4)
+    assert result.at("inrush", 199e-6) == pytest.approx(loaded / 6.0, rel=1e-4)
+    assert result.at("VIN", 399e-6) == pytest.approx(loaded * math.exp(-199e-6 / (6.0 * FARAD)), rel=1e-3)
+    assert abs(result.at("inrush", 210e-6)) < 1e-5
+    assert min(result.traces["VIN"]) > 0
+
+
+def test_an_inductive_load_is_clamped_by_the_breakdown_of_the_open_gap():
+    """Opening the supply of a bare coil drives its net negative until the gap breaks down."""
+    bench = {"duration_s": 60e-6, "step_s": 20e-9, "probes": [voltage("COIL")],
+             "sources": [{"id": "supply", "net": "COIL", "kind": "dc", "value": 24.0, "resistance_ohm": 12.0,
+                          "contact": _contact([[0.0, 10e-6]], 100e-9)}]}
+    parts = {"L1": part("inductor", "100uH", p="COIL", n="MID"), "R1": part("resistor", "1", p="MID", n="GND")}
+    # The coil keeps its current, so the source resistance still drops almost the whole supply.
+    behind_the_source = 24.0 / 13.0
+    result = run(circuit(parts, bench))
+    assert min(result.traces["COIL"]) == pytest.approx(behind_the_source - AIR_BREAKDOWN_V, rel=1e-2)
+    bench["sources"][0]["contact"]["breakdown_v"] = 60.0
+    declared = run(circuit(parts, bench))
+    assert min(declared.traces["COIL"]) == pytest.approx(behind_the_source - 60.0, abs=2.0)
+
+
+def test_lead_damping_limits_the_ring_without_changing_the_settled_voltage():
+    """A resistor across the inductance shortens the ring; the direct current still sees only the resistance."""
+    quiet = _hot_plug(0.05 * CRITICAL_OHM, 25e-9, duration=600e-6)
+    ringing = run(quiet)
+    quiet["simulation_spec"]["testbenches"][0]["sources"][0]["damping_ohm"] = 0.25
+    damped = run(quiet)
+    ohm, loss = 0.05 * CRITICAL_OHM, 0.25
+
+    def derivative(_, state):
+        inductor, capacitor = state
+        drop = (12.0 - capacitor - ohm * inductor) / (1 + ohm / loss)
+        return drop / HENRY, (inductor + drop / loss) / FARAD
+
+    expected = max(state[1] for _, state in integrate(derivative, (0.0, 0.0), 100e-6, 20e-9))
+    assert damped.peak("VIN")[1] == pytest.approx(expected, rel=2e-3)
+    assert damped.peak("VIN")[1] < ringing.peak("VIN")[1] - 1.0
+    assert damped.traces["VIN"][-1] == pytest.approx(12.0, abs=2e-3)
+
+
+def test_corners_change_the_lead_without_a_new_bench():
+    design = _hot_plug(0.15 * CRITICAL_OHM, 50e-9)
+    design["simulation_spec"]["testbenches"][0]["corners"] = [
+        {"id": "long-cable", "source_inductance_h": {"supply": 4 * HENRY}},
+        {"id": "weak", "source_resistance_ohm": {"supply": 1.0}}]
+    long_cable, weak = run(design, "long-cable"), run(design, "weak")
+    expected = SeriesRlc(12.0, 0.15 * CRITICAL_OHM, 4 * HENRY, FARAD)
+    assert long_cable.peak("VIN")[1] == pytest.approx(expected.peak_voltage()[1], rel=1e-3)
+    assert max(_inrush(weak)) == pytest.approx(SeriesRlc(12.0, 1.001, HENRY, FARAD).peak_current()[1], rel=2e-3)
+
+
+def test_stated_assumptions_reach_the_report():
+    contact = run(_hot_plug(0.15 * CRITICAL_OHM, 100e-9)).solution.compiled["limitations"]
+    assert any("327 V" in note and "arc" in note for note in contact)
+
+
+# Linear Technology AN88 (G. Perica, 2001), tables 2 and 3: measured peaks after plugging a 24 V adapter into a
+# 22 µF, 35 V ceramic through 1 µH, with and without a damping branch.
+AN88_REFERENCE_V = 40.8
+AN88_DAMPED_V = {"22uF": (0.5, 30.0), "47uF": (0.44, 25.0)}
+
+
+def _adapter(ohm: float, loss: float, damping: str | None = None) -> float:
+    """The peak input voltage when the ceramic has lost this share of its capacitance at its rated 35 V."""
+    bias = [[volts, 1 / (1 + loss / (1 - loss) * (volts / 35.0)**2)] for volts in range(0, 50, 5)]
+    parts = {"C1": part("capacitor", "22uF", p="VIN", n="GND")}
+    variations = {"C1": {"bias": bias}} if loss else {}
+    if damping:
+        series, _ = AN88_DAMPED_V[damping]
+        parts |= {"C2": part("capacitor", damping, p="VIN", n="DAMP"), "R2": part("resistor", str(series), p="DAMP", n="GND")}
+        variations |= {"C2": {"bias": bias}} if loss and damping == "22uF" else {}
+    bench = {"duration_s": 40e-6, "step_s": 20e-9, "probes": [voltage("VIN")], "initial_v": {"VIN": 0.0},
+             "corners": [{"id": "c", "variations": variations}],
+             "sources": [{"id": "adapter", "net": "VIN", "kind": "dc", "value": 24.0, "resistance_ohm": ohm,
+                          "inductance_h": 1e-6, "contact": _contact([[0.5e-6, 1.0]])}]}
+    return run(circuit(parts, bench)).peak("VIN")[1]
+
+
+def _loop_resistance(loss: float) -> float:
+    """The one unknown of the test setup, from the undamped trace alone."""
+    low, high = 0.01, 0.4
+    for _ in range(9):
+        middle = (low + high) / 2
+        low, high = (middle, high) if _adapter(middle, loss) > AN88_REFERENCE_V else (low, middle)
+    return (low + high) / 2
+
+
+@pytest.mark.parametrize("loss", [0.5, 0.65])
+def test_measured_hot_plug_peaks_are_met_once_the_ceramic_loses_capacitance(loss):
+    """Class-II ceramics keep roughly 35 to 50 % at rated voltage; either end predicts both damped traces."""
+    ohm = _loop_resistance(loss)
+    assert 0.05 < ohm < 0.2
+    for damping, (_, measured) in AN88_DAMPED_V.items():
+        assert _adapter(ohm, loss, damping) == pytest.approx(measured, rel=0.10)
+
+
+def test_constant_capacitance_overestimates_the_measured_damped_peaks():
+    """A linear capacitor fitted to the undamped trace needs less loss, and then misses the damped ones."""
+    ohm = _loop_resistance(0.0)
+    assert _adapter(ohm, 0.0, "22uF") > 1.10 * 30.0
+    assert _adapter(ohm, 0.0, "47uF") > 1.20 * 25.0

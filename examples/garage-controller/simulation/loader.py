@@ -15,6 +15,8 @@ from tracecad.sim.contracts import SimulationSpec
 DEVICE_MODELS = {"K1": "aqy212sx", "K2": "aqy212sx", "K3": "aqy212sx", "F1": "fuse0466",
                  "D10": "ss110", "D11": "smaj33a", "U2": "lmr36510a", "U3": "tps2116",
                  "U5": "ap2112", "U6": "tlv803ea29", "U7": "tps3808g01"}
+# Recorded garage runs use version 2 of the buck model. Adopting version 3 changes their waveforms.
+RELEASED = {"lmr36510a": "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0"}
 PORTS = {"D1", "J1", "J2", "J3", "SW1", "SW2", "U1", "U4"}
 CHANNELS = {"door": ("GPIO25", "DOOR_A", "DOOR_B", "K1"),
             "light": ("GPIO27", "LIGHT_A", "LIGHT_B", "K2"),
@@ -42,7 +44,7 @@ def bindings(components: list[dict]) -> dict:
             parameters = {"vto": 0.75, "kp": 1.36}
         else:
             raise ValueError(f"No simulation binding for {ref}")
-        result[ref] = {"model": kind, "pin_map": pins, "digest": models.inspect(kind)["digest"]}
+        result[ref] = {"model": kind, "pin_map": pins, "digest": RELEASED.get(kind) or models.inspect(kind)["digest"]}
         if parameters:
             result[ref]["parameters"] = parameters
     return result

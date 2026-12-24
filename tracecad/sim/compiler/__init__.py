@@ -6,8 +6,8 @@ from itertools import combinations
 from ..connectivity import Element, Wiring, graph, resolve_elements
 from ..devices import DEVICES
 from .pads import emit_pads
-from .passives import PASSIVES, check_series, emit_passive
-from .stimuli import emit
+from .passives import PASSIVES, bias_guard, check_series, emit_passive
+from .stimuli import assumptions, emit
 
 
 def _device(part: Element, index: int, fault: str | None, **context) -> list[str]:
@@ -71,9 +71,16 @@ def _probes(bench: dict, nodes: dict, names: dict, parts: list[Element], corner:
         if kind == "device_current":
             target = by_ref.get(probe.get("ref"))
             observable = probe.get("observable")
-            if target is None or target[1].kind not in DEVICES or observable not in DEVICES[target[1].kind].CURRENTS:
+            if target is None or target[1].kind not in DEVICES or observable not in target[1].manifest.get(
+                    "currents", DEVICES[target[1].kind].CURRENTS):
                 raise ValueError("PROBE: unknown device current observable")
             vectors.append(f"i(v{observable}z{target[0]})")
+            continue
+        if kind == "device_state":
+            position, target = by_ref.get(probe["ref"], (None, None))
+            if target is None or probe["observable"] not in target.manifest.get("states", {}):
+                raise ValueError("PROBE: unknown device state observable")
+            vectors.append(f"v({probe['observable']}z{position})")
             continue
         if kind in ("current", "power"):
             source = sources[probe["source"]]
@@ -83,8 +90,8 @@ def _probes(bench: dict, nodes: dict, names: dict, parts: list[Element], corner:
             if kind == "current":
                 vectors.append(f"i({name.lower()})")
                 continue
-            if (bench["analysis"] == "ac" or "resistance_ohm" in source
-                    or source["id"] in corner.get("source_resistance_ohm", {})):
+            if (bench["analysis"] == "ac" or {"resistance_ohm", "inductance_h", "contact"} & set(source)
+                    or any(source["id"] in corner.get(key, {}) for key in ("source_resistance_ohm", "source_inductance_h"))):
                 raise ValueError("PROBE: power requires a direct time-domain or DC voltage source")
             a, b = nodes[source["net"]], nodes.get(source.get("return_net"), "0")
             expression = f"v({a},{b})*i({name})"
@@ -102,12 +109,12 @@ def _probes(bench: dict, nodes: dict, names: dict, parts: list[Element], corner:
     return lines, vectors
 
 
-def _wire(design: dict, parts: list[Element], nodes: dict) -> Wiring:
+def _wire(design: dict, parts: list[Element], nodes: dict, corner: dict) -> Wiring:
     if not design["simulation_spec"].get("interconnect"):
         return Wiring(parts, [], {}, [], [])
     from .interconnect import apply
 
-    return apply(design, parts, nodes)
+    return apply(design, parts, nodes, corner)
 
 
 def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, dict]:
@@ -166,7 +173,8 @@ def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
 
 def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     nodes = graph(design)["nodes"]
-    wiring = _wire(design, resolve_elements(design, corner), nodes)
+    joined = resolve_elements(design, corner)
+    wiring = _wire(design, joined, nodes, corner)
     parts = wiring.parts
     faults = corner.get("faults", {})
     models = {part.ref: part.manifest for part in parts}
@@ -174,7 +182,8 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
-        lines.extend(_device(part, index, faults.get(part.ref), **_context(part, parts, corner)))
+        # Neighbours share a net, whatever wiring lies between their pads.
+        lines.extend(_device(part, index, faults.get(part.ref), **_context(joined[index], joined, corner)))
     lines.extend(wiring.lines)
     if "temperature_c" in corner:
         lines.append(f".temp {corner['temperature_c']:.17g}")
@@ -190,7 +199,11 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     deck = "\n".join([*lines, *stimuli, *pads, *probes, directive])
     if len(deck) > 1_048_576 or any(not math.isfinite(v) for p in parts for v in p.parameters.values()):
         raise ValueError("BUDGET: invalid or excessive deck")
-    limitations = [*wiring.limitations, *(["Short faults use 1 µΩ."] if "short" in faults.values() else [])]
+    limitations = [*wiring.limitations, *assumptions(bench, corner),
+                   *(["Short faults use 1 µΩ."] if "short" in faults.values() else [])]
+    guards = [guard for index, part in enumerate(parts)
+              if part.ref not in faults and (guard := bias_guard(part, index)) is not None]
+    # Only circuits with bias curves carry the key, so the digests of all others stay the same.
     return {"deck": deck, "vectors": vectors, "models": models, "nodes": nodes,
             "private": any(m["private"] for m in models.values()),
-            "limitations": limitations}
+            "limitations": limitations, **({"guards": guards} if guards else {})}

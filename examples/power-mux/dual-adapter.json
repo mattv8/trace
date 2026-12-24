@@ -1,0 +1,97 @@
+{
+  "name": "dual-adapter-mux",
+  "width": 50,
+  "height": 35,
+  "layers": 2,
+  "notes": [
+    "Architecture study with the generic power_mux model, not a reviewed product design. U7 stands for a part that is not chosen yet.",
+    "Every U7 parameter is an assumption for this study. Bind the packaged model or declare datasheet values once a part is chosen.",
+    "The cases slow-mux and little-storage fail on purpose: the rail droops by load current times switchover delay over storage."
+  ],
+  "components": [
+    {"ref": "J6", "value": "12 V adapter", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 5, "y": 8, "pins": {"1": "VADAPTER", "2": "GND"}},
+    {"ref": "J7", "value": "12 V pack", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 5, "y": 25, "pins": {"1": "VPACK", "2": "GND"}},
+    {"ref": "J8", "value": "Motor rail", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 45, "y": 17, "pins": {"1": "VRAIL", "2": "GND"}},
+    {
+      "ref": "U7",
+      "value": "Power mux",
+      "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
+      "x": 25,
+      "y": 17,
+      "pins": {"1": "VADAPTER", "2": "SELECT", "3": "VADAPTER", "4": "GND", "5": "VPACK", "8": "VRAIL"}
+    },
+    {"ref": "R20", "value": "68k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 15, "y": 6, "pins": {"1": "VADAPTER", "2": "SELECT"}},
+    {"ref": "R21", "value": "8.2k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 19, "y": 6, "pins": {"1": "SELECT", "2": "GND"}},
+    {"ref": "C20", "value": "1000uF 25V", "footprint": "Capacitor_THT:CP_Radial_D10.0mm_P5.00mm", "x": 37, "y": 17, "pins": {"1": "VRAIL", "2": "GND"}},
+    {"ref": "C21", "value": "100uF 25V", "footprint": "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm", "x": 12, "y": 12, "pins": {"1": "VADAPTER", "2": "GND"}},
+    {"ref": "C22", "value": "100uF 25V", "footprint": "Capacitor_THT:CP_Radial_D6.3mm_P2.50mm", "x": 12, "y": 28, "pins": {"1": "VPACK", "2": "GND"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J6": {"model": "port", "pin_map": {"adapter": "1", "ground": "2"}},
+      "J7": {"model": "port", "pin_map": {"pack": "1", "ground": "2"}},
+      "J8": {"model": "port", "pin_map": {"rail": "1", "ground": "2"}},
+      "U7": {
+        "model": "power_mux",
+        "pin_map": {"in1": "1", "pr1": "2", "mode": "3", "gnd": "4", "in2": "5", "out": "8"},
+        "parameters": {
+          "on_resistance": 0.02,
+          "priority_reference": 1.2,
+          "priority_hysteresis": 0.05,
+          "uvlo": 8.0,
+          "uvlo_hysteresis": 0.5,
+          "switchover_delay": 0.0001,
+          "reverse_blocking": 0.05,
+          "reverse_release": 0.02,
+          "reverse_response": 1e-05,
+          "startup_delay": 0.002,
+          "startup_rise": 0.005,
+          "restart_voltage": 2.0
+        }
+      },
+      "R20": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R21": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "C20": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C21": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C22": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {"rail-supply": "Assumed limit of the 12 V loads: the rail stays at or above 10.2 V.", "isolation": "The adapter side must not feed the pack."},
+    "testbenches": [
+      {
+        "id": "adapter-removed",
+        "analysis": "tran",
+        "duration_s": 0.02,
+        "step_s": 0.0001,
+        "sources": [
+          {
+            "id": "adapter",
+            "net": "VADAPTER",
+            "kind": "dc",
+            "value": 12.0,
+            "resistance_ohm": 0.1,
+            "contact": {"closed_s": [[0, 0.005]], "closed_ohm": 0.05, "open_ohm": 10000000.0, "transition_s": 1e-06}
+          },
+          {"id": "pack", "net": "VPACK", "kind": "dc", "value": 12.0, "resistance_ohm": 0.05}
+        ],
+        "loads": [{"id": "motor", "net": "VRAIL", "current": {"kind": "dc", "value": 3.0, "knee_v": 4.0}}],
+        "probes": [
+          {"id": "rail", "kind": "voltage", "net": "VRAIL"},
+          {"id": "adapter-current", "kind": "device_current", "ref": "U7", "observable": "primary"},
+          {"id": "pack-current", "kind": "device_current", "ref": "U7", "observable": "secondary"}
+        ],
+        "corners": [
+          {"id": "nominal", "variations": {"C20": {"tolerance_pct": -20.0, "esr_ohm": 0.03}}},
+          {"id": "slow-mux", "parameters": {"U7": {"switchover_delay": 0.001}}, "variations": {"C20": {"tolerance_pct": -20.0, "esr_ohm": 0.03}}},
+          {"id": "little-storage", "variations": {"C20": {"derating": 0.1, "esr_ohm": 0.03}}}
+        ],
+        "assertions": [
+          {"id": "rail-minimum", "requirement": "rail-supply", "probe": "rail", "metric": "min", "minimum": 10.2},
+          {"id": "pack-carries-load", "requirement": "rail-supply", "probe": "pack-current", "metric": "last", "minimum": 2.95, "maximum": 3.05},
+          {"id": "no-current-into-pack", "requirement": "isolation", "probe": "pack-current", "metric": "min", "minimum": -0.001}
+        ]
+      }
+    ]
+  }
+}

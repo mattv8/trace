@@ -1,0 +1,122 @@
+{
+  "name": "lmr36510a-5v",
+  "width": 45,
+  "height": 25,
+  "layers": 2,
+  "notes": [
+    "Exploratory converter example, not a physical design or fabrication approval. Values follow TI's 5 V application, datasheet SNVSBD7B table 8-4.",
+    "Averaged model: operating points, loop response and long transients, without ripple.",
+    "R1 is an injection resistor: the loop response is measured across it, as with a network analyser. Output capacitors keep 68 % of 22 uF at 5 V, a typical value for a 25 V X7R part in 1210; the aged-output corner assumes 45 %.",
+    "The dropout corner of the operating point fails its check on purpose: 4.6 V cannot supply 5 V. docs/buck-model.md describes the models and their limits."
+  ],
+  "components": [
+    {"ref": "J1", "value": "24 V", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 5, "pins": {"1": "VIN24", "2": "GND"}},
+    {"ref": "J2", "value": "5 V", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 40, "y": 5, "pins": {"1": "OUT5", "2": "GND"}},
+    {
+      "ref": "U1",
+      "value": "LMR36510A",
+      "mpn": "LMR36510ADDAR",
+      "non_programmable": {"mpn": "LMR36510ADDAR", "reason": "Step-down converter. It runs no firmware.", "source": "https://www.ti.com/lit/ds/symlink/lmr36510.pdf"},
+      "footprint": "Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias",
+      "x": 16,
+      "y": 12,
+      "pins": {"1": "GND", "2": "VIN24", "3": "VIN24", "4": "PGOOD", "5": "FB", "6": "VCC", "7": "BOOT", "8": "SW", "9": "GND"}
+    },
+    {"ref": "C1", "value": "2.2uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 9, "y": 8, "pins": {"1": "VIN24", "2": "GND"}},
+    {"ref": "C2", "value": "220nF", "footprint": "Capacitor_SMD:C_0603_1608Metric", "x": 9, "y": 12, "pins": {"1": "VIN24", "2": "GND"}},
+    {"ref": "C3", "value": "100nF", "footprint": "Capacitor_SMD:C_0603_1608Metric", "x": 20, "y": 6, "pins": {"1": "BOOT", "2": "SW"}},
+    {"ref": "C4", "value": "1uF", "footprint": "Capacitor_SMD:C_0603_1608Metric", "x": 16, "y": 18, "pins": {"1": "VCC", "2": "GND"}},
+    {"ref": "L1", "value": "22uH", "footprint": "Inductor_SMD:L_7.3x7.3_H3.5", "x": 27, "y": 10, "pins": {"1": "SW", "2": "OUT5"}},
+    {"ref": "C5", "value": "22uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 34, "y": 8, "pins": {"1": "OUT5", "2": "GND"}},
+    {"ref": "C6", "value": "22uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 34, "y": 12, "pins": {"1": "OUT5", "2": "GND"}},
+    {"ref": "R1", "value": "10", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 30, "y": 17, "pins": {"1": "OUT5", "2": "SENSE"}},
+    {"ref": "R2", "value": "34k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 27, "y": 17, "pins": {"1": "SENSE", "2": "MID"}},
+    {"ref": "R3", "value": "46.4k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 24, "y": 17, "pins": {"1": "MID", "2": "FB"}},
+    {"ref": "R4", "value": "20k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 21, "y": 17, "pins": {"1": "FB", "2": "GND"}},
+    {"ref": "R5", "value": "100k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 12, "y": 17, "pins": {"1": "VCC", "2": "PGOOD"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"output": "1", "ground": "2"}},
+      "U1": {"model": "lmr36510a", "pin_map": {"pgnd": "1", "vin": "2", "en": "3", "pg": "4", "fb": "5", "vcc": "6", "boot": "7", "sw": "8", "gnd": "9"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C3": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C4": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "L1": {"model": "inductor", "pin_map": {"p": "1", "n": "2"}},
+      "C5": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C6": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R3": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R4": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R5": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "regulation": "Source: illustrative target of 2 % around 5.02 V, the value set by the divider and the 1 V reference.",
+      "loop": "Source: illustrative target. The loop gain should cross one between 10 kHz and 60 kHz, below a sixth of the 400 kHz switching frequency.",
+      "transient": "Source: illustrative target of 4 % for a step between 0.5 A and 1 A at 1 A/us."
+    },
+    "testbenches": [
+      {
+        "id": "operating-point",
+        "analysis": "op",
+        "sources": [{"id": "supply", "net": "VIN24", "kind": "dc", "value": 24}],
+        "loads": [{"id": "load", "net": "OUT5", "current": {"kind": "dc", "value": 1.0, "knee_v": 0.3}}],
+        "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}, {"id": "inductor", "kind": "device_current", "ref": "U1", "observable": "inductor"}, {"id": "input", "kind": "device_current", "ref": "U1", "observable": "input"}],
+        "corners": [
+          {"id": "full-load", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}},
+          {"id": "light-load", "load_scale": {"load": 0.02}, "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}},
+          {"id": "high-line", "sources": {"supply": 36}, "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}},
+          {"id": "dropout", "sources": {"supply": 4.6}, "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}}
+        ],
+        "assertions": [{"id": "regulation", "requirement": "regulation", "probe": "output", "metric": "last", "minimum": 4.9, "maximum": 5.1}]
+      },
+      {
+        "id": "loop-response",
+        "analysis": "ac",
+        "sweep": {"start": 1000, "stop": 195000, "points": 1500},
+        "sources": [{"id": "supply", "net": "VIN24", "kind": "dc", "value": 24}, {"id": "inject", "net": "SENSE", "return_net": "OUT5", "kind": "dc", "value": 0, "resistance_ohm": 0.001, "ac": 1}],
+        "loads": [{"id": "load", "net": "OUT5", "current": {"kind": "dc", "value": 1.0, "knee_v": 0.3}}],
+        "probes": [{"id": "returned", "kind": "voltage", "net": "OUT5"}, {"id": "injected", "kind": "voltage", "net": "SENSE"}, {"id": "returned-phase", "kind": "phase", "net": "OUT5"}, {"id": "injected-phase", "kind": "phase", "net": "SENSE"}],
+        "corners": [
+          {"id": "full-load", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}},
+          {"id": "half-load", "load_scale": {"load": 0.5}, "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}},
+          {"id": "aged-output", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.45, "esr_ohm": 0.008}, "C6": {"derating": 0.45, "esr_ohm": 0.008}}}
+        ],
+        "assertions": [
+          {"id": "gain-below-crossover", "requirement": "loop", "probe": "returned", "reference": "injected", "metric": "gain", "at": 10000, "minimum": 1},
+          {"id": "gain-above-crossover", "requirement": "loop", "probe": "returned", "reference": "injected", "metric": "gain", "at": 60000, "maximum": 1}
+        ]
+      },
+      {
+        "id": "load-step",
+        "analysis": "tran",
+        "duration_s": 0.0014,
+        "step_s": 2.5e-06,
+        "sources": [{"id": "supply", "net": "VIN24", "kind": "dc", "value": 24}],
+        "loads": [{"id": "load", "net": "OUT5", "current": {"kind": "pulse", "value": 1.0, "low": 0.5, "delay_s": 0.0008, "rise_s": 5e-07, "fall_s": 5e-07, "width_s": 0.0003, "period_s": 1.0, "knee_v": 0.3}}],
+        "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}, {"id": "inductor", "kind": "device_current", "ref": "U1", "observable": "inductor"}, {"id": "input", "kind": "device_current", "ref": "U1", "observable": "input"}],
+        "corners": [
+          {"id": "nominal", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}},
+          {"id": "aged-output", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.45, "esr_ohm": 0.008}, "C6": {"derating": 0.45, "esr_ohm": 0.008}}}
+        ],
+        "assertions": [{"id": "undershoot", "requirement": "transient", "probe": "output", "metric": "min", "minimum": 4.8}, {"id": "overshoot", "requirement": "transient", "probe": "output", "metric": "max", "maximum": 5.2}]
+      },
+      {
+        "id": "start-up",
+        "analysis": "tran",
+        "duration_s": 0.01,
+        "step_s": 1e-05,
+        "sources": [{"id": "supply", "net": "VIN24", "kind": "pwl", "value": 0, "points": [[0, 0], [0.0001, 24], [0.01, 24]], "resistance_ohm": 0.05}],
+        "loads": [{"id": "load", "net": "OUT5", "resistance_ohm": 5}],
+        "probes": [{"id": "output", "kind": "voltage", "net": "OUT5"}, {"id": "inductor", "kind": "device_current", "ref": "U1", "observable": "inductor"}, {"id": "input", "kind": "device_current", "ref": "U1", "observable": "input"}],
+        "corners": [{"id": "nominal", "variations": {"L1": {"esr_ohm": 0.09965}, "C5": {"derating": 0.68, "esr_ohm": 0.004}, "C6": {"derating": 0.68, "esr_ohm": 0.004}}}],
+        "assertions": [{"id": "regulated", "requirement": "regulation", "probe": "output", "metric": "last", "minimum": 4.9, "maximum": 5.1}, {"id": "overshoot", "requirement": "transient", "probe": "output", "metric": "max", "maximum": 5.2}]
+      }
+    ]
+  }
+}

@@ -3,6 +3,10 @@
 import math
 import re
 
+# The least voltage that breaks down an air gap of any width: Paschen minimum, NASA-HDBK-4007A table 1.
+AIR_BREAKDOWN_V = 327
+_BREAKDOWN_SLOPE_OHM = 1  # Numerical: how far the gap voltage rises with the current after breakdown.
+
 
 def _number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
@@ -85,6 +89,71 @@ def _source_expression(source, value):
     return expression
 
 
+def _closed_share(contact):
+    """How closed the contact is over time: 0 open, 1 closed, linear during a transition."""
+    transition = contact["transition_s"]
+    levels = {0: 0}
+    for closes, opens in contact["closed_s"]:
+        # A contact that is closed from the start has no closing transition.
+        levels |= {closes: 0, closes + transition: 1} if closes > 0 else {0: 1}
+        levels |= {opens: 1, opens + transition: 0}
+    return sorted(levels.items())
+
+
+def _contact(index, contact, first, second):
+    """A conductance that moves exponentially between open and closed, and breaks down when open."""
+    gap = f"v({first},{second})"
+    breakdown = _positive(contact.get("breakdown_v", AIR_BREAKDOWN_V))
+    waveform = " ".join(f"{_number(time)} {level}" for time, level in _closed_share(contact))
+    span = _number(math.log(contact["open_ohm"] / contact["closed_ohm"]))
+    return [f"vcontact{index} contact{index} 0 PWL({waveform})",
+            (f"bcontact{index} {first} {second} i={gap}*exp({span}*v(contact{index}))/{_positive(contact['open_ohm'])}"
+             f"+(max({gap}-{breakdown},0)-max(-{gap}-{breakdown},0))/{_BREAKDOWN_SLOPE_OHM}")]
+
+
+def _in_corner(source, corner):
+    """The source with the lead impedance of this corner."""
+    leads = {key: corner.get(f"source_{key}", {}) for key in ("resistance_ohm", "inductance_h")}
+    return source | {key: values[source["id"]] for key, values in leads.items() if source["id"] in values}
+
+
+def _lead(index, source, net):
+    """The node a voltage source connects to, and the elements from there to its net.
+
+    The order is resistance, inductance with its damping, contact.
+    """
+    node, lines = net, []
+    if source.get("contact") is not None:
+        lines = _contact(index, source["contact"], f"gap{index}", node)
+        node = f"gap{index}"
+    if source.get("inductance_h") is not None:
+        inductance = [f"lsrc{index} lead{index} {node} {_positive(source['inductance_h'])}"]
+        if source.get("damping_ohm") is not None:
+            inductance.append(f"rdamp{index} lead{index} {node} {_positive(source['damping_ohm'])}")
+        node, lines = f"lead{index}", inductance + lines
+    if source.get("resistance_ohm") is not None:
+        resistance = f"rsrc{index} src{index} {node} {_positive(source['resistance_ohm'])}"
+        node, lines = f"src{index}", [resistance, *lines]
+    return node, lines
+
+
+def assumptions(bench, corner):
+    """What the lowering of the sources leaves out, for the report."""
+    notes = []
+    for source in (_in_corner(source, corner) for source in bench.get("sources", [])):
+        name, contact = f"Source {source['id']}", source.get("contact")
+        if source.get("inductance_h") is not None:
+            notes.append(f"{name}: constant lead inductance without cable capacitance or skin effect.")
+        if contact is not None:
+            notes.append(f"{name}: the contact resistance changes exponentially during a transition. An open gap breaks "
+                         f"down at {contact.get('breakdown_v', AIR_BREAKDOWN_V):g} V; an arc at a lower voltage is not "
+                         "modelled.")
+        if contact is not None and contact["closed_s"][0][0] > 0 and "initial_v" not in bench:
+            notes.append(f"{name}: the contact starts open, but its leakage still charges unloaded nets before the run. "
+                         "Set initial_v to start them discharged.")
+    return notes
+
+
 _SOLVER_OPTIONS = {"method": "method", "reltol": "reltol", "abstol_a": "abstol", "vntol_v": "vntol"}
 
 
@@ -104,10 +173,14 @@ def _demand(index, load, nodes, scale):
     profile = load["current"]
     positive, negative = _terminals(load, nodes)
     voltage = f"v({positive},{negative})"
-    share = f"min(max({voltage}/{_positive(profile['knee_v'])},0),1)"
-    waveform = {key: value for key, value in profile.items() if key != "knee_v"}
+    knee = _positive(profile["knee_v"])
+    share = f"min(max({voltage}/{knee},0),1)"
+    waveform = {key: value for key, value in profile.items() if key not in ("knee_v", "power_v")}
+    # A downstream converter keeps its input power, so its current rises as its supply falls.
+    conversion = f"*{_positive(profile['power_v'])}/max({voltage},{knee})" if "power_v" in profile else ""
     return [f"vdemand{index} demand{index} 0 {_source_expression(waveform, profile['value'])}",
-            f"bdemand{index} {positive} {negative} i={_number(scale)}*v(demand{index})*{share}^2*(3-2*{share})"]
+            (f"bdemand{index} {positive} {negative} "
+             f"i={_number(scale)}*v(demand{index})*{share}^2*(3-2*{share}){conversion}")]
 
 
 def _analysis(bench, names):
@@ -146,14 +219,11 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
         return node
 
     overrides = corner.get("sources", {})
-    resistances = corner.get("source_resistance_ohm", {})
     scales = corner.get("load_scale", {})
     sources = bench.get("sources", [])
-    if corner.get("source_inductance_h") or any(
-            source.get(key) is not None for source in sources for key in ("inductance_h", "contact")):
-        raise ValueError("UNSUPPORTED: source lead inductance and contacts have no lowering")
     ids = [source["id"] for source in sources]
-    if len(set(ids)) != len(ids) or not (set(overrides) | set(resistances)) <= set(ids):
+    changed = set(overrides).union(*(corner.get(key, {}) for key in ("source_resistance_ohm", "source_inductance_h")))
+    if len(set(ids)) != len(ids) or not changed <= set(ids):
         raise ValueError("invalid source identifiers")
     for source in sources:
         positive, negative = _terminals(source, nodes)
@@ -162,21 +232,18 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
         counts[prefix] += 1
         name = f"{prefix}{counts[prefix]}"
         names[source["id"]] = name
-        resistance = resistances.get(source["id"], source.get("resistance_ohm"))
-        if resistance is not None and prefix == "i":
-            raise ValueError("series resistance on current source is unsupported")
+        source = _in_corner(source, corner)
         expression = _source_expression(source, overrides.get(source["id"], source["value"]))
-        if resistance is not None:
-            internal = f"src{counts['v']}"
-            lines.append(f"{name} {internal} {negative} {expression}")
-            lines.append(f"rsrc{counts['v']} {internal} {positive} {_positive(resistance)}")
-        else:
-            if prefix == "v":
-                a, b = root(positive), root(negative)
-                if a == b:
-                    raise ValueError("ideal voltage source loop")
-                parents[a] = b
-            lines.append(f"{name} {positive} {negative} {expression}")
+        start, lead = _lead(counts["v"], source, positive)
+        if lead and prefix == "i":
+            raise ValueError("a series lead on a current source is unsupported")
+        # A lead inductance is a short circuit at the operating point.
+        if prefix == "v" and source.get("resistance_ohm") is None and source.get("contact") is None:
+            a, b = root(positive), root(negative)
+            if a == b:
+                raise ValueError("ideal voltage source loop")
+            parents[a] = b
+        lines += [f"{name} {start} {negative} {expression}", *lead]
     for index, load in enumerate(bench.get("loads", []), 1):
         positive, negative = _terminals(load, nodes)
         resistance, capacitance = load.get("resistance_ohm"), load.get("capacitance_f")

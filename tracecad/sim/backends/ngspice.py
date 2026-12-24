@@ -18,6 +18,7 @@ MAX_DIAGNOSTIC_BYTES = 1024 * 1024
 MAX_POINTS = 100_000
 MAX_VARIABLES = 129
 TIMEOUT_SECONDS = 20
+GUARD_TOLERANCE = 1e-6
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
 FAILURE_DIAGNOSTIC = re.compile(
     rb"(?im)^\s*(?:fatal|error|timestep too small)|"
@@ -315,6 +316,8 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
         if not all(math.isfinite(value) for value in values):
             raise ValueError("Non-finite simulation output")
         unit = {"voltage": "V", "current": "A", "device_current": "A", "phase": "deg", "power": "W", "logic": ""}.get(kind, "")
+        if kind == "device_state":
+            unit = compiled["models"][probe["ref"]]["states"][probe["observable"]]
         traces.append({"name": probe["id"], "unit": unit, "values": values})
     axis = {"op": "V", "dc": "V", "tran": "s", "ac": "Hz"}[analysis]
     if analysis == "dc":
@@ -322,6 +325,14 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
         if any(source.get("id") == source_id and source.get("kind") == "current" for source in bench.get("sources", [])):
             axis = "A"
     return {"axis": axis, "x": x, "traces": traces, "engine": "ngspice", "version": version, "limitations": [], "events": []}
+
+
+def _check_guards(parsed: dict, guards: list[dict]) -> None:
+    """Refuse a solution in which a part left the data that its model was given."""
+    for guard in guards:
+        column = parsed["variables"].index(guard["vector"])
+        if any(abs(row[column]) > guard["limit"] * (1 + GUARD_TOLERANCE) for row in parsed["values"]):
+            raise ValueError(guard["message"])
 
 
 def run(compiled: dict, bench: dict) -> dict:
@@ -342,9 +353,12 @@ def run(compiled: dict, bench: dict) -> dict:
         raise ValueError("Invalid simulation deck title")
     if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
         raise ValueError("Invalid simulation deck")
-    if not vectors or len(vectors) > MAX_VARIABLES - 1 or any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in vectors):
+    # An AC result holds small signals only, so it cannot show the operating point of a guarded part.
+    guards = compiled.get("guards", []) if analysis != "ac" else []
+    saved = [*vectors, *(guard["vector"] for guard in guards)]
+    if not vectors or len(saved) > MAX_VARIABLES - 1 or any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in saved):
         raise ValueError("Invalid simulation vectors")
-    deck += "\n.option filetype=ascii\n.save " + " ".join(vectors) + "\n"
+    deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
     if private:
         output, version = _execute_private(
             deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
@@ -356,6 +370,8 @@ def run(compiled: dict, bench: dict) -> dict:
         version = _version(executable)
         output = _execute(executable, deck + ".end\n")
     try:
-        return _wave(_parse_raw(output), compiled, bench, version)
+        parsed = _parse_raw(output)
+        _check_guards(parsed, guards)
+        return _wave(parsed, compiled, bench, version)
     except (KeyError, TypeError, OverflowError):
         raise ValueError("Invalid simulation request or output") from None

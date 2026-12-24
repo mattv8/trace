@@ -1,17 +1,28 @@
 """Fixed component emitters and manufacturer package pinouts."""
 
-from . import buck, photomos, supervisor, tps3808
-from .power_path import AP2112, TPS2116
-from .protection import FUSE0466, SMAJ33A, SS110
+from copy import deepcopy
 
-# Pads follow the emitter's terminal order, not numeric package order.
+from . import buck, buck_average, photomos, supervisor, switching, tps3808
+from .buck_lmr36510 import SwitchingLMR36510A
+from .fuse import FUSE0466, ThermalFuse
+from .power_path import AP2112, TPS2116, PowerMux
+from .protection import SMAJ33A, SS110, TVS
+
+_LMR36510A = ("LMR36510ADDAR", "123456789", "Texas Instruments",
+              "Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias")
+# Pads follow the emitter's terminal order, not numeric package order. An empty MPN is a generic device.
 _PACKAGES = {
     "aqy212sx": (photomos, "AQY212SX", "1234", "Panasonic", "Package_SO:SO-4_4.4x4.3mm_P2.54mm"),
     "ss110": (SS110, "SS110", "21", "Taiwan Semiconductor", "Diode_SMD:D_SMA"),
     "smaj33a": (SMAJ33A, "SMAJ33A", "21", "Bourns", "Diode_SMD:D_SMA"),
     "fuse0466": (FUSE0466, "0466.750NR", "12", "Littelfuse", "Fuse:Fuse_1206_3216Metric"),
-    "lmr36510a": (buck, "LMR36510ADDAR", "123456789", "Texas Instruments",
-                  "Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias"),
+    "lmr36510a": (buck, *_LMR36510A),
+    "lmr36510a_switching": (SwitchingLMR36510A, *_LMR36510A),
+    "buck_averaged": (buck_average, "", "", "", ""),
+    "buck_switching": (switching, "", "", "", ""),
+    "power_mux": (PowerMux, "", "", "", ""),
+    "thermal_fuse": (ThermalFuse, "", "", "", ""),
+    "tvs": (TVS, "", "", "", ""),
     "tps2116": (TPS2116, "TPS2116DRLR", "1234567", "Texas Instruments", "Package_TO_SOT_SMD:SOT-583-8"),
     "ap2112": (AP2112, "AP2112K-3.3TRG1", "1235", "Diodes Incorporated", "Package_TO_SOT_SMD:SOT-23-5"),
     "tlv803ea29": (supervisor, "TLV803EA29DBZR", "123", "Texas Instruments", "Package_TO_SOT_SMD:SOT-23"),
@@ -31,7 +42,7 @@ def describe(name: str, version: str | None = None) -> dict:
     device, mpn, pads, manufacturer, footprint = _PACKAGES[name]
     released = versions(name)
     version = version or list(released)[-1]
-    changes = {key: value for key, value in released[version].items() if key != "digest"}
+    changes = deepcopy({key: value for key, value in released[version].items() if key != "digest"})
     return {
         "id": name, "kind": name, "mpn": mpn, "version": version,
         "manufacturer": manufacturer, "footprint": footprint,

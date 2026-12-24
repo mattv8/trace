@@ -17,6 +17,8 @@ from .contract_base import (
     increasing,
 )
 from .digital_contracts import DigitalSpec, FirmwareSpec
+from .interconnect_contracts import Interconnects, InterconnectScale
+from .study_contracts import Study
 
 MAX_SAMPLES = 100_000
 MAX_SOLVER_STEPS = 5_000_000
@@ -36,6 +38,7 @@ class Contact(Contract):
     closed_ohm: Positive
     open_ohm: Positive
     transition_s: Positive
+    breakdown_v: Positive | None = None
 
     @model_validator(mode="after")
     def validate_schedule(self):
@@ -92,11 +95,15 @@ class Source(Contract):
 
 
 class LoadCurrent(Contract):
-    """Current demand that fades to zero below knee_v, so it never drives its net negative."""
+    """Current demand that fades to zero below knee_v, so it never drives its net negative.
+
+    With power_v the load keeps the power it draws at that voltage, like a downstream converter.
+    """
 
     kind: Literal["dc", "pulse", "pwl"]
     value: Nonnegative
     knee_v: Positive
+    power_v: Positive | None = None
     low: Nonnegative | None = None
     delay_s: Nonnegative | None = None
     rise_s: Positive | None = None
@@ -120,6 +127,8 @@ class LoadCurrent(Contract):
         if self.points and (self.points[0][0] < 0 or not increasing(self.points)
                             or any(current < 0 for _, current in self.points)):
             raise ValueError("load points need increasing times and nonnegative currents")
+        if self.power_v is not None and self.power_v <= self.knee_v:
+            raise ValueError("a constant power needs its reference voltage above the knee")
         return self
 
 
@@ -168,7 +177,7 @@ class Pad(Contract):
 
 class Probe(Contract):
     id: Identifier
-    kind: Literal["voltage", "current", "phase", "power", "logic", "device_current"]
+    kind: Literal["voltage", "current", "phase", "power", "logic", "device_current", "device_state"]
     net: Name | None = None
     source: Identifier | None = None
     return_net: Name | None = None
@@ -182,8 +191,8 @@ class Probe(Contract):
             raise ValueError("probe requires net")
         if self.kind in ("current", "power") and not self.source:
             raise ValueError("probe requires source")
-        if self.kind == "device_current" and (not self.ref or not self.observable):
-            raise ValueError("device current probe requires ref and observable")
+        if self.kind in ("device_current", "device_state") and (not self.ref or not self.observable):
+            raise ValueError(f"{self.kind.replace('_', ' ')} probe requires ref and observable")
         if self.at is not None and self.kind != "voltage":
             raise ValueError("only a voltage probe attaches at a pad")
         return self
@@ -218,7 +227,7 @@ class Variation(Contract):
             if curve and (not increasing(curve) or any(ratio <= 0 for _, ratio in curve)):
                 raise ValueError("curves need increasing conditions and positive ratios")
         if self.bias and self.bias[0][0] != 0:
-            raise ValueError("a bias curve starts at zero volts")
+            raise ValueError("a bias curve starts at zero volts, or at zero amperes for an inductor")
         if self.temperature and self.tempco_ppm is not None:
             raise ValueError("use a temperature curve or a linear coefficient, not both")
         return self
@@ -233,6 +242,7 @@ class Corner(Contract):
     variations: dict[Name, Variation] = Field(default_factory=dict, max_length=128)
     source_inductance_h: dict[Identifier, Positive] | None = Field(default=None, max_length=128)
     load_scale: dict[Identifier, Nonnegative] | None = Field(default=None, max_length=128)
+    interconnect_scale: dict[Identifier, InterconnectScale] | None = Field(default=None, max_length=32)
     faults: dict[Name, Literal["open", "short", "led_open", "contact_short", "contact_open"]] = Field(default_factory=dict, max_length=128)
 
 
@@ -312,7 +322,8 @@ class Bench(Contract):
         timed_load = any(load.current and load.current.kind != "dc" for load in self.loads)
         if self.analysis != "tran" and (timed_load or any((self.solver, self.initial_v, self.pads))):
             raise ValueError("solver settings, stored charge, pads and timed loads require a transient")
-        held = {net for source in self.sources if source.kind != "current" and source.resistance_ohm is None
+        held = {net for source in self.sources
+                if source.kind != "current" and source.resistance_ohm is None and source.contact is None
                 for net in (source.net, source.return_net)}
         if held & set(self.initial_v or {}):
             raise ValueError("a net held by an ideal source cannot store a different voltage")
@@ -367,6 +378,8 @@ class SimulationSpec(Contract):
     testbenches: list[Bench] = Field(default_factory=list, max_length=32)
     requirements: dict[Identifier, Annotated[str, Field(max_length=4096)]] = Field(default_factory=dict, max_length=256)
     firmware: FirmwareSpec | None = None
+    interconnect: Interconnects | None = None
+    studies: list[Study] | None = Field(default=None, min_length=1, max_length=16)
 
     @field_validator("version", mode="before")
     @classmethod
@@ -382,6 +395,7 @@ class SimulationSpec(Contract):
             raise ValueError("duplicate bench identifier")
         if sum(max(1, len(bench.corners)) for bench in self.testbenches) > 32:
             raise ValueError("run budget exceeded")
+        networks = {entry.id for entry in self.interconnect or []}
         for bench in self.testbenches:
             if self.ground in (bench.initial_v or {}):
                 raise ValueError("the ground net is the reference and stores no voltage")
@@ -390,6 +404,24 @@ class SimulationSpec(Contract):
             for corner in bench.corners:
                 if not (set(corner.parameters) | set(corner.faults) | set(corner.variations)) <= set(self.bindings):
                     raise ValueError("unknown corner binding")
-            if any(probe.ref not in self.bindings for probe in bench.probes if probe.kind == "device_current"):
+                if not set(corner.interconnect_scale or {}) <= networks:
+                    raise ValueError("unknown corner interconnect")
+            if any(probe.ref not in self.bindings for probe in bench.probes
+                   if probe.kind in ("device_current", "device_state")):
                 raise ValueError("unknown probe binding")
+        self._check_studies()
         return self
+
+    def _check_studies(self) -> None:
+        studies = self.studies or []
+        if len({study.id for study in studies}) != len(studies):
+            raise ValueError("duplicate study identifier")
+        benches = {bench.id: bench for bench in self.testbenches}
+        for study in studies:
+            if study.bench not in benches:
+                raise ValueError("unknown study bench")
+            bench = benches[study.bench]
+            study.check_circuit(corners=[corner.id for corner in bench.corners],
+                                sources=[source.id for source in bench.sources],
+                                loads=[load.id for load in bench.loads if load.id is not None],
+                                models={ref: binding.model for ref, binding in self.bindings.items()})
