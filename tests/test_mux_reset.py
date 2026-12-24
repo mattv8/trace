@@ -1,5 +1,6 @@
 """A fresh delay and cold start cannot inherit a partial reset from the previous path."""
 
+import math
 import random
 from dataclasses import replace
 from itertools import pairwise
@@ -64,6 +65,59 @@ def test_cold_restart_gets_the_entire_lead_before_the_ramp(transfer):
     assert starts
     assert min(starts) >= 0.99 * lead
     assert max(starts) <= 1.01 * lead
+
+
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize("startup", [100e-6 + 100e-12, math.nextafter(100e-6, math.inf)])
+def test_cold_start_near_zero_lead_keeps_both_published_crossings(method, startup):
+    """The intercept may be shorter than a solver step. It must not give the ramp a head start."""
+    request, edge, delay, rise = 1.5e-3, 5e-12, 8e-3, 800e-6
+    select = ((0.0, 0.0), (request, 0.0), (request + edge, 2.0))
+    circuit = Circuit((3.3, 0.0), (0.0, 0.0), 0.0, mode=3.3, load_ohm=100.0, pr1=select, held=(0.0, 0.0),
+                      declared={"switchover_delay": delay, "reverse_response": 10e-9,
+                                "startup_delay": startup, "startup_rise": rise},
+                      duration_s=request + delay + startup + 1.1 * rise / 0.8, step_s=delay / 3,
+                      solver={"method": method})
+    wave = solve(circuit)
+    # OUT is clamped at zero. The drop across the path measures the ramp ceiling.
+    origin = request + edge / 2 + delay
+    fractions = [amps * circuit.parameters["on_resistance"] / 3.3 for amps in wave.currents[0]]
+    assert not any(wave.currents[1])
+    assert all(amps == 0 for time, amps in zip(wave.time, wave.currents[0], strict=True) if time < origin)
+    assert fractions[-1] == pytest.approx(1.0)
+    for share, expected in ((0.1, startup), (0.9, startup + rise)):
+        # Check the measured slope on both sides of each crossing, even on a sparse grid.
+        after = next(i for i, fraction in enumerate(fractions) if fraction >= share)
+        for i in (after - 1, after):
+            assert 0 < fractions[i] < 1
+            assert wave.time[i] - origin == pytest.approx(expected + (fractions[i] - share) * rise / 0.8,
+                                                          abs=0.01 * startup)
+
+
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_brief_deselection_restarts_a_partial_cold_ramp(method):
+    """The first ramp reaches 40 %. The next one starts from the empty rail after a fresh delay."""
+    start, edge, delay = 50e-6, 5e-12, 10e-6
+    cancel = start + delay + 400e-6
+    retry = cancel + 125e-9
+    select = ((0.0, 0.0), (start, 0.0), (start + edge, 2.0), (cancel, 2.0),
+              (cancel + edge, 0.0), (retry, 0.0), (retry + edge, 2.0))
+    circuit = Circuit((3.3, 0.0), (0.0, 0.0), 0.0, mode=3.3, pr1=select, held=(0.0, 0.0), load_ohm=100.0,
+                      declared={"switchover_delay": delay, "reverse_response": 20e-6,
+                                "startup_delay": 100e-6 + 100e-12, "startup_rise": 800e-6},
+                      duration_s=retry + delay + 2.5e-3, step_s=0.5e-3, solver={"method": method})
+    wave = solve(circuit)
+    origin = retry + edge / 2 + delay
+    full = 3.3 / circuit.parameters["on_resistance"]
+    samples = list(zip(wave.time, wave.currents[0], strict=True))
+    assert max(i for t, i in samples if t < retry) == pytest.approx(0.4 * full, rel=0.01)
+    assert retry < next(t for t, i in samples if t >= retry and i > 0) <= origin + 0.01 * delay
+    assert all(i == 0 for t, i in samples if retry <= t < origin)
+    # On the 1 ms linear ramp, the voltage drop gives the elapsed fraction directly.
+    intercepts = [t - origin - i / full * 1e-3 for t, i in samples if t >= origin and 0.1 * full < i < 0.9 * full]
+    assert intercepts and max(abs(t - 100e-12) for t in intercepts) <= 0.01 * delay
+    assert wave.currents[0][-1] == pytest.approx(full)
+    assert not any(wave.currents[1])
 
 
 def warm_gaps(wave: Wave, threshold: float):

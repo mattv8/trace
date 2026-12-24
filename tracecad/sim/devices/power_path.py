@@ -128,6 +128,8 @@ class _Times:
     lead: Callable[[str], str]  # From turn-on to the start of the ramp.
     ramp: Callable[[str], str]  # From zero to full output.
     shortest: float
+    longest_switch: float
+    ramp_start: float = -1.0  # Negative intercept for an empty output.
 
 
 def _startup(delay: float, rise: float) -> tuple[float, float]:
@@ -315,15 +317,13 @@ class _BreakBeforeMake:
         rides_out = p["reverse_response"] - _OPENING * self._within_s
         reverse = self._state(f"reverse{path}", (f"{on} && {blocked} ? 1/{rides_out:.17g}"
                                                  f" : {self._at_once(f'reverse{path}', '0')}"), "0")
-        timer, delay = f"v({self._node(f'timer{path}')})", self._times.switchover(self._volts(self._inputs[path]))
-        self._state(f"timer{path}", (f"{engaged} ? min(1/{delay},{self._at_once(f'timer{path}', str(_FINISHED))})"
-                                     f" : {self._at_once(f'timer{path}', '0')}"), f"{engaged} ? {_FINISHED} : 0")
-        # A rapid reset can overshoot zero. Starting from below it would add time to the next gap.
         last, own, other = (self._done(role) for role in (f"engaged{path}", f"on{path}", f"on{3 - path}"))
+        ready = f"({chosen} && !{blocked} && {other}<{_OPEN} && {own}<{_OPEN})"
+        timer, empty = self._timer(path, ready, engaged)
         self._decide(
             f"engaged{path}",
             (f"!({chosen} && {other}<{_OPEN}) ? 0 : ({blocked} ? ({on} && {reverse}<1 ? {last} : 0)"
-             f" : (abs({timer})<{_EMPTY} && {own}<{_OPEN} ? 1 : {last}))"),
+             f" : ({empty} && {own}<{_OPEN} ? 1 : {last}))"),
             f"{chosen} && !{blocked}")
         self._decide(f"on{path}", f"{engaged} && {timer}>=1", engaged, _GATE_FACTOR * self._within_s)
         moved = self._moved(f"on{path}")
@@ -333,6 +333,61 @@ class _BreakBeforeMake:
         # repeat such a step in shorter ones. A real crossing remains there, and a false one becomes small.
         crossing = self._hysteresis(above, 0, _BACKWARDS_V, self._done(f"backwards{path}"))
         self._decide(f"backwards{path}", f"{on} ? {crossing} : 0", "0")
+
+    def _timer(self, path: int, ready: str, engaged: str) -> tuple[str, str]:
+        """Time a full passage even when a short interruption leaves a signed charge behind."""
+        # Allow a quarter of a decision for the last part of a discharge. The unscaled
+        # timer takes fourteen lags; longer delays have more room for a scaled timer.
+        reset_s = self._within_s / 64
+        # A small residual on a slow timer can still be many decision times. Store enough
+        # volts per delay that the empty band represents at most one reset lag.
+        scale = max(1.0, _EMPTY * self._times.longest_switch / reset_s)
+        role = f"timer{path}" if scale == 1 else f"charge{path}"
+        charge = f"v({self._node(role)})"
+        # Trap can jump back and forth across the empty band in long steps. Watching only
+        # the magnitude misses those jumps as soon as the first decision has settled.
+        waiting = f"{ready} && !{engaged}"
+        self._decide(f"clearing{path}", f"{waiting} && {charge}>={_EMPTY}", "0", 4 * reset_s)
+        self._decide(f"returning{path}", f"{waiting} && {charge}<=-{_EMPTY}", "0", 4 * reset_s)
+        delay = self._times.switchover(self._volts(self._inputs[path]))
+        rest = str(scale * _FINISHED)
+        self._state(role, (f"{engaged} ? min({scale:.17g}/{delay},{self._at_once(role, rest)})"
+                           f" : ({ready} ? -{charge}/{reset_s:.17g} : {self._at_once(role, '0')})"),
+                    f"{engaged} ? {rest} : 0")
+        phase = charge
+        if scale > 1:
+            phase = self._function(f"timer{path}", f"{charge}/{scale:.17g}")
+            # At this resolution one wide gate step can cover the end of the delay and
+            # the first current. Resolve the same crossing in one decision lag. This
+            # observer only controls steps; it never enables the gate.
+            self._decide(f"timed{path}", f"{engaged} && {phase}>=1", engaged, self._within_s / 4)
+        if "switchover_delay_1v8" in self._limits and self._times.shortest < self._times.longest_switch:
+            self._sample_delay(path, delay, f"{engaged} && {phase}<1")
+        return phase, f"abs({charge})<{_EMPTY}"
+
+    def _sample_delay(self, path: int, delay: str, active: str) -> None:
+        """Resolve changes of the TPS2116's rate while it times a transfer. The timer and gates never read these observers.
+
+        Even on a linear ramp of D, integrating 1/D on a coarse grid finishes early. Its relative quadrature
+        error is of order (ΔD/D)². A turn in log D makes the solver shorten steps for relative changes of D,
+        in either direction. Two projections keep it watching where either one turns around. Their lags let
+        the solver cross an abrupt change without resolving every intermediate voltage.
+        """
+        width, longest = self._within_s, self._times.longest_switch
+        # Follow D over one delay. Watch both ends of a moving interval, including cancellation.
+        level = self._function(f"delay{path}", f"{delay}/{longest:.17g}")
+        average = f"average{path}"
+        past = self._state(average, f"({level}-v({self._node(average)}))/{delay}", level)
+        varying = f"varying{path}"
+        self._decide(varying, f"{active} && abs({level}-{past})>{width / longest:.17g}", "0", width / 4)
+        # Aim for an error below one decision at the logarithmic centre of the table. This is a sampling
+        # estimate, not a bound: a step spanning whole turns can hide a change.
+        centre = math.sqrt(self._times.shortest * longest)
+        radians = math.sqrt(centre / width)
+        angle = self._function(f"angle{path}", f"{radians:.17g}*ln({delay}/{centre:.17g})")
+        for projection in ("sin", "cos"):
+            target = f"0.5+0.5*{self._moved(varying)}*{projection}({angle})"
+            self._decide(f"{projection}{path}", target, "0.5", width / 2)
 
     def _warm_start(self, conducting: str, output: str) -> str:
         """Remember the last accepted rail choice before either gate conducts, through the whole turn-off."""
@@ -365,7 +420,7 @@ class _BreakBeforeMake:
         return self._is("warm")
 
     def _soft_start(self) -> None:
-        """Cold start: from -1 to 0 the turn-on delay, from 0 to 1 the output ceiling as a share of the input."""
+        """Cold start: up to zero the lead, then the output ceiling as a share of the input."""
         first, second = self._inputs.values()
         ramp, output = f"v({self._node('ramp')})", self._volts(self._output)
         # The input of the conducting path. Comparing two open paths would follow numerical noise.
@@ -374,15 +429,23 @@ class _BreakBeforeMake:
         # the ramp; it cannot leave a half-reset ramp if the rail falls just as the gate opens.
         conducting = f"({self._done('on1')}>={_OPEN} || {self._done('on2')}>={_OPEN})"
         warm = self._warm_start(conducting, output)
-        rises = self._decide("rises", f"{ramp}>=0")
+        cold = f"{conducting} && !{warm}"
+        reset = f"{self._times.ramp_start:.17g}"
+        if self._times.ramp_start > -1:
+            # A short lead is the negative part of the same line. Switching away
+            # from 1/lead after crossing zero could skip most of the ramp in one step.
+            self._decide("rises", f"{cold} && {ramp}>=0")
+            climb = f"1/{self._times.ramp(supply)}"
+        else:
+            rises = self._decide("rises", f"{ramp}>=0")
+            climb = f"({rises} ? 1/{self._times.ramp(supply)} : 1/{self._times.lead(supply)})"
         self._decide("finished", f"{ramp}>=1")
-        at_start = "-1"
+        at_start = reset
         if self._output_held:
-            stands = f"({output}<={_DISCHARGED_V:g} ? -1 : min({output}/{supply},{_FINISHED}))"
-            at_start = f"({conducting} ? {stands} : -1)"
-        climb = f"({rises} ? 1/{self._times.ramp(supply)} : 1/{self._times.lead(supply)})"
-        self._state("ramp", (f"{conducting} && !{warm} ? min({climb},{self._at_once('ramp', str(_FINISHED))})"
-                             f" : {self._at_once('ramp', '-1')}"), at_start)
+            stands = f"({output}<={_DISCHARGED_V:g} ? {reset} : min({output}/{supply},{_FINISHED}))"
+            at_start = f"({conducting} ? {stands} : {reset})"
+        self._state("ramp", (f"{cold} ? min({climb},{self._at_once('ramp', str(_FINISHED))})"
+                             f" : {self._at_once('ramp', reset)}"), at_start)
 
     def _probe(self, path: int) -> str:
         return f"v{'primary' if path == 1 else 'secondary'}z{self._index}"
@@ -534,7 +597,11 @@ class PowerMux:
         PowerMux.validate(part.parameters)
         p = part.parameters
         lead, ramp = _startup(p["startup_delay"], p["startup_rise"])
-        times = _Times(_constant(p["switchover_delay"]), _constant(lead), _constant(ramp), min(p["switchover_delay"], lead, ramp))
+        delay = p["switchover_delay"]
+        # The difference that gives the lead can approach zero without any declared
+        # time being short. It must not set the pace of every switching decision.
+        shortest = min(delay, p["startup_delay"], p["startup_rise"])
+        times = _Times(_constant(delay), _constant(lead), _constant(ramp), shortest, delay, max(-1.0, -lead / ramp))
         return _BreakBeforeMake(index, part.nodes, p, times, output_held=output_held).emit()
 
 
@@ -624,7 +691,7 @@ class TPS2116:
         p = part.parameters
         delays = [p[name] for name in ("switchover_delay_1v8", "switchover_delay", "switchover_delay_5v")]
         leads, ramps = zip(*(_startup(delay, rise) for delay, rise in _TPS2116_STARTUP_S), strict=True)
-        times = _Times(_published(*delays), _published(*leads), _published(*ramps), min(delays))
+        times = _Times(_published(*delays), _published(*leads), _published(*ramps), min(delays), max(delays))
         limits = {**p, "mode_low": _MODE_LOW_MAX_V, "mode_high": _MODE_HIGH_MIN_V,
                   "restart_voltage": _TPS2116_FIXED["restart_voltage"].typ}
         *nodes, second_output = part.nodes
