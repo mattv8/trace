@@ -80,7 +80,7 @@ def _without_bias(design: dict) -> dict:
 def test_the_memory_does_not_disturb_a_part_inside_its_data(part):
     late, complete = (solve(_circuit(part, _transient(_surge(1.9), start)), {}).wave for start in (RECORD_FROM_S, None))
     first = next(index for index, time in enumerate(complete["x"]) if time >= RECORD_FROM_S)
-    assert late["x"] == pytest.approx(complete["x"][first:], rel=1e-12)
+    assert late["x"] == pytest.approx(complete["x"][first:], rel=1e-12, abs=0)
     for now, before in zip(late["traces"], complete["traces"], strict=True):
         assert now["values"] == pytest.approx(before["values"][first:], rel=1e-9, abs=1e-12)
 
@@ -114,7 +114,7 @@ def test_small_signals_keep_their_result():
     sweep = {"start": hertz, "stop": 2 * hertz, "points": 3}
     source = {"id": "drive", "net": "IN", "kind": "dc", "value": volts, "ac": 1.0}
     wave = solve(_circuit(CAPACITOR, {"analysis": "ac", "sources": [source], "sweep": sweep}, ohm="1m"), {}).wave
-    assert wave["traces"][1]["values"][0] / (2 * math.pi * hertz) == pytest.approx(1e-6 * 0.6, rel=1e-6)
+    assert wave["traces"][1]["values"][0] / (2 * math.pi * hertz) == pytest.approx(1e-6 * 0.6, rel=1e-6, abs=0)
 
 
 @pytest.mark.parametrize("record_from_s", [None, RECORD_FROM_S])
