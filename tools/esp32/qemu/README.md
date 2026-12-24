@@ -1266,7 +1266,8 @@ the model does not imitate it. Before patch 0021 it sent what lay behind the reg
 of the host, and wrote a longer answer there.
 
 The other controllers have the same limit without a record. They have no device in the lab, and with
-DMA, which the model does not have, a longer phase is ordinary there.
+DMA, which the model does not have, a longer phase is ordinary there. Before patch 0021, 4 KB on SPI2
+ended the emulator with a segmentation fault.
 
 Patch 0021 also changes QEMU's flash itself where the datasheet leaves no doubt. It takes one
 command each time it is selected. An erase takes the whole sector or block around its address (7.17
