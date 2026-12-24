@@ -448,4 +448,5 @@ class SimulationSpec(Contract):
             study.check_circuit(corners=[corner.id for corner in bench.corners],
                                 sources=[source.id for source in bench.sources],
                                 loads=[load.id for load in bench.loads if load.id is not None],
-                                models={ref: binding.model for ref, binding in self.bindings.items()})
+                                models={ref: binding.model for ref, binding in self.bindings.items()},
+                                networks={entry.id for entry in self.interconnect or []})

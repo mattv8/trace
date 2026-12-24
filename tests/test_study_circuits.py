@@ -639,10 +639,23 @@ def test_a_study_changes_nothing_about_the_design_that_declares_it():
 
 @pytest.mark.parametrize("target, message", [
     (variation("R9"), "study binding"), ({"kind": "source", "id": "other"}, "study source"), ({"kind": "load_scale", "id": "x"}, "study load"),
-    ({"kind": "interconnect_scale", "id": "x", "name": "resistance"}, "interconnect")])
+    ({"kind": "interconnect_scale", "id": "x", "name": "resistance"}, "study interconnect")])
 def test_targets_that_the_circuit_does_not_have_are_refused(target, message):
     with pytest.raises(ValueError, match=message):
         bench_problem(on_reference({"parameters": [parameter("x", 1.0, 0.5, 2.0, target)]}), "study")
+
+
+def test_a_mistyped_network_is_refused_when_the_design_is_loaded():
+    design = json.loads((EXAMPLES / "interconnect/plane-feed/design.json").read_text())
+    [network] = design["simulation_spec"]["interconnect"]
+    for name, known in ((network["id"], True), (network["id"] + "x", False)):
+        copper = parameter("copper", 1.0, 0.5, 2.0, {"kind": "interconnect_scale", "id": name, "name": "resistance"}, unit="")
+        design["simulation_spec"]["studies"] = [{"id": "study", "bench": "load-step", "one_at_a_time": {}, "parameters": [copper]}]
+        if known:
+            assert SimulationSpec.model_validate(design["simulation_spec"]).studies
+        else:
+            with pytest.raises(ValueError, match="unknown study interconnect"):
+                SimulationSpec.model_validate(design["simulation_spec"])
 
 
 def test_fields_that_are_null_count_as_missing():
