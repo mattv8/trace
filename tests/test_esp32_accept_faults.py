@@ -21,6 +21,19 @@ from tracecad.esp32 import accept, accept_faults, emulator, faults
 def world(tmp_path):
     return build_world(tmp_path)
 
+
+@pytest.fixture(scope="module")
+def clean_fault_run(tmp_path_factory):
+    root = tmp_path_factory.mktemp("clean-fault-run")
+    runs_root = root / "runs-root"
+    runs_root.mkdir()
+    shared_world = build_world(root)
+    clean_taps(shared_world)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(accept.runs, "RUNS_ROOT", runs_root)
+        result = run_faults(shared_world)
+    return shared_world, result, read_record(shared_world, result.record_sha256)
+
 FAULT_END = 20_000_000_000
 TRIGGER = "gpio25=H+125000000"
 FIRE = 1_125_000_000
@@ -329,9 +342,8 @@ def test_the_recorded_environment_names_the_schedule_only_when_there_is_one():
 
 # ---- the command --------------------------------------------------------------------------------------------------
 
-def test_three_clean_runs_of_every_case_pass_and_list_each_closure(world):
-    clean_taps(world)
-    result = run_faults(world)
+def test_three_clean_runs_of_every_case_pass_and_list_each_closure(clean_fault_run):
+    _, result, _ = clean_fault_run
     assert [item.id for item in result.scenarios] == [case.id for case in accept_faults.CASES]
     assert result.gate.passed, result.gate.blockers
     assert all(item.closures for item in result.scenarios)
@@ -340,20 +352,16 @@ def test_three_clean_runs_of_every_case_pass_and_list_each_closure(world):
     assert result.stored
 
 
-def test_the_stored_record_has_one_scenario_per_case_and_confirms_each_poke(world):
-    clean_taps(world)
-    result = run_faults(world)
-    record = read_record(world, result.record_sha256)
+def test_the_stored_record_has_one_scenario_per_case_and_confirms_each_poke(clean_fault_run):
+    _, _, record = clean_fault_run
     assert [item.id for item in record.scenarios] == list(EXPECTED_ACTIONS)
     pokes = [item for item in record.interventions if item.kind == "guest-state"]
     assert len(pokes) == 5
     assert all(item.count == 1 and item.confirmed_by for item in pokes)
 
 
-def test_command_cases_match_fault_gate_policy(world):
-    clean_taps(world)
-    result = run_faults(world)
-    record = read_record(world, result.record_sha256)
+def test_command_cases_match_fault_gate_policy(clean_fault_run):
+    _, result, record = clean_fault_run
     assert result.gate.passed, result.gate.blockers
     for case, scenario in zip(accept_faults.CASES, record.scenarios, strict=True):
         assert tuple(check.name for check in scenario.checks) == evidence.FAULT_CHECKS
@@ -364,12 +372,11 @@ def test_command_cases_match_fault_gate_policy(world):
         assert interventions[0].kind == ("guest-state" if action == "poke" else "environment")
 
 
-def test_every_case_is_launched_with_its_schedule_three_times(world):
-    clean_taps(world)
-    run_faults(world)
+def test_every_case_is_launched_with_its_schedule_three_times(clean_fault_run):
+    shared_world, _, _ = clean_fault_run
     expected = [f"esp32,trace-end-ns={FAULT_END},trace-faults={schedule}"
                 for schedule in SCHEDULES.values() for _ in range(3)]
-    assert machine_values(world) == expected
+    assert machine_values(shared_world) == expected
 
 
 def test_a_case_with_an_unmodelled_write_fails_modelled_and_the_others_stay_listed(world):

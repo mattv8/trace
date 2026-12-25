@@ -426,10 +426,14 @@ are the same.
 
 ### Command
 
-`python -m tracecad.sim.study DESIGN --study ID` accepts `--workers N`,
-`--timeout S` for one case (60), `--report FILE` and `--replay CASE`. It exits
-with 0 for `PASS` or an identical replay, 1 otherwise, and 2 for refused input,
-such as a report file that cannot be written.
+`python -m tracecad.sim.study DESIGN --study ID` (and
+`tracecad study PROJECT --study ID`) accepts `--workers N|auto`, `--timeout S`
+for one case (60), `--report FILE` and `--replay CASE`. `--workers` defaults to
+`auto`, which sizes the pool from the host's physical or performance cores and
+its permitted memory, task and file-descriptor limits (at most 64 workers;
+`--replay` uses 1 unless `--workers N` is given). It exits with 0 for `PASS` or
+an identical replay, 1 otherwise, and 2 for refused input, such as a report
+file that cannot be written.
 
 ### Python
 

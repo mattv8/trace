@@ -28,6 +28,7 @@ from typing import Literal, NamedTuple, get_args
 from pydantic import BaseModel, TypeAdapter
 
 from . import service
+from .host import MAX_WORKERS, pool_capacity, worker_request
 from .supervision import Ending, supervise
 
 AxisValue = str | int | float
@@ -38,7 +39,6 @@ Outcome = tuple[Mapping[str, float], Sequence[str], Mapping[str, str]]
 Evaluate = Callable[["Case"], Outcome]
 
 SCHEMA = "trace-case-matrix/2"
-MAX_WORKERS = 64
 _PACKAGE = Path(__file__).resolve().parents[1]
 _ID_TEXT = re.compile(r"[A-Za-z0-9_.+-]+")
 _REASON_LENGTH = 500
@@ -421,7 +421,8 @@ class Gate:
 
     def _parser(self) -> argparse.ArgumentParser:
         parser = argparse.ArgumentParser(description=f"{self.title}: {len(self.cases)} cases, all of which must pass.")
-        parser.add_argument("--workers", type=int, default=1, help="cases to solve at the same time (default 1)")
+        parser.add_argument("--workers", type=worker_request, metavar="N|auto",
+                            help="cases to solve at the same time (default: auto, as many as this host can run)")
         parser.add_argument("--out", type=Path, metavar="FILE", help="write the JSON report")
         parser.add_argument("--identity", type=_fact, action="append", default=[], metavar="NAME=VALUE",
                             help="state a fact that all parts must share, such as the commit; repeat for more")
@@ -438,8 +439,11 @@ class Gate:
         def show(result: CaseResult) -> None:
             print(f"[{next(count)}/{total}] {result.status:<11} {result.elapsed_s:6.2f} s  {result.case.id}", flush=True)
 
-        return run_matrix(self.cases, self.evaluate, workers=options.workers, timeout_s=self.timeout_s,
-                          identity=self._facts(options), shard=options.shard, on_result=show, **self._rules())
+        # Both callbacks can load numerical libraries with persistent thread pools.
+        facts, rules = self._facts(options), self._rules()
+        workers = pool_capacity() if options.workers is None else options.workers
+        return run_matrix(self.cases, self.evaluate, workers=workers, timeout_s=self.timeout_s,
+                          identity=facts, shard=options.shard, on_result=show, **rules)
 
     def _merge(self, options: argparse.Namespace) -> MatrixReport:
         reports = [MatrixReport.from_json(path.read_text(encoding="ascii")) for path in options.merge]

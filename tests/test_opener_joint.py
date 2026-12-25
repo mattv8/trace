@@ -13,6 +13,7 @@ from converter_designs import REGULATOR, current, solve
 from tracecad.engine import Design
 from tracecad.lab_garage_parts import BULK_STORAGE
 from tracecad.sim import models, service
+from tracecad.sim.backends import ngspice
 from tracecad.sim.devices import versions
 from tracecad.sim.study.designs import screening
 from tracecad.sim.study.space import Space
@@ -49,7 +50,7 @@ def case_with(design, **changes):
 
 def solved(design, vector):
     study = study_of(design)
-    solution = service.solve(case_design(design, study, Space(study).values(vector)), {})
+    solution = service.solve(case_design(design, study, Space(study).values(vector)), {}, ngspice.MAX_TIMEOUT_SECONDS)
     return {check["name"]: check for check in solution.checks()}
 
 

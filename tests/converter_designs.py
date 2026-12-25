@@ -11,6 +11,7 @@ import numpy as np
 from converter_reference import Control, Plant, dropout_voltage
 
 from tracecad.sim import models, service
+from tracecad.sim.backends import ngspice
 from tracecad.sim.compiler import compile_circuit
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import buck_loop
@@ -233,7 +234,7 @@ def solve(converter: Converter, bench: dict, input_capacitor: dict | None = None
 
 def waveforms(circuit: dict) -> dict[str, np.ndarray]:
     """Every solver sample by probe name; `x` is the axis."""
-    solution = service.solve(circuit, {})
+    solution = service.solve(circuit, {}, ngspice.MAX_TIMEOUT_SECONDS)
     traces = {trace["name"]: np.array(trace["values"]) for trace in solution.wave["traces"]}
     return {"x": np.array(solution.wave["x"]), **traces}
 

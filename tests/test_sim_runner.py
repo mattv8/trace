@@ -1,6 +1,10 @@
+import math
+import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -37,6 +41,28 @@ def test_reads_all_vectors_and_points():
 def test_rejects_incomplete_or_nonfinite_raw(raw):
     with pytest.raises(ValueError):
         ngspice._parse_raw(raw.encode())
+
+
+@pytest.mark.parametrize(("flags", "values"), [
+    ("real", "0 0\n1\n2 3\n1 1\n3\n4"),
+    ("real", "0 0\n1\n2\n2 1\n3\n4"),
+    ("real", "0 0 1\n1\n2\n1 1\n3\n4"),
+    ("real", "0 0\n1\n2\n1 1\n3\n4\n5"),
+    ("real", "0 0\n1\n2\n1 1\n3\n1e999"),
+    ("complex", "0 0,0\n1,0\n2,0\n1 1,0\n3,0\n4, 0"),
+    ("complex", "0 0,0\n1,0\n2,0\n1 1,0\n3,0\n4,0,1"),
+    ("complex", "0 0,0\n1,0\n2,0\n1 1,0\n3,0\n4,nan"),
+    ("complex", "0 0,0\n1,0\n2,0\n1 1,0\n3,0\n4"),
+])
+def test_rejects_malformed_raw_rows(flags, values):
+    header = RAW.partition("Values:\n")[0].replace("Flags: real", f"Flags: {flags}")
+    with pytest.raises(ValueError, match="Invalid or incomplete simulation output"):
+        ngspice._parse_raw(f"{header}Values:\n{values}\n".encode())
+
+
+def test_raw_keeps_negative_zero_and_accepts_ascii_field_separators():
+    raw = RAW.replace("\t4\n", "\n\x1f-0\x1f\r\n")
+    assert math.copysign(1, ngspice._parse_raw(raw.encode())["values"][-1][-1]) == -1
 
 
 def test_imported_models_fail_closed(monkeypatch):
@@ -366,6 +392,76 @@ def test_real_singular_matrix_fails_closed():
         ngspice.run(compiled, {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]})
 
 
+def install_solver(path, version, on_probe="", on_run=""):
+    path.write_text(
+        '#!/bin/sh\nif [ "$2" = --version ]; then\n'
+        '    echo probe >> "$0.probes"\n'
+        f'    {on_probe}\n    echo ngspice-{version}\n    exit 0\nfi\n'
+        f"{on_run}\ncat > result.raw <<'EOF'\n{RAW}EOF\n"
+    )
+    path.chmod(0o755)
+
+
+def solve_version():
+    return ngspice._solve("Trace electrical analysis\n.tran 1 1", ["v(n1)", "v(n2)"], False)[1]
+
+
+def test_queries_version_once_per_binary_even_when_replaced_with_same_size_and_time(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    solver, replacement = tmp_path / "ngspice", tmp_path / "upgrade"
+    install_solver(solver, "45")
+    install_solver(replacement, "47")
+    stamp = solver.stat().st_mtime_ns
+    os.utime(replacement, ns=(stamp, stamp))
+    assert solve_version() == solve_version() == "45"
+    replacement.replace(solver)
+    assert solve_version() == solve_version() == "47"
+    assert (tmp_path / "ngspice.probes").read_text().splitlines() == ["probe", "probe"]
+
+
+def test_a_failed_probe_is_retried(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    install_solver(tmp_path / "ngspice", "47", on_probe='[ -e "$0.ready" ] || exit 1')
+    with pytest.raises(ValueError, match="Unable to determine ngspice version"):
+        solve_version()
+    (tmp_path / "ngspice.ready").touch()
+    assert solve_version() == "47"
+
+
+def test_concurrent_version_requests_share_one_probe(tmp_path):
+    solver = tmp_path / "ngspice"
+    install_solver(solver, "47")
+    start = Barrier(4, timeout=5)
+
+    def query():
+        start.wait()
+        return ngspice._version(str(solver))
+
+    with ThreadPoolExecutor(4) as pool:
+        results = [pool.submit(query) for _ in range(4)]
+        assert [result.result() for result in results] == ["47"] * 4
+    assert (tmp_path / "ngspice.probes").read_text().splitlines() == ["probe"]
+
+
+def test_refuses_a_plot_from_a_different_version_even_if_the_path_is_restored(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    install_solver(tmp_path / "ngspice", "45")
+    plot = RAW.replace("Date: today", "Command: ngspice-47, Build").encode()
+    monkeypatch.setattr(ngspice, "_execute", lambda *_: plot)
+    with pytest.raises(ValueError, match="ngspice"):
+        solve_version()
+
+
+@pytest.mark.parametrize("when", ["on_probe", "on_run"])
+def test_refuses_a_result_if_the_solver_changes_during_the_call(tmp_path, monkeypatch, when):
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.defpath)
+    install_solver(tmp_path / "ngspice", "45", **{when: 'mv "$0.next" "$0"'})
+    install_solver(tmp_path / "ngspice.next", "47")
+    with pytest.raises(ValueError, match="ngspice"):
+        solve_version()
+    assert solve_version() == "47"
+
+
 def test_native_uses_isolated_exec_wrapper_without_preexec(monkeypatch):
     executable = ngspice.shutil.which("ngspice")
     if not executable:
@@ -386,7 +482,7 @@ def test_native_uses_isolated_exec_wrapper_without_preexec(monkeypatch):
     execution, kwargs = next(call for call in calls if "circuit.cir" in call[0])
     assert "preexec_fn" not in kwargs
     assert execution[0] == sys.executable
-    assert "-I" in execution and "-n" in execution
+    assert "-I" in execution and "-S" in execution and "-n" in execution
 
 
 def test_native_ignores_local_spiceinit(monkeypatch):
@@ -407,3 +503,145 @@ def test_native_ignores_local_spiceinit(monkeypatch):
         {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]},
     )
     assert wave["traces"][0]["values"] == [1]
+
+
+def test_ordinary_and_explicit_time_limits_reach_native_rlimit_and_wall_deadline(monkeypatch, tmp_path):
+    probe = tmp_path / "rlimit-probe"
+    raw_out = RAW.replace("v(n1)", "v(1)").replace("v(n2)", "v(2)")
+    probe.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, resource\n"
+        "cpu = list(resource.getrlimit(resource.RLIMIT_CPU))\n"
+        "fsize = list(resource.getrlimit(resource.RLIMIT_FSIZE))\n"
+        f"pathlib.Path({str(tmp_path / 'limits.json')!r}).write_text(json.dumps({{'cpu': cpu, 'fsize': fsize}}))\n"
+        f"pathlib.Path('result.raw').write_text({raw_out!r})\n"
+    )
+    probe.chmod(0o755)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: str(probe) if name == "ngspice" else None)
+    monkeypatch.setattr(ngspice, "_version", lambda _: "47")
+
+    original_run = ngspice.subprocess.run
+    deadlines = []
+
+    def record_run(command, **kwargs):
+        if "circuit.cir" in command:
+            deadlines.append(kwargs.get("timeout"))
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(ngspice.subprocess, "run", record_run)
+    design = {
+        "name": "divider",
+        "components": [
+            {"ref": "R1", "value": "1k", "pins": {"1": "N1", "2": "N2"}},
+            {"ref": "R2", "value": "1k", "pins": {"1": "N2", "2": "GND"}},
+        ],
+        "simulation_spec": {
+            "version": 1,
+            "ground": "GND",
+            "bindings": {
+                "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+                "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+            },
+            "testbenches": [{
+                "id": "b",
+                "analysis": "tran",
+                "duration_s": 1.0,
+                "step_s": 1.0,
+                "sources": [{"id": "s", "net": "N1", "kind": "dc", "value": 3.0}],
+                "probes": [
+                    {"id": "p1", "kind": "voltage", "net": "N1"},
+                    {"id": "p2", "kind": "voltage", "net": "N2"},
+                ],
+            }],
+        },
+    }
+    import json
+
+    service.solve(design, {"bench": "b", "corner": "nominal"})
+    ordinary_limits = json.loads((tmp_path / "limits.json").read_text())
+    service.solve(design, {"bench": "b", "corner": "nominal"}, 120)
+    extended_limits = json.loads((tmp_path / "limits.json").read_text())
+
+    expected_fsize = [16 * 1024 * 1024 + 1, 16 * 1024 * 1024 + 1]
+    assert ngspice.MAX_RAW_BYTES == 16 * 1024 * 1024
+    assert ngspice.MAX_POINTS == 100_000
+    assert deadlines == [20.0, 120.0]
+    assert ordinary_limits == {"cpu": [20, 21], "fsize": expected_fsize}
+    assert extended_limits == {"cpu": [120, 121], "fsize": expected_fsize}
+
+
+def test_explicit_time_limit_reaches_isolated_container_ulimit_and_wall_deadline(monkeypatch):
+    image = "sha256:" + "a" * 64
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", image)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
+    seen = []
+    valid_out = (
+        b"Title: test\nCommand: ngspice-47\nFlags: real\nNo. Variables: 1\nNo. Points: 1\n"
+        b"Variables:\n0 v(in) voltage\nValues:\n0 1\n\nNote: done\n"
+    )
+
+    def capture_io(command, deck, name, timeout_s=None):
+        seen.append((command, timeout_s))
+        return valid_out, b""
+
+    monkeypatch.setattr(ngspice, "_container_io", capture_io)
+    compiled = {"private": True, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]}
+    bench = {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]}
+
+    ngspice.run(compiled, bench)
+    ngspice.run(compiled, bench, timeout_s=120)
+
+    ordinary_cmd, ordinary_timeout = seen[0]
+    extended_cmd, extended_timeout = seen[1]
+    assert ordinary_cmd[ordinary_cmd.index("--ulimit") + 1] == "cpu=20:21"
+    assert ordinary_timeout is None
+    assert extended_cmd[extended_cmd.index("--ulimit") + 1] == "cpu=120:121"
+    assert extended_timeout == 120.0
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_explicit_time_limit_kills_overrun_and_fails_closed(monkeypatch, tmp_path, private):
+    import time
+
+    solver = tmp_path / "slow-solver"
+    solver.write_text("#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\nexec sleep 5\n")
+    solver.chmod(0o755)
+    cleaned = []
+    original_run = ngspice.subprocess.run
+
+    def track_cleanup(command, **kwargs):
+        if len(command) >= 4 and command[1:3] == ["rm", "-f"]:
+            cleaned.append(command[3])
+            return None
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(ngspice.subprocess, "run", track_cleanup)
+    monkeypatch.setattr(ngspice, "_version", lambda _: "47")
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: str(solver))
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+
+    compiled = {"private": private, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]}
+    bench = {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]}
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="imulation failed or exceeded its limits$"):
+        ngspice.run(compiled, bench, timeout_s=0.15)
+    assert time.monotonic() - started < 2.0
+    if private:
+        assert len(cleaned) == 1 and cleaned[0].startswith("tracecad-ngspice-")
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("invalid_limit", [0, -1, 121, float("inf"), float("nan"), True, "20"])
+def test_invalid_or_unbounded_time_limit_fails_closed(monkeypatch, private, invalid_limit):
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: "/usr/bin/ngspice")
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
+    monkeypatch.setattr(ngspice, "_version", lambda _: "47")
+    monkeypatch.setattr(ngspice.subprocess, "run", lambda *a, **k: pytest.fail("native solver started on invalid limit"))
+    monkeypatch.setattr(ngspice.subprocess, "Popen", lambda *a, **k: pytest.fail("container started on invalid limit"))
+    compiled = {"private": private, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]}
+    bench = {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]}
+    with pytest.raises(ValueError, match="^Invalid simulation time limit$"):
+        ngspice.run(compiled, bench, timeout_s=invalid_limit)

@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 
 from tracecad.sim import service
+from tracecad.sim.backends import ngspice
 
 Points = tuple[tuple[float, float], ...]
 CLOSED_OHM, OPEN_OHM = 0.01, 1e7  # Of a contact in a supply line.
@@ -110,7 +111,7 @@ class Wave:
 
 def solve(circuit: Circuit) -> Wave:
     """Run a circuit; a ValueError tells why it was refused."""
-    wave = service.solve(circuit.design(), {}).wave
+    wave = service.solve(circuit.design(), {}, ngspice.MAX_TIMEOUT_SECONDS).wave
     trace = {item["name"]: item["values"] for item in wave["traces"]}
     return Wave(wave["x"], trace["out"], (trace["in1"], trace["in2"]), (trace["primary"], trace["secondary"]), trace["pr1"], trace["mode"])
 

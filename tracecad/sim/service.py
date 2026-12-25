@@ -256,11 +256,14 @@ class Solution:
     corner: dict
     compiled: dict
     wave: dict
-    waveform_sha256: str
 
     @property
     def compiled_sha256(self) -> str:
         return _hash(self.compiled)
+
+    @property
+    def waveform_sha256(self) -> str:
+        return _hash(self.wave)
 
     def checks(self) -> list[dict]:
         scopes = [set(m["effects"]) for m in self.compiled["models"].values() if m["kind"] != "port"]
@@ -268,7 +271,7 @@ class Solution:
         return evaluate(self.bench, self.wave, sorted(effects & {self.bench["analysis"]}))
 
 
-def solve(design: dict, settings: dict) -> Solution:
+def solve(design: dict, settings: dict, timeout_s: float | None = None) -> Solution:
     """Solve the selected bench and corner, or raise ValueError with the reason it cannot run."""
     bench, corner, compiled = _compile(design, settings)
     try:
@@ -283,8 +286,8 @@ def solve(design: dict, settings: dict) -> Solution:
         else:
             from .backends import ngspice
 
-            wave = ngspice.run(compiled, bench)
-        return Solution(bench, corner, compiled, wave, _hash(wave))
+            wave = ngspice.run(compiled, bench, timeout_s=timeout_s)
+        return Solution(bench, corner, compiled, wave)
     except ArithmeticError as error:
         raise ValueError(str(error)) from error
     except ValueError as error:

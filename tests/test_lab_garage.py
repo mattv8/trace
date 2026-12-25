@@ -1,8 +1,13 @@
 import hashlib
+import json
 import math
+import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -509,8 +514,8 @@ def test_heavy_command_at_twice_typical_switching_time(returning):
         assert checks["Source handover"]["status"] == "pass"
 
 
-def test_report_records_actual_solver_per_corner_and_scenario_limits():
-    report = run(scenario="sweep")
+def test_report_records_actual_solver_per_corner_and_scenario_limits(reports):
+    report = reports["sweep"]
     assert set(report["solver"]) == set(CORNERS)
     for info in report["solver"].values():
         assert info["version"].startswith("ngspice-")
@@ -549,8 +554,8 @@ def test_handover_checks_current_at_settling_window_boundary():
 
 
 @pytest.mark.parametrize(("scenario", "check_name"), [("decay", "Power-down"), ("handover", "Source handover")])
-def test_power_transitions_pass_real_solver(scenario, check_name):
-    report = run(scenario=scenario)
+def test_power_transitions_pass_real_solver(reports, scenario, check_name):
+    report = reports[scenario]
     assert report["status"] == "simulated"
     assert check(report, check_name) == "pass"
     assert all(item["status"] == "pass" for item in report["checks"]
@@ -616,7 +621,10 @@ def test_bad_capture_fails_width(width):
     assert check(report, "Command pulse width") == "fail"
 
 
-def test_low_voltage_fails_supply():
+def test_low_voltage_fails_supply(monkeypatch):
+    import tracecad.lab_garage as garage
+
+    monkeypatch.setattr(garage, "_TIMEOUT_S", garage._BUDGET_S)
     assert check(run(voltage=4), "Supply rail") == "fail"
 
 
@@ -773,6 +781,208 @@ def test_exhausted_time_budget_is_unavailable(monkeypatch):
     assert (report["status"], report["checks"]) == ("unavailable", [])
 
 
+def _write_fake_ngspice(directory: Path, body: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    script = directory / "fake_ngspice.py"
+    script.write_text(body, encoding="utf-8")
+    launcher = directory / "ngspice"
+    launcher.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -S {shlex.quote(str(script))} \"$@\"\n",
+        encoding="utf-8",
+    )
+    launcher.chmod(0o755)
+    return launcher
+
+
+def _process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    status = Path(f"/proc/{pid}/status")
+    if status.exists():
+        try:
+            text = status.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return False
+        if re.search(r"(?m)^State:\s+Z\b", text):
+            return False
+    return True
+
+
+def test_solve_enforces_kernel_cpu_and_file_size_rlimits(monkeypatch, tmp_path):
+    import tracecad.lab_garage as garage
+
+    record_path = tmp_path / "rlimits.json"
+    rows = [" ".join(["time", *garage._VECTORS])] + [
+        f"{index / 10} " + "0 " * len(garage._VECTORS) for index in range(11)
+    ]
+    payload_path = tmp_path / "valid_out.txt"
+    payload_path.write_text("\n".join(rows) + "\n", encoding="ascii")
+    fake_ngspice = _write_fake_ngspice(
+        tmp_path / "probe",
+        "import json, resource, sys\n"
+        "sys.stdin.read()\n"
+        f"with open({str(record_path)!r}, 'w', encoding='utf-8') as handle:\n"
+        "    json.dump({\n"
+        "        'argv': sys.argv[1:],\n"
+        "        'cpu': list(resource.getrlimit(resource.RLIMIT_CPU)),\n"
+        "        'fsize': list(resource.getrlimit(resource.RLIMIT_FSIZE)),\n"
+        "    }, handle)\n"
+        "sys.stdout.write('** ngspice-47 : Circuit level simulation program\\n')\n"
+        f"with open({str(payload_path)!r}, 'rb') as src, open('out.txt', 'wb') as dst:\n"
+        "    dst.write(src.read())\n",
+    )
+    monkeypatch.setattr(garage.shutil, "which", lambda name: str(fake_ngspice) if name == "ngspice" else None)
+
+    expected_fsize = [512 * 1024 * 1024 + 1, 512 * 1024 * 1024 + 1]
+    assert garage._MAX_OUTPUT_BYTES == 512 * 1024 * 1024
+    assert garage._MAX_DIAGNOSTIC_BYTES == 1024 * 1024
+
+    default_run = garage.solve("tran 0.01 1 0 0.1 uic", 1.0)
+    recorded = json.loads(record_path.read_text(encoding="utf-8"))
+    assert recorded == {"argv": ["-n", "-b"], "cpu": [12, 13], "fsize": expected_fsize}
+    assert default_run.version == "ngspice-47"
+    assert default_run["time"][-1] == 1.0
+
+    extended_run = garage.solve("tran 0.01 1 0 0.1 uic", 1.0, timeout=120.0)
+    recorded = json.loads(record_path.read_text(encoding="utf-8"))
+    assert recorded == {"argv": ["-n", "-b"], "cpu": [120, 121], "fsize": expected_fsize}
+    assert extended_run["time"][-1] == 1.0
+
+
+def test_solve_rejects_invalid_timeout_and_oversized_output_fail_closed(monkeypatch, tmp_path):
+    import tracecad.lab_garage as garage
+
+    spawned = []
+    real_run = garage.subprocess.run
+    monkeypatch.setattr(garage.subprocess, "run", lambda *args, **kwargs: spawned.append((args, kwargs)))
+    for invalid in (0, 0.0, -1, -0.5, math.inf, -math.inf, math.nan, True, False, "12", None):
+        with pytest.raises(garage.LabUnavailable, match="invalid solver time limit"):
+            garage.solve("tran 0.01 1 0 0.1 uic", 1.0, timeout=invalid)
+    assert spawned == []
+    monkeypatch.setattr(garage.subprocess, "run", real_run)
+
+    read_targets = []
+    real_read_text = Path.read_text
+
+    def tracked_read_text(self, *args, **kwargs):
+        if self.name in {"out.txt", "diagnostic.log"}:
+            read_targets.append(self.name)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracked_read_text)
+
+    monkeypatch.setattr(garage, "_MAX_OUTPUT_BYTES", 4096)
+    oversized_out = _write_fake_ngspice(
+        tmp_path / "out_sigxfsz",
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "with open('out.txt', 'wb') as handle:\n"
+        "    handle.write(b'0' * 8192)\n",
+    )
+    monkeypatch.setattr(garage.shutil, "which", lambda name: str(oversized_out) if name == "ngspice" else None)
+    with pytest.raises(garage.LabUnavailable, match="failed or timed out"):
+        garage.solve("tran 0.01 1 0 0.1 uic", 1.0)
+    assert "out.txt" not in read_targets
+
+    ignored_sigxfsz = _write_fake_ngspice(
+        tmp_path / "out_efbig",
+        "import signal, sys\n"
+        "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+        "sys.stdin.read()\n"
+        "try:\n"
+        "    with open('out.txt', 'wb') as handle:\n"
+        "        handle.write(b'0' * 8192)\n"
+        "except OSError:\n"
+        "    pass\n",
+    )
+    monkeypatch.setattr(garage.shutil, "which", lambda name: str(ignored_sigxfsz) if name == "ngspice" else None)
+    read_targets.clear()
+    with pytest.raises(garage.LabUnavailable, match="failed or timed out"):
+        garage.solve("tran 0.01 1 0 0.1 uic", 1.0)
+    assert "out.txt" not in read_targets
+
+    monkeypatch.setattr(garage, "_MAX_OUTPUT_BYTES", 65536)
+    monkeypatch.setattr(garage, "_MAX_DIAGNOSTIC_BYTES", 1024)
+    oversized_diag = _write_fake_ngspice(
+        tmp_path / "diag_oversized",
+        "import sys\n"
+        "sys.stdin.read()\n"
+        "sys.stdout.write('x' * 2048)\n"
+        "sys.stdout.flush()\n",
+    )
+    monkeypatch.setattr(garage.shutil, "which", lambda name: str(oversized_diag) if name == "ngspice" else None)
+    read_targets.clear()
+    with pytest.raises(garage.LabUnavailable, match="failed or timed out"):
+        garage.solve("tran 0.01 1 0 0.1 uic", 1.0)
+    assert read_targets == []
+
+
+def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
+    import time
+
+    pid_file = tmp_path / "solver.pid"
+    fake_ngspice = _write_fake_ngspice(
+        tmp_path / "spinner",
+        "import os, sys\n"
+        "sys.stdin.read()\n"
+        f"tmp = {str(pid_file) + '.tmp'!r}\n"
+        f"dst = {str(pid_file)!r}\n"
+        "with open(tmp, 'w', encoding='ascii') as handle:\n"
+        "    handle.write(str(os.getpid()))\n"
+        "os.replace(tmp, dst)\n"
+        "while True:\n"
+        "    pass\n",
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    caller_tmp = tmp_path / "caller_tmp"
+    caller_tmp.mkdir()
+    caller_code = (
+        "import tracecad.lab_garage as garage\n"
+        f"garage.shutil.which = lambda name: {str(fake_ngspice)!r} if name == 'ngspice' else None\n"
+        "garage.solve('tran 0.01 1 0 0.1 uic', 1.0, timeout=1.0)\n"
+    )
+    caller = subprocess.Popen(
+        [sys.executable, "-c", caller_code],
+        cwd=str(repo_root),
+        env={**os.environ, "TMPDIR": str(caller_tmp), "PYTHONDONTWRITEBYTECODE": "1"},
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    solver_pid = None
+    try:
+        appear_deadline = time.monotonic() + 10.0
+        while not pid_file.exists():
+            assert caller.poll() is None, "caller exited before solver wrote its PID"
+            assert time.monotonic() < appear_deadline, "timed out waiting for solver PID file"
+            time.sleep(0.005)
+        solver_pid = int(pid_file.read_text(encoding="ascii").strip())
+        assert solver_pid != caller.pid
+        os.kill(caller.pid, signal.SIGKILL)
+        caller.wait(timeout=5.0)
+        assert caller.returncode == -signal.SIGKILL
+
+        kill_started = time.monotonic()
+        orphan_deadline = kill_started + 4.0
+        while _process_alive(solver_pid) and time.monotonic() < orphan_deadline:
+            time.sleep(0.02)
+        elapsed = time.monotonic() - kill_started
+        assert not _process_alive(solver_pid), f"orphaned solver PID {solver_pid} survived {elapsed:.2f}s"
+        assert elapsed < 4.0
+    finally:
+        if caller.poll() is None:
+            caller.kill()
+            caller.wait(timeout=5.0)
+        if solver_pid is not None and _process_alive(solver_pid):
+            try:
+                os.kill(solver_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 @pytest.fixture(scope="module")
 def brownout():
     import tracecad.lab_garage as garage
@@ -877,8 +1087,8 @@ def test_handover_rejects_insufficient_measured_load(power_transition, window):
 
 
 @pytest.mark.parametrize("load_ma", [0, 100, 500])
-def test_handover_real_solver_passes_with_load(load_ma):
-    report = run(scenario="handover", load_ma=load_ma)
+def test_handover_real_solver_passes_with_load(reports, load_ma):
+    report = reports["handover"] if load_ma == 100 else run(scenario="handover", load_ma=load_ma)
     assert report["status"] == "simulated"
     assert check(report, "Source handover") == "pass"
     assert all(item["status"] == "pass" for item in report["checks"]), report["checks"]

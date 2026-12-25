@@ -74,15 +74,22 @@ def check_statuses(run):
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
-def test_garage_runs_scenarios_and_faults():
-    from tracecad.lab_garage import capture_identity
+def test_garage_runs_scenarios_and_faults(monkeypatch):
+    from tracecad import lab_garage
     from tracecad.qualification import simulate
 
+    # This test judges results; the 12 s per-solve limit protects the server, and CI machines differ in speed by >2x.
+    monkeypatch.setattr(lab_garage, "_TIMEOUT_S", lab_garage._BUDGET_S)
     report = simulate(example("garage-controller"), "revision")
-    assert report["passed"] and not report["blockers"], report["blockers"]
+    incomplete = [
+        f"Run {index} ({run['status']}): {run['limitations']}"
+        for index, run in enumerate(report["runs"], 1)
+        if run["status"] != "simulated"
+    ]
+    assert report["passed"] and not report["blockers"], "\n".join([*incomplete, *report["blockers"]])
     assert len(report["runs"]) == garage_run_count()
-    assert all(run["stimulus"] == capture_identity() for run in report["runs"])
-    assert all(run["status"] == "simulated" and run["engine"] == "ngspice" for run in report["runs"])
+    assert all(run["stimulus"] == lab_garage.capture_identity() for run in report["runs"])
+    assert not incomplete and all(run["engine"] == "ngspice" for run in report["runs"]), incomplete
     scenarios = {run["settings"]["scenario"] for run in report["runs"]}
     assert REQUIRED_GARAGE_SCENARIOS <= scenarios
     assert {run["settings"]["fault"] for run in report["runs"]} == {"none", "open_led", "open_fuse"}

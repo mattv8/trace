@@ -10,11 +10,13 @@ from itertools import pairwise
 import numpy as np
 import parasitics_reference as reference
 import pytest
+import shapely
 from parasitics_boards import FOUR_LAYERS, TWO_LAYERS, BoardText
 from shapely.geometry import LineString, Point, box
 from shapely.ops import unary_union
 
 from tracecad.sim.parasitics import contacts, crowding
+from tracecad.sim.parasitics import sheet as sheet_module
 from tracecad.sim.parasitics.binding import interconnect
 from tracecad.sim.parasitics.contacts import networks
 from tracecad.sim.parasitics.extraction import extract
@@ -25,6 +27,7 @@ from tracecad.sim.parasitics.loops import Conductors
 from tracecad.sim.parasitics.network import connect, potentials
 from tracecad.sim.parasitics.partial import Piece
 from tracecad.sim.parasitics.ranges import Limits
+from tracecad.sim.parasitics.sheet import Landing, sheet_resistance
 from tracecad.sim.parasitics.stack import checked
 
 RHO = 1.72e-8
@@ -891,3 +894,103 @@ def test_range_covers_the_resistive_plane_from_its_lowest_to_its_highest_frequen
                     for frequency in (result.lowest_hz, 1e3))
     assert formed == pytest.approx(middle, rel=0.03)
     assert slow > 1.2 * middle
+
+
+@pytest.mark.parametrize("radius", [0.05, 0.1, 0.2])
+def test_sheet_mesh_preserves_geos_double_coordinates_and_scalar_fallbacks(radius):
+    plane_area = box(-2, -4, 3, 4)
+    native = sheet_resistance(plane_area, [Landing((float(x), 0.0), radius, radius + 0.075) for x in (0, 1)], 1.0)
+    for scalar in (np.float64, np.float32, np.int64):
+        typed = sheet_resistance(plane_area, [Landing((scalar(x), scalar(0)), radius, radius + 0.075) for x in (0, 1)], 1.0)
+        assert typed == native
+    if radius == 0.1:
+        assert native.most[0][0] == 0.7249982975715397
+    non_native_radius = sheet_resistance(
+        plane_area,
+        [Landing((np.float32(x), np.float32(0)), np.float32(0.25), np.float32(0.325)) for x in (0, 1)],
+        1.0,
+    )
+    assert non_native_radius == sheet_resistance(plane_area, [Landing((float(x), 0.0), 0.25, 0.325) for x in (0, 1)], 1.0)
+
+
+@pytest.mark.parametrize("displacement", [-200.0, 0.0, 200.0])
+def test_sheet_mesh_quadtree_matches_geos_at_cell_boundaries(displacement):
+    area = box(displacement - 2.0, -1.25, displacement + 2.0, 1.25)
+    radius = 0.125
+    boundary = displacement + radius + 0.1
+    part_counts = []
+    for offset in (
+        math.nextafter(boundary, -math.inf),
+        boundary,
+        math.nextafter(boundary, math.inf),
+    ):
+        native_parts = list(sheet_module._Squares(area, {Landing((offset, 0.0), radius, radius + 0.075): radius}).parts())
+        fallback_landing = Landing((offset, 0.0), np.float64(radius), radius + 0.075)
+        geos_parts = list(sheet_module._Squares(area, {fallback_landing: np.float64(radius)}).parts())
+        assert shapely.to_wkb(native_parts).tolist() == shapely.to_wkb(geos_parts).tolist()
+        part_counts.append(len(native_parts))
+    assert part_counts[0] > part_counts[-1]
+    empty_landing = Landing((math.nan, 0.0), radius, radius + 0.075)
+    assert list(sheet_module._Squares(area, {empty_landing: radius}).parts())
+
+
+def test_sheet_mesh_reduction_order_and_joined_cuts(monkeypatch):
+    copper = box(-40, -40, 40, 40).difference(box(-1, -6, 1, 6))
+    landings = [
+        Landing((-4.0, 0.0), 0.25, 0.45),
+        Landing((-3.7, 0.0), 0.25, 0.45),
+        Landing((4.0, 0.0), 0.25, 0.45),
+        Landing((0.0, 9.0), 0.25, 0.45),
+    ]
+    popped = []
+    interior = []
+    equal_degree_ties = 0
+    groups_count = len(sheet_module._joined(landings))
+    original_build = sheet_module._build_mesh
+    original_pop = sheet_module.heapq.heappop
+
+    def point_for(node: int) -> tuple[float, float]:
+        index = node - groups_count
+        return interior[index] if index < len(interior) else (math.inf, math.inf)
+
+    def record_build(triangles, groups):
+        mesh = original_build(triangles, groups)
+        assert mesh.interior == sorted(mesh.interior)
+        interior[:] = mesh.interior
+        return mesh
+
+    def record_pop(queue):
+        nonlocal equal_degree_ties
+        degree, node = event = original_pop(queue)
+        point = point_for(node)
+        if queue and queue[0][0] == degree and queue[0][1] != node:
+            assert point < point_for(queue[0][1])
+            equal_degree_ties += 1
+        popped.append((degree, point))
+        return event
+
+    monkeypatch.setattr(sheet_module, "_build_mesh", record_build)
+    monkeypatch.setattr(sheet_module.heapq, "heappop", record_pop)
+    first = sheet_resistance(copper, landings, 0.5e-3)
+    first_trace = list(popped)
+    assert equal_degree_ties > 0
+    popped.clear()
+    second = sheet_resistance(copper, landings, 0.5e-3)
+    assert first == second
+    assert first_trace == popped
+    assert any(node == (math.inf, math.inf) for _, node in first_trace)
+    assert first.least[0] == [0.0, 0.0, 0.0]
+    assert first.most[0] == [0.0, 0.0, 0.0]
+    assert 0.0 < first.least[1][1] < first.most[1][1]
+    assert 0.0 < first.least[2][2] < first.most[2][2]
+
+
+def test_sheet_mesh_extraction_is_symmetric_under_terminal_permutation(tmp_path):
+    board = _plane_board().track("OUT", (2, 4), (8, 4), (14, 4)).track("OUT", (8, 4), (8, 1))
+    board.part("C3", p1=("OUT", 8, 1), p2=("GND", 10, 1)).track("GND", (10, 1), (12, 1)).via("GND", 12, 1)
+    pcb_path = board.write(tmp_path, "permuted_branch.kicad_pcb")
+    forward = extract(board.design, pcb_path, "OUT", [("J1", "1"), ("U7", "A"), ("C3", "1")], FOUR_LAYERS, return_net="GND", limits=RELAXED)
+    swapped = extract(board.design, pcb_path, "OUT", [("J1", "1"), ("C3", "1"), ("U7", "A")], FOUR_LAYERS, return_net="GND", limits=RELAXED)
+    assert forward.resistance_ohm[0][0] == swapped.resistance_ohm[1][1]
+    assert forward.resistance_ohm[1][1] == swapped.resistance_ohm[0][0]
+    assert forward.resistance_ohm[0][1] == swapped.resistance_ohm[1][0]

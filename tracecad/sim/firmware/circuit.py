@@ -34,6 +34,8 @@ _MOST_PULSES = MAX_SAMPLES // 4  # Each has four corners, and the solver takes a
 _CLEARANCE = 2  # A pad's states have to be further apart than its edge.
 # Share of the sample budget for the steps of a finer solution. Edges and stops need the rest.
 _REFINED_SHARE = 0.6
+# Closed-loop verification runs many bounded solves; a verdict must not depend on machine load.
+_LONGEST_SOLVE_S = 120
 
 
 def select(design: dict, coupling_id: str | None = None) -> dict:
@@ -219,7 +221,7 @@ class BenchCircuit:
         benches = [bench if item["id"] == bench["id"] else item for item in self._spec["testbenches"]]
         design = {**self._design, "simulation_spec": {**self._spec, "testbenches": benches}}
         try:
-            solution = service.solve(design, {"bench": bench["id"], "corner": self._corner})
+            solution = service.solve(design, {"bench": bench["id"], "corner": self._corner}, _LONGEST_SOLVE_S)
         except ValidationError:
             raise
         except ValueError as error:
@@ -240,4 +242,4 @@ class BenchCircuit:
         times, columns = until(self.horizon_s, wave["x"], [trace["values"] for trace in wave["traces"]])
         traces = [{**trace, "values": values} for trace, values in zip(wave["traces"], columns, strict=True)]
         shown = {**wave, "x": times, "traces": traces}
-        return replace(solution, bench={**solution.bench, "duration_s": self.horizon_s}, wave=shown, waveform_sha256=service._hash(shown))
+        return replace(solution, bench={**solution.bench, "duration_s": self.horizon_s}, wave=shown)
