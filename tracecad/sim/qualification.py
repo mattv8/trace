@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from .. import engineering
 from ..qualification import design_digest
 from . import models
-from .contracts import SimulationSpec
+from .contracts import SimulationSpec, excess
 
 APPROVALS_ENV = "TRACE_SIM_APPROVALS"
 APPROVALS_MAX_BYTES = 256 * 1024
@@ -229,6 +229,8 @@ def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None
         reasons.append("extracted interconnect is exploratory and unsupported for qualification")
     for study in spec.studies or []:
         reasons.append(f"study {study.id} is exploratory and unsupported for qualification")
+    reasons.extend(f"bench {bench.id}: {too_much}" for bench in spec.testbenches
+                   if (too_much := excess(bench.model_dump(exclude_none=True))))
     if not spec.testbenches:
         reasons.append("no testbenches to qualify")
     plan = inventory(spec)

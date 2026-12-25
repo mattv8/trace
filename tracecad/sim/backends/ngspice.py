@@ -10,9 +10,16 @@ import subprocess
 import sys
 import tempfile
 import time
+from array import array
+from collections.abc import Container, Iterator, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from threading import Lock
+
+from ..allowance import Broken
 
 MAX_RAW_BYTES = 16 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 1024 * 1024
@@ -21,6 +28,7 @@ MAX_PROBES = 128  # As the contract. What the range checks record comes on top.
 TIMEOUT_SECONDS = 20
 MAX_TIMEOUT_SECONDS = 120
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
+_OF_A_PART = re.compile(r"@[a-z0-9_]+\[[a-z]+\]")  # Such as the current of a resistor, for a record.
 RAW_VERSION = re.compile(rb"(?im)^Command:\s*ngspice[-\s]+(\d+(?:\.\d+)*)")
 FAILURE_DIAGNOSTIC = re.compile(
     rb"(?im)^\s*(?:fatal|error|timestep too small)|"
@@ -32,6 +40,7 @@ FAILURE_DIAGNOSTIC = re.compile(
 # stays the reason if the run also dies later.
 START_DIAGNOSTIC = re.compile(rb"(?i)operating point could not be simulated|finding the operating point|initial timepoint|"
                               rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail")
+PATTERNS = {"failure": FAILURE_DIAGNOSTIC.pattern.decode("ascii"), "start": START_DIAGNOSTIC.pattern.decode("ascii")}
 UNSAFE_NATIVE_LINE = re.compile(r"(?i)^\s*(?:\+|a\S*(?:\s|$)|\.(?:control|endc|inc|include|lib)\b)")
 COMPILER_TITLE = "Trace electrical analysis"
 LIMITED_EXEC = (
@@ -69,6 +78,19 @@ class NoSettledState(ValueError):
 def _failure(diagnostic: bytes) -> ValueError:
     """Why a failed run failed, as far as the user can act on it."""
     return NoSettledState() if START_DIAGNOSTIC.search(diagnostic) else ValueError()
+
+
+def refuse_failed(code: int, found: Container[str], text: str) -> None:
+    """Refuse a run with an allowance by its exit code and the names of the `PATTERNS` in its messages."""
+    if "failure" not in found and is_ended_by_signal(code):
+        raise Broken(f"The solver was ended from outside with {code}")
+    if code or "failure" in found:
+        raise NoSettledState if "start" in found else ValueError(text)
+
+
+def is_ended_by_signal(code: int) -> bool:
+    """As Python says it, or as the shell in a container does."""
+    return code < 0 or code > 128
 
 
 def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
@@ -148,6 +170,20 @@ def _version(executable: str) -> str:
                 raise ValueError("ngspice changed during version detection")
             versions[identity] = version
         return versions[identity]
+
+
+@dataclass(frozen=True)
+class Solver:
+    """One installed ngspice."""
+
+    executable: str
+    version: str
+
+    def check_stamp(self, header: bytes) -> None:
+        """A symlink can be switched back before the final look at the file. Check the solver's own stamp when present."""
+        stamp = RAW_VERSION.search(header)
+        if stamp and stamp[1].decode("ascii") != self.version:
+            raise ValueError("ngspice changed during simulation")
 
 
 def _probe_version(executable: str) -> str:
@@ -248,14 +284,13 @@ def _container_io(command: list[str], deck: bytes, name: str, timeout_s: float |
             if process is not None:
                 process.kill()
                 process.wait()
-            try:
-                subprocess.run(
-                    [command[0], "rm", "-f", name],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    timeout=5, check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+            remove_container(command[0], name)
+
+
+def remove_container(docker: str, name: str) -> None:
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run([docker, "rm", "-f", name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=5, check=False)
 
 
 def _container_raw(output: bytes, stderr: bytes, vectors: int = MAX_PROBES) -> tuple[bytes, str]:
@@ -304,8 +339,8 @@ def _image_without_volumes(docker: str, image: str) -> bool:
         return False
 
 
-def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) -> tuple[bytes, str]:
-    wall_s, cpu_s = _timeout_bounds(timeout_s)
+def isolated_command(name: str, cpu_s: int, memory: list[str], program: tuple[str, ...] = ("ngspice", "-n", "-b")) -> list[str]:
+    """How to start a solver that shares nothing with this machine. ValueError without an image for it."""
     image = os.environ.get("TRACE_NGSPICE_IMAGE", "")
     docker = shutil.which("docker")
     if (
@@ -314,16 +349,21 @@ def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) ->
         or not _image_without_volumes(docker, image)
     ):
         raise ValueError("Imported models require an isolated solver")
-    name = "tracecad-ngspice-" + secrets.token_hex(16)
-    command = [
+    return [
         docker, "run", "--pull=never", "--rm", "--network=none", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "65534:65534", "--pids-limit", "16", "--cpus", "1",
         # The kernel ends the solver at this limit even if nobody is left to remove the container.
         "--ulimit", f"cpu={cpu_s}:{cpu_s + 1}",
-        "--memory", "256m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
-        "--name", name, "--log-driver=none", "-i", "--entrypoint", "ngspice", image, "-n", "-b",
+        *memory, "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+        "--name", name, "--log-driver=none", "-i", "--entrypoint", program[0], image, *program[1:],
     ]
+
+
+def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) -> tuple[bytes, str]:
+    wall_s, cpu_s = _timeout_bounds(timeout_s)
+    name = "tracecad-ngspice-" + secrets.token_hex(16)
+    command = isolated_command(name, cpu_s, ["--memory", "256m"])
     try:
         data = deck.encode("ascii")
         if not data or len(data) > MAX_RAW_BYTES:
@@ -343,9 +383,24 @@ def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) ->
         raise ValueError("Isolated simulation failed or exceeded its limits") from None
 
 
+def axis_unit(bench: dict) -> str:
+    """The unit of what a bench runs along."""
+    analysis = bench["analysis"]
+    if analysis == "dc" and any(source.get("id") == bench["sweep"].get("source") and source.get("kind") == "current"
+                                for source in bench.get("sources", [])):
+        return "A"
+    return {"op": "V", "dc": "V", "tran": "s", "ac": "Hz"}[analysis]
+
+
+def _column(parsed: dict, index: int) -> Sequence:
+    """The values of one vector. The plot of a run with an allowance has compact columns instead of rows."""
+    if "columns" not in parsed:
+        return [row[index] for row in parsed["values"]]
+    return parsed["columns"][index].tolist() if parsed["complex"] else parsed["columns"][index]
+
+
 def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
     analysis = bench["analysis"]
-    rows = parsed["values"]
     names = parsed["variables"]
     vectors = compiled["vectors"]
     probes = bench.get("probes", [])
@@ -354,12 +409,15 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
     expected_complex = analysis == "ac"
     if parsed["complex"] != expected_complex:
         raise ValueError("Simulation returned an unexpected data type")
+    kept = partial(array, "d") if "columns" in parsed else list
+    x = _column(parsed, 0)
     if analysis == "op":
-        if len(rows) != 1:
+        if len(x) != 1:
             raise ValueError("Incomplete operating point")
         x = [0.0]
     else:
-        x = [float(row[0].real) for row in rows]
+        if expected_complex:
+            x = kept(value.real for value in x)
         descending = analysis == "dc" and bench["sweep"]["stop"] < bench["sweep"]["start"]
         if any((b >= a if descending else b <= a) for a, b in pairwise(x)):
             raise ValueError("Invalid simulation axis")
@@ -390,24 +448,17 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
             index = names.index(vector.lower())
         except ValueError:
             raise ValueError("Simulation omitted a requested vector") from None
-        values = [row[index] for row in rows]
+        values = _column(parsed, index)
         kind = probe["kind"]
         if analysis == "ac":
-            values = [math.degrees(math.atan2(value.imag, value.real)) if kind == "phase" else abs(value) for value in values]
-        else:
-            values = [float(value) for value in values]
+            values = kept(math.degrees(math.atan2(value.imag, value.real)) if kind == "phase" else abs(value) for value in values)
         if not all(math.isfinite(value) for value in values):
             raise ValueError("Non-finite simulation output")
         unit = {"voltage": "V", "current": "A", "device_current": "A", "phase": "deg", "power": "W", "logic": ""}.get(kind, "")
         if kind == "device_state":
             unit = compiled["models"][probe["ref"]]["states"][probe["observable"]]
         traces.append({"name": probe["id"], "unit": unit, "values": values})
-    axis = {"op": "V", "dc": "V", "tran": "s", "ac": "Hz"}[analysis]
-    if analysis == "dc":
-        source_id = bench["sweep"].get("source")
-        if any(source.get("id") == source_id and source.get("kind") == "current" for source in bench.get("sources", [])):
-            axis = "A"
-    return {"axis": axis, "x": x, "traces": traces, "engine": "ngspice", "version": version, "limitations": [], "events": []}
+    return {"axis": axis_unit(bench), "x": x, "traces": traces, "engine": "ngspice", "version": version, "limitations": [], "events": []}
 
 
 def _check_guards(parsed: dict, checks: list[dict]) -> None:
@@ -417,45 +468,56 @@ def _check_guards(parsed: dict, checks: list[dict]) -> None:
     """
     ends, sums = {}, {}
     for vector in {check["vector"] for check in checks}:
-        column = parsed["variables"].index(vector)
-        values = [round(row[column]) for row in parsed["values"]]
-        ends[vector], sums[vector] = {values[-1]}, set(values)
+        values = _column(parsed, parsed["variables"].index(vector))
+        ends[vector], sums[vector] = {round(values[-1])}, set(map(round, values))
     for check in checks:
         recorded = (ends if check["final"] else sums)[check["vector"]]
         if any(value >> check["bit"] & 1 for value in recorded):
             raise ValueError(check["message"])
 
 
-def _solve(deck: str, saved: list[str], private: bool, timeout_s: float | None = None) -> tuple[dict, str]:
-    """The saved vectors of one compiler-generated deck, and the version of the solver."""
+def check_deck(deck: str, saved: list[str], private: bool) -> None:
+    """Refuse what did not come from the compiler, before a solver reads it."""
     lines = deck.splitlines()
     if not lines or lines[0] != COMPILER_TITLE:
         raise ValueError("Invalid simulation deck title")
     if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
         raise ValueError("Invalid simulation deck")
-    if any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in saved):
+    if any(not isinstance(v, str) or not (VECTOR.fullmatch(v) or _OF_A_PART.fullmatch(v)) for v in saved):
         raise ValueError("Invalid simulation vectors")
+
+
+@contextmanager
+def native_solver() -> Iterator[Solver]:
+    """The installed ngspice, which has to stay the same while the context is open."""
+    executable = shutil.which("ngspice")
+    if not executable:
+        raise ValueError("ngspice is unavailable")
+    identity = _solver_identity(executable)
+    solver = Solver(executable, _version(executable))
+    yield solver
+    if _solver_identity(executable) != identity:
+        raise ValueError("ngspice changed during simulation")
+
+
+def _solve(deck: str, saved: list[str], private: bool, timeout_s: float | None = None) -> tuple[dict, str]:
+    """The saved vectors of one compiler-generated deck, and the version of the solver."""
+    check_deck(deck, saved, private)
     deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
     if private:
         private_deck = deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
         output, version = _execute_private(private_deck, len(saved), timeout_s)
     else:
-        executable = shutil.which("ngspice")
-        if not executable:
-            raise ValueError("ngspice is unavailable")
-        identity = _solver_identity(executable)
-        version = _version(executable)
-        output = _execute(executable, deck + ".end\n") if timeout_s is None else _execute(executable, deck + ".end\n", timeout_s)
-        # A symlink can be switched back before the final stat. Check the solver's own stamp when present.
-        stamp = RAW_VERSION.search(output, 0, 4096)
-        if _solver_identity(executable) != identity or (stamp and stamp[1].decode("ascii") != version):
-            raise ValueError("ngspice changed during simulation")
+        with native_solver() as solver:
+            version = solver.version
+            output = (_execute(solver.executable, deck + ".end\n") if timeout_s is None
+                      else _execute(solver.executable, deck + ".end\n", timeout_s))
+            solver.check_stamp(output[:4096])
     return _parse_raw(output, len(saved)), version
 
 
-def run(compiled: dict, bench: dict, *, timeout_s: float | None = None) -> dict:
-    """Run compiler-generated decks only; imported models are never run natively."""
-    _timeout_bounds(timeout_s)
+def check_request(compiled: dict, bench: dict) -> bool:
+    """Whether the circuit needs the isolated solver. Imported models are never run natively."""
     private = compiled.get("private") or any(
         model.get("private") or model.get("kind") == "subckt"
         for model in compiled.get("models", {}).values()
@@ -469,6 +531,14 @@ def run(compiled: dict, bench: dict, *, timeout_s: float | None = None) -> dict:
         raise ValueError("Invalid simulation request")
     if not 1 <= len(vectors) <= MAX_PROBES:
         raise ValueError("Invalid simulation vectors")
+    return bool(private)
+
+
+def run(compiled: dict, bench: dict, *, timeout_s: float | None = None) -> dict:
+    """Run compiler-generated decks only, within the limits of released evidence."""
+    _timeout_bounds(timeout_s)
+    private = check_request(compiled, bench)
+    analysis, vectors, deck = bench["analysis"], compiled["vectors"], compiled["deck"]
     guards = compiled.get("guards", [])
     watched = list(dict.fromkeys(guard["vector"] for guard in guards))
     try:

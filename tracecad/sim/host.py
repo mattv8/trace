@@ -17,6 +17,7 @@ from typing import Literal
 
 MAX_WORKERS = 64
 _COORDINATOR_RESERVE_BYTES = 256 * 1024 * 1024
+_ASSUMED_MEMORY_BYTES = 2 * 1024 * 1024 * 1024  # What the supplied container files give the application.
 _NATIVE_WORKER_BYTES = 128 * 1024 * 1024
 _CONTAINER_WORKER_BYTES = 320 * 1024 * 1024
 _MAX_CPU_ID = 16384
@@ -90,6 +91,26 @@ def solver_lanes() -> int:
     except (OSError, ValueError) as error:
         _LOG.warning("Using one simulation worker: cannot determine memory capacity: %s", error)
         return 1
+
+
+def container_memory_bytes() -> int | None:
+    """The smallest memory limit of the control groups around this process. None without one, or where there are no such groups."""
+    if sys.platform != "linux":
+        return None
+    return min((limit for limit, _ in _memory_limits()), default=None)
+
+
+def memory_bytes() -> int:
+    """All the memory that this machine or container has, used or not."""
+    try:
+        physical, limit = _host_memory_bytes(), container_memory_bytes()
+        if physical:
+            return min(physical, limit) if limit else physical
+        reason = "no size reported"
+    except (OSError, ValueError) as error:
+        reason = str(error)
+    _LOG.warning("Assuming %d MiB of memory: cannot determine its size: %s", _ASSUMED_MEMORY_BYTES >> 20, reason)
+    return _ASSUMED_MEMORY_BYTES
 
 
 def pool_capacity(requested: int | None = None, *, maximum: int = MAX_WORKERS) -> int:

@@ -185,6 +185,7 @@ def test_coupled_solve_computes_no_waveform_digest_until_read(monkeypatch):
         return _hash(data)
 
     monkeypatch.setattr(service, "_hash", record_hash)
+    monkeypatch.setattr(service, "waveform_digest", record_hash)
     raw = design(coupling())
     circuit = BenchCircuit(raw, raw["simulation_spec"]["couplings"][0], "nominal")
     observation = circuit.solve(Slow(horizon_ns=2_000_000).idle, ())
