@@ -2,6 +2,8 @@ import type { Component, Finding, Job, Project, ProjectNote, ProjectSummary } fr
 import type { LabInfo, LabReport, LabResultSummary, LabSettings, LabStoredResult } from './lab'
 import type { FirmwareEvidenceView, PinTraceView } from './labFirmware'
 import { parseFirmwareEvidence, parsePinTrace } from './labFirmwareGuard'
+import { decodeTrace } from './fieldApi'
+import type { FieldAnswer, FieldOptions, FieldSamples, FieldTrace, FieldTraceList, ImpedanceAnswer } from './fieldApi'
 import type { OnboardingInfo } from './onboarding'
 import type { FirmwareAssignment, FirmwareCapabilities, FirmwareExceptionRequest, FirmwareHistory, FirmwareLiveAnswer, FirmwareQualification, FirmwareReuse, FirmwareRun, FirmwareSerial, FirmwareTrace, SessionPhase } from './firmwareLive'
 import type { ChipsAnswer, DeclareChipsAnswer, DeclareChipsRequest, SupplierAnswer } from './chips'
@@ -94,6 +96,7 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     return response
   }
   const projectPath = (name: string) => `/api/projects/${encodeURIComponent(name)}`
+  const resultPath = (name: string, id: string) => `${projectPath(name)}/lab/results/${encodeURIComponent(id)}`
   return {
     notes: async (name: string): Promise<ProjectNote[]> => ((await (await request(`${projectPath(name)}/notes`)).json()) as { notes: ProjectNote[] }).notes,
     addNote: async (name: string, text: string): Promise<ProjectNote> => (await request(`${projectPath(name)}/notes`, { method: 'POST', body: JSON.stringify({ text }) })).json(),
@@ -108,6 +111,13 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     labRun: async (name: string, revision: string, settings: LabSettings): Promise<LabReport> => (await request(`${projectPath(name)}/lab`, { method: 'POST', body: JSON.stringify({ revision, settings }) })).json(),
     labResults: async (name: string): Promise<LabResultSummary[]> => ((await (await request(`${projectPath(name)}/lab/results`)).json()) as { results: LabResultSummary[] }).results,
     labResult: async (name: string, id: string): Promise<LabStoredResult> => (await request(`${projectPath(name)}/lab/results/${encodeURIComponent(id)}`)).json(),
+    labFields: async (name: string, id: string): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`)).json(),
+    labFieldsRun: async (name: string, id: string, options: FieldOptions): Promise<FieldAnswer> => (await request(`${resultPath(name, id)}/fields`, { method: 'POST', body: JSON.stringify(options) })).json(),
+    labFieldsData: async (name: string, id: string): Promise<ArrayBuffer> => (await request(`${resultPath(name, id)}/fields/data`)).arrayBuffer(),
+    labTraces: async (name: string, id: string): Promise<FieldTraceList> => (await request(`${resultPath(name, id)}/traces`)).json(),
+    labTrace: async (name: string, id: string, trace: Pick<FieldTrace, 'id' | 'points' | 'complex'>): Promise<FieldSamples> => decodeTrace(await (await request(`${resultPath(name, id)}/traces/${encodeURIComponent(trace.id)}`)).arrayBuffer(), trace),
+    labImpedance: async (name: string, id: string, net: string): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}`)).json(),
+    labImpedanceRun: async (name: string, id: string, net: string): Promise<ImpedanceAnswer> => (await request(`${resultPath(name, id)}/impedance?net=${encodeURIComponent(net)}`, { method: 'POST' })).json(),
     labFirmware: async (name: string, revision: string): Promise<FirmwareEvidenceView | null> => parseFirmwareEvidence(await (await request(`${projectPath(name)}/lab/firmware?revision=${encodeURIComponent(revision)}`)).json()),
     labPinTrace: async (name: string, sha256: string, revision?: string): Promise<PinTraceView> => parsePinTrace(await (await request(`${projectPath(name)}/lab/pin-traces/${encodeURIComponent(sha256)}${revision ? `?revision=${encodeURIComponent(revision)}` : ''}`)).json()),
     firmwareQualification: async (name: string, revision: string): Promise<FirmwareQualification> => (await request(`${projectPath(name)}/firmware/qualification?revision=${encodeURIComponent(revision)}`)).json(),

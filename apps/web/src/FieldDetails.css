@@ -1,0 +1,15 @@
+.field-details { display: grid; gap: var(--space-4); min-width: 0; }
+.field-details h3, .field-details h4 { margin: 0; }
+.field-details h4 { font-size: inherit; color: var(--color-text-strong); font-weight: 400; }
+.field-details-result { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
+.field-impedance, .field-impedance section { display: grid; gap: var(--space-2); min-width: 0; overflow-wrap: anywhere; }
+.field-impedance p { margin: 0; }
+.field-impedance ul { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.field-impedance li { display: flex; justify-content: space-between; gap: var(--space-2); }
+.field-impedance li .num { flex: none; color: var(--color-text-strong); }
+.field-impedance .field-buttons { align-items: center; }
+.field-impedance .data-table th, .field-impedance .data-table td { padding: var(--space-1) var(--space-2) var(--space-1) 0; }
+.field-impedance .data-table :is(th, td):not(:first-child) { white-space: nowrap; }
+.field-impedance .data-table th { position: static; background: transparent; }
+.field-impedance .data-table tbody tr:hover { background: transparent; }
+@media (pointer: coarse) { .field-details-result .btn { min-height: var(--h-touch); } }

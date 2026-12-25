@@ -1,0 +1,51 @@
+import { useId, useState } from 'react'
+import type { FieldPlace } from './fieldData'
+import { placeQuantity, placeValue } from './fieldTexts'
+import type { FieldView } from './useFieldView'
+import './FieldPlaces.css'
+
+export interface FieldPlacesProps {
+  field: FieldView
+  selectedNet: string
+  onNet: (net: string) => void
+}
+
+const FIRST_ROWS = 5
+
+export function FieldPlaces({ field, selectedNet, onNet }: FieldPlacesProps) {
+  const heading = useId()
+  const [showsAll, setShowsAll] = useState(false)
+  const places = field.data?.header.places ?? field.summary?.places
+  if (!places) return null
+  const nets = field.data?.header.nets ?? field.summary?.nets ?? {}
+  const isApproximate = (net: string) => nets[net]?.state === 'approximate'
+  const rows = places.filter((place, index) => showsAll || index < FIRST_ROWS || place.id === field.place)
+
+  function choose(place: FieldPlace, row: HTMLElement) {
+    field.setQuantity(placeQuantity(place.kind))
+    if (place.at !== null) field.setPeak(false)
+    field.setPlace(place.id)
+    if (place.net === selectedNet) return
+    onNet(place.net)
+    // Inspect scrolls to the net it now shows; the list the person is working in stays in view.
+    requestAnimationFrame(() => row.scrollIntoView({ block: 'nearest' }))
+  }
+
+  return <section className="field-places" aria-labelledby={heading}>
+    <h3 id={heading}>Places</h3>
+    {!places.length && <p className="muted">No places to show.</p>}
+    <ol id="field-places">{rows.map(place => <li key={place.id}>
+      <button type="button" className="list-row field-place" data-field-place={place.id} aria-label={place.text} aria-current={field.place === place.id || undefined} onClick={event => choose(place, event.currentTarget)}>
+        <span>
+          <span><strong>{place.title}</strong>{isApproximate(place.net) && <span className="badge" data-variant="tag" data-status="neutral">Approximate</span>}</span>
+          {place.detail && <span className="muted">{place.detail}</span>}
+        </span>
+        <span className="num">{placeValue(place)}</span>
+      </button>
+    </li>)}</ol>
+    {places.length > FIRST_ROWS && (showsAll || rows.length < places.length) && <button type="button" className="btn" data-variant="link" aria-expanded={showsAll} aria-controls="field-places"
+      onClick={() => setShowsAll(!showsAll)}>{showsAll ? 'Show fewer' : `Show ${places.length - rows.length} more`}</button>}
+    {isApproximate(selectedNet) && <p className="muted" data-field-approximate={selectedNet}>
+      {selectedNet} is ideal in this circuit. The picture shows its resistive drop only, and the split between parallel parts is approximate.</p>}
+  </section>
+}

@@ -6,6 +6,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -203,6 +204,14 @@ def _ground_plane_findings(board: Path, design: dict) -> list[dict]:
     return findings
 
 
+class KicadKilled(RuntimeError):
+    """KiCad was ended from outside, usually by the kernel for lack of memory, which says nothing about the board."""
+
+
+class KicadTooSlow(RuntimeError):
+    """KiCad did not end within its time, which says nothing about the board either."""
+
+
 class _Job:
     def __init__(self, cli: str, work: Path, artifacts: Path):
         self.cli = cli
@@ -211,6 +220,8 @@ class _Job:
         self.findings: list[dict] = []
         self.failed = False
         self.board_filled = False
+        self.kicad_killed = False
+        self.kicad_too_slow = False
 
     def command(self, args: list[str], label: str) -> bool:
         output = bytearray()
@@ -234,6 +245,7 @@ class _Job:
             try:
                 returncode = process.wait(timeout=TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
+                self.kicad_too_slow = True
                 process.kill()
                 process.wait()
                 raise
@@ -244,6 +256,7 @@ class _Job:
             self.failed = True
             return False
         if returncode != 0:
+            self.kicad_killed |= returncode == -signal.SIGKILL
             detail = bytes(output).decode("utf-8", errors="replace").strip()
             self.findings.append(_finding("error", "kicad_command_failed", f"{label}: KiCad exited {returncode}" + (f": {detail}" if detail else "")))
             self.failed = True
@@ -282,45 +295,49 @@ class _Job:
         return files
 
     def checks(self) -> None:
-        commands = [
-            ("erc.json", ["sch", "erc", "--format", "json", "board.kicad_sch"]),
-            ("parity.json", ["pcb", "drc", "--format", "json", "--schematic-parity", "--refill-zones", "--save-board", "board.kicad_pcb"]),
+        self._check("erc.json", ["sch", "erc", "--format", "json", "board.kicad_sch"])
+        self.fill_zones()
+
+    def fill_zones(self) -> None:
+        """Run the full design rule check, which also saves the board with filled zones."""
+        self._check("parity.json", ["pcb", "drc", "--format", "json", "--schematic-parity", "--refill-zones",
+                                    "--save-board", "board.kicad_pcb"])
+
+    def _check(self, name: str, args: list[str]) -> None:
+        board = self.work / "board.kicad_pcb"
+        before = board.stat().st_mtime_ns if name == "parity.json" else None
+        original = sexpdata.loads(board.read_text()) if name == "parity.json" else []
+        original_zones = [
+            item for item in original if isinstance(item, list) and item and str(item[0]) == "zone"
+            and not any(isinstance(part, list) and part and str(part[0]) == "keepout" for part in item)
         ]
-        for name, args in commands:
-            board = self.work / "board.kicad_pcb"
-            before = board.stat().st_mtime_ns if name == "parity.json" else None
-            original = sexpdata.loads(board.read_text()) if name == "parity.json" else []
-            original_zones = [
-                item for item in original if isinstance(item, list) and item and str(item[0]) == "zone"
-                and not any(isinstance(part, list) and part and str(part[0]) == "keepout" for part in item)
-            ]
-            self.export(args, name)
-            path = self.artifacts / name
-            if not path.is_file():
-                continue
-            try:
-                if path.stat().st_size > MAX_REPORT_BYTES:
-                    raise ValueError("report too large")
-                report = json.loads(path.read_text())
-                if not isinstance(report, dict):
-                    raise ValueError("report must be an object")  # noqa: TRY004 - malformed JSON report
-                self._report_findings(report, name)
-                if name == "parity.json":
-                    root = sexpdata.loads(board.read_text())
-                    zones = [item for item in root if isinstance(item, list) and item and str(item[0]) == "zone"
-                             and not any(isinstance(part, list) and part and str(part[0]) == "keepout" for part in item)]
-                    if len(zones) != len(original_zones) or (zones and (board.stat().st_mtime_ns == before or any(
-                        not any(isinstance(part, list) and part and str(part[0]) == "filled_polygon" for part in zone)
-                        for zone in zones
-                    ))):
-                        raise ValueError("refill did not save filled polygons")
-                    self.board_filled = True
-                    # Parity adds schematic checks to the full DRC. A second run can
-                    # choose different endpoints for the same disconnected islands.
-                    shutil.copyfile(path, self.artifacts / "drc.json")
-            except (ValueError, OSError) as exc:
-                self.findings.append(_finding("error", "invalid_report", f"{name}: {exc}"))
-                self.failed = True
+        self.export(args, name)
+        path = self.artifacts / name
+        if not path.is_file():
+            return
+        try:
+            if path.stat().st_size > MAX_REPORT_BYTES:
+                raise ValueError("report too large")
+            report = json.loads(path.read_text())
+            if not isinstance(report, dict):
+                raise ValueError("report must be an object")  # noqa: TRY004 - malformed JSON report
+            self._report_findings(report, name)
+            if name == "parity.json":
+                root = sexpdata.loads(board.read_text())
+                zones = [item for item in root if isinstance(item, list) and item and str(item[0]) == "zone"
+                         and not any(isinstance(part, list) and part and str(part[0]) == "keepout" for part in item)]
+                if len(zones) != len(original_zones) or (zones and (board.stat().st_mtime_ns == before or any(
+                    not any(isinstance(part, list) and part and str(part[0]) == "filled_polygon" for part in zone)
+                    for zone in zones
+                ))):
+                    raise ValueError("refill did not save filled polygons")
+                self.board_filled = True
+                # Parity adds schematic checks to the full DRC. A second run can
+                # choose different endpoints for the same disconnected islands.
+                shutil.copyfile(path, self.artifacts / "drc.json")
+        except (ValueError, OSError) as exc:
+            self.findings.append(_finding("error", "invalid_report", f"{name}: {exc}"))
+            self.failed = True
 
     def _report_findings(self, report: dict, name: str) -> None:
         def visit(value):
@@ -450,6 +467,40 @@ class _Job:
         self.export(["pcb", "export", "step", "board.kicad_pcb"], "board.step")
 
 
+def fill_zones(source: Path, target: Path) -> None:
+    """Write the board of a revision with filled zones, by the same command as the checks job.
+
+    Raises KicadKilled when KiCad was killed, KicadTooSlow when its time ran out, and ValueError when it could not fill
+    the board."""
+    executable = shutil.which(os.environ.get("KICAD_CLI", "kicad-cli"))
+    if not executable:
+        raise ValueError("KiCad is not available, so the copper areas of the board could not be filled")
+    with tempfile.TemporaryDirectory(prefix="trace-fill-") as temporary:
+        root = Path(temporary)
+        work, artifacts = root / "work", root / "artifacts"
+        work.mkdir()
+        artifacts.mkdir()
+        _copy_source(source, work)
+        prepare_libraries(work)
+        job = _Job(str(Path(executable).resolve()), work, artifacts)
+        job.fill_zones()
+        if job.kicad_killed:
+            raise KicadKilled
+        if job.kicad_too_slow:
+            raise KicadTooSlow
+        if not job.board_filled:
+            raise ValueError("KiCad could not fill the copper areas of the board. Run the board checks to see why")
+        shutil.copyfile(work / "board.kicad_pcb", target)
+
+
+def _copy_source(source: Path, work: Path) -> None:
+    for name in ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
+        path = source / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError(f"invalid source file: {name}")
+        shutil.copyfile(path, work / name)
+
+
 def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] | None = None,
             *, revision: str = "", firmware: dict | None = None) -> dict:
     """Execute an isolated, finite set of commands and return truthful status."""
@@ -471,11 +522,7 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
             work, artifacts = root / "work", root / "artifacts"
             work.mkdir()
             artifacts.mkdir()
-            for name in ("design.json", "board.kicad_pro", "board.kicad_sch", "board.kicad_pcb"):
-                path = source / name
-                if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
-                    raise ValueError(f"invalid source file: {name}")
-                shutil.copyfile(path, work / name)
+            _copy_source(source, work)
             design = json.loads((work / "design.json").read_text())
             layers = design.get("layers", 2)
             if not isinstance(layers, int) or isinstance(layers, bool) or layers < 2 or layers > 32 or layers % 2:

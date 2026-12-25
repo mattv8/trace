@@ -14,7 +14,7 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import models
+from . import generator, models
 from .contracts import Binding, Contract, Identifier, SimulationSpec
 
 MAX_RECORD_BYTES = 256 * 1024
@@ -49,6 +49,7 @@ SUMMARY_KEYS = (
     "version",
     "axis",
     "settings",
+    "generator",
     "checks",
     "diagnostics",
     "coverage",
@@ -93,6 +94,12 @@ def _safe(value):
     return value
 
 
+def _safe_report(report: dict) -> dict:
+    """The generator keeps its text: it holds net and pad names of the design, and a net may start with a slash."""
+    kept = {"generator": report["generator"]} if "generator" in report else {}
+    return {**_safe(report), **kept}
+
+
 def _revision(value) -> str:
     if not isinstance(value, str) or not REVISION.fullmatch(value):
         raise ValueError("invalid revision")
@@ -113,7 +120,12 @@ def _select(store, name, revision):
 def _settings(settings) -> dict:
     if not isinstance(settings, dict):
         raise ValueError("settings must be an object with bench")  # noqa: TRY004 - invalid request input
-    return Settings.model_validate(settings).model_dump(exclude_none=True)
+    generated = {key: value for key, value in settings.items() if key in generator.KEYS}
+    for key, value in generated.items():
+        if not isinstance(value, (str, int, float)):
+            raise ValueError(f"{key} must be a number or text")  # noqa: TRY004 - invalid request input
+    declared = {key: value for key, value in settings.items() if key not in generated}
+    return {**Settings.model_validate(declared).model_dump(exclude_none=True), **generated}
 
 
 def _reject_private(model, hosted: bool) -> None:
@@ -245,7 +257,7 @@ def compile_design(
         raise ValueError(  # noqa: TRY004 - invalid request input
             "simulation_spec is required before compile; apply one with testbench_apply"
         )
-    report = _safe(service.compile_report(design, request))
+    report = _safe_report(service.compile_report(design, request))
     return {**report, "revision": selected, "settings": request}
 
 
@@ -258,10 +270,10 @@ def submit(
     selected, design = _select(store, name, revision)
     check_private(design, hosted)
     request = _settings(settings)
-    report = _safe(run_lab(store, name, Run(revision=selected, settings=request)))
+    report = run_lab(store, name, Run(revision=selected, settings=request))
     if not isinstance(report, dict):
         raise ValueError("invalid simulation report")  # noqa: TRY004 - invalid solver output
-    record = {**_summary(report), "revision": selected, "settings": request}
+    record = {**_summary(_safe_report(report)), "revision": selected, "settings": request}
     return {**record, "id": _persist(store, name, selected, record)}
 
 

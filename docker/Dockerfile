@@ -119,6 +119,24 @@ RUN set -eu; \
     tar xzf /tmp/renode.tar.gz -C /opt/renode --strip-components=1; \
     rm /tmp/renode.tar.gz
 
+# kisi, a separate GPL-3.0 program that Trace starts with files and reads JSON from. This repository's copy is tried first
+# and kisi's own release second; both must match the SHA-256, which tracecad/firmware/kisi.py checks again before each use.
+# Ubuntu ships the same GPL-3 text as kisi, so the licence needs no download.
+FROM emulators AS kisi
+RUN set -eu; mkdir /opt/kisi; fetched=0; \
+    for url in \
+      https://github.com/mattv8/trace/releases/download/kisi-source-1/kisi.mjs \
+      https://github.com/riehlies/kisi/releases/download/v0.3.5/kisi.mjs; \
+    do \
+      if curl -fsSL --retry 3 "$url" -o /opt/kisi/kisi.mjs; then fetched=1; break; fi; \
+      echo "kisi is not available from $url; trying the next URL" >&2; \
+    done; \
+    [ "$fetched" = 1 ]; \
+    cp /usr/share/common-licenses/GPL-3 /opt/kisi/LICENSE; \
+    printf '%s\n' \
+      'eec369045c5183a123e2d51a86444e43376b8059c1483b1f0d7b247affea97cd  /opt/kisi/kisi.mjs' \
+      '3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986  /opt/kisi/LICENSE' | sha256sum -c -
+
 FROM ubuntu:24.04
 ENV DEBIAN_FRONTEND=noninteractive \
     UV_LINK_MODE=copy \
@@ -154,6 +172,8 @@ COPY --from=emulator-build /qemu-source/pc-bios/esp32-v3-rom*.bin /opt/qemu/shar
 COPY --from=emulator-build /qemu-source/COPYING* /opt/qemu-licenses/
 COPY --from=emulator-build /source.lock /opt/qemu-licenses/source.lock
 COPY --from=emulator-build /patches /opt/qemu-licenses/patches
+COPY --from=kisi /opt/kisi/ /opt/kisi/
+COPY --chmod=0644 docker/kisi-source.txt /opt/kisi/SOURCE
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
 COPY tracecad/ tracecad/

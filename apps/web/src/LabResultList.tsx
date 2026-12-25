@@ -1,5 +1,5 @@
 import type { LabResultSummary } from './lab'
-import { groupResults, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
+import { fieldWords, groupResults, resultBadges, resultTitle, SOURCE_WORDS } from './labResults'
 import { relativeTime } from './labRuns'
 import { MetaRow } from './MetaRow'
 
@@ -11,11 +11,13 @@ type Props = {
   loading: boolean
   error: string
   unsupported: boolean
+  /** Only general circuits have fields. */
+  showsFields?: boolean
   onSelect: (id: string) => void
   onRetry: () => void
 }
 
-export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, onSelect, onRetry }: Props) {
+export function LabResultList({ results, revision, selected, fresh, loading, error, unsupported, showsFields = false, onSelect, onRetry }: Props) {
   if (unsupported && !results.length && !loading && !error) return null
   const groups = groupResults(results, revision)
   const now = new Date()
@@ -24,6 +26,7 @@ export function LabResultList({ results, revision, selected, fresh, loading, err
     <span className="lab-result-badges">
       {resultBadges(result).map(badge => <span key={badge.word} className="badge" data-status={badge.tone} data-variant={badge.variant}>{badge.word}</span>)}
       {fresh.has(result.id) && <span className="badge" data-status="info" data-variant="tag">New</span>}
+      {showsFields && <span className="muted">{fieldWords(result)}</span>}
       {older && <span className="mono muted">{result.revision.slice(0, 12)}</span>}
     </span>
     <span className="muted"><MetaRow items={[SOURCE_WORDS[result.source], relativeTime(result.created, now)]} /></span>

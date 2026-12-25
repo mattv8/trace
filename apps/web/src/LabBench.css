@@ -1,0 +1,54 @@
+.lab-bench-grid { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: 'board' 'places' 'scope'; gap: var(--gap-panel); align-items: start; min-width: 0; }
+.lab-bench-pair { display: contents; }
+#lab-bench-board { grid-area: board; }
+/* Room for five places, the connections and the validity, so that nothing below moves when they arrive. */
+#lab-bench-places { grid-area: places; min-height: 380px; }
+#lab-bench-places[hidden] { display: none; }
+#lab-bench-places .field-validity section > .btn { justify-self: start; }
+.lab-bench-pending { min-height: 230px; }
+#lab-bench-events:empty { display: none; }
+#lab-bench-events { min-width: 0; }
+#lab-bench-resize { display: none; grid-area: split; }
+.lab-bench-grid .lab-scope-grid { grid-area: scope; grid-template-columns: minmax(0, 1fr); }
+@container (min-width: 960px) {
+  .lab-bench-grid { grid-template-columns: minmax(0, .8fr) minmax(0, 1fr); grid-template-rows: auto 1fr; grid-template-areas: 'board scope' 'places scope'; }
+  .lab-bench-grid[data-resizable] { grid-template-columns: minmax(0, .8fr) var(--gap-panel) minmax(0, 1fr); grid-template-areas: 'board split scope' 'places split scope'; column-gap: 0; }
+  .lab-bench-grid[data-columns-resized] { grid-template-columns: calc((100% - var(--gap-panel)) * var(--lab-bench-board) / 100) var(--gap-panel) minmax(0, 1fr); }
+  .lab-bench-grid > .lab-bench-pair > #lab-bench-resize { display: flex; }
+  /* The first place stays in the window. A board made wider by its divider still gets higher; 44.4 is the divider's own start. */
+  .lab-bench-grid { --h-board-limit: calc(max(240px, 100dvh - 555px) * max(1, var(--lab-bench-board, 44.4) / 44.4)); }
+  .lab-bench-grid[data-height-resized] { height: var(--lab-scope-height); grid-template-rows: auto minmax(0, 1fr); }
+  .lab-bench-grid[data-height-resized] .lab-scope-grid { height: 100%; min-height: 0; }
+  .lab-bench-grid[data-height-resized] #lab-bench-places { min-height: 0; max-height: 100%; overflow-y: auto; }
+}
+@container (min-width: 880px) and (max-width: 959.98px) {
+  .lab-bench-grid[data-height-resized] .lab-scope-grid { height: var(--lab-scope-height); }
+}
+@container (min-width: 880px) {
+  .lab-bench-grid[data-height-resized] .lab-scope-grid { align-items: stretch; }
+  .lab-bench-grid[data-height-resized] #lab-scope { min-height: 0; height: 100%; overflow-y: auto; }
+}
+@media (min-width: 720px) {
+  @container (max-width: 879.98px) {
+    #lab-result-content > #lab-events-stack-resize { display: flex; }
+    #lab-bench-events[data-resized] > #lab-events { height: var(--lab-events-stack-height); overflow-y: auto; }
+  }
+}
+@media (max-width: 719px) {
+  .lab-bench-grid { grid-template-areas: 'pair' 'places'; }
+  /* Not a grid: there a sticky item stays inside its own row. */
+  .lab-bench-pair { grid-area: pair; display: flex; flex-direction: column; gap: var(--gap-panel); min-width: 0; }
+  /* The title scrolls away, two rows of controls, so that the chart fits below board and strip. */
+  .lab-bench-grid { --h-bench-title: calc(2 * var(--h-control) + 28px); }
+  #lab-bench-board { position: sticky; top: calc(-1 * var(--h-bench-title)); z-index: 1; }
+  #lab-bench-board .field-board-title { row-gap: var(--space-1); }
+  #lab-bench-board .field-board-title::after { content: ''; order: 1; flex-basis: 100%; }
+  #lab-bench-board :is(.field-board-result, #lab-open-board) { order: 2; }
+  #lab-bench-places { min-height: 490px; }
+  #lab-bench-board, .lab-bench-grid .lab-scope-grid { grid-area: auto; }
+}
+/* The legend may take a second line. Its room is there before the fields are, and before the strip itself is. */
+.lab-bench-grid { --legend-lines: 44px; --h-field-strip-lab: calc(var(--legend-lines) + var(--h-control) + 21px); }
+.lab-bench-grid .field-board-strip { display: grid; }
+@container (max-width: 639px) { .lab-bench-grid .field-strip-row:first-child { min-height: var(--legend-lines); align-content: start; } }
+@media (pointer: coarse) { .lab-bench-grid { --h-field-strip-lab: calc(var(--legend-lines) + var(--h-touch) + 21px); --h-bench-title: calc(2 * var(--h-touch) + 28px); } }

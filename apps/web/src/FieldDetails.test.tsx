@@ -1,0 +1,165 @@
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import type { ImpedanceVia } from './fieldApi'
+import type { FieldData, FieldImpedance } from './fieldData'
+import { FieldConnections } from './FieldConnections.tsx'
+import { FieldDetails } from './FieldDetails.tsx'
+import { crosstalkNote, impedanceQuality, segmentRows, viaRows } from './FieldImpedance.tsx'
+import { FieldPlaces } from './FieldPlaces.tsx'
+import { FieldStatus } from './FieldStatus.tsx'
+import { testSummary, testView } from './fieldTestView'
+import { detailNote, KnownValidity, meshText, otherNotes } from './FieldValidity.tsx'
+import type { FieldView } from './useFieldView'
+
+const text = (html: string) => html.replace(/<[^>]+>/g, '').replace(/\u00a0/g, ' ')
+const places = (more: Partial<FieldView> = {}, net = '') => renderToStaticMarkup(<FieldPlaces field={testView(more)} selectedNet={net} onNet={() => {}} />)
+const connections = (more: Partial<FieldView> = {}, canRun = true) => renderToStaticMarkup(<FieldConnections field={testView(more)} canRun={canRun} />)
+const details = (canRun = true, more: Partial<FieldView> = {}) => renderToStaticMarkup(
+  <FieldDetails field={testView(more)} tab="PCB" canRun={canRun} selectedNet="V5" onPlaceNet={() => {}} onOpenLab={() => {}} />)
+
+describe('FieldStatus', () => {
+  it('offers the action to members only', () => {
+    const none = testView({ state: 'none', code: 'NOT_CALCULATED' })
+    expect(renderToStaticMarkup(<FieldStatus field={none} canRun />)).toMatch(/<button[^>]*>Calculate fields<\/button>/)
+    expect(renderToStaticMarkup(<FieldStatus field={none} canRun={false} />)).not.toContain('<button')
+  })
+  it('has a bar once progress is known, a spinner before', () => {
+    const at = (progress: number) => renderToStaticMarkup(<FieldStatus field={testView({ state: 'calculating', progress })} canRun />)
+    expect(at(0)).toContain('spinner')
+    expect(at(0)).not.toContain('<progress')
+    expect(at(0.4)).toContain('value="0.4"')
+  })
+})
+
+describe('FieldPlaces', () => {
+  it('lists five as full sentences and offers the rest', () => {
+    const html = places()
+    expect(html.match(/data-field-place=/g)).toHaveLength(5)
+    expect(html).toContain('aria-label="V5 from J1.1 to J2.1: 203 mV at 550 ns."')
+    expect(text(html)).toContain('Show 2 more')
+  })
+  it('adds the chosen place when it is further down', () => {
+    const html = places({ place: 'drop-7' })
+    expect(html.match(/data-field-place=/g)).toHaveLength(6)
+    expect(text(html)).toContain('Show 1 more')
+    expect(html).toMatch(/data-field-place="drop-7"[^>]*aria-current="true"/)
+  })
+  it('marks approximate nets and explains the selected one', () => {
+    expect(places().match(/>Approximate</g)).toHaveLength(4)
+    expect(places()).not.toContain('is ideal in this circuit')
+    expect(text(places({}, 'GND'))).toContain('GND is ideal in this circuit. The picture shows its resistive drop only, and the split between parallel parts is approximate.')
+  })
+  it('says when there are none, and stays away before there is an answer', () => {
+    expect(text(places({ summary: { ...testSummary, places: [] } }))).toContain('No places to show.')
+    expect(places({ summary: null })).toBe('')
+  })
+})
+
+describe('FieldConnections', () => {
+  it('has the sentence of the approved page', () => {
+    expect(text(connections())).toBe('Current enters at J1.1 (chosen automatically) and leaves at J2.1 (set by the bench). Change connections')
+  })
+  it('names a single connection', () => {
+    const source = { ...testSummary.connections[0], chosen: 'only' as const, candidates: [] }
+    expect(text(connections({ summary: { ...testSummary, connections: [source] } }))).toBe('Current enters at J1.1 (the only pad that fits).')
+  })
+  it('counts more than one way in', () => {
+    const [supply, device] = testSummary.connections
+    const html = connections({ summary: { ...testSummary, connections: [supply, { ...supply, id: 'source:usb' }, device] } })
+    expect(text(html)).toContain('Connections: 3, 2 with several possible pads.')
+  })
+  it('has no link when nothing can be changed', () => {
+    const fixed = testSummary.connections.map(connection => ({ ...connection, chosen: 'bench' as const }))
+    expect(connections({ summary: { ...testSummary, connections: fixed } })).not.toContain('<button')
+  })
+  it('opens the list where the sentence does not name them all, also when nothing can be changed', () => {
+    const [supply, device] = testSummary.connections.map(connection => ({ ...connection, chosen: 'bench' as const }))
+    const html = connections({ summary: { ...testSummary, connections: [supply, { ...supply, id: 'source:usb' }, device] } })
+    expect(text(html)).toBe('Connections: 3. Show connections')
+  })
+  it('lets viewers look only', () => {
+    expect(text(connections({}, false))).toContain('Show connections')
+  })
+})
+
+describe('FieldDetails', () => {
+  it('states limits, notes, stack, mesh and nets without a value', () => {
+    const shown = text(details())
+    for (const part of [
+      'load-step, nominal', 'Show in Lab', 'Not release evidence. No radiation and no antenna effects.', 'Valid up to 132 MHz on this board.', 'The fields repeat the circuit simulation within 1.3 %. A real board can differ more: models, layer stack and temperature are not measured.',
+      'Parts count as flat connections between their pads.', 'LOST: U1 has no model.', 'Assumed', '1.53 mm, εr 4.4', '0.125 mm on copper, automatic, reached 3 %.', 'These fields already use Standard.',
+    ]) expect(shown).toContain(part)
+  })
+  it('gives viewers the reason in place of each action', () => {
+    const html = details(false)
+    expect(text(html)).toContain('Viewers cannot change the stack.')
+    expect(text(html)).toContain('Viewers cannot recalculate the fields.')
+    expect(html).not.toMatch(/Change stack|>Recalculate</)
+  })
+  it('says each limit once', () => {
+    const assumed = 'The layer stack is assumed: whatever was used.'
+    const [parts, meshes] = ['Parts count as flat connections between their pads.', 'Two meshes still differ by 7 % where refinement stopped.']
+    expect(otherNotes([parts, parts, assumed, meshes, 'Above 132 MHz the board is too large for these fields.', 'The stored patterns miss up to 5 % at the worst moment.'])).toEqual([parts, meshes])
+    expect(meshText({ pitch_mm: 0.2, error_pct: 7, limited_by: 'time', automatic: true }).replace(/\u00a0/g, ' ')).toBe('0.2 mm on copper, automatic.')
+  })
+  it('says that insulation between layers is not ranked', () => {
+    expect(text(details())).toContain('Electric stress ranks copper on the same layer only. The insulation between layers is not ranked.')
+  })
+  it('does not repeat mesh and error of the earlier fields while new ones are calculated', () => {
+    const during = text(details(true, { state: 'calculating', options: { detail: 'fine' } }))
+    expect(during).toContain('Calculating with Fine.')
+    for (const old of ['mm on copper', 'repeat the circuit simulation', 'These fields already use']) {
+      expect(during).not.toContain(old)
+      expect(text(details(true, { options: { detail: 'fine' } }))).toContain(old)
+    }
+  })
+  it('does not speak of earlier fields after a failed calculation', () => {
+    const field = testView({ options: { detail: 'fine' } })
+    const failed = text(renderToStaticMarkup(<KnownValidity summary={testSummary} field={{ ...field, state: 'failed', summary: null }} canRun />))
+    expect(failed).toContain('Validity and stack')
+    expect(failed).toContain('The last calculation was asked to use Fine.')
+    for (const old of ['mm on copper', 'repeat the circuit simulation', 'Parts count as flat', 'Valid up to', 'U1 has no model', 'These fields already use', 'Calculating with']) expect(failed).not.toContain(old)
+  })
+  it('compares the two meshes without promising a time', () => {
+    expect(detailNote('fine', 'standard')).toBe('Fine tries a finer mesh and takes longer.')
+    expect(detailNote('standard', 'fine')).toBe('Standard uses a coarser mesh and is usually quicker.')
+    expect(detailNote('fine', 'fine')).toBe('These fields already use Fine.')
+  })
+  it('names what is known about the mesh only', () => {
+    expect(meshText({ pitch_mm: 0.2, error_pct: null, automatic: false }).replace(/\u00a0/g, ' ')).toBe('0.2 mm on copper.')
+    expect(meshText({})).toBe('')
+  })
+})
+
+describe('impedance of a net', () => {
+  const segment = (layer: string, ohm: number, to: number, uncertainty = 2): FieldImpedance => ({
+    net: 'V5', layer, from_mm: [0, 0], to_mm: [to, 0], width_mm: 0.3, ohm, source: 'kisi', uncertainty_pct: uncertainty,
+  })
+  it('adds up pieces that read the same, longest first', () => {
+    expect(segmentRows([segment('B.Cu', 118.2, 8), segment('F.Cu', 54.81, 7), segment('F.Cu', 54.79, 10, 15)])).toEqual([
+      { layer: 'F.Cu', ohm: '54.8\u00a0Ω', lengthMm: 17, uncertainty: 15 }, { layer: 'B.Cu', ohm: '118.2\u00a0Ω', lengthMm: 8, uncertainty: 2 },
+    ])
+  })
+  it('says how good the values are', () => {
+    const quality = (fromKisi?: 'quick' | 'precise') => impedanceQuality([segment('F.Cu', 54.8, 1), segment('F.Cu', 54.8, 1, 5)], fromKisi).replace(/\u00a0/g, ' ')
+    expect([quality(), quality('quick'), quality('precise')]).toEqual(['Formula, typically within 5 %', 'Quick estimate, typically within 5 %', 'Calculated precisely'])
+  })
+  it('lists the pieces that the board shows, before kisi has answered', () => {
+    const impedance = [segment('F.Cu', 54.8, 20, 5), { ...segment('F.Cu', 90, 5), net: 'CLK' }]
+    const data = { header: { ...testSummary, impedance } } as unknown as FieldData
+    const shown = text(details(true, { quantity: 'impedance', data }))
+    expect(shown).toContain('Formula, typically within 5 %F.Cu, 20 mm54.8 Ω')
+    expect(shown).not.toContain('90 Ω')
+    expect(text(details(true, { quantity: 'impedance', data, kisiNets: { V5: 'precise' } }))).toContain('Calculated preciselyF.Cu, 20 mm54.8 Ω')
+  })
+  it('names the edge the crosstalk is calculated for', () => {
+    const neighbour = { net: 'USB_DM', near_pct: 4.2, far_pct: 1.6, parallel_mm: 18.4, gap_mm: 0.2, edge_ps: 35 }
+    expect(crosstalkNote([neighbour]).replace(/\u00a0/g, ' ')).toBe("Share of the other net's swing for an edge of 35 ps. Slower edges couple less.")
+  })
+  it('counts vias that read the same', () => {
+    const via: ImpedanceVia = { from: 'F.Cu', to: 'B.Cu', drill_mm: 0.3, ohm: 46.2, differential: false, stub_mm: 0, return_path: '', uncertainty_pct: 5.1 }
+    expect(viaRows([via, via, { ...via, stub_mm: 0.5 }]).map(row => [row.text.replace(/\u00a0/g, ' '), row.count])).toEqual([
+      ['F.Cu to B.Cu, 0.3 mm drill, within 5.1 %', 2], ['F.Cu to B.Cu, 0.3 mm drill, 0.5 mm stub, within 5.1 %', 1],
+    ])
+  })
+})

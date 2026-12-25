@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import * as THREE from 'three'
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
-import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
+import { BoardModel, type ModelControls } from './BoardModel'
+import { FieldStrip } from './FieldStrip'
+import { FieldPadActions, type GeneratorTarget, type PadTarget } from './FieldPadActions'
+import { boardTracks, boardView, needsFocus, resultTracks, toScreen } from './boardView'
+import { FieldTraces, olderNote } from './FieldTraces'
+import { ResultsPanel } from './ResultsPanel'
+import { hasResults, type FieldView } from './useFieldView'
+import { useFieldPicture } from './useFieldPicture'
 import { fitToRegion, linkedNets, zoomAt, type Insets, type Viewport } from './geometry'
 import { LayoutCanvas, useLayerAssets } from './LayoutCanvas'
 import { LayerPanel } from './LayerPanel'
-import type { LayoutView } from './useLayoutView'
+import { withPlanes, type LayoutView } from './useLayoutView'
 import { MetaRow } from './MetaRow'
 import { useTheme } from './theme'
 import type { Project } from './types'
@@ -17,131 +22,28 @@ interface Props {
   project: Project
   selected: string
   onSelect: (ref: string) => void
+  /** Selects a part without opening Inspect. */
+  onMark?: (ref: string) => void
   load: (jobId: string, file: string) => Promise<Blob>
   highlightedRefs?: string[]
   viewPanel?: HTMLElement | null
   layout: LayoutView
   latest: boolean
   selectedNet: string
+  /** The selected net if the person chose it, not a place. */
+  chosenNet: string
   onNet: (net: string) => void
+  field?: FieldView
+  canRun?: boolean
+  onConnectGenerator?: (target: GeneratorTarget) => void
+  onOpenResults?: () => void
 }
 
-function assertEmbeddedGlb(buffer: ArrayBuffer) {
-  const view = new DataView(buffer)
-  if (view.byteLength < 20 || view.getUint32(0, true) !== 0x46546c67 || view.getUint32(16, true) !== 0x4e4f534a) {
-    throw new Error('Invalid GLB file')
-  }
-  const length = view.getUint32(12, true)
-  if (length > buffer.byteLength - 20) throw new Error('Invalid GLB content')
-  const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 20, length)))
-  const hasUri = (value: unknown): boolean => {
-    if (!value || typeof value !== 'object') return false
-    return Object.entries(value).some(([key, nested]) => key === 'uri' || hasUri(nested))
-  }
-  if (hasUri(json)) {
-    throw new Error('External GLB resources are not supported')
-  }
-}
-
-function Model({ blob, onError, controlsRef }: { blob: Blob; onError: (message: string) => void; controlsRef: React.RefObject<{ fit: () => void; zoom: (factor: number) => void } | null> }) {
-  const container = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    const host = container.current
-    if (!host) return
-    let disposed = false
-    let renderer: THREE.WebGLRenderer | undefined
-    let frame = 0
-    let observer: ResizeObserver | undefined
-    let scene: THREE.Scene | undefined
-    let controls: OrbitControls | undefined
-    const run = async () => {
-      const buffer = await blob.arrayBuffer()
-      assertEmbeddedGlb(buffer)
-      const manager = new THREE.LoadingManager()
-      manager.setURLModifier(url => {
-        if (url.startsWith('blob:')) return url
-        throw new Error('External GLB resources are not supported')
-      })
-      const gltf = await new GLTFLoader(manager).parseAsync(buffer, '')
-      if (disposed) return
-      scene = new THREE.Scene()
-      scene.add(gltf.scene)
-      scene.add(new THREE.HemisphereLight(0xffffff, 0x445050, 2.4))
-      const light = new THREE.DirectionalLight(0xffffff, 2)
-      light.position.set(2, 5, 4)
-      scene.add(light)
-      const box = new THREE.Box3().setFromObject(gltf.scene)
-      const sphere = box.getBoundingSphere(new THREE.Sphere())
-      if (box.isEmpty() || !Number.isFinite(sphere.radius)) throw new Error('Empty 3D model')
-      const radius = Math.max(sphere.radius, 0.001)
-      const camera = new THREE.PerspectiveCamera(40, 1, radius / 1000, radius * 1000)
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true })
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
-      host.appendChild(renderer.domElement)
-      controls = new OrbitControls(camera, renderer.domElement)
-      controls.target.copy(sphere.center)
-      controls.minDistance = radius * 0.05
-      controls.maxDistance = radius * 100
-      renderer.domElement.style.touchAction = 'pan-y'
-      const fitModel = () => {
-        const vertical = THREE.MathUtils.degToRad(camera.fov / 2)
-        const horizontal = Math.atan(Math.tan(vertical) * camera.aspect)
-        const distance = radius / Math.sin(Math.min(vertical, horizontal)) * 1.12
-        camera.position.copy(sphere.center).add(new THREE.Vector3(1, 1, 1).normalize().multiplyScalar(distance))
-        camera.near = radius / 1000
-        camera.far = distance + radius * 200
-        camera.updateProjectionMatrix()
-        controls!.target.copy(sphere.center)
-        controls!.update()
-      }
-      controlsRef.current = { fit: fitModel, zoom: factor => {
-        const offset = camera.position.clone().sub(controls!.target).multiplyScalar(1 / factor)
-        offset.clampLength(controls!.minDistance, controls!.maxDistance)
-        camera.position.copy(controls!.target).add(offset)
-        controls!.update()
-      } }
-      const resize = () => {
-        const width = host.clientWidth || 1
-        const height = host.clientHeight || 1
-        renderer?.setSize(width, height)
-        camera.aspect = width / height
-        camera.updateProjectionMatrix()
-      }
-      observer = new ResizeObserver(resize)
-      observer.observe(host)
-      resize()
-      fitModel()
-      const draw = () => {
-        if (disposed || !renderer || !scene) return
-        renderer.render(scene, camera)
-        frame = requestAnimationFrame(draw)
-      }
-      draw()
-    }
-    run().catch(error => { if (!disposed) onError(error instanceof Error ? error.message : 'Unable to display model') })
-    return () => {
-      disposed = true
-      cancelAnimationFrame(frame)
-      observer?.disconnect()
-      controlsRef.current = null
-      controls?.dispose()
-      scene?.traverse(object => {
-        if (object instanceof THREE.Mesh) {
-          object.geometry.dispose()
-          const materials = Array.isArray(object.material) ? object.material : [object.material]
-          materials.forEach(material => material.dispose())
-        }
-      })
-      renderer?.dispose()
-      renderer?.domElement.remove()
-    }
-  }, [blob, onError, controlsRef])
-
-  return <div ref={container} className="viewer-model" data-viewer-model="3d" aria-label="KiCad 3D model" />
-}
+const cameras = [{ id: 'camera-top', label: 'Top', from: 'top' }, { id: 'camera-bottom', label: 'Bottom', from: 'bottom' }, { id: 'camera-3d', label: '3D', from: 'corner' }] as const
 
 const zoomLimits = (tab: string) => ({ min: 0.25, max: tab === 'PCB' ? 40 : 8 })
+/** A chosen place keeps this distance from the edges of the free canvas. */
+const PLACE_MARGIN_PX = 32
 const homeViewport: Viewport = { zoom: 1, x: 0, y: 0 }
 
 function overlayInsets(canvas: DOMRect): Insets {
@@ -157,14 +59,27 @@ function overlayInsets(canvas: DOMRect): Insets {
   return insets
 }
 
-export default function Viewer({ tab, project, selected, onSelect, selectedNet, onNet, layout, latest, load, highlightedRefs = [], viewPanel }: Props) {
+export default function Viewer({ tab, project, selected, onSelect, onMark = onSelect, selectedNet, chosenNet, onNet, layout: savedLayout, latest, load, highlightedRefs = [], viewPanel, field, canRun = false, onConnectGenerator, onOpenResults }: Props) {
   const { resolved } = useTheme()
   const job = project.jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0)
+  const fieldTab = tab === 'PCB' || tab === '3D' ? tab : null
+  const offersResults = !!field && !!fieldTab && hasResults(field)
+  const showsResults = offersResults && field.shownIn(fieldTab)
+  const layout = useMemo(() => showsResults ? withPlanes(savedLayout) : savedLayout, [showsResults, savedLayout])
   const layered = tab === 'PCB' && layout.layers.length > 0
   // Once opened, keep the layers loaded so returning to Layout does not flash empty.
   const layoutOpened = useRef(false)
   if (layered) layoutOpened.current = true
-  const layers = useLayerAssets({ project, jobId: layoutOpened.current ? job?.id : undefined, files: job?.files ?? [], view: layout, load, resolvedTheme: resolved })
+  const layers = useLayerAssets({ project, jobId: layoutOpened.current || showsResults ? job?.id : undefined, files: job?.files ?? [], view: layout, load, resolvedTheme: resolved })
+  const isOlder = showsResults && field.result!.revision !== project.revision
+  // A result brings its own copper, so it needs no renders.
+  const hasTraces = tab === 'PCB' && showsResults && !!field.data
+  const picture = useFieldPicture(hasTraces || isOlder ? field : null, selectedNet)
+  const [padTarget, setPadTarget] = useState<PadTarget | null>(null)
+  useEffect(() => { setPadTarget(null) }, [tab, field?.data])
+  const board = layers.board
+  const fieldData = field?.data
+  const tracks = useMemo(() => board && !isOlder ? boardTracks(board) : resultTracks(fieldData?.header.impedance ?? []), [board, fieldData, isOlder])
   const [failedModel, setFailedModel] = useState<{ key: string; message: string }>()
   const modelKey = `${project.name}:${project.revision}:${job?.id ?? ''}`
   const failModel = useCallback((message: string) => setFailedModel({ key: modelKey, message }), [modelKey])
@@ -189,7 +104,7 @@ export default function Viewer({ tab, project, selected, onSelect, selectedNet, 
   const suppressClick = useRef(false)
   const canvasRef = useRef<HTMLDivElement>(null)
   const hintRef = useRef<HTMLDivElement>(null)
-  const modelControls = useRef<{ fit: () => void; zoom: (factor: number) => void } | null>(null)
+  const modelControls = useRef<ModelControls | null>(null)
   const key = `${project.name}:${project.revision}:${job?.id ?? ''}:${file ?? ''}`
   const nets = useMemo(() => linkedNets(project.design.components), [project.design.components])
   const movedViews = useRef(new Set<string>())
@@ -258,6 +173,23 @@ export default function Viewer({ tab, project, selected, onSelect, selectedNet, 
     }))
   }, [selected, layered, moveViewport])
 
+  const place = hasTraces && field.isPlaceChosen ? field.data!.header.places.find(item => item.id === field.place) : undefined
+  const visitedPlace = useRef<typeof place>(undefined)
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas || !place || visitedPlace.current === place) return
+    visitedPlace.current = place
+    if (needsFocus(place, layout)) layout.toggleFocus(place.layer)
+    const rect = canvas.getBoundingClientRect(), insets = overlayInsets(rect)
+    setViewport(value => {
+      const [x, y] = toScreen(boardView(rect, layers.viewBox, value, layout.flipped), place.at_mm)
+      const left = insets.left + PLACE_MARGIN_PX, right = rect.width - insets.right - PLACE_MARGIN_PX
+      const top = insets.top + PLACE_MARGIN_PX, bottom = rect.height - insets.bottom - PLACE_MARGIN_PX
+      if (x >= left && x <= right && y >= top && y <= bottom) return value
+      return { ...value, x: value.x + (left + right) / 2 - x, y: value.y + (top + bottom) / 2 - y }
+    })
+  }, [place])
+
   const shownStates = layered ? layout.layers.filter(layer => layout.isVisible(layer.name)).map(layer => layers.states[layer.name]?.status) : []
   const layersPending = shownStates.length > 0 && shownStates.every(status => status === 'loading' || status === 'idle')
   const layersFailed = shownStates.length > 0 && shownStates.every(status => status === 'failed')
@@ -272,10 +204,27 @@ export default function Viewer({ tab, project, selected, onSelect, selectedNet, 
     hint.style.maxWidth = `${canvas.width - insets.left - insets.right}px`
   })
 
+  // Panels at the lower edge of the workspace belong to App and must stay clear of the strip, whatever its height.
+  useLayoutEffect(() => {
+    const root = document.getElementById('workspace'), strip = document.getElementById('field-strip')
+    if (!root || !strip) return
+    const measure = () => root.style.setProperty('--field-strip-height', `${strip.offsetHeight}px`)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(strip)
+    return () => { observer.disconnect(); root.style.removeProperty('--field-strip-height') }
+  }, [fieldTab, offersResults, showsResults])
+
   const showAsset = asset?.key === key && !error
-  const fallback = !layered && !showAsset && (!file || !!error)
+  const isBare = hasTraces && !layered
+  const fallback = !layered && !hasTraces && !showAsset && (!file || !!error)
   const width = Math.max(project.design.width || 0, 1), height = Math.max(project.design.height || 0, 1)
-  const source = layered ? ['KiCad render', ...(layers.adapted ? ['colours adapted for light mode'] : []), ...(layout.flipped ? ['Bottom view, mirrored'] : [])] : showAsset ? [file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render'] : fallback ? ['Design diagram', 'not a KiCad render'] : ['Loading render…']
+  const missingRenders = job ? 'No render available for this view.' : 'No renders for this revision. Update renders is available from the top bar on the latest revision.'
+  const kicadSource = isBare ? [] : layered ? ['KiCad render', ...(layers.adapted ? ['colours adapted for light mode'] : []), ...(layout.flipped ? ['Bottom view, mirrored'] : [])] : showAsset ? [file === 'board.glb' ? 'KiCad 3D render' : file === 'top.png' ? 'KiCad top image' : 'KiCad render'] : fallback ? ['Design diagram', 'not a KiCad render'] : ['Loading render…']
+  const drawsResults = hasTraces || showsResults && showAsset && file === 'board.glb'
+  const hidesKicad = tab === '3D' ? drawsResults && !!picture && !picture.missing : hasTraces && layered
+  const revisionNote = isOlder ? olderNote(field.result!.revision, project, hidesKicad) : undefined
+  const source = [...(drawsResults && isOlder ? [] : kicadSource), ...(field?.data && drawsResults ? ['Calculated, not measured', ...(field.data.header.stack.assumed ? ['Stack assumed'] : [])] : [])]
   const componentClass = (ref: string) => ['viewer-component', showSelection && (selected === ref || highlightedRefs.includes(ref)) && 'selected', showSelection && (selected || highlightedRefs.length > 0) && selected !== ref && !highlightedRefs.includes(ref) && 'dimmed'].filter(Boolean).join(' ')
   const fit = () => {
     if (tab === '3D' && modelControls.current) { modelControls.current.fit(); return }
@@ -298,16 +247,19 @@ export default function Viewer({ tab, project, selected, onSelect, selectedNet, 
   const toggleMeasure = () => layout.measuring ? layout.stopMeasure() : layout.startMeasure()
   const distance = layout.points.length === 2 ? { x: Math.abs(layout.points[1].x - layout.points[0].x), y: Math.abs(layout.points[1].y - layout.points[0].y) } : null
 
-  return <section className="trace-viewer" data-viewer={tab.toLowerCase()} data-resolved-theme={resolved} aria-label={`${tab} viewer`}>
+  return <section className="trace-viewer" data-viewer={tab.toLowerCase()} data-resolved-theme={resolved} data-field-state={!offersResults ? undefined : !showsResults ? 'off' : isOlder ? 'older' : field.state} aria-label={`${tab} viewer`}>
     {viewPanel && createPortal(<div className="viewer-options" data-viewer-toolbar="controls">
-      {layered && <LayerPanel key={project.name} view={layout} states={layers.states} latest={latest} onRetry={layers.retry} />}
+      {layered && <LayerPanel key={project.name} view={layout} states={layers.states} latest={latest} onRetry={layers.retry} results={offersResults ? field : undefined} />}
+      {!layered && offersResults && <ResultsPanel key={project.name} field={field} tab={fieldTab} view={layout} states={layers.states} onRetry={layers.retry} />}
       {fallback && <><label><input type="checkbox" checked={showNets} onChange={event => setShowNets(event.target.checked)} /> Net lines</label><label><input type="checkbox" checked={showRefs} onChange={event => setShowRefs(event.target.checked)} /> Ref labels</label></>}
       {(layered || fallback) && <label><input type="checkbox" checked={showSelection} onChange={event => setShowSelection(event.target.checked)} /> Selection highlight</label>}
       <span className="viewer-source"><MetaRow items={source} /></span>
     </div>, viewPanel)}
+    <div className="viewer-stage" data-viewer-stage>
+    {isBare && !isOlder && <p className="banner field-board-note" data-tone="info">{missingRenders}</p>}
     <div ref={canvasRef} className="viewer-canvas" data-viewer-canvas={tab.toLowerCase()} style={{ touchAction: layered || zoom !== 1 ? 'none' : 'pan-y' }}
       onPointerDownCapture={event => {
-        if (tab === '3D' && modelControls.current) return
+        if (tab === '3D' && modelControls.current || (event.target as Element).closest('.popover')) return
         pointers.current.set(event.pointerId, { x: event.clientX, y: event.clientY })
         if (pointers.current.size === 2) {
           const [a, b] = [...pointers.current.values()]
@@ -337,27 +289,37 @@ export default function Viewer({ tab, project, selected, onSelect, selectedNet, 
       onPointerUpCapture={event => { pointers.current.delete(event.pointerId); pinch.current = null; drag.current = null }}
       onPointerCancelCapture={event => { pointers.current.delete(event.pointerId); pinch.current = null; drag.current = null }}
       onClickCapture={event => { if (suppressClick.current) { event.preventDefault(); event.stopPropagation(); suppressClick.current = false } }}>
-      <div className="viewer-content" style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${zoom})` }}>
-        {layered ? <LayoutCanvas assets={layers} view={layout} components={project.design.components} selected={selected} selectedNet={selectedNet} highlightedRefs={highlightedRefs} showSelection={showSelection} zoom={zoom} onSelect={onSelect} onNet={onNet} /> : showAsset && file === 'board.glb' ? <Model blob={asset.blob} onError={failModel} controlsRef={modelControls} /> : showAsset ? <img src={asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? <svg viewBox={`${-width * 0.12} ${-height * 0.12} ${width * 1.24} ${height * 1.24}`} role="img" aria-label="Interactive design placement and net diagram">
+      {hasTraces ? <FieldTraces field={field} picture={picture} assets={layers} layout={layout} components={project.design.components} viewport={viewport} selected={selected} onSelect={onSelect} onMark={onMark} selectedNet={selectedNet} chosenNet={chosenNet} onNet={onNet}
+        highlightedRefs={highlightedRefs} showSelection={showSelection} canRun={canRun} onConnectGenerator={onConnectGenerator!} isOlder={isOlder} revisionNote={revisionNote} />
+      : <div className="viewer-content" style={{ transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${zoom})` }}>
+        {layered ? <LayoutCanvas assets={layers} view={layout} components={project.design.components} selected={selected} selectedNet={selectedNet} highlightedRefs={highlightedRefs} showSelection={showSelection} zoom={zoom} onSelect={onSelect} onNet={onNet} /> : showAsset && file === 'board.glb' ? <BoardModel blob={asset.blob} onError={failModel} controlsRef={modelControls} field={field} tab="3D" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : board?.vias} onNet={onNet} onSelect={onSelect} onPad={pad => { if (pad.ref) onMark(pad.ref); setPadTarget(pad) }}
+          isCopperShown={layout.isVisible} focus={layout.focus} tracks={tracks} isModelHidden={isOlder} /> : showAsset ? <img src={asset.url} alt={`${tab} KiCad render`} draggable={false} onError={() => setError('Unable to display render')} /> : fallback ? <svg viewBox={`${-width * 0.12} ${-height * 0.12} ${width * 1.24} ${height * 1.24}`} role="img" aria-label="Interactive design placement and net diagram">
           <rect x="0" y="0" width={width} height={height} className="viewer-board" />
           {showNets && nets.map(({ net, from, to }, index) => <line key={`${net}:${from.ref}:${to.ref}:${index}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} className="viewer-net"><title>{net}</title></line>)}
           {project.design.components.map(component => <g key={component.ref} data-component-ref={component.ref} role="button" tabIndex={0} aria-label={`Select ${component.ref}`} onClick={() => onSelect(component.ref)} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(component.ref) } }} className={componentClass(component.ref)} transform={`translate(${component.x} ${component.y})`}><circle r={Math.max(width, height) * 0.018} />{showRefs && <text y={-Math.max(width, height) * 0.026}>{component.ref}</text>}<title>{`${component.ref}: ${component.value}`}</title></g>)}
         </svg> : null}
-      </div>
+      </div>}
       {layersPending && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
       {layersFailed && <p className="viewer-notice" role="status">Could not load the board layers. Retry them in the View panel.</p>}
-      {!layered && !showAsset && !fallback && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
+      {!layered && !hasTraces && !showAsset && !fallback && <div className="empty-state viewer-loading" role="status">Loading render…</div>}
       <span className="viewer-canvas-source"><MetaRow items={source} /></span>
-      {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || (job ? 'No render available for this view.' : 'No renders for this revision. Update renders is available from the top bar on the latest revision.')}</p>}
+      {tab === '3D' && showsResults && modelFailed && !fallback && <p className="viewer-notice" role="status">{failedModel.message}</p>}
+      {revisionNote && !hasTraces && <div className="field-note"><p className="banner" data-tone="info">{revisionNote}</p></div>}
+      {fallback && <p className="viewer-notice">{error || (tab === '3D' && modelFailed ? failedModel.message : '') || missingRenders}</p>}
     </div>
     {hintVisible && <div id="layout-hint" ref={hintRef}>{layout.measuring ? <><MetaRow items={distance ? [<b>{Math.hypot(distance.x, distance.y).toFixed(2)} mm</b>, `x ${distance.x.toFixed(2)} mm`, `y ${distance.y.toFixed(2)} mm`] : ['Click two points']} /><button className="btn" data-variant="ghost" onClick={() => { layout.stopMeasure(); document.getElementById('measure-distance')?.focus() }}>Finish measuring <kbd aria-hidden="true">Esc</kbd></button></> : <><span>Focus {layout.focus}</span><button className="btn" data-variant="ghost" onClick={() => { const row = document.querySelector<HTMLElement>(`[data-layer="${layout.focus}"] .layer-name`); layout.clearFocus(); (row ?? document.getElementById('measure-distance'))?.focus() }}>Exit focus <kbd aria-hidden="true">Esc</kbd></button></>}</div>}
     <div id="layout-status" className="sr-only" aria-live="polite">{announcement}</div>
-    <div id="zoom-controls" className="viewer-actions" role="toolbar" aria-label="Zoom controls">
+    <div id="zoom-controls" className="viewer-actions scroll-quiet" role="toolbar" aria-label="Zoom controls">
       <button className="icon-btn" type="button" onClick={fit}>Fit</button>
       <button className="icon-btn" type="button" onClick={() => changeZoom(1 / 1.2)} aria-label="Zoom out">−</button>
       <button className="icon-btn" type="button" onClick={() => changeZoom(1.2)} aria-label="Zoom in">+</button>
+      {tab === '3D' && showsResults && showAsset && file === 'board.glb' && cameras.map(({ id, label, from }) =>
+        <button key={id} id={id} className="icon-btn" type="button" onClick={() => modelControls.current?.look(from)}>{label}</button>)}
       {tab !== '3D' && <span className="viewer-zoom-percent">{Math.round(zoom * 100)}%</span>}
       {layered && <>{layout.canFlip && <button id="flip-board" className="icon-btn" title="View from the bottom (B)" aria-pressed={layout.flipped} onClick={() => layout.setFlipped(!layout.flipped)}>Bottom</button>}<button id="measure-distance" className="icon-btn" title="Measure a distance (M)" aria-pressed={layout.measuring} onClick={toggleMeasure}>Measure</button></>}
     </div>
+    </div>
+    {field && onOpenResults && fieldTab && <FieldStrip field={field} tab={fieldTab} selectedNet={selectedNet} canRun={canRun} onOpenResults={onOpenResults} />}
+    {field && padTarget && tab === '3D' && <FieldPadActions key={`${padTarget.x} ${padTarget.y}`} field={field} target={padTarget} canRun={canRun} onClose={() => setPadTarget(null)} onConnectGenerator={onConnectGenerator!} />}
   </section>
 }

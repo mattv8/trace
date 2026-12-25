@@ -1,0 +1,47 @@
+.field-strip { container-type: inline-size; flex: none; display: grid; gap: 6px; min-width: 0; min-height: var(--h-field-strip); padding: 7px var(--gutter); border-top: 1px solid var(--color-border); background: var(--color-panel); }
+.field-strip-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) 10px; min-width: 0; min-height: var(--h-control); }
+.field-strip-row:first-child { min-height: 20px; }
+.field-strip-name { color: var(--color-text-strong); font-weight: 700; }
+button.field-strip-name { margin-inline: calc(var(--space-1) * -1); padding-inline: var(--space-1); border-radius: var(--radius-control); }
+button.field-strip-name:hover { background: var(--color-hover); }
+.field-strip[data-offer] { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--h-toolbar); padding-block: 0; }
+.field-legend { display: contents; }
+.field-legend-short, .field-legend-place { display: none; }
+.field-legend-bar { position: relative; flex: 1 1 90px; min-width: 80px; height: 10px; border-radius: 2px; }
+.field-legend-bar[data-invalid]::after { content: ''; position: absolute; inset: 0; border-radius: inherit; background: repeating-linear-gradient(135deg, var(--color-panel) 0 2px, transparent 2px 6px); }
+.field-legend-mark { position: absolute; inset-block: -3px; width: 2px; translate: -50% 0; background: var(--color-text-strong); box-shadow: 0 0 0 1px var(--color-panel); }
+.field-strip-note { color: var(--color-text-secondary); }
+/* It gives way before the strip gets another line, which would move the board above it. */
+.field-strip-hint { flex: 1 1 8em; max-width: max-content; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.field-strip-time { position: relative; flex: 1 1 120px; min-width: 90px; height: var(--h-control); }
+.field-strip-time svg { position: absolute; inset-block-start: 0; inset-inline: 8px; width: calc(100% - 16px); height: 12px; overflow: visible; pointer-events: none; }
+.field-strip-time path { fill: none; stroke: var(--scope-1); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+/* The track sits low, so that the waveform above it stays visible. */
+#field-time { position: absolute; inset-block-start: 6px; display: block; width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: transparent; accent-color: var(--color-accent); }
+#field-time:disabled { opacity: .5; }
+.field-strip-text { min-width: 7.5em; text-align: end; font-variant-numeric: tabular-nums; }
+.field-strip-text[data-long] { min-width: 0; }
+#field-play { width: 36px; border: 1px solid var(--color-border-strong); }
+#field-peak { display: inline-flex; align-items: center; gap: var(--space-1); }
+@container (max-width: 639px) { #field-peak span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); } }
+/* A phone: name, tags and place; the bar between its two ends; the time. */
+@container (max-width: 479px) {
+  .field-strip-row:first-child { gap: var(--space-1) var(--space-2); min-height: 44px; align-content: start; }
+  .field-strip-row:first-child::after { content: ''; order: 1; flex-basis: 100%; height: 0; margin-top: calc(var(--space-1) * -1); }
+  .field-legend-end, .field-legend-bar { order: 2; }
+  .field-legend-end { font-size: var(--text-sm); }
+  .field-legend-bar { flex-basis: 80px; }
+  .field-strip-hint { order: 3; flex-basis: 100%; max-width: none; }
+  .field-legend-full, .field-strip-whole { display: none; }
+  .field-legend-short { display: inline; }
+  .field-legend-place { display: inline; margin-inline-start: auto; font-size: var(--text-sm); }
+  .field-strip-row { column-gap: var(--space-2); }
+  .field-strip-time { flex-basis: 60px; min-width: 60px; }
+  .field-strip-text { min-width: 4.5em; }
+}
+@media (pointer: coarse) {
+  #field-play { width: var(--h-touch); }
+  .field-strip-time { height: var(--h-touch); }
+  .field-strip-time svg { inset-block-start: 4px; height: 16px; }
+  button.field-strip-name, #field-show { min-height: var(--h-touch); }
+}

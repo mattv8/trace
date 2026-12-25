@@ -1,0 +1,20 @@
+.lab-generator { display: grid; gap: var(--space-2); min-width: 0; }
+.lab-generator p { margin: 0; overflow-wrap: anywhere; }
+.lab-generator-switch { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--h-control); color: var(--color-text-strong); cursor: pointer; }
+.lab-generator-switch input { inline-size: 16px; block-size: 16px; margin: 0; }
+.lab-generator-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: var(--space-2); align-items: start; }
+.lab-generator-field { min-width: 0; font-size: var(--text-sm); }
+.lab-generator-field > label, .lab-generator-field[role='group'] { display: grid; gap: var(--space-1); color: var(--color-text-secondary); }
+.lab-generator-field input, .lab-generator-field select, .lab-generator-field textarea { min-width: 0; color: var(--color-text); }
+.lab-generator-field .segmented > button { flex: 1; color: var(--color-text); }
+.lab-generator-field[data-lab-field='gen_points'] { grid-column: 1 / -1; }
+#lab-generator-preview { display: block; width: 100%; height: 64px; border-radius: var(--radius-control); background: var(--scope-lane); }
+#lab-generator-preview polyline { fill: none; stroke: var(--scope-1); stroke-width: 2; vector-effect: non-scaling-stroke; }
+#lab-generator-error { scroll-margin-bottom: var(--h-lab-settings-foot); }
+.lab-generator-conflict p { flex-basis: 100%; }
+@media (pointer: coarse) {
+  .lab-generator-switch { min-height: var(--h-touch); }
+  .lab-generator-field select { height: var(--h-touch); }
+  .lab-generator-switch input { inline-size: 24px; block-size: 24px; }
+  #lab-generator-keep, #lab-generator-reuse { min-height: var(--h-touch); }
+}

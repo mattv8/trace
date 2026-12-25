@@ -60,7 +60,8 @@ class ColoredFormatter(logging.Formatter):
 
 class UvicornAccessFilter(logging.Filter):
     QUIET_PATH = re.compile(
-        r"/api/(?:health/ready|projects(?:/[^/]+(?:/firmware/runs/[^/]+(?:/trace)?)?)?)"
+        r"/api/(?:health/ready|projects(?:/[^/]+"
+        r"(?:/firmware/runs/[^/]+(?:/trace)?|/lab/results/[^/]+/(?:fields|impedance))?)?)"
     )
 
     def __init__(self, debug: bool):

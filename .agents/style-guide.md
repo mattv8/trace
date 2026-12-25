@@ -60,7 +60,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#firmware-gpio-lanes`, `#firmware-readout`, `#firmware-run-list-items`,
   `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
-  `#lab-firmware-devices`, `#firmware-run-columns`.
+  `#lab-firmware-devices`, `#firmware-run-columns`,
+  `#lab-diagnostics` (last block of the result header), `#lab-run-details` (phones only).
 - Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
   `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
@@ -84,16 +85,34 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
   `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
+- Field ids. Strip: `#field-strip`, `#field-name`, `#field-legend`, `#field-play`, `#field-time`,
+  `#field-peak`, `#field-status`, `#field-show`, `#field-show-lab`, `#field-announce`. View drawer:
+  `#field-opacity`, `#field-scale`, `#field-slice`. Inspect and Lab: `#field-details`, `#field-places`,
+  `#field-connections`, `#field-validity`. Canvas: `#field-pad-actions`, `#camera-top`, `#camera-bottom`,
+  `#camera-3d`. Lab's board: `#lab-bench-board`, `#lab-board-mode`, `#lab-open-board`; `#lab-board`
+  belongs to Firmware. In Lab, `#field-name` is the "Result" select. Lab's board and the viewers share
+  these ids, so only one of them may be mounted.
+- Field data hooks: `[data-field-state]` on `.trace-viewer` and `#lab-bench-board` (the calculation's
+  state, `off` or `older`), `[data-viewer-stage]` (canvas, hint and zoom bar), `[data-field-layer]` (each
+  Results row), `[data-model-layer]` (`board`, `components`), `[data-field-copper]` (the coloured canvas,
+  with the drawn copper layers), `[data-field-pad]` (pad ring), `[data-field-place]` (row and gap mark),
+  `[data-field-connection]` (row and triangle), `[data-probe-id]` (channel flag). `[data-layer]` stays
+  reserved for KiCad layers.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
 - Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
-  `trace-layout-view:<project>`, `trace-lab:<project>`, `trace-theme`, `trace-panel-sizes`.
-- Vertical dividers (7): `#inspector-resize`, `#drawers-resize`, `#package-panel-resize`,
-  `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`.
+  `trace-layout-view:<project>` (also results on or off per tab, opacities and model parts),
+  `trace-lab:<project>` (also result, scale, channels per bench and board mode), `trace-theme`,
+  `trace-panel-sizes`.
+- Vertical dividers (8): `#inspector-resize`, `#drawers-resize`, `#package-panel-resize`,
+  `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`,
+  `#lab-bench-resize` (board and scope, 0.8 to 1 until it is moved).
 - Horizontal dividers (9): `#view-panel-resize`, `#design-notes-resize`, `#package-panel-stack-resize`,
   `#notes-composer-resize`, `#lab-firmware-runs-resize`, `#lab-run-columns-resize`,
   `#lab-new-simulation-resize`, `#lab-scope-height-resize`, `#lab-events-stack-resize`.
+- A run with a board has no `#lab-events-resize`, because its events stand below. There `#lab-scope-height-resize`
+  sets the height of the whole bench: the board stays whole, Places and scope scroll.
 
 Enforced by `tests/browser_smoke.py` (both colour schemes), `tests/browser_accounts.py` and the
 vitest suites in `apps/web/src`.
@@ -126,6 +145,12 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--color-success`, `--color-warning`, `--color-error`, `--color-info` | pass, warning, fail, info |
 | `--overlay-mark` | canvas overlay ring |
 | `--scope-1` to `--scope-4`, `--scope-lane` | Lab traces in order; Lab plot background (`--color-editor`) |
+| `--field-seq-0` to `--field-seq-8` | results from low to high; dark ground runs dark to bright, light ground the other way |
+| `--field-div-neg-3` to `--field-div-pos-3`, `--field-div-mid` | results on both sides of a reference |
+| `--field-flow` | moving dashes and arrowheads of the current flow on coloured copper |
+| `--field-quiet`, `--field-none` | under 2% of the scale; no value, always as a cross-hatch |
+| `--field-quiet-model` | under 2% of the scale on KiCad's 3D board and in the legend beside it, because that board is dark in both modes |
+| `--h-field-strip` | least height of the strip; its real height is `--field-strip-height` on `#workspace` |
 | `--scrollbar-thumb`, `--scrollbar-thumb-hover` | secondary text at 70% and 90% |
 | `--shadow-overlay` | menus and overlays; same geometry in both modes, only the alpha differs |
 | `--scrollbar-size` | scrollbar width and height, 10px (not a colour) |
@@ -217,8 +242,8 @@ No fallback values inside `var()`.
   beside it. Each opens with a `.pane-header`: an `h2` title (Objects with its count) and a close
   `.icon-btn`. Only the lists scroll.
 - Inspect in project views: `#inspector` on `--color-panel`, a flex column. Only the body under its
-  `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections, in order: component, net, Project,
-  Revisions, each under the same `h2` heading. "Project" (`#project-details`) holds the facts
+  `.pane-header` scrolls (`scrollbar-gutter: stable`). Sections, in order: Fields (Layout and
+  3D View, while results are on), component, net, Project, Revisions, each under the same `h2` heading. "Project" (`#project-details`) holds the facts
   (`#project-facts`), Compare (`#project-compare`) and Runs (`#project-runs`): read-only
   `[data-run-id]` rows for the viewed
   revision. "Open Files" appears only off the Files tab. Revisions switches using the same handler as
@@ -231,16 +256,30 @@ No fallback values inside `var()`.
   server". At 719px and below the notice moves to `#render-status-banner` under the tabs.
 - Layout shortcuts: `B` flips, `M` measures, `,` and `.` step through visible layers, Page Up and Page
   Down focus F.Cu and B.Cu outside the panels, `=` and `-` zoom.
-- Peek (`#inspector-peek`): widget button, bottom right, icon-only at 719px or less.
+- Result shortcuts on Layout and 3D View, once a result has fields: `1` to `6` show a result and turn
+  results on, `N` and Shift+N go to the next and previous place. Lab has none. In the focused time
+  control, Space plays and the arrows step.
+- Peek (`#inspector-peek`): widget button, bottom right, icon-only at 719px or less. Peek, phone sheets
+  and drawers that stand on the lower edge add `--field-strip-height`, so they never cover the strip.
 - Zoom bar: `#zoom-controls`, bottom left, `max-width: calc(100% - 72px)`. The first button is Fit.
-  On Layout the order is Fit, zoom out, zoom in, percent, Bottom, Measure.
+  On Layout the order is Fit, zoom out, zoom in, percent, Bottom, Measure. On 3D View with results it is
+  Fit, zoom out, zoom in, Top, Bottom, 3D. With results, at 719px or less, the bar scrolls sideways when it is too long.
+- Field strip: `#field-strip` is docked at the foot of the viewer pane, below `[data-viewer-stage]`. It
+  has a 1px top border and no shadow, and never floats over the canvas. Below 480px of its own width the
+  name, tags and place stand above the bar, and the ends are numbers with a sign ("−203 mV", "from J1.1").
 - Layout hint: `#layout-hint` is bottom centre. It exists only while a layer is focused or a
   measurement is running.
 - Escape closes an open combobox list first, then the topmost thing only, in this order: open menus, measuring, layer focus, the panel
   holding focus, net, selection, then drawers.
 - An open note form handles Escape itself, before that order: it closes when unchanged and asks when changed.
 - View drawer: presets (All, Copper, Top, Bottom), then the grouped layer list `#layer-list`, then
-  `#display-options`. Groups follow the panel order: Board, Top, Inner copper, Bottom, Documentation.
+  `#display-options`. Groups follow the panel order: Results, Board, Top, Inner copper, Bottom, Documentation.
+- Results group: only while a result has fields or is being calculated. Six native radios named "Result"
+  with their units, then independent checkboxes for Current flow, Places and Probes; the group's checkbox
+  turns results on or off in this tab. A result without data says "Not in this result." under its
+  disabled name. Presets, focus stepping and "Reset view" leave the group alone. Opacity, slice height
+  and scale stand under the list. On 3D View the drawer holds Results, Copper (visibility and focus
+  shared with Layout) and KiCad model.
 - Menus: `.menu` with `.menu-item` buttons. Keep the Escape, outside-click and focus-return path in
   `main.tsx`; do not add a second dismissal path in a view. Native `[popover]` elements (`.popover`,
   InfoTips) dismiss themselves on Escape, outside click and focus return; `main.tsx`
@@ -348,6 +387,47 @@ button for its form.
   viewed side. Focus dims every other layer to 0.2 and keeps the focused layer and Edge.Cuts at 1.
   A selected net dims all layers to 0.18 and draws that net's tracks, vias and pads from
   `board.kicad_pcb` over them (`[data-net-highlight]`).
+- With a result on Layout or Lab's board, the opacities are:
+
+  | Situation | KiCad images | Result |
+  |---|---|---|
+  | Result shown | the chosen value, 35% at first; Edge.Cuts 100% | every visible copper layer |
+  | Copper layer focused | others 20%; the focused one at the chosen value | that layer only |
+  | Another layer focused | the same | 20% |
+  | Copper layer hidden | hidden | hidden |
+  | Net selected | the chosen value, not 18% | that net 100%, other nets 25% |
+
+  Return path never dims its plane for a selected net, and field pictures belong to no net. The net
+  highlight becomes a 1.5px outline, so it never covers colour. Plane fills are on until the person
+  turns them off. Copper on the far side is dashed.
+- A result is drawn in three sheets above KiCad's images: one canvas for the colours
+  (`.field-copper`), one for the moving dashes (`.field-flow`) and an SVG for rings, flags, triangles and
+  labels in screen size (`.field-marks`). Colours come from the `--field-*` tokens through
+  `getComputedStyle`, in canvas and in three.js, and are read again when the appearance changes.
+- Copper is coloured by its value at each pixel, never by mixing the colours of two points: a mixed colour is
+  not in the legend. Tracks are at least 4.5px wide where the next copper leaves room.
+- Copper under 2% of the scale during the whole run has a `--color-canvas` outline at 70% (in 3D the darker of the two,
+  because KiCad's board is dark in both modes), all other copper `--overlay-mark` at 33%. The ring of a via is outlined once, on the nearest visible layer.
+- For a frequency sweep, Peak over run and the highest values cover the samples up to the highest valid frequency. Above it
+  the picture stays and the legend bar is hatched, with a note.
+- The sentence at Connections names up to two of them. With more it counts them, and "Show" opens the list, also when
+  nothing in it can be changed.
+- Long notes about a model start on one line in `#lab-diagnostics` (two on phones), so that board and scope stay in view.
+  What concerns this run always shows in full.
+- Gold pad rings: up to 12 pads that can be probed all have one. On a denser board only pads with a channel, both
+  ends of the shown place, pads of the part or net the person chose, and the pad under the pointer or
+  considered in Connections. Return pads have none, except under the pointer.
+- Impedance labels: the chosen net's, else at most 12 pieces more than 10% off their net's usual value.
+- 3D View opens with the long side across and all corners of the board in view, with and without results.
+- With reduced motion, current flow is still arrowheads every 2 mm. Play still works.
+- Choosing a result never moves the board. Choosing a place moves it only if the place is out of view, marks it with
+  the dashed ring alone, without boxes around the parts of its net, and focuses its copper layer only if
+  that layer is hidden or behind another focus.
+- Pads: a click or tap opens `#field-pad-actions` and selects the part, without opening Inspect. Copper
+  selects its net. A drag does neither, and while measuring all clicks belong to Measure.
+- A canvas may sit in a desk panel (`#lab-bench-board`), on `--color-canvas` and without floating
+  controls. One finger scrolls the page there; two fingers, a pinch or Ctrl and the wheel zoom, and a
+  double click fits.
 - Part marks on Layout are outlines without a fill, and are invisible at rest.
 - Bottom mirrors the board but not its text.
 - Measure points and the distance read-out use `[data-measure]` and `#measure-distance`.

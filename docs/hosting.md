@@ -372,6 +372,25 @@ If the worker is killed during a run, that run ends as an error and new runs pau
 for about two and a half minutes: the worker first makes sure that nothing of the
 interrupted run is left. A normal stop or restart does not cause this pause.
 
+## Field calculations
+
+After a Lab run, `worker` calculates the currents and fields on the board, one
+calculation at a time for the whole site.
+
+- **Memory:** a calculation may use up to 1400 MiB (about 1.4 GiB). One that
+  needs more ends with a message, and the worker keeps running. Keep the
+  worker's `mem_limit` of 2 GB in `docker-compose.yml`, so that KiCad fits
+  beside it.
+- **Order:** no calculation starts while a check, preview or manufacturing job
+  waits or runs. If such a job arrives during a calculation, it starts at once
+  and the calculation continues at the lowest CPU priority. Only while KiCad
+  fills the board's zones for a calculation, the calculation stops and starts
+  again after the job, because two such KiCads need more than 2 GB.
+- **Storage:** field data, pad currents, filled boards and impedance values are
+  stored in the project folder, in `lab-fields`, up to 128 MiB per project.
+  Trace removes the oldest first; a person can start a removed calculation
+  again. The [backups](#back-up-and-restore-both-volumes) include this folder.
+
 ## View logs
 
 Run `docker compose logs -f web worker` in the deployment directory. Each line

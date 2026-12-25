@@ -36,6 +36,23 @@
   --scope-3: light-dark(#af00db, #c586c0);
   --scope-4: light-dark(#2e7d32, #89d185);
   --scope-lane: var(--color-editor);
+  --field-seq-0: light-dark(#fde725, #440154);
+  --field-seq-1: light-dark(#addc30, #472d7b);
+  --field-seq-2: light-dark(#5ec962, #3b528b);
+  --field-seq-3: light-dark(#28ae80, #2c728e);
+  --field-seq-4: #21918c;
+  --field-seq-5: light-dark(#2c728e, #28ae80);
+  --field-seq-6: light-dark(#3b528b, #5ec962);
+  --field-seq-7: light-dark(#472d7b, #addc30);
+  --field-seq-8: light-dark(#440154, #fde725);
+  --field-div-neg-3: #2b5c8a; --field-div-neg-2: #5b8fc0; --field-div-neg-1: #a6c8e6;
+  --field-div-mid: light-dark(#c4c4c4, #8a8a8a);
+  --field-div-pos-1: #f4b97a; --field-div-pos-2: #e07b39; --field-div-pos-3: #b3501a;
+  --field-flow: light-dark(rgba(255, 255, 255, .87), rgba(0, 0, 0, .8));   /* moving dashes on coloured copper */
+  --field-quiet: light-dark(#d4d4d4, #3a3a3a);
+  --field-quiet-model: light-dark(#686868, #3a3a3a);
+  --field-none: #8a8a8a;   /* always as a cross-hatch */
+  --field-pad: light-dark(#b07a00, #e8b84a);
   --term-background: var(--color-canvas);
   --term-foreground: var(--color-text);
   --term-black: light-dark(#1f1f1f, #8a8a8a);
@@ -73,8 +90,9 @@
   --text-xs: 11px; --text-sm: 12px; --text-base: 13px; --text-lg: 16px;
   --z-rail: 5; --z-drawer: 4; --z-overlay: 6; --z-menu: 15;
   --w-rail: 40px; --w-drawer: 274px; --w-inspector: 275px;
+  --h-field-strip: 56px;
   --h-zoombar: 36px;   /* zoom bar: control height + 2 x 4px padding */
 }
 :root[data-theme='light'] { color-scheme: light; }
 :root[data-theme='dark'] { color-scheme: dark; }
-@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-tab: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --w-rail: 48px; --sash-dot: 3px; } }
+@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-tab: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --h-field-strip: calc(var(--h-touch) * 2); --w-rail: 48px; --sash-dot: 3px; } }

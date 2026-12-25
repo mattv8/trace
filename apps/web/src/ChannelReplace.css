@@ -1,0 +1,3 @@
+.channel-replace > p { margin: 0; }
+.channel-replace .list-row { justify-content: start; align-items: center; min-height: var(--h-control); padding-block: 0; }
+@media (pointer: coarse) { .channel-replace .list-row { min-height: var(--h-touch); } }
