@@ -56,6 +56,12 @@ def _select(size: str, segments: list[tuple[float, str]]) -> str:
 # method can circle. A tangent of the inverse curve cannot miss like that as long as the ratio falls outwards.
 
 _AMPERES_PER_VOLT = 1000
+_STORAGE_ROW_ESR_RATIO = 1e4
+_STORAGE_ROW_MIN_S = 1e6
+_STORAGE_ROW_MAX_S = 1e8
+# Below this ESR the capped row is less than 1000 times the ESR conductance. Keep the original row there:
+# the cap alone regressed low-ESR circuits.
+_STORAGE_ROW_MIN_ESR_OHM = 1e-5
 
 
 def _biased_capacitor(part: Element, index: int, first: str) -> list[str]:
@@ -67,7 +73,15 @@ def _biased_capacitor(part: Element, index: int, first: str) -> list[str]:
     """
     second = part.nodes[1]
     volts = _condition_at(part.manifest["bias_curve"], f"v(charge{index})")
-    return [f"gdrop{index} 0 flow{index} {first} {second} 1",
+    scale = 1.0
+    esr = part.manifest.get("esr_ohm")
+    if esr is not None and esr >= _STORAGE_ROW_MIN_ESR_OHM and "esl_h" in part.manifest:
+        # Give the flow constraint more weight relative to the ESR stamp when both series parasitics are present.
+        # Bound its scale before division; the series resistor itself still uses the declared ESR.
+        divisor = max(esr, _STORAGE_ROW_ESR_RATIO / _STORAGE_ROW_MAX_S)
+        scale = max(_STORAGE_ROW_MIN_S, _STORAGE_ROW_ESR_RATIO / divisor)
+        volts = f"{scale:.17g}*({volts})"
+    return [f"gdrop{index} 0 flow{index} {first} {second} {scale:.17g}",
             f"bvolts{index} flow{index} 0 i={volts}",
             f"gflow{index} {first} {second} flow{index} 0 {_AMPERES_PER_VOLT}",
             f"gcharge{index} 0 charge{index} flow{index} 0 {_AMPERES_PER_VOLT}",
