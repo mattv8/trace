@@ -38,14 +38,12 @@ _PER_DETAIL = 2  # Squares across that detail.
 _ROUGHNESS = 0.005  # Share of it by which a landing's outline may stray from its circle.
 _GRID_DIGITS = 6
 _VANISHING = 1e-9
+_DISTANCE_TIE = 1e-11
 
 Triangle = tuple[Point, Point, Point]
-Node = Point | int  # A corner of the mesh, or the number of a group of landings.
-Links = dict[frozenset[Node], float]
-Graph = dict[Node, dict[Node, float]]
+EdgeLinks = dict[tuple[int, int], float]
+Graph = list[dict[int, float]]
 Cuts = tuple[set[float], set[float]]  # Places of the upright and of the level lines that cut copper off.
-
-_OUTSIDE: Point = (math.inf, math.inf)  # Stands for every corner on a cut.
 
 
 @dataclass(frozen=True)
@@ -67,6 +65,15 @@ class SheetResistance:
 
     least: Matrix
     most: Matrix
+
+
+@dataclass(frozen=True)
+class _Mesh:
+    """Integer-indexed conductance network: `0..groups_count - 1` are landing groups, followed by sorted interior corners."""
+
+    groups_count: int
+    interior: list[Point]
+    links: EdgeLinks
 
 
 def sheet_resistance(copper: BaseGeometry, landings: Iterable[Landing], sheet_ohm: float) -> SheetResistance:
@@ -136,13 +143,18 @@ def _within(margin: float, copper: BaseGeometry, groups: list[list[Landing]],
         if corners > _MOST_CORNERS:
             raise ValueError(f"the return plane is too intricate to calculate up to {margin:.3g} mm from its connections, "
                              "which its resistance needs")
-    links = _links(_triangles(parts), groups)
-    alone = _reduced(links, range(len(groups)))
+    mesh = _build_mesh(_triangles(parts), groups)
+    node_count = mesh.groups_count + len(mesh.interior)
+    alone = _reduced(mesh.links, mesh.groups_count, node_count)
     if not _is_connected(alone):
         if any(cuts):
             return None
         raise ValueError("the return plane has no copper between two of its connections")
-    joined = _reduced(_with_joined_cuts(links, cuts), range(len(groups))) if any(cuts) else alone
+    if any(cuts):
+        cut_links, cut_count = _with_joined_cuts(mesh, cuts)
+        joined = _reduced(cut_links, mesh.groups_count, cut_count)
+    else:
+        joined = alone
     result = _grounded(joined), _grounded(alone)
     # The ratio of the losses at given currents is that of the conductances upside down.
     return result if least_ratio(*reversed(result)) >= 1 - _OPEN_SHARE else None
@@ -165,19 +177,21 @@ def _around(copper: BaseGeometry, landings: Iterable[Landing], margin: float) ->
     return copper.intersection(box(left, bottom, right, top)), cuts
 
 
-def _with_joined_cuts(links: Links, cuts: Cuts) -> Links:
-    """The same links with every corner on a cut as one."""
+def _with_joined_cuts(mesh: _Mesh, cuts: Cuts) -> tuple[EdgeLinks, int]:
+    """The same links with every corner on a cut merged into one outside node."""
     upright, level = cuts
-
-    def name(node: Node) -> Node:
-        return _OUTSIDE if isinstance(node, tuple) and (node[0] in upright or node[1] in level) else node
-
-    result: Links = {}
-    for side, conductance in links.items():
-        ends = frozenset(map(name, side))
-        if len(ends) == 2:
-            result[ends] = result.get(ends, 0.0) + conductance
-    return result
+    groups_count = mesh.groups_count
+    outside = groups_count + len(mesh.interior)
+    remap = [*range(groups_count),
+             *(outside if point[0] in upright or point[1] in level else groups_count + index
+               for index, point in enumerate(mesh.interior))]
+    result: EdgeLinks = {}
+    for (one, other), conductance in mesh.links.items():
+        first, second = remap[one], remap[other]
+        if first != second:
+            edge = (first, second) if first < second else (second, first)
+            result[edge] = result.get(edge, 0.0) + conductance
+    return result, outside + 1
 
 
 def _is_connected(network: Graph) -> bool:
@@ -211,7 +225,26 @@ class _Squares:
         coarse = max(finest, math.sqrt((x1 - x0) * (y1 - y0) / _CELLS))
         levels = math.ceil(math.log2(coarse / finest))
         self._copper, self._origin, self._unit = copper, (math.floor(x0), math.floor(y0)), round(coarse / 2**levels, 5)
-        self._landings = [(Location(landing.at), landing.radius, detail / _PER_DETAIL) for landing, detail in details.items()]
+        raw_landings = [(Location(landing.at), landing.radius, detail / _PER_DETAIL) for landing, detail in details.items()]
+        self._native = (
+            type(self._unit) is float
+            and math.isfinite(self._unit)
+            and all(
+                not place.is_empty
+                and type(radius) in (int, float)
+                and type(fine) is float
+                and math.isfinite(place.x)
+                and math.isfinite(place.y)
+                and math.isfinite(radius)
+                and math.isfinite(fine)
+                for place, radius, fine in raw_landings
+            )
+        )
+        self._landings = (
+            [(place, place.x, place.y, radius, fine) for place, radius, fine in raw_landings]
+            if self._native
+            else [(place, 0.0, 0.0, radius, fine) for place, radius, fine in raw_landings]
+        )
         self._coarse = 2**levels
         self._narrow = {2**level: prep(_narrower(copper, self._unit * 2**level)) for level in range(1, levels + 1)}
         extent = max(x1 - self._origin[0], y1 - self._origin[1])
@@ -228,14 +261,51 @@ class _Squares:
             yield from (part for part in getattr(copper, "geoms", [copper])
                         if isinstance(part, Polygon) and part.area > _VANISHING)
             return
+        if not self._native:
+            (i, j), half = corner, side // 2
+            for quarter in ((i, j), (i + half, j), (i, j + half), (i + half, j + half)):
+                yield from self._divide(copper.intersection(self._square(quarter, half)), quarter, half)
+            return
+        cx0, cy0, cx1, cy1 = copper.bounds
         (i, j), half = corner, side // 2
-        for quarter in ((i, j), (i + half, j), (i, j + half), (i + half, j + half)):
-            yield from self._divide(copper.intersection(self._square(quarter, half)), quarter, half)
+        ox, oy = self._origin
+        for qi, qj in ((i, j), (i + half, j), (i, j + half), (i + half, j + half)):
+            qx0, qy0 = ox + qi * self._unit, oy + qj * self._unit
+            qx1, qy1 = ox + (qi + half) * self._unit, oy + (qj + half) * self._unit
+            if cx1 < qx0 or cx0 > qx1 or cy1 < qy0 or cy0 > qy1:
+                continue
+            yield from self._divide(copper.intersection(shapely.box(qx0, qy0, qx1, qy1)), (qi, qj), half)
 
     def _needs_finer(self, copper: BaseGeometry, corner: tuple[int, int], side: int) -> bool:
-        size, square = side * self._unit, self._square(corner, side)
-        return (any(fine < size and square.distance(place) < radius + size for place, radius, fine in self._landings)
-                or (size > _FINEST_MM and self._narrow[side].intersects(copper)))
+        size = side * self._unit
+        if not self._native:
+            square = self._square(corner, side)
+            return (any(fine < size and square.distance(place) < radius + size
+                        for place, _, _, radius, fine in self._landings)
+                    or (size > _FINEST_MM and self._narrow[side].intersects(copper)))
+        ox, oy = self._origin
+        x0, y0 = ox + corner[0] * self._unit, oy + corner[1] * self._unit
+        x1, y1 = ox + (corner[0] + side) * self._unit, oy + (corner[1] + side) * self._unit
+        square = None
+        for place, lx, ly, radius, fine in self._landings:
+            if fine >= size:
+                continue
+            dx = max(0.0, x0 - lx, lx - x1)
+            dy = max(0.0, y0 - ly, ly - y1)
+            limit = radius + size
+            tie = _DISTANCE_TIE * (limit + 1.0)
+            if dx > limit + tie or dy > limit + tie:
+                continue
+            dist = dx if dy == 0.0 else (dy if dx == 0.0 else math.hypot(dx, dy))
+            if abs(dist - limit) <= tie:
+                if square is None:
+                    square = shapely.box(x0, y0, x1, y1)
+                near = square.distance(place) < limit
+            else:
+                near = dist < limit
+            if near:
+                return True
+        return size > _FINEST_MM and self._narrow[side].intersects(copper)
 
     def _square(self, corner: tuple[int, int], side: int) -> BaseGeometry:
         x, y = (start + index * self._unit for start, index in zip(self._origin, corner))
@@ -283,50 +353,100 @@ def _with_corners(rings: list[list[Point]], lines: tuple[dict[float, list[float]
     return result[0], result[1:]
 
 
-def _links(triangles: Iterable[Triangle], groups: list[list[Landing]]) -> Links:
+def _landing_targets(groups: list[list[Landing]]) -> list[tuple[int, Point, float, float, float]] | None:
+    """Double-precision bounding-box targets for landings, or None when any landing needs the raw predicate."""
+    targets: list[tuple[int, Point, float, float, float]] = []
+    for number, group in enumerate(groups):
+        for landing in group:
+            if not (isinstance(landing.at, (tuple, list)) and len(landing.at) == 2 and type(landing.radius) in (int, float)):
+                return None
+            try:
+                lx, ly = float(landing.at[0]), float(landing.at[1])
+            except (TypeError, ValueError, OverflowError):
+                return None
+            reach = landing.radius * (1 + 1e-4)
+            if not (math.isfinite(lx) and math.isfinite(ly) and math.isfinite(reach)):
+                return None
+            targets.append((number, landing.at, lx, ly, reach))
+    return targets
+
+
+def _build_mesh(triangles: Iterable[Triangle], groups: list[list[Landing]]) -> _Mesh:
     """Conductance along every side of the mesh, from the cotangents of the angles that face it."""
-    names: dict[Point, Node] = {}
-
-    def name(point: Point) -> Node:
-        if point not in names:
-            names[point] = next((number for number, group in enumerate(groups) for landing in group
-                                 if math.dist(point, landing.at) <= landing.radius * (1 + 1e-4)), point)
-        return names[point]
-
-    links: Links = {}
+    targets = _landing_targets(groups)
+    names: dict[Point, int] = {}
+    interior_points: list[Point] = []
+    valid: list[tuple[Triangle, float]] = []
     for corners in triangles:
         (ax, ay), (bx, by), (cx, cy) = corners
         twice_area = abs((bx - ax) * (cy - ay) - (cx - ax) * (by - ay))
         if twice_area < _VANISHING:
             continue
+        valid.append((corners, twice_area))
+        for point in corners:
+            if point not in names:
+                if targets is not None:
+                    px, py = point
+                    group_id = next((number for number, raw_at, lx, ly, reach in targets
+                                     if abs(px - lx) <= reach and abs(py - ly) <= reach and math.dist(point, raw_at) <= reach),
+                                    -1)
+                else:
+                    group_id = next((number for number, group in enumerate(groups) for landing in group
+                                     if math.dist(point, landing.at) <= landing.radius * (1 + 1e-4)),
+                                    -1)
+                names[point] = group_id
+                if group_id < 0:
+                    interior_points.append(point)
+    interior_points.sort()
+    groups_count = len(groups)
+    for index, point in enumerate(interior_points):
+        names[point] = groups_count + index
+    links: EdgeLinks = {}
+    for corners, twice_area in valid:
+        ids = (names[corners[0]], names[corners[1]], names[corners[2]])
         for turn in range(3):
+            one_id, other_id = ids[turn - 2], ids[turn - 1]
+            if one_id == other_id:
+                continue
             facing, one, other = corners[turn], corners[turn - 2], corners[turn - 1]
             cotangent = ((one[0] - facing[0]) * (other[0] - facing[0]) + (one[1] - facing[1]) * (other[1] - facing[1])) / twice_area
-            side = frozenset((name(one), name(other)))
-            if len(side) == 2:
-                links[side] = links.get(side, 0.0) + cotangent / 2
-    return {side: value for side, value in links.items() if abs(value) > _VANISHING}
+            edge = (one_id, other_id) if one_id < other_id else (other_id, one_id)
+            links[edge] = links.get(edge, 0.0) + cotangent / 2
+    kept = {edge: value for edge, value in links.items() if abs(value) > _VANISHING}
+    return _Mesh(groups_count, interior_points, kept)
 
 
-def _reduced(links: Links, kept: Iterable[Node]) -> Graph:
-    """Eliminate every other node, those with the fewest neighbours first (star-mesh transformation)."""
-    graph: Graph = {node: {} for node in kept}
+def _reduced(links: EdgeLinks, groups_count: int, node_count: int) -> Graph:
+    """Eliminate every interior node, those with the fewest neighbours first (star-mesh transformation)."""
+    adj: list[dict[int, float] | None] = [{} if node < groups_count else None for node in range(node_count)]
     for (one, other), conductance in links.items():
-        graph.setdefault(one, {})[other] = graph.setdefault(other, {})[one] = conductance
-    queue = [(len(ends), node) for node, ends in graph.items() if isinstance(node, tuple)]
+        row_one = adj[one]
+        if row_one is None:
+            adj[one] = row_one = {}
+        row_other = adj[other]
+        if row_other is None:
+            adj[other] = row_other = {}
+        row_one[other] = row_other[one] = conductance
+    queue = [(len(row), node) for node in range(groups_count, node_count) if (row := adj[node]) is not None]
     heapq.heapify(queue)
+    heappop, heappush = heapq.heappop, heapq.heappush
     while queue:
-        size, node = heapq.heappop(queue)
-        if node not in graph or size != len(graph[node]):
+        size, node = heappop(queue)
+        row_node = adj[node]
+        if row_node is None or size != len(row_node):
             continue
-        ends = list(graph.pop(node).items())
-        total = sum(conductance for _, conductance in ends)
-        for position, (one, first) in enumerate(ends):
-            row = graph[one]
+        adj[node] = None
+        ends = list(row_node.items())
+        total = sum(row_node.values())
+        degree = len(ends)
+        for position in range(degree):
+            one, first = ends[position]
+            row = adj[one]
             del row[node]
-            for other, second in ends[position + 1:]:
-                row[other] = graph[other][one] = row.get(other, 0.0) + first * second / total
+            for next_pos in range(position + 1, degree):
+                other, second = ends[next_pos]
+                row[other] = adj[other][one] = row.get(other, 0.0) + first * second / total
         for neighbour, _ in ends:
-            if isinstance(neighbour, tuple):
-                heapq.heappush(queue, (len(graph[neighbour]), neighbour))
-    return graph
+            if neighbour >= groups_count:
+                heappush(queue, (len(adj[neighbour]), neighbour))
+    return [adj[node] for node in range(groups_count)]
