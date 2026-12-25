@@ -90,17 +90,16 @@ def two_scenarios():
     return [hello, bye]
 
 
-@pytest.fixture
-def world(tmp_path):
-    store = Store(tmp_path / "home")
+def build_world(root: Path):
+    store = Store(root / "home")
     store.save(example(PROJECT), None)
-    build = tmp_path / "build"
+    build = root / "build"
     build.mkdir()
     (build / "bootloader.bin").write_bytes(b"boot")
     (build / "partitions.bin").write_bytes(entry("app0", 0, 0x10, 0x10000, 0x100000) + b"\xff" * 32)
     (build / "firmware.bin").write_bytes(b"\xe9" + b"production")
     (build / "firmware.elf").write_bytes(b"elf")
-    qemu = tmp_path / "qemu"
+    qemu = root / "qemu"
     (qemu / "patches").mkdir(parents=True)
     (qemu / "source.lock").write_text(json.dumps({"qemu": {"commit": "b" * 40}}), encoding="utf-8")
     (qemu / "patches" / "series").write_bytes(b"a.patch\n")
@@ -109,9 +108,9 @@ def world(tmp_path):
         "name": "trace-rmt-tx", "version": "1", "validation": "self-authored",
         "rules": [{"id": "gpio-on-cpu-reset", "basis": "documented", "reference": "TRM", "text": "reset"}],
     }]), encoding="utf-8")
-    compose = tmp_path / "compose.yml"
+    compose = root / "compose.yml"
     compose.write_text(f"services:\n  broker:\n    image: {EMQX}\n", encoding="utf-8")
-    standin = tmp_path / "standin"
+    standin = root / "standin"
     standin.mkdir()
     client = standin / "docker"
     client.write_text(STANDIN.replace("__PYTHON__", sys.executable), encoding="utf-8")
@@ -121,16 +120,46 @@ def world(tmp_path):
               "links": {}, "dirs": [], "replace_control": None,
               "up_stderr": "", "emulator_delay_s": 0, "stderr_padding": 0,
               "work_links": {}, "work_fifos": [], "control_entries": 0,
-              "observations": observation_bytes(suite_digest(tmp_path)).decode("utf-8"),
+              "observations": observation_bytes(suite_digest(root)).decode("utf-8"),
               "driver_exit": 0, "done_wait_s": 3, "image_id": IMAGE_ID, "ps_output": {}, "ps_exit": 0,
               "driver_tap": None, "driver_stderr": None, "efuse_write": None, "emulator_image": None,
               "emulator_cmd": None, "driver_image": IMAGE_ID, "stderr_extra": None, "driver_logs": None,
               "hash_line": "%s  /usr/local/bin/qemu-system-xtensa" % ("a" * 64)}
     (standin / "config.json").write_text(json.dumps(config), encoding="utf-8")
     result = {"store": store, "build": build, "qemu": qemu, "compose": compose, "client": client,
-              "standin": standin, "config": config, "home": tmp_path / "home", "suite": SUITE}
+              "standin": standin, "config": config, "home": root / "home", "suite": SUITE}
     write_build_record(result, source_commit_verified=False)
     return result
+
+
+def _record_evaluations(patch):
+    seen = []
+    real = netjudge.evaluate
+
+    def recording(loaded, scenario_id, given, *, driver_sha256):
+        seen.append({"scenario": scenario_id, "runs": list(given), "driver_sha256": driver_sha256})
+        return real(loaded, scenario_id, given, driver_sha256=driver_sha256)
+
+    patch.setattr(netjudge, "evaluate", recording)
+    return seen
+
+
+@pytest.fixture
+def world(tmp_path):
+    return build_world(tmp_path)
+
+
+@pytest.fixture(scope="module")
+def default_network_run(tmp_path_factory):
+    root = tmp_path_factory.mktemp("default-network-run")
+    runs_root = root / "runs-root"
+    runs_root.mkdir()
+    shared_world = build_world(root)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runs, "RUNS_ROOT", runs_root)
+        seen = _record_evaluations(patch)
+        result = accept(shared_world)
+    return shared_world, result, tuple(seen)
 
 
 @pytest.fixture(autouse=True)
@@ -145,15 +174,7 @@ def runs_root_under_the_test(tmp_path, monkeypatch):
 @pytest.fixture
 def evaluations(monkeypatch):
     """Each evaluation the command makes, with the runs it was given, in order; the evaluation itself runs."""
-    seen = []
-    real = netjudge.evaluate
-
-    def recording(loaded, scenario_id, given, *, driver_sha256):
-        seen.append({"scenario": scenario_id, "runs": list(given), "driver_sha256": driver_sha256})
-        return real(loaded, scenario_id, given, driver_sha256=driver_sha256)
-
-    monkeypatch.setattr(netjudge, "evaluate", recording)
-    return seen
+    return _record_evaluations(monkeypatch)
 
 
 def configure(world, **changes):
@@ -304,12 +325,12 @@ def test_a_scenario_that_needs_nothing_runs_without_a_running_version_or_manifes
 
 # ---- the launches and the observation files ------------------------------------------------------------------------
 
-def test_every_launch_and_the_profile_use_the_resolved_image_id(world):
-    accept(world)
-    assert len(launches(world)) == 3
-    for call in launches(world):
+def test_every_launch_and_the_profile_use_the_resolved_image_id(default_network_run):
+    shared_world, _, _ = default_network_run
+    assert len(launches(shared_world)) == 3
+    for call in launches(shared_world):
         assert call["image"] == IMAGE_ID and "--no-build" in call["args"]
-    queries = [call["args"] for call in calls(world) if call["args"][:2] == ["image", "inspect"]]
+    queries = [call["args"] for call in calls(shared_world) if call["args"][:2] == ["image", "inspect"]]
     assert queries == [["image", "inspect", "--format", "{{.Id}}", IMAGE],
                        ["image", "inspect", "--format", "{{.Id}}", "trace-netsim:local"]]
 
@@ -512,48 +533,48 @@ def test_a_malformed_handshake_run_is_listed_as_malformed_handshake(world, evalu
     assert [(run.status, run.observed) for run in evaluations[0]["runs"]] == [("malformed-handshake", True)] * 3
 
 
-def test_each_run_is_given_its_bound_its_teardown_and_its_launch_identity(world, evaluations):
-    result = accept(world)
-    given = evaluations[0]["runs"]
+def test_each_run_is_given_its_bound_its_teardown_and_its_launch_identity(default_network_run):
+    shared_world, result, seen = default_network_run
+    given = seen[0]["runs"]
     assert [run.end_ns for run in given] == [1_000_000_000] * 3
     assert [run.teardown_ok for run in given] == [True] * 3
-    assert [run.launch_id for run in given] == stored_launch_ids(world, result)
+    assert [run.launch_id for run in given] == stored_launch_ids(shared_world, result)
 
 
 def stored_launch_ids(world, result):
     return stored_record(world, result)["scenarios"][0]["launch_ids"]
 
 
-def test_the_driver_check_is_given_the_records_driver_hash(world, evaluations):
-    accept(world)
-    assert [item["driver_sha256"] for item in evaluations] == [DRIVER]
+def test_the_driver_check_is_given_the_records_driver_hash(default_network_run):
+    _, _, seen = default_network_run
+    assert [item["driver_sha256"] for item in seen] == [DRIVER]
 
 
 # ---- the record: its suite, its limitations, its interventions ----------------------------------------------------
 
-def test_a_blocked_record_is_stored_with_its_outcomes(world):
-    result = accept(world)
+def test_a_blocked_record_is_stored_with_its_outcomes(default_network_run):
+    shared_world, result, _ = default_network_run
     assert result.stored and result.outcomes == ["hello:ended"] * 3
     assert not result.gate.passed
     assert result.scenarios[0].id == "hello" and result.scenarios[0].runs == 3
-    record = stored_record(world, result)
+    record = stored_record(shared_world, result)
     assert record["method"] == "emulated-system" and record["subject"]["kind"] == "production-image"
     assert record["subject"]["source_commit_verified"] is False
 
 
-def test_the_record_names_the_suite_and_its_driver_by_digest(world):
-    result = accept(world)
-    record = stored_record(world, result)
+def test_the_record_names_the_suite_and_its_driver_by_digest(default_network_run):
+    shared_world, result, _ = default_network_run
+    record = stored_record(shared_world, result)
     assert record["network_suite"] == {
-        "id": "demo-sensor", "title": "Demo sensor", "sha256": suite_digest(world["build"].parent),
+        "id": "demo-sensor", "title": "Demo sensor", "sha256": suite_digest(shared_world["build"].parent),
         "driver_sha256": DRIVER,
         "scenarios": [{"id": "hello", "title": "Hello", "checks": ["greeted"]}],
     }
 
 
-def test_the_limitations_name_the_common_sentence_the_driver_and_each_launched_scenario(world):
-    result = accept(world)
-    limitations = stored_record(world, result)["not_evidence_for"]
+def test_the_limitations_name_the_common_sentence_the_driver_and_each_launched_scenario(default_network_run):
+    shared_world, result, _ = default_network_run
+    limitations = stored_record(shared_world, result)["not_evidence_for"]
     assert accept_network.COMMON_LIMITATION in limitations
     assert accept_network.DRIVER_LIMITATION in limitations
     assert "This suite checks a greeting." in limitations
@@ -569,10 +590,12 @@ def test_the_limitations_name_only_the_launched_scenarios(world):
     assert "This suite checks a farewell." not in limitations
 
 
-def test_the_record_names_the_compose_file_and_the_scenario_override_by_sha256(world):
-    result = accept(world)
-    interventions = {item["id"]: item["description"] for item in stored_record(world, result)["interventions"]}
-    compose_sha = hashlib.sha256(world["compose"].read_bytes()).hexdigest()
+def test_the_record_names_the_compose_file_and_the_scenario_override_by_sha256(default_network_run):
+    shared_world, result, _ = default_network_run
+    interventions = {
+        item["id"]: item["description"] for item in stored_record(shared_world, result)["interventions"]
+    }
+    compose_sha = hashlib.sha256(shared_world["compose"].read_bytes()).hexdigest()
     override_sha = hashlib.sha256(netrun.override_text(plan_for("hello")).encode("utf-8")).hexdigest()
     assert compose_sha in interventions["compose-file"]
     assert override_sha in interventions["override-hello"]
@@ -583,12 +606,14 @@ def plan_for(scenario):
                        device_host="demo-sensor.local", ssid="trace-netsim", manifest_target="demo-sensor")
 
 
-def test_the_interventions_name_the_suite_the_driver_and_the_launch_environment(world):
-    result = accept(world)
-    interventions = {item["id"]: item["description"] for item in stored_record(world, result)["interventions"]}
+def test_the_interventions_name_the_suite_the_driver_and_the_launch_environment(default_network_run):
+    shared_world, result, _ = default_network_run
+    interventions = {
+        item["id"]: item["description"] for item in stored_record(shared_world, result)["interventions"]
+    }
     assert {"synthetic-efuse", "emulator-image", "access-point", "passphrase-file", "bound-hello",
             "simulator-image", "broker-digest", "network-suite", "flash-image", "build-record"} <= set(interventions)
-    assert f"sha256 {suite_digest(world['build'].parent)}" in interventions["network-suite"]
+    assert f"sha256 {suite_digest(shared_world['build'].parent)}" in interventions["network-suite"]
     assert "demo-sensor" in interventions["network-suite"]
     assert DRIVER in interventions["driver"]
 
@@ -632,20 +657,20 @@ def test_the_verified_claim_comes_from_the_build_record(world):
     assert accept(world).source_commit_verified is True
 
 
-def test_an_unverified_build_record_is_named_without_a_verified_claim(world):
-    result = accept(world)
+def test_an_unverified_build_record_is_named_without_a_verified_claim(default_network_run):
+    shared_world, result, _ = default_network_run
     assert result.source_commit_verified is False
-    assert "build-record" in {item["id"] for item in stored_record(world, result)["interventions"]}
+    assert "build-record" in {item["id"] for item in stored_record(shared_world, result)["interventions"]}
 
 
-def test_the_result_names_the_subject_kind_beside_the_verified_claim(world):
-    result = accept(world)
+def test_the_result_names_the_subject_kind_beside_the_verified_claim(default_network_run):
+    _, result, _ = default_network_run
     assert result.subject_kind == "production-image" and result.source_commit_verified is False
 
 
-def test_the_stored_record_carries_each_runs_launch_identity(world):
-    result = accept(world)
-    scenario = stored_record(world, result)["scenarios"][0]
+def test_the_stored_record_carries_each_runs_launch_identity(default_network_run):
+    shared_world, result, _ = default_network_run
+    scenario = stored_record(shared_world, result)["scenarios"][0]
     assert len(scenario["launch_ids"]) == 3 == len(scenario["observations_sha256"])
     assert len(set(scenario["launch_ids"])) == 3
     assert all(uuid.UUID(identity).version == 4 for identity in scenario["launch_ids"])
@@ -685,8 +710,8 @@ def test_a_made_up_device_passes_its_own_suite_and_the_gate_accepts_it(world, ev
     assert result.gate.label.startswith("production-image; suite demo-sensor (")
 
 
-def test_real_verdicts_on_the_made_up_device_block_the_gate_only_for_the_unknown_handshake(world):
-    result = accept(world)
+def test_real_verdicts_on_the_made_up_device_block_the_gate_only_for_the_unknown_handshake(default_network_run):
+    _, result, _ = default_network_run
     assert statuses(result) == {"runs": "pass", "complete": "pass", "tap": "pass", "controls": "pass",
                                 "resets": "pass", "driver-identity": "pass", "ap-handshake": "unknown",
                                 "greeted": "pass"}

@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         image: postgres:16
@@ -40,11 +40,16 @@ jobs:
           version: "0.9.18"
       - run: sudo apt-get update && sudo apt-get install -y ngspice
       - run: uv sync --frozen
-      - run: uv run ruff check
+      - if: matrix.shard == 1
+        run: uv run ruff check
       - run: uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }} --durations=25
         env:
           TRACE_TEST_DATABASE_URL: postgresql://postgres:trace-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          OPENBLAS_NUM_THREADS: "2"
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
       - name: Run the garage network suite's host tests
+        if: matrix.shard == 1
         run: uv run pytest -q examples/garage-controller/network-tests/test_judge.py examples/garage-controller/network-tests/test_stored_runs.py examples/garage-controller/network-tests/test_compose_limits.py
 
   web:
@@ -75,12 +80,23 @@ jobs:
       - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
         with:
           version: "0.9.18"
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-1.66.0
       - name: Exercise hosted accounts in Chromium
         working-directory: .
         env:
           TRACE_TEST_DATABASE_URL: postgresql://postgres:trace-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
-          uv run --frozen --with playwright==1.66.0 playwright install --with-deps chromium
+          if [ "$PLAYWRIGHT_CACHE_HIT" = "true" ]; then
+            uv run --frozen --with playwright==1.66.0 playwright install-deps chromium
+          else
+            uv run --frozen --with playwright==1.66.0 playwright install --with-deps chromium
+          fi
           uv run --frozen --with playwright==1.66.0 python tests/browser_accounts.py
           TRACE_TEST_SMTP=1 uv run --frozen --with playwright==1.66.0 --with aiosmtpd==1.4.6 python tests/browser_accounts.py
 
@@ -161,6 +177,7 @@ jobs:
         id: changes
         env:
           EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ]; then
             parents=$(git rev-list --parents -n 1 HEAD)
@@ -175,14 +192,32 @@ jobs:
                 echo "changed=false" >> "$GITHUB_OUTPUT"
               fi
             fi
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$BEFORE_SHA^{commit}" 2>/dev/null; then
+            changes=$(git diff --name-only "$BEFORE_SHA" HEAD -- tools/esp32/qemu docker/Dockerfile)
+            if [ -n "$changes" ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
+      - name: Set up Buildx
+        if: steps.changes.outputs.changed == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build and test patched emulator
         if: steps.changes.outputs.changed == 'true'
-        env:
-          DOCKER_BUILDKIT: "1"
-        run: docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test .
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: emulator-test
+          platforms: linux/amd64
+          load: false
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=emulator
+          cache-to: type=gha,scope=emulator,mode=max
       - name: Report unchanged emulator inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Emulator inputs unchanged; build not needed."
@@ -223,7 +258,6 @@ jobs:
       - name: Show available disk space
         if: steps.changes.outputs.changed == 'true'
         run: df -h
-      # The release build uses no cache, so that its signature covers only what it built itself.
       - name: Build release image
         if: steps.changes.outputs.changed == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -235,8 +269,10 @@ jobs:
           push: false
           provenance: false
           tags: trace:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=gha,scope=release
+            type=gha,scope=emulator
+          cache-to: type=gha,scope=release,mode=max
       - name: Smoke test release image and patched emulator
         if: steps.changes.outputs.changed == 'true'
         run: docker run --rm --network none trace:ci sh docker/scripts/smoke.sh
@@ -321,7 +357,16 @@ jobs:
           TRACE_GUEST_DIR: ${{ runner.temp }}/lab-build
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends ngspice
-          uv run --frozen pytest -q tests/test_coupling_native.py --durations=0
+          uv sync --frozen
+          mkdir -p /tmp/c1 /tmp/c2
+          TMPDIR=/tmp/c1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --frozen pytest -q -p no:cacheprovider tests/test_coupling_native.py -k "test_pinned_controller" --durations=0 &
+          pid1=$!
+          TMPDIR=/tmp/c2 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 uv run --frozen pytest -q -p no:cacheprovider tests/test_coupling_native.py -k "not test_pinned_controller" --durations=0 &
+          pid2=$!
+          status=0
+          wait "$pid1" || status=$?
+          wait "$pid2" || status=$?
+          exit "$status"
       - name: Report unchanged image inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Image inputs unchanged; build not needed."

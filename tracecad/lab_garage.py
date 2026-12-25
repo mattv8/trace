@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -65,6 +66,15 @@ USB_SCENARIOS = ("usb", "both", "handover", "handover_command")
 _MAX_POINTS = 1001
 _TIMEOUT_S = 12
 _BUDGET_S = 40
+_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
+_MAX_DIAGNOSTIC_BYTES = 1024 * 1024
+_LIMITED_EXEC = (
+    "import os,resource,sys;"
+    "cpu,fsize=int(sys.argv[1]),int(sys.argv[2]);"
+    "resource.setrlimit(resource.RLIMIT_FSIZE,(fsize,fsize));"
+    "resource.setrlimit(resource.RLIMIT_CPU,(cpu,cpu+1));"
+    "os.execv(sys.argv[3],sys.argv[3:])"
+)
 _CLAMP_ERROR = 1e-4  # Ten times the relative tolerance of the solver.
 # Gear is tried first; backward Euler is slower to converge on accuracy but never rings or stalls here.
 _INTEGRATION = ("method=gear", "method=gear maxord=1")
@@ -638,20 +648,48 @@ class _Solution(dict):
 
 def solve(deck: str, stop: float, timeout: float = _TIMEOUT_S) -> dict[str, list[float]]:
     """Run one deck in a throwaway directory and return its vectors by name."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < math.inf:
+        raise LabUnavailable("invalid solver time limit")
+    cpu_s = max(1, math.ceil(timeout))
     executable = shutil.which("ngspice")
     if executable is None:
         raise LabUnavailable("ngspice is not installed")
     try:
         with tempfile.TemporaryDirectory() as directory:
-            result = subprocess.run(
-                [executable, "-b"], input=deck, text=True, capture_output=True, timeout=timeout, check=True,
-                cwd=directory, env={"HOME": directory, "LC_ALL": "C", "PATH": os.defpath},
+            diagnostic_path = Path(directory, "diagnostic.log")
+            with diagnostic_path.open("wb") as diagnostic:
+                result = subprocess.run(
+                    [
+                        sys.executable, "-I", "-S", "-c", _LIMITED_EXEC,
+                        str(cpu_s), str(_MAX_OUTPUT_BYTES + 1), executable, "-n", "-b",
+                    ],
+                    input=deck,
+                    text=True,
+                    stdout=diagnostic,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout,
+                    check=False,
+                    cwd=directory,
+                    env={"HOME": directory, "LC_ALL": "C", "PATH": os.defpath},
+                )
+            if getattr(result, "returncode", 0) != 0:
+                raise LabUnavailable("ngspice failed or timed out")
+            if diagnostic_path.exists() and diagnostic_path.stat().st_size > _MAX_DIAGNOSTIC_BYTES:
+                raise LabUnavailable("ngspice failed or timed out")
+            diagnostics = (
+                diagnostic_path.read_text(encoding="utf-8", errors="replace")
+                if diagnostic_path.exists()
+                else ""
             )
+            if not diagnostics and (getattr(result, "stdout", None) or getattr(result, "stderr", None)):
+                diagnostics = (getattr(result, "stdout", "") or "") + (getattr(result, "stderr", "") or "")
             output = Path(directory, "out.txt")
+            if output.exists() and output.stat().st_size > _MAX_OUTPUT_BYTES:
+                raise LabUnavailable("ngspice failed or timed out")
             rows = output.read_text(encoding="ascii").splitlines() if output.exists() else []
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, UnicodeError, subprocess.SubprocessError) as error:
         raise LabUnavailable("ngspice failed or timed out") from error
-    if re.search(r"(?i)aborted|timestep too small|\berror\b", result.stdout + result.stderr):
+    if re.search(r"(?i)aborted|timestep too small|\berror\b", diagnostics):
         raise LabUnavailable("ngspice did not complete the transient")
     if not rows or [name.lower() for name in rows[0].split()] != ["time", *(name.lower() for name in _VECTORS)]:
         raise LabUnavailable("ngspice returned unexpected vectors")
@@ -678,7 +716,7 @@ def solve(deck: str, stop: float, timeout: float = _TIMEOUT_S) -> dict[str, list
     columns = list(zip(*table, strict=True))
     data = _Solution({"time": list(columns[0]),
                       **{name: list(column) for name, column in zip(_VECTORS, columns[1:], strict=True)}})
-    version = re.search(r"(?im)^\*\*\s+(ngspice-\S+)\s*:", result.stdout)
+    version = re.search(r"(?im)^\*\*\s+(ngspice-\S+)\s*:", diagnostics)
     data.version = version.group(1) if version else "unknown"
     return data
 

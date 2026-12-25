@@ -4,26 +4,28 @@ import re
 from argparse import ArgumentTypeError
 from collections.abc import Iterable
 
-# Seconds of processor time of the files that need 25 s or more, on an Apple M5 with ngspice 47.
+# Wall-clock seconds of the files that need 20 s or more on a 4-vCPU CI runner with ngspice.
 # A wrong value makes one part longer than the others; it never loses a test.
 MEASURED_S = {
-    "test_firmware_history.py": 150, "test_study_examples.py": 140, "test_study_circuits.py": 110,
-    "test_converter_averaged.py": 100, "test_opener_simulation.py": 100, "test_parasitics_plane.py": 100,
-    "test_esp32_accept_network.py": 90, "test_coupling_report.py": 80, "test_lab_garage.py": 80,
-    "test_mux_decisions.py": 70, "test_converter_loop.py": 60, "test_converter_switching.py": 60,
-    "test_coupling_campaign.py": 60, "test_esp32_accept_faults.py": 60, "test_esp32_netrun.py": 60,
-    "test_garage_coupling.py": 60, "test_opener_stress.py": 60, "test_power_transients_fuse.py": 60,
-    "test_qualification.py": 60, "test_worker.py": 60, "test_converter_edges.py": 50,
-    "test_converter_robustness.py": 50, "test_esp32_accept.py": 50, "test_garage_routing.py": 50,
-    "test_mux_lab_parity.py": 50, "test_pcbway.py": 50, "test_power_transients_examples.py": 50,
-    "test_converter_start.py": 40, "test_garage_transfer.py": 40, "test_lab_evidence.py": 40,
-    "test_parasitics_neighbours.py": 40, "test_power_transients_first_instant.py": 40, "test_cli.py": 30,
-    "test_converter_campaign.py": 30, "test_converter_examples.py": 30, "test_converter_lmr36510.py": 30,
-    "test_converter_protection.py": 30, "test_coupling_locate.py": 30, "test_esp32_firmware_inputs.py": 30,
-    "test_parasitics_boards.py": 30, "test_parasitics_extraction.py": 30, "test_parasitics_raster.py": 30,
-    "test_power_transients_feeds.py": 30,
+    "test_opener_simulation.py": 225, "test_opener_stress.py": 210, "test_garage_coupling.py": 150,
+    "test_converter_switching.py": 135, "test_converter_averaged.py": 120, "test_coupling_campaign.py": 120,
+    "test_parasitics_plane.py": 110, "test_study_examples.py": 105, "test_esp32_accept_network.py": 95,
+    "test_converter_start.py": 85, "test_converter_robustness.py": 80, "test_qualification.py": 80,
+    "test_lab_garage.py": 75, "test_study_circuits.py": 75, "test_converter_protection.py": 70,
+    "test_esp32_netrun.py": 65, "test_converter_edges.py": 60, "test_mux_decisions.py": 60,
+    "test_parasitics_neighbours.py": 60, "test_power_transients_fuse.py": 60, "test_converter_loop.py": 55,
+    "test_garage_transfer.py": 55, "test_parasitics_extraction.py": 55, "test_opener_joint.py": 50,
+    "test_coupling_locate.py": 45, "test_coupling_verdicts.py": 45, "test_converter_examples.py": 40,
+    "test_garage_sensitivity.py": 40, "test_power_transients_examples.py": 40, "test_converter_campaign.py": 35,
+    "test_esp32_accept_faults.py": 35, "test_mux_lab_parity.py": 35, "test_parasitics_raster.py": 35,
+    "test_pcbway.py": 35, "test_converter_connections.py": 30, "test_converter_timing.py": 30,
+    "test_coupling_report.py": 30, "test_firmware_emulator_service.py": 30,
+    "test_power_transients_first_instant.py": 30, "test_sim_matrix.py": 30, "test_converter_lmr36510.py": 25,
+    "test_converter_operating.py": 25, "test_interconnect.py": 25, "test_mux_campaign.py": 25,
+    "test_converter_energy.py": 20, "test_device_buck.py": 20, "test_esp32_accept.py": 20,
+    "test_mux_voltage_timing.py": 20,
 }
-_OTHER_S = 2.6  # the mean of all other files
+_OTHER_S = 2.2  # the mean of all other files
 
 
 def parse(text: str) -> tuple[int, int]:
