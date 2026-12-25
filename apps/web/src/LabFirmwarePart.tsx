@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { createApi } from './api'
 import { firmwareUnavailableReason, type FirmwareCapabilities, type FirmwareRun } from './firmwareLive'
 import { boardJob } from './labBoard'
@@ -12,10 +12,13 @@ import { readLabState, writeLabState } from './labPart'
 import { problemText } from './labProblems'
 import { LabRuns } from './LabRuns.tsx'
 import { LabRunView, type BoardState } from './LabRunView.tsx'
+import { GUTTER_PX, labFirmwareBenchBounds, labFirmwareRunsBounds } from './panelSizes'
+import { ResizeHandle } from './ResizeHandle'
 import type { UploadPayload } from './labUpload'
 import type { Project } from './types'
 import { useFirmwareLab } from './useFirmwareLab'
 import { useLiveSession } from './useLiveSession'
+import { useResizablePane } from './useResizablePane'
 import './LabFirmwarePart.css'
 
 const TICK_WHILE_ON_MS = 1000
@@ -46,6 +49,9 @@ export function LabFirmwarePart(props: Props) {
 function FirmwarePart({ project, api, onError, revision, canWrite, current, firmware, onRetryFirmware, openTrace, openCount, onShowTrace, onCloseTrace, storageKey, onCount }: Props) {
   const { name } = project
   const root = useRef<HTMLDivElement>(null)
+  const workbenchRef = useRef<HTMLDivElement>(null)
+  const benchRef = useRef<HTMLDivElement>(null)
+  const devicesRef = useRef<HTMLDivElement>(null)
   const visible = () => !document.hidden && !root.current?.closest('[hidden]')
   const lab = useFirmwareLab({ api, name, revision, visible, onUnauthorized: onError })
   const live = useLiveSession({ api, name, onUnauthorized: onError })
@@ -60,6 +66,24 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
   const older = history?.older ?? NO_RUNS
   const shown = shownRun(chosen, runs, older)
   const running = activeLive([...runs, ...older])
+  const found = capabilities && devices(capabilities)
+  const hasWorkbench = Boolean(capabilities && (found?.length || shown || older.length))
+  const hasDevices = Boolean(found?.length)
+  const benchSplit = useResizablePane({
+    id: 'lab-firmware-bench-resize', unit: 'pixels', enabled: hasWorkbench, containerRef: workbenchRef,
+    measureBounds: () => labFirmwareBenchBounds({ containerWidth: workbenchRef.current?.clientWidth ?? 0 }),
+  })
+  const runsSplit = useResizablePane({
+    id: 'lab-firmware-runs-resize', unit: 'pixels', enabled: hasWorkbench && hasDevices, containerRef: workbenchRef, observeRef: benchRef,
+    measureCurrent: () => devicesRef.current?.getBoundingClientRect().height ?? 0,
+    measureBounds: () => {
+      const panel = workbenchRef.current?.closest('#lab-panel')
+      const header = panel?.querySelector('#lab-header')
+      const headerHeight = header instanceof HTMLElement ? header.offsetHeight + GUTTER_PX : 0
+      const budgetHeight = panel instanceof HTMLElement ? Math.max(0, panel.clientHeight - headerHeight) : 0
+      return labFirmwareRunsBounds({ containerWidth: workbenchRef.current?.clientWidth ?? 0, budgetHeight })
+    },
+  })
 
   // A session found in the lists was started before this page was opened, or by someone else.
   useEffect(() => { if (running) live.resume(running) }, [running?.id])
@@ -117,16 +141,25 @@ function FirmwarePart({ project, api, onError, revision, canWrite, current, firm
     return <LabPower key={ref} mcuRef={ref} power={powerView} onPower={action => void power(ref, action)} onRecord={() => void showCreated(lab.record(ref))} />
   }
 
-  const found = capabilities && devices(capabilities)
   return <div ref={root} className="lab-firmware-part">
     {lab.loadProblem && <div role="alert" className="banner" data-tone="error">{lab.loadProblem} <button type="button" className="btn" data-variant="link" onClick={lab.retry}>Retry</button></div>}
     {!capabilities && !lab.loadProblem && <div className="panel"><p className="empty-state" data-inline>Loading firmware…</p></div>}
     {found?.length === 0 && <div className="panel"><p className="empty-state" data-inline>This design has no microcontroller. Firmware needs one.</p></div>}
-    {capabilities && (!!found?.length || !!shown || !!older.length) && <div className="lab-firmware-workbench">
-      <div id="lab-firmware-bench" className="lab-firmware-bench">
-      {found?.map(mcu => renderDevice(mcu, capabilities))}
+    {capabilities && hasWorkbench && <div ref={workbenchRef} className="lab-firmware-workbench" data-firmware-workbench data-resizable={benchSplit.active || undefined}
+      style={benchSplit.hasCustomSize ? { '--lab-bench-size': `${benchSplit.value}px` } as CSSProperties : undefined}>
+      <div id="lab-firmware-bench" ref={benchRef} className="lab-firmware-bench"
+        data-runs-resizable={hasDevices && runsSplit.active ? 'true' : undefined}
+        data-runs-resized={hasDevices && runsSplit.hasCustomSize ? 'true' : undefined}
+        style={hasDevices && runsSplit.hasCustomSize ? { '--lab-devices-height': `${runsSplit.value}px` } as CSSProperties : undefined}>
+      {hasDevices && <div id="lab-firmware-devices" ref={devicesRef} className="lab-firmware-devices" data-firmware-devices>{found?.map(mcu => renderDevice(mcu, capabilities))}</div>}
+      {hasDevices && runsSplit.active && <ResizeHandle id="lab-firmware-runs-resize" controls="lab-firmware-devices" direction="vertical" ariaLabel="Resize device controls and runs list"
+        value={runsSplit.value} defaultValue={runsSplit.defaultValue} min={runsSplit.min} max={runsSplit.max} valueUnit="pixels"
+        onResize={runsSplit.onResize} onResizeTo={runsSplit.onResizeTo} onResizeEnd={runsSplit.onResizeEnd} onResizeCancel={runsSplit.onResizeCancel} onResizeReset={runsSplit.onResizeReset} />}
       <LabRuns runs={runs} older={older} times={lab.times} selected={shown?.id ?? ''} fresh={freshRunIds([...runs, ...older], lab.times, seen, lab.started)} now={now} onSelect={setChosen} />
       </div>
+      {benchSplit.active && <ResizeHandle id="lab-firmware-bench-resize" controls="lab-firmware-bench" direction="horizontal" ariaLabel="Resize Bench and Instrument"
+        value={benchSplit.value} defaultValue={benchSplit.defaultValue} min={benchSplit.min} max={benchSplit.max} valueUnit="pixels"
+        onResize={benchSplit.onResize} onResizeTo={benchSplit.onResizeTo} onResizeEnd={benchSplit.onResizeEnd} onResizeCancel={benchSplit.onResizeCancel} onResizeReset={benchSplit.onResizeReset} stickyGrip />}
       <div id="lab-firmware-instrument" className="lab-firmware-instrument">
       {found?.map(mcu => renderPower(mcu, capabilities))}
       {shown ? <LabRunView api={api} name={name} revision={revision} history={project.history} current={current} canWrite={canWrite}

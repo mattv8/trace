@@ -6,10 +6,11 @@ what was wrong, what the simulation does now, how to repeat the evidence, and wh
 Everything here is simulation and emulation. Nothing was measured on a physical board, and no result approves
 a board for manufacturing.
 
-**Verification status at `0425b6b`:** the focused mux checks passed on both native solvers.
-The full mux campaigns, firmware comparisons, packaged garage runs, tolerance searches and
-final 108-case checks on each engine still need their final reports. Earlier measurements below
-describe the tested revisions; they are not a pass for the current garage board.
+**Verification status at `0f8836b`:** the 53 packaged garage cases, both tolerance searches, the
+converter and multiplexer campaigns and the packaged firmware comparison were run again on this
+revision. Each section names its revision. The packaged firmware comparison has no verdict, and
+the `every-range` search fails. Measurements from earlier revisions are marked as such; none of
+them is a pass for the current garage board.
 
 - [The nine gaps](#the-nine-gaps)
 - [What does not pass](#what-does-not-pass)
@@ -44,6 +45,17 @@ These results are as real as the passing ones. Read them before you rely on a gr
   goes on until the firmware's start-up code resets the peripheral. With a faster start that reset cuts the
   pulse, and the case fails. [The table](../tools/esp32/qemu/README.md#patch-0024-rmt-transmissions-follow-the-apb-clock)
   shows both. Only a measurement can tell which start a board has.
+- **The packaged garage circuit has no closed-loop verdict.** On `0f8836b` the declared 100 µs step
+  exceeded the unchanged 20 s solver limit on the first solve. In a separate 200 µs scratch attempt on
+  ngspice 47 both nominal loops closed and agreed: one 249.430 ms press and 0.400 µA in both idle
+  contacts. The 100 µs solve with fixed outputs moved the events by at most 0.395 µs. The finer solver's
+  own loop then exceeded 20 s (17.740 CPU s before the extra stops), so all four checks are `unknown`.
+  The limits were not raised.
+- **Three of the five pump corners are inconclusive.** `nominal` closed, and `unplugged` closed with its
+  intended failing check. `cold`, `weak` and `weak-early-reset` are inconclusive: `weak` was unfinished
+  at a 2 h host cap (`2228888`), and a 4 h run on `0f8836b` (ngspice 45.2) finished inconclusive with
+  `unbroken` and `lowest` failing and `stopped` unknown, because the below-range loop with all outputs
+  low raised a new doubt at 0.755 s that the chip ran outside 3.0 to 3.6 V.
 - **A brown-out does not release a relay at once** in any variant that was tried. The first closure lasted 163
   to 375 ms instead of 250 ms.
 - **Below 2.7 V the flash is outside its operating range.** A run can assume operation below
@@ -101,7 +113,8 @@ These results are as real as the passing ones. Read them before you rely on a gr
 
 **The garage controller, which is a draft**
 
-In the earlier 53 packaged cases, nine of 427 checks failed. Two had to, because a relay was stuck there. The README
+In the 53 packaged cases, nine of 427 checks fail on `0f8836b` with ngspice 45.2 and 47, the same nine
+as before. Two have to, because a relay is stuck there. The README
 [explains each one](../examples/garage-controller/simulation/README.md#failing-checks-in-detail).
 
 - In the packaged `idle-decay` bench at 29.5 mA, EN stays above 0.6 V while 3V3 is below 3.0 V for
@@ -122,6 +135,11 @@ In the earlier 53 packaged cases, nine of 427 checks failed. Two had to, because
   inputs stand at their worst ends at once (12 V, 500 mA, 80 °C). Its corners count the tolerance of the converter's
   reference twice, 0.970 V instead of TI's 0.985 V. With the published tolerance the same case gives 3.0445 V, 45 mV to
   spare. [The study](variability.md#example-the-garage-transfer) compares it with the packaged circuit.
+- **The packaged circuit fails its 58-input `every-range` study on `0f8836b`:** 343 of 2,807 cases break
+  the study's 3.0 V `rail-lowest` check limit (365 fall below the 3.04408 V lowest rail of the 108-case
+  transfer gate). The lowest found by the search is 2.907649 V (2.907850 V at a 4× finer step, staying
+  below 3.0 V for about 28.5 µs), which is not a proven worst case because a bounded control on `0f8836b`
+  around an earlier `0425b6b` point reached 2.907505 V.
 
 **Comparisons with published data that the models miss**
 
@@ -168,7 +186,8 @@ level of a pad whose state is unknown.
 | Real firmware on | Verdict |
 |---|---|
 | Oscillator example, four corners, plus ideal and extracted feeds | All six `closed` on native Linux ngspice 45.2. All 18 frequency and voltage swing checks passed |
-| Pump example, all five corners | Historical results only: the finer step was capped. A new verdict is needed |
+| Pump example, all five corners | At `2228888`: `nominal` `closed`; `unplugged` `closed` with a failing check, as intended; `cold` and `weak-early-reset` `inconclusive`; `weak` unfinished at a 2 h host cap. On `0f8836b` (unchanged pump circuit, 4 h cap, ngspice 45.2): `weak` finished `inconclusive`, with `unbroken` and `lowest` failing and `stopped` `unknown` |
+| Packaged garage circuit with real firmware, nominal corner, at `0f8836b` | No verdict. At 100 µs the first solve exceeded the 20 s solver limit (`failed`, ngspice 45.2). At 200 µs both loops agreed, but the finer solver's own loop exceeded 20 s, so all four checks are `unknown` (`inconclusive`, ngspice 47) |
 | Garage circuit with feedback from its door contact, three corners, and with a stalled processor core | `closed` |
 | Built-in garage circuit that loses its supply | Historical nominal loss during a command `closed` at the larger budget. [Two other scenarios remain inconclusive](#what-does-not-pass) |
 
@@ -267,6 +286,7 @@ transmission does not release a relay at once: at the controller's tick the pad 
 | Loop gain of the averaged form against sampled-data theory, 12 random converters | Crossover within 2 %, phase margin within 1° |
 | Averaged form against the pulse-by-pulse form, load steps | Swing of the output within 6 % |
 | Converter campaign at `576c54e`, including forced unplug `8650-1` | Both engines passed 50 ordinary checks and 1,137 expanded checks. These include 2 and 21 expected refusals respectively |
+| Expanded converter campaign at `0f8836b`, native ngspice 45.2 | 1,135 of 1,137, including the 21 expected refusals. No averaged-form failure, and `8650-1` passed. The pulse-by-pulse form failed in two cases, `8800-start` and `8802-reconnected input`, when the solver stopped. Its sources are the same as at `0425b6b` |
 | LMR36510A load steps against two figures that were not used for the fit | −105 / +94 mV against −99 / +86 mV, and −180 / +151 mV against −167 / +167 mV |
 
 ```sh
@@ -292,6 +312,21 @@ The original 58-input `every-range` search found **2.907717 V**, below 3.0 V. **
 we restricted `rated-converter` to combinations with at least 1 A of headroom over a full switching period
 in the model. The original search under that condition found 3.066333 V. The separate built-in Lab study
 also failed, at **2.9997 V**.
+
+Both searches ran again on `0f8836b` with ngspice 47:
+
+| Search | Cases | Lowest found by the search | 4× finer step | Result |
+|---|---|---|---|---|
+| `every-range` | 2,807 (343 fail the 3.0 V check limit; 365 below the 3.04408 V transfer-gate minimum) | 2.907649 V, below 3.0 V for 28.548 µs (sampled 26.973–28.747 µs) | 2.907850 V | `FAIL` |
+| `rated-converter` | 2,896 (0 fail the 3.0 V check limit; 0 below 3.04408 V) | 3.066293 V | 3.066351 V (3.066340 V lowest refined among ties) | `PASS` for the cases run, under the 1 A rule |
+
+These values are the lowest found by each search, not proven worst cases: no direct neighbour of either
+new search point was lower on `0f8836b`, but a bounded control on `0f8836b` around an earlier `0425b6b`
+point reached 2.907505 V (and one around `1518d4d` reached 2.907633 V). No run was unavailable, varying
+one input at a time still gives 3.116401 V, and the step and tolerance control groups shifted the result
+by at most 1.28 mV for `every-range` and 0.016 mV for `rated-converter`. Because the searches landed on
+different inputs than in the earlier runs, those earlier values remain history rather than a check of this
+revision.
 
 The rule excludes some combinations that pass the modeled dropout check. For example, a 1.799 A peak,
 1.14925 A valley, 0.32 A/µs slope and 400 kHz clock give 0.999 A of full-period headroom. Yet the model
@@ -387,7 +422,7 @@ corners, and the typical and the doubled multiplexer delay. Each case sends one 
 
 | Value | Result |
 |---|---|
-| Earlier matrix | 108 of 108 on ngspice 47 and 45.2. Final runs on both engines are pending |
+| Matrix | 108 of 108 at `0425b6b` on native ngspice 47 and 45.2; none of the 108 circuits changed in `0f8836b`, and CI solves all 108 again on Ubuntu for every change |
 | Lowest 3V3, limit 3.0 V | 3.088 V. With the doubled delay 3.044 V |
 | Highest 3V3, limit 3.6 V | 3.500 V |
 | Contact closure | 249.18 to 249.83 ms |
@@ -417,6 +452,15 @@ uv run --frozen tracecad lab usb-battery-mux --settings '{"bench":"usb-unplugged
 uv run --frozen pytest -q tests/test_mux_dead_time.py tests/test_mux_campaign.py tests/test_mux_lab_parity.py
 uv run --frozen pytest -q tests/test_opener_stress.py::test_twice_the_typical_delay_of_the_multiplexer_leaves_the_rail_up
 ```
+
+The strict 23,450-case campaign ran again on `0f8836b` with native ngspice 45.2. Every case gave the
+same outcome as on `0425b6b`: 18,479 completed checks, 584 accepted start refusals, 4,384 unresolved,
+including 22 unrefined lifts, `600139` unavailable, `603937` partial and the raw `606211` flag.
+Of the strict warm intervals, 3,085 lie within bounds, 5,557 are unavailable and one is flagged. The
+campaign exits with code 1. On native macOS arm64 ngspice 47 every case also matched `0425b6b`: 18,481
+completed checks, 584 refusals, 4,383 unresolved with 22 unrefined lifts, `600139` unavailable and the
+raw `606211` flag; 3,139 strict intervals within bounds, 5,514 unavailable and one flagged. It also exits
+with code 1.
 
 These are maintained controls. [Replay the mux evidence](power-mux.md#replay-the-mux-evidence)
 shows how to reconstruct the ordered inputs for the historical 23,450-case campaign.
@@ -469,6 +513,9 @@ duration. The bench itself allows the duration to differ from 2.2 s by 3 ms.
 The focused release set at `0425b6b` passed 120 of 120 checks on native Linux amd64 ngspice 45.2
 and on macOS arm64 ngspice 47 (97 fresh checks and 23 verified matching results).
 All 76 saved cases compiled identically. These are focused results, not full-suite counts.
+At `0f8836b` the focused set has 121 checks, and all 121 passed on native Linux amd64 ngspice 45.2
+and on native macOS arm64 ngspice 47 (all 27 analytic voltage windows stayed positive, with tightest
+lower margins of 0.373 ps on 45.2 and 0.372 ps on 47, and all 76 saved cases still compiled identically).
 
 In a separate control, `605398` completed under the original 20 s limit on 45.2 after an
 earlier timeout. Each engine resolved 307 of 310 onsets. The unresolved lower brackets

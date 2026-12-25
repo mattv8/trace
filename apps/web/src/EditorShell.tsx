@@ -1,5 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
 import { MetaRow } from './MetaRow'
+import { ResizeHandle } from './ResizeHandle'
+import { viewPanelBounds } from './panelSizes'
+import { useResizablePane } from './useResizablePane'
 import { relativeTime } from './labRuns'
 import type { Component, GeneralAccess, Project } from './types'
 
@@ -161,8 +164,15 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
   selectedNet: string; search: string; nets: NetPins; onSearch: (search: string) => void; onSelect: (ref: string) => void
   onNet: (net: string) => void; onViewPanel: (node: HTMLElement | null) => void; onCloseObjects: () => void; onCloseView: () => void
 }) {
+  const drawersRef = useRef<HTMLDivElement>(null)
+  const viewPanelRef = useRef<HTMLElement>(null)
+  const viewSplit = useResizablePane({
+    id: 'view-panel-resize', unit: 'pixels', invert: true, enabled: objectsOpen && viewOpen, containerRef: drawersRef,
+    measureBounds: () => viewPanelBounds({ drawersHeight: drawersRef.current?.clientHeight ?? 0, viewportWidth: window.innerWidth }),
+    measureCurrent: () => viewPanelRef.current?.getBoundingClientRect().height ?? 0,
+  })
   if (!objectsOpen && !viewOpen) return null
-  return <div id="drawers">
+  return <div id="drawers" ref={drawersRef} data-view-resized={viewSplit.hasCustomSize || undefined} style={viewSplit.hasCustomSize ? { '--view-panel-height': `${viewSplit.value}px` } as CSSProperties : undefined}>
     {objectsOpen && <section id="objects-panel">
       <div className="pane-header"><h2>Objects <span className="badge" data-status="neutral" data-variant="count">{components.length}</span></h2><button className="icon-btn" aria-label="Close Objects" onClick={onCloseObjects}><Icon name="Close" /></button></div>
       <label className="search">
@@ -181,7 +191,8 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
         <button className="list-row" key={net} aria-pressed={selectedNet === net} onClick={() => onNet(net)}><span className="mono">{net}</span> <span>{pins.length}</span></button>
       )}</div>
     </section>}
-    {viewOpen && <section id="view-panel"><div className="pane-header"><h2>View</h2><button className="icon-btn" aria-label="Close View" onClick={onCloseView}><Icon name="Close" /></button></div><div id="view-options" ref={onViewPanel}><p className="muted">View options appear when a canvas is open.</p></div></section>}
+    {objectsOpen && viewOpen && viewSplit.active && <ResizeHandle id="view-panel-resize" controls="view-panel" direction="vertical" ariaLabel="Resize Objects and View panels" value={viewSplit.value} defaultValue={viewSplit.defaultValue} min={viewSplit.min} max={viewSplit.max} valueUnit="pixels" onResize={viewSplit.onResize} onResizeTo={viewSplit.onResizeTo} onResizeEnd={viewSplit.onResizeEnd} onResizeCancel={viewSplit.onResizeCancel} onResizeReset={viewSplit.onResizeReset} flexGutter />}
+    {viewOpen && <section id="view-panel" ref={viewPanelRef}><div className="pane-header"><h2>View</h2><button className="icon-btn" aria-label="Close View" onClick={onCloseView}><Icon name="Close" /></button></div><div id="view-options" ref={onViewPanel}><p className="muted">View options appear when a canvas is open.</p></div></section>}
   </div>
 }
 
