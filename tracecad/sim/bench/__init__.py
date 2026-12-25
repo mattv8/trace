@@ -36,9 +36,9 @@ def _window(x, y, assertion, *, digital=False):
     sample = _step_value if digital else _interpolate
     if start == stop:
         return [start], [sample(x, y, start)]
-    indexes = [i for i, t in enumerate(x) if start < t < stop]
-    return ([start, *(x[i] for i in indexes), stop],
-            [sample(x, y, start), *(y[i] for i in indexes), sample(x, y, stop)])
+    left, right = bisect_right(x, start), bisect_left(x, stop)
+    return ([start, *x[left:right], stop],
+            [sample(x, y, start), *y[left:right], sample(x, y, stop)])
 
 
 def _crossings(x, y, threshold, rising):

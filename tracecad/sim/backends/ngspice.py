@@ -12,6 +12,7 @@ import tempfile
 import time
 from itertools import pairwise
 from pathlib import Path
+from threading import Lock
 
 MAX_RAW_BYTES = 16 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 1024 * 1024
@@ -19,6 +20,7 @@ MAX_POINTS = 100_000
 MAX_PROBES = 128  # As the contract. What the range checks record comes on top.
 TIMEOUT_SECONDS = 20
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
+RAW_VERSION = re.compile(rb"(?im)^Command:\s*ngspice[-\s]+(\d+(?:\.\d+)*)")
 FAILURE_DIAGNOSTIC = re.compile(
     rb"(?im)^\s*(?:fatal|error|timestep too small)|"
     rb"singular\s+matrix|(?:convergence|converging)[^\r\n]*fail|"
@@ -76,37 +78,64 @@ def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
         names = [row[1].lower() for row in entries]
         if len(set(names)) != len(names):
             raise ValueError
-        lines = [line.split() for line in data.splitlines() if line.strip()]
+        lines = [line for line in data.splitlines() if line and not line.isspace()]
         if len(lines) != count * points:
             raise ValueError
+        is_complex = flags == ["complex"]
         values = []
         for point in range(points):
-            row = []
-            for index in range(count):
-                parts = lines[point * count + index]
-                if index == 0:
-                    if len(parts) != 2 or int(parts[0]) != point:
+            start = point * count
+            tokens = lines[start:start + count]
+            index, tokens[0] = tokens[0].split()
+            if int(index) != point:
+                raise ValueError
+            if is_complex:
+                row = []
+                for token in tokens:
+                    real, _, imaginary = token.strip().partition(",")
+                    # The pair must be one field; float alone would allow spaces next to the comma.
+                    if real[-1].isspace() or imaginary[0].isspace():
                         raise ValueError
-                    token = parts[1]
-                else:
-                    if len(parts) != 1:
-                        raise ValueError
-                    token = parts[0]
-                if flags == ["complex"]:
-                    real, imaginary = token.split(",")
                     value = complex(float(real), float(imaginary))
-                else:
-                    value = float(token)
-                if not math.isfinite(value.real) or not math.isfinite(value.imag):
+                    if not math.isfinite(value.real) or not math.isfinite(value.imag):
+                        raise ValueError
+                    row.append(value)
+            else:
+                # Strip the same whitespace as split; float rejects extra fields on a line.
+                row = [float(token.strip()) for token in tokens]
+                if not all(map(math.isfinite, row)):
                     raise ValueError
-                row.append(value)
             values.append(row)
-        return {"variables": names, "values": values, "complex": flags == ["complex"]}
+        return {"variables": names, "values": values, "complex": is_complex}
     except (ValueError, KeyError, IndexError, UnicodeError, OverflowError):
         raise ValueError("Invalid or incomplete simulation output") from None
 
 
+def _solver_identity(executable: str) -> tuple[str, int, int, int, int, int]:
+    try:
+        info = os.stat(executable)
+    except OSError:
+        raise ValueError("Unable to determine ngspice version") from None
+    return executable, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+_VERSION_CACHES = {}
+
+
 def _version(executable: str) -> str:
+    # Concurrent first callers share a lock. A fork must inherit neither answers nor a held lock.
+    lock, versions = _VERSION_CACHES.setdefault(os.getpid(), (Lock(), {}))
+    with lock:
+        identity = _solver_identity(executable)
+        if identity not in versions:
+            version = _probe_version(executable)
+            if _solver_identity(executable) != identity:
+                raise ValueError("ngspice changed during version detection")
+            versions[identity] = version
+        return versions[identity]
+
+
+def _probe_version(executable: str) -> str:
     try:
         result = subprocess.run(
             [executable, "-n", "--version"], capture_output=True, timeout=5, check=True
@@ -128,7 +157,7 @@ def _execute(executable: str, deck: str) -> bytes:
             try:
                 with (path / "diagnostic").open("wb") as diagnostic:
                     stopped = subprocess.run(
-                        [sys.executable, "-I", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
+                        [sys.executable, "-I", "-S", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
                         cwd=directory,
                         stdin=subprocess.DEVNULL,
                         stdout=diagnostic,
@@ -237,7 +266,7 @@ def _container_raw(output: bytes, stderr: bytes, vectors: int = MAX_PROBES) -> t
     if remaining:
         raise ValueError
     diagnostic = b"".join(lines[:start] + lines[end:]) + stderr
-    version = re.search(rb"(?im)^Command:\s*ngspice[-\s]+(\d+(?:\.\d+)*)", header)
+    version = RAW_VERSION.search(header)
     if not version:
         version = re.search(rb"(?im)^ngspice[-\s]+(\d+(?:\.\d+)*) done\s*$", diagnostic)
     if not version:
@@ -393,8 +422,13 @@ def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
         executable = shutil.which("ngspice")
         if not executable:
             raise ValueError("ngspice is unavailable")
+        identity = _solver_identity(executable)
         version = _version(executable)
         output = _execute(executable, deck + ".end\n")
+        # A symlink can be switched back before the final stat. Check the solver's own stamp when present.
+        stamp = RAW_VERSION.search(output, 0, 4096)
+        if _solver_identity(executable) != identity or (stamp and stamp[1].decode("ascii") != version):
+            raise ValueError("ngspice changed during simulation")
     return _parse_raw(output, len(saved)), version
 
 
