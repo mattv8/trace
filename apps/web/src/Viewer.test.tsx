@@ -25,7 +25,7 @@ const older = 'Fields from revision v1, before the latest design change.'
 const shared = { project, selected: '', onSelect: () => {}, load: () => new Promise<Blob>(() => {}), selectedNet: '', chosenNet: '', onNet: () => {}, onConnectGenerator: () => {}, onOpenResults: () => {}, canRun: true }
 const viewer = (tab: string, more: Partial<FieldView> = {}, layers = testLayout().layers, shown = project) =>
   renderToStaticMarkup(<Viewer {...shared} project={shown} tab={tab} latest layout={testLayout({ layers })} field={testView({ data, ...more })} />)
-const board = (more: Partial<FieldView> = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} placesHost={null} />)
+const board = (more: Partial<FieldView> = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} onChangeLimit={() => {}} placesHost={null} />)
 const times = (html: string, text: string) => html.split(text).length - 1
 
 describe('a result of an older revision', () => {

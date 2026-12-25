@@ -796,13 +796,33 @@ function momentText(data: FieldData, instant: FieldInstant | null): string {
   return ` at ${formatSi(instant.value, header.axis.unit)}${phase}`
 }
 
-function placeText({ data }: FieldPicture, { net, layer, geometry }: FieldSurface, point: number): string {
+function padNear({ data }: FieldPicture, { net, layer, geometry }: FieldSurface, point: number): FieldPad | undefined {
   const at = pointPosition(geometry, point)
   const reach = (pad: FieldPad) => distance(pad.at_mm, at)
-  const [pad] = data.header.pads
+  return data.header.pads
     .filter(entry => entry.net === net && layer !== null && onLayer(entry, layer) && reach(entry) <= PAD_NAME_REACH_MM)
-    .sort((a, b) => reach(a) - reach(b))
-  if (pad) return `at ${pad.ref} pin ${pad.pad}`
+    .sort((a, b) => reach(a) - reach(b))[0]
+}
+
+/** Copper beside a pad can show the same value as the pad, such as an inner layer that a via joins to it. */
+function padWithValue(picture: FieldPicture, { net }: FieldSurface, value: number): FieldPad | undefined {
+  const shown = rounded(value)
+  const isSame = (other: number) => Math.abs(other - value) <= Math.abs(value) / 100 && rounded(other) === shown
+  for (const surface of picture.surfaces) {
+    if (net === null || surface.net !== net) continue
+    for (let point = 0; point < surface.values.length; point++) {
+      const pad = isSame(surface.values[point]) && padNear(picture, surface, point)
+      if (pad) return pad
+    }
+  }
+  return undefined
+}
+
+function placeText(picture: FieldPicture, surface: FieldSurface, point: number): string {
+  const pad = padNear(picture, surface, point) ?? padWithValue(picture, surface, surface.values[point])
+  if (pad) return `at ${pad.ref}.${pad.pad}`
+  const { layer, geometry } = surface
+  const at = pointPosition(geometry, point)
   return `at ${at.map(length => Number(length.toFixed(1))).join(', ')}\u00a0mm${layer === null ? '' : ` on ${layer}`}`
 }
 

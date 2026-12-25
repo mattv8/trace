@@ -4,11 +4,17 @@ import { Icon } from './EditorShell'
 import { layerNames, stackFromDraft, stackGaps, stackToDraft, typicalStack, type StackDraft } from './fieldStack'
 import { threeDigits } from './fieldTexts'
 import { areFieldsPending } from './labCircuitState'
+import { minutesText } from './openRunTexts'
 import { formatSi } from './labScope'
 import type { FieldView } from './useFieldView'
 import './FieldValidity.css'
 
 interface Props { field: FieldView; canRun: boolean }
+interface LimitProps {
+  /** What the link to the time limit says here. */
+  changeLabel: string
+  onChangeLimit: () => void
+}
 type Detail = 'standard' | 'fine'
 
 const DETAILS: [Detail, string][] = [['standard', 'Standard'], ['fine', 'Fine']]
@@ -26,6 +32,7 @@ export function meshText({ pitch_mm: pitch, error_pct: error, limited_by: limit,
     isNumber(pitch) && `${pitch}\u00a0mm on copper`,
     automatic === true && 'automatic',
     isNumber(error) && !STOPPED_EARLY.includes(limit) && `reached ${threeDigits(error)}\u00a0%`,
+    limit === 'time' && 'ended by the time limit',
   ].filter(Boolean)
   return parts.length ? `${parts.join(', ')}.` : ''
 }
@@ -38,12 +45,12 @@ function useKnownSummary({ result, summary }: FieldView): FieldSummary | null {
   return known.current?.result === id ? known.current.summary : null
 }
 
-export function FieldValidity({ field, canRun }: Props) {
-  const summary = useKnownSummary(field)
-  return summary && <KnownValidity summary={summary} field={field} canRun={canRun} />
+export function FieldValidity(props: Props & LimitProps) {
+  const summary = useKnownSummary(props.field)
+  return summary && <KnownValidity {...props} summary={summary} />
 }
 
-export function KnownValidity({ summary, field, canRun }: Props & { summary: FieldSummary }) {
+export function KnownValidity({ summary, field, canRun, ...limit }: Props & LimitProps & { summary: FieldSummary }) {
   const { highest_hz: highest, reproduction_error_pct: error, notes, mesh } = summary.limits
   // After a new calculation was asked for, the summary is that of the earlier one. Only its stack stays, for the form.
   const isEarlier = !field.summary || areFieldsPending(field.state)
@@ -62,7 +69,7 @@ export function KnownValidity({ summary, field, canRun }: Props & { summary: Fie
         <ul>{without.map(([net, { reason }]) => <li key={net}><span className="mono">{net}</span>{reason && `: ${reason}`}</li>)}</ul>
       </section>}
       <Stack stack={summary.stack} field={field} canRun={canRun} />
-      <Mesh used={isEarlier ? '' : meshText(mesh ?? {})} isEarlier={isEarlier} field={field} canRun={canRun} />
+      <Mesh used={isEarlier ? '' : meshText(mesh ?? {})} isEarlier={isEarlier} field={field} canRun={canRun} {...limit} />
     </div>
   </details>
 }
@@ -133,7 +140,7 @@ function StackForm({ stack, isOwn, onUse, onCancel }: {
 
 export function detailNote(detail: Detail, inUse: Detail): string {
   if (detail === inUse) return `These fields already use ${inUse === 'fine' ? 'Fine' : 'Standard'}.`
-  return detail === 'fine' ? 'Fine tries a finer mesh and takes longer.' : 'Standard uses a coarser mesh and is usually quicker.'
+  return detail === 'fine' ? 'Fine uses a finer mesh and takes longer, within the time limit.' : 'Standard uses a coarser mesh and is usually quicker.'
 }
 
 /** The note while no calculation has the detail asked for. */
@@ -142,7 +149,7 @@ function askedNote(detail: Detail, isPending: boolean): string {
   return isPending ? `Calculating with ${name}.` : `The last calculation was asked to use ${name}.`
 }
 
-function Mesh({ used, isEarlier, field, canRun }: Props & { used: string; isEarlier: boolean }) {
+function Mesh({ used, isEarlier, field, canRun, changeLabel, onChangeLimit }: Props & LimitProps & { used: string; isEarlier: boolean }) {
   const inUse = field.options?.detail ?? 'standard'
   const [chosen, setChosen] = useState<Detail | null>(null)
   const detail = chosen ?? inUse
@@ -158,5 +165,7 @@ function Mesh({ used, isEarlier, field, canRun }: Props & { used: string; isEarl
       </div>
       <p id="field-mesh-note" className="muted">{isEarlier && detail === inUse ? askedNote(inUse, areFieldsPending(field.state)) : detailNote(detail, inUse)}</p>
     </> : <p className="muted">Viewers cannot recalculate the fields.</p>}
+    {field.projectLimitS !== null && <p id="field-limit">Time limit: {minutesText(field.projectLimitS)} for this project.{canRun && <>{' '}
+      <button id="field-limit-change" type="button" className="btn" data-variant="link" onClick={onChangeLimit}>{changeLabel}<span className="sr-only">, time limit</span></button></>}</p>}
   </section>
 }

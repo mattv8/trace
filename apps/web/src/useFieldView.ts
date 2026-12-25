@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { createApi } from './api'
 import { fieldQuantities } from './fieldApi'
-import type { FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
+import type { FieldAnswer, FieldChannel, FieldMoment, FieldOptions, FieldPin, FieldQuantity, FieldRunState, FieldSamples, FieldScale, FieldSummary, FieldTab, FieldTrace, ImpedanceAnswer } from './fieldApi'
 import { createFieldClock, type FieldClock } from './fieldClock'
 import type { FieldData, FieldPlace } from './fieldData'
 import { fieldHeights } from './fieldPicture'
@@ -48,9 +48,17 @@ export interface FieldView {
   state: FieldRunState | null
   code: string
   reason: string
+  endedBy: FieldAnswer['ended_by']
+  needsS: number | null
   elapsedS: number
   /** 0 to 1. */
   progress: number
+  /** The limit of this calculation. */
+  limitS: number | null
+  /** The newest known limit of the project. Null until the first answer. */
+  projectLimitS: number | null
+  ahead: number | null
+  isStopping: boolean
   options: FieldOptions | null
   summary: FieldSummary | null
   data: FieldData | null
@@ -58,9 +66,16 @@ export interface FieldView {
   retryData(): void
   /** Keeps the options in use unless replaced. */
   calculate(options?: FieldOptions): void
+  /** Calculates again with at least this limit for the project. */
+  recalculateWith(limitS: number): void
+  stop(): void
+  /** Lab saved another limit of the project. */
+  limitChanged(limitS: number): void
   traces: FieldTrace[]
   moments: FieldMoment[]
   tracesState: 'loading' | 'ready' | 'failed'
+  /** Why traces are missing, or empty. */
+  tracesReason: string
   retryTraces(): void
   /** The full record, cached per result. "b:" and "e:" ids come from the data set; "diff:" ids are rejected. Another function once the records are others. */
   trace(id: string): Promise<FieldSamples>
@@ -113,10 +128,13 @@ const savedAs = { PCB: 'shownInLayout', '3D': 'shownIn3D' } as const
 
 const hasFields = (state: FieldRunState | null) => state === 'ready' || isActive(state)
 
-/** The result Layout and 3D View show: the one chosen in Lab while it has fields or gets some, otherwise the newest such one. */
-export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], revision: string): FieldResult | null {
-  if (chosen && (chosenState === null || hasFields(chosenState))) return chosen
-  const newest = results.find(item => item.revision === revision && hasFields(item.fields ?? null))
+/**
+ * The result Layout and 3D View show: the one chosen in Lab while it has fields or gets some, otherwise the newest such one.
+ * `stopped` stays as well, so that nobody who presses Stop finds the fields of another result there.
+ */
+export function boardResult(chosen: FieldResult | null, chosenState: FieldRunState | null, results: ListedResult[], { revision, stopped }: { revision: string; stopped: string | null }): FieldResult | null {
+  if (chosen && (chosenState === null || hasFields(chosenState) || chosen.id === stopped)) return chosen
+  const newest = results.find(item => item.revision === revision && (hasFields(item.fields ?? null) || item.id === stopped))
   if (!newest) return chosen
   const { bench, corner } = newest.settings ?? {}
   return { id: newest.id, label: resultTitle(newest), revision, bench: bench === undefined ? null : String(bench), corner: corner === undefined ? undefined : String(corner), axis: null }
@@ -305,7 +323,8 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const results = useMemo(() => listed.project !== name ? [] : listed.results.map(item => ({ ...item, fields: seenStates.current.get(item.id) ?? item.fields })), [listed, name, answered.result, answered.state])
   const knownState = chosen && (seenStates.current.get(chosen.id) ?? results.find(item => item.id === chosen.id)?.fields ?? null)
   const onOtherTab = lastWanted.current?.session === session ? lastWanted.current.result : null
-  const forBoard = useMemo(() => boardResult(chosen, knownState, results, revision), [chosen, knownState, results, revision])
+  const stopped = answered.state === 'none' && answered.code === 'STOPPED' ? answered.result : null
+  const forBoard = useMemo(() => boardResult(chosen, knownState, results, { revision, stopped }), [chosen, knownState, results, revision, stopped])
   const wanted = tab === 'Lab' ? chosen : onBoard ? forBoard : onOtherTab
   const wantedId = wanted?.id ?? null
   useEffect(() => {
@@ -369,7 +388,7 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
   const trace = useCallback((id: string) => session.trace(id), [session, server.record])
   const actions = useMemo(() => ({
     selectResult: (next: FieldResult | null) => setChoice({ project: name, result: next }),
-    retryData: session.retryData, calculate: session.calculate, retryTraces: session.retryTraces,
+    retryData: session.retryData, calculate: session.calculate, recalculateWith: session.recalculateWith, stop: session.stop, limitChanged: session.limitChanged, retryTraces: session.retryTraces,
     setQuantity: (quantity: FieldQuantity) => {
       setSettings(previous => ({ ...previous, quantity }))
       setOfResult(previous => ({ ...previous, place: undefined }))
@@ -385,9 +404,10 @@ export function useFieldView({ api, name, storageKey, revision, tab, canRun, lay
 
   return useMemo<FieldView>(() => ({
     ...actions, trace, result, clock,
-    state: server.state, code: server.code, reason: server.reason, elapsedS: server.elapsedS, progress: server.progress,
+    state: server.state, code: server.code, reason: server.reason, endedBy: server.endedBy, needsS: server.needsS, elapsedS: server.elapsedS, progress: server.progress,
+    limitS: server.limitS, projectLimitS: server.projectLimitS, ahead: server.ahead, isStopping: server.isStopping,
     options: server.options, summary: server.summary, data, kisiNets: fromKisi, dataFailed: server.dataFailed,
-    traces: server.traces, moments: server.moments, tracesState: server.tracesState,
+    traces: server.traces, moments: server.moments, tracesState: server.tracesState, tracesReason: server.tracesReason,
     quantity, scale: settings.scale, peak: settings.peak, sliceMm, pointed: ofResult.pointed,
     setSliceMm: height => setSettings(previous => ({ ...previous, slices: { ...previous.slices, [sliceKey(quantity)]: height } })),
     display: { ...settings.marks, kicadOpacity: fieldDisplay.kicadOpacity, modelOpacity: fieldDisplay.modelOpacity, board: fieldDisplay.board, components: fieldDisplay.components },

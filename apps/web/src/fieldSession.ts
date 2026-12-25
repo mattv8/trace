@@ -3,8 +3,9 @@ import type { createApi } from './api'
 import type { FieldAnswer, FieldCode, FieldMoment, FieldOptions, FieldRunState, FieldSamples, FieldSummary, FieldTrace } from './fieldApi'
 import { parseFieldData, type FieldData } from './fieldData'
 import { fieldTrace } from './fieldPicture'
+import { within } from './within'
 
-export type FieldSessionApi = Pick<ReturnType<typeof createApi>, 'labFields' | 'labFieldsRun' | 'labFieldsData' | 'labTraces' | 'labTrace'>
+export type FieldSessionApi = Pick<ReturnType<typeof createApi>, 'labFields' | 'labFieldsRun' | 'labFieldsStop' | 'labLimit' | 'labFieldsData' | 'labTraces' | 'labTrace'>
 
 export interface FieldSessionState {
   /** The result the rest belongs to. */
@@ -13,8 +14,17 @@ export interface FieldSessionState {
   state: FieldRunState | null
   code: FieldCode | ''
   reason: string
+  endedBy: FieldAnswer['ended_by']
+  needsS: number | null
   elapsedS: number
   progress: number
+  /** The limit of this calculation. */
+  limitS: number | null
+  /** The newest known limit of the project. Null until the first answer. */
+  projectLimitS: number | null
+  ahead: number | null
+  /** Stop was pressed and the calculation has not ended yet. */
+  isStopping: boolean
   options: FieldOptions | null
   summary: FieldSummary | null
   data: FieldData | null
@@ -22,6 +32,8 @@ export interface FieldSessionState {
   traces: FieldTrace[]
   moments: FieldMoment[]
   tracesState: 'loading' | 'ready' | 'failed'
+  /** Why traces are missing, or empty. */
+  tracesReason: string
   /** Every simulated sample, known once a trace has been loaded. The data set keeps only some of them. */
   recordAxis: Float64Array | null
   /** Counts the lists of traces. With each one the samples of a trace may be others. */
@@ -36,6 +48,11 @@ export interface FieldSession {
   /** Members who may run have the fields of a result without any started once. */
   allowStart(allowed: boolean): void
   calculate(options?: FieldOptions): void
+  /** Calculates again with at least this limit for the project. */
+  recalculateWith(limitS: number): void
+  stop(): void
+  /** Somebody saved another limit of the project in this page. */
+  limitChanged(limitS: number): void
   retryData(): void
   retryTraces(): void
   trace(id: string): Promise<FieldSamples>
@@ -43,17 +60,24 @@ export interface FieldSession {
 
 const ASK_AGAIN_MS = 1000
 const RETRY_MS = 5000
+const ANSWER_TIMEOUT_MS = 10_000
+/** For the lists and files, which can have several MiB. */
+const DOWNLOAD_TIMEOUT_MS = 60_000
 const ACTIVE: readonly (FieldRunState | null)[] = ['waiting', 'recording', 'calculating']
 
 export const isActive = (state: FieldRunState | null) => ACTIVE.includes(state)
 
 export const emptySession: FieldSessionState = {
-  result: null, state: null, code: '', reason: '', elapsedS: 0, progress: 0, options: null, summary: null,
-  data: null, dataFailed: false, traces: [], moments: [], tracesState: 'loading', recordAxis: null, record: 0,
+  result: null, state: null, code: '', reason: '', endedBy: null, needsS: null, elapsedS: 0, progress: 0,
+  limitS: null, projectLimitS: null, ahead: null, isStopping: false, options: null, summary: null,
+  data: null, dataFailed: false, traces: [], moments: [], tracesState: 'loading', tracesReason: '', recordAxis: null, record: 0,
 }
 
 /** What the currents of the pads depend on. */
 const placementKey = (options: FieldOptions) => JSON.stringify(Object.entries(options.placement ?? {}).sort())
+
+/** Which data set an answer is about. After a stopped or failed calculation the earlier one comes back unchanged. */
+const dataKey = ({ options, summary }: Pick<FieldAnswer, 'options' | 'summary'>) => JSON.stringify([options, summary])
 
 const message = (error: unknown) => error instanceof Error ? error.message : 'Request failed'
 
@@ -75,6 +99,7 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   /** The placement of the traces that were asked for last. */
   let tracesPlacement: string | null = null
   let timer: ReturnType<typeof setTimeout> | undefined
+  let loaded: { key: string; data: FieldData } | null = null
   /** Each counts requests of one kind; only the answer to the last one is used. */
   let asked = 0, dataAsked = 0, tracesAsked = 0
 
@@ -90,20 +115,20 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
     }, milliseconds)
   }
 
-  async function follow(request: (result: string) => Promise<FieldAnswer>): Promise<void> {
+  async function follow(request: (result: string, signal: AbortSignal) => Promise<FieldAnswer>): Promise<void> {
     const { result } = state
     if (!result) return
     clearTimeout(timer)
     const number = ++asked
     try {
-      const answer = await request(result)
+      const answer = await within(ANSWER_TIMEOUT_MS, signal => request(result, signal))
       if (number === asked) accept(result, answer)
     } catch (error) {
       if (number === asked) throw error
     }
   }
   function ask(): Promise<void> {
-    return follow(result => api.labFields(project, result)).catch(error => {
+    return follow((result, signal) => api.labFields(project, result, signal)).catch(error => {
       if (isUnreachable(error)) later(RETRY_MS)
       else {
         change({ ...emptySession, result: state.result, state: 'failed', reason: message(error), tracesState: 'failed' })
@@ -114,20 +139,22 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   }
   function start(options: FieldOptions, failed: (error: unknown) => void) {
     if (state.result) started.add(state.result)
-    follow(result => api.labFieldsRun(project, result, options)).catch(error => { failed(error); void ask() })
+    follow((result, signal) => api.labFieldsRun(project, result, options, signal)).catch(error => { failed(error); void ask() })
   }
 
   function accept(result: string, answer: FieldAnswer) {
     if (isActive(answer.state)) started.add(result)
-    if (answer.state === 'none' && startOnce(result)) return
+    if (answer.state === 'none' && answer.code !== 'STOPPED' && startOnce(result)) return
     const ready = answer.state === 'ready', newState = answer.state !== state.state
     if (!ready) dataAsked++
+    const key = dataKey(answer), data = ready && loaded?.key === key ? loaded.data : null
     change({
-      state: answer.state, code: answer.code ?? '', reason: answer.reason ?? '', elapsedS: answer.elapsed_s ?? 0, progress: answer.progress,
-      options: answer.options, summary: answer.summary, ...(ready ? {} : { data: null, dataFailed: false }),
+      state: answer.state, code: answer.code ?? '', reason: answer.reason ?? '', endedBy: answer.ended_by, needsS: answer.needs_seconds,
+      elapsedS: answer.elapsed_s ?? 0, progress: answer.progress, limitS: answer.limit_s, projectLimitS: answer.project_limit_s, ahead: answer.ahead,
+      isStopping: state.isStopping && isActive(answer.state), options: answer.options, summary: answer.summary, data, ...(!ready && { dataFailed: false }),
     })
     if (isActive(answer.state)) later(ASK_AGAIN_MS)
-    if (ready && !state.data && !state.dataFailed) void loadData(result)
+    if (ready && !state.data && !state.dataFailed) void loadData(result, key)
     if (answer.state === 'waiting' || answer.state === 'recording') return
     const placement = placementKey(answer.options)
     if (placement === tracesPlacement && !(newState && !state.traces.length)) return
@@ -140,12 +167,15 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
     return true
   }
 
-  async function loadData(result: string) {
+  async function loadData(result: string, key: string) {
     const number = ++dataAsked
     try {
-      const parsed = parseFieldData(await api.labFieldsData(project, result))
+      const parsed = parseFieldData(await within(DOWNLOAD_TIMEOUT_MS, signal => api.labFieldsData(project, result, signal)))
       if (number !== dataAsked) return
-      if (parsed.ok) return change({ data: parsed.data })
+      if (parsed.ok) {
+        loaded = { key, data: parsed.data }
+        return change({ data: parsed.data })
+      }
       console.error(parsed.error)
       change({ dataFailed: true, reason: parsed.error })
     } catch {
@@ -155,13 +185,13 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
   async function loadTraces(result: string) {
     const number = ++tracesAsked
     try {
-      const { traces, moments } = await api.labTraces(project, result)
-      if (number === tracesAsked) replaceTraces({ traces, moments, tracesState: 'ready' })
+      const { traces, moments, reason } = await within(DOWNLOAD_TIMEOUT_MS, signal => api.labTraces(project, result, signal))
+      if (number === tracesAsked) replaceTraces({ traces, moments, tracesState: 'ready', tracesReason: reason ?? '' })
     } catch {
-      if (number === tracesAsked) replaceTraces({ traces: [], moments: [], tracesState: 'failed' })
+      if (number === tracesAsked) replaceTraces({ traces: [], moments: [], tracesState: 'failed', tracesReason: '' })
     }
   }
-  function replaceTraces(next: Pick<FieldSessionState, 'traces' | 'moments' | 'tracesState'>) {
+  function replaceTraces(next: Pick<FieldSessionState, 'traces' | 'moments' | 'tracesState' | 'tracesReason'>) {
     samples.clear()
     change({ ...next, record: state.record + 1 })
   }
@@ -173,13 +203,42 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
     if (!result || !known) return Promise.reject(new Error('This result has no such trace.'))
     const cached = samples.get(id)
     if (cached) return cached
-    const loading = api.labTrace(project, result, known)
+    const loading = within(DOWNLOAD_TIMEOUT_MS, signal => api.labTrace(project, result, known, signal))
     samples.set(id, loading)
     loading.then(
       ({ x }) => { if (samples.get(id) === loading && !state.recordAxis) change({ recordAxis: x }) },
       () => { if (samples.get(id) === loading) samples.delete(id) },
     )
     return loading
+  }
+
+  function calculate(options?: FieldOptions) {
+    // An agent's own limit was for its calculation. From here the project's limit counts.
+    const { max_seconds: _, ...inUse } = state.options ?? {}
+    // The server takes an option that is not named from what the project remembers. So those in use are named, also an automatic one.
+    const { remember, ...wanted } = { ...(state.state === 'ready' || isActive(state.state) ? { placement: {}, stack: {} } : {}), ...inUse, ...options }
+    // In use from now on, so that a second change before the answer keeps this one.
+    change({ options: wanted, isStopping: false })
+    start({ ...wanted, ...(remember && { remember }) }, onError)
+  }
+
+  async function raiseLimit(result: string, limitS: number) {
+    // Without a run the number is set exactly, so one that somebody raised further in the meantime must stay.
+    const { project_limit_s: present } = await within(ANSWER_TIMEOUT_MS, signal => api.labFields(project, result, signal))
+    if (present >= limitS) return present
+    return (await within(ANSWER_TIMEOUT_MS, signal => api.labLimit(project, { max_seconds: limitS }, signal))).max_seconds
+  }
+  async function recalculateWith(limitS: number) {
+    const { result } = state
+    if (!result) return
+    try {
+      const projectLimitS = await raiseLimit(result, limitS)
+      if (state.result !== result) return
+      change({ projectLimitS })
+      calculate()
+    } catch (error) {
+      onError(error)
+    }
   }
 
   return {
@@ -191,16 +250,22 @@ export function createFieldSession(api: FieldSessionApi, project: string, onErro
       asked++; dataAsked++; tracesAsked++
       samples.clear()
       tracesPlacement = null
+      loaded = null
       change({ ...emptySession, result })
       void ask()
     },
-    allowStart: allowed => { mayStart = allowed; if (state.result && state.state === 'none') startOnce(state.result) },
-    // The server takes an option that is not named from what the project remembers. So those in use are named, also an automatic one.
-    calculate: options => {
-      const { remember, ...wanted } = { ...(state.state === 'ready' || isActive(state.state) ? { placement: {}, stack: {} } : {}), ...state.options, ...options }
-      // In use from now on, so that a second change before the answer keeps this one.
-      change({ options: wanted })
-      start({ ...wanted, ...(remember && { remember }) }, onError)
+    allowStart: allowed => { mayStart = allowed; if (state.result && state.state === 'none' && state.code !== 'STOPPED') startOnce(state.result) },
+    calculate,
+    recalculateWith: limitS => { void recalculateWith(limitS) },
+    stop: () => {
+      if (!isActive(state.state) || state.isStopping) return
+      change({ isStopping: true })
+      follow((result, signal) => api.labFieldsStop(project, result, signal)).catch(error => { change({ isStopping: false }); onError(error); void ask() })
+    },
+    limitChanged: limitS => {
+      if (limitS === state.projectLimitS) return
+      change({ projectLimitS: limitS })
+      if (isActive(state.state)) void ask()
     },
     // The data may be gone because newer results took its room, so ask for the state first.
     retryData: () => { change({ dataFailed: false }); void ask() },

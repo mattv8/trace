@@ -8,7 +8,7 @@ import { NumberField } from './LabScopeChannels.tsx'
 import { channelFor, type FieldView } from './useFieldView'
 
 /** The part of the field view that adds pads and points of the board to the offers. */
-export type PadSource = Pick<FieldView, 'tracesState' | 'traces' | 'retryTraces' | 'data' | 'trace'>
+export type PadSource = Pick<FieldView, 'tracesState' | 'tracesReason' | 'traces' | 'retryTraces' | 'data' | 'trace'>
 type Props = {
   setup: ScopeSetup
   /** What may become a channel, as channels with this number. */
@@ -53,6 +53,7 @@ export function AddChannel({ setup, offersFor, pads, onSetup }: Props) {
 function PadState({ pads }: { pads: PadSource }) {
   if (pads.tracesState === 'loading') return <p className="muted">Loading the pads…</p>
   if (pads.tracesState === 'failed') return <p>Could not load the pads. <button type="button" className="btn" data-variant="link" onClick={pads.retryTraces}>Try again</button></p>
+  if (pads.tracesReason) return <p>{pads.tracesReason}</p>
   return pads.traces.length ? null : <p className="muted">No pad data for this result.</p>
 }
 

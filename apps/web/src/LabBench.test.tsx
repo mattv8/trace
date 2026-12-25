@@ -19,7 +19,7 @@ const source = readFileSync(new URL('./LabBench.tsx', import.meta.url), 'utf8') 
 const report = { revision: 'r', settings: { bench: 'a' }, status: 'simulated', axis: 's', x: [0, 1e-6], traces: [{ name: 'out', unit: 'V', values: [0, 1] }], checks: [], events: [], limitations: [] } as unknown as LabReport
 const project = { name: 'p', revision: 'r', jobs: [], design: { components: [], width: 50, height: 18 } } as unknown as Project
 function render(view: Partial<FieldView>, canHaveFields = true) {
-  const board: BenchBoard = { field: testView(view), layout: { layers: [], isVisible: () => true, fillShown: () => true } as unknown as LayoutView, load: () => new Promise(() => {}), selected: '', onSelect: () => {}, selectedNet: '', chosenNet: '', onNet: () => {}, onPlaceNet: () => {}, onOpen: () => {}, visible: false }
+  const board: BenchBoard = { field: testView(view), layout: { layers: [], isVisible: () => true, fillShown: () => true } as unknown as LayoutView, load: () => new Promise(() => {}), selected: '', onSelect: () => {}, selectedNet: '', chosenNet: '', onNet: () => {}, onPlaceNet: () => {}, onOpen: () => {}, onChangeLimit: () => {}, visible: false }
   return renderToStaticMarkup(<LabBench board={board} report={report} canHaveFields={canHaveFields} storageKey="p" project={project} canRun onConnectGenerator={() => {}} />)
 }
 const placesPanel = (html: string) => /<div id="lab-bench-places"[^>]*>/.exec(html)![0]

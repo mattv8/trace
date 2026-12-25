@@ -15,25 +15,32 @@ describe('the result for Layout and 3D View', () => {
   const results = [listed('new', 'r1', 'none'), listed('other', 'r2', 'ready'), listed('ready', 'r1', 'ready'), listed('old', 'r1', 'ready')]
 
   it.each([null, 'ready', 'waiting', 'recording', 'calculating'] as const)('is the one chosen in Lab in state %s', state => {
-    expect(boardResult(chosen, state, results, 'r1')).toBe(chosen)
+    expect(boardResult(chosen, state, results, { revision: 'r1', stopped: null })).toBe(chosen)
   })
   it.each(['none', 'failed', 'refused'] as const)('is the newest ready one of the viewed revision when the chosen one is %s', state => {
-    expect(boardResult(chosen, state, results, 'r1')).toEqual({ id: 'ready', label: 'ripple, hot', revision: 'r1', bench: 'ripple', corner: 'hot', axis: null })
+    expect(boardResult(chosen, state, results, { revision: 'r1', stopped: null })).toEqual({ id: 'ready', label: 'ripple, hot', revision: 'r1', bench: 'ripple', corner: 'hot', axis: null })
   })
   it('is the chosen one, with its reason, when nothing is ready', () => {
-    expect(boardResult(chosen, 'refused', [listed('new', 'r1')], 'r1')).toBe(chosen)
+    expect(boardResult(chosen, 'refused', [listed('new', 'r1')], { revision: 'r1', stopped: null })).toBe(chosen)
   })
   it('is the newest one also while its fields are calculated', () => {
-    expect(boardResult(null, null, [listed('none', 'r1', 'none'), listed('new', 'r1', 'calculating'), listed('ready', 'r1', 'ready')], 'r1')?.id).toBe('new')
+    expect(boardResult(null, null, [listed('none', 'r1', 'none'), listed('new', 'r1', 'calculating'), listed('ready', 'r1', 'ready')], { revision: 'r1', stopped: null })?.id).toBe('new')
   })
   it('is one that failed here once the server lists it as ready again', () => {
     const seen = statesBesideList(new Map([['new', 'failed'], ['on', 'calculating']]), 'on')
     const states = [listed('new', 'r1', 'ready'), listed('on', 'r1', 'none')].map(item => ({ ...item, fields: seen.get(item.id) ?? item.fields }))
     expect(states.map(item => item.fields)).toEqual(['ready', 'calculating'])
-    expect(boardResult(null, null, states, 'r1')?.id).toBe('new')
+    expect(boardResult(null, null, states, { revision: 'r1', stopped: null })?.id).toBe('new')
+  })
+  it('stays the one whose calculation was stopped', () => {
+    const others = [listed('one', 'r1', 'none'), listed('ready', 'r1', 'ready')]
+    const chosen = { id: 'one', label: 'one', revision: 'r1', bench: null, axis: null }
+    expect(boardResult(chosen, 'none', others, { revision: 'r1', stopped: 'one' })).toBe(chosen)
+    expect(boardResult(null, null, others, { revision: 'r1', stopped: 'one' })?.id).toBe('one')
+    expect(boardResult(chosen, 'none', others, { revision: 'r1', stopped: null })?.id).toBe('ready')
   })
   it('is none without a choice and without fields', () => {
-    expect(boardResult(null, null, [listed('new', 'r1', 'none'), listed('other', 'r2', 'calculating')], 'r1')).toBeNull()
+    expect(boardResult(null, null, [listed('new', 'r1', 'none'), listed('other', 'r2', 'calculating')], { revision: 'r1', stopped: null })).toBeNull()
   })
 })
 

@@ -7,7 +7,7 @@ import { parseFieldData } from './fieldData'
 import { fieldPicture, preparePicture } from './fieldPicture'
 import { FieldStrip, type FieldStripProps } from './FieldStrip.tsx'
 import { placeQuantity, placeValue } from './fieldTexts'
-import { testView } from './fieldTestView'
+import { testSummary, testView } from './fieldTestView'
 import type { FieldView } from './useFieldView'
 
 const parsed = parseFieldData(readFileSync(new URL('../../../tests/data/fields/plane-feed.trcf', import.meta.url)).buffer.slice(0) as ArrayBuffer)
@@ -50,6 +50,16 @@ describe('FieldStrip', () => {
     expect(render(running)).not.toContain('field-time')
     expect(render(running, { tab: 'Lab' })).toContain('id="field-time"')
     expect(render(running, { tab: 'Lab' })).not.toContain('field-status')
+  })
+  it('marks fields that the time limit ended, in every tab and in place of Approximate', () => {
+    const at = (error_pct: number | null) => ({ summary: { ...testSummary, limits: { ...testSummary.limits, mesh: { limited_by: 'time', error_pct } } } })
+    for (const tab of ['PCB', '3D', 'Lab'] as const) {
+      const html = render(at(7.94321), { tab })
+      expect(html).toMatch(/data-status="warning" data-field-limited="true">Up to 7\.94\u00a0% off</)
+      expect(html).not.toContain('Approximate')
+      expect(render(at(null), { tab })).toContain('>Error unknown<')
+      expect(render({}, { tab })).not.toContain('data-field-limited')
+    }
   })
   it('says in every tab why a file cannot be read', () => {
     const reason = 'The field data cannot be used: format version 2 is not supported.'

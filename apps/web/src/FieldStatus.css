@@ -1,6 +1,15 @@
-.field-status { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; margin: 0; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
-.field-status progress { appearance: none; width: 96px; height: 4px; border: 0; border-radius: 999px; overflow: hidden; background: var(--color-active); }
-.field-status progress::-webkit-progress-bar { background: var(--color-active); }
-.field-status progress::-webkit-progress-value { background: var(--color-link); }
-.field-status progress::-moz-progress-bar { background: var(--color-link); }
-@media (pointer: coarse) { .field-status .btn { min-height: var(--h-touch); } }
+/* The line has the same height with and without a button, so that the board below it stays where it is. */
+.field-status { container-type: inline-size; width: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-2); min-width: 0; margin: 0; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+.field-status-end { display: inline-flex; align-items: center; gap: var(--space-3); white-space: nowrap; }
+.field-status-end .progress { width: 96px; }
+.field-status-percent { min-width: 4ch; text-align: end; }
+@container (max-width: 479px) {
+  .field-status-extra { display: none; }
+  .field-status-end { gap: var(--space-2); }
+  /* The bar takes the room that is left, so that the line does not break on a phone. */
+  .field-status-end:has(.progress) { flex: 1 1 88px; max-width: 136px; }
+  .field-status-end .progress { flex: 1 1 0; width: 0; }
+}
+@media (pointer: coarse) {
+  .field-status, .field-status .btn { min-height: var(--h-touch); }
+}

@@ -1,45 +1,140 @@
 import { describe, expect, it } from 'vitest'
 import type { FieldCode, FieldRunState } from './fieldApi'
 import type { FieldPlace } from './fieldData'
-import { announcement, placeQuantity, placeValue, statusLine, type Heard, type StatusInput } from './fieldTexts'
+import { testSummary } from './fieldTestView'
+import {
+  announcement, endedAtLimit, isRepeatedPress, limitedText, placeQuantity, placeValue, shownProgress, statusLine, type Heard, type StatusInput, type Viewpoint,
+} from './fieldTexts'
 
-const line = (state: FieldRunState | null, more: Partial<StatusInput> = {}, canRun = true) =>
-  statusLine({ state, code: '', reason: '', elapsedS: 0, dataFailed: false, ...more }, canRun)
+const input = (state: FieldRunState | null, more: Partial<StatusInput> = {}): StatusInput => ({
+  state, code: '', reason: '', endedBy: null, needsS: null, elapsedS: 0, limitS: 600, projectLimitS: 600, ahead: null, isStopping: false, summary: null, dataFailed: false, ...more,
+})
+const line = (state: FieldRunState | null, more: Partial<StatusInput> = {}, view: Partial<Viewpoint> = {}) => statusLine(input(state, more), { canRun: true, ...view })
+const plain = (text: string) => text.replaceAll('\u00a0', ' ')
+const summaryAt = (mesh: Record<string, unknown>) => ({ ...testSummary, limits: { ...testSummary.limits, mesh } })
 const WHY = 'The words of the server.'
 
-describe('statusLine', () => {
+describe('statusLine without a calculation', () => {
   it.each<[string, FieldRunState | null, FieldCode | '', string, string | null, string]>([
     ['no answer yet', null, '', 'Checking for fields…', null, 'Checking for fields…'],
     ['NOT_CALCULATED', 'none', 'NOT_CALCULATED', 'Fields not calculated for this result.', 'Calculate fields', 'Fields not calculated for this result. Viewers cannot start them.'],
-    ['REPLACED', 'none', 'REPLACED', `No fields: ${WHY}`, 'Calculate fields', `No fields: ${WHY} Viewers cannot start them.`],
-    ['EVICTED', 'none', 'EVICTED', `No fields: ${WHY}`, 'Calculate fields', `No fields: ${WHY} Viewers cannot start them.`],
-    ['OUTDATED', 'none', 'OUTDATED', `No fields: ${WHY}`, 'Calculate fields', `No fields: ${WHY} Viewers cannot start them.`],
-    ['QUEUED', 'waiting', 'QUEUED', 'Fields: waiting for their turn. Previews, checks and manufacturing files go first.', null, 'Fields: waiting for their turn. Previews, checks and manufacturing files go first.'],
-    ['INTERRUPTED', 'waiting', 'INTERRUPTED', `Fields: ${WHY}`, null, `Fields: ${WHY}`],
+    ['STOPPED', 'none', 'STOPPED', 'No fields: the calculation was stopped.', 'Calculate fields', 'No fields: the calculation was stopped. Viewers cannot start them.'],
+    ...(['REPLACED', 'EVICTED', 'OUTDATED'] as const)
+      .map(code => [code, 'none', code, `No fields: ${WHY}`, 'Calculate fields', `No fields: ${WHY} Viewers cannot start them.`] as [string, FieldRunState, FieldCode, string, string, string]),
     ['ready', 'ready', '', 'Fields ready. Calculated, not measured.', null, 'Fields ready. Calculated, not measured.'],
     ['NOT_ROUTED', 'refused', 'NOT_ROUTED', 'No fields: the board is not routed.', null, 'No fields: the board is not routed.'],
     ['NOT_FILLED', 'refused', 'NOT_FILLED', 'No fields: the renders for this revision are missing. Update renders, then calculate again.', 'Calculate fields', 'No fields: the renders for this revision are missing. Viewers cannot update them.'],
     ['NOT_REPRODUCED', 'refused', 'NOT_REPRODUCED', 'No fields: the simulation could not be repeated exactly.', null, 'No fields: the simulation could not be repeated exactly.'],
-    ...(['NOT_CALCULABLE', 'BUILT_IN_MODEL', 'PRIVATE_MODEL', 'NO_WAVEFORM', 'FIRMWARE_LOOP', 'DIGITAL_BENCH'] as const)
+    ['NOT_RECORDED, which only a start by hand simulates again', 'refused', 'NOT_RECORDED', `No fields: ${WHY}`, 'Calculate fields', `No fields: ${WHY} Viewers cannot start them.`],
+    ...(['NOT_CALCULABLE', 'BUILT_IN_MODEL', 'PRIVATE_MODEL', 'NO_WAVEFORM', 'FIRMWARE_LOOP', 'DIGITAL_BENCH', 'TOO_MANY_SAMPLES'] as const)
       .map(code => [code, 'refused', code, `No fields: ${WHY}`, null, `No fields: ${WHY}`] as [string, FieldRunState, FieldCode, string, null, string]),
     ['TOO_LARGE', 'failed', 'TOO_LARGE', 'No fields: this board is too large to calculate here.', null, 'No fields: this board is too large to calculate here.'],
-    ...(['TIMEOUT', 'CRASHED', 'STOPPED_TWICE', ''] as const)
+    ['TIMEOUT', 'failed', 'TIMEOUT', 'Fields failed: the calculation stood still for 10 minutes.', 'Try again', 'Fields failed: the calculation stood still for 10 minutes. Viewers cannot start them again.'],
+    ...(['CRASHED', 'STOPPED_TWICE', 'RECORDING', ''] as const)
       .map(code => [code || 'failed without a code', 'failed', code, `Fields failed: ${WHY}`, 'Try again', `Fields failed: ${WHY} Viewers cannot start them again.`] as [string, FieldRunState, FieldCode | '', string, string, string]),
   ])('%s', (_name, state, code, text, action, forViewers) => {
     const member = line(state, { code, reason: WHY })
     expect(member.text).toBe(text)
     expect(member.action?.label ?? null).toBe(action)
     expect(member.isBusy).toBe(false)
-    expect(line(state, { code, reason: WHY }, false)).toEqual({ text: forViewers, action: null, isBusy: false })
-  })
-  it('counts the time while it reads and calculates', () => {
-    expect(line('recording', { elapsedS: 3.4 })).toEqual({ text: "Fields: reading every pad's voltage and current… 0:03", action: null, isBusy: true })
-    expect(line('calculating', { elapsedS: 72 })).toEqual({ text: 'Fields: calculating… 1:12', action: null, isBusy: true })
+    expect(line(state, { code, reason: WHY }, { canRun: false })).toMatchObject({ text: forViewers, action: null, isBusy: false })
   })
   it('lets everybody load a failed download again', () => {
     for (const canRun of [true, false]) {
-      expect(line('ready', { dataFailed: true }, canRun)).toEqual({ text: 'Could not load the fields.', action: { label: 'Try again', does: 'load' }, isBusy: false })
+      expect(line('ready', { dataFailed: true }, { canRun })).toMatchObject({ text: 'Could not load the fields.', action: { label: 'Try again', does: 'load' }, isBusy: false })
     }
+  })
+  it('offers more time where the limit ended the simulation before the fields, or KiCad', () => {
+    const recording = { code: 'RECORDING', reason: WHY, endedBy: 'LIMIT' } as const
+    expect(line('failed', recording)).toMatchObject({ text: `Fields failed: ${WHY}`, action: { does: 'raise', label: 'Recalculate with 20 minutes', limitS: 1200 } })
+    expect(line('failed', { ...recording, needsS: 1428.6 }).action).toMatchObject({ label: 'Recalculate with 30 minutes', limitS: 1800 })
+    expect(line('failed', { ...recording, endedBy: 'MEMORY' }).action).toMatchObject({ does: 'calculate', label: 'Try again' })
+    expect(line('failed', { ...recording, code: 'NOT_FILLED' })).toMatchObject({ text: `Fields failed: ${WHY}`, action: { does: 'raise' } })
+    expect(line('failed', recording, { canRun: false })).toMatchObject({ text: `Fields failed: ${WHY} Viewers cannot start them again.`, action: null })
+  })
+})
+
+describe('statusLine during a calculation', () => {
+  const [wait, late] = [{ code: 'QUEUED', reason: WHY }, { elapsedS: 620.4, progress: 0.97 }]
+  it.each<[string, FieldRunState, Partial<StatusInput>, string, string]>([
+    ['two go first', 'waiting', { ...wait, ahead: 2 }, 'Fields: 2 calculations go first. The time limit has not started.', 'Fields: 2 calculations go first.'],
+    ['one goes first', 'waiting', { ...wait, ahead: 1 }, 'Fields: 1 calculation goes first. The time limit has not started.', 'Fields: 1 calculation goes first.'],
+    ['the next one', 'waiting', { ...wait, ahead: 0 }, 'Fields: starting next. The time limit has not started.', 'Fields: starting next.'],
+    ['an unknown number', 'waiting', wait, 'Fields: waiting for their turn. The time limit has not started.', 'Fields: waiting for their turn.'],
+    ['a worker that is gone', 'waiting', { code: 'INTERRUPTED', reason: WHY, ahead: 0 }, `Fields: ${WHY}`, `Fields: ${WHY}`],
+    ['recording', 'recording', { elapsedS: 3.4 }, 'Fields: simulating again for the current of every pad… 0:03, limit 10 minutes', 'Fields: simulating… 0:03'],
+    ['calculating', 'calculating', { elapsedS: 130 }, 'Fields: calculating… 2:10, limit 10 minutes', 'Fields: calculating… 2:10'],
+    ['at the limit', 'calculating', { elapsedS: 600 }, 'Fields: calculating… 10:00, limit 10 minutes', 'Fields: calculating… 10:00'],
+    ['past the limit', 'calculating', late, 'Fields: finishing… 10:20, limit 10 minutes', 'Fields: finishing… 10:20'],
+    ['with an agent\'s own limit', 'calculating', { elapsedS: 620, limitS: 1800 }, 'Fields: calculating… 10:20, limit 30 minutes', 'Fields: calculating… 10:20'],
+  ])('%s', (_name, state, more, text, narrow) => {
+    const member = line(state, more)
+    expect(member.text).toBe(text)
+    expect(member.pieces.filter(piece => !piece.isExtra).map(piece => piece.text).join('')).toBe(narrow)
+    expect(member.action).toEqual({ does: 'stop', label: 'Stop', isPressed: false })
+    expect(member.isBusy).toBe(state !== 'waiting')
+    expect(line(state, more, { canRun: false })).toMatchObject({ text, action: null })
+  })
+  it('says that it stops until it has', () => {
+    for (const state of ['waiting', 'recording', 'calculating'] as const) {
+      expect(line(state, { isStopping: true })).toMatchObject({ text: 'Fields: stopping…', action: { does: 'stop', isPressed: true }, isBusy: true })
+    }
+  })
+  it('starts in the first moment after a run, unless there is more to say', () => {
+    for (const state of [null, 'waiting'] as const) expect(line(state, wait, { isStarting: true })).toMatchObject({ text: 'Fields: starting…', action: null, isBusy: true })
+    expect(line('calculating', {}, { isStarting: true }).text).toContain('calculating')
+    expect(line('ready', {}, { isStarting: true }).text).toContain('Fields ready.')
+  })
+  it('has a bar while the share is known', () => {
+    expect(shownProgress({ state: 'calculating', progress: 0.42, isStopping: false })).toBe(0.42)
+    expect(shownProgress({ state: 'recording', progress: 0.3, isStopping: false })).toBe(0.3)
+    expect(shownProgress({ state: 'calculating', progress: 0, isStopping: false })).toBeNull()
+    expect(shownProgress({ state: 'calculating', progress: 0.42, isStopping: true })).toBeNull()
+    expect(shownProgress({ state: 'ready', progress: 1, isStopping: false })).toBeNull()
+  })
+})
+
+describe('statusLine with fields', () => {
+  const limited = { summary: summaryAt({ limited_by: 'time', error_pct: 7.94321 }) }
+  const unknown = { summary: summaryAt({ limited_by: 'time', error_pct: null }) }
+  const more = { does: 'raise', label: 'Recalculate with 20 minutes', limitS: 1200 }
+  const ended = 'Fields ready. The 10 minute limit ended the calculation.'
+  it.each<[string, Partial<StatusInput>, string, object | null]>([
+    ['stopped recalculation', { code: 'STOPPED', reason: WHY }, 'Fields ready. The last recalculation was stopped. Calculated, not measured.', null],
+    ['failed recalculation', { code: 'CRASHED', reason: WHY }, `Fields ready. The last recalculation failed: ${WHY} Calculated, not measured.`, null],
+    ['recalculation that stood still', { code: 'TIMEOUT', reason: WHY }, 'Fields ready. The last recalculation failed: the calculation stood still for 10 minutes. Calculated, not measured.', null],
+    ['refused recalculation', { code: 'NOT_FILLED', reason: WHY }, `Fields ready. The last recalculation failed: ${WHY} Calculated, not measured.`, null],
+    ['replaced recalculation', { code: 'REPLACED', reason: WHY }, 'Fields ready. The last recalculation did not run, because a newer request took its place. Calculated, not measured.', null],
+    ['recalculation whose simulation met the limit', { code: 'RECORDING', reason: WHY, endedBy: 'LIMIT', needsS: 1428 }, `Fields ready. The last recalculation failed: ${WHY} Calculated, not measured.`, { does: 'raise', label: 'Recalculate with 30 minutes', limitS: 1800 }],
+    ['ended at the limit', limited, `${ended} Values may be wrong by up to 7.94 %. Calculated, not measured.`, more],
+    ['error unknown', unknown, `${ended} How wrong the values may be is unknown. Calculated, not measured.`, more],
+    ['ended at the limit, then stopped', { ...limited, code: 'STOPPED', reason: WHY }, `${ended} Values may be wrong by up to 7.94 %. Calculated, not measured.`, more],
+    ['ended at the limit, then failed', { ...limited, code: 'CRASHED', reason: WHY }, `Fields ready. The last recalculation failed: ${WHY} Values may be wrong by up to 7.94 %. Calculated, not measured.`, more],
+  ])('%s', (_name, given, text, action) => {
+    const member = line('ready', given)
+    expect(plain(member.text)).toBe(text)
+    expect(member.action).toEqual(action)
+    expect(plain(line('ready', given, { canRun: false }).text)).toBe(action ? `${text} Viewers cannot recalculate the fields.` : text)
+    expect(line('ready', given, { canRun: false }).action).toBeNull()
+  })
+  it('offers the limit of the project where it is higher already', () => {
+    expect(line('ready', { ...limited, projectLimitS: 2700 }).action).toMatchObject({ label: 'Recalculate with 45 minutes', limitS: 2700 })
+    expect(line('ready', { ...limited, projectLimitS: 60 }).action).toMatchObject(more)
+  })
+  it('names the error that remains only where time ended the calculation', () => {
+    expect(endedAtLimit(null)).toBeNull()
+    for (const by of ['agreement', 'memory', 'finest', undefined]) expect(endedAtLimit(summaryAt({ limited_by: by, error_pct: 3 }))).toBeNull()
+    expect(plain(limitedText(7.94321))).toBe('Up to 7.94 % off')
+    expect(limitedText(null)).toBe('Error unknown')
+  })
+})
+
+describe('isRepeatedPress', () => {
+  it('takes the second click of a double click and a press right after another one for one press', () => {
+    expect(isRepeatedPress({ clicks: 1, sinceLastMs: Infinity })).toBe(false)
+    expect(isRepeatedPress({ clicks: 2, sinceLastMs: 700 })).toBe(true)
+    expect(isRepeatedPress({ clicks: 0, sinceLastMs: 30 })).toBe(true)
+    expect(isRepeatedPress({ clicks: 0, sinceLastMs: 500 })).toBe(false)
   })
 })
 
@@ -76,6 +171,12 @@ describe('announcement', () => {
     expect(said({ state: 'calculating' }, {})).toBe('Fields ready. Calculated, not measured.')
     expect(said({ state: 'calculating' }, { state: 'failed', status: 'Fields failed: x' })).toBe('Fields failed: x')
     expect(said({}, { dataFailed: true, status: 'Could not load the fields.' })).toBe('Could not load the fields.')
+  })
+  it('speaks once when a calculation was stopped, also when the earlier fields are back', () => {
+    const back = 'Fields ready. The last recalculation was stopped. Calculated, not measured.'
+    expect(said({ state: 'calculating' }, { state: 'none', status: 'No fields: the calculation was stopped.' })).toBe('No fields: the calculation was stopped.')
+    expect(said({ state: 'calculating', status: 'Fields: stopping…' }, { status: back })).toBe(back)
+    expect(said({ state: 'calculating', status: 'Fields: calculating… 0:01' }, { state: 'calculating', status: 'Fields: stopping…' })).toBeNull()
   })
   it('stays silent about running seconds, the first answer and another simulation', () => {
     expect(said({ state: 'calculating', status: 'Fields: calculating… 0:01' }, { state: 'calculating', status: 'Fields: calculating… 0:02' })).toBeNull()

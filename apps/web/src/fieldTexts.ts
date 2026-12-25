@@ -1,19 +1,34 @@
-import type { FieldChannel, FieldCode, FieldQuantity, FieldRunState } from './fieldApi'
+import type { FieldChannel, FieldCode, FieldQuantity, FieldRunState, FieldSummary } from './fieldApi'
 import type { FieldPlace, FieldPlaceKind } from './fieldData'
 import { fieldResults } from './fieldPicture'
 import { formatSi } from './labScope'
+import { clockText, limitName, minutesText, nextLimit } from './openRunTexts'
+import type { FieldView } from './useFieldView'
 
-export interface StatusInput {
-  state: FieldRunState | null
-  code: string
-  reason: string
-  elapsedS: number
-  dataFailed: boolean
+export type StatusInput = Pick<FieldView, 'state' | 'code' | 'reason' | 'endedBy' | 'needsS' | 'elapsedS' | 'limitS' | 'projectLimitS' | 'ahead' | 'isStopping' | 'summary' | 'dataFailed'>
+
+export interface Viewpoint {
+  canRun: boolean
+  /** The first moment after a run of this page, in which most calculations begin. */
+  isStarting?: boolean
 }
 
-export interface StatusLine {
+export interface StatusPiece {
   text: string
-  action: { label: string; does: 'calculate' | 'load' } | null
+  /** Left out where the line is narrow, so that it stays one line. */
+  isExtra?: true
+}
+
+export type StatusAction =
+  | { does: 'calculate' | 'load'; label: string }
+  | { does: 'stop'; label: string; isPressed: boolean }
+  | { does: 'raise'; label: string; limitS: number }
+
+export interface StatusLine {
+  /** All pieces. */
+  text: string
+  pieces: StatusPiece[]
+  action: StatusAction | null
   isBusy: boolean
 }
 
@@ -22,12 +37,15 @@ interface CodeLine { text: string; action?: string; forViewers?: string }
 const CALCULATE = 'Calculate fields'
 const TRY_AGAIN = 'Try again'
 const CANNOT_START = 'Viewers cannot start them.'
+const CANNOT_RESTART = 'Viewers cannot start them again.'
 const MISSING_RENDERS = 'No fields: the renders for this revision are missing.'
+const NOT_MEASURED = 'Calculated, not measured.'
+const STOOD_STILL = 'the calculation stood still for 10 minutes.'
 
 /** Codes whose text the page words itself. The others show the reason as the server sent it. */
 const CODE_LINES: Partial<Record<FieldCode, CodeLine>> = {
   NOT_CALCULATED: { text: 'Fields not calculated for this result.', action: CALCULATE },
-  QUEUED: { text: 'Fields: waiting for their turn. Previews, checks and manufacturing files go first.' },
+  STOPPED: { text: 'No fields: the calculation was stopped.', action: CALCULATE },
   NOT_ROUTED: { text: 'No fields: the board is not routed.' },
   NOT_FILLED: {
     text: `${MISSING_RENDERS} Update renders, then calculate again.`, action: CALCULATE,
@@ -37,30 +55,106 @@ const CODE_LINES: Partial<Record<FieldCode, CodeLine>> = {
   TOO_LARGE: { text: 'No fields: this board is too large to calculate here.' },
 }
 
-export function clockText(seconds: number): string {
-  const whole = Math.floor(seconds)
-  return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`
+const lineOf = (pieces: StatusPiece[], action: StatusAction | null = null, isBusy = false): StatusLine =>
+  ({ text: pieces.map(piece => piece.text).join(''), pieces, action, isBusy })
+const said = (text: string, action: StatusAction | null = null) => lineOf([{ text }], action)
+const extra = (text: string): StatusPiece => ({ text, isExtra: true })
+
+const failure = (code: string, reason: string) => code === 'TIMEOUT' ? STOOD_STILL : reason
+
+/** The error that remains where the time limit ended the refinement, or null where something else ended it. */
+export function endedAtLimit(summary: Pick<FieldSummary, 'limits'> | null): { errorPct: number | null } | null {
+  if (summary?.limits.mesh.limited_by !== 'time') return null
+  const { error_pct: error } = summary.limits.mesh
+  return { errorPct: typeof error === 'number' ? error : null }
 }
 
-function stateLine(state: FieldRunState, reason: string): CodeLine {
-  switch (state) {
-    case 'none': return reason ? { text: `No fields: ${reason}`, action: CALCULATE } : CODE_LINES.NOT_CALCULATED!
-    case 'waiting': return reason ? { text: `Fields: ${reason}` } : CODE_LINES.QUEUED!
-    case 'refused': return { text: `No fields: ${reason}` }
-    case 'failed': return { text: `Fields failed: ${reason}`, action: TRY_AGAIN, forViewers: `Fields failed: ${reason} Viewers cannot start them again.` }
-    default: return { text: 'Fields ready. Calculated, not measured.' }
-  }
+/** For the tag at the legend. */
+export function limitedText(errorPct: number | null): string {
+  return errorPct === null ? 'Error unknown' : `Up to ${threeDigits(errorPct)}\u00a0% off`
 }
 
-export function statusLine({ state, code, reason, elapsedS, dataFailed }: StatusInput, canRun: boolean): StatusLine {
-  const passive = (text: string, isBusy = false): StatusLine => ({ text, action: null, isBusy })
-  if (state === null) return passive('Checking for fields…')
-  if (state === 'recording') return passive(`Fields: reading every pad's voltage and current… ${clockText(elapsedS)}`, true)
-  if (state === 'calculating') return passive(`Fields: calculating… ${clockText(elapsedS)}`, true)
-  if (state === 'ready' && dataFailed) return { text: 'Could not load the fields.', action: { label: TRY_AGAIN, does: 'load' }, isBusy: false }
-  const { text, action, forViewers = `${text} ${CANNOT_START}` } = CODE_LINES[code as FieldCode] ?? stateLine(state, reason)
-  if (!action) return passive(text)
-  return canRun ? { text, action: { label: action, does: 'calculate' }, isBusy: false } : passive(forViewers)
+/** Offers more time. Where the project already allows more, that number counts. */
+function raise(usedS: number | null, { needsS, projectLimitS }: Pick<StatusInput, 'needsS' | 'projectLimitS'>): StatusAction {
+  const limitS = Math.max(nextLimit(needsS, usedS ?? 0), projectLimitS ?? 0)
+  return { does: 'raise', limitS, label: `Recalculate with ${minutesText(limitS)}` }
+}
+
+function waitingPieces({ code, reason, ahead }: StatusInput): StatusPiece[] {
+  if (code === 'INTERRUPTED') return [{ text: `Fields: ${reason}` }]
+  const turn = ahead === null ? 'waiting for their turn' : ahead === 0 ? 'starting next' : ahead === 1 ? '1 calculation goes first' : `${ahead} calculations go first`
+  return [{ text: `Fields: ${turn}.` }, extra(' The time limit has not started.')]
+}
+
+function workingPieces({ state, elapsedS, limitS }: StatusInput): StatusPiece[] {
+  const clock = clockText(elapsedS)
+  const limit = limitS === null ? [] : [extra(`, limit ${minutesText(limitS)}`)]
+  if (state === 'recording') return [{ text: 'Fields: simulating' }, extra(' again for the current of every pad'), { text: `… ${clock}` }, ...limit]
+  const isLate = limitS !== null && elapsedS > limitS
+  return [{ text: `Fields: ${isLate ? 'finishing' : 'calculating'}… ${clock}` }, ...limit]
+}
+
+/** Fields that are shown, and what became of a later calculation. */
+function readyLine(input: StatusInput, canRun: boolean): StatusLine {
+  const { code, reason, summary, limitS, projectLimitS, endedBy } = input
+  const limited = endedAtLimit(summary)
+  const wasStopped = code === 'STOPPED', wasReplaced = code === 'REPLACED'
+  const hasFailed = !!code && !wasStopped && !wasReplaced
+  const sentences = [
+    'Fields ready.',
+    hasFailed ? `The last recalculation failed: ${failure(code, reason)}`
+      : limited ? `The ${limitName(limitS ?? 0)} ended the calculation.`
+        : wasStopped ? 'The last recalculation was stopped.'
+          : wasReplaced && 'The last recalculation did not run, because a newer request took its place.',
+    limited && (limited.errorPct === null ? 'How wrong the values may be is unknown.' : `Values may be wrong by up to ${threeDigits(limited.errorPct)}\u00a0%.`),
+    NOT_MEASURED,
+  ].filter(Boolean)
+  const neededMore = hasFailed && endedBy === 'LIMIT'
+  if (!limited && !neededMore) return said(sentences.join(' '))
+  if (!canRun) return said([...sentences, 'Viewers cannot recalculate the fields.'].join(' '))
+  return said(sentences.join(' '), raise(neededMore ? projectLimitS : limitS, input))
+}
+
+function failedLine(input: StatusInput, canRun: boolean): StatusLine {
+  const text = `Fields failed: ${failure(input.code, input.reason)}`
+  if (!canRun) return said(`${text} ${CANNOT_RESTART}`)
+  return said(text, input.endedBy === 'LIMIT' ? raise(input.limitS, input) : { does: 'calculate', label: TRY_AGAIN })
+}
+
+function endedLine(input: StatusInput, canRun: boolean): StatusLine {
+  const { state, code, reason, endedBy } = input
+  const known = endedBy === 'LIMIT' ? undefined : CODE_LINES[code as FieldCode]
+  if (state === 'failed' && !known) return failedLine(input, canRun)
+  const canStartByHand = state === 'none' || code === 'NOT_RECORDED'
+  const { text, action, forViewers = `${text} ${CANNOT_START}` }: CodeLine = known
+    ?? (reason ? { text: `No fields: ${reason}`, action: canStartByHand ? CALCULATE : undefined } : CODE_LINES.NOT_CALCULATED!)
+  if (!action) return said(text)
+  return canRun ? said(text, { does: 'calculate', label: action }) : said(forViewers)
+}
+
+export function statusLine(input: StatusInput, { canRun, isStarting = false }: Viewpoint): StatusLine {
+  const { state } = input
+  if (isStarting && (state === null || state === 'waiting')) return lineOf([{ text: 'Fields: starting…' }], null, true)
+  if (state === null) return said('Checking for fields…')
+  if (state === 'ready') return input.dataFailed ? said('Could not load the fields.', { does: 'load', label: TRY_AGAIN }) : readyLine(input, canRun)
+  if (state !== 'waiting' && state !== 'recording' && state !== 'calculating') return endedLine(input, canRun)
+  const stop: StatusAction | null = canRun ? { does: 'stop', label: 'Stop', isPressed: input.isStopping } : null
+  if (input.isStopping) return lineOf([{ text: 'Fields: stopping…' }], stop, true)
+  return state === 'waiting' ? lineOf(waitingPieces(input), stop) : lineOf(workingPieces(input), stop, true)
+}
+
+/** 0 to 1 while a bar has something to show. */
+export function shownProgress({ state, progress, isStopping }: Pick<FieldView, 'state' | 'progress' | 'isStopping'>): number | null {
+  const isWorking = (state === 'recording' || state === 'calculating') && !isStopping
+  return isWorking && progress > 0 ? progress : null
+}
+
+/** So long after a press the button may already mean something else, and a second press was not meant for that. */
+const REPEATED_PRESS_MS = 500
+
+/** The second click of a double click, or a second press right after the first one. */
+export function isRepeatedPress({ clicks, sinceLastMs }: { clicks: number; sinceLastMs: number }): boolean {
+  return clicks > 1 || sinceLastMs < REPEATED_PRESS_MS
 }
 
 const PLACE_QUANTITIES: Record<FieldPlaceKind, FieldQuantity> = {

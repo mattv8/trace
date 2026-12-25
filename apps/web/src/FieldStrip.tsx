@@ -3,7 +3,7 @@ import type { FieldSamples } from './fieldApi'
 import { axisPosition } from './fieldData'
 import { fieldResults, heightText, legendGradient, peakRange, readFieldColours, type FieldGround, type FieldPicture } from './fieldPicture'
 import { FieldStatus } from './FieldStatus'
-import { announcement, statusLine, threeDigits, type Heard } from './fieldTexts'
+import { announcement, endedAtLimit, limitedText, statusLine, threeDigits, type Heard } from './fieldTexts'
 import { stepTarget, timeParts, timeText, wavePath, type TimeRange } from './fieldTime'
 import { formatSi } from './labScope'
 import { useTheme } from './theme'
@@ -50,7 +50,7 @@ function ShownStrip({ field, tab, selectedNet, canRun, onOpenResults, ground }: 
       {field.dataFailed && field.reason && <span className="field-strip-note">{field.reason}</span>}
     </div>
     <div className="field-strip-row">
-      {showsStatus ? <div id="field-status"><FieldStatus field={field} canRun={canRun} /></div> : <TimeRow field={field} still={picture?.still ?? null} />}
+      {showsStatus ? <div id="field-status"><FieldStatus field={field} canRun={canRun} heir="field-name" /></div> : <TimeRow field={field} still={picture?.still ?? null} />}
     </div>
     <Announcer field={field} canRun={canRun} />
   </section>
@@ -72,6 +72,7 @@ function Legend({ picture, field, selectedNet, ground }: { picture: FieldPicture
   }, [picture, resolved, ground])
   if (missing) return <span id="field-legend" className="field-strip-note">{MISSING[missing]}</span>
   const isUndecided = picture.isShared && !selectedNet
+  const limited = endedAtLimit(field.summary)
   return <div id="field-legend" className="field-legend">
     <LegendEnd full={legend.low} short={legend.short.low} />
     <span className="sr-only"> to </span>
@@ -80,7 +81,9 @@ function Legend({ picture, field, selectedNet, ground }: { picture: FieldPicture
     </span>
     <LegendEnd full={legend.high} short={legend.short.high} />
     {legend.mark?.text.endsWith('Ω') && <span className="field-strip-note num">usual {legend.mark.text}</span>}
-    {picture.approximate && <span className="badge" data-variant="tag" data-status="neutral">Approximate</span>}
+    {limited
+      ? <span className="badge" data-variant="tag" data-status="warning" data-field-limited>{limitedText(limited.errorPct)}</span>
+      : picture.approximate && <span className="badge" data-variant="tag" data-status="neutral">Approximate</span>}
     {without.length > 0 && <span className="field-strip-note">No value: {without.length} {without.length === 1 ? 'net' : 'nets'}</span>}
     {legend.short.place && <span className="field-strip-note field-legend-place">{legend.short.place}</span>}
     {picture.quantity === 'electric-stress' && !!picture.heightMm && <span className="field-strip-note field-strip-hint">Field {heightText(picture.heightMm)}</span>}
@@ -196,7 +199,7 @@ function heard(field: FieldView, canRun: boolean): Heard {
   const places = data?.header.places ?? summary?.places
   const analysis = data?.header.analysis ?? 'tran'
   return {
-    result: result?.id ?? '', state, status: statusLine(field, canRun).text, dataFailed: field.dataFailed, name: fieldResults[field.quantity].name,
+    result: result?.id ?? '', state, status: statusLine(field, { canRun }).text, dataFailed: field.dataFailed, name: fieldResults[field.quantity].name,
     place: places?.find(item => item.id === place)?.text ?? null, channels: field.channels, tracesReady: field.tracesState === 'ready',
     playing: clock.get().playing, time: result?.axis ? timeText({ analysis, ...result.axis }, clock.get()) : '',
   }

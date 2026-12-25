@@ -30,8 +30,8 @@ export function testView(more: Partial<FieldView> = {}): FieldView {
   const nothing = () => {}
   return {
     result: { id: 'r1', label: 'load-step, nominal', revision: 'v1', bench: 'load-step', axis: { unit: 's', from: 0, to: 4 * MICRO } }, selectResult: nothing,
-    state: 'ready', code: '', reason: '', elapsedS: 5, progress: 1, options: {}, summary: testSummary, data: null, dataFailed: false, retryData: nothing,
-    calculate: nothing, traces: [], moments: [], tracesState: 'ready', retryTraces: nothing, trace: () => Promise.reject(new Error('no trace')),
+    state: 'ready', code: '', reason: '', endedBy: null, needsS: null, elapsedS: 5, progress: 1, limitS: 600, projectLimitS: 600, ahead: null, isStopping: false, options: {}, summary: testSummary, data: null, dataFailed: false, retryData: nothing,
+    calculate: nothing, recalculateWith: nothing, stop: nothing, limitChanged: nothing, traces: [], moments: [], tracesState: 'ready', tracesReason: '', retryTraces: nothing, trace: () => Promise.reject(new Error('no trace')),
     quantity: 'voltage-drop', setQuantity: nothing, scale: 'auto', setScale: nothing, peak: false, setPeak: nothing, sliceMm: 0.5, setSliceMm: nothing,
     display: { flow: true, places: true, probes: true, kicadOpacity: 0.35, modelOpacity: 0.85, board: true, components: true }, setDisplay: nothing,
     place: null, setPlace: nothing, pointed: null, setPointed: nothing, kisiNets: {}, impedance: () => new Promise(() => {}), impedanceRun: () => new Promise(() => {}), channels: [], setChannels: nothing, probe: () => 'added', replaceChannel: nothing, window: null, setWindow: nothing,

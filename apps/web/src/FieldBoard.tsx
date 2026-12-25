@@ -16,6 +16,7 @@ import type { BoardMode } from './labPart'
 import { useTheme } from './theme'
 import type { Project } from './types'
 import { useFieldPicture } from './useFieldPicture'
+import { useNetChoice } from './useNetChoice'
 import { availableQuantities, type FieldView } from './useFieldView'
 import { useLayerAssets } from './useLayerAssets'
 import { withPlanes, type LayoutView } from './useLayoutView'
@@ -42,6 +43,8 @@ export interface FieldBoardProps {
   canRun: boolean
   onConnectGenerator: (target: GeneratorTarget) => void
   onOpen: (tab: 'PCB' | '3D') => void
+  /** Shows the time limit beside Run bench, ready to be changed. */
+  onChangeLimit: () => void
   /** Draws Places and Connections here. */
   placesHost: HTMLElement | null
   paneRef?: Ref<HTMLElement>
@@ -95,7 +98,7 @@ export function FieldBoard(props: FieldBoardProps) {
     {placesHost && createPortal(<>
       <FieldPlaces field={field} selectedNet={props.selectedNet} onNet={props.onPlaceNet} />
       <FieldConnections field={field} canRun={props.canRun} />
-      <FieldValidity field={field} canRun={props.canRun} />
+      <FieldValidity field={field} canRun={props.canRun} changeLabel="Change" onChangeLimit={props.onChangeLimit} />
     </>, placesHost)}
   </section>
 }
@@ -191,7 +194,7 @@ function TracesCanvas({ field, project, layout, assets, isOlder, jobId, picture,
   </div>
 }
 
-function ModelCanvas({ field, layout, load, assets, isOlder, jobId, selected, onSelect, selectedNet, chosenNet, onNet, canRun, onConnectGenerator }: CanvasProps) {
+function ModelCanvas({ field, project, layout, load, assets, isOlder, jobId, selected, onSelect, selectedNet, chosenNet, onNet, canRun, onConnectGenerator }: CanvasProps) {
   const controls = useRef<ModelControls | null>(null)
   const [model, setModel] = useState<{ jobId: string; blob: Blob } | null>(null)
   const [problem, setProblem] = useState('')
@@ -206,11 +209,13 @@ function ModelCanvas({ field, layout, load, assets, isOlder, jobId, selected, on
     return () => { active = false }
   }, [jobId, load])
   useLayoutEffect(() => { setTarget(null) }, [field.data])
-  return <div className="viewer-canvas field-board-model">
-    {model && model.jobId === jobId && !problem && <BoardModel blob={model.blob} onError={setProblem} controlsRef={controls} field={field} tab="Lab" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : assets.board?.vias} onNet={onNet} onSelect={onSelect}
+  const { chooseNet, clearNote, note } = useNetChoice({ components: project.design.components, onNet, scope: field.data })
+  return <div className="viewer-canvas field-board-model" onClickCapture={clearNote}>
+    {model && model.jobId === jobId && !problem && <BoardModel blob={model.blob} onError={setProblem} controlsRef={controls} field={field} tab="Lab" selected={selected} selectedNet={selectedNet} chosenNet={chosenNet} vias={isOlder ? undefined : assets.board?.vias} onNet={chooseNet} onSelect={onSelect}
       onPad={pad => { if (pad.ref) onSelect(pad.ref); setTarget(pad) }} isCopperShown={layout.isVisible} focus={layout.focus} tracks={tracks} isModelHidden={isOlder} />}
     {!model && !problem && <div className="empty-state viewer-loading" role="status">Loading the 3D model…</div>}
     {problem && <p className="viewer-notice" role="status">{problem}</p>}
+    {note && <div className="field-note"><p className="banner" data-tone="info" role="status">{note}</p></div>}
     {target && <FieldPadActions key={`${target.x} ${target.y}`} field={field} target={target} canRun={canRun} onClose={() => setTarget(null)} onConnectGenerator={onConnectGenerator} />}
   </div>
 }

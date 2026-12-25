@@ -5,6 +5,7 @@
 button.field-strip-name { margin-inline: calc(var(--space-1) * -1); padding-inline: var(--space-1); border-radius: var(--radius-control); }
 button.field-strip-name:hover { background: var(--color-hover); }
 .field-strip[data-offer] { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); min-height: var(--h-toolbar); padding-block: 0; }
+.field-strip #field-status { flex: 1 1 100%; min-width: 0; }
 .field-legend { display: contents; }
 .field-legend-short, .field-legend-place { display: none; }
 .field-legend-bar { position: relative; flex: 1 1 90px; min-width: 80px; height: 10px; border-radius: 2px; }
@@ -40,6 +41,8 @@ button.field-strip-name:hover { background: var(--color-hover); }
   .field-strip-text { min-width: 4.5em; }
 }
 @media (pointer: coarse) {
+  /* The name and the bar below it, also while there is no bar yet. */
+  @container (max-width: 479px) { .field-strip-row:first-child { min-height: calc(var(--h-touch) + 22px); } }
   #field-play { width: var(--h-touch); }
   .field-strip-time { height: var(--h-touch); }
   .field-strip-time svg { inset-block-start: 4px; height: 16px; }

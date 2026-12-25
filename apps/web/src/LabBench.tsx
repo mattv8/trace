@@ -13,7 +13,7 @@ import { useContainerWidthBand, useResizablePane, type ResizablePaneState } from
 import './LabBench.css'
 
 /** What Lab hands through to the board of its bench. */
-export type BenchBoard = Pick<FieldBoardProps, 'field' | 'layout' | 'load' | 'selected' | 'onSelect' | 'selectedNet' | 'chosenNet' | 'onNet' | 'onPlaceNet' | 'onOpen'> & {
+export type BenchBoard = Pick<FieldBoardProps, 'field' | 'layout' | 'load' | 'selected' | 'onSelect' | 'selectedNet' | 'chosenNet' | 'onNet' | 'onPlaceNet' | 'onOpen' | 'onChangeLimit'> & {
   /** False while Lab or its Circuit part is hidden: no canvas and no field ids exist then. */
   visible: boolean
 }
@@ -78,6 +78,20 @@ function useBenchDividers(hasEvents: boolean, isVisible: boolean, showsPlaces: b
   return { grid, board, placesPane, eventsPane, isSideBySide, isPhone, columns, height, boardHeight, placesHeight, events }
 }
 
+/** The height of the places while the fields of the same result are calculated again, so that the scope below stays where it is. */
+function useHeldHeight(pane: React.RefObject<HTMLDivElement | null>, result: string | undefined, hasPlaces: boolean, isPending: boolean) {
+  const shownFor = useRef<string>(undefined)
+  const height = useRef<number>(undefined)
+  if (hasPlaces) {
+    shownFor.current = result
+    height.current = undefined
+  } else if (isPending && shownFor.current === result) {
+    // Until this render reaches the page, the places that go now are still there to be measured.
+    height.current ??= pane.current?.offsetHeight || undefined
+  }
+  return isPending && shownFor.current === result ? height.current : undefined
+}
+
 const handleProps = ({ value, defaultValue, min, max, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset }: ResizablePaneState) =>
   ({ value, defaultValue, min, max, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset })
 
@@ -91,6 +105,7 @@ export function LabBench({ board, report, canHaveFields, storageKey, project, ca
   const showsPlaces = hasPlaces || isPending
   const hasEvents = report.events.length > 0
   const { grid, board: boardPane, placesPane, eventsPane, isSideBySide, isPhone, columns, height, boardHeight, placesHeight, events } = useBenchDividers(hasEvents, board.visible, showsPlaces)
+  const heldHeight = useHeldHeight(placesPane, field.result?.id, hasPlaces, isPending)
   const stackedHeightLabel = hasEvents ? 'Resize scope and events' : 'Resize scope and checks'
   const sizes = {
     ...(columns.hasCustomSize && { '--lab-bench-board': `${columns.value}` }),
@@ -109,7 +124,7 @@ export function LabBench({ board, report, canHaveFields, storageKey, project, ca
   }
   // The Tab order follows the layout: places stand before the scope, but on a phone below the pair with the sticky board.
   const places = <>
-    <div id="lab-bench-places" ref={placesPane} className="panel" hidden={!showsPlaces}>
+    <div id="lab-bench-places" ref={placesPane} className="panel" hidden={!showsPlaces} style={{ minHeight: placesHeight.hasCustomSize || isSideBySide && height.hasCustomSize ? undefined : heldHeight }}>
       {isPending && <div className="lab-bench-pending"><h3>Places</h3><p className="muted">They appear when the fields are calculated.</p></div>}
       <div ref={setPlacesHost} />
     </div>

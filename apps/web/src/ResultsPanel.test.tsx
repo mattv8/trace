@@ -13,7 +13,7 @@ vi.mock('./useFieldView', async original => ({ ...await original<object>(), avai
 
 const data = { header: testSummary } as unknown as FieldData
 const rows = (field: FieldView, tab: 'PCB' | '3D' = 'PCB') => renderToStaticMarkup(<ResultRows field={field} tab={tab} />)
-const settings = (field: FieldView, tab: 'PCB' | '3D' = 'PCB') => renderToStaticMarkup(<ResultSettings field={field} tab={tab} />)
+const settings = (field: FieldView, tab: 'PCB' | '3D' = 'PCB') => renderToStaticMarkup(<ResultSettings field={field} tab={tab} hasKicad />)
 const row = (markup: string, name: string) => markup.match(new RegExp(`<label[^>]*data-field-layer="${name}".*?</label>`))![0]
 
 describe('the Results group', () => {
@@ -50,6 +50,19 @@ describe('the settings of a result', () => {
   it('start with KiCad at 35 % in Layout and its model at 85 % in 3D View', () => {
     expect(settings(testView())).toContain('aria-valuetext="35 %"')
     expect(settings(testView(), '3D')).toContain('aria-valuetext="85 %"')
+  })
+  it('leave out KiCad in Layout where none of its layers is drawn', () => {
+    const data = { header: testSummary } as unknown as FieldData
+    const field = testView({ data, quantity: 'magnetic-field' })
+    const layers = (isOlder: boolean) => renderToStaticMarkup(<LayerPanel view={testLayout()} states={{}} latest onRetry={() => {}} results={field} isOlder={isOlder} />)
+    const bare = (tab: 'PCB' | '3D') => renderToStaticMarkup(<ResultsPanel field={field} tab={tab} view={testLayout({ layers: [] })} states={{}} onRetry={() => {}} />)
+    expect(layers(false)).toContain('KiCad layers')
+    for (const html of [layers(true), bare('PCB')]) {
+      expect(html).not.toContain('field-opacity')
+      expect(html).toContain('id="field-scale"')
+      expect(html).toContain('id="field-slice"')
+    }
+    expect(bare('3D')).toContain('KiCad model')
   })
   it('offer the heights of the viewed side in Layout and all of them in 3D View', () => {
     const field = testView({ data, quantity: 'magnetic-field', sliceMm: 0.5 })

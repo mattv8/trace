@@ -37,8 +37,9 @@ it('uses the field routes with encoded names', async () => {
   await api.labImpedanceRun('a/b', 'id', 'CLK')
   expect(fetcher).toHaveBeenLastCalledWith(`${base}/impedance?net=CLK`, expect.objectContaining({ method: 'POST' }))
   fetcher.mockResolvedValue(new Response(traceBytes([0], [5])))
-  await expect(api.labTrace('a/b', 'id', { id: 'v:J2.1', points: 1, complex: false })).resolves.toMatchObject({ values: Float32Array.of(5) })
-  expect(fetcher).toHaveBeenLastCalledWith(`${base}/traces/v%3AJ2.1`, expect.anything())
+  const { signal } = new AbortController()
+  await expect(api.labTrace('a/b', 'id', { id: 'v:J2.1', points: 1, complex: false }, signal)).resolves.toMatchObject({ values: Float32Array.of(5) })
+  expect(fetcher).toHaveBeenLastCalledWith(`${base}/traces/v%3AJ2.1`, expect.objectContaining({ signal }))
 })
 
 it('keeps viewers from starting anything', async () => {

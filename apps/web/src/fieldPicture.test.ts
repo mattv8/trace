@@ -392,10 +392,10 @@ describe('ranked ends in the data set', () => {
     const shown = picture('current-density', {}, board(ranked))
     expect(valuesAt(shown, 1 * MICRO)[0]).toEqual([20, 20, 20, 20])
     expect(colourAt(shown, 20)).toEqual([253, 231, 37, 255])
-    expect(spaced(pictureSummary(shown, { value: 1 * MICRO, phaseDeg: 0 }))).toContain('highest 16 A/mm² at J1 pin 1')
+    expect(spaced(pictureSummary(shown, { value: 1 * MICRO, phaseDeg: 0 }))).toContain('highest 16 A/mm² at J1.1')
     const drop = picture('voltage-drop', {}, board(header => { ranked(header); header.nets.V5.drop_range = [-0.09, 0.18] }))
     showMoment(drop, { value: 3 * MICRO, phaseDeg: 0 })
-    expect(spaced(pictureSummary(drop, { value: 3 * MICRO, phaseDeg: 0 }))).toContain('highest 90 mV above J1.1, at J2 pin 1')
+    expect(spaced(pictureSummary(drop, { value: 3 * MICRO, phaseDeg: 0 }))).toContain('highest 90 mV above J1.1, at J2.1')
   })
 
   it('need no search over the run, except for the Peak view and where one is missing', async () => {
@@ -486,17 +486,31 @@ describe('summary', () => {
       showMoment(shown, { value, phaseDeg: 0 })
       return spaced(pictureSummary(shown, { value, phaseDeg: 0 }))
     }
-    expect(at(1 * MICRO)).toBe('Voltage drop at 1 µs, highest 200 mV at J2 pin 1.')
-    expect(at(3 * MICRO)).toBe('Voltage drop at 3 µs, highest 100 mV above J1.1, at J2 pin 1.')
+    expect(at(1 * MICRO)).toBe('Voltage drop at 1 µs, highest 200 mV at J2.1.')
+    expect(at(3 * MICRO)).toBe('Voltage drop at 3 µs, highest 100 mV above J1.1, at J2.1.')
     expect(at(0)).toBe('Voltage drop at 0 s is zero everywhere.')
     showPeak(shown)
-    expect(spaced(pictureSummary(shown, null))).toBe('Voltage drop over the whole run, highest 200 mV at J2 pin 1.')
+    expect(spaced(pictureSummary(shown, null))).toBe('Voltage drop over the whole run, highest 200 mV at J2.1.')
   })
 
+  it('names the pad whose value also stands on copper beside it', () => {
+    const at = (last: number) => {
+      const shown = picture('voltage-drop', {}, board((header, file) => {
+        delete header.nets.LOST
+        // An inner track without a pad comes first and has the highest value.
+        const inner = { ...header.copper[0], id: 'inner', layer: 'In1.Cu', positions: file.add('f4', [4, 2], [3, 1, 6, 1, 6, 2, 3, 2]), potential: file.add('f4', [2, 4], [1, 1, 1, 1, 0, -last, -last, 0]) }
+        header.copper = [inner, header.copper[0]]
+      }))
+      showMoment(shown, { value: 1 * MICRO, phaseDeg: 0 })
+      return spaced(pictureSummary(shown, { value: 1 * MICRO, phaseDeg: 0 }))
+    }
+    expect(at(1.0001)).toBe('Voltage drop at 1 µs, highest 200 mV at J2.1.')
+    expect(at(1.1)).toBe('Voltage drop at 1 µs, highest 220 mV at 6, 1 mm on In1.Cu.')
+  })
   it('names a place on a layer and the nets without a value', () => {
     const shown = picture('current-density')
     showMoment(shown, { value: 0, phaseDeg: 0 })
-    expect(spaced(pictureSummary(shown, { value: 0, phaseDeg: 0 }))).toBe('Current density at 0 s, highest 10 A/mm² at J1 pin 1. No value: 1 net.')
+    expect(spaced(pictureSummary(shown, { value: 0, phaseDeg: 0 }))).toBe('Current density at 0 s, highest 10 A/mm² at J1.1. No value: 1 net.')
     const plane = picture('return-path')
     showMoment(plane, { value: 0, phaseDeg: 0 })
     expect(spaced(pictureSummary(plane, { value: 0, phaseDeg: 0 }))).toBe('Return path at 0 s, highest 4 A/mm² at 7.5, -2.5 mm on In1.Cu.')
