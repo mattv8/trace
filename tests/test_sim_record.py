@@ -2,17 +2,18 @@ import json
 import math
 import runpy
 import shutil
-from dataclasses import replace
+import tracemalloc
 from pathlib import Path
 
 import numpy as np
 import pytest
+from recorded import plot, record, repeated
 
 from tracecad.sim import record as records
 from tracecad.sim import service
 from tracecad.sim.backends import recording
 from tracecad.sim.placement import place
-from tracecad.sim.record import METHOD, moments, record, traces
+from tracecad.sim.record import METHOD, moments, traces
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -230,35 +231,97 @@ def test_currents_that_nothing_determines_are_missing_with_a_reason():
     assert_balanced(design, found)
 
 
-def test_a_wave_that_is_not_reproduced_is_refused(monkeypatch):
-    design, solve = example("interconnect/routed-return/design.json"), service.solve
+def rewritten(path, change):
+    """The plot with its header and its table of numbers changed."""
+    header, _, data = path.read_bytes().partition(b"Binary:\n")
+    header, data = change(header, data)
+    path.write_bytes(header + b"Binary:\n" + data)
+    return path
 
-    def other(design, settings):
-        solution = solve(design, settings)
-        *earlier, last = solution.wave["x"]
-        return replace(solution, wave={**solution.wave, "x": [*earlier, math.nextafter(last, math.inf)]})
 
-    monkeypatch.setattr(records.service, "solve", other)
-    with pytest.raises(ValueError, match="does not repeat"):
-        record(design, {})
+ROW = 8  # Bytes of a number.
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    (lambda header, data: (header, data[:-ROW]), "incomplete"),
+    (lambda header, data: (header, data + b"4020"), "incomplete"),
+    (lambda header, data: (header.replace(b"No. Points: ", b"No. Points: 0 #"), data), "incomplete"),
+    (lambda header, data: (header.replace(b"No. Variables: ", b"No. Variables: 1"), data), "incomplete"),
+    (lambda header, data: (header.replace(b"Flags: real", b"Flags: other"), data), "incomplete"),
+    (lambda header, data: (header.replace(b"@cx0[i]", b"@cx9[i]"), data), "other columns"),
+    (lambda header, data: (header, data[:3 * ROW] + np.array([np.nan]).tobytes() + data[4 * ROW:]), "no number"),
+    (lambda header, data: (header, data[len(data) // 2:] + data[:len(data) // 2]), "axis"),
+])
+def test_a_plot_that_is_not_whole_is_refused_with_its_reason(tmp_path, change, reason):
+    design, settings = example("interconnect/plane-feed/design.json"), {"bench": "load-step"}
+    whole, proof = plot(design, settings, tmp_path)
+    assert len(records.read(design, settings, whole, proof).x) > 4000
+    with pytest.raises(ValueError, match=reason):
+        records.read(design, settings, rewritten(whole, change), proof)
+
+
+def test_a_cut_plot_is_refused_even_within_its_header(tmp_path):
+    design = example("interconnect/routed-return/design.json")
+    whole, proof = plot(design, {}, tmp_path)
+    whole.write_bytes(whole.read_bytes()[:100])
+    with pytest.raises(ValueError, match="incomplete"):
+        records.read(design, {}, whole, proof)
+
+
+def test_a_plot_of_another_circuit_with_the_same_columns_is_refused(tmp_path):
+    parts = {"J1": port("IN"), "R1": ("resistor", "100", {"p": "IN", "n": "GND"})}
+    bench = {"analysis": "op", "sources": [{"id": "s", "net": "IN", "kind": "dc", "value": 5.0}]}
+    whole, proof = plot(circuit(parts, bench), {}, tmp_path)
+    other = circuit({**parts, "R1": ("resistor", "101", {"p": "IN", "n": "GND"})}, bench)
+    with pytest.raises(ValueError, match="another circuit"):
+        records.read(other, {}, whole, proof)
+    with pytest.raises(ValueError, match="1 of 2 samples"):
+        records.read(circuit(parts, bench), {}, whole, {**proof, "rows": 2})
+
+
+def test_the_unset_imaginary_part_of_a_frequency_does_not_matter(tmp_path):
+    """Solvers on Linux leave there what the memory held before."""
+    design = circuit({"J1": port("IN"), "R1": ("resistor", "1k", {"p": "IN", "n": "OUT"}), "C1": ("capacitor", "1nF", {"p": "OUT", "n": "GND"})},
+                     {"analysis": "ac", "sources": [{"id": "s", "net": "IN", "kind": "dc", "value": 0.0, "ac": 2.0}],
+                      "sweep": {"start": 1e4, "stop": 1e6, "points": 5}})
+    whole, proof = plot(design, {}, tmp_path)
+    clean = records.read(design, {}, whole, proof)
+    unset = records.read(design, {}, rewritten(whole, lambda header, data: (header, data[:ROW] + np.array([np.nan]).tobytes() + data[2 * ROW:])), proof)
+    assert unset.x.tolist() == clean.x.tolist()
+    assert all(np.array_equal(unset.pads[pin], current) for pin, current in clean.pads.items())
+
+
+@pytest.mark.parametrize("bench", ["amplifier/design.json", "interconnect/plane-feed/design.json", "power-transients/hot-plug-input.json"])
+def test_the_size_of_the_pieces_does_not_change_a_record(tmp_path, monkeypatch, bench):
+    design = example(bench)
+    whole, proof = plot(design, {}, tmp_path)
+    in_large_pieces = records.read(design, {}, whole, proof)
+    monkeypatch.setattr(recording, "PIECE_BYTES", 5000)
+    in_small_pieces = records.read(design, {}, whole, proof)
+    for one, other in ((in_large_pieces.pads, in_small_pieces.pads), (in_large_pieces.nets, in_small_pieces.nets)):
+        assert one.keys() == other.keys()
+        assert all(one[name].tobytes() == other[name].tobytes() for name in one)
+    assert in_large_pieces.x.tobytes() == in_small_pieces.x.tobytes()
+    assert in_large_pieces.missing == in_small_pieces.missing
 
 
 @pytest.mark.parametrize(("vector", "corrupt", "doubted"), [("@dx", lambda current: current * 200, {"A", "GND"}),
                                                             ("@rx", lambda current: current + 5e-6, {"IN", "A"})])
-def test_small_currents_are_checked_as_strictly_as_large_ones(monkeypatch, vector, corrupt, doubted):
+def test_small_currents_are_checked_as_strictly_as_large_ones(tmp_path, monkeypatch, vector, corrupt, doubted):
     """2.5 uA through 1 Mohm into a diode, with a solver that states a wrong current for one of them."""
     design = circuit({"J1": port("IN"), "R1": ("resistor", "1M", {"p": "IN", "n": "A"}), "D1": ("diode", "", {"a": "A", "k": "GND"})},
                      {**STEP, "sources": [{"id": "s", "net": "IN", "kind": "dc", "value": 3.0}]})
-    true = record(design, {})
+    whole, proof = plot(design, {}, tmp_path)
+    true = records.read(design, {}, whole, proof)
     assert true.missing == {}
-    honest = recording.record
+    honest = recording.Plot.pieces
 
-    def lying(*arguments):
-        wave, columns = honest(*arguments)
-        return wave, {name: corrupt(column) if name.startswith(vector) else column for name, column in columns.items()}
+    def lying(plot):
+        for piece in honest(plot):
+            yield {name: corrupt(column) if name.startswith(vector) else column for name, column in piece.items()}
 
-    monkeypatch.setattr(recording, "record", lying)
-    found = record(design, {})
+    monkeypatch.setattr(recording.Plot, "pieces", lying)
+    found = records.read(design, {}, whole, proof)
     assert found.missing.keys() == doubted
     for pin, current in found.pads.items():
         assert current == pytest.approx(true.pads[pin], abs=MICROAMPERE)
@@ -267,12 +330,19 @@ def test_small_currents_are_checked_as_strictly_as_large_ones(monkeypatch, vecto
 def test_digital_benches_have_no_currents():
     design = circuit({"U1": ("digital", "", {"a": "IN", "out": "OUT"}), "J1": port("GND")},
                      {"analysis": "digital", "duration_s": 1e-6, "probes": [{"id": "o", "kind": "logic", "net": "OUT"}],
-                      "digital": {"gates": [{"ref": "U1", "kind": "not", "delay_s": 1e-9}],
+                      "digital": {"gates": [{"ref": "U1", "kind": "not", "delay_s": 1e-9, "vil": 0.8, "vih": 2.0, "resistance_ohm": 50.0}],
                                   "events": [{"net": "IN", "time_s": 0, "level": "0"}]}})
     design["components"][1]["pins"] = {"1": "GND"}
     design["simulation_spec"]["bindings"]["J1"]["pin_map"] = {"p": "1"}
-    with pytest.raises(ValueError, match="digital"):
-        record(design, {})
+    with pytest.raises(ValueError, match="logic levels"):
+        records.vectors(service.prepare(design, {}), {})
+
+
+def test_imported_models_have_no_currents():
+    design = example("interconnect/routed-return/design.json")
+    _, _, compiled = service._compile(design, {})
+    with pytest.raises(ValueError, match="isolated solver"):
+        records.vectors(service.prepare(design, {}), {**compiled, "private": True})
 
 
 def test_an_override_moves_its_current_without_another_run():
@@ -483,8 +553,8 @@ def test_an_ideal_block_is_judged_although_its_output_net_is_missing():
                      {"analysis": "tran", "duration_s": 1e-5, "step_s": 1e-7, "sources": [{"id": "s", "net": "VIN", "kind": "dc", "value": 5.0}]})
     honest = records._Balance._doubt
 
-    def doubtful(balance, ends):
-        return "unknown" if any(balance._bodies[index].name == "D1" for index, _ in ends) else honest(balance, ends)
+    def doubtful(balance, node, extent):
+        return "unknown" if any(balance._bodies[index].name == "D1" for index, _ in balance._at_node[node]) else honest(balance, node, extent)
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(records._Balance, "_doubt", doubtful)
@@ -530,29 +600,24 @@ def test_marks_reach_through_a_power_path_and_an_averaged_converter(path, bench,
     assert shown.approximate.keys() == marked == changed
 
 
-def slow_solver(folder):
-    """A stand-in for ngspice that answers its version at once and then takes a minute."""
-    path = folder / "ngspice"
-    path.write_text('#!/bin/sh\ncase "$*" in *--version*) echo "** ngspice-47 :";; *) exec sleep 60;; esac\n')
-    path.chmod(0o755)
-    return str(path)
+def held_bytes(found):
+    arrays = [found.x, *found.nets.values(), *found.pads.values(), *found.pad_volts.values(), *found.connections.values()]
+    return sum({id(array): array.nbytes for array in arrays}.values())
 
 
-def test_a_recording_run_that_takes_too_long_names_its_limit(tmp_path, monkeypatch):
-    design = example("interconnect/routed-return/design.json")
-    assert recording.MAX_SECONDS == 60
-    monkeypatch.setattr(recording, "MAX_SECONDS", 1)
-    monkeypatch.setattr(recording.shutil, "which", lambda name: slow_solver(tmp_path))
-    solution = service.Solution(*service._compile(design, {}), {})
-    monkeypatch.setattr(records.service, "solve", lambda design, settings: solution)
-    with pytest.raises(ValueError, match=r"limit of 1 s\.$"):
-        record(design, {})
-
-
-def test_a_record_above_its_size_names_that_limit(monkeypatch):
-    monkeypatch.setattr(recording, "MAX_BYTES", 1 << 20)
-    with pytest.raises(ValueError, match="limit of 1 MiB"):
-        record(example("power-transients/hot-plug-input.json"), {"bench": "wrong-adapter"})
+@pytest.mark.parametrize(("path", "bench", "times"), [("interconnect/plane-feed/design.json", "load-step", 40), ("garage", "door-command", 12)])
+def test_reading_a_long_run_needs_little_more_than_its_record(tmp_path, garage, path, bench, times):
+    design, settings = garage if path == "garage" else example(path), {"bench": bench}
+    whole, proof = repeated(*plot(design, settings, tmp_path), times)
+    tracemalloc.start()
+    found = records.read(design, settings, whole, proof)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    rows, foreseen = len(found.x), records.bytes_per_row(design, settings)
+    assert rows > 60_000
+    assert peak < 2.5 * held_bytes(found)
+    assert held_bytes(found) / rows <= foreseen < 1.3 * held_bytes(found) / rows
+    assert peak < foreseen * rows + 12 * recording.PIECE_BYTES
 
 
 def test_method_is_a_name_for_the_cache():

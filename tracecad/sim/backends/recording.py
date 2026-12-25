@@ -1,105 +1,85 @@
-"""A second run of a circuit that keeps every sample of many vectors, in binary and within limits of its own."""
+"""The binary plot that a run leaves with many vectors and every sample, however long it is."""
 
-import os
 import re
-import shutil
-import signal
-import subprocess
-import sys
-import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
-from . import ngspice
-
-MAX_BYTES = 256 * 1024 * 1024
-MAX_VECTORS = 4096
-MAX_SECONDS = 60
-_VECTOR = re.compile(r"[iv]\([a-z0-9_]+\)|@[a-z0-9_]+\[[a-z]+\]")
-_LIMITED_EXEC = (
-    "import os,resource,sys;"
-    "size,seconds=map(int,sys.argv[1:3]);"
-    # One byte more than allowed tells a file that was cut here from a complete one.
-    "resource.setrlimit(resource.RLIMIT_FSIZE,(size+1,size+1));"
-    "resource.setrlimit(resource.RLIMIT_CPU,(seconds,seconds+1));"
-    "os.execv(sys.argv[3],sys.argv[3:])"
-)
+PIECE_BYTES = 1 << 20
+_HEADER_BYTES, _MOST_HEADER_BYTES = 1 << 16, 1 << 24  # Read at once, and more than any list of vectors takes.
+_DATA = b"Binary:\n"
 
 
-def record(compiled: dict, bench: dict, extra: list[str]) -> tuple[dict, dict[str, np.ndarray]]:
-    """The wave of `ngspice.run` once more, and every sample of these further vectors by their names.
+@dataclass(frozen=True)
+class Plot:
+    """One complete binary plot of the solver in a file, read in pieces so that its length does not matter."""
 
-    The circuit is the same, only the list of saved vectors is longer. That does not change what the solver does.
-    `ngspice.run` has to accept the circuit first, because the checks of the deck and of the ranges are not repeated.
-    ValueError names the limit that ended the run.
-    """
-    if compiled["private"]:
-        raise ValueError("Imported models run in an isolated solver, which records no currents of parts.")
-    watched = [] if bench["analysis"] == "ac" else [guard["vector"] for guard in compiled.get("guards", [])]
-    probed = [vector.lower() for vector in dict.fromkeys(compiled["vectors"])]
-    saved = list(dict.fromkeys([*probed, *watched, *extra]))
-    if len(saved) > MAX_VECTORS or any(not _VECTOR.fullmatch(vector) for vector in extra):
-        raise ValueError(f"A record holds at most {MAX_VECTORS} plain vectors.")
-    executable = shutil.which("ngspice")
-    if not executable:
-        raise ValueError("ngspice is unavailable")
-    raw = _execute(executable, f"{compiled['deck']}\n.save {' '.join(saved)}\n.end\n")
-    try:
-        columns = _parse_binary(raw, saved)
-    except (ValueError, KeyError, IndexError):
-        raise ValueError("The solver left no complete record of all currents.") from None
-    rows = [list(row) for row in zip(*(_as_text(columns[name]) for name in ("axis", *probed)), strict=True)]
-    parsed = {"variables": ["axis", *probed], "values": rows, "complex": np.iscomplexobj(columns["axis"])}
-    return ngspice._wave(parsed, compiled, bench, ngspice._version(executable)), columns
+    path: Path
+    header: bytes  # Up to the first number.
+    names: tuple[str, ...]  # What each column was asked for as.
+    rows: int
+    kind: np.dtype
 
-
-def _execute(executable: str, deck: str) -> bytes:
-    with tempfile.TemporaryDirectory(prefix="tracecad-record-") as directory:
-        circuit, diagnostic, result = (Path(directory) / name for name in ("circuit.cir", "diagnostic", "result.raw"))
-        circuit.write_text(deck, encoding="ascii")
-        # The clock ends the run. The kernel's limit is for a solver that nobody is left to end.
-        limits = [str(MAX_BYTES), str(MAX_SECONDS + 1)]
-        command = [sys.executable, "-I", "-S", "-c", _LIMITED_EXEC, *limits, executable, "-n", "-b", "-r", result.name, circuit.name]
+    @classmethod
+    def open(cls, path: Path) -> "Plot":
+        """ValueError if the file is no plot, or not as long as it says."""
         try:
-            with diagnostic.open("wb") as printed:
-                code = subprocess.run(command, cwd=directory, stdin=subprocess.DEVNULL, stdout=printed, stderr=subprocess.STDOUT, check=False,
-                                      timeout=MAX_SECONDS, env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"}).returncode
-        except subprocess.TimeoutExpired:
-            code = -signal.SIGXCPU
-        if result.exists() and result.stat().st_size > MAX_BYTES:
-            raise ValueError(f"The record of all currents is larger than its limit of {MAX_BYTES >> 20} MiB.")
-        if code == -signal.SIGXCPU:
-            raise ValueError(f"The record of all currents took longer than its limit of {MAX_SECONDS} s.")
-        if code or ngspice.FAILURE_DIAGNOSTIC.search(diagnostic.read_bytes()) or not result.exists():
-            raise ValueError("The solver failed while it recorded all currents.")
-        return result.read_bytes()
+            with path.open("rb") as handle:
+                start = b""
+                while _DATA not in start and len(start) < _MOST_HEADER_BYTES and (more := handle.read(_HEADER_BYTES)):
+                    start += more
+                start, found, _ = start.partition(_DATA)
+            fields, _, listed = start.decode("ascii").partition("Variables:\n")
+            metadata = dict(line.split(":", 1) for line in fields.splitlines() if ":" in line)
+            names = tuple(_asked_for(line.split()[1]) for line in listed.splitlines() if line.strip())
+            kind = {"real": np.dtype("<f8"), "complex": np.dtype("<c16")}[metadata["Flags"].split()[0]]
+            rows = int(metadata["No. Points"])
+            expected = len(start + found) + rows * len(names) * kind.itemsize
+            if not found or rows < 1 or not len(set(names)) == len(names) == int(metadata["No. Variables"]) or path.stat().st_size != expected:
+                raise ValueError
+        except (OSError, ValueError, KeyError, IndexError):
+            raise ValueError("The record of all currents is incomplete.") from None
+        return cls(path, start + found, names, rows, kind)
+
+    @property
+    def row_bytes(self) -> int:
+        return len(self.names) * self.kind.itemsize
+
+    def header_for(self, rows: int) -> bytes:
+        """The header of a plot with the same columns and so many rows."""
+        return re.sub(rb"(No\. Points: *)\d+", rb"\g<1>%d" % rows, self.header, count=1)
+
+    def tables(self, overlap: int = 0) -> Iterator[np.ndarray]:
+        """The numbers in order, as rows by columns. Each table begins with the last rows of the one before, if some are to overlap."""
+        rows = max(2, PIECE_BYTES // self.row_bytes)
+        with self.path.open("rb") as handle:
+            for first in range(0, max(self.rows - overlap, 1), rows - overlap):
+                handle.seek(len(self.header) + first * self.row_bytes)
+                count = min(rows, self.rows - first)
+                numbers = np.fromfile(handle, self.kind, count * len(self.names))
+                if len(numbers) != count * len(self.names):
+                    raise ValueError("The record of all currents is incomplete.")
+                yield numbers.reshape(count, -1)
+
+    def pieces(self) -> Iterator[dict[str, np.ndarray]]:
+        """Some rows of every column by its name, and of the axis as `axis`. An operating point has none: its first vector stands there."""
+        for table in self.tables():
+            columns = np.ascontiguousarray(table.T)
+            # The solver does not always set the imaginary part of a frequency.
+            if not (np.all(np.isfinite(columns[0].real)) and np.all(np.isfinite(columns[1:]))):
+                raise ValueError("The record of all currents has a value that is no number.")
+            yield {**dict(zip(self.names, columns, strict=True)), "axis": columns[0]}
 
 
-def _as_text(column: np.ndarray) -> list:
-    """The numbers of a column as `run` reads them: the text form of a plot keeps 16 digits, one less than a number may need."""
+def _asked_for(name: str) -> str:
+    """The solver writes the current `@r1[i]` as `i(@r1[i])`."""
+    return re.sub(r"^i\((@.*)\)$", r"\1", name.lower())
+
+
+def as_text(column: np.ndarray) -> list:
+    """The numbers of a column as the report has them: the text form of a plot keeps 16 digits, one less than a number may need."""
     if np.iscomplexobj(column):
-        return [complex(real, imaginary) for real, imaginary in zip(_as_text(column.real), _as_text(column.imag), strict=True)]
+        return [complex(real, imaginary) for real, imaginary in zip(as_text(column.real), as_text(column.imag), strict=True)]
     return [float(f"{value:.15e}") for value in column.tolist()]
-
-
-def _parse_binary(raw: bytes, saved: list[str]) -> dict[str, np.ndarray]:
-    """Every column of one complete binary plot by the name it was asked for, and its axis as `axis`."""
-    header, found, data = raw.partition(b"Binary:\n")
-    if not found:
-        raise ValueError
-    fields, _, listed = header.decode("ascii").partition("Variables:\n")
-    metadata = dict(line.split(":", 1) for line in fields.splitlines() if ":" in line)
-    count, points = int(metadata["No. Variables"]), int(metadata["No. Points"])
-    names = [line.split()[1].lower() for line in listed.splitlines() if line.strip()]
-    kind = {"real": np.dtype("<f8"), "complex": np.dtype("<c16")}[metadata["Flags"].split()[0]]
-    if len(names) != count or not 1 <= points <= ngspice.MAX_POINTS or len(data) != count * points * kind.itemsize:
-        raise ValueError
-    table = np.frombuffer(data, kind).reshape(points, count)
-    if not np.all(np.isfinite(table)):
-        raise ValueError
-    # An operating point has no axis, so its first vector stands there, as in the text form.
-    columns = {re.sub(r"^i\((@.*)\)$", r"\1", name): table[:, index] for index, name in enumerate(names)}
-    if not columns.keys() >= set(saved):
-        raise ValueError
-    return {**columns, "axis": table[:, 0]}
