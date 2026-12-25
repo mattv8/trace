@@ -12,6 +12,7 @@ from tracecad.sim.firmware.corner import Loops, Setup
 from tracecad.sim.firmware.couple import couple_corners
 from tracecad.sim.firmware.history import PadChange
 from tracecad.sim.firmware.locate import SolverFailure
+from tracecad.sim.firmware.loop import GuestFailure
 
 US = 1e-6
 HORIZON_S = 500 * US
@@ -55,59 +56,53 @@ def _serialized(report: dict) -> str:
     return json.dumps(report, sort_keys=True)
 
 
-def test_concurrent_sibling_closure_keeps_guest_on_coordinator_thread():
-    """Sibling variants solve Round 1 side by side while every Guest.run stays on the coordinator thread."""
+def test_concurrent_sibling_closure_overlaps_guest_runs_on_worker_threads():
+    """Sibling loops run their guest evaluations concurrently on worker threads and produce identical reports at 1, 2 and 4 solvers."""
     caller_thread = threading.current_thread()
-    barrier = threading.Barrier(2, timeout=2.0)
-    round_one_seen: set[str] = set()
-    seen_lock = threading.Lock()
-    guest_threads: list[threading.Thread] = []
-    worker_threads: set[threading.Thread] = set()
 
-    def answer(inputs):
-        guest_threads.append(threading.current_thread())
-        rise_ns = _rises(inputs).get("gpio34")
-        return [PadChange(rise_ns + 60_000, 18, "1", "N")] if rise_ns else []
+    def run_for(solvers: int, *, use_barrier: bool) -> tuple[dict, set[str], set[threading.Thread]]:
+        barrier = threading.Barrier(2, timeout=1.0)
+        seen_sides: set[str] = set()
+        seen_lock = threading.Lock()
+        guest_threads: set[threading.Thread] = set()
 
-    def run_for(solvers: int, *, use_barrier: bool) -> dict:
+        def answer(inputs):
+            rise_ns = _rises(inputs).get("gpio34")
+            if use_barrier and rise_ns in {115_000, 145_000}:
+                side = "early" if rise_ns < 130_000 else "late"
+                with seen_lock:
+                    first_call = side not in seen_sides
+                    seen_sides.add(side)
+                if first_call:
+                    guest_threads.add(threading.current_thread())
+                    barrier.wait()
+            return [PadChange(rise_ns + 60_000, 18, "1", "N")] if rise_ns else []
+
         device = coupling(
             pins=[OUTPUT_18, {"gpio": 34, "pad": "9", "input": BAND}],
             shortest_pulse_s=3 * US,
             budget={"solvers": solvers, "chips": 0},
         )
-
-        def circuit_for(variant):
-            class BarrierCircuit(ExactCircuit):
-                def solve(self, run, inputs):
-                    if use_barrier and variant.settled and not variant.moves:
-                        with seen_lock:
-                            first_round = variant.name not in round_one_seen
-                            round_one_seen.add(variant.name)
-                        if first_round:
-                            worker_threads.add(threading.current_thread())
-                            barrier.wait()
-                    return super().solve(run, inputs)
-
-            return BarrierCircuit(
+        setup = Setup(
+            device,
+            ScriptedGuest(device, answer),
+            lambda variant: ExactCircuit(
                 device, HORIZON_S, lambda _: {"supply": STEADY, 34: _ramp(100 * US, 160 * US)}, variant, checks=_by(260)
-            )
-
-        setup = Setup(device, ScriptedGuest(device, answer), circuit_for)
-        return couple_corners({"nominal": setup}, HORIZON_S)
+            ),
+        )
+        return couple_corners({"nominal": setup}, HORIZON_S), seen_sides, guest_threads
 
     threads_before = threading.active_count()
-    concurrent = run_for(2, use_barrier=True)
+    serial, _, _ = run_for(1, use_barrier=False)
+    reports = {1: serial}
+    for solvers in (2, 4):
+        report, seen_sides, guest_threads = run_for(solvers, use_barrier=True)
+        assert seen_sides == {"early", "late"}
+        assert caller_thread not in guest_threads and len(guest_threads) == 2
+        reports[solvers] = report
     assert threading.active_count() <= threads_before
-    assert round_one_seen == {"gpio34 rising early", "gpio34 rising late"}
-    assert caller_thread not in worker_threads and len(worker_threads) == 2
-    assert len(guest_threads) >= 5
-    assert all(thread is caller_thread for thread in guest_threads)
-
-    guest_threads.clear()
-    serial = run_for(1, use_barrier=False)
-    assert all(thread is caller_thread for thread in guest_threads)
-    assert concurrent["status"] == "closed"
-    assert _serialized(concurrent) == _serialized(serial)
+    assert serial["status"] == "closed"
+    assert _serialized(reports[1]) == _serialized(reports[2]) == _serialized(reports[4])
 
 
 def test_margin_pipeline_overlaps_corrected_and_at_once_phases():
@@ -406,6 +401,51 @@ def test_incomplete_observation_in_sibling_matches_serial_report_exactly():
     assert corner["status"] == "inconclusive"
     assert [item["name"] for item in corner["variants"]] == ["refined"]
     assert "clipped solution ends at a different horizon" in corner["reasons"][0]["text"]
+    assert _serialized(reports[1]) == _serialized(reports[2]) == _serialized(reports[4])
+
+
+@pytest.mark.parametrize("abort_later", [False, True])
+def test_sibling_guest_failure_preserves_serial_guest_run_counts(abort_later):
+    """A failing sibling guest run counts identically across solver widths, including when a later sibling aborts the batch."""
+    def answer(inputs):
+        seen = _rises(inputs)
+        if seen.get("gpio34") == 115_000:
+            raise GuestFailure("early history could not finish")
+        pads = []
+        if "gpio34" in seen:
+            pads.append(PadChange(seen["gpio34"] + 40_000, 18, "1", "N"))
+        if "gpio35" in seen:
+            pads.append(PadChange(seen["gpio35"] + 50_000, 19, "1", "N"))
+        return pads
+
+    def run_for(solvers: int) -> dict:
+        device = coupling(
+            pins=[
+                OUTPUT_18,
+                OUTPUT_19,
+                {"gpio": 34, "pad": "9", "input": BAND},
+                {"gpio": 35, "pad": "10", "input": BAND},
+            ],
+            shortest_pulse_s=3 * US,
+            budget={"solvers": solvers, "chips": 0},
+        )
+
+        def circuit_for(variant):
+            class MaybeAbortingCircuit(ExactCircuit):
+                def solve(self, run, inputs):
+                    observed = super().solve(run, inputs)
+                    if abort_later and variant.name == "gpio34 rising late, gpio35 rising early":
+                        return replace(observed, end_s=observed.end_s - 1e-6)
+                    return observed
+
+            lines = {"supply": STEADY, 34: _ramp(100 * US, 160 * US), 35: _ramp(180 * US, 240 * US)}
+            return MaybeAbortingCircuit(device, HORIZON_S, lambda _: lines, variant, checks=_always)
+
+        setup = Setup(device, ScriptedGuest(device, answer), circuit_for)
+        return couple_corners({"nominal": setup}, HORIZON_S)
+
+    reports = {solvers: run_for(solvers) for solvers in (1, 2, 4)}
+    assert reports[1]["corners"][0]["status"] == "inconclusive"
     assert _serialized(reports[1]) == _serialized(reports[2]) == _serialized(reports[4])
 
 
