@@ -13,6 +13,9 @@ import pytest
 from first_instant import Element, later, voltages
 from power_transients_reference import Run, circuit, part, run, voltage
 
+from tracecad.sim import models
+from tracecad.sim.devices import DEVICES, start_facts
+
 SUPPLY_V, HELD_V, OUT_V = 12.0, 2.0, 1.0
 MOMENTS_S = (10e-12, 100e-12, 1e-9)
 WITHIN_V, LATER_WITHIN_V = 2e-3, 10e-3  # Per volt of the largest one in the circuit, but at least of 1 V.
@@ -288,6 +291,66 @@ def test_charge_behind_a_declared_net_does_not_concern_a_net_before_it():
     parts = {"D1": part("diode", a="REF", k="AUX"), "R1": part("resistor", "1k", p="REF", n="STORE"), "C1": part("capacitor", "1uF", p="STORE", n="GND")}
     pieces, declared = [_coil("L1", "VIN", "AUX", 10), _pin("GND"), Piece(parts)], {"REF": HELD_V}
     assert _first_sample(pieces, declared, ["AUX", "STORE"]) == pytest.approx({"AUX": SUPPLY_V * 1e9 / (1e9 + 1e7), "STORE": HELD_V}, abs=0.02)
+
+
+@pytest.mark.parametrize("kind", [kind for kind in DEVICES if "sw" in start_facts(kind).rests])
+def test_a_pin_that_a_part_holds_at_rest_starts_near_ground_behind_a_charged_output(kind):
+    """Before switching begins the coil carries no current, so a charged output does not pull the resting pin away from ground."""
+    pins = {terminal: "GND" for terminal in models.inspect(kind)["terminals"]} | {"vin": "VIN", "en": "VIN", "sw": "SW"}
+    pins |= {terminal: terminal.upper() for terminal in ("pg", "vcc", "boot") if terminal in pins}
+    parts = {
+        "U1": part(kind, **pins),
+        "L1": part("inductor", "1uH", p="SW", n="OUT"),
+        "COUT": part("capacitor", "47uF", p="OUT", n="GND"),
+        "ROUT": part("resistor", "1k", p="OUT", n="GND"),
+        "RVIN": part("resistor", "1k", p="VIN", n="GND"),
+    }
+    bench = {
+        "duration_s": 1e-9,
+        "step_s": 1e-9,
+        "initial_v": {"OUT": 3.3},
+        "sources": [{"id": "vin", "net": "VIN", "kind": "dc", "value": SUPPLY_V}],
+        "probes": [voltage("SW"), voltage("OUT")],
+    }
+    traces = run(circuit(parts, bench)).traces
+    assert {"SW": traces["SW"][0], "OUT": traces["OUT"][0]} == pytest.approx({"SW": 0.0, "OUT": 3.3}, abs=0.02)
+
+
+def test_two_coils_at_a_clamped_gate_share_the_voltage_by_their_inductance():
+    """With zero initial current 10 uH from 12 V and 30 uH to 0 V hold the gate at 9 V, reverse-biasing the 10 V clamp and turning the transistor on."""
+    clamp_v = 10.0
+    parts = {
+        "R1": part("resistor", "1k", p="RAIL", n="STORE"),
+        "C1": part("capacitor", "1uF", p="STORE", n="GND"),
+        "D1": part("diode", a="GATE", k="STORE"),
+        "Q1": part("nmos", d="DRAIN", g="GATE", s="GND", parameters={"vto": 7.5, "kp": 1.0}),
+        "RD": part("resistor", "10k", p="RAIL", n="DRAIN"),
+        "C2": part("capacitor", "1uF", p="DRAIN", n="GND"),
+        "L3": part("inductor", "10uH", p="DRAIN", n="OUT"),
+    }
+    pieces = [Piece(parts), _coil("L1", "VIN", "GATE", 10), _coil("L2", "GATE", "OUT", 30), _rail(clamp_v)]
+    expected_gate = voltages([Element("voltage", "VIN", "0", SUPPLY_V), Element("coil", "VIN", "GATE", 10e-6), Element("coil", "GATE", "0", 30e-6)])["GATE"]
+    first = _first_sample(pieces, {"OUT": 0.0}, ["GATE", "DRAIN", "STORE"])
+    assert expected_gate == pytest.approx(9.0, abs=1e-12)
+    assert first["GATE"] == pytest.approx(expected_gate, abs=0.02)
+    assert first["DRAIN"] == pytest.approx(0.0, abs=5e-3)
+    assert first["STORE"] == pytest.approx(clamp_v, abs=5e-3)
+
+
+@pytest.mark.parametrize("way", ["diode", "regulator"])
+def test_charge_behind_a_declared_net_and_a_part_does_not_concern_a_net_before_it(way):
+    """A declared net absorbs any first current, even when a junction or a device rather than a resistor leads on to undeclared charge."""
+    behind = (
+        {"D2": part("diode", a="STORE", k="REF"), "R1": part("resistor", "1k", p="RAIL", n="STORE")}
+        if way == "diode"
+        else {"U1": part("regulator", "3.3", **{"in": "REF", "gnd": "GND", "out": "STORE"})}
+    )
+    parts = {"D1": part("diode", a="REF", k="AUX"), "C1": part("capacitor", "1uF", p="STORE", n="GND"), **behind}
+    extra = [_rail(HELD_V)] if way == "diode" else []
+    pieces = [_coil("L1", "VIN", "AUX", 10), _pin("GND"), Piece(parts), *extra]
+    expected_aux = voltages([Element("voltage", "VIN", "0", SUPPLY_V), Element("coil", "VIN", "AUX", 10e-6), Element("resistor", "AUX", "0", 1e9)])["AUX"]
+    expected_store = HELD_V if way == "diode" else 3.3
+    assert _first_sample(pieces, {"REF": CHARGED_V}, ["AUX", "STORE"]) == pytest.approx({"AUX": expected_aux, "STORE": expected_store}, abs=0.02)
 
 
 @pytest.mark.parametrize("ends", [{"a": "RAIL", "k": "STORE"}, {"a": "STORE", "k": "RAIL"}])
