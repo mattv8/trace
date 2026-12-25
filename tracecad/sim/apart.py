@@ -43,6 +43,11 @@ class _Owner:
             self.tell(x=time_s)
         self._may_work.wait()
 
+    def keep_to_memory(self) -> None:
+        if _resident_bytes() > self.order["memory_bytes"]:
+            self.tell(end="memory")
+            os._exit(0)
+
     def _listen(self) -> None:
         while command := sys.stdin.buffer.read(1):
             if command == b"p":
@@ -53,9 +58,7 @@ class _Owner:
 
     def _watch(self) -> None:
         while os.getppid() == self.order["owner"]:
-            if _resident_bytes() > self.order["memory_bytes"]:
-                self.tell(end="memory")
-                os._exit(0)
+            self.keep_to_memory()
             time.sleep(_WATCH_S)
         os._exit(0)
 
@@ -80,6 +83,7 @@ def main() -> None:
     # This takes a while, and the owner waits until its order is read.
     from . import evaluation
 
+    owner.keep_to_memory()
     try:
         if "plot" in owner.order:
             verdict = evaluation.judge_plot(owner.order, lambda: False)
