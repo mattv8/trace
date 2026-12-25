@@ -48,6 +48,8 @@ export function useLayoutView(projectName: string, files: string[]): ProjectLayo
   const [state, setState] = useState(() => loadState(projectName))
   if (state.project !== projectName) setState(loadState(projectName))
   else if (state.focus && !data.layers.some(layer => layer.name === state.focus)) setState({ ...state, focus: null })
+  // Without renders nothing on the page could end it, and it should not come back by itself with the next ones.
+  else if (state.measuring && !data.layers.length) setState({ ...state, measuring: false, points: [] })
 
   useEffect(() => {
     if (!state.project) return
