@@ -621,7 +621,10 @@ def test_bad_capture_fails_width(width):
     assert check(report, "Command pulse width") == "fail"
 
 
-def test_low_voltage_fails_supply():
+def test_low_voltage_fails_supply(monkeypatch):
+    import tracecad.lab_garage as garage
+
+    monkeypatch.setattr(garage, "_TIMEOUT_S", garage._BUDGET_S)
     assert check(run(voltage=4), "Supply rail") == "fail"
 
 
