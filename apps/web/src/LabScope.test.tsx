@@ -13,4 +13,12 @@ describe('the column of the events', () => {
     expect(grid(renderToStaticMarkup(<LabScope report={report([])} />))).not.toContain('data-with-events')
     expect(grid(renderToStaticMarkup(<LabScope report={report(events)} eventsHost={null} />))).not.toContain('data-with-events')
   })
+
+  it('leaves the divider to stacked events to whoever places them', () => {
+    for (const eventsHost of [undefined, null]) {
+      const html = renderToStaticMarkup(<LabScope report={report(events)} eventsHost={eventsHost} />)
+      expect(html).not.toContain('id="lab-events-stack-resize"')
+      expect(html).not.toContain('data-stack-resizable')
+    }
+  })
 })
