@@ -1,5 +1,8 @@
 """Opt-in acceptance smoke test for an already running isolated example server.
 
+The server needs the seeded projects, `examples/interconnect/plane-feed` with ready
+renders, ngspice and a running worker, because the field checks calculate real fields.
+
 Run: uv run --with playwright==1.66.0 python tests/browser_smoke.py
 """
 
@@ -11,16 +14,18 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import Error, Page, expect, sync_playwright
+from playwright.sync_api import BrowserContext, Error, Page, expect, sync_playwright
 
 URL = "http://127.0.0.1:18300/#/projects/led-circuit"
 SCREENSHOTS = Path(os.environ.get("TRACE_SMOKE_SCREENSHOTS", Path(__file__).resolve().parents[1] / ".sessions" / "trace"))
 VIEWPORTS = {"desktop": {"width": 1440, "height": 900}, "mobile": {"width": 390, "height": 844}}
 SCHEMES = ("dark", "light")
+LAB_RUNS = {f"http://127.0.0.1:18300/api/projects/{name}/lab" for name in ("garage-controller", "plane-feed")}
+FIELD_TIMEOUT_MS = 180_000
 
 
 def block_writes(route, writes: list[str]) -> None:
-    if route.request.method == "POST" and route.request.url == "http://127.0.0.1:18300/api/projects/garage-controller/lab":
+    if route.request.method == "POST" and route.request.url in LAB_RUNS:
         route.continue_()
         return
     if route.request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -433,6 +438,140 @@ def exercise_lab(page: Page, label: str) -> None:
     expect(limitations).to_be_hidden()
 
 
+def open_bench(page: Page) -> None:
+    page.goto(URL.replace("led-circuit", "plane-feed"))
+    expect(page.get_by_role("combobox", name="Project", exact=True)).to_have_value("plane-feed")
+    open_view(page, "Lab")
+    page.locator("#lab-part-switch").get_by_role("button", name=re.compile(r"^Circuit")).click()
+
+
+def run_bench(page: Page) -> None:
+    run = page.get_by_role("button", name="Run bench")
+    with page.expect_response(lambda res: res.request.method == "POST" and res.url in LAB_RUNS):
+        run.click()
+    expect(run).to_be_enabled()
+
+
+def expect_fields(page: Page) -> None:
+    board = page.locator("#lab-bench-board")
+    expect(board).to_have_attribute("data-field-state", "ready", timeout=FIELD_TIMEOUT_MS)
+    expect(page.locator("#lab-field-status")).to_have_text("Fields ready. Calculated, not measured.")
+    expect(board.locator(".field-copper")).to_be_visible()
+
+
+def open_pad(page: Page, pad: str) -> None:
+    mark = page.locator(f'#lab-bench-board [data-field-pad="{pad}"]').first
+    mark.scroll_into_view_if_needed()
+    box = mark.bounding_box()
+    assert box
+    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    expect(page.get_by_role("dialog", name=f"Pad {pad}")).to_be_visible()
+
+
+def exercise_probe_and_trigger(page: Page) -> None:
+    open_pad(page, "J2.1")
+    page.get_by_role("button", name="Probe current").click()
+    channel = page.locator("#lab-legend [data-lab-channel]").filter(has_text="Current at J2.1")
+    expect(channel).to_have_count(1)
+    trigger = page.locator("#lab-trigger")
+    trigger.click()
+    source = page.locator("#lab-trigger-settings select").first
+    name = next(text for text in source.locator("option").all_inner_texts() if "Current at J2.1" in text)
+    source.select_option(label=name)
+    expect(trigger).to_contain_text(re.compile(r"Current at J2\.1 rising, 600\smA"))
+    page.keyboard.press("Escape")
+
+
+def exercise_generator(page: Page) -> None:
+    open_pad(page, "J2.1")
+    page.get_by_role("button", name="Connect generator").click()
+    expect(page.locator("#lab-generator-target")).to_be_focused()
+    expect(page.locator("#lab-generator-target")).to_have_value("J2.1")
+    conflict = page.locator("#lab-generator-error")
+    expect(conflict).to_contain_text("V5 is already driven by the bench source")
+    expect(page.get_by_role("button", name="Run bench")).to_be_disabled()
+    page.locator("#lab-generator-inject").click()
+    expect(conflict).to_have_count(0)
+    run_bench(page)
+    expect(page.locator("#lab-result-generator")).to_contain_text("into J2.1")
+    expect_fields(page)
+
+
+def exercise_field_layers(page: Page, tab: str, label: str) -> None:
+    open_view(page, tab)
+    page.locator("#field-show").click()
+    strip = page.locator("#field-strip")
+    expect(strip.locator("#field-legend")).to_be_visible()
+    if tab == "Layout":
+        expect(page.locator(".trace-viewer .field-copper")).to_be_visible()
+    elif page.evaluate("!!document.createElement('canvas').getContext('webgl2')"):
+        expect(page.locator(".viewer-model canvas")).to_be_visible()
+    else:
+        expect(page.locator(".trace-viewer")).to_contain_text("3D needs WebGL")
+    if not page.locator("[data-field-layer]").first.is_visible():
+        page.get_by_role("button", name="View", exact=True).click()
+    for layer, name in (("impedance", "Impedance"), ("magnetic-field", "Magnetic field"), ("voltage-drop", "Voltage drop")):
+        page.locator(f'[data-field-layer="{layer}"] input').check()
+        expect(strip.locator("#field-name")).to_have_text(name)
+    page.get_by_role("button", name="View", exact=True).click()
+    time_control = strip.locator("#field-time")
+    time_control.press("Home")
+    start = time_control.get_attribute("aria-valuetext")
+    time_control.press("End")
+    expect(time_control).not_to_have_attribute("aria-valuetext", start or "")
+    expect_unique_ids(page)
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-fields-{tab.split()[0].lower()}.png"))
+
+
+def answer_with(answer: dict, route) -> None:
+    route.fulfill(json=answer)
+
+
+def exercise_field_states(page: Page) -> None:
+    """Each state of a calculation in the words of the page, from answers in the form the server gives."""
+    pattern = re.compile(r"/api/projects/plane-feed/lab/results/[0-9a-f]+/fields$")
+    states = (
+        ("waiting", "QUEUED", None, "Fields: waiting for their turn. Previews, checks and manufacturing files go first."),
+        ("calculating", None, None, "Fields: calculating… 0:12"),
+        ("refused", "NOT_ROUTED", "The board is not routed.", "No fields: the board is not routed."),
+        ("failed", None, "The calculation stopped.", "Fields failed: The calculation stopped."),
+        ("none", "NOT_CALCULATED", None, "Fields not calculated for this result."),
+    )
+    for state, code, reason, text in states:
+        answer = {"state": state, "code": code, "reason": reason, "elapsed_s": 12.4, "progress": 0.5, "options": {}, "summary": None}
+        page.route(pattern, partial(answer_with, answer))
+        page.reload(wait_until="domcontentloaded")
+        open_view(page, "Lab")
+        status = page.locator("#lab-field-status")
+        expect(status).to_contain_text(text)
+        expect(page.locator("#lab-bench-board .field-copper")).to_have_count(0)
+        expect(status.get_by_role("button")).to_have_count(1 if state in ("failed", "none") else 0)
+        page.unroute(pattern)
+
+
+def exercise_fields(context: BrowserContext, label: str) -> None:
+    page = context.new_page()  # The 3D model of the other page is broken on purpose.
+    open_bench(page)
+    open_simulation(page)
+    page.locator('[data-lab-field="bench"] select').select_option("load-step")
+    page.locator('[data-lab-field="corner"] select').select_option("nominal")
+    run_bench(page)
+    expect_fields(page)
+    expect(page.locator("#field-places button").first).to_contain_text("V5 from J1.1 to J2.1")
+    page.locator("#lab-bench-board #field-time").press("End")
+    expect(page.locator("#lab-readout")).to_contain_text("4 µs")
+    expect_unique_ids(page)
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-fields-lab.png"))
+    exercise_probe_and_trigger(page)
+    exercise_generator(page)
+    for tab in ("Layout", "3D View"):
+        exercise_field_layers(page, tab, label)
+    exercise_field_states(page)
+    page.close()
+
+
 def exercise_late_response(page: Page) -> None:
     """Hold an A result until after switching to B and running a new A scenario."""
     base = "http://127.0.0.1:18300/api/projects/garage-controller"
@@ -470,7 +609,7 @@ def exercise_late_response(page: Page) -> None:
     selector = page.get_by_role("combobox", name="Revision")
     for selected in (other, revision):
         selector.select_option(selected)
-        expect(page.locator("#lab-panel")).to_contain_text(selected[:12])
+        expect(page.locator("#lab-panel .lab-header-meta")).to_contain_text(selected[:12])
         open_simulation(page)
         if selected == revision:
             expect(run).to_be_enabled()
@@ -868,6 +1007,7 @@ def main() -> None:
                             exercise_model_fallback(page)
                             exercise_lab(page, label)
                             exercise_firmware(page, label)
+                            exercise_fields(context, label)
                             if viewport_name == "desktop":
                                 exercise_late_response(page)
                                 exercise_appearance_switch(page)
