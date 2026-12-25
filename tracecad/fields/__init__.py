@@ -1,0 +1,27 @@
+"""Currents, voltages and fields of a simulated run on the real copper of its board. See docs/fields.md."""
+
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from .options import Options
+
+if TYPE_CHECKING:
+    from tracecad.sim.placement import Placed
+    from tracecad.sim.record import Record
+
+    from .dataset import FieldSet
+
+METHOD = "fields-7"  # Changes whenever the same run would give other values.
+
+__all__ = ["METHOD", "Options", "calculate"]
+
+
+def calculate(design: dict, board: Path, record: "Record", placed: "tuple[Placed, ...]", options: Options,
+              progress: Callable[[str, float], None]) -> "FieldSet":
+    """Everything the field view shows for one recorded run on a filled board. ValueError is a refusal with its reason."""
+    from .engine import (
+        calculate as run,  # Loads scipy and shapely, which the web process does without.
+    )
+
+    return run(design, board, record, placed, options, progress)
