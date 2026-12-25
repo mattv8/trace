@@ -82,7 +82,7 @@ The mesh gets finer until two meshes agree within 5 % on every ranked value, or 
 may be wrong by up to that much. A value that only one of the last two meshes has does not count there. A note names it, and refinement goes on.
 
 The time only decides whether a finer mesh begins: its end has to be expected before the limit.
-What has begun finishes, and no picture is simplified to save time, so a dense board can take longer than the limit. `fine` allows a pitch of 0.05 mm, but memory ends the refinement of the garage board at 0.1 mm with both details. Voltage patterns, the heights of the electric field,
+What has begun finishes, and no picture is simplified to save time, so a dense board can take longer than the limit. `standard` goes down to a pitch of 0.1 mm and `fine` to 0.05 mm. On the garage board, two processors did not get below 0.1 mm within the 10 minute limit. Voltage patterns, the heights of the electric field,
 and patterns of current run side by side on as many threads as `Room` allows (`crew.py`). The numbers do not depend on how many there are.
 
 ## Data set

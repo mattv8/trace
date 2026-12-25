@@ -576,10 +576,6 @@ class Repetition:
         self._emit = emit
         self._told = 0.0
 
-    @property
-    def max_seconds(self) -> float:
-        return self._clock.limit
-
     def tick(self, reached: "Reached | None", can_pause: bool) -> bool:
         from .sim.allowance import Ended
 
