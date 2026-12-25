@@ -16,6 +16,8 @@ from tracecad.sim.firmware.loop import GuestFailure
 
 US = 1e-6
 HORIZON_S = 500 * US
+# Busy CI runners can pause a thread for seconds; only a deadlock takes this long.
+WAIT_TIMEOUT_S = 30.0
 STEADY = [(0.0, 3.3), (1.0, 3.3)]
 LOW = [(0.0, 0.0), (1.0, 0.0)]
 BAND = {
@@ -61,7 +63,7 @@ def test_concurrent_sibling_closure_overlaps_guest_runs_on_worker_threads():
     caller_thread = threading.current_thread()
 
     def run_for(solvers: int, *, use_barrier: bool) -> tuple[dict, set[str], set[threading.Thread]]:
-        barrier = threading.Barrier(2, timeout=1.0)
+        barrier = threading.Barrier(2, timeout=WAIT_TIMEOUT_S)
         seen_sides: set[str] = set()
         seen_lock = threading.Lock()
         guest_threads: set[threading.Thread] = set()
@@ -107,7 +109,7 @@ def test_concurrent_sibling_closure_overlaps_guest_runs_on_worker_threads():
 
 def test_margin_pipeline_overlaps_corrected_and_at_once_phases():
     """The 1-move _corrected solve and the first _judge_at_once solve overlap without a phase barrier."""
-    barrier = threading.Barrier(2, timeout=2.0)
+    barrier = threading.Barrier(2, timeout=WAIT_TIMEOUT_S)
     count_lock = threading.Lock()
     moved_seen = 0
     crossed = 0
@@ -154,7 +156,7 @@ def test_margin_pipeline_overlaps_corrected_and_at_once_phases():
 
 def test_margin_pipeline_overlaps_across_loops_in_one_judge_batch():
     """Loop 0's last _judge_one_by_one solve and Loop 1's first margin solve execute concurrently."""
-    barrier = threading.Barrier(2, timeout=2.0)
+    barrier = threading.Barrier(2, timeout=WAIT_TIMEOUT_S)
     lock = threading.Lock()
     crossed: list[tuple[str, int]] = []
 
@@ -312,7 +314,7 @@ def test_early_stop_discards_prefetched_speculative_margin_solves(failure_mode):
                         is_corrected = variant.name == "gpio34 rising early" and all(0 < delta < 1000 for delta in variant.moves.values())
                         if is_corrected:
                             if solvers >= 2:
-                                assert speculative_ready.wait(timeout=2.0)
+                                assert speculative_ready.wait(timeout=WAIT_TIMEOUT_S)
                             if failure_mode == "solver_failure":
                                 raise SolverFailure("chunk zero failed")
                             fail_check = True
@@ -386,7 +388,7 @@ def test_incomplete_observation_in_sibling_matches_serial_report_exactly():
                     if variant.name == "gpio34 rising early, gpio35 rising late":
                         if solvers >= 4:
                             # Force sibling 2's Round 1 to complete first so coordinator ordering & guest restore are tested.
-                            sibling_two_round_one.wait(timeout=2.0)
+                            assert sibling_two_round_one.wait(timeout=WAIT_TIMEOUT_S)
                         return replace(observed, end_s=observed.end_s - 1e-6)
                     return observed
 

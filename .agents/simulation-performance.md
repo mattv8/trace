@@ -3,7 +3,7 @@
 For the next agent who makes the simulations faster. It says where the time goes, what to do next, what was
 tried in vain, and how to prove that nothing changed.
 
-State: `ebce37c`, 25 December 2026. Times were measured on an M5 Max (18 cores, ngspice 47) unless a line
+State: `6a7bdd6` (v0.40.0), 25 December 2026. Times were measured on an M5 Max (18 cores, ngspice 47) unless a line
 names the Ryzen 9 7950X (16 cores, ngspice 45.2). Read [what the code does not show](simulation.md) first.
 
 **One rule shaped everything here:** no deck, sample, check, verdict or report changes by a single bit, for
@@ -36,27 +36,13 @@ Gains marked *estimated* follow from the measurements above and were not tried.
 
 | # | Idea | Helps | Gain | Risk |
 |---|---|---|---|---|
-| 1 | [Overlap emulator runs again](#1-overlap-emulator-runs-again) | `oscillator` | up to about 1.8x at 4 slots, estimated | low |
-| 2 | [Move Python work out of the threads](#2-move-python-work-out-of-the-threads) | `pump` | 1.3x to 2x at 4 to 8 slots, estimated | medium |
-| 3 | [Keep the workers of a study](#3-keep-the-workers-of-a-study) | studies | 42 to 74 % less processor time on a small study, measured | medium |
-| 4 | [Give large boards more cores](#4-give-large-boards-more-cores) | packaged board | 2 h to about 1 h at 16 slots, estimated | none, no code |
-| 5 | [Cheaper formulas in the part models](#5-cheaper-formulas-in-the-part-models) | every garage run | 16 % once, measured; more is unknown | high |
-| 6 | [Start the emulator after its boot](#6-start-the-emulator-after-its-boot) | `oscillator` | large, unknown | high |
+| 1 | [Move Python work out of the threads](#1-move-python-work-out-of-the-threads) | `pump` | 1.3x to 2x at 4 to 8 slots, estimated | medium |
+| 2 | [Keep the workers of a study](#2-keep-the-workers-of-a-study) | studies | 42 to 74 % less processor time on a small study, measured | medium |
+| 3 | [Give large boards more cores](#3-give-large-boards-more-cores) | packaged board | 2 h to about 1 h at 16 slots, estimated | none, no code |
+| 4 | [Cheaper formulas in the part models](#4-cheaper-formulas-in-the-part-models) | every garage run | 16 % once, measured; more is unknown | high |
+| 5 | [Start the emulator after its boot](#5-start-the-emulator-after-its-boot) | `oscillator` | large, unknown | high |
 
-### 1. Overlap emulator runs again
-
-*Being fixed on the branch `fix/overlap-emulator-runs`. Look for its pull request first.*
-
-Up to `6a88231` a sibling loop ran whole in a worker thread, emulator included, so `--solvers 4` overlapped four
-emulator runs. `f01266b` moved the emulator to the coordinating thread, because the plan was written for an older
-state in which `CountedGuest` could not be shared. It can: it locks per history, and every run of
-`Esp32Firmware` has its own ID and folder.
-
-With a stand-in that takes 0.5 s per emulator run, the oscillator got faster (263 to 223 s at 4 slots). A real run
-takes about 4 s, and 271 of them now follow each other. Run whole sibling loops in the workers again, keep the
-margin pipeline of `f01266b`, and keep the counts of an aborted batch as a serial run would leave them.
-
-### 2. Move Python work out of the threads
+### 1. Move Python work out of the threads
 
 The solves of a corner run in threads. The solver is a process of its own, but reading its output, looking for
 threshold crossings and checking the samples hold the interpreter lock.
@@ -76,7 +62,7 @@ threshold crossings and checking the samples hold the interpreter lock.
   4 MiB of text take many times that.
 - **Expected:** `nominal` 10 to 12 instead of 15.7 minutes at 4 slots, `weak` about 1 h instead of 2 h 5 min at 8.
 
-### 3. Keep the workers of a study
+### 2. Keep the workers of a study
 
 `run_matrix` ends its workers after every batch, and an adaptive study has 19 to 177 batches. In the
 `input-filter` example 162 batches hold a single case: 0.18 s to start an interpreter for 0.1 s of work.
@@ -95,7 +81,7 @@ threshold crossings and checking the samples hold the interpreter lock.
 - **Limit:** the barriers between batches stay. At 18 workers they allow 2.6x for `input-filter` and 11x for
   `hold-up`.
 
-### 4. Give large boards more cores
+### 3. Give large boards more cores
 
 The packaged board took 1 h 57 min for 2,497 solves at 4 slots. Nothing in the code stops 16. Count physical
 cores: 108 garage cases took 69.3 s with one worker, 8.3 s with 16 and with 24, and 9.1 s with 64 on the 7950X.
@@ -104,7 +90,7 @@ Its declared step pair, 100 and 53.3 µs, meets another limit first. The text ou
 the limit is 16 MiB. Somebody has to decide: a higher limit, or binary output with new digits. Time is no longer
 the obstacle.
 
-### 5. Cheaper formulas in the part models
+### 4. Cheaper formulas in the part models
 
 About 85 % of a garage solve evaluates behavioural sources: 61 % while loading the matrix, 23 % in convergence
 tests. Factoring and solving the matrix takes 5 %. Of all visits to expression nodes, 77 % belong to derivatives.
@@ -120,7 +106,7 @@ By part: LMR36510A 56 %, TPS2116 23 %, every other part at most 4 %. On an earli
   Verilog-A could replace the interpreted expressions. It needs new part versions, new evidence and a compiler for
   every platform. Try the converter alone and compare time and results before you plan more.
 
-### 6. Start the emulator after its boot
+### 5. Start the emulator after its boot
 
 Of about 3.7 s of processor time per run, the guest's own boot takes nearly all: 350 ms of virtual time, the same
 in every run up to the first input. Starting the process takes 0.13 s, so a warm container gains nothing.
@@ -153,7 +139,7 @@ running QEMU with `fork`; it has several threads.
 | Longer steps, fewer saved vectors | Steps change the results. Dropping vectors saved nothing measurable |
 | A cache of waveforms | 14 of 985 decks repeat. Margin moves never do. The one small cache that pays is in `sim/firmware/garage.py` |
 | Shifting known samples in time | Not exact: steps, stops and feedback depend on absolute time |
-| One queue for all solvers of a host | Failed five reviews, see [idea 3](#3-keep-the-workers-of-a-study). macOS and the Linux VM of Docker Desktop do not see each other's file locks, so it could not cover both |
+| One queue for all solvers of a host | Failed five reviews, see [idea 2](#2-keep-the-workers-of-a-study). macOS and the Linux VM of Docker Desktop do not see each other's file locks, so it could not cover both |
 
 Two caches are forbidden, however well they would work. The repeats of a loop and the fresh solve at the end of a
 verification must run again. They are the evidence that the result repeats.
@@ -185,9 +171,14 @@ verification must run again. They are the evidence that the result repeats.
    ```
 
    It covers 376 solver rounds and 19 emulator runs. It exits with 1, because `unbroken` fails on purpose in this
-   corner. For idea 1 use `oscillator.json`; `pump` hides what happens to the emulator.
-3. All 108 transfer cases, with one worker and with many: `python -m tracecad.garage_transfer --workers N`.
-4. Kill the coordinator of a study or gate with `SIGKILL`. After five seconds no worker, solver or scratch folder
+   corner. If every run ends with `QEMU exited unsuccessfully` at 0 s, the image is older than your code: build it
+   again with `docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .`
+3. If you touch who runs the emulator, measure `oscillator.json`, corner `nominal`, too. #49 moved the emulator to
+   the coordinating thread and measured only `pump`. Nobody noticed that the oscillator now took 1,049 instead of
+   813 s at 4 slots. #52 runs whole sibling loops in the workers again: 700 s, same report. `pump`, corner
+   `unplugged`, took 181 s before #52 and 167 s after it.
+4. All 108 transfer cases, with one worker and with many: `python -m tracecad.garage_transfer --workers N`.
+5. Kill the coordinator of a study or gate with `SIGKILL`. After five seconds no worker, solver or scratch folder
    is left. Coupled runs have no such guard today: a killed one can leave a solver until its CPU limit, and an
    emulator container for up to 130 s.
-5. Run the tests with [CI's solver build](simulation.md#four-solver-builds-and-none-stands-for-the-others).
+6. Run the tests with [CI's solver build](simulation.md#four-solver-builds-and-none-stands-for-the-others).
