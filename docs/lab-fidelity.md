@@ -6,11 +6,12 @@ what was wrong, what the simulation does now, how to repeat the evidence, and wh
 Everything here is simulation and emulation. Nothing was measured on a physical board, and no result approves
 a board for manufacturing.
 
-**Verification status at `0f8836b`:** the 53 packaged garage cases, both tolerance searches, the
-converter and multiplexer campaigns and the packaged firmware comparison were run again on this
-revision. Each section names its revision. The packaged firmware comparison has no verdict, and
-the `every-range` search fails. Measurements from earlier revisions are marked as such; none of
-them is a pass for the current garage board.
+**Verification status at `0f8836b` and `5f2db63`:** the 53 packaged garage cases, both tolerance
+searches, and the converter and multiplexer campaigns ran on `0f8836b`. Each section names its
+revision. On `5f2db63` one nominal `200 → 100 µs` packaged firmware run closed under the 120 s
+coupled-solve limit; the declared `100 → 53.3 µs` pair was not repeated, and the `every-range`
+search fails. Measurements from earlier revisions are marked as such; none of them is a pass for
+the current garage board.
 
 - [The nine gaps](#the-nine-gaps)
 - [What does not pass](#what-does-not-pass)
@@ -45,12 +46,17 @@ These results are as real as the passing ones. Read them before you rely on a gr
   goes on until the firmware's start-up code resets the peripheral. With a faster start that reset cuts the
   pulse, and the case fails. [The table](../tools/esp32/qemu/README.md#patch-0024-rmt-transmissions-follow-the-apb-clock)
   shows both. Only a measurement can tell which start a board has.
-- **The packaged garage circuit has no closed-loop verdict.** On `0f8836b` the declared 100 µs step
-  exceeded the unchanged 20 s solver limit on the first solve. In a separate 200 µs scratch attempt on
-  ngspice 47 both nominal loops closed and agreed: one 249.430 ms press and 0.400 µA in both idle
-  contacts. The 100 µs solve with fixed outputs moved the events by at most 0.395 µs. The finer solver's
-  own loop then exceeded 20 s (17.740 CPU s before the extra stops), so all four checks are `unknown`.
-  The limits were not raised.
+- **The declared `100 → 53.3 µs` packaged garage pair stays unverified, though `200 → 100 µs` closed once.**
+  On `0f8836b` under the 20 s solver limit, the declared 100 µs step failed on the first solve (`5344b5`,
+  ngspice 45.2). In a `200 → 100 µs` attempt on ngspice 47 (`6f4cd2`) both 200 µs nominal loops closed and
+  agreed (one 249.430 ms press and 0.400 µA in both idle contacts; 0.395 µs max fixed-output shift at
+  100 µs), and the finer solver's own loop then exceeded 20 s (17.740 CPU s before extra stops,
+  `inconclusive`, all four checks `unknown`). `5f2db63` raised the per-solve limit from 20 s to 120 s for
+  coupled runs only; the checks, the 16 MiB raw limit and the 100,000-point limit are unchanged. One nominal
+  `200 → 100 µs` run on `5f2db63` (ngspice 47) closed with all four checks passing and a 4.43 ms
+  `press-length` margin (249.430 ms against 245 to 255 ms). The declared `100 → 53.3 µs` pair was not
+  repeated under the 120 s limit: scaling linearly from the measured 10.42 MiB (38,795 points) at 100 µs
+  estimates about 19.5 MiB at 53.3 µs, above the unchanged 16 MiB limit.
 - **Three of the five pump corners are inconclusive.** `nominal` closed, and `unplugged` closed with its
   intended failing check. `cold`, `weak` and `weak-early-reset` are inconclusive: `weak` was unfinished
   at a 2 h host cap (`2228888`), and a 4 h run on `0f8836b` (ngspice 45.2) finished inconclusive with
@@ -187,7 +193,7 @@ level of a pad whose state is unknown.
 |---|---|
 | Oscillator example, four corners, plus ideal and extracted feeds | All six `closed` on native Linux ngspice 45.2. All 18 frequency and voltage swing checks passed |
 | Pump example, all five corners | At `2228888`: `nominal` `closed`; `unplugged` `closed` with a failing check, as intended; `cold` and `weak-early-reset` `inconclusive`; `weak` unfinished at a 2 h host cap. On `0f8836b` (unchanged pump circuit, 4 h cap, ngspice 45.2): `weak` finished `inconclusive`, with `unbroken` and `lowest` failing and `stopped` `unknown` |
-| Packaged garage circuit with real firmware, nominal corner, at `0f8836b` | No verdict. At 100 µs the first solve exceeded the 20 s solver limit (`failed`, ngspice 45.2). At 200 µs both loops agreed, but the finer solver's own loop exceeded 20 s, so all four checks are `unknown` (`inconclusive`, ngspice 47) |
+| Packaged garage circuit with real firmware, nominal corner | On `0f8836b` (20 s limit): `failed` on the first 100 µs solve (`5344b5`, ngspice 45.2) and `inconclusive` in the 100 µs finer loop from 200 µs (`6f4cd2`, ngspice 47, all four checks `unknown`). On `5f2db63` (120 s coupled-solve limit; checks, 16 MiB and 100,000 points unchanged): one `200 → 100 µs` run on ngspice 47 `closed` with all four checks passing (4.43 ms `press-length` margin). The declared `100 → 53.3 µs` pair was not repeated (estimated ~19.5 MiB at 53.3 µs from 10.42 MiB at 100 µs) |
 | Garage circuit with feedback from its door contact, three corners, and with a stalled processor core | `closed` |
 | Built-in garage circuit that loses its supply | Historical nominal loss during a command `closed` at the larger budget. [Two other scenarios remain inconclusive](#what-does-not-pass) |
 
@@ -502,8 +508,9 @@ The records of the emulator are not part of this repository. They can be told ap
 | Record of the first attempt at the networked case, in which one run [ended early](#what-does-not-pass) | `5e526b04041871084efb1e0744dc1ff8af2046d102b5858e0bdda784130e208a` |
 
 The two applications use the same [controller sources](https://github.com/mattv8/garage-door-opener/tree/25a914677e80ea7dbf87eb57dd820128aa368d0e).
-Both garage firmware runs request GPIO34 from 2.8 to 2.9 s in a 3.2 s window. The packaged circuit uses
-maximum steps of 100 and 53.333… µs, the built-in one 250 and 62.5 µs.
+Both garage firmware runs request GPIO34 from 2.8 to 2.9 s in a 3.2 s window. The declared packaged pair uses
+maximum steps of 100 and 53.333… µs (200 and 100 µs in the run that closed on `5f2db63`), and the built-in one
+250 and 62.5 µs.
 
 The separate `lock-command` bench drives GPIO32 for 2.2 s in a 2.24 s window. The earlier models used
 50 µs steps. The [regression test](../tests/test_opener_simulation.py) compares the current 200 µs step

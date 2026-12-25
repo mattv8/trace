@@ -25,9 +25,12 @@ uv run --frozen python -m tracecad.garage_transfer --workers 3 --out transfer.js
 ```
 
 The command prints one line per case, then the verdict and the worst case of
-each metric. Give it no more workers than the machine has free cores: the Lab's
-12 s limit for one solve applies here too, and an overloaded machine reports
-timeouts.
+each metric. `--workers` defaults to `auto`, which sizes the pool from the
+host's physical or performance cores and its permitted memory, task and
+file-descriptor limits (at most 64 workers). Pass `--workers N` to choose a
+fixed count instead, and give it no more workers than the machine has free
+cores: the Lab's 12 s limit for one solve applies here too, and an overloaded
+machine reports timeouts.
 
 To split the work, run each shard and then judge all reports together:
 

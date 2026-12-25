@@ -333,7 +333,8 @@ uv run --frozen python replay_garage.py built-in nominal
 <summary>Run the packaged half of the pair</summary>
 
 ```sh
-PYTHONPATH=.:examples/garage-controller/simulation uv run --frozen python - <<'PY'
+STEP=2e-4 PYTHONPATH=.:examples/garage-controller/simulation uv run --frozen python - <<'PY'
+import os
 from types import SimpleNamespace
 
 from loader import load_design, power_bench
@@ -343,6 +344,9 @@ from tracecad.sim.firmware.esp32 import Esp32Firmware, Esp32Guest, check_mapping
 from tracecad.sim.firmware.garage import declaration
 
 horizon = 3.2
+step_s = float(os.environ.get("STEP", "2e-4"))
+step_ratio = 2.0 if step_s == 2e-4 else 2.5
+solvers = int(os.environ.get("SOLVERS", "4"))
 design = load_design()
 spec = design["simulation_spec"]
 module = next(part for part in design["components"] if part["ref"] == "U1")
@@ -350,7 +354,7 @@ module["pins"]["9"] = "JIG_REQUEST"
 spec["bindings"]["U1"]["pin_map"]["pad9"] = "9"
 bench = power_bench("closed-loop", [[0.0, 0.0], [EDGE_S, 20.0], [horizon, 20.0]],
                     [[0.0, 0.0], [horizon, 0.0]])
-bench.update(duration_s=horizon, step_s=1e-4, solver={"reltol": 1e-5})
+bench.update(duration_s=horizon, step_s=step_s, solver={"reltol": 1e-5})
 bench["sources"] = [source for source in bench["sources"] if not source["id"].startswith("gpio-")]
 bench["sources"].append({
     "id": "request", "net": "JIG_REQUEST", "kind": "pwl", "value": 0.0, "resistance_ohm": 1000.0,
@@ -358,9 +362,9 @@ bench["sources"].append({
 })
 bench["loads"] = [load for load in bench["loads"] if load["net"] != "3V3"]
 bench["loads"].append({"net": "3V3", "current": {"kind": "dc", "value": 0.1 + 0.0095, "knee_v": 2.0}})
-bench["corners"] = bench["corners"][:1]
-bench["corners"][0]["variations"].update(C24={"derating": 7e-7 / 1e-6}, L1={"esr_ohm": 0.165})
-probes = {"rail", "en", "buck", "door-contact", "light-contact", "lock-contact"}
+variations = {**bench["corners"][0]["variations"], "C24": {"derating": 7e-7 / 1e-6}, "L1": {"esr_ohm": 0.165}}
+bench["corners"] = [{"id": "nominal", "variations": variations}]
+probes = {"door-contact", "light-contact", "lock-contact"}
 bench["probes"] = [probe for probe in bench["probes"] if probe["id"] in probes]
 bench["assertions"] = [
     {"id": "one-press", "requirement": "relay-contact", "probe": "door-contact", "metric": "pulse_count",
@@ -373,7 +377,7 @@ bench["assertions"] = [
 spec["testbenches"] = [bench]
 directions = SimpleNamespace(target=TARGET, inputs={34}, outputs=RELAY_PINS)
 chip = declaration(directions, {"gpio_r": 25.0}, bench="closed-loop", prior_run_s=1.5,
-                   step_ratio=2.5, budget={"solvers": 2})
+                   step_ratio=step_ratio, budget={"solvers": solvers})
 chip["supply"]["ground_pad"] = "1"
 chip["ignored"] = [pin for pin in chip["ignored"] if pin["gpio"] != 0]
 chip["pins"].append({"gpio": 0, "pad": "21", "strap": "1", "pull_ohm": 45_000.0, "input": {
@@ -393,8 +397,17 @@ PY
 The packaged bench drives pad 9 through a 1 kΩ jig with 1 µs edges and declares the
 board's GPIO0 boot strap on pad 21, whereas the built-in fixture applies the GPIO34
 step directly. Both use `reltol` of `1e-5` → `1e-6` and a 10 µs allowance, with
-maximum steps of 100 → 53.333… µs for packaged (requested ratio 2.5, capped by the
-60,000-step limit) and 250 → 62.5 µs for built-in. Compare the underlying histories
+250 → 62.5 µs steps on the built-in half. On the packaged half, `STEP=2e-4` selects
+the `200 → 100 µs` override (`step_ratio=2.0`) that closed once on `5f2db63`
+(ngspice 47, nominal corner, all four checks passing, 4.43 ms `press-length` margin)
+after the per-solve limit was raised from 20 s to 120 s for coupled runs only; checks,
+the 16 MiB raw limit and the 100,000-point limit are unchanged. Under the earlier 20 s
+limit on `0f8836b`, `STEP=1e-4` failed on the first solve (`5344b5`, ngspice 45.2) and
+`STEP=2e-4` was inconclusive in the 100 µs finer loop (`6f4cd2`, ngspice 47). Setting
+`STEP=1e-4` selects the declared `100 → 53.333… µs` pair (requested ratio 2.5, capped
+by the 60,000-step limit), which has not been repeated under the 120 s limit: scaling
+linearly from the measured 10.42 MiB (38,795 points) at 100 µs estimates about
+19.5 MiB at 53.3 µs, above the unchanged 16 MiB limit. Compare the underlying histories
 first: `guest` (`image_sha256`, `prior_run_s`, `flash_sha256` and `engine`), `inputs`
 on `enable`, `detector` and `gpio34`, `outputs` (`drive` and `pull` at `at_ns`) on
 GPIOs 25, 27 and 32, and `resets` (`origin`, `cause` and `at_ns`). Then evaluate each
