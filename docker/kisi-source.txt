@@ -1,0 +1,16 @@
+kisi 0.3.5, Copyright (C) 2026 David Riehl and kisi contributors
+Licence: GNU General Public License, version 3 only. Its text is in the file LICENSE beside this one.
+It comes without any warranty.
+
+kisi.mjs is the unmodified file of kisi's release 0.3.5:
+https://github.com/mattv8/trace/releases/download/kisi-source-1/kisi.mjs (Trace's copy)
+https://github.com/riehlies/kisi/releases/download/v0.3.5/kisi.mjs
+SHA-256: eec369045c5183a123e2d51a86444e43376b8059c1483b1f0d7b247affea97cd
+
+Corresponding source, free of charge, including the field solver js_2d_fields (GPL-3.0) and the build scripts:
+https://github.com/mattv8/trace/releases/download/kisi-source-1/kisi-57cfb10eaa3112d3edf2e9fce049c403442dd3a4.tar.gz (Trace's copy)
+https://github.com/riehlies/kisi/archive/57cfb10eaa3112d3edf2e9fce049c403442dd3a4.tar.gz
+SHA-256: 798b749a4860c5c1badf3235580b408227736da17b253993bedcfbf2f37dcc70
+Commit: 57cfb10eaa3112d3edf2e9fce049c403442dd3a4
+
+Trace starts kisi as a program of its own, gives it files and reads its JSON output. The two are not linked.

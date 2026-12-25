@@ -19,6 +19,15 @@ The `emulator` service of `docker-compose.yml` runs this same image with
 `python -m tracecad.firmware.emulator_service`. It shares only the `firmware-runs`
 volume with `worker`.
 
+Between firmware runs the same service runs kisi, which calculates the impedance
+of traces, differential pairs and crosstalk. `worker` stages two copies of the
+board, the layer stack and the net names on the shared volume and asks for one
+calculation; `tracecad/firmware/kisi.py` holds its limits: 120 s, 480 MiB and
+6 MiB of output per start. kisi runs under Node's permission model and can read
+only its own file and the staged folder. Firmware runs that are queued go first,
+and one that arrives later waits at most for the calculation in progress and
+the restart of the service after it.
+
 KiCad footprints and stock 3D models are installed at
 `/usr/share/kicad/footprints` and `/usr/share/kicad/3dmodels` respectively,
 and the KiCad 10 environment variables point there. These libraries make the
@@ -44,11 +53,19 @@ image, as the smoke test checks.
 Renode 1.16.1 is pinned by SHA-256 to its upstream archives for both amd64 and
 arm64; its notices are in `/opt/renode/licenses`. The patched QEMU's GPL and LGPL
 texts are in `/opt/qemu-licenses`, next to `source.lock` and the `patches`
-directory that describe its source. System package notices are in
+directory that describe its source. kisi 0.3.5 is the unmodified `kisi.mjs`
+of its release, a separate program under GPL-3.0-only. It is fetched from a copy
+published in this repository's release `kisi-source-1`; kisi's own release is the
+fallback. Both are checked against the SHA-256 in the Dockerfile, which
+`tracecad/firmware/kisi.py` checks again. `/opt/kisi/LICENSE` is its licence, taken
+from Ubuntu's identical copy, and `/opt/kisi/SOURCE` says where its complete source
+is: in the same release, then on kisi's page. System package notices are in
 `/usr/share/doc`, and Node dependency notices in the respective
 `/app/tools/mcu/node_modules` packages. Trace's license is `/app/LICENSE`.
 Upstream source: https://github.com/renode/renode/tree/v1.16.1 and
-https://github.com/fipsi7/esp_qemu (commit above, the Espressif fork).
+https://github.com/fipsi7/esp_qemu (commit above, the Espressif fork) and
+https://github.com/mattv8/trace/releases/tag/kisi-source-1 (kisi's source, from
+https://github.com/riehlies/kisi/tree/v0.3.5).
 
 Build locally from the repository root and check the image without network access:
 
@@ -59,8 +76,9 @@ docker run --rm --network none --entrypoint sh trace:local /app/docker/scripts/s
 
 The smoke test starts the patched emulator for a few seconds on a blank flash
 image. It checks the ROM banner and the invalid-header line that the ROM prints
-with no firmware, and that the bound ended the run. This is a presence and
-startup check, not a firmware or circuit validation.
+with no firmware, and that the bound ended the run. It also asks the installed
+kisi for the impedance of `examples/interconnect/plane-feed`. This is a presence
+and startup check, not a firmware or circuit validation.
 
 To build only the emulator, with its device and unit tests:
 
@@ -68,6 +86,11 @@ To build only the emulator, with its device and unit tests:
 docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .
 docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test .
 ```
+
+Without the image, for development, put the same `kisi.mjs` anywhere and set
+`TRACE_KISI` to its path. With Node.js 22.13 or newer, Trace then starts the same
+commands with the same limits as child processes. Without it, impedance requests
+are refused with "kisi is not installed".
 
 To run Renode directly without networking:
 

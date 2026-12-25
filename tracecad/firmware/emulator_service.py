@@ -1,5 +1,7 @@
 """The firmware emulator service: one patched QEMU run at a time over the trace.emulator/1 socket protocol.
 
+It also takes one other, bounded kind of request between firmware runs: kisi, over files staged like a run's.
+
 It runs as PID 1 of the `emulator` container and exits after each run, so that the restart policy gives every run a
 fresh container. Importing it needs only the standard library; the QEMU helpers load on the run path.
 """
@@ -20,8 +22,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
+
+from tracecad.firmware import kisi
 
 SCHEMA = "trace.emulator/1"
 SOCKET = "control.sock"
@@ -38,6 +43,7 @@ STOP_SECONDS = 10
 # Docker doubles its restart delay for containers that lived less than 10 s.
 MIN_LIFE_SECONDS = 11
 MAX_PENDING = 8
+MAX_NAMED_PROCESSES = 8
 # The longest a run's connection can stay open after acceptance; a worker waits this long before it trusts the service again.
 LONGEST_LIFE_SECONDS = RUN_SECONDS + STOP_SECONDS + 10
 # Directory levels the iterative removal holds open at once; the volume's inode limit (64) is far below it.
@@ -45,6 +51,7 @@ MAX_REMOVAL_DEPTH = 256
 END_NS_LIMIT = 60_000_000_000
 _RUN = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _REQUEST_KEYS = {"schema", "run", "emulator", "chip", "params"}
+_KISI_KEYS = {"schema", "run", "kisi", "mode"}
 _PING_KEYS = {"schema", "ping"}
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _PR_SET_PDEATHSIG = 1
@@ -83,6 +90,13 @@ class Request:
     end_ns: int
     part: Part
     realtime: bool = False
+
+
+@dataclass(frozen=True)
+class KisiRequest:
+    run: str
+    mode: str
+    program: Path
 
 
 def _execution():
@@ -187,6 +201,21 @@ def _request(message: dict) -> Request:
     return Request(run=run, end_ns=end_ns, part=part, realtime=params.get("realtime", False))
 
 
+def _kisi_request(message: dict) -> KisiRequest:
+    """A request for kisi. The worker names the program it expects, so that two image versions never mix."""
+    run, mode, expected = message["run"], message["mode"], message["kisi"]
+    if (message["schema"] != SCHEMA or type(run) is not str or not _RUN.fullmatch(run)
+            or type(mode) is not str or mode not in kisi.MODES or type(expected) is not str):
+        raise ProtocolError("invalid request")
+    program = kisi.program()
+    found = kisi.digest(program)
+    if found is None:
+        raise Refused("unavailable")
+    if found != kisi.SHA256 or found != expected:
+        raise Refused("version")
+    return KisiRequest(run=run, mode=mode, program=program)
+
+
 def digest_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -233,12 +262,22 @@ class _Folder:
         info = self.stat(name)
         return info is not None and stat.S_ISREG(info.st_mode)
 
+    def read(self, name: str, limit: int) -> bytes:
+        with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=self.descriptor), "rb") as source:
+            data = source.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("input too long")
+        return data
+
+    def create(self, name: str):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+        return os.fdopen(os.open(name, flags, 0o600, dir_fd=self.descriptor), "wb")
+
     def close(self) -> None:
         os.close(self.descriptor)
 
 
-def _open_run(volume: Path, run: str) -> _Folder:
-    execution = _execution()
+def _open_run(volume: Path, run: str, inputs: tuple[str, ...], outputs: tuple[str, ...]) -> _Folder:
     root = open_private_directory(volume)
     try:
         descriptor = os.open(run, _DIRECTORY, dir_fd=root)
@@ -248,9 +287,9 @@ def _open_run(volume: Path, run: str) -> _Folder:
         os.close(root)
     folder = _Folder(descriptor)
     try:
-        if not all(folder.regular(name) for name in execution.INPUTS):
+        if not all(folder.regular(name) for name in inputs):
             raise ProtocolError("missing input")
-        if any(folder.stat(name) is not None for name in execution.OUTPUTS):
+        if any(folder.stat(name) is not None for name in outputs):
             raise ProtocolError("output exists")
     except BaseException:
         folder.close()
@@ -412,6 +451,7 @@ class Service:
         self.run_seconds = run_seconds
         self.digest = digest_file(self.binary)
         self.listener = None
+        self.busy = False
 
     def open(self) -> None:
         """Publish the socket. Other entries stay, because the worker may still be reading the last run's outputs.
@@ -475,9 +515,11 @@ class Service:
         if _is_ping(message):
             _send(connection, self.ready_answer())
             return False
+        if set(message) == _KISI_KEYS:
+            return self._handle_kisi(connection, message)
         try:
             request = _request(message)
-            folder = _open_run(self.volume, request.run)
+            folder = _open_run(self.volume, request.run, _execution().INPUTS, _execution().OUTPUTS)
         except Refused as refusal:
             _send(connection, {"refused": refusal.reason})
             return False
@@ -499,8 +541,68 @@ class Service:
         return True
 
     def ready_answer(self) -> dict:
-        return {"ready": True, "supports": [
+        """What the service runs. While kisi runs it adds `busy`, so that no firmware run is sent to it."""
+        answer = {"ready": True, "supports": [
             {"emulator": emulator, "chip": chip, "sha256": self.digest} for emulator, chip in PARTS]}
+        return {**answer, "busy": "kisi"} if self.busy else answer
+
+    def _handle_kisi(self, connection: socket.socket, message: dict) -> bool:
+        """Run kisi over a staged folder, with the same end as a firmware run: nothing is left, then the answer."""
+        try:
+            request = _kisi_request(message)
+            folder = _open_run(self.volume, request.run, kisi.INPUTS, (kisi.RESULTS,))
+        except Refused as refusal:
+            _send(connection, {"refused": refusal.reason})
+            return False
+        except ProtocolError:
+            _send(connection, {"refused": "invalid"})
+            return False
+        try:
+            try:
+                commands = kisi.plan(request.mode, kisi.read_names(folder.read(kisi.NAMES, kisi.MAX_NAMES_BYTES)))
+                results = folder.create(kisi.RESULTS)
+            except (OSError, ValueError):
+                _send(connection, {"refused": "invalid"})
+                return False
+            _send(connection, {"accepted": True, "sha256": kisi.SHA256})
+            with results:
+                ended = self._drive_kisi(connection, kisi.Run(self.volume / request.run, request.program, results), commands)
+            if ended != "stopped":
+                _send(connection, {"exit": 0 if ended == "complete" else None, "ended": ended})
+        finally:
+            folder.close()
+        return True
+
+    def _drive_kisi(self, connection: socket.socket, run: kisi.Run, commands: list[kisi.Command]) -> str:
+        """Run the commands until done or the worker leaves, answering other connections meanwhile."""
+        selector = selectors.DefaultSelector()
+        pending: dict[socket.socket, tuple[bytearray, float]] = {}
+        connection.setblocking(False)
+        self.listener.setblocking(False)
+        self.busy = True
+        selector.register(self.listener, selectors.EVENT_READ, "listener")
+        selector.register(connection, selectors.EVENT_READ, "worker")
+
+        def wait(seconds: float) -> bool:
+            for key, _ in selector.select(timeout=seconds):
+                if key.data == "worker":
+                    return False  # There is nothing to say during a run, so the worker has closed or broken the rules.
+                if key.data == "listener":
+                    self._accept(selector, pending)
+                else:
+                    self._pending(selector, pending, key.fileobj)
+            self._expire(selector, pending)
+            return True
+
+        try:
+            return run.all(commands, wait, _child_limits)
+        except OSError:
+            return "exited"
+        finally:
+            _end_everything(run.child)
+            selector.close()
+            for other in pending:
+                other.close()
 
     def _start(self, request: Request):
         qemu = _execution().qemu_arguments(str(self.volume / request.run), request.end_ns, realtime=request.realtime)
@@ -666,6 +768,51 @@ class Service:
         del outgoing[:count]
 
 
+def _say(reason: str) -> None:
+    """One line on stderr before the service ends with code 1, for `docker logs`. It must never fail itself."""
+    line = f"emulator service ends with code 1: {reason}"[:MAX_LINE].encode("ascii", "backslashreplace").replace(b"\n", b" ")
+    try:
+        os.write(2, line + b"\n")
+    except OSError:
+        pass
+
+
+def _describe(error: BaseException) -> str:
+    """An error with the last function and line of Trace's own code on its way."""
+    way = traceback.extract_tb(error.__traceback__)
+    place = next((frame for frame in reversed(way) if "tracecad" in Path(frame.filename).parts), way[-1])
+    return f"{type(error).__name__} in {place.name}, line {place.lineno} of {Path(place.filename).name}: {error}"
+
+
+def _left_processes(proc: Path = Path("/proc"), own: int | None = None) -> str:
+    """The other processes of the container, as far as /proc shows them. Their names come from them, so they are quoted."""
+    own = os.getpid() if own is None else own
+    try:
+        pids = sorted(int(entry) for entry in os.listdir(proc) if entry.isdecimal() and int(entry) != own)
+    except OSError:
+        return "unknown"
+    found = []
+    for pid in pids[:MAX_NAMED_PROCESSES]:
+        folder = proc / str(pid)
+        try:
+            uid = folder.stat().st_uid
+        except OSError:
+            continue  # It has ended meanwhile.
+        # `stat` holds the name in brackets, which may contain brackets itself, then the state.
+        before, _, after = _read_text(folder / "stat").rpartition(")")
+        name = _read_text(folder / "cmdline").replace("\0", " ").strip() or before.partition("(")[2]
+        found.append(f"pid {pid} uid {uid} state {after.strip()[:1] or '?'} {name[:200]!r}")
+    more = len(pids) - MAX_NAMED_PROCESSES
+    return "; ".join(found + ([f"and {more} more"] if more > 0 else [])) or "none"
+
+
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
 def _stuck() -> None:
     """Exit without answering. The run's connection is still open here, so the worker waits for the kernel's end."""
     os._exit(1)
@@ -720,14 +867,23 @@ def stop_container_processes(child=None) -> bool:
         time.sleep(0.02)
 
 
+_NOT_ENDED = "the container still has other processes: "
+
+
 def _end_everything(child=None) -> None:
     """Return only when nothing else is left; a failure or an error here ends PID 1 with the connection still open."""
-    confirmed = False
+    confirmed, reason = False, _NOT_ENDED
     try:
         confirmed = stop_container_processes(child)
+    except BaseException as error:
+        reason = f"{_describe(error)}; left: "
+        raise
     finally:
         if not confirmed:
-            _stuck()
+            try:
+                _say(reason + _left_processes())
+            finally:
+                _stuck()
 
 
 def wait_out_restart_delay(started: float) -> None:
@@ -770,6 +926,7 @@ def main(argv: list[str] | None = None) -> int:
         return check(volume)
     started = time.monotonic()
     if not _harden():
+        _say("the process could not be protected from others of its user")
         return 1
     for signum in _TERMINATION:
         signal.signal(signum, _terminate)
@@ -781,7 +938,10 @@ def main(argv: list[str] | None = None) -> int:
         stopped = stop_container_processes()
         if stopped:
             wait_out_restart_delay(started)
-    except (OSError, ProtocolError):
+        else:
+            _say(_NOT_ENDED + _left_processes())
+    except (OSError, ProtocolError) as error:
+        _say(_describe(error))
         return 1
     except SystemExit:
         stop_container_processes()
