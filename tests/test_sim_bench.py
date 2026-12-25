@@ -1,7 +1,19 @@
 import pytest
 
-from tracecad.sim.bench import evaluate
+from tracecad.sim.bench import _window, evaluate
 from tracecad.sim.contracts import SimulationSpec
+
+
+@pytest.mark.parametrize(("start", "stop", "digital", "expected"), [
+    (1, 3, False, ([1, 2, 3], [1, 0, 1])),
+    (0.25, 2.5, False, ([0.25, 1, 2, 2.5], [0.25, 1, 0, 0.5])),
+    (0.25, 2.5, True, ([0.25, 1, 2, 2.5], [0, 1, 0, 0])),
+    (1, 1, True, ([1], [1])),
+    (2.5, 3.000000001, False, ([2.5, 3], [0.5, 1])),
+])
+def test_assertion_window_samples_each_endpoint_once(start, stop, digital, expected):
+    edges = {"start": start, "stop": stop}
+    assert _window([0, 1, 2, 3], [0, 1, 0, 1], edges, digital=digital) == expected
 
 
 def test_schema_rejects_nonfinite_and_dangling_probe():

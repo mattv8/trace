@@ -2,6 +2,7 @@
 
 import os
 from copy import deepcopy
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -10,18 +11,55 @@ import shards
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+_TESTS_DIR = Path(__file__).resolve().parent
+
 
 def pytest_addoption(parser):
     parser.addoption("--shard", metavar="K/N", type=shards.parse, help="run part K of N of the test files")
 
 
-def pytest_collection_modifyitems(config, items):
+def _shard_assignment(config) -> tuple[int, int, dict[str, int]] | None:
+    if hasattr(config, "_trace_shard_assignment"):
+        return config._trace_shard_assignment
     if not (shard := config.getoption("--shard")):
+        assigned = None
+    else:
+        part, count = shard
+        files = [path.name for path in _TESTS_DIR.glob("test_*.py")]
+        assigned = (part, count, shards.assign(files, count))
+    config._trace_shard_assignment = assigned
+    return assigned
+
+
+def pytest_ignore_collect(collection_path, config):
+    if (assigned := _shard_assignment(config)) is not None:
+        part, _, parts = assigned
+        resolved = collection_path.resolve()
+        if resolved.parent == _TESTS_DIR and parts.get(resolved.name, part) != part:
+            return True
+    return None
+
+
+def pytest_collection_modifyitems(config, items):
+    if (assigned := _shard_assignment(config)) is None:
         return
-    part, count = shard
-    parts = shards.assign({item.path.name for item in items}, count)
-    config.hook.pytest_deselected(items=[item for item in items if parts[item.path.name] != part])
-    items[:] = [item for item in items if parts[item.path.name] == part]
+    part, count, known_parts = assigned
+    outside = {
+        item.path.name
+        for item in items
+        if not (item.path.resolve().parent == _TESTS_DIR and item.path.name in known_parts)
+    }
+    outside_parts = shards.assign(outside, count) if outside else {}
+
+    def assigned_part(item) -> int:
+        if item.path.resolve().parent == _TESTS_DIR and item.path.name in known_parts:
+            return known_parts[item.path.name]
+        return outside_parts[item.path.name]
+
+    deselected = [item for item in items if assigned_part(item) != part]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
+        items[:] = [item for item in items if assigned_part(item) == part]
 
 
 @pytest.fixture

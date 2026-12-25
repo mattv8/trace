@@ -6,9 +6,8 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from opener_cases import assert_case_checks, cases, fixture, solved
+from opener_cases import assert_case_checks, cases, fixture, solve_design, solved
 
-from tracecad.sim import service
 from tracecad.sim.compiler import compile_circuit
 from tracecad.sim.connectivity import resolve_elements
 
@@ -30,10 +29,9 @@ def design():
 
 
 def run(design, bench, corner="nominal"):
-    result = service.run(design, {"bench": bench, "corner": corner})
-    assert result["status"] == "simulated", result
-    assert result["engine"] == "ngspice"
-    return result
+    solution = solve_design(design, bench, corner)
+    assert solution.wave["engine"] == "ngspice"
+    return {**solution.wave, "checks": solution.checks()}
 
 
 def test_usb_sense_shunt_uses_package_pin_mapping(loader, original_garage):

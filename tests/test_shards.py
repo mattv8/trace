@@ -24,9 +24,10 @@ def test_the_parts_do_not_depend_on_the_order_of_the_files():
     assert shards.assign(FILES, 3) == shards.assign(reversed(FILES), 3)
 
 
-def test_parts_take_about_as_long():
-    work = [0.0] * 3
-    for file, part in shards.assign(FILES, 3).items():
+@pytest.mark.parametrize("count", [3, 6])
+def test_parts_take_about_as_long(count):
+    work = [0.0] * count
+    for file, part in shards.assign(FILES, count).items():
         work[part - 1] += shards.seconds(file)
     assert max(work) - min(work) <= max(map(shards.seconds, FILES))
 
@@ -70,6 +71,31 @@ def test_the_parts_of_a_run_hold_every_test_once(project):
 def test_a_run_with_an_impossible_part_fails(project):
     status, tests = collected(project, "--shard", "3/2")
     assert status == pytest.ExitCode.USAGE_ERROR and not tests
+
+
+def test_unassigned_files_are_not_imported_during_shard_collection(project):
+    (project / "tests" / "test_b.py").write_text('raise RuntimeError("unassigned module imported")\n')
+    owner = shards.assign(["test_a.py", "test_b.py", "test_c.py"], 2)["test_b.py"]
+    other = 3 - owner
+    other_status, other_tests = collected(project, "--shard", f"{other}/2")
+    owner_status, _ = collected(project, "--shard", f"{owner}/2")
+    assert other_status == 0 and len(other_tests) == 4
+    assert owner_status != 0
+
+
+def test_explicit_targets_and_ignore_flags_respect_shards(project):
+    explicit_one = collected(project, "tests/test_a.py", "tests/test_b.py", "--shard", "1/2")[1]
+    explicit_two = collected(project, "tests/test_a.py", "tests/test_b.py", "--shard", "2/2")[1]
+    assert len(explicit_one) + len(explicit_two) == 4
+    assert not (set(explicit_one) & set(explicit_two))
+
+    node_parts = [collected(project, "tests/test_a.py::test_one", "--shard", f"{part}/2")[1] for part in (1, 2)]
+    assert sum(map(len, node_parts)) == 1
+
+    owner = shards.assign(["test_a.py", "test_b.py", "test_c.py"], 2)["test_a.py"]
+    status, kept = collected(project, "--shard", f"{owner}/2", "--ignore=tests/test_a.py")
+    assert status in (0, pytest.ExitCode.NO_TESTS_COLLECTED)
+    assert all("test_a.py" not in item for item in kept)
 
 
 def test_ci_runs_every_part():

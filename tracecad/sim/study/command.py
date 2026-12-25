@@ -6,13 +6,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..host import pool_capacity, worker_request
+
 if TYPE_CHECKING:
     from .engine import Problem
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """How to run a study, whatever it varies; `execute` reads these options."""
-    parser.add_argument("--workers", type=int, default=1, help="cases to solve at the same time (default 1)")
+    parser.add_argument("--workers", type=worker_request, metavar="N|auto",
+                        help="cases to solve at the same time (default: auto, as many as this host can run)")
     parser.add_argument("--timeout", type=float, default=60.0, metavar="S", help="limit for one case (default 60 s)")
     parser.add_argument("--report", type=Path, metavar="FILE", help="write the JSON report, or read it with --replay")
     parser.add_argument("--replay", metavar="CASE", help="run one case of the report again and compare it")
@@ -36,15 +39,17 @@ def execute(problem: "Problem", options: argparse.Namespace) -> int:
     from .engine import Execution, run_study
     from .replay import recorded_case, replay
 
-    execution = Execution(workers=options.workers, timeout_s=options.timeout)
     if options.replay:
         if options.report is None:
             raise ValueError("--replay needs the --report that recorded the case")
+        execution = Execution(workers=1 if options.workers is None else options.workers, timeout_s=options.timeout)
         repeated = replay(problem, recorded_case(options.report.read_text(encoding="utf-8"), options.replay), execution)
         print(repeated.summary())
         return 0 if repeated.identical else 1
     if options.report:
         options.report.open("a").close()  # A path that nobody can write to is refused now, not after hours of runs.
+    workers = pool_capacity() if options.workers is None else options.workers
+    execution = Execution(workers=workers, timeout_s=options.timeout)
     report = run_study(problem, execution)
     if options.report:
         options.report.write_text(report.to_json(), encoding="utf-8")

@@ -17,6 +17,7 @@ from coupling_fixtures import (
 )
 from coupling_fixtures import coupling as declared
 
+from tracecad.sim import service
 from tracecad.sim.firmware import locate
 from tracecad.sim.firmware.circuit import BenchCircuit
 from tracecad.sim.firmware.corner import limits
@@ -174,6 +175,23 @@ def test_digests_belong_to_the_waveform_that_is_judged():
     observation = circuit.solve(Slow(horizon_ns=2_000_000).idle, ())
     assert observation.times[-1] > observation.solution.wave["x"][-1] == circuit.horizon_s
     assert observation.solution.waveform_sha256 == _hash(observation.solution.wave)
+
+
+def test_coupled_solve_computes_no_waveform_digest_until_read(monkeypatch):
+    hashed = []
+
+    def record_hash(data):
+        hashed.append(data)
+        return _hash(data)
+
+    monkeypatch.setattr(service, "_hash", record_hash)
+    raw = design(coupling())
+    circuit = BenchCircuit(raw, raw["simulation_spec"]["couplings"][0], "nominal")
+    observation = circuit.solve(Slow(horizon_ns=2_000_000).idle, ())
+    assert not hashed
+    assert observation.times[-1] > observation.solution.wave["x"][-1] == circuit.horizon_s
+    assert observation.solution.waveform_sha256 == _hash(observation.solution.wave)
+    assert hashed == [observation.solution.wave]
 
 
 def test_switching_point_that_changes_the_conclusion_makes_the_result_inconclusive():

@@ -2,6 +2,7 @@ import json
 import math
 import runpy
 import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -234,7 +235,8 @@ def test_a_wave_that_is_not_reproduced_is_refused(monkeypatch):
 
     def other(design, settings):
         solution = solve(design, settings)
-        return service.Solution(solution.bench, solution.corner, solution.compiled, solution.wave, "0" * 64)
+        *earlier, last = solution.wave["x"]
+        return replace(solution, wave={**solution.wave, "x": [*earlier, math.nextafter(last, math.inf)]})
 
     monkeypatch.setattr(records.service, "solve", other)
     with pytest.raises(ValueError, match="does not repeat"):
@@ -541,7 +543,7 @@ def test_a_recording_run_that_takes_too_long_names_its_limit(tmp_path, monkeypat
     assert recording.MAX_SECONDS == 60
     monkeypatch.setattr(recording, "MAX_SECONDS", 1)
     monkeypatch.setattr(recording.shutil, "which", lambda name: slow_solver(tmp_path))
-    solution = service.Solution(*service._compile(design, {}), {}, "")
+    solution = service.Solution(*service._compile(design, {}), {})
     monkeypatch.setattr(records.service, "solve", lambda design, settings: solution)
     with pytest.raises(ValueError, match=r"limit of 1 s\.$"):
         record(design, {})

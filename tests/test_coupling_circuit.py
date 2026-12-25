@@ -231,3 +231,28 @@ def test_moved_circuit_looks_for_its_abrupt_events_where_they_moved_to(monkeypat
 def test_bench_without_room_for_a_finer_solution_is_refused():
     with pytest.raises(ValueError, match="REFINEMENT"):
         BenchCircuit(rc_design(duration_s=1.0, step_s=2e-5), coupling(), "nominal", REFINED)
+
+
+def test_coupled_bench_passes_extended_solve_limit_while_ordinary_runs_keep_default(monkeypatch):
+    from tracecad.sim.backends import ngspice
+
+    original_run = ngspice.subprocess.run
+    observed_timeouts = []
+
+    def record_run(command, **kwargs):
+        if "circuit.cir" in command:
+            cpu_arg = command[command.index(ngspice.LIMITED_EXEC) + 1]
+            observed_timeouts.append((cpu_arg, kwargs.get("timeout")))
+        return original_run(command, **kwargs)
+
+    monkeypatch.setattr(ngspice.subprocess, "run", record_run)
+    design = rc_design(duration_s=1e-4, step_s=1e-5)
+    guest = InvertingGuest()
+
+    service.run(design, {"bench": "b", "corner": "nominal"})
+    BenchCircuit(design, coupling(), "nominal").solve(guest.idle, ())
+    BenchCircuit(design, coupling(), "nominal", REFINED).solve(guest.idle, ())
+
+    assert observed_timeouts[0] == ("20", 20.0)
+    assert all(cpu_arg == "120" and wall_s == 120.0 for cpu_arg, wall_s in observed_timeouts[1:])
+    assert len(observed_timeouts) >= 3

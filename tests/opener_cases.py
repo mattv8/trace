@@ -7,6 +7,7 @@ from functools import cache
 from pathlib import Path
 
 from tracecad.sim import service
+from tracecad.sim.backends import ngspice
 
 SIMULATION_DIR = Path(__file__).resolve().parents[1] / "examples/garage-controller/simulation"
 
@@ -224,10 +225,15 @@ def cases(name: str) -> list[tuple[str, str]]:
     return [(bench, corner) for bench, (corners, _) in EXPECTED[name].items() for corner in corners]
 
 
+# These tests judge circuit results; the 20 s limit protects the server, and CI runners differ >2x in speed.
+def solve_design(design: dict, bench: str, corner: str = "nominal") -> service.Solution:
+    return service.solve(design, {"bench": bench, "corner": corner}, ngspice.MAX_TIMEOUT_SECONDS)
+
+
 @cache
 def solved(name: str, bench: str, corner: str) -> service.Solution:
     """One case of a fixture, solved once per test run."""
-    return service.solve(fixture(name), {"bench": bench, "corner": corner})
+    return solve_design(fixture(name), bench, corner)
 
 
 def assert_case_checks(name: str, bench: str, corner: str) -> None:

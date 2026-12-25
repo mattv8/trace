@@ -77,7 +77,8 @@ def record(design: dict, settings: dict) -> Record:
     reader = _SmallSignals(circuit.bodies) if small_signal else _Samples(circuit.bodies, "initial_v" in case.bench)
     nodes = set(circuit.assembly.located.values()) - {"0"}
     wave, columns = recording.record(solution.compiled, case.bench, sorted({f"v({node})" for node in nodes} | reader.vectors))
-    if service.waveform_digest(wave) != solution.waveform_sha256:
+    digest = service.waveform_digest(wave)
+    if digest != solution.waveform_sha256:
         raise ValueError("The recording run does not repeat the wave of the simulation, so its currents belong to another run.")
     volts = {node: columns[f"v({node})"].copy() for node in nodes} | {"0": np.zeros_like(columns["axis"])}
     balance = _Balance(circuit.bodies, reader.currents(columns))
@@ -95,7 +96,7 @@ def record(design: dict, settings: dict) -> Record:
         nets={net: volts[circuit.assembly.located[net]] for net in set(nets_by_pad.values())},
         pads=known, approximate=_approximate(circuit.supply_errors(balance), nets_by_pad, known),
         pad_volts={pin: volts[node] for pin, node in circuit.assembly.wiring.pins.items()},
-        missing=missing, waveform_sha256=solution.waveform_sha256, placed=placed, connections=connections)
+        missing=missing, waveform_sha256=digest, placed=placed, connections=connections)
 
 
 def _connect(pads: dict[Pin, np.ndarray], item: Placed, current: np.ndarray) -> None:

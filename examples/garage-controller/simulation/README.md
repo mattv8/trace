@@ -144,8 +144,18 @@ dropout compliance, physical feasibility or production yield.
 
 ## Assumptions and missing evidence
 
-The MCU and USB bridge are boundary ports with assumed external sources, not
-firmware. The wall panel is an assumed differential 24 V / 2.4 kΩ fixture
+In these 53 benches the MCU and USB bridge are boundary ports with assumed
+external sources, not firmware. A separate
+[closed-loop nominal check](../../../docs/firmware-replay.md#compare-the-built-in-and-packaged-garage-inputs)
+couples the packaged board to the emulated request-pin controller under a 120 s
+per-solve limit (for coupled runs only; ordinary runs stay at 20 s, and checks,
+16 MiB and 100,000 points are unchanged). On `5f2db63` (ngspice 47) one
+`200 → 100 µs` run closed with all four contact checks passing and a 4.43 ms
+`press-length` margin; earlier 20 s attempts on `0f8836b` failed at 100 µs
+(`5344b5`) and were inconclusive at 200 µs (`6f4cd2`), and the declared
+`100 → 53.3 µs` pair was not repeated (scaling linearly from 10.42 MiB at 100 µs
+estimates about 19.5 MiB at 53.3 µs, above 16 MiB). The wall panel is an assumed
+differential 24 V / 2.4 kΩ fixture
 with a 1 GΩ simulation reference; it is not evidence of real panel behavior or isolation
 withstand. Relay drive resistance, rail load, source impedances and capacitor
 derating are assumptions. The transfer and decay benches use fixed 3.3 V

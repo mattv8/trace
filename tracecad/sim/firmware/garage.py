@@ -7,11 +7,15 @@ engine, the chip boundary and the verification are the general ones.
 import hashlib
 import json
 import math
+import os
 import re
+from array import array
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
+from threading import Lock
 
 from tracecad import lab_garage
 from tracecad.firmware.inventory import EMULATOR_PARTS
@@ -67,9 +71,48 @@ _TRANSIENT = re.compile(r"(?m)^(tran \S+ \S+ 0 )(\S+)( uic)$")
 _RELTOL = re.compile(r"(options reltol=)(\S+)()")
 _VNTOL = 1e-6  # Of the deck.
 _LONGEST_SOLVE_S = 120.0
+_CACHE_BYTES = 16 * 1024 * 1024
 
 Steps = list[tuple[float, int]]
 Length = tuple[float, tuple[int, int] | None, tuple[int, int] | None]  # In seconds, and the pad changes between which it lies.
+
+
+class _Decks:
+    """One corner's exact primary-method decks and their binary64 columns, up to the byte budget."""
+
+    def __init__(self) -> None:
+        self._known: OrderedDict[tuple[tuple, str], tuple[int, dict[str, array]]] = OrderedDict()
+        self._bytes = 0
+        self._lock = Lock()
+
+    def find(self, identity: tuple | None, deck: str) -> dict[str, list[float]] | None:
+        if identity is None:
+            return None
+        key = (identity, deck)
+        with self._lock:
+            entry = self._known.get(key)
+            if entry is None:
+                return None
+            self._known.move_to_end(key)
+            _, columns = entry
+        return {name: values.tolist() for name, values in columns.items()}
+
+    def remember(self, identity: tuple | None, deck: str, data: dict[str, list[float]]) -> None:
+        if identity is None or getattr(data, "method", None) != lab_garage._INTEGRATION[0]:
+            return
+        size = len(deck.encode("utf-8")) + 8 * sum(map(len, data.values()))
+        if size > _CACHE_BYTES:
+            return
+        columns = {name: array("d", values) for name, values in data.items()}
+        key = (identity, deck)
+        with self._lock:
+            if key in self._known:
+                return
+            while self._known and self._bytes + size > _CACHE_BYTES:
+                _, (evicted, _) = self._known.popitem(last=False)
+                self._bytes -= evicted
+            self._known[key] = (size, columns)
+            self._bytes += size
 
 
 def declaration(firmware, parameters: dict, **options) -> dict:
@@ -209,6 +252,8 @@ class GarageCircuit:
         tolerance_s = coupling["tolerance_s"] / (coupling["step_ratio"] if variant.refined else 1)
         self._locator = Locator(self._largest_step_s, tolerance_s, _CLEARANCE_S, _written)
         self._rounds = Rounds()
+        self._decks: _Decks | None = None
+        self._can_read_decks = False
 
     @property
     def max_step_s(self) -> float:
@@ -247,6 +292,12 @@ class GarageCircuit:
     def follow(self, other: "GarageCircuit") -> None:
         """Look for abrupt events where the other circuit found them first."""
         self._locator.start_from(other._locator)
+        if self is not other and not self._variant.refined and self._end_s == other._end_s:
+            self._decks = other._decks
+            self._can_read_decks = other._decks is not None
+        elif self is not other:
+            self._decks = None
+            self._can_read_decks = False
 
     def _initially_off(self, first_s: float, pads: dict, pulls: list[dict]) -> bool:
         """Justify the unsampled first UIC step from the deck, not from the voltage at its end.
@@ -276,6 +327,8 @@ class GarageCircuit:
                    all(state["time_s"] > first_s for state in pull["states"][1:]) for pull in pulls)
 
     def solve(self, run: GuestRun, inputs: tuple[InputEvent, ...]) -> Observation:
+        if not self._can_read_decks and not self._variant.refined:
+            self._decks = _Decks()
         pads, pulls = self._pads(run)
         lines = emit_pads(pulls, {net: net for net in (_RAIL, *(pad["net"] for pad in pulls))})
         scheduled = [_written(moment) for points in self._stimulus.values() for moment, _ in points] + [_written(self._fixture.horizon_s)]
@@ -292,8 +345,19 @@ class GarageCircuit:
         support = SampleSupport(first_s if self._initially_off(first_s, pads, pulls) else 0.0, _jig_times(self._fixture.inputs))
         return replace(found, pads=run.pads, solution=replace(found.solution, sample_support=support))
 
-    def _observe(self, pads: dict, deck: str) -> Observation:
+    def _deck_data(self, deck: str) -> dict[str, list[float]]:
+        identity = _solver_identity()
+        if self._can_read_decks and self._decks is not None:
+            known = self._decks.find(identity, deck)
+            if known is not None:
+                return known
         data = _solved(deck, self._end_s)
+        if self._decks is not None and identity is not None and _solver_identity() == identity:
+            self._decks.remember(identity, deck, data)
+        return data
+
+    def _observe(self, pads: dict, deck: str) -> Observation:
+        data = self._deck_data(deck)
         view = self._boundary.observe(self._waveforms(data, float(_RELTOL.search(deck)[2])))
         times, columns = until(self._fixture.horizon_s, data["time"], [data[name] for name in data if name != "time"])
         ended = {"time": times, **dict(zip((name for name in data if name != "time"), columns, strict=True))}
@@ -321,10 +385,40 @@ def _solved(deck: str, end_s: float) -> dict[str, list[float]]:
     usual, *others = lab_garage._INTEGRATION
     for method in (usual, *others):
         try:
-            return lab_garage.solve(deck.replace(usual, method), end_s, _LONGEST_SOLVE_S)
+            data = lab_garage.solve(deck.replace(usual, method), end_s, _LONGEST_SOLVE_S)
+            if not isinstance(data, lab_garage._Solution):
+                data = lab_garage._Solution(data)
+            data.method = method
+            return data
         except lab_garage.LabUnavailable as error:
             failure = error
     raise SolverFailure(f"the garage solver failed: {failure}")
+
+
+_DEFAULT_SOLVED = _solved
+_DEFAULT_LAB_SOLVE = lab_garage.solve
+
+
+def _solver_identity() -> tuple | None:
+    executable = lab_garage.shutil.which("ngspice")
+    if executable is None:
+        if _solved is not _DEFAULT_SOLVED or lab_garage.solve is not _DEFAULT_LAB_SOLVE:
+            return (id(_solved), id(lab_garage.solve), None)
+        return None
+    try:
+        info = os.stat(executable)
+    except OSError:
+        return None
+    return (
+        id(_solved),
+        id(lab_garage.solve),
+        executable,
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
 
 
 def _full_current(parameters: dict) -> float:
