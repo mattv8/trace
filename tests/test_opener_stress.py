@@ -8,11 +8,17 @@ from dataclasses import replace
 from itertools import pairwise
 
 import pytest
-from opener_cases import SIMULATION_DIR, assert_case_checks, cases, fixture, solved
+from opener_cases import (
+    SIMULATION_DIR,
+    assert_case_checks,
+    cases,
+    fixture,
+    solve_design,
+    solved,
+)
 from power_transients_reference import FuseReference, Run, SeriesRlc
 
 from tracecad.garage_characterization import Point, Series
-from tracecad.sim import service
 from tracecad.sim.connectivity import resolve_elements
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -62,7 +68,7 @@ def test_a_weak_supply_starts_the_board_with_little_to_spare(design, corner, ohm
     weaker = deepcopy(design)
     bench = next(item for item in weaker["simulation_spec"]["testbenches"] if item["id"] == "weak-start")
     next(item for item in bench["corners"] if item["id"] == corner)["source_resistance_ohm"] = {"accessory": ohm}
-    solution = solved("stress", "weak-start", corner) if ohm == 100.0 else service.solve(weaker, {"bench": "weak-start", "corner": corner})
+    solution = solved("stress", "weak-start", corner) if ohm == 100.0 else solve_design(weaker, "weak-start", corner)
     traces, times = {trace["name"]: trace["values"] for trace in solution.wave["traces"]}, solution.wave["x"]
     # Before 20 ms the converter powers U7 up.
     resets = sum(before > 0.5 >= after for time, (before, after) in zip(times, pairwise(traces["monitor"]), strict=False) if time > 0.02)
@@ -78,7 +84,7 @@ def test_twice_the_typical_delay_of_the_multiplexer_leaves_the_rail_up(design):
     bench = next(item for item in slower["simulation_spec"]["testbenches"] if item["id"] == "usb-transitions-heavy")
     twice = {"switchover_delay_1v8": 35.4e-6, "switchover_delay": 12.4e-6, "switchover_delay_5v": 16e-6}
     bench["corners"][0].setdefault("parameters", {})["U3"] = twice
-    lowest = {check["name"]: check["value"] for check in service.solve(slower, {"bench": bench["id"], "corner": bench["corners"][0]["id"]}).checks()}["handover-minimum"]
+    lowest = {check["name"]: check["value"] for check in solve_design(slower, bench["id"], bench["corners"][0]["id"]).checks()}["handover-minimum"]
     assert observed(bench["id"], bench["corners"][0]["id"])[0]["handover-minimum"]["value"] == pytest.approx(3.258, abs=1e-3)
     assert lowest == pytest.approx(3.237, abs=1e-3)
 
@@ -147,7 +153,7 @@ def test_an_insertion_that_does_not_take_place_is_noticed(design, corner):
     opened = deepcopy(design)
     bench = next(bench for bench in opened["simulation_spec"]["testbenches"] if bench["id"] == "accessory-insertion")
     next(item for item in bench["corners"] if item["id"] == corner)["faults"] = {"F1": "open"}
-    checks = {check["name"]: check["status"] for check in service.solve(opened, {"bench": bench["id"], "corner": corner}).checks()}
+    checks = {check["name"]: check["status"] for check in solve_design(opened, bench["id"], corner).checks()}
     assert checks == {"insertion-arrived": "fail", "insertion-i2t": "pass", "converter-input": "pass"}
 
 
@@ -231,11 +237,11 @@ def test_rejects_unrelated_stress_characterization(design, index, field, value):
 def test_characterization_changes_simulated_relay_current(design):
     stress = importlib.import_module("stress")
     varied = stress.sensitivity_design(stress.example_inputs())
-    low = service.run(varied, {"bench": "door-stress", "corner": "U1-gpio_r-low"})
-    high = service.run(varied, {"bench": "door-stress", "corner": "U1-gpio_r-high"})
-    assert low["status"] == high["status"] == "simulated"
-    low_check = next(c for c in low["checks"] if c["name"] == "led-on")
-    high_check = next(c for c in high["checks"] if c["name"] == "led-on")
+    low = solve_design(varied, "door-stress", "U1-gpio_r-low")
+    high = solve_design(varied, "door-stress", "U1-gpio_r-high")
+    assert low.wave["engine"] == high.wave["engine"] == "ngspice"
+    low_check = next(c for c in low.checks() if c["name"] == "led-on")
+    high_check = next(c for c in high.checks() if c["name"] == "led-on")
     assert low_check["value"] != high_check["value"]
 
 
@@ -269,8 +275,8 @@ def test_efficiency_and_multiple_capacitors_vary_one_at_a_time(design):
     assert corners["C25-high"]["parameters"]["U2"]["efficiency"] == pytest.approx(0.8)
     assert corners["C25-high"]["variations"]["C24"]["derating"] == pytest.approx(0.7)
     assert corners["C24-low"]["variations"]["C25"]["derating"] == pytest.approx(0.6)
-    result = service.run(varied, {"bench": "door-stress", "corner": "U2-efficiency-low"})
-    assert result["status"] == "simulated", result
+    solution = solve_design(varied, "door-stress", "U2-efficiency-low")
+    assert solution.wave["engine"] == "ngspice" and solution.checks()
 
 
 @pytest.mark.parametrize(("input_v", "output_v", "load_a"), [
