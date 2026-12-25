@@ -146,12 +146,32 @@ def _constant(seconds: float) -> Callable[[str], str]:
     return lambda _voltage: f"{seconds:.17g}"
 
 
+def _all(*conditions: str) -> str:
+    """Short-circuit conjunction for 0/1 expressions, preserving left-to-right variable order."""
+    expression = conditions[-1]
+    for condition in reversed(conditions[:-1]):
+        expression = f"({condition} ? {expression} : 0)"
+    return expression
+
+
+
+def _any(*conditions: str) -> str:
+    """Short-circuit disjunction for 0/1 expressions, preserving left-to-right variable order."""
+    expression = conditions[-1]
+    for condition in reversed(conditions[:-1]):
+        expression = f"({condition} ? 1 : {expression})"
+    return expression
+
+
+
 def _published(at_1v8: float, at_3v3: float, at_5v: float) -> Callable[[str], str]:
     """Interpolate between typical values published for 1.8, 3.3 and 5 V inputs."""
-    return lambda voltage: (
-        f"({at_1v8:.17g}+{at_3v3 - at_1v8:.17g}*min(max(({voltage}-1.8)/1.5,0),1)"
-        f"+{at_5v - at_3v3:.17g}*min(max(({voltage}-3.3)/1.7,0),1))")
+    def interpolate(voltage: str) -> str:
+        first = f"({voltage}<=1.8 ? 0 : min(({voltage}-1.8)/1.5,1))"
+        second = f"({voltage}<=3.3 ? 0 : min(({voltage}-3.3)/1.7,1))"
+        return f"({at_1v8:.17g}+{at_3v3 - at_1v8:.17g}*{first}+{at_5v - at_3v3:.17g}*{second})"
 
+    return interpolate
 
 _UNSETTLED = ("there is no settled start. An input falls below its lockout when it carries the load, or the load pulls PR1 or MODE "
               "across a threshold. Declare the voltage of the output in initial_v, for example 0 V, to see how such a supply behaves")
@@ -197,7 +217,7 @@ class _BreakBeforeMake:
         return f"mux{role}z{self._index}"
 
     def _volts(self, net: str) -> str:
-        return f"v({net},{self._ground})"
+        return f"v({net})" if self._ground == "0" else f"v({net},{self._ground})"
 
     def _is(self, role: str) -> str:
         return f"({yes(self._node(role))})"
@@ -258,16 +278,16 @@ class _BreakBeforeMake:
             for role in ("high", "manual"):
                 self._follow(role, *levels[role])
             keeps = self._repeat("second", self._leads(starts["valid1"], starts["valid2"], self._answer("second"), _AT_START))
-            at_start = f"({starts['manual']} || {starts['high']} ? {at_start} : {keeps})"
+            at_start = f"({_any(starts['manual'], starts['high'])} ? {at_start} : {keeps})"
         higher = self._decide("second", self._leads(valid1, valid2, self._done("second")), at_start)
-        return {1: f"({valid1} && ({manual} ? {high} : !{high} && !{higher}))",
-                2: f"({valid2} && !{high} && ({manual} || {higher}))"}
+        return {1: _all(valid1, f"({manual} ? {high} : {_all(f'!{high}', f'!{higher}')})"),
+                2: _all(valid2, f"!{high}", _any(manual, higher))}
 
     def _leads(self, valid1: str, valid2: str, last: str, inside: int = 1) -> str:
         """Whether IN2 is the higher input. One below its lockout does not take part in the comparison."""
         first, second = self._inputs.values()
         higher = self._hysteresis(f"v({second},{first})", -self._limits["input1_margin"], self._limits["input2_margin"], last, inside)
-        return f"({valid1} && {valid2} ? {higher} : ({valid1} ? 0 : ({valid2} ? 1 : {last})))"
+        return f"({valid1} ? ({valid2} ? {higher} : 0) : ({valid2} ? 1 : {last}))"
 
     def _repeat(self, role: str, question: str) -> str:
         """A yes or no in an operating point. The solver repeats the question with the voltages that follow from the answer.
@@ -301,7 +321,7 @@ class _BreakBeforeMake:
             f"b{node} 0 {node} i=time>0 ? -{way} : {signal}-({way}<1 ? {leaves:.17g}+{low / 100:.17g}*({way}-1)"
             f" : ({way}<2 ? {leaves:.17g}+{arrives - leaves:.17g}*({way}-1) : {arrives:.17g}+{low:.17g}*({way}-2)))")
         self._settled[role] = f"min(max({way}-1,0),1)"
-        self._between.append(f"({way}>1 && {way}<2 ? 1 : 0)")
+        self._between.append(_all(f"({way}>1)", f"({way}<2)"))
 
     def _engage(self, path: int, chosen: str) -> None:
         """Decide whether a path may turn on or stay on, and time both."""
@@ -312,22 +332,24 @@ class _BreakBeforeMake:
         between = f"({engaged} ? {self._done(f'blocked{path}')} : 1)"
         blocked = self._decide(
             f"blocked{path}", f"!{chosen} ? 1 : {self._hysteresis(above, low, high, between)}",
-            f"!{chosen} || {above}>{low + _slack(low, high):.17g}")
+            _any(f"!{chosen}", f"({above}>{low + _slack(low, high):.17g})"))
         # A path that conducts rides out reverse current. The response time ends when the current ends.
         rides_out = p["reverse_response"] - _OPENING * self._within_s
-        reverse = self._state(f"reverse{path}", (f"{on} && {blocked} ? 1/{rides_out:.17g}"
+        reverse = self._state(f"reverse{path}", (f"{_all(on, blocked)} ? 1/{rides_out:.17g}"
                                                  f" : {self._at_once(f'reverse{path}', '0')}"), "0")
         last, own, other = (self._done(role) for role in (f"engaged{path}", f"on{path}", f"on{3 - path}"))
-        ready = f"({chosen} && !{blocked} && {other}<{_OPEN} && {own}<{_OPEN})"
+        ready = _all(chosen, f"!{blocked}", f"({other}<{_OPEN})", f"({own}<{_OPEN})")
         timer, empty = self._timer(path, ready, engaged)
         self._decide(
             f"engaged{path}",
-            (f"!({chosen} && {other}<{_OPEN}) ? 0 : ({blocked} ? ({on} && {reverse}<1 ? {last} : 0)"
-             f" : ({empty} && {own}<{_OPEN} ? 1 : {last}))"),
-            f"{chosen} && !{blocked}")
-        self._decide(f"on{path}", f"{engaged} && {timer}>=1", engaged, _GATE_FACTOR * self._within_s)
-        moved = self._moved(f"on{path}")
-        self._function(f"gate{path}", f"{moved}^2*(3-2*{moved})")
+            (f"!{_all(chosen, f'({other}<{_OPEN})')} ? 0 : ({blocked} ? ({_all(on, f'({reverse}<1)')} ? {last} : 0)"
+             f" : ({_all(empty, f'({own}<{_OPEN})')} ? 1 : {last}))"),
+            _all(chosen, f"!{blocked}"))
+        self._decide(f"on{path}", _all(engaged, f"({timer}>=1)"), engaged, _GATE_FACTOR * self._within_s)
+        offset = f"({own}-{_OPEN})"
+        travel = f"({offset}/{1 - 2 * _OPEN:g})"
+        gate = f"({offset}<=0 ? 0 : ({travel}>=1 ? 1 : {travel}^2*(3-2*{travel})))"
+        self._function(f"gate{path}", gate)
         # In a long step the output can pass its input by the error that the solver allows, and across a few milliohms
         # that is a current which the circuit cannot produce. Nothing else reads this decision: it only makes the solver
         # repeat such a step in shorter ones. A real crossing remains there, and a false one becomes small.
@@ -346,9 +368,8 @@ class _BreakBeforeMake:
         charge = f"v({self._node(role)})"
         # Trap can jump back and forth across the empty band in long steps. Watching only
         # the magnitude misses those jumps as soon as the first decision has settled.
-        waiting = f"{ready} && !{engaged}"
-        self._decide(f"clearing{path}", f"{waiting} && {charge}>={_EMPTY}", "0", 4 * reset_s)
-        self._decide(f"returning{path}", f"{waiting} && {charge}<=-{_EMPTY}", "0", 4 * reset_s)
+        self._decide(f"clearing{path}", _all(ready, f"!{engaged}", f"({charge}>={_EMPTY})"), "0", 4 * reset_s)
+        self._decide(f"returning{path}", _all(ready, f"!{engaged}", f"({charge}<=-{_EMPTY})"), "0", 4 * reset_s)
         delay = self._times.switchover(self._volts(self._inputs[path]))
         rest = str(scale * _FINISHED)
         self._state(role, (f"{engaged} ? min({scale:.17g}/{delay},{self._at_once(role, rest)})"
@@ -360,10 +381,10 @@ class _BreakBeforeMake:
             # At this resolution one wide gate step can cover the end of the delay and
             # the first current. Resolve the same crossing in one decision lag. This
             # observer only controls steps; it never enables the gate.
-            self._decide(f"timed{path}", f"{engaged} && {phase}>=1", engaged, self._within_s / 4)
+            self._decide(f"timed{path}", _all(engaged, f"({phase}>=1)"), engaged, self._within_s / 4)
         if "switchover_delay_1v8" in self._limits and self._times.shortest < self._times.longest_switch:
             self._sample_delay(path, delay, phase)
-        return phase, f"abs({charge})<{_EMPTY}"
+        return phase, f"(abs({charge})<{_EMPTY})"
 
     def _sample_delay(self, path: int, delay: str, phase: str) -> None:
         """Resolve changes of the TPS2116's rate while it times a transfer. The timer and gates never read these observers.
@@ -388,31 +409,33 @@ class _BreakBeforeMake:
         # available. The end of a moving interval still has to be resolved in one decision lag.
         varying = f"varying{path}"
         arming = f"min(2*{self._done(f'engaged{path}')},1)"
-        timing = f"{phase}<1"
+        timing = f"({phase}<1)"
         # A square has zero slope at rest. An absolute value can magnify rounding by centre/width
         # even on a constant input, costing steps throughout the delay.
         motion = f"(({level}-{past})*{centre / width:.17g})^2"
         self._decide(varying, f"{timing} ? min({motion},{arming}) : 0", "0", width / 4)
-        active = f"{self._is(f'engaged{path}')} && {timing}"
+        active = _all(self._is(f"engaged{path}"), timing)
         angle = self._function(f"angle{path}", f"{active} ? {radians:.17g}*ln({normalized}) : 0")
         for projection in ("sin", "cos"):
-            target = f"0.5+0.5*{self._done(varying)}*{projection}({angle})"
+            # Returning angle at ±0 for sin preserves signed zero and the unit slope at zero.
+            wave = f"({angle} ? {projection}({angle}) : {angle})" if projection == "sin" else f"{projection}({angle})"
+            target = f"0.5+0.5*{self._done(varying)}*{wave}"
             self._decide(f"{projection}{path}", target, "0.5", width / 2)
 
     def _warm_start(self, conducting: str, output: str) -> str:
         """Remember the last accepted rail choice before either gate conducts, through the whole turn-off."""
         # An outgoing gate can still be moving even with zero current. Only a fresh timer well into
         # its delay may write the choice. Keep sampling until the very last step with both gates open.
-        timing = " || ".join(f"({self._is(f'engaged{path}')} && v({self._node(f'timer{path}')})>=0.5)"
-                             for path in self._inputs)
-        sample = self._function("sample", f"!{conducting} && ({timing})")
+        timing = _any(*(_all(self._is(f"engaged{path}"), f"(v({self._node(f'timer{path}')})>=0.5)")
+                        for path in self._inputs))
+        sample = self._function("sample", _all(f"!{conducting}", timing))
         charged = f"({output}>={self._limits['restart_voltage']:.17g})"
         # Keep steps short as the unpowered rail discharges through the threshold. Arm this
         # observer while conducting, then follow only the first fall, not every ripple.
         # Only during sampling can either crossing change the choice or make it uncertain.
         node, shared = self._node("charged"), self._node("reference")
-        watch = f"{conducting} || ({charged} && ({sample} || {self._is('charged')}))"
-        self._lines += decision(node, shared, watch, self._within_s, f"{conducting} || {charged}")
+        watch = _any(conducting, _all(charged, _any(sample, self._is("charged"))))
+        self._lines += decision(node, shared, watch, self._within_s, _any(conducting, charged))
         self._lines += doubt(node, shared, self._within_s, f"{sample} ? {charged} : {held(node)}")
         warm, control = self._node("warm"), self._node("restart")
         initial = "1m" if self._output_held else "-1m"
@@ -437,14 +460,14 @@ class _BreakBeforeMake:
         supply = self._function("supply", f"{self._volts(second)}+v({first},{second})*{self._done('on1')}")
         # During the gap the ramp resets irrespective of the rail. A warm handover bypasses
         # the ramp; it cannot leave a half-reset ramp if the rail falls just as the gate opens.
-        conducting = f"({self._done('on1')}>={_OPEN} || {self._done('on2')}>={_OPEN})"
+        conducting = _any(f"({self._done('on1')}>={_OPEN})", f"({self._done('on2')}>={_OPEN})")
         warm = self._warm_start(conducting, output)
-        cold = f"{conducting} && !{warm}"
+        cold = _all(conducting, f"!{warm}")
         reset = f"{self._times.ramp_start:.17g}"
         if self._times.ramp_start > -1:
             # A short lead is the negative part of the same line. Switching away
             # from 1/lead after crossing zero could skip most of the ramp in one step.
-            self._decide("rises", f"{cold} && {ramp}>=0")
+            self._decide("rises", _all(cold, f"({ramp}>=0)"))
             climb = f"1/{self._times.ramp(supply)}"
             # At zero the first current depends on tiny increments of this line.
             # Against the large decision reference they can round away in the charge.
@@ -468,13 +491,15 @@ class _BreakBeforeMake:
     def _conduct(self, path: int) -> None:
         supply, amperes = self._inputs[path], self._node(f"amperes{path}")
         drop = f"v({supply},{self._output})"
-        below_ceiling = self._function(
-            f"head{path}", f"{drop}-(1-min(max(v({self._node('ramp')}),0),1))*{self._volts(supply)}")
+        ramp = f"v({self._node('ramp')})"
+        ceiling = f"({ramp}<=0 ? 0 : ({ramp}>=1 ? 1 : {ramp}))"
+        below_ceiling = self._function(f"head{path}", f"{drop}-(1-{ceiling})*{self._volts(supply)}")
         # A ramp limits forward current. Only the actual pin voltage can drive reverse current.
         starting = f"max({below_ceiling},0)+{self._moved('finished')}*min({drop},0)"
         running = f"v({self._node(f'gate{path}')})*({self._is('warm')} ? {drop} : {starting})"
         # The operating point describes settled supplies, without the gates in between.
-        current = f"(time>0 ? {running} : {self._at_rest(path, drop)})/{self._limits['on_resistance']:.17g}"
+        resistance = f"{self._limits['on_resistance']:.17g}"
+        current = f"time>0 ? ({running})/{resistance} : ({self._at_rest(path, drop)})/{resistance}"
         # The current is measured beside the path. A 0 V source within the path would also collect the rounding
         # errors of all capacitor currents at its input, and the solver would stop at a short step.
         self._lines += [

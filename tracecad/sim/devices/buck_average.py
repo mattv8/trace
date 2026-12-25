@@ -490,7 +490,9 @@ def _negative_diode(current: str) -> str:
 
 def _stale_drive(scope: Scope, p: dict) -> str:
     """A stopped stage multiplies its drive by zero, even if the diodes still carry current."""
-    return f"time<=0 && {running_share(scope)}==0 && abs({scope.state('switched')})>{number(p['peak_limit'])}"
+    stopped = f"{running_share(scope)}==0"
+    driven = f"abs({scope.state('switched')})>{number(p['peak_limit'])}"
+    return f"(time<=0 ? ({stopped} && {driven}) : 0)"
 
 
 def _plausibility(scope: Scope, pins: Pins, p: dict, output_held: bool) -> list[str]:
@@ -521,7 +523,8 @@ def _plausibility(scope: Scope, pins: Pins, p: dict, output_held: bool) -> list[
     witness = f"min(max(({excess})/{number(p['diode_voltage'])},0),0.5)"
     invalid = _negative_diode(f"min({scope.state('below')},{scope.state('back')})")
     monitor = f"({invalid} ? 2+1e6*({witness}) : {witness})"
-    checked = monitor if output_held else f"time<=0 && {broken}>1 ? 2 : {monitor}"
+    # Keep the result branches in place; only the operating-point predicate is lazy.
+    checked = monitor if output_held else f"(time<=0 ? {broken}>1 : 0) ? 2 : {monitor}"
     return [_define(scope, "impossible", f"{_stale_drive(scope, p)} ? 2 : ({checked})")]
 
 
