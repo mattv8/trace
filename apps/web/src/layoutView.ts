@@ -4,7 +4,10 @@ export interface LayerGroup { id: LayerGroupId; label: string; layers: LayoutLay
 export type LayoutPreset = 'all' | 'copper' | 'top' | 'bottom'
 export type LayerStatus = 'idle' | 'loading' | 'ready' | 'empty' | 'failed'
 export interface LayerState { status: LayerStatus; colour?: string }
-export interface SavedLayoutView { visibility: Record<string, boolean>; fills: Record<string, boolean>; flipped: boolean; labels: boolean }
+export interface SavedLayoutView { visibility: Record<string, boolean>; fills: Record<string, boolean>; flipped: boolean; labels: boolean; field?: SavedFieldDisplay }
+/** How Layout and 3D View show Lab results. Opacities are 0 to 1. */
+export interface SavedFieldDisplay { shownInLayout: boolean; shownIn3D: boolean; kicadOpacity: number; modelOpacity: number; board: boolean; components: boolean }
+export const defaultFieldDisplay: SavedFieldDisplay = { shownInLayout: false, shownIn3D: false, kicadOpacity: 0.35, modelOpacity: 0.85, board: true, components: true }
 
 const groupNames: Record<LayerGroupId, string> = {
   board: 'Board', top: 'Top', inner: 'Inner copper', bottom: 'Bottom', documentation: 'Documentation',
@@ -82,6 +85,23 @@ function booleanRecord(value: unknown): Record<string, boolean> {
   return result
 }
 
+function savedFieldDisplay(value: unknown): SavedFieldDisplay | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const flag = (key: 'shownInLayout' | 'shownIn3D' | 'board' | 'components') => {
+    const saved = record[key]
+    return typeof saved === 'boolean' ? saved : defaultFieldDisplay[key]
+  }
+  const opacity = (key: 'kicadOpacity' | 'modelOpacity') => {
+    const saved = record[key]
+    return typeof saved === 'number' && saved >= 0 && saved <= 1 ? saved : defaultFieldDisplay[key]
+  }
+  return {
+    shownInLayout: flag('shownInLayout'), shownIn3D: flag('shownIn3D'), board: flag('board'), components: flag('components'),
+    kicadOpacity: opacity('kicadOpacity'), modelOpacity: opacity('modelOpacity'),
+  }
+}
+
 export function parseSavedView(raw: string | null): SavedLayoutView {
   const defaults: SavedLayoutView = { visibility: {}, fills: {}, flipped: false, labels: false }
   if (!raw) return defaults
@@ -89,11 +109,13 @@ export function parseSavedView(raw: string | null): SavedLayoutView {
     const value: unknown = JSON.parse(raw)
     if (!value || typeof value !== 'object' || Array.isArray(value)) return defaults
     const record = value as Record<string, unknown>
+    const field = savedFieldDisplay(record.field)
     return {
       visibility: booleanRecord(record.visibility),
       fills: booleanRecord(record.fills),
       flipped: typeof record.flipped === 'boolean' ? record.flipped : false,
       labels: typeof record.labels === 'boolean' ? record.labels : false,
+      ...(field ? { field } : {}),
     }
   } catch {
     return defaults

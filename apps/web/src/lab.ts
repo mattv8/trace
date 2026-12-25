@@ -1,3 +1,4 @@
+import type { FieldRunState } from './fieldApi'
 import type { EvidenceMethod } from './labFirmware'
 
 export type LabSettings = Record<string, string | number>
@@ -21,15 +22,36 @@ export type LabBackend = {
   detail: string
 }
 
+export type LabBenchSource = { id: string; net: string; value: number | null; resistance_ohm: number | null }
+
 export type LabBench = {
   id: string
   corners: string[]
+  analysis?: string
+  duration_s?: number | null
+  step_s?: number | null
+  sources?: LabBenchSource[]
 }
+
+// The parts of a design's simulation_spec that the page reads.
+export type LabSimulationSpec = {
+  ground?: string
+  testbenches?: {
+    id: string
+    sources?: { id: string; kind: string; return_net?: string | null }[]
+    corners?: { id: string; sources?: Record<string, number>; source_resistance_ohm?: Record<string, number> }[]
+    sweep?: { source?: string | null } | null
+    solver?: { record_from_s?: number | null } | null
+  }[]
+}
+
+export type LabGeneratorEcho = { text: string; net: string; ref: string | null; pad: string | null }
 
 export type LabDiagnostic = {
   code: string
   message: string
   ref?: string
+  source?: string
 }
 
 export type LabCoverage = Record<string, number | string | boolean | string[] | { covered: number; total: number }>
@@ -98,9 +120,10 @@ export type LabReport = {
   events: LabEvent[]
   featured?: string[]
   stimulus?: LabStimulus
+  generator?: LabGeneratorEcho
   diagnostics?: LabDiagnostic[]
   coverage?: LabCoverage
 }
 
-export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null }
+export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState }
 export type LabStoredResult = { id: string; revision: string; created: string; source: LabResultSummary['source']; report: LabReport; additional_diagnostics?: LabDiagnostic[] }
