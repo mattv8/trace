@@ -7,9 +7,16 @@ import numpy as np
 from parasitics_boards import BoardText
 from shapely.geometry import box
 
+from tracecad.fields import Room
 from tracecad.sim.parasitics.stack import Stackup
 
 DATA = Path(__file__).parent / "data/fields"
+MIB = 2**20
+ROOM = Room(threads=2, memory_bytes=1400 * MIB, seconds_left=lambda: 1e9)  # That of a container with 2 GB, and no time limit near.
+
+
+def quiet(_text: str, _share: float) -> None:
+    pass
 
 
 def reference(name: str) -> dict:

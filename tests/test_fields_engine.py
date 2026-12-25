@@ -8,18 +8,20 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from fields_boards import MIB, ROOM, quiet
+from recorded import record
 from scipy.sparse.linalg import LinearOperator, gmres
 
-from tracecad.fields import METHOD, Options, calculate, engine, kernels
+from tracecad.fields import METHOD, Options, calculate, engine, memory, volumes
 from tracecad.fields.board import Board
 from tracecad.fields.conduction import Copper
 from tracecad.fields.currents import linked_by, patterns_of
 from tracecad.fields.dataset import read
 from tracecad.fields.options import stack_of
+from tracecad.fields.response import MOST_RATES, Response, respond_at
 from tracecad.fields.run import Run
 from tracecad.fields.solution import Solution
 from tracecad.sim.placement import Placed, place
-from tracecad.sim.record import record
 
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 
@@ -46,7 +48,7 @@ def _read(found, folder):
 
 @pytest.fixture(scope="module")
 def picture(feed, tmp_path_factory):
-    found = calculate(*feed, Options(), lambda text, share: None)
+    found = calculate(*feed, Options(), quiet, ROOM)
     folder = tmp_path_factory.mktemp("fields")
     return found, *_read(found, folder), (folder / "data.trcf").stat().st_size
 
@@ -156,7 +158,7 @@ def test_flat_parts_make_no_hot_spots(picture):
 @pytest.mark.parametrize("most_bytes", [2**20, 2 * 2**20])
 def test_small_files_keep_every_peak(feed, picture, tmp_path, monkeypatch, most_bytes):
     monkeypatch.setattr(engine, "MOST_BYTES", most_bytes)
-    found = calculate(*feed, Options(heights_mm=(0.5, -0.5)), lambda text, share: None)
+    found = calculate(*feed, Options(heights_mm=(0.5, -0.5)), quiet, ROOM)
     header, values = _read(found, tmp_path)
     assert (tmp_path / "data.trcf").stat().st_size <= most_bytes
     assert header["magnetic"][0]["highest"] == pytest.approx(picture[1]["magnetic"][0]["highest"], rel=0.03)
@@ -183,12 +185,15 @@ def test_the_electric_field_beside_a_track(picture):
     assert row[middle - 4:middle + 4].max() == pytest.approx(18.6, rel=0.15)
 
 
-def _solution(feed, pitch, divisions):
+def _run(feed):
     design, path, recorded, placed = feed
     stack, _ = stack_of(design, Options(), ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"], 1.6)
-    board = Board.read(design, path, stack)
-    run = Run.of(design, board, recorded, placed)
-    return Solution.of(Copper(board, pitch, divisions), "tran", recorded.x, run.amperes, run.joined, lambda text, share: None)
+    return Run.of(design, Board.read(design, path, stack), recorded, placed)
+
+
+def _solution(feed, pitch, divisions):
+    run = _run(feed)
+    return Solution.of(Copper(run.board, pitch, divisions), "tran", run.record.x, run.amperes, run.joined, lambda text, share: None)
 
 
 @pytest.mark.parametrize("hertz", [2.2e4, 7e5, 1.3e7])
@@ -225,45 +230,162 @@ def test_a_finer_mesh_changes_no_ranked_value_by_more_than_the_stated_error(feed
     assert 100 * difference <= mesh["error_pct"] and not unsure
 
 
-def test_no_mesh_begins_that_would_end_after_the_limit(feed, monkeypatch):
-    """The first mesh takes 1 s here, so the second is expected to end at 3.8 s. Meshes have 60 % of the time."""
-    solve, clock = Solution.of.__func__, [0.0]
-    monkeypatch.setattr(engine, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+ONE_HEIGHT, PICTURES_S = Options(heights_mm=(1.0,)), 5.0
 
-    def slow(cls, *given):
-        clock[0] += 1.0
-        return solve(cls, *given)
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Seconds that pass only with a mesh, 1 for each, and with the pictures, `PICTURES_S` as expected."""
+    solve, draw, clock = Solution.of.__func__, engine.Picture.field_set, SimpleNamespace(now=0.0, meshes=[])
+    monkeypatch.setattr(engine, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(engine, "expected_seconds", lambda *_: PICTURES_S - engine._DRAWING)
+
+    def slow(cls, copper, *given):
+        clock.now += 1.0
+        clock.meshes.append(copper.grid.pitch)
+        return solve(cls, copper, *given)
+
+    def slowly_drawn(picture, most_bytes):
+        clock.now += PICTURES_S
+        return draw(picture, most_bytes)
 
     monkeypatch.setattr(Solution, "of", classmethod(slow))
-    ends = {}
-    for seconds in (6.0, 7.0):
-        clock[0] = 0.0
-        limits = calculate(*feed[:4], Options(heights_mm=(1.0,), max_seconds=seconds), lambda text, share: None).summary["limits"]
-        ends[seconds] = limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"]
-    assert ends == {6.0: (0.4, "time"), 7.0: (0.2, "agreement")}
+    monkeypatch.setattr(engine.Picture, "field_set", slowly_drawn)
+    return clock
 
 
-def test_the_number_of_threads_changes_no_number(feed, tmp_path, monkeypatch):
+def _limits(feed, room, progress=quiet, options=ONE_HEIGHT):
+    return calculate(*feed, options, progress, room).summary["limits"]
+
+
+@pytest.mark.parametrize("beyond, pitch, limited", [(-0.1, 0.4, "time"), (0.1, 0.2, "agreement")])
+def test_no_mesh_begins_that_would_end_after_the_limit(feed, clock, beyond, pitch, limited):
+    """The second mesh has four times the cells."""
+    end = 1 + engine._SLOWER * 4 + PICTURES_S + beyond
+    limits = _limits(feed, replace(ROOM, seconds_left=lambda: end - clock.now))
+    assert (limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"]) == (pitch, limited)
+    assert ("There was no time for a second, finer mesh, so the error of this one is unknown." in limits["notes"]) == (limited == "time")
+
+
+def test_the_first_mesh_finishes_when_the_time_is_over(feed, clock):
+    mesh = _limits(feed, replace(ROOM, seconds_left=lambda: -100.0))["mesh"]
+    assert (mesh["pitch_mm"], mesh["limited_by"], mesh["error_pct"]) == (0.4, "time", None)
+
+
+def test_a_mesh_that_somebody_asked_for_keeps_to_the_limit_too(feed, clock):
+    mesh = _limits(feed, replace(ROOM, seconds_left=lambda: 3 - clock.now), options=replace(ONE_HEIGHT, mesh_mm=0.4))["mesh"]
+    assert (mesh["pitch_mm"], mesh["limited_by"], mesh["automatic"]) == (0.8, "time", False)
+
+
+@pytest.mark.parametrize("step", ["Return current under the tracks", "Magnetic field"])
+def test_a_limit_that_is_raised_in_the_middle_leads_to_the_finer_mesh(feed, clock, step):
+    """Also when the pictures of the coarse mesh have begun."""
+    limit, shares = SimpleNamespace(end=3.0), []
+
+    def progress(text, share):
+        shares.append(share)
+        if text == step:
+            limit.end = 1e6
+
+    mesh = _limits(feed, replace(ROOM, seconds_left=lambda: limit.end - clock.now), progress)["mesh"]
+    assert (mesh["pitch_mm"], mesh["limited_by"], clock.meshes) == (0.2, "agreement", [0.4, 0.2])
+    assert shares == sorted(shares) and shares[-1] == 1.0
+
+
+def test_the_note_at_the_limit_says_how_wrong_the_values_may_be(feed, clock, monkeypatch):
+    monkeypatch.setattr(engine, "_AGREE", 0.0)
+    end = 1 + 1 + engine._SLOWER * 4 + PICTURES_S - 0.1
+    limits = _limits(feed, replace(ROOM, seconds_left=lambda: end - clock.now))
+    assert (limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"], limits["mesh"]["error_pct"]) == (0.2, "time", 2.0)
+    assert "The time limit ended the refinement before two meshes agreed. Values may be wrong by up to 2.0 %." in limits["notes"]
+
+
+def test_memory_decides_how_fine_a_mesh_may_be(feed, monkeypatch):
+    monkeypatch.setattr(engine, "_AGREE", 0.0)
+    found = {mib: _limits(feed, replace(ROOM, memory_bytes=mib * MIB)) for mib in (300, 410, 1400)}
+    assert [(limits["mesh"]["pitch_mm"], limits["mesh"]["limited_by"]) for limits in found.values()] == [(0.4, "memory"), (0.2, "memory"), (0.1, "finest")]
+    assert "There was not enough memory for a second, finer mesh, so the error of this one is unknown." in found[300]["notes"]
+    assert any(note.startswith("The memory ended the refinement before two meshes agreed.") for note in found[410]["notes"])
+
+
+@pytest.mark.parametrize("analysis", ["tran", "op"])
+def test_a_finer_mesh_holds_no_more_than_was_expected(feed, analysis):
+    """Steady currents have no eddies, so there the planes and tracks count alone."""
+    run = _run(feed)
+    coarse, fine = (Solution.of(Copper(run.board, pitch, divisions), analysis, run.record.x, run.amperes, run.joined, quiet)
+                    for pitch, divisions in ((0.4, 2), (0.2, 3)))
+
+    def kept(solution):
+        eddies = solution.currents.eddies
+        vectors = 3 * 4 * MOST_RATES * len(solution.currents.eddy_course) * eddies.unknowns if eddies else 0
+        return vectors + memory._held([net.flow.planes for net in solution.currents.nets])
+
+    expected = memory.needed(run, coarse, 0.2, 3, 0) - memory.needed(run, coarse, 0.4, 2, 0)
+    assert kept(fine) - kept(coarse) < expected
+
+
+def test_a_long_record_leaves_less_memory_for_the_mesh(feed):
+    """The copper is the same, but the record has four million numbers more."""
+    run, solution = _run(feed), _solution(feed, 0.4, 2)
+    longer = replace(run, record=replace(run.record, nets={"V5": np.zeros(4_000_000)}))
+    assert memory.needed(longer, solution, 0.2, 3, 0) > memory.needed(run, solution, 0.2, 3, 0) + 32e6
+
+
+def test_one_side_of_the_board_after_the_other_gives_the_same_field(feed, monkeypatch):
+    levels, at_once = volumes.levels, []
+
+    def counted(bounds, step, depths, *sources):
+        at_once.append(len(depths))
+        return levels(bounds, step, depths, *sources)
+
+    monkeypatch.setattr(volumes, "levels", counted)
+    solution = _solution(feed, 0.4, 2)
+    given = solution, solution.copper.board.bounds, 1.6, (0.5, -0.5), 1e6
+    (both,), peak = volumes.magnetic_levels(*given, spare_bytes=1e12)
+    (single,), same_peak = volumes.magnetic_levels(*given, spare_bytes=0)
+    assert at_once == [2, 1, 1]
+    assert peak == same_peak and both["highest"] == single["highest"] and both["heights_mm"] == single["heights_mm"] == [0.5, -0.5]
+    np.testing.assert_array_equal(both["values"], single["values"])
+
+
+def test_a_known_response_changes_no_answer(feed):
+    """It only gives the search a start."""
+    currents = _solution(feed, 0.4, 2).currents
+    linked = linked_by(currents, currents.eddies, np.eye(currents.resistive))
+    nothing = Response(np.zeros((currents.eddies.unknowns, 0)), np.zeros(0), np.zeros((0, currents.resistive)), 0.0, ())
+    hertz, one = np.array([1e6]), np.eye(currents.resistive)[:, :1] + 0j
+    with_start, without = (currents.eddies.currents((found.shapes @ found.at_frequencies(hertz, one)[:, 0]).real)
+                           for found in (respond_at(currents.eddies, linked, (6e6, 6e5), known) for known in (currents.response, nothing)))
+    assert np.linalg.norm(with_start - without) < 0.02 * np.linalg.norm(without)
+
+
+def test_fewer_patterns_need_no_new_return_paths(feed):
+    solution = _solution(feed, 0.4, 2)
+    fewer = solution.with_patterns(2)
+    assert len(fewer.reduced.course) == 2 < len(solution.reduced.course)
+    assert fewer.returns is solution.returns
+
+
+def test_the_number_of_threads_changes_no_number(feed, tmp_path):
     files = []
-    for threads in (1, 2, 5):
-        monkeypatch.setattr(kernels, "THREADS", threads)
-        calculate(*feed, Options(), lambda text, share: None).write(tmp_path / "data.trcf")
+    for threads in (1, 2, 5, 8):
+        calculate(*feed, Options(), quiet, replace(ROOM, threads=threads)).write(tmp_path / "data.trcf")
         files.append((tmp_path / "data.trcf").read_bytes())
-    assert files[0] == files[1] == files[2]
+    assert all(file == files[0] for file in files)
 
 
 def test_nets_say_what_is_wrong_with_them(feed):
     design, path, recorded, placed = feed
     doubtful = replace(recorded, missing={"V5": "its source has no model"}, pads={pin: current for pin, current in recorded.pads.items() if pin[1] == "2"},
                        approximate={"GND": "An ideal part returns its current here."})
-    summary = calculate(design, path, doubtful, placed, Options(mesh_mm=0.4, heights_mm=(1.0,)), lambda text, share: None).summary
+    summary = calculate(design, path, doubtful, placed, Options(mesh_mm=0.4, heights_mm=(1.0,)), quiet, ROOM).summary
     assert summary["nets"]["V5"]["state"] == "missing" and "no model" in summary["nets"]["V5"]["reason"]
     assert summary["nets"]["GND"]["state"] == "approximate"
     assert summary["nets"]["GND"]["reason"].startswith("An ideal part returns its current here. ")
 
 
 def test_a_board_without_planes(tmp_path):
-    found = calculate(*_example("routed-return", {"bench": "step", "corner": "nominal"}), Options(), lambda text, share: None)
+    found = calculate(*_example("routed-return", {"bench": "step", "corner": "nominal"}), Options(), quiet, ROOM)
     header, _ = _read(found, tmp_path)
     assert {entry["form"] for entry in header["copper"]} == {"mesh"}
     first = {place["kind"]: place["value"] for place in reversed(header["places"])}
@@ -277,7 +399,7 @@ def test_small_signals_keep_their_phase(feed, tmp_path):
     pads = {("J1", "1"): ones, ("J1", "2"): -ones, ("J2", "1"): -ones, ("J2", "2"): ones, ("C1", "1"): 0 * ones, ("C1", "2"): 0 * ones}
     small = SimpleNamespace(analysis="ac", axis="Hz", x=hertz, nets={"V5": 1 + 0 * ones, "GND": 0 * ones}, pads=pads,
                             pad_volts={}, missing={}, approximate={})
-    header, values = _read(calculate(design, path, small, placed, Options(), lambda text, share: None), tmp_path)
+    header, values = _read(calculate(design, path, small, placed, Options(), quiet, ROOM), tmp_path)
     plane = _entry(header, "GND", "In1.Cu", "raster")
     course = values(header["bases"]["current"]["coefficients"])
     assert course.shape[1:] == (3, 2)
@@ -289,22 +411,23 @@ def test_steady_runs_have_no_eddies(feed, tmp_path):
     design, path, recorded, placed = feed
     first = replace(recorded, analysis="op", x=recorded.x[:1], nets={net: volts[:1] for net, volts in recorded.nets.items()},
                     pads={pin: current[:1] for pin, current in recorded.pads.items()}, pad_volts={pin: volts[:1] for pin, volts in recorded.pad_volts.items()})
-    header, values = _read(calculate(design, path, first, placed, Options(), lambda text, share: None), tmp_path)
+    header, values = _read(calculate(design, path, first, placed, Options(), quiet, ROOM), tmp_path)
     assert values(header["bases"]["current"]["coefficients"]).shape[1] == 1
     assert not any(place["kind"] == "detour" for place in header["places"])
 
 
 def test_options_refine_where_asked(feed):
     options = Options.from_json({"mesh_mm": 0.4, "refine": [{"net": "V5", "mesh_mm": 0.05}], "heights_mm": [1.0]})
-    coarse = calculate(*feed, Options(mesh_mm=0.4, heights_mm=(1.0,)), lambda text, share: None).summary["limits"]["mesh"]
-    fine = calculate(*feed, options, lambda text, share: None).summary["limits"]["mesh"]
+    coarse = calculate(*feed, Options(mesh_mm=0.4, heights_mm=(1.0,)), quiet, ROOM).summary["limits"]["mesh"]
+    fine = calculate(*feed, options, quiet, ROOM).summary["limits"]["mesh"]
     assert fine["triangles"] > 1.5 * coarse["triangles"] and fine["limited_by"] == "request"
 
 
 @pytest.mark.parametrize("options, message", [
     ({"detail": "superb"}, "detail"), ({"mesh_mm": 0}, "mesh_mm"), ({"mesh": 1}, "unknown option mesh"), ({"heights_mm": []}, "heights_mm"),
     ({"refine": [{"net": "V5"}]}, "refine"), ({"stack": {"layers": {}}}, "stack"), ({"heights_mm": [0.01]}, "heights_mm"), ({"detail": ["fine"]}, "detail"),
-    ({"mesh_mm": 10**400}, "mesh_mm"), ({"mesh_mm": float("nan")}, "mesh_mm"), ({"max_seconds": 601}, "max_seconds"), ({"heights_mm": [1.0] * 9}, "at most 8"),
+    ({"mesh_mm": 10**400}, "mesh_mm"), ({"mesh_mm": float("nan")}, "mesh_mm"), ({"max_seconds": 9.9}, "at least 10"), ({"max_seconds": float("inf")}, "at least 10"),
+    ({"max_seconds": float("nan")}, "at least 10"), ({"max_seconds": 10**400}, "at least 10"), ({"max_seconds": True}, "at least 10"), ({"heights_mm": [1.0] * 9}, "at most 8"),
     ({"refine": [{"net": "V5", "mesh_mm": 0.1, "cell": 1}]}, "refine"), ({"refine": [{"net": "", "mesh_mm": 0.1}]}, "refine"),
     ({"refine": [{"box_mm": [3, 0, 1, 2], "mesh_mm": 0.1}]}, "box_mm"), ({"placement": "J1"}, "placement"), ({"placement": {"load:1": [["J1"], "1"]}}, "placement"),
     ({"stack": 5}, "^stack: "), ({"stack": {"layers": [1]}}, "^stack: "), ({"stack": {"assumed": True}}, "^stack: leave out assumed"),
@@ -312,6 +435,11 @@ def test_options_refine_where_asked(feed):
 def test_unusable_options_are_named(options, message):
     with pytest.raises(ValueError, match=message):
         Options.from_json(options)
+
+
+@pytest.mark.parametrize("seconds", [10, 1200.5, 1e300])
+def test_a_calculation_may_have_any_time(seconds):
+    assert Options.from_json({"max_seconds": seconds}).max_seconds == seconds
 
 
 def test_a_place_of_one_contact_with_two_pads(feed):

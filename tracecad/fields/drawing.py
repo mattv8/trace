@@ -9,7 +9,7 @@ where the picture is furthest off.
 import heapq
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 import numpy as np
@@ -20,6 +20,7 @@ from scipy.spatial import cKDTree
 
 from .conduction import twice_areas
 from .crew import side_by_side
+from .dataset import as_stored
 from .mesh import Mesh
 
 GOOD = 0.05  # Difference from the calculation from which on more triangles are not worth their room.
@@ -32,9 +33,7 @@ _TINY = 1e-30
 _NEAR, _FAR = 0.445948490915965, 0.091576213509771
 _FITTED = np.array([(a, a, 1 - 2 * a) for a in (_NEAR, _FAR)] + [(a, 1 - 2 * a, a) for a in (_NEAR, _FAR)] + [(1 - 2 * a, a, a) for a in (_NEAR, _FAR)])
 _FITTED_SHARES = np.tile([0.223381589678011, 0.109951743655322], 3)
-# The middles of the four triangles into which its sides' middles cut it. The fit does not know them.
-_CHECKED = np.array([(4, 1, 1), (1, 4, 1), (1, 1, 4), (2, 2, 2)]) / 6
-_CHECKED_SHARES = np.full(4, 0.25)
+_SIDES = np.array([(1, 1, 0), (0, 1, 1), (1, 0, 1)]) / 2  # Their middles, with a third of the area each, fit integrals of squares.
 _ROUNDING = 0.01  # Share of a net's drop that 16 bits may miss.
 _TRIANGLE_BYTES, _PLACE_BYTES = 6, 4
 
@@ -158,10 +157,9 @@ def drawn_on(piece: Piece, mesh: Mesh) -> Drawn:
     real = np.flatnonzero(twice_areas(own.points[own.triangles]) > 2 * _FLAT_MM2)
     if not len(real):
         return Drawn(mesh, np.zeros((len(mesh.points), *piece.density.shape[1:])), volts, error)
-    fitted, checked = _spread_over(mesh, own, real)
-    density = _corner_values(piece, mesh, fitted, nearest)
+    density = _corner_values(piece, mesh, _fit_places(mesh, own, real), nearest)
     if piece.strongest is not None:
-        error = max(error, _painted_error(piece, density, checked))
+        error = max(error, _painted_error(piece, density, _checked_places(replace(mesh, points=as_stored(mesh.points)), own, real)))
     return Drawn(mesh, density, volts, error)
 
 
@@ -174,22 +172,44 @@ class _Places:
     area: np.ndarray
 
 
-def _spread_over(mesh: Mesh, own: Mesh, real: np.ndarray) -> tuple[_Places, _Places]:
-    """Places for the fit, and others that check it, in these triangles of the calculation."""
-    corners = own.points[own.triangles[real]]
-    area, inside = twice_areas(corners) / 2, np.concatenate([_FITTED, _CHECKED])
-    shares = np.concatenate([_FITTED_SHARES, _CHECKED_SHARES])
-    count, among = len(inside), len(_FITTED)
+def _fit_places(mesh: Mesh, own: Mesh, real: np.ndarray) -> _Places:
+    """Places for the fit in these triangles of the calculation."""
+    corners, count = own.points[own.triangles[real]], len(_FITTED)
+    area = np.outer(twice_areas(corners) / 2, _FITTED_SHARES).ravel()
     if mesh is own:
-        rows = np.arange(len(real) * count)
-        vertices = np.repeat(own.triangles[real], count, axis=0)
-        weights = np.tile(inside, (len(real), 1))
-        between = sparse.csr_array((weights.ravel(), (np.repeat(rows, 3), vertices.ravel())), shape=(len(rows), len(mesh.points)))
-        place = rows
-    else:
-        between, place = _between(mesh, (inside @ corners).reshape(-1, 2))
-    number, kind = np.divmod(place, count)
-    return tuple(_Places(between[chosen], real[number[chosen]], (area[number] * shares[kind])[chosen]) for chosen in (kind < among, kind >= among))
+        rows, vertices = np.arange(len(area)), np.repeat(own.triangles[real], count, axis=0)
+        weights = np.tile(_FITTED, (len(real), 1))
+        between = sparse.csr_array((weights.ravel(), (np.repeat(rows, 3), vertices.ravel())), shape=(len(rows), len(own.points)))
+        return _Places(between, np.repeat(real, count), area)
+    between, place = _between(mesh, (_FITTED @ corners).reshape(-1, 2))
+    return _Places(between, real[place // count], area[place])
+
+
+def _checked_places(mesh: Mesh, own: Mesh, real: np.ndarray) -> _Places:
+    """Places at which the squared difference between a picture and the calculation adds up to its exact integral.
+
+    Both meshes cut the copper into pieces over which the picture is linear and the calculation constant, so the square of their
+    difference has the degree two.
+    """
+    corners, drawn = own.points[own.triangles[real]], mesh.points[mesh.triangles]
+    over = np.flatnonzero(twice_areas(drawn) > _FLAT_MM2)
+    drawn_shapes, own_shapes = shapely.polygons(drawn[over]), shapely.polygons(corners)
+    triangle, covering = shapely.STRtree(drawn_shapes).query(own_shapes, "intersects")
+    pieces, piece = _fans(shapely.intersection(own_shapes[triangle], drawn_shapes[covering]))
+    places, piece = (_SIDES @ pieces).reshape(-1, 2), np.repeat(piece, len(_SIDES))
+    return _Places(_from_corners(mesh, places, over[covering[piece]]), real[triangle[piece]],
+                   np.repeat(twice_areas(pieces) / 2 / len(_SIDES), len(_SIDES)))
+
+
+def _fans(shapes: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Convex shapes as triangles around their first corner, and the shape of each. Lines and points have none."""
+    whole = np.flatnonzero(shapely.get_type_id(shapes) == shapely.GeometryType.POLYGON)
+    points, ring = shapely.get_coordinates(shapely.get_exterior_ring(shapes[whole]), return_index=True)
+    first = np.flatnonzero(np.diff(ring, prepend=-1))
+    count = np.diff(np.append(first, len(points))) - 3  # Rings repeat their first point.
+    shape = np.repeat(np.arange(len(whole)), count)
+    second = np.arange(len(shape)) - np.repeat(np.cumsum(count) - count, count) + 1 + first[shape]
+    return np.stack([points[first[shape]], points[second], points[second + 1]], axis=1), whole[shape]
 
 
 def _corner_values(piece: Piece, mesh: Mesh, places: _Places, nearest: np.ndarray | None) -> np.ndarray:
@@ -253,9 +273,9 @@ def _largest(values: np.ndarray, course: np.ndarray) -> np.ndarray:
 def _painted_error(piece: Piece, density: np.ndarray, places: _Places) -> float:
     """What the picture misses, as a page paints it: the length mixed from the lengths at the corners of a triangle."""
     painted = places.between @ np.linalg.norm(density @ piece.strongest, axis=1)
-    calculated = np.linalg.norm(piece.density @ piece.strongest, axis=1)[places.triangle]
-    whole = float(places.area @ calculated**2)
-    return math.sqrt(float(places.area @ (painted - calculated) ** 2) / whole) if whole else 0.0
+    calculated = np.linalg.norm(piece.density @ piece.strongest, axis=1)
+    whole = float(twice_areas(piece.mesh.points[piece.mesh.triangles]) / 2 @ calculated**2)
+    return math.sqrt(float(places.area @ (painted - calculated[places.triangle]) ** 2) / whole) if whole else 0.0
 
 
 def _between(mesh: Mesh, places: np.ndarray) -> tuple[sparse.csr_array, np.ndarray]:
@@ -270,13 +290,18 @@ def _between(mesh: Mesh, places: np.ndarray) -> tuple[sparse.csr_array, np.ndarr
     beside = np.setdiff1d(np.arange(len(places)), place)
     if len(beside):
         place, triangle = np.concatenate([place, beside]), np.concatenate([triangle, tree.query_nearest(points[beside], all_matches=False)[1]])
-    a, b, c = (corners[real][triangle, corner] for corner in range(3))
-    (bx, by), (cx, cy), (x, y) = (b - a).T, (c - a).T, (places[place] - a).T
+    return _from_corners(mesh, places[place], real[triangle]), place
+
+
+def _from_corners(mesh: Mesh, places: np.ndarray, triangle: np.ndarray) -> sparse.csr_array:
+    """Values at places from those at the corners of the triangle that each lies in."""
+    vertices = mesh.triangles[triangle].T
+    a, b, c = mesh.points[vertices]
+    (bx, by), (cx, cy), (x, y) = (b - a).T, (c - a).T, (places - a).T
     whole = bx * cy - by * cx
     second, third = (x * cy - y * cx) / whole, (bx * y - by * x) / whole
-    shares, vertices = np.stack([1 - second - third, second, third]), mesh.triangles[real][triangle].T
-    rows = np.tile(np.arange(len(place)), 3)
-    return sparse.csr_array((shares.ravel(), (rows, vertices.ravel())), shape=(len(place), len(mesh.points))), place
+    shares, rows = np.stack([1 - second - third, second, third]), np.tile(np.arange(len(places)), 3)
+    return sparse.csr_array((shares.ravel(), (rows, vertices.ravel())), shape=(len(places), len(mesh.points)))
 
 
 def _at_vertices(mesh: Mesh, density: np.ndarray) -> np.ndarray:

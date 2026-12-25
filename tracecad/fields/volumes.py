@@ -6,13 +6,14 @@ the run is strongest, so that no track disappears between two points and pattern
 
 import math
 from collections.abc import Callable, Sequence
+from itertools import chain
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from .crew import side_by_side
 from .electric import Potentials
-from .magnetic import STEP_SHARE, by_depth, depth_of, levels
+from .magnetic import STEP_SHARE, by_depth, depth_of, level_bytes, levels
 from .solution import Peak, Solution
 from .sources import Moments, Upright
 
@@ -54,9 +55,11 @@ def strongest(field: np.ndarray, every: int, size: Callable[[np.ndarray], np.nda
 
 
 def magnetic_levels(solution: Solution, bounds: Bounds, thickness: float, heights: Sequence[float],
-                    most_bytes: float) -> tuple[list[dict], tuple[str, Peak, float] | None]:
+                    most_bytes: float, spare_bytes: float) -> tuple[list[dict], tuple[str, Peak, float] | None]:
     """One entry per distance from the board, with the highest value above copper away from parts. The second result is that
-    value at the lowest height above the board, with the net it belongs to, and that height."""
+    value at the lowest height above the board, with the net it belongs to, and that height.
+
+    `most_bytes` belong to the file. If both sides of the board do not fit into `spare_bytes` of memory, one comes after the other."""
     mixing = solution.reduced.mixing
     if not mixing.shape[1]:
         return [], None
@@ -69,7 +72,10 @@ def magnetic_levels(solution: Solution, bounds: Bounds, thickness: float, height
         every = math.ceil(wanted / (STEP_SHARE * abs(group[0])))
         step = wanted / every
         slices, highest = [], []
-        for height, level in zip(group, levels(bounds, step, [depth_of(height, thickness) for height in group], pieces, uprights)):
+        is_tight = level_bytes(bounds, step, len(group), pieces, uprights)[0] > spare_bytes
+        depths = [depth_of(height, thickness) for height in group]
+        at_once = [[depth] for depth in depths] if is_tight else [depths]
+        for height, level in zip(group, chain.from_iterable(levels(bounds, step, some, pieces, uprights) for some in at_once)):
             slices.append(strongest(level.everywhere(), every, lambda vectors: solution.peaks(vectors, coarse=True)[0]))
             size, sample = solution.peaks(np.moveaxis(level.at(places), 0, -1))
             best = int(size.argmax())
@@ -90,7 +96,7 @@ def electric_levels(solution: Solution, potentials: Potentials, course: np.ndarr
         slices = [strongest(potentials.at_height(height), every, lambda vectors: solution.lengths(vectors, course)) for height in group]
         return _entry(origin, every * pitch, group, np.stack(slices, axis=1), None)
 
-    return list(side_by_side(lambda task: at(*task), zip(groups, square_sizes(bounds, groups, len(course), most_bytes))))
+    return list(side_by_side(lambda task: at(*task), zip(groups, square_sizes(bounds, groups, len(course), most_bytes)), potentials.level_bytes))
 
 
 def electric_surface(solution: Solution, potentials: Potentials, course: np.ndarray, origin: tuple[float, float], pitch: float,

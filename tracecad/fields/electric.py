@@ -25,6 +25,8 @@ _CONCENTRATION = 1.0  # Fitted to `lines.py`: how much closer charge sits togeth
 _TOLERANCE = 5e-3
 _MOST_STEPS = 200
 _MM_PER_M = 1e3
+_REAL, _COMPLEX = 4, 8  # Bytes of a number in single precision.
+_TRANSFORMS = 4
 
 
 class Plates:
@@ -52,6 +54,11 @@ class Plates:
         mean = [sum(pair) / 2 for pair in _beside(stack)]
         narrow = (1 / np.clip(np.stack(shares), _LEAST_SHARE, 1) - 1) * _CONCENTRATION * grid.pitch / math.pi
         self._crowded = (narrow / np.array(mean)[:, None, None]).astype(np.float32)
+
+    @property
+    def _solving_bytes(self) -> int:
+        """What the solution for one pattern holds at once, mostly transforms of all layers."""
+        return _TRANSFORMS * _COMPLEX * len(self._names) * self._space.frequencies
 
     def _solve(self, volts: np.ndarray) -> np.ndarray:
         """Relative charge density, V / mm, that holds every cell of copper at its net's voltage."""
@@ -94,7 +101,7 @@ class Plates:
             return np.stack([sum(self._soft[layer, other] * spectra[other] for other in range(len(spectra))) for layer in (0, -1)])
 
         sides = []
-        for side in side_by_side(outer, patterns.T):
+        for side in side_by_side(outer, patterns.T, self._solving_bytes):
             sides.append(side)
             progress(len(sides) / patterns.shape[1])
         return Potentials(self, np.stack(sides).astype(np.complex64))
@@ -105,6 +112,11 @@ class Potentials:
 
     def __init__(self, plates: Plates, sides: np.ndarray):
         self._plates, self._sides = plates, sides
+
+    @property
+    def level_bytes(self) -> int:
+        """What the field at one height needs, with the copy in which its strongest points are looked for."""
+        return 2 * 3 * _REAL * len(self._sides) * self._plates.grid.cells
 
     def at_height(self, height: float) -> np.ndarray:
         """V / mm [pattern, i, j, x y up] in the middle of all cells: above the upper copper, or below the lower one if negative."""

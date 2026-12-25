@@ -1,9 +1,10 @@
 """One calculation at one mesh: all currents with their course, and the numbers by which two meshes are compared."""
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import cached_property
+from itertools import chain
 
 import numpy as np
 import shapely
@@ -14,6 +15,7 @@ from scipy.spatial import cKDTree
 from .basis import Metric, Reduced, reduce
 from .board import Board, Pin, disc
 from .conduction import Copper, Drive, Flow, MeshFlow, twice_areas
+from .crew import side_by_side
 from .currents import Currents, NetCurrents, closing_parts, currents_of, linked_by
 from .raster import coverage
 from .response import respond_at
@@ -148,6 +150,12 @@ class Solution:
         """The few patterns that the data set holds. Every number shown comes from them."""
         return reduce(self.course, self.metric, PATTERN_ERROR, self.most_patterns)
 
+    def with_patterns(self, most: int) -> "Solution":
+        """The same solution with no more than so many patterns in the data set. Return paths do not depend on them."""
+        fewer = replace(self, most_patterns=most)
+        fewer.__dict__["_returns"] = self._returns
+        return fewer
+
     @cached_property
     def faces(self) -> np.ndarray:
         """Amperes through the faces of the planes for each of those patterns."""
@@ -170,15 +178,18 @@ class Solution:
         On triangles it is the mean over discs as large as squares of 0.2 mm, because a sharp corner has no finite one. On planes it is that of
         single cells, the finest of 0.2 mm, away from every edge, pad and hole: at a rim it would follow the mesh.
         """
-        mixing, result = self.reduced.mixing, {}
-        for net in self.currents.nets:
+        mixing, samples, faces = self.reduced.mixing, self.samples, self.faces if self.currents.planes else None
+        del samples, faces  # Every net needs them, so they have to be there before the nets part.
+
+        def of(net: NetCurrents) -> Iterator[tuple[tuple[str, str, str], Peak]]:
             for flow, density in zip(net.flow.meshes, self.currents.off_planes(net, mixing)[0]):
                 if peak := self._mesh_peak(flow, density):
-                    result[net.net, flow.layer, "mesh"] = peak
+                    yield (net.net, flow.layer, "mesh"), peak
             for flow in net.flow.planes if self.currents.planes else ():
                 if peak := self._plane_peak(net, flow.layer):
-                    result[net.net, flow.layer, "raster"] = peak
-        return result
+                    yield (net.net, flow.layer, "raster"), peak
+
+        return dict(chain.from_iterable(side_by_side(lambda net: list(of(net)), self.currents.nets)))
 
     @property
     def densities(self) -> dict[str, Peak]:

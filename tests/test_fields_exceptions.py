@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from fields_boards import ROOM, quiet
 from parasitics_boards import FOUR_LAYERS, BoardText
 
 from tracecad.fields import Options, calculate, engine, multigrid, picture
@@ -40,7 +41,7 @@ def _pads(current, loop=None):
 def _summary(tmp_path, record, text=None, heights=(1.0,), **options):
     text = text or _board()
     design = {**text.design, "simulation_spec": {"ground": "GND"}}
-    return calculate(design, text.write(tmp_path), record, [], Options(heights_mm=heights, **options), lambda text, share: None).summary
+    return calculate(design, text.write(tmp_path), record, [], Options(heights_mm=heights, **options), quiet, ROOM).summary
 
 
 def _detours(summary):
@@ -80,7 +81,7 @@ def test_a_return_path_that_fails_is_named_and_the_others_stay(tmp_path, monkeyp
 def test_a_run_without_current_still_has_voltages_and_an_electric_field(tmp_path, pads):
     text = _board()
     design = {**text.design, "simulation_spec": {"ground": "GND"}}
-    found = calculate(design, text.write(tmp_path), _record(pads), [], Options(heights_mm=(0.5,)), lambda text, share: None)
+    found = calculate(design, text.write(tmp_path), _record(pads), [], Options(heights_mm=(0.5,)), quiet, ROOM)
     found.write(tmp_path / "data.trcf")
     assert found.header["electric"] and found.header["electric_surface"] and found.header["magnetic"] is None
     assert {place["kind"] for place in found.summary["places"]} <= {"gap", "impedance", "drop"}
@@ -141,7 +142,7 @@ def test_the_valid_frequency_follows_the_diagonal(tmp_path):
 def _drawn(tmp_path, record, **options):
     text = _board()
     design = {**text.design, "simulation_spec": {"ground": "GND"}}
-    calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(0.5,), **options), lambda text, share: None).write(tmp_path / "data.trcf")
+    calculate(design, text.write(tmp_path), record, [], Options(heights_mm=(0.5,), **options), quiet, ROOM).write(tmp_path / "data.trcf")
     return read((tmp_path / "data.trcf").read_bytes())
 
 
@@ -207,7 +208,7 @@ def test_small_drops_on_a_high_voltage_are_stored_in_full(tmp_path):
 def test_fields_keep_some_room_whatever_the_tracks_take(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "MOST_BYTES", 40_000)
     text = _board()
-    found = calculate({**text.design}, text.write(tmp_path), _record(_pads(STEP)), [], Options(mesh_mm=0.4, heights_mm=(0.5,)), lambda text, share: None)
+    found = calculate({**text.design}, text.write(tmp_path), _record(_pads(STEP)), [], Options(mesh_mm=0.4, heights_mm=(0.5,)), quiet, ROOM)
     assert found.header["magnetic"][0]["pitch_mm"] < 15
 
 
@@ -224,20 +225,20 @@ def test_the_axis_keeps_moments_apart_that_single_precision_would_join(tmp_path)
     assert header["axis"]["values"]["type"] == "f8" and (np.diff(stored) > 0).all() and set(stored) <= set(axis)
 
 
-@pytest.mark.parametrize("cells, lack", [(1, "not enough memory"), (1e9, "no time")])
-def test_the_note_about_a_missing_second_mesh_names_the_reason(tmp_path, monkeypatch, cells, lack):
-    monkeypatch.setattr(engine, "_MOST_CELLS", cells)
-    monkeypatch.setattr(engine, "_GROWTH", 1e9)
-    notes = _summary(tmp_path, _record(_pads(STEP)))["limits"]["notes"]
-    assert f"There was {lack} for a second, finer mesh, so the error of this one is unknown." in notes
-
-
 @pytest.mark.parametrize("layers, gaps", [(("F.Cu", "B.Cu"), "1.53"), (("F.Cu", "In1.Cu", "In2.Cu", "B.Cu"), "0.2, 1.09 and 0.2")])
 def test_the_note_about_an_assumed_stack_names_its_distances(tmp_path, layers, gaps):
     text = BoardText(layers).part("J1", p1=("SIG", 3, 5)).part("R1", p1=("SIG", 27, 5)).track("SIG", (3, 5), (27, 5))
     text.plane("GND", (0, 0, 30, 10), layer="B.Cu")
     record = _record({("J1", "1"): STEP, ("R1", "1"): -STEP})
     assert f"The layer stack is assumed: {gaps} mm between the copper layers and 1 oz of copper outside." in _summary(tmp_path, record, text)["limits"]["notes"]
+
+
+def test_a_run_in_which_nothing_happens(tmp_path):
+    """All voltages and currents are zero from start to end."""
+    record = _record(_pads(0 * STEP))
+    record.nets.update(dict.fromkeys(record.nets, 0 * STEP))
+    header, _ = _drawn(tmp_path, record)
+    assert header["copper"] and header["places"] == [] and header["magnetic"] is None and header["electric"] is None
 
 
 def test_the_voltage_error_contains_the_rounding(tmp_path):

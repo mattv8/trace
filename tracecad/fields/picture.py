@@ -2,8 +2,9 @@
 
 import json
 import math
+import timeit
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import pairwise
 
 import numpy as np
@@ -16,6 +17,8 @@ from .dataset import Arrays, FieldSet
 from .drawing import GOOD, Drawing, Piece, rounding
 from .electric import Plates
 from .impedance import impedances
+from .kernels import Space
+from .magnetic import STEP_SHARE
 from .options import Options
 from .places import Voltages, copper_of, ranked
 from .raster import Grid
@@ -28,7 +31,7 @@ from .solution import (
     highest_hz,
 )
 from .voltage import NetVoltage, even_voltage, net_voltage
-from .volumes import electric_levels, electric_surface, magnetic_levels
+from .volumes import electric_levels, electric_surface, magnetic_levels, pairs
 
 Progress = Callable[[str, float], None]
 
@@ -39,6 +42,9 @@ _MOST_VOLT_PATTERNS = 16
 _VOLT_NOTE_V = 0.02
 _MOST_MOMENTS, _LINE_ERROR = 1500, 0.005
 _FINEST_CHARGE_MM, _COARSEST_CHARGE_MM, _MOST_CHARGES = 0.1, 0.2, 80_000
+_ELECTRIC_TRANSFORMS = 200  # Of all layers there and back, whose time the field of one voltage pattern takes.
+_MAGNETIC_TRANSFORMS = 250  # The same for one pattern of current, on as many points as there are cells of charge.
+_TIMED = 3
 _TRACK_SHARE = 0.5  # Of all bytes, from which on tracks are stored with fewer triangles than the calculation has.
 _MOST_TRACK_SHARE = 0.6  # Of all bytes, from which on even the fewest triangles need fewer patterns.
 _FEWEST_PATTERNS = 4
@@ -49,6 +55,7 @@ _PLANE_SHARE, _MAGNETIC_SHARE, _ELECTRIC_SHARE, _SURFACE_SHARE = 0.29, 0.29, 0.1
 _ENTRY_BYTES, _REST_BYTES = 1_500, 50_000  # In the header: of one plane; of places, notes and the fields.
 _NOTHING = 1e-6  # Share of the highest density below which rounding speaks.
 _FACE_MM, _MODEL_COPPER_MM = 1.545, 0.035  # KiCad's 3D model of a board without a stack, 1.6 mm thick.
+_ENDS = {"time": "The time limit ended the refinement", "memory": "The memory ended the refinement", "finest": "Refinement stopped"}
 _LACKS = {"time": "no time", "memory": "not enough memory"}
 _KINDS = {"density": "current density", "loss": "heat", "detour": "return path", "drop": "voltage drop"}
 _NOTES = ("Calculated from the simulated currents, not measured.",
@@ -73,11 +80,12 @@ class Picture:
     """Everything that the page and agents see of one solution."""
 
     def __init__(self, run: Run, solution: Solution, mesh: dict, unsure: Sequence[tuple[str, str]], options: Options, assumed: bool,
-                 progress: Progress):
-        """`unsure` names kinds and nets of values that only one mesh has."""
+                 spare_bytes: float, progress: Progress):
+        """`unsure` names kinds and nets of values that only one mesh has. `spare_bytes` of memory are free beside the solution."""
         self._run, self._solution, self._mesh, self._options, self._assumed = run, solution, mesh, options, assumed
         self._board, self._stack, self._progress = run.board, run.board.stack, progress
         self._record, self._arrays, self._unsure = run.record, Arrays(), unsure
+        self._spare_bytes = spare_bytes
         self._drawing_error, self._is_coarser, self._rounding_v = 0.0, False, 0.0
 
     def field_set(self, most_bytes: int) -> FieldSet:
@@ -99,7 +107,7 @@ class Picture:
         copper += self._planes(volts, left * _PLANE_SHARE)
         self._progress("Magnetic field", 0.1)
         depth, bottom = self._stack.layers[self._stack.names[-1]]
-        magnetic, peak = magnetic_levels(solution, self._board.bounds, depth + bottom, self._heights, left * _MAGNETIC_SHARE)
+        magnetic, peak = magnetic_levels(solution, self._board.bounds, depth + bottom, self._heights, left * _MAGNETIC_SHARE, self._spare_bytes)
         magnetic = [self._stored(level) for level in magnetic]
         self._progress("Electric field", 0.4)
         electric, surface = self._electric(volts, left * _ELECTRIC_SHARE, left * _SURFACE_SHARE)
@@ -127,7 +135,7 @@ class Picture:
             count = next((count for count in range(present - 1, _FEWEST_PATTERNS - 1, -1) if drawing.least_bytes(count) <= most_bytes), None)
             if count is None:
                 raise ValueError("the board has more copper than one field picture can hold")
-            self._solution = replace(self._solution, most_patterns=count)
+            self._solution = self._solution.with_patterns(count)
             volts = self._voltages(count)
             drawing = self._drawing(volts)
         return volts, drawing
@@ -237,7 +245,7 @@ class Picture:
         """`course` [pattern] is the largest strength of every pattern."""
         if is_precise:
             return self._arrays.add(values, "f4")
-        self._rounding_v = max(self._rounding_v, float(rounding(values.reshape(len(values), -1).T, course[:, None]).max(initial=0.0)))
+        self._rounding_v = max(self._rounding_v, float(rounding(values.reshape(len(values), math.prod(values.shape[1:])).T, course[:, None]).max(initial=0.0)))
         return self._arrays.patterns(values)
 
     def _planes(self, volts: _Volts, most_bytes: float) -> list[dict]:
@@ -348,7 +356,7 @@ class Picture:
         if self._assumed:
             notes.append(f"The layer stack is assumed: {_gaps(self._stack)} mm between the copper layers and 1 oz of copper outside.")
         if self._mesh["limited_by"] in ("time", "memory", "finest"):
-            notes.append(f"Refinement stopped before two meshes agreed. Values may be wrong by up to {self._mesh['error_pct']} %." if self._mesh["error_pct"] is not None
+            notes.append(f"{_ENDS[self._mesh['limited_by']]} before two meshes agreed. Values may be wrong by up to {self._mesh['error_pct']} %." if self._mesh["error_pct"] is not None
                          else f"There was {_LACKS[self._mesh['limited_by']]} for a second, finer mesh, so the error of this one is unknown.")
         if self._is_coarser or self._drawing_error > GOOD:
             reason = "To fit the file, tracks are drawn with fewer triangles than calculated." if self._is_coarser else \
@@ -382,6 +390,18 @@ class Picture:
         return [{"ref": pin[0], "pad": pin[1], "net": net.name, "at_mm": list(pad.at), "layers": list(pad.layers), "voltage": f"v:{pin[0]}.{pin[1]}",
                  "current": f"i:{pin[0]}.{pin[1]}" if net.name not in missing and pin in self._record.pads else None}
                 for net in self._board.nets.values() for pin, pad in net.pads.items()]
+
+
+def expected_seconds(solution: Solution, options: Options, threads: int) -> float:
+    """About how long the pictures of any mesh will take, by the time of one transform on this machine. As a rule it is less."""
+    bounds, layers = solution.copper.board.bounds, len(solution.copper.board.stack.names)
+    charges = Grid.around(bounds, _charge_pitch(bounds))
+    space, empty = Space(charges.size, charges.pitch), np.zeros((layers, *charges.size), np.float32)
+    transform = min(timeit.repeat(lambda: space.back(space.forward(empty)), number=1, repeat=_TIMED))
+    electric = _ELECTRIC_TRANSFORMS * math.ceil(min(len(solution.copper.board.nets), _MOST_VOLT_PATTERNS) / threads)
+    nodes = sum(Grid.around(bounds, 2 * STEP_SHARE * abs(height)).cells for height, *_ in pairs(options.heights_mm))
+    magnetic = _MAGNETIC_TRANSFORMS * math.ceil(len(solution.reduced.course) / threads) * nodes / charges.cells
+    return transform * (electric + magnetic)
 
 
 def _charge_pitch(bounds: tuple[float, float, float, float]) -> float:
