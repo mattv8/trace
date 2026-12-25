@@ -237,6 +237,24 @@ class Jobs:
                 job["files"] = [f for f in job["files"] if f != SUBMISSION]
         return job
 
+    def is_pending(self) -> bool:
+        """Whether a preview, check or manufacturing job of any project waits or runs."""
+        return any(job.get("status") in {"queued", "running"}
+                   for project in self.store.list() for job in self._jobs(self._project_jobs(project["name"])))
+
+    def filled_board(self, name: str, revision: str) -> Path | None:
+        """The board that a finished job of this revision published with its zones filled."""
+        source = self.store.source(name, revision) / "board.kicad_pcb"
+        for job in self._jobs(self._project_jobs(name)):
+            path = self._directory(name, job["id"]) / "files" / source.name
+            if (job.get("revision") != revision or job.get("status") not in {"ready", "partial", "failed"}
+                    or source.name not in job.get("files", []) or not _regular_file(path)):
+                continue
+            # A job whose zones were not filled publishes its copy of the source.
+            if path.read_bytes() != source.read_bytes():
+                return path
+        return None
+
     def _firmware(self, name: str, revision: str) -> dict:
         from .firmware.service import Lab, ledger_for
 

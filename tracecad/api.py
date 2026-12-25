@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from tracecad.store import Store
 
 MAX_BODY_BYTES = 65536
+MAX_LAB_RUN_BYTES = 256 * 1024  # 4096 generator points of full precision take about 200 kB.
 MAX_SNAPSHOT_BYTES = 1024 * 1024
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
@@ -37,7 +38,7 @@ MEDIA_TYPES = {
 
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
-    from tracecad import project_notes
+    from tracecad import field_store, project_notes
     from tracecad.hosted_mcp import create_hosted_mcp
     from tracecad.identity import routes
     from tracecad.identity.oauth import public_origin
@@ -262,15 +263,74 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     def lab_results_list(name: str):
         from . import lab_results
 
-        return {"results": lab_results.list_results(store, name)}
+        return {"results": field_store.with_states(store, name, lab_results.list_results(store, name))}
 
     @app.get("/api/projects/{name}/lab/results/{result_id}")
     def lab_result(name: str, result_id: str):
         from . import lab_results
 
+        return lab_results.get_result(store, name, known_result(result_id))
+
+    def known_result(result_id: str) -> str:
         if re.fullmatch(r"[0-9a-f]{64}", result_id) is None:
             raise HTTPException(status_code=404, detail="Not found")
-        return lab_results.get_result(store, name, result_id)
+        return result_id
+
+    def authorize_run(name: str) -> None:
+        if identity_db is not None:
+            project_identity.authorize(name, "run")
+
+    def binary(content: bytes) -> Response:
+        return Response(content, media_type="application/octet-stream",
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+    @app.get("/api/projects/{name}/lab/results/{result_id}/fields")
+    def lab_fields(name: str, result_id: str):
+        return field_store.state(store, name, known_result(result_id))
+
+    @app.post("/api/projects/{name}/lab/results/{result_id}/fields")
+    async def lab_fields_start(name: str, result_id: str, request: Request):
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="Request too large")
+            body.extend(chunk)
+
+        def start() -> dict:
+            authorize_run(name)
+            try:
+                return field_store.start(store, name, known_result(result_id), json.loads(body or b"{}"))
+            except field_store.InvalidOptions as error:
+                # A person needs to know which option is wrong, and the options hold nothing secret.
+                raise HTTPException(status_code=400, detail=str(error)) from None
+            except RecursionError:
+                raise HTTPException(status_code=400, detail="options: nested too deeply") from None
+
+        return await run_in_threadpool(start)
+
+    @app.get("/api/projects/{name}/lab/results/{result_id}/fields/data")
+    def lab_fields_data(name: str, result_id: str):
+        return binary(field_store.data(store, name, known_result(result_id)))
+
+    @app.get("/api/projects/{name}/lab/results/{result_id}/traces")
+    def lab_traces(name: str, result_id: str):
+        return field_store.traces(store, name, known_result(result_id))
+
+    @app.get("/api/projects/{name}/lab/results/{result_id}/traces/{trace_id:path}")
+    def lab_trace(name: str, result_id: str, trace_id: str):
+        return binary(field_store.trace(store, name, known_result(result_id), trace_id))
+
+    @app.get("/api/projects/{name}/lab/results/{result_id}/impedance")
+    def lab_impedance(name: str, result_id: str, net: str):
+        return field_store.impedance(store, name, known_result(result_id), net)
+
+    @app.post("/api/projects/{name}/lab/results/{result_id}/impedance")
+    def lab_impedance_start(name: str, result_id: str, net: str):
+        authorize_run(name)
+        try:
+            return field_store.start_impedance(store, name, known_result(result_id), net)
+        except field_store.FieldsNotReady as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
 
     @app.get("/api/projects/{name}/lab/firmware")
     def firmware_evidence(name: str, revision: str | None = None):
@@ -289,7 +349,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     async def lab_run(name: str, request: Request):
         body = bytearray()
         async for chunk in request.stream():
-            if len(body) + len(chunk) > MAX_BODY_BYTES:
+            if len(body) + len(chunk) > MAX_LAB_RUN_BYTES:
                 raise HTTPException(status_code=413, detail="Request too large")
             body.extend(chunk)
         inputs = lab.Run.model_validate_json(body)

@@ -42,6 +42,8 @@ HOSTED_TOOLS: dict[str, str | None] = {
     "component_verify": None,
     "lab_inspect": "read",
     "lab_run": "run",
+    "lab_fields": "read",
+    "lab_fields_run": "run",
     "firmware_capabilities": "read",
     "firmware_chips": "read",
     "firmware_declare": "write",
