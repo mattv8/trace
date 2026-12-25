@@ -19,6 +19,7 @@ MAX_DIAGNOSTIC_BYTES = 1024 * 1024
 MAX_POINTS = 100_000
 MAX_PROBES = 128  # As the contract. What the range checks record comes on top.
 TIMEOUT_SECONDS = 20
+MAX_TIMEOUT_SECONDS = 120
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
 RAW_VERSION = re.compile(rb"(?im)^Command:\s*ngspice[-\s]+(\d+(?:\.\d+)*)")
 FAILURE_DIAGNOSTIC = re.compile(
@@ -37,9 +38,23 @@ LIMITED_EXEC = (
     "import os,resource,sys;"
     # One byte more than a plot may have tells a plot that was cut here from a complete one.
     f"resource.setrlimit(resource.RLIMIT_FSIZE,({MAX_RAW_BYTES + 1},{MAX_RAW_BYTES + 1}));"
-    f"resource.setrlimit(resource.RLIMIT_CPU,({TIMEOUT_SECONDS},{TIMEOUT_SECONDS + 1}));"
-    "os.execv(sys.argv[1],sys.argv[1:])"
+    "cpu=int(sys.argv[1]);"
+    "resource.setrlimit(resource.RLIMIT_CPU,(cpu,cpu+1));"
+    "os.execv(sys.argv[2],sys.argv[2:])"
 )
+
+
+def _timeout_bounds(timeout_s: float | None) -> tuple[float, int]:
+    """Validated (wall_s, cpu_s) limits for one solver invocation."""
+    limit = TIMEOUT_SECONDS if timeout_s is None else timeout_s
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, (int, float))
+        or not math.isfinite(limit)
+        or not 0 < limit <= MAX_TIMEOUT_SECONDS
+    ):
+        raise ValueError("Invalid simulation time limit")
+    return float(limit), max(1, math.ceil(limit))
 
 
 class NoSettledState(ValueError):
@@ -149,7 +164,8 @@ def _probe_version(executable: str) -> str:
         raise ValueError("Unable to determine ngspice version") from None
 
 
-def _execute(executable: str, deck: str) -> bytes:
+def _execute(executable: str, deck: str, timeout_s: float | None = None) -> bytes:
+    wall_s, cpu_s = _timeout_bounds(timeout_s)
     try:
         with tempfile.TemporaryDirectory(prefix="tracecad-spice-") as directory:
             path = Path(directory)
@@ -157,13 +173,13 @@ def _execute(executable: str, deck: str) -> bytes:
             try:
                 with (path / "diagnostic").open("wb") as diagnostic:
                     stopped = subprocess.run(
-                        [sys.executable, "-I", "-S", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
+                        [sys.executable, "-I", "-S", "-c", LIMITED_EXEC, str(cpu_s), executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
                         cwd=directory,
                         stdin=subprocess.DEVNULL,
                         stdout=diagnostic,
                         stderr=subprocess.STDOUT,
                         check=False,
-                        timeout=TIMEOUT_SECONDS,
+                        timeout=wall_s,
                         env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
                     ).returncode != 0
             except subprocess.TimeoutExpired:
@@ -180,7 +196,8 @@ def _execute(executable: str, deck: str) -> bytes:
         raise ValueError("Simulation failed or exceeded its limits") from None
 
 
-def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, bytes]:
+def _container_io(command: list[str], deck: bytes, name: str, timeout_s: float | None = None) -> tuple[bytes, bytes]:
+    wall_s, _ = _timeout_bounds(timeout_s)
     process = None
     completed = False
     stdout, stderr = bytearray(), bytearray()
@@ -189,7 +206,7 @@ def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, by
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
         position = 0
-        deadline = time.monotonic() + TIMEOUT_SECONDS
+        deadline = time.monotonic() + wall_s
         with selectors.DefaultSelector() as selector:
             for stream in (process.stdin, process.stdout, process.stderr):
                 os.set_blocking(stream.fileno(), False)
@@ -287,7 +304,8 @@ def _image_without_volumes(docker: str, image: str) -> bool:
         return False
 
 
-def _execute_private(deck: str, vectors: int) -> tuple[bytes, str]:
+def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) -> tuple[bytes, str]:
+    wall_s, cpu_s = _timeout_bounds(timeout_s)
     image = os.environ.get("TRACE_NGSPICE_IMAGE", "")
     docker = shutil.which("docker")
     if (
@@ -302,7 +320,7 @@ def _execute_private(deck: str, vectors: int) -> tuple[bytes, str]:
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "65534:65534", "--pids-limit", "16", "--cpus", "1",
         # The kernel ends the solver at this limit even if nobody is left to remove the container.
-        "--ulimit", f"cpu={TIMEOUT_SECONDS}:{TIMEOUT_SECONDS + 1}",
+        "--ulimit", f"cpu={cpu_s}:{cpu_s + 1}",
         "--memory", "256m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
         "--name", name, "--log-driver=none", "-i", "--entrypoint", "ngspice", image, "-n", "-b",
     ]
@@ -310,7 +328,11 @@ def _execute_private(deck: str, vectors: int) -> tuple[bytes, str]:
         data = deck.encode("ascii")
         if not data or len(data) > MAX_RAW_BYTES:
             raise ValueError
-        output, stderr = _container_io(command, data, name)
+        output, stderr = (
+            _container_io(command, data, name)
+            if timeout_s is None
+            else _container_io(command, data, name, wall_s)
+        )
         try:
             return _container_raw(output, stderr, vectors)
         except ValueError:
@@ -404,7 +426,7 @@ def _check_guards(parsed: dict, checks: list[dict]) -> None:
             raise ValueError(check["message"])
 
 
-def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
+def _solve(deck: str, saved: list[str], private: bool, timeout_s: float | None = None) -> tuple[dict, str]:
     """The saved vectors of one compiler-generated deck, and the version of the solver."""
     lines = deck.splitlines()
     if not lines or lines[0] != COMPILER_TITLE:
@@ -415,16 +437,15 @@ def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
         raise ValueError("Invalid simulation vectors")
     deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
     if private:
-        output, version = _execute_private(
-            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n", len(saved)
-        )
+        private_deck = deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
+        output, version = _execute_private(private_deck, len(saved), timeout_s)
     else:
         executable = shutil.which("ngspice")
         if not executable:
             raise ValueError("ngspice is unavailable")
         identity = _solver_identity(executable)
         version = _version(executable)
-        output = _execute(executable, deck + ".end\n")
+        output = _execute(executable, deck + ".end\n") if timeout_s is None else _execute(executable, deck + ".end\n", timeout_s)
         # A symlink can be switched back before the final stat. Check the solver's own stamp when present.
         stamp = RAW_VERSION.search(output, 0, 4096)
         if _solver_identity(executable) != identity or (stamp and stamp[1].decode("ascii") != version):
@@ -432,8 +453,9 @@ def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
     return _parse_raw(output, len(saved)), version
 
 
-def run(compiled: dict, bench: dict) -> dict:
+def run(compiled: dict, bench: dict, *, timeout_s: float | None = None) -> dict:
     """Run compiler-generated decks only; imported models are never run natively."""
+    _timeout_bounds(timeout_s)
     private = compiled.get("private") or any(
         model.get("private") or model.get("kind") == "subckt"
         for model in compiled.get("models", {}).values()
@@ -451,10 +473,15 @@ def run(compiled: dict, bench: dict) -> dict:
     watched = list(dict.fromkeys(guard["vector"] for guard in guards))
     try:
         if analysis == "ac" and guards:
-            point, _ = _solve(compiled["operating_point"], watched, private)
+            point, _ = (
+                _solve(compiled["operating_point"], watched, private)
+                if timeout_s is None
+                else _solve(compiled["operating_point"], watched, private, timeout_s)
+            )
             _check_guards(point, guards)
             guards, watched = [], []
-        parsed, version = _solve(deck, [*vectors, *watched], private)
+        saved = [*vectors, *watched]
+        parsed, version = _solve(deck, saved, private) if timeout_s is None else _solve(deck, saved, private, timeout_s)
         _check_guards(parsed, guards)
         return _wave(parsed, compiled, bench, version)
     except (KeyError, TypeError, OverflowError):

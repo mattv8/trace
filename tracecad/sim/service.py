@@ -268,7 +268,7 @@ class Solution:
         return evaluate(self.bench, self.wave, sorted(effects & {self.bench["analysis"]}))
 
 
-def solve(design: dict, settings: dict) -> Solution:
+def solve(design: dict, settings: dict, timeout_s: float | None = None) -> Solution:
     """Solve the selected bench and corner, or raise ValueError with the reason it cannot run."""
     bench, corner, compiled = _compile(design, settings)
     try:
@@ -283,7 +283,7 @@ def solve(design: dict, settings: dict) -> Solution:
         else:
             from .backends import ngspice
 
-            wave = ngspice.run(compiled, bench)
+            wave = ngspice.run(compiled, bench, timeout_s=timeout_s)
         return Solution(bench, corner, compiled, wave, _hash(wave))
     except ArithmeticError as error:
         raise ValueError(str(error)) from error
