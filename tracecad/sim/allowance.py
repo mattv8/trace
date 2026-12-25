@@ -45,10 +45,6 @@ class Allowance(Protocol):
     def memory_bytes(self) -> int:
         """For the process that evaluates the run, all copies included."""
 
-    @property
-    def max_seconds(self) -> float:
-        """The time limit as it is now. `tick` applies it. Only the kernel's limit for an isolated solver reads this."""
-
     def tick(self, reached: Reached | None, can_pause: bool) -> bool:
         """Whether the run may go on. False pauses it until a later call says True, and comes only if `can_pause` is true.
 

@@ -43,8 +43,6 @@ GIB = 1 << 30
 class Allowed:
     """An allowance that remembers every tick and does what `on_tick` says."""
 
-    max_seconds = 600.0
-
     def __init__(self, directory: Path, on_tick=lambda reached, can_pause: True, memory_bytes: int = GIB):
         self.directory, self.memory_bytes, self._on_tick, self.ticks = directory, memory_bytes, on_tick, []
 
@@ -574,6 +572,7 @@ def test_the_evaluation_needs_the_memory_that_its_estimate_says(tmp_path):
 DOCKER = """#!{python}
 import re, select, struct, sys, time
 if sys.argv[1] == "image": print("no"); sys.exit()
+assert "--ulimit" not in sys.argv, "nobody could give the run more time"
 if sys.argv[1] == "rm": open("{log}", "a").write("removed\\n"); sys.exit()
 deck = sys.stdin.read(int(sys.argv[-1]))
 assert deck.endswith(".end\\n") and "filetype=binary" in deck
@@ -620,7 +619,7 @@ def test_an_imported_model_runs_in_its_container_and_shows_how_far_it_is(isolate
 
 
 @pytest.mark.parametrize("options, code", [
-    ({"code": 137}, "MEMORY"), ({"code": 152}, "LIMIT"),
+    ({"code": 137}, "MEMORY"),
     ({"pause": 30, "on_tick": ends_when(lambda reached, _: reached)}, "STOPPED"),
 ])
 def test_an_imported_model_can_be_ended(isolated_run, options, code):

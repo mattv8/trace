@@ -339,7 +339,7 @@ def _image_without_volumes(docker: str, image: str) -> bool:
         return False
 
 
-def isolated_command(name: str, cpu_s: int, memory: list[str], program: tuple[str, ...] = ("ngspice", "-n", "-b")) -> list[str]:
+def isolated_command(name: str, limits: list[str], program: tuple[str, ...] = ("ngspice", "-n", "-b")) -> list[str]:
     """How to start a solver that shares nothing with this machine. ValueError without an image for it."""
     image = os.environ.get("TRACE_NGSPICE_IMAGE", "")
     docker = shutil.which("docker")
@@ -353,9 +353,7 @@ def isolated_command(name: str, cpu_s: int, memory: list[str], program: tuple[st
         docker, "run", "--pull=never", "--rm", "--network=none", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "65534:65534", "--pids-limit", "16", "--cpus", "1",
-        # The kernel ends the solver at this limit even if nobody is left to remove the container.
-        "--ulimit", f"cpu={cpu_s}:{cpu_s + 1}",
-        *memory, "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+        *limits, "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
         "--name", name, "--log-driver=none", "-i", "--entrypoint", program[0], image, *program[1:],
     ]
 
@@ -363,7 +361,8 @@ def isolated_command(name: str, cpu_s: int, memory: list[str], program: tuple[st
 def _execute_private(deck: str, vectors: int, timeout_s: float | None = None) -> tuple[bytes, str]:
     wall_s, cpu_s = _timeout_bounds(timeout_s)
     name = "tracecad-ngspice-" + secrets.token_hex(16)
-    command = isolated_command(name, cpu_s, ["--memory", "256m"])
+    # The kernel ends the solver at the first limit even if nobody is left to remove the container.
+    command = isolated_command(name, ["--ulimit", f"cpu={cpu_s}:{cpu_s + 1}", "--memory", "256m"])
     try:
         data = deck.encode("ascii")
         if not data or len(data) > MAX_RAW_BYTES:

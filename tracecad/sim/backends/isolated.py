@@ -4,7 +4,6 @@ The container keeps every sample in its memory until the end and then writes one
 there is no pause, and until the recording starts nobody knows how far it is.
 """
 
-import math
 import os
 import re
 import secrets
@@ -22,9 +21,8 @@ from .plot import Plot
 _SOLVER_NUMBER_BYTES = 24  # What a number costs in the solver, which holds every vector twice for a while and a header for it.
 _SOLVER_BASE_BYTES = 32 * 1024 * 1024
 _LEAST_MEMORY_BYTES = 256 * 1024 * 1024
-_MOST_CPU_SECONDS = 10**9  # Docker and the kernel take no arbitrary number.
 _FAILED = "Isolated simulation failed or exceeded its limits"
-_KILLED, _OUT_OF_TIME = 128 + signal.SIGKILL, 128 + signal.SIGXCPU
+_KILLED = 128 + signal.SIGKILL
 # The deck comes first, and then nothing. The end of the input means that nobody waits any more: the client of Docker ends
 # with the process that started it. The shell is the first process, so its end is that of the container.
 _WATCHED = """
@@ -56,8 +54,8 @@ def solve(deck: str, columns: list[str], folder: Path, course: Course, take: Cal
         raise ValueError(_FAILED)
     name = "tracecad-ngspice-" + secrets.token_hex(16)
     memory = _memory(course.allowance.memory_bytes)
-    cpu_s = math.ceil(min(course.allowance.max_seconds, _MOST_CPU_SECONDS))
-    command = ngspice.isolated_command(name, cpu_s, ["--memory", str(memory), "--memory-swap", str(memory)],
+    # No limit of the processor time: the allowance ends the run, and may give it more time on its way.
+    command = ngspice.isolated_command(name, ["--memory", str(memory), "--memory-swap", str(memory)],
                                        ("sh", "-c", _WATCHED, "sh", str(len(text))))
     output = _Output(folder / "plot", len(columns) + 1)
     try:
@@ -65,8 +63,8 @@ def solve(deck: str, columns: list[str], folder: Path, course: Course, take: Cal
     except BaseException:
         ngspice.remove_container(command[0], name)
         raise
-    if code in (_KILLED, _OUT_OF_TIME):
-        raise course.ended("LIMIT" if code == _OUT_OF_TIME else "MEMORY")
+    if code == _KILLED:
+        raise course.ended("MEMORY")
     ngspice.refuse_failed(code, output.printed.found | output.errors.found, _FAILED)
     return output.plot(), output.version()
 

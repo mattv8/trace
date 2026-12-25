@@ -126,8 +126,7 @@ garage benches, on 47 and on the published image's 42.
   that its number may belong to somebody else.
 - **A container outlives the process that started it.** Killing the client of Docker only ends its input. So the first
   process of the container of a private model is a shell that ends the solver when the input ends
-  (`backends/isolated.py`). It must not be the solver itself: the first process ignores the soft processor limit, and the
-  hard one ends it with the same signal as a lack of memory.
+  (`backends/isolated.py`). It has no limit of the processor time, because nobody could raise it during the run.
 - **`python -m` loads from the current folder first.** Another checkout there would judge the run. Start modules of
   this package with `own_code.module_command`.
 - **A solver that a signal ended says nothing about the circuit.** It is `Broken`, never an `unavailable` report.
