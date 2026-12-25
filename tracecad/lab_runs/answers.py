@@ -1,0 +1,186 @@
+"""What the page, agents and the command line read about Lab runs, and how they wait for one without holding a thread."""
+
+import asyncio
+import json
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from functools import partial
+
+from anyio import CapacityLimiter, to_thread
+
+from .. import lab_results
+from ..identity.context import current
+from ..identity.db import connect
+from . import DEFAULT_SECONDS, ending, limit, runs_of, set_limit, texts
+from .run import OPEN_STATES, Order, Run
+from .running import NOBODY
+
+MAX_WAIT_SECONDS = 25.0  # Of one request, counted from its arrival. Proxies cut at 60 s and some clients at 30 s.
+STOP_WAIT_SECONDS = 3.0
+LOOK_AGAIN_SECONDS = 0.25
+LOOK_ELSEWHERE_SECONDS = 0.5  # At a run of another process.
+_LOOKERS = CapacityLimiter(4)  # Of their own: forty waiting agents must not take the threads that serve everybody.
+TOO_LARGE_TO_COMPARE = "This summary is larger than the 256 KiB that simulation_result and simulation_compare read."
+NOT_WRITTEN_TO_COMPARE = "The summary for simulation_result and simulation_compare could not be written."
+
+
+async def look(step: Callable, *arguments, **options):
+    """Do something short that touches the store, away from the event loop."""
+    return await to_thread.run_sync(partial(step, *arguments, **options), limiter=_LOOKERS)
+
+
+# Waiting
+
+async def start(store, order: Callable[[], Order], until: float) -> tuple[Run | None, str]:
+    """Start what `order` describes and wait for its end, at most until this moment of the monotonic clock. Returns the
+    run, or None if its id was known, and the id. A run that has not ended with a report has a row then."""
+    def accept() -> tuple[Run | None, str]:
+        wanted = order()
+        run = runs_of(store).start(wanted)
+        return run, run.id if run else wanted.id
+
+    run, run_id = await look(accept)
+    if run is None:
+        return None, run_id
+    await _end_of(run, until)
+    if run.state != "done" and run.error is None:
+        await look(runs_of(store).keep_row_if_possible, run)
+    return run, run_id
+
+
+async def _end_of(run: Run, until: float) -> None:
+    if not run.finished.done():
+        await asyncio.wait({asyncio.wrap_future(run.finished)}, timeout=max(0.0, until - time.monotonic()))
+
+
+async def _follow(store, name: str, run_id: str, until: float, is_over: Callable[[dict], bool]) -> dict:
+    """The row of a run once `is_over` accepts it, or as it is at the end of the time."""
+    runs = runs_of(store)
+    row = await look(found, store, name, run_id)
+    while not is_over(row) and (left := until - time.monotonic()) > 0:
+        is_here = runs.owns(run_id)
+        await asyncio.sleep(min(left, LOOK_AGAIN_SECONDS if is_here else LOOK_ELSEWHERE_SECONDS))
+        if is_here and runs.state_of(run_id) == row["state"]:
+            continue
+        row = await look(found, store, name, run_id)
+    return row if is_over(row) else await look(found, store, name, run_id)
+
+
+async def when_changed(store, name: str, run_id: str, wait_s: float) -> dict:
+    until = time.monotonic() + min(max(0.0, wait_s), MAX_WAIT_SECONDS)
+    first = await look(found, store, name, run_id)
+    return await _follow(store, name, run_id, until,
+                         lambda row: row["state"] not in OPEN_STATES or row["state"] != first["state"])
+
+
+async def stop(store, name: str, run_id: str) -> dict:
+    """Ask a run to stop and return its row as soon as it has ended, or as it is after a moment."""
+    until = time.monotonic() + STOP_WAIT_SECONDS
+    row = await look(found, store, name, run_id)
+    if row["state"] in OPEN_STATES:
+        member = current()
+        await look(runs_of(store).stop, name, run_id, member.user_id if member else NOBODY)
+        row = await _follow(store, name, run_id, until, lambda row: row["state"] not in OPEN_STATES)
+    return row
+
+
+def found(store, name: str, run_id: str) -> dict:
+    row = runs_of(store).find(name, run_id)
+    if row is None:
+        raise FileNotFoundError(run_id)
+    return row
+
+
+# Answers
+
+def _iso(moment: float | None) -> str | None:
+    return moment and datetime.fromtimestamp(moment, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _names(rows: list[dict]) -> dict[str, str]:
+    """The names of the other members in these rows."""
+    member = current()
+    others = {row[key] for row in rows for key in ("member", "stop_by")} - {None, NOBODY, member and member.user_id}
+    if member is None or not others:
+        return {}
+    with connect(member.db) as conn:
+        return {user["id"]: user["display_name"]
+                for user in conn.execute("SELECT id, display_name FROM users WHERE id = ANY(%s)", (list(others),))}
+
+
+def _described(row: dict, names: dict[str, str]) -> dict:
+    member = current()
+    return {**{key: row[key] for key in ("id", "revision")}, "settings": json.loads(row["settings"]),
+            **{key: row[key] for key in ("profile", "source")},
+            "mine": member is None or row["member"] == member.user_id, "by": names.get(row["member"]), "stopped_by": names.get(row["stop_by"]),
+            "state": row["state"], "ahead": row["ahead"], **{key: _iso(row[key]) for key in ("created", "started", "ended")},
+            "seconds": row["seconds"], "max_seconds": row["max_seconds"], "own_limit": bool(row["own_limit"]), "progress": row["progress"],
+            "reached": row["reached"] and json.loads(row["reached"]), "needs_seconds": row["needs_seconds"], "result": row["result"],
+            "report_until": _iso(row["report_until"]), "reason": row["reason"] and json.loads(row["reason"])}
+
+
+def described(row: dict) -> dict:
+    """One run with its complete settings."""
+    return _described(row, _names([row]))
+
+
+def listing(store, name: str, *, with_private: bool) -> dict:
+    rows = [row for row in runs_of(store).listed(name) if with_private or not row["private"]]
+    names = _names(rows)
+    listed = [_described(row, names) for row in rows]
+    return {"runs": [{**run, "settings": lab_results.listed_settings(run["settings"])} for run in listed],
+            "max_seconds": limit(store, name), "default_seconds": DEFAULT_SECONDS}
+
+
+def public_row(store, name: str, run_id: str) -> dict:
+    """A run that HTTP and hosted tools may show. A private model is not even mentioned."""
+    row = found(store, name, run_id)
+    if row["private"]:
+        raise FileNotFoundError(run_id)
+    return row
+
+
+def report_of(store, name: str, row: dict) -> dict | None:
+    """The complete report of a run that is done, stored or not."""
+    if row["result"] is not None:
+        return lab_results.get_result(store, name, row["result"])["report"]
+    return runs_of(store).report(name, row)
+
+
+# For agents
+
+def for_agents(run: dict) -> dict:
+    """The run, and after a time limit the call that starts it again with a sensible one."""
+    if not run["reason"] or run["reason"]["code"] != "LIMIT":
+        return run
+    again = texts.next_limit(run["needs_seconds"], run["max_seconds"])
+    return {**run, "reason": {**run["reason"], "text": f"{run['reason']['text']} Start it again with max_seconds={again:.0f}."}}
+
+
+def answer(store, name: str, row: dict, *, hosted: bool, with_report: bool = False) -> dict | None:
+    """What the tool that started a run returns once it is done. None if there is nothing."""
+    if row["state"] != "done":
+        return None
+    if row["kind"] == ending.SUBMISSION:
+        from ..sim import tools
+
+        if row["submitted"] not in (None, ending.TOO_LARGE, ending.NOT_WRITTEN):
+            return tools.read_result(store, name, row["submitted"], row["revision"], hosted=hosted)
+        note = TOO_LARGE_TO_COMPARE if row["submitted"] == ending.TOO_LARGE else NOT_WRITTEN_TO_COMPARE
+        lab_note = "The Lab result is stored." if row["result"] else "lab_run_status with report=true has the whole report."
+        if with_report and row["result"] is None:
+            return report_of(store, name, row)
+        return {"id": None, "lab_result": row["result"], "revision": row["revision"], "note": f"{note} {lab_note}"}
+    if with_report:
+        return report_of(store, name, row)
+    if row["result"] is not None:
+        summary = lab_results.get_summary(store, name, row["result"])
+    else:
+        report = report_of(store, name, row)
+        summary = report and {"id": None, "revision": row["revision"], **lab_results.summary_of(report)}
+    return summary and {**summary, "settings": lab_results.listed_settings(summary["settings"])}
+
+
+def change_limit(store, name: str, max_seconds: object, run_id: str | None = None) -> dict:
+    return {"max_seconds": set_limit(store, name, max_seconds, run_id)}

@@ -2,21 +2,29 @@
 
 import hmac
 import json
+import math
 import os
 import re
 import tempfile
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Annotated, Any
 from urllib.parse import urlsplit
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import AfterValidator, BaseModel, ConfigDict
 from starlette.concurrency import run_in_threadpool
 
-from . import lab, lab_evidence
+from . import lab, lab_evidence, lab_runs
+from .identity.context import current
+from .lab_runs import answers
+from .lab_runs.rows import TooManyWaiting
+from .lab_runs.running import IdTaken
+from .lab_runs.texts import invalid_text
 from .onboarding import api_onboarding_payload
 
 if TYPE_CHECKING:
@@ -37,6 +45,13 @@ MEDIA_TYPES = {
 }
 
 
+class LabLimit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_seconds: Annotated[Any, AfterValidator(lab_runs.checked_limit)]
+    run: str | None = None
+
+
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
     from tracecad import field_store, project_notes
     from tracecad.hosted_mcp import create_hosted_mcp
@@ -53,6 +68,9 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
         from tracecad.identity.scoped_store import ScopedStore
 
         store = ScopedStore(raw_store)
+    own_runs = lab_runs.runs_of(raw_store) if getattr(raw_store, "root", None) is not None else None
+    if own_runs is not None:
+        own_runs.serve(identity_db)
     jobs = Jobs(store)
     summary_jobs = Jobs(raw_store)
     lookup = create_lookup()
@@ -60,6 +78,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @asynccontextmanager
     async def lifespan(app):
+        if own_runs is not None:
+            await run_in_threadpool(own_runs.settle_at_start)
         async with mcp.session_manager.run():
             yield
 
@@ -249,16 +269,6 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             raise ValueError("Private models are not available through HTTP")
         return project["revision"]
 
-    def run_public_lab(name: str, inputs: lab.Run) -> dict:
-        selected = public_lab_revision(name, inputs.revision)
-        if identity_db is not None:
-            project_identity.authorize(name, "run")
-            return accounting.run_simulation(
-                name, "lab", lambda: lab.run_lab(
-                    store, name, inputs.model_copy(update={"revision": selected}), source="page")
-            )
-        return lab.run_lab(store, name, inputs.model_copy(update={"revision": selected}), source="page")
-
     @app.get("/api/projects/{name}/lab/results")
     def lab_results_list(name: str):
         from . import lab_results
@@ -290,11 +300,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
 
     @app.post("/api/projects/{name}/lab/results/{result_id}/fields")
     async def lab_fields_start(name: str, result_id: str, request: Request):
-        body = bytearray()
-        async for chunk in request.stream():
-            if len(body) + len(chunk) > MAX_BODY_BYTES:
-                raise HTTPException(status_code=413, detail="Request too large")
-            body.extend(chunk)
+        body = await limited_body(request, MAX_BODY_BYTES)
 
         def start() -> dict:
             authorize_run(name)
@@ -307,6 +313,12 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                 raise HTTPException(status_code=400, detail="options: nested too deeply") from None
 
         return await run_in_threadpool(start)
+
+    @app.post("/api/projects/{name}/lab/results/{result_id}/fields/stop")
+    def lab_fields_stop(name: str, result_id: str):
+        authorize_run(name)
+        member = current()
+        return field_store.stop(store, name, known_result(result_id), member and member.user_id)
 
     @app.get("/api/projects/{name}/lab/results/{result_id}/fields/data")
     def lab_fields_data(name: str, result_id: str):
@@ -346,14 +358,98 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             raise HTTPException(status_code=422, detail="Unreadable pin trace") from None
 
     @app.post("/api/projects/{name}/lab")
-    async def lab_run(name: str, request: Request):
+    async def lab_run(name: str, request: Request, wait: float = answers.MAX_WAIT_SECONDS):
+        until = time.monotonic() + (min(max(0.0, wait), answers.MAX_WAIT_SECONDS) if math.isfinite(wait) else 0.0)
+        body = await limited_body(request, MAX_LAB_RUN_BYTES)
+
+        def order():
+            inputs = checked(lambda: lab.Run.model_validate_json(body))
+            selected = public_lab_revision(name, inputs.revision)
+            return lab.order(store, name, inputs.model_copy(update={"revision": selected}), source="page")
+
+        with real_conflicts():
+            run, run_id = await answers.start(store, order, until)
+        if run is not None and run.state == "done":
+            return run.report
+        if run is not None and run.error is not None:
+            raise HTTPException(status_code=400, detail=invalid_text(run.error))
+        described = await answers.look(lambda: answers.described(answers.public_row(store, name, run_id)))
+        return JSONResponse({"run": described}, status_code=202)
+
+    @contextmanager
+    def real_conflicts():
+        """These refusals are written for the person who asked."""
+        try:
+            yield
+        except (TooManyWaiting, IdTaken) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+
+    def checked(read):
+        try:
+            return read()
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=invalid_text(error)) from None
+
+    async def limited_body(request: Request, most: int) -> bytes:
         body = bytearray()
         async for chunk in request.stream():
-            if len(body) + len(chunk) > MAX_LAB_RUN_BYTES:
+            if len(body) + len(chunk) > most:
                 raise HTTPException(status_code=413, detail="Request too large")
             body.extend(chunk)
-        inputs = lab.Run.model_validate_json(body)
-        return await run_in_threadpool(run_public_lab, name, inputs)
+        return bytes(body)
+
+    def readable(name: str) -> None:
+        """Strangers and unknown projects get 404, as everywhere."""
+        if not store.evidence_dir(name).parent.is_dir():
+            raise FileNotFoundError(name)
+
+    def known_run(name: str, run_id: str) -> dict:
+        if not JOB_ID.fullmatch(run_id):
+            raise FileNotFoundError(run_id)
+        return answers.public_row(store, name, run_id)
+
+    @app.get("/api/projects/{name}/lab/runs")
+    async def lab_open_runs(name: str):
+        def listed() -> dict:
+            readable(name)
+            return answers.listing(store, name, with_private=False)
+
+        return await answers.look(listed)
+
+    @app.get("/api/projects/{name}/lab/runs/{run_id}")
+    async def lab_run_state(name: str, run_id: str):
+        def found() -> dict:
+            readable(name)
+            row = known_run(name, run_id)
+            report = answers.report_of(store, name, row) if row["report_until"] else None
+            return {"run": answers.described(row), **({"report": report} if report else {})}
+
+        return await answers.look(found)
+
+    @app.post("/api/projects/{name}/lab/runs/{run_id}/stop")
+    async def lab_run_stop(name: str, run_id: str):
+        def allowed() -> None:
+            readable(name)
+            authorize_run(name)
+            known_run(name, run_id)
+
+        await answers.look(allowed)
+        row = await answers.stop(store, name, run_id)
+        return {"run": await answers.look(answers.described, row)}
+
+    @app.post("/api/projects/{name}/lab/limit")
+    async def lab_limit(name: str, request: Request):
+        body = await limited_body(request, MAX_BODY_BYTES)
+
+        def change() -> dict:
+            readable(name)
+            authorize_run(name)
+            wanted = checked(lambda: LabLimit.model_validate_json(body))
+            if wanted.run is not None:
+                known_run(name, wanted.run)
+            return answers.change_limit(store, name, wanted.max_seconds, wanted.run)
+
+        return await answers.look(change)
 
     @app.post("/api/projects/{name}/jobs")
     async def submit_job(name: str, request: Request):

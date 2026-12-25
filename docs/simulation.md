@@ -62,6 +62,53 @@ missing. Selecting a result again checks for new notices. If that check
 fails, the Lab identifies the cached report, shows only its original notes
 and offers **Retry**.
 
+## Long simulations
+
+A simulation ends when it is done, at its time limit, when its samples fill the
+memory, or when somebody stops it. Nothing else ends it.
+
+**The time limit** is one number per project, 10 minutes by default. It holds for
+every single simulation and for every [field calculation](fields.md) after it. Any
+number from 10 seconds up is allowed. If you raise it, open simulations and
+calculations get more time at once. Lowering it shortens none of them. A
+simulation can also start with a limit of its own; then the project's does not
+apply to it. The built-in circuits keep their own short limits.
+
+**Waiting:** as many simulations run side by side as the machine has processors and
+memory for. The others wait for their turn, and their time limit does not count
+meanwhile. A short simulation does not have to wait for long ones: after a minute of
+work a long one is paused when somebody else needs its place, and goes on later from
+where it was. At most 20 simulations of a project can wait for their first place.
+
+**Without a result:** a simulation that was stopped or reached its limit leaves
+nothing in the list of results. For 24 hours, the list of runs says why it ended. If
+the reason was the time limit, it also says how long the whole run would take.
+
+| | Page | Agent | Command line |
+|---|---|---|---|
+| Set the limit | **Change** below the Run button | `lab_limit` | `tracecad lab NAME --limit 1800` |
+| One run with its own limit | | `max_seconds` of `lab_run`, `simulation_run` and `simulation_submit` | `--settings … --max-seconds 1800` |
+| Follow it | Below the Run button, also after a reload | `lab_run_status` | Progress in the terminal |
+| List runs | Below the Run button | `lab_run_status` without `run_id` | `--runs` |
+| Stop it | **Stop** | `lab_run_stop` | Ctrl+C, or `--stop RUN` for any run |
+| Stop the fields | **Stop** in the line about the fields | `lab_fields_run` with `stop=true` | `tracecad fields NAME --stop` |
+
+Agents: `lab_run`, `simulation_run` and `simulation_submit` answer as usual if the run
+ends within 25 seconds. Otherwise they answer with `status` `running` and a `run`. Ask
+`lab_run_status` with its `id` until `state` is no longer `waiting` or `running`. Its
+`answer` is then what the tool would have returned, for `lab_run` a summary or, with
+`report=true`, the full report. A run goes on when your login expires; only your next
+question needs a valid one.
+
+A run belongs to the program that started it. The page and hosted agents use the server,
+so you can close the page. A run of a local agent (`tracecad mcp`) or of the command line
+ends with that program, and a restart of the server ends the runs of the server. They are
+then `interrupted` and do not start again by themselves.
+
+Members of a project see each other's runs and may stop them. Runs with imported private
+models appear neither on the page nor to hosted agents, and their results are not stored. A raised limit
+reaches such a run only with its next start.
+
 ## Agent workflow
 
 1. Call `design_schema`, `simulation_capabilities` and `project_inspect`.
@@ -76,9 +123,11 @@ and offers **Retry**.
    `{"bench":"operating-point","corner":"nominal"}`. Check resolved values,
    roles, unsupported behavior and source/load assumptions. A compile digest
    identifies an input, not a successful execution.
-4. `simulation_submit` runs the selected case synchronously. Read the summary
+4. `simulation_submit` runs the selected case. Read the summary
    with `simulation_result` using its `id` and revision. `lab_run` returns
-   display traces. Check every required corner, not just the default.
+   display traces. A run that takes longer than 25 seconds goes on by itself:
+   see [long simulations](#long-simulations). Check every required corner, not
+   just the default.
 5. On failure, inspect the probe, limits, margin and nets. Apply a circuit
    change with `schematic_apply` against the current revision. Rebind if the
    package or device changed. Rerun and use `simulation_compare` with
@@ -153,11 +202,12 @@ that a model predicts physical temperature behavior.
   too often.
 - Version 2 of the TLV803EA29 and TPS3808G01 takes extra steps to count a
   dip and follow recovery. Even with a local capacitor, a ringing supply
-  can take more than 100,000 samples or 16 MiB of solver output. One of
+  can take more than 100,000 samples or 16 MiB of solver output. The Lab has no such
+  limits, but qualification, gates and studies refuse such a run. One of
   the 115 leads with a capacitor exceeded the sample limit on both solvers:
   a TLV803EA29 with 100 nF across its supply, a 28.44 µH lead and a pulsed
   130 mA load. On ngspice 45.2 the count rose from 99,823 to 135,378;
-  on 47 it rose from 99,557 to 135,328. Both runs returned “Invalid or
+  on 47 it rose from 99,557 to 135,328. With those limits both runs return “Invalid or
   incomplete simulation output”, with no waveform or verdict.
   In a separate stress check, all 14 runs on each solver returned results:
   six long pulses and eight sine trains of 100, 200, 300 or 500 cycles.
@@ -241,8 +291,8 @@ All levels are in V or A, and all times in seconds:
 - A wave needs a transient bench, and `dc` works on every electrical one. On an `ac`
   bench a `sine` has its amplitude at every frequency of the sweep, and
   `gen_frequency_hz` has no effect.
-- A periodic wave limits the solver to 100 steps per period. If the bench would then
-  exceed 100,000 samples, the run is refused with the highest frequency it can show.
+- A periodic wave limits the solver to 100 steps per period, so a high frequency on a
+  long bench makes a long run.
 - Corner values of a replaced source do not apply to the generator.
 - `gen_points` takes 2 to 4096 points. The report keeps them. The list of results and
   `lab_fields` name only their number, `gen_points_count`, and the digest
@@ -263,17 +313,20 @@ and may drive it, too. The run ignores that. A run with a generator never counts
 
 ### Record the current of every pad
 
-`tracecad.sim.record.record(design, settings)` runs a bench and returns all node
-voltages and the current of every pad at every solver step. Results of `ac` benches are
+A Lab run on a routed board also saves every node voltage and the current of every part.
+`tracecad.sim.record.read(design, settings, plot, proof)` makes a record of it: all node
+voltages and the current of every pad at every solver step. `plot` is the file
+`record.raw` of the run and `proof` the content of its `record.json`. Results of `ac` benches are
 complex. Currents in `pads` are positive into the copper. A scope trace counts the other
 way, from the board into the part, so that a load reads positive and its supply negative,
 as in the report. `Record.trace` returns the values of an entry of `traces` like this, and
 the limits of `moments` have the same sign.
 
-The bench runs twice. The second run solves the same circuit and saves more
-vectors. If its wave differs from the first in any digit, there is no record.
-A record holds at most 4096 vectors and 256 MiB, and its run may take 60 s. Digital
-benches and imported models have no record.
+A plot that is not complete or belongs to another circuit is refused. Digital benches and
+imported models have no record. If a run has more than 100,000 samples, `record.thin`
+first leaves out those that a straight line between their neighbours replaces, to 0.05 %
+of the largest value of each quantity, or up to 1 % if memory is short. The first two
+samples, the extremes and the steepest change of each quantity always stay.
 
 The solver keeps the current of a nonlinear part from an earlier iteration, so stored
 currents can miss Kirchhoff's law by up to a few percent at a fast edge. Trace derives

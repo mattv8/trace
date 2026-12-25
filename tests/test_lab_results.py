@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from lab_submit import submit
 
 from tracecad import cli, lab, lab_results
 from tracecad.api import create_app
 from tracecad.cli import example
-from tracecad.sim import service, tools
+from tracecad.sim import service
 from tracecad.sim.devices import versions
 from tracecad.store import Store
 
@@ -194,7 +195,7 @@ def test_storage_failure_does_not_change_report(tmp_path, monkeypatch, caplog):
     request = lab.Run(revision=revision, settings={})
     expected = lab.run_lab(store, "led-circuit", request)
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("sensitive path")
 
     monkeypatch.setattr(lab_results, "remember", fail)
@@ -247,7 +248,7 @@ def test_summary_matches_led_report(tmp_path):
     report = lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={}))
     summary = lab_results.list_results(store, "led-circuit")[0]
     assert set(summary) == {"id", "revision", "created", "source", "status", "engine", "axis", "settings",
-                            "waveform_sha256", "checks", "check_status", "traces", "points"}
+                            "waveform_sha256", "checks", "check_status", "traces", "points", "run_seconds"}
     assert {key: summary[key] for key in ("status", "engine", "axis", "settings")} == {
         key: report[key] for key in ("status", "engine", "axis", "settings")
     }
@@ -268,16 +269,16 @@ def test_agent_result_identity_with_and_without_storage(tmp_path, monkeypatch):
         "status": "simulated", "engine": "test", "axis": "s", "settings": {"bench": "dc"},
         "x": [0], "traces": [], "checks": [],
     })
-    first = tools.submit(store, "led-circuit", None, {"bench": "dc"})
+    first = submit(store, "led-circuit", None, {"bench": "dc"})
     record = {key: value for key, value in first.items() if key != "id"}
     body = (json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":")) + "\n").encode()
     assert first["id"] == hashlib.sha256(body).hexdigest()
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("storage unavailable")
 
     monkeypatch.setattr(lab_results, "remember", fail)
-    assert tools.submit(store, "led-circuit", None, {"bench": "dc"})["id"] == first["id"]
+    assert submit(store, "led-circuit", None, {"bench": "dc"})["id"] == first["id"]
 
 
 @pytest.mark.parametrize("name,settings", [
@@ -295,7 +296,7 @@ def test_run_returns_analyzed_report_with_or_without_storage(tmp_path, monkeypat
     request = lab.Run(revision=revision, settings=settings)
     assert lab.run_lab(store, name, request) == expected
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise OSError("storage unavailable")
 
     monkeypatch.setattr(lab_results, "remember", fail)
@@ -391,7 +392,7 @@ def test_4096_points_pass_over_http_and_stay_out_of_lists_and_descriptions(tmp_p
     name = design["name"] = "plane-feed"
     revision = store.save(design, None)["revision"]
     client = TestClient(create_app(store, None), base_url="http://localhost")
-    monkeypatch.setattr(lab, "_analyze", lambda _design, settings, _stimulus=None: {
+    monkeypatch.setattr(lab, "_analyze", lambda _design, settings, *_: {
         "status": "simulated", "engine": "test", "axis": "ms", "x": [0], "traces": [], "checks": [], "settings": settings,
         "waveform_sha256": "a" * 64})
     # The longest text that a number of double precision has.

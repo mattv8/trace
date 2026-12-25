@@ -4,13 +4,12 @@ import hashlib
 import json
 import logging
 import re
-import threading
 from collections.abc import Callable
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
-from . import pintrace
+from . import lab_runs, pintrace
 from .engine import Net, Record
 from .evidence import StimulusInput
 from .lab_garage import GARAGE
@@ -26,9 +25,13 @@ from .lab_spice import run_passive, validate_network
 from .pintrace import PinTrace
 from .store import Store
 
+if TYPE_CHECKING:
+    from .lab_runs.run import Order
+    from .lab_runs.run import Run as OpenRun
+    from .sim.allowance import Allowance
+
 _LOG = logging.getLogger(__name__)
 
-_SLOTS = threading.BoundedSemaphore(2)
 _SCHEMATIC = "Schematic model only. Layout, routing and physical operation are not verified."
 _UNSUPPORTED_LABEL = "Unsupported"
 
@@ -48,6 +51,13 @@ class LedSettings(Record):
 class Run(Record):
     revision: str = Field(pattern="^[0-9a-f]{32}$")
     settings: dict
+    id: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
+    max_seconds: Any = None
+
+    @field_validator("max_seconds")
+    @classmethod
+    def _limit(cls, value: object) -> float | None:
+        return None if value is None else lab_runs.checked_limit(value)
 
 
 def _circuit(design: dict) -> dict:
@@ -171,11 +181,12 @@ LED = CircuitModel(
 CIRCUIT_MODELS = (GARAGE, LED)
 
 
-def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None) -> dict:
+def _analyze(design: dict, settings: dict, stimulus: tuple[PinTrace, StimulusInput] | None = None,
+             allowance: "Allowance | None" = None, record: bool = False) -> dict:
     if design.get("simulation_spec") is not None and stimulus is None:
         from .sim.service import run
 
-        return run(design, settings)
+        return run(design, settings, allowance, record)
     profile, defaults, reason = _profile(design)
     model = model_for(design)
     if stimulus is not None:
@@ -256,36 +267,70 @@ def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
                 "fault_case": scenario.id, "stimulus": refused, "qualifying": False}
 
 
-def _follow_with_fields(store: Store, name: str, result: str, design: dict) -> None:
+def order(store: Store, name: str, request: Run, stimulus: tuple[PinTrace, StimulusInput] | None = None, *,
+          source: str = "agent", kind: str = "lab", fault_stimulus: tuple | None = None) -> "Order":
+    """What the queue of Lab runs needs to know about a request. A bench of the design itself follows the time limit of
+    the project; a built-in circuit and a replay keep their own short ones."""
+    from .lab_runs.run import Order
+
+    if fault_stimulus is not None and stimulus is not None:
+        raise ValueError("Cannot combine recorded stimulus and fault replay.")
+    json.dumps(request.settings, allow_nan=False)  # A report with other numbers could not be stored.
+    project = store.inspect(name, request.revision)
+    design, revision, settings = project["design"], project["revision"], request.settings
+    shared = {"name": name, "revision": revision, "settings": settings, "design": design, "source": source, "kind": kind,
+              "id": request.id, "max_seconds": request.max_seconds, "is_private": _has_private_models(design)}
+    if fault_stimulus is not None:
+        return Order(**shared, profile=GARAGE.id, work=lambda: _analyze_fault(design, settings, fault_stimulus))
+    if stimulus is not None or design.get("simulation_spec") is None:
+        return Order(**shared, profile=_profile(design)[0] if stimulus is None else GARAGE.id,
+                     work=lambda: _analyze(design, settings, stimulus))
+    analysis = _analysis_of(design["simulation_spec"], settings)
+
+    def simulate(allowance: "Allowance") -> dict:
+        record = analysis != "digital" and _can_have_fields(store, name, revision, settings)
+        return _analyze(design, settings, None, allowance, record)
+
+    return Order(**shared, work=simulate, is_digital=analysis == "digital")
+
+
+def _analysis_of(spec: dict, settings: dict) -> str | None:
+    benches = spec.get("testbenches") or []
+    wanted = settings.get("bench", benches[0]["id"] if benches else None)
+    return next((bench["analysis"] for bench in benches if bench["id"] == wanted), None)
+
+
+def _can_have_fields(store: Store, name: str, revision: str, settings: dict) -> bool:
+    """Whether the run should also leave the current of every pad, so that its fields need no second simulation."""
     from . import field_store
 
+    finished = {"revision": revision, "status": "simulated", "waveform_sha256": "0" * 64, "settings": settings}
     try:
-        field_store.follow(store, name, result, design)
-    except Exception as error:  # noqa: BLE001 - a field request cannot change simulation outcomes
-        _LOG.warning("Lab field request: %s", type(error).__name__)
+        return field_store.refusal(getattr(store, "_store", store), name, finished) is None
+    except (OSError, ValueError, KeyError) as error:
+        _LOG.warning("Lab record: %s", type(error).__name__)
+        return False
+
+
+class RunEnded(RuntimeError):
+    """A run ended without a report. The text says why."""
 
 
 def run_lab(store: Store, name: str, request: Run,
             stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent",
             fault_stimulus: tuple | None = None) -> dict:
-    if not _SLOTS.acquire(blocking=False):
-        raise RuntimeError("Lab busy")
-    try:
-        project = store.inspect(name, request.revision)
-        if fault_stimulus is not None and stimulus is not None:
-            raise ValueError("Cannot combine recorded stimulus and fault replay.")
-        report = (_analyze_fault(project["design"], request.settings, fault_stimulus)
-                  if fault_stimulus is not None else _analyze(project["design"], request.settings, stimulus))
-        body = json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":"))
-        result = None
-        try:
-            from . import lab_results
-            if not _has_private_models(project["design"]):
-                result = lab_results.remember(store, name, project["revision"], source, body, report)
-        except Exception as error:  # noqa: BLE001 - storage cannot change simulation outcomes
-            _LOG.warning("Lab result storage: %s", type(error).__name__)
-        if result is not None:
-            _follow_with_fields(store, name, result, project["design"])
-        return {**report, "revision": project["revision"]}
-    finally:
-        _SLOTS.release()
+    """Run in the queue of this process, wait for the end, however long it takes, and return the report."""
+    run = lab_runs.runs_of(store).start(order(store, name, request, stimulus, source=source, fault_stimulus=fault_stimulus))
+    if run is None:
+        raise RunEnded("id: this simulation has been started already")
+    run.finished.result()
+    return report_of(run)
+
+
+def report_of(run: "OpenRun") -> dict:
+    """The report of a run that has ended, or an error that says why there is none."""
+    if run.state == "done":
+        return run.report
+    if run.error is not None:
+        raise run.error
+    raise RunEnded(run.reason["text"])

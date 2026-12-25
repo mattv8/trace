@@ -1,6 +1,7 @@
 """Trace workstation and single-host service entry points."""
 
 import argparse
+import contextlib
 import getpass
 import json
 import logging
@@ -16,6 +17,7 @@ import httpx
 
 from .jobs import Jobs
 from .logs import RequestIdMiddleware, configure_logging
+from .own_code import module_command
 from .sim.firmware.command import add_arguments as add_coupling_arguments
 from .sim.firmware.command import run as run_coupling
 from .sim.study.command import add_design_arguments as add_study_arguments
@@ -73,6 +75,8 @@ def _source_commit(value: str) -> str:
 
 
 logger = logging.getLogger("tracecad.cli")
+PROGRESS_SECONDS = 1.0
+CANCEL_SECONDS = 30  # For the solver to end and its files to go. It takes well below one second.
 TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
 
 
@@ -84,7 +88,7 @@ def _exit_on_termination(signum: int, frame) -> None:
 class FirmwareChild:
     """The stack's firmware worker, as a child process of `tracecad worker`; it never ends the parent."""
 
-    command = (sys.executable, "-m", "tracecad.firmware.worker", "--origin", "hosted", "--backend", "service")
+    command = module_command("tracecad.firmware.worker", "--origin", "hosted", "--backend", "service")
     first_delay = 1
     max_delay = 30
     stable_seconds = 60
@@ -199,6 +203,104 @@ def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespa
     raise SystemExit(0 if result.gate.passed else 1)
 
 
+def _lab(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
+    """Inspect a circuit, run it, or list, stop and limit the runs of its project."""
+    from . import lab_runs
+    from .lab import inspect_lab
+
+    if args.fault_case is not None and (args.pin_trace is None or args.settings is None):
+        parser.error("--fault-case requires --pin-trace and --settings")
+    if args.pin_trace is not None and args.settings is None:
+        parser.error("--pin-trace requires --settings")
+    if args.max_seconds is not None and args.settings is None:
+        parser.error("--max-seconds requires --settings")
+    try:
+        if args.limit is not None:
+            store.inspect(args.name)
+            result = {"max_seconds": lab_runs.set_limit(store, args.name, args.limit)}
+        elif args.runs or args.stop is not None:
+            result = _lab_runs(store, args)
+        elif args.settings is None:
+            result = inspect_lab(store, args.name, args.revision)
+        else:
+            result = _run_lab(store, args)
+    except (ValueError, RuntimeError, FileNotFoundError) as error:
+        parser.error(str(error))
+    finally:
+        lab_runs.runs_of(store).release()
+    print(json.dumps(result, allow_nan=False))
+
+
+def _lab_runs(store: Store, args: argparse.Namespace) -> dict:
+    import asyncio
+
+    from .lab_runs import answers
+
+    store.inspect(args.name)
+    if args.runs:
+        return answers.listing(store, args.name, with_private=True)
+    return {"run": answers.described(asyncio.run(answers.stop(store, args.name, args.stop)))}
+
+
+def _run_lab(store: Store, args: argparse.Namespace) -> dict:
+    """Run and wait for the end. Without a report: the reason on error output, and exit 1."""
+    from . import lab, lab_runs
+    from .lab_runs import answers
+    from .lab_stimulus import fault_stimulus_for, stimulus_for
+
+    settings = json.loads(args.settings, object_pairs_hook=_unique_settings if args.fault_case is not None else None)
+    request = lab.Run(revision=store.inspect(args.name, args.revision)["revision"], settings=settings, max_seconds=args.max_seconds)
+    fault = None if args.fault_case is None else fault_stimulus_for(store, args.name, args.pin_trace, scenario_id=args.fault_case)
+    stimulus = None if args.pin_trace is None or fault is not None else stimulus_for(store, args.name, args.pin_trace)
+    runs = lab_runs.runs_of(store)
+    previous = {signum: signal.signal(signum, _exit_on_termination) for signum in TERMINATION_SIGNALS}
+    run = runs.start(lab.order(store, args.name, request, stimulus, source="cli", fault_stimulus=fault))
+    try:
+        _wait_for_run(run, lambda: answers.described(runs.row(run)))
+    except (KeyboardInterrupt, SystemExit):
+        runs.stop(args.name, run.id)
+        run.finished.result(timeout=CANCEL_SECONDS)
+        if run.order.is_built_in:
+            _end_built_in(runs)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if run.state != "done" and run.error is None:
+        print(answers.for_agents(answers.described(runs.row(run)))["reason"]["text"], file=sys.stderr)
+        runs.release()
+        raise SystemExit(1)
+    return lab.report_of(run)
+
+
+def _end_built_in(runs) -> None:
+    """A built-in circuit hears no Stop, and after a failed solver it starts the next one. So end each until it is through:
+    this program has no other child processes."""
+    deadline = time.monotonic() + CANCEL_SECONDS
+    while runs.is_working and time.monotonic() < deadline:
+        listing = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, check=False).stdout
+        for pid, parent, command in (line.split(None, 2) for line in listing.splitlines()):
+            if int(parent) == os.getpid() and Path(command).name != "ps":
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(pid), signal.SIGKILL)
+        time.sleep(0.05)
+
+
+def _wait_for_run(run, describe) -> None:
+    """Once per second, write how far it is over the same line of a terminal."""
+    from .lab_runs.texts import progress_text
+
+    is_shown = sys.stderr.isatty()
+    while True:
+        try:
+            run.finished.result(timeout=PROGRESS_SECONDS)
+            break
+        except TimeoutError:
+            if is_shown:
+                print(f"\r\033[K{progress_text(describe())}", end="", file=sys.stderr, flush=True)
+    if is_shown:
+        print("\r\033[K", end="", file=sys.stderr, flush=True)
+
+
 def _fields(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
     """Print the ranked places of a result; with options, calculate first. Exit 0 when they are ready, else 1."""
     from . import field_store
@@ -206,7 +308,9 @@ def _fields(parser: argparse.ArgumentParser, store: Store, args: argparse.Namesp
 
     try:
         result = args.result or field_store.newest(store, args.name)
-        if args.options is not None:
+        if args.stop:
+            field_store.stop(store, args.name, result, None)
+        elif args.options is not None:
             current = field_store.start(store, args.name, result, json.loads(args.options))
             lane = FieldLane(store)
             while current["state"] in {"waiting", *field_store.ACTIVE}:
@@ -267,11 +371,19 @@ def main() -> None:
     bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
     bench.add_argument("--pin-trace", metavar="SHA256", help="Drive the run from a stored pin trace; needs --settings")
     bench.add_argument("--fault-case", metavar="ID", help="Experimental recorded fault case; needs --pin-trace and --settings")
+    bench.add_argument("--max-seconds", type=float, metavar="N", help="Time limit of this run; needs --settings. "
+                                                                      "Without it the project's limit holds, 600 by default")
+    manage = bench.add_mutually_exclusive_group()
+    manage.add_argument("--runs", action="store_true", help="List waiting and running simulations, and those that ended without a result")
+    manage.add_argument("--stop", metavar="RUN", help="Stop a simulation, also one of the page or of an agent")
+    manage.add_argument("--limit", type=float, metavar="N", help="Set how many seconds each simulation and each field "
+                                                                 "calculation of the project may take, at least 10")
     fields = commands.add_parser("fields", help="Rank currents, losses and fields on the copper for a stored Lab result")
     fields.add_argument("name")
     fields.add_argument("--result", metavar="ID", help="Defaults to the newest result")
     fields.add_argument("--options", metavar="JSON", help="Calculate with these options first; {} takes the defaults. "
                              'With "remember": true or ["stack"], placement and stack stay for later runs')
+    fields.add_argument("--stop", action="store_true", help="Stop the calculation; earlier fields come back")
     coupled = commands.add_parser("couple", help="Run trusted ESP32 firmware in closed loop with a declared circuit")
     coupled.add_argument("name")
     coupled.add_argument("--revision", help="Defaults to the current revision")
@@ -379,30 +491,7 @@ def main() -> None:
 
                 adopt(db, store, args.project, args.email)
         case "lab":
-            from .lab import Run, inspect_lab, run_lab
-            from .lab_stimulus import stimulus_for
-
-            if args.fault_case is not None and (args.pin_trace is None or args.settings is None):
-                parser.error("--fault-case requires --pin-trace and --settings")
-            if args.pin_trace is not None and args.settings is None:
-                parser.error("--pin-trace requires --settings")
-            try:
-                result = inspect_lab(store, args.name, args.revision)
-                if args.settings is not None:
-                    settings = (json.loads(args.settings, object_pairs_hook=_unique_settings)
-                                if args.fault_case is not None else json.loads(args.settings))
-                    request = Run(revision=result["revision"], settings=settings)
-                    if args.fault_case is not None:
-                        from .lab_stimulus import fault_stimulus_for
-
-                        fault = fault_stimulus_for(store, args.name, args.pin_trace, scenario_id=args.fault_case)
-                        result = run_lab(store, args.name, request, source="cli", fault_stimulus=fault)
-                    else:
-                        stimulus = None if args.pin_trace is None else stimulus_for(store, args.name, args.pin_trace)
-                        result = run_lab(store, args.name, request, stimulus, source="cli")
-            except (ValueError, RuntimeError, FileNotFoundError) as error:
-                parser.error(str(error))
-            print(json.dumps(result, allow_nan=False))
+            _lab(parser, store, args)
         case "fields":
             _fields(parser, store, args)
         case "couple" | "study":

@@ -325,6 +325,10 @@ corners, waveforms and checks; try the [amplifier example and simulation
 workflow](docs/simulation.md). **Firmware** runs uploaded firmware on a virtual
 device and shows its serial output, pins and lamps; see [Firmware Lab](docs/firmware-lab.md).
 
+A simulation may take as long as you allow, 10 minutes by default. It waits for its turn,
+shows how far it is, can be stopped, and goes on when you close the page; see
+[long simulations](docs/simulation.md#long-simulations).
+
 Each Lab run of a general circuit on a routed board also starts a calculation of
 the voltages, currents and [fields on its copper](docs/fields.md). It runs in the
 worker after waiting previews, checks and manufacturing files, one at a time, and

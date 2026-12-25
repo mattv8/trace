@@ -1,0 +1,922 @@
+"""Lab runs of one process: every state and reason, what is written when, and what stays."""
+
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from lab_run_fakes import (
+    NAME,
+    REPORT,
+    Solver,
+    ordered,
+    row_of,
+    runs_with,
+    saved_project,
+    until,
+)
+
+from tracecad import engine, field_store, lab, lab_results, lab_runs
+from tracecad.lab_runs import answers, ending, rows, running, texts, turns
+from tracecad.lab_runs.run import Run
+from tracecad.lab_runs.running import IdTaken
+from tracecad.sim.allowance import Broken, Ended, Reached
+from tracecad.store import Store
+
+HELPS = texts.HELPS
+
+
+@pytest.fixture
+def store(tmp_path):
+    return saved_project(tmp_path)
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    """A run gets its row and reads what others ask for almost at once."""
+    monkeypatch.setattr(running, "ROW_AFTER_SECONDS", 0.05)
+    monkeypatch.setattr(running, "WATCH_SECONDS", 0.02)
+    monkeypatch.setattr(running, "EXCHANGE_SECONDS", 0.05)
+
+
+@pytest.fixture
+def short_turns(monkeypatch):
+    monkeypatch.setattr(turns, "LONG_SECONDS", 0.2)
+
+
+def folder(store) -> Path:
+    return rows.folder(store, NAME)
+
+
+def shown(runs, run) -> dict:
+    return answers.described(runs.find(NAME, run.id))
+
+
+def text_of(runs, run) -> tuple[str, str, str]:
+    seen = shown(runs, run)
+    return seen["state"], seen["reason"]["code"], seen["reason"]["text"]
+
+
+def test_a_short_run_leaves_only_its_result(store):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.finish()
+    run.finished.result(5)
+    assert run.report == {**REPORT, "revision": store.revision}
+    assert [entry["id"] for entry in lab_results.list_results(store, NAME)] == [run.result]
+    until(lambda: not folder(store).exists())
+    assert shown(runs, run)["state"] == "done", "this process still knows it"
+    assert runs.listed(NAME) == []
+
+
+def test_a_run_gets_a_row_after_a_second_of_work_and_says_how_far_it_is(store):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.share = 0.42
+    time.sleep(0.6)
+    assert row_of(store, run) is None
+    row = until(lambda: row_of(store, run))
+    assert 1.0 <= row["seconds"] < 1.6
+    until(lambda: row_of(store, run)["seconds"] >= 2)
+    seen = shown(runs, run)
+    assert (seen["state"], seen["progress"], seen["max_seconds"], seen["own_limit"]) == ("running", 0.42, 600.0, False)
+    assert seen["reached"] == {"axis": "s", "value": pytest.approx(0.0042), "end": 0.01}
+    assert (seen["mine"], seen["by"], seen["needs_seconds"], seen["ended"], seen["result"]) == (True, None, None, None, None)
+    solver.finish()
+    run.finished.result(5)
+    row = until(lambda: row_of(store, run)["state"] == "done" and row_of(store, run))
+    assert row["result"] == run.result and row["reason"] is None
+    until(lambda: not any(path.is_dir() for path in folder(store).iterdir()))
+
+
+def test_the_estimate_waits_until_there_is_enough_to_go_by():
+    place = Reached("s", 0.0042, 0.01, 0.42)
+    assert texts.needs_seconds(place, 4.9) is None
+    assert texts.needs_seconds(Reached("s", 0.00019, 0.01, 0.019), 100) is None
+    assert texts.needs_seconds(place, 132.4) == 316
+    assert texts.needs_seconds(Reached("Hz", 10, 1000, 0.5), 10) == 20
+    assert texts.needs_seconds(Reached("V", 0, 0, 1.0), 10) == 10
+
+
+def test_a_waiting_run_has_a_row_at_once_and_goes_next(store):
+    runs = runs_with(store)
+    solvers = [Solver() for _ in range(3)]
+    first, second, third = (runs.start(ordered(store, solver)) for solver in solvers)
+    assert [row_of(store, run)["ahead"] for run in (second, third)] == [0, 1]
+    seen = shown(runs, third)
+    assert (seen["state"], seen["ahead"], seen["started"], seen["seconds"], seen["progress"]) == ("waiting", 1, None, 0.0, None)
+    solvers[0].finish()
+    assert solvers[1].has_begun.wait(5)
+    assert shown(runs, third)["ahead"] == 0
+    assert [row["id"] for row in runs.listed(NAME)][:2] == [third.id, second.id]
+    for solver in solvers:
+        solver.finish()
+    for run in (first, second, third):
+        run.finished.result(5)
+        assert run.state == "done"
+
+
+def test_stop_before_it_started(store):
+    runs, solver, never = runs_with(store), Solver(), Solver()
+    runs.start(ordered(store, solver))
+    waiting = runs.start(ordered(store, never))
+    runs.stop(NAME, waiting.id)
+    assert text_of(runs, waiting) == ("stopped", "STOPPED", "Stopped before it started.")
+    assert row_of(store, waiting)["state"] == "stopped"
+    solver.finish()
+    time.sleep(0.1)
+    assert not never.has_begun.is_set()
+
+
+@pytest.mark.parametrize("while_", ["solving", "evaluating"])
+def test_stop_while_it_works(store, quick, while_):
+    runs, solver = runs_with(store), Solver()
+    solver.share = 0.42
+    if while_ == "evaluating":
+        solver.evaluate()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run) and solver.ticks > 2)
+    runs.stop(NAME, run.id)
+    run.finished.result(1)
+    place = "4.2 of 10 ms" if while_ == "solving" else "10 of 10 ms"
+    assert text_of(runs, run) == ("stopped", "STOPPED", f"Stopped at {place}, after 0:00. There is no result.")
+    assert lab_results.list_results(store, NAME) == []
+    runs.stop(NAME, run.id)
+    assert shown(runs, run)["state"] == "stopped", "a second Stop changes nothing"
+
+
+def test_a_long_run_gives_way_and_can_be_stopped_while_paused(store, quick, short_turns):
+    runs, solver, short = runs_with(store), Solver(), Solver()
+    solver.share = 0.42
+    run = runs.start(ordered(store, solver))
+    time.sleep(0.25)
+    other = runs.start(ordered(store, short))
+    assert short.has_begun.wait(5)
+    paused = shown(runs, run)
+    assert (paused["state"], paused["progress"]) == ("waiting", 0.42) and paused["started"]
+    until(lambda: row_of(store, run)["state"] == "waiting")
+    time.sleep(0.1)
+    assert shown(runs, run)["seconds"] == paused["seconds"], "the clock stands"
+    runs.stop(NAME, run.id)
+    run.finished.result(1)
+    assert text_of(runs, run)[0] == "stopped"
+    short.finish()
+    other.finished.result(5)
+    assert other.state == "done"
+
+
+def test_a_paused_run_goes_on_when_the_place_is_free(store, short_turns):
+    runs, solver, short = runs_with(store), Solver(), Solver()
+    run = runs.start(ordered(store, solver))
+    time.sleep(0.25)
+    runs.start(ordered(store, short))
+    assert short.has_begun.wait(5)
+    short.finish()
+    until(lambda: run.state == "running")
+    solver.finish()
+    run.finished.result(5)
+    assert run.state == "done"
+
+
+def test_an_evaluation_keeps_its_place(store, short_turns):
+    runs, solver = runs_with(store), Solver()
+    solver.evaluate()
+    run = runs.start(ordered(store, solver))
+    waiting = runs.start(ordered(store, Solver()))
+    time.sleep(0.5)
+    assert (run.state, waiting.state) == ("running", "waiting")
+    solver.finish()
+    until(lambda: waiting.state == "running")
+    runs.stop(NAME, waiting.id)
+
+
+def test_only_one_large_digital_bench_has_begun(store):
+    runs = runs_with(store, places=2)
+    first, second = Solver(), Solver()
+    first.share = second.share = 0.5
+    one = runs.start(ordered(store, first, is_digital=True))
+    until(lambda: first.ticks > 2)
+    two = runs.start(ordered(store, second, is_digital=True))
+    until(lambda: two.state == "waiting" and second.ticks > 2)
+    assert one.state == "running"
+    first.finish()
+    until(lambda: two.state == "running")
+    second.finish()
+    two.finished.result(5)
+
+
+def test_stop_while_the_result_is_stored_changes_nothing(store, quick, monkeypatch):
+    runs, solver = runs_with(store), Solver()
+    remember = lab_results.remember
+
+    def stopped_meanwhile(*arguments, **options):
+        runs.stop(NAME, run.id)
+        rows.ask_to_stop(store, NAME, run.id, "somebody")
+        time.sleep(0.2)
+        assert runs.find(NAME, run.id)["state"] == "running"
+        return remember(*arguments, **options)
+
+    monkeypatch.setattr(lab_results, "remember", stopped_meanwhile)
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.finish()
+    run.finished.result(5)
+    assert shown(runs, run)["state"] == "done"
+    assert run.result in lab_results.ids(store, NAME)
+
+
+def test_a_row_that_goes_while_the_result_is_stored_takes_no_result_away(store, quick, monkeypatch):
+    runs, solver = runs_with(store), Solver()
+    remember = lab_results.remember
+
+    def without_row(*arguments, **options):
+        with rows.existing(store, NAME) as db:
+            db.execute("DELETE FROM runs")
+        time.sleep(0.3)
+        return remember(*arguments, **options)
+
+    monkeypatch.setattr(lab_results, "remember", without_row)
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.finish()
+    run.finished.result(5)
+    assert (run.state, run.reason) == ("done", None) and run.result in lab_results.ids(store, NAME)
+
+
+def test_the_time_limit_ends_a_run(store, quick):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.share = 0.42
+    until(lambda: row_of(store, run) and solver.ticks > 2)
+    run.clock._before = 600
+    run.finished.result(1)
+    assert text_of(runs, run) == ("limit", "LIMIT", "The 10 minute limit ended it at 4.2 of 10 ms. The whole run needs about 25 minutes.")
+    agents = answers.for_agents(shown(runs, run))
+    assert agents["reason"]["text"].endswith("about 25 minutes. Start it again with max_seconds=1800.")
+    assert row_of(store, run)["state"] == "limit"
+
+
+def test_the_time_limit_ends_no_evaluation(store):
+    runs, solver = runs_with(store), Solver()
+    solver.evaluate()
+    run = runs.start(ordered(store, solver))
+    run.clock._before = 1e6
+    time.sleep(0.1)
+    solver.finish()
+    run.finished.result(5)
+    assert run.state == "done"
+
+
+def test_a_private_solver_that_misses_a_raised_limit_names_the_one_that_ended_it(store):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, is_private=True, max_seconds=60.0))
+    until(solver.has_begun.is_set)
+    lab_runs.set_limit(store, NAME, 1800, run.id)
+    solver.failure = Ended("LIMIT")
+    run.finished.result(5)
+    assert text_of(runs, run)[2].startswith("The 1 minute limit ended it.")
+
+
+def test_a_limit_without_a_place_says_that_the_need_is_unknown(store):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    run.clock._before = 600
+    run.finished.result(1)
+    assert text_of(runs, run)[2] == "The 10 minute limit ended it. How long the whole run takes is unknown."
+
+
+@pytest.mark.parametrize("with_run", [False, True])
+def test_the_limit_can_be_raised_in_time(store, with_run):
+    runs, solver, own = runs_with(store, places=2), Solver(), Solver()
+    run = runs.start(ordered(store, solver))
+    with_own_limit = runs.start(ordered(store, own, max_seconds=700.0))
+    assert lab_runs.set_limit(store, NAME, 1800, run.id if with_run else None) == 1800.0
+    run.clock._before = 1000
+    time.sleep(0.1)
+    assert run.state == "running" and run.max_seconds == 1800.0
+    assert with_own_limit.max_seconds == 700.0
+    assert lab_runs.limit(store, NAME) == 1800.0
+    run.clock._before = 1801
+    run.finished.result(1)
+    assert run.state == "limit"
+    own.finish()
+
+
+def test_a_run_with_its_own_limit_gets_more_only_by_name(store):
+    runs = runs_with(store)
+    run = runs.start(ordered(store, Solver(), max_seconds=20.0))
+    assert shown(runs, run)["own_limit"] and run.max_seconds == 20.0
+    assert lab_runs.set_limit(store, NAME, 60, run.id) == 600.0, "the project has more already"
+    assert run.max_seconds == 60.0
+    assert lab_runs.set_limit(store, NAME, 30) == 30.0, "without a run it becomes exactly this"
+    assert (run.max_seconds, lab_runs.limit(store, NAME)) == (60.0, 30.0)
+    runs.stop(NAME, run.id)
+
+
+def test_a_lower_limit_never_shortens_what_runs(store):
+    runs = runs_with(store, places=1)
+    run, waiting = runs.start(ordered(store, Solver())), runs.start(ordered(store, Solver()))
+    lab_runs.set_limit(store, NAME, 10)
+    assert run.max_seconds == waiting.max_seconds == 600.0
+    assert row_of(store, waiting)["max_seconds"] == 600.0
+    third = runs.start(ordered(store, Solver()))
+    assert third.max_seconds == 10.0
+    for each in (third, waiting, run):
+        runs.stop(NAME, each.id)
+
+
+@pytest.mark.parametrize("wrong", [9.9, 0, -1, float("nan"), float("inf"), "600", True, None, [], 10**400])
+def test_impossible_limits_are_refused_by_name(store, wrong):
+    with pytest.raises(lab_runs.InvalidLimit, match="^max_seconds: must be a number of seconds, at least 10$"):
+        lab_runs.set_limit(store, NAME, wrong)
+    assert not folder(store).exists()
+
+
+def test_the_limit_has_no_upper_bound_and_is_never_waited_for(store):
+    assert lab_runs.set_limit(store, NAME, 1e300) == 1e300
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    assert run.max_seconds == 1e300
+    solver.finish()
+    run.finished.result(5)
+    assert run.state == "done"
+
+
+def test_reading_the_limit_creates_nothing(store):
+    assert lab_runs.limit(store, NAME) == 600.0
+    assert not folder(store).exists()
+
+
+@pytest.mark.parametrize(("failure", "expected"), [
+    (Ended("MEMORY", Reached("s", 0.0079, 0.01, 0.79)), ("memory", "MEMORY", f"Its samples filled the memory at 7.9 of 10 ms. {HELPS}")),
+    (Ended("MEMORY", needed_samples=14_600_000, room_samples=5_200_000), (
+        "memory", "MEMORY", f"It would record at least 14.6 million samples, and there is memory for 5.2 million. {HELPS}")),
+    (Ended("DISK", Reached("s", 0.0079, 0.01, 0.79)), (
+        "memory", "DISK", "The disk of the server is nearly full, so it was ended at 7.9 of 10 ms.")),
+    (OSError(28, "No space left on device"), ("memory", "DISK", "The disk of the server is nearly full, so it was ended.")),
+    (OSError(5, "Input/output error"), ("failed", "CRASHED", "The simulation stopped with an internal error. Start it again to retry.")),
+    (ValueError("voltage: too high"), ("failed", "INVALID", "voltage: too high")),
+    (Broken("helper"), ("failed", "CRASHED", "The simulation stopped with an internal error. Start it again to retry.")),
+    (KeyError("x"), ("failed", "CRASHED", "The simulation stopped with an internal error. Start it again to retry.")),
+])
+def test_other_ends_say_why(store, quick, failure, expected):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.failure = failure
+    run.finished.result(2)
+    assert text_of(runs, run) == expected
+    assert row_of(store, run)["state"] == expected[0]
+    assert lab_results.list_results(store, NAME) == []
+    assert [row["id"] for row in runs.listed(NAME)] == [run.id]
+
+
+def test_a_built_in_circuit_stops_at_once_and_what_it_finds_is_dropped(store):
+    runs = runs_with(store)
+    solver = Solver()
+    run = runs.start(ordered(store, lambda: solver.done.wait(5) and REPORT, profile="garage", max_seconds=None))
+    waiting = runs.start(ordered(store, Solver()))
+    seen = shown(runs, run)
+    assert (seen["max_seconds"], seen["progress"], seen["own_limit"], seen["profile"]) == (None, None, False, "garage")
+    runs.stop(NAME, run.id)
+    assert text_of(runs, run) == ("stopped", "STOPPED", "Stopped after 0:00. There is no result.")
+    time.sleep(0.05)
+    assert waiting.state == "waiting", "its solver still works in its place"
+    solver.finish()
+    until(lambda: waiting.state == "running")
+    assert lab_results.list_results(store, NAME) == []
+    runs.stop(NAME, waiting.id)
+
+
+def test_wrong_settings_of_a_built_in_circuit_name_the_field(store):
+    run_lab_order = lab.order(store, NAME, lab.Run(revision=store.revision, settings={"voltage": 99}))
+    runs = runs_with(store)
+    run = runs.start(run_lab_order)
+    run.finished.result(5)
+    assert text_of(runs, run) == ("failed", "INVALID", "voltage: Input should be less than or equal to 12")
+
+
+def test_a_report_that_is_too_large_is_offered_for_a_day(store, quick, monkeypatch):
+    monkeypatch.setattr(lab_results, "MAX_REPORT", 50)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.finish()
+    run.finished.result(5)
+    assert text_of(runs, run) == ("done", "NOT_STORED", "Its report is larger than the 8 MiB that a stored result may have.")
+    row = runs.find(NAME, run.id)
+    assert row["result"] is None and 86390 < row["report_until"] - time.time() <= 86400
+    fresh = running.Runs(store)
+    assert fresh.report(NAME, fresh.find(NAME, run.id)) == run.report, "another process reads it too"
+    with rows.existing(store, NAME) as db:
+        db.execute("UPDATE runs SET ended = ended - 90000, report_until = report_until - 90000")
+    assert runs.listed(NAME) == []
+    later = runs.start(ordered(store, Solver()))
+    until(lambda: row_of(store, later))
+    assert not (folder(store) / runs.owner / run.id).exists(), "the next row clears away what nobody can ask for"
+    runs.stop(NAME, later.id)
+
+
+def test_only_the_report_of_a_run_stays_beside_its_row(store, quick, monkeypatch):
+    monkeypatch.setattr(lab_results, "MAX_REPORT", 50)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    (solver.allowance.directory / "record.raw").write_bytes(b"x" * 1000)
+    (solver.allowance.directory / "solver-1").mkdir()
+    solver.finish()
+    run.finished.result(5)
+    until(lambda: [path.name for path in solver.allowance.directory.iterdir()] == ["report.json"])
+
+
+def test_a_start_leaves_the_reports_of_dead_processes_that_are_still_offered(store, quick, monkeypatch):
+    monkeypatch.setattr(lab_results, "MAX_REPORT", 50)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.finish()
+    run.finished.result(5)
+    home = folder(store) / runs.owner
+    runs.release()
+    fresh = running.Runs(store)
+    assert fresh.owner and home.is_dir()
+    assert fresh.report(NAME, fresh.find(NAME, run.id)) == run.report
+    with rows.existing(store, NAME) as db:
+        db.execute("UPDATE runs SET report_until = 1")
+    ending.tidy(store, fresh.owner, lambda *_: None)
+    assert not home.exists()
+
+
+@pytest.mark.parametrize(("failure", "text"), [
+    (sqlite3.OperationalError("database is locked"), "The database was busy for a minute, so the result was not stored."),
+    (sqlite3.OperationalError("database or disk is full"), "The disk of the server is full, so the result was not stored."),
+    (OSError(28, "No space left on device"), "The disk of the server is full, so the result was not stored."),
+    (sqlite3.OperationalError("disk I/O error"), "Its result could not be stored."),
+    (OSError("other"), "Its result could not be stored."),
+])
+def test_a_result_that_cannot_be_stored(store, quick, monkeypatch, failure, text):
+    monkeypatch.setattr(running, "STORE_SECONDS", 0.2)
+    monkeypatch.setattr(running, "STORE_AGAIN_SECONDS", 0.05)
+    tries = []
+
+    def fail(*_, **__):
+        tries.append(1)
+        raise failure
+
+    monkeypatch.setattr(lab_results, "remember", fail)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.finish()
+    run.finished.result(5)
+    assert text_of(runs, run) == ("done", "NOT_STORED", text)
+    assert (len(tries) > 2) == isinstance(failure, sqlite3.OperationalError)
+    assert row_of(store, run)["result"] is None
+    assert runs.report(NAME, runs.find(NAME, run.id)) == run.report
+
+
+def test_a_full_disk_is_named_whatever_the_database_says(store, monkeypatch):
+    monkeypatch.setattr(running.shutil, "disk_usage", lambda _: SimpleNamespace(free=4096))
+    runs = runs_with(store)
+    assert runs._why_not_stored(sqlite3.OperationalError("disk I/O error")) == texts.DISK_FULL
+    assert runs._why_not_stored(sqlite3.OperationalError("database is locked")) == texts.DATABASE_BUSY
+
+
+def test_a_database_that_is_busy_for_a_moment_costs_nothing(store, monkeypatch):
+    monkeypatch.setattr(running, "STORE_AGAIN_SECONDS", 0.05)
+    remember, tries = lab_results.remember, []
+
+    def busy_at_first(*arguments, **options):
+        tries.append(1)
+        if len(tries) < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return remember(*arguments, **options)
+
+    monkeypatch.setattr(lab_results, "remember", busy_at_first)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.finish()
+    run.finished.result(5)
+    assert run.reason is None and run.result in lab_results.ids(store, NAME)
+
+
+def test_an_end_that_could_not_be_written_is_written_later(store, quick, monkeypatch):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    write = rows.write
+    with monkeypatch.context() as patch:
+        def busy(*_):
+            raise sqlite3.OperationalError("database is locked")
+
+        patch.setattr(rows, "write", busy)
+        runs.stop(NAME, run.id)
+        run.finished.result(1)
+        assert runs.find(NAME, run.id)["state"] == "stopped", "this process knows better than the row"
+        assert row_of(store, run)["state"] == "running"
+    assert rows.write is write
+    until(lambda: row_of(store, run)["state"] == "stopped")
+
+
+def test_an_open_row_that_its_owner_does_not_know_is_ended(store, quick):
+    runs = runs_with(store, places=2)
+    run = runs.start(ordered(store, Solver()))
+    row = until(lambda: row_of(store, run))
+    rows.insert(store, NAME, {**row, "id": "f" * 32})
+    until(lambda: rows.read(store, NAME, "id = ?", ("f" * 32,))[0]["state"] == "failed")
+    assert run.is_open
+    runs.stop(NAME, run.id)
+
+
+@pytest.mark.parametrize("gone", ["project", "row"])
+def test_what_is_gone_does_not_come_back(store, quick, gone):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    project = folder(store).parent
+    if gone == "project":
+        shutil.rmtree(project)
+    else:
+        with rows.existing(store, NAME) as db:
+            db.execute("DELETE FROM runs")
+    run.finished.result(5)
+    assert run.state == "stopped"
+    time.sleep(0.2)
+    assert not project.exists() if gone == "project" else rows.read(store, NAME) == []
+
+
+def test_a_project_that_goes_while_the_result_is_stored_stays_gone(store):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    until(solver.has_begun.is_set)
+    shutil.rmtree(folder(store).parent)
+    solver.finish()
+    run.finished.result(5)
+    time.sleep(0.1)
+    assert not folder(store).parent.exists()
+
+
+def test_a_run_that_gets_no_thread_ends_and_gives_its_place_back(store, quick, monkeypatch):
+    runs = runs_with(store)
+    start = running.threading.Thread.start
+
+    def refuse(thread):
+        if thread.name.startswith("lab-run-"):
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(running.threading.Thread, "start", refuse)
+        run = runs.start(ordered(store, Solver()))
+        run.finished.result(5)
+    assert text_of(runs, run)[:2] == ("failed", "CRASHED")
+    solver = Solver()
+    following = runs.start(ordered(store, solver))
+    solver.finish()
+    following.finished.result(5)
+    assert following.state == "done"
+
+
+def test_a_result_that_waits_for_the_database_holds_no_place(store, monkeypatch):
+    """Meanwhile the run is neither done nor without a result."""
+    may_store = threading.Event()
+    remember = lab_results.remember
+
+    def later(*arguments, **options):
+        assert may_store.wait(5)
+        return remember(*arguments, **options)
+
+    monkeypatch.setattr(lab_results, "remember", later)
+    runs, solver, other = runs_with(store), Solver(), Solver()
+    run = runs.start(ordered(store, solver))
+    following = runs.start(ordered(store, other))
+    solver.finish()
+    assert other.has_begun.wait(5)
+    seen = shown(runs, run)
+    assert (seen["state"], seen["reason"], seen["ended"]) == ("running", None, None)
+    may_store.set()
+    run.finished.result(5)
+    assert run.reason is None and run.result in lab_results.ids(store, NAME)
+    runs.stop(NAME, following.id)
+
+
+def test_waiting_for_the_database_is_no_work(store, monkeypatch):
+    remember = lab_results.remember
+
+    def slowly(*arguments, **options):
+        time.sleep(0.5)
+        assert options["run_seconds"] < 0.4
+        return remember(*arguments, **options)
+
+    monkeypatch.setattr(lab_results, "remember", slowly)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.finish()
+    run.finished.result(5)
+    assert run.reason is None and run.clock.seconds() < 0.4
+
+
+def test_twenty_wait_and_the_next_is_refused(store):
+    runs = runs_with(store)
+    working = runs.start(ordered(store, Solver()))
+    waiting = [runs.start(ordered(store, Solver())) for _ in range(20)]
+    text = "20 simulations of this project are waiting already. Stop some of them, or start this one later."
+    with pytest.raises(rows.TooManyWaiting, match=text):
+        runs.start(ordered(store, Solver()))
+    assert len(runs.listed(NAME)) == 21
+    runs.stop(NAME, waiting[0].id)
+    again = runs.start(ordered(store, Solver()))
+    for run in (*waiting[1:], again, working):
+        runs.stop(NAME, run.id)
+
+
+def test_an_id_starts_one_run_only(store):
+    runs, solver = runs_with(store), Solver()
+    first = runs.start(ordered(store, solver, id="a" * 32))
+    assert first.id == "a" * 32
+    assert runs.start(ordered(store, Solver(), id="a" * 32)) is None
+    for other in ({"settings": {"bench": "c"}}, {"max_seconds": 30.0}):
+        with pytest.raises(IdTaken):
+            runs.start(ordered(store, Solver(), id="a" * 32, **other))
+    solver.finish()
+    first.finished.result(5)
+    assert runs.start(ordered(store, Solver(), id="a" * 32)) is None, "also after its end, without a row"
+    assert runs.find(NAME, "a" * 32)["result"] == first.result
+
+
+def test_a_private_design_leaves_no_result_and_its_report_stays_in_memory(store, quick):
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, is_private=True))
+    until(lambda: row_of(store, run))
+    with pytest.raises(FileNotFoundError):
+        answers.public_row(store, NAME, run.id)
+    assert answers.listing(store, NAME, with_private=False)["runs"] == []
+    assert len(answers.listing(store, NAME, with_private=True)["runs"]) == 1
+    solver.finish()
+    run.finished.result(5)
+    row = runs.find(NAME, run.id)
+    assert runs.report(NAME, row) == run.report
+    assert running.Runs(store).report(NAME, row) is None
+    assert lab_results.list_results(store, NAME) == []
+    until(lambda: not any(path.is_dir() for path in folder(store).iterdir())), "nothing of it stays on the disk"
+
+
+def test_lists_shorten_the_points_of_a_generator_and_the_single_answer_does_not(store):
+    runs = runs_with(store)
+    settings = {"bench": "b", "gen_wave": "points", "gen_points": "0,0;1e-3,5"}
+    run = runs.start(ordered(store, Solver(), settings=settings))
+    listed = answers.listing(store, NAME, with_private=False)["runs"][0]["settings"]
+    assert listed["gen_points_count"] == 2 and "gen_points" not in listed
+    assert shown(runs, run)["settings"] == settings
+    runs.stop(NAME, run.id)
+
+
+def test_a_list_holds_twenty_ended_runs_of_the_last_day(store):
+    runs = runs_with(store)
+    run = runs.start(ordered(store, Solver()))
+    row = {**runs.row(run), "state": "stopped", "ended": time.time()}
+    for index in range(25):
+        rows.insert(store, NAME, {**row, "id": f"{index:032x}", "created": row["created"] - 1 - index})
+    rows.insert(store, NAME, {**row, "id": "e" * 32, "created": row["created"] + 1, "state": "done", "result": "a" * 64})
+    listed = [entry["id"] for entry in runs.listed(NAME)]
+    assert listed == [run.id, *(f"{index:032x}" for index in range(20))], "a stored result is in the other list"
+    runs.stop(NAME, run.id)
+
+
+def test_a_finished_run_hands_over_its_files_and_asks_for_fields_in_order(store, quick, monkeypatch):
+    seen = []
+    runs, solver = runs_with(store), Solver()
+    remember = lab_results.remember
+
+    def watched_remember(*arguments, **options):
+        seen.append(("remember", row_of(store, run)["result"] is not None))
+        assert options["run_seconds"] > 0
+        return remember(*arguments, **options)
+
+    monkeypatch.setattr(lab_results, "remember", watched_remember)
+    monkeypatch.setattr(field_store, "keep_record", lambda _store, _name, result, files: seen.append(
+        ("record", files.is_dir(), result in lab_results.ids(store, NAME))))
+    monkeypatch.setattr(field_store, "follow", lambda _store, _name, result, _design: seen.append(("follow", row_of(store, run)["state"])))
+    run = runs.start(ordered(store, solver))
+    until(lambda: row_of(store, run))
+    solver.finish()
+    run.finished.result(5)
+    assert seen == [("remember", True), ("record", True, True), ("follow", "running")]
+    assert row_of(store, run)["state"] == "done"
+
+
+def test_nothing_after_the_result_can_lose_it(store, monkeypatch):
+    def fail(*_):
+        raise RuntimeError("fields")
+
+    monkeypatch.setattr(field_store, "keep_record", fail)
+    monkeypatch.setattr(field_store, "follow", fail)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.finish()
+    run.finished.result(5)
+    assert run.state == "done" and run.result in lab_results.ids(store, NAME)
+
+
+def test_a_thread_that_breaks_after_the_result_was_stored_still_says_done(store, monkeypatch):
+    def fail(*_):
+        raise MemoryError
+
+    monkeypatch.setattr(ending, "submit", fail)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, kind=ending.SUBMISSION))
+    solver.finish()
+    run.finished.result(5)
+    assert (run.state, run.reason) == ("done", None) and run.result in lab_results.ids(store, NAME)
+
+
+def test_results_of_long_runs_leave_last_and_the_newest_never(store):
+    def add(number, seconds):
+        return lab_results.remember(store, NAME, store.revision, "page", json.dumps({"x": [number]}), run_seconds=seconds)
+
+    long = add(0, 61.0)
+    exactly = add(1, 60.0)
+    for number in range(2, 51):
+        add(number, 0.2)
+    kept = lab_results.ids(store, NAME)
+    assert long in kept and exactly not in kept and len(kept) == 50
+    others = [add(number, 100.0) for number in range(100, 149)]
+    newest = add(200, 0.1)
+    kept = lab_results.ids(store, NAME)
+    assert newest in kept and len(kept) == 50 and set(others) <= kept
+
+
+def test_ended_texts_and_durations_follow_the_shared_table():
+    table = json.loads((Path(__file__).parent / "lab_run_texts.json").read_text())
+    for key, write in (("about", texts.about_text), ("minutes", texts.minutes_text), ("limit", texts.limit_name), ("clock", texts.clock_text)):
+        for value, text in table[key]:
+            assert write(value) == text, (key, value)
+    for needed, present, following in table["next_limit"]:
+        assert texts.next_limit(needed, present) == following, (needed, present)
+    for reached, share, text in table["reached"]:
+        assert texts.reached_text(Reached(**reached, share=share)) == text, reached
+
+
+needs_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+
+
+@pytest.fixture
+def routed(tmp_path, monkeypatch):
+    def generate(design, destination):
+        (destination / "design.json").write_text(json.dumps(design))
+        (destination / "board.kicad_pcb").write_text("(kicad_pcb (segment (start 1 1) (end 9 1)))")
+        for name in ("board.kicad_pro", "board.kicad_sch"):
+            (destination / name).write_text(name)
+        return []
+
+    monkeypatch.setattr(engine, "generate", generate)
+    store = Store(tmp_path / "routed")
+    design = json.loads((Path(__file__).parents[1] / "examples/interconnect/plane-feed/design.json").read_text())
+    design["name"] = "plane-feed"
+    store.revision = store.save(design, None)["revision"]
+    return store
+
+
+@needs_ngspice
+def test_a_real_run_on_a_routed_board_hands_its_currents_to_the_fields(routed):
+    settings = {"bench": "load-step"}
+    expected = lab._analyze(routed.inspect("plane-feed")["design"], settings)
+    report = lab.run_lab(routed, "plane-feed", lab.Run(revision=routed.revision, settings=settings))
+    assert json.dumps(report, sort_keys=True) == json.dumps({**expected, "revision": routed.revision}, sort_keys=True)
+    result = lab_results.list_results(routed, "plane-feed")[0]["id"]
+    records = field_store.folder(routed, "plane-feed") / "records"
+    assert {path.name for path in records.iterdir()} == {f"{result}.raw", f"{result}.json"}
+    assert json.loads((records / f"{result}.json").read_text())["waveform_sha256"] == report["waveform_sha256"]
+    assert field_store.state(routed, "plane-feed", result)["state"] == "waiting"
+    assert not rows.folder(routed, "plane-feed").exists()
+
+
+def solvers_of_this_process() -> list[str]:
+    listing = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True, text=True, check=True).stdout
+    processes = [line.split(None, 2) for line in listing.splitlines()]
+    family = {str(os.getpid())}
+    for _ in range(4):
+        family |= {pid for pid, parent, _ in processes if parent in family}
+    return [pid for pid, _, name in processes if pid in family and "ngspice" in name]
+
+
+@needs_ngspice
+def test_a_real_solver_is_gone_when_its_run_was_stopped(routed):
+    design = routed.inspect("plane-feed")["design"]
+    bench = design["simulation_spec"]["testbenches"][0]
+    long = {**bench, "id": "long", "duration_s": bench["duration_s"] * 4000, "assertions": [], "corners": []}
+    design["simulation_spec"]["testbenches"].append({key: value for key, value in long.items() if value != []})
+    routed.revision = routed.save(design, routed.revision)["revision"]
+    runs = runs_with(routed)
+    run = runs.start(lab.order(routed, "plane-feed", lab.Run(revision=routed.revision, settings={"bench": "long"})))
+    until(lambda: run.reached and 0 < run.reached.share < 1)
+    directory = rows.folder(routed, "plane-feed")
+    solvers = until(solvers_of_this_process)
+    began = time.monotonic()
+    runs.stop("plane-feed", run.id)
+    run.finished.result(3)
+    assert time.monotonic() - began < 2 and run.state == "stopped"
+    alive = subprocess.run(["ps", "-o", "pid=", "-p", ",".join(solvers)], capture_output=True, text=True, check=False).stdout.split()
+    assert alive == []
+    until(lambda: not directory.exists() or not any(path.is_dir() for path in directory.iterdir()))
+
+
+def locked(database: Path) -> sqlite3.Connection:
+    holder = sqlite3.connect(database, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN EXCLUSIVE")
+    return holder
+
+
+def test_a_result_is_stored_even_if_the_fields_of_removed_ones_cannot_be_pruned(store, monkeypatch):
+    def full(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(field_store, "prune", full)
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    lab_results.remember(store, NAME, store.revision, "page", '{"x":[1]}')
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver))
+    solver.finish()
+    run.finished.result(5)
+    assert (run.state, run.reason) == ("done", None)
+    assert lab_results.ids(store, NAME) == {run.result}
+
+
+@pytest.mark.parametrize("is_stored", [True, False])
+def test_a_run_is_settled_later_if_the_results_cannot_be_read_now(store, monkeypatch, is_stored):
+    monkeypatch.setattr(sqlite3, "connect", quickly_busy(sqlite3.connect))
+    result = lab_results.remember(store, NAME, store.revision, "page", '{"x":[1]}')
+    runs = runs_with(store)
+    row = {**runs.row(Run(ordered(store, Solver()), None, 600.0)), "owner": "0" * 32, "home": "0" * 32, "state": "running",
+           "started": 1.0, "result": result if is_stored else "f" * 64}
+    rows.insert(store, NAME, row)
+    holder = locked(lab_results._path(store, NAME))
+    assert runs.find(NAME, row["id"])["state"] == "running", "not decided while the results cannot be read"
+    holder.execute("ROLLBACK")
+    settled = runs.find(NAME, row["id"])
+    assert (settled["state"], settled["result"]) == (("done", result) if is_stored else ("interrupted", None))
+
+
+@pytest.mark.parametrize("is_stored", [True, False])
+def test_a_row_whose_settler_failed_half_way_is_settled_by_the_next_reader(store, monkeypatch, is_stored):
+    result = lab_results.remember(store, NAME, store.revision, "page", '{"x":[1]}')
+    runs = runs_with(store)
+    row = {**runs.row(Run(ordered(store, Solver()), None, 600.0)), "owner": "0" * 32, "home": "0" * 32, "state": "running",
+           "started": 1.0, "result": result if is_stored else None}
+    rows.insert(store, NAME, row)
+    write = rows.write
+
+    def fails_at_the_end(*arguments):
+        if "state" in arguments[4]:
+            raise sqlite3.OperationalError("database or disk is full")
+        return write(*arguments)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rows, "write", fails_at_the_end)
+        assert runs.find(NAME, row["id"])["state"] == "running"
+    settled = runs.find(NAME, row["id"])
+    assert (settled["state"], settled["result"]) == (("done", result) if is_stored else ("interrupted", None))
+
+
+def quickly_busy(connect):
+    return lambda *arguments, timeout=5, **options: connect(*arguments, timeout=min(timeout, 0.1), **options)
+
+
+def test_a_full_disk_is_named_also_if_the_submission_cannot_be_written_either(store, monkeypatch):
+    from tracecad.sim import tools
+
+    def full(*_, **__):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(tools, "_persist", full)
+    monkeypatch.setattr(lab_results, "remember", full)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, kind=ending.SUBMISSION))
+    solver.finish()
+    run.finished.result(5)
+    assert text_of(runs, run) == ("done", "NOT_STORED", texts.DISK_FULL)
+    answer = answers.answer(store, NAME, runs.find(NAME, run.id), hosted=False)
+    assert answer["id"] is None and answer["lab_result"] is None and "report=true" in answer["note"]
+    assert answers.answer(store, NAME, runs.find(NAME, run.id), hosted=False, with_report=True) == run.report
+
+
+def test_a_submission_that_cannot_be_written_says_so_and_keeps_the_result(store, monkeypatch):
+    from tracecad.sim import tools
+
+    def full(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(tools, "_persist", full)
+    runs, solver = runs_with(store), Solver()
+    run = runs.start(ordered(store, solver, kind=ending.SUBMISSION))
+    solver.finish()
+    run.finished.result(5)
+    answer = answers.answer(store, NAME, runs.find(NAME, run.id), hosted=False)
+    assert answer["id"] is None and answer["lab_result"] == run.result in lab_results.ids(store, NAME)
+    assert answer["note"] == "The summary for simulation_result and simulation_compare could not be written. The Lab result is stored."

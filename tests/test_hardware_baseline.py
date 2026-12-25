@@ -4,6 +4,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from lab_submit import submit
 
 from tracecad.cli import example
 from tracecad.sim import tools
@@ -46,7 +47,7 @@ def run_baseline(store, design, spec):
     results = {}
     for bench in info["benches"]:
         for corner in bench["corners"]:
-            result = tools.submit(store, "garage-controller", revision, {"bench": bench["id"], "corner": corner})
+            result = submit(store, "garage-controller", revision, {"bench": bench["id"], "corner": corner})
             assert result["status"] == "simulated", (bench["id"], corner, result.get("diagnostics"))
             results[(bench["id"], corner)] = result["compiled_sha256"], result["checks"]
     return results

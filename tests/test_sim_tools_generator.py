@@ -3,6 +3,7 @@ import math
 import shutil
 
 import pytest
+from lab_submit import submit
 from test_sim_generator import SINE, driven, low_pass
 from test_sim_interfaces import server_call
 
@@ -61,7 +62,7 @@ def test_a_net_that_starts_with_a_slash_is_no_path(saved):
 
 
 def test_a_refused_generator_is_stored_as_unavailable(saved):
-    result = tools.submit(saved(driven()), "low-pass", None, SETTINGS)
+    result = submit(saved(driven()), "low-pass", None, SETTINGS)
     assert result["status"] == "unavailable"
     assert "generator" not in result
     assert [item["source"] for item in result["diagnostics"] if item["code"] == "GENERATOR_CONFLICT"] == ["feed"]
@@ -74,7 +75,7 @@ def test_a_refused_generator_is_stored_as_unavailable(saved):
 def test_unknown_keys_and_impossible_values_are_refused(saved, wrong, reason):
     store = saved(low_pass())
     with pytest.raises(ValueError, match=reason):
-        tools.submit(store, "low-pass", None, {**SETTINGS, **wrong})
+        submit(store, "low-pass", None, {**SETTINGS, **wrong})
 
 
 def test_settings_without_a_generator_stay_as_they_were():
