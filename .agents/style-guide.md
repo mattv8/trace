@@ -108,11 +108,18 @@ vendor's assets or branding, except the monochrome agent icons with their notice
 - Vertical dividers (8): `#inspector-resize`, `#drawers-resize`, `#package-panel-resize`,
   `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`,
   `#lab-bench-resize` (board and scope, 0.8 to 1 until it is moved).
-- Horizontal dividers (9): `#view-panel-resize`, `#design-notes-resize`, `#package-panel-stack-resize`,
-  `#notes-composer-resize`, `#lab-firmware-runs-resize`, `#lab-run-columns-resize`,
-  `#lab-new-simulation-resize`, `#lab-scope-height-resize`, `#lab-events-stack-resize`.
-- A run with a board has no `#lab-events-resize`, because its events stand below. There `#lab-scope-height-resize`
-  sets the height of the whole bench: the board stays whole, Places and scope scroll.
+- Horizontal dividers (12): `#view-panel-resize`, `#design-notes-resize`,
+  `#package-panel-stack-resize`, `#notes-composer-resize`, `#lab-firmware-runs-resize`,
+  `#lab-run-columns-resize`, `#lab-new-simulation-resize`, `#lab-scope-height-resize`,
+  `#lab-events-stack-resize`, `#lab-board-height-resize`, `#lab-places-height-resize`,
+  `#lab-result-list-resize`.
+  - `#lab-places-height-resize` and `#lab-result-list-resize` appear below 960px.
+  - `#lab-events-stack-resize` sits below `#lab-events` in a board bench (from 720px up) and
+    below a plain scope narrower than 880px.
+  - `#lab-scope-height-resize` sets the bench height side by side and the scope height when
+    stacked. `#lab-board-height-resize` sizes the board canvas, which re-fits and is never
+    clipped.
+- A run with a board has no `#lab-events-resize`, because its events stand below.
 
 Enforced by `tests/browser_smoke.py` (both colour schemes), `tests/browser_accounts.py` and the
 vitest suites in `apps/web/src`.
