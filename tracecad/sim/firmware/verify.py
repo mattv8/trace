@@ -65,7 +65,8 @@ class Verification:
     def verify(self) -> None:
         """Judge a finished nominal loop."""
         try:
-            self._verify()
+            with self.loops.shared_pool():
+                self._verify()
         except IncompleteObservation as error:
             # The nominal history is valid. Keep its checks and any already measured shifts, never the invalid solution.
             self.loops.add(0.0, str(error))

@@ -20,12 +20,14 @@ needs no margins of its own. The other loops take over the error of the same cha
 
 import math
 from bisect import bisect_left
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, replace
+from itertools import batched
 
 from .chip import ChipBoundary, Kind, Step, moved
-from .corner import Comparison, Loops, checks, other_edges
+from .corner import AT_A_TIME, Comparison, Loops, checks, other_edges
 from .distances import Errors, shown_errors, too_small, whole_error
 from .history import (
     ENABLE,
@@ -291,6 +293,44 @@ def _ways(loop: _Loop) -> Iterator[tuple[str, Move]]:
         yield f"{_named(first)} later and {_named(second)} earlier", lambda kind, first=first, second=second: (kind == first) - (kind == second)
 
 
+def _move_key(moves: Mapping[Entry, int], shortest_ns: int) -> tuple[bool, tuple[tuple[Entry, int], ...], int]:
+    return bool(moves), tuple(sorted((entry, delta) for entry, delta in moves.items() if delta)), shortest_ns
+
+
+@dataclass
+class _MoveTask:
+    """One physical moved-pad circuit solve, shared when two margin entries of a loop ask for the same move."""
+
+    item: Comparison
+    variant: Variant
+    done: bool = False
+    closure: Closure | None = None
+    receipt: tuple | None = None
+    error: Exception | None = None
+
+
+@dataclass(frozen=True)
+class _AtOnceEntry:
+    word: str
+    meeting: tuple[Kind, Kind] | None
+    task: _MoveTask
+
+
+@dataclass(frozen=True)
+class _StagedItem:
+    item: Comparison
+    loop: _Loop | None = None
+    prep_error: Exception | None = None
+    pre_reasons: tuple[tuple[float, str], ...] = ()
+    history_entry: Hashable = None
+    known: bool = False
+    timed: bool = False
+    kinds: tuple[Kind, ...] = ()
+    corrected_chunk: tuple[_MoveTask, ...] = ()
+    at_once_chunks: tuple[tuple[_AtOnceEntry, ...], ...] = ()
+    one_by_one_chunks: tuple[tuple[tuple[str, _MoveTask], ...], ...] = ()
+
+
 class Margins:
     """Judges every loop on which the verdict rests by the same rules, and stops at the first reason."""
 
@@ -317,11 +357,15 @@ class Margins:
         self._judged: list[Variant] = []
         self._histories: set[Hashable] = set()  # What the circuits got that were judged, and how far that was off.
 
-    def _check_rates(self, found: list[dict]) -> None:
-        """Even an identical status or a reused pad schedule needs a comparable measurement."""
+    def _rate_reasons(self, found: list[dict]) -> Iterator[tuple[float, str]]:
         for index, rate in self._rates.items():
             if index >= len(found) or not math.isfinite(_period_change(rate, found[index])):
-                self._loops.add(0.0, f"the check {rate.get('name') or rate['id']} has no comparable frequency measurement")
+                yield 0.0, f"the check {rate.get('name') or rate['id']} has no comparable frequency measurement"
+
+    def _check_rates(self, found: list[dict]) -> None:
+        """Even an identical status or a reused pad schedule needs a comparable measurement."""
+        for time_s, text in self._rate_reasons(found):
+            self._loops.add(time_s, text)
 
     def judge(self, items: Sequence[Comparison], base: Comparison | None = None) -> None:
         """Judge loops by what they show, and by what the errors of their times can make of it.
@@ -329,15 +373,16 @@ class Margins:
         With a base, they are what this closed loop does with other levels of its unknown pads.
         """
         self._loops.judge(items)
-        for item in items:
-            if self._loops.reasons:
-                return
-            self._judged.append(item.variant)
-            loop = self._prepared(item, base)
-            try:
-                self._judge(loop, replayed=base is None)
-            except SolverFailure as error:
-                self._loops.add(0.0, f"nobody can say what the checks make of outputs that come {_us(loop.pads.unseen_s)} earlier or later: {error}")
+        if self._loops.reasons or not items:
+            return
+        staged_items, unique_tasks = self._stage(items, base)
+        width = min(self._loops.coupling["budget"]["solvers"], len(unique_tasks))
+        if width < 2:
+            self._commit_all(staged_items, self._run_chunk_inline)
+            return
+        with self._loops.executor(len(unique_tasks)) as pool:
+            assert pool is not None
+            self._run_windowed(staged_items, unique_tasks, pool, width)
 
     def forgotten(self) -> list[Comparison]:
         """The loops on which the verdict rests and that nobody judged. There should be none."""
@@ -390,84 +435,68 @@ class Margins:
 
     # Judgement
 
-    def _judge(self, loop: _Loop, *, replayed: bool) -> None:
-        """Judge one loop. If the firmware was replayed for it, its circuit is always solved at the corrected times.
+    def _stage(self, items: Sequence[Comparison], base: Comparison | None) -> tuple[list[_StagedItem], list[_MoveTask]]:
+        replayed = base is None
+        staged_histories = set(self._histories)
+        staged_items: list[_StagedItem] = []
+        unique_tasks: list[_MoveTask] = []
+        for item in items:
+            staged, stops = self._stage_item(item, base, replayed, staged_histories, unique_tasks)
+            staged_items.append(staged)
+            if stops:
+                break
+        return staged_items, unique_tasks
 
-        Only checks that state their margins do without circuits whose pads move. Without any check every event has to hold.
-        """
-        self._check_rates(loop.usual)
+    def _stage_item(self, item: Comparison, base: Comparison | None, replayed: bool,
+                    histories: set[Hashable], unique_tasks: list[_MoveTask]) -> tuple[_StagedItem, bool]:
+        try:
+            loop = self._prepared(item, base)
+        except Exception as error:  # noqa: BLE001 - deferred until prior loops commit
+            return _StagedItem(item, prep_error=error), True
         timed = bool(loop.usual) and all("margin_s" in check for check in loop.usual)
-        view = loop.item.closure.observation.view
-        acts_s = sorted({change.at_ns / NS for change in loop.item.closure.run.pads} | {edge for on in view.on for edge in on}) if timed else None
-        for doubt in too_small(loop.boundary, view, loop.changes, self._tolerance_s, acts_s):
-            self._loops.add(doubt.start_s, f"{self._where(loop)}{doubt.text}")
-        if timed:
-            self._judge_end(loop)
-        if self._loops.reasons or self._is_known(loop, replayed):
-            return
+        pre_reasons = tuple(self._pre_reasons(loop, timed))
+        if pre_reasons:
+            return _StagedItem(item, loop=loop, pre_reasons=pre_reasons, timed=timed), True
+        history_entry = (replayed, self._history_of(loop))
+        if self._is_known(loop, replayed, histories):
+            return _StagedItem(item, loop=loop, history_entry=history_entry, known=True, timed=timed), False
+
+        loop_tasks: dict[tuple[bool, tuple[tuple[Entry, int], ...], int], _MoveTask] = {}
+
+        def task_for(moves: Mapping[Entry, int], shortest_ns: int) -> _MoveTask:
+            key = _move_key(moves, shortest_ns)
+            task = loop_tasks.get(key)
+            if task is None:
+                task = _MoveTask(loop.item, replace(loop.item.variant, moves=moves, shortest_ns=shortest_ns))
+                loop_tasks[key] = task
+                unique_tasks.append(task)
+            return task
+
         stated = timed and all("lengths" in check for check in loop.usual)
-        corrected, *shortest = self._corrected(loop) if replayed or not stated else [loop.usual]
-        for index, check in enumerate(loop.usual):
-            for found in (corrected, *shortest):
-                self._judge_lengths(loop, check, found[index], self._length_errors_s[index])
-        met = self._judge_at_once(loop) if not (self._loops.reasons or timed) else []
-        if not (self._loops.reasons or timed):
-            self._judge_one_by_one(loop, corrected, met)
+        corrected_chunk: tuple[_MoveTask, ...] = ()
+        if (replayed or not stated) and any(loop.corrected_ns.values()):
+            ways = {loop.pads_after(loop.corrected_ns, shortest_ns): (loop.corrected_ns, shortest_ns) for shortest_ns in (1, 0)}
+            corrected_chunk = tuple(task_for(moves, shortest_ns) for moves, shortest_ns in [*ways.values()][::-1])
+        elif any(self._length_reasons(loop, check, loop.usual[index], self._length_errors_s[index])
+                 for index, check in enumerate(loop.usual)):
+            return _StagedItem(item, loop=loop, history_entry=history_entry, timed=timed), True
 
-    def _judge_end(self, loop: _Loop) -> None:
-        """A check that is not solved with moved outputs cannot say what an output does that truly comes on the other side of the end."""
-        end_ns = self._loops.limits.horizon_ns
-        for (gpio, number), around_ns in loop.around_ns.items():
-            shown_ns = loop.schedule[gpio][number][0]
-            truly_ns = shown_ns + loop.corrected_ns[gpio, number]
-            if min(shown_ns, truly_ns - around_ns) <= end_ns <= max(shown_ns, truly_ns + around_ns):
-                self._loops.add(shown_ns / NS, f"{self._where(loop)}{gpio_channel(gpio)} changes {_us(abs(shown_ns - end_ns) / NS)} from the end of the run, and "
-                                               f"can be {_us((abs(truly_ns - shown_ns) + around_ns) / NS)} off, so the checks may or may not see it")
+        if timed:
+            return _StagedItem(item, loop=loop, history_entry=history_entry, timed=True, corrected_chunk=corrected_chunk), False
 
-    def _is_known(self, loop: _Loop, replayed: bool) -> bool:
-        """Whether a circuit that got the same, to the nanosecond and with the same errors, was judged like this."""
-        enables = tuple(event for event in loop.item.closure.inputs if event.channel == ENABLE)
-        off = tuple((*entry, loop.corrected_ns[entry], loop.around_ns[entry]) for entry in loop.kinds)
-        history = tuple((gpio, *steps) for gpio, steps in loop.schedule.items()), enables, off, loop.pads.unseen_s
-        # A loop whose firmware was replayed is judged by more than one that only has another circuit.
-        known = {(True, history), (replayed, history)} & self._histories
-        self._histories.add((replayed, history))
-        return bool(known)
+        kinds = tuple(sorted({*loop.kinds.values()}))
+        return _StagedItem(
+            item, loop=loop, history_entry=history_entry, timed=False, kinds=kinds,
+            corrected_chunk=corrected_chunk,
+            at_once_chunks=self._stage_at_once(loop, task_for),
+            one_by_one_chunks=self._stage_one_by_one(loop, kinds, task_for),
+        ), False
 
-    def _corrected(self, loop: _Loop) -> list[list[dict]]:
-        """The checks at the times to which the finer loop points. They have to say what the loop says.
-
-        If a pulse is gone there, they are also asked with this pulse at its shortest.
-        """
-        if not any(loop.corrected_ns.values()):
-            return [loop.usual]
-        ways = {loop.pads_after(loop.corrected_ns, shortest_ns): (loop.corrected_ns, shortest_ns) for shortest_ns in (1, 0)}
-        found = []
-        for closure in self._loops.moved_circuits(loop.item, [*ways.values()][::-1]):
-            self._holds(loop, closure, "every output comes when the finer loop shows it")
-            found.append(checks(closure))
-        return found
-
-    def _judge_lengths(self, loop: _Loop, check: dict, corrected: dict, error_s: float) -> None:
-        """Compare what is made of times with its limits, at the corrected times."""
-        if _frequency(check) and not math.isfinite(error_s):
-            self._add(check, loop, "the change in timing cannot be bounded")
-            return
-        stated = "lengths" in check
-        everywhere_s = max((loop.pads.unseen_s, *(around_ns / NS for around_ns in loop.around_ns.values()))) if "margin_s" in check else loop.pads.unseen_s
-        for (shown_s, start, end), (length_s, *_) in zip(_lengths(check), _lengths(check if stated else corrected), strict=False):
-            truly_s = length_s + (loop.pads.shown(end) - loop.pads.shown(start) if stated else 0.0)
-            needed_s = error_s + (sum(loop.pads.around(edge) for edge in (start, end) if edge) if start != end else
-                                  2 * (loop.pads.unseen_s if stated else everywhere_s))
-            if math.copysign(1, shown_s) * truly_s < needed_s:
-                self._add(check, loop, f"it is {_us(abs(truly_s))} from a limit, and that is known to {_us(needed_s)}")
-
-    def _judge_at_once(self, loop: _Loop) -> list[tuple[tuple[Kind, Kind], list[dict]]]:
-        """Several kinds of change at once, alike and against each other. A pulse that this removes is also tried at its shortest.
-
-        Returns the checks where two close changes meet.
-        """
-        words, meetings, met = {}, {}, []
+    @staticmethod
+    def _stage_at_once(loop: _Loop, task_for: Callable[[Mapping[Entry, int], int], _MoveTask]) -> tuple[tuple[_AtOnceEntry, ...], ...]:
+        """Several kinds of change at once, alike and against each other. A pulse that this removes is also tried at its shortest."""
+        words: dict[tuple, tuple[str, tuple[dict[Entry, int], int]]] = {}
+        meetings: dict[tuple, tuple[Kind, Kind]] = {}
         ways = [(word, loop.moves(move)) for word, move in _ways(loop)]
         for word, kinds, moves in _meetings(loop):
             ways.append((word, moves))
@@ -475,34 +504,200 @@ class Margins:
         for word, moves in ways:
             for shortest_ns in (0, 1):
                 words.setdefault(loop.pads_after(moves, shortest_ns), (word, (moves, shortest_ns)))
-        solved = self._loops.moved_circuits(loop.item, [moved_by for _, moved_by in words.values()])
-        for (pads, (word, _)), after in zip(words.items(), solved, strict=True):
-            self._holds(loop, after, word)
-            if self._loops.reasons:
-                return []
-            if pads in meetings:
-                met.append((meetings[pads], checks(after)))
-        return met
+        entries = [_AtOnceEntry(word, meetings.get(pads), task_for(moves, shortest_ns))
+                   for pads, (word, (moves, shortest_ns)) in words.items()]
+        return tuple(tuple(chunk) for chunk in batched(entries, AT_A_TIME))
 
-    def _judge_one_by_one(self, loop: _Loop, corrected: Sequence[dict], met: Sequence[tuple[tuple[Kind, Kind], list[dict]]]) -> None:
-        """One kind of change at a time, both ways. What each of them takes at most from the distance to a limit adds up.
-
-        To this comes what two close changes take where they meet, as far as it is more than the two take on their own.
-        """
-        kinds, found = sorted({*loop.kinds.values()}), []
+    @staticmethod
+    def _stage_one_by_one(loop: _Loop, kinds: Sequence[Kind],
+                          task_for: Callable[[Mapping[Entry, int], int], _MoveTask]) -> tuple[tuple[tuple[str, _MoveTask], ...], ...]:
+        """One kind of change at a time, both ways."""
         ways = [(only, way) for only in kinds for way in (1, -1)]
-        solved = self._loops.moved_circuits(loop.item, [(loop.moves(lambda kind, only=only, way=way: way * (kind == only)), 0) for only, way in ways])
-        for (only, way), after in zip(ways, solved, strict=True):
-            self._holds(loop, after, f"{_named(only)} {'later' if way > 0 else 'earlier'}")
+        entries = [(f"{_named(only)} {'later' if way > 0 else 'earlier'}",
+                    task_for(loop.moves(lambda kind, only=only, way=way: way * (kind == only)), 0))
+                   for only, way in ways]
+        return tuple(tuple(chunk) for chunk in batched(entries, AT_A_TIME))
+
+    def _run_chunk_inline(self, tasks: Sequence[_MoveTask]) -> None:
+        for task in tasks:
+            if not task.done:
+                try:
+                    task.closure, task.receipt = self._loops.solve_moved(task.item, task.variant)
+                except Exception as error:  # noqa: BLE001 - re-raised at chunk commit in index order
+                    task.error = error
+                task.done = True
+        self._finish_chunk(tasks)
+
+    def _finish_chunk(self, tasks: Sequence[_MoveTask]) -> None:
+        self._loops.commit_moved([task.receipt for task in tasks if task.error is None], len(tasks))
+        failed = next((task.error for task in tasks if task.error is not None), None)
+        if failed is not None:
+            raise failed
+
+    def _run_windowed(self, staged_items: Sequence[_StagedItem], unique_tasks: Sequence[_MoveTask],
+                      pool: ThreadPoolExecutor, width: int) -> None:
+        pending = deque(unique_tasks)
+        active: dict[Future[tuple[Closure, tuple]], _MoveTask] = {}
+        stopped = False
+
+        def refill() -> None:
+            while not stopped and pending and len(active) < width:
+                task = pending.popleft()
+                active[pool.submit(self._loops.solve_moved, task.item, task.variant)] = task
+
+        def step() -> None:
+            done, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in done:
+                task = active.pop(future)
+                try:
+                    task.closure, task.receipt = future.result()
+                except Exception as error:  # noqa: BLE001 - re-raised at chunk commit in index order
+                    task.error = error
+                task.done = True
+            refill()
+
+        def commit_chunk(tasks: Sequence[_MoveTask]) -> None:
+            nonlocal stopped
+            while any(not task.done for task in tasks):
+                step()
+            try:
+                self._finish_chunk(tasks)
+            except BaseException:
+                stopped = True
+                raise
+
+        try:
+            refill()
+            self._commit_all(staged_items, commit_chunk)
+        finally:
+            stopped = True
+            while active:
+                step()
+
+    def _commit_all(self, staged_items: Sequence[_StagedItem], commit_chunk: Callable[[Sequence[_MoveTask]], None]) -> None:
+        for staged in staged_items:
             if self._loops.reasons:
                 return
-            found.append(checks(after))
+            self._judged.append(staged.item.variant)
+            if staged.prep_error is not None:
+                raise staged.prep_error
+            for time_s, text in staged.pre_reasons:
+                self._loops.add(time_s, text)
+            if self._loops.reasons:
+                return
+            self._histories.add(staged.history_entry)
+            if staged.known:
+                continue
+            assert staged.loop is not None
+            try:
+                self._commit_loop(staged, commit_chunk)
+            except SolverFailure as error:
+                self._loops.add(0.0, f"nobody can say what the checks make of outputs that come {_us(staged.loop.pads.unseen_s)} earlier or later: {error}")
+
+    def _commit_loop(self, staged: _StagedItem, commit_chunk: Callable[[Sequence[_MoveTask]], None]) -> None:
+        loop = staged.loop
+        assert loop is not None
+        if staged.corrected_chunk:
+            commit_chunk(staged.corrected_chunk)
+            corrected_checks = []
+            for task in staged.corrected_chunk:
+                assert task.closure is not None
+                self._holds(loop, task.closure, "every output comes when the finer loop shows it")
+                corrected_checks.append(checks(task.closure))
+        else:
+            corrected_checks = [loop.usual]
+
+        for index, check in enumerate(loop.usual):
+            for found in corrected_checks:
+                for time_s, text in self._length_reasons(loop, check, found[index], self._length_errors_s[index]):
+                    self._loops.add(time_s, text)
+
+        if self._loops.reasons or staged.timed:
+            return
+
+        met: list[tuple[tuple[Kind, Kind], list[dict]]] = []
+        for chunk in staged.at_once_chunks:
+            commit_chunk([entry.task for entry in chunk])
+            for entry in chunk:
+                assert entry.task.closure is not None
+                self._holds(loop, entry.task.closure, entry.word)
+                if self._loops.reasons:
+                    return
+                if entry.meeting is not None:
+                    met.append((entry.meeting, checks(entry.task.closure)))
+
+        found_checks: list[list[dict]] = []
+        for chunk in staged.one_by_one_chunks:
+            commit_chunk([task for _, task in chunk])
+            for word, task in chunk:
+                assert task.closure is not None
+                self._holds(loop, task.closure, word)
+                if self._loops.reasons:
+                    return
+                found_checks.append(checks(task.closure))
+
+        self._judge_distances(loop, staged.kinds, corrected_checks[0], met, found_checks)
+
+    def _pre_reasons(self, loop: _Loop, timed: bool) -> Iterator[tuple[float, str]]:
+        yield from self._rate_reasons(loop.usual)
+        view = loop.item.closure.observation.view
+        acts_s = sorted({change.at_ns / NS for change in loop.item.closure.run.pads} | {edge for on in view.on for edge in on}) if timed else None
+        for doubt in too_small(loop.boundary, view, loop.changes, self._tolerance_s, acts_s):
+            yield doubt.start_s, f"{self._where(loop)}{doubt.text}"
+        if timed:
+            yield from self._end_reasons(loop)
+
+    def _end_reasons(self, loop: _Loop) -> Iterator[tuple[float, str]]:
+        """A check that is not solved with moved outputs cannot say what an output does that truly comes on the other side of the end."""
+        end_ns = self._loops.limits.horizon_ns
+        for (gpio, number), around_ns in loop.around_ns.items():
+            shown_ns = loop.schedule[gpio][number][0]
+            truly_ns = shown_ns + loop.corrected_ns[gpio, number]
+            if min(shown_ns, truly_ns - around_ns) <= end_ns <= max(shown_ns, truly_ns + around_ns):
+                yield shown_ns / NS, (
+                    f"{self._where(loop)}{gpio_channel(gpio)} changes {_us(abs(shown_ns - end_ns) / NS)} from the end of the run, and "
+                    f"can be {_us((abs(truly_ns - shown_ns) + around_ns) / NS)} off, so the checks may or may not see it"
+                )
+
+    @staticmethod
+    def _history_of(loop: _Loop) -> tuple:
+        enables = tuple(event for event in loop.item.closure.inputs if event.channel == ENABLE)
+        off = tuple((*entry, loop.corrected_ns[entry], loop.around_ns[entry]) for entry in loop.kinds)
+        return tuple((gpio, *steps) for gpio, steps in loop.schedule.items()), enables, off, loop.pads.unseen_s
+
+    def _is_known(self, loop: _Loop, replayed: bool, histories: set[Hashable] | None = None) -> bool:
+        """Whether a circuit that got the same, to the nanosecond and with the same errors, was judged like this."""
+        seen = self._histories if histories is None else histories
+        history = self._history_of(loop)
+        # A loop whose firmware was replayed is judged by more than one that only has another circuit.
+        known = {(True, history), (replayed, history)} & seen
+        seen.add((replayed, history))
+        return bool(known)
+
+    def _length_reasons(self, loop: _Loop, check: dict, corrected: dict, error_s: float) -> list[tuple[float, str]]:
+        """Compare what is made of times with its limits, at the corrected times."""
+        if _frequency(check) and not math.isfinite(error_s):
+            return [self._reason_for(check, loop, "the change in timing cannot be bounded")]
+        stated = "lengths" in check
+        everywhere_s = max((loop.pads.unseen_s, *(around_ns / NS for around_ns in loop.around_ns.values()))) if "margin_s" in check else loop.pads.unseen_s
+        reasons: list[tuple[float, str]] = []
+        for (shown_s, start, end), (length_s, *_) in zip(_lengths(check), _lengths(check if stated else corrected), strict=False):
+            truly_s = length_s + (loop.pads.shown(end) - loop.pads.shown(start) if stated else 0.0)
+            needed_s = error_s + (sum(loop.pads.around(edge) for edge in (start, end) if edge) if start != end else
+                                  2 * (loop.pads.unseen_s if stated else everywhere_s))
+            if math.copysign(1, shown_s) * truly_s < needed_s:
+                reasons.append(self._reason_for(check, loop, f"it is {_us(abs(truly_s))} from a limit, and that is known to {_us(needed_s)}"))
+        return reasons
+
+    def _judge_distances(self, loop: _Loop, kinds: Sequence[Kind], corrected: Sequence[dict],
+                         met: Sequence[tuple[tuple[Kind, Kind], list[dict]]], found: Sequence[list[dict]]) -> None:
+        """What each kind of change takes at most from the distance to a limit adds up, plus what two close changes take where they meet."""
         for index, (before, error) in enumerate(zip(corrected, self._value_errors, strict=True)):
             lost = [_lost(before, after[index]) for after in found]
             lost_where_met = [(pair, _lost(before, after[index])) for pair, after in met]
             for position, distance in enumerate(map(abs, _distances(before))):
                 alone = {kind: max(one[position], other[position]) for kind, one, other in zip(kinds, lost[::2], lost[1::2], strict=True)}
-                further = defaultdict(float)
+                further: dict[tuple[Kind, Kind], float] = defaultdict(float)
                 for (first, second), its in lost_where_met:
                     further[first, second] = max(further[first, second], its[position] - alone[first] - alone[second])
                 taken = error + sum(alone.values()) + sum(further.values())
@@ -536,6 +731,9 @@ class Margins:
     def _where(self, loop: _Loop) -> str:
         return "" if loop.item is self._loops.nominal else f"in the loop with {loop.item.variant.name} "
 
+    def _reason_for(self, check: dict, loop: _Loop, why: str) -> tuple[float, str]:
+        return 0.0, (f"the check {check.get('name') or check['id']} has no margin for times that are {_us(loop.pads.unseen_s)} off: "
+                     f"{self._where(loop)}{why}")
+
     def _add(self, check: dict, loop: _Loop, why: str) -> None:
-        self._loops.add(0.0, f"the check {check.get('name') or check['id']} has no margin for times that are {_us(loop.pads.unseen_s)} off: "
-                             f"{self._where(loop)}{why}")
+        self._loops.add(*self._reason_for(check, loop, why))
