@@ -1,8 +1,8 @@
 """The loops of one corner: the nominal one, the others that are held against it, and the reasons against its result."""
 
 import math
-from collections import defaultdict, deque
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -36,7 +36,6 @@ from .loop import (
     Limits,
     SampleSupport,
     close,
-    exchanges,
 )
 from .validity import Assumed, problems
 from .variants import NOMINAL, Fact, Pair, Variant, listed
@@ -239,14 +238,18 @@ class CountedGuest:
         with self._books:
             running = self._running.setdefault(inputs, Lock())
         with running:
-            if self.fresh or inputs not in self._known:
-                with self._books:
-                    self.runs += 1
-                self._known[inputs] = self._guest.run(inputs)
-            return self._known[inputs]
+            with self._books:
+                if not self.fresh and inputs in self._known:
+                    return self._known[inputs]
+                self.runs += 1
+            found = self._guest.run(inputs)
+            with self._books:
+                self._known[inputs] = found
+            return found
 
     def snapshot(self) -> tuple[set[tuple[InputEvent, ...]], int]:
-        return set(self._known), self.runs
+        with self._books:
+            return set(self._known), self.runs
 
     def restore(self, known_before: set[tuple[InputEvent, ...]], runs_before: int,
                 batches: Sequence[Sequence[tuple[tuple[InputEvent, ...], bool]]]) -> None:
@@ -258,10 +261,11 @@ class CountedGuest:
                     runs += 1
                     if ok:
                         seen.add(inputs)
-        for key in [*self._known]:
-            if key not in seen:
-                del self._known[key]
-        self.runs = runs
+        with self._books:
+            for key in [*self._known]:
+                if key not in seen:
+                    del self._known[key]
+            self.runs = runs
 
 
 @dataclass
@@ -457,77 +461,15 @@ class Loops:
                 for variant, (circuit, closure) in zip(items, attempts, strict=True)]
 
     def _compare_concurrent(self, items: Sequence[Variant], base: Comparison | None, start: Closure | None) -> list[Attempt]:
-        near = base.circuit if base else None
-        width = min(self.coupling["budget"]["solvers"], len(items))
-        attempts: list[Attempt | None] = [None] * len(items)
-        circuits: dict[int, Circuit] = {}
-        turns: dict[int, Generator[tuple[GuestRun, tuple[InputEvent, ...]], Observation, Closure]] = {}
-        waiting: deque[int] = deque(range(len(items)))
-        ready: deque[tuple[int, tuple[GuestRun, tuple[InputEvent, ...]]]] = deque()
-        active: dict[Future[Observation], int] = {}
         known_before, runs_before = self.guest.snapshot()
         calls: list[list[tuple[tuple[InputEvent, ...], bool]]] = [[] for _ in items]
-        failure: tuple[int, Exception] | None = None
-
-        def record_failure(index: int, error: Exception) -> None:
-            nonlocal failure
-            if failure is None or index < failure[0]:
-                failure = (index, error)
-
-        def fill(pool: ThreadPoolExecutor) -> None:
-            while ready and len(active) < width:
-                index, request = ready.popleft()
-                if failure is None or index < failure[0]:
-                    active[pool.submit(circuits[index].solve, *request)] = index
-            while failure is None and waiting and len(active) < width:
-                index = waiting.popleft()
-                try:
-                    circuit = self.circuit_for(items[index], near)
-                    turn = exchanges(_SiblingGuest(self.guest, calls[index]), circuit, self.limits, start)
-                    request = next(turn)
-                except StopIteration as finished:
-                    attempts[index] = (circuit, finished.value)
-                except (SolverFailure, GuestFailure, HistoryChanged) as error:
-                    attempts[index] = (None, error)
-                except Exception as error:  # noqa: BLE001 - re-raised in declaration order
-                    record_failure(index, error)
-                else:
-                    circuits[index], turns[index] = circuit, turn
-                    active[pool.submit(circuit.solve, *request)] = index
-
-        with self.executor(len(items)) as pool:
-            assert pool is not None
-            fill(pool)
-            while active:
-                done, _ = wait(active, return_when=FIRST_COMPLETED)
-                completed: list[tuple[int, Observation]] = []
-                for future in sorted(done, key=active.__getitem__):
-                    index = active.pop(future)
-                    try:
-                        completed.append((index, future.result()))
-                    except (SolverFailure, GuestFailure, HistoryChanged) as error:
-                        attempts[index] = (None, error)
-                    except Exception as error:  # noqa: BLE001 - re-raised in declaration order
-                        record_failure(index, error)
-                for index, found in completed:
-                    if failure is not None and index >= failure[0]:
-                        continue
-                    try:
-                        request = turns[index].send(found)
-                    except StopIteration as finished:
-                        attempts[index] = (circuits[index], finished.value)
-                    except (SolverFailure, GuestFailure, HistoryChanged) as error:
-                        attempts[index] = (None, error)
-                    except Exception as error:  # noqa: BLE001 - re-raised in declaration order
-                        record_failure(index, error)
-                    else:
-                        ready.append((index, request))
-                fill(pool)
-
-        if failure is not None:
-            self.guest.restore(known_before, runs_before, calls[:failure[0] + 1])
-            raise failure[1]
-        return [attempt for attempt in attempts if attempt is not None]
+        return self._side_by_side(
+            lambda index: self._attempt(
+                items[index], base, lambda circuit: close(_SiblingGuest(self.guest, calls[index]), circuit, self.limits, start)
+            ),
+            range(len(items)),
+            on_abort=lambda failed_at: self.guest.restore(known_before, runs_before, calls[:failed_at + 1]),
+        )
 
     def disturb(self, variants: Iterable[Variant], base: Comparison) -> list[Comparison]:
         """Change the circuit under a closed loop. The chip must not see anything of it, so it does the same."""
@@ -568,7 +510,8 @@ class Loops:
         """The chip as its circuits see it."""
         return ChipBoundary(self.coupling, self.horizon_s, variant)
 
-    def _side_by_side[A, B](self, work: Callable[[A], B], items: Sequence[A]) -> list[B]:
+    def _side_by_side[A, B](self, work: Callable[[A], B], items: Sequence[A],
+                            on_abort: Callable[[int], None] | None = None) -> list[B]:
         """Loops or solutions that do not depend on each other, as many at the same time as the declaration allows."""
         width = min(self.coupling["budget"]["solvers"], len(items))
         if width < 2:
@@ -595,6 +538,8 @@ class Loops:
                     active[pool.submit(work, items[next_index])] = next_index
                     next_index += 1
         if failure is not None:
+            if on_abort is not None:
+                on_abort(failure[0])
             raise failure[1]
         return results  # type: ignore[return-value]
 

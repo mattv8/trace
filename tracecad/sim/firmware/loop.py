@@ -10,7 +10,7 @@ neither in time nor in order. There is no sampling step and no added latency.
 
 import math
 from collections import Counter
-from collections.abc import Generator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 
@@ -195,9 +195,14 @@ def _unfollowed(told: Sequence[InputEvent], observed: Sequence[InputEvent]) -> t
     return min((at_ns for at_ns, _ in moves), default=math.inf), sum(shift for _, shift in moves)
 
 
-def exchanges(guest: Guest, circuit: Circuit, limits: Limits,
-              start: Closure | None = None) -> Generator[tuple[GuestRun, tuple[InputEvent, ...]], Observation, Closure]:
-    """Yield each circuit request of a loop, and advance the guest on the observation sent back."""
+def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None = None) -> Closure:
+    """Close the loop from the chip's reset state, or faster from another circuit's solution that is probably near.
+
+    The tolerance is for the solver's error. A guess, or an event of the start, can be off by as much and still agree. So
+    the guest is then told the circuit's own times, and the circuit is solved with what it does, until next to nothing
+    moves any more. Each such round settles at least one more event, because later ones do not change it. If the solver
+    wavers instead, all moves together have to stay within the tolerance. The closure says how much is left either way.
+    """
     inputs, run = (start.inputs, start.run) if start else ((), guest.idle)
     rounds = guest_runs = 0
     frozen_ns = ordered_ns = settled_ns = -1
@@ -206,7 +211,7 @@ def exchanges(guest: Guest, circuit: Circuit, limits: Limits,
         return Closure(inputs, run, observation, rounds, guest_runs, agreed_ns, limits.horizon_ns, unfinished, left_ns)
 
     while True:
-        observation = yield run, inputs
+        observation = circuit.solve(run, inputs)
         rounds += 1
         parting = _parting(inputs, observation.events, limits.tolerance_ns, ordered_ns)
         if parting is None:
@@ -255,21 +260,3 @@ def exchanges(guest: Guest, circuit: Circuit, limits: Limits,
             guest_runs += 1
             run = _checked_run(guest, attempt, run, difference.at_ns, limits.tolerance_ns)
         inputs = attempt
-
-
-def close(guest: Guest, circuit: Circuit, limits: Limits, start: Closure | None = None) -> Closure:
-    """Close the loop from the chip's reset state, or faster from another circuit's solution that is probably near.
-
-    The tolerance is for the solver's error. A guess, or an event of the start, can be off by as much and still agree. So
-    the guest is then told the circuit's own times, and the circuit is solved with what it does, until next to nothing
-    moves any more. Each such round settles at least one more event, because later ones do not change it. If the solver
-    wavers instead, all moves together have to stay within the tolerance. The closure says how much is left either way.
-    """
-    turns = exchanges(guest, circuit, limits, start)
-    request = next(turns)
-    while True:
-        found = circuit.solve(*request)
-        try:
-            request = turns.send(found)
-        except StopIteration as finished:
-            return finished.value
