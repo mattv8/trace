@@ -4,15 +4,63 @@
 Everything it gives is calculated. Nothing is a measurement, and nothing counts as evidence for qualification.
 
 ```python
-from tracecad.fields import Options, calculate
+from tracecad.fields import Options, Room, calculate
 
-found = calculate(design, board, record.moved(placed), placed, Options.from_json({}), lambda text, share: None)
+room = Room(threads=2, memory_bytes=1400 * 1024 * 1024, seconds_left=lambda: 600.0)
+found = calculate(design, board, record.moved(placed), placed, Options.from_json({}), lambda text, share: None, room)
 found.write(Path("data.trcf"), result=result_id, revision=revision)
 found.summary["places"]  # ranked, with net, value, unit, place, moment and a sentence
 ```
 
 `record` and `placed` come from `tracecad.sim.record` and `tracecad.sim.placement`, see [simulation.md](simulation.md).
 A `ValueError` is a refusal, and its text says why.
+
+## When fields are calculated
+
+Fields follow every Lab run of a general circuit on a routed board by themselves. The run leaves the voltage and current of every pad, and the
+calculation starts from these. Another mesh, layer stack or connection uses them again, so it needs no new simulation.
+
+| What you see | What it means |
+|---|---|
+| Waiting | One calculation runs at a time for the whole site, because one may need all the memory of the worker. The page and `lab_fields` say how many go first. Previews, checks and manufacturing files go before all of them |
+| Simulating again | The currents of this run are gone, or it is older than they are. The same simulation runs once more and has to give the same waveform. If it does not, there are no fields: run the Lab again |
+| Calculating | The meshes get finer until they agree |
+| Ready | The fields can be shown. Calculated, not measured |
+
+A project has one place for a waiting calculation. A new Lab run takes it from an older one, except from a run that simulated for more than a
+minute: only the same bench and corner does that.
+
+**Time limit.** It is the one of the project, 10 minutes unless somebody changed it, and holds for each calculation from the moment it starts. If the
+simulation has to run again, that has the whole limit for itself. Raising the limit helps a calculation that already runs; lowering it takes
+nothing from it. Agents can give one calculation a number of its own with `max_seconds`, at least 10. It then no longer follows the project.
+
+At the limit you still get fields, from the finest mesh that was finished. They say how wrong they may be. The first mesh always finishes. Start the same
+calculation again with a higher limit to get finer ones; with the same limit nothing is calculated again. KiCad also has until the limit to
+fill the copper areas, and at least 45 seconds. If it needs longer, update the renders first: the calculation uses their filled board.
+
+**Stop** ends a calculation that waits or runs, within two seconds. It does not start again by itself.
+
+**Earlier fields stay.** If a result already has fields and you calculate it again, the old ones come back when the new calculation is stopped or fails, with the reason beside them.
+
+**When it ends without fields**
+
+| Reason | What to do |
+|---|---|
+| The repeated simulation reached the limit, the memory or the end of the disk | Allow more time, or record less, as the text says |
+| There was no room on the disk for the currents | Make room, then start the calculation by hand. The simulation runs again for it |
+| Too many samples | Record a shorter part of the run |
+| It stood still for 10 minutes, without any work | Start it again. A step that only takes long does not count |
+| The board needs more memory than there is | Leave out `mesh_mm`, `refine` and `detail` fine |
+
+**What is kept.** Each project keeps 128 MiB of fields and 256 MiB of currents. The oldest go first, and the currents of runs that simulated for more than a minute
+go last. The newest always stay, and so does what a waiting or running calculation needs. Currents may take at most a quarter of the disk that is
+free when they are written.
+
+**Long runs.** Up to 100,000 samples, all are used. Of a longer run, those are left out that a straight line between their neighbours replaces
+within 0.05 % of the largest value of each voltage and current. If the memory needs it, this grows to at most 1 %. The result names the share.
+
+**Memory and processors.** In a container the calculation may use its memory less 648 MiB for KiCad: 1,400 MiB of 2 GiB. Without a container it is
+a quarter of the machine's memory, at least 3 GiB. It uses as many processors as it may, at most 8.
 
 ## Method
 
@@ -33,9 +81,9 @@ The mesh gets finer until two meshes agree within 5 % on every ranked value, or 
 `limits.mesh` states the pitch and in `limited_by` what ended the refinement. `error_pct` is twice the last difference, but at least 2 %: values
 may be wrong by up to that much. A value that only one of the last two meshes has does not count there. A note names it, and refinement goes on.
 
-The seconds only decide whether a finer mesh begins: it has to be expected to end within 60 % of `max_seconds` (60, or 180 with `detail` fine).
-What has begun finishes, and no picture is simplified to save time, so a dense board can take longer. `fine` allows a pitch of 0.05 mm, but memory ends the refinement of the garage board at 0.1 mm with both details. Voltage patterns, the heights of the electric field,
-and patterns of current run side by side on `kernels.THREADS` threads (`crew.py`). The numbers do not depend on how many there are.
+The time only decides whether a finer mesh begins: its end has to be expected before the limit.
+What has begun finishes, and no picture is simplified to save time, so a dense board can take longer than the limit. `fine` allows a pitch of 0.05 mm, but memory ends the refinement of the garage board at 0.1 mm with both details. Voltage patterns, the heights of the electric field,
+and patterns of current run side by side on as many threads as `Room` allows (`crew.py`). The numbers do not depend on how many there are.
 
 ## Data set
 

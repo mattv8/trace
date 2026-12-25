@@ -1,0 +1,747 @@
+"""Field calculations from the record of a Lab run: time limit, Stop, earlier fields, records and turns. The physics is replaced."""
+# ruff: noqa: F811 - The fixtures come from the other file.
+
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+
+import field_calculation
+import pytest
+from test_field_jobs import (  # noqa: F401
+    CHILD,
+    FILLING_KICAD,
+    FOUR_LAYERS,
+    NAME,
+    WORKER,
+    hosted,
+    is_running,
+    kicad,
+    project,
+    report,
+    run,
+    wait_for,
+)
+
+from tracecad import field_jobs, field_store, lab_results, lab_runs
+from tracecad.jobs import Jobs
+
+REAL_COMMAND = field_jobs.FieldLane.command
+MOVED = {"placement": {"source:supply": ["J1", "2"]}}
+
+
+@pytest.fixture
+def runs(tmp_path, monkeypatch):
+    """How often the calculations simulated again."""
+    path = tmp_path / "runs"
+    monkeypatch.setenv("FIELD_RUNS", str(path))
+    return lambda: len(path.read_text().split()) if path.exists() else 0
+
+
+@pytest.fixture
+def limit(tmp_path, monkeypatch):
+    """Set the number of the project, for this process and for the calculations."""
+    path = tmp_path / "limit"
+    monkeypatch.setenv("FIELD_LIMIT", str(path))
+    monkeypatch.setattr(lab_runs, "limit", lambda *_: float(path.read_text()))
+
+    def set_limit(seconds: float) -> None:
+        new = path.with_suffix(".new")
+        new.write_text(str(seconds))
+        new.replace(path)
+
+    set_limit(600)
+    return set_limit
+
+
+@pytest.fixture
+def lane(project):
+    return field_jobs.FieldLane(project)
+
+
+def begin(lane) -> threading.Thread:
+    thread = threading.Thread(target=lane.run_once, daemon=True)
+    thread.start()
+    return thread
+
+
+def state_of(store, result) -> dict:
+    return field_store.state(store, NAME, result)
+
+
+def leave_record(store, result, folder, **values) -> None:
+    field_store.keep_record(store, NAME, result, field_calculation.left_record(folder, **values))
+
+
+def change_summary(store, result, **values) -> None:
+    """What the summary of a stored result says, such as how long its run took."""
+    path = field_store.folder(store, NAME).parent / "lab-results" / "results.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        summary, = db.execute("SELECT summary FROM results WHERE id = ?", (result,)).fetchone()
+        db.execute("UPDATE results SET summary = ? WHERE id = ?", (json.dumps({**json.loads(summary), **values}), result))
+
+
+# Records
+
+
+def test_a_calculation_from_the_record_of_its_run_does_not_simulate(project, run, lane, runs, tmp_path):
+    result = run(compiled_sha256="c" * 64)
+    leave_record(project, result, tmp_path / "left")
+    assert not list((tmp_path / "left").iterdir())
+    for options in (None, {"mesh_mm": 0.4}, {"stack": FOUR_LAYERS}, MOVED):
+        if options:
+            field_store.start(project, NAME, result, options)
+        assert lane.run_once()
+        assert state_of(project, result)["state"] == "ready"
+    assert runs() == 0
+
+
+def spoil(store, result, kind) -> None:
+    raw, proof = field_store.record_paths(store, NAME, result)
+    entry = json.loads(proof.read_text())
+    match kind:
+        case "other bytes":
+            raw.write_text("of the same result, but written half")
+        case "cut":
+            raw.write_text("cut")
+            proof.write_text(json.dumps({**entry, "sha256": field_jobs._sha256(raw)}))
+        case "of another waveform":
+            proof.write_text(json.dumps({**entry, "waveform_sha256": "b" * 64}))
+        case "of another circuit":
+            proof.write_text(json.dumps({**entry, "compiled_sha256": "b" * 64}))
+        case "without its proof":
+            proof.unlink()
+        case "without its currents":
+            raw.unlink()
+        case "half a proof":
+            proof.write_text(proof.read_text()[:20])
+        case "a proof of nothing":
+            proof.write_text("[]")
+
+
+@pytest.mark.parametrize("kind", ["other bytes", "cut", "of another waveform", "of another circuit", "without its proof",
+                                  "without its currents", "half a proof", "a proof of nothing"])
+def test_a_record_that_does_not_fit_is_made_again_once(project, run, lane, runs, tmp_path, kind):
+    result = run(compiled_sha256="c" * 64)
+    leave_record(project, result, tmp_path / "left")
+    spoil(project, result, kind)
+    assert lane.run_once()
+    assert (state_of(project, result)["state"], runs()) == ("ready", 1)
+    field_store.start(project, NAME, result, {"mesh_mm": 0.4})
+    assert lane.run_once()
+    assert (state_of(project, result)["state"], runs()) == ("ready", 1)
+
+
+def test_a_run_without_room_for_its_currents_is_only_made_again_by_hand(project, run, lane, runs, tmp_path):
+    result = run()
+    left = tmp_path / "left"
+    left.mkdir()
+    (left / "record.json").write_text(json.dumps({"missing": "The disk had no room for the currents."}))
+    field_store.keep_record(project, NAME, result, left)
+    assert lane.run_once()
+    state = state_of(project, result)
+    assert (state["state"], state["code"], state["reason"]) == ("refused", "NOT_RECORDED", "The disk had no room for the currents.")
+    assert runs() == 0
+    field_store.start(project, NAME, result, {})
+    assert lane.run_once()
+    assert (state_of(project, result)["state"], runs()) == ("ready", 1)
+
+
+def test_handing_over_a_record_can_be_repeated(project, run, tmp_path):
+    result = run()
+    left = field_calculation.left_record(tmp_path / "left")
+    proof = (left / "record.json").read_text()
+    (left / "record.json").unlink()
+    field_store.keep_record(project, NAME, result, left)
+    assert not field_store.has_record(project, NAME, result)
+    (left / "record.json").write_text(proof)
+    for _ in range(2):
+        field_store.keep_record(project, NAME, result, left)
+        assert field_store.has_record(project, NAME, result)
+    (left / "record.json").write_text(json.dumps({"missing": "no room"}))
+    field_store.keep_record(project, NAME, result, left)
+    assert field_store.has_record(project, NAME, result), "a record is worth more than the reason why there is none"
+
+
+def test_a_long_record_is_thinned_once_and_the_result_says_so(project, run, lane, runs, tmp_path):
+    result = run()
+    leave_record(project, result, tmp_path / "left", rows=1_000_000)
+    assert lane.run_once()
+    notes = state_of(project, result)["summary"]["limits"]["notes"]
+    assert any("within 0.05 %" in note for note in notes)
+    raw, proof = field_store.record_paths(project, NAME, result)
+    entry = json.loads(proof.read_text())
+    assert raw.read_text() == "fewer currents" and entry["sha256"] == field_jobs._sha256(raw)
+    assert entry["share"] == 0.0005 and 100_000 <= entry["rows"] < 1_000_000
+    written = raw.stat().st_mtime_ns
+    field_store.start(project, NAME, result, {"mesh_mm": 0.4})
+    assert lane.run_once()
+    assert state_of(project, result)["summary"]["limits"]["notes"] == notes
+    assert (raw.stat().st_mtime_ns, runs()) == (written, 0)
+
+
+def test_too_many_samples_are_refused_with_what_to_do(project, run, lane, tmp_path, monkeypatch):
+    monkeypatch.setenv("FIELD_CALCULATION", "too many samples")
+    result = run()
+    leave_record(project, result, tmp_path / "left", rows=1_000_000)
+    assert lane.run_once()
+    state = state_of(project, result)
+    assert (state["state"], state["code"]) == ("refused", "TOO_MANY_SAMPLES") and "Record a shorter part" in state["reason"]
+
+
+def test_the_number_of_samples_follows_the_memory():
+    mib = field_jobs.MIB
+    assert field_jobs.rows_for(2160, 1400 * mib) == 100_000
+    # Measured on plane-feed in 2 GB: 953 MiB with 201,000 samples, 1,633 MiB with 402,000.
+    assert 190_000 < field_jobs.rows_for(104, 1400 * mib) < 210_000 < field_jobs.rows_for(104, 2800 * mib)
+
+
+def test_the_calculation_runs_no_code_from_the_current_folder(project, run, lane, monkeypatch, tmp_path):
+    """The real command. The stand-in wave belongs to no real run, so it ends by saying so."""
+    monkeypatch.setattr(field_jobs.FieldLane, "command", REAL_COMMAND)
+    foreign, mark = tmp_path / "foreign", tmp_path / "ran"
+    (foreign / "tracecad").mkdir(parents=True)
+    for path in (foreign / "tracecad" / "__init__.py", foreign / "numpy.py"):
+        path.write_text(f"open({str(mark)!r}, 'w').close()\n")
+    monkeypatch.chdir(foreign)
+    monkeypatch.setenv("PYTHONPATH", str(foreign))
+    result = run()
+    assert lane.run_once()
+    assert not mark.exists()
+    assert state_of(project, result)["code"] == "NOT_REPRODUCED"
+
+
+@pytest.mark.parametrize(("place", "repeats"), [("thinning", 0), ("after .raw", 1), ("after .json", 0)])
+def test_a_calculation_killed_while_it_thins_the_record_leaves_nothing_wrong(project, run, lane, runs, tmp_path, monkeypatch, place, repeats):
+    result = run()
+    leave_record(project, result, tmp_path / "left", rows=1_000_000)
+    monkeypatch.setenv("FIELD_KILL", place)
+    assert lane.run_once()
+    assert state_of(project, result)["state"] == "failed"
+    monkeypatch.delenv("FIELD_KILL")
+    field_store.start(project, NAME, result, {})
+    assert lane.run_once()
+    assert (state_of(project, result)["state"], runs()) == ("ready", repeats)
+
+
+def left_records(store) -> set[str]:
+    return {path.stem for path in (field_store.folder(store, NAME) / "records").iterdir()}
+
+
+def test_old_records_make_room_and_those_of_long_runs_go_last(project, run, lane, tmp_path, monkeypatch):
+    results = []
+    for number in range(5):
+        results.append(run())
+        leave_record(project, results[-1], tmp_path / "left", text="x" * 10_000)
+        os.utime(field_store.record_paths(project, NAME, results[-1])[1], (number, number))
+        os.utime(field_store.record_paths(project, NAME, results[-1])[0], (number, number))
+    change_summary(project, results[1], run_seconds=61)
+    waiting, = field_store.query(project, NAME, "SELECT result FROM fields WHERE state = 'waiting'")
+    assert waiting["result"] == results[4]
+    assert field_store.start(project, NAME, results[0], {})["state"] == "waiting", "the oldest one is needed now"
+    for budget, expected in ((45_000, [0, 1, 3, 4]), (32_000, [0, 1, 4]), (22_000, [0, 4]), (1, [0, 4])):
+        monkeypatch.setattr(field_store, "MAX_RECORD_BYTES", budget)
+        field_store.prune(project, NAME)
+        assert left_records(project) == {results[number] for number in expected}, budget
+    assert lane.run_once()
+    monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
+    lab_results.remember(project, NAME, project.revision, "agent", json.dumps(report(999)))
+    assert left_records(project) == set(), "their results are gone"
+
+
+# The time limit
+
+
+def test_a_calculation_that_ends_at_the_limit_has_a_result_and_says_which_it_was(project, run, lane, limit, monkeypatch):
+    monkeypatch.setenv("FIELD_CALCULATION", "until the limit")
+    limit(1)
+    result = run()
+    assert lane.run_once()
+    state = state_of(project, result)
+    assert (state["state"], state["limit_s"], state["project_limit_s"]) == ("ready", 1, 1)
+    assert state["summary"]["limits"]["mesh"]["limited_by"] == "time" and state["elapsed_s"] >= 1
+
+
+def test_a_limit_raised_while_it_calculates_gives_more_time_and_a_lower_one_takes_none(project, run, lane, limit, monkeypatch):
+    monkeypatch.setenv("FIELD_CALCULATION", "until the limit")
+    limit(2)
+    result = run()
+    thread = begin(lane)
+    wait_for(lambda: state_of(project, result)["state"] == "calculating")
+    limit(5)
+    wait_for(lambda: field_store._row(project, NAME, result)["limit_s"] == 5)
+    limit(1)
+    state = state_of(project, result)
+    assert (state["limit_s"], state["project_limit_s"]) == (5, 1)
+    thread.join(30)
+    state = state_of(project, result)
+    assert (state["state"], state["limit_s"]) == ("ready", 5) and 4.5 < state["elapsed_s"]
+
+
+def test_another_process_raises_the_limit_of_a_calculation_that_runs(project, run, lane, monkeypatch):
+    monkeypatch.setenv("FIELD_CALCULATION", "hang")
+    result = run()
+    thread = begin(lane)
+    wait_for(lambda: state_of(project, result)["state"] == "calculating")
+    program = "import sys; from pathlib import Path; from tracecad import lab_runs, store; lab_runs.set_limit(store.Store(Path(sys.argv[1])), sys.argv[2], 1200)"
+    subprocess.run([sys.executable, "-c", program, str(project.root), NAME], check=True)
+    state = state_of(project, result)
+    assert (state["limit_s"], state["project_limit_s"]) == (1200, 1200)
+    wait_for(lambda: field_store._row(project, NAME, result)["limit_s"] == 1200)  # The calculation itself has seen it.
+    field_store.stop(project, NAME, result, None)
+    thread.join(30)
+
+
+def test_a_waiting_calculation_follows_the_number_of_the_project(project, run, lane, limit):
+    result = run()
+    for seconds in (1200, 30):
+        limit(seconds)
+        assert state_of(project, result)["limit_s"] == seconds
+    assert lane.run_once()
+    assert state_of(project, result)["limit_s"] == 30
+
+
+def test_the_repeated_simulation_has_the_limit_for_itself(project, run, lane, limit, monkeypatch, tmp_path):
+    monkeypatch.setenv("FIELD_RECORD_GATE", str(tmp_path / "gate"))
+    limit(3)
+    result = run()
+    thread = begin(lane)
+    wait_for(lambda: state_of(project, result)["progress"] == 0.42)
+    assert state_of(project, result)["state"] == "recording"
+    limit(8)
+    wait_for(lambda: state_of(project, result)["elapsed_s"] > 4)
+    monkeypatch.setenv("FIELD_CALCULATION", "ready")
+    (tmp_path / "gate").touch()
+    thread.join(30)
+    state = state_of(project, result)
+    assert state["state"] == "ready" and state["elapsed_s"] < 4 and state["summary"]["left"] > 5
+
+
+@pytest.mark.parametrize(("end", "ended_by", "words"), [
+    ("record until the limit", "LIMIT", "minute limit ended it at 4.2 of 10 ms"),
+    ("record out of memory", "MEMORY", "Its samples filled the memory at 4.2 of 10 ms")])
+def test_a_repeated_simulation_that_ends_early_says_so(project, run, lane, limit, monkeypatch, end, ended_by, words):
+    monkeypatch.setenv("FIELD_CALCULATION", end)
+    limit(1)
+    result = run()
+    assert lane.run_once()
+    state = state_of(project, result)
+    assert (state["state"], state["code"], state["ended_by"], state["limit_s"]) == ("failed", "RECORDING", ended_by, 1)
+    assert state["reason"].startswith("The simulation had to run again for the currents. ") and words in state["reason"]
+
+
+def test_a_calculation_with_a_number_of_its_own_does_not_follow_the_project(project, run, lane, limit):
+    result = run()
+    state = field_store.start(project, NAME, result, {"max_seconds": 1800})
+    assert (state["options"], state["limit_s"], state["project_limit_s"]) == ({"max_seconds": 1800}, 1800, 600)
+    limit(7200)
+    assert state_of(project, result)["limit_s"] == 1800
+    assert lane.run_once()
+    assert state_of(project, result)["summary"]["limit_s"] == 1800
+
+
+def test_a_higher_number_of_its_own_reaches_a_calculation_that_runs(project, run, lane, limit, monkeypatch, tmp_path):
+    monkeypatch.setenv("FIELD_GATE", str(tmp_path / "gate"))
+    result = run()
+    thread = begin(lane)
+    wait_for(lambda: state_of(project, result)["state"] == "calculating")
+    token = field_store._row(project, NAME, result)["token"]
+    assert field_store.start(project, NAME, result, {"max_seconds": 1800})["limit_s"] == 1800
+    wait_for(lambda: field_store._row(project, NAME, result)["limit_s"] == 1800)
+    time.sleep(1.5 * field_jobs.ASK_SECONDS)  # Until the calculation itself has asked.
+    (tmp_path / "gate").touch()
+    thread.join(30)
+    assert field_store._row(project, NAME, result)["token"] == token
+    assert state_of(project, result)["limit_s"] == 1800
+
+
+def test_the_same_options_calculate_again_only_if_time_ended_them_and_there_is_more_now(project, run, lane, limit, monkeypatch):
+    agreed = run()
+    assert lane.run_once()
+    limit(1200)
+    assert field_store.start(project, NAME, agreed, {})["state"] == "ready"
+    limit(600)
+    monkeypatch.setenv("FIELD_CALCULATION", "short of time")
+    short = run()
+    assert lane.run_once()
+    for options in ({}, {"max_seconds": 600}, {"max_seconds": 300}):
+        assert field_store.start(project, NAME, short, options)["state"] == "ready"
+    limit(1200)
+    assert field_store.start(project, NAME, short, {"max_seconds": 600})["state"] == "ready"
+    assert field_store.start(project, NAME, short, {})["state"] == "waiting"
+
+
+def test_kicad_gets_the_time_of_the_calculation(project, run, lane, limit, kicad, monkeypatch):
+    kicad.write_text(FILLING_KICAD.replace("import json", "import time; time.sleep(3)\nimport json"))
+    monkeypatch.setenv("KICAD_LEAST_SECONDS", "0.5")
+    result = run()
+    assert lane.run_once()
+    assert state_of(project, result)["state"] == "ready"
+    limit(1)
+    field_store.board_path(project, NAME, project.revision).unlink()
+    other = run()
+    assert lane.run_once()
+    state = state_of(project, other)
+    assert (state["state"], state["code"], state["ended_by"]) == ("failed", "NOT_FILLED", "LIMIT")
+
+
+@pytest.mark.parametrize(("end", "state", "code"), [("hang", "failed", "TIMEOUT"), ("work in silence", "ready", None)])
+def test_only_a_calculation_that_does_nothing_counts_as_hanging(project, run, lane, monkeypatch, end, state, code):
+    monkeypatch.setenv("FIELD_CALCULATION", end)
+    monkeypatch.setenv("FIELD_SECONDS", "7")
+    monkeypatch.setattr(field_jobs, "HANG_SECONDS", 3)
+    monkeypatch.setattr(field_jobs, "IDLE_PROCESSOR_SECONDS", 0.05)  # So that a busy machine proves the same.
+    result = run()
+    assert lane.run_once()
+    found = state_of(project, result)
+    assert (found["state"], found["code"]) == (state, code)
+
+
+# Stop
+
+
+def family_of(lane) -> set[int]:
+    return field_jobs._family(lane.child.pid, field_jobs._processes())
+
+
+@pytest.mark.parametrize("stage", ["recording", "filling", "calculating"])
+def test_stop_frees_the_lane_within_two_seconds_and_leaves_nothing(project, run, lane, kicad, monkeypatch, stage):
+    monkeypatch.setenv("FIELD_CALCULATION", {"recording": "slow record", "calculating": "hang"}.get(stage, "ready"))
+    if stage == "filling":
+        kicad.write_text("#!/bin/sh\nexec sleep 600\n")
+    result = run()
+    thread = begin(lane)
+    shown = "recording" if stage == "recording" else "calculating"
+    wait_for(lambda: state_of(project, result)["state"] == shown and lane.child)
+    processes = wait_for(lambda: len(found := family_of(lane)) >= (1 if stage == "calculating" else 2) and found)
+    started = time.monotonic()
+    state = field_store.stop(project, NAME, result, "somebody")
+    assert (state["state"], state["code"], state["limit_s"]) == ("none", "STOPPED", None)
+    thread.join(10)
+    assert time.monotonic() - started < 2 and not thread.is_alive()
+    assert not [pid for pid in processes if is_running(pid)]
+    assert not field_store.held(project, field_store.FIELD_LOCK)
+    assert not list(field_store.folder(project, NAME).glob(".work-*"))
+    assert not lane.run_once(), "nothing starts it again"
+    assert state_of(project, result)["code"] == "STOPPED"
+    monkeypatch.delenv("FIELD_CALCULATION")
+    kicad.write_text(FILLING_KICAD)
+    assert field_store.start(project, NAME, result, {})["state"] == "waiting"
+    assert lane.run_once()
+    assert state_of(project, result)["state"] == "ready"
+
+
+def test_stop_ends_what_waits_and_changes_nothing_that_has_ended(project, run, lane):
+    result = run()
+    assert field_store.stop(project, NAME, result, None)["code"] == "STOPPED"
+    assert not lane.run_once()
+    field_store.start(project, NAME, result, {})
+    assert lane.run_once()
+    before = state_of(project, result)
+    assert field_store.stop(project, NAME, result, None) == before
+    with pytest.raises(FileNotFoundError):
+        field_store.stop(project, NAME, "0" * 64, None)
+
+
+# Earlier fields
+
+
+def shown(store, result) -> tuple:
+    state = state_of(store, result)
+    return ({key: state[key] for key in ("state", "options", "summary", "limit_s", "elapsed_s", "progress")},
+            field_store.data(store, NAME, result), field_store.trace(store, NAME, result, "i:J1.1"))
+
+
+@pytest.mark.parametrize(("end", "code"), [("stop while waiting", "STOPPED"), ("stop", "STOPPED"), ("crash", "CRASHED"), ("refuse", "NOT_CALCULABLE"),
+                                           ("replaced", "REPLACED"), ("worker killed", "STOPPED")])
+def test_the_fields_from_before_come_back_when_no_new_ones_come(project, run, lane, monkeypatch, end, code):
+    result = run()
+    assert lane.run_once()
+    before = shown(project, result)
+    assert state_of(project, result)["code"] is None
+    assert field_store.start(project, NAME, result, MOVED)["summary"] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(field_store, "MAX_BYTES", 1)
+        field_store.prune(project, NAME)
+    if end in ("crash", "refuse"):
+        monkeypatch.setenv("FIELD_CALCULATION", end)
+        assert lane.run_once()
+    elif end == "stop":
+        monkeypatch.setenv("FIELD_CALCULATION", "hang")
+        thread = begin(lane)
+        wait_for(lambda: field_store.traces(project, NAME, result)["traces"])
+        assert field_store.trace(project, NAME, result, "i:J1.1") != before[2]
+        with pytest.raises(FileNotFoundError):
+            field_store.data(project, NAME, result)
+        with monkeypatch.context() as patch:
+            patch.setattr(field_store, "MAX_BYTES", 1)
+            field_store.prune(project, NAME)
+        field_store.stop(project, NAME, result, None)
+        thread.join(30)
+    elif end == "worker killed":
+        worker = subprocess.Popen([sys.executable, "-c", WORKER, str(project.root), CHILD[1]], env={**os.environ, "FIELD_CALCULATION": "hang"})
+        try:
+            wait_for(lambda: state_of(project, result)["state"] == "calculating")
+        finally:
+            worker.kill()
+            worker.wait()
+        wait_for(lambda: not field_store.held(project, field_store.FIELD_LOCK))
+        assert state_of(project, result)["code"] == "INTERRUPTED"
+        field_store.stop(project, NAME, result, None)
+    elif end == "replaced":
+        run()
+    else:
+        field_store.stop(project, NAME, result, None)
+    assert state_of(project, result)["code"] == code
+    assert shown(project, result) == before
+    field_store.prune(project, NAME)
+    assert shown(project, result) == before
+    assert field_store.query(project, NAME, "SELECT * FROM earlier") == []
+
+
+def test_going_back_to_the_options_of_the_earlier_fields_calculates_nothing(project, run, lane):
+    result = run()
+    assert lane.run_once()
+    before = shown(project, result)
+    field_store.start(project, NAME, result, MOVED)
+    assert field_store.start(project, NAME, result, {})["code"] is None
+    assert shown(project, result) == before
+    assert not lane.run_once()
+
+
+def test_new_fields_leave_nothing_of_the_earlier_ones(project, run, lane):
+    result = run()
+    assert lane.run_once()
+    field_store.start(project, NAME, result, MOVED)
+    assert lane.run_once()
+    assert field_store.query(project, NAME, "SELECT * FROM earlier") == []
+    names = sorted(path.suffix for path in field_store.folder(project, NAME).iterdir() if path.is_file())
+    assert names == [".kicad_pcb", ".sqlite3", ".traces", ".trcf"]
+
+
+PUBLISHING_WORKER = WORKER.replace("field_jobs.FieldLane(", """
+import os, signal
+place = os.replace
+def replace(source, target):
+    if sys.argv[3] == "after":
+        place(source, target)
+    if str(target).endswith(".trcf"):
+        os.kill(os.getpid(), signal.SIGKILL)
+    if sys.argv[3] == "before":
+        place(source, target)
+os.replace = replace
+field_jobs.FieldLane(""")
+
+
+@pytest.mark.parametrize("moment", ["before", "after"])
+def test_a_worker_killed_while_it_publishes_never_shows_foreign_data(project, run, lane, moment):
+    result = run()
+    assert lane.run_once()
+    before = shown(project, result)
+    field_store.start(project, NAME, result, MOVED)
+    worker = subprocess.run([sys.executable, "-c", PUBLISHING_WORKER, str(project.root), CHILD[1], moment], timeout=60, check=False)
+    assert worker.returncode == -signal.SIGKILL
+    wait_for(lambda: not field_store.held(project, field_store.FIELD_LOCK))
+    assert state_of(project, result)["code"] == "INTERRUPTED"
+    field_store.stop(project, NAME, result, None)
+    assert shown(project, result) == before
+    field_store.start(project, NAME, result, MOVED)
+    assert lane.run_once()
+    assert state_of(project, result)["state"] == "ready" and shown(project, result) != before
+
+
+# Members and viewers
+
+
+def test_members_and_viewers_see_the_limit_the_turn_and_the_end(hosted, monkeypatch, tmp_path):
+    store, people, revision = hosted
+    viewer, base = people["viewer"], f"/api/projects/{NAME}/lab"
+    results = []
+    for number, bench in enumerate(("load-step", "ripple")):
+        results.append(lab_results.remember(store, NAME, revision, "page", json.dumps(report(number, bench=bench))))
+    long, short = results
+    change_summary(store, long, run_seconds=61)
+    for result in results:
+        assert people["editor"].post(f"{base}/results/{result}/fields", json={}).json()["state"] == "waiting"
+
+    def seen(result, *keys) -> tuple:
+        """What a member and a viewer read, which is the same."""
+        found = [people[role].get(f"{base}/results/{result}/fields").json() for role in ("owner", "editor", "viewer")]
+        assert found[0] == {**found[1], "elapsed_s": found[0]["elapsed_s"]} == {**found[2], "elapsed_s": found[0]["elapsed_s"]}
+        return tuple(found[2][key] for key in keys)
+
+    def at(progress: float) -> str | None:
+        """The state once it has come so far, where the stand-ins wait. Before, it changes from one answer to the next."""
+        found = state_of(store, long)
+        return found["state"] if found["progress"] == progress else None
+
+    numbers = "state", "limit_s", "project_limit_s", "ahead"
+    assert (seen(long, *numbers), seen(short, *numbers)) == (("waiting", 600, 600, 0), ("waiting", 600, 600, 1))
+    assert viewer.post(f"{base}/limit", json={"max_seconds": 1200}).status_code == 403
+    assert people["stranger"].post(f"{base}/limit", json={"max_seconds": 1200}).status_code == 404
+    assert people["editor"].post(f"{base}/limit", json={"max_seconds": 1200}).json() == {"max_seconds": 1200}
+    assert seen(short, *numbers) == ("waiting", 1200, 1200, 1)
+
+    monkeypatch.setenv("FIELD_CALCULATION", "hang")
+    monkeypatch.setenv("FIELD_RECORD_GATE", str(tmp_path / "gate"))
+    thread = begin(field_jobs.FieldLane(store))
+    wait_for(lambda: at(0.42) == "recording")
+    assert (seen(long, *numbers), seen(short, "ahead")) == (("recording", 1200, 1200, None), (1,))
+    people["editor"].post(f"{base}/limit", json={"max_seconds": 1800})
+    assert seen(long, *numbers) == ("recording", 1800, 1800, None)
+    wait_for(lambda: field_store._row(store, NAME, long)["limit_s"] == 1800)
+    (tmp_path / "gate").touch()
+    wait_for(lambda: at(0.6) == "calculating")
+    people["editor"].post(f"{base}/limit", json={"max_seconds": 2400})
+    assert seen(long, *numbers) == ("calculating", 2400, 2400, None)
+    wait_for(lambda: field_store._row(store, NAME, long)["limit_s"] == 2400)  # The calculation has it too.
+    people["editor"].post(f"{base}/limit", json={"max_seconds": 60})
+    assert seen(long, *numbers) == ("calculating", 2400, 60, None)
+
+    stop = f"{base}/results/{long}/fields/stop"
+    assert (viewer.post(stop).status_code, people["stranger"].post(stop).status_code) == (403, 404)
+    assert people["editor"].post(stop).json()["code"] == "STOPPED"
+    thread.join(30)
+    assert seen(long, "state", "code", "limit_s", "ahead") == ("none", "STOPPED", None, None)
+
+
+# Turns
+
+
+def test_a_waiting_calculation_says_how_many_go_first(project, run, lane, monkeypatch, tmp_path):
+    other = "other-project"
+    design = {**project.inspect(NAME)["design"], "name": other}
+    revision = project.save(design, None)["revision"]
+    first = run()
+    second = lab_results.remember(project, other, revision, "agent", json.dumps(report(500)))
+    field_store.follow(project, other, second, design)
+    assert (state_of(project, first)["ahead"], field_store.state(project, other, second)["ahead"]) == (0, 1)
+    monkeypatch.setenv("FIELD_GATE", str(tmp_path / "gate"))
+    thread = begin(lane)
+    wait_for(lambda: state_of(project, first)["state"] == "calculating")
+    assert state_of(project, first)["ahead"] is None
+    third = run()
+    field_store.update(project, NAME, field_store._row(project, NAME, first), requested=time.time() + 60)  # Asked for again by hand.
+    assert (field_store.state(project, other, second)["ahead"], state_of(project, third)["ahead"]) == (1, 2)
+    assert "go first: 2" in field_store.describe(project, NAME, third)["text"]
+    (tmp_path / "gate").touch()
+    thread.join(30)
+    assert (field_store.state(project, other, second)["ahead"], state_of(project, third)["ahead"]) == (0, 1)
+
+
+def test_only_the_same_bench_and_corner_takes_the_place_of_a_long_run(project, run):
+    long = run()
+    change_summary(project, long, run_seconds=61)
+    short = run(bench="ripple")
+    assert [state_of(project, result)["code"] for result in (long, short)] == ["QUEUED", "QUEUED"]
+    newer = run(bench="ripple")
+    assert [state_of(project, result)["code"] for result in (long, short, newer)] == ["QUEUED", "REPLACED", "QUEUED"]
+    same = run()
+    assert [state_of(project, result)["code"] for result in (long, newer, same)] == ["REPLACED", "REPLACED", "QUEUED"]
+
+
+@pytest.mark.parametrize(("bench", "code"), [("ripple", "QUEUED"), ("load-step", "REPLACED")])
+def test_a_long_run_that_is_put_back_keeps_its_place(project, run, lane, monkeypatch, bench, code):
+    monkeypatch.setenv("FIELD_CALCULATION", "hang")
+    long = run()
+    change_summary(project, long, run_seconds=61)
+    thread = threading.Thread(target=lane.work, daemon=True)
+    thread.start()
+    wait_for(lambda: state_of(project, long)["state"] == "calculating")
+    newer = run(bench=bench)
+    lane.stop()
+    thread.join(30)
+    assert [state_of(project, result)["code"] for result in (long, newer)] == [code, "QUEUED"]
+
+
+def test_a_kicad_job_goes_before_a_long_run_too(project, run, lane):
+    long = run()
+    change_summary(project, long, run_seconds=61)
+    Jobs(project).submit(NAME, project.revision, "checks")
+    assert not lane.run_once()
+    assert state_of(project, long)["state"] == "waiting"
+
+
+# Databases of version 0.38
+
+
+VERSION_0_38 = """
+    CREATE TABLE fields (
+        result TEXT PRIMARY KEY, revision TEXT, token TEXT, state TEXT, code TEXT, reason TEXT, options TEXT, key TEXT,
+        progress REAL, requested REAL, started REAL, finished REAL, attempts INTEGER, summary TEXT);
+    CREATE TABLE impedance (
+        key TEXT, net TEXT, revision TEXT, stack TEXT, state TEXT, reason TEXT, payload TEXT, requested REAL,
+        finished REAL, PRIMARY KEY (key, net));
+    CREATE TABLE remembered (option TEXT PRIMARY KEY, value TEXT);
+"""
+_COLUMNS = ("result", "revision", "token", "state", "code", "reason", "options", "key", "progress", "requested", "started", "finished",
+            "attempts", "summary")
+
+
+def as_version_0_38(store, result) -> Path:
+    """Give a finished calculation the tables and file names that version 0.38 left."""
+    row = field_store._row(store, NAME, result)
+    folder = field_store.folder(store, NAME)
+    field_store.data_path(store, NAME, row).rename(folder / f"{result}.trcf")
+    field_store.traces_path(store, NAME, row["traces"]).rename(folder / f"{result}.traces")
+    database = folder / "fields.sqlite3"
+    database.unlink()
+    with closing(sqlite3.connect(database)) as db, db:
+        db.executescript(VERSION_0_38)
+        db.execute(f"INSERT INTO fields ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' * len(_COLUMNS))})", [row[column] for column in _COLUMNS])
+    return database
+
+
+def test_a_database_of_version_0_38_keeps_its_ready_results(project, run, lane):
+    result = run()
+    assert lane.run_once()
+    before = shown(project, result)
+    as_version_0_38(project, result)
+    assert state_of(project, result)["state"] == "ready" and shown(project, result) == before
+    field_store.prune(project, NAME)
+    assert shown(project, result) == before
+    field_store.start(project, NAME, result, MOVED)
+    field_store.stop(project, NAME, result, None)
+    assert shown(project, result) == before
+    field_store.start(project, NAME, result, MOVED)
+    assert lane.run_once()
+    assert state_of(project, result)["options"] == MOVED and shown(project, result) != before
+    assert not (field_store.folder(project, NAME) / f"{result}.trcf").exists()
+
+
+MIGRATE = """
+import sys, time
+from pathlib import Path
+from tracecad import field_store
+from tracecad.store import Store
+store = Store(Path(sys.argv[1]))
+while time.time() < float(sys.argv[2]):
+    pass
+for _ in range(20):
+    rows = field_store.query(store, sys.argv[3], "SELECT * FROM fields")
+print(len(rows), rows[0]["state"], rows[0]["limit_s"])
+"""
+
+
+def test_two_processes_that_open_an_old_database_at_once_change_it_once(project, run, lane):
+    result = run()
+    assert lane.run_once()
+    for _ in range(3):
+        database = as_version_0_38(project, result)
+        together = str(time.time() + 1.5)
+        both = [subprocess.Popen([sys.executable, "-c", MIGRATE, str(project.root), together, NAME], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        assert [(process.communicate(timeout=60), process.returncode) for process in both] == [(("1 ready None\n", ""), 0)] * 2
+        with closing(sqlite3.connect(database)) as db:
+            columns = [row[1] for row in db.execute("PRAGMA table_info(fields)")]
+        assert columns == [*_COLUMNS, *field_store._ADDED]
+        with field_store.transaction(project, NAME) as db:
+            row = field_store._row(project, NAME, result)
+            db.execute("UPDATE fields SET traces = ? WHERE result = ?", (result, result))
+        assert row["state"] == "ready"

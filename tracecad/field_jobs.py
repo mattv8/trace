@@ -1,11 +1,13 @@
 """The worker's lanes for field calculations and board impedance, beside the queue of KiCad jobs.
 
 A calculation runs in a child process of its own: `python -m tracecad.field_jobs` reads one request from its standard
-input and writes one JSON event per line. The lane watches its time and memory, so a crash costs one calculation.
+input and writes one JSON event per line. The lane watches its memory and whether it still works, so a crash costs one
+calculation. The currents come from the record that the Lab run left. Without one the child makes the run again.
 """
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -20,57 +22,90 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import field_store, field_traces, lab_results
 from .field_store import ACTIVE, FIELD_LOCK, IMPEDANCE_LOCK, Code, Reason
-from .fields import Options
+from .fields import Options, Room
 from .jobs import Jobs
+from .lab_runs import texts
+from .own_code import module_command
+from .sim import host
 from .store import Store
 from .worker import KicadKilled, KicadTooSlow
+
+if TYPE_CHECKING:
+    from .sim.allowance import Reached
+    from .sim.record import Record
 
 logger = logging.getLogger(__name__)
 
 
-def memory_limit(platform: str) -> int:
-    """Resident bytes of a calculation. On Linux a preview beside it has to fit into the worker container's 2 GB.
-    Elsewhere there is no container and freed memory still counts, so the limit only stops a runaway."""
-    return 1400 * 1024 * 1024 if platform == "linux" else 3 * 1024**3
+MIB = 1024 * 1024
+KICAD_BYTES = 648 * MIB  # What a preview needs beside a calculation in the worker's container.
+LEAST_BYTES = 3 * 1024 * MIB  # Without a container freed memory still counts, so the limit only stops a runaway.
+BYTES_PER_THREAD = 200 * MIB  # What the solver libraries reserve but never touch.
+MOST_THREADS = 8
 
 
-MEMORY_BYTES = memory_limit(sys.platform)
-RESERVED_BYTES = MEMORY_BYTES + 400 * 1024 * 1024  # Also counts what the solver libraries reserve but never touch.
-OVERHEAD_SECONDS = 120  # Recording the circuit again and filling the zones, on top of the calculation's own budget.
+def memory_limit() -> int:
+    """Resident bytes of a calculation: what the container may use less KiCad's part, or a quarter of a whole machine."""
+    memory = host.memory_bytes()
+    if host.container_memory_bytes() is None:
+        return max(LEAST_BYTES, memory // 4)
+    return max(memory - KICAD_BYTES, memory // 2)
+
+
+HANG_SECONDS = 600.0  # Without a report and without work, a calculation stands still.
+IDLE_PROCESSOR_SECONDS = 1.0
+GONE_SECONDS = 1.0  # For processes that were killed to disappear.
+ASK_SECONDS = 1.0  # How often a calculation looks whether its time limit was raised.
+LEAST_ROWS = 100_000  # A record of so many samples is used as it is.
+# What the calculation holds for one sample, measured on two boards: copies of what the record holds, and the patterns.
+ROW_COPIES, ROW_BYTES = 2, 3400
 MAX_DATA_BYTES = 8 * 1024 * 1024
-MAX_TRACE_BYTES = 64 * 1024 * 1024
 MAX_ATTEMPTS = 2
 MAX_IMPEDANCE_BYTES = 4 * 1024 * 1024
 POLL_SECONDS = 0.25
 IDLE_SECONDS = 1.0
 EXIT_SECONDS = 5.0  # For a child that has closed its output.
-SETTLED_NS = 2 * 10**9  # Older than any file system's clock tick, so a later change shows in the time of the file.
-SOLVER_THREADS = "2"
+# The calculation has threads of its own. Those of the libraries would come on top, and round differently for each number.
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
-OUT_OF_MEMORY = Reason(Code.TOO_LARGE, "This board is too large for the memory available here. If mesh_mm, refine or detail fine "
-                                       "was set, start it again without them: they need more memory.")
+OUT_OF_MEMORY = Reason(Code.TOO_LARGE, "This board is too large for the memory available here. If mesh_mm, refine, max_seconds or "
+                                       "detail fine was set, start it again without them: they can need more memory.")
 KICAD_OUT_OF_MEMORY = Reason(Code.TOO_LARGE, "KiCad ran out of memory while it filled the copper areas of the board. Update "
                                              "the renders, then start the calculation again: it uses their filled board.")
-KICAD_TOO_SLOW = Reason(Code.TIMEOUT, "KiCad took too long to fill the copper areas of the board. Update the renders, then "
-                                      "start the calculation again: it uses their filled board.")
+KICAD_TOO_SLOW = Reason(Code.NOT_FILLED, "KiCad took too long to fill the copper areas of the board. Update the renders, then "
+                                         "start the calculation again: it uses their filled board.")
 TOO_MUCH_DATA = Reason(Code.TOO_LARGE, "This board has more copper than the 8 MiB of field data can hold.")
 STOPPED_TWICE = Reason(Code.STOPPED_TWICE, "The worker stopped twice during this calculation, so it was given up. "
                                            "Start it again to retry.")
 CRASHED = Reason(Code.CRASHED, "The calculation stopped with an internal error. Start it again to retry.")
+STANDS_STILL = Reason(Code.TIMEOUT, f"The calculation stood still for {texts.minutes_text(HANG_SECONDS)}. Start it again to retry.")
+NOT_REPRODUCED = Reason(Code.NOT_REPRODUCED, "The simulation no longer gives the stored waveform. Run the Lab again.")
+AGAIN = "The simulation had to run again for the currents."
 
 
-def _event(name: str, reason: Reason) -> dict:
-    return {"event": name, "code": reason.code, "reason": reason.text}
+def _event(name: str, reason: Reason, **more) -> dict:
+    return {"event": name, "code": reason.code, "reason": reason.text, **more}
 
 
 class Refused(ValueError):
     def __init__(self, code: Code, text: str):
         super().__init__(text)
         self.reason = Reason(code, text or "This board was refused without a reason.")
+
+
+class EndedEarly(Exception):
+    """The Lab run that was made again did not reach its end. `ended_by` is a code of tracecad.sim.allowance.Ended."""
+
+    def __init__(self, text: str, ended_by: str, needs_seconds: float | None):
+        super().__init__(text)
+        self.reason = Reason(Code.RECORDING, f"{AGAIN} {text}")
+        self.ended_by = ended_by
+        self.needs_seconds = needs_seconds
 
 
 @contextlib.contextmanager
@@ -111,43 +146,87 @@ def _resident_bytes(pid: int) -> int:
         return 0
 
 
-class _Requests:
-    """The open requests of all projects. A database that had none is not read again before it changes, so that an idle
-    worker costs one look at a file per project."""
+def _processes() -> dict[int, tuple[int, float]]:
+    """The parent and the processor seconds of every process that is alive."""
+    if sys.platform != "linux":
+        listing = subprocess.run(["ps", "-axo", "pid=,ppid=,time="], capture_output=True, text=True, check=False).stdout
+        return {int(pid): (int(parent), _clock_seconds(used)) for pid, parent, used in map(str.split, listing.splitlines())}
+    found, tick = {}, os.sysconf("SC_CLK_TCK")
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        with contextlib.suppress(OSError):  # It ended meanwhile.
+            state, parent, *rest = path.read_text().rpartition(")")[2].split()
+            if state != "Z":
+                found[int(path.parent.name)] = int(parent), (int(rest[9]) + int(rest[10])) / tick
+    return found
 
-    def __init__(self, store: Store, statement: str):
-        self.store = store
-        self.statement = statement
-        self.empty_since: dict[Path, int] = {}
 
-    def oldest(self) -> tuple[str, dict] | None:
-        found = []
-        for path in (Path(self.store.root) / "projects").glob("*/lab-fields/fields.sqlite3"):
-            name = path.parent.parent.name
-            try:
-                changed = path.stat().st_mtime_ns
-                if self.empty_since.get(path) == changed:
-                    continue
-                rows = field_store.query(self.store, name, self.statement)
-            except (OSError, ValueError, sqlite3.Error) as error:
-                logger.warning("Field requests of %s cannot be read: %s", name, type(error).__name__)
-                continue
-            found += [(name, row) for row in rows]
-            if not rows and time.time_ns() - changed > SETTLED_NS:
-                self.empty_since[path] = changed
-        return min(found, key=lambda item: item[1]["requested"], default=None)
+def _clock_seconds(text: str) -> float:
+    """What ps means with 12:03.45, or 1:12:03 for more than an hour."""
+    seconds = 0.0
+    for part in text.split(":"):
+        seconds = 60 * seconds + float(part)
+    return seconds
+
+
+def _family(pid: int, processes: dict[int, tuple[int, float]]) -> set[int]:
+    """This process and all that descend from it."""
+    found, newest = set(), {pid} & processes.keys()
+    while newest:
+        found |= newest
+        newest = {child for child, (parent, _) in processes.items() if parent in newest} - found
+    return found
+
+
+def _end_family(child: subprocess.Popen) -> None:
+    """End a calculation with everything it started, also what has a process group of its own, such as the solver."""
+    family = _family(child.pid, _processes()) - {child.pid}
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(child.pid, signal.SIGKILL)
+    for pid in family:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
+    child.wait()
+    deadline = time.monotonic() + GONE_SECONDS
+    while family & _processes().keys() and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+
+class _Work:
+    """Whether a calculation still does something: it reports, or it and its children use the processor."""
+
+    def __init__(self, pid: int):
+        self._pid = pid
+        self._spent: dict[int, float] = {}
+        self._look_at = 0.0
+        self.go_on()
+
+    def go_on(self) -> None:
+        self._since, self._used = time.monotonic(), 0.0
+
+    def stands_still(self) -> bool:
+        now = time.monotonic()
+        if now < self._look_at:
+            return False
+        self._look_at = now + HANG_SECONDS / 60
+        processes = _processes()
+        spent = {pid: processes[pid][1] for pid in _family(self._pid, processes)}
+        self._used += sum(max(seconds - self._spent.get(pid, 0.0), 0.0) for pid, seconds in spent.items())
+        self._spent = spent
+        if self._used >= IDLE_PROCESSOR_SECONDS:
+            self.go_on()
+        return now - self._since >= HANG_SECONDS
 
 
 class FieldLane:
     """Runs at most one field calculation of a store at a time, and none ahead of a waiting KiCad job."""
 
-    command = (sys.executable, "-m", "tracecad.field_jobs")
+    command = tuple(module_command("tracecad.field_jobs"))
 
     def __init__(self, store: Store):
         self.store = store
         self.stopping = threading.Event()
         self.child: subprocess.Popen | None = None
-        self._requests = _Requests(store, "SELECT * FROM fields WHERE state IN ('waiting', 'recording', 'calculating')")
+        self._requests = field_store.open_fields(Path(store.root))
 
     def work(self) -> None:
         while not self.stopping.is_set():
@@ -191,16 +270,18 @@ class FieldLane:
         if row["attempts"] >= MAX_ATTEMPTS:
             self._end(name, row, "failed", STOPPED_TWICE)
             return
-        started = time.time()
-        row = {**row, "attempts": row["attempts"] + 1}
+        row = {**row, "attempts": row["attempts"] + 1, "limit_s": None}
         directory = field_store.folder(self.store, name)
         for abandoned in directory.glob(".work-*"):
             shutil.rmtree(abandoned, ignore_errors=True)
         try:
-            key = field_store.fields_key(self.store, name, row)
-            if not field_store.update(self.store, name, row, state="recording", code=None, reason=None, progress=0, started=started,
-                                      finished=None, attempts=row["attempts"], key=key):
+            begun = {"state": "calculating" if field_store.has_record(self.store, name, row["result"]) else "recording",
+                     "key": field_store.fields_key(self.store, name, row), "traces": field_store.traces_key(self.store, name, row),
+                     "limit_s": field_store.limit_now(self.store, name, row)}
+            if not field_store.update(self.store, name, row, **begun, code=None, reason=None, progress=0, started=time.time(),
+                                      finished=None, attempts=row["attempts"]):
                 return
+            row |= begun
             with tempfile.TemporaryDirectory(prefix=".work-", dir=directory, ignore_cleanup_errors=True) as work:
                 self._calculate(name, row, Path(work), lock, waits_for_kicad)
         except Superseded:
@@ -209,10 +290,8 @@ class FieldLane:
             logger.warning("Field calculation failed: project=%s error=%s", name, type(error).__name__)
             self._end(name, row, "failed", CRASHED)
 
-    def _end(self, name: str, row: dict, state: str, reason: Reason) -> None:
-        field_store.update(self.store, name, row, state=state, code=reason.code, reason=reason.text,
-                           finished=time.time())
-        field_store.prune(self.store, name)
+    def _end(self, name: str, row: dict, state: str, reason: Reason, **more) -> None:
+        field_store.end(self.store, name, row, state, reason, **more)
         logger.info("Field calculation ended: project=%s result=%s state=%s", name, row["result"][:12], state)
 
     def _request(self, name: str, row: dict, work: Path) -> dict:
@@ -220,9 +299,10 @@ class FieldLane:
         summary = lab_results.get_summary(self.store, name, row["result"])
         kept = field_store.board_path(self.store, name, revision)
         filled = kept if kept.is_file() else Jobs(self.store).filled_board(name, revision)
-        return {"result": row["result"], "revision": revision, "settings": summary["settings"], "options": options,
-                "waveform_sha256": summary["waveform_sha256"],
-                "traces_key": field_store.traces_key(self.store, name, row), "work": str(work), "worker": os.getpid(),
+        return {"root": str(self.store.root), "name": name, "row": {key: row[key] for key in ("result", "token", "limit_s")},
+                "result": row["result"], "revision": revision, "settings": summary["settings"], "options": options,
+                "waveform_sha256": summary["waveform_sha256"], "traces_key": row["traces"], "work": str(work),
+                "worker": os.getpid(), "threads": min(host.cpu_lanes(), MOST_THREADS), "memory_bytes": memory_limit(),
                 "source": str(self.store.source(name, revision)), "filled": str(filled) if filled else None}
 
     def _calculate(self, name: str, row: dict, work: Path, lock: int, waits_for_kicad: bool) -> None:
@@ -230,19 +310,16 @@ class FieldLane:
             request = self._request(name, row, work)
         except FileNotFoundError:
             raise Superseded from None
-        budget = Options.from_json(request["options"]).seconds + OVERHEAD_SECONDS
         # A child that is killed cannot tidy up, so its temporary files go where the lane removes them.
         temporary = work / "tmp"
         temporary.mkdir()
         self.child = subprocess.Popen(
             self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True, pass_fds=(lock,),
-            env={**os.environ, **dict.fromkeys(THREAD_VARIABLES, SOLVER_THREADS), "TMPDIR": str(temporary)})
+            env={**os.environ, **dict.fromkeys(THREAD_VARIABLES, "1"), "TMPDIR": str(temporary)})
         try:
-            outcome = self._watch(name, row, request, budget, waits_for_kicad)
+            outcome = self._watch(name, row, request, waits_for_kicad)
         finally:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(self.child.pid, signal.SIGKILL)
-            self.child.wait()
+            _end_family(self.child)
             self.child.stdout.close()
         # Killed beside a KiCad job, it or its own KiCad did not fit next to it. Alone it may, so it waits for that job.
         beside_kicad = outcome is not None and outcome["event"] == "killed" and Jobs(self.store).is_pending()
@@ -254,7 +331,8 @@ class FieldLane:
             self._publish(name, row, work)
         else:
             state = "refused" if outcome["event"] == "refused" else "failed"
-            self._end(name, row, state, Reason(Code(outcome["code"]), outcome["reason"]))
+            self._end(name, row, state, Reason(Code(outcome["code"]), outcome["reason"]),
+                      ended_by=outcome.get("ended_by"), needs_seconds=outcome.get("needs_seconds"))
 
     def _publish(self, name: str, row: dict, work: Path) -> None:
         if (work / "data.trcf").stat().st_size > MAX_DATA_BYTES:
@@ -263,7 +341,7 @@ class FieldLane:
         if field_store.publish(self.store, name, row, work, json.loads((work / "summary.json").read_text())):
             logger.info("Field calculation ready: project=%s result=%s", name, row["result"][:12])
 
-    def _watch(self, name: str, row: dict, request: dict, budget: float, waits_for_kicad: bool) -> dict | None:
+    def _watch(self, name: str, row: dict, request: dict, waits_for_kicad: bool) -> dict | None:
         """Follow the child to its last event. None means that it has to wait: this worker is stopping, or a KiCad job came
         while the child fills zones. Two KiCads do not fit into the worker's memory, and the job may fill the same board."""
         child, events = self.child, queue.SimpleQueue()
@@ -279,16 +357,17 @@ class FieldLane:
             child.stdin.write(json.dumps(request).encode())
             child.stdin.close()
         threading.Thread(target=read, daemon=True).start()
-        deadline = time.monotonic() + budget
-        written = state, progress = "recording", 0.0
-        is_filling = False
+        written = state, progress = row["state"], 0.0
+        is_filling, work = False, _Work(child.pid)
+        # Asked here too, so that a limit that was raised during a long step stays raised.
+        clock = Clock(lambda: field_store.time_limit(self.store, name, row), row["limit_s"])
         while True:
             if self.stopping.is_set():
                 return None
-            if time.monotonic() > deadline:
-                return _event("failed", Reason(Code.TIMEOUT, f"The calculation took longer than {budget:.0f} s and was stopped. "
-                                                             "Choose a larger mesh_mm, or allow more time with max_seconds."))
-            if _resident_bytes(child.pid) > MEMORY_BYTES:
+            clock.look()
+            if work.stands_still():
+                return _event("failed", STANDS_STILL)
+            if _resident_bytes(child.pid) > request["memory_bytes"]:
                 return _event("failed", OUT_OF_MEMORY)
             try:
                 event = events.get(timeout=POLL_SECONDS)
@@ -298,10 +377,14 @@ class FieldLane:
                 event = {"event": "alive"}
             if event is None:
                 return self._died(child)
+            if event["event"] != "alive":
+                work.go_on()
             match event["event"]:
-                case "recorded":
-                    self._keep_traces(name, row, Path(request["work"]))
-                    state = "calculating"
+                case "recording" | "calculating":
+                    state, progress = event["event"], 0.0
+                case "traced":
+                    field_store.adopt(self.store, name, row, Path(request["work"]) / "traces",
+                                      field_store.traces_path(self.store, name, request["traces_key"]))
                     is_filling = request["filled"] is None
                 case "filled":
                     is_filling = False
@@ -316,15 +399,13 @@ class FieldLane:
             if written == (state, progress):
                 wanted = field_store.is_wanted(self.store, name, row)
             else:
-                wanted = field_store.update(self.store, name, row, state=state, progress=progress)
+                anew = {} if written[0] == state else {"started": time.time()}  # Each of both has the whole time limit.
+                wanted = field_store.update(self.store, name, row, state=state, progress=progress, **anew)
                 written = state, progress
             if not wanted:
                 raise Superseded
             if is_filling and waits_for_kicad and events.empty() and Jobs(self.store).is_pending():
                 return None
-
-    def _keep_traces(self, name: str, row: dict, work: Path) -> None:
-        field_store.adopt(self.store, name, row, work / "traces", field_store.traces_path(self.store, name, row["result"]))
 
     @staticmethod
     def _died(child: subprocess.Popen) -> dict:
@@ -348,7 +429,7 @@ class ImpedanceLane:
         self.store = store
         self.calculate = calculate
         self.stopping = threading.Event()
-        self._requests = _Requests(store, "SELECT * FROM impedance WHERE state IN ('waiting', 'calculating')")
+        self._requests = field_store.OpenRequests(Path(store.root), "SELECT * FROM impedance WHERE state IN ('waiting', 'calculating')")
 
     def work(self) -> None:
         while not self.stopping.is_set():
@@ -427,7 +508,10 @@ def lanes(store: Store):
 class Engine:
     """What one calculation needs from the simulation and the field solver."""
 
-    record: Callable
+    run: Callable
+    read: Callable
+    thin: Callable
+    bytes_per_row: Callable
     traces: Callable
     moments: Callable
     place: Callable
@@ -438,55 +522,227 @@ class Engine:
 
 def _engine() -> Engine:
     from .fields import calculate
+    from .sim import record, service
+    from .sim.backends.recording import Plot
     from .sim.placement import place
-    from .sim.record import moments, record, traces
     from .worker import fill_zones
 
-    return Engine(record, traces, moments, place, Options.from_json, calculate, fill_zones)
+    def thin(plot: Path, target: Path, most_rows: int) -> tuple[float, int]:
+        share = record.thin(plot, target, most_rows)
+        return share, Plot.open(target).rows
+
+    return Engine(service.run, record.read, thin, record.bytes_per_row, record.traces, record.moments, place, Options.from_json,
+                  calculate, fill_zones)
+
+
+class Clock:
+    """The time that is left of the limit, which somebody may raise at any moment."""
+
+    def __init__(self, ask: Callable[[], float], limit: float):
+        self._ask = ask
+        self._limit = limit
+        self._ask_at = 0.0
+        self.restart()
+
+    def restart(self) -> None:
+        self._started = time.monotonic()
+
+    @property
+    def seconds(self) -> float:
+        return time.monotonic() - self._started
+
+    @property
+    def limit(self) -> float:
+        self.look()
+        return self._limit
+
+    def look(self) -> None:
+        if time.monotonic() >= self._ask_at:
+            self._ask_at = time.monotonic() + ASK_SECONDS
+            with contextlib.suppress(OSError, sqlite3.Error):  # A busy database is asked again.
+                self._limit = self._ask()
+
+    def seconds_left(self) -> float:
+        return self.limit - self.seconds
+
+
+class Repetition:
+    """What a Lab run may use that is made again for its currents (tracecad.sim.allowance.Allowance)."""
+
+    def __init__(self, directory: Path, clock: Clock, emit: Callable[..., None]):
+        self.directory = directory
+        self.memory_bytes = host.memory_bytes() // 2  # As in the Lab, so that a run that fitted there fits here.
+        self._clock = clock
+        self._emit = emit
+        self._told = 0.0
+
+    @property
+    def max_seconds(self) -> float:
+        return self._clock.limit
+
+    def tick(self, reached: "Reached | None", can_pause: bool) -> bool:
+        from .sim.allowance import Ended
+
+        share = reached.share if reached else 0.0
+        if share < 1 and self._clock.seconds_left() <= 0:
+            raise Ended("LIMIT", reached)
+        if share - self._told >= 0.01:
+            self._told = share
+            self._emit("progress", value=round(share, 3))
+        return True
+
+
+class NoRecord(ValueError):
+    """There are no currents that belong to the stored result."""
+
+
+@dataclass(frozen=True)
+class Currents:
+    """The record of the run whose fields are calculated: the one that the Lab left, or that of the same run made again."""
+
+    request: dict
+    design: dict
+    clock: Clock
+    emit: Callable[..., None]
+    engine: Engine
+
+    @cached_property
+    def store(self) -> Store:
+        return Store(Path(self.request["root"]))
+
+    @cached_property
+    def _stored(self) -> dict:
+        """The digests that the stored result has of its waveform and its circuit. Very old ones lack the second."""
+        report = lab_results.get_result(self.store, self.request["name"], self.request["result"])["report"]
+        return {key: report[key] for key in ("waveform_sha256", "compiled_sha256") if report.get(key)}
+
+    def _is_ours(self, digests: dict) -> bool:
+        return all(digests.get(key) == value for key, value in self._stored.items())
+
+    def record(self) -> "tuple[Record, float]":
+        """The record, and the share of each quantity that was given up to make it fit."""
+        try:
+            return self._read()
+        except NoRecord as found:
+            logger.info("Simulating again for the currents: %s", found)
+        self._simulate()
+        self.clock.restart()
+        self.emit("calculating")
+        try:
+            return self._read()
+        except NoRecord as error:
+            raise Refused(Code.NOT_REPRODUCED, str(error)) from error
+
+    def _read(self) -> "tuple[Record, float]":
+        name, result = self.request["name"], self.request["result"]
+        if text := field_store.missing_record(self.store, name, result):
+            raise Refused(Code.NOT_RECORDED, text)
+        raw, entry = field_store.record_paths(self.store, name, result)
+        try:
+            proof = json.loads(entry.read_text())
+            if not self._is_ours(proof) or proof["sha256"] != _sha256(raw):
+                raise NoRecord("The record belongs to another run or is damaged.")
+            proof = self._fitting(raw, proof)
+            return self.engine.read(self.design, self.request["settings"], raw, proof), proof["share"] or 0.0
+        except Refused:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise NoRecord(str(error)) from error
+
+    def _fitting(self, raw: Path, proof: dict) -> dict:
+        """The proof of a record that fits into the memory. A longer one is replaced by the samples that count."""
+        most_rows = rows_for(self.engine.bytes_per_row(self.design, self.request["settings"]), self.request["memory_bytes"])
+        is_thinned = proof["share"] is not None
+        if proof["rows"] <= (most_rows if is_thinned else LEAST_ROWS):
+            return proof
+        work = Path(self.request["work"])
+        thinned = work / "thinned.raw", work / "thinned.json"
+        with _refusing(Code.TOO_MANY_SAMPLES):
+            share, rows = self.engine.thin(raw, thinned[0], most_rows)
+        proof |= {"sha256": _sha256(thinned[0]), "rows": rows, "share": share + (proof["share"] or 0.0)}
+        thinned[1].write_text(json.dumps(proof))
+        self._keep(thinned)
+        return proof
+
+    def _keep(self, files: tuple[Path, Path]) -> None:
+        if not field_store.replace_record(self.store, self.request["name"], self.request["row"], files):
+            raise Superseded
+
+    def _simulate(self) -> None:
+        from .sim.allowance import Ended
+
+        self.emit("recording")
+        self.clock.restart()
+        directory = Path(self.request["work"]) / "run"
+        directory.mkdir()
+        try:
+            report = self.engine.run(self.design, self.request["settings"], Repetition(directory, self.clock, self.emit), True)
+        except Ended as end:
+            raise self._ended_early(end) from end
+        if report["status"] != "simulated" or not self._is_ours(report):
+            raise Refused(NOT_REPRODUCED.code, NOT_REPRODUCED.text)
+        self._keep((directory / "record.raw", directory / "record.json"))
+
+    def _ended_early(self, end) -> EndedEarly:
+        seconds = self.clock.seconds
+        text = texts.ended_text(end.code, end.reached, seconds, self.clock.limit, needed_samples=end.needed_samples,
+                                room_samples=end.room_samples)
+        return EndedEarly(text, end.code, texts.needs_seconds(end.reached, seconds) if end.code == "LIMIT" else None)
+
+
+def rows_for(bytes_per_row: int, memory_bytes: int) -> int:
+    """How many samples fit into half of the memory of a calculation. The other half is for the meshes."""
+    return max(LEAST_ROWS, memory_bytes // 2 // (ROW_COPIES * bytes_per_row + ROW_BYTES))
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> None:
-    """Record, place, fill and calculate one request; the files stay in its work directory."""
-    work, source, settings = Path(request["work"]), Path(request["source"]), request["settings"]
+    """Find the currents, place, fill and calculate one request; the files stay in its work directory."""
+    work, source, settings, name = Path(request["work"]), Path(request["source"]), request["settings"], request["name"]
     design = json.loads((source / "design.json").read_text())
-    with _refusing(Code.NOT_REPRODUCED):
-        record = engine.record(design, settings)
-        if record.waveform_sha256 != request["waveform_sha256"]:
-            raise ValueError("The simulation no longer gives the stored waveform. Run the Lab again.")
+    clock = Clock(lambda: field_store.time_limit(store, name, request["row"]), request["row"]["limit_s"])
+    currents = Currents(request, design, clock, emit, engine)
+    store = currents.store
+    record, given_up = currents.record()
     options = dict(request["options"])
     with _refusing(Code.NOT_CALCULABLE):
         placed, ignored = _place(engine, design, settings, options.pop("placement", {}))
     record = record.moved(placed)
     field_traces.write(work / "traces", request["traces_key"], record, engine.traces(design, settings, record),
                        engine.moments(design, settings, record))
-    if (work / "traces").stat().st_size > MAX_TRACE_BYTES:
-        # The empty file says that they were left out. A missing one would start the calculation again.
-        field_traces.write(work / "traces", request["traces_key"], record, [], [])
-    emit("recorded")
+    emit("traced")
     emit("progress", value=0.1)
     board = work / "board.kicad_pcb"
     if request["filled"]:
         shutil.copyfile(request["filled"], board)
     else:
         with _refusing(Code.NOT_FILLED):
-            engine.fill_zones(source, board)
+            engine.fill_zones(source, board, clock.seconds_left)
     shutil.copyfile(board, work / "filled.kicad_pcb")
     emit("filled")
-    _limit_memory()
+    _limit_memory(request["memory_bytes"] + request["threads"] * BYTES_PER_THREAD)
 
     def progress(_step: str, done: float) -> None:
         emit("progress", value=round(0.2 + 0.8 * min(max(done, 0.0), 1.0), 3))
 
     progress("", 0.0)
+    room = Room(request["threads"], request["memory_bytes"], clock.seconds_left)
     with _refusing(Code.NOT_CALCULABLE):
-        found = engine.calculate(design, board, record, placed, engine.options(options), progress)
+        found = engine.calculate(design, board, record, placed, engine.options(options), progress, room)
     found.write(work / "data.trcf", result=request["result"], revision=request["revision"])
-    summary = dict(found.summary)
-    if ignored:
-        limits = summary.get("limits", {})
-        summary["limits"] = {**limits, "notes": [*limits.get("notes", []), *ignored]}
+    notes = [_thinned(given_up), *ignored] if given_up else ignored
+    limits = found.summary.get("limits", {})
+    summary = {**found.summary, "limit_s": clock.limit, "limits": {**limits, "notes": [*limits.get("notes", []), *notes]}}
     (work / "summary.json").write_text(json.dumps(summary, allow_nan=False))
     emit("done")
+
+
+def _thinned(share: float) -> str:
+    return f"Samples that a straight line replaces within {100 * share:.2g} % of the largest value of each quantity were left out."
 
 
 def _place(engine: Engine, design: dict, settings: dict, wanted: dict) -> tuple[tuple, list[str]]:
@@ -500,12 +756,12 @@ def _place(engine: Engine, design: dict, settings: dict, wanted: dict) -> tuple[
     return (engine.place(design, settings, fitting) if fitting else placed), ignored
 
 
-def _limit_memory() -> None:
+def _limit_memory(reserved_bytes: int) -> None:
     """Let an allocation fail cleanly before the lane has to kill. Only Linux enforces this limit."""
     if sys.platform == "linux":
         import resource
 
-        resource.setrlimit(resource.RLIMIT_DATA, (RESERVED_BYTES, RESERVED_BYTES))
+        resource.setrlimit(resource.RLIMIT_DATA, (reserved_bytes, reserved_bytes))
 
 
 def _yield_to_others() -> None:
@@ -541,10 +797,12 @@ def main(engine: Callable[[], Engine] = _engine) -> None:
         run_request(request, emit, engine())
     except Refused as error:
         emit(**_event("refused", error.reason))
+    except EndedEarly as error:
+        emit(**_event("failed", error.reason, ended_by=error.ended_by, needs_seconds=error.needs_seconds))
     except KicadKilled:
         emit(**_event("killed", KICAD_OUT_OF_MEMORY))
     except KicadTooSlow:
-        emit(**_event("failed", KICAD_TOO_SLOW))
+        emit(**_event("failed", KICAD_TOO_SLOW, ended_by="LIMIT"))
     except MemoryError:
         emit(**_event("failed", OUT_OF_MEMORY))
 
