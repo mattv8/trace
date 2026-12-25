@@ -1,0 +1,146 @@
+{
+  "name": "coupled-pump",
+  "width": 60,
+  "height": 50,
+  "layers": 2,
+  "notes": [
+    "Exploratory closed-loop example, not a physical design or fabrication approval. Firmware: firmware/esp32_guest/lab_oscillator, environment lab-pump.",
+    "One lithium cell feeds the pump directly and the ESP32 through a linear regulator. The firmware runs the pump on GPIO26 while the float switch on GPIO35 is closed, and stops for good when GPIO39 shows no motor current 50 ms after the start.",
+    "The pump current lowers the battery voltage, so the firmware can reset its own chip through the supply. U4 holds the enable pin low below 2.93 V and for 0.2 s after that.",
+    "The ESP32 needs 3.0 V. Between there and the 2.93 V of U4 nobody can state what it does with the pump, and without the pump the battery recovers before the reset. The corner weak-early-reset has a supervisor that trips at 3.08 V instead.",
+    "J2 connects the pump. Its value is the winding of a stalled pump, 1.5 mH and 3.3 ohm, which draws the highest current a pump can draw. These are assumptions, not a measured pump.",
+    "R4 to R8 and U3 report motor current above about 0.33 A, with 0.03 A of hysteresis. C8 and R10 slow and damp the edges at the pump.",
+    "U1 pads: 2 supply, 3 enable, 11 GPIO26, 7 GPIO35, 5 GPIO39 (ESP32-WROOM-32E datasheet v2.1, table 3). U2 is an AP2112K-3.3TRG1 (1 input, 2 ground, 3 enable, 5 output), U3 a TLV3201AIDBVR, U4 a TLV803EA29DBZR (1 ground, 2 reset, 3 supply) and Q1 an AO3400A (1 gate, 2 source, 3 drain)."
+  ],
+  "components": [
+    {"ref": "J1", "value": "Lithium cell", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 5, "pins": {"1": "VBAT", "2": "GND"}},
+    {"ref": "J2", "value": "1.5mH", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 15, "pins": {"1": "VBAT", "2": "PUMP"}},
+    {"ref": "J3", "value": "Float switch", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 25, "pins": {"1": "LEVEL", "2": "GND"}},
+    {"ref": "U1", "value": "ESP32-WROOM-32E-N4", "mpn": "ESP32-WROOM-32E-N4", "footprint": "RF_Module:ESP32-WROOM-32E", "x": 42, "y": 20, "pins": {"1": "GND", "2": "3V3", "3": "EN", "5": "RUN", "7": "LEVEL", "11": "DRIVE", "15": "GND", "38": "GND", "39": "GND"}},
+    {"ref": "U2", "value": "AP2112K-3.3", "mpn": "AP2112K-3.3TRG1", "non_programmable": {"mpn": "AP2112K-3.3TRG1", "reason": "Fixed linear regulator. It runs no firmware.", "source": "https://www.diodes.com/assets/Datasheets/AP2112.pdf"}, "footprint": "Package_TO_SOT_SMD:SOT-23-5", "x": 14, "y": 6, "pins": {"1": "VBAT", "2": "GND", "3": "VBAT", "5": "3V3"}},
+    {"ref": "U3", "value": "TLV3201", "mpn": "TLV3201AIDBVR", "non_programmable": {"mpn": "TLV3201AIDBVR", "reason": "Single push-pull comparator. It runs no firmware.", "source": "https://www.ti.com/lit/ds/symlink/tlv3201.pdf"}, "footprint": "Package_TO_SOT_SMD:SOT-23-5", "x": 22, "y": 38, "pins": {"1": "RUN", "2": "GND", "3": "ISENSE", "4": "LIMIT", "5": "3V3"}},
+    {"ref": "U4", "value": "TLV803EA29", "mpn": "TLV803EA29DBZR", "non_programmable": {"mpn": "TLV803EA29DBZR", "reason": "Supply supervisor. It runs no firmware.", "source": "https://www.ti.com/lit/ds/symlink/tlv803e.pdf"}, "footprint": "Package_TO_SOT_SMD:SOT-23", "x": 22, "y": 12, "pins": {"1": "GND", "2": "EN", "3": "3V3"}},
+    {"ref": "Q1", "value": "AO3400A", "mpn": "AO3400A", "footprint": "Package_TO_SOT_SMD:SOT-23", "x": 14, "y": 20, "pins": {"1": "GATE", "2": "SHUNT", "3": "PUMP"}},
+    {"ref": "D1", "value": "SS14", "mpn": "SS14", "footprint": "Diode_SMD:D_SMA", "x": 14, "y": 14, "pins": {"1": "VBAT", "2": "PUMP"}},
+    {"ref": "C1", "value": "100uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 9, "y": 6, "pins": {"1": "VBAT", "2": "GND"}},
+    {"ref": "C2", "value": "22uF", "footprint": "Capacitor_SMD:C_0805_2012Metric", "x": 19, "y": 6, "pins": {"1": "3V3", "2": "GND"}},
+    {"ref": "C3", "value": "100nF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 27, "y": 6, "pins": {"1": "3V3", "2": "GND"}},
+    {"ref": "C4", "value": "1uF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 27, "y": 15, "pins": {"1": "EN", "2": "GND"}},
+    {"ref": "R1", "value": "10k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 27, "y": 12, "pins": {"1": "3V3", "2": "EN"}},
+    {"ref": "R2", "value": "100", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 20, "y": 20, "pins": {"1": "DRIVE", "2": "GATE"}},
+    {"ref": "R3", "value": "10k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 20, "y": 23, "pins": {"1": "GATE", "2": "GND"}},
+    {"ref": "R4", "value": "0.1", "footprint": "Resistor_SMD:R_1206_3216Metric", "x": 14, "y": 26, "pins": {"1": "SHUNT", "2": "GND"}},
+    {"ref": "R5", "value": "1k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 14, "y": 32, "pins": {"1": "SHUNT", "2": "ISENSE"}},
+    {"ref": "C5", "value": "100nF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 14, "y": 35, "pins": {"1": "ISENSE", "2": "GND"}},
+    {"ref": "R6", "value": "100k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 14, "y": 38, "pins": {"1": "3V3", "2": "LIMIT"}},
+    {"ref": "R7", "value": "1k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 14, "y": 41, "pins": {"1": "LIMIT", "2": "GND"}},
+    {"ref": "C6", "value": "10nF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 14, "y": 44, "pins": {"1": "LIMIT", "2": "GND"}},
+    {"ref": "R8", "value": "1M", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 22, "y": 43, "pins": {"1": "RUN", "2": "ISENSE"}},
+    {"ref": "R9", "value": "10k", "footprint": "Resistor_SMD:R_0402_1005Metric", "x": 9, "y": 30, "pins": {"1": "3V3", "2": "LEVEL"}},
+    {"ref": "C7", "value": "100nF", "footprint": "Capacitor_SMD:C_0402_1005Metric", "x": 9, "y": 33, "pins": {"1": "LEVEL", "2": "GND"}},
+    {"ref": "C8", "value": "1nF", "footprint": "Capacitor_SMD:C_0603_1608Metric", "x": 20, "y": 27, "pins": {"1": "PUMP", "2": "GND"}},
+    {"ref": "R10", "value": "2.2k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 9, "y": 18, "pins": {"1": "VBAT", "2": "PUMP"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"battery": "1", "ground": "2"}},
+      "J2": {"model": "inductor", "pin_map": {"p": "1", "n": "2"}},
+      "J3": {"model": "port", "pin_map": {"level": "1", "ground": "2"}},
+      "U1": {"model": "port", "pin_map": {"gnd1": "1", "vdd": "2", "en": "3", "gpio39": "5", "gpio35": "7", "gpio26": "11", "gnd15": "15", "gnd38": "38", "epad": "39"}},
+      "U2": {"model": "ap2112", "pin_map": {"vin": "1", "gnd": "2", "en": "3", "out": "5"}},
+      "U3": {"model": "comparator", "pin_map": {"out": "1", "vn": "2", "plus": "3", "minus": "4", "vp": "5"}},
+      "U4": {"model": "tlv803ea29", "pin_map": {"gnd": "1", "reset": "2", "vdd": "3"}},
+      "Q1": {"model": "nmos", "pin_map": {"g": "1", "s": "2", "d": "3"}, "parameters": {"vto": 1.05, "kp": 14.8}},
+      "D1": {"model": "diode", "pin_map": {"k": "1", "a": "2"}, "parameters": {"is": 1e-6, "n": 1.05}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C3": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C4": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C5": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C6": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C7": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C8": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R3": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R4": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R5": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R6": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R7": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R8": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R9": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R10": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "runs": "Source: design intent, not a device specification. The pump should run without a break from its start until the tank is full, at least 1 s.",
+      "supply": "Source: ESP32-WROOM-32E datasheet v2.1, table 13, VDD33 of 3.0 V to 3.6 V. The chip's supply should not fall below 3.0 V once it is up.",
+      "ends": "Source: design intent, not a device specification. The pump should be off 100 ms after the tank is full."
+    },
+    "testbenches": [
+      {
+        "id": "fill",
+        "analysis": "tran",
+        "duration_s": 2.6,
+        "step_s": 0.0001,
+        "solver": {"reltol": 0.0001},
+        "sources": [{"id": "battery", "net": "VBAT", "kind": "pwl", "value": 0, "points": [[0, 0], [0.001, 4.0], [2.6, 4.0]], "resistance_ohm": 0.12}],
+        "loads": [{"id": "other", "net": "VBAT", "current": {"kind": "pulse", "value": 5, "low": 0, "delay_s": 1.4, "rise_s": 0.001, "width_s": 0.08, "fall_s": 0.001, "period_s": 10, "knee_v": 0.5}}],
+        "pads": [{"id": "float", "net": "LEVEL", "supply_net": "3V3", "high_ohm": 1, "low_ohm": 1, "edge_s": 1e-06, "states": [{"time_s": 0, "level": "Z"}, {"time_s": 0.1, "level": "0"}, {"time_s": 2.4, "level": "Z"}]}],
+        "probes": [
+          {"id": "rail", "kind": "voltage", "net": "3V3"},
+          {"id": "shunt", "kind": "voltage", "net": "SHUNT"},
+          {"id": "drive", "kind": "voltage", "net": "DRIVE"}
+        ],
+        "corners": [
+          {"id": "nominal", "variations": {"J2": {"esr_ohm": 3.3}}},
+          {"id": "cold", "source_resistance_ohm": {"battery": 0.35}, "variations": {"J2": {"esr_ohm": 3.3}}},
+          {"id": "weak", "source_resistance_ohm": {"battery": 1.5}, "variations": {"J2": {"esr_ohm": 3.3}}},
+          {"id": "weak-early-reset", "source_resistance_ohm": {"battery": 1.5}, "parameters": {"U4": {"threshold": 3.08}}, "variations": {"J2": {"esr_ohm": 3.3}}},
+          {"id": "unplugged", "faults": {"J2": "open"}}
+        ],
+        "assertions": [
+          {"id": "unbroken", "requirement": "runs", "probe": "shunt", "metric": "longest_above", "threshold": 0.04, "minimum": 1},
+          {"id": "lowest", "requirement": "supply", "probe": "rail", "metric": "min", "start": 0.5, "stop": 2.59, "minimum": 3.0},
+          {"id": "stopped", "requirement": "ends", "probe": "drive", "metric": "max", "start": 2.5, "stop": 2.59, "maximum": 0.4}
+        ]
+      }
+    ],
+    "couplings": [
+      {
+        "id": "pump",
+        "bench": "fill",
+        "ref": "U1",
+        "target": "esp32-wroom-32e-n4",
+        "prior_run_s": 1.5,
+        "tolerance_s": 2e-06,
+        "shortest_pulse_s": 0.0001,
+        "supply": {
+          "pad": "2", "ground_pad": "1", "on_v": 2.3, "off_v": 2.3, "operating_v": [3.0, 3.6], "settle_s": 5e-05,
+          "detector_v": [2.43, 2.48, 2.58, 2.62, 2.67, 2.70, 2.77, 2.80],
+          "below_range": {"longest_s": 0.0005, "reason": "The supervisor U4 resets the chip as soon as the rail falls below 2.93 V."},
+          "current": {"on_a": 0.08, "off_a": 1e-05, "knee_v": 1.0}
+        },
+        "enable": {
+          "pad": "3", "minimum_low_s": 5e-05,
+          "thresholds": {"low": {"volts": 0.6}, "high": {"supply_fraction": 0.75}, "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5}}
+        },
+        "pins": [
+          {
+            "gpio": 26, "pad": "11", "output": {"high_ohm": 33, "low_ohm": 33}, "pull_ohm": 45000,
+            "unknown": {"longest_s": 1e-05, "reason": "ESP-IDF gpio_config enables an output before it gives the pad to the GPIO matrix."}
+          },
+          {
+            "gpio": 35, "pad": "7",
+            "input": {"low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75}, "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5}}
+          },
+          {
+            "gpio": 39, "pad": "5",
+            "input": {"low": {"supply_fraction": 0.25}, "high": {"supply_fraction": 0.75}, "rising": {"supply_fraction": 0.5}, "falling": {"supply_fraction": 0.5}}
+          }
+        ]
+      }
+    ]
+  }
+}

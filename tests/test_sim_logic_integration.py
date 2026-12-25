@@ -45,6 +45,26 @@ def digital_design():
     }
 
 
+def test_digital_run_refuses_extracted_copper_it_cannot_apply():
+    design = digital_design()
+    design["components"].append({"ref": "J1", "pins": {"1": "Q", "2": "GND"}})
+    design["simulation_spec"]["bindings"]["J1"] = {"model": "port", "pin_map": {"q": "1", "gnd": "2"}}
+    share = {"low": 0.9, "high": 1.1}
+    design["simulation_spec"]["interconnect"] = [{
+        "id": "q", "net": "Q", "return_net": "GND", "anchor": "a",
+        "terminals": [{"node": "a", "ref": "U1", "pad": "2", "returns_at": {"ref": "U1", "pad": "5"}},
+                      {"node": "b", "ref": "J1", "pad": "1", "returns_at": {"ref": "J1", "pad": "2"}}],
+        "branches": [{"id": "ab", "start": "a", "end": "b", "resistance_ohm": 0.1}],
+        "couplings": [], "shunts": [],
+        "provenance": {"board_sha256": "0" * 64, "stack_sha256": "0" * 64, "method": "test", "temperature_c": 25.0,
+                       "resistance": share, "inductance": share, "capacitance": share,
+                       "lowest_hz": 0.0, "highest_hz": 1e6, "assumptions": []},
+    }]
+    result = service.run(design, {"bench": "logic", "corner": "nominal"})
+    assert result["status"] == "unavailable"
+    assert result["diagnostics"][-1]["code"] == "DIGITAL_ONLY"
+
+
 def test_dff_public_run_resets_captures_unknown_and_recovers_in_corner():
     result = service.run(digital_design(), {"bench": "logic", "corner": "nominal"})
     assert result["status"] == "simulated", result

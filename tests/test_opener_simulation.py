@@ -1,12 +1,12 @@
 """Simulation outcomes are exploratory; they do not validate hardware."""
 
 import importlib.util
-import math
 import shutil
 from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from opener_cases import assert_case_checks, cases, fixture, solved
 
 from tracecad.sim import service
 from tracecad.sim.compiler import compile_circuit
@@ -25,8 +25,8 @@ def loader():
 
 
 @pytest.fixture(scope="module")
-def design(loader):
-    return loader.load_design()
+def design():
+    return fixture("loader")
 
 
 def run(design, bench, corner="nominal"):
@@ -56,16 +56,20 @@ def test_handover_resolves_effective_storage_capacitance(design, corner_id, expe
     assert [parts[ref].parameters["value"] * 1e6 for ref in ("C16", "C17", "C25", "C28")] == pytest.approx(expected_uf)
 
 
-def test_buck_senses_output_with_varied_precision_divider(design):
-    spec = design["simulation_spec"]
-    bench = next(item for item in spec["testbenches"] if item["id"] == "input-inrush")
-    corner = next(item for item in bench["corners"] if item["id"] == "derated")
-    parts = {part.ref: part for part in resolve_elements(design, corner)}
-    assert parts["R10"].parameters["value"] == pytest.approx(99900)
-    assert parts["R11"].parameters["value"] == pytest.approx(42242.2)
-    compiled = compile_circuit(design, bench, corner)
-    control = next(line for line in compiled["deck"].splitlines() if line.startswith("bbuckswi"))
-    assert f"v({compiled['nodes']['BUCK_3V3']},0)" in control
+def test_regulated_output_follows_the_varied_precision_divider(design):
+    """The derated corner moves both divider resistors by 0.1 % in the direction that lowers the output."""
+    bench = next(item for item in design["simulation_spec"]["testbenches"] if item["id"] == "input-inrush")
+    ratio, settled = {}, {}
+    for corner in bench["corners"]:
+        parts = {part.ref: part for part in resolve_elements(design, corner)}
+        if corner["id"] == "derated":
+            assert parts["R10"].parameters["value"] == pytest.approx(99900)
+            assert parts["R11"].parameters["value"] == pytest.approx(42242.2)
+        ratio[corner["id"]] = 1 + parts["R10"].parameters["value"] / parts["R11"].parameters["value"]
+        traces = solved("loader", "input-inrush", corner["id"]).wave["traces"]
+        settled[corner["id"]] = next(trace["values"][-1] for trace in traces if trace["name"] == "buck")
+    assert ratio["derated"] == pytest.approx(1 + 99900 / 42242.2)
+    assert settled["derated"] / settled["nominal"] == pytest.approx(ratio["derated"] / ratio["nominal"], rel=2e-4)
 
 
 def test_accessory_supervisor_controls_real_mux_priority_during_startup(design):
@@ -92,87 +96,57 @@ def test_original_priority_topology_still_exposes_handover_dropout(design, loade
     assert checks["handover-minimum"]["status"] == "fail"
 
 
-@pytest.mark.parametrize("channel", ["door", "light", "lock"])
+@pytest.mark.parametrize(("bench", "corner"), cases("loader"))
+def test_every_case_fails_exactly_the_checks_that_the_readme_explains(bench, corner):
+    assert_case_checks("loader", bench, corner)
+    if bench.startswith("auto-reset"):
+        # Bench limits are inclusive. Neither logic signal may finish exactly at its threshold.
+        traces = solved("loader", bench, corner).wave["traces"]
+        final = {trace["name"]: trace["values"][-1] for trace in traces}
+        assert final["en"] < 0.6 if bench == "auto-reset-reset-request" else final["en"] > 2.475
+        assert final["boot"] < 0.6 if bench == "auto-reset-boot-select" else final["boot"] > 2.475
+
+
 @pytest.mark.parametrize("corner", ["nominal", "weak-drive", "strong-drive"])
-def test_individual_commands_drive_and_release_contact(design, channel, corner):
-    result = run(design, f"{channel}-command", corner)
-    assert all(check["status"] == "pass" for check in result["checks"]), result["checks"]
+def test_the_long_steps_of_the_holding_command_change_no_verdict(design, corner):
+    """The current models hold the relay in 200 us steps. Half of that gives the same answers."""
+    halved = deepcopy(design)
+    bench = next(item for item in halved["simulation_spec"]["testbenches"] if item["id"] == "lock-command")
+    assert bench["step_s"] == 2e-4
+    bench["step_s"] = 1e-4
+    long, short = ({check["name"]: check for check in checks} for checks in (
+        solved("loader", "lock-command", corner).checks(), run(halved, "lock-command", corner)["checks"]))
+    assert {name: check["status"] for name, check in long.items()} == {name: check["status"] for name, check in short.items()}
+    assert long["command-duration"]["value"] == pytest.approx(short["command-duration"]["value"], abs=5e-6)
 
 
-@pytest.mark.parametrize("bench", ["relay-idle", "relay-interrupted"])
-def test_idle_and_interrupted_commands(design, bench):
-    result = run(design, bench)
-    assert all(check["status"] == "pass" for check in result["checks"]), result["checks"]
+def with_switch_inductors(design: dict, count: int) -> dict:
+    circuit = deepcopy(design)
+    bindings = circuit["simulation_spec"]["bindings"]
+    inductor = next(part for part in circuit["components"] if part["ref"] == "L1")
+    if count == 0:
+        circuit["components"].remove(inductor)
+        del bindings["L1"]
+    elif count == 2:
+        circuit["components"].append({**inductor, "ref": "L2"})
+        bindings["L2"] = bindings["L1"]
+    return circuit
 
 
-@pytest.mark.parametrize("corner", ["nominal", "led-open", "contact-open", "contact-short"])
-def test_stuck_faults_are_simulated_without_claiming_a_safe_closure(design, corner):
-    result = run(design, "relay-stuck", corner)
-    assert result["checks"]
-    assert result["checks"][0]["status"] in {"pass", "fail"}, result
-    if corner in {"nominal", "contact-short"}:
-        assert result["checks"][0]["status"] == "fail", result
-    else:
-        assert result["checks"][0]["status"] == "pass", result
+def compile_inrush(circuit: dict) -> dict:
+    bench = next(item for item in circuit["simulation_spec"]["testbenches"] if item["id"] == "input-inrush")
+    return compile_circuit(circuit, bench, {})
 
 
-@pytest.mark.parametrize("bench", [
-    "input-reverse", "input-inrush", "startup", "usb-handover", "brownout", "slow-decay",
-])
-@pytest.mark.parametrize("corner", ["nominal", "derated"])
-def test_power_transients_report_real_checks_without_assuming_success(design, bench, corner):
-    result = run(design, bench, corner)
-    assert result["checks"]
-    assert all(check["status"] in {"pass", "fail"} for check in result["checks"]), result["checks"]
-    checks = {check["name"]: check for check in result["checks"]}
-    for channel in ("door", "light", "lock"):
-        assert checks[f"{channel}-idle"]["status"] == "pass"
-    if bench in {"startup", "input-inrush"}:
-        assert checks["nominal-rail"]["status"] == "pass", checks["nominal-rail"]
-    if bench == "input-reverse":
-        assert checks["reverse-protection"]["status"] == "pass"
-    if bench == "slow-decay":
-        assert checks["below-minimum-enabled"]["status"] == "pass", checks["below-minimum-enabled"]
-    if bench in {"slow-decay", "brownout"}:
-        for check_id in ("rail-before-cutoff", "rail-off", "reset-asserted"):
-            assert checks[check_id]["status"] == "pass", checks[check_id]
-    if bench == "usb-handover":
-        assert checks["handover-minimum"]["status"] == "pass", checks["handover-minimum"]
-        for check_id in ("handover-before", "handover-after", "usb-present", "buck-before"):
-            assert checks[check_id]["status"] == "pass", checks
-        # Stored charge remains on the unloaded buck after the mux transfers.
-        assert checks["buck-after"]["status"] == "fail"
-    assert all(math.isfinite(value) for trace in result["traces"] for value in trace["values"])
-
-
-@pytest.mark.parametrize("corner", ["idle", "both-low", "boot-select", "reset-request"])
-def test_auto_reset_observes_both_enable_and_boot(design, corner):
-    bench = "auto-reset" if corner == "idle" else f"auto-reset-{corner}"
-    result = run(design, bench)
-    assert all(check["status"] in {"pass", "fail"} for check in result["checks"]), result["checks"]
-    assert all(check["status"] == "pass" for check in result["checks"]
-               if check["name"] in {"en-level", "boot-level"}), result["checks"]
-    values = {trace["name"]: trace["values"][-1] for trace in result["traces"]}
-    assert values["en"] < 0.6 if corner == "reset-request" else values["en"] > 2.475
-    if corner == "boot-select":
-        assert values["boot"] < 0.6
-    else:
-        assert values["boot"] > 2.475
+@pytest.mark.parametrize("inductor_count", [0, 2])
+def test_buck_refuses_an_ambiguous_switch_inductor(design, inductor_count):
+    with pytest.raises(ValueError, match="INDUCTOR: U2"):
+        compile_inrush(with_switch_inductors(design, inductor_count))
 
 
 @pytest.mark.parametrize("inductor_count", [0, 1, 2])
-def test_buck_compiler_uses_only_unambiguous_switch_inductor(design, inductor_count):
-    circuit = deepcopy(design)
-    spec = circuit["simulation_spec"]
-    inductor = next(part for part in circuit["components"] if part["ref"] == "L1")
-    if inductor_count == 0:
-        circuit["components"].remove(inductor)
-        del spec["bindings"]["L1"]
-    elif inductor_count == 2:
-        circuit["components"].append({**inductor, "ref": "L2"})
-        spec["bindings"]["L2"] = spec["bindings"]["L1"]
-    bench = next(item for item in spec["testbenches"] if item["id"] == "input-inrush")
-    compiled = compile_circuit(circuit, bench, {})
+def test_earlier_buck_uses_only_an_unambiguous_switch_inductor(loader, inductor_count):
+    compiled = compile_inrush(with_switch_inductors(loader.load_design({"lmr36510a": "2"}), inductor_count))
     # The generated switch-voltage law must read the resolved post-inductor node.
     control = next(line for line in compiled["deck"].splitlines() if line.startswith("bbuckswi"))
     output = f"v({compiled['nodes']['BUCK_3V3']},0)"

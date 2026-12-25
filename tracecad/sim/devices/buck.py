@@ -1,13 +1,20 @@
-"""Averaged LMR36510A approximation with an external output network."""
+"""Averaged LMR36510A in three released versions.
+
+Version 3 is the shared averaged converter with the LMR36510A parameter set. Versions 1 and 2 are
+kept so that saved designs reproduce: they use assumed loop constants and a fixed efficiency.
+"""
 
 import math
 
 from ..connectivity import Element
+from . import buck_average, buck_controller, buck_lmr36510
 
-TERMINALS = ("pgnd", "vin", "en", "pg", "fb", "vcc", "boot", "sw", "gnd")
-CURRENTS = ("input",)
+TERMINALS = buck_lmr36510.TERMINALS
+CURRENTS = buck_average.CURRENTS
 FAULTS = ()
-DEFAULTS = {
+DEFAULTS = buck_controller.DEFAULTS | buck_lmr36510.TYPICAL
+LIMITATIONS = buck_lmr36510.AVERAGED_LIMITATIONS
+_ASSUMED_LOOP = {
     "uvlo_rising": 3.8,
     "uvlo_falling": 3.3,
     "reference": 1.0,
@@ -21,13 +28,44 @@ DEFAULTS = {
     "ki": 21600.0,
     "feedback_ratio": 1 + 100 / 43.2,
 }
-LIMITATIONS = [
+_ASSUMED_LOOP_LIMITATIONS = [
     "Averaged behavioural approximation; not measured, qualified, or suitable for ripple or loop stability.",
     ("Output feedforward uses the opposite terminal of a unique inductor at SW when resolved. "
      "Otherwise set feedback_ratio to match the static external divider; that fallback does not track divider dynamics."),
     "EN threshold and auxiliary pin behavior are approximations; PG, VCC and BOOT functionality is not modelled.",
 ]
-_BOUNDS = {
+_ASSUMED_LOOP_FAULT = ("With an input between 3.3 and 3.8 V it can stop without having fallen to its stop voltage, for example "
+                       "after a step from 8 V to 3.4 V, or run without having reached its start voltage, and a run that "
+                       "declares `initial_v` skips its soft start.")
+VERSIONS = {
+    "1": {
+        "known_fault": _ASSUMED_LOOP_FAULT,
+        "cured_by": "3",
+        "digest": "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
+        "parameters": _ASSUMED_LOOP,
+        "currents": ["input"],
+        "limitations": [
+            _ASSUMED_LOOP_LIMITATIONS[0],
+            ("Set feedback_ratio to match the external divider; feedforward estimates output from FB "
+             "and does not dynamically track divider variation."),
+            _ASSUMED_LOOP_LIMITATIONS[2],
+        ],
+    },
+    "2": {
+        "known_fault": _ASSUMED_LOOP_FAULT,
+        "cured_by": "3",
+        "digest": "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0",
+        "parameters": _ASSUMED_LOOP,
+        "currents": ["input"],
+        "limitations": _ASSUMED_LOOP_LIMITATIONS,
+    },
+    "3": {
+        "digest": "2bbcb5b69cff540779bbf223ab410e67180cb5d5ad874ae20709c0d7879aa464",
+        "characterization": buck_lmr36510.CHARACTERIZATION,
+        "effects": ["op", "tran", "ac"],
+    },
+}
+_ASSUMED_LOOP_BOUNDS = {
     "uvlo_rising": (0.1, 65),
     "uvlo_falling": (0.1, 65),
     "reference": (0.1, 5),
@@ -44,26 +82,67 @@ _BOUNDS = {
 
 
 def validate(parameters: dict) -> None:
+    """Check a parameter set of any released version; only versions 1 and 2 know the assumed loop constants."""
+    if set(parameters) & (set(_ASSUMED_LOOP) - set(DEFAULTS)):
+        _validate_assumed_loop(parameters)
+    else:
+        buck_controller.validate(parameters)
+
+
+def _validate_assumed_loop(parameters: dict) -> None:
     for name, value in parameters.items():
-        if name not in _BOUNDS or isinstance(value, bool) or not isinstance(value, (int, float)):
+        if name not in _ASSUMED_LOOP_BOUNDS or isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError(f"invalid buck parameter: {name}")
-        low, high = _BOUNDS[name]
+        low, high = _ASSUMED_LOOP_BOUNDS[name]
         if not math.isfinite(value) or not low <= value <= high:
             raise ValueError(f"invalid buck parameter: {name}")
-    p = DEFAULTS | parameters
+    p = _ASSUMED_LOOP | parameters
     if p["uvlo_falling"] >= p["uvlo_rising"]:
         raise ValueError("buck falling UVLO must be below rising UVLO")
+
+
+def context(part: Element, parts: list[Element], corner: dict) -> dict:
+    switch = part.nodes[TERMINALS.index("sw")]
+    if part.manifest.get("version") in {"1", "2"}:
+        return {"output_node": _output_node(switch, parts, corner)}
+    return buck_average.surroundings(part, switch, parts, corner)
+
+
+def guards(part: Element, index: int) -> list[dict]:
+    return [] if part.manifest.get("version") in {"1", "2"} else buck_average.guards(part, index)
+
+
+def _output_node(switch: str, parts: list[Element], corner: dict) -> str | None:
+    """The far end of the only unfaulted inductor at SW, or None when it is ambiguous."""
+    outputs = []
+    for inductor in parts:
+        if inductor.kind != "inductor" or inductor.ref in corner.get("faults", {}):
+            continue
+        first, second = inductor.nodes
+        if first != second and switch in inductor.nodes:
+            outputs.append(second if first == switch else first)
+    return outputs[0] if len(outputs) == 1 else None
 
 
 def _smooth(first: str, second: str, sign: str) -> str:
     return f"(0.5*(({first})+({second}){sign}sqrt((({first})-({second}))^2+1e-4)))"
 
 
-def emit(part: Element, index: int, fault: str | None, *, output_node: str | None = None) -> list[str]:
+def emit(part: Element, index: int, fault: str | None, *, output_node: str | None = None,
+         inductor: Element | None = None, output_held: bool = False) -> list[str]:
     if fault is not None:
         raise ValueError("unsupported buck fault")
     validate(part.parameters)
-    p = DEFAULTS | part.parameters
+    if part.manifest.get("version") in {"1", "2"}:
+        return _assumed_loop_lines(part, index, output_node)
+    buck_average.require_inductor(part, inductor)
+    lines = buck_average.average_lines(index, buck_lmr36510.functional_pins(part), DEFAULTS | part.parameters, inductor,
+                                       output_held=output_held)
+    return [*lines, *buck_lmr36510.passive_pins(part, index)]
+
+
+def _assumed_loop_lines(part: Element, index: int, output_node: str | None) -> list[str]:
+    p = _ASSUMED_LOOP | part.parameters
     pgnd, vin, en, _pg, fb, vcc, boot, sw, ground = part.nodes
     uv, ss, ea, ic, swi, sense, inp = (f"{name}z{index}" for name in
                                         ("buckuv", "buckss", "buckea", "buckic", "buckswi", "bucksense", "buckin"))

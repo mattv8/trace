@@ -2,24 +2,28 @@ import hashlib
 
 import pytest
 
+from tracecad.sim import service
 from tracecad.sim.compiler import compile_circuit
+from tracecad.sim.devices import DEVICES, known_fault, versions
 from tracecad.sim.models import inspect, resolve
 
 
-@pytest.mark.parametrize(("name", "old_digest"), [
-    ("lmr36510a", "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841"),
-    ("tps2116", "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e"),
+@pytest.mark.parametrize(("name", "version", "old_digest"), [
+    ("lmr36510a", "1", "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841"),
+    ("lmr36510a", "2", "d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0"),
+    ("tps2116", "1", "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e"),
+    ("tps2116", "2", "6cce08bc9ca4fad9a754f6ac75f6fcaa29a6e27d610fdd9a96fdee29625799ec"),
 ])
-def test_saved_binding_resolves_original_version(name, old_digest):
+def test_saved_binding_resolves_original_version(name, version, old_digest):
     current = inspect(name)
     component = {"mpn": current["mpn"], "footprint": current["footprint"],
                  "pins": {pad: f"net{pad}" for pad in current["pin_map"].values()}}
     saved = {"model": name, "pin_map": current["pin_map"], "digest": old_digest}
     old = resolve(component, saved)
     assert old["digest"] == old_digest
-    assert old["version"] == "1"
-    assert current["version"] == "2"
-    assert current["digest"] != old_digest
+    assert old["version"] == version
+    assert current["version"] == list(versions(name))[-1]
+    assert (current["digest"] == old_digest) == (current["version"] == version)
     with pytest.raises(ValueError, match="digest mismatch"):
         resolve(component, {**saved, "digest": "0" * 64})
     invalid_pins = dict(saved["pin_map"])
@@ -29,8 +33,8 @@ def test_saved_binding_resolves_original_version(name, old_digest):
         resolve(component, {**saved, "pin_map": invalid_pins})
 
 
-def test_persisted_spec_compiles_original_models():
-    design = {
+def _power_design(buck_digest: str, mux_digest: str) -> dict:
+    return {
         "components": [
             {"ref": "U1", "mpn": "LMR36510ADDAR",
              "footprint": "Package_SO:Texas_HTSOP-8-1EP_3.9x4.9mm_P1.27mm_EP2.95x4.9mm_Mask2.4x3.1mm_ThermalVias",
@@ -42,17 +46,24 @@ def test_persisted_spec_compiles_original_models():
         ],
         "simulation_spec": {"ground": "GND", "bindings": {
             "U1": {"model": "lmr36510a",
-                   "digest": "31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
+                   "digest": buck_digest,
                    "pin_map": {"pgnd": "1", "vin": "2", "en": "3", "pg": "4", "fb": "5",
                                "vcc": "6", "boot": "7", "sw": "8", "gnd": "9"}},
             "U2": {"model": "tps2116",
-                   "digest": "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e",
+                   "digest": mux_digest,
                    "pin_map": {"gnd": "1", "out1": "2", "in1": "3", "pr1": "4", "mode": "5",
                                "in2": "6", "out2": "7"}},
         }},
     }
-    bench = {"analysis": "op", "sources": [], "loads": [], "probes": [{"kind": "voltage", "net": "OUT"}]}
-    result = compile_circuit(design, bench, {})
+
+
+POWER_BENCH = {"analysis": "op", "sources": [], "loads": [], "probes": [{"kind": "voltage", "net": "OUT"}]}
+
+
+def test_persisted_spec_compiles_original_models():
+    design = _power_design("31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
+                           "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e")
+    result = compile_circuit(design, POWER_BENCH, {})
     assert hashlib.sha256(result["deck"].encode()).hexdigest() == (
         "1df5c82c55c042eb2cf52414a5350d6ff4394c75e0607d2ae0391721b36acf0a"
     )
@@ -61,3 +72,56 @@ def test_persisted_spec_compiles_original_models():
     assert "bmuxpz1" in result["deck"]
     assert "min(max((v(" not in result["deck"]
     assert all(model["version"] == "1" for model in result["models"].values())
+
+
+def test_persisted_spec_compiles_second_version_models():
+    design = _power_design("d412cf755438f6ffcadc7e2c03f1558c207eac08426e8911d33ce815ac2d59a0",
+                           "6cce08bc9ca4fad9a754f6ac75f6fcaa29a6e27d610fdd9a96fdee29625799ec")
+    result = compile_circuit(design, POWER_BENCH, {})
+    assert hashlib.sha256(result["deck"].encode()).hexdigest() == (
+        "9b9b6f649b26470292f7e93ddfd57fcc6503ea0a891eaa619449778250d10197"
+    )
+    assert all(model["version"] == "2" for model in result["models"].values())
+
+
+@pytest.mark.parametrize(("notes", "expected"), [
+    ({}, None),
+    ({"known_fault": "It can stay off.", "cured_by": "3"}, "It can stay off. Version 3 cures it."),
+    ({"known_fault": "It can stay off.", "cured_by": None}, "It can stay off. No released version cures it yet."),
+])
+def test_a_known_fault_names_the_version_that_cures_it(monkeypatch, notes, expected):
+    released = versions("tps2116")
+    entry = {key: value for key, value in released["1"].items() if key not in ("known_fault", "cured_by")}
+    monkeypatch.setitem(released, "1", entry | notes)
+    assert known_fault("tps2116", "1") == expected
+
+
+def test_the_author_of_a_fault_note_names_a_later_version_without_one():
+    """A missing note does not prove a cure, so the note itself names it, or None if there is no cure yet."""
+    noted = [(name, version, entry) for name in DEVICES for version, entry in versions(name).items() if "known_fault" in entry]
+    assert noted
+    for name, version, entry in noted:
+        cure, released = entry["cured_by"], list(versions(name))
+        assert cure is None or released.index(cure) > released.index(version), (name, version)
+        assert cure is None or "known_fault" not in versions(name)[cure], (name, version)
+
+
+def test_a_design_that_pins_a_faulty_version_is_told_and_its_circuit_stays_the_same(monkeypatch):
+    design = _power_design("31bc72b13b643a90c9771b97f254275ba59e14afdddee34af8adf55b47b8f841",
+                           "f7c056836bd87e356bbc113f0997320f8af99f5ac674e26b6de98dc90a03bb5e")
+    second = design["components"][1]
+    design["components"].append({**second, "ref": "U3"})
+    design["simulation_spec"]["bindings"]["U3"] = design["simulation_spec"]["bindings"]["U2"]
+    design["simulation_spec"] |= {"version": 1, "testbenches": [
+        {**POWER_BENCH, "id": "idle", "probes": [{"id": "out", "kind": "voltage", "net": "OUT"}]}]}
+    released = versions("tps2116")
+    monkeypatch.setitem(released, "1", {key: value for key, value in released["1"].items() if key != "known_fault"})
+    before = service.compile_report(design, {})
+    monkeypatch.setitem(released, "1", released["1"] | {"known_fault": "It can stay off.", "cured_by": "3"})
+    after = service.compile_report(design, {})
+    assert before["status"] == after["status"] == "compiled"
+    assert (after["compiled_sha256"], after["models"]) == (before["compiled_sha256"], before["models"])
+    told = [item for item in after["diagnostics"] if item["code"] == "KNOWN_FAULT"]
+    faults = [(item["ref"], item["message"]) for item in told if "tps2116" in item["message"]]
+    assert faults == [(ref, f"{ref}: tps2116 version 1: It can stay off. Version 3 cures it.") for ref in ("U2", "U3")]
+    assert not any("tps2116" in item["message"] for item in before["diagnostics"] if item["code"] == "KNOWN_FAULT")

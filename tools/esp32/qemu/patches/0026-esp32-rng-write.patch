@@ -1,0 +1,69 @@
+From 10ebbdf4fe59533cd98e21db58fbf875b70456f8 Mon Sep 17 00:00:00 2001
+From: Trace <trace@example.invalid>
+Date: Wed, 23 Dec 2026 19:45:20 -0700
+Subject: [PATCH] hw/misc: esp32_rng: ignore a write to the random number
+ register
+
+The register's region had no write handler, and a store to it made the emulator
+call a null pointer. RNG_DATA_REG is read-only (ESP32 TRM v5.9, register 18.1), so
+a write changes nothing. A CPU whose stack had run out of the RAM and into the
+peripheral registers stored there.
+---
+ hw/misc/esp32_rng.c            |  7 +++++++
+ tests/qtest/esp-machine-test.c | 14 ++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/hw/misc/esp32_rng.c b/hw/misc/esp32_rng.c
+index 9df49de..77fb445 100644
+--- a/hw/misc/esp32_rng.c
++++ b/hw/misc/esp32_rng.c
+@@ -25,8 +25,15 @@ static uint64_t esp32_rng_read(void *opaque, hwaddr addr, unsigned int size)
+     return r;
+ }
+ 
++/* The register is read-only (TRM v5.9, register 18.1): a write changes nothing */
++static void esp32_rng_write(void *opaque, hwaddr addr, uint64_t value,
++                            unsigned int size)
++{
++}
++
+ static const MemoryRegionOps esp32_rng_ops = {
+     .read =  esp32_rng_read,
++    .write = esp32_rng_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+ };
+ 
+diff --git a/tests/qtest/esp-machine-test.c b/tests/qtest/esp-machine-test.c
+index 39872b5..73cbd20 100644
+--- a/tests/qtest/esp-machine-test.c
++++ b/tests/qtest/esp-machine-test.c
+@@ -20,6 +20,17 @@ static void test_machine_init(const void *data)
+     qtest_quit(qts);
+ }
+ 
++/* The ESP32's random number register is read-only: a store changes nothing */
++static void test_esp32_rng_write(void)
++{
++    const uint32_t rng_data = 0x3ff75144;
++    QTestState *qts = qtest_init("-machine esp32");
++
++    qtest_writel(qts, rng_data, UINT32_MAX);
++    g_assert_cmphex(qtest_readl(qts, rng_data), !=, qtest_readl(qts, rng_data));
++    qtest_quit(qts);
++}
++
+ static void add_esp_machine_test(const char *mname)
+ {
+     if (!g_str_has_prefix(mname, "esp32")) {
+@@ -34,5 +45,8 @@ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+     qtest_cb_for_every_machine(add_esp_machine_test, false);
++    if (qtest_has_machine("esp32")) {
++        qtest_add_func("esp32/rng/write-is-ignored", test_esp32_rng_write);
++    }
+     return g_test_run();
+ }
+-- 
+2.54.0 (Apple Git-157)
+

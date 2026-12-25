@@ -17,6 +17,7 @@ from shapely.geometry import Polygon, box
 
 from .kicad_libraries import prepare_libraries
 from .manufacturing import qualify
+from .sim.parasitics.board_check import board_findings
 from .sim.parity import board_parity
 
 TIMEOUT_SECONDS = 45
@@ -510,7 +511,9 @@ def run_job(source: Path, out: Path, kind: str, generation_findings: list[dict] 
                     raise ValueError("invalid or oversized job artifact")
                 shutil.copyfile(path, out / path.name)
             status = "failed" if job.failed else "partial" if job.findings else "ready"
-            result = {"status": status, "findings": job.findings}
+            # Optional: warnings about simulated copper change neither the status nor any file.
+            copper = board_findings(design, work / "board.kicad_pcb") if job.board_filled and not job.failed else []
+            result = {"status": status, "findings": [*job.findings, *copper]}
             if gate:
                 result["gate"] = gate
                 if gate["status"] == "eligible" and not job.failed:

@@ -207,6 +207,29 @@ def test_name_only_segment_uses_parity_checked_net_names(tmp_path):
         feed_resistance(DESIGN, path, ("J1", "1"), ("U1", "1"), STACK)
 
 
+HOLE = 'thru_hole circle (at 0 0) (size 1 1) (drill 0.5) (layers "*.Cu" "*.Mask")'
+
+
+@pytest.mark.parametrize("side, pad, extra, reason", [
+    ("B.Cu", HOLE, "", "unsupported 3V3 pad"),
+    ("F.Cu", HOLE, "", "unsupported 3V3 pad"),
+    ("B.Cu", 'smd rect (at 0 0) (size 1 1) (layers "B.Cu")', "", "back-side footprint transform unsupported"),
+    ("B.Cu", 'smd rect (at 0 0) (size 1 1) (drill 0.5) (layers "B.Cu")', "", "unsupported pad geometry"),
+    ("F.Cu", 'smd roundrect (at 0 0) (size 1 1) (layers "F.Cu") (roundrect_rratio 0) (chamfer_ratio 0.25) (chamfer top_left)', "",
+     "unsupported pad corners"),
+    ("F.Cu", HOLE, '(zone (net 1) (net_name "3V3") (layer "F.Cu"))', "unsupported 3V3 pad"),
+    ("F.Cu", 'smd rect (at 0 0) (size 1 1) (layers "F.Cu")', '(zone (net 1) (net_name "3V3") (layer "F.Cu"))',
+     "unsupported arc or plane"),
+])
+def test_the_first_obstacle_is_the_one_that_was_always_named(tmp_path, side, pad, extra, reason):
+    third = f'(footprint "c" (layer "{side}") (at 5 0) (property "Reference" "C1") (pad "1" {pad} (net 1 "3V3")))'
+    design = {"components": [*DESIGN["components"], {"ref": "C1", "pins": {"1": "3V3"}}]}
+    path = board(tmp_path, segment("0 0", "10 0"), third + extra)
+    with pytest.raises(ValueError) as refusal:
+        feed_resistance(design, path, ("J1", "1"), ("U1", "1"), STACK)
+    assert str(refusal.value) == reason
+
+
 def test_pad_parity_mismatch_refused(tmp_path):
     path = board(tmp_path, segment("0 0", "10 0"))
     path.write_text(path.read_text().replace('(pad "1" smd circle', '(pad "2" smd circle', 1))

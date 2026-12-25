@@ -6,8 +6,22 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+import shards
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
+
+
+def pytest_addoption(parser):
+    parser.addoption("--shard", metavar="K/N", type=shards.parse, help="run part K of N of the test files")
+
+
+def pytest_collection_modifyitems(config, items):
+    if not (shard := config.getoption("--shard")):
+        return
+    part, count = shard
+    parts = shards.assign({item.path.name for item in items}, count)
+    config.hook.pytest_deselected(items=[item for item in items if parts[item.path.name] != part])
+    items[:] = [item for item in items if parts[item.path.name] == part]
 
 
 @pytest.fixture

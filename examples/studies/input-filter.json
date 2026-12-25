@@ -1,0 +1,229 @@
+{
+  "name": "input-filter",
+  "width": 36,
+  "height": 22,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "L1 and C1 filter the input of a converter that runs from 8 to 24 V. Another converter on the same supply leaves 50 mV of ripple at 36 kHz.",
+    "The capacitor loses capacitance as the supply rises, so the resonance of the filter moves through the ripple frequency.",
+    "The study joint fails on purpose, and only between the bounds: every combination of extreme values passes."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "8 to 24 V supply",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 4,
+      "y": 8,
+      "pins": {"1": "VIN", "2": "GND"}
+    },
+    {
+      "ref": "L1",
+      "value": "4.7uH",
+      "mpn": "SRP7028A-4R7M",
+      "footprint": "Inductor_SMD:L_Bourns_SRP7028A_7.3x6.6mm",
+      "x": 13,
+      "y": 8,
+      "pins": {"1": "VIN", "2": "BUS"}
+    },
+    {
+      "ref": "C1",
+      "value": "22uF 25V",
+      "mpn": "CL31A226KAHNNNE",
+      "footprint": "Capacitor_SMD:C_1206_3216Metric",
+      "x": 22,
+      "y": 12,
+      "pins": {"1": "BUS", "2": "GND"}
+    },
+    {
+      "ref": "J2",
+      "value": "Converter",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 32,
+      "y": 8,
+      "pins": {"1": "BUS", "2": "GND"}
+    }
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"bus": "1", "ground": "2"}},
+      "L1": {"model": "inductor", "pin_map": {"p": "1", "n": "2"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "ripple": "Assumed: the filter may raise the 50 mV ripple at 36 kHz to 0.5 V at most. More than 10 mV has to arrive there, or the ripple never reached the filter.",
+      "emission": "Assumed: at the converter's 400 kHz the filter passes at most 10 mV of the 50 mV."
+    },
+    "testbenches": [
+      {
+        "id": "ripple",
+        "analysis": "ac",
+        "sweep": {"start": 36000.0, "stop": 400000.0, "points": 92},
+        "solver": {"reltol": 1e-05},
+        "sources": [{"id": "supply", "net": "VIN", "kind": "dc", "value": 12.0, "ac": 0.05, "resistance_ohm": 0.02}],
+        "loads": [{"id": "converter", "net": "BUS", "resistance_ohm": 50.0}],
+        "probes": [{"id": "bus", "kind": "voltage", "net": "BUS"}],
+        "corners": [
+          {
+            "id": "typical",
+            "temperature_c": 25.0,
+            "variations": {
+              "C1": {
+                "bias": [
+                  [0.0, 1.0],
+                  [0.76, 1.012],
+                  [1.0, 1.003],
+                  [1.47, 0.974],
+                  [2.2, 0.913],
+                  [4.68, 0.65],
+                  [5.87, 0.545],
+                  [7.46, 0.436],
+                  [8.73, 0.363],
+                  [9.34, 0.337],
+                  [13.19, 0.231],
+                  [16.0, 0.177],
+                  [19.34, 0.14],
+                  [25.0, 0.1]
+                ],
+                "temperature": [
+                  [-55.0, 0.865],
+                  [-33.0, 0.909],
+                  [25.0, 1.0],
+                  [85.0, 1.045]
+                ],
+                "esr_ohm": 0.0072,
+                "esl_h": 4.5e-10
+              },
+              "L1": {"esr_ohm": 0.037}
+            }
+          }
+        ],
+        "assertions": [
+          {
+            "id": "ripple-not-amplified",
+            "requirement": "ripple",
+            "probe": "bus",
+            "metric": "at",
+            "at": 36000.0,
+            "maximum": 0.5
+          },
+          {
+            "id": "filter-is-fed",
+            "requirement": "ripple",
+            "probe": "bus",
+            "metric": "at",
+            "at": 36000.0,
+            "minimum": 0.01
+          },
+          {
+            "id": "switching-noise",
+            "requirement": "emission",
+            "probe": "bus",
+            "metric": "at",
+            "at": 400000.0,
+            "maximum": 0.01
+          }
+        ]
+      }
+    ],
+    "studies": [
+      {
+        "id": "joint",
+        "bench": "ripple",
+        "corner": "typical",
+        "parameters": [
+          {
+            "id": "supply",
+            "unit": "V",
+            "nominal": 12.0,
+            "low": 8.0,
+            "high": 24.0,
+            "targets": [{"kind": "source", "id": "supply"}],
+            "provenance": "assumption",
+            "source": "Declared input range of the equipment."
+          },
+          {
+            "id": "inductance",
+            "unit": "%",
+            "nominal": 0.0,
+            "low": -20.0,
+            "high": 20.0,
+            "targets": [{"kind": "variation", "ref": "L1", "name": "tolerance_pct"}],
+            "provenance": "datasheet",
+            "source": "Bourns SRP7028A datasheet, SRP7028A-4R7M, https://www.bourns.com/docs/Product-Datasheets/SRP7028A.pdf: 20 %."
+          },
+          {
+            "id": "capacitance",
+            "unit": "%",
+            "nominal": 0.0,
+            "low": -10.0,
+            "high": 10.0,
+            "targets": [{"kind": "variation", "ref": "C1", "name": "tolerance_pct"}],
+            "provenance": "datasheet",
+            "source": "Samsung Electro-Mechanics Component Library data sheet CL31A226KAHNNN, https://weblib.samsungsem.com/mlcc/mlcc-ec-data-sheet.do?partNumber=CL31A226KAHNNN, read 2026-12-23. Tolerance 10 %."
+          },
+          {
+            "id": "ageing",
+            "unit": "",
+            "nominal": 1.0,
+            "low": 0.9,
+            "high": 1.0,
+            "targets": [{"kind": "variation", "ref": "C1", "name": "derating"}],
+            "provenance": "assumption",
+            "source": "Samsung publishes no ageing rate for this part. KEMET's limit for its own X5R parts is 5 % per decade of hours (https://content.kemet.com/datasheets/KEM_C1006_X5R_SMD.pdf, table 1): 1.94 decades from 1000 h to 10 years leave 0.90."
+          },
+          {
+            "id": "ambient",
+            "unit": "degC",
+            "nominal": 25.0,
+            "low": -40.0,
+            "high": 85.0,
+            "targets": [{"kind": "temperature_c"}],
+            "provenance": "assumption",
+            "source": "Industrial range of the equipment. It moves the capacitor along its curve and heats the winding."
+          },
+          {
+            "id": "esr",
+            "unit": "ohm",
+            "nominal": 0.0072,
+            "low": 0.004,
+            "high": 0.02,
+            "scale": "log",
+            "targets": [{"kind": "variation", "ref": "C1", "name": "esr_ohm"}],
+            "provenance": "typical_curve",
+            "source": "Samsung Electro-Mechanics Component Library data sheet CL31A226KAHNNN, https://weblib.samsungsem.com/mlcc/mlcc-ec-data-sheet.do?partNumber=CL31A226KAHNNN, read 2026-12-23. Resistance 7.2 mohm at 36 kHz without bias; the range is assumed."
+          },
+          {
+            "id": "winding-at-25",
+            "unit": "ohm",
+            "nominal": 0.037,
+            "low": 0.034,
+            "high": 0.04,
+            "targets": [],
+            "provenance": "datasheet",
+            "source": "Bourns SRP7028A datasheet, SRP7028A-4R7M, https://www.bourns.com/docs/Product-Datasheets/SRP7028A.pdf: 37 mohm typical, 40 mohm maximum; minimum assumed."
+          }
+        ],
+        "derived": [
+          {
+            "id": "winding",
+            "unit": "ohm",
+            "of": "ambient",
+            "times": "winding-at-25",
+            "curve": [[-40.0, 0.7495], [85.0, 1.2313]],
+            "targets": [{"kind": "variation", "ref": "L1", "name": "esr_ohm"}],
+            "provenance": "calculation",
+            "source": "Standard annealed copper, 3.93e-3 per K at 20 degC, NBS Handbook 100, Copper Wire Tables (1966), section 1.2. Relative to 25 degC."
+          }
+        ],
+        "one_at_a_time": {},
+        "extremes": {"max_runs": 128},
+        "search": {"max_runs": 450}
+      }
+    ]
+  }
+}

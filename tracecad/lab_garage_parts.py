@@ -5,24 +5,8 @@ A missing limit is None and must make any check that depends on it unknown.
 """
 
 import re
-from typing import NamedTuple
 
-
-class Limit(NamedTuple):
-    min: float | None
-    typ: float | None
-    max: float | None
-    unit: str
-    source: str
-
-
-class Assumption(NamedTuple):
-    low: float
-    nominal: float
-    high: float
-    unit: str
-    rationale: str
-
+from .sim.characterization.records import Assumption, Limit
 
 _AQY = "Panasonic AQY21*S catalog ASCTB136E 202306, https://industry.panasonic.com/ac/cdn/e/control/relay/photomos/catalog/semi_eng_gu1a_aqy21_s.pdf"
 _LMR = "TI LMR36510 datasheet SNVSBD7B, https://www.ti.com/lit/ds/symlink/lmr36510.pdf"
@@ -116,7 +100,7 @@ PARTS: dict[str, dict[str, Limit]] = {
         "clamp_voltage": Limit(None, None, 53.3, "V", f"{_SMAJ} p.2 (7.5 A, 10/1000 us)"),
     },
     "CP2102N": {
-        "supply_current": Limit(None, 9.5e-3, 13.7e-3, "A", f"{_CP} table 3.2"),
+        "supply_current": Limit(None, 9.5e-3, 13.7e-3, "A", f"{_CP} table 3.2, typical at 115200 baud and at 3 Mbaud; no maximum"),
     },
     "SRP7028A-220M": {
         "dc_resistance": Limit(None, 0.165, 0.190, "ohm", _SRP),

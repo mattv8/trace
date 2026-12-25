@@ -130,3 +130,23 @@ def test_reject_unsafe_import(tmp_path, monkeypatch, spice):
     with pytest.raises(ValueError):
         models.import_model({"mpn": "A", "manufacturer": "B", "footprint": "X:Y", "source": "local",
                              "license": "MIT", "version": "1", "spice": spice})
+
+
+def _packaged(name, parameters):
+    manifest = models.inspect(name)
+    terminals = manifest["pin_map"] or {terminal: str(index) for index, terminal in enumerate(manifest["terminals"], 1)}
+    part = {"ref": "U1", "mpn": manifest["mpn"], "footprint": manifest["footprint"],
+            "pins": {pad: f"net{pad}" for pad in terminals.values()}}
+    return models.resolve(part, {"model": name, "pin_map": terminals, "parameters": parameters})
+
+
+@pytest.mark.parametrize("name", ["buck_switching", "lmr36510a_switching", "lmr36510a"])
+def test_binding_may_switch_an_optional_converter_function_off_with_zero(name):
+    zeros = {"forced_pwm": 0.0, "short_circuit_voltage": 0.0}
+    assert {key: _packaged(name, zeros)["parameters"][key] for key in zeros} == zeros
+
+
+@pytest.mark.parametrize("name, parameter", [(name, parameter) for name in models.DEVICES for parameter in models.inspect(name)["parameters"]])
+def test_packaged_device_refuses_a_value_outside_its_own_range(name, parameter):
+    with pytest.raises(ValueError):
+        _packaged(name, {parameter: -1e30})

@@ -36,6 +36,15 @@ def test_timing_measurements_interpolate_crossings():
     assert checks[1]["value"] == pytest.approx(2)
 
 
+def test_window_reaches_the_declared_end_although_the_last_sample_is_a_rounding_error_earlier():
+    wave = {"axis": "s", "x": [0, 0.25, 0.4999999999999999], "traces": [{"name": "v", "values": [0, 1, 3]}]}
+    window = {"id": "a", "probe": "v", "metric": "max", "start": 0.25, "maximum": 4}
+    (whole,) = evaluate({"assertions": [{**window, "stop": 0.5}]}, wave, [])
+    assert (whole["status"], whole["value"]) == ("pass", 3)
+    (beyond,) = evaluate({"assertions": [{**window, "stop": 0.500001}]}, wave, [])
+    assert beyond["status"] == "unknown"
+
+
 def test_unbounded_assertion_is_not_a_pass():
     wave = {"x": [0], "traces": [{"name": "v", "values": [1]}]}
     checks = evaluate({"assertions": [{"id": "a", "probe": "v", "metric": "last"}]}, wave, [])

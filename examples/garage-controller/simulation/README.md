@@ -10,12 +10,23 @@ uv run --frozen python examples/garage-controller/simulation/stress.py > garage-
 uv run --frozen tracecad import garage-stress.json
 ```
 
-`garage-simulation-full` has 31 cases. `garage-simulation-stress` adds 11
+`garage-simulation-full` has 31 cases. `garage-simulation-stress` adds 22
 cases in a separate project to stay within the 32-run limit. The seeded
 project keeps its original Lab profile. Both copies retain the draft's
 evidence and physical design metadata. Each loader locks the current model
 digests; regenerate after a deliberate model update. For later imports use
 `--expected` with the target project's current revision.
+
+To see what a device model changes, or to repeat an older result, bind a
+released version instead of the current one:
+
+```sh
+uv run --frozen python examples/garage-controller/simulation/stress.py --model tps2116=2 > garage-stress.json
+```
+
+Results recorded before the current models used
+`--model lmr36510a=2 --model tps2116=2 --model fuse0466=1 --model smaj33a=1
+--model aqy212sx=1 --model tlv803ea29=1 --model tps3808g01=1`.
 
 In Lab, select a bench and corner, then run it. Inspect the individual
 checks even when the solver completes. For the complete local regression
@@ -23,8 +34,23 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
 
 ## Interpreting the results
 
+- Where a bench checks for power and reset release, it requires 3V3 between
+  3.0 and 3.6 V and EN at least 2.475 V at 249 ms from the start of the bench.
+  `tvs-disturbance` checks both at 300 ms instead. Where present, `supply-holds`
+  requires at least 3.0 V from 250 ms onward (300 ms for `tvs-disturbance`).
+- `weak-start` checks for 3.0–3.6 V on 3V3 at 100 ms, 90 ms after the input
+  ramp ends. `auto-reset-reset-request` checks 3V3 at 249 ms but requires EN
+  to stay at or below 0.6 V. `input-reverse` requires the magnitude of 3V3
+  to stay at or below 0.6 V. These electrical checks do not establish that
+  the MCU runs firmware.
 - `door-command` and `light-command` drive 250 ms GPIO pulses; `lock-command`
-  drives 2.2 s. Contact duration comes from the simulated load current.
+  drives GPIO32 for 2.2 s in a 2.24 s window. Contact duration comes from
+  the simulated load current. The lock bench allows 3 ms of error.
+  The [step-size test](../../../tests/test_opener_simulation.py) compares
+  200 µs with 100 µs at all three corners. It requires the same verdicts and
+  contact durations within 5 µs of each other. The earlier models used 50 µs;
+  a separate 50 µs check on ngspice 47 also kept all verdicts and changed the
+  duration by 0.27 µs.
   `relay-stuck` deliberately fails the illustrative closure limit for a held
   GPIO and for a shorted contact with the GPIO low. The observation window
   bounds the reported duration, not how long a real contact can stay closed.
@@ -35,18 +61,86 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
   exceeded 0.6 V while the rail was below 3 V for more than the assumed
   1 ms allowance. This observes electrical levels, not CPU execution.
 - `usb-handover` checks the minimum during transfer separately from recovery.
-  The simulated minimum is 3.296 V, but the unloaded buck retains more
-  than 3.2 V against the assumed 1 V discharge target. Repeated transitions
-  reach 3.280 V with the 6.6 Ω load. The packaged mux models cold-start
-  slew but omits the switching gap. Use the [built-in transfer scenarios](../../../docs/simulation.md)
-  to check dead time, MCU operation and command width.
-- Fuse I²t integrates the entire declared window. Comparing it with a typical
-  melting integral is a screening calculation, not a trip prediction:
-  the model omits cooling. The 20 V slow decay yields about 0.037 A²s
-  against 0.0276 A²s. Repeated transitions also exceed the illustrative
-  2 A peak limit (about 21 A with the specified edges and source impedance).
-  The 60 V disturbance through 100 Ω exercises
+  The simulated minimum is 3.296 V. Repeated transitions
+  reach 3.258 V with the 6.6 Ω load, and 3.237 V with twice the typical mux
+  delay. The packaged mux leaves both paths off for the typical delay; see
+  [how far to trust it](../../../docs/power-mux.md#how-far-to-trust-it). Use the
+  [built-in transfer scenarios](../../../docs/simulation.md) for MCU operation
+  and command width.
+- `fuse-margin` asks the thermal fuse model how close its element came to
+  melting, at 25 °C. `fuse-i2t` is the older check against the melting I²t, which
+  holds for pulses up to 1 ms. Both are reported. See
+  [power transients](../../../docs/power-transients.md#judge-a-fuse) for the limits.
+- `accessory-insertion` first shows that the insertion took place: at least 19 V
+  behind fuse and diode. That is a condition of the case, not a limit of the
+  design. With an open fuse its other checks would pass too.
+- `weak-start` starts from 20 V behind 100 Ω, which are assumed. The inrush of the
+  converter pulls the input of U7 below its threshold for about 10.7 µs at a time.
+  TI states twice how long a dip at 5 % overdrive has to last until U7 resets the
+  board: 20 µs in table 6.6 and 9.9 µs in figure 6-5 (shallower parts of a curved
+  dip count more slowly in the model). **It starts with both, but with the second
+  by a narrow margin.** Behind 110 Ω U7 then resets it again and again.
+- The 60 V disturbance through 100 Ω exercises
   the TVS approximation, not a rated surge waveform.
+
+## Failing checks in detail
+
+Nine checks fail across the 53 cases on both ngspice 45.2 and 47, and all of
+them are known. Two `relay-stuck` checks fail by design. Some others fail
+because of an idealized source or load, or because their limit does not apply.
+The second column shows related checks under different conditions. Every
+original bench, limit and check remains, and still fails where it failed. One
+criterion was added: **the fuse is now judged by the heat of its element,
+because its I²t limit holds only for pulses up to 1 ms.**
+
+| Finding | Repeated with | What it shows |
+|---|---|---|
+| Built-in Lab **Power-down**: up to 2.94 ms with `v(run) > 0.5` while 3V3 is below 3 V. USB is absent and the programmed MCU load is zero | The packaged `idle-decay` bench checks EN above 0.6 V while 3V3 is below 3 V. At 29.5 mA: 1.3 ms with the latest reset, 0.7 ms with nominal parts. At 77.5 mA with the latest reset: 0.7 ms | The two longest intervals exceed 1 ms, but the checks observe different signals. Nobody has measured what this board draws while its supply fades |
+| Fuse I²t of 0.039 A²s in a slow decay, above the 0.0276 A²s that melt it in a short pulse | The heat of the element in the same decays: at most 6 % of its melting rise | The I²t check still **exceeds its limit**, in `decay-12v-heavy`. The limit does not apply to a decay of 0.6 s. The current stays at 0.5 A, below the 0.75 A rating |
+| 21 A peaks when the accessory supply returns | `accessory-insertion`: 21 A through 2 m of AWG 20, 7 A from a 2 Ω supply, 57 A from a stiff 30 V supply | Real for a stiff supply. One insertion uses 2 to 27 % of the melting I²t. For 1000 pulses Littelfuse allows 38 % each, if at least 10 s pass between them. The illustrative 2 A limit has no part behind it and still **fails** |
+| Buck output above 3.2 V, 150 ms after USB has taken over | `usb-retention`: 1 V after 4.1 s, 4.9 s with large storage | Real. The converter has no discharge path of its own. The assumed 1 V after 150 ms still **fails** |
+| `auto-reset`: EN above 0.6 V for 2.3 ms while the rail is still below 3 V | `powered-bridge`: never | The number comes from the bench. It holds DTR and RTS at 3.3 V before the USB bridge that drives them has power, and only that differs. This does not prove a clean start of a real board |
+
+- **Time below 3 V** follows `C × (3.0 V − reset threshold) / I`, plus 0.24 ms to
+  discharge EN. Only the storage behind the open mux counts, not that of the
+  converter. The supply voltage makes no difference: `decay-12v-heavy` and
+  `decay-30v-heavy` both take 0.34 ms.
+- **The assumed load** is 20 mA for the MCU and 9.5 mA for the USB bridge. The
+  20 mA are the lower end of what Espressif lists for a dual-core ESP32 at 80 MHz
+  with its radio off, not a guaranteed minimum in a brown-out. The bridge is
+  assumed to draw its typical current although no USB cable is connected.
+- **The fuse** comes closest to melting in `input-inrush`, at 7 % of its melting
+  rise at 25 °C. The slowest decay here takes 0.6 s; slower ones are not tested.
+- **Insertion peaks** depend on the supply impedance, which nobody has measured.
+  The three corners are examples, not limits.
+- In the [closed loop with firmware](../../../docs/firmware-coupling.md), the chip's
+  brown-out detector acts 7 to 10 µs before the supervisor resets the chip if all
+  three relays are driven as the supply collapses (about 26 µs after it with the
+  relays off). The simulation can't order events that close, so nothing may rely
+  on which one comes first.
+
+## When the tolerances move together
+
+The original [58-input search](../../../docs/variability.md) (`every-range`)
+found **2.907717 V**, below 3.0 V. The separate built-in Lab study also failed,
+at **2.9997 V**. **After seeing the unrestricted failure**, we added a 1 A
+full-period headroom rule to the converter model for `rated-converter`. The
+original minimum under that condition was 3.066333 V.
+
+On `0f8836b` both searches ran again. `every-range` still **fails** its 3.0 V
+`rail-lowest` check limit in 343 of 2,807 cases (365 fall below the 3.04408 V
+transfer-gate minimum); the lowest found by the search is 2.907649 V for about
+28.5 µs below 3.0 V, and a bounded control on `0f8836b` around an earlier
+`0425b6b` point reached 2.907505 V, so the search result is not a proven worst
+case. `rated-converter` passes the 2,896 cases run under the 1 A rule, with
+3.066293 V as the lowest found by the search. The
+[study page](../../../docs/variability.md#example-the-garage-transfer) gives
+the details.
+
+The rule can exclude combinations that pass the modeled dropout check. One
+with 0.999 A of headroom gives 4.113994 V at 4.51 V in and 1 A out, within
+the Figure 8-10 test tolerance. The restricted search cannot establish actual
+dropout compliance, physical feasibility or production yield.
 
 ## Assumptions and missing evidence
 

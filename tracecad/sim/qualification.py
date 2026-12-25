@@ -184,6 +184,15 @@ def _model_reasons(ref: str, binding, components: dict, approval: dict) -> list[
     return reasons
 
 
+def _exploratory_reasons(spec: SimulationSpec) -> list[str]:
+    """Bench inputs that serve exploration and never carry a manufacturing decision."""
+    reasons = [f"bench {bench.id} does not record its whole transient" for bench in spec.testbenches
+               if bench.solver is not None and bench.solver.record_from_s]
+    reasons.extend(f"bench {bench.id} drives pins with an exploratory pad model"
+                   for bench in spec.testbenches if bench.pads)
+    return reasons
+
+
 def _override_reasons(spec: SimulationSpec) -> list[str]:
     """Passive values come from the BOM; no binding or corner may override them."""
     passive = {ref for ref, binding in spec.bindings.items() if binding.model in PASSIVE_MODELS}
@@ -193,7 +202,8 @@ def _override_reasons(spec: SimulationSpec) -> list[str]:
                if "value" in (spec.bindings[ref].parameters or {})]
     for bench in spec.testbenches:
         for corner in bench.corners:
-            if corner.variations or corner.source_resistance_ohm:
+            if (corner.variations or corner.source_resistance_ohm or corner.source_inductance_h
+                    or corner.load_scale):
                 reasons.append(f"corner {corner.id} uses exploratory physical variations")
             reasons.extend(f"corner {corner.id} overrides the BOM passive value of {ref}"
                            for ref, values in sorted(corner.parameters.items())
@@ -213,6 +223,12 @@ def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None
     reasons = []
     if spec.firmware is not None:
         reasons.append("firmware is unsupported for qualification")
+    if spec.couplings is not None:
+        reasons.append("firmware coupling is exploratory and unsupported for qualification")
+    if spec.interconnect is not None:
+        reasons.append("extracted interconnect is exploratory and unsupported for qualification")
+    for study in spec.studies or []:
+        reasons.append(f"study {study.id} is exploratory and unsupported for qualification")
     if not spec.testbenches:
         reasons.append("no testbenches to qualify")
     plan = inventory(spec)
@@ -257,6 +273,7 @@ def _static(design: dict) -> tuple[list[str], dict | None, SimulationSpec | None
     if set(approval["boundary_refs"]) != boundary:
         reasons.append("boundary ports must match the approved boundary refs exactly")
     reasons.extend(_override_reasons(spec))
+    reasons.extend(_exploratory_reasons(spec))
     components = {c.get("ref"): c for c in design.get("components", []) if isinstance(c, dict)}
     for ref, binding in spec.bindings.items():
         reasons.extend(_model_reasons(ref, binding, components, approval))

@@ -3,12 +3,14 @@
 import hashlib
 import json
 import shutil
+from dataclasses import dataclass
 from functools import lru_cache
 
 from . import models
 from .bench import evaluate
 from .connectivity import resolve_elements
 from .contracts import SimulationSpec
+from .devices import current_limitations, known_fault, versions
 from .firmware import replay
 
 DISPLAY_POINTS = 2000
@@ -44,10 +46,77 @@ def _corners(bench: dict) -> list[dict]:
     return bench.get("corners") or [{"id": "nominal"}]
 
 
+def _release_notices(models_by_ref: dict[str, dict]) -> list[dict]:
+    """Each known fault or correction once per identified part, separate from its released text."""
+    notices = []
+    for ref, model in sorted(models_by_ref.items()):
+        name = model["kind"]
+        if name not in models.DEVICES:
+            continue
+        version = model["version"]
+        prefix = f"{ref}: {model['id']} version {version}: "
+        if fault := known_fault(name, version):
+            notices.append({"code": "KNOWN_FAULT", "ref": ref, "message": prefix + fault})
+        if correction := versions(name)[version].get("limitation_correction"):
+            notices.append({"code": "LIMITATION_CORRECTION", "ref": ref, "message": prefix + correction["message"]})
+    return notices
+
+
+def _legacy_digests(design: dict, report: dict) -> dict[str, str] | None:
+    """Check the whole compilation, never a solver or a product of per-part versions."""
+    spec = design["simulation_spec"]
+    bindings = spec["bindings"]
+    if not report.get("compiled_sha256") or any(b["model"].startswith("private-") for b in bindings.values()):
+        return None
+    # The current and two previous releases cover the three generations of packaged devices.
+    for age in range(3):
+        candidate = dict(bindings)
+        for ref, binding in bindings.items():
+            if binding.get("digest") or binding["model"] not in models.DEVICES:
+                continue
+            releases = list(versions(binding["model"]).values())
+            if age and len(releases) > age:
+                candidate[ref] = {**binding, "digest": releases[-1 - age]["digest"]}
+        if age and candidate == bindings:
+            break
+        try:
+            _, _, compiled = _compile({**design, "simulation_spec": {**spec, "bindings": candidate}}, report["settings"])
+        except (ValueError, ArithmeticError):
+            continue
+        if _hash(compiled) == report["compiled_sha256"]:
+            return {ref: model["digest"] for ref, model in compiled["models"].items()}
+    return None
+
+
+def archived_diagnostics(report: dict, design: dict | None) -> list[dict]:
+    """Later notices only. A revision pins bindings, but does not pin their defaults."""
+    digests = report.get("models")
+    uncertain = False
+    if digests is None:
+        bindings = ((design or {}).get("simulation_spec") or {}).get("bindings", {})
+        digests = {ref: binding["digest"] for ref, binding in bindings.items() if binding.get("digest")}
+        uncertain = design is None
+        if any(ref not in digests and b["model"] in models.DEVICES and len(versions(b["model"])) > 1
+               for ref, b in bindings.items()):
+            reproduced = _legacy_digests(design, report)
+            uncertain = reproduced is None
+            if reproduced is not None:
+                digests = reproduced
+    released = {entry["digest"]: {"id": name, "kind": name, "version": version}
+                for name in models.DEVICES for version, entry in versions(name).items() if entry.get("digest")}
+    identified = {ref: released[digest] for ref, digest in digests.items() if digest in released}
+    stored = {(item["code"], item.get("ref")) for item in report.get("diagnostics", [])}
+    notices = [item for item in _release_notices(identified) if (item["code"], item["ref"]) not in stored]
+    if uncertain:
+        notices.append({"code": "UNKNOWN_MODEL_VERSION",
+                        "message": "Some model versions could not be recovered. Later fault notices may be missing."})
+    return notices
+
+
 def inspect_design(design: dict) -> dict:
     spec = design.get("simulation_spec") or {}
     bindings = spec.get("bindings", {})
-    parts, diagnostics, missing, unverified = [], [], [], []
+    parts, diagnostics, missing, unverified, resolved = [], [], [], [], {}
     terminals = total = 0
     for component in design["components"]:
         ref = component["ref"]
@@ -65,18 +134,21 @@ def inspect_design(design: dict) -> dict:
             parts.append({"ref": ref, "model": str(error), "fidelity": "unsupported", "source": ""})
             continue
         terminals += count
+        resolved[ref] = model
         if not model["verified"]:
             unverified.append(ref)
         behavioral = model["kind"] in models.DEVICES or model["kind"] in {"port", "digital", "regulator", "opamp", "comparator"}
         fidelity = "behavioral" if behavioral else "spice"
         parts.append({"ref": ref, "model": model["id"], "fidelity": fidelity,
-                      **{key: model[key] for key in ("digest", "source", "verified", "private", "effects", "limitations")}})
+                      **{key: model[key] for key in ("digest", "source", "verified", "private", "effects")},
+                      "limitations": current_limitations(model)})
     for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):
         diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: component removed"})
     benches = [{"id": b["id"], "corners": [c["id"] for c in _corners(b)]} for b in spec.get("testbenches", [])]
     defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
     if not benches:
         diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
+    diagnostics += _release_notices(resolved)
     if unverified:
         diagnostics.append({"code": "UNVERIFIED", "message": "Model approximations are exploratory; qualification requires independent evidence."})
     required = set(spec.get("requirements", {}))
@@ -122,8 +194,9 @@ def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
         from .backends import digital
 
         parts = resolve_elements(design, corner)
-        if not gates or any(p.kind not in {"port", "digital"} for p in parts) or bench["sources"] or bench["loads"]:
-            raise ValueError("DIGITAL_ONLY: use transient analysis for electrical components")
+        if (not gates or any(p.kind not in {"port", "digital"} for p in parts) or bench["sources"] or bench["loads"]
+                or spec.get("interconnect")):
+            raise ValueError("DIGITAL_ONLY: use transient analysis for electrical components and extracted copper")
         nets = {net for c in design["components"] for net in c["pins"].values() if net}
         if any(i.get("net") not in nets for i in bench["digital"]["events"] + bench["probes"]):
             raise ValueError("UNKNOWN_NET: every digital event and probe must target a circuit net")
@@ -142,10 +215,10 @@ def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
 
 
 def _blocked(error: ValueError, info: dict) -> dict:
-    message = str(error)[:500]
+    message, notes = str(error)[:500], getattr(error, "__notes__", [])
     code = message.partition(":")[0]
     return {"status": "unavailable", "engine": "none", "settings": {}, "axis": "s", "x": [],
-            "events": [], "checks": [], "traces": [], "limitations": [message, LIMIT],
+            "events": [], "checks": [], "traces": [], "limitations": [message, *notes, LIMIT],
             "coverage": info["coverage"], "diagnostics": [*info["diagnostics"], {
                 "code": code if code.isupper() else "SIMULATION_ERROR", "message": message}]}
 
@@ -175,10 +248,30 @@ def _display(wave: dict) -> dict:
             "limitations": [*wave["limitations"], "Display samples reduced; checks use full solver data."]}
 
 
-def run(design: dict, settings: dict) -> dict:
-    info = inspect_design(design)
+@dataclass(frozen=True)
+class Solution:
+    """One solved bench with every solver sample, for analysis beyond the stored report."""
+
+    bench: dict
+    corner: dict
+    compiled: dict
+    wave: dict
+    waveform_sha256: str
+
+    @property
+    def compiled_sha256(self) -> str:
+        return _hash(self.compiled)
+
+    def checks(self) -> list[dict]:
+        scopes = [set(m["effects"]) for m in self.compiled["models"].values() if m["kind"] != "port"]
+        effects = set.intersection(*scopes) if scopes else set()
+        return evaluate(self.bench, self.wave, sorted(effects & {self.bench["analysis"]}))
+
+
+def solve(design: dict, settings: dict) -> Solution:
+    """Solve the selected bench and corner, or raise ValueError with the reason it cannot run."""
+    bench, corner, compiled = _compile(design, settings)
     try:
-        bench, corner, compiled = _compile(design, settings)
         if bench["analysis"] == "digital":
             from .backends import digital
 
@@ -191,20 +284,32 @@ def run(design: dict, settings: dict) -> dict:
             from .backends import ngspice
 
             wave = ngspice.run(compiled, bench)
-        digest = _hash(wave)
-    except (ValueError, ArithmeticError) as error:
-        return _blocked(ValueError(str(error)), info)
-    manifests = compiled["models"].values()
-    scopes = [set(m["effects"]) for m in manifests if m["kind"] != "port"]
-    effects = set.intersection(*scopes) if scopes else set()
-    checks = evaluate(bench, wave, sorted(effects & {bench["analysis"]}))
+        return Solution(bench, corner, compiled, wave, _hash(wave))
+    except ArithmeticError as error:
+        raise ValueError(str(error)) from error
+    except ValueError as error:
+        # What the compiler noted often says why the solver stopped.
+        for note in compiled.get("limitations", []):
+            error.add_note(note)
+        raise
+
+
+def run(design: dict, settings: dict) -> dict:
+    info = inspect_design(design)
+    try:
+        solution = solve(design, settings)
+    except ValueError as error:
+        return _blocked(error, info)
+    compiled, wave = solution.compiled, solution.wave
     limitations = [LIMIT, *compiled.get("limitations", []), *wave["limitations"]]
-    limitations.extend(note for m in manifests for note in m["limitations"])
+    limitations.extend(note for m in compiled["models"].values() for note in current_limitations(m))
     if design["simulation_spec"].get("firmware"):
         limitations.append("Recorded GPIO replay, not live firmware execution or feedback.")
     if info["coverage"]["unverified"]:
         limitations.append("Unverified models: results apply to the declared approximations only.")
-    return _display({**wave, "status": "simulated", "waveform_sha256": digest, "compiled_sha256": _hash(compiled),
-                     "checks": checks, "limitations": list(dict.fromkeys(limitations)),
-                     "settings": {"bench": bench["id"], "corner": corner["id"]},
+    return _display({**wave, "status": "simulated", "waveform_sha256": solution.waveform_sha256,
+                     "compiled_sha256": solution.compiled_sha256,
+                     "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
+                     "checks": solution.checks(), "limitations": list(dict.fromkeys(limitations)),
+                     "settings": {"bench": solution.bench["id"], "corner": solution.corner["id"]},
                      "coverage": info["coverage"], "diagnostics": info["diagnostics"]})

@@ -79,5 +79,17 @@ def get_result(store, name: str, digest: str) -> dict:
     if row is None:
         raise FileNotFoundError("Result not found")
     result_id, revision, created, source, data = row
+    report = {**json.loads(zlib.decompress(data)), "revision": revision}
+    additional = []
+    if report.get("status") == "simulated" and "bench" in report.get("settings", {}):
+        from .sim.service import archived_diagnostics
+
+        design = None
+        if "models" not in report:
+            try:
+                design = store.inspect(name, revision)["design"]
+            except (OSError, ValueError):
+                pass
+        additional = archived_diagnostics(report, design)
     return {"id": result_id, "revision": revision, "created": _created(created), "source": source,
-            "report": {**json.loads(zlib.decompress(data)), "revision": revision}}
+            "report": report, "additional_diagnostics": additional}

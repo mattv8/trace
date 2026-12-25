@@ -1,0 +1,19 @@
+{
+  "layers": {
+    "F.Cu": [
+      0.0,
+      0.035
+    ],
+    "B.Cu": [
+      1.565,
+      0.035
+    ]
+  },
+  "resistivity_ohm_m": 1.72e-08,
+  "temperature_c": 20.0,
+  "via_plating_mm": 0.025,
+  "relative_uncertainty": 0.1,
+  "permittivity": [
+    4.5
+  ]
+}

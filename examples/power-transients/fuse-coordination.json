@@ -1,0 +1,232 @@
+{
+  "name": "fuse-coordination",
+  "width": 36,
+  "height": 24,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "Two 12 V branches share the main fuse F1. A short in one branch must open only its own fuse.",
+    "A zero-volt source behind a scheduled contact is the short circuit.",
+    "When F2 clears, the energy of the supply inductance goes into C2: branch B rises to about 20 V for some microseconds.",
+    "The case equal-fuses fails on purpose: F1 carries both branches, so a main fuse of the same rating opens first and takes the healthy branch down."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "12 V supply",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 3,
+      "y": 11,
+      "pins": {"1": "BUS", "2": "GND"}
+    },
+    {"ref": "F1", "value": "3A 32V", "mpn": "0466003.NR", "footprint": "Fuse:Fuse_1206_3216Metric", "x": 9, "y": 11, "pins": {"1": "BUS", "2": "MAIN"}},
+    {"ref": "F2", "value": "750mA 63V", "mpn": "0466.750NR", "footprint": "Fuse:Fuse_1206_3216Metric", "x": 17, "y": 6, "pins": {"1": "MAIN", "2": "OUT_A"}},
+    {"ref": "F3", "value": "750mA 63V", "mpn": "0466.750NR", "footprint": "Fuse:Fuse_1206_3216Metric", "x": 17, "y": 17, "pins": {"1": "MAIN", "2": "OUT_B"}},
+    {"ref": "C1", "value": "10uF 25V", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 24, "y": 6, "pins": {"1": "OUT_A", "2": "GND"}},
+    {"ref": "C2", "value": "10uF 25V", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 24, "y": 17, "pins": {"1": "OUT_B", "2": "GND"}},
+    {
+      "ref": "J2",
+      "value": "Branch A",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 32,
+      "y": 6,
+      "pins": {"1": "OUT_A", "2": "GND"}
+    },
+    {
+      "ref": "J3",
+      "value": "Branch B",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 32,
+      "y": 17,
+      "pins": {"1": "OUT_B", "2": "GND"}
+    }
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"output": "1", "ground": "2"}},
+      "J3": {"model": "port", "pin_map": {"output": "1", "ground": "2"}},
+      "F1": {
+        "model": "thermal_fuse",
+        "pin_map": {"p": "1", "n": "2"},
+        "parameters": {
+          "cold_resistance": 0.019,
+          "hot_ratio": 3.48,
+          "melting_i2t": 0.576,
+          "fusing_current": 5.07,
+          "melting_rise": 640.0,
+          "body_share": 0.394,
+          "body_time": 0.0765,
+          "board_share": 0.393,
+          "board_time": 15.4,
+          "open_resistance": 10000.0,
+          "opening_time": 1e-05
+        }
+      },
+      "F2": {"model": "fuse0466", "pin_map": {"p": "1", "n": "2"}},
+      "F3": {"model": "fuse0466", "pin_map": {"p": "1", "n": "2"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "selective": "A short in branch A opens F2 and leaves F1 intact.",
+      "healthy-branch": "Branch B has at least 10.8 V (12 V - 10 %), returns to it within 100 us of the short, and never exceeds the 25 V rating of C2.",
+      "insertion": "Littelfuse Fuseology: 100 000 pulses of 22 % of the melting I2t, at least 10 s apart. That is a melting fraction of 0.127 for F1 and 0.168 for F2 and F3.",
+      "overload": "Littelfuse 466 datasheet: 200 % of the rating opens the fuse within 5 s.",
+      "rated-current": "Littelfuse 466 datasheet: 100 % of the rating for at least 4 hours."
+    },
+    "testbenches": [
+      {
+        "id": "branch-short",
+        "analysis": "tran",
+        "duration_s": 0.003,
+        "step_s": 2e-07,
+        "sources": [
+          {"id": "supply", "net": "BUS", "kind": "dc", "value": 12.0, "resistance_ohm": 0.05, "inductance_h": 1e-06},
+          {
+            "id": "short",
+            "net": "OUT_A",
+            "kind": "dc",
+            "value": 0.0,
+            "contact": {"closed_s": [[0.001, 1.0]], "closed_ohm": 0.02, "open_ohm": 1000000000.0, "transition_s": 1e-07}
+          }
+        ],
+        "loads": [
+          {"id": "branch-a", "net": "OUT_A", "current": {"kind": "dc", "value": 0.3, "knee_v": 5.0}},
+          {"id": "branch-b", "net": "OUT_B", "current": {"kind": "dc", "value": 0.4, "knee_v": 5.0}}
+        ],
+        "probes": [
+          {"id": "branch-b", "kind": "voltage", "net": "OUT_B"},
+          {"id": "main-current", "kind": "device_current", "ref": "F1", "observable": "fuse"},
+          {"id": "branch-current", "kind": "device_current", "ref": "F2", "observable": "fuse"},
+          {"id": "main-opened", "kind": "device_state", "ref": "F1", "observable": "opened"},
+          {"id": "branch-opened", "kind": "device_state", "ref": "F2", "observable": "opened"},
+          {"id": "main-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
+          {"id": "branch-melting", "kind": "device_state", "ref": "F2", "observable": "melting"}
+        ],
+        "assertions": [
+          {"id": "branch-fuse-opens", "requirement": "selective", "probe": "branch-opened", "metric": "last", "minimum": 0.99},
+          {"id": "main-fuse-holds", "requirement": "selective", "probe": "main-opened", "metric": "max", "maximum": 0.01},
+          {"id": "branch-b-recovers", "requirement": "healthy-branch", "probe": "branch-b", "metric": "min", "start": 0.0011, "minimum": 10.8},
+          {"id": "branch-b-overshoot", "requirement": "healthy-branch", "probe": "branch-b", "metric": "max", "maximum": 25.0}
+        ],
+        "corners": [
+          {"id": "nominal", "variations": {"C1": {"esr_ohm": 0.05}, "C2": {"esr_ohm": 0.05}}},
+          {
+            "id": "equal-fuses",
+            "variations": {"C1": {"esr_ohm": 0.05}, "C2": {"esr_ohm": 0.05}},
+            "parameters": {
+              "F1": {
+                "cold_resistance": 0.106,
+                "hot_ratio": 1.9,
+                "melting_i2t": 0.0276,
+                "fusing_current": 1.17,
+                "melting_rise": 230.0,
+                "body_share": 0.53,
+                "body_time": 0.048,
+                "board_share": 0.29,
+                "board_time": 15.0,
+                "open_resistance": 10000.0,
+                "opening_time": 1e-05
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "switch-on",
+        "analysis": "tran",
+        "duration_s": 0.0005,
+        "step_s": 5e-08,
+        "initial_v": {"OUT_A": 0.0, "OUT_B": 0.0},
+        "sources": [
+          {
+            "id": "supply",
+            "net": "BUS",
+            "kind": "dc",
+            "value": 12.0,
+            "resistance_ohm": 0.05,
+            "inductance_h": 1e-06,
+            "contact": {"closed_s": [[1e-05, 1.0]], "closed_ohm": 0.02, "open_ohm": 1000000000.0, "transition_s": 1e-08}
+          }
+        ],
+        "loads": [
+          {"id": "branch-a", "net": "OUT_A", "current": {"kind": "dc", "value": 0.3, "knee_v": 5.0}},
+          {"id": "branch-b", "net": "OUT_B", "current": {"kind": "dc", "value": 0.4, "knee_v": 5.0}}
+        ],
+        "probes": [
+          {"id": "branch-b", "kind": "voltage", "net": "OUT_B"},
+          {"id": "main-current", "kind": "device_current", "ref": "F1", "observable": "fuse"},
+          {"id": "branch-current", "kind": "device_current", "ref": "F2", "observable": "fuse"},
+          {"id": "main-opened", "kind": "device_state", "ref": "F1", "observable": "opened"},
+          {"id": "branch-opened", "kind": "device_state", "ref": "F2", "observable": "opened"},
+          {"id": "main-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
+          {"id": "branch-melting", "kind": "device_state", "ref": "F2", "observable": "melting"}
+        ],
+        "assertions": [
+          {"id": "branch-b-supplied", "requirement": "healthy-branch", "probe": "branch-b", "metric": "last", "minimum": 10.8},
+          {"id": "main-margin", "requirement": "insertion", "probe": "main-melting", "metric": "max", "maximum": 0.127},
+          {"id": "branch-margin", "requirement": "insertion", "probe": "branch-melting", "metric": "max", "maximum": 0.168}
+        ],
+        "corners": [{"id": "nominal", "variations": {"C1": {"esr_ohm": 0.05}, "C2": {"esr_ohm": 0.05}}}]
+      },
+      {
+        "id": "overload",
+        "analysis": "tran",
+        "duration_s": 5.0,
+        "step_s": 0.001,
+        "sources": [{"id": "supply", "net": "BUS", "kind": "dc", "value": 12.0, "resistance_ohm": 0.05, "inductance_h": 1e-06}],
+        "loads": [
+          {
+            "id": "branch-a",
+            "net": "OUT_A",
+            "current": {"kind": "pwl", "value": 0.0, "knee_v": 5.0, "points": [[0.0, 0.0], [0.1, 0.0], [0.101, 1.5], [5.0, 1.5]]}
+          },
+          {"id": "branch-b", "net": "OUT_B", "current": {"kind": "dc", "value": 0.4, "knee_v": 5.0}}
+        ],
+        "probes": [
+          {"id": "branch-b", "kind": "voltage", "net": "OUT_B"},
+          {"id": "main-current", "kind": "device_current", "ref": "F1", "observable": "fuse"},
+          {"id": "branch-current", "kind": "device_current", "ref": "F2", "observable": "fuse"},
+          {"id": "main-opened", "kind": "device_state", "ref": "F1", "observable": "opened"},
+          {"id": "branch-opened", "kind": "device_state", "ref": "F2", "observable": "opened"},
+          {"id": "main-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
+          {"id": "branch-melting", "kind": "device_state", "ref": "F2", "observable": "melting"}
+        ],
+        "assertions": [
+          {"id": "branch-fuse-opens", "requirement": "overload", "probe": "branch-opened", "metric": "last", "minimum": 0.99},
+          {"id": "main-fuse-holds", "requirement": "selective", "probe": "main-opened", "metric": "max", "maximum": 0.01},
+          {"id": "branch-b-holds", "requirement": "healthy-branch", "probe": "branch-b", "metric": "min", "minimum": 10.8}
+        ],
+        "corners": [{"id": "nominal", "variations": {"C1": {"esr_ohm": 0.05}, "C2": {"esr_ohm": 0.05}}}]
+      },
+      {
+        "id": "rated-current",
+        "analysis": "tran",
+        "duration_s": 14400.0,
+        "step_s": 2.0,
+        "sources": [{"id": "supply", "net": "BUS", "kind": "dc", "value": 12.0, "resistance_ohm": 0.05, "inductance_h": 1e-06}],
+        "loads": [
+          {"id": "branch-a", "net": "OUT_A", "current": {"kind": "pwl", "value": 0.0, "knee_v": 5.0, "points": [[0.0, 0.0], [10.0, 0.75], [14400.0, 0.75]]}},
+          {"id": "branch-b", "net": "OUT_B", "current": {"kind": "dc", "value": 0.4, "knee_v": 5.0}}
+        ],
+        "probes": [
+          {"id": "branch-b", "kind": "voltage", "net": "OUT_B"},
+          {"id": "main-current", "kind": "device_current", "ref": "F1", "observable": "fuse"},
+          {"id": "branch-current", "kind": "device_current", "ref": "F2", "observable": "fuse"},
+          {"id": "main-opened", "kind": "device_state", "ref": "F1", "observable": "opened"},
+          {"id": "branch-opened", "kind": "device_state", "ref": "F2", "observable": "opened"},
+          {"id": "main-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
+          {"id": "branch-melting", "kind": "device_state", "ref": "F2", "observable": "melting"}
+        ],
+        "assertions": [
+          {"id": "rated-current-flows", "requirement": "rated-current", "probe": "branch-current", "metric": "last", "minimum": 0.7499},
+          {"id": "branch-fuse-holds", "requirement": "rated-current", "probe": "branch-opened", "metric": "max", "maximum": 0.01}
+        ],
+        "corners": [{"id": "nominal", "variations": {"C1": {"esr_ohm": 0.05}, "C2": {"esr_ohm": 0.05}}}]
+      }
+    ]
+  }
+}

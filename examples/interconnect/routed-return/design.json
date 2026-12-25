@@ -1,0 +1,224 @@
+{
+  "name": "routed-return",
+  "width": 50,
+  "height": 20,
+  "layers": 2,
+  "autoroute": true,
+  "notes": [
+    "Exploratory interconnect example, not a fabrication approval. J1 feeds C1 over two routed tracks: VIN mostly on the back copper, GND on the front. There is no plane.",
+    "stack.json declares the layer stack of a 1.6 mm two-layer board. The generated board does not contain it."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "Supply",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 5,
+      "y": 8,
+      "rotation": 0,
+      "pins": {
+        "1": "VIN",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C1",
+      "value": "1uF 50V",
+      "footprint": "Capacitor_SMD:C_1206_3216Metric",
+      "x": 42,
+      "y": 10,
+      "rotation": 270,
+      "pins": {
+        "1": "VIN",
+        "2": "GND"
+      }
+    }
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {
+        "model": "port",
+        "pin_map": {
+          "supply": "1",
+          "ground": "2"
+        }
+      },
+      "C1": {
+        "model": "capacitor",
+        "pin_map": {
+          "p": "1",
+          "n": "2"
+        }
+      }
+    },
+    "requirements": {
+      "ringing": "Source: closed form of a series RLC step with the extracted loop, 1 uF and 50 mohm: 27.6 % overshoot at 615 kHz. Source: illustrative limit for this example, not a device specification. The capacitor stays below 6.5 V."
+    },
+    "testbenches": [
+      {
+        "id": "step",
+        "analysis": "tran",
+        "duration_s": 4e-06,
+        "step_s": 5e-09,
+        "sources": [
+          {
+            "id": "supply",
+            "net": "VIN",
+            "kind": "pulse",
+            "value": 5.0,
+            "low": 0.0,
+            "rise_s": 1e-09,
+            "fall_s": 1e-09,
+            "width_s": 1.0,
+            "period_s": 2.0,
+            "resistance_ohm": 0.05
+          }
+        ],
+        "probes": [
+          {
+            "id": "input",
+            "kind": "voltage",
+            "net": "VIN"
+          },
+          {
+            "id": "capacitor",
+            "kind": "voltage",
+            "net": "VIN",
+            "at": {
+              "ref": "C1",
+              "pad": "1"
+            }
+          },
+          {
+            "id": "supply-current",
+            "kind": "current",
+            "source": "supply"
+          }
+        ],
+        "corners": [
+          {
+            "id": "nominal"
+          },
+          {
+            "id": "hot",
+            "temperature_c": 85.0
+          }
+        ],
+        "assertions": [
+          {
+            "id": "overshoot",
+            "requirement": "ringing",
+            "probe": "capacitor",
+            "metric": "max",
+            "maximum": 6.5
+          },
+          {
+            "id": "step-arrives",
+            "requirement": "ringing",
+            "probe": "capacitor",
+            "metric": "max",
+            "minimum": 5.0
+          }
+        ]
+      }
+    ],
+    "interconnect": [
+      {
+        "id": "feed",
+        "net": "VIN",
+        "return_net": "GND",
+        "anchor": "anchor",
+        "terminals": [
+          {
+            "node": "anchor",
+            "ref": "J1",
+            "pad": "1",
+            "returns_at": {
+              "ref": "J1",
+              "pad": "2"
+            }
+          },
+          {
+            "node": "C1-1",
+            "ref": "C1",
+            "pad": "1",
+            "returns_at": {
+              "ref": "C1",
+              "pad": "2"
+            }
+          }
+        ],
+        "branches": [
+          {
+            "id": "C1-1",
+            "start": "anchor",
+            "end": "C1-1",
+            "resistance_ohm": 0.13112606995021878,
+            "inductance_h": 5.73128258899344e-08,
+            "damping_ohm": 117.99395642745198
+          }
+        ],
+        "couplings": [],
+        "shunts": [
+          {
+            "node": "anchor",
+            "capacitance_f": 5.591871932956385e-13
+          },
+          {
+            "node": "C1-1",
+            "capacitance_f": 5.383389061939207e-13
+          }
+        ],
+        "provenance": {
+          "board_sha256": "660dd0f7e43482b3df29d22c142d3d8ec53b78d408d4524372191421692dcf37",
+          "stack_sha256": "27f96fb1b98428cec0d9ddf83fb687f2387e4be86abe7da1a89dfa3343e3511d",
+          "stack": {
+            "layers": {
+              "F.Cu": [
+                0.0,
+                0.035
+              ],
+              "B.Cu": [
+                1.565,
+                0.035
+              ]
+            },
+            "resistivity_ohm_m": 1.72e-08,
+            "temperature_c": 20.0,
+            "via_plating_mm": 0.025,
+            "relative_uncertainty": 0.1,
+            "permittivity": [
+              4.5
+            ]
+          },
+          "method": "trace-parasitics-6",
+          "temperature_c": 20.0,
+          "resistance": {
+            "low": 0.8528703551714423,
+            "high": 1.1
+          },
+          "fast_resistance": 2.0219497717086767,
+          "inductance": {
+            "low": 0.8951597728501616,
+            "high": 1.03
+          },
+          "capacitance": {
+            "low": 0.32727272727272727,
+            "high": 1.9081836737786046
+          },
+          "lowest_hz": 0.0,
+          "highest_hz": 10000000.0,
+          "assumptions": [
+            "The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad can shape its zones differently.",
+            "The return is routed copper. Its resistance and inductance are part of every loop.",
+            "Other nets count as open circuits. Closed loops beside the route would lower its inductance.",
+            "Pads are ideal. The component between a pad and its return pad is not part of the loop."
+          ],
+          "doubts": []
+        }
+      }
+    ]
+  }
+}

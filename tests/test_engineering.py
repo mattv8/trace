@@ -382,7 +382,7 @@ def test_a_design_without_rules_keeps_its_dump_and_digest():
     # Freeze the no-rules dumps independently of the rules in each example.
     expected = {
         "led-circuit": "daffa4e879e7e0a49578e4d63ac670f07f2c433d1ac936e3d337b28bc33dd949",
-        "garage-controller": "dea156253d0b47d31c3ce327d8dd918b33567a124988a5b85c913dc1d98f2e83",
+        "garage-controller": "4c8f42cab9f3ad903551fd045870cbd85fc3567cc35aaadd12664b935c8c61d6",
     }
     for name, digest in expected.items():
         data = example(name)

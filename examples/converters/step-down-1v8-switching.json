@@ -1,0 +1,143 @@
+{
+  "name": "step-down-1v8-switching",
+  "width": 47,
+  "height": 25,
+  "layers": 2,
+  "notes": [
+    "Exploratory converter example, not a physical design or fabrication approval. U7 is an invented controller: its parameters are illustrative and describe no product. Replace them with the values of the actual converter and state their source.",
+    "Switching model: every pulse of a short window. initial_load starts it near regulation.",
+    "R20 is an injection resistor for the loop response. R23 and R24 enable the converter at about 4.8 V.",
+    "docs/buck-model.md describes the models and their limits."
+  ],
+  "components": [
+    {"ref": "P1", "value": "12 V", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 5, "pins": {"1": "BUS12", "2": "GND"}},
+    {"ref": "P2", "value": "1.8 V", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 42, "y": 5, "pins": {"1": "CORE", "2": "GND"}},
+    {"ref": "U7", "value": "Step-down controller", "footprint": "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm", "x": 15, "y": 12, "pins": {"1": "ENABLE", "2": "FEEDBACK", "4": "GND", "6": "SWITCH", "7": "BUS12"}},
+    {"ref": "C10", "value": "22uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 9, "y": 8, "pins": {"1": "BUS12", "2": "GND"}},
+    {"ref": "L2", "value": "2.2uH", "footprint": "Inductor_SMD:L_7.3x7.3_H4.5", "x": 24, "y": 10, "pins": {"1": "SWITCH", "2": "CORE"}},
+    {"ref": "C11", "value": "47uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 32, "y": 8, "pins": {"1": "CORE", "2": "GND"}},
+    {"ref": "C12", "value": "47uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 32, "y": 12, "pins": {"1": "CORE", "2": "GND"}},
+    {"ref": "C13", "value": "22uF", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 37, "y": 10, "pins": {"1": "CORE", "2": "GND"}},
+    {"ref": "R20", "value": "10", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 30, "y": 18, "pins": {"1": "CORE", "2": "TAP"}},
+    {"ref": "R21", "value": "12.4k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 26, "y": 18, "pins": {"1": "TAP", "2": "FEEDBACK"}},
+    {"ref": "R22", "value": "10k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 22, "y": 18, "pins": {"1": "FEEDBACK", "2": "GND"}},
+    {"ref": "R23", "value": "100k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 9, "y": 16, "pins": {"1": "BUS12", "2": "ENABLE"}},
+    {"ref": "R24", "value": "33k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 9, "y": 20, "pins": {"1": "ENABLE", "2": "GND"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "P1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "P2": {"model": "port", "pin_map": {"output": "1", "ground": "2"}},
+      "U7": {
+        "model": "buck_switching",
+        "pin_map": {"vin": "7", "gnd": "4", "en": "1", "fb": "2", "sw": "6"},
+        "parameters": {
+          "switching_frequency": 500000.0,
+          "reference": 0.8,
+          "amplifier_gm": 0.0002,
+          "amplifier_resistance": 5000000.0,
+          "compensation_resistance": 20000.0,
+          "compensation_capacitance": 1.5e-09,
+          "compensation_hf_capacitance": 1e-11,
+          "current_gain": 10,
+          "slope_compensation": 1000000.0,
+          "peak_limit": 6,
+          "valley_limit": 4.5,
+          "minimum_peak": 0.6,
+          "zero_cross": 0.05,
+          "light_load_rise": 0.005,
+          "high_resistance": 0.04,
+          "low_resistance": 0.02,
+          "diode_voltage": 0.7,
+          "dead_time": 2e-08,
+          "minimum_on": 8e-08,
+          "minimum_off": 1e-07,
+          "maximum_on": 1e-05,
+          "soft_start": 0.002,
+          "uvlo_rising": 4,
+          "uvlo_falling": 3.6,
+          "enable_rising": 1.2,
+          "enable_falling": 1.1,
+          "quiescent": 0.0001,
+          "shutdown": 2e-06,
+          "overlap_time": 1e-08,
+          "switch_capacitance": 2e-10,
+          "gate_charge": 1e-08,
+          "initial_load": 3.0
+        }
+      },
+      "C10": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "L2": {"model": "inductor", "pin_map": {"p": "1", "n": "2"}},
+      "C11": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C12": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C13": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "R20": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R21": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R22": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R23": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "R24": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {"regulation": "Source: illustrative target of 2 % around 1.79 V, the value set by the divider and the 0.8 V reference.", "transient": "Source: illustrative target of 5 % for a step between 1.5 A and 3 A at 1.5 A/us.", "ripple": "Source: illustrative target of 15 mV peak to peak."},
+    "testbenches": [
+      {
+        "id": "ripple",
+        "analysis": "tran",
+        "duration_s": 0.00068,
+        "step_s": 4e-08,
+        "solver": {"record_from_s": 0.0006},
+        "initial_v": {"CORE": 1.792},
+        "sources": [{"id": "supply", "net": "BUS12", "kind": "dc", "value": 12}],
+        "loads": [{"id": "load", "net": "CORE", "current": {"kind": "dc", "value": 3.0, "knee_v": 0.3}}],
+        "probes": [
+          {"id": "output", "kind": "voltage", "net": "CORE"},
+          {"id": "switch-node", "kind": "voltage", "net": "SWITCH"},
+          {"id": "inductor", "kind": "device_current", "ref": "U7", "observable": "inductor"},
+          {"id": "input", "kind": "device_current", "ref": "U7", "observable": "input"}
+        ],
+        "corners": [
+          {"id": "full-load", "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}},
+          {"id": "high-line", "sources": {"supply": 15}, "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}},
+          {
+            "id": "light-load",
+            "load_scale": {"load": 0.05},
+            "parameters": {"U7": {"initial_load": 0.15}},
+            "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}
+          }
+        ],
+        "assertions": [{"id": "regulated", "requirement": "regulation", "probe": "output", "metric": "mean", "start": 0.000602, "minimum": 1.76, "maximum": 1.83}, {"id": "output-ripple", "requirement": "ripple", "probe": "output", "metric": "peak_to_peak", "start": 0.000602, "maximum": 0.015}]
+      },
+      {
+        "id": "load-step",
+        "analysis": "tran",
+        "duration_s": 0.001,
+        "step_s": 5e-08,
+        "initial_v": {"CORE": 1.792},
+        "sources": [{"id": "supply", "net": "BUS12", "kind": "dc", "value": 12}],
+        "loads": [{"id": "load", "net": "CORE", "current": {"kind": "pulse", "value": 3.0, "low": 1.5, "delay_s": 0.0006, "rise_s": 1e-06, "fall_s": 1e-06, "width_s": 0.0002, "period_s": 1.0, "knee_v": 0.3}}],
+        "probes": [
+          {"id": "output", "kind": "voltage", "net": "CORE"},
+          {"id": "switch-node", "kind": "voltage", "net": "SWITCH"},
+          {"id": "inductor", "kind": "device_current", "ref": "U7", "observable": "inductor"},
+          {"id": "input", "kind": "device_current", "ref": "U7", "observable": "input"}
+        ],
+        "corners": [{"id": "nominal", "parameters": {"U7": {"initial_load": 1.5}}, "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}}],
+        "assertions": [{"id": "step-happens", "requirement": "transient", "probe": "inductor", "metric": "max", "minimum": 3.0}, {"id": "undershoot", "requirement": "transient", "probe": "output", "metric": "min", "minimum": 1.71}, {"id": "overshoot", "requirement": "transient", "probe": "output", "metric": "max", "maximum": 1.88}]
+      },
+      {
+        "id": "loop-injection",
+        "analysis": "tran",
+        "duration_s": 0.00092,
+        "step_s": 4e-08,
+        "solver": {"record_from_s": 0.00052},
+        "initial_v": {"CORE": 1.792},
+        "sources": [{"id": "supply", "net": "BUS12", "kind": "dc", "value": 12}, {"id": "inject", "net": "TAP", "return_net": "CORE", "kind": "sine", "value": 0, "resistance_ohm": 0.001, "amplitude": 0.0072, "frequency_hz": 25000}],
+        "loads": [{"id": "load", "net": "CORE", "current": {"kind": "dc", "value": 3.0, "knee_v": 0.3}}],
+        "probes": [{"id": "returned", "kind": "voltage", "net": "CORE"}, {"id": "injected", "kind": "voltage", "net": "TAP"}],
+        "corners": [{"id": "full-load", "variations": {"L2": {"esr_ohm": 0.008}, "C11": {"derating": 0.9, "esr_ohm": 0.003}, "C12": {"derating": 0.9, "esr_ohm": 0.003}, "C13": {"derating": 0.9, "esr_ohm": 0.004}}}],
+        "assertions": [{"id": "regulated", "requirement": "regulation", "probe": "returned", "metric": "mean", "start": 0.000522, "minimum": 1.76, "maximum": 1.83}]
+      }
+    ]
+  }
+}

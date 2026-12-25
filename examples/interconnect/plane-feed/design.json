@@ -1,0 +1,520 @@
+{
+  "name": "plane-feed",
+  "width": 50,
+  "height": 18,
+  "layers": 4,
+  "autoroute": true,
+  "notes": [
+    "Exploratory interconnect example, not a fabrication approval. J1 feeds J2 across the board. The feed drops to the back copper and returns, and branches to C1. Ground is the In1.Cu plane.",
+    "stack.json declares the layer stack: 0.2 mm prepreg to the plane, 35 um outer and 17.5 um inner copper. The generated board does not contain it."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "Supply",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 5,
+      "y": 10,
+      "rotation": 0,
+      "pins": {
+        "1": "V5",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "C1",
+      "value": "10uF 25V",
+      "footprint": "Capacitor_SMD:C_1206_3216Metric",
+      "x": 26,
+      "y": 7,
+      "rotation": 90,
+      "pins": {
+        "1": "V5",
+        "2": "GND"
+      }
+    },
+    {
+      "ref": "J2",
+      "value": "Load",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 44,
+      "y": 10,
+      "rotation": 0,
+      "pins": {
+        "1": "V5",
+        "2": "GND"
+      }
+    }
+  ],
+  "routing": {
+    "fingerprint": "c7e7fc197eef38fa2781aff206feae4b59340ec6b011e64c07e94ac70efd4881",
+    "segments": [
+      [
+        "V5",
+        5,
+        10,
+        12,
+        10,
+        "F.Cu"
+      ],
+      [
+        "V5",
+        12,
+        10,
+        20,
+        10,
+        "B.Cu"
+      ],
+      [
+        "V5",
+        20,
+        10,
+        30,
+        10,
+        "F.Cu"
+      ],
+      [
+        "V5",
+        30,
+        10,
+        44,
+        10,
+        "F.Cu"
+      ],
+      [
+        "V5",
+        30,
+        10,
+        30,
+        5.5,
+        "F.Cu"
+      ],
+      [
+        "V5",
+        30,
+        5.5,
+        26.2,
+        5.5,
+        "F.Cu"
+      ],
+      [
+        "GND",
+        25.5,
+        8.5,
+        23.5,
+        8.5,
+        "F.Cu"
+      ]
+    ],
+    "vias": [
+      [
+        "V5",
+        12,
+        10
+      ],
+      [
+        "V5",
+        20,
+        10
+      ],
+      [
+        "GND",
+        23.5,
+        8.5
+      ]
+    ]
+  },
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {
+        "model": "port",
+        "pin_map": {
+          "supply": "1",
+          "ground": "2"
+        }
+      },
+      "J2": {
+        "model": "port",
+        "pin_map": {
+          "load": "1",
+          "ground": "2"
+        }
+      },
+      "C1": {
+        "model": "capacitor",
+        "pin_map": {
+          "p": "1",
+          "n": "2"
+        }
+      }
+    },
+    "requirements": {
+      "load-voltage": "Source: illustrative limit for this example, not a device specification. The load pad keeps 4.75 V (5 V - 5 %) while its current steps by 1 A.",
+      "insertion-stress": "Source: illustrative limit for this example, not a device specification. Plugging in a live 5 V supply keeps the load pad below 8 V."
+    },
+    "testbenches": [
+      {
+        "id": "load-step",
+        "analysis": "tran",
+        "duration_s": 4e-06,
+        "step_s": 1e-09,
+        "sources": [
+          {
+            "id": "supply",
+            "net": "V5",
+            "kind": "dc",
+            "value": 5.0,
+            "resistance_ohm": 0.02
+          }
+        ],
+        "loads": [
+          {
+            "id": "device",
+            "net": "V5",
+            "at": {
+              "ref": "J2",
+              "pad": "1"
+            },
+            "current": {
+              "kind": "pulse",
+              "value": 1.1,
+              "low": 0.1,
+              "delay_s": 5e-07,
+              "rise_s": 5e-08,
+              "fall_s": 5e-08,
+              "width_s": 2e-06,
+              "period_s": 0.001,
+              "knee_v": 1.0
+            }
+          }
+        ],
+        "probes": [
+          {
+            "id": "input",
+            "kind": "voltage",
+            "net": "V5"
+          },
+          {
+            "id": "decoupler",
+            "kind": "voltage",
+            "net": "V5",
+            "at": {
+              "ref": "C1",
+              "pad": "1"
+            }
+          },
+          {
+            "id": "load",
+            "kind": "voltage",
+            "net": "V5",
+            "at": {
+              "ref": "J2",
+              "pad": "1"
+            }
+          },
+          {
+            "id": "supply-current",
+            "kind": "current",
+            "source": "supply"
+          }
+        ],
+        "corners": [
+          {
+            "id": "nominal"
+          },
+          {
+            "id": "hot",
+            "temperature_c": 85.0
+          },
+          {
+            "id": "least-damped",
+            "interconnect_scale": {
+              "feed": {
+                "resistance": 0.8,
+                "inductance": 1.161
+              }
+            }
+          },
+          {
+            "id": "mounted-capacitor",
+            "variations": {
+              "C1": {
+                "derating": 0.8,
+                "esr_ohm": 0.005,
+                "esl_h": 1e-09
+              }
+            }
+          }
+        ],
+        "assertions": [
+          {
+            "id": "load-stays-in-range",
+            "requirement": "load-voltage",
+            "probe": "load",
+            "metric": "min",
+            "minimum": 4.75
+          },
+          {
+            "id": "step-happens",
+            "requirement": "load-voltage",
+            "probe": "supply-current",
+            "metric": "peak_abs",
+            "minimum": 1.0
+          }
+        ]
+      },
+      {
+        "id": "hot-plug",
+        "analysis": "tran",
+        "duration_s": 6e-05,
+        "step_s": 2e-08,
+        "sources": [
+          {
+            "id": "supply",
+            "net": "V5",
+            "kind": "dc",
+            "value": 5.0,
+            "resistance_ohm": 0.03,
+            "inductance_h": 5e-07,
+            "contact": {
+              "closed_s": [
+                [
+                  1e-06,
+                  1.0
+                ]
+              ],
+              "closed_ohm": 0.005,
+              "open_ohm": 1000000000.0,
+              "transition_s": 1e-08
+            }
+          }
+        ],
+        "initial_v": {
+          "V5": 0.0
+        },
+        "loads": [
+          {
+            "id": "device",
+            "net": "V5",
+            "at": {
+              "ref": "J2",
+              "pad": "1"
+            },
+            "resistance_ohm": 50.0
+          }
+        ],
+        "probes": [
+          {
+            "id": "input",
+            "kind": "voltage",
+            "net": "V5"
+          },
+          {
+            "id": "decoupler",
+            "kind": "voltage",
+            "net": "V5",
+            "at": {
+              "ref": "C1",
+              "pad": "1"
+            }
+          },
+          {
+            "id": "load",
+            "kind": "voltage",
+            "net": "V5",
+            "at": {
+              "ref": "J2",
+              "pad": "1"
+            }
+          },
+          {
+            "id": "supply-current",
+            "kind": "current",
+            "source": "supply"
+          }
+        ],
+        "corners": [
+          {
+            "id": "nominal"
+          },
+          {
+            "id": "hot",
+            "temperature_c": 85.0
+          },
+          {
+            "id": "least-damped",
+            "interconnect_scale": {
+              "feed": {
+                "resistance": 0.8,
+                "inductance": 1.161
+              }
+            }
+          },
+          {
+            "id": "mounted-capacitor",
+            "variations": {
+              "C1": {
+                "derating": 0.8,
+                "esr_ohm": 0.005,
+                "esl_h": 1e-09
+              }
+            }
+          }
+        ],
+        "assertions": [
+          {
+            "id": "load-is-not-overstressed",
+            "requirement": "insertion-stress",
+            "probe": "load",
+            "metric": "max",
+            "maximum": 8.0
+          },
+          {
+            "id": "load-is-supplied",
+            "requirement": "load-voltage",
+            "probe": "load",
+            "metric": "last",
+            "minimum": 4.75
+          }
+        ]
+      }
+    ],
+    "interconnect": [
+      {
+        "id": "feed",
+        "net": "V5",
+        "return_net": "GND",
+        "anchor": "anchor",
+        "terminals": [
+          {
+            "node": "anchor",
+            "ref": "J1",
+            "pad": "1",
+            "returns_at": {
+              "ref": "J1",
+              "pad": "2"
+            }
+          },
+          {
+            "node": "J2-1",
+            "ref": "J2",
+            "pad": "1",
+            "returns_at": {
+              "ref": "J2",
+              "pad": "2"
+            }
+          },
+          {
+            "node": "C1-1",
+            "ref": "C1",
+            "pad": "1",
+            "returns_at": {
+              "ref": "C1",
+              "pad": "2"
+            }
+          }
+        ],
+        "branches": [
+          {
+            "id": "J2-1",
+            "start": "anchor",
+            "end": "J2-1",
+            "resistance_ohm": 0.06909673935142094,
+            "inductance_h": 1.787385756832752e-08,
+            "damping_ohm": 31.371704036034288
+          },
+          {
+            "id": "C1-1",
+            "start": "anchor",
+            "end": "C1-1",
+            "resistance_ohm": 0.06201955137089445,
+            "inductance_h": 1.6529170147175727e-08,
+            "damping_ohm": 30.73970784536106
+          }
+        ],
+        "couplings": [
+          {
+            "first": "C1-1",
+            "second": "J2-1",
+            "resistance_ohm": 0.044567239143180705,
+            "inductance_h": 1.2733359650174846e-08
+          }
+        ],
+        "shunts": [
+          {
+            "node": "anchor",
+            "capacitance_f": 1.977776821029172e-12
+          },
+          {
+            "node": "J2-1",
+            "capacitance_f": 1.9307706583849403e-12
+          },
+          {
+            "node": "C1-1",
+            "capacitance_f": 2.153830380683564e-12
+          }
+        ],
+        "provenance": {
+          "board_sha256": "5feebcaee7009f8cb574080be9e102d085e49e6748f515ad1a9195c07ac32941",
+          "stack_sha256": "5879be145e97b32a8c153190d481d5200e8dfc25759454bc91256a6e7f3ee2ee",
+          "stack": {
+            "layers": {
+              "F.Cu": [
+                0.0,
+                0.035
+              ],
+              "In1.Cu": [
+                0.235,
+                0.0175
+              ],
+              "In2.Cu": [
+                1.3475,
+                0.0175
+              ],
+              "B.Cu": [
+                1.565,
+                0.035
+              ]
+            },
+            "resistivity_ohm_m": 1.72e-08,
+            "temperature_c": 20.0,
+            "via_plating_mm": 0.025,
+            "relative_uncertainty": 0.1,
+            "permittivity": [
+              4.4,
+              4.6,
+              4.4
+            ]
+          },
+          "method": "trace-parasitics-6",
+          "temperature_c": 20.0,
+          "resistance": {
+            "low": 0.7952118855310005,
+            "high": 1.1067219760624192
+          },
+          "fast_resistance": 2.2189792651879667,
+          "inductance": {
+            "low": 0.6911776287678294,
+            "high": 1.161930384157993
+          },
+          "capacitance": {
+            "low": 0.6362100374103404,
+            "high": 1.8038626957920136
+          },
+          "lowest_hz": 2200756.885427889,
+          "highest_hz": 10000000.0,
+          "assumptions": [
+            "The values describe the copper as saved in the board file. After a change of parts, tracks or rules, a refill in KiCad can shape its zones differently.",
+            "Return current flows in the In1.Cu plane, whose resistance is part of every loop. Below 2201 kHz it spreads and the loop inductance rises.",
+            "Plane holes and edges could add up to 12.6% to an inductance. Other copper on the route's side of the plane could take up to 4.9% if all of it formed closed loops.",
+            "Only the shortest ground copper from each return pad to the plane counts. More of it lowers the loop.",
+            "Pads are ideal. The component between a pad and its return pad is not part of the loop."
+          ],
+          "doubts": []
+        }
+      }
+    ]
+  }
+}

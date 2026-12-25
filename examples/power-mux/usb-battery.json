@@ -1,0 +1,166 @@
+{
+  "name": "usb-battery-mux",
+  "width": 32,
+  "height": 22,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "U1 runs in highest-input mode: MODE is grounded and a low PR1 enables it. USB wins while it is plugged in, the cell takes over when USB has fallen 0.2 V below it.",
+    "Cell charging and protection are outside this example.",
+    "The cases low-cell-little-storage and hunting fail on purpose: one has too little storage for the gap, the other two weak inputs of the same voltage, which the part keeps swapping."
+  ],
+  "components": [
+    {"ref": "J1", "value": "USB 5 V", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 5, "pins": {"1": "VUSB", "2": "GND"}},
+    {"ref": "J2", "value": "Li-ion cell", "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical", "x": 4, "y": 16, "pins": {"1": "VCELL", "2": "GND"}},
+    {
+      "ref": "J3",
+      "value": "System",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical",
+      "x": 28,
+      "y": 10,
+      "pins": {"1": "VSYS", "2": "GND", "3": "DISABLE"}
+    },
+    {
+      "ref": "U1",
+      "value": "TPS2116",
+      "mpn": "TPS2116DRLR",
+      "non_programmable": {"mpn": "TPS2116DRLR", "reason": "Power multiplexer set by its pin wiring. It runs no firmware.", "source": "https://www.ti.com/lit/ds/symlink/tps2116.pdf"},
+      "footprint": "Package_TO_SOT_SMD:SOT-583-8",
+      "x": 16,
+      "y": 10,
+      "pins": {"1": "GND", "2": "VSYS", "3": "VUSB", "4": "DISABLE", "5": "GND", "6": "VCELL", "7": "VSYS", "8": ""}
+    },
+    {"ref": "R1", "value": "100k", "footprint": "Resistor_SMD:R_0603_1608Metric", "x": 16, "y": 17, "pins": {"1": "DISABLE", "2": "GND"}},
+    {"ref": "C1", "value": "10uF 16V", "footprint": "Capacitor_SMD:C_0805_2012Metric", "x": 10, "y": 5, "pins": {"1": "VUSB", "2": "GND"}},
+    {"ref": "C2", "value": "10uF 10V", "footprint": "Capacitor_SMD:C_0805_2012Metric", "x": 10, "y": 16, "pins": {"1": "VCELL", "2": "GND"}},
+    {"ref": "C3", "value": "47uF 10V", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 22, "y": 14, "pins": {"1": "VSYS", "2": "GND"}}
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"usb": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"cell": "1", "ground": "2"}},
+      "J3": {"model": "port", "pin_map": {"system": "1", "ground": "2", "disable": "3"}},
+      "U1": {"model": "tps2116", "pin_map": {"gnd": "1", "out1": "2", "in1": "3", "pr1": "4", "mode": "5", "in2": "6", "out2": "7"}},
+      "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C3": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "system-supply": "Assumed input limit of a downstream 2.5 V regulator: VSYS stays at or above 2.8 V while either source is present.",
+      "isolation": "Neither source may feed the other or a disabled output. Off-state leakage of the part is not modelled; 1 uA is a numerical limit.",
+      "single-transfer": "One supply change must cause one transfer. TI SLVSGZ5A section 7.3.2 advises against highest-input mode for two inputs of the same voltage."
+    },
+    "testbenches": [
+      {
+        "id": "usb-unplugged",
+        "analysis": "tran",
+        "duration_s": 0.003,
+        "step_s": 2e-05,
+        "sources": [
+          {
+            "id": "usb",
+            "net": "VUSB",
+            "kind": "dc",
+            "value": 5.0,
+            "resistance_ohm": 0.1,
+            "contact": {"closed_s": [[0, 0.001]], "closed_ohm": 0.05, "open_ohm": 10000000.0, "transition_s": 1e-06}
+          },
+          {"id": "cell", "net": "VCELL", "kind": "dc", "value": 3.8, "resistance_ohm": 0.1}
+        ],
+        "loads": [{"id": "system", "net": "VSYS", "current": {"kind": "dc", "value": 0.4, "knee_v": 1.0}}],
+        "probes": [
+          {"id": "system-rail", "kind": "voltage", "net": "VSYS"},
+          {"id": "usb-input", "kind": "voltage", "net": "VUSB"},
+          {"id": "usb-current", "kind": "device_current", "ref": "U1", "observable": "primary"},
+          {"id": "cell-current", "kind": "device_current", "ref": "U1", "observable": "secondary"}
+        ],
+        "corners": [
+          {"id": "nominal", "variations": {"C3": {"derating": 0.5}}},
+          {"id": "low-cell", "sources": {"cell": 3.3}, "source_resistance_ohm": {"cell": 0.25}, "variations": {"C3": {"derating": 0.5}}},
+          {"id": "low-cell-little-storage", "sources": {"cell": 3.3}, "source_resistance_ohm": {"cell": 0.25}, "variations": {"C3": {"derating": 0.1}}}
+        ],
+        "assertions": [
+          {"id": "rail-minimum", "requirement": "system-supply", "probe": "system-rail", "metric": "min", "minimum": 2.8},
+          {"id": "cell-carries-load", "requirement": "system-supply", "probe": "cell-current", "metric": "last", "minimum": 0.39, "maximum": 0.41},
+          {"id": "no-current-into-cell", "requirement": "isolation", "probe": "cell-current", "metric": "min", "minimum": -1e-06}
+        ]
+      },
+      {
+        "id": "usb-plugged-in",
+        "analysis": "tran",
+        "duration_s": 0.003,
+        "step_s": 2e-05,
+        "sources": [
+          {
+            "id": "usb",
+            "net": "VUSB",
+            "kind": "dc",
+            "value": 5.0,
+            "resistance_ohm": 0.1,
+            "contact": {"closed_s": [[0.001, 0.0014], [0.00145, 0.005]], "closed_ohm": 0.05, "open_ohm": 10000000.0, "transition_s": 1e-06}
+          },
+          {"id": "cell", "net": "VCELL", "kind": "dc", "value": 3.8, "resistance_ohm": 0.1}
+        ],
+        "loads": [{"id": "system", "net": "VSYS", "current": {"kind": "dc", "value": 0.4, "knee_v": 1.0}}],
+        "probes": [
+          {"id": "system-rail", "kind": "voltage", "net": "VSYS"},
+          {"id": "usb-input", "kind": "voltage", "net": "VUSB"},
+          {"id": "usb-current", "kind": "device_current", "ref": "U1", "observable": "primary"},
+          {"id": "cell-current", "kind": "device_current", "ref": "U1", "observable": "secondary"}
+        ],
+        "initial_v": {"VUSB": 0.0, "VCELL": 3.76, "VSYS": 3.744},
+        "corners": [{"id": "bouncing-plug", "variations": {"C3": {"derating": 0.5}}}],
+        "assertions": [
+          {"id": "rail-minimum", "requirement": "system-supply", "probe": "system-rail", "metric": "min", "minimum": 2.8},
+          {"id": "usb-carries-load", "requirement": "system-supply", "probe": "usb-current", "metric": "last", "minimum": 0.39, "maximum": 0.41},
+          {"id": "no-current-into-cell", "requirement": "isolation", "probe": "cell-current", "metric": "min", "minimum": -1e-06},
+          {"id": "one-takeover", "requirement": "single-transfer", "probe": "cell-current", "metric": "pulse_count", "start": 0.0001, "threshold": 0.2, "maximum": 0}
+        ]
+      },
+      {
+        "id": "disabled",
+        "analysis": "tran",
+        "duration_s": 0.006,
+        "step_s": 2e-05,
+        "sources": [
+          {"id": "usb", "net": "VUSB", "kind": "dc", "value": 5.0, "resistance_ohm": 0.1},
+          {"id": "cell", "net": "VCELL", "kind": "dc", "value": 3.8, "resistance_ohm": 0.1},
+          {"id": "disable", "net": "DISABLE", "kind": "pwl", "value": 0.0, "points": [[0, 0.0], [0.001, 0.0], [0.001001, 3.3]], "resistance_ohm": 100.0}
+        ],
+        "loads": [{"id": "system", "net": "VSYS", "resistance_ohm": 12.0}],
+        "probes": [
+          {"id": "system-rail", "kind": "voltage", "net": "VSYS"},
+          {"id": "usb-input", "kind": "voltage", "net": "VUSB"},
+          {"id": "usb-current", "kind": "device_current", "ref": "U1", "observable": "primary"},
+          {"id": "cell-current", "kind": "device_current", "ref": "U1", "observable": "secondary"}
+        ],
+        "assertions": [
+          {"id": "rail-before", "requirement": "system-supply", "probe": "system-rail", "metric": "at", "at": 0.0005, "minimum": 2.8},
+          {"id": "output-off", "requirement": "isolation", "probe": "system-rail", "metric": "last", "maximum": 0.05},
+          {"id": "usb-disconnected", "requirement": "isolation", "probe": "usb-current", "metric": "peak_abs", "start": 0.0011, "maximum": 1e-06},
+          {"id": "cell-disconnected", "requirement": "isolation", "probe": "cell-current", "metric": "peak_abs", "start": 0.0011, "maximum": 1e-06}
+        ]
+      },
+      {
+        "id": "equal-weak-sources",
+        "analysis": "tran",
+        "duration_s": 0.0005,
+        "step_s": 2e-05,
+        "sources": [{"id": "usb", "net": "VUSB", "kind": "dc", "value": 3.8, "resistance_ohm": 0.5}, {"id": "cell", "net": "VCELL", "kind": "dc", "value": 3.8, "resistance_ohm": 0.5}],
+        "initial_v": {"VSYS": 3.4},
+        "loads": [{"id": "system", "net": "VSYS", "current": {"kind": "dc", "value": 0.8, "knee_v": 1.0}}],
+        "probes": [
+          {"id": "system-rail", "kind": "voltage", "net": "VSYS"},
+          {"id": "usb-input", "kind": "voltage", "net": "VUSB"},
+          {"id": "usb-current", "kind": "device_current", "ref": "U1", "observable": "primary"},
+          {"id": "cell-current", "kind": "device_current", "ref": "U1", "observable": "secondary"}
+        ],
+        "corners": [{"id": "hunting", "variations": {"C3": {"derating": 0.5}}}],
+        "assertions": [{"id": "one-takeover", "requirement": "single-transfer", "probe": "cell-current", "metric": "pulse_count", "threshold": 0.4, "maximum": 1}]
+      }
+    ]
+  }
+}

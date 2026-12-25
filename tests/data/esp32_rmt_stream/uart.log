@@ -1,0 +1,21 @@
+ets Jul 29 2019 12:21:46
+
+rst:0x1 (POWERON_RESET),boot:0x12 (SPI_FAST_FLASH_BOOT)
+configsip: 0, SPIWP:0xee
+clk_drv:0x00,q_drv:0x00,d_drv:0x00,cs0_drv:0x00,hd_drv:0x00,wp_drv:0x00
+mode:DIO, clock div:1
+load:0x3fff0030,len:1344
+load:0x40078000,len:13964
+load:0x40080400,len:3600
+entry 0x400805f0
+E (225) psram: PSRAM ID read error: 0x00000000
+LAB_RMT_STREAM strip 480 0 15
+LAB_RMT_STREAM ramp 63 0 2
+LAB_RMT_STREAM ramp 64 0 2
+LAB_RMT_STREAM ramp 65 0 3
+LAB_RMT_STREAM ramp 96 0 3
+LAB_RMT_STREAM ramp 128 0 4
+LAB_RMT_STREAM ramp 200 0 7
+LAB_RMT_STREAM remote 102 0 4
+LAB_RMT_STREAM both 782 0 26
+LAB_RMT_STREAM DONE

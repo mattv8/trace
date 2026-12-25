@@ -12,6 +12,17 @@ class Element:
     manifest: dict
 
 
+@dataclass(frozen=True)
+class Wiring:
+    """Circuit elements after the interconnect has split their nets."""
+
+    parts: list[Element]
+    lines: list[str]
+    pins: dict[tuple[str, str], str]
+    links: list[tuple[str, str]]
+    limitations: list[str]
+
+
 def graph(design: dict) -> dict:
     """Map named nets to solver nodes, retaining intentional unconnected pads."""
     ground = (design.get("simulation_spec") or {}).get("ground")

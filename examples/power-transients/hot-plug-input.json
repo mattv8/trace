@@ -1,0 +1,195 @@
+{
+  "name": "hot-plug-input",
+  "width": 36,
+  "height": 24,
+  "layers": 2,
+  "notes": [
+    "Simulation example, not a reviewed product design. The board is unrouted.",
+    "A live 12 V adapter is plugged into a fused input with a ceramic capacitor, a damping electrolytic and a suppressor.",
+    "The case damping-missing fails on purpose: without the resistance of C2 the cable and C1 ring above the converter's limit.",
+    "The case wrong-adapter/small-suppressor fails on purpose: a 24 V adapter drives D1 past its pulse rating within 2 ms, while the current stays too small to open F1.",
+    "The case wrong-adapter/large-suppressor is an illustration: an SMCJ15A clamps lower, so more current flows and F1 opens after 0.8 ms. Its stress index uses the pulse rating curve of the small SMAJ series, scaled to 1500 W, because the curve of the SMCJ series was not compared. No index predicts that a part survives."
+  ],
+  "components": [
+    {
+      "ref": "J1",
+      "value": "12 V adapter",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 4,
+      "y": 6,
+      "pins": {"1": "JACK", "2": "GND"}
+    },
+    {"ref": "F1", "value": "3A 32V", "mpn": "0466003.NR", "footprint": "Fuse:Fuse_1206_3216Metric", "x": 11, "y": 6, "pins": {"1": "JACK", "2": "VIN"}},
+    {"ref": "D1", "value": "SMAJ15A", "mpn": "SMAJ15A", "footprint": "Diode_SMD:D_SMA", "x": 16, "y": 11, "pins": {"1": "VIN", "2": "GND"}},
+    {"ref": "C1", "value": "22uF 25V", "footprint": "Capacitor_SMD:C_1210_3225Metric", "x": 21, "y": 11, "pins": {"1": "VIN", "2": "GND"}},
+    {"ref": "C2", "value": "47uF 35V", "footprint": "Capacitor_SMD:CP_Elec_6.3x5.8", "x": 27, "y": 11, "pins": {"1": "VIN", "2": "GND"}},
+    {
+      "ref": "J2",
+      "value": "To converter",
+      "footprint": "Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical",
+      "x": 32,
+      "y": 6,
+      "pins": {"1": "VIN", "2": "GND"}
+    }
+  ],
+  "simulation_spec": {
+    "version": 1,
+    "ground": "GND",
+    "bindings": {
+      "J1": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "J2": {"model": "port", "pin_map": {"supply": "1", "ground": "2"}},
+      "F1": {
+        "model": "thermal_fuse",
+        "pin_map": {"p": "1", "n": "2"},
+        "parameters": {
+          "cold_resistance": 0.019,
+          "hot_ratio": 3.48,
+          "melting_i2t": 0.576,
+          "fusing_current": 5.07,
+          "melting_rise": 640.0,
+          "body_share": 0.394,
+          "body_time": 0.0765,
+          "board_share": 0.393,
+          "board_time": 15.4,
+          "open_resistance": 10000.0,
+          "opening_time": 1e-05
+        }
+      },
+      "D1": {
+        "model": "tvs",
+        "pin_map": {"k": "1", "a": "2"},
+        "parameters": {"breakdown_voltage": 17.6, "dynamic_resistance": 0.089, "heating_rise": 4.97, "surge_power": 400.0, "breakdown_tempco": 0.001}
+      },
+      "C1": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}},
+      "C2": {"model": "capacitor", "pin_map": {"p": "1", "n": "2"}}
+    },
+    "requirements": {
+      "plugged-in": "A condition of the case, not a limit of the design: the 12 V of the adapter have arrived, less the 0.12 V that 0.5 A drop in the longest lead, contact and fuse, and a margin of 0.38 V.",
+      "converter-input": "Assumed 17 V recommended input limit of the converter behind J2.",
+      "converter-fault": "Assumed 28 V absolute maximum of the same converter, for the wrong adapter only.",
+      "fuse-insertion": "Littelfuse Fuseology: 100 000 pulses of 22 % of the melting I2t, at least 10 s apart. For F1 that is a melting fraction of 0.127.",
+      "clamp-within-rating": "Assumed margin: half of the pulse rating of D1 (Bourns SMAJ, 400 W for one 10/1000 us pulse at 25 C). The datasheet rates no repeated pulses.",
+      "fault-coordination": "With a 24 V adapter F1 has to open before D1 exceeds the rating for a single pulse.",
+      "opened": "F1 disconnects the wrong adapter."
+    },
+    "testbenches": [
+      {
+        "id": "plug-in",
+        "analysis": "tran",
+        "duration_s": 0.0004,
+        "step_s": 5e-08,
+        "initial_v": {"VIN": 0.0},
+        "sources": [
+          {
+            "id": "adapter",
+            "net": "JACK",
+            "kind": "dc",
+            "value": 12.0,
+            "resistance_ohm": 0.08,
+            "inductance_h": 1e-06,
+            "contact": {"closed_s": [[1e-05, 1.0]], "closed_ohm": 0.02, "open_ohm": 1000000000.0, "transition_s": 1e-08}
+          }
+        ],
+        "loads": [{"id": "converter", "net": "VIN", "current": {"kind": "dc", "value": 0.5, "power_v": 12.0, "knee_v": 9.0}}],
+        "probes": [
+          {"id": "input", "kind": "voltage", "net": "VIN"},
+          {"id": "fuse-current", "kind": "device_current", "ref": "F1", "observable": "fuse"},
+          {"id": "fuse-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
+          {"id": "fuse-opened", "kind": "device_state", "ref": "F1", "observable": "opened"},
+          {"id": "clamp-current", "kind": "device_current", "ref": "D1", "observable": "junction"},
+          {"id": "clamp-stress", "kind": "device_state", "ref": "D1", "observable": "stress"}
+        ],
+        "assertions": [
+          {"id": "adapter-arrived", "requirement": "plugged-in", "probe": "input", "metric": "last", "minimum": 11.5},
+          {"id": "converter-limit", "requirement": "converter-input", "probe": "input", "metric": "max", "maximum": 17.0},
+          {"id": "fuse-margin", "requirement": "fuse-insertion", "probe": "fuse-melting", "metric": "max", "maximum": 0.127},
+          {"id": "clamp-rating", "requirement": "clamp-within-rating", "probe": "clamp-stress", "metric": "max", "maximum": 0.5}
+        ],
+        "corners": [
+          {"id": "nominal", "variations": {"C1": {"derating": 0.6, "esr_ohm": 0.004}, "C2": {"esr_ohm": 0.44}}},
+          {
+            "id": "long-cable",
+            "variations": {"C1": {"derating": 0.6, "esr_ohm": 0.004}, "C2": {"esr_ohm": 0.44}},
+            "source_resistance_ohm": {"adapter": 0.2},
+            "source_inductance_h": {"adapter": 2.5e-06}
+          },
+          {"id": "damping-missing", "variations": {"C1": {"derating": 0.6, "esr_ohm": 0.004}}, "faults": {"C2": "open"}}
+        ]
+      },
+      {
+        "id": "bouncing-plug",
+        "analysis": "tran",
+        "duration_s": 0.0006,
+        "step_s": 5e-08,
+        "initial_v": {"VIN": 0.0},
+        "sources": [
+          {
+            "id": "adapter",
+            "net": "JACK",
+            "kind": "dc",
+            "value": 12.0,
+            "resistance_ohm": 0.08,
+            "inductance_h": 1e-06,
+            "contact": {"closed_s": [[1e-05, 3e-05], [9e-05, 0.0001], [0.00025, 1.0]], "closed_ohm": 0.02, "open_ohm": 1000000000.0, "transition_s": 1e-08}
+          }
+        ],
+        "loads": [{"id": "converter", "net": "VIN", "current": {"kind": "dc", "value": 0.5, "power_v": 12.0, "knee_v": 9.0}}],
+        "probes": [
+          {"id": "input", "kind": "voltage", "net": "VIN"},
+          {"id": "fuse-current", "kind": "device_current", "ref": "F1", "observable": "fuse"},
+          {"id": "fuse-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
+          {"id": "fuse-opened", "kind": "device_state", "ref": "F1", "observable": "opened"},
+          {"id": "clamp-current", "kind": "device_current", "ref": "D1", "observable": "junction"},
+          {"id": "clamp-stress", "kind": "device_state", "ref": "D1", "observable": "stress"}
+        ],
+        "assertions": [
+          {"id": "adapter-arrived", "requirement": "plugged-in", "probe": "input", "metric": "last", "minimum": 11.5},
+          {"id": "converter-limit", "requirement": "converter-input", "probe": "input", "metric": "max", "maximum": 17.0},
+          {"id": "fuse-margin", "requirement": "fuse-insertion", "probe": "fuse-melting", "metric": "max", "maximum": 0.127},
+          {"id": "clamp-rating", "requirement": "clamp-within-rating", "probe": "clamp-stress", "metric": "max", "maximum": 0.5}
+        ],
+        "corners": [{"id": "nominal", "variations": {"C1": {"derating": 0.6, "esr_ohm": 0.004}, "C2": {"esr_ohm": 0.44}}}]
+      },
+      {
+        "id": "wrong-adapter",
+        "analysis": "tran",
+        "duration_s": 0.03,
+        "step_s": 1e-06,
+        "initial_v": {"VIN": 0.0},
+        "sources": [
+          {
+            "id": "adapter",
+            "net": "JACK",
+            "kind": "dc",
+            "value": 24.0,
+            "resistance_ohm": 0.08,
+            "inductance_h": 1e-06,
+            "contact": {"closed_s": [[1e-05, 1.0]], "closed_ohm": 0.02, "open_ohm": 1000000000.0, "transition_s": 1e-08}
+          }
+        ],
+        "loads": [{"id": "converter", "net": "VIN", "current": {"kind": "dc", "value": 0.5, "power_v": 12.0, "knee_v": 9.0}}],
+        "probes": [
+          {"id": "input", "kind": "voltage", "net": "VIN"},
+          {"id": "fuse-current", "kind": "device_current", "ref": "F1", "observable": "fuse"},
+          {"id": "fuse-melting", "kind": "device_state", "ref": "F1", "observable": "melting"},
+          {"id": "fuse-opened", "kind": "device_state", "ref": "F1", "observable": "opened"},
+          {"id": "clamp-current", "kind": "device_current", "ref": "D1", "observable": "junction"},
+          {"id": "clamp-stress", "kind": "device_state", "ref": "D1", "observable": "stress"}
+        ],
+        "assertions": [
+          {"id": "fuse-opens", "requirement": "opened", "probe": "fuse-opened", "metric": "last", "minimum": 0.99},
+          {"id": "clamp-in-pulse-rating", "requirement": "fault-coordination", "probe": "clamp-stress", "metric": "max", "maximum": 1.0},
+          {"id": "converter-maximum", "requirement": "converter-fault", "probe": "input", "metric": "max", "maximum": 28.0}
+        ],
+        "corners": [
+          {"id": "small-suppressor", "variations": {"C1": {"derating": 0.6, "esr_ohm": 0.004}, "C2": {"esr_ohm": 0.44}}},
+          {
+            "id": "large-suppressor",
+            "variations": {"C1": {"derating": 0.6, "esr_ohm": 0.004}, "C2": {"esr_ohm": 0.44}},
+            "parameters": {"D1": {"dynamic_resistance": 0.0237, "surge_power": 1500.0}}
+          }
+        ]
+      }
+    ]
+  }
+}

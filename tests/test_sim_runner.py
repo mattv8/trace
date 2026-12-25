@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from tracecad.sim import service
 from tracecad.sim.backends import ngspice
 
 RAW = """Title: example
@@ -121,6 +122,25 @@ def test_real_ac_phase_is_in_degrees():
     assert -82 < wave["traces"][0]["values"][-1] < -80
 
 
+def test_only_a_plot_beyond_the_output_limit_is_refused(monkeypatch):
+    executable = ngspice.shutil.which("ngspice")
+    if not executable:
+        pytest.skip("ngspice is not installed")
+    circuit = "Trace electrical analysis\nV1 in 0 SIN(0 1 1k)\nR1 in 0 1000\n.tran 1u 1m 0 1u"
+    bench = {"analysis": "tran", "duration_s": 1e-3, "step_s": 1e-6, "probes": [{"id": "v", "kind": "voltage"}]}
+    complete = len(ngspice._execute(executable, circuit + "\n.option filetype=ascii\n.save v(in)\n.end\n"))
+    whole_exec, whole_limit = ngspice.LIMITED_EXEC, ngspice.MAX_RAW_BYTES
+
+    def run_with_limit(size):
+        monkeypatch.setattr(ngspice, "LIMITED_EXEC", whole_exec.replace(str(whole_limit + 1), str(size + 1)))
+        monkeypatch.setattr(ngspice, "MAX_RAW_BYTES", size)
+        return ngspice.run({"deck": circuit, "vectors": ["v(in)"]}, bench)
+
+    assert run_with_limit(complete)["x"][-1] == pytest.approx(1e-3)
+    with pytest.raises(ValueError, match="size limit"):
+        run_with_limit(complete - 1)
+
+
 def test_private_runner_uses_pinned_isolated_container(monkeypatch):
     image = "sha256:" + "a" * 64
     monkeypatch.setenv("TRACE_NGSPICE_IMAGE", image)
@@ -141,7 +161,7 @@ def test_private_runner_uses_pinned_isolated_container(monkeypatch):
     assert command[:3] == ["/usr/bin/docker", "run", "--pull=never"]
     for option in ["--rm", "--network=none", "--read-only", "--cap-drop", "ALL",
                    "--security-opt", "no-new-privileges", "--user", "65534:65534",
-                   "--pids-limit", "16", "--cpus", "1", "--memory", "256m",
+                   "--pids-limit", "16", "--cpus", "1", "--ulimit", "cpu=20:21", "--memory", "256m",
                    "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m", "--entrypoint", "ngspice"]:
         assert option in command
     assert command[-3:] == [image, "-n", "-b"]
@@ -157,6 +177,99 @@ def test_private_runner_rejects_unpinned_image(monkeypatch, image):
     monkeypatch.setenv("TRACE_NGSPICE_IMAGE", image)
     with pytest.raises(ValueError, match="isolat"):
         ngspice.run({"private": True}, {"analysis": "op", "probes": []})
+
+
+# The source demands 0 V as soon as the node is above 0.5 V, and 1 V below.
+WITHOUT_START = "Trace electrical analysis\nv1 in 0 dc 1 ac 1\nr1 in a 1k\nb1 a 0 v=(v(a)>0.5) ? 0 : 1\n"
+ANALYSES = {
+    "op": (".op", {}), "tran": (".tran 1u 1m 0 1u", {"duration_s": 1e-3, "step_s": 1e-6}),
+    "dc": (".dc v1 0 1 0.5", {"sweep": {"source": "v1", "start": 0, "stop": 1, "points": 3}}),
+    "ac": (".ac lin 3 1 10", {"sweep": {"start": 1, "stop": 10, "points": 3}}),
+}
+
+
+@pytest.mark.parametrize("analysis", ANALYSES)
+def test_a_circuit_without_a_settled_state_is_named(analysis):
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    directive, settings = ANALYSES[analysis]
+    with pytest.raises(ValueError, match="^OPERATING_POINT: the solver finds no settled state"):
+        ngspice.run({"deck": WITHOUT_START + directive, "vectors": ["v(a)"]},
+                    {"analysis": analysis, "probes": [{"id": "v", "kind": "voltage"}], **settings})
+
+
+def test_a_run_that_stops_later_is_not_blamed_on_its_start():
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    deck = WITHOUT_START.replace("v=(v(a)>0.5) ? 0 : 1", "i=(time>0.4m) ? 1e3*(((v(a)>0.5) ? 0 : 1)-v(a)) : 0")
+    directive, settings = ANALYSES["tran"]
+    with pytest.raises(ValueError, match="^Simulation failed or exceeded its limits$"):
+        ngspice.run({"deck": deck + directive, "vectors": ["v(a)"]},
+                    {"analysis": "tran", "probes": [{"id": "v", "kind": "voltage"}], **settings})
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+@pytest.mark.parametrize("failed", [True, False])
+def test_a_private_model_without_a_settled_state_shows_none_of_its_text(monkeypatch, tmp_path, stream, failed):
+    """The container ends with or without an error. Either way only our own sentence reaches the user."""
+    script = tmp_path / "docker"
+    script.write_text("#!/bin/sh\ncat > /dev/null\n"
+                      f"echo 'secret_node Error: The operating point could not be simulated successfully.' {'>&2' if stream == 'stderr' else ''}\n"
+                      f"exit {int(failed)}\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: str(script))
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
+    with pytest.raises(ValueError, match="^OPERATING_POINT: ") as error:
+        ngspice.run({"private": True, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]},
+                    {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]})
+    assert "secret_node" not in str(error.value)
+
+
+@pytest.mark.parametrize("private", [False, True])
+@pytest.mark.parametrize("ending", ["exec sleep 30", "exit 1"])
+@pytest.mark.parametrize(("printed", "message"), [
+    ("Warning: True gmin stepping failed", "^OPERATING_POINT: "),
+    ("Warning: source stepping failed; doAnalyses: TRAN:  Timestep too small; time = 0.00042", "^OPERATING_POINT: "),
+    ("doAnalyses: TRAN:  Timestep too small; time = 0.00042", "imulation failed or exceeded its limits$")])
+def test_a_failed_search_for_a_start_is_named_however_the_run_ends(monkeypatch, tmp_path, private, ending, printed, message):
+    """The clock stops the solver, or it gives up later. What it had printed about the start still tells why."""
+    script = tmp_path / "solver"
+    script.write_text(f"#!/bin/sh\n[ \"$1\" = rm ] && exit 0\ncat > /dev/null\necho 'secret_node {printed}' >&2\n{ending}\n")
+    script.chmod(0o755)
+    monkeypatch.setattr(ngspice, "TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(ngspice, "_version", lambda _: "47")
+    monkeypatch.setattr(ngspice.shutil, "which", lambda name: str(script))
+    monkeypatch.setattr(ngspice, "_image_without_volumes", lambda *_: True)
+    monkeypatch.setenv("TRACE_NGSPICE_IMAGE", "sha256:" + "a" * 64)
+    with pytest.raises(ValueError, match=message) as error:
+        ngspice.run({"private": private, "deck": "Trace electrical analysis\n.op", "vectors": ["v(in)"]},
+                    {"analysis": "op", "probes": [{"id": "v", "kind": "voltage"}]})
+    assert "secret_node" not in str(error.value)
+
+
+def test_a_supply_that_cannot_start_its_load_is_reported_with_the_way_out():
+    """The solver reaches the settled state of the packaged AP2112 on 5 V only with its last method. The way out works."""
+    if not ngspice.shutil.which("ngspice"):
+        pytest.skip("ngspice is not installed")
+    regulator = {"mpn": "AP2112K-3.3TRG1", "footprint": "Package_TO_SOT_SMD:SOT-23-5"}
+    design = {"name": "start", "components": [
+        {"ref": "U1", "value": "AP2112", "pins": {"1": "IN", "2": "GND", "3": "IN", "5": "OUT"}, **regulator},
+        {"ref": "C1", "value": "10uF", "pins": {"1": "OUT", "2": "GND"}}, {"ref": "R1", "value": "33", "pins": {"1": "OUT", "2": "GND"}}],
+        "simulation_spec": {"version": 1, "ground": "GND", "bindings": {
+            "U1": {"model": "ap2112", "pin_map": {"vin": "1", "gnd": "2", "en": "3", "out": "5"}},
+            **{ref: {"model": model, "pin_map": {"p": "1", "n": "2"}} for ref, model in (("C1", "capacitor"), ("R1", "resistor"))}},
+            "testbenches": [{"id": "b", "analysis": "tran", "duration_s": 1e-3, "step_s": 1e-6,
+                             "sources": [{"id": "s", "net": "IN", "kind": "dc", "value": 5.0}],
+                             "probes": [{"id": "out", "kind": "voltage", "net": "OUT"}]}]}}
+    report = service.run(design, {})
+    assert report["status"] == "unavailable"
+    assert [item["code"] for item in report["diagnostics"]][-1] == "OPERATING_POINT"
+    assert "initial_v" in report["diagnostics"][-1]["message"]
+    design["simulation_spec"]["testbenches"][0]["initial_v"] = {"OUT": 0.0}
+    started = service.run(design, {})
+    assert started["status"] == "simulated"
+    assert started["traces"][0]["values"][-1] == pytest.approx(3.3, rel=0.01)
 
 
 def test_private_failure_is_sanitized_and_never_uses_native(monkeypatch):

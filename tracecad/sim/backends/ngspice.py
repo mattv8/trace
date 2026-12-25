@@ -16,7 +16,7 @@ from pathlib import Path
 MAX_RAW_BYTES = 16 * 1024 * 1024
 MAX_DIAGNOSTIC_BYTES = 1024 * 1024
 MAX_POINTS = 100_000
-MAX_VARIABLES = 129
+MAX_PROBES = 128  # As the contract. What the range checks record comes on top.
 TIMEOUT_SECONDS = 20
 VECTOR = re.compile(r"^[a-zA-Z][a-zA-Z0-9_#().,+-]*$")
 FAILURE_DIAGNOSTIC = re.compile(
@@ -25,18 +25,37 @@ FAILURE_DIAGNOSTIC = re.compile(
     rb"fail(?:ed|ure)?[^\r\n]*converg|no\s+convergence|"
     rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail"
 )
+# The steppings are ways to an operating point. One that failed refuses the run, even if the next one got there, so it
+# stays the reason if the run also dies later.
+START_DIAGNOSTIC = re.compile(rb"(?i)operating point could not be simulated|finding the operating point|initial timepoint|"
+                              rb"(?:gmin|source|dynamic)[^\r\n]*stepping[^\r\n]*fail")
 UNSAFE_NATIVE_LINE = re.compile(r"(?i)^\s*(?:\+|a\S*(?:\s|$)|\.(?:control|endc|inc|include|lib)\b)")
 COMPILER_TITLE = "Trace electrical analysis"
 LIMITED_EXEC = (
     "import os,resource,sys;"
-    f"resource.setrlimit(resource.RLIMIT_FSIZE,({MAX_RAW_BYTES},{MAX_RAW_BYTES}));"
+    # One byte more than a plot may have tells a plot that was cut here from a complete one.
+    f"resource.setrlimit(resource.RLIMIT_FSIZE,({MAX_RAW_BYTES + 1},{MAX_RAW_BYTES + 1}));"
     f"resource.setrlimit(resource.RLIMIT_CPU,({TIMEOUT_SECONDS},{TIMEOUT_SECONDS + 1}));"
     "os.execv(sys.argv[1],sys.argv[1:])"
 )
 
 
-def _parse_raw(raw: bytes) -> dict:
-    """Read one complete real or complex ASCII raw plot, without trusting its counts."""
+class NoSettledState(ValueError):
+    """No operating point that counts. The text is ours, because the solver's own can quote a private model."""
+
+    def __init__(self) -> None:
+        super().__init__("OPERATING_POINT: the solver finds no settled state to start from, or only after other attempts failed, "
+                         "which does not count. Mostly a supply cannot carry its load without falling below a threshold. In a "
+                         "transient, declare the voltage of that supply's output with initial_v, for example 0 V, to see how it behaves")
+
+
+def _failure(diagnostic: bytes) -> ValueError:
+    """Why a failed run failed, as far as the user can act on it."""
+    return NoSettledState() if START_DIAGNOSTIC.search(diagnostic) else ValueError()
+
+
+def _parse_raw(raw: bytes, vectors: int = MAX_PROBES) -> dict:
+    """Read one complete real or complex ASCII raw plot of at most so many vectors and an axis, without trusting its counts."""
     if len(raw) > MAX_RAW_BYTES:
         raise ValueError("Simulation output exceeds the size limit")
     try:
@@ -47,7 +66,7 @@ def _parse_raw(raw: bytes) -> dict:
         count = int(metadata["No. Variables"])
         points = int(metadata["No. Points"])
         flags = metadata["Flags"].strip().split()
-        if flags not in (["real"], ["complex"]) or not 1 <= count <= MAX_VARIABLES:
+        if flags not in (["real"], ["complex"]) or not 1 <= count <= vectors + 1:
             raise ValueError
         if not 1 <= points <= MAX_POINTS:
             raise ValueError
@@ -106,25 +125,28 @@ def _execute(executable: str, deck: str) -> bytes:
         with tempfile.TemporaryDirectory(prefix="tracecad-spice-") as directory:
             path = Path(directory)
             (path / "circuit.cir").write_text(deck, encoding="ascii")
-            with (path / "diagnostic").open("wb") as diagnostic:
-                result = subprocess.run(
-                    [sys.executable, "-I", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
-                    cwd=directory,
-                    stdin=subprocess.DEVNULL,
-                    stdout=diagnostic,
-                    stderr=subprocess.STDOUT,
-                    check=False,
-                    timeout=TIMEOUT_SECONDS,
-                    env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
-                )
-            if result.returncode or (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
+            try:
+                with (path / "diagnostic").open("wb") as diagnostic:
+                    stopped = subprocess.run(
+                        [sys.executable, "-I", "-c", LIMITED_EXEC, executable, "-n", "-b", "-r", "result.raw", "circuit.cir"],
+                        cwd=directory,
+                        stdin=subprocess.DEVNULL,
+                        stdout=diagnostic,
+                        stderr=subprocess.STDOUT,
+                        check=False,
+                        timeout=TIMEOUT_SECONDS,
+                        env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
+                    ).returncode != 0
+            except subprocess.TimeoutExpired:
+                stopped = True
+            if (path / "diagnostic").stat().st_size > MAX_DIAGNOSTIC_BYTES:
                 raise ValueError
-            raw_path = path / "result.raw"
-            if raw_path.stat().st_size > MAX_RAW_BYTES:
-                raise ValueError
-            if FAILURE_DIAGNOSTIC.search((path / "diagnostic").read_bytes()):
-                raise ValueError
-            return raw_path.read_bytes()
+            printed = (path / "diagnostic").read_bytes()
+            if stopped or FAILURE_DIAGNOSTIC.search(printed):
+                raise _failure(printed)
+            return (path / "result.raw").read_bytes()
+    except NoSettledState:
+        raise
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError):
         raise ValueError("Simulation failed or exceeded its limits") from None
 
@@ -132,11 +154,11 @@ def _execute(executable: str, deck: str) -> bytes:
 def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, bytes]:
     process = None
     completed = False
+    stdout, stderr = bytearray(), bytearray()
     try:
         process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
-        stdout, stderr = bytearray(), bytearray()
         position = 0
         deadline = time.monotonic() + TIMEOUT_SECONDS
         with selectors.DefaultSelector() as selector:
@@ -168,9 +190,13 @@ def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, by
                         if len(target) > limit:
                             raise ValueError
         if process.wait(timeout=max(0.01, deadline - time.monotonic())):
-            raise ValueError
+            raise _failure(bytes(stdout + stderr))
         completed = True
         return bytes(stdout), bytes(stderr)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        if START_DIAGNOSTIC.search(stdout + stderr):
+            raise NoSettledState from None
+        raise
     finally:
         if not completed:
             if process is not None:
@@ -186,7 +212,7 @@ def _container_io(command: list[str], deck: bytes, name: str) -> tuple[bytes, by
                 pass
 
 
-def _container_raw(output: bytes, stderr: bytes) -> tuple[bytes, str]:
+def _container_raw(output: bytes, stderr: bytes, vectors: int = MAX_PROBES) -> tuple[bytes, str]:
     lines = output.splitlines(keepends=True)
     start = next((i for i, line in enumerate(lines) if line.startswith(b"Title: ")), None)
     if start is None:
@@ -200,7 +226,7 @@ def _container_raw(output: bytes, stderr: bytes) -> tuple[bytes, str]:
     if not variables or not points:
         raise ValueError
     count, length = int(variables.group(1)), int(points.group(1))
-    if not 1 <= count <= MAX_VARIABLES or not 1 <= length <= MAX_POINTS:
+    if not 1 <= count <= vectors + 1 or not 1 <= length <= MAX_POINTS:
         raise ValueError
     end = marker + 1
     remaining = count * length
@@ -232,7 +258,7 @@ def _image_without_volumes(docker: str, image: str) -> bool:
         return False
 
 
-def _execute_private(deck: str) -> tuple[bytes, str]:
+def _execute_private(deck: str, vectors: int) -> tuple[bytes, str]:
     image = os.environ.get("TRACE_NGSPICE_IMAGE", "")
     docker = shutil.which("docker")
     if (
@@ -246,6 +272,8 @@ def _execute_private(deck: str) -> tuple[bytes, str]:
         docker, "run", "--pull=never", "--rm", "--network=none", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--user", "65534:65534", "--pids-limit", "16", "--cpus", "1",
+        # The kernel ends the solver at this limit even if nobody is left to remove the container.
+        "--ulimit", f"cpu={TIMEOUT_SECONDS}:{TIMEOUT_SECONDS + 1}",
         "--memory", "256m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
         "--name", name, "--log-driver=none", "-i", "--entrypoint", "ngspice", image, "-n", "-b",
     ]
@@ -254,7 +282,12 @@ def _execute_private(deck: str) -> tuple[bytes, str]:
         if not data or len(data) > MAX_RAW_BYTES:
             raise ValueError
         output, stderr = _container_io(command, data, name)
-        return _container_raw(output, stderr)
+        try:
+            return _container_raw(output, stderr, vectors)
+        except ValueError:
+            raise _failure(output + stderr) from None
+    except NoSettledState:
+        raise
     except (OSError, UnicodeError, subprocess.SubprocessError, ValueError, TimeoutError):
         raise ValueError("Isolated simulation failed or exceeded its limits") from None
 
@@ -281,9 +314,14 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
             raise ValueError("Invalid simulation axis")
         if analysis == "tran":
             stop = float(bench["duration_s"])
-            if abs(x[0]) > max(1e-15, stop * 1e-6) or x[-1] < stop * (1 - 1e-6):
+            solver = bench.get("solver") or {}
+            step = float(solver.get("max_step_s", bench["step_s"]))
+            start = float(solver.get("record_from_s", 0))
+            late = x[0] - start
+            if late < -max(1e-15, stop * 1e-6) or late > max(1e-15, stop * 1e-6) + (step if start else 0):
                 raise ValueError("Incomplete transient")
-            step = float(bench["step_s"])
+            if len(x) < 2 or x[-1] < stop * (1 - 1e-6):
+                raise ValueError("Incomplete transient")
             if any(b - a > step * (1 + 1e-5) for a, b in pairwise(x)):
                 raise ValueError("Incomplete transient")
         elif analysis in ("dc", "ac"):
@@ -310,6 +348,8 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
         if not all(math.isfinite(value) for value in values):
             raise ValueError("Non-finite simulation output")
         unit = {"voltage": "V", "current": "A", "device_current": "A", "phase": "deg", "power": "W", "logic": ""}.get(kind, "")
+        if kind == "device_state":
+            unit = compiled["models"][probe["ref"]]["states"][probe["observable"]]
         traces.append({"name": probe["id"], "unit": unit, "values": values})
     axis = {"op": "V", "dc": "V", "tran": "s", "ac": "Hz"}[analysis]
     if analysis == "dc":
@@ -317,6 +357,45 @@ def _wave(parsed: dict, compiled: dict, bench: dict, version: str) -> dict:
         if any(source.get("id") == source_id and source.get("kind") == "current" for source in bench.get("sources", [])):
             axis = "A"
     return {"axis": axis, "x": x, "traces": traces, "engine": "ngspice", "version": version, "limitations": [], "events": []}
+
+
+def _check_guards(parsed: dict, checks: list[dict]) -> None:
+    """Refuse a solution in which a part left the data that its model was given, with the first such check.
+
+    Each check owns one bit of a recorded sum. A final one counts only at the end of the run.
+    """
+    ends, sums = {}, {}
+    for vector in {check["vector"] for check in checks}:
+        column = parsed["variables"].index(vector)
+        values = [round(row[column]) for row in parsed["values"]]
+        ends[vector], sums[vector] = {values[-1]}, set(values)
+    for check in checks:
+        recorded = (ends if check["final"] else sums)[check["vector"]]
+        if any(value >> check["bit"] & 1 for value in recorded):
+            raise ValueError(check["message"])
+
+
+def _solve(deck: str, saved: list[str], private: bool) -> tuple[dict, str]:
+    """The saved vectors of one compiler-generated deck, and the version of the solver."""
+    lines = deck.splitlines()
+    if not lines or lines[0] != COMPILER_TITLE:
+        raise ValueError("Invalid simulation deck title")
+    if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
+        raise ValueError("Invalid simulation deck")
+    if any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in saved):
+        raise ValueError("Invalid simulation vectors")
+    deck += "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n"
+    if private:
+        output, version = _execute_private(
+            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n", len(saved)
+        )
+    else:
+        executable = shutil.which("ngspice")
+        if not executable:
+            raise ValueError("ngspice is unavailable")
+        version = _version(executable)
+        output = _execute(executable, deck + ".end\n")
+    return _parse_raw(output, len(saved)), version
 
 
 def run(compiled: dict, bench: dict) -> dict:
@@ -332,25 +411,17 @@ def run(compiled: dict, bench: dict) -> dict:
     deck = compiled.get("deck")
     if analysis not in {"op", "dc", "ac", "tran"} or not isinstance(deck, str):
         raise ValueError("Invalid simulation request")
-    lines = deck.splitlines()
-    if not lines or lines[0] != COMPILER_TITLE:
-        raise ValueError("Invalid simulation deck title")
-    if not private and any(UNSAFE_NATIVE_LINE.match(line) for line in lines[1:]):
-        raise ValueError("Invalid simulation deck")
-    if not vectors or len(vectors) > MAX_VARIABLES - 1 or any(not isinstance(v, str) or not VECTOR.fullmatch(v) for v in vectors):
+    if not 1 <= len(vectors) <= MAX_PROBES:
         raise ValueError("Invalid simulation vectors")
-    deck += "\n.option filetype=ascii\n.save " + " ".join(vectors) + "\n"
-    if private:
-        output, version = _execute_private(
-            deck + ".control\nset filetype=ascii\nrun\nwrite /dev/stdout\nquit\n.endc\n.end\n"
-        )
-    else:
-        executable = shutil.which("ngspice")
-        if not executable:
-            raise ValueError("ngspice is unavailable")
-        version = _version(executable)
-        output = _execute(executable, deck + ".end\n")
+    guards = compiled.get("guards", [])
+    watched = list(dict.fromkeys(guard["vector"] for guard in guards))
     try:
-        return _wave(_parse_raw(output), compiled, bench, version)
+        if analysis == "ac" and guards:
+            point, _ = _solve(compiled["operating_point"], watched, private)
+            _check_guards(point, guards)
+            guards, watched = [], []
+        parsed, version = _solve(deck, [*vectors, *watched], private)
+        _check_guards(parsed, guards)
+        return _wave(parsed, compiled, bench, version)
     except (KeyError, TypeError, OverflowError):
         raise ValueError("Invalid simulation request or output") from None

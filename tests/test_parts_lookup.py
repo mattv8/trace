@@ -260,21 +260,36 @@ def test_kicad_error_suppresses_underlying_exception(tmp_path, monkeypatch):
 
 def test_repeated_timeouts_bound_per_source_workers(monkeypatch):
     release = threading.Event()
+    started = threading.Semaphore(0)
 
     class Blocked(FakeSource):
         def search(self, query, limit):
+            started.release()
             release.wait()
             return [part(self.id)]
 
-    monkeypatch.setattr(lookup, "SOURCE_TIMEOUT_SECONDS", 0.005)
+    collect = lookup._collect_futures
+
+    def collect_after_dispatch(results, deadline):
+        # Exercise the real timeout without asking the OS to start both workers in 5 ms.
+        results[1].future.result(timeout=1)
+        if not release.is_set():
+            if attempt < lookup.SOURCE_WORKERS:
+                assert started.acquire(timeout=1)
+            deadline = min(deadline, time.monotonic() + 0.005)
+        collect(results, deadline)
+
+    monkeypatch.setattr(lookup, "_collect_futures", collect_after_dispatch)
     service = Lookup([Blocked("bounded"), FakeSource("fast", [part("fast")])], Limiter())
     try:
-        for _ in range(30):
+        for attempt in range(30):
             result = service.find("ABCDE")
             assert [item["status"] for item in result["sources"]] == ["unavailable", "ok"]
+            assert result["sources"][0]["message"] == (lookup._TIMED_OUT if attempt < lookup.SOURCE_JOB_LIMIT else lookup._BUSY)
             assert result["matches"][0]["source"] == "fast"
             assert len(service._executors[0]._threads) <= lookup.SOURCE_WORKERS
             assert service._slots[0]._value >= 0
+        assert service._slots[0]._value == 0
         release.set()
         for executor in service._executors:
             executor.submit(lambda: None).result(timeout=1)
