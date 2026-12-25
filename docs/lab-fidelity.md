@@ -184,6 +184,7 @@ uv run --frozen python -m tracecad.sim.firmware.couple examples/coupling/pump.js
 ```
 
 The oscillator command selects one corner. The pump command runs all five.
+For the pinned guests, routed feed and garage comparisons, [replay the firmware checks](firmware-replay.md).
 See [how to run a guest](firmware-coupling.md#run-an-example) and
 [how to check electrical feedback](esp32-lab.md#run-the-diagnostic-guest-with-electrical-feedback).
 The [frequency regression tests](../tests/test_coupling_frequency.py) run without an emulator:
