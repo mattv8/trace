@@ -1,0 +1,115 @@
+# Simulation: what the code does not show
+
+Each point on this page cost a wrong result, a failed CI run or hours of search while pull requests #48 and #49
+were built in December 2026. The code alone does not tell you. Read this page before you change a part model,
+the compiler, the closed loop of firmware and circuit, or a test that runs ngspice.
+
+The guides describe how the simulation behaves; start with [how far to trust it](../docs/lab-fidelity.md). To make
+it faster, read [the hand-over on performance](simulation-performance.md).
+
+## Four solver builds, and none stands for the others
+
+| Where | ngspice | SHA-256 of the executable |
+|---|---|---|
+| CI: `ubuntu-latest`, Ubuntu 26.04 | 45.2, package variant `amd64v3` | `72827edc42bb…` |
+| Ubuntu 26.04 container or host | 45.2, package variant `amd64` | `25b6a73fafd9…` |
+| macOS with Homebrew, arm64 | 47 | differs with every bottle |
+| **The published Trace image**, Ubuntu 24.04 | **42** | `6b2ecd9b0869…` on arm64 |
+
+- **The version does not identify a build.** One step-down converter deck passed on `amd64` and stopped with
+  `Timestep too small` on `amd64v3`. Both were 45.2, and the input was the same to the byte.
+- **The processor matters as much as the version.** At one point about 78 converter tests stopped on x86-64 with
+  45.2 and with 47, and none on arm64 with either. A green run on a Mac says nothing about a numerical change. Run
+  it on `amd64v3` before you ask for a review.
+- **Nothing in CI simulates with the solver of the published image.** The smoke test only asks for its version.
+  Tried once by hand on `177cecc` with an arm64 image: all 108 transfer cases and all 53 packaged garage cases
+  gave the same verdicts as the newer solvers. Of about 7,970 other solver tests, six showed a real difference.
+  Events of 20 to 25 ns beside a supervisor or the supply switch went unnoticed (four tests), and two results
+  missed a tight tolerance.
+
+To get CI's build, turn on the package variant in an x86-64 Ubuntu 26.04 and compare the digest:
+
+```sh
+echo 'APT::Architecture-Variants "amd64v3";' | sudo tee /etc/apt/apt.conf.d/99variant
+sudo apt-get update && sudo apt-get install -y ngspice
+sha256sum /usr/bin/ngspice
+```
+
+With Colima on Apple Silicon, an emulated x86-64 container can download this package but not unpack it.
+
+## A finished run is not a good run
+
+- **ngspice can fail and exit with 0.** It printed `Error: 1.05e+255, 3.9e+109 out of range for *`, went on, and
+  wrote a complete plot. The backend refuses such a run because of that line. Never loosen the filter because "the
+  run finished".
+- **A finite expression can still overflow.** ngspice differentiates every behavioural source and evaluates the
+  derivative too. The quotient rule multiplies before it divides by the squared denominator. If an expression
+  cannot overflow, look at its derivative.
+- **`Timestep too small` names a place, not a cause.** In one case the named node belonged to a coil, and the
+  cause was a guard elsewhere that never acted. It had [changed the order of the
+  equations](../docs/lab-fidelity.md#what-does-not-pass).
+- **No line you emit is neutral.** Test every change with shuffled elements, with `trap` and `gear`, at the
+  default and at a tight `reltol`, on both architectures.
+
+## Equal digests, different circuits
+
+- **`content_sha256` compares runs of one commit only.** It covers a digest of every Python file in the package
+  and of the solver. To compare two commits, compare the ordered results without `elapsed_s` and without
+  provenance.
+- **A part's digest covers its data, not the code that writes its lines.** Three reviewed changes altered the
+  decks of all 53 packaged garage cases, and no part digest moved. After such a change the worst case that a study
+  found before may no longer be the worst. Search again; a replay is not enough.
+- **Do not edit a limitation text of a released part version.** The text is part of the digest, so saved designs
+  would no longer find their part. Put later advice into `limitation_correction` and a proven fault into
+  `known_fault`.
+- **Do not compare samples of two builds by index.** Their time axes part after 7 to 9 points. Compare measured
+  values.
+
+## Tests that cannot fail
+
+- **`pytest.approx(x, rel=…)` also allows 1e-12.** For farads and picoseconds that is everything. Four tests could
+  never fail and nine were weaker than written. One of them hid a real fault: 239 fF instead of 442 fF. Give
+  `abs=0`.
+- **A bench can pass with a dead circuit.** 23 of 27 garage cases with a controller passed although its enable pin
+  never rose. 19 of 63 other cases passed with every net at 0 V, and 33 of 48 if their event never came. Spoil the
+  recorded samples of every new bench that way and see which check notices.
+- **CI runs only a token sample of the random campaigns.** A wrong verdict turned up about once in 10,000 cases,
+  or once in 1,500 closed ones. After a change, raise the number of cases yourself:
+
+  | You changed | Variable | CI uses | We used |
+  |---|---|---:|---:|
+  | The closed loop of firmware and circuit | `TRACE_COUPLING_CASES` | 24 | 1,000 |
+  | Its verdicts on checks | `TRACE_VERDICT_CASES` | 4 | 100 |
+  | A step-down converter | `TRACE_CONVERTER_CAMPAIGN` | 0 | 4 |
+  | A multiplexer | `TRACE_MUX_CAMPAIGN` | 1 | 20 |
+
+- **A test that judges results must not depend on a time limit.** GitHub's machines differ by a factor of about
+  2.4. In one run four garage tests stopped at the 20 s limit although nothing was wrong. The limits protect the
+  server. If a solve needs more than a quarter of its limit on a fast desktop, let the test pass
+  `ngspice.MAX_TIMEOUT_SECONDS`, as `tests/opener_cases.py` does. The price: CI no longer notices when a bench
+  gets too slow for the product.
+- **Split the suite by file, never by test.** `pytest-xdist` spreads the cases of one module over its workers, and
+  each one repeats the module's fixture. One of them solves 72 circuits.
+
+## Shortcuts that let a wrong pass through
+
+The closed loop looks as if it does too much. Each of these simplifications was tried or proposed. A random campaign
+or a constructed case broke all but the last. [The guide](../docs/firmware-coupling.md) describes the rules in force.
+
+| Shortcut | What happened |
+|---|---|
+| Do not judge a loop again if its events lie within a tenth of the tolerance of a judged one | It passed a circuit that a valid chip breaks. Only an identical history may be reused |
+| Use the requested step ratio for the error estimate | The sample budget had cut 4 to 3. A deadline missed by 8 ns counted as met |
+| Ignore the sign when errors are added up | Two outputs that overlap by 0.15 µs passed |
+| Judge the margins of the nominal loop only | A wrong pass in the random campaign |
+| Settle all unknown periods of one pad together | Another one |
+| Give an input between its two thresholds one level at the start | One wrong pass in 10,884 cases |
+| Leave inputs out of a tolerance study because each is small alone | 22 inputs, each worth 0 to 3 mV, together moved the garage supply from 3.02 to 2.94 V |
+| Answer a repeat or the final fresh solve from a cache | Nothing broke, but these runs are the evidence that the result repeats |
+
+## Working here
+
+- **Every push starts the whole test suite,** even if only a comment changed: about 17 jobs and 12 to 15 minutes.
+  A newer push does not stop the older run. Collect your commits.
+- **Every merge to `development` publishes a release** once CI is green. If CI fails there, that merge has no
+  release yet. A merge that only changes documentation is a release too.

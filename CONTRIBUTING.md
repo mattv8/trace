@@ -116,6 +116,11 @@ directory must contain `lab-diagnostic`, `lab-analog` and `lab-analog-16mb`
 subdirectories with the built `bootloader.bin`, `partitions.bin` and
 `firmware.bin` files.
 
+Before you change a part model, the compiler, the closed loop of firmware and
+circuit, or a test that runs ngspice, read
+[what the code does not show](.agents/simulation.md). Ideas for more speed are in
+the [hand-over on performance](.agents/simulation-performance.md).
+
 Report which checks ran and distinguish simulated results from native tool and
 physical hardware evidence. See the [hosting reference](docs/hosting.md) for
 storage and deployment considerations.
