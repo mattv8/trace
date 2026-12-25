@@ -242,4 +242,4 @@ class BenchCircuit:
         times, columns = until(self.horizon_s, wave["x"], [trace["values"] for trace in wave["traces"]])
         traces = [{**trace, "values": values} for trace, values in zip(wave["traces"], columns, strict=True)]
         shown = {**wave, "x": times, "traces": traces}
-        return replace(solution, bench={**solution.bench, "duration_s": self.horizon_s}, wave=shown, waveform_sha256=service._hash(shown))
+        return replace(solution, bench={**solution.bench, "duration_s": self.horizon_s}, wave=shown)

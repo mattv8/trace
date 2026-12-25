@@ -256,11 +256,14 @@ class Solution:
     corner: dict
     compiled: dict
     wave: dict
-    waveform_sha256: str
 
     @property
     def compiled_sha256(self) -> str:
         return _hash(self.compiled)
+
+    @property
+    def waveform_sha256(self) -> str:
+        return _hash(self.wave)
 
     def checks(self) -> list[dict]:
         scopes = [set(m["effects"]) for m in self.compiled["models"].values() if m["kind"] != "port"]
@@ -284,7 +287,7 @@ def solve(design: dict, settings: dict, timeout_s: float | None = None) -> Solut
             from .backends import ngspice
 
             wave = ngspice.run(compiled, bench, timeout_s=timeout_s)
-        return Solution(bench, corner, compiled, wave, _hash(wave))
+        return Solution(bench, corner, compiled, wave)
     except ArithmeticError as error:
         raise ValueError(str(error)) from error
     except ValueError as error:
