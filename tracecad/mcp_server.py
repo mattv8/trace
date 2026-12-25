@@ -10,8 +10,8 @@ import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
+from . import field_store, remote
 from . import project_notes as notes
-from . import remote
 from .identity.accounting import run_simulation
 from .identity.context import current
 from .identity.scoped_store import ScopedStore
@@ -33,7 +33,9 @@ LAYOUT_GUIDANCE = (
     "passing simulation and package gates. For new circuits inspect simulation_capabilities "
     "and simulation_inspect, verify model pin maps, then testbench_apply, simulation_compile "
     "and simulation_submit for each bench and corner. Compare results across revisions. "
-    "Do not treat a completed run, unknown checks or unverified models as qualification."
+    "Do not treat a completed run, unknown checks or unverified models as qualification. "
+    "Each Lab run of a routed general circuit also calculates currents and fields on its copper: read lab_fields "
+    "for the ranked voltage drops, current densities, losses and gaps, and fix the layout where they matter."
 )
 
 ONBOARDING_GUIDANCE = (
@@ -382,13 +384,44 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
     def lab_run(name: str, revision: str, settings: dict) -> dict[str, object]:
         """Run the Lab with settings for the circuit. Read lab_inspect's fields for the names, bounds and options
         each setting accepts, and its defaults for the values used when a setting is omitted.
+
+        A general circuit takes bench and corner, and optionally a signal generator: gen_wave dc, sine, square, pulse or
+        points; gen_output voltage or current; gen_net, or gen_ref with gen_pad; gen_return; gen_level, gen_low,
+        gen_high, gen_amplitude, gen_offset; gen_frequency_hz, gen_duty_pct, gen_delay_s, gen_width_s, gen_period_s,
+        gen_rise_s, gen_fall_s; gen_points "time,value;..."; gen_resistance_ohm; gen_replaces, the id of the bench
+        source it stands in for. Values are SI. A run with a generator is no qualification evidence. On a routed board
+        the fields follow by themselves: see lab_fields.
         """
         return run_simulation(name, "lab", lambda: lab_run_unmetered(name, revision, settings))
+
+    @partial(expose, threaded=True)
+    def lab_fields(name: str, result: str | None = None, net: str | None = None) -> dict[str, object]:
+        """Read currents and fields on the copper for a stored Lab result (default: the newest): state, reason, summary
+        and the ranked places as text. With net, only that net's places plus its impedance. The calculation starts by
+        itself after each lab_run or simulation_submit of a routed general circuit; while state is waiting, recording or
+        calculating, ask again. Several quick runs keep only the newest request. Calculated, never measured."""
+        return field_store.describe(store, name, result or field_store.newest(store, name), net)
+
+    @partial(expose, threaded=True)
+    def lab_fields_run(name: str, result: str | None = None, options: dict | None = None) -> dict[str, object]:
+        """Start or restart the field calculation of a stored Lab result (default: the newest), then poll lab_fields.
+
+        All options may be left out: detail standard or fine; mesh_mm; refine, a list of {net or ref or box_mm, mesh_mm};
+        max_seconds; stack with layers {name: [depth_mm, thickness_mm]}, resistivity_ohm_m, temperature_c, via_plating_mm,
+        relative_uncertainty and permittivity between the layers, all checked by you: a stack that is sent counts as
+        declared, so leave out assumed; placement {connection id: [ref, pad]}; heights_mm. With remember
+        true, placement and stack are kept for the project's later calculations, outside the design; {} clears them. A
+        list such as ["stack"] keeps only those; what it lists has to be in the same options.
+        """
+        selected = result or field_store.newest(store, name)
+        field_store.start(store, name, selected, options or {})
+        return field_store.describe(store, name, selected)
 
     @expose
     def simulation_run(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
         """Run a declared bench. Without settings, run the Lab with its defaults. A design of resistors and capacitors
         without simulation_spec also takes supply, output, voltage, mode (op, dc or tran) and, for tran, duration_s.
+        With bench, settings also take corner and the gen_ keys of lab_run, which connect a signal generator.
         """
         from .simulation import analyze
 
@@ -441,13 +474,15 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def simulation_compile(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
-        """Compile one bench and corner from settings {bench, corner?}. Returns a summary, never the deck."""
+        """Compile one bench and corner from settings {bench, corner?}, and a signal generator from the gen_ keys of
+        lab_run. Returns a summary, never the deck."""
         return run_simulation(name, "compile", lambda: simulation.compile_design(
             store, name, revision, settings, hosted=hosted))
 
     @expose
     def simulation_submit(name: str, revision: str | None = None, settings: dict | None = None) -> dict:
-        """Run settings {bench, corner?} synchronously and store a bounded result. Returns its id and summary."""
+        """Run settings {bench, corner?} synchronously and store a bounded result. Returns its id and summary. The gen_
+        keys of lab_run connect a signal generator, which the summary describes in generator."""
         return run_simulation(name, "simulation", lambda: simulation.submit(
             store, name, revision, settings, hosted=hosted))
 

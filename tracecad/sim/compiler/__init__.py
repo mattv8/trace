@@ -1,6 +1,7 @@
 """Lower resolved terminals to a deck. Only generated names cross the SPICE boundary."""
 
 import math
+from dataclasses import dataclass
 from itertools import combinations
 
 from ..connectivity import Element, Wiring, graph, resolve_elements
@@ -13,9 +14,23 @@ from .start import DeclaredStart
 from .stimuli import assumptions, coarse, emit, tightened
 
 
+@dataclass(frozen=True)
+class Assembly:
+    """A compiled circuit with what its lines came from, for a reader that follows currents back to pads."""
+
+    compiled: dict
+    bench: dict  # Its loads, probes, sources and pads name the nodes of `located`.
+    parts: list[Element]
+    contexts: list[dict]
+    faults: dict
+    wiring: Wiring
+    located: dict
+    source_names: dict[str, str]
+
+
 def _device(part: Element, index: int, fault: str | None, **context) -> list[str]:
     kind, pins, params = part.kind, part.nodes, part.parameters
-    nodes = " ".join(pins)
+    nodes = " ".join(map(str, pins))
     if "saturation_a" in part.manifest:
         raise ValueError(f"SATURATION: {part.ref}: saturation is not modeled")
     check_series(part)
@@ -153,7 +168,7 @@ def _attach(design: dict, bench: dict, nodes: dict, pins: dict) -> tuple[dict, d
                 ends[end] = pin
         return {**item, **ends}
 
-    moved = {kind: [at_pads(item) for item in bench[kind]] for kind in ("loads", "probes", "pads") if kind in bench}
+    moved = {kind: [at_pads(item) for item in bench[kind]] for kind in ("sources", "loads", "probes", "pads") if kind in bench}
     return {**bench, **moved}, located
 
 
@@ -194,6 +209,15 @@ def _check_islands(parts: list[Element], bench: dict, nodes: dict, faults: dict,
 
 
 def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
+    return assemble(design, bench, corner).compiled
+
+
+def emit_part(assembly: Assembly, index: int, part: Element) -> list[str]:
+    """The lines of one part as in the circuit, for example with other names for its nodes."""
+    return _device(part, index, assembly.faults.get(part.ref), **assembly.contexts[index])
+
+
+def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
     nodes = graph(design)["nodes"]
     joined = resolve_elements(design, corner)
     wiring = _wire(design, joined, nodes, corner, bench)
@@ -201,13 +225,14 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     faults = corner.get("faults", {})
     models = {part.ref: part.manifest for part in parts}
     start = DeclaredStart(joined, bench, corner, nodes) if bench.get("initial_v") else None
-    lines, decides = ["Trace electrical analysis"], {}
+    lines, decides, contexts = ["Trace electrical analysis"], {}, []
     for index, part in enumerate(parts):
         if part.kind in DEVICES and bench["analysis"] not in part.manifest["effects"]:
             raise ValueError(f"UNSUPPORTED: {part.ref}: device does not support this analysis")
         # Neighbours share a net, whatever wiring lies between their pads.
         surroundings = start.surroundings(joined[index]) if start else corner
-        emitted = _device(part, index, faults.get(part.ref), **_context(joined[index], joined, surroundings))
+        contexts.append(_context(joined[index], joined, surroundings))
+        emitted = _device(part, index, faults.get(part.ref), **contexts[index])
         lines.extend(emitted)
         if within := shortest_decision(emitted):
             decides[part.ref] = within
@@ -242,4 +267,4 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
     if guards and bench["analysis"] == "ac":
         # Small signals do not show the point at which they were taken, so the backend solves and checks that first.
         compiled["operating_point"] = "\n".join([*circuit, emit({**bench, "analysis": "op"}, corner, located)[2]])
-    return compiled
+    return Assembly(compiled, bench, parts, contexts, faults, wiring, located, names)

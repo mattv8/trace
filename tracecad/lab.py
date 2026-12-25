@@ -256,6 +256,15 @@ def _analyze_fault(design: dict, settings: dict, fault_stimulus: tuple) -> dict:
                 "fault_case": scenario.id, "stimulus": refused, "qualifying": False}
 
 
+def _follow_with_fields(store: Store, name: str, result: str, design: dict) -> None:
+    from . import field_store
+
+    try:
+        field_store.follow(store, name, result, design)
+    except Exception as error:  # noqa: BLE001 - a field request cannot change simulation outcomes
+        _LOG.warning("Lab field request: %s", type(error).__name__)
+
+
 def run_lab(store: Store, name: str, request: Run,
             stimulus: tuple[PinTrace, StimulusInput] | None = None, *, source: str = "agent",
             fault_stimulus: tuple | None = None) -> dict:
@@ -268,12 +277,15 @@ def run_lab(store: Store, name: str, request: Run,
         report = (_analyze_fault(project["design"], request.settings, fault_stimulus)
                   if fault_stimulus is not None else _analyze(project["design"], request.settings, stimulus))
         body = json.dumps(report, allow_nan=False, sort_keys=True, separators=(",", ":"))
+        result = None
         try:
             from . import lab_results
             if not _has_private_models(project["design"]):
-                lab_results.remember(store, name, project["revision"], source, body)
+                result = lab_results.remember(store, name, project["revision"], source, body, report)
         except Exception as error:  # noqa: BLE001 - storage cannot change simulation outcomes
             _LOG.warning("Lab result storage: %s", type(error).__name__)
+        if result is not None:
+            _follow_with_fields(store, name, result, project["design"])
         return {**report, "revision": project["revision"]}
     finally:
         _SLOTS.release()

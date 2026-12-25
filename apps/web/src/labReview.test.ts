@@ -23,6 +23,25 @@ describe('lab review rendering', () => {
     expect(renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics: [] }))).toBe('')
   })
 
+  it('shows the first two in full and names the codes of the rest, this run first', () => {
+    const diagnostics = ['UNVERIFIED', 'LIMITATION_CORRECTION', 'KNOWN_FAULT', 'MISSING_BINDING'].map(code => ({ code, message: `About ${code}` }))
+    const codes = (html: string) => [...html.matchAll(/data-diagnostic-code="(\w+)"/g)].map(match => match[1])
+    const html = renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics }))
+    expect(codes(html)).toEqual(['KNOWN_FAULT', 'MISSING_BINDING'])
+    expect(html).toContain('Show 2 more: LIMITATION_CORRECTION, UNVERIFIED')
+    expect(codes(renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics, showsAll: true })))).toHaveLength(4)
+    expect(renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics: diagnostics.slice(0, 2) }))).not.toContain('<button')
+  })
+
+  it('shortens long notes about a model, never what concerns this run', () => {
+    const long = 'Refine and compare. '.repeat(20)
+    const html = (code: string, showsAll = false) => renderToStaticMarkup(createElement(LabDiagnostics, { diagnostics: [{ code, message: long }], showsAll }))
+    expect(html('LIMITATION_CORRECTION')).toContain('lab-diagnostic-short')
+    expect(html('LIMITATION_CORRECTION')).toContain('Show in full')
+    expect(html('KNOWN_FAULT')).not.toContain('lab-diagnostic-short')
+    expect(html('LIMITATION_CORRECTION', true)).not.toContain('lab-diagnostic-short')
+  })
+
   it('pairs resolved with total and lists unresolved refs as counts', () => {
     const coverage: LabCoverage = { resolved: 2, total: 3, terminals: { covered: 2, total: 3 }, missing: ['R9', 'C2'], unverified: [], unlocked: ['U1'], requirements: { covered: 1, total: 2 }, ready: true, label: 'Door' }
     const rows = coverageRows(coverage)

@@ -6,7 +6,7 @@ import shutil
 from dataclasses import dataclass
 from functools import lru_cache
 
-from . import models
+from . import generator, models
 from .bench import evaluate
 from .connectivity import resolve_elements
 from .contracts import SimulationSpec
@@ -113,6 +113,12 @@ def archived_diagnostics(report: dict, design: dict | None) -> list[dict]:
     return notices
 
 
+def _bench_info(bench: dict) -> dict:
+    return {"id": bench["id"], "corners": [corner["id"] for corner in _corners(bench)],
+            **{key: bench.get(key) for key in ("analysis", "duration_s", "step_s")},
+            "sources": [{key: source.get(key) for key in ("id", "net", "value", "resistance_ohm")} for source in bench.get("sources", [])]}
+
+
 def inspect_design(design: dict) -> dict:
     spec = design.get("simulation_spec") or {}
     bindings = spec.get("bindings", {})
@@ -144,7 +150,7 @@ def inspect_design(design: dict) -> dict:
                       "limitations": current_limitations(model)})
     for ref in sorted(bindings.keys() - {p["ref"] for p in parts}):
         diagnostics.append({"code": "EXTRA_BINDING", "ref": ref, "message": f"{ref}: component removed"})
-    benches = [{"id": b["id"], "corners": [c["id"] for c in _corners(b)]} for b in spec.get("testbenches", [])]
+    benches = [_bench_info(bench) for bench in spec.get("testbenches", [])]
     defaults = {"bench": benches[0]["id"], "corner": benches[0]["corners"][0]} if benches else {}
     if not benches:
         diagnostics.append({"code": "NO_BENCH", "message": "Declare a testbench to run this design."})
@@ -163,8 +169,8 @@ def inspect_design(design: dict) -> dict:
 
 
 def _select(spec: dict, settings: dict) -> tuple[dict, dict]:
-    if set(settings) - {"bench", "corner"}:
-        raise ValueError("SETTINGS: select a declared bench and corner")
+    if set(settings) - {"bench", "corner"} - generator.KEYS:
+        raise ValueError("SETTINGS: select a declared bench and corner, and a generator if you want one")
     benches = spec["testbenches"]
     if not benches:
         raise ValueError("NO_BENCH: no testbench declared")
@@ -178,13 +184,33 @@ def _select(spec: dict, settings: dict) -> tuple[dict, dict]:
     return bench, corner
 
 
-def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
+@dataclass(frozen=True)
+class Case:
+    """What one run compiles: the validated design, and its bench and corner with a generator applied."""
+
+    design: dict
+    bench: dict
+    corner: dict
+    generator: generator.Generator | None
+
+
+def prepare(design: dict, settings: dict) -> Case:
     if not design.get("simulation_spec"):
         raise ValueError("NO_SPEC: declare a simulation specification")
     spec = SimulationSpec.model_validate(design["simulation_spec"]).model_dump(exclude_none=True)
     bench, corner = _select(spec, settings)
     design = {**design, "simulation_spec": spec}
     bench = replay(design, bench)
+    connected = None
+    if generator.is_wanted(settings):
+        bench, corner, connected = generator.apply(design, bench, corner, settings)
+    return Case(design, bench, corner, connected)
+
+
+def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
+    case = prepare(design, settings)
+    design, bench, corner = case.design, case.bench, case.corner
+    spec = design["simulation_spec"]
     if not bench["probes"]:
         raise ValueError("NO_PROBES: select at least one observable")
     gates = {ref for ref, b in spec["bindings"].items() if b["model"] == "digital"}
@@ -211,7 +237,17 @@ def _compile(design: dict, settings: dict) -> tuple[dict, dict, dict]:
         from .backends.mixed import lower
 
         compiled = lower(design, bench, corner, compiled)
+    if case.generator:
+        compiled["generator"] = case.generator.report
     return bench, corner, compiled
+
+
+def _echo(bench: dict, corner: dict, settings: dict) -> dict:
+    return {"bench": bench["id"], "corner": corner["id"], **{key: settings[key] for key in settings if key in generator.KEYS}}
+
+
+def _generated(compiled: dict) -> dict:
+    return {"generator": compiled["generator"]} if "generator" in compiled else {}
 
 
 def _blocked(error: ValueError, info: dict) -> dict:
@@ -220,7 +256,16 @@ def _blocked(error: ValueError, info: dict) -> dict:
     return {"status": "unavailable", "engine": "none", "settings": {}, "axis": "s", "x": [],
             "events": [], "checks": [], "traces": [], "limitations": [message, *notes, LIMIT],
             "coverage": info["coverage"], "diagnostics": [*info["diagnostics"], {
-                "code": code if code.isupper() else "SIMULATION_ERROR", "message": message}]}
+                "code": code if code.isupper() else "SIMULATION_ERROR", "message": message,
+                **({"source": error.source} if isinstance(error, generator.Conflict) else {})}]}
+
+
+def _unmodeled(design: dict, settings: dict) -> list[dict]:
+    from .placement import unmodeled_drivers
+
+    return [{"code": "GENERATOR_UNMODELED_DRIVER", "ref": ref,
+             "message": f"{ref}.{pad} may also drive this net. It has no model, so the result ignores it."}
+            for ref, pad in unmodeled_drivers(prepare(design, settings))]
 
 
 def compile_report(design: dict, settings: dict) -> dict:
@@ -231,7 +276,7 @@ def compile_report(design: dict, settings: dict) -> dict:
         return _blocked(error, info)
     resolved = {ref: {"parameters": model["parameters"], "pin_map": design["simulation_spec"]["bindings"][ref]["pin_map"],
                       "effects": model["effects"], "kind": model["kind"]} for ref, model in compiled["models"].items()}
-    return {"status": "compiled", "settings": {"bench": bench["id"], "corner": corner["id"]},
+    return {"status": "compiled", "settings": _echo(bench, corner, settings), **_generated(compiled),
             "design_sha256": _hash(design), "resolved": resolved,
             "analysis": bench["analysis"], "coverage": info["coverage"], "diagnostics": info["diagnostics"],
             "models": {ref: m["digest"] for ref, m in compiled["models"].items()},
@@ -246,6 +291,10 @@ def _display(wave: dict) -> dict:
     return {**wave, "x": [wave["x"][i] for i in indices],
             "traces": [{**t, "values": [t["values"][i] for i in indices]} for t in wave["traces"]],
             "limitations": [*wave["limitations"], "Display samples reduced; checks use full solver data."]}
+
+
+def waveform_digest(wave: dict) -> str:
+    return _hash(wave)
 
 
 @dataclass(frozen=True)
@@ -263,7 +312,7 @@ class Solution:
 
     @property
     def waveform_sha256(self) -> str:
-        return _hash(self.wave)
+        return waveform_digest(self.wave)
 
     def checks(self) -> list[dict]:
         scopes = [set(m["effects"]) for m in self.compiled["models"].values() if m["kind"] != "port"]
@@ -308,11 +357,14 @@ def run(design: dict, settings: dict) -> dict:
     limitations.extend(note for m in compiled["models"].values() for note in current_limitations(m))
     if design["simulation_spec"].get("firmware"):
         limitations.append("Recorded GPIO replay, not live firmware execution or feedback.")
+    if "generator" in compiled:
+        limitations.append("A signal generator drives this run beside or instead of the declared sources. It never counts for qualification.")
     if info["coverage"]["unverified"]:
         limitations.append("Unverified models: results apply to the declared approximations only.")
     return _display({**wave, "status": "simulated", "waveform_sha256": solution.waveform_sha256,
                      "compiled_sha256": solution.compiled_sha256,
                      "models": {ref: model["digest"] for ref, model in compiled["models"].items()},
                      "checks": solution.checks(), "limitations": list(dict.fromkeys(limitations)),
-                     "settings": {"bench": solution.bench["id"], "corner": solution.corner["id"]},
-                     "coverage": info["coverage"], "diagnostics": info["diagnostics"]})
+                     "settings": _echo(solution.bench, solution.corner, settings), **_generated(compiled),
+                     "coverage": info["coverage"],
+                     "diagnostics": info["diagnostics"] + (_unmodeled(design, settings) if "generator" in compiled else [])})

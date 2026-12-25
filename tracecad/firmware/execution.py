@@ -5,18 +5,20 @@ import os
 import queue
 import re
 import socket
+import sqlite3
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from typing import BinaryIO
 
 from tracecad.esp32.emulator import Launch, arguments
-from tracecad.firmware import emulator_service
+from tracecad.firmware import emulator_service, kisi
 
 _WALL_SECONDS = 120
 _DOCKER_SECONDS = 10
@@ -435,6 +437,8 @@ def _remove(identity: str, env: dict[str, str]) -> str | None:
 
 
 SERVICE_LOCK = "service.lock"
+# Held by whoever uses the exchange volume and the service: a firmware run from its stage on, or one request for kisi.
+TURN_LOCK = "service.turn"
 UNCONFIRMED = "service.unconfirmed"
 # While this file exists, a run sent earlier may still be alive in the service: no connection is made for this long.
 UNCONFIRMED_SECONDS = emulator_service.LONGEST_LIFE_SECONDS
@@ -445,6 +449,13 @@ _CONNECT_SECONDS = 5
 _PING_SECONDS = 2
 _BUSY_SECONDS = 15
 _BUSY_RETRY_SECONDS = 0.5
+_TURN_RETRY_SECONDS = 0.2
+_LEDGER_SECONDS = 5
+_PRIMARY_CODE = 0xff  # SQLite puts details of an error above its first byte.
+_RESTART_SECONDS = 45
+_KISI_SECONDS = kisi.Limits().seconds + emulator_service.STOP_SECONDS + 5
+# How long a firmware run may wait for the request of kisi that is in progress, and for the service's restart after it.
+_LENT_SECONDS = _KISI_SECONDS + _DRAIN_SECONDS + _RESTART_SECONDS
 
 
 class _Exchange:
@@ -571,6 +582,23 @@ def _service_run(connection: socket.socket, stage: RunFolder, pump: Callable[[],
         commands.close()
 
 
+def _lock_directory(store_root: Path) -> Path:
+    directory = store_root / "firmware-workers"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return directory
+
+
+def _try_lock(path: Path) -> int | None:
+    """Take a lock without waiting; its descriptor holds it. None when another holds it."""
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
 class ServiceBackend:
     """Runs each firmware process in the emulator service, over its control socket (trace.emulator/1)."""
 
@@ -581,6 +609,8 @@ class ServiceBackend:
         self._unconfirmed = self._store_root / "firmware-workers" / UNCONFIRMED
         self._blocked_since = None
         self._lock = None
+        # Whether the last answer of `ready` was given for a service that kisi had, and that restarts after it.
+        self._ready_while_lent = False
         self._digest_key = None
         self._digest = None
 
@@ -592,16 +622,44 @@ class ServiceBackend:
         """Hold the store's service lock: one worker per volume. Tried without waiting until it is taken."""
         if self._lock is not None:
             return True
-        directory = self._store_root / "firmware-workers"
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(directory / SERVICE_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        self._lock = _try_lock(_lock_directory(self._store_root) / SERVICE_LOCK)
+        return self._lock is not None
+
+    def try_turn(self) -> int | None:
+        """The descriptor that holds the volume and the service, or None while someone else has them."""
+        return _try_lock(_lock_directory(self._store_root) / TURN_LOCK)
+
+    def _lent(self) -> bool:
+        """Whether kisi has the service now. This worker is not in a run when it asks, so nobody else can."""
+        turn = self.try_turn()
+        if turn is None:
+            return True
+        os.close(turn)
+        return False
+
+    def _take_turn(self) -> int:
+        """Wait for the request of kisi that is in progress, then for the service that restarts after it.
+
+        Kisi may also have ended since `ready` was asked. The turn is free then, but the service may still be away.
+        """
+        turn = self.try_turn()
+        if turn is not None and not self._ready_while_lent:
+            return turn
+        deadline = time.monotonic() + _LENT_SECONDS
+        while turn is None:
+            if time.monotonic() >= deadline:
+                raise ValueError("the emulator service stayed busy")
+            time.sleep(_TURN_RETRY_SECONDS)
+            turn = self.try_turn()
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(descriptor)
-            return False
-        self._lock = descriptor
-        return True
+            while not self.idle():
+                if time.monotonic() >= deadline:
+                    raise ValueError("the emulator service did not come back")
+                time.sleep(_TURN_RETRY_SECONDS)
+        except BaseException:
+            os.close(turn)
+            raise
+        return turn
 
     def close(self) -> None:
         """Release the service lock; it is also released when the object is discarded."""
@@ -678,6 +736,15 @@ class ServiceBackend:
         try:
             if not self._exclusive() or self._blocked():
                 return False
+            # A run may be taken while kisi works: it then waits in `stage` and is the next to start.
+            self._ready_while_lent = self._lent()
+            return self._ready_while_lent or self.idle()
+        except (OSError, ValueError):
+            return False
+
+    def idle(self) -> bool:
+        """Whether the service answers, runs this image's emulator, and has nothing to do."""
+        try:
             digest = self.own_digest()
             with self._connect(_PING_SECONDS) as connection:
                 connection.sendall(emulator_service.encode({"schema": emulator_service.SCHEMA, "ping": True}))
@@ -694,6 +761,15 @@ class ServiceBackend:
         """Stage the run on the volume: everything but a live socket is removed first, then the folder is created."""
         if not self._exclusive():
             raise ValueError("another firmware worker holds the service lock")
+        turn = self._take_turn()
+        try:
+            with self._staged(run_id) as folder:
+                yield folder
+        finally:
+            os.close(turn)
+
+    @contextmanager
+    def _staged(self, run_id: str):
         staging = ".new-" + run_id
         with _private_directory(self.directory) as root:
             emulator_service.clear_entries(root, keep_sockets=True)
@@ -791,3 +867,146 @@ class ServiceBackend:
                             emulator_service.remove_entry(root, run_id)])
         except OSError:
             return False
+
+
+class Busy(ValueError):
+    """The service had no time for kisi. The text is one sentence for people."""
+
+
+class Stopped(ValueError):
+    """The service left in the middle of kisi's calculation. The text is one sentence for people."""
+
+    def __init__(self):
+        super().__init__("The emulator service stopped during kisi's calculation")
+
+
+class _UpToLineEnd:
+    """A connection for `read_line` that leaves what follows the first line in the socket.
+
+    kisi's two answer lines arrive together when this process gets no processor time during a short calculation.
+    """
+
+    def __init__(self, connection: socket.socket):
+        self._connection = connection
+
+    def settimeout(self, seconds: float) -> None:
+        self._connection.settimeout(seconds)
+
+    def recv(self, size: int) -> bytes:
+        waiting = self._connection.recv(size, socket.MSG_PEEK)
+        line_length = waiting.find(b"\n") + 1
+        return self._connection.recv(line_length or len(waiting))
+
+
+class KisiClient:
+    """Sends one request at a time to kisi in the emulator service. Firmware runs that wait always go first."""
+
+    def __init__(self, directory: Path, store_root: Path):
+        self._service = ServiceBackend(directory, Path(emulator_service.BINARY), store_root)
+        self._store_root = Path(store_root)
+
+    def run(self, mode: str, inputs: dict[str, bytes], patience_s: float) -> tuple[str, bytes]:
+        """How the request ended and its results file. Raises ValueError with one sentence when it was refused.
+
+        A service that stops in the middle is asked once more, if its turn comes again within the same patience.
+        """
+        deadline = time.monotonic() + patience_s
+        try:
+            return self._ask(self._turn(patience_s), mode, inputs)
+        except Stopped as stopped:
+            try:
+                turn = self._turn(deadline - time.monotonic())
+            except Busy:
+                raise stopped from None
+            return self._ask(turn, mode, inputs)
+
+    def _ask(self, turn: int, mode: str, inputs: dict[str, bytes]) -> tuple[str, bytes]:
+        """One request. It gives the turn back in every case."""
+        try:
+            run_id = uuid.uuid4().hex
+            with self._service._staged(run_id) as folder:
+                for name, data in inputs.items():
+                    folder.create(name, data)
+                folder.publish()
+                ended = self._exchange(run_id, mode)
+                return ended, _bounded(folder, kisi.RESULTS, kisi.Limits().results_bytes)
+        except OSError as error:
+            raise ValueError("The volume shared with the emulator service could not take kisi's files") from error
+        finally:
+            os.close(turn)
+
+    def _turn(self, patience_s: float) -> int:
+        """Take the service when no firmware run waits for it and it is idle."""
+        deadline = time.monotonic() + patience_s
+        while True:
+            # The service must answer before the turn is taken: a firmware worker counts a taken turn as a kisi that works.
+            if not self._firmware_waits() and self._service.idle():
+                turn = self._service.try_turn()
+                if turn is not None:
+                    # Asked again under the lock: a run that was queued meanwhile goes first.
+                    if not self._firmware_waits() and not self._service._blocked() and self._service.idle():
+                        return turn
+                    os.close(turn)
+            if time.monotonic() >= deadline:
+                raise Busy(f"The emulator service had no time for kisi within {patience_s:.0f} s; firmware runs go first")
+            time.sleep(_BUSY_RETRY_SECONDS)
+
+    def _firmware_waits(self) -> bool:
+        """Whether a run of any project is queued for the service's worker, or taken but not yet staged.
+
+        A locked ledger may hold one. One that cannot be read is skipped, as the firmware worker skips its project.
+        """
+        for ledger in self._store_root.glob("projects/*/firmware-lab/ledger.sqlite3"):
+            try:
+                with closing(sqlite3.connect(f"{ledger.resolve().as_uri()}?mode=ro", uri=True, timeout=_LEDGER_SECONDS)) as db:
+                    if db.execute("SELECT 1 FROM runs WHERE origin='hosted' AND status IN ('queued','running') LIMIT 1").fetchone():
+                        return True
+            except sqlite3.DatabaseError as error:
+                if error.sqlite_errorcode & _PRIMARY_CODE in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    return True
+        return False
+
+    def _exchange(self, run_id: str, mode: str) -> str:
+        try:
+            connection = self._service._connect(_CONNECT_SECONDS)
+        except OSError as error:
+            raise Stopped from error
+        try:
+            connection.sendall(emulator_service.encode(
+                {"schema": emulator_service.SCHEMA, "run": run_id, "kisi": kisi.SHA256, "mode": mode}))
+            answer = emulator_service.decode(emulator_service.read_line(_UpToLineEnd(connection), _CONNECT_SECONDS))
+            if answer != {"accepted": True, "sha256": kisi.SHA256}:
+                raise ValueError(_REFUSALS.get(answer.get("refused"), "The emulator service refused kisi's request"))
+            answer = emulator_service.decode(emulator_service.read_line(connection, _KISI_SECONDS))
+            if set(answer) != {"exit", "ended"} or type(answer["ended"]) is not str:
+                raise ValueError("The emulator service gave an invalid answer for kisi")
+            return answer["ended"]
+        except TimeoutError as error:
+            raise ValueError("The emulator service did not answer kisi's request in time") from error
+        except (OSError, emulator_service.ProtocolError) as error:
+            raise Stopped from error
+        finally:
+            if not _drain(connection, _DRAIN_SECONDS):
+                # kisi may still run in there; the next firmware run waits for the service's longest life.
+                self._service._mark()
+                connection.close()
+
+
+_REFUSALS = {
+    "unavailable": "kisi is not installed in the emulator service; update its image",
+    "version": f"The emulator service has another version of kisi than {kisi.VERSION}; run both services from one image",
+    "busy": "The emulator service is busy",
+    "invalid": "The emulator service does not accept kisi's request; run both services from one image",
+}
+
+
+def _bounded(folder: RunFolder, name: str, limit: int) -> bytes:
+    """A regular file of the folder, up to a limit. Empty when it is missing."""
+    try:
+        with folder.open(name) as source:
+            data = source.read(limit + 1)
+    except FileNotFoundError:
+        return b""
+    if len(data) > limit:
+        raise ValueError("kisi's results are too long")
+    return data

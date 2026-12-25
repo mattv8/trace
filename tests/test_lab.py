@@ -270,7 +270,7 @@ def test_lab_protected_and_bounded(bench):
     for bad in ({"voltage": 31}, {"voltage": True}, {"scenario": "raw"}, {"file": "/tmp/x"}):
         assert client.post(URL, json={**body, "settings": bad}).status_code == 400
     assert client.post(URL, json={"settings": {}}).status_code == 400
-    assert client.post(URL, content=" " * 66000).status_code == 413
+    assert client.post(URL, content=" " * (256 * 1024 + 1)).status_code == 413
     assert client.post(URL, json=body, headers={"Origin": "https://example.org"}).status_code == 403
     client.headers.clear()
     assert client.get(URL).status_code == 401

@@ -6,29 +6,103 @@
 .lab-scope-grid[data-stack-resized='true'] > #lab-events { height: var(--lab-events-stack-height); overflow-y: auto; }
 #lab-result-content[data-scope-resized='true'] #lab-scope-grid { height: var(--lab-scope-height); align-items: stretch; }
 #lab-result-content[data-scope-resized='true'] #lab-scope { min-height: 0; height: 100%; overflow-y: auto; }
+/* A lower scope scrolls; its chart does not run into the readout. */
+:is([data-scope-resized='true'], [data-height-resized]) #lab-scope { grid-auto-rows: max-content; }
 #lab-result-content[data-scope-resized='true'] #lab-events { min-height: 0; height: 100%; max-height: none; overflow-y: auto; }
 #lab-scope .section-title, #lab-events .section-title { margin: 0; }
 @container (min-width: 880px) {
-  .lab-scope-grid { grid-template-columns: minmax(0, 1fr) 260px; align-items: start; }
+  .lab-scope-grid { align-items: start; }
+  .lab-scope-grid[data-with-events] { grid-template-columns: minmax(0, 1fr) 260px; }
   .lab-scope-grid[data-resizable='true'] { grid-template-columns: minmax(0, 1fr) var(--gap-panel) var(--lab-events-size); column-gap: 0; row-gap: var(--gap-panel); }
   .lab-scope-grid[data-resizable='true'] > #lab-events-resize { display: flex; }
   .lab-scope-grid > #lab-events-stack-resize { display: none; }
   .lab-scope-grid[data-stack-resized='true'] > #lab-events { height: auto; }
   #lab-events { max-height: 480px; overflow-y: auto; }
 }
-#lab-legend { margin-bottom: var(--space-3); }
-.lab-legend-button { gap: var(--space-2); }
+.lab-scope-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px var(--space-2); }
+#lab-scope .lab-scope-header > .section-title { margin-inline-end: auto; }
+/* One row at every name of a signal: the trigger's text gives way. */
+.lab-scope-actions { display: flex; justify-content: flex-end; gap: 6px var(--space-2); min-width: 0; max-width: 100%; }
+.lab-scope-actions > .btn, .lab-scope-group .lab-scope-group { flex: none; }
+.lab-scope-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.lab-scope-step { min-width: var(--h-control); padding: 0; }
+.lab-scope-division-value { min-width: 8ch; text-align: center; }
+.lab-scope-toggle[data-variant='secondary'][aria-pressed='true'] { background: var(--color-active); color: var(--color-text-strong); }
+#lab-trigger { max-width: 100%; min-width: 0; }
+#lab-trigger > span { overflow: hidden; text-overflow: ellipsis; }
+.lab-scope-popover:popover-open { display: grid; gap: var(--space-2); inline-size: 270px; }
+.lab-scope-popover p { margin: 0; }
+.lab-scope-popover .field-control { min-width: 0; width: 100%; }
+.lab-scope-popover .segmented > button { flex: 1; color: var(--color-text); }
+.lab-scope-list { list-style: none; margin: 0 calc(-1 * var(--space-3)) calc(-1 * var(--space-2)); padding: 0; max-height: 260px; overflow-y: auto; }
+#lab-legend { gap: 6px var(--space-2); }
+/* The names of the pads take more room than the report's, and the chart must not move when they arrive. */
+#lab-legend[data-beside-board] { min-height: calc(3 * var(--h-control) + 12px); align-content: start; }
+.lab-legend-others { display: contents; }
+@media (min-width: 720px) {
+  /* Equal cells, so that a longer name or value moves nothing beside it. */
+  #lab-legend[data-beside-board] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  [data-beside-board] .lab-channel-name { flex: 1; }
+  [data-beside-board] #lab-channel-add { justify-self: start; }
+  [data-beside-board] .lab-channel-value { min-width: 10ch; text-align: end; }
+  [data-beside-board] > .lab-legend-others { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--space-2); min-height: var(--h-control); }
+  .lab-bench-grid #lab-trigger { inline-size: 262px; justify-content: flex-start; }
+  .lab-bench-grid .lab-scope-matches { min-width: 10ch; text-align: center; }
+}
+.lab-legend-button { gap: var(--space-2); max-width: 100%; }
 .lab-legend-button[aria-pressed="false"] { color: var(--color-text-secondary); }
 .lab-legend-button[aria-pressed="false"] svg { opacity: .55; }
+.lab-channel { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-widget); }
+.lab-channel .icon-btn { height: calc(var(--h-control) - 2px); min-width: 24px; }
+.lab-channel-name { display: inline-flex; gap: 6px; min-width: 0; height: calc(var(--h-control) - 2px); align-items: center; padding: 0 6px 0 7px; border-radius: var(--radius-control); }
+.lab-channel-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lab-channel-name:hover { background: var(--color-hover); }
+.lab-channel-name[aria-pressed="false"] { color: var(--color-text-secondary); text-decoration: line-through; }
+.lab-channel-value { min-width: 7ch; white-space: nowrap; font-weight: 700; margin-inline-start: 2px; }
+.lab-channel-value.muted { font-weight: 400; }
+.lab-channel .spinner { margin-inline: 2px 6px; }
+.lab-channel-problem { display: inline-flex; gap: var(--space-1); white-space: nowrap; }
+.lab-scope-point { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); border-top: 1px solid var(--color-border); padding-top: var(--space-2); }
+.lab-scope-point > :is(.btn, p, strong, :has(select)) { grid-column: 1 / -1; }
+.lab-channel .badge { margin-inline-end: 6px; }
 .lab-scope-chart { display: block; width: 100%; height: auto; touch-action: pan-y; }
 .lab-scope-chart text { fill: var(--color-text-secondary); font-size: var(--text-sm); }
+.lab-scope-screen { background: var(--color-canvas); border-radius: var(--radius-control); user-select: none; -webkit-user-select: none; }
+.lab-scope-screen text { font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.lab-scope-screen[data-zoomed='true'] { cursor: grab; }
+.lab-scope-screen[data-zoomed='true']:active { cursor: grabbing; }
+.lab-scope-screen .lab-scope-inside { stroke: var(--color-canvas); stroke-width: 4px; paint-order: stroke; }
+.lab-scope-division { stroke: var(--color-border); fill: none; pointer-events: none; }
+.lab-scope-limit { stroke: var(--color-text-secondary); stroke-dasharray: 5 4; }
 .lab-scope-lane { fill: var(--scope-lane); stroke: var(--color-border); }
 .lab-scope-cursor { stroke: var(--color-text); stroke-width: 1; stroke-dasharray: 4 3; pointer-events: none; }
-.lab-scope-cursor[data-pinned="true"] { stroke: var(--color-accent); stroke-dasharray: none; stroke-width: 2; }
+.lab-scope-cursor[data-pinned="true"], .lab-scope-cursor[data-cursor-b] { stroke: var(--color-text-strong); stroke-dasharray: none; stroke-width: 1.5; }
+.lab-scope-cursor[data-cursor-b] { stroke-dasharray: 8 3; }
+.lab-scope-screen .lab-scope-cursor-name { fill: var(--color-text-strong); font-weight: 700; }
+[data-lab-cursor='B'] { cursor: ew-resize; }
 .lab-scope-event { stroke: var(--color-warning); stroke-width: 3; }
-#lab-readout { margin-top: var(--space-3); }
-#lab-cursor-values { margin: var(--space-2) 0; }
+.lab-scope-table { min-width: 0; overflow-x: auto; }
+.lab-scope-table .data-table :is(th, td) { padding: 4px var(--space-2); }
+.lab-scope-table .data-table :is(th, td):not(:first-child) { text-align: right; }
+.lab-scope-table .data-table :is(th, td) { white-space: nowrap; }
+.lab-scope-table .data-table :is(th, td:first-child) { background: var(--color-panel); }
+.lab-scope-table .data-table :is(th, td):first-child { position: sticky; inset-inline-start: 0; z-index: 1; }
+#lab-readout .toolbar { gap: 0 var(--space-3); }
+#lab-cursor-values { margin: 0; }
 #lab-events ul { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--space-1); }
 @media (max-width: 719px) {
   #lab-events-stack-resize { display: none; }
+  .lab-scope-header { justify-content: flex-start; }
+  .lab-scope-actions { flex-wrap: wrap; justify-content: flex-start; }
+  .lab-scope-header > .section-title { flex-basis: 100%; }
+  .lab-scope-header .lab-scope-group:has(> #lab-trigger) { flex-wrap: wrap; }
+}
+/* On a phone each of three channels, the button and the hint has a line. */
+@media (pointer: coarse) and (max-width: 719px) { #lab-legend[data-beside-board] { min-height: calc(4 * var(--h-touch) + 45px); } }
+@media (pointer: coarse) {
+  :is(.lab-channel-problem, .lab-scope-popover) .btn[data-variant='link'] { min-height: var(--h-touch); }
+  .lab-scope-key-hint { display: none; }
+  .lab-channel .icon-btn { height: var(--h-touch); min-width: var(--h-touch); }
+  .lab-channel-name { min-height: var(--h-touch); }
+  .lab-scope-step { min-width: var(--h-touch); }
 }

@@ -1,0 +1,112 @@
+# Field calculation
+
+`tracecad.fields` turns a recorded simulation run and a filled board into currents, voltages and fields on the real copper.
+Everything it gives is calculated. Nothing is a measurement, and nothing counts as evidence for qualification.
+
+```python
+from tracecad.fields import Options, calculate
+
+found = calculate(design, board, record.moved(placed), placed, Options.from_json({}), lambda text, share: None)
+found.write(Path("data.trcf"), result=result_id, revision=revision)
+found.summary["places"]  # ranked, with net, value, unit, place, moment and a sentence
+```
+
+`record` and `placed` come from `tracecad.sim.record` and `tracecad.sim.placement`, see [simulation.md](simulation.md).
+A `ValueError` is a refusal, and its text says why.
+
+## Method
+
+| Step | Module | What it does |
+|---|---|---|
+| Copper | `board.py` | Reads tracks, curves, pads of any shape on both sides, holes and saved fills. Copper it cannot draw removes only its own net, by name. |
+| Mesh | `mesh.py`, `raster.py` | Tracks, rings and small pours become triangles. Straight stretches need two of them. Planes and large pours share one grid. A gap narrower than a cell still separates it. |
+| Steady current | `conduction.py`, `multigrid.py` | Finite elements and finite volumes in one network per net, joined by plated holes. Pads are ideal contacts. |
+| Changing current | `induction.py`, `loops.py` | Stream functions on every plane, and one unknown per independent loop through vias and tracks between planes, so current can change layers at every frequency. |
+| Time | `response.py` | Solutions at 9 to 17 real rates span a small space (rational Krylov subspace). In it every moment and every frequency has a closed form. The record is neither resampled nor made periodic. |
+| Voltage | `voltage.py` | Equals the circuit's voltage at every pad the circuit knows. Between them it follows the resistance, and the rest follows the inductance of the pieces. |
+| Magnetic field | `magnetic.py` | The law of Biot and Savart for all currents, at heights beside the board. |
+| Electric field | `electric.py` | Charge on all copper at its voltage, in the layered board. |
+| Impedance | `impedance.py` | One value per straight track from the cross-section formulas of [parasitics.md](parasitics.md). |
+| Picture | `basis.py`, `volumes.py`, `picture.py` | At most 16 patterns with their strength at every kept moment. |
+
+The mesh gets finer until two meshes agree within 5 % on every ranked value, or until time or memory ends it.
+`limits.mesh` states the pitch and in `limited_by` what ended the refinement. `error_pct` is twice the last difference, but at least 2 %: values
+may be wrong by up to that much. A value that only one of the last two meshes has does not count there. A note names it, and refinement goes on.
+
+The seconds only decide whether a finer mesh begins: it has to be expected to end within 60 % of `max_seconds` (60, or 180 with `detail` fine).
+What has begun finishes, and no picture is simplified to save time, so a dense board can take longer. `fine` allows a pitch of 0.05 mm, but memory ends the refinement of the garage board at 0.1 mm with both details. Voltage patterns, the heights of the electric field,
+and patterns of current run side by side on `kernels.THREADS` threads (`crew.py`). The numbers do not depend on how many there are.
+
+## Data set
+
+The file starts with `TRCF`, then the version 1 and the length of the header as 32-bit numbers, then a JSON header padded with spaces, then
+the arrays. All numbers are little-endian. An accessor is `{"offset", "type", "shape", "scale"}`. Its offset counts from the first byte after
+the header, and a value is the stored number times the scale.
+
+- `axis` has 64-bit numbers, everything else at most 32. An array can begin at any multiple of 4 bytes.
+- Vectors have the components x, y as in KiCad (down on the page), and up.
+- `density` and `magnetic` belong to the basis `current`; `potential`, `electric` and `electric_surface` to the basis `voltage`.
+- `magnetic` and `electric` are lists with one entry per distance from the board. Heights are positive above the upper copper and negative
+  below the lower one. Each square holds the field at the one point in it where the run is strongest.
+- The calculation has one density per triangle, the file one per corner of a triangle (`drawing.py`). The corner values are those that come closest to the calculation over
+  all of a net's area on a layer. At 75 moments
+  spread evenly over the run and at the strongest one of every pattern, none leaves the range of the calculation in the triangles around it. At no stored moment, for `ac`
+  up to `limits.highest_hz`, does one exceed the net's `highest` on that layer.
+- A reader mixes the lengths at the corners evenly over a triangle. How far that is from the calculation is measured at places all over the area that the fit does not use, as a root mean
+  square at the moment at which the density of the net on the layer is highest. At other moments it can be larger. The largest value of any net on any layer, or the largest error of a
+  voltage against the net's drop, is part of `limits.reproduction_error_pct`. A note states it if it is
+  above 5 % or if triangles were left out. The limit at `highest` causes up to 6 % of it: at sharp corners the calculation itself is higher, and there it has no finite value.
+- Tracks have the triangles of the calculation if these fit half of the 8 MiB. If not, every net gets on every layer as many as its current needs: the
+  fewest first, then more where the picture is furthest off.
+- Voltages have 16 bits per pattern, or 32 where 16 could round away more than 1 % of a net's drop. `limits.voltage_error_v` contains the rounding.
+- A board whose copper needs more than 60 % of the 8 MiB even so gets as many patterns as fit. If not even 4 do, it is refused.
+- `electric_surface` is the field along the board beside the upper copper. It is zero on copper.
+- `highest` values and `nets.<net>.drop_range` cover the full record and equal the first places of their kind. For `ac` they and all places cover
+  the samples up to `limits.highest_hz`. If no sample lies there, they cover the whole sweep, and a note says that nothing in it is covered.
+- `highest` of copper is the mean over 0.04 mm² (on planes at least 0.4 mm away from every edge, pad and hole), because a sharp corner has no finite density.
+- Heat (`loss`) is that of one moment. For `ac` it is the mean over a period, half of amplitude squared times resistance.
+- `nets.<net>.return` tells which share of the net's return current flows within 1 mm of its tracks, steady and at 10 MHz, if the net
+  carried its current alone.
+
+## Limits
+
+- Only copper carries current. Parts are flat connections between their pads, 1.5 mm wide, with a current that fades to both sides. Pins that
+  share a pad number are joined the same way. Coils, leads and part bodies add fields that are not shown.
+- Tracks and small pours keep their resistive current pattern at every frequency. Skin effect inside a track is not calculated.
+- Heat in planes while currents change within nanoseconds is a lower value. In a thin sheet the current at the edge of a hole has no finite
+  highest value, so a finer mesh keeps raising it (12 to 24 % per halving at a 0.5 ps step of the garage board), and skin effect adds to it.
+- If there are more than 128 connections between planes, pours that tracks cut into strips keep their resistive current too. A note names them.
+- `limits.highest_hz` is where the board's diagonal reaches a twentieth of the wavelength in the board. Radiation is not calculated.
+- A net without extracted copper in the circuit shows the resistive drop only and is `approximate`.
+- Without a declared stack a usual one is assumed, and `stack.assumed` is true.
+- `gap` places compare copper on the same layer only; the insulation between layers is not ranked. They divide the voltage between two nets by their distance. The field at a sharp edge has no finite highest value.
+- The copper alone drops less than the circuit where tracks end on pads, because the extractor counts tracks to the middle of a pad: 70.0 against
+  75.3 mV on `plane-feed`, 7 % less. The file shows the circuit's voltage at pads.
+- Beside a part, squares of the magnetic field can exceed `highest`, partly through the assumed path in the part: 404 against 362 µT on `plane-feed`.
+- A square of `magnetic` or `electric` holds the strongest of a few points in it. At 5 mm height the field at its edge can be up to 13 % higher.
+- `electric_surface` beside a track can be too low, because the field rises steeply towards the edge: one square beside a 0.49 mm track it holds 3.06 V/mm
+  per volt, and the mean over the same square is 4.25.
+- A run without current has voltages and the electric field only. A return path that cannot be calculated is missing alone, and a note names its net.
+- A data set holds 16 patterns. If more nets change independently, `limits.reproduction_error_pct` and `limits.voltage_error_v` rise and a
+  note says so.
+
+## Evidence
+
+References are closed forms (`tests/fields_reference.py`) and solutions of PyPEEC 5.8 (`tests/data/fields/reference_*.json`), a volume method
+that shares no code with this package. Run `uv run --frozen pytest -q tests/test_fields_*.py`.
+
+| Quantity | Reference | Largest difference allowed by the tests |
+|---|---|---|
+| Resistance of a straight track | closed form | 1.5 % |
+| Loop resistances of `plane-feed` | `parasitics.extract` | inside its stated range |
+| Return current around a slot, 0.1 and 1 MHz; 10 MHz | PyPEEC | 5 %; 10 % rms over the plane |
+| Ten stitching vias between two planes, 0.1 to 10 MHz | PyPEEC | 10 % rms over each plane, 10 % of the largest via current |
+| Current through cuts across the plane, every stored moment | the circuit | 2 % |
+| Frequencies that played no part | direct complex solutions | 2 % |
+| Magnetic field of a strip; a closed loop | Biot-Savart | 1 %; 2 % |
+| Magnetic field above planes | PyPEEC | 3 % at 0.1 MHz, 5 % above |
+| Capacitance of tracks from 0.15 to 1 mm | `parasitics/lines.py` | 5 % |
+
+## Examples
+
+`tests/data/fields/plane-feed.trcf` is the bench `load-step` of `examples/interconnect/plane-feed`, below 1 MiB.

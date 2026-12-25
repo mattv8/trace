@@ -130,12 +130,16 @@ class FirmwareChild:
 
 
 def run_worker(store: Store) -> None:
-    """KiCad jobs in this process; the firmware worker runs as a supervised child when TRACE_EMULATOR_DIR is set."""
+    """KiCad jobs in this process, with field calculations beside them; the firmware worker runs as a supervised child
+    when TRACE_EMULATOR_DIR is set."""
+    from .field_jobs import lanes
+
     jobs = Jobs(store)
     child = FirmwareChild() if os.environ.get("TRACE_EMULATOR_DIR") else None
     previous = {signum: signal.signal(signum, _exit_on_termination) for signum in TERMINATION_SIGNALS}
     try:
-        jobs.work(tick=child.check if child else None)
+        with lanes(store):
+            jobs.work(tick=child.check if child else None)
     finally:
         if child is not None:
             child.stop()
@@ -195,6 +199,27 @@ def _esp32(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespa
     raise SystemExit(0 if result.gate.passed else 1)
 
 
+def _fields(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
+    """Print the ranked places of a result; with options, calculate first. Exit 0 when they are ready, else 1."""
+    from . import field_store
+    from .field_jobs import FieldLane
+
+    try:
+        result = args.result or field_store.newest(store, args.name)
+        if args.options is not None:
+            current = field_store.start(store, args.name, result, json.loads(args.options))
+            lane = FieldLane(store)
+            while current["state"] in {"waiting", *field_store.ACTIVE}:
+                lane.run_result(args.name, result)
+                time.sleep(0.2)
+                current = field_store.state(store, args.name, result)
+        answer = field_store.describe(store, args.name, result)
+    except (ValueError, FileNotFoundError, field_store.SolverUnknown) as error:
+        parser.error(str(error))
+    print(answer["text"])
+    raise SystemExit(0 if answer["state"] == "ready" else 1)
+
+
 def seed(store: Store) -> None:
     existing = {item["name"] for item in store.list()}
     for name in EXAMPLES:
@@ -242,6 +267,11 @@ def main() -> None:
     bench.add_argument("--settings", help="JSON settings to run; omit to list defaults and models")
     bench.add_argument("--pin-trace", metavar="SHA256", help="Drive the run from a stored pin trace; needs --settings")
     bench.add_argument("--fault-case", metavar="ID", help="Experimental recorded fault case; needs --pin-trace and --settings")
+    fields = commands.add_parser("fields", help="Rank currents, losses and fields on the copper for a stored Lab result")
+    fields.add_argument("name")
+    fields.add_argument("--result", metavar="ID", help="Defaults to the newest result")
+    fields.add_argument("--options", metavar="JSON", help="Calculate with these options first; {} takes the defaults. "
+                             'With "remember": true or ["stack"], placement and stack stay for later runs')
     coupled = commands.add_parser("couple", help="Run trusted ESP32 firmware in closed loop with a declared circuit")
     coupled.add_argument("name")
     coupled.add_argument("--revision", help="Defaults to the current revision")
@@ -373,6 +403,8 @@ def main() -> None:
             except (ValueError, RuntimeError, FileNotFoundError) as error:
                 parser.error(str(error))
             print(json.dumps(result, allow_nan=False))
+        case "fields":
+            _fields(parser, store, args)
         case "couple" | "study":
             run = run_coupling if args.command == "couple" else run_study
             try:

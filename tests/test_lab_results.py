@@ -1,6 +1,7 @@
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import zlib
 from pathlib import Path
@@ -168,6 +169,23 @@ def test_retention_deduplication_and_limit(tmp_path):
     assert rows[0]["source"] == "page"
     lab_results.remember(store, name, revision, "cli", "x" * (lab_results.MAX_REPORT + 1))
     assert len(lab_results.list_results(store, name)) == 50
+
+
+def test_a_result_is_kept_while_another_process_holds_the_database(tmp_path):
+    store, name = Store(tmp_path), "led-circuit"
+    revision = store.save(example(name), None)["revision"]
+    lab_results.remember(store, name, revision, "agent", json.dumps({"x": [0]}))
+    hold = ("import sqlite3, sys, time\n"
+            "db = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+            "db.execute('BEGIN IMMEDIATE')\n"
+            "print('held', flush=True)\n"
+            "time.sleep(1.5)\n")
+    with subprocess.Popen([sys.executable, "-c", hold, str(lab_results._path(store, name))],
+                          stdout=subprocess.PIPE, text=True) as holder:
+        assert holder.stdout.readline() == "held\n"
+        digest = lab_results.remember(store, name, revision, "agent", json.dumps({"x": [1]}))
+    assert holder.returncode == 0
+    assert digest in lab_results.ids(store, name)
 
 
 def test_storage_failure_does_not_change_report(tmp_path, monkeypatch, caplog):
@@ -363,3 +381,39 @@ def test_results_access_and_get_does_not_create_store(identity_db, tmp_path, mon
     assert result.json()["report"] == response.json()
     assert clients["stranger"].get(url).status_code == 404
     assert clients["stranger"].get(f"{url}/{result_id}").status_code == 404
+
+
+def test_4096_points_pass_over_http_and_stay_out_of_lists_and_descriptions(tmp_path, monkeypatch):
+    from tracecad import field_store
+
+    store = Store(tmp_path)
+    design = json.loads((Path(__file__).resolve().parents[1] / "examples/interconnect/plane-feed/design.json").read_text())
+    name = design["name"] = "plane-feed"
+    revision = store.save(design, None)["revision"]
+    client = TestClient(create_app(store, None), base_url="http://localhost")
+    monkeypatch.setattr(lab, "_analyze", lambda _design, settings, _stimulus=None: {
+        "status": "simulated", "engine": "test", "axis": "ms", "x": [0], "traces": [], "checks": [], "settings": settings,
+        "waveform_sha256": "a" * 64})
+    # The longest text that a number of double precision has.
+    points = [";".join(f"{(index + 1) * 1.2345678901234567e-101!r},{-1.2345678901234567e-101 * (run + 1)!r}" for index in range(4096))
+              for run in range(50)]
+    assert len(points[0]) > 180_000
+    for text in points:
+        settings = {"bench": "load-step", "gen_wave": "points", "gen_net": "V5", "gen_points": text}
+        answer = client.post(f"/api/projects/{name}/lab", json={"revision": revision, "settings": settings})
+        assert answer.status_code == 200 and answer.json()["settings"]["gen_points"] == text
+    listed = client.get(f"/api/projects/{name}/lab/results")
+    assert len(listed.content) < 200_000
+    entries = listed.json()["results"]
+    assert len(entries) == 50
+    assert all("gen_points" not in entry["settings"] and entry["settings"]["gen_points_count"] == 4096 for entry in entries)
+    assert len({entry["settings"]["gen_points_sha256"] for entry in entries}) == 50, "another wave is another setting"
+    newest = entries[0]["id"]
+    assert client.get(f"/api/projects/{name}/lab/results/{newest}").json()["report"]["settings"]["gen_points"] == points[-1]
+    assert field_store.describe(store, name, newest)["settings"] == entries[0]["settings"]
+    assert lab_results.get_summary(store, name, newest)["settings"]["gen_points"] == points[-1], "the field calculation runs it again"
+
+
+@pytest.mark.parametrize(("points", "count"), [("0,0;1e-3,5", 2), ("0,0;1e-3,5;", 2), (";0,0; ;1e-3,5;2e-3,0;\n", 3), ("", 0)])
+def test_points_are_counted_as_the_generator_reads_them(points, count):
+    assert lab_results.listed_settings({"gen_points": points})["gen_points_count"] == count

@@ -39,6 +39,14 @@ for part in ("AP2112K-3.3TRG1", "LM358DR", "74HC595D"):
 for part in ("STM32F103C8T6", "CP2102N-A02-GQFN24", "TPS2116DRLR",
              "NBM7100ABQX", "LTC3886EUKG", "MCP16502-EMC"):
     assert not fixed_function(library, part), part'
+test -s /opt/kisi/LICENSE
+test -s /opt/kisi/SOURCE
+env -u TRACE_EMULATOR_DIR python -c 'import json, pathlib
+from tracecad import impedance
+example = pathlib.Path("/app/examples/interconnect/plane-feed")
+stack = json.loads((example / "stack.json").read_text())
+answer = impedance.calculate(example / "board.kicad_pcb", stack, ["V5"])["nets"]["V5"]
+assert {round(row["ohm"]) for row in answer["segments"]} == {55, 117}, answer'
 test -f /app/tools/mcu/cli.js
 test -d /app/tools/mcu/node_modules/avr8js
 test -d /app/tools/mcu/node_modules/rp2040js

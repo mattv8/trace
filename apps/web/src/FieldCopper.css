@@ -1,0 +1,14 @@
+.field-stage { position: absolute; inset: 0; pointer-events: none; }
+.field-copper, .field-flow, .field-marks { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.field-flow { color: var(--field-flow); }
+.field-marks { overflow: hidden; font: 600 12px var(--font-ui); }
+.field-pad-ring { fill: none; stroke: var(--field-pad); stroke-width: 2; }
+.field-place-ring { fill: none; stroke: var(--overlay-mark); stroke-width: 1.5; stroke-dasharray: 3 3; }
+.field-gap-ring { fill: none; stroke: var(--overlay-mark); stroke-width: 2; }
+.field-connection-mark { fill: var(--field-pad); stroke: var(--color-canvas); stroke-width: 1; }
+.field-label rect { fill: color-mix(in srgb, var(--color-widget) 93%, transparent); }
+.field-label text { fill: var(--overlay-mark); text-anchor: middle; dominant-baseline: central; }
+.field-flag text { fill: var(--color-canvas); font: 700 11px var(--font-ui); text-anchor: middle; dominant-baseline: central; }
+.field-net-outline { fill: var(--overlay-mark); }
+.field-note { position: absolute; top: calc(var(--gutter) + var(--h-control)); left: var(--gutter); right: var(--gutter); z-index: 1; display: flex; flex-direction: column; align-items: center; gap: var(--space-2); margin: 0; pointer-events: none; }
+.field-note > p { margin: 0; }

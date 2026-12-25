@@ -204,6 +204,130 @@ that a model predicts physical temperature behavior.
   bound, unavailable effect or invalid measurement cannot pass. Explicit
   `effect` names the applicable analysis, not unmodeled physics such as EMI.
 
+### Drive a net with a signal generator
+
+Add `gen_` keys to the settings of `lab_run`, `simulation_submit` or `simulation_run`
+to connect a generator for one run. `simulation_compile` accepts them, too. The last
+three tools need `bench` in the settings. The saved design does not change. For
+example, this drives CLK of a 4 µs transient bench:
+
+```json
+{"bench": "timing", "gen_wave": "square", "gen_low": 0, "gen_high": 3.3,
+ "gen_frequency_hz": 10e6, "gen_ref": "J1", "gen_pad": "1"}
+```
+
+| Key | Meaning |
+|---|---|
+| `gen_wave` | `dc`, `sine`, `square`, `pulse` or `points` |
+| `gen_output` | `voltage` (default) or `current`. A positive current flows into the net |
+| `gen_net`, or `gen_ref` and `gen_pad` | Where it connects. On extracted copper a pad has its own voltage |
+| `gen_return` | Net of the other end. Default: ground |
+| `gen_resistance_ohm` | Source resistance of a voltage output. Default: 50 |
+| `gen_replaces` | The bench source that the generator stands in for |
+
+All levels are in V or A, and all times in seconds:
+
+| Wave | Required | Optional |
+|---|---|---|
+| `dc` | `gen_level` | |
+| `sine` | `gen_amplitude`, `gen_frequency_hz` | `gen_offset`, `gen_delay_s` |
+| `square` | `gen_high`, `gen_frequency_hz` | `gen_low`, `gen_duty_pct`, `gen_delay_s`, `gen_rise_s`, `gen_fall_s` |
+| `pulse` | `gen_high`, `gen_width_s` | `gen_low`, `gen_delay_s`, `gen_period_s`, `gen_rise_s`, `gen_fall_s` |
+| `points` | `gen_points`, for example `"0,0;1e-6,3.3"` | |
+
+- The duty cycle counts the time above the middle of the edges. `gen_width_s`
+  excludes the edges. An omitted edge takes 1 % of the width, or of the shorter
+  half of a square. A pulse without a period comes once.
+- A wave needs a transient bench, and `dc` works on every electrical one. On an `ac`
+  bench a `sine` has its amplitude at every frequency of the sweep, and
+  `gen_frequency_hz` has no effect.
+- A periodic wave limits the solver to 100 steps per period. If the bench would then
+  exceed 100,000 samples, the run is refused with the highest frequency it can show.
+- Corner values of a replaced source do not apply to the generator.
+- `gen_points` takes 2 to 4096 points. The report keeps them. The list of results and
+  `lab_fields` name only their number, `gen_points_count`, and the digest
+  `gen_points_sha256`, which differs between two waves.
+
+The report repeats the keys and describes the generator in `generator`. A refused run
+is `unavailable` with one of these diagnostics:
+
+| Code | Reason |
+|---|---|
+| `GENERATOR_CONFLICT` | A voltage source of up to 1 kΩ already drives the net. `source` names it. Set `gen_replaces` to it |
+| `GENERATOR_TARGET` | There is no such net, pad or source, or both ends are on one net, or `gen_replaces` names the source that a `dc` bench sweeps |
+| `GENERATOR_SHAPE` | A value is missing or impossible, or the bench cannot show the wave |
+
+`GENERATOR_UNMODELED_DRIVER` is a warning. A chip bound as a `port` is on the same net
+and may drive it, too. The run ignores that. A run with a generator never counts for
+[qualification](#qualification).
+
+### Record the current of every pad
+
+`tracecad.sim.record.record(design, settings)` runs a bench and returns all node
+voltages and the current of every pad at every solver step. Results of `ac` benches are
+complex. Currents in `pads` are positive into the copper. A scope trace counts the other
+way, from the board into the part, so that a load reads positive and its supply negative,
+as in the report. `Record.trace` returns the values of an entry of `traces` like this, and
+the limits of `moments` have the same sign.
+
+The bench runs twice. The second run solves the same circuit and saves more
+vectors. If its wave differs from the first in any digit, there is no record.
+A record holds at most 4096 vectors and 256 MiB, and its run may take 60 s. Digital
+benches and imported models have no record.
+
+The solver keeps the current of a nonlinear part from an earlier iteration, so stored
+currents can miss Kirchhoff's law by up to a few percent at a fast edge. Trace derives
+such a current from the others of its part or node. A net is listed in `missing`,
+with the reason, instead of `pads` if one of these holds:
+
+- Its pad currents add up to more than 1 µA plus a millionth of the largest.
+- A derived current differs from the stored one by more than 1 µA plus 5 % of the
+  largest current at the node.
+- Nothing determines the current of a part. This occurs in `ac` benches, for
+  example with two diodes in parallel.
+
+Because each net is balanced on its own, the currents at the pads of one part can miss zero
+by the same limit, 1 µA plus 5 %.
+
+With `initial_v`, an ideal source outside the circuit holds the voltages at time zero.
+The first sample of each current therefore repeats the second one. The capacitance
+of extracted copper is charged at the pad where the network has it.
+
+The ideal `regulator`, `opamp` and `comparator` and the bridge of a digital gate draw no
+supply current. What their output delivers comes out of their ground pin. The record
+repeats that, so the supply rail lacks this current and ground carries too much. The same
+holds for every net between the supply pin and the bench source that feeds it, through
+resistors, inductors, fuses, diodes, switches, transistors, regulators and other ideal
+blocks. If the return pin is not at ground, it holds for the nets behind that pin, too.
+`approximate` names each of these nets and the size of the error, if it is at least 1 % of
+the largest pad current of the net. Loads beside the rail are not marked, nor are ways that
+would carry less than a thousandth of the current, such as a pull-up. For the real currents,
+use a model of the actual part.
+
+Bench sources and loads name nets, but copper needs pads. `placement.place` chooses them
+in this order:
+
+1. The pad that the bench or the generator names.
+2. The pads at the anchor of the net's `interconnect` entry.
+3. The pad that an override names.
+4. The only `port` part on the net.
+5. Of several, the one whose `pin_map` name marks a supplier or, for a load, a consumer.
+   Then a connector for a source and a chip for a load or driver. Then the lowest
+   reference.
+
+All pads of one part on one net are one contact with equal shares of the current. The
+return uses the same part, or else the nearest one on the return net. The candidates
+are always listed, and an override moves the current without another run. The first two
+rules fix an item, because the simulated voltages already contain its place. An override
+of a fixed item is refused with `PLACEMENT`.
+
+`lab_fields_run` takes such an override as `placement`, and a layer stack as `stack`.
+Its option `remember` keeps them for the project's later field calculations, outside the
+design. `true` keeps both that the request names. A list keeps only the ones in it, for
+example `["stack"]`; the other one then counts for this calculation only. An empty `{}`
+clears the remembered one. A stack that is sent counts as declared: check the values
+of an assumed one before you send them, and leave out its `assumed`. The command line and the HTTP interface take the same options.
+
 ### Packaged devices and hardware checks
 
 Use `model_search` with the exact MPN, then inspect `pin_map`, `currents`,
@@ -465,7 +589,7 @@ General designs are blocked by default. Independent engineering review is
 required for the **specific mathematical scope** of the circuit, model
 approximations and requirements. Qualification cannot verify omitted physics.
 Private models, digital or mixed benches, firmware replay, closed loops with
-firmware and extracted copper are exploratory. So are [studies](variability.md).
+firmware, signal generators and extracted copper are exploratory. So are [studies](variability.md).
 The qualification runs cover the declared corners, which can pass even when a
 study finds a failure between them or beyond them. A declared study blocks
 qualification and the download of a manufacturing submission, even if the

@@ -6,6 +6,9 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { createRoot } from 'react-dom/client'
 import { initTheme, setThemePreference, useTheme } from './theme'
 import Viewer from './Viewer'
+import { choosePlace, hasResults, placeBeside, useFieldView } from './useFieldView'
+import type { GeneratorTarget } from './FieldPadActions'
+import { fieldQuantities } from './fieldApi'
 import { useLayoutView } from './useLayoutView'
 import { Checks } from './Checks'
 import { Notes } from './Notes'
@@ -108,6 +111,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const [packageVisited, setPackageVisited] = useState(false)
   const [selected, setSelected] = useState('')
   const [selectedNet, setSelectedNet] = useState('')
+  // A place selects its net too, but is marked by its own ring and not by all parts of the net.
+  const [isNetOfPlace, setNetOfPlace] = useState(false)
+  const [generatorTarget, setGeneratorTarget] = useState<GeneratorTarget | null>(null)
   const [objectsOpen, setObjectsOpen] = useState(false)
   const [viewOpen, setViewOpen] = useState(false)
   const [viewPanel, setViewPanel] = useState<HTMLElement | null>(null)
@@ -177,7 +183,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
       // Losing access closes Share, which belongs to the project, but not Account or Administration.
       setAccountPanel(current => (nextName || current === 'share') ? null : current)
       nameRef.current = nextName
-      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
+      setSearch(''); setRevision(''); setComparisonRevision(''); setSelected(''); setSelectedNet(''); setProject(null); setComparison(null); setGeneratorTarget(null); setLabVisited(false); setNotesVisited(false); setPackageVisited(false); setName(nextName)
     }
     if (updateHash) window.location.hash = nextName ? `/projects/${encodeURIComponent(nextName)}` : '/projects'
   }, [])
@@ -371,6 +377,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
   const loadPreview = useCallback((projectName: string, jobId: string, file: string) => api.file(projectName, jobId, file), [api])
   const preview = project ? viewerProject(project).jobs.find(item => item.revision === project.revision && item.kind === 'preview' && item.files.length > 0) : undefined
   const layout = useLayoutView(name ? `${name}${suffix}` : '', preview?.files ?? [])
+  const field = useFieldView({ api, name, storageKey: `${name}${suffix}`, revision: project?.revision ?? '', tab: accountPanel || showOnboarding ? '' : tab, canRun: canWrite, layout, onError: handleError })
   const components = project?.design.components ?? []
   const filtered = components.filter((part) => matchesComponent(part, search))
   const part = components.find((item) => item.ref === selected)
@@ -382,17 +389,24 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     }
     return entries
   }, [components])
-  const highlightedRefs = useMemo(() => selectedNet ? [...new Set((nets.get(selectedNet) ?? []).map((entry) => entry.ref))] : [], [selectedNet, nets])
-  const selectRef = (ref: string) => {
+  const chosenNet = isNetOfPlace ? '' : selectedNet
+  const highlightedRefs = useMemo(() => chosenNet ? [...new Set((nets.get(chosenNet) ?? []).map((entry) => entry.ref))] : [], [chosenNet, nets])
+  const markRef = (ref: string) => {
     setSelected(ref)
     if (!nets.get(selectedNet)?.some(pin => pin.ref === ref)) setSelectedNet('')
-    setInspectorOpen(true)
   }
-  const selectNet = (net: string) => {
+  const markNet = (net: string) => {
     if (net && !nets.get(net)?.some(pin => pin.ref === selected)) setSelected('')
     setSelectedNet(net)
-    setInspectorOpen(true)
+    setNetOfPlace(false)
   }
+  const markPlaceNet = (net: string) => {
+    if (net === selectedNet) return
+    markNet(net)
+    setNetOfPlace(true)
+  }
+  const selectRef = (ref: string) => { markRef(ref); setInspectorOpen(true) }
+  const selectNet = (net: string) => { markNet(net); setInspectorOpen(true) }
   useEffect(() => {
     if (!inspectorOpen) return
     const target = selectedNet ? 'net-details' : 'component-details'
@@ -409,6 +423,9 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     return () => document.removeEventListener('pointerdown', dismiss)
   }, [menuOpen, addOpen])
   const activateTab = (item: string) => { setAccountPanel(null); setOnboardingOpen(false); setTab(item); if (window.matchMedia('(max-width: 719px)').matches && !['Schematic', 'PCB', '3D'].includes(item)) setInspectorOpen(false); if ((extraTabs as readonly string[]).includes(item)) setOpenTabs(current => current.includes(item) ? current : [...current, item]); if (item === 'Lab') setLabVisited(true); if (item === 'Notes') setNotesVisited(true); if (item === 'Files') setPackageVisited(true) }
+  const connectGenerator = (target: GeneratorTarget) => { setGeneratorTarget({ ...target }); activateTab('Lab') }
+  const openResultsIn = (view: 'PCB' | '3D') => { field.setShownIn('PCB', true); field.setShownIn('3D', true); activateTab(view) }
+  const openResultList = () => { setViewOpen(true); clearPhoneSheet() }
   const isCanvas = ['Schematic', 'PCB', '3D'].includes(tab)
   const canvasActive = !!name && isCanvas && !showOnboarding && !accountPanel
   const drawersOpen = canvasActive && (objectsOpen || viewOpen)
@@ -498,6 +515,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         }
         return
       }
+      if ((tab === 'PCB' || tab === '3D') && hasResults(field)) {
+        const quantity = fieldQuantities[Number(event.key) - 1]
+        if (quantity) { field.setQuantity(quantity); field.setShownIn(tab, true); return }
+        const places = field.data?.header.places
+        if (event.key.toLowerCase() === 'n' && places) {
+          const next = placeBeside(places, field.place, event.shiftKey ? -1 : 1)
+          if (next) { field.setShownIn(tab, true); choosePlace(field, next); markPlaceNet(next.net) }
+          return
+        }
+      }
       if (tab === 'PCB' && layout.layers.length) {
         const key = event.key.toLowerCase()
         if (key === 'b' && layout.canFlip) { layout.setFlipped(!layout.flipped); return }
@@ -528,7 +555,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [selected, selectedNet, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, showOnboarding, onboardingOpen, projects.length, accountPanel])
+  }, [selected, selectedNet, objectsOpen, viewOpen, addOpen, menuOpen, inspectorOpen, tab, openTabs, name, isCanvas, layout, field, showOnboarding, onboardingOpen, projects.length, accountPanel])
   const findings = currentFindings(project)
   const groupedFindings = groupFindings(findings)
   const worst = groupedFindings[0]?.finding.severity
@@ -692,7 +719,7 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
         {!showOnboarding && !(!name && projects.length > 0) && (loading && !project ? <div className="empty-state">{name ? 'Loading project…' : 'Loading projects…'}</div> : !project ? error || unreachable ? <div className="empty-state"><strong className="empty-state-title">Could not load projects</strong><span>Check the connection and try again.</span><button className="btn" data-variant="secondary" onClick={refreshData}>Retry</button></div> : <div className="empty-state">{projects.length ? 'Select a project to begin.' : 'No projects available.'}</div> : <>
           {historicalRevision && <div className="banner" data-tone="warning">Viewing an older revision. <button className="btn" data-variant="link" onClick={() => chooseRevision('')}>Return to latest</button></div>}
           {comparison && <div id="comparison-summary" className="banner" data-tone="info"><span>Compared with {comparison.revision.slice(0, 12)}: {added.length} added, {removed.length} removed, {changed.length} changed</span>{([...added, ...removed, ...changed].length > 0) && <span>{[...added, ...removed, ...changed].map((item) => item.ref).join(', ')}</span>}</div>}
-          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} selectedNet={selectedNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} />}
+          {canvasActive && <Viewer tab={tab} project={viewerProject(project)} selected={selected} onSelect={selectRef} onMark={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={selectNet} layout={layout} latest={!historicalRevision} load={load} highlightedRefs={highlightedRefs} viewPanel={viewOpen ? viewPanel : null} field={field} canRun={canWrite} onConnectGenerator={connectGenerator} onOpenResults={openResultList} />}
           {(tab === 'Components' || tab === 'Nets' || tab === 'BOM') &&
             <DesignTable key={`${name}:${tab}`} projectName={`${name}${suffix}`} kind={tab} components={components} onSelect={(ref) => { selectRef(ref); setTab('PCB') }} onNet={selectNet} />}
           {tab === 'Checks' && <Checks
@@ -711,14 +738,16 @@ function App({ user, logout }: { user: User | null; logout: () => void }) {
           {tab === 'Files' && <FilesPanel project={project} api={api} firmware={firmware} chips={chips} pkg={pkg} requestedRevision={revision || project.revision} busy={busy} canWrite={canWrite} onRunPackage={() => void startJob('manufacturing')} onDownload={(jobId, file) => void download(jobId, file)} onSelectRef={(ref) => { selectRef(ref); setTab('PCB') }} />}
         </>)}
         </>}
-        {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`} /></div>}
+        {project && labVisited && <div id="lab-view" hidden={!!accountPanel || tab !== 'Lab' || showOnboarding}><Lab project={project} api={api} onError={handleError} requestedRevision={revision || project.revision} canWrite={canWrite} storageKey={`${name}${suffix}`}
+          active={tab === 'Lab' && !accountPanel && !showOnboarding} field={field} layout={layout} load={load} selected={selected} onSelect={markRef} selectedNet={selectedNet} chosenNet={chosenNet} onNet={markNet} onPlaceNet={markPlaceNet} onOpen={openResultsIn} generatorTarget={generatorTarget} /></div>}
         {!!name && notesVisited && <div id="notes-view" hidden={!project || !!accountPanel || tab !== 'Notes' || showOnboarding}><Notes key={name} name={name} change={project?.project_notes?.change} history={project?.history ?? []} viewed={project?.revision} canWrite={canWrite} api={api} onRevision={chooseRevision} /></div>}
       </section>
       {inspectorVisible && inspectorSplit.active && <ResizeHandle id="inspector-resize" controls="inspector" direction="horizontal" ariaLabel="Resize Inspector" value={inspectorSplit.value} defaultValue={inspectorSplit.defaultValue} min={inspectorSplit.min} max={inspectorSplit.max} valueUnit="pixels" onResize={inspectorSplit.onResize} onResizeTo={inspectorSplit.onResizeTo} onResizeEnd={inspectorSplit.onResizeEnd} onResizeCancel={inspectorSplit.onResizeCancel} onResizeReset={inspectorSplit.onResizeReset} flexGutter />}
       {inspectorVisible && <Inspector project={project} part={part} selected={selected}
         selectedNet={selectedNet} nets={nets} comparisonRevision={comparisonRevision}
         onClose={() => setInspectorOpen(false)} onClear={() => { setSelected(''); setSelectedNet('') }}
-        onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision} />}
+        onNet={selectNet} onSelect={selectRef} onCompare={setComparisonRevision} onFiles={tab !== 'Files' ? () => activateTab('Files') : undefined} onRevision={chooseRevision}
+        fieldDetails={(tab === 'PCB' || tab === '3D') && field.shownIn(tab) ? { field, tab, canRun: canWrite, onPlaceNet: markPlaceNet, onOpenLab: () => activateTab('Lab') } : undefined} />}
       {!inspectorOpen && canvasActive && project && <button id="inspector-peek" className="icon-btn" aria-label="Open inspector" onClick={() => setInspectorOpen(true)}><Icon name="Inspect" /> <MetaRow items={[project.name, `${project.design.width} × ${project.design.height} mm`, `${project.design.layers} layers`]} /></button>}
     </main>
   </div>

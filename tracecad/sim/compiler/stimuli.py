@@ -47,7 +47,7 @@ def _source_expression(source, value):
     allowed = {
         "dc": set(), "current": set(),
         "pulse": {"low", "delay_s", "rise_s", "fall_s", "width_s", "period_s"},
-        "sine": {"frequency_hz", "amplitude"},
+        "sine": {"frequency_hz", "amplitude", "delay_s"},
         "pwl": {"points"},
     }
     if kind not in allowed or any(source.get(key) is not None for key in options - allowed[kind]):
@@ -73,7 +73,8 @@ def _source_expression(source, value):
         expression += " PULSE(" + " ".join(values) + ")"
     elif kind == "sine":
         try:
-            expression += f" SIN({_number(value)} {_number(source['amplitude'])} {_positive(source['frequency_hz'])})"
+            delay = f" {_number(source['delay_s'])}" if source.get("delay_s") else ""
+            expression += f" SIN({_number(value)} {_number(source['amplitude'])} {_positive(source['frequency_hz'])}{delay})"
         except KeyError:
             raise ValueError("sine requires amplitude and frequency") from None
     elif kind == "pwl":
@@ -270,7 +271,7 @@ def emit(bench: dict, corner: dict, nodes: dict) -> tuple[list[str], dict[str, s
         name = f"{prefix}{counts[prefix]}"
         names[source["id"]] = name
         source = in_corner(source, corner)
-        expression = _source_expression(source, overrides.get(source["id"], source["value"]))
+        expression = _source_expression(source.get("wave", source), overrides.get(source["id"], source["value"]))
         start, lead = _lead(counts["v"], source, positive)
         if lead and prefix == "i":
             raise ValueError("a series lead on a current source is unsupported")

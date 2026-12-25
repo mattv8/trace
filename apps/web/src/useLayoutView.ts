@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
-  defaultVisible, isLegacyRender, layerGroups, layoutLayers, parseSavedView, presetLayers,
-  type LayerGroup, type LayoutLayer, type LayoutPreset, type SavedLayoutView,
+  defaultFieldDisplay, defaultVisible, isLegacyRender, layerGroups, layoutLayers, parseSavedView, presetLayers,
+  type LayerGroup, type LayoutLayer, type LayoutPreset, type SavedFieldDisplay, type SavedLayoutView,
 } from './layoutView'
 
 export interface Point { x: number; y: number }
@@ -10,11 +10,18 @@ export interface LayoutView {
   isVisible(name: string): boolean; setVisible(names: string[], visible: boolean): void
   preset: LayoutPreset | null; applyPreset(preset: LayoutPreset): void
   fillShown(name: string): boolean; setFills(names: string[], shown: boolean): void; fillLayers: string[]
+  /** What the person set for a plane's fill, undefined while nothing was set. */
+  fillChoice?(name: string): boolean | undefined
   focus: string | null; toggleFocus(name: string): void; stepFocus(offset: 1 | -1): void; clearFocus(): void
   canFlip: boolean; flipped: boolean; setFlipped(flipped: boolean): void
   labels: boolean; setLabels(labels: boolean): void
   measuring: boolean; points: Point[]; startMeasure(): void; addPoint(point: Point): void; stopMeasure(): void
   reset(): void
+}
+/** The view of the open project, with the field display that is saved beside it. */
+export interface ProjectLayoutView extends LayoutView {
+  fieldDisplay: SavedFieldDisplay
+  setFieldDisplay(change: Partial<SavedFieldDisplay>): void
 }
 
 interface ViewState {
@@ -31,7 +38,7 @@ function loadState(project: string): ViewState {
   return { project, saved: parseSavedView(raw), focus: null, measuring: false, points: [] }
 }
 
-export function useLayoutView(projectName: string, files: string[]): LayoutView {
+export function useLayoutView(projectName: string, files: string[]): ProjectLayoutView {
   const fileKey = JSON.stringify([...files].sort())
   const data = useMemo(() => {
     const names: string[] = JSON.parse(fileKey)
@@ -41,6 +48,8 @@ export function useLayoutView(projectName: string, files: string[]): LayoutView 
   const [state, setState] = useState(() => loadState(projectName))
   if (state.project !== projectName) setState(loadState(projectName))
   else if (state.focus && !data.layers.some(layer => layer.name === state.focus)) setState({ ...state, focus: null })
+  // Without renders nothing on the page could end it, and it should not come back by itself with the next ones.
+  else if (state.measuring && !data.layers.length) setState({ ...state, measuring: false, points: [] })
 
   useEffect(() => {
     if (!state.project) return
@@ -65,6 +74,7 @@ export function useLayoutView(projectName: string, files: string[]): LayoutView 
         return { ...previous, focus: null, saved: { ...previous.saved, visibility: Object.fromEntries(data.layers.map(layer => [layer.name, names.has(layer.name)])) } }
       }),
       fillShown: name => state.saved.fills[name] ?? false,
+      fillChoice: name => state.saved.fills[name],
       setFills: (names, shown) => setState(previous => ({
         ...previous, saved: { ...previous.saved, fills: { ...previous.saved.fills, ...Object.fromEntries(names.map(name => [name, shown])) } },
       })),
@@ -86,7 +96,14 @@ export function useLayoutView(projectName: string, files: string[]): LayoutView 
       startMeasure: () => setState(previous => ({ ...previous, measuring: true, points: [] })),
       addPoint: point => setState(previous => ({ ...previous, points: previous.points.length >= 2 ? [point] : [...previous.points, point] })),
       stopMeasure: () => setState(previous => ({ ...previous, measuring: false, points: [] })),
-      reset: () => setState(previous => ({ ...previous, saved: parseSavedView(null), focus: null, measuring: false, points: [] })),
-    } satisfies LayoutView
+      reset: () => setState(previous => ({ ...previous, saved: { ...parseSavedView(null), field: previous.saved.field }, focus: null, measuring: false, points: [] })),
+      fieldDisplay: state.saved.field ?? defaultFieldDisplay,
+      setFieldDisplay: change => setState(previous => ({ ...previous, saved: { ...previous.saved, field: { ...defaultFieldDisplay, ...previous.saved.field, ...change } } })),
+    } satisfies ProjectLayoutView
   }, [data, state])
+}
+
+/** With a result on them, planes are filled unless the person has hidden their fill. */
+export function withPlanes(view: LayoutView): LayoutView {
+  return { ...view, fillShown: name => view.fillChoice?.(name) ?? view.fillLayers.includes(name) }
 }

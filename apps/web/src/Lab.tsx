@@ -3,12 +3,15 @@ import { ApiError } from './api'
 import type { createApi } from './api'
 import { isCurrentLabRevision } from './firmwareLive'
 import { LabCircuitPart } from './LabCircuitPart'
+import type { GeneratorTarget } from './FieldPadActions'
 import { LabFirmwarePart } from './LabFirmwarePart'
 import { devices } from './labFirmwareState'
 import { shortHash, type FirmwareLoad, type OpenTrace } from './labFirmware'
 import { defaultPart, readLabState, writeLabState, type LabPart } from './labPart'
 import { MetaRow } from './MetaRow'
 import type { Project } from './types'
+import type { FieldView } from './useFieldView'
+import type { LayoutView } from './useLayoutView'
 import './Lab.css'
 
 type LabProps = {
@@ -18,13 +21,33 @@ type LabProps = {
   requestedRevision?: string
   canWrite?: boolean
   storageKey: string
+  /** Lab is the open tab. */
+  active: boolean
+  field: FieldView
+  layout: LayoutView
+  load: (jobId: string, file: string) => Promise<Blob>
+  selected: string
+  onSelect: (ref: string) => void
+  selectedNet: string
+  /** The selected net if the person chose it, not a place. */
+  chosenNet: string
+  onNet: (net: string) => void
+  /** Selects the net of a chosen place. */
+  onPlaceNet: (net: string) => void
+  /** Opens a tab with results on. */
+  onOpen: (tab: 'PCB' | '3D') => void
+  /** The pad a generator was last asked for, on any tab. Each request is a new object. */
+  generatorTarget: GeneratorTarget | null
 }
 
 function countedLabel(name: string, count: number | null): string {
   return count === null ? name : `${name} (${count})`
 }
 
-export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey }: LabProps) {
+// Outlives Lab, which mounts again when the project was gone for a moment: an old request must not change the part then.
+const openedForTarget = new WeakSet<GeneratorTarget>()
+
+export function Lab({ project, api, onError, requestedRevision, canWrite = true, storageKey, active, generatorTarget, field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen }: LabProps) {
   const revision = requestedRevision || project.revision
   const identity = `${project.name}\0${revision}`
   const [selection, setSelection] = useState<{ identity: string; part: LabPart | undefined }>(() => ({
@@ -65,6 +88,12 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
   useEffect(() => {
     if (part) setVisited(current => current[part] ? current : { ...current, [part]: true })
   }, [part])
+
+  useEffect(() => {
+    if (!generatorTarget || openedForTarget.has(generatorTarget)) return
+    openedForTarget.add(generatorTarget)
+    choosePart('circuit')
+  }, [generatorTarget, identity, storageKey])
 
   useEffect(() => {
     let active = true
@@ -129,7 +158,9 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
     </div>
     <div id="lab-circuit-part" hidden={part !== 'circuit'}>
       {(visited.circuit || part === 'circuit') && <LabCircuitPart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}
-        firmware={firmware} onShowTrace={showTrace} onLabel={setLabel} storageKey={storageKey} onCount={setCircuitCount} />}
+        firmware={firmware} onShowTrace={showTrace} onLabel={setLabel} storageKey={storageKey} onCount={setCircuitCount}
+        generatorTarget={part === 'circuit' ? generatorTarget : null}
+        board={{ field, layout, load, selected, onSelect, selectedNet, chosenNet, onNet, onPlaceNet, onOpen, visible: active && part === 'circuit' }} />}
     </div>
   </section>
 }

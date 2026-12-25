@@ -1,0 +1,75 @@
+import { Fragment, memo, useMemo } from 'react'
+import type { FieldChannel } from './fieldApi'
+import type { FieldClock } from './fieldClock'
+import type { ScopeSignal } from './labChannels'
+import { hertz, position, quantity, withoutNoise, type ScopeUnits } from './labScope'
+import { signalValue } from './LabScopeChannels.tsx'
+import { ClockText, cursorAt, type ScopeView } from './LabScopeChart.tsx'
+import { measure, type ScopeWindow } from './scopeMath'
+
+export function SignalName({ signal }: { signal: ScopeSignal }) {
+  return <>{signal.number !== null && <><b style={{ color: signal.color }}>{signal.number}</b> </>}{signal.name}</>
+}
+
+type Props = { signals: ScopeSignal[]; clock: FieldClock; cursorB: number | null; view: ScopeView; units: ScopeUnits; hint: string; waiting: FieldChannel[] }
+
+export function ScopeReadout({ signals, clock, cursorB, view, units, hint, waiting }: Props) {
+  const live = (read: (cursor: number) => string) => <ClockText clock={clock} read={() => read(cursorAt(clock, view.whole))} />
+  const span = view.window[1] - view.window[0]
+  const text = (signal: ScopeSignal, at: number) => {
+    const value = signalValue(signal, at)
+    return value === null ? 'No value here' : quantity(value, signal.unit, units)
+  }
+  return <div id="lab-readout">
+    <div className="toolbar"><h3>Cursor readout</h3><span className="muted">{hint}</span><span className="muted lab-scope-key-hint">← → to step</span></div>
+    {cursorB === null ? <dl id="lab-cursor-values" className="kv">
+      <dt>Position</dt><dd className="num">{live(cursor => position(cursor, span, units))}</dd>
+      {signals.map(signal => <Fragment key={signal.id}><dt>{signal.name}</dt><dd className="num">{live(cursor => text(signal, cursor))}</dd></Fragment>)}
+      {waiting.map(({ number, label }) => <Fragment key={number}><dt>{label}</dt><dd className="muted">Loading…</dd></Fragment>)}
+    </dl> : <div className="lab-scope-table"><table id="lab-cursor-values" className="data-table">
+      <thead><tr><th scope="col">Signal</th><th scope="col">Cursor A</th><th scope="col">Cursor B</th><th scope="col">Difference</th></tr></thead>
+      <tbody className="num">
+        <tr><td>Position</td><td>{live(cursor => position(cursor, span, units))}</td><td>{position(cursorB, span, units)}</td><td>{live(cursor => position(cursorB - cursor, span, units))}</td></tr>
+        {signals.map(signal => <tr key={signal.id}><td><SignalName signal={signal} /></td><td>{live(cursor => text(signal, cursor))}</td><td>{text(signal, cursorB)}</td><td>{live(cursor => differenceText(signal, [cursor, cursorB], units))}</td></tr>)}
+        <tr><td>1 / difference</td><td /><td /><td>{live(cursor => cursorB === cursor ? 'Same position' : hertz(1 / Math.abs(cursorB - cursor), units.axis))}</td></tr>
+      </tbody>
+    </table></div>}
+  </div>
+}
+
+function differenceText(signal: ScopeSignal, [a, b]: ScopeWindow, units: ScopeUnits): string {
+  const first = signalValue(signal, a)
+  const second = signalValue(signal, b)
+  if (first === null || second === null) return 'No value here'
+  return quantity(withoutNoise(second - first, Math.max(Math.abs(first), Math.abs(second))), signal.unit, units)
+}
+
+export const ScopeMeasurements = memo(function ScopeMeasurements({ signals, window, units }: { signals: ScopeSignal[]; window: ScopeWindow; units: ScopeUnits }) {
+  return <div className="lab-scope-table"><table id="lab-measurements" className="data-table">
+    <thead><tr><th scope="col">Over the visible {quantity(window[1] - window[0], units.axis, units)}</th>{COLUMNS.map(name => <th key={name} scope="col">{name}</th>)}</tr></thead>
+    <tbody className="num">{signals.map(signal => <MeasurementRow key={signal.id} signal={signal} window={window} units={units} />)}</tbody>
+  </table></div>
+})
+
+const COLUMNS = ['Peak to peak', 'Lowest', 'Highest', 'Mean', 'RMS', 'Frequency', 'Rise time', 'Overshoot']
+
+function MeasurementRow({ signal, window, units }: { signal: ScopeSignal; window: ScopeWindow; units: ScopeUnits }) {
+  const values = useMemo(() => measurementTexts(signal, window, units), [signal, window, units])
+  return <tr data-lab-measured={signal.name}>
+    <td><SignalName signal={signal} /></td>
+    {COLUMNS.map((name, index) => <td key={name}>{values[index]}</td>)}
+  </tr>
+}
+
+/** In the order of the columns. A cell without a value says why. */
+export function measurementTexts(signal: Pick<ScopeSignal, 'x' | 'values' | 'unit'>, window: ScopeWindow, units: ScopeUnits): string[] {
+  const result = measure(signal.x, signal.values, window)
+  if (!result) return COLUMNS.map(() => 'No samples')
+  const { peakToPeak, low, high, mean, rms, frequency, riseTime, fallTime, overshoot } = result
+  return [
+    ...[peakToPeak, low, high, mean, rms].map(value => quantity(withoutNoise(value, Math.max(Math.abs(low), Math.abs(high))), signal.unit, units)),
+    frequency === null ? 'No full period' : hertz(frequency, units.axis),
+    riseTime !== null ? quantity(riseTime, units.axis, units) : fallTime === null ? 'No edge' : 'No rising edge',
+    overshoot === null ? 'No edge' : `${Number((overshoot * 100).toPrecision(3))} %`,
+  ]
+}
