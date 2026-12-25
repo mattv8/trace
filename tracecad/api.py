@@ -16,7 +16,7 @@ import psycopg
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import AfterValidator, BaseModel, ConfigDict
+from pydantic import AfterValidator, BaseModel, ConfigDict, StrictBool
 from starlette.concurrency import run_in_threadpool
 
 from . import lab, lab_evidence, lab_runs
@@ -50,6 +50,7 @@ class LabLimit(BaseModel):
 
     max_seconds: Annotated[Any, AfterValidator(lab_runs.checked_limit)]
     run: str | None = None
+    raise_only: StrictBool = False
 
 
 def create_app(store: "Store", token: str | None, *, identity_db: str | None = None) -> FastAPI:
@@ -447,7 +448,7 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             wanted = checked(lambda: LabLimit.model_validate_json(body))
             if wanted.run is not None:
                 known_run(name, wanted.run)
-            return answers.change_limit(store, name, wanted.max_seconds, wanted.run)
+            return answers.change_limit(store, name, wanted.max_seconds, wanted.run, raise_only=wanted.raise_only)
 
         return await answers.look(change)
 

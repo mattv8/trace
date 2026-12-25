@@ -182,5 +182,5 @@ def answer(store, name: str, row: dict, *, hosted: bool, with_report: bool = Fal
     return summary and {**summary, "settings": lab_results.listed_settings(summary["settings"])}
 
 
-def change_limit(store, name: str, max_seconds: object, run_id: str | None = None) -> dict:
-    return {"max_seconds": set_limit(store, name, max_seconds, run_id)}
+def change_limit(store, name: str, max_seconds: object, run_id: str | None = None, *, raise_only: bool = False) -> dict:
+    return {"max_seconds": set_limit(store, name, max_seconds, run_id, raise_only=raise_only)}

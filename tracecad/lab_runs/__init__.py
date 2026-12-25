@@ -34,18 +34,18 @@ def limit(store, name: str) -> float:
     return rows.project_limit(store, name) or DEFAULT_SECONDS
 
 
-def set_limit(store, name: str, max_seconds: object, run: str | None = None) -> float:
+def set_limit(store, name: str, max_seconds: object, run: str | None = None, *, raise_only: bool = False) -> float:
     """Change the project's number and return it. Open calculations that follow it get more time at once, never less.
 
-    With `run` this run gets at least so much, and the project's number is only raised."""
+    With `run` this run gets at least so much. With `run` or `raise_only` the project's number is only raised."""
     seconds = checked_limit(max_seconds)
-    if run is None:
+    if run is not None and runs_of(store).find(name, run) is None:
+        raise FileNotFoundError(run)
+    if run is not None or raise_only:
+        project = rows.raise_limit(store, name, run, seconds, DEFAULT_SECONDS)
+    else:
         rows.set_project_limit(store, name, seconds)
         project = seconds
-    else:
-        if runs_of(store).find(name, run) is None:
-            raise FileNotFoundError(run)
-        project = rows.raise_limit(store, name, run, seconds, DEFAULT_SECONDS)
     if (here := _runs.get(_root(store))) is not None:
         here.raise_limits(name, project)
         if run is not None:

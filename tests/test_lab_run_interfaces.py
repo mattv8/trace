@@ -145,6 +145,20 @@ def test_the_limit_of_the_project_and_of_a_run(client, store, solver):
     assert client.post(f"{URL}/limit", json={"seconds": 1800}).status_code == 400
 
 
+def test_a_limit_that_may_only_rise(client, store, solver):
+    def limit(**asked):
+        answer = client.post(f"{URL}/limit", json=asked)
+        return answer.status_code, answer.json().get("max_seconds")
+
+    run = client.post(f"{URL}?wait=0", json=body(store)).json()["run"]
+    assert limit(max_seconds=20, raise_only=True) == (200, 600.0), "the default counts as the present number"
+    assert limit(max_seconds=30) == (200, 30.0)
+    assert limit(max_seconds=20, raise_only=True) == (200, 30.0)
+    assert limit(max_seconds=1200, raise_only=True) == (200, 1200.0)
+    assert client.get(f"{URL}/runs/{run['id']}").json()["run"]["max_seconds"] == 1200.0
+    assert limit(max_seconds=20, raise_only="true")[0] == 400
+
+
 def test_unknown_runs_and_projects_are_not_found(client):
     for path in (f"{URL}/runs/{UNKNOWN}", f"{URL}/runs/xyz", "/api/projects/nothing/lab/runs"):
         assert client.get(path).status_code == 404

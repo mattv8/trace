@@ -121,8 +121,8 @@ def _set_number(db: sqlite3.Connection, max_seconds: float) -> None:
     db.execute(f"UPDATE runs SET max_seconds = max(max_seconds, ?) WHERE {OPEN} AND NOT own_limit AND max_seconds IS NOT NULL", (max_seconds,))
 
 
-def raise_limit(store, name: str, run: str, max_seconds: float, default: float) -> float:
-    """Give one run at least so much, and the project as well. Returns the project's number."""
+def raise_limit(store, name: str, run: str | None, max_seconds: float, default: float) -> float:
+    """Give the project at least so much, and this run as well. Returns the project's number."""
     with _created(store, name) as db:
         db.execute(f"UPDATE runs SET max_seconds = max(max_seconds, ?) WHERE id = ? AND {OPEN} AND max_seconds IS NOT NULL", (max_seconds, run))
         row = db.execute("SELECT max_seconds FROM project").fetchone()
