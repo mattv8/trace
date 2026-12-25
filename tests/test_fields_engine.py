@@ -24,7 +24,7 @@ from tracecad.sim.record import record
 pytestmark = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 
 EXAMPLES = Path(__file__).parents[1] / "examples/interconnect"
-LOAD_STEP, PEAK_S, STEADY_S = {"bench": "load-step", "corner": "nominal"}, 550e-9, 2.5e-6
+LOAD_STEP, STEADY_S = {"bench": "load-step", "corner": "nominal"}, 2.5e-6
 
 
 def _example(name, settings):

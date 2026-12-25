@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { FieldQuantity, ImpedanceAnswer } from './fieldApi'
 import { parseFieldData, type FieldData } from './fieldData'
 import {
-  colourOf, fieldColours, fieldHeights, fieldPicture, fieldTrace, isIdle, isPeakReady, legendGradient, needsPreparation, paint, peakRange, pictureSummary, preparePeak,
+  colourOf, fieldHeights, fieldPicture, fieldTrace, isIdle, isPeakReady, legendGradient, needsPreparation, paint, peakRange, pictureSummary, preparePeak,
   labelledPieces, preparePicture, showFlow, showMoment, showPeak, trackFlow, valueColours,
   type FieldColours, type FieldGround, type FieldPicture, type PictureRequest,
 } from './fieldPicture'
