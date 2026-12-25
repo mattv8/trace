@@ -286,7 +286,7 @@ The ESP32 module needs at least 3.0 V. Varying one input at a time from
 nominal gave a minimum of **3.1164 V** in both preliminary studies. Moving
 inputs together exposed a failure.
 
-| Preliminary study | Lowest voltage at the module | Result for the cases run |
+| Preliminary study | Lowest found by the search | Result for the cases run |
 |---|---|---|
 | `every-range` | 2.907717 V, below 3.0 V for 28.53 µs | `FAIL` |
 | `rated-converter` | 3.066333 V, never below 3.0 V | `PASS` under the restriction below |
@@ -298,6 +298,22 @@ that commit has different files (`8e8eee2a826e` and `8a783586a5d8`,
 respectively). All four identifiers are SHA-256 prefixes. Both studies used
 the same 58 input ranges, with the peak and valley current limits on one
 axis. The search counts do not estimate manufacturing yield.
+
+The model corrections changed the generated circuits, so both studies ran again
+on `0f8836b` with ngspice 47:
+
+| Study on `0f8836b` | Cases | Lowest found by the search | Result for the cases run |
+|---|---|---|---|
+| `every-range` | 2,807 (343 fail the 3.0 V check limit; 365 below the 3.04408 V transfer-gate minimum) | 2.907649 V, below 3.0 V for 28.548 µs; 2.907850 V at a 4× finer step | `FAIL` |
+| `rated-converter` | 2,896 (0 fail the 3.0 V check limit; 0 below 3.04408 V) | 3.066293 V; 3.066351 V at a 4× finer step (3.066340 V lowest refined among ties) | `PASS` under the restriction below |
+
+No case was unavailable, and one input at a time still gives 3.116401 V.
+The sampled time below 3.0 V lies between 26.973 and 28.747 µs. These numbers
+are the lowest found by each search, not proven worst cases: no direct neighbour
+of either new search point was lower on `0f8836b`, but a bounded control on
+`0f8836b` around an earlier `0425b6b` point reached 2.907505 V (and one around
+`1518d4d` reached 2.907633 V). Because the searches landed on different inputs
+than in the preliminary runs, replaying earlier points does not check this revision.
 
 ### Run the garage studies
 

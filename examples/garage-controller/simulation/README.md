@@ -76,9 +76,10 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
   design. With an open fuse its other checks would pass too.
 - `weak-start` starts from 20 V behind 100 Ω, which are assumed. The inrush of the
   converter pulls the input of U7 below its threshold for about 10.7 µs at a time.
-  TI states twice how long such a dip has to last until U7 resets the board:
-  20 µs in table 6.6 and 9.9 µs in figure 6-5. **It starts with both, but with the
-  second by a narrow margin.** Behind 110 Ω U7 then resets it again and again.
+  TI states twice how long a dip at 5 % overdrive has to last until U7 resets the
+  board: 20 µs in table 6.6 and 9.9 µs in figure 6-5 (shallower parts of a curved
+  dip count more slowly in the model). **It starts with both, but with the second
+  by a narrow margin.** Behind 110 Ω U7 then resets it again and again.
 - The 60 V disturbance through 100 Ω exercises
   the TVS approximation, not a rated surge waveform.
 
@@ -125,6 +126,16 @@ found **2.907717 V**, below 3.0 V. The separate built-in Lab study also failed,
 at **2.9997 V**. **After seeing the unrestricted failure**, we added a 1 A
 full-period headroom rule to the converter model for `rated-converter`. The
 original minimum under that condition was 3.066333 V.
+
+On `0f8836b` both searches ran again. `every-range` still **fails** its 3.0 V
+`rail-lowest` check limit in 343 of 2,807 cases (365 fall below the 3.04408 V
+transfer-gate minimum); the lowest found by the search is 2.907649 V for about
+28.5 µs below 3.0 V, and a bounded control on `0f8836b` around an earlier
+`0425b6b` point reached 2.907505 V, so the search result is not a proven worst
+case. `rated-converter` passes the 2,896 cases run under the 1 A rule, with
+3.066293 V as the lowest found by the search. The
+[study page](../../../docs/variability.md#example-the-garage-transfer) gives
+the details.
 
 The rule can exclude combinations that pass the modeled dropout check. One
 with 0.999 A of headroom gives 4.113994 V at 4.51 V in and 1 A out, within
