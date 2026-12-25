@@ -51,6 +51,9 @@ export class ApiError extends Error {
 
 export class NetworkError extends Error {}
 
+/** What the signal of a request hears each time a part of the answer arrives. */
+export const DATA_RECEIVED = 'datareceived'
+
 const HTTP_ACCEPTED = 202
 
 export function toBase64(bytes: Uint8Array): string {
@@ -66,6 +69,26 @@ export function isUnreachable(error: unknown): boolean {
   return error instanceof ApiError && [502, 503, 504].includes(error.status)
 }
 
+/** The answer with its whole body, or an error if the connection ends before that. */
+async function complete(response: Response, signal?: AbortSignal | null): Promise<Response> {
+  if (!response.body) return response
+  const parts: Uint8Array<ArrayBuffer>[] = []
+  let received = 0
+  const reader = response.body.getReader()
+  for (let part = await reader.read(); !part.done; part = await reader.read()) {
+    parts.push(part.value)
+    received += part.value.length
+    signal?.dispatchEvent(new Event(DATA_RECEIVED))
+  }
+  const body = new Uint8Array(received)
+  let offset = 0
+  for (const part of parts) {
+    body.set(part, offset)
+    offset += part.length
+  }
+  return new Response(body, response)
+}
+
 export function createApi(token: string, canWrite: (path: string) => boolean = () => true, notifyUnauthorized = true) {
   async function request(path: string, init: RequestInit = {}, viewerAllowed = false): Promise<Response> {
     const headers: Record<string, string> = {}
@@ -76,7 +99,7 @@ export function createApi(token: string, canWrite: (path: string) => boolean = (
     if (mutation) headers['X-Trace-Request'] = '1'
     let response: Response
     try {
-      response = await fetch(path, { ...init, headers })
+      response = await complete(await fetch(path, { ...init, headers }), init.signal)
     } catch (error) {
       if (init.signal?.aborted && error instanceof Error && error.name === 'AbortError') throw error
       throw new NetworkError(error instanceof Error ? error.message : String(error), { cause: error })

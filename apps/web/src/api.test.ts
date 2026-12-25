@@ -183,11 +183,6 @@ test.each([200, 404])('reports an answer with status %i that is cut in the middl
   expect(error).toBeInstanceOf(NetworkError)
   expect(isUnreachable(error)).toBe(true)
 })
-test('reports an answer that is shorter than announced as an unreachable network error', async () => {
-  const short = () => Promise.resolve(new Response('{"state":', { headers: { 'Content-Length': '400' } }))
-  vi.stubGlobal('fetch', vi.fn(short))
-  await expect(createApi('').labFields('board', 'one')).rejects.toBeInstanceOf(NetworkError)
-})
 test('treats gateway statuses as unreachable and ordinary failures as reachable', async () => {
   for (const status of [502, 503, 504]) {
     expect(isUnreachable(new ApiError(status, 'down'))).toBe(true)

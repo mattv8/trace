@@ -284,7 +284,6 @@ describe('changing the result', () => {
     await settle()
     api.labTrace.mockImplementationOnce(never)
     const failure = expect(session.trace('v:J2.1')).rejects.toThrow()
-    session.retryTraces()
     api.labTraces.mockImplementationOnce(never)
     session.retryTraces()
     const earlier = [api.labTrace.mock.lastCall![3]!, api.labTraces.mock.lastCall![2]!]
