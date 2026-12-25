@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyResizeDelta, clampSize, clearPanelSize, designNotesBounds, drawersBounds, hasUsableRange, inspectorBounds, labCircuitSidebarBounds, labEventsBounds, labFirmwareBenchBounds, labIoBounds, labNewSimulationBounds, packagePanelBounds, PANEL_SIZES_STORAGE_KEY, readPanelSize, readPanelSizes, viewPanelBounds, writePanelSize } from './panelSizes';
-import { packagePanelStackBounds, notesComposerBounds, labFirmwareRunsBounds, labRunColumnsBounds, labScopeHeightBounds, labEventsStackBounds, readTokenPx } from './panelSizes';
+import { labBenchEventsBounds, labBoardHeightBounds, labPlacesHeightBounds, labResultListBounds, packagePanelStackBounds, notesComposerBounds, labFirmwareRunsBounds, labRunColumnsBounds, labScopeHeightBounds, labEventsStackBounds, readTokenPx } from './panelSizes';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -48,7 +48,9 @@ describe('panel sizing', () => {
     expect(labScopeHeightBounds({ ...params, viewportHeight: 100 }).max).toBe(520);
     expect(labScopeHeightBounds({ ...params, viewportHeight: 2000 }).max).toBe(820);
     expect(labScopeHeightBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
-    expect(labScopeHeightBounds({ ...params, containerWidth: 879 }).active).toBe(false);
+    expect(labScopeHeightBounds({ ...params, containerWidth: 879 }).active).toBe(true);
+    expect(labScopeHeightBounds({ ...params, containerWidth: 500 }).active).toBe(true);
+    expect(labScopeHeightBounds({ ...params, containerWidth: 0 }).active).toBe(false);
     expect(labScopeHeightBounds({ ...params, viewportHeight: 0 }).active).toBe(false);
   });
 
@@ -59,6 +61,76 @@ describe('panel sizing', () => {
     expect(labEventsStackBounds({ ...params, containerWidth: 880 }).active).toBe(false);
     expect(labEventsStackBounds({ ...params, containerWidth: 0 }).active).toBe(false);
   });
+
+  it('bounds the board height when stacked', () => {
+    const params = { containerWidth: 959, viewportWidth: 720, viewportHeight: 1000, boardChrome: 40, hasPlaces: false };
+    expect(labBoardHeightBounds(params)).toEqual({ active: true, min: 160, max: 700, defaultValue: 280, spanPx: 1000 });
+    expect(labBoardHeightBounds({ ...params, benchHeight: 500 }).max).toBe(700);
+    expect(labBoardHeightBounds({ ...params, viewportHeight: 2000 }).max).toBe(720);
+    expect(labBoardHeightBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
+    expect(labBoardHeightBounds({ ...params, containerWidth: 0 }).active).toBe(false);
+    expect(labBoardHeightBounds({ ...params, viewportHeight: 0 }).active).toBe(false);
+    expect(labBoardHeightBounds({ ...params, viewportHeight: 320 })).toMatchObject({ active: true, max: 224, defaultValue: 224 });
+    expect(labBoardHeightBounds({ ...params, viewportHeight: 318 }).active).toBe(false);
+  });
+
+  it('leaves 120px for the places when the board is side by side', () => {
+    const params = { containerWidth: 960, viewportWidth: 1440, viewportHeight: 1000, boardChrome: 40, hasPlaces: true };
+    expect(labBoardHeightBounds(params)).toMatchObject({ active: true, max: 700 });
+    expect(labBoardHeightBounds({ ...params, hasPlaces: false }).active).toBe(false);
+    expect(labBoardHeightBounds({ ...params, benchHeight: 600 })).toMatchObject({ active: true, min: 160, max: 600 - 40 - 9 - 120 });
+    expect(labBoardHeightBounds({ ...params, benchHeight: 393 })).toMatchObject({ active: true, max: 224, defaultValue: 224 });
+    expect(labBoardHeightBounds({ ...params, benchHeight: 392 }).active).toBe(false);
+  });
+
+  it('bounds the places height only when stacked', () => {
+    const params = { containerWidth: 959, viewportWidth: 720, viewportHeight: 1000 };
+    expect(labPlacesHeightBounds(params)).toEqual({ active: true, min: 140, max: 800, defaultValue: 380, spanPx: 1000 });
+    expect(labPlacesHeightBounds({ ...params, viewportHeight: 100 }).max).toBe(380);
+    expect(labPlacesHeightBounds({ ...params, viewportHeight: 2000 }).max).toBe(900);
+    expect(labPlacesHeightBounds({ ...params, containerWidth: 960 }).active).toBe(false);
+    expect(labPlacesHeightBounds({ ...params, containerWidth: 0 }).active).toBe(false);
+    expect(labPlacesHeightBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
+    expect(labPlacesHeightBounds({ ...params, viewportHeight: 0 }).active).toBe(false);
+  });
+
+  it('bounds bench events at every container width', () => {
+    const params = { containerWidth: 879, viewportWidth: 720 };
+    expect(labBenchEventsBounds(params)).toEqual({ active: true, min: 140, max: 480, defaultValue: 220, spanPx: 480 });
+    expect(labBenchEventsBounds({ ...params, containerWidth: 880 }).active).toBe(true);
+    expect(labBenchEventsBounds({ ...params, containerWidth: 0 }).active).toBe(false);
+    expect(labBenchEventsBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
+  });
+
+  it('bounds the stacked new simulation by its content and the viewport', () => {
+    const params = { containerWidth: 959, budgetHeight: 0, summaryHeight: 40, viewportWidth: 720, viewportHeight: 1000, contentHeight: 700 };
+    expect(labNewSimulationBounds(params)).toEqual({ active: true, min: 160, max: 700, defaultValue: 580, spanPx: 1000 });
+    expect(labNewSimulationBounds({ ...params, contentHeight: 2000 }).max).toBe(810);
+    expect(labNewSimulationBounds({ ...params, contentHeight: 224 })).toMatchObject({ active: true, max: 224, defaultValue: 224 });
+    expect(labNewSimulationBounds({ ...params, contentHeight: 223 }).active).toBe(false);
+    expect(labNewSimulationBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
+    expect(labNewSimulationBounds({ ...params, containerWidth: 0 }).active).toBe(false);
+  });
+
+  it('keeps the side-by-side new simulation independent of the stacked measurements', () => {
+    const params = { containerWidth: 960, budgetHeight: 1000, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 };
+    const expected = { active: true, min: 160, max: 791, defaultValue: 580, spanPx: 1000 };
+    expect(labNewSimulationBounds(params)).toEqual(expected);
+    expect(labNewSimulationBounds({ ...params, viewportWidth: 1440, viewportHeight: 500, contentHeight: 200 })).toEqual(expected);
+  });
+
+  it('bounds the result list only when stacked and long enough', () => {
+    const params = { containerWidth: 959, viewportWidth: 720, viewportHeight: 1000, contentHeight: 500 };
+    expect(labResultListBounds(params)).toEqual({ active: true, min: 120, max: 500, defaultValue: 280, spanPx: 1000 });
+    expect(labResultListBounds({ ...params, contentHeight: 2000 }).max).toBe(640);
+    expect(labResultListBounds({ ...params, contentHeight: 2000, viewportHeight: 800 }).max).toBe(560);
+    expect(labResultListBounds({ ...params, contentHeight: 184 })).toMatchObject({ active: true, max: 184, defaultValue: 184 });
+    expect(labResultListBounds({ ...params, contentHeight: 183 }).active).toBe(false);
+    expect(labResultListBounds({ ...params, containerWidth: 960 }).active).toBe(false);
+    expect(labResultListBounds({ ...params, containerWidth: 0 }).active).toBe(false);
+    expect(labResultListBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
+  });
+
   it('safely reads without browser storage', () => {
     expect(readPanelSizes()).toEqual({});
     expect(readTokenPx('--example', 9)).toBe(9);
@@ -75,9 +147,9 @@ describe('panel sizing', () => {
     expect(applyResizeDelta({ current: 40, deltaPx: 1, min: 0, max: 100, unit: 'percent', spanPx: 2400 })).toBeCloseTo(40.0416667);
   });
 
-  it('requires 64 pixels of usable I/O resize range', () => {
-    expect(labIoBounds({ containerWidth: 600 }).active).toBe(false);
-    expect(labIoBounds({ containerWidth: 613 }).active).toBe(true);
+  it('resizes the I/O columns from 600 pixels', () => {
+    expect(labIoBounds({ containerWidth: 599 }).active).toBe(false);
+    expect(labIoBounds({ containerWidth: 600 }).active).toBe(true);
   });
 
   it('validates stored values and preserves other entries', () => {
@@ -111,15 +183,25 @@ describe('panel sizing', () => {
     expect(applyResizeDelta({ current: 110, deltaPx: 10, min: 0, max: 100, unit: 'percent', spanPx: 0 })).toBe(100);
   });
 
+  it('resizes the inspector from 720 pixels outside the canvas', () => {
+    const params = { viewportWidth: 720, workspaceWidth: 811, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 };
+    expect(inspectorBounds(params)).toMatchObject({ active: true, min: 240, max: 304, defaultValue: 275 });
+    expect(inspectorBounds({ ...params, viewportWidth: 1023 }).active).toBe(true);
+    expect(inspectorBounds({ ...params, workspaceWidth: 810 }).active).toBe(false);
+    expect(inspectorBounds({ ...params, viewportWidth: 719 }).active).toBe(false);
+    expect(inspectorBounds({ ...params, viewportWidth: 1023, workspaceWidth: 1600, isCanvas: true }).active).toBe(false);
+    expect(inspectorBounds({ ...params, viewportWidth: 1024, workspaceWidth: 1600, isCanvas: true }).active).toBe(true);
+  });
+
   it('enforces responsive thresholds and actual usable range', () => {
     const inspector = (viewportWidth: number, workspaceWidth: number) => inspectorBounds({ viewportWidth, workspaceWidth, isCanvas: false, drawersOpen: false, railWidth: 40, drawerWidth: 274 });
     const drawers = (viewportWidth: number, mainViewWidth: number) => drawersBounds({ viewportWidth, mainViewWidth, railWidth: 40 });
     const view = (viewportWidth: number, drawersHeight: number) => viewPanelBounds({ viewportWidth, drawersHeight });
     const notes = (viewportWidth: number, panelHeight: number) => designNotesBounds({ viewportWidth, panelHeight, toolbarHeight: 40, summaryHeight: 40 });
-    const simulation = (containerWidth: number, budgetHeight: number) => labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight: 40 });
-    for (const bounds of [inspector(1023, 1600), drawers(1023, 1200), view(719, 1000), notes(719, 1000), simulation(959, 1000), packagePanelBounds({ containerWidth: 1099 }), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
-    for (const bounds of [inspector(1024, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), packagePanelBounds({ containerWidth: 1100 }), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 613 })]) expect(bounds.active).toBe(true);
-    for (const bounds of [inspector(1024, 700), drawers(1024, 700), view(720, 300), notes(720, 400), simulation(960, 300), labIoBounds({ containerWidth: 600 })]) {
+    const simulation = (containerWidth: number, budgetHeight: number) => labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 });
+    for (const bounds of [inspector(719, 1600), drawers(1023, 1200), view(719, 1000), notes(719, 1000), simulation(959, 1000), packagePanelBounds({ containerWidth: 1099 }), labFirmwareBenchBounds({ containerWidth: 959 }), labCircuitSidebarBounds({ containerWidth: 959 }), labEventsBounds({ containerWidth: 879 })]) expect(bounds.active).toBe(false);
+    for (const bounds of [inspector(720, 1600), drawers(1024, 1200), view(720, 1000), notes(720, 1000), simulation(960, 1000), packagePanelBounds({ containerWidth: 1100 }), labFirmwareBenchBounds({ containerWidth: 960 }), labCircuitSidebarBounds({ containerWidth: 960 }), labEventsBounds({ containerWidth: 880 }), labIoBounds({ containerWidth: 600 })]) expect(bounds.active).toBe(true);
+    for (const bounds of [inspector(1024, 700), drawers(1024, 700), view(720, 300), notes(720, 400), simulation(960, 300), labIoBounds({ containerWidth: 500 })]) {
       expect(bounds.active).toBe(false);
       expect(bounds.max).toBeGreaterThanOrEqual(bounds.min);
     }
@@ -131,7 +213,7 @@ describe('panel sizing', () => {
       [drawersBounds({ mainViewWidth: 701, viewportWidth: 1024, railWidth: 40 }), drawersBounds({ mainViewWidth: 702, viewportWidth: 1024, railWidth: 40 })],
       [viewPanelBounds({ drawersHeight: 372, viewportWidth: 720 }), viewPanelBounds({ drawersHeight: 373, viewportWidth: 720 })],
       [designNotesBounds({ panelHeight: 503, toolbarHeight: 40, summaryHeight: 0, viewportWidth: 720 }), designNotesBounds({ panelHeight: 504, toolbarHeight: 40, summaryHeight: 0, viewportWidth: 720 })],
-      [labNewSimulationBounds({ containerWidth: 960, budgetHeight: 432, summaryHeight: 40 }), labNewSimulationBounds({ containerWidth: 960, budgetHeight: 433, summaryHeight: 40 })],
+      [labNewSimulationBounds({ containerWidth: 960, budgetHeight: 432, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 }), labNewSimulationBounds({ containerWidth: 960, budgetHeight: 433, summaryHeight: 40, viewportWidth: 0, viewportHeight: 0, contentHeight: 0 })],
     ]) {
       expect(narrow.active).toBe(false);
       expect(exact.active).toBe(true);
