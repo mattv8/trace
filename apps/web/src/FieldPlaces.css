@@ -1,0 +1,10 @@
+.field-places { display: grid; gap: var(--space-1); min-width: 0; }
+.field-places > p { margin: 0; }
+.field-places ol { display: grid; margin: 0; padding: 0; list-style: none; }
+.field-place { border-radius: var(--radius-control); padding-inline: var(--space-2); }
+.field-place > :first-child { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.field-place strong { color: var(--color-text-strong); }
+.field-place .badge { margin-inline-start: var(--space-2); font-weight: 400; vertical-align: 1px; }
+.field-place > .num { flex: none; color: var(--color-text-strong); }
+.field-places > .btn { justify-self: start; min-height: var(--h-control); margin-inline-start: var(--space-2); }
+@media (pointer: coarse) { .field-places > .btn { min-height: var(--h-touch); } }

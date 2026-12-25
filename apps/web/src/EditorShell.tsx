@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react'
+import { FieldDetails, type FieldDetailsProps } from './FieldDetails'
 import { MetaRow } from './MetaRow'
 import { ResizeHandle } from './ResizeHandle'
 import { viewPanelBounds } from './panelSizes'
@@ -196,10 +197,12 @@ export function Drawers({ objectsOpen, viewOpen, components, filtered, selected,
   </div>
 }
 
-export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision }: {
+export function Inspector({ project, part, selected, selectedNet, nets, comparisonRevision, onClose, onClear, onNet, onSelect, onCompare, onFiles, onRevision, fieldDetails }: {
   project: Project | null; part?: Component; selected: string; selectedNet: string; nets: NetPins
   comparisonRevision: string; onClose: () => void; onClear: () => void
   onNet: (net: string) => void; onSelect: (ref: string) => void; onCompare: (revision: string) => void; onFiles?: () => void; onRevision?: (revision: string) => void
+  /** Only where Lab results are shown: Layout and 3D View with results on. */
+  fieldDetails?: Omit<FieldDetailsProps, 'selectedNet'>
 }) {
   const runs = project?.jobs.filter(job => job.revision === project.revision) ?? []
   const revisionToFocus = useRef('')
@@ -218,6 +221,7 @@ export function Inspector({ project, part, selected, selectedNet, nets, comparis
   return <aside id="inspector">
     <div className="pane-header"><h2>Inspect</h2><button className="icon-btn" aria-label="Close inspector" onClick={onClose}><Icon name="Close" /></button></div>
     <div id="inspector-body">
+    {fieldDetails && <FieldDetails {...fieldDetails} selectedNet={selectedNet} />}
     {part ? <section id="component-details" aria-label={`Component ${part.ref} details`}>
       <div className="details-heading"><h2 className="mono">{part.ref}</h2><button className="icon-btn" onClick={onClear} aria-label="Clear selection"><Icon name="Close" /></button></div>
       <div className="details-body">

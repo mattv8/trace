@@ -2,6 +2,8 @@ import { useState, type CSSProperties, type InputHTMLAttributes } from 'react'
 import { Icon } from './EditorShell'
 import { presetLayers, type LayerGroup, type LayerState, type LayoutLayer, type LayoutPreset } from './layoutView'
 import type { LayoutView } from './useLayoutView'
+import { ResultRows, ResultSettings } from './ResultsPanel'
+import type { FieldView } from './useFieldView'
 import './LayerPanel.css'
 
 interface LayerPanelProps {
@@ -9,6 +11,8 @@ interface LayerPanelProps {
   states: Record<string, LayerState>
   latest: boolean
   onRetry: (name: string) => void
+  /** Results of the simulation that can be laid over the board. */
+  results?: FieldView
 }
 
 function MixedCheckbox({ mixed, ...props }: InputHTMLAttributes<HTMLInputElement> & { mixed: boolean }) {
@@ -29,7 +33,7 @@ function IconCheckbox({ label, checked, onChange, kind }: { label: string; check
   </label>
 }
 
-function LayerRow({ layer, view, state, onRetry }: { layer: LayoutLayer; view: LayoutView; state?: LayerState; onRetry: (name: string) => void }) {
+export function LayerRow({ layer, view, state, onRetry }: { layer: LayoutLayer; view: LayoutView; state?: LayerState; onRetry: (name: string) => void }) {
   const empty = state?.status === 'empty'
   const failed = state?.status === 'failed'
   const statusId = `layer-status-${layer.name}`
@@ -71,7 +75,7 @@ const presets: { id: LayoutPreset; label: string }[] = [
   { id: 'all', label: 'All' }, { id: 'copper', label: 'Copper' }, { id: 'top', label: 'Top' }, { id: 'bottom', label: 'Bottom' },
 ]
 
-export function LayerPanel({ view, states, latest, onRetry }: LayerPanelProps) {
+export function LayerPanel({ view, states, latest, onRetry, results }: LayerPanelProps) {
   const shownFills = view.fillLayers.filter(view.fillShown).length
   return <div id="layer-panel" className="layer-panel">
     <div id="layer-presets" className="segmented layer-presets" role="group" aria-label="Layer presets">
@@ -80,7 +84,8 @@ export function LayerPanel({ view, states, latest, onRetry }: LayerPanelProps) {
     </div>
     <div className="layer-panel-heading"><h3>Layers</h3><button className="btn" data-variant="link" onClick={view.reset}>Reset view</button></div>
     {view.legacy && <p className="layer-legacy">{latest ? 'This render has fewer layers. Update renders to see them all.' : 'Renders for this revision have fewer layers.'}</p>}
-    <div id="layer-list">{view.groups.map(group => <Group key={group.id} group={group} view={view} states={states} onRetry={onRetry} />)}</div>
+    <div id="layer-list">{results && <ResultRows field={results} tab="PCB" />}{view.groups.map(group => <Group key={group.id} group={group} view={view} states={states} onRetry={onRetry} />)}</div>
+    {results?.shownIn('PCB') && <ResultSettings field={results} tab="PCB" />}
     <div id="display-options" className="layer-display-options">
       <label><input type="checkbox" checked={view.labels} onChange={event => view.setLabels(event.target.checked)} /> Reference labels</label>
       {view.fillLayers.length > 0 && <label><MixedCheckbox checked={shownFills === view.fillLayers.length}

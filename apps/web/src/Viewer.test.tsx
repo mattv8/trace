@@ -1,0 +1,96 @@
+// @ts-expect-error Node types are not installed in the web package.
+import { readFileSync } from 'node:fs'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import { parseFieldData } from './fieldData'
+import { FieldBoard } from './FieldBoard'
+import { FieldTraces, olderNote } from './FieldTraces'
+import { testView } from './fieldTestView'
+import { testLayout } from './layoutTestView'
+import type { Project } from './types'
+import type { Assets } from './useLayerAssets'
+import type { FieldView } from './useFieldView'
+import Viewer from './Viewer'
+
+vi.mock('./webGl', () => ({ hasWebGl: () => true }))
+
+const file = readFileSync(new URL('../../../tests/data/fields/plane-feed.trcf', import.meta.url))
+const parsed = parseFieldData(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer)
+if (!parsed.ok) throw new Error(parsed.error)
+const { data } = parsed
+const component = { ref: 'J9', value: 'New', x: 5, y: 5, pins: {} }
+const project = { name: 'p', revision: 'v2', history: ['v2', 'v1'], jobs: [], design: { components: [component], width: 50, height: 18 } } as unknown as Project
+const withRenders = { ...project, jobs: [{ id: 'j', revision: 'v2', kind: 'preview', status: 'ready', files: ['pcb.svg'] }] } as unknown as Project
+const older = 'Fields from revision v1, before the latest design change.'
+const shared = { project, selected: '', onSelect: () => {}, load: () => new Promise<Blob>(() => {}), selectedNet: '', chosenNet: '', onNet: () => {}, onConnectGenerator: () => {}, onOpenResults: () => {}, canRun: true }
+const viewer = (tab: string, more: Partial<FieldView> = {}, layers = testLayout().layers, shown = project) =>
+  renderToStaticMarkup(<Viewer {...shared} project={shown} tab={tab} latest layout={testLayout({ layers })} field={testView({ data, ...more })} />)
+const board = (more: Partial<FieldView> = {}) => renderToStaticMarkup(<FieldBoard {...shared} field={testView({ data, ...more })} layout={testLayout({ layers: [] })} visible mode="traces" onMode={() => {}} onPlaceNet={() => {}} onOpen={() => {}} placesHost={null} />)
+const times = (html: string, text: string) => html.split(text).length - 1
+
+describe('a result of an older revision', () => {
+  beforeAll(() => { vi.stubGlobal('window', { matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }) }) })
+
+  it('is named once in Layout and 3D View, with and without renders', () => {
+    for (const html of [viewer('PCB', {}, []), viewer('PCB', {}, undefined, withRenders), viewer('3D', {}, []), viewer('PCB', { data: null, state: 'waiting' }, [])]) expect(times(html, older)).toBe(1)
+  })
+  it('is drawn in Layout without the diagram of the newer design', () => {
+    const html = viewer('PCB', {}, [])
+    expect(html).toContain('class="field-stage"')
+    expect(html).not.toContain('J9')
+    expect(html).not.toContain('No renders for this revision')
+    expect(html).not.toContain('Design diagram')
+  })
+  it('leaves a design without renders and without results as it was', () => {
+    const html = viewer('PCB', { result: null, state: null, data: null }, [])
+    expect(html).not.toContain(older)
+    expect(html).toContain('J9')
+    expect(html).toContain('No renders for this revision')
+  })
+  it('is not said of a result of the shown revision', () => {
+    expect(viewer('PCB', { result: { ...testView().result!, revision: 'v2' } }, undefined, withRenders)).not.toContain('before the latest design change')
+  })
+  it('has no text about renders on its copper in Lab', () => {
+    expect(times(board(), older)).toBe(1)
+    expect(board()).not.toContain('No renders for this revision')
+    expect(board({ data: null, state: 'waiting' })).toContain('No renders for this revision')
+  })
+  it('offers no track, pad or via of the shown board as a target', () => {
+    const newBoard = { tracks: [{ net: 'NEW', layer: 'F.Cu', width: 0.3, d: 'M1 1L9 1' }], pads: [{ ref: 'J9', number: '1', net: 'NEW', layers: ['F.Cu'], x: 20, y: 5, d: 'M7 7' }], vias: [], parts: [], zones: [] }
+    const assets = { board: newBoard, viewBox: [0, 0, 50, 18], assets: {}, states: {} } as unknown as Assets
+    const traces = (isOlder: boolean) => renderToStaticMarkup(<FieldTraces {...shared} field={testView({ data })} picture={null} assets={assets} layout={testLayout()} components={[]} viewport={{ zoom: 1, x: 0, y: 0 }} onMark={() => {}} showSelection isOlder={isOlder} />)
+    expect(traces(false)).toContain('M1 1L9 1')
+    expect(traces(true)).not.toContain('M1 1L9 1')
+  })
+  it('hides KiCad only in words where it is hidden in the picture', () => {
+    const hidden = "KiCad's model is hidden"
+    expect(viewer('PCB', {}, undefined, withRenders)).toContain(hidden.replace("'", '&#x27;'))
+    for (const html of [viewer('PCB', { data: null, state: 'waiting' }, undefined, withRenders), viewer('PCB', {}, []), viewer('3D', {}, [])]) {
+      expect(times(html, older)).toBe(1)
+      expect(html).not.toContain('model is hidden')
+    }
+  })
+  it('is called older only if it is', () => {
+    const shown = { revision: 'v2', history: ['v3', 'v2', 'v1'] }
+    expect(olderNote('v1', shown, false)).toBe(older)
+    expect(olderNote('v3', shown, false)).toBe('Fields from revision v3. The design shown is revision v2.')
+    expect(olderNote('gone', shown, true)).toBe("Fields from revision gone. The design shown is revision v2. KiCad's model is hidden because it shows another revision.")
+  })
+})
+
+describe('a result of the shown revision without renders', () => {
+  const current = { result: { ...testView().result!, revision: 'v2' } }
+  it('is drawn in Layout, with the text about renders beside the canvas', () => {
+    const html = viewer('PCB', current, [])
+    expect(html).toContain('class="field-stage"')
+    expect(html).not.toContain('Design diagram')
+    expect(html).not.toContain('Loading render')
+    expect(times(html, 'No renders for this revision. Update renders')).toBe(1)
+    expect(html).not.toContain('class="viewer-notice"')
+  })
+  it('has the text beside the canvas in Lab too', () => {
+    const html = board(current)
+    expect(times(html, 'No renders for this revision')).toBe(1)
+    expect(html).not.toContain('class="viewer-notice"')
+  })
+})

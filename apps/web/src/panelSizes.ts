@@ -171,3 +171,22 @@ export function labScopeHeightBounds({ containerWidth, viewportWidth, viewportHe
 export function labEventsStackBounds({ containerWidth, viewportWidth }: { containerWidth: number; viewportWidth: number }): SplitBounds {
   return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 880, min: 140, rawMax: 480, defaultValue: 220, spanPx: 480 });
 }
+
+/** The board gets 0.8 parts and the scope 1 part, until the person moves the divider. */
+const BENCH_BOARD_PERCENT = 100 * 0.8 / 1.8;
+
+export function labBenchBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
+  const spanPx = containerWidth - GUTTER_PX;
+  const bounds = percentBounds({ available: containerWidth >= 960, spanPx, minPx: 360, maxPx: spanPx - 520 });
+  return { ...bounds, defaultValue: clampSize(BENCH_BOARD_PERCENT, bounds.min, bounds.max) };
+}
+
+/** A bench beside its board: the board stays whole, and the places below it keep at least 120px. */
+export function labBenchHeightBounds({ boardHeight, containerWidth, viewportWidth, viewportHeight }: {
+  boardHeight: number; containerWidth: number; viewportWidth: number; viewportHeight: number;
+}): SplitBounds {
+  const bounds = labScopeHeightBounds({ containerWidth, viewportWidth, viewportHeight });
+  const min = Math.max(bounds.min, Math.round(boardHeight) + GUTTER_PX + 120);
+  const rawMax = Math.max(bounds.max, min + 360);
+  return pixelBounds({ available: bounds.active, min, rawMax, defaultValue: clampSize(bounds.defaultValue, min, rawMax), spanPx: viewportHeight });
+}

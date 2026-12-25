@@ -1,0 +1,19 @@
+.field-connections { display: grid; gap: var(--space-2); min-width: 0; color: var(--color-text-secondary); }
+.field-connections p { margin: 0; overflow-wrap: anywhere; }
+.field-connections strong { color: var(--color-text-strong); }
+.field-connections ul { display: grid; margin: 0; padding: 0; list-style: none; }
+.field-connections li { display: grid; gap: var(--space-2); padding: var(--space-2) 0; border-top: 1px solid var(--color-border); }
+.field-connection-row { display: flex; align-items: start; justify-content: space-between; gap: var(--space-2); min-width: 0; }
+.field-connection-row > span { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.field-connection-chooser { display: grid; gap: var(--space-2); min-width: 0; margin: 0; padding: var(--space-2); border: 1px solid var(--color-border); border-radius: var(--radius-pane); background: var(--color-widget); }
+.field-connection-chooser legend { float: left; width: 100%; padding: 0; color: var(--color-text-strong); }
+.field-connection-pads { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); max-height: 176px; overflow: auto; clear: both; }
+.field-connection-pads label { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--h-control); color: var(--color-text); }
+.field-connection-pads input { margin: 0; }
+.field-buttons { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.field-connections > .btn { justify-self: start; min-height: var(--h-control); }
+@media (pointer: coarse) {
+  .field-connections > .btn { min-height: var(--h-touch); }
+  .field-connection-pads label { min-height: var(--h-touch); }
+  .field-connections p > .btn { display: flex; justify-content: start; min-height: var(--h-touch); }
+}

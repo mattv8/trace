@@ -1,4 +1,4 @@
-import { Fragment } from 'react'
+import { Fragment, useState } from 'react'
 import type { LabCheck, LabCoverage, LabDiagnostic } from './lab'
 
 export type CoverageRow = { key: string; label: string; value: string; numeric: boolean; warning: boolean }
@@ -34,15 +34,34 @@ export function coverageRows(coverage: LabCoverage | undefined): CoverageRow[] {
   })
 }
 
-export function LabDiagnostics({ diagnostics }: { diagnostics: LabDiagnostic[] }) {
+const ABOUT_THIS_RUN = /^(GENERATOR_UNMODELED_DRIVER|KNOWN_FAULT)$|_BINDING$/
+const FIRST_DIAGNOSTICS = 2
+/** Longer texts about a model in general start shortened, so that the board stays in view. */
+const SHORT_MESSAGE = 160
+
+/** What concerns this run first, and last what the status badge already says. */
+function diagnosticRank({ code }: LabDiagnostic): number {
+  return ABOUT_THIS_RUN.test(code) ? 0 : code === 'UNVERIFIED' ? 2 : 1
+}
+
+const isLong = (item: LabDiagnostic) => diagnosticRank(item) > 0 && item.message.length > SHORT_MESSAGE
+
+/** The warnings of a result, in its header. A result without waveforms lists all of them at once. */
+export function LabDiagnostics({ diagnostics, showsAll = false }: { diagnostics: LabDiagnostic[]; showsAll?: boolean }) {
+  const [isOpen, setIsOpen] = useState(false)
   if (!diagnostics.length) return null
-  return <section id="lab-diagnostics" className="panel">
-    <h2 className="section-title">Diagnostics <span className="badge" data-status="neutral" data-variant="count">{diagnostics.length}</span></h2>
-    {diagnostics.map((item, index) => <div className="record-row" data-diagnostic-code={item.code} key={`${item.code}-${item.ref ?? ''}-${index}`}>
-      <span><span className="badge" data-status="warning">{item.code}</span></span>
-      <div>{item.message}{item.ref && !item.message.includes(item.ref) && <> <span className="mono">{item.ref}</span></>}</div>
-      <span />
-    </div>)}
+  const ranked = [...diagnostics].sort((a, b) => diagnosticRank(a) - diagnosticRank(b))
+  const rest = showsAll ? [] : ranked.slice(FIRST_DIAGNOSTICS)
+  const shown = isOpen ? ranked : ranked.slice(0, ranked.length - rest.length)
+  const isShortened = !showsAll && !isOpen
+  const canOpen = rest.length > 0 || (!showsAll && ranked.some(isLong))
+  return <section id="lab-diagnostics" aria-label="Diagnostics">
+    {shown.map((item, index) => <p className="lab-diagnostic" data-diagnostic-code={item.code} key={`${item.code}-${item.ref ?? ''}-${index}`}>
+      <span className="badge" data-status="warning">{item.code}</span>
+      <span className={isShortened && isLong(item) ? 'lab-diagnostic-short' : undefined}>{item.message}{item.ref && !item.message.includes(item.ref) && <> <span className="mono">{item.ref}</span></>}</span>
+    </p>)}
+    {canOpen && <button type="button" className="btn" data-variant="link" aria-expanded={isOpen} aria-controls="lab-diagnostics" onClick={() => setIsOpen(!isOpen)}>
+      {isOpen ? 'Show fewer' : rest.length ? `Show ${rest.length} more: ${[...new Set(rest.map(item => item.code))].join(', ')}` : 'Show in full'}</button>}
   </section>
 }
 

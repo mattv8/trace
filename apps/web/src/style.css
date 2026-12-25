@@ -68,7 +68,7 @@
 
 #inspector { width: var(--inspector-size); flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--color-panel); border: 1px solid var(--color-border); border-radius: var(--radius-pane); overflow: hidden; }
 #inspector-body { flex: 1; min-height: 0; overflow: auto; }
-#inspector-peek { position: absolute; z-index: var(--z-overlay); right: calc(var(--gutter) * 2); bottom: calc(var(--gutter) * 2); display: inline-flex; gap: var(--space-2); max-width: calc(100% - 72px); background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); }
+#inspector-peek { position: absolute; z-index: var(--z-overlay); right: calc(var(--gutter) * 2); bottom: calc(var(--gutter) * 2 + var(--field-strip-height, 0px)); display: inline-flex; gap: var(--space-2); max-width: calc(100% - 72px); background: var(--color-widget); border: 1px solid var(--color-border); border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); }
 #component-details, #project-details, #net-details { overflow-wrap: anywhere; }
 .details-heading { min-height: var(--h-titlebar); display: flex; justify-content: space-between; align-items: center; gap: var(--space-2); padding: 0 var(--space-3); border-bottom: 1px solid var(--color-border); font-weight: 700; }
 .details-heading h2 { font-size: inherit; }
@@ -97,7 +97,7 @@
   .tab-item:hover:not(:has(> .active)) > [role='tab'] > .badge[data-variant='count'] { background: color-mix(in srgb, var(--badge-tone) 22%, var(--color-tray-hover)); box-shadow: 0 0 0 1.5px var(--color-tray-hover); }
   #inspector { position: absolute; z-index: var(--z-overlay); right: var(--gutter); top: var(--gutter); bottom: var(--gutter); border: 1px solid var(--color-border); box-shadow: var(--shadow-overlay); }
   #main-view[data-canvas='true']:has(#drawers) { padding-left: calc(var(--w-rail) + var(--gutter)); }
-  #drawers { bottom: calc(var(--h-zoombar) + var(--gutter) * 2); box-shadow: none; }
+  #drawers { bottom: calc(var(--h-zoombar) + var(--gutter) * 2 + var(--field-strip-height, 0px)); box-shadow: none; }
   #drawers > section { box-shadow: var(--shadow-overlay); }
 }
 @media (min-width: 720px) and (max-width: 1023px) {
@@ -120,8 +120,8 @@
   .tab-group .menu-wrap { position: sticky; right: 0; z-index: var(--z-rail); background: var(--color-tray); }
   .share-trigger span, #inspector-toggle span, #inspector-peek span { display: none; }
   #inspector-peek { max-width: 44px; }
-  #inspector { left: var(--gutter); right: var(--gutter); top: auto; bottom: var(--gutter); width: auto; max-height: 55%; border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); }
-  #drawers { left: calc(var(--w-rail) + var(--gutter)); right: var(--gutter); top: auto; bottom: calc(var(--h-zoombar) + var(--gutter) * 2); width: auto; height: auto; max-height: 55%; border: 0; }
+  #inspector { left: var(--gutter); right: var(--gutter); top: auto; bottom: calc(var(--gutter) + var(--field-strip-height, 0px)); width: auto; max-height: 55%; border-radius: var(--radius-pane); box-shadow: var(--shadow-overlay); }
+  #drawers { left: calc(var(--w-rail) + var(--gutter)); right: var(--gutter); top: auto; bottom: calc(var(--h-zoombar) + var(--gutter) * 2 + var(--field-strip-height, 0px)); width: auto; height: auto; max-height: 55%; border: 0; }
   #drawers > section { border: 1px solid var(--color-border); }
   #auth-form label { align-items: stretch; flex-direction: column; }
 }
