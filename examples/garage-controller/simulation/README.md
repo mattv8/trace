@@ -48,7 +48,9 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
   the simulated load current. The lock bench allows 3 ms of error.
   The [step-size test](../../../tests/test_opener_simulation.py) compares
   200 µs with 100 µs at all three corners. It requires the same verdicts and
-  contact durations within 5 µs of each other. The earlier models used 50 µs.
+  contact durations within 5 µs of each other. The earlier models used 50 µs;
+  a separate 50 µs check on ngspice 47 also kept all verdicts and changed the
+  duration by 0.27 µs.
   `relay-stuck` deliberately fails the illustrative closure limit for a held
   GPIO and for a shorted contact with the GPIO low. The observation window
   bounds the reported duration, not how long a real contact can stay closed.
@@ -73,7 +75,7 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
   behind fuse and diode. That is a condition of the case, not a limit of the
   design. With an open fuse its other checks would pass too.
 - `weak-start` starts from 20 V behind 100 Ω, which are assumed. The inrush of the
-  converter pulls the input of U7 below its threshold for up to 10.6 µs at a time.
+  converter pulls the input of U7 below its threshold for about 10.7 µs at a time.
   TI states twice how long such a dip has to last until U7 resets the board:
   20 µs in table 6.6 and 9.9 µs in figure 6-5. **It starts with both, but with the
   second by a narrow margin.** Behind 110 Ω U7 then resets it again and again.
@@ -82,12 +84,13 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
 
 ## Failing checks in detail
 
-The earlier 53-case run recorded nine failed checks. Two `relay-stuck` checks
-fail by design. Some others failed because of an idealized source or load, or because
-their limit did not apply. The second column shows related checks under different conditions.
-The original benches, limits and checks remain. Results on the revised multiplexer are
-pending. One criterion was added: **the fuse is now judged by the heat of its
-element, because its I²t limit holds only for pulses up to 1 ms.**
+Nine checks fail across the 53 cases on both ngspice 45.2 and 47, and all of
+them are known. Two `relay-stuck` checks fail by design. Some others fail
+because of an idealized source or load, or because their limit does not apply.
+The second column shows related checks under different conditions. Every
+original bench, limit and check remains, and still fails where it failed. One
+criterion was added: **the fuse is now judged by the heat of its element,
+because its I²t limit holds only for pulses up to 1 ms.**
 
 | Finding | Repeated with | What it shows |
 |---|---|---|
