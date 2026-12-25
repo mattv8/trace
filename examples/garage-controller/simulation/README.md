@@ -34,11 +34,21 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
 
 ## Interpreting the results
 
-- Every case with a controller first shows that it runs: 249 ms after the start,
-  before the case does anything else, 3V3 has 3.0 to 3.6 V and EN at least
-  2.475 V. If the case leaves the supply alone, 3V3 then has to stay above 3.0 V.
+- Where a bench checks for power and reset release, it requires 3V3 between
+  3.0 and 3.6 V and EN at least 2.475 V at 249 ms from the start of the bench.
+  `tvs-disturbance` checks both at 300 ms instead. Where present, `supply-holds`
+  requires at least 3.0 V from 250 ms onward (300 ms for `tvs-disturbance`).
+- `weak-start` checks for 3.0–3.6 V on 3V3 at 100 ms, 90 ms after the input
+  ramp ends. `auto-reset-reset-request` checks 3V3 at 249 ms but requires EN
+  to stay at or below 0.6 V. `input-reverse` requires the magnitude of 3V3
+  to stay at or below 0.6 V. These electrical checks do not establish that
+  the MCU runs firmware.
 - `door-command` and `light-command` drive 250 ms GPIO pulses; `lock-command`
-  drives 2.2 s. Contact duration comes from the simulated load current.
+  drives GPIO32 for 2.2 s in a 2.24 s window. Contact duration comes from
+  the simulated load current. The lock bench allows 3 ms of error.
+  The [step-size test](../../../tests/test_opener_simulation.py) compares
+  200 µs with 100 µs at all three corners. It requires the same verdicts and
+  contact durations within 5 µs of each other. The earlier models used 50 µs.
   `relay-stuck` deliberately fails the illustrative closure limit for a held
   GPIO and for a shorted contact with the GPIO low. The observation window
   bounds the reported duration, not how long a real contact can stay closed.
@@ -72,16 +82,16 @@ matrix with ngspice installed, run `uv run --frozen pytest -q tests/test_opener*
 
 ## Failing checks in detail
 
-Nine checks fail, and all of them are known. The two of `relay-stuck` fail by
-design. Some others fail because of an idealized source or load, or because
-their limit does not apply. The benches in the second column repeat them with other ones.
-Every original bench, limit and check is still there, and still fails where it
-failed. One criterion was added: **the fuse is now judged by the heat of its
+The earlier 53-case run recorded nine failed checks. Two `relay-stuck` checks
+fail by design. Some others failed because of an idealized source or load, or because
+their limit did not apply. The second column shows related checks under different conditions.
+The original benches, limits and checks remain. Results on the revised multiplexer are
+pending. One criterion was added: **the fuse is now judged by the heat of its
 element, because its I²t limit holds only for pulses up to 1 ms.**
 
 | Finding | Repeated with | What it shows |
 |---|---|---|
-| 2.94 ms with EN above 0.6 V while the rail is below 3 V. USB is absent and no load is programmed (built-in Lab) | `idle-decay`, with an assumed load of 29.5 mA: 1.3 ms with the latest reset, 0.7 ms with nominal parts. With 77.5 mA and the latest reset it is 0.7 ms | Both the unloaded and the loaded case **fail** the assumed 1 ms. The time depends on the load, and nobody has measured what this board draws while its supply fades |
+| Built-in Lab **Power-down**: up to 2.94 ms with `v(run) > 0.5` while 3V3 is below 3 V. USB is absent and the programmed MCU load is zero | The packaged `idle-decay` bench checks EN above 0.6 V while 3V3 is below 3 V. At 29.5 mA: 1.3 ms with the latest reset, 0.7 ms with nominal parts. At 77.5 mA with the latest reset: 0.7 ms | The two longest intervals exceed 1 ms, but the checks observe different signals. Nobody has measured what this board draws while its supply fades |
 | Fuse I²t of 0.039 A²s in a slow decay, above the 0.0276 A²s that melt it in a short pulse | The heat of the element in the same decays: at most 6 % of its melting rise | The I²t check still **exceeds its limit**, in `decay-12v-heavy`. The limit does not apply to a decay of 0.6 s. The current stays at 0.5 A, below the 0.75 A rating |
 | 21 A peaks when the accessory supply returns | `accessory-insertion`: 21 A through 2 m of AWG 20, 7 A from a 2 Ω supply, 57 A from a stiff 30 V supply | Real for a stiff supply. One insertion uses 2 to 27 % of the melting I²t. For 1000 pulses Littelfuse allows 38 % each, if at least 10 s pass between them. The illustrative 2 A limit has no part behind it and still **fails** |
 | Buck output above 3.2 V, 150 ms after USB has taken over | `usb-retention`: 1 V after 4.1 s, 4.9 s with large storage | Real. The converter has no discharge path of its own. The assumed 1 V after 150 ms still **fails** |
@@ -99,6 +109,24 @@ element, because its I²t limit holds only for pulses up to 1 ms.**
   rise at 25 °C. The slowest decay here takes 0.6 s; slower ones are not tested.
 - **Insertion peaks** depend on the supply impedance, which nobody has measured.
   The three corners are examples, not limits.
+- In the [closed loop with firmware](../../../docs/firmware-coupling.md), the chip's
+  brown-out detector acts 7 to 10 µs before the supervisor resets the chip if all
+  three relays are driven as the supply collapses (about 26 µs after it with the
+  relays off). The simulation can't order events that close, so nothing may rely
+  on which one comes first.
+
+## When the tolerances move together
+
+The original [58-input search](../../../docs/variability.md) (`every-range`)
+found **2.907717 V**, below 3.0 V. The separate built-in Lab study also failed,
+at **2.9997 V**. **After seeing the unrestricted failure**, we added a 1 A
+full-period headroom rule to the converter model for `rated-converter`. The
+original minimum under that condition was 3.066333 V.
+
+The rule can exclude combinations that pass the modeled dropout check. One
+with 0.999 A of headroom gives 4.113994 V at 4.51 V in and 1 A out, within
+the Figure 8-10 test tolerance. The restricted search cannot establish actual
+dropout compliance, physical feasibility or production yield.
 
 ## Assumptions and missing evidence
 

@@ -28,13 +28,13 @@ uv run --frozen python -m tracecad.sim.study examples/studies/hold-up.json \
 
 | Design | Requirement | One input at a time | All together |
 |---|---|---|---|
-| [`hold-up`](../examples/studies/hold-up.json) | Four ceramic capacitors keep a bus above 6 V while its supply is gone for 10 ms | 7.38 V or more | 4.53 V |
-| [`undervoltage-cutoff`](../examples/studies/undervoltage-cutoff.json) | A comparator keeps the load on until the battery has fallen for 3.5 ms | 3.78 ms or more | 2.83 ms |
-| [`input-filter`](../examples/studies/input-filter.json) | A filter leaves 50 mV of ripple below 0.5 V | 0.32 V or less, and 0.22 V with all bounds combined | 0.78 V, between the bounds |
+| [`hold-up`](../examples/studies/hold-up.json) | Four ceramic capacitors keep a bus above 6 V while its supply is gone for 10 ms | 7.37 V or more | 4.53 V |
+| [`undervoltage-cutoff`](../examples/studies/undervoltage-cutoff.json) | A comparator keeps the load on for 3.5 ms after a falling battery passes 24 V | 3.77 ms or more | 2.83 ms |
+| [`input-filter`](../examples/studies/input-filter.json) | A filter leaves 50 mV of ripple below 0.5 V | 0.33 V or less, and 0.22 V with all bounds combined | 0.78 V, between the bounds |
 
-Each study fails this requirement on purpose and passes its second one. They are
+Each study fails this requirement on purpose and passes its others. They are
 simulation examples without routing, not reviewed products. They take between
-269 and 501 solver runs, half a minute to a good minute each on two cores.
+346 and 650 solver runs, about a minute each on two cores.
 
 ## Declare a study
 
@@ -68,21 +68,29 @@ A study belongs to `simulation_spec.studies`:
    | A value follows another one, such as copper resistance from temperature | `derived` with a `curve` |
    | Some combinations cannot exist, such as a falling threshold above the rising one | `orderings` |
 
-4. Choose [methods](#choose-the-methods) and run the study.
+4. Assert that the event happens, not only what must not follow from it. In `hold-up`,
+   `supply-was-gone` shows that the supply was really interrupted. Without it the
+   study would also pass for a supply that never fails.
+5. Choose [methods](#choose-the-methods) and run the study.
 
 Every input has to reach the circuit. Before anything is solved, the study builds
 the circuit with each input and target at its bounds. If that shows nothing, it
 also tries the bends of `derived` curves and points that the study visits. From
 each of these points it moves the input both ways, as far as the orderings allow.
 It refuses what changed nothing anywhere, up to the 12th digit of the numbers in
-the circuit, and lists the levels. Typical causes
+the circuit, and lists up to twelve of the levels. Typical causes
 are the tolerance of a part that the corner opens, a temperature coefficient while
 the temperature stays at 25 °C, or two correlated inputs that cancel each other.
 
 Start with the inputs you suspect, because the search needs more runs with every
-input. The report names inputs that changed no margin on their own. That is no
-reason to drop them. Some act only together with others, like the drifts and the
-temperature in `undervoltage-cutoff`, or only at values that the study did not try.
+input. The report names inputs that changed no margin, neither alone nor in the
+explanation of a worst case. Some inputs matter only in combination. For example,
+the resistor drift in `undervoltage-cutoff` matters away from 25 °C.
+
+Before leaving out an input, take the worst case found and move the omitted
+values together to the ends that lower its margin. Try the other ends together
+too. Compare the shifts with the margin and with the scatter of repeated runs.
+If the combined shift uses up the margin, include those values in the study.
 
 An ordering forbids combinations, and the study then runs allowed inputs near
 them. This is a rule of thumb that can miss the worst allowed combination. Add a
@@ -108,11 +116,8 @@ design an input gets. **Renaming an input can therefore give a study other cases
 another verdict.**
 
 The search is the exception, because it starts from the worst points known and the
-other methods change these. In 1200 pairs of random studies on rough, made-up
-responses the larger study missed a failure that its search found alone in 2, and
-found one that the search alone missed in 22. For 13.5 % of the bounds the search
-alone got at least 1 % of the spread lower with 20 runs, and for 2.5 % with 400. So
-raise `max_runs` rather than leaving out methods.
+other methods change these. It can then miss a case that it would have found alone.
+Raise `max_runs` rather than leaving out methods.
 
 Use the first three together for a worst case. `undervoltage-cutoff` shows why:
 resistor drift matters only away from 25 °C, so screening found 2.86 ms for its
@@ -137,19 +142,24 @@ report names the first gap instead.
 ## Read the report
 
 ```text
-FAIL: joint, 9 independent axes, 269 runs
-  failed: bus-holds.minimum: broken by 1.469 V in search-0093 and in 96 more runs
-  FAIL bus-holds.minimum 6 V: margin -1.469 V, at 4.53145 V in search-0093
+FAIL: joint, 9 independent axes, 346 runs
+  failed: bus-holds.minimum: broken by 1.469 V in search-0102 and in 96 more runs
+  FAIL bus-holds.minimum 6 V: margin -1.469 V, at 4.53145 V in search-0102
        finer solver settings changed a margin by up to 8.81e-07 V
        margins by method: nominal +2.086, one-at-a-time +1.376, extremes -1.468, search -1.469
-       margin regained in search-0093 by one input back at nominal: load +1.05, ambient +0.82, ageing +0.629, tolerance +0.629, supply +0.566
-  ok   recharge-current.maximum 40 A: margin +16.78 A, at 23.2155 A in refinement-search-0091
+       margin regained in search-0102 by one input back at nominal: load +1.05, ambient +0.82, ageing +0.629, tolerance +0.629, supply +0.566
+  ok   supply-was-gone.maximum 0.002 A: margin +0.001387 A, at 0.000613085 A in refinement-search-0089
+       finer solver settings changed a margin by up to 4.36e-17 A
+       margins by method: nominal +0.001985, one-at-a-time +0.001387, extremes +0.001387, search +0.001387
+       margin regained in search-0089 by one input back at nominal: ambient +0.000598, supply +2.04e-11, load +2.13e-12, bias-loss +1.08e-12, tolerance +7.42e-13
+  ok   recharge-current.maximum 40 A: margin +16.78 A, at 23.2155 A in refinement-search-0100
        finer solver settings changed a margin by up to 0.0041 A
        margins by method: nominal +33.81, one-at-a-time +30.54, extremes +17.28, search +16.78
-       margin regained in search-0091 by one input back at nominal: cable-at-20 +8.36, cable-inductance +4.23, ambient +4.14, load +4.13, ageing +1.86
+       margin regained in search-0100 by one input back at nominal: cable-at-20 +8.36, cable-inductance +4.23, ambient +4.14, load +4.13, ageing +1.86
   All 17 single changes were run.
-  All 24 rows of a screening design were run. The design stands for 512 combinations of the bounds. Main effects are clear of two-axis interactions, which are confounded with each other. The corner that the main effects predict was run for bus-holds.minimum, recharge-current.maximum.
-  The search spent 172 of 300 runs. 6 of 6 descents reached a local minimum, where no step of 0.015625 lowers the margin by more than 0.1% of its spread. Why it ended: bus-holds.minimum: nothing worse nearby; recharge-current.maximum: nothing worse nearby. A worse point may still exist.
+  All 24 rows of a screening design were run. The design stands for 512 combinations of the bounds. Main effects are clear of two-axis interactions, which are confounded with each other. The corner that the main effects predict was run for bus-holds.minimum, supply-was-gone.maximum, recharge-current.maximum.
+  The search spent 223 of 300 runs. 9 of 9 descents reached a local minimum, where no step of 0.015625 lowers the margin by more than 0.1% of its spread. Why it ended: bus-holds.minimum: nothing worse nearby; supply-was-gone.maximum: nothing worse nearby; recharge-current.maximum: nothing worse nearby. A worse point may still exist.
+  Source supply: constant lead inductance without cable capacitance or skin effect.
   Worst case found, not a limit on how bad it can get. Nothing outside the declared ranges, inputs and models was examined.
   The search also started from what the other methods found. That mostly helps, but alone it takes another way and can find a case that this one missed. A larger max_runs makes that less likely, leaving out methods does not.
 ```
@@ -181,8 +191,8 @@ Then come the bounds and the methods:
 - **The margin** of a bound is the lowest one of all runs. It is `ok` only in a
   study that misses nothing. Otherwise the bound stays `open`.
 - **Finer solver settings** separate the circuit from its numerics. The worst case
-  of each bound and method is solved again with a tenth of the tolerance and, in a
-  transient, a quarter of the step. The line says how far that moved a margin. Only
+  of each bound and method is solved again with a tenth of the tolerance, but no less
+  than 10⁻⁷, and in a transient with a quarter of the step. The line says how far that moved a margin. Only
   these cases are solved again, so the largest change stands for the error of all
   margins of the bound.
 - **Margins by method** show the lowest margin among the cases that each one asked
@@ -210,6 +220,10 @@ Then come the bounds and the methods:
   | `no new admissible point in N draws` | As before, but hardly any other point is allowed |
   | `no measured point` | No case shows this assertion |
 
+The last lines say what the study leaves out: each known fault of a part version
+that your design uses, a firmware loop of the bench, and what the circuit says about
+itself. None of this changes the verdict.
+
 The JSON report holds every case with its inputs, derived values, metrics and
 digests. Run one again to look at it or to see what a design change does to it:
 
@@ -225,14 +239,15 @@ is `DIFFERENT`, shows both results and ends with 1.
 
 The plan fixes the nominal case, the single changes, the combinations of the bounds
 and the samples, so the replay looks their names up. What a search, an explanation
-or a run with finer settings takes depends on the results of other cases. For these
+or a run with finer settings takes depends on the results of other cases, and so does
+the corner that a screening design predicts. For these
 the replay checks only that the study could run such a case, and says so. A replay
 vouches for one case, not for what the report concludes from all of them.
 
 ## Describe real capacitors and inductors
 
-A 22 µF, 25 V ceramic capacitor in a 1206 case can keep a quarter of its
-capacitance at 12 V. Describe such parts in the `variations` of a corner:
+The 22 µF, 25 V ceramic capacitors of `hold-up`, in a 1206 case, keep 26 % of
+their capacitance at 12 V. Describe such parts in the `variations` of a corner:
 
 ```json
 {"id": "typical", "temperature_c": 25.0, "variations": {
@@ -245,15 +260,17 @@ capacitance at 12 V. Describe such parts in the `variations` of a corner:
 - `bias` lists what is left of the value: for a capacitor against its voltage,
   for an inductor against its current. The curve starts at zero and is symmetric.
 - `temperature` lists the ratio against temperature. Take the curve measured near
-  your working voltage if the manufacturer has one. Multiplying a bias curve by a
-  temperature curve taken without bias was up to 9 % wrong for five Samsung parts.
+  your working voltage if the manufacturer has one. The two effects depend on each
+  other, so a curve taken without bias is only an approximation.
 - `esr_ohm` and `esl_h` are in series.
 - A study bends the curves with `bias_change` and `temperature_change`: 1 keeps
   the curve, 1.1 makes the loss 10 % larger, 0 removes it.
 
 Nothing is extrapolated. A run whose voltage or current leaves the curve is
-refused, and so is a temperature outside it. An inductor with `saturation_a` needs
-a curve that reaches this current.
+refused, and so is a temperature outside it. Where a curve ends steeply, a coarse
+step can overshoot its end by a few tenths of a percent. A smaller `max_step_s` avoids that refusal. The
+data have to reach at least 1 mV, or 1 µA for an inductor. An inductor with
+`saturation_a` needs a curve that reaches this current.
 
 The capacitor stores the charge `Q(V)`, the integral of the curve. Charge and
 energy are therefore conserved. A capacitance that is only looked up at each
@@ -264,26 +281,94 @@ source. They are typical curves. The spread is your assumption, so vary it.
 
 ## Example: the garage transfer
 
-GARAGE_SECTION
+The garage controller loses its 12 V accessory supply while USB is present.
+The ESP32 module needs at least 3.0 V. Varying one input at a time from
+nominal gave a minimum of **3.1164 V** in both preliminary studies. Moving
+inputs together exposed a failure.
+
+| Preliminary study | Lowest voltage at the module | Result for the cases run |
+|---|---|---|
+| `every-range` | 2.907717 V, below 3.0 V for 28.53 µs | `FAIL` |
+| `rated-converter` | 3.066333 V, never below 3.0 V | `PASS` under the restriction below |
+
+These are the original ngspice 47 results, before the model corrections.
+The runs used `1518d4dd8463` with two local files overlaid: `joint.py`
+(`b6df907a998c`) and `copper.json` (`f66dfca9fd31`). A clean checkout of
+that commit has different files (`8e8eee2a826e` and `8a783586a5d8`,
+respectively). All four identifiers are SHA-256 prefixes. Both studies used
+the same 58 input ranges, with the peak and valley current limits on one
+axis. The search counts do not estimate manufacturing yield.
+
+### Run the garage studies
+
+From the repository root, generate the design once with the
+[current generator](../examples/garage-controller/simulation/joint.py) and
+[copper data](../examples/garage-controller/simulation/copper.json). The
+generated `joint.json` matches the original input byte for byte (SHA-256
+`1b2ea1ea739e771631dc86ef19b1cade63e74aa3793ef7cda4910d9af1dd223b`).
+The commands below use the models in your checkout, so the results can
+differ from the preliminary values above.
+
+```sh
+uv run --frozen python examples/garage-controller/simulation/joint.py > joint.json
+uv run --frozen python -m tracecad.sim.study joint.json \
+  --study every-range --workers 6 --report every-range-report.json
+uv run --frozen python -m tracecad.sim.study joint.json \
+  --study rated-converter --workers 6 --report rated-converter-report.json
+```
+
+Run the commands separately. A failed study writes its report and exits
+with code 1. Keep that report and run the second study too. Its 1 A
+restriction was added **after** the unrestricted search exposed the failure.
+
+### Why the second study restricts the model
+
+**We added the rule after the unrestricted failure.** We recorded it at
+12:53 on 24 December 2026, before the first run with it. In `rated-converter`
+the peak limit minus the slope compensation over one **full clock period**
+must be at least 1.0 A. A switch can turn off before the period ends.
+
+[TI's data sheet SNVSBD7B](https://www.ti.com/lit/ds/symlink/lmr36510.pdf)
+lists a 1 A output current and a 4.2 V minimum input (§6.3). It describes
+the low-side limit as setting the maximum load current and notes that the
+high side can trip first, for example at high input voltage (§7.3.3).
+In the [model](buck-model.md#how-the-forms-work) the ramp can instead make the
+high side limit current at **low** input voltage, when pulses get longer.
+Figures 8-10 and 8-11 show typical 1 A dropout points of 4.095 V and
+11.020 V from 4.51 V and 11.44 V. The preliminary model gave 4.114 V and
+10.965 V at nominal, but only 2.729 V and 7.237 V with the peak and valley
+limits at 1.6 A and 1.0 A, a slope of 0.32 A/µs and a 400 kHz clock.
+
+The full-period rule cannot identify actual dropout or establish which
+combinations are physically possible. For example, at 400 kHz with a slope
+of 0.32 A/µs, a 1.799 A peak limit and its linked 1.14925 A valley limit,
+the calculation leaves 1.799 − 0.800 = **0.999 A**. The rule excludes this
+combination. Yet at 4.51 V in and 1 A out the model gives **4.113994 V**,
+within the [test's 0.6 % tolerance](../tests/test_opener_joint.py) of the
+point in figure 8-10.
+
+The separate built-in Lab study also fails: **2.9997 V**, `FAIL`, exit code 1.
+Its monitor delay is fixed and its low corner counts the converter reference
+tolerance twice. Using 0.985 V instead of 0.970 V alone gives 3.0445 V.
+The packaged model uses a monitor delay that depends on overdrive. Its 3V3
+copper inductance is an estimate.
 
 ## How far to trust it
 
 | Checked | Against | Result |
 |---|---|---|
-| Biased capacitor: charge, ramp and small-signal value | Integral of the curve | CAP_CHECK |
-| Capacitor with ESR and ESL | Ring frequency and damping of the series circuit | RING_CHECK |
-| `hold-up`, every case | Separate integration of the charge that is left | within 10 mV of up to 12 V |
-| `undervoltage-cutoff`, every case and all 512 corners | Divider equation | within 7 µs of 2.8 to 5.8 ms |
-| `input-filter`, every case | Phasor equation | within 10⁻⁶ |
-| The search on `input-filter` | True maximum of the phasor equation | 97 to 100 % of it over six seeds with 300 or 400 runs |
+| Biased capacitor: charge from 1 pF to 10 µF, and small-signal value | Integral of the curve, and the curve | within 10⁻⁴ of the step, and within 10⁻⁶ |
+| Capacitor with ESR and ESL, with and without bias | Closed form of the series circuit | within 1 % of the first peak over four periods |
+| `hold-up`, every case of the study in the tests | Separate integration of the charge that is left | within 10 mV of up to 12 V |
+| `undervoltage-cutoff`, every case of the study in the tests, and its extremes against all 512 corners of the equation | Divider equation | within 10 µs of 2.8 to 5.8 ms |
+| `input-filter`, every case of the study in the tests | Phasor equation | within 10⁻⁶ |
+| The search on `input-filter` | True maximum of the phasor equation | at least 98 % of it with 300 runs |
 | Probabilities | Analytic propagation through a divider | the 95 % interval holds the exact value in at least 94 % of 400 repetitions |
 | The verdict | A separately written rule on 500 random studies with made-up results | the same verdict every time |
-| A replay | Every value that a report holds about a case and the rules of its study, changed one at a time | never identical |
+| A replay | Every value that a report holds about a case and the rules of its study, except how long it took and on which machine, changed one at a time | never identical |
 
-Ngspice 47 and 45.2 agree on all of these. These checks cover the method and the
+The tests hold all of this on ngspice 47 and 45.2. These checks cover the method and the
 passive parts. They do not check whether your ranges or device models are right.
-
-FUZZ_NOTE
 
 ## Reference
 
@@ -307,7 +392,7 @@ Every target sets one value of the studied corner.
 | Field | Meaning |
 |---|---|
 | `parameters[].scale` | `log` spaces the values between nominal and a bound by ratio. Use it for ranges over a decade |
-| `parameters[].distribution` | `uniform`, `triangular`, `normal` with `deviation`, or `quantiles`; cut off at the bounds. Refused if floating point cannot resolve it between them |
+| `parameters[].distribution` | `uniform`, `triangular` or `normal` with `deviation`, cut off at the bounds and refused if floating point cannot resolve it between them. Or `quantiles`, which have to stay within the bounds |
 | `derived[].of`, `.curve`, `.times`, `.plus` | `curve(of) × times + plus`; the result may feed another derived value |
 | `orderings[].lower`, `.upper`, `.gap` | keep `lower + gap ≤ upper`. Allowed inputs near a forbidden combination replace it, if the study finds any |
 | `one_at_a_time.levels_per_side` | 1 to 16 levels between nominal and each bound, default 1. An ordering can end a single change early |
@@ -317,7 +402,9 @@ Every target sets one value of the studied corner.
 
 A study has up to 64 parameters. Two things come on top of the budgets, for every
 bound and method: explaining the worst case takes one run per input, after a search
-up to three, and twice that at most. Solving it with finer settings takes one run.
+up to three, and twice that at most. With `orderings` it can take more, because the
+allowed inputs near every forbidden change are run. Solving it with finer settings
+takes one run.
 Cases that share the worst margin cost up to four times that. Many of these cases
 are the same.
 
@@ -347,8 +434,9 @@ and a module-level function. The function takes a case, reads the inputs from
 [case matrix](transfer-gate.md#build-a-gate-for-another-circuit). A finding fails
 the study, unless it starts with the name of an assertion and a colon and that
 assertion has no value: such evidence is missing. State in `identity` what else
-decides the results, or no replay can be identical. `tracecad/garage_sensitivity.py`
-does all this for the built-in garage model.
+decides the results, or no replay can be identical, and in `limitations` what they
+leave out. `tracecad/garage_sensitivity.py` is such a problem, for the built-in
+garage model.
 
 Say `refinable=True` if the function can also solve a case with finer settings. It
 then finds a divisor for its steps in `case.axes["solver.refinement"]`, and has to
@@ -368,9 +456,9 @@ margins is not known.
 - The search needs steady behavior. Chatter or a run that switches between two
   outcomes gives it nothing to follow.
 - An input that acts only in a small part of its range is refused if none of the
-  levels that the check tries lies there. The message lists them.
+  levels that the check tries lies there. The message lists up to twelve of them.
 - A study of a bench that a [coupling](firmware-coupling.md) uses runs it without
-  the firmware.
+  the firmware. The result names the loop.
 - An `ac` bench checks at the operating point that every part stays within its
   data. The size of the small signal is not part of that check, so look at a large
   ripple in a transient.

@@ -357,11 +357,12 @@ yield 249.18–249.83 ms of contact closure. Doubling a typical delay tests
 sensitivity, not a guaranteed worst case. The gate does not change
 qualification. Its engine runs [case matrices of any design](transfer-gate.md#build-a-gate-for-another-circuit).
 
-With USB absent, a separate 20 V, 150 ms shutdown at zero programmed MCU
-load left EN above 0.6 V while the rail was below 3 V for up to 2.94 ms,
-beyond the 1 ms allowance. This observes levels, not the execution of code. At
-100 and 500 mA the longest times were 0.50 and 0.27 ms. The packaged board with
-an assumed load of 29.5 mA takes 1.3 ms, which still fails. Nobody has measured
+With USB absent, the built-in **Power-down** check measures the longest
+interval with 3V3 below 3 V and the modeled running state `v(run) > 0.5`.
+For a 20 V, 150 ms shutdown the longest intervals were 2.94, 0.50 and 0.27 ms
+at 0, 100 and 500 mA of programmed MCU load. The packaged board checks EN
+above 0.6 V directly. At 29.5 mA it gave 1.3 ms, beyond the assumed 1 ms
+allowance. Neither check observes firmware execution. Nobody has measured
 what the board draws while its supply fades. See
 [failing checks in detail](../examples/garage-controller/simulation/README.md#failing-checks-in-detail)
 for this case, the fuse and the unloaded buck. In Lab, open **Simulation limitations**

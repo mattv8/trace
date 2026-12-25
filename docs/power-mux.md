@@ -262,6 +262,119 @@ for seed in (405353, 407749):
 PY
 ```
 
+## Replay the mux evidence
+
+The paired **23,450-case campaigns are historical**. The clean checkout can reconstruct their
+ordered input keys and run selected controls. The historical dispatcher, attempt recorder and
+aggregate scorer were scratch tools. `TRACE_MUX_CAMPAIGN=20 uv run --frozen pytest -q tests/test_mux_campaign.py`
+runs a larger maintained sample with seeds starting at zero, different counts and offsets,
+and early exit from some loops after three findings. It does not reproduce the historical campaigns.
+
+### Verify the historical input order
+
+The same list was used on native arm64 ngspice 47 and native Linux amd64 ngspice 45.2. The
+following check writes `mux-cases.inputs.jsonl` from the repository root without calling
+ngspice. The same file applies to both engines. For an exact replay, also match the recorded
+source revision and solver executable hash. The input
+hash checks the list and its order, not the model or solver.
+
+```bash
+PYTHONPATH=.:tests uv run --frozen python - <<'PY'
+import hashlib
+import json
+import random
+from pathlib import Path
+
+from mux_campaign import EDGES, RULES
+
+base = 600000
+# Threshold names in EDGES order, then these offsets, then 40 seeds per pair.
+offsets = (0.0, 1e-9, -1e-9, 1e-6, -1e-6)
+keys = [("edge", (edge, offset, seed)) for edge in EDGES
+        for offset in offsets for seed in range(base, base + 40)]
+families = [("round", 3000), ("rests", 4000), ("changes", 4000), ("storms", 8000)]
+families.extend((rule.__name__, 150) for rule in RULES)
+keys.extend((family, seed) for family, count in families for seed in range(base, base + count))
+random.Random(1).shuffle(keys)
+assert len(keys) == len(set(keys)) == 23450
+data = "".join(json.dumps({"kind": family, "seed": seed}) + "\n" for family, seed in keys).encode("utf-8")
+digest = hashlib.sha256(data).hexdigest()
+assert digest == "beadfc4f5af430b8ef27efdc3d3b9b21a8aba7496eb441319c730e76c01e5484", digest
+with Path("mux-cases.inputs.jsonl").open("xb") as output:
+    output.write(data)
+print(len(keys), digest)
+PY
+```
+
+An edge draw uses `Random(f"{edge} {seed}")`, so its five offsets share the same draw.
+Other draws use `Random(f"{family} {seed}")`, including the rule's function name. The
+historical run used two workers, scale 1, and the backend's 20 s wall/CPU, 16 MiB raw and
+100,000-point limits. A solve may refuse. The historical change checker could then retry
+with one-quarter duration and step after a solver-limit refusal; that waveform is partial.
+A lift with no usable finer run remains unresolved.
+
+Keep the historical wave and interpolated measurements separate from the strict warm score.
+`warm_gaps` places each generic warm closing between sample bounds with no gate allowance.
+A bracket wholly within `[1.00, 1.01] × delay` is within bounds, a disjoint one is a violation,
+and a straddling or insufficient bracket is unavailable. `warm_deadlines` separately covers
+intervals that might never close. TPS2116 has no single warm delay; the moving-pin tests
+integrate its voltage-dependent delay. Keep raw historical flags, refusals and shortened
+attempts as recorded even when a later, targeted replay explains one.
+
+### Run representative controls
+
+Set `PATH` to the recorded native ngspice executable on each machine and check
+`ngspice -n --version`. Run the same commands on both. The tests fix the stimulus and solver
+settings in source. They cover generic warm timing and nonclosing deadlines, restart ripple,
+TPS2116 timing across moving pins (including six Gear requests), and Lab versus packaged
+handover. The last file is a parity test, not the official 108-case board run.
+
+```bash
+uv run --frozen pytest -q \
+  tests/test_mux_transition_regressions.py \
+  tests/test_mux_reset.py::test_only_ripple_during_restart_sampling_makes_the_choice_uncertain \
+  tests/test_mux_voltage_timing.py \
+  tests/test_mux_lab_parity.py
+```
+
+For one historical original, change the argument below to `restart_levels 600139`,
+`cold_start_times 600141`, `storms 603937`, `storms 605398`, `storms 606211`, or `storms 604164`.
+The tracked generators set the original duration, step and tolerances, with no finer
+or shortened retry in this command. Record a refusal if the solver returns one.
+The cold rules print legacy interpolated measurements, not an independent sampled crossing
+audit. For a storm, the lift is the original-grid reading, not a refinement.
+
+```bash
+PYTHONPATH=.:tests uv run --frozen python - "storms 606211" <<'PY'
+import random
+import sys
+from collections import Counter
+
+import mux_campaign as mux
+from test_mux_transition_regressions import warm_deadlines, warm_gaps
+
+key = sys.argv[1]
+family, _ = key.split()
+draw = random.Random(key)
+if family == "storms":
+    case = mux.random_storm(draw)
+    print(case.kind, case.duration_s, case.step_s, case.solver)
+    wave = mux.solve(case)
+    print("samples", len(wave.time), "stop", wave.time[-1], "min OUT", min(wave.out))
+    lift = mux.lift(case, wave)
+    print("apparent lift (A, V)", (lift.ampere, lift.volt) if lift else None)
+    if case.kind == "power_mux":
+        delay = case.parameters["switchover_delay"]
+        print("warm gaps", Counter(gap.verdict(delay) for gap in warm_gaps(case, wave)))
+        print("deadlines", Counter(event.verdict for event in warm_deadlines(case, wave)))
+else:
+    rule = {rule.__name__: rule for rule in mux.RULES}[family]
+    for measure in rule(draw):
+        print(measure.name, measure.declared, measure.shown, measure.trouble)
+PY
+```
+
+
 ## Limits
 
 - An interruption or a glitch may be overlooked if it is shorter than 1 % of the shortest declared time,
