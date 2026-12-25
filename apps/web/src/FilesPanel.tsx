@@ -1,4 +1,7 @@
-import { useState } from 'react'
+import { useRef, useState, type CSSProperties } from 'react'
+import { ResizeHandle } from './ResizeHandle'
+import { packagePanelBounds, packagePanelStackBounds } from './panelSizes'
+import { useResizablePane } from './useResizablePane'
 import { Package } from './Package.tsx'
 import { Icon, capitalizeWord, jobBadgeTone } from './EditorShell'
 import { currentRevision, filterRevisionGroups, revisionFiles } from './package'
@@ -25,10 +28,19 @@ type FilesPanelProps = {
 
 export function FilesPanel({ project, api, firmware, chips, pkg, requestedRevision, busy, canWrite, onRunPackage, onDownload, onSelectRef }: FilesPanelProps) {
   const [query, setQuery] = useState('')
+  const panelRef = useRef<HTMLElement>(null)
+  const filesSplit = useResizablePane({ id: 'package-panel-resize', unit: 'percent', enabled: Boolean(pkg), containerRef: panelRef, measureBounds: () => packagePanelBounds({ containerWidth: panelRef.current?.clientWidth ?? 0 }) })
+  const stackSplit = useResizablePane({ id: 'package-panel-stack-resize', unit: 'pixels', enabled: Boolean(pkg), containerRef: panelRef, measureCurrent: () => panelRef.current?.querySelector('#package-panel')?.getBoundingClientRect().height ?? 0, measureBounds: () => packagePanelStackBounds({ containerWidth: panelRef.current?.clientWidth ?? 0, panelHeight: panelRef.current?.clientHeight ?? 0, viewportWidth: window.innerWidth }) })
+  const splitStyle = filesSplit.hasCustomSize || stackSplit.hasCustomSize ? {
+    ...(filesSplit.hasCustomSize && { '--files-split': `${filesSplit.value}` }),
+    ...(stackSplit.hasCustomSize && { '--files-stack-height': `${stackSplit.value}px` }),
+  } as CSSProperties : undefined
   const result = revisionFiles(project.jobs, requestedRevision, pkg)
   const filtered = filterRevisionGroups(result.groups, query)
-  return <section id="files-panel" className="page" data-ground="desk" aria-labelledby="files-title"><h2 id="files-title" className="page-title sr-only" tabIndex={-1}>Files</h2><div className="files-layout">
+  return <section id="files-panel" ref={panelRef} className="page" data-ground="desk" aria-labelledby="files-title"><h2 id="files-title" className="page-title sr-only" tabIndex={-1}>Files</h2><div className="files-layout" data-files-layout data-resizable={pkg && filesSplit.active ? 'true' : undefined} data-stack-resizable={pkg && stackSplit.active ? 'true' : undefined} data-stack-resized={pkg && stackSplit.hasCustomSize ? 'true' : undefined} style={splitStyle}>
     {pkg && <Package project={project} api={api} firmware={firmware} chips={chips} view={pkg} requestedRevision={requestedRevision} busy={busy} readOnly={!canWrite} onRun={onRunPackage} onDownload={onDownload} onSelectRef={onSelectRef} />}
+    {pkg && filesSplit.active && <ResizeHandle id="package-panel-resize" controls="package-panel" direction="horizontal" ariaLabel="Resize package path and design files" value={filesSplit.value} defaultValue={filesSplit.defaultValue} min={filesSplit.min} max={filesSplit.max} valueUnit="percent" onResize={filesSplit.onResize} onResizeTo={filesSplit.onResizeTo} onResizeEnd={filesSplit.onResizeEnd} onResizeCancel={filesSplit.onResizeCancel} onResizeReset={filesSplit.onResizeReset} stickyGrip />}
+    {pkg && stackSplit.active && <ResizeHandle id="package-panel-stack-resize" controls="package-panel" direction="vertical" ariaLabel="Resize package path and design files" value={stackSplit.value} defaultValue={stackSplit.defaultValue} min={stackSplit.min} max={stackSplit.max} valueUnit="pixels" onResize={stackSplit.onResize} onResizeTo={stackSplit.onResizeTo} onResizeEnd={stackSplit.onResizeEnd} onResizeCancel={stackSplit.onResizeCancel} onResizeReset={stackSplit.onResizeReset} />}
     <section id="job-history" className="panel job-history-panel">
       <div className="pane-header"><h3>Design files</h3>
         {project.jobs.length > 0 && <label className="job-filter-label"><span className="sr-only">Filter files</span><input id="job-files-filter" className="job-files-filter" type="search" placeholder="Filter files…" value={query} onChange={event => setQuery(event.target.value)} /></label>}

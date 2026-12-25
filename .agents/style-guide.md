@@ -59,10 +59,11 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#firmware-older-runs`, `#firmware-run-detail`, `#lab-io`, `#lab-board`, `#firmware-serial`,
   `#firmware-gpio-lanes`, `#firmware-readout`, `#firmware-run-list-items`,
   `#lab-firmware-evidence`, `#lab-firmware-records`, `#lab-header`, `#lab-firmware-bench`,
-  `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`.
+  `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
+  `#lab-firmware-devices`, `#firmware-run-columns`.
 - Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
   `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
-  `[data-file-group]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
+  `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
   names its source job.
 - Checks hooks: `#checks-findings-panel`, `#checks-rules`, `[data-rule-filter]`,
   `[data-rule-list-toggle]`.
@@ -82,12 +83,17 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-revision]` (each Inspect revision row) and others the browser tests name.
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
   `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
-  `[data-firmware-run]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
+  `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
 - Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
-  `trace-layout-view:<project>`, `trace-lab:<project>`, `trace-theme`.
+  `trace-layout-view:<project>`, `trace-lab:<project>`, `trace-theme`, `trace-panel-sizes`.
+- Vertical dividers (7): `#inspector-resize`, `#drawers-resize`, `#package-panel-resize`,
+  `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`.
+- Horizontal dividers (9): `#view-panel-resize`, `#design-notes-resize`, `#package-panel-stack-resize`,
+  `#notes-composer-resize`, `#lab-firmware-runs-resize`, `#lab-run-columns-resize`,
+  `#lab-new-simulation-resize`, `#lab-scope-height-resize`, `#lab-events-stack-resize`.
 
 Enforced by `tests/browser_smoke.py` (both colour schemes), `tests/browser_accounts.py` and the
 vitest suites in `apps/web/src`.
@@ -124,6 +130,8 @@ Colour tokens use `light-dark(light, dark)`. `tokens.css` is the authority for v
 | `--shadow-overlay` | menus and overlays; same geometry in both modes, only the alpha differs |
 | `--scrollbar-size` | scrollbar width and height, 10px (not a colour) |
 | `--gutter`, `--gap-panel` | 9px workspace edges and pane gaps; 9px stacked or grid panel gaps |
+| `--sash-size`, `--sash-bar`, `--sash-hit-coarse`, `--color-sash-hover` | resize handle gutter, bar, coarse hit area and interaction colour |
+| `--z-sash`, `--sash-dot` | sash stacking level; grip dot size and gap (2px, 3px under `pointer: coarse`) |
 | `--h-tab` | `--h-control`, or `--h-touch` under `pointer: coarse` |
 
 Touch overrides on `:root` under `@media (pointer: coarse)`: `--h-titlebar: var(--h-touch)`,
@@ -246,7 +254,7 @@ No fallback values inside `var()`.
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
 `.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
-`.record-actions`, `.popover` and `.info-tip`. A `.details-panel` is a native `details` with a
+`.record-actions`, `.popover`, `.info-tip` and `.resize-handle` (`ResizeHandle.tsx`). A `.details-panel` is a native `details` with a
 direct `summary` and a `.details-panel-body`. Its summary draws a trailing rotating chevron that
 respects `prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
 The member picker uses the local class `.share-picker`; the Share button uses `.share-trigger`.
@@ -375,6 +383,8 @@ hold layout only; delete a leftover control rule rather than out-specify it.
   the row's end; records with several fields wrap actions to their own row.
 - Coarse pointers: controls reach 44px through tokens; fields use 16px text. Layer rows
   (`[data-layer]`) are 44px.
+- Resize sashes are an approved 25px coarse hit target exception (`--sash-hit-coarse`), keeping
+  adjacent scrollbars and controls grabbable.
 
 ## Accessibility
 
@@ -420,7 +430,7 @@ Mark each item Pass, Fail or N/A. Cite `path:line` for each failure.
 - Tables use `.data-table` with opaque sticky headers; menus keep the existing dismissal path.
 - Canvas uses `--color-canvas`; Schematic inverts in dark only; PCB recolour is labelled.
 - No scrollbar property outside `base.css`; focus is a visible 2px ring; AA in both modes.
-- The page never scrolls sideways at 390px; touch targets reach 44px.
+- The page never scrolls sideways at 390px; touch targets reach 44px except the approved sash target.
 - Workspace and management pages use the desk, panel and record hierarchy, rounded panes, 9px
   gutters, no docked elevation and no nested panels.
 - Wording says "light mode" or "dark mode", never "theme", for the two modes.

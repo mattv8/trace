@@ -1,9 +1,14 @@
 .notes-page {
+  --notes-composer-height: 240px;
   display: flex;
   flex-direction: column;
   gap: var(--gap-panel);
   container-type: inline-size;
 }
+
+.notes-page[data-composer-resized='true'] > #notes-composer { display: flex; flex-direction: column; flex: none; height: var(--notes-composer-height); overflow-y: auto; }
+.notes-page[data-composer-resized='true'] > #notes-composer #notes-new { flex: 1; min-height: 72px; resize: none; }
+.notes-page[data-composer-resized='true'] > #notes-list-panel { flex: 1; min-height: 0; overflow-y: auto; }
 
 .notes-toolbar {
   display: flex;
@@ -47,4 +52,8 @@
   .notes-record:not(:has(> .notes-record-actions)) { grid-template-areas: "meta" "content"; }
   .notes-record-actions { justify-self: end; padding-top: var(--space-2); }
   .notes-toolbar > .field-control { width: 100%; }
+}
+
+@media (max-width: 719px) {
+  #notes-composer-resize { display: none; }
 }

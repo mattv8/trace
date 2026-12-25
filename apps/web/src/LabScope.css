@@ -1,8 +1,19 @@
 #lab-scope, #lab-events { min-width: 0; }
-.lab-scope-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-panel); min-width: 0; }
+.lab-scope-grid { --lab-events-size: 260px; --lab-events-stack-height: 220px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-panel); min-width: 0; }
+#lab-events-resize, #lab-events-stack-resize { display: none; }
+.lab-scope-grid[data-stack-resizable='true'] { grid-template-rows: auto var(--gap-panel) auto; row-gap: 0; }
+.lab-scope-grid[data-stack-resizable='true'] > #lab-events-stack-resize { display: flex; }
+.lab-scope-grid[data-stack-resized='true'] > #lab-events { height: var(--lab-events-stack-height); overflow-y: auto; }
+#lab-result-content[data-scope-resized='true'] #lab-scope-grid { height: var(--lab-scope-height); align-items: stretch; }
+#lab-result-content[data-scope-resized='true'] #lab-scope { min-height: 0; height: 100%; overflow-y: auto; }
+#lab-result-content[data-scope-resized='true'] #lab-events { min-height: 0; height: 100%; max-height: none; overflow-y: auto; }
 #lab-scope .section-title, #lab-events .section-title { margin: 0; }
 @container (min-width: 880px) {
   .lab-scope-grid { grid-template-columns: minmax(0, 1fr) 260px; align-items: start; }
+  .lab-scope-grid[data-resizable='true'] { grid-template-columns: minmax(0, 1fr) var(--gap-panel) var(--lab-events-size); column-gap: 0; row-gap: var(--gap-panel); }
+  .lab-scope-grid[data-resizable='true'] > #lab-events-resize { display: flex; }
+  .lab-scope-grid > #lab-events-stack-resize { display: none; }
+  .lab-scope-grid[data-stack-resized='true'] > #lab-events { height: auto; }
   #lab-events { max-height: 480px; overflow-y: auto; }
 }
 #lab-legend { margin-bottom: var(--space-3); }
@@ -18,3 +29,6 @@
 #lab-readout { margin-top: var(--space-3); }
 #lab-cursor-values { margin: var(--space-2) 0; }
 #lab-events ul { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--space-1); }
+@media (max-width: 719px) {
+  #lab-events-stack-resize { display: none; }
+}

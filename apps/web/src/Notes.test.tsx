@@ -53,8 +53,18 @@ function fakeStore(): NotesStore {
 function state(overrides: Partial<NotesState> = {}): NotesState {
   return { notes: [note], loadFailed: false, search: '', form: null, removal: null, message: '', focusId: null, ...overrides }
 }
+function viewTree(props: Parameters<typeof NotesView>[0]) {
+  let view: ReturnType<typeof NotesView> | undefined
+  function Capture() {
+    view = NotesView(props)
+    return null
+  }
+  renderToStaticMarkup(<Capture />)
+  if (!view) throw new Error('Missing notes view')
+  return view
+}
 function tree(current: NotesState, store: NotesStore, onRevision = vi.fn(), canWrite = true) {
-  return NotesView({ state: current, store, history: [], canWrite, onRevision, now })
+  return viewTree({ state: current, store, history: [], canWrite, onRevision, now })
 }
 function byId(node: ReactNode, id: string): Props {
   const result = find(node, props => props.id === id)
@@ -328,7 +338,7 @@ describe('Notes interactions', () => {
   it('renders rows, older-revision hint, state hooks and DOM reading order', () => {
     const store = fakeStore()
     const current = state({ form })
-    const view = NotesView({ state: current, store, history: ['newrevision12345'], viewed: 'old', canWrite: true, onRevision: vi.fn(), now })
+    const view = viewTree({ state: current, store, history: ['newrevision12345'], viewed: 'old', canWrite: true, onRevision: vi.fn(), now })
     expect(byId(view, 'notes-new').rows).toBe(4)
     expect(byId(view, 'notes-new')['aria-describedby']).toContain('notes-new-older')
     expect(renderToStaticMarkup(view)).toContain('You&#x27;re viewing an older revision.')
@@ -353,7 +363,7 @@ describe('Notes interactions', () => {
     const store = fakeStore()
     const onRevision = vi.fn()
     const recordProps = (form: NotesState['form'], history: string[], seconds: number) => {
-      const view = NotesView({ state: state({ form }), store, history, canWrite: true, onRevision, now: new Date(now.getTime() + seconds * 1000) })
+      const view = viewTree({ state: state({ form }), store, history, canWrite: true, onRevision, now: new Date(now.getTime() + seconds * 1000) })
       let type: unknown
       const props = find(view, (candidate, candidateType) => { type = candidateType; return candidate.note === note })
       expect(type).toMatchObject({ $$typeof: Symbol.for('react.memo') })

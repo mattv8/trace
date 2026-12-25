@@ -56,6 +56,12 @@
   --radius-pane: 8px;
   --gutter: 9px;
   --gap-panel: 9px;
+  --sash-size: var(--gutter);
+  --sash-bar: 3px;
+  --sash-hit-coarse: 25px;
+  --sash-dot: 2px;
+  --z-sash: 1;
+  --color-sash-hover: var(--color-focus);
   --h-titlebar: 35px;
   --h-toolbar: 32px;
   --h-control: 28px;
@@ -71,4 +77,4 @@
 }
 :root[data-theme='light'] { color-scheme: light; }
 :root[data-theme='dark'] { color-scheme: dark; }
-@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-tab: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --w-rail: 48px; } }
+@media (pointer: coarse) { :root { --h-titlebar: var(--h-touch); --h-tab: var(--h-touch); --h-zoombar: calc(var(--h-touch) + 8px); --w-rail: 48px; --sash-dot: 3px; } }
