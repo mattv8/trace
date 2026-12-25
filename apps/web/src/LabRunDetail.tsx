@@ -4,21 +4,32 @@ import { evidenceLine, relativeTime, runBadge, runTitle, sessionEnd } from './la
 import { MetaRow } from './MetaRow'
 import { labIoBounds, labRunColumnsBounds } from './panelSizes'
 import { ResizeHandle } from './ResizeHandle'
-import { useResizablePane } from './useResizablePane'
+import { useContainerWidthBand, useResizablePane } from './useResizablePane'
 import './LabRunDetail.css'
 
-type Props = { run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode }
+type Props = { run: FirmwareRun; times?: FirmwareTimes; now: Date; revision: string; history: string[]; problem: string; onRetry(): void; io: ReactNode; serial: ReactNode; pins: ReactNode; experiment: ReactNode; serialReadable: boolean }
 
-export function LabRunDetail({ run, times, now, revision, history, problem, onRetry, io, serial, pins, experiment }: Props) {
+const MIN_SIDE_BY_SIDE_WIDTH_PX = 600
+
+export function canResizeRunColumnsHeight({ isStacked, hasIo, serialReadable }: { isStacked: boolean; hasIo: boolean; serialReadable: boolean }): boolean {
+  return serialReadable || (!isStacked && hasIo)
+}
+
+export function LabRunDetail({ run, times, now, revision, history, problem, onRetry, io, serial, pins, experiment, serialReadable }: Props) {
   const detailRef = useRef<HTMLElement>(null)
   const columnsRef = useRef<HTMLDivElement>(null)
+  const detailBand = useContainerWidthBand(detailRef, MIN_SIDE_BY_SIDE_WIDTH_PX)
+  const isStacked = detailBand === 'narrow'
+  const canResizeHeight = canResizeRunColumnsHeight({ isStacked, hasIo: Boolean(io), serialReadable })
   const ioSplit = useResizablePane({
     id: 'lab-io-resize', unit: 'percent', enabled: Boolean(io), containerRef: columnsRef,
     measureBounds: () => labIoBounds({ containerWidth: columnsRef.current?.clientWidth ?? 0 }),
   })
   const columnsHeightSplit = useResizablePane({
-    id: 'lab-run-columns-resize', unit: 'pixels', enabled: true, containerRef: detailRef,
-    measureCurrent: () => (detailRef.current?.clientWidth ?? 0) < 600
+    id: 'lab-run-columns-resize', storageId: isStacked ? 'lab-run-columns-resize:terminal' : 'lab-run-columns-resize',
+    unit: 'pixels', enabled: canResizeHeight, containerRef: detailRef,
+    measureKey: `${isStacked}:${Boolean(io)}:${serialReadable}`,
+    measureCurrent: () => isStacked
       ? (columnsRef.current?.querySelector('.lab-serial-terminal')?.getBoundingClientRect().height ?? 0)
       : (columnsRef.current?.getBoundingClientRect().height ?? 0),
     measureBounds: () => labRunColumnsBounds({ containerWidth: detailRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }),
@@ -56,7 +67,8 @@ export function LabRunDetail({ run, times, now, revision, history, problem, onRe
         onResize={ioSplit.onResize} onResizeTo={ioSplit.onResizeTo} onResizeEnd={ioSplit.onResizeEnd} onResizeCancel={ioSplit.onResizeCancel} onResizeReset={ioSplit.onResizeReset} stickyGrip />}
       {serial}
     </div>
-    {columnsHeightSplit.active && <ResizeHandle id="lab-run-columns-resize" controls="firmware-run-columns" direction="vertical" ariaLabel="Resize board I/O and serial height"
+    {columnsHeightSplit.active && <ResizeHandle id="lab-run-columns-resize" controls={isStacked ? 'firmware-serial' : 'firmware-run-columns'} direction="vertical"
+      ariaLabel={isStacked ? 'Resize serial output height' : io ? 'Resize board I/O and serial height' : 'Resize serial height'}
       value={columnsHeightSplit.value} defaultValue={columnsHeightSplit.defaultValue} min={columnsHeightSplit.min} max={columnsHeightSplit.max} valueUnit="pixels"
       onResize={columnsHeightSplit.onResize} onResizeTo={columnsHeightSplit.onResizeTo} onResizeEnd={columnsHeightSplit.onResizeEnd} onResizeCancel={columnsHeightSplit.onResizeCancel} onResizeReset={columnsHeightSplit.onResizeReset} flexGutter />}
     {pins}

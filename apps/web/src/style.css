@@ -89,7 +89,7 @@
 
 @media (max-width: 1023px) {
   /* Hide handles while resize state catches up to the viewport. */
-  #drawers-resize, #inspector-resize { display: none; }
+  #drawers-resize { display: none; }
   .tab-item > [role='tab']:not(.active) > span:not(.badge) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .tab-item > [role='tab']:not(.active) { padding-inline-end: var(--space-2); }
   .tab-item > [role='tab']:not(.active) + .icon-btn { display: none; }
@@ -102,10 +102,11 @@
 }
 @media (min-width: 720px) and (max-width: 1023px) {
   #main-view:not([data-canvas='true']) ~ #inspector { position: static; box-shadow: none; border: 1px solid var(--color-border); }
+  #main-view[data-canvas='true'] ~ #inspector-resize { display: none; }
 }
 @media (max-width: 719px) {
   /* Hide the handle while resize state catches up to the viewport. */
-  #view-panel-resize { display: none; }
+  #view-panel-resize, #inspector-resize { display: none; }
   #app-bar { gap: var(--space-1); }
   #mobile-revision { display: grid; gap: var(--space-1); padding: var(--space-2); }
   #app-bar .separator, #app-bar .revision-label { display: none; }
