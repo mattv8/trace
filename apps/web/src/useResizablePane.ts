@@ -3,6 +3,7 @@ import { applyResizeDelta, clampSize, clearPanelSize, readPanelSize, writePanelS
 
 export interface UseResizablePaneOptions {
   id: string;
+  storageId?: string;
   unit: ResizeUnit;
   invert?: boolean;
   enabled: boolean;
@@ -12,6 +13,8 @@ export interface UseResizablePaneOptions {
   measureBounds: () => SplitBounds;
   measureCurrent?: () => number;
 }
+
+export type WidthBand = 'unknown' | 'narrow' | 'wide';
 
 export interface ResizablePaneState {
   active: boolean;
@@ -34,12 +37,38 @@ function sameBounds(a: SplitBounds, b: SplitBounds): boolean {
   return a.active === b.active && a.defaultValue === b.defaultValue && a.min === b.min && a.max === b.max && a.spanPx === b.spanPx;
 }
 
-export function useResizablePane({ id, unit, invert, enabled, containerRef, observeRef, measureKey, measureBounds, measureCurrent }: UseResizablePaneOptions): ResizablePaneState {
-  const [saved, setSaved] = useState<number | null>(() => readPanelSize(id) ?? null);
+export function useContainerWidthBand(ref: RefObject<HTMLElement | null>, minWidePx: number, enabled = true): WidthBand {
+  const [band, setBand] = useState<WidthBand>('unknown');
+  useIsomorphicLayoutEffect(() => {
+    if (typeof window === 'undefined' || !enabled) {
+      setBand('unknown');
+      return;
+    }
+    const measure = () => {
+      const width = ref.current?.clientWidth ?? 0;
+      const next: WidthBand = width <= 0 ? 'unknown' : width >= minWidePx ? 'wide' : 'narrow';
+      setBand(previous => previous === next ? previous : next);
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    if (ref.current) observer?.observe(ref.current);
+    return () => {
+      window.removeEventListener('resize', measure);
+      observer?.disconnect();
+    };
+  }, [ref, minWidePx, enabled]);
+  return band;
+}
+
+export function useResizablePane({ id, storageId, unit, invert, enabled, containerRef, observeRef, measureKey, measureBounds, measureCurrent }: UseResizablePaneOptions): ResizablePaneState {
+  const storageKey = storageId ?? id;
+  const [saved, setSaved] = useState<number | null>(() => readPanelSize(storageKey) ?? null);
   const [draft, setDraft] = useState<number | null>(null);
   const [resetTick, setResetTick] = useState(0);
   const [bounds, setBounds] = useState<SplitBounds>(EMPTY_BOUNDS);
   const [measuredCurrent, setMeasuredCurrent] = useState<number | null>(null);
+  const loadedKeyRef = useRef(storageKey);
   const hasDraftRef = useRef(false);
   const hasExplicitSizeRef = useRef(draft !== null || saved !== null);
   hasExplicitSizeRef.current = draft !== null || saved !== null;
@@ -52,10 +81,15 @@ export function useResizablePane({ id, unit, invert, enabled, containerRef, obse
   liveRef.current = { value, bounds };
 
   useIsomorphicLayoutEffect(() => {
+    if (loadedKeyRef.current === storageKey) return;
+    loadedKeyRef.current = storageKey;
     hasDraftRef.current = false;
-    setSaved(readPanelSize(id) ?? null);
+    const nextSaved = readPanelSize(storageKey) ?? null;
+    hasExplicitSizeRef.current = nextSaved !== null;
+    setSaved(nextSaved);
     setDraft(null);
-  }, [id]);
+    setResetTick(tick => tick + 1);
+  }, [storageKey]);
 
   useIsomorphicLayoutEffect(() => {
     if (typeof window === 'undefined') return;
@@ -109,8 +143,8 @@ export function useResizablePane({ id, unit, invert, enabled, containerRef, obse
     const rounded = unit === 'percent' ? Math.round(next * 100) / 100 : Math.round(next);
     setSaved(rounded);
     setDraft(null);
-    writePanelSize(id, rounded);
-  }, [id, unit]);
+    writePanelSize(storageKey, rounded);
+  }, [storageKey, unit]);
 
   const onResizeCancel = useCallback(() => {
     liveRef.current.value = clampSize(saved ?? measuredCurrent ?? liveRef.current.bounds.defaultValue, liveRef.current.bounds.min, liveRef.current.bounds.max);
@@ -120,13 +154,13 @@ export function useResizablePane({ id, unit, invert, enabled, containerRef, obse
   }, [measuredCurrent, saved]);
 
   const onResizeReset = useCallback(() => {
-    clearPanelSize(id);
+    clearPanelSize(storageKey);
     hasDraftRef.current = false;
     hasExplicitSizeRef.current = false;
     setSaved(null);
     setDraft(null);
     setResetTick(tick => tick + 1);
-  }, [id]);
+  }, [storageKey]);
 
   return { active: enabled && bounds.active, hasCustomSize: enabled && bounds.active && (draft !== null || saved !== null), value, min: bounds.min, max: bounds.max, defaultValue: bounds.defaultValue, onResize, onResizeTo, onResizeEnd, onResizeCancel, onResizeReset };
 }

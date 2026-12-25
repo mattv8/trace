@@ -1,6 +1,10 @@
 export const PANEL_SIZES_STORAGE_KEY = 'trace-panel-sizes';
 export const GUTTER_PX = 9;
 export const MIN_USABLE_RESIZE_RANGE_PX = 64;
+const EVENTS_MIN_PX = 140;
+const EVENTS_MAX_PX = 480;
+const EVENTS_DEFAULT_PX = 220;
+const BOARD_MIN_CANVAS_PX = 160;
 
 export type ResizeUnit = 'pixels' | 'percent';
 export interface SplitBounds {
@@ -86,7 +90,7 @@ export function inspectorBounds({ workspaceWidth, viewportWidth, isCanvas, drawe
   workspaceWidth: number; viewportWidth: number; isCanvas: boolean; drawersOpen: boolean; railWidth: number; drawerWidth: number;
 }): SplitBounds {
   const mainMin = isCanvas ? railWidth + (drawersOpen ? GUTTER_PX + drawerWidth + GUTTER_PX : GUTTER_PX) + 360 : 480;
-  return pixelBounds({ available: viewportWidth >= 1024 && workspaceWidth > 0, min: 240, rawMax: Math.min(560, workspaceWidth - GUTTER_PX * 3 - mainMin), defaultValue: 275, spanPx: workspaceWidth });
+  return pixelBounds({ available: workspaceWidth > 0 && (viewportWidth >= 1024 || (viewportWidth >= 720 && !isCanvas)), min: 240, rawMax: Math.min(560, workspaceWidth - GUTTER_PX * 3 - mainMin), defaultValue: 275, spanPx: workspaceWidth });
 }
 
 export function drawersBounds({ mainViewWidth, viewportWidth, railWidth }: { mainViewWidth: number; viewportWidth: number; railWidth: number }): SplitBounds {
@@ -116,16 +120,23 @@ export function labFirmwareBenchBounds({ containerWidth }: { containerWidth: num
 
 export function labIoBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
   const spanPx = containerWidth - GUTTER_PX;
-  return percentBounds({ available: containerWidth >= 600, spanPx, minPx: 220, maxPx: spanPx - 320 });
+  return percentBounds({ available: containerWidth >= 600, spanPx, minPx: 210, maxPx: spanPx - 310 });
 }
 
 export function labCircuitSidebarBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
   return pixelBounds({ available: containerWidth >= 960, min: 280, rawMax: Math.min(420, containerWidth - GUTTER_PX - 520), defaultValue: 300, spanPx: containerWidth });
 }
 
-export function labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight }: { containerWidth: number; budgetHeight: number; summaryHeight: number }): SplitBounds {
-  const max = budgetHeight - summaryHeight - GUTTER_PX - 160;
-  return pixelBounds({ available: containerWidth >= 960 && budgetHeight > 0, min: 160, rawMax: max, defaultValue: clampSize(Math.round(budgetHeight * 0.58), 160, max), spanPx: budgetHeight });
+export function labNewSimulationBounds({ containerWidth, budgetHeight, summaryHeight, viewportWidth, viewportHeight, contentHeight }: {
+  containerWidth: number; budgetHeight: number; summaryHeight: number; viewportWidth: number; viewportHeight: number; contentHeight: number;
+}): SplitBounds {
+  if (containerWidth >= 960) {
+    const max = budgetHeight - summaryHeight - GUTTER_PX - 160;
+    return pixelBounds({ available: budgetHeight > 0, min: 160, rawMax: max, defaultValue: clampSize(Math.round(budgetHeight * 0.58), 160, max), spanPx: budgetHeight });
+  }
+  const min = 160;
+  const rawMax = Math.min(Math.round(contentHeight), Math.round(viewportHeight * 0.85) - summaryHeight);
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && viewportHeight > 0 && contentHeight > 0, min, rawMax, defaultValue: clampSize(Math.round(viewportHeight * 0.58), min, Math.max(min, rawMax)), spanPx: viewportHeight });
 }
 
 export function labEventsBounds({ containerWidth }: { containerWidth: number }): SplitBounds {
@@ -165,11 +176,11 @@ export function labScopeHeightBounds({ containerWidth, viewportWidth, viewportHe
 }): SplitBounds {
   const min = 240;
   const rawMax = Math.min(820, Math.max(520, Math.round(viewportHeight * 0.78)));
-  return pixelBounds({ available: viewportWidth >= 720 && containerWidth >= 880 && viewportHeight > 0, min, rawMax, defaultValue: clampSize(480, min, Math.max(min, rawMax)), spanPx: viewportHeight });
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && viewportHeight > 0, min, rawMax, defaultValue: clampSize(480, min, Math.max(min, rawMax)), spanPx: viewportHeight });
 }
 
 export function labEventsStackBounds({ containerWidth, viewportWidth }: { containerWidth: number; viewportWidth: number }): SplitBounds {
-  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 880, min: 140, rawMax: 480, defaultValue: 220, spanPx: 480 });
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 880, min: EVENTS_MIN_PX, rawMax: EVENTS_MAX_PX, defaultValue: EVENTS_DEFAULT_PX, spanPx: EVENTS_MAX_PX });
 }
 
 /** The board gets 0.8 parts and the scope 1 part, until the person moves the divider. */
@@ -181,12 +192,55 @@ export function labBenchBounds({ containerWidth }: { containerWidth: number }): 
   return { ...bounds, defaultValue: clampSize(BENCH_BOARD_PERCENT, bounds.min, bounds.max) };
 }
 
-/** A bench beside its board: the board stays whole, and the places below it keep at least 120px. */
-export function labBenchHeightBounds({ boardHeight, containerWidth, viewportWidth, viewportHeight }: {
-  boardHeight: number; containerWidth: number; viewportWidth: number; viewportHeight: number;
+/** The board height a bench must hold: a visible board above its places keeps enough room to be resized. */
+export function labBenchBoardFloor({ boardHeight, boardChrome, hasPlaces, boardVisible }: {
+  boardHeight: number; boardChrome: number; hasPlaces: boolean; boardVisible: boolean;
+}): number {
+  return boardVisible && hasPlaces
+    ? Math.max(boardHeight, Math.round(boardChrome) + BOARD_MIN_CANVAS_PX + MIN_USABLE_RESIZE_RANGE_PX)
+    : boardHeight;
+}
+
+/** A bench beside its board: the board stays whole, and the places below it, if any, keep at least 120px. */
+export function labBenchHeightBounds({ boardHeight, containerWidth, viewportWidth, viewportHeight, hasPlaces }: {
+  boardHeight: number; containerWidth: number; viewportWidth: number; viewportHeight: number; hasPlaces: boolean;
 }): SplitBounds {
   const bounds = labScopeHeightBounds({ containerWidth, viewportWidth, viewportHeight });
-  const min = Math.max(bounds.min, Math.round(boardHeight) + GUTTER_PX + 120);
+  const floor = Math.round(boardHeight) + (hasPlaces ? GUTTER_PX + 120 : 0);
+  const min = Math.max(bounds.min, floor);
   const rawMax = Math.max(bounds.max, min + 360);
   return pixelBounds({ available: bounds.active, min, rawMax, defaultValue: clampSize(bounds.defaultValue, min, rawMax), spanPx: viewportHeight });
+}
+
+export function labBoardHeightBounds({ containerWidth, viewportWidth, viewportHeight, boardChrome, benchHeight, hasPlaces }: {
+  containerWidth: number; viewportWidth: number; viewportHeight: number; boardChrome: number; benchHeight?: number; hasPlaces: boolean;
+}): SplitBounds {
+  const isSideBySide = containerWidth >= 960;
+  const available = viewportWidth >= 720 && containerWidth > 0 && viewportHeight > 0 && (!isSideBySide || hasPlaces);
+  const min = BOARD_MIN_CANVAS_PX;
+  let rawMax = Math.min(720, Math.round(viewportHeight * 0.7));
+  if (isSideBySide && benchHeight !== undefined && benchHeight > 0) {
+    rawMax = Math.min(rawMax, Math.round(benchHeight) - Math.round(boardChrome) - GUTTER_PX - 120);
+  }
+  return pixelBounds({ available, min, rawMax, defaultValue: clampSize(280, min, Math.max(min, rawMax)), spanPx: viewportHeight });
+}
+
+export function labPlacesHeightBounds({ containerWidth, viewportWidth, viewportHeight }: {
+  containerWidth: number; viewportWidth: number; viewportHeight: number;
+}): SplitBounds {
+  const min = 140;
+  const rawMax = Math.max(380, Math.min(900, Math.round(viewportHeight * 0.8)));
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 960 && viewportHeight > 0, min, rawMax, defaultValue: clampSize(380, min, Math.max(min, rawMax)), spanPx: viewportHeight });
+}
+
+export function labBenchEventsBounds({ containerWidth, viewportWidth }: { containerWidth: number; viewportWidth: number }): SplitBounds {
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0, min: EVENTS_MIN_PX, rawMax: EVENTS_MAX_PX, defaultValue: EVENTS_DEFAULT_PX, spanPx: EVENTS_MAX_PX });
+}
+
+export function labResultListBounds({ containerWidth, viewportWidth, viewportHeight, contentHeight }: {
+  containerWidth: number; viewportWidth: number; viewportHeight: number; contentHeight: number;
+}): SplitBounds {
+  const min = 120;
+  const rawMax = Math.min(Math.round(contentHeight), 640, Math.round(viewportHeight * 0.7));
+  return pixelBounds({ available: viewportWidth >= 720 && containerWidth > 0 && containerWidth < 960 && viewportHeight > 0 && contentHeight > 0, min, rawMax, defaultValue: clampSize(Math.min(280, Math.round(contentHeight)), min, Math.max(min, rawMax)), spanPx: viewportHeight });
 }
