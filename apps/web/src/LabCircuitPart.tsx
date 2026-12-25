@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, ReactNode } from 'react'
 import { ApiError } from './api'
 import type { createApi } from './api'
@@ -11,8 +11,8 @@ import { LabGenerator } from './LabGenerator.tsx'
 import { LabGeneratorCaveat, LabGeneratorResult } from './LabGeneratorResult.tsx'
 import { LabScope } from './LabScope.tsx'
 import { ResizeHandle } from './ResizeHandle'
-import { GUTTER_PX, labCircuitSidebarBounds, labNewSimulationBounds, labScopeHeightBounds } from './panelSizes'
-import { useResizablePane } from './useResizablePane'
+import { GUTTER_PX, labCircuitSidebarBounds, labEventsStackBounds, labNewSimulationBounds, labResultListBounds, labScopeHeightBounds } from './panelSizes'
+import { useContainerWidthBand, useResizablePane } from './useResizablePane'
 import { LabStimulusLine, stimulusSummary } from './LabFirmware.tsx'
 import { CheckRows, LabDiagnostics } from './LabReview.tsx'
 import { LabCircuitModel } from './LabCircuitModel'
@@ -32,6 +32,10 @@ import { classifyStimulus } from './labFirmwareGuard'
 import { isCurrentLabRevision } from './firmwareLive'
 import type { Project } from './types'
 import './LabCircuitPart.css'
+
+/** From these widths on, the sidebar stands beside the results, and the events beside the scope. */
+const SIDEBAR_BESIDE_PX = 960
+const EVENTS_BESIDE_PX = 880
 
 type LabCircuitPartProps = {
   project: Project
@@ -78,6 +82,20 @@ const isMissingModel = ({ fidelity, count }: ModelCount) => fidelity === 'unsupp
 function ModelCounts({ models }: { models: ModelCount[] }) {
   return <span className="lab-summary-counts"><span className="muted">Models</span>{models.map(model =>
     <span key={model.fidelity} className={isMissingModel(model) ? 'lab-warning' : undefined}>{model.count} {model.label}</span>)}</span>
+}
+
+function naturalContentHeight(container: Element | null): number {
+  if (!(container instanceof HTMLElement)) return 0
+  const style = getComputedStyle(container)
+  const padY = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0)
+  const gapY = parseFloat(style.rowGap) || 0
+  const children = [...container.children].filter((child): child is HTMLElement => child instanceof HTMLElement && getComputedStyle(child).display !== 'none')
+  const childrenHeight = children.reduce((sum, child) => {
+    const childStyle = getComputedStyle(child)
+    return sum + child.offsetHeight + (parseFloat(childStyle.marginTop) || 0) + (parseFloat(childStyle.marginBottom) || 0)
+  }, 0)
+  const gaps = children.length > 1 ? gapY * (children.length - 1) : 0
+  return Math.max(0, Math.round(padY + childrenHeight + gaps))
 }
 
 /** On a phone the board comes before what identifies the run. */
@@ -128,6 +146,12 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const sidebarRef = useRef<HTMLDivElement>(null)
   const simSummaryRef = useRef<HTMLElement>(null)
   const resultContentRef = useRef<HTMLDivElement>(null)
+  const scopeEventsPaneRef = useRef<HTMLDivElement>(null)
+  const [scopeEventsHost, setScopeEventsHost] = useState<HTMLDivElement | null>(null)
+  const showScopeEventsHost = useCallback((host: HTMLDivElement | null) => {
+    scopeEventsPaneRef.current = host
+    setScopeEventsHost(host)
+  }, [])
   const focusAfterRun = useRef<HTMLElement | null>(null)
   const info = infoState?.identity === identity ? infoState.info : null
   const result = resultState?.identity === identity ? resultState : null
@@ -375,28 +399,62 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
   const noSidebar = info?.profile === 'unsupported' && !list.length && !listLoading && !listError
   const isPhone = useMedia('(max-width: 719px)')
   const models = report && report.revision === revision && info ? modelCounts(info.models) : []
+  const layoutBand = useContainerWidthBand(layoutRef, SIDEBAR_BESIDE_PX, Boolean(info) && !noSidebar)
+  const isStackedLayout = layoutBand === 'narrow'
+  const hasNonBenchScope = Boolean(info && report && report.status !== 'unavailable' && !hasBench)
+  const scopeBand = useContainerWidthBand(resultContentRef, EVENTS_BESIDE_PX, hasNonBenchScope)
+  const isNarrowScope = scopeBand === 'narrow'
+  const eventCount = report?.events.length ?? 0
+  const hasNarrowEvents = hasNonBenchScope && isNarrowScope && eventCount > 0
   const sidebarSplit = useResizablePane({
     id: 'lab-circuit-sidebar-resize', unit: 'pixels', enabled: Boolean(info) && !noSidebar, containerRef: layoutRef,
     measureBounds: () => labCircuitSidebarBounds({ containerWidth: layoutRef.current?.clientWidth ?? 0 }),
   })
   const simSplit = useResizablePane({
     id: 'lab-new-simulation-resize', unit: 'pixels', enabled: Boolean(info) && !noSidebar && info?.profile !== 'unsupported' && formOpen === true,
-    containerRef: layoutRef, observeRef: sidebarRef, measureKey: formOpen === true,
+    containerRef: layoutRef, observeRef: sidebarRef, measureKey: `${formOpen === true}:${isStackedLayout}:${Boolean(signal.generator)}:${info?.profile ?? ''}`,
     measureCurrent: () => sidebarRef.current?.querySelector('#lab-settings')?.getBoundingClientRect().height ?? 0,
     measureBounds: () => {
       const panel = layoutRef.current?.closest('#lab-panel')
       const header = panel?.querySelector('#lab-header')
       const headerHeight = header instanceof HTMLElement ? header.offsetHeight + GUTTER_PX : 0
       const budgetHeight = panel instanceof HTMLElement ? Math.max(0, panel.clientHeight - headerHeight) : 0
-      return labNewSimulationBounds({ containerWidth: layoutRef.current?.clientWidth ?? 0, budgetHeight, summaryHeight: simSummaryRef.current?.offsetHeight ?? 35 })
+      const contentHeight = naturalContentHeight(sidebarRef.current?.querySelector('#lab-settings') ?? null)
+      return labNewSimulationBounds({
+        containerWidth: layoutRef.current?.clientWidth ?? 0, budgetHeight, summaryHeight: simSummaryRef.current?.offsetHeight ?? 35,
+        viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, contentHeight,
+      })
+    },
+  })
+  const resultListSplit = useResizablePane({
+    id: 'lab-result-list-resize', unit: 'pixels', enabled: Boolean(info) && !noSidebar && isStackedLayout,
+    containerRef: layoutRef, observeRef: sidebarRef, measureKey: `${shownList.length}:${listLoading}:${isStackedLayout}:${formOpen === true}`,
+    measureCurrent: () => sidebarRef.current?.querySelector('#lab-result-list')?.getBoundingClientRect().height ?? 0,
+    measureBounds: () => {
+      const listEl = sidebarRef.current?.querySelector('#lab-result-list')
+      const headerEl = listEl?.querySelector('.pane-header')
+      const scrollEl = listEl?.querySelector('.lab-result-scroll')
+      const headerHeight = headerEl instanceof HTMLElement ? headerEl.offsetHeight : 35
+      const contentHeight = scrollEl instanceof HTMLElement ? headerHeight + naturalContentHeight(scrollEl) + 2 : 0
+      return labResultListBounds({ containerWidth: layoutRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, contentHeight })
     },
   })
   const scopeHeightSplit = useResizablePane({
-    id: 'lab-scope-height-resize', unit: 'pixels', enabled: Boolean(info && report && report.status !== 'unavailable' && !hasBench), containerRef: resultContentRef,
+    id: 'lab-scope-height-resize', storageId: 'lab-scope-height-resize:scope', unit: 'pixels', enabled: hasNonBenchScope, containerRef: resultContentRef,
     measureKey: `${Boolean(info)}:${report?.revision ?? ''}:${report?.status ?? ''}:${hasBench}`,
     measureCurrent: () => resultContentRef.current?.querySelector('#lab-scope-grid')?.getBoundingClientRect().height ?? 0,
     measureBounds: () => labScopeHeightBounds({ containerWidth: resultContentRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight }),
   })
+  const scopeEventsSplit = useResizablePane({
+    id: 'lab-events-stack-resize', unit: 'pixels', enabled: hasNarrowEvents, containerRef: resultContentRef,
+    measureKey: `${hasNarrowEvents}:${eventCount}`,
+    measureCurrent: () => (scopeEventsPaneRef.current?.querySelector('#lab-events') ?? scopeEventsPaneRef.current)?.getBoundingClientRect().height ?? 0,
+    measureBounds: () => labEventsStackBounds({ containerWidth: resultContentRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth }),
+  })
+  const layoutSizes = {
+    ...(sidebarSplit.hasCustomSize && { '--lab-sidebar-size': `${sidebarSplit.value}px` }),
+    ...(resultListSplit.hasCustomSize && { '--lab-result-list-height': `${resultListSplit.value}px` }),
+  } as CSSProperties
   const checks = checkWords((report?.checks ?? []).reduce((counts, check) => {
     counts[check.status]++
     return counts
@@ -407,15 +465,18 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
     {inspectError ? <div role="alert" className="banner" data-tone="error">{inspectError} <button className="btn" data-variant="ghost" type="button" onClick={() => setRetry((value) => value + 1)}>Retry</button></div> : !info ? <div className="empty-state" data-inline>Loading lab models…</div> : <>
       <div id="lab-layout" className="lab-layout" ref={layoutRef} data-single-column={noSidebar || undefined}
         data-resizable={!noSidebar && sidebarSplit.active ? 'true' : undefined}
-        style={!noSidebar && sidebarSplit.hasCustomSize ? { '--lab-sidebar-size': `${sidebarSplit.value}px` } as CSSProperties : undefined}>
+        data-list-resizable={!noSidebar && resultListSplit.active ? 'true' : undefined}
+        data-list-resized={!noSidebar && resultListSplit.hasCustomSize ? 'true' : undefined}
+        style={noSidebar ? undefined : layoutSizes}>
         {!noSidebar && <div id="lab-circuit-sidebar" className="lab-circuit-sidebar" ref={sidebarRef}
           data-sim-resizable={info.profile !== 'unsupported' && formOpen === true && simSplit.active ? 'true' : undefined}
           data-sim-resized={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? 'true' : undefined}
           style={info.profile !== 'unsupported' && formOpen === true && simSplit.hasCustomSize ? { '--lab-settings-height': `${simSplit.value}px` } as CSSProperties : undefined}>
         {info.profile !== 'unsupported' && formOpen !== null && <details id="lab-new-simulation" className="details-panel" open={formOpen} onToggle={event => setFormOpen(event.currentTarget.open)}><summary ref={simSummaryRef}>New simulation</summary><form id="lab-settings" noValidate onSubmit={(event) => void run(event)}><fieldset disabled={running}><legend>Settings</legend><LabFields info={info} settings={settings} nets={nets} onChange={updateSettings} />{noBenches && <p className="empty-state" data-inline id="lab-no-benches">This design has no testbenches. Add one to the simulation spec to run the Lab.</p>}{general && <p className="muted" id="lab-settings-notice" aria-live="polite">{notice}</p>}{signal.generator && signal.bench && <LabGenerator generator={signal.generator} bench={signal.bench} refusal={signal.refusal} onChange={signal.change} />}</fieldset><div id="lab-settings-footer" className="lab-settings-footer"><button className="btn lab-run" data-variant="primary" type="submit" disabled={!canWrite || running || staleRevision || !canRunSettings} aria-describedby={runDescribedBy}>{running ? 'Running…' : general ? 'Run bench' : info.fields.some((field) => field.key === 'scenario') ? 'Run scenario' : 'Run analysis'}</button>{!canWrite && <p id="lab-viewer-reason" className="muted">Viewers cannot run simulations.</p>}{staleRevision && <p id="lab-run-reason" className="muted">Lab runs only on the current revision. Switch to latest to run.</p>}{!signal.ready && <p id="lab-generator-reason" className="muted">{signal.blockedReason}</p>}</div></form></details>}
-        {info.profile !== 'unsupported' && formOpen === true && simSplit.active && <ResizeHandle id="lab-new-simulation-resize" controls="lab-new-simulation" direction="vertical" ariaLabel="Resize new simulation and results" value={simSplit.value} defaultValue={simSplit.defaultValue} min={simSplit.min} max={simSplit.max} valueUnit="pixels" onResize={simSplit.onResize} onResizeTo={simSplit.onResizeTo} onResizeEnd={simSplit.onResizeEnd} onResizeCancel={simSplit.onResizeCancel} onResizeReset={simSplit.onResizeReset} />}
+        {info.profile !== 'unsupported' && formOpen === true && simSplit.active && <ResizeHandle id="lab-new-simulation-resize" controls="lab-new-simulation" direction="vertical" ariaLabel="Resize new simulation and result list" value={simSplit.value} defaultValue={simSplit.defaultValue} min={simSplit.min} max={simSplit.max} valueUnit="pixels" onResize={simSplit.onResize} onResizeTo={simSplit.onResizeTo} onResizeEnd={simSplit.onResizeEnd} onResizeCancel={simSplit.onResizeCancel} onResizeReset={simSplit.onResizeReset} />}
         <LabResultList results={shownList} revision={revision} selected={expected ? expected.id : selected} fresh={fresh} loading={listLoading} error={listError} unsupported={info.profile === 'unsupported'} showsFields={general} onSelect={id => { if (!id) return; pendingRun.current = null; setExpected(null); initialized.current = true; setMadeRun(false); setSelected(id) }} onRetry={() => setListRetry(value => value + 1)} />
         </div>}
+        {!noSidebar && resultListSplit.active && <ResizeHandle id="lab-result-list-resize" controls="lab-result-list" direction="vertical" ariaLabel="Resize result list and results" value={resultListSplit.value} defaultValue={resultListSplit.defaultValue} min={resultListSplit.min} max={resultListSplit.max} valueUnit="pixels" onResize={resultListSplit.onResize} onResizeTo={resultListSplit.onResizeTo} onResizeEnd={resultListSplit.onResizeEnd} onResizeCancel={resultListSplit.onResizeCancel} onResizeReset={resultListSplit.onResizeReset} />}
         {!noSidebar && sidebarSplit.active && <ResizeHandle id="lab-circuit-sidebar-resize" controls="lab-circuit-sidebar" direction="horizontal" ariaLabel="Resize simulation sidebar" value={sidebarSplit.value} defaultValue={sidebarSplit.defaultValue} min={sidebarSplit.min} max={sidebarSplit.max} valueUnit="pixels" onResize={sidebarSplit.onResize} onResizeTo={sidebarSplit.onResizeTo} onResizeEnd={sidebarSplit.onResizeEnd} onResizeCancel={sidebarSplit.onResizeCancel} onResizeReset={sidebarSplit.onResizeReset} stickyGrip />}
         <div id="lab-results" ref={resultsRef} aria-busy={running || detailBusy}>
           <section id="lab-result-header" className="panel" hidden={!running && !report && !comparison && !shownDiagnostics.length}>
@@ -465,8 +526,11 @@ export function LabCircuitPart({ project, api, onError, revision, canWrite, firm
               {report.status === 'partial' && <div className="banner" data-tone="warning">Partial result. Some parts use simplified or no models; passing checks cover only the modeled behavior. <button type="button" className="btn" data-variant="link" onClick={() => { const details = document.getElementById('lab-about-model') as HTMLDetailsElement | null; if (details) details.open = true; document.getElementById('lab-models')?.scrollIntoView({ block: 'start' }) }}>View models</button></div>}
               {hasBench
                 ? <LabBench board={board} report={report} canHaveFields={canHaveFields} storageKey={storageKey} project={project} canRun={canWrite} onConnectGenerator={signal.connect} />
-                : report.status !== 'unavailable' && <LabScope report={report} />}
-              {scopeHeightSplit.active && <ResizeHandle id="lab-scope-height-resize" controls="lab-scope-grid" direction="vertical" ariaLabel="Resize scope and checks" value={scopeHeightSplit.value} defaultValue={scopeHeightSplit.defaultValue} min={scopeHeightSplit.min} max={scopeHeightSplit.max} valueUnit="pixels" onResize={scopeHeightSplit.onResize} onResizeTo={scopeHeightSplit.onResizeTo} onResizeEnd={scopeHeightSplit.onResizeEnd} onResizeCancel={scopeHeightSplit.onResizeCancel} onResizeReset={scopeHeightSplit.onResizeReset} flexGutter />}
+                : report.status !== 'unavailable' && <LabScope report={report} eventsHost={isNarrowScope ? scopeEventsHost : undefined} />}
+              {scopeHeightSplit.active && <ResizeHandle id="lab-scope-height-resize" controls="lab-scope-grid" direction="vertical" ariaLabel={hasNarrowEvents ? 'Resize scope and events' : 'Resize scope and checks'} value={scopeHeightSplit.value} defaultValue={scopeHeightSplit.defaultValue} min={scopeHeightSplit.min} max={scopeHeightSplit.max} valueUnit="pixels" onResize={scopeHeightSplit.onResize} onResizeTo={scopeHeightSplit.onResizeTo} onResizeEnd={scopeHeightSplit.onResizeEnd} onResizeCancel={scopeHeightSplit.onResizeCancel} onResizeReset={scopeHeightSplit.onResizeReset} flexGutter />}
+              {!hasBench && isNarrowScope && <div id="lab-scope-events" ref={showScopeEventsHost} data-resized={scopeEventsSplit.hasCustomSize || undefined}
+                style={scopeEventsSplit.hasCustomSize ? { '--lab-events-stack-height': `${scopeEventsSplit.value}px` } as CSSProperties : undefined} />}
+              {hasNarrowEvents && scopeEventsSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize events and checks" value={scopeEventsSplit.value} defaultValue={scopeEventsSplit.defaultValue} min={scopeEventsSplit.min} max={scopeEventsSplit.max} valueUnit="pixels" onResize={scopeEventsSplit.onResize} onResizeTo={scopeEventsSplit.onResizeTo} onResizeEnd={scopeEventsSplit.onResizeEnd} onResizeCancel={scopeEventsSplit.onResizeCancel} onResizeReset={scopeEventsSplit.onResizeReset} flexGutter />}
               <section id="lab-checks" className="panel"><h2 className="section-title">Lab checks <span className="muted"><MetaRow items={checks} /></span></h2><LabGeneratorCaveat report={report} /><CheckRows checks={report.checks} general={general} empty={report.status !== 'unavailable'} /></section>
             </> : <div className="panel"><div className="empty-state" data-inline>{info.profile === 'unsupported' ? 'No circuit model for this revision.' : `Set inputs and run. Results apply to revision ${revision.slice(0, 12)}.`}</div></div>}
             <LabCircuitModel info={info} coverage={report?.coverage ?? info.coverage} />

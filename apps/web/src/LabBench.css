@@ -1,4 +1,5 @@
 .lab-bench-grid { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: 'board' 'places' 'scope'; gap: var(--gap-panel); align-items: start; min-width: 0; }
+.lab-bench-grid:not([data-has-places]) { grid-template-areas: 'board' 'scope'; }
 .lab-bench-pair { display: contents; }
 #lab-bench-board { grid-area: board; }
 /* Room for five places, the connections and the validity, so that nothing below moves when they arrive. */
@@ -9,7 +10,25 @@
 #lab-bench-events:empty { display: none; }
 #lab-bench-events { min-width: 0; }
 #lab-bench-resize { display: none; grid-area: split; }
+#lab-board-height-resize { display: none; grid-area: boardsplit; }
+#lab-places-height-resize { display: none; grid-area: placessplit; }
 .lab-bench-grid .lab-scope-grid { grid-area: scope; grid-template-columns: minmax(0, 1fr); }
+@media (min-width: 720px) {
+  .lab-bench-grid[data-board-resized] #lab-bench-board .field-board-canvas > .viewer-canvas { height: var(--lab-board-height); }
+  .lab-bench-grid[data-height-resized] .lab-scope-grid { align-items: stretch; }
+  .lab-bench-grid[data-height-resized] #lab-scope { min-height: 0; height: 100%; overflow-y: auto; }
+  #lab-bench-events[data-resized] > #lab-events { height: var(--lab-events-stack-height); max-height: none; overflow-y: auto; }
+  @container (max-width: 959.98px) {
+    .lab-bench-grid[data-board-resizable]:not([data-has-places]) { grid-template-areas: 'board' 'boardsplit' 'scope'; grid-template-rows: auto var(--gap-panel) auto; row-gap: 0; }
+    .lab-bench-grid[data-board-resizable][data-has-places]:not([data-places-resizable]) { grid-template-areas: 'board' 'boardsplit' 'places' '.' 'scope'; grid-template-rows: auto var(--gap-panel) auto var(--gap-panel) auto; row-gap: 0; }
+    .lab-bench-grid[data-places-resizable][data-has-places]:not([data-board-resizable]) { grid-template-areas: 'board' '.' 'places' 'placessplit' 'scope'; grid-template-rows: auto var(--gap-panel) auto var(--gap-panel) auto; row-gap: 0; }
+    .lab-bench-grid[data-board-resizable][data-places-resizable][data-has-places] { grid-template-areas: 'board' 'boardsplit' 'places' 'placessplit' 'scope'; grid-template-rows: auto var(--gap-panel) auto var(--gap-panel) auto; row-gap: 0; }
+    .lab-bench-grid[data-board-resizable] #lab-board-height-resize { display: flex; }
+    .lab-bench-grid[data-places-resizable] #lab-places-height-resize { display: flex; }
+    .lab-bench-grid[data-places-resized] #lab-bench-places { height: var(--lab-places-height); min-height: 0; overflow-y: auto; }
+    .lab-bench-grid[data-height-resized] .lab-scope-grid { height: var(--lab-scope-height); }
+  }
+}
 @container (min-width: 960px) {
   .lab-bench-grid { grid-template-columns: minmax(0, .8fr) minmax(0, 1fr); grid-template-rows: auto 1fr; grid-template-areas: 'board scope' 'places scope'; }
   .lab-bench-grid[data-resizable] { grid-template-columns: minmax(0, .8fr) var(--gap-panel) minmax(0, 1fr); grid-template-areas: 'board split scope' 'places split scope'; column-gap: 0; }
@@ -20,22 +39,18 @@
   .lab-bench-grid[data-height-resized] { height: var(--lab-scope-height); grid-template-rows: auto minmax(0, 1fr); }
   .lab-bench-grid[data-height-resized] .lab-scope-grid { height: 100%; min-height: 0; }
   .lab-bench-grid[data-height-resized] #lab-bench-places { min-height: 0; max-height: 100%; overflow-y: auto; }
-}
-@container (min-width: 880px) and (max-width: 959.98px) {
-  .lab-bench-grid[data-height-resized] .lab-scope-grid { height: var(--lab-scope-height); }
-}
-@container (min-width: 880px) {
-  .lab-bench-grid[data-height-resized] .lab-scope-grid { align-items: stretch; }
-  .lab-bench-grid[data-height-resized] #lab-scope { min-height: 0; height: 100%; overflow-y: auto; }
-}
-@media (min-width: 720px) {
-  @container (max-width: 879.98px) {
-    #lab-result-content > #lab-events-stack-resize { display: flex; }
-    #lab-bench-events[data-resized] > #lab-events { height: var(--lab-events-stack-height); overflow-y: auto; }
-  }
+  .lab-bench-grid:not([data-has-places]) { grid-template-rows: auto; grid-template-areas: 'board scope'; }
+  .lab-bench-grid[data-resizable]:not([data-has-places]) { grid-template-areas: 'board split scope'; grid-template-rows: auto; column-gap: 0; }
+  .lab-bench-grid[data-height-resized]:not([data-has-places]) { grid-template-rows: minmax(0, 1fr); }
+  .lab-bench-grid[data-board-resizable][data-has-places] { grid-template-areas: 'board scope' 'boardsplit scope' 'places scope'; grid-template-rows: auto var(--gap-panel) minmax(0, 1fr); row-gap: 0; }
+  .lab-bench-grid[data-resizable][data-board-resizable][data-has-places] { grid-template-areas: 'board split scope' 'boardsplit split scope' 'places split scope'; grid-template-rows: auto var(--gap-panel) minmax(0, 1fr); column-gap: 0; row-gap: 0; }
+  .lab-bench-grid[data-board-resizable][data-has-places] #lab-board-height-resize { display: flex; }
+  .lab-bench-grid #lab-places-height-resize { display: none; }
 }
 @media (max-width: 719px) {
-  .lab-bench-grid { grid-template-areas: 'pair' 'places'; }
+  #lab-bench-resize, #lab-board-height-resize, #lab-places-height-resize, #lab-events-stack-resize { display: none; }
+  .lab-bench-grid { grid-template-areas: 'pair' 'places'; grid-template-rows: auto; gap: var(--gap-panel); }
+  .lab-bench-grid:not([data-has-places]) { grid-template-areas: 'pair'; }
   /* Not a grid: there a sticky item stays inside its own row. */
   .lab-bench-pair { grid-area: pair; display: flex; flex-direction: column; gap: var(--gap-panel); min-width: 0; }
   /* The title scrolls away, two rows of controls, so that the chart fits below board and strip. */

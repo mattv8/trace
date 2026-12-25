@@ -1,8 +1,10 @@
 .lab-layout { --lab-sidebar-size: 300px; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--gap-panel); align-items: start; min-width: 0; }
 .lab-circuit-sidebar { --lab-settings-height: 58cqh; display: grid; gap: var(--gap-panel); min-width: 0; }
-#lab-circuit-sidebar-resize, #lab-new-simulation-resize { display: none; }
+#lab-circuit-sidebar-resize, #lab-new-simulation-resize, #lab-result-list-resize { display: none; }
+#lab-scope-events { min-width: 0; }
+#lab-scope-events:empty { display: none; }
 /* The buttons above Run bench keep clear of it and of the two lines that can stand below it. */
-#lab-settings { --h-lab-settings-foot: calc(var(--h-control) + 68px); max-height: 58cqh; overflow-y: auto; padding: var(--space-3); display: grid; gap: var(--space-3); min-width: 0; }
+#lab-settings { --h-lab-settings-foot: calc(var(--h-control) + 68px); max-height: 58cqh; overflow-y: auto; padding: var(--space-3); display: grid; align-content: start; gap: var(--space-3); min-width: 0; }
 #lab-settings:has(.lab-generator-fields) { max-height: 72cqh; }
 #lab-settings fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 #lab-settings legend { margin-bottom: var(--space-2); font-weight: 700; }
@@ -47,24 +49,34 @@
 #lab-checks p { margin: var(--space-1) 0 0; }
 .lab-table { min-width: 0; overflow-x: auto; }
 .lab-backend { grid-template-columns: minmax(120px, 200px) max-content minmax(0, 1fr); }
+@media (min-width: 720px) {
+  .lab-circuit-sidebar[data-sim-resizable='true'] { grid-template-rows: auto var(--gap-panel) auto; row-gap: 0; }
+  .lab-circuit-sidebar[data-sim-resizable='true'] > #lab-new-simulation-resize { display: flex; }
+  .lab-circuit-sidebar[data-sim-resized='true'] #lab-settings { height: var(--lab-settings-height); max-height: var(--lab-settings-height); }
+  .lab-layout[data-list-resizable='true'] { grid-template-rows: auto var(--gap-panel) auto; row-gap: 0; }
+  .lab-layout[data-list-resizable='true'] > #lab-result-list-resize { display: flex; }
+  .lab-layout[data-list-resized='true'] #lab-result-list { height: var(--lab-result-list-height); max-height: none; }
+  #lab-scope-events[data-resized] > #lab-events { height: var(--lab-events-stack-height); max-height: none; overflow-y: auto; }
+}
 @container (min-width: 960px) {
   .lab-layout:not([data-single-column]) { grid-template-columns: minmax(280px, 300px) minmax(0, 1fr); }
   .lab-circuit-sidebar { position: sticky; top: 0; max-height: 100cqh; display: grid; grid-template-rows: auto minmax(0, 1fr); gap: var(--gap-panel); }
   .lab-layout:not([data-single-column])[data-resizable='true'] { grid-template-columns: var(--lab-sidebar-size) var(--gap-panel) minmax(0, 1fr); column-gap: 0; }
   .lab-layout:not([data-single-column])[data-resizable='true'] > #lab-circuit-sidebar-resize { display: flex; }
   .lab-circuit-sidebar[data-sim-resizable='true'] { grid-template-rows: auto var(--gap-panel) minmax(160px, 1fr); row-gap: 0; }
-  .lab-circuit-sidebar[data-sim-resizable='true'] > #lab-new-simulation-resize { display: flex; }
-  .lab-circuit-sidebar[data-sim-resized='true'] #lab-settings { height: var(--lab-settings-height); max-height: var(--lab-settings-height); }
   #lab-result-list { min-height: 0; max-height: none; }
+  .lab-layout[data-list-resizable='true'] { grid-template-rows: auto; row-gap: var(--gap-panel); }
+  .lab-layout[data-list-resizable='true'] > #lab-result-list-resize { display: none; }
+  .lab-layout[data-list-resized='true'] #lab-result-list { height: auto; max-height: none; }
 }
 @media (max-width: 719px) {
-  #lab-scope-height-resize { display: none; }
+  #lab-scope-height-resize, #lab-new-simulation-resize, #lab-result-list-resize, #lab-events-stack-resize { display: none; }
   /* The counts and the closed run details share a line, so that the board starts higher. */
   #lab-run-summary:has(> .lab-run-details) { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
   #lab-run-summary:has(> .lab-run-details) > .panel-header, .lab-run-details[open] { grid-column: 1 / -1; }
   #lab-run-summary > .lab-summary-counts { order: 1; }
   .lab-run-details { order: 2; min-width: 0; }
-  #lab-settings, #lab-settings:has(.lab-generator-fields) { max-height: none; overflow: visible; }
+  #lab-settings, #lab-settings:has(.lab-generator-fields) { height: auto; max-height: none; overflow: visible; }
   .lab-backend { grid-template-columns: minmax(0, 1fr) auto; }
   .lab-backend .muted:last-child { grid-column: 1 / -1; }
   #lab-models-table, #lab-models-table tbody { display: block; }

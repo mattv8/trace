@@ -14,7 +14,7 @@ import { ScopeSpectrum } from './LabScopeSpectrum.tsx'
 import type { ScopeWindow, Series } from './scopeMath'
 import { channelFor, MOST_FIRST_CHANNELS, type FieldView } from './useFieldView'
 import { ResizeHandle } from './ResizeHandle'
-import { labEventsBounds, labEventsStackBounds } from './panelSizes'
+import { labEventsBounds } from './panelSizes'
 import { useResizablePane } from './useResizablePane'
 import './LabScope.css'
 
@@ -88,17 +88,12 @@ export function LabScope({ report, field, general = false, eventsHost }: LabScop
   const [isMeasuring, setMeasuring] = useState(false)
   const [triggerPlace, setTriggerPlace] = useState(TRIGGER_PLACES[0])
   const scope = useRef<HTMLElement>(null)
-  // A bench shows its events below, and has the divider to them itself.
+  // Whoever gives the events another place has the divider to them itself.
   const hasEvents = events.length > 0 && eventsHost === undefined
   const gridRef = useRef<HTMLDivElement>(null)
   const eventsSplit = useResizablePane({
     id: 'lab-events-resize', unit: 'pixels', invert: true, enabled: hasEvents, containerRef: gridRef,
     measureBounds: () => labEventsBounds({ containerWidth: gridRef.current?.clientWidth ?? 0 }),
-  })
-  const eventsStackSplit = useResizablePane({
-    id: 'lab-events-stack-resize', unit: 'pixels', invert: true, enabled: hasEvents, containerRef: gridRef,
-    measureCurrent: () => gridRef.current?.querySelector('#lab-events')?.getBoundingClientRect().height ?? 0,
-    measureBounds: () => labEventsStackBounds({ containerWidth: gridRef.current?.clientWidth ?? 0, viewportWidth: window.innerWidth }),
   })
   const [width, setWidth] = useState(FIRST_WIDTH)
   useEffect(() => {
@@ -201,12 +196,7 @@ export function LabScope({ report, field, general = false, eventsHost }: LabScop
   return <div id="lab-scope-grid" className="lab-scope-grid" ref={gridRef}
     data-with-events={hasEvents || undefined}
     data-resizable={eventsSplit.active || undefined}
-    data-stack-resizable={eventsStackSplit.active || undefined}
-    data-stack-resized={eventsStackSplit.hasCustomSize || undefined}
-    style={eventsSplit.hasCustomSize || eventsStackSplit.hasCustomSize ? {
-      ...(eventsSplit.hasCustomSize && { '--lab-events-size': `${eventsSplit.value}px` }),
-      ...(eventsStackSplit.hasCustomSize && { '--lab-events-stack-height': `${eventsStackSplit.value}px` }),
-    } as CSSProperties : undefined}>
+    style={eventsSplit.hasCustomSize ? { '--lab-events-size': `${eventsSplit.value}px` } as CSSProperties : undefined}>
     <section id="lab-scope" className="panel" ref={scope} aria-label="Waveform scope">
       <div id="lab-scope-header" className="lab-scope-header">
         <h2 className="section-title">Scope</h2>
@@ -241,7 +231,6 @@ export function LabScope({ report, field, general = false, eventsHost }: LabScop
       </>}
     </section>
     {eventsSplit.active && <ResizeHandle id="lab-events-resize" controls="lab-events" direction="horizontal" ariaLabel="Resize scope and events" value={eventsSplit.value} defaultValue={eventsSplit.defaultValue} min={eventsSplit.min} max={eventsSplit.max} valueUnit="pixels" onResize={eventsSplit.onResize} onResizeTo={eventsSplit.onResizeTo} onResizeEnd={eventsSplit.onResizeEnd} onResizeCancel={eventsSplit.onResizeCancel} onResizeReset={eventsSplit.onResizeReset} stickyGrip />}
-    {eventsStackSplit.active && <ResizeHandle id="lab-events-stack-resize" controls="lab-events" direction="vertical" ariaLabel="Resize scope and events" value={eventsStackSplit.value} defaultValue={eventsStackSplit.defaultValue} min={eventsStackSplit.min} max={eventsStackSplit.max} valueUnit="pixels" onResize={eventsStackSplit.onResize} onResizeTo={eventsStackSplit.onResizeTo} onResizeEnd={eventsStackSplit.onResizeEnd} onResizeCancel={eventsStackSplit.onResizeCancel} onResizeReset={eventsStackSplit.onResizeReset} />}
     {eventsHost ? createPortal(eventList, eventsHost) : eventList}
   </div>
 }
