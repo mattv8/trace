@@ -2,12 +2,12 @@
 
 import math
 from collections import defaultdict, deque
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from inspect import getattr_static
-from itertools import batched, pairwise, zip_longest
+from itertools import pairwise, zip_longest
 from queue import SimpleQueue
 from threading import Lock
 
@@ -39,7 +39,7 @@ from .loop import (
     exchanges,
 )
 from .validity import Assumed, problems
-from .variants import NOMINAL, Entry, Fact, Pair, Variant, listed
+from .variants import NOMINAL, Fact, Pair, Variant, listed
 
 
 @dataclass(frozen=True)
@@ -553,14 +553,6 @@ class Loops:
         self.moved += count
         for receipt in receipts:
             self._observations.put(receipt)
-
-    def moved_circuits(self, item: Comparison, moves: Iterable[tuple[Mapping[Entry, int], int]]) -> Iterator[Closure]:
-        """The same loop with a circuit that gets the changes of its pads a little earlier or later."""
-        for batch in batched(moves, AT_A_TIME):
-            self.solves += len(batch)
-            self.moved += len(batch)
-            yield from self._side_by_side(lambda variant: _solved(self.circuit_for(variant, item.circuit), item.closure), [
-                replace(item.variant, moves=changes, shortest_ns=shortest_ns) for changes, shortest_ns in batch])
 
     def put_away(self, items: Sequence[Comparison], *, bases: bool) -> list[Comparison]:
         """Give up the samples of the last loops, which are judged. What the books and the report need of them stays.
