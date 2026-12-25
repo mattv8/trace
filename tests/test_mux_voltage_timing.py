@@ -6,21 +6,29 @@ from bisect import bisect_left
 from itertools import pairwise
 
 import pytest
-from mux_campaign import Circuit, solve
+from mux_campaign import Circuit, at, solve
 
 REQUEST = 10e-6
 EDGE = (REQUEST - 1e-12, REQUEST + 1e-12)
 RAMP_START = REQUEST + 10e-9
 
 
-def completion(request: float, ramp: float, delays: tuple[float, float]) -> float:
+def completion(request: float, ramp: float, delays: tuple[float, float], *, start: float = RAMP_START) -> float:
     """Invert ∫dt/D(Vin) = 1. The pin is ideal and D is linear between 1.8 and 3.3 V."""
     first, last = delays
-    remaining = 1 - (RAMP_START - request) / first
+    end = start + ramp
     slope = (last - first) / ramp
+    if request > start:  # A cancelled transfer restarts partway through the same ramp.
+        first += slope * (request - start)
+        start = request
+    remaining = 1 - (start - request) / first
+    # A short slew ends before conduction. Spend the remaining phase at the final rate.
+    ramp_phase = math.log(last / first) / slope
+    if remaining >= ramp_phase:
+        return end + (remaining - ramp_phase) * last
     elapsed = first * math.expm1(slope * remaining) / slope
     assert 0 < elapsed < ramp
-    return RAMP_START + elapsed
+    return start + elapsed
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
@@ -108,3 +116,91 @@ def test_repeated_warm_transfers_complete_within_the_slew_timing_bounds(record_p
         if after > upper:
             findings.append(("upper bound", request, before, after, upper))
     assert not findings, findings
+
+
+def check_fresh_transfer(circuit: Circuit, delays: tuple[float, float]) -> None:
+    """One warm onset, timed from the final PR1 edge even if earlier requests were cancelled."""
+    wave = solve(circuit)
+    assert wave.time[0] == 0 and math.isclose(wave.time[-1], circuit.duration_s, rel_tol=1e-12)
+    primary, secondary = wave.currents
+    assert max(map(abs, secondary)) <= 1e-6
+    onset = next((i for i, current in enumerate(primary) if current > 1e-6), None)
+    assert onset is not None and onset > 0
+    assert max(map(abs, primary[:onset])) <= 1e-6 and min(primary[onset:]) > 1e-6
+
+    supply = circuit.supply[0]
+    assert isinstance(supply, tuple) and isinstance(circuit.pr1, tuple)
+    assert all(abs(at(supply, t) - v) < 1e-9 for t, v in zip(wave.time, wave.inputs[0], strict=True))
+    assert min(wave.mode) > 1 and all(1 < out < pin for out, pin in zip(wave.out, wave.inputs[0], strict=True))
+    for (t, level), (end, following) in pairwise(circuit.pr1):
+        if level == following:
+            readings = wave.pr1[bisect_left(wave.time, t):bisect_left(wave.time, end)]
+            assert readings and all((v > 1) == (level > 1) for v in readings)
+    (left, _), (right, _) = circuit.pr1[-2:]
+    assert min(wave.pr1[bisect_left(wave.time, right):]) > 1
+    (_, _), (start, _), (end, _) = supply
+    earliest, latest = (completion(t, end - start, delays, start=start) for t in (left, right))
+    before, after = wave.time[onset - 1:onset + 1]
+    upper = earliest + 0.01 * (earliest - right)
+    assert before > latest, ("early or unresolved", before - latest, before, after)
+    assert after < upper, ("late or unresolved", upper - after, before, after)
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize("first,last", [(1e-3, 1e-7), (1e-7, 1e-3)], ids=["long-first", "short-first"])
+@pytest.mark.parametrize("slew", [4.8e-12, 5e-12])
+def test_gear_completes_a_sharp_delay_change_after_a_steady_interval(first, last, slew):
+    request = 0.1 * first
+    change = request + 0.4 * first
+    supply = ((0., 1.8), (change, 1.8), (change + slew, 3.3))
+    check_fresh_transfer(Circuit(
+        (supply, 0.), (0., 0.), 0., kind="tps2116", mode=3.3, held=(1.4, 0.), load_ohm=100.,
+        pr1=((0., 0.), (request, 0.), (request + 5e-12, 2.)), solver={"method": "gear"},
+        declared={"switchover_delay_1v8": first, "switchover_delay": last,
+                  "switchover_delay_5v": 8e-6, "reverse_response": 10e-9},
+        duration_s=request + first + last, step_s=max(first, last) / 3,
+    ), (first, last))
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize("method", ["trap", "gear"])
+@pytest.mark.parametrize("factor", [0.95, 1., 1.05])
+def test_a_small_slew_near_one_full_observer_turn_is_not_missed(method, factor):
+    # These fixed pin levels span one turn and can look stationary in a single 10 µs step.
+    low, high = 3.1682432432432432, 3.1693074625939097
+    start = REQUEST + 11e-6
+    supply = ((0., low), (start, low), (start + factor * 10e-6, high))
+    delays = tuple(4e-6 + (3.3 - pin) * (300e-6 - 4e-6) / 1.5 for pin in (low, high))
+    check_fresh_transfer(Circuit(
+        (supply, 0.), (0., 0.), 0., kind="tps2116", mode=3.3, held=(1.2, 0.), load_ohm=100.,
+        pr1=((0., 0.), (EDGE[0], 0.), (EDGE[1], 2.)), solver={"method": method, "reltol": 1e-5},
+        declared={"switchover_delay_1v8": 300e-6, "switchover_delay": 4e-6,
+                  "switchover_delay_5v": 400e-6, "reverse_response": 10e-9},
+        duration_s=200e-6, step_s=10e-6,
+    ), delays)
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_gear_resolves_the_onset_during_a_ten_thousand_fold_delay_ramp():
+    supply = ((0., 1.8), (RAMP_START, 1.8), (RAMP_START + 250e-6, 3.3))
+    check_fresh_transfer(Circuit(
+        (supply, 0.), (0., 0.), 0., kind="tps2116", mode=3.3, held=(1.2, 0.), load_ohm=100.,
+        pr1=((0., 0.), (EDGE[0], 0.), (EDGE[1], 2.)), solver={"method": "gear", "reltol": 1e-5},
+        declared={"switchover_delay_1v8": 1e-3, "switchover_delay": 1e-7,
+                  "switchover_delay_5v": 30e-6, "reverse_response": 10e-9},
+        duration_s=600e-6, step_s=200e-6,
+    ), (1e-3, 1e-7))
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+@pytest.mark.parametrize("method", ["trap", "gear"])
+def test_each_cancellation_discards_the_elapsed_delay_on_a_moving_input(method):
+    supply = ((0., 1.8), (RAMP_START, 1.8), (RAMP_START + 20e-6, 3.3))
+    priority = [(0., 0.), (EDGE[0], 0.), (EDGE[1], 2.)]
+    for cancel in (12e-6, 14e-6, 16e-6):
+        retry = cancel + 25e-9
+        priority.extend(((cancel - 1e-12, 2.), (cancel + 1e-12, 0.), (retry - 1e-12, 0.), (retry + 1e-12, 2.)))
+    check_fresh_transfer(Circuit(
+        (supply, 0.), (0., 0.), 0., kind="tps2116", mode=3.3, held=(1.2, 0.), load_ohm=100.,
+        pr1=tuple(priority), duration_s=600e-6, step_s=200e-6, solver={"method": method, "reltol": 1e-5},
+    ), (17.7e-6, 6.2e-6))

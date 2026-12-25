@@ -179,6 +179,18 @@ def test_a_decision_that_is_held_in_the_middle_is_no_doubt(tmp_path, method):
     assert max(count for _, _, count in rows) < 1
 
 
+def test_doubt_counts_only_strictly_inside_the_band_and_beyond_the_held_tolerance(tmp_path):
+    # Drive the held input separately: 0.51 - 0.5 is slightly more than 0.01, but 0.01 - 0 is exact.
+    lines = reference("ref", WITHIN)
+    for node, volts, seen, request in [("low", 2.5, 2.5, "1"), ("high", 7.5, 7.5, "0"),
+                                       ("equal", 5, 0, "0.01"), ("above", 5, 0, "0.0101"), ("fall", 5, 5, "0")]:
+        lines += [f"v{node} {node} 0 {volts}", f"v{node}seen {node}seen 0 {seen}", *doubt(node, "ref", WITHIN, request)]
+    lines += ["vplain plain 0 5", *doubt("plain", "ref", WITHIN)]
+    counts = ["lowdoubt", "highdoubt", "equaldoubt", "abovedoubt", "falldoubt", "plaindoubt"]
+    rows, _ = _run(tmp_path, lines, 3 * WITHIN, WITHIN / 10, counts, "method=trap")
+    assert rows[-1][1:] == pytest.approx([0, 0, 0, 3, 3, 3], abs=1e-4)
+
+
 @pytest.mark.parametrize(("method", "reltol"), SETTINGS)
 def test_a_part_at_rest_costs_nothing(tmp_path, method, reltol):
     """A larger reference or capacitor leaves a rounding noise in the currents of a settled timer that never counts as solved."""

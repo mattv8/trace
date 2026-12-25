@@ -362,10 +362,10 @@ class _BreakBeforeMake:
             # observer only controls steps; it never enables the gate.
             self._decide(f"timed{path}", f"{engaged} && {phase}>=1", engaged, self._within_s / 4)
         if "switchover_delay_1v8" in self._limits and self._times.shortest < self._times.longest_switch:
-            self._sample_delay(path, delay, f"{engaged} && {phase}<1")
+            self._sample_delay(path, delay, phase)
         return phase, f"abs({charge})<{_EMPTY}"
 
-    def _sample_delay(self, path: int, delay: str, active: str) -> None:
+    def _sample_delay(self, path: int, delay: str, phase: str) -> None:
         """Resolve changes of the TPS2116's rate while it times a transfer. The timer and gates never read these observers.
 
         Even on a linear ramp of D, integrating 1/D on a coarse grid finishes early. Its relative quadrature
@@ -374,19 +374,29 @@ class _BreakBeforeMake:
         the solver cross an abrupt change without resolving every intermediate voltage.
         """
         width, longest = self._within_s, self._times.longest_switch
-        # Follow D over one delay. Watch both ends of a moving interval, including cancellation.
-        level = self._function(f"delay{path}", f"{delay}/{longest:.17g}")
-        average = f"average{path}"
-        past = self._state(average, f"({level}-v({self._node(average)}))/{delay}", level)
-        varying = f"varying{path}"
-        self._decide(varying, f"{active} && abs({level}-{past})>{width / longest:.17g}", "0", width / 4)
         # Aim for an error below one decision at the logarithmic centre of the table. This is a sampling
         # estimate, not a bound: a step spanning whole turns can hide a change.
         centre = math.sqrt(self._times.shortest * longest)
         radians = math.sqrt(centre / width)
-        angle = self._function(f"angle{path}", f"{radians:.17g}*ln({delay}/{centre:.17g})")
+        # Fade over the last decision width instead of locating the instant when a lagging average
+        # catches up with a stationary supply. A change of one width already needs full resolution.
+        level = self._function(f"delay{path}", f"{delay}/{centre:.17g}")
+        average = f"average{path}"
+        past = self._state(average, f"({level}-v({self._node(average)}))/{centre:.17g}", level)
+        normalized = f"max({level},{self._times.shortest / centre:.17g})"
+        # Arm with the engagement decision. At its midpoint the clock starts and the full range is
+        # available. The end of a moving interval still has to be resolved in one decision lag.
+        varying = f"varying{path}"
+        arming = f"min(2*{self._done(f'engaged{path}')},1)"
+        timing = f"{phase}<1"
+        # A square has zero slope at rest. An absolute value can magnify rounding by centre/width
+        # even on a constant input, costing steps throughout the delay.
+        motion = f"(({level}-{past})*{centre / width:.17g})^2"
+        self._decide(varying, f"{timing} ? min({motion},{arming}) : 0", "0", width / 4)
+        active = f"{self._is(f'engaged{path}')} && {timing}"
+        angle = self._function(f"angle{path}", f"{active} ? {radians:.17g}*ln({normalized}) : 0")
         for projection in ("sin", "cos"):
-            target = f"0.5+0.5*{self._moved(varying)}*{projection}({angle})"
+            target = f"0.5+0.5*{self._done(varying)}*{projection}({angle})"
             self._decide(f"{projection}{path}", target, "0.5", width / 2)
 
     def _warm_start(self, conducting: str, output: str) -> str:

@@ -94,7 +94,8 @@ def doubt(node: str, shared: str, within_s: float, expression: str | None = None
     """
     middle = f"v({node})>{0.25 * _YES_V:.17g} && v({node})<{0.75 * _YES_V:.17g}"
     if expression is not None:
-        middle += f" && abs(({expression})-{held(node)})>0.01"
+        # ngspice evaluates both sides of &&. Only check for disagreement inside the middle band.
+        middle = f"({middle}) ? (abs(({expression})-{held(node)})>0.01) : 0"
     count = f"{node}doubt"
     return [
         *state(count, shared, f"({middle}) ? {1 / within_s:.17g} : -v({count})/{within_s / 10:.17g}", "0"),
