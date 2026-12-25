@@ -1,10 +1,10 @@
 import { expect, test } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { LabRunDetail } from './LabRunDetail.tsx'
+import { LabRunDetail, canResizeRunColumnsHeight } from './LabRunDetail.tsx'
 import type { FirmwareRun } from './firmwareLive'
 
 const run: FirmwareRun = { id: 'r', kind: 'qualification', status: 'pass', revision: 'new', ref: 'U1', target: 'esp', image: 'abcdef1234567890', origin: 'hosted', scenario: { id: 'scenario', end_ns: 1, inputs: [], feedback: [], pulls: {} }, checks: [{ status: 'pass', detail: 'good' }, { status: 'fail', detail: 'bad' }, { status: 'unknown', detail: 'unknown' }] }
-const props = { run, now: new Date('2025-01-01T00:01:00Z'), revision: 'new', history: ['new', 'old'], problem: '', onRetry: () => {}, io: <div>io-node</div>, serial: <div>serial-node</div>, pins: <div>pins-node</div>, experiment: <div>experiment-node</div> }
+const props = { run, now: new Date('2025-01-01T00:01:00Z'), revision: 'new', history: ['new', 'old'], problem: '', onRetry: () => {}, io: <div>io-node</div>, serial: <div>serial-node</div>, pins: <div>pins-node</div>, experiment: <div>experiment-node</div>, serialReadable: true }
 
 test('renders checks and content in order', () => {
   const html = renderToStaticMarkup(<LabRunDetail {...props} />)
@@ -31,6 +31,20 @@ test('serial takes the full width when there is no I/O', () => {
   expect(html).toContain('lab-run-columns-single')
 })
 
+test.each([
+  { name: 'with I/O', io: props.io, isSingleColumn: false },
+  { name: 'without I/O', io: null, isSingleColumn: true },
+])('renders without resize handles on the server when serial is not readable, $name', ({ io, isSingleColumn }) => {
+  const html = renderToStaticMarkup(<LabRunDetail {...props} io={io} serialReadable={false} />)
+  expect(html).toContain('serial-node')
+  expect(html.includes('io-node')).toBe(!isSingleColumn)
+  expect(html.includes('lab-run-columns-single')).toBe(isSingleColumn)
+  expect(html).not.toContain('role="separator"')
+  expect(html).not.toContain('lab-io-resize')
+  expect(html).not.toContain('lab-run-columns-resize')
+  expect(html).not.toContain('data-columns-resized')
+})
+
 test('distinguishes old and other revisions, errors and retry', () => {
   const old = renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, revision: 'old', status: 'error', checks: [{ status: 'error', detail: 'Broke.' }] }} problem="Disconnected" />)
   expect(old).toContain('before the latest design change. Its results may not hold now.')
@@ -39,4 +53,17 @@ test('distinguishes old and other revisions, errors and retry', () => {
   expect(old).toContain('Retry')
   expect(old).not.toContain('firmware-checks')
   expect(renderToStaticMarkup(<LabRunDetail {...props} run={{ ...run, revision: 'other' }} />)).toContain('not the one shown.')
+})
+
+test.each([
+  { isStacked: true, hasIo: true, serialReadable: false, expected: false },
+  { isStacked: true, hasIo: false, serialReadable: false, expected: false },
+  { isStacked: false, hasIo: false, serialReadable: false, expected: false },
+  { isStacked: false, hasIo: true, serialReadable: false, expected: true },
+  { isStacked: true, hasIo: true, serialReadable: true, expected: true },
+  { isStacked: true, hasIo: false, serialReadable: true, expected: true },
+  { isStacked: false, hasIo: true, serialReadable: true, expected: true },
+  { isStacked: false, hasIo: false, serialReadable: true, expected: true },
+])('canResizeRunColumnsHeight with $isStacked stacked, $hasIo I/O, $serialReadable readable', ({ expected, ...args }) => {
+  expect(canResizeRunColumnsHeight(args)).toBe(expected)
 })
