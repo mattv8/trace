@@ -36,6 +36,13 @@ describe('Lab state', () => {
     expect(readLabState('project')).toEqual({ part: 'circuit', seenFirmware: 'one', seenCircuit: 'two' })
   })
 
+  it('keeps the ids of dismissed runs', () => {
+    values.set('trace-lab:project', JSON.stringify({ dismissedRuns: ['a', 4, 'b'] }))
+    expect(readLabState('project')).toEqual({ dismissedRuns: ['a', 'b'] })
+    values.set('trace-lab:project', JSON.stringify({ dismissedRuns: 'a' }))
+    expect(readLabState('project')).toEqual({})
+  })
+
   it('merges changes into stored state', () => {
     values.set('trace-lab:project', JSON.stringify({ part: 'firmware', seenFirmware: 'one', seenCircuit: 'two' }))
     writeLabState('project', { part: 'circuit' })

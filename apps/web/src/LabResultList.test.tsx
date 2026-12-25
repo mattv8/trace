@@ -28,7 +28,7 @@ describe('LabResultList', () => {
     expect(html).toContain('data-variant="count">3')
     expect(html).toContain('Simulated')
     expect(html).toContain('1 pass')
-    expect(html).toContain('From this page')
+    expect(html).toContain('From the page')
     expect(html).toContain('From an agent')
     expect(html).toContain('From the command line')
   })

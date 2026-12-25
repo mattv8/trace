@@ -5,7 +5,7 @@ type Checks = { pass: number; fail: number; unknown: number }
 type Settings = Record<string, string | number> | null
 
 export const SOURCE_WORDS: Record<'page' | 'agent' | 'cli', string> = {
-  page: 'From this page',
+  page: 'From the page',
   agent: 'From an agent',
   cli: 'From the command line',
 }

@@ -21,7 +21,7 @@ export function matchRun<T extends Result>(results: T[], revision: string, setti
   return results.find(result => result.revision === revision && result.source === 'page' && matches(result.settings))
 }
 
-export function freshResults(results: Result[], seen: string | undefined, madeHere: Set<string>): Set<string> {
+export function freshResults(results: Result[], seen: string | undefined, madeHere: ReadonlySet<string>): Set<string> {
   return new Set(results.filter(result => !madeHere.has(result.id) && (!seen || Date.parse(result.created) > Date.parse(seen))).map(result => result.id))
 }
 

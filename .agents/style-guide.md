@@ -62,6 +62,10 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
   `#lab-firmware-devices`, `#firmware-run-columns`,
   `#lab-diagnostics` (last block of the result header), `#lab-run-details` (phones only).
+- Simulations that are not a result yet: `#lab-open-runs`, `#lab-open-runs-title`, `#lab-open-runs-more`,
+  `#lab-result-list-title`, `#lab-run-announce`. Time limit: `#lab-limit`, `#lab-limit-change`, `#lab-limit-minutes`,
+  `#lab-limit-save`, `#lab-limit-cancel`, `#lab-limit-note`, `#lab-limit-error`, `#lab-limit-form` (an empty form beside
+  `#lab-settings`, so that Enter in the input starts no simulation).
 - Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
   `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
@@ -84,11 +88,14 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-revision]` (each Inspect revision row) and others the browser tests name.
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
   `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
-  `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`, `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
+  `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`,
+  `[data-lab-run]` with `[data-run-kind]` (own, other, ended) and `[data-run-state]` (each open or ended simulation),
+  `[data-run-action]` (stop, raise, again, dismiss, show), `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
 - Field ids. Strip: `#field-strip`, `#field-name`, `#field-legend`, `#field-play`, `#field-time`,
   `#field-peak`, `#field-status`, `#field-show`, `#field-show-lab`, `#field-announce`. View drawer:
   `#field-opacity`, `#field-scale`, `#field-slice`. Inspect and Lab: `#field-details`, `#field-places`,
-  `#field-connections`, `#field-validity`. Canvas: `#field-pad-actions`, `#camera-top`, `#camera-bottom`,
+  `#field-connections`, `#field-validity`, `#field-limited`, `#field-last-calculation` (above Places: what is wrong with
+  the shown fields, or what became of a later calculation), `#field-limit`, `#field-limit-change`. Canvas: `#field-pad-actions`, `#camera-top`, `#camera-bottom`,
   `#camera-3d`. Lab's board: `#lab-bench-board`, `#lab-board-mode`, `#lab-open-board`; `#lab-board`
   belongs to Firmware. In Lab, `#field-name` is the "Result" select. Lab's board and the viewers share
   these ids, so only one of them may be mounted.
@@ -96,14 +103,15 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   state, `off` or `older`), `[data-viewer-stage]` (canvas, hint and zoom bar), `[data-field-layer]` (each
   Results row), `[data-model-layer]` (`board`, `components`), `[data-field-copper]` (the coloured canvas,
   with the drawn copper layers), `[data-field-pad]` (pad ring), `[data-field-place]` (row and gap mark),
-  `[data-field-connection]` (row and triangle), `[data-probe-id]` (channel flag). `[data-layer]` stays
+  `[data-field-connection]` (row and triangle), `[data-probe-id]` (channel flag),
+  `[data-field-limited]` (tag in the legend instead of Approximate), `[data-field-action]` (calculate, load, stop, raise). `[data-layer]` stays
   reserved for KiCad layers.
 - DOM order matters to focus code: the first button in `#app-menu` is an action, and the theme
   switch is last. The first button in `#zoom-controls` is Fit.
 - Do not add `role="menu"` or `role="menuitem"`. The smoke test finds menu items by `role=button`.
 - Storage keys: `trace-project-views`, `trace-inspector`, `trace.designTables.v1:<project>`,
   `trace-layout-view:<project>` (also results on or off per tab, opacities and model parts),
-  `trace-lab:<project>` (also result, scale, channels per bench and board mode), `trace-theme`,
+  `trace-lab:<project>` (also result, scale, channels per bench, board mode and the last 20 dismissed runs), `trace-theme`,
   `trace-panel-sizes`.
 - Vertical dividers (8): `#inspector-resize`, `#drawers-resize`, `#package-panel-resize`,
   `#lab-firmware-bench-resize`, `#lab-io-resize`, `#lab-circuit-sidebar-resize`, `#lab-events-resize`,
@@ -299,7 +307,7 @@ No fallback values inside `var()`.
 `styles/primitives.css` holds `.btn` (`data-variant` primary, secondary, ghost, link), `.icon-btn`,
 `.field-quiet`, the `.menu` family, `.segmented`, `.badge`, `.banner`, `.data-table`, the `.page`
 family, `.pane-header`, `.list-row`, `.record-row`, `.meta-row`, `.kv`, `.toolbar`, `.num`,
-`.empty-state`, `.spinner`, `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
+`.empty-state`, `.spinner`, `.progress` (a native `progress`, 4px high), `.panel`, `.panel-header`, `.details-panel`, `.record-list`, `.record`,
 `.record-actions`, `.popover`, `.info-tip` and `.resize-handle` (`ResizeHandle.tsx`). A `.details-panel` is a native `details` with a
 direct `summary` and a `.details-panel-body`. Its summary draws a trailing rotating chevron that
 respects `prefers-reduced-motion`. Desk pages use `.page[data-ground='desk']`.
@@ -355,6 +363,18 @@ button for its form.
   measure. Notes are a small part of Markdown, rendered as elements and never as HTML; the page
   stays mounted while hidden, so a draft survives. Lab splits Firmware Bench and
   Instrument, and uses a sticky Circuit sidebar alongside a Scope/Events grid.
+- A simulation that runs, waits or ended without a result is an entry in "Runs", on top of Simulation results. The right
+  column belongs to the shown result: a run never covers, dims or moves it. Own runs show everything, those of others are
+  one folded row, at most three are in view. A run that takes less than a second has no entry.
+- A result that arrives is shown only if its Run was the last one pressed in this page and nothing in `#lab-results` was
+  used since, or if none is shown. Otherwise it is on top of the list with the tag New. A press that the server refuses
+  does not count: what was pressed and used before it holds again.
+- An entry keeps its height while its text changes by the second or by the minute; the bar's 4px are always reserved.
+  Clock left, reached value right, tabular figures. Durations are rounded up and say "about".
+- The time limit is always in minutes. `#lab-run-announce` speaks for own runs only, once each. Clock, reached value and
+  percent are never announced. After Stop the focus is on the entry, never on Run again.
+- The line of the fields stays one line, as high with a button as without. Below 480px of its own width it leaves out
+  `.field-status-extra`. While the fields of a result are calculated again, Places in Lab keep their height.
 - Lab checks, backends, package steps and blockers: `.record-row`, with a badge close to the name.
   The Lab models table is `.data-table`; "Not modeled" is a neutral badge.
 - Key and value pairs: `.kv` on a `dl`, with `overflow-wrap: anywhere`.
@@ -424,6 +444,9 @@ button for its form.
 - Gold pad rings: up to 12 pads that can be probed all have one. On a denser board only pads with a channel, both
   ends of the shown place, pads of the part or net the person chose, and the pad under the pointer or
   considered in Connections. Return pads have none, except under the pointer.
+- Without KiCad's board, or over an older result, a click on copper selects the net of the result's own copper. A net that
+  the design does not have is named in `.field-note` until the next click. "KiCad layers" (opacity) is left out where none
+  of KiCad's layers is drawn.
 - Impedance labels: the chosen net's, else at most 12 pieces more than 10% off their net's usual value.
 - 3D View opens with the long side across and all corners of the board in view, with and without results.
 - With reduced motion, current flow is still arrowheads every 2 mm. Play still works.

@@ -1,6 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { createApi, ApiError, NetworkError, isUnreachable, projectFromHash, isProjectHomeHash, matchesComponent, currentFindings, groupFindings, viewerProject, toBase64 } from './api'
 import type { Project } from './types'
+import { openRun } from './labOpenRunsTestRuns'
 import { pinTrace } from './labFirmware.fixtures.test-utils'
 
 test('uses the project notes endpoints with encoded names and mutation headers', async () => {
@@ -153,7 +154,10 @@ test('blocks viewer job and lab submissions before fetch', async () => {
   vi.stubGlobal('fetch', fetcher)
   const api = createApi('', () => false)
   await expect(api.startJob('board', 'r1', 'preview')).rejects.toMatchObject({ status: 403 })
-  await expect(api.labRun('board', 'r1', { voltage: 3.3 })).rejects.toMatchObject({ status: 403 })
+  for (const send of [
+    () => api.labRunStart('board', { id: 'x', revision: 'r1', settings: {} }, 1), () => api.labRunStop('board', 'x'),
+    () => api.labLimit('board', { max_seconds: 60 }), () => api.labFieldsStop('board', 'x'),
+  ]) await expect(send()).rejects.toMatchObject({ status: 403 })
   expect(fetcher).not.toHaveBeenCalled()
 })
 test('sends the request header on mutations', async () => {
@@ -168,6 +172,21 @@ test('reports a rejected fetch as an unreachable network error', async () => {
   expect(error).toBeInstanceOf(NetworkError)
   expect(error).toHaveProperty('message', 'Failed to fetch')
   expect(isUnreachable(error)).toBe(true)
+})
+test.each([200, 404])('reports an answer with status %i that is cut in the middle as an unreachable network error', async status => {
+  const cut = new ReadableStream<Uint8Array>({
+    start: body => body.enqueue(new TextEncoder().encode('{"state":')),
+    pull: body => body.error(new TypeError('terminated')),
+  }, { highWaterMark: 0 })
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(cut, { status })))
+  const error = await createApi('').labFields('board', 'one').catch((caught: unknown) => caught)
+  expect(error).toBeInstanceOf(NetworkError)
+  expect(isUnreachable(error)).toBe(true)
+})
+test('reports an answer that is shorter than announced as an unreachable network error', async () => {
+  const short = () => Promise.resolve(new Response('{"state":', { headers: { 'Content-Length': '400' } }))
+  vi.stubGlobal('fetch', vi.fn(short))
+  await expect(createApi('').labFields('board', 'one')).rejects.toBeInstanceOf(NetworkError)
 })
 test('treats gateway statuses as unreachable and ordinary failures as reachable', async () => {
   for (const status of [502, 503, 504]) {
@@ -194,12 +213,42 @@ test('inspects lab capabilities for the selected revision', async () => {
   expect(info.profile).toBe('led')
   expect(fetcher).toHaveBeenCalledWith('/api/projects/board/lab?revision=r%201', expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
 })
-test('runs a lab simulation with revision and settings', async () => {
-  const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ revision: 'r1', settings: { voltage: 3.3 }, status: 'simulated', engine: 'spice', axis: 'V', x: [], traces: [], checks: [], limitations: [], events: [] }), { status: 200 }))
+test('starts a simulation and tells its report from a run that goes on', async () => {
+  const report = { revision: 'r1', settings: { voltage: 3.3 }, status: 'simulated', engine: 'spice', axis: 'V', x: [], traces: [], checks: [], limitations: [], events: [] }
+  const run = openRun()
+  const fetcher = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify(report))).mockResolvedValueOnce(new Response(JSON.stringify({ run }), { status: 202 }))
   vi.stubGlobal('fetch', fetcher)
-  const report = await createApi('secret').labRun('board', 'r1', { voltage: 3.3 })
-  expect(report.status).toBe('simulated')
-  expect(fetcher).toHaveBeenCalledWith('/api/projects/board/lab', expect.objectContaining({ method: 'POST', body: JSON.stringify({ revision: 'r1', settings: { voltage: 3.3 } }), headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+  const request = { id: 'a'.repeat(32), revision: 'r1', settings: { voltage: 3.3 } }
+  await expect(createApi('secret').labRunStart('a/b', request, 1)).resolves.toEqual({ report })
+  expect(fetcher).toHaveBeenCalledWith('/api/projects/a%2Fb/lab?wait=1', expect.objectContaining({ method: 'POST', body: JSON.stringify(request), headers: expect.objectContaining({ Authorization: 'Bearer secret' }) }))
+  await expect(createApi('secret').labRunStart('a/b', request, 1)).resolves.toEqual({ run })
+})
+
+test('asks for open runs, stops them and changes the time limit', async () => {
+  const run = openRun()
+  const fetcher = vi.fn().mockImplementation(async () => new Response(JSON.stringify({ run, runs: [run], max_seconds: 1800, default_seconds: 600 })))
+  vi.stubGlobal('fetch', fetcher)
+  const api = createApi('')
+  const { signal } = new AbortController()
+  await expect(api.labOpenRuns('a/b', signal)).resolves.toMatchObject({ runs: [run], max_seconds: 1800 })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/lab/runs', expect.objectContaining({ signal }))
+  await expect(api.labOpenRun('a/b', 'x/1')).resolves.toMatchObject({ run })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/lab/runs/x%2F1', expect.anything())
+  await expect(api.labRunStop('a/b', 'x/1')).resolves.toEqual(run)
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/lab/runs/x%2F1/stop', expect.objectContaining({ method: 'POST' }))
+  await expect(api.labLimit('a/b', { max_seconds: 1800, run: 'x' })).resolves.toMatchObject({ max_seconds: 1800 })
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/lab/limit', expect.objectContaining({ method: 'POST', body: '{"max_seconds":1800,"run":"x"}' }))
+  for (const ask of [
+    () => api.labRunStart('a/b', { id: 'x', revision: 'r', settings: {} }, 1, signal), () => api.labOpenRun('a/b', 'x', signal), () => api.labRunStop('a/b', 'x', signal),
+    () => api.labLimit('a/b', { max_seconds: 60 }, signal), () => api.labResults('a/b', signal), () => api.labResult('a/b', 'x', signal),
+    () => api.labFields('a/b', 'x', signal), () => api.labFieldsRun('a/b', 'x', {}, signal), () => api.labFieldsStop('a/b', 'x', signal),
+    () => api.labFieldsData('a/b', 'x', signal), () => api.labTraces('a/b', 'x', signal),
+  ]) {
+    await ask()
+    expect(fetcher).toHaveBeenLastCalledWith(expect.any(String), expect.objectContaining({ signal }))
+  }
+  await api.labFieldsStop('a/b', 'r/1')
+  expect(fetcher).toHaveBeenLastCalledWith('/api/projects/a%2Fb/lab/results/r%2F1/fields/stop', expect.objectContaining({ method: 'POST' }))
 })
 
 test('decodes API error details and retains fallback messages', async () => {

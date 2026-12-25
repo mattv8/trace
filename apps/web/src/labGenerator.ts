@@ -72,7 +72,8 @@ const INITIAL_LEVELS: Record<GeneratorOutput, Partial<Generator['numbers']>> = {
 }
 
 const MAX_POINTS = 4096
-const MAX_SAMPLES = 100_000
+/** Of a new generator, so that a first run does not take long. */
+const MOST_INITIAL_PERIODS = 1000
 const SAMPLES_PER_PERIOD = 100
 const INITIAL_FREQUENCY = 10
 const HOLDS_A_NET_OHM = 1000
@@ -171,13 +172,9 @@ export function waveNumbers(wave: GeneratorWave, analysis: string): GeneratorNum
   return wave === 'sine' && analysis === 'ac' ? ['gen_amplitude'] : WAVE_NUMBERS[wave]
 }
 
-function highestFrequency(bench: GeneratorBench): number {
-  return MAX_SAMPLES / SAMPLES_PER_PERIOD / bench.recordedS
-}
-
-/** A switched-off generator whose units suit the length of the bench, so its first values can run there. */
+/** A switched-off generator whose units suit the length of the bench, so that its first values repeat only so often there. */
 export function newGenerator(bench: GeneratorBench): Generator {
-  const step = [0, 1].find(index => bench.analysis !== 'tran' || INITIAL_FREQUENCY * 10 ** (6 - 3 * index) <= highestFrequency(bench)) ?? 2
+  const step = [0, 1].find(index => bench.analysis !== 'tran' || INITIAL_FREQUENCY * 10 ** (6 - 3 * index) * bench.recordedS <= MOST_INITIAL_PERIODS) ?? 2
   return {
     on: false, wave: availableWaves(bench.analysis)[0], output: 'voltage', target: '', returnNet: bench.ground, replaces: '',
     numbers: { ...Object.fromEntries(Object.entries(NUMBERS).map(([key, { initial = '' }]) => [key, initial])) as Generator['numbers'], ...INITIAL_LEVELS.voltage },
@@ -314,11 +311,7 @@ function timingProblems(generator: Generator, bench: GeneratorBench): GeneratorP
   if (startsTooLate) {
     problems.push({ field: generator.wave === 'points' ? 'gen_points' : 'gen_delay_s', message: `This bench runs ${si(bench.durationS, 's')}. The signal starts later.`, blocks: true })
   }
-  if (period !== null && SAMPLES_PER_PERIOD * bench.recordedS / period > MAX_SAMPLES) {
-    const highest = highestFrequency(bench)
-    const limit = generator.wave === 'pulse' ? `a period of ${si(1 / highest, 's')} or more` : `up to ${si(highest, 'Hz')}`
-    problems.push({ field, message: `This bench records ${si(bench.recordedS, 's')}, enough samples for ${limit}.`, blocks: true })
-  } else if (period !== null && period > bench.durationS) {
+  if (period !== null && period > bench.durationS) {
     problems.push({ field, message: `This bench runs ${si(bench.durationS, 's')}. One period takes ${si(period, 's')}.`, blocks: false })
   }
   return [...problems, ...edgeWarnings(generator, bench, period)]

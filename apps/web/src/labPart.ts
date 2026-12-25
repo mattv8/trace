@@ -7,6 +7,8 @@ export type LabState = {
   fieldQuantity?: FieldQuantity; fieldScale?: FieldScale; boardMode?: BoardMode
   /** By bench. */
   channels?: Record<string, FieldChannel[]>
+  /** Ended runs whose entry the person has closed. */
+  dismissedRuns?: string[]
 }
 
 function isChannel(value: unknown): value is FieldChannel {
@@ -41,6 +43,7 @@ export function readLabState(key: string): LabState {
       ...(scale ? { fieldScale: scale } : {}),
       ...(state.boardMode === 'traces' || state.boardMode === 'model' ? { boardMode: state.boardMode } : {}),
       ...(channels ? { channels } : {}),
+      ...(Array.isArray(state.dismissedRuns) ? { dismissedRuns: state.dismissedRuns.filter(id => typeof id === 'string') } : {}),
     }
   } catch {
     return {}

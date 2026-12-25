@@ -3,7 +3,7 @@ import { changedChecks, checkWords, comparisonLine, faultReplayNotice, groupResu
 
 describe('source words', () => {
   it.each([
-    ['page', 'From this page'],
+    ['page', 'From the page'],
     ['agent', 'From an agent'],
     ['cli', 'From the command line'],
   ])('%s', (source, expected) => {

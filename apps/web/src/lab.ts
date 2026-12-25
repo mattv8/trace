@@ -125,5 +125,50 @@ export type LabReport = {
   coverage?: LabCoverage
 }
 
-export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState }
+export type LabResultSummary = { id: string; revision: string; created: string; source: 'page' | 'agent' | 'cli'; status: LabReport['status'] | null; engine: string | null; axis: string | null; settings: LabSettings | null; checks: { pass: number; fail: number; unknown: number }; check_status: Record<string, 'pass' | 'fail' | 'unknown'>; traces: string[]; points: number; waveform_sha256: string | null; fault_case?: string; stimulus_sha256?: string | null; fields?: FieldRunState; run_seconds?: number }
 export type LabStoredResult = { id: string; revision: string; created: string; source: LabResultSummary['source']; report: LabReport; additional_diagnostics?: LabDiagnostic[] }
+
+export type LabRunState = 'waiting' | 'running' | 'done' | 'stopped' | 'limit' | 'memory' | 'failed' | 'interrupted'
+export type LabRunReasonCode = 'STOPPED' | 'LIMIT' | 'MEMORY' | 'DISK' | 'INVALID' | 'CRASHED' | 'INTERRUPTED' | 'NOT_STORED'
+
+/** How far a run is on its axis. The unit is that of the axis, seconds for a transient. */
+export type LabRunReached = { axis: string; value: number; end: number }
+
+/** A run as the server tells it (lab_runs.py). Seconds count only while it works. */
+export type LabRun = {
+  id: string
+  revision: string
+  /** Shortened in the list of runs, complete in the answer for one run. */
+  settings: LabSettings
+  profile: LabProfile
+  source: LabResultSummary['source']
+  mine: boolean
+  /** Another member's name. */
+  by: string | null
+  stopped_by: string | null
+  state: LabRunState
+  ahead: number
+  created: string
+  /** Null until its turn came for the first time. A paused run is `waiting` and has started. */
+  started: string | null
+  ended: string | null
+  seconds: number
+  /** Null for a built-in circuit, which keeps its own limit. */
+  max_seconds: number | null
+  own_limit: boolean
+  /** Null while unknown, 1 only when the solver has ended. */
+  progress: number | null
+  reached: LabRunReached | null
+  needs_seconds: number | null
+  /** The id of the stored result. */
+  result: string | null
+  report_until: string | null
+  reason: { code: LabRunReasonCode; text: string } | null
+}
+
+export type LabRunRequest = { id: string; revision: string; settings: LabSettings; max_seconds?: number }
+/** The report if the run ended with one while the request waited, else the run. */
+export type LabRunAnswer = { report: LabReport; run?: undefined } | { run: LabRun; report?: undefined }
+export type LabRunList = { runs: LabRun[]; max_seconds: number; default_seconds: number }
+/** `report` only for a run whose result could not be stored, until `report_until`. */
+export type LabRunDetail = { run: LabRun; report?: LabReport }
