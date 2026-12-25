@@ -75,29 +75,25 @@ run as a local experiment rather than an exact replay of the recorded fixture.
 
 ## Run the oscillator and routed feed
 
-Generate three input files from the checked-in [oscillator](../examples/coupling/oscillator.json)
-and [plane-feed](../examples/interconnect/plane-feed/design.json) designs. Set
-`solver.reltol` to `1e-4` (`1e-5` in the finer loop) because the checked-in oscillator
-omits `reltol` and would otherwise run at `1e-3`. Both feed benches keep the 1 A pulsed
+Run all four plain corners directly from the checked-in [oscillator](../examples/coupling/oscillator.json).
+For the two feed comparisons, combine it with the [plane-feed](../examples/interconnect/plane-feed/design.json)
+design as shown below. Both inherit the oscillator's `solver.reltol` of `1e-4`
+(`1e-5` in the finer loop). The earlier `1e-3` results are historical.
+Both feed benches keep the 1 A pulsed
 neighbour at J2, the 20 mΩ mated contact and the AP2112 regulator, while the ideal bench
 removes the extracted interconnect and drops pad-specific load and probe locations so the
 `V5` net collapses to one node.
 
 <details>
-<summary>Generate the three clock and feed inputs</summary>
+<summary>Generate the extracted and ideal feed inputs</summary>
 
 ```sh
 uv run --frozen python - <<'PY'
 import json
-from copy import deepcopy
 from pathlib import Path
 
-clock = json.loads(Path("examples/coupling/oscillator.json").read_text())
-clock["simulation_spec"]["testbenches"][0]["solver"] = {"reltol": 1e-4}
-Path("clock.json").write_text(json.dumps(clock))
-
+board = json.loads(Path("examples/coupling/oscillator.json").read_text())
 feed = json.loads(Path("examples/interconnect/plane-feed/design.json").read_text())
-board = deepcopy(clock)
 spec = board["simulation_spec"]
 feed_spec = feed["simulation_spec"]
 parts = [part for part in board["components"] if part["ref"] != "J1"]
@@ -155,7 +151,7 @@ and hits the 60,000-step cap at 8.333… µs instead of the requested 4× refine
 ```sh
 osc_build=firmware/esp32_guest/lab_oscillator/.pio/build/lab-oscillator
 for corner in nominal slow fast wide; do
-  uv run --frozen python -m tracecad.sim.firmware.couple clock.json \
+  uv run --frozen python -m tracecad.sim.firmware.couple examples/coupling/oscillator.json \
     --build "$osc_build" --image trace-emulator:local --work "$PWD/replay-work" \
     --solvers 2 --corner "$corner" --report "clock-$corner-report.json"
 done

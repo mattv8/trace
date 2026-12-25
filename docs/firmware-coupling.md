@@ -314,11 +314,15 @@ rule out an error shared by both loops.
 
 We compared the oscillator with the RC calculation starting at the first drive after boot, using the capacitor's charge
 then and the firmware's response time to each edge. This tests how errors build up **after boot**, not the absolute
-time of boot. With 50 µs steps and `reltol` at 0.001, the largest error in a shown edge over the four corners was
+time of boot. In the historical runs with 50 µs steps and `reltol` at 0.001, the largest error in a shown edge over the four corners was
 10.24 µs on ngspice 45.2 and 0.65 µs on 47. On 45.2 the corrected time missed the RC calculation by as much as
 16.49 µs, more than the 5 µs allowance. The frequency and voltage checks still passed in the RC calculation.
 
-On 45.2 we repeated the two loops with `solver.reltol` set to 0.0001. The largest shown error fell to 0.61 µs.
+The [oscillator example](../examples/coupling/oscillator.json) now sets `solver.reltol` to 0.0001.
+With this input and the verifier at `20151d03`, native Linux ngspice 45.2 closed all four corners
+and both [feed comparisons](firmware-replay.md#run-the-oscillator-and-routed-feed). All 18 checks
+passed: frequency between 51 and 83 Hz and capacitor voltage between 0.79 and 2.51 V.
+The largest shown error over the four plain corners fell to 0.611 µs.
 Each pair below gives the error in µs at **0.001 → 0.0001**. Positive means late. The last column includes
 every edge in the run, so an earlier miss counts even if the last edge is close.
 
@@ -329,12 +333,13 @@ every edge in the run, so an earlier miss counts even if the last edge is close.
 | Slow | 18 | +6.492 → −0.452 | +5.323 → +0.179 | 5.323 → 1.313 |
 | Wide | 16 | +7.654 → −0.165 | +2.362 → +3.661 | 2.890 → 4.304 |
 
-Even the tighter setting made the worst corrected error larger at `wide`. Check each corner. Leave room in a timing
-check for the number of dependent edges times the error of one edge, or use ngspice 47 and check convergence there.
+At `wide` the tighter setting **increased** the largest corrected error from 2.890 to 4.304 µs.
+The ideal feed gave a peak error of 0.202 µs before correction and 2.725 µs after it.
+Check each corner and leave room for error to accumulate across dependent edges.
 
-**Historical comparison: a small shift with fixed outputs can hide a large one in the loop.** We also powered the oscillator through
-an extracted copper feed. At 25 µs steps and `reltol` 0.0001 on 45.2, the finer solver moved no input by more than
-0.192 µs with the outputs fixed. In its own loop, enable moved by 0.003 µs, the first comparator edge by 200.041 µs
+**A small shift with fixed outputs can hide a large one in the loop.** With the extracted copper feed,
+25 µs steps and `reltol` 0.0001 on 45.2, the largest input shift with the outputs fixed
+was about 0.192 µs. In the finer solver's own loop, enable moved by 0.003 µs, the first comparator edge by 200.041 µs
 and the last by 214.086 µs. The report gives the finer input shifts, not the finer output times. It cannot tell us
 exactly when during boot or the firmware's response the difference arose.
 
@@ -342,17 +347,18 @@ The table gives **peak absolute errors in µs**, shown → corrected, against th
 uses the shown first drive after boot as the start. The second measures intervals from the first comparator edge,
 so a shift shared by all comparator edges cancels.
 
-| `reltol` | From the first drive | From the first comparator edge | `known_to_s` in µs |
+| `reltol` and refinement used | From the first drive | From the first comparator edge | `known_to_s` in µs |
 |---|---:|---:|---:|
-| 0.001 | 15.677 → 290.689 | 15.681 → 23.854 | 281.676 |
-| 0.0001 | 0.309 → 286.818 | 0.313 → 20.100 | 292.055 |
+| 0.001, historical requested ratio 4 | 15.677 → 290.689 | 15.681 → 23.854 | 281.676 |
+| 0.0001, historical requested ratio 4 | 0.309 → 286.818 | 0.313 → 20.100 | 292.055 |
+| 0.0001, measured effective ratio 3 | 0.309 → 322.632 | 0.313 → 22.574 | 327.937 |
 
-At 0.0001, the interval to edge 18 was only 0.311 µs too long before correction. Its shift between loops exceeded
-the first edge's by 14.842 µs. Adding 4/3 of that difference gave 20.100 µs. These historical corrections used
-the requested ratio of 4. The sample budget limited the finer maximum step to 8.333 µs instead of 6.25 µs,
-so the effective ratio is 3 and the correction factor should be 3/2. The RC calculation confirms the frequency
-and voltage checks at both extremes of the simulated rail. It does not establish 5 µs timing accuracy. The
-changed correction moves the outputs in the margin tests, so both 25 µs verdicts need fresh verification.
+The sample budget limited the finer maximum step to 8.333… µs instead of 6.25 µs.
+The last row comes from a fresh run using the achieved ratio of 3 and a correction factor of 3/2,
+instead of 4/3. The RC comparison used both extremes of the simulated rail. Even after removing
+the shift shared by the comparator edges, the corrected peak exceeds 5 µs. All six reports
+give `known_to_s` greater than 5 µs. The checks establish frequency and voltage swing for
+these cases, **not** 5 µs absolute timing accuracy.
 
 ### What `closed` leaves out
 

@@ -167,7 +167,7 @@ level of a pad whose state is unknown.
 
 | Real firmware on | Verdict |
 |---|---|
-| Oscillator example, four corners | Historical `closed` results lack a frequency reading for the repeat. The revised verifier checks that reading too |
+| Oscillator example, four corners, plus ideal and extracted feeds | All six `closed` on native Linux ngspice 45.2. All 18 frequency and voltage swing checks passed |
 | Pump example, all five corners | Historical results only: the finer step was capped. A new verdict is needed |
 | Garage circuit with feedback from its door contact, three corners, and with a stalled processor core | `closed` |
 | Built-in garage circuit that loses its supply | Historical nominal loss during a command `closed` at the larger budget. [Two other scenarios remain inconclusive](#what-does-not-pass) |
@@ -190,11 +190,18 @@ See [how to run a guest](firmware-coupling.md#run-an-example) and
 The [frequency regression tests](../tests/test_coupling_frequency.py) run without an emulator:
 `uv run --frozen pytest -q tests/test_coupling_frequency.py`.
 
-The 5 µs agreement check does not guarantee 5 µs accuracy. The 60,000-step limit can prevent the finer
-run from taking the requested steps. Using the requested ratio in that case can make a missed deadline
-look like a pass. The earlier pump, routed-feed and packaged garage comparisons need new verdicts.
-For example, a 25 µs step in the routed-feed oscillator became 8.33 µs rather than 6.25 µs. The built-in
-7 s loss-of-supply cases use a different path and did halve the step from 250 to 125 µs.
+The six direct runs used the verifier at `20151d03` and the oscillator input now checked in.
+Each repeated the nominal loop and checked 17 variants. All 4,298 observations covered the
+required window. Tightening `reltol` from the historical `1e-3` to `1e-4` reduced the largest
+raw edge error across the four plain corners from 10.244 to 0.611 µs. At `wide`, the largest
+**corrected** error increased from 2.890 to 4.304 µs.
+
+With extracted copper, the 60,000-step budget limited refinement to 25 → 8.333… µs.
+The effective ratio was 3, so the correction factor was 3/2. The peak error against the
+[RC calculation](firmware-coupling.md#when-each-edge-causes-the-next) went from 0.309 to
+322.632 µs measured from the first drive, or 0.313 to 22.574 µs relative to the first comparator
+edge. `known_to_s` was 327.937 µs. The 5 µs agreement check does not guarantee 5 µs accuracy.
+The built-in 7 s loss cases use a separate path, with 250 → 125 µs steps.
 
 Instructions
 run at a fixed rate, so the length of a computation and of a boot is not that of a chip. Pads
