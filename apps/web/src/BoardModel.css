@@ -1,0 +1,11 @@
+.viewer-model { position: relative; }
+.board-marks { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
+.board-mark { position: absolute; top: 0; left: 0; box-sizing: border-box; }
+.board-mark-off { display: none; }
+.board-mark-pad { border: 2px solid var(--field-pad); border-radius: 50%; }
+.board-mark-pad[data-pointed='true'] { background: color-mix(in srgb, var(--field-pad) 45%, transparent); }
+.board-mark-gap { border: 2px solid var(--overlay-mark); border-radius: 50%; }
+.board-mark-place { border: 1.5px dashed var(--overlay-mark); border-radius: 50%; }
+.board-mark-flag { width: 16px; height: 15px; color: var(--color-canvas); font-size: var(--text-xs); font-weight: 700; line-height: 15px; text-align: center; }
+.board-mark-label { padding: 0 5px; background: color-mix(in srgb, var(--color-widget) 93%, transparent); color: var(--overlay-mark); font-size: var(--text-sm); font-weight: 600; line-height: 18px; white-space: nowrap; }
+.board-model-note { position: absolute; inset: auto var(--gutter) calc(var(--h-zoombar) + var(--gutter) * 2); margin: 0; color: var(--color-text-secondary); font-size: var(--text-sm); text-align: center; pointer-events: none; }

@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { touchesLayer, type BoardGeometry, type BoardPad } from './boardGeometry'
-import { isCopper, stackOrder } from './layoutView'
+import { kicadOpacity } from './boardView'
+import { isCopper, stackOrder, type LayoutLayer } from './layoutView'
 import type { Assets } from './useLayerAssets'
 import type { LayoutView, Point } from './useLayoutView'
 import type { Component } from './types'
@@ -48,23 +49,66 @@ export function netShapes(board: BoardGeometry, net: string, view: LayoutView) {
   }
 }
 
-interface CanvasProps { assets: Assets; view: LayoutView; components: Component[]; selected: string; selectedNet?: string | null; highlightedRefs?: string[]; showSelection: boolean; zoom: number; onSelect: (ref: string) => void; onNet: (net: string) => void }
-const Drawing = memo(function Drawing({ assets, view, components, selected, selectedNet, highlightedRefs = [], showSelection, zoom, onSelect, onNet, pixelsPerUnit }: CanvasProps & { pixelsPerUnit: number }) {
+interface CanvasProps { assets: Assets; view: LayoutView; components: Component[]; selected: string; selectedNet?: string | null; highlightedRefs?: string[]; showSelection: boolean; zoom: number; onSelect: (ref: string) => void; onNet: (net: string) => void
+  /** Part marks and click targets only, over a result; LayoutImages draws the rest beneath it. */
+  marksOnly?: boolean
+  describedBy?: string }
+
+function shownLayers(view: LayoutView): LayoutLayer[] {
+  const order = stackOrder(view.layers, view.flipped).filter(layer => view.isVisible(layer.name) || view.focus === layer.name)
+  const focus = order.find(layer => layer.name === view.focus && layer.name !== 'Edge.Cuts')
+  return focus ? [...order.filter(layer => layer !== focus && layer.name !== 'Edge.Cuts'), focus, ...order.filter(layer => layer.name === 'Edge.Cuts')] : order
+}
+
+function KicadImages({ assets, view, opacityOf }: { assets: Assets; view: LayoutView; opacityOf: (name: string) => number }) {
+  const [x, y, width, height] = assets.viewBox
+  return shownLayers(view).map(layer => { const asset = assets.assets[layer.name]; return asset && !asset.empty ? <image key={layer.name} data-layer-image={layer.name} href={asset.url} x={x} y={y} width={width} height={height} opacity={opacityOf(layer.name)} /> : null })
+}
+
+const mirror = ([x, , width]: Assets['viewBox'], flipped: boolean) => flipped ? `translate(${2 * x + width} 0) scale(-1 1)` : undefined
+
+/** KiCad's images beneath a result. The selected net gets an outline, so that it never covers the colours. */
+export function LayoutImages({ assets, view, selectedNet, opacity, pixelsPerMm }: { assets: Assets; view: LayoutView; selectedNet: string; opacity: number; pixelsPerMm: number }) {
+  const [x, y, width, height] = assets.viewBox
+  const shapes = selectedNet && assets.board ? netShapes(assets.board, selectedNet, view) : null
+  const around = NET_OUTLINE_PX * 2 / Math.max(pixelsPerMm, 0.0001)
+  return <svg className="layout-canvas" aria-hidden="true" viewBox={assets.viewBox.join(' ')}>
+    <g transform={mirror(assets.viewBox, view.flipped)}>
+      <KicadImages assets={assets} view={view} opacityOf={name => kicadOpacity(name, view.focus, opacity)} />
+      {shapes && <>
+        <mask id="field-net-mask" maskUnits="userSpaceOnUse" x={x} y={y} width={width} height={height}>
+          <NetCopper shapes={shapes} colour="#fff" around={around} />
+          <NetCopper shapes={shapes} colour="#000" around={0} />
+        </mask>
+        <rect data-net-highlight="true" className="field-net-outline" x={x} y={y} width={width} height={height} mask="url(#field-net-mask)" />
+      </>}
+    </g>
+  </svg>
+}
+
+const NET_OUTLINE_PX = 1.5
+
+function NetCopper({ shapes: { tracks, pads, vias }, colour, around }: { shapes: ReturnType<typeof netShapes>; colour: string; around: number }) {
+  return <g fill={colour} stroke={colour} strokeLinejoin="round" strokeWidth={around}>
+    {tracks.map((track, i) => <path key={`t${i}`} d={track.d} fill="none" strokeWidth={track.width + around} strokeLinecap="round" />)}
+    {pads.map((pad, i) => <path key={`p${i}`} d={pad.d} />)}
+    {vias.map((via, i) => <circle key={`v${i}`} cx={via.x} cy={via.y} r={via.size / 2} />)}
+  </g>
+}
+
+const Drawing = memo(function Drawing({ assets, view, components, selected, selectedNet, highlightedRefs = [], showSelection, zoom, onSelect, onNet, marksOnly = false, pixelsPerUnit }: CanvasProps & { pixelsPerUnit: number }) {
   const board = assets.board
   const { partBoxes, partPads } = useMemo(() => {
     const pads = new Map<string, BoardPad[]>()
     for (const pad of board?.pads ?? []) pads.set(pad.ref, [...(pads.get(pad.ref) ?? []), pad])
     return { partBoxes: new Map(board?.parts.map(part => [part.ref, part])), partPads: pads }
   }, [board])
-  const order = stackOrder(view.layers, view.flipped).filter(layer => view.isVisible(layer.name) || view.focus === layer.name)
-  const focus = order.find(layer => layer.name === view.focus && layer.name !== 'Edge.Cuts')
-  const ordered = focus ? [...order.filter(layer => layer !== focus && layer.name !== 'Edge.Cuts'), focus, ...order.filter(layer => layer.name === 'Edge.Cuts')] : order
-  const shapes = selectedNet && board ? netShapes(board, selectedNet, view) : undefined
+  const shapes = !marksOnly && selectedNet && board ? netShapes(board, selectedNet, view) : undefined
   const colour = (layer: string) => assets.states[layer]?.colour ?? 'var(--color-text-strong)'
   const parts = components.map(component => ({ component, box: clipToBoard(partBoxes.get(component.ref) ?? { x: component.x - 1, y: component.y - 1, width: 2, height: 2 }, assets.viewBox) })).sort((a, b) => b.box.width * b.box.height - a.box.width * a.box.height)
   const fontSize = 11 / Math.max(pixelsPerUnit * zoom, 0.0001)
   return <>
-    {ordered.map(layer => { const asset = assets.assets[layer.name]; return asset && !asset.empty ? <image key={layer.name} data-layer-image={layer.name} href={asset.url} x={assets.viewBox[0]} y={assets.viewBox[1]} width={assets.viewBox[2]} height={assets.viewBox[3]} opacity={layerOpacity(layer.name, view.focus, !!selectedNet)} /> : null })}
+    {!marksOnly && <KicadImages assets={assets} view={view} opacityOf={name => layerOpacity(name, view.focus, !!selectedNet)} />}
     {shapes && <g data-net-highlight="true" className="layout-net-highlight">
       {shapes.zones.map((zone, i) => <path key={`z${i}`} d={zone.d} fill={colour(zone.layer)} opacity={0.3} />)}
       {shapes.tracks.map((track, i) => <path key={`t${i}`} d={track.d} fill="none" stroke={colour(track.layer)} strokeWidth={track.width} strokeLinecap="round" />)}
@@ -111,8 +155,8 @@ export function LayoutCanvas(props: CanvasProps) {
   }
   const points = view.points.length === 1 && preview ? [...view.points, preview] : view.points
   const [x, y, width, height] = assets.viewBox
-  return <svg ref={svg} className="layout-canvas" role="group" aria-label="Interactive KiCad PCB render" viewBox={assets.viewBox.join(' ')}>
-    <g ref={root} transform={view.flipped ? `translate(${2 * x + width} 0) scale(-1 1)` : undefined}>
+  return <svg ref={svg} className="layout-canvas" role="group" aria-label="Interactive KiCad PCB render" aria-describedby={props.describedBy} viewBox={assets.viewBox.join(' ')}>
+    <g ref={root} transform={mirror(assets.viewBox, view.flipped)}>
       <Drawing {...props} pixelsPerUnit={pixelsPerUnit} />
       {view.measuring && <>
         <g data-measure="true" className="layout-measure">
