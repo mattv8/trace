@@ -115,7 +115,8 @@ def place(shared, number=1):
 
 def backend_for(shared, process, number=1):
     backend = execution.service_backend(place(shared, number), process.binary, shared.parent / "store")
-    wait_until(backend.idle)
+    wait_until(lambda: process.poll() is not None or backend.idle())
+    assert process.poll() is None, process.stderr.read().decode()
     assert backend.hold()  # Its lock stays open from now on.
     return backend
 
