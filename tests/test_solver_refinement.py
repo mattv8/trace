@@ -9,6 +9,7 @@ from tracecad.sim import models, service
 from tracecad.sim.backends import ngspice
 from tracecad.sim.firmware.circuit import BenchCircuit
 from tracecad.sim.firmware.distances import Errors, too_small
+from tracecad.sim.firmware.locate import SolverFailure
 from tracecad.sim.firmware.variants import NOMINAL, REFINED
 from tracecad.sim.matrix import Case
 from tracecad.sim.study import testbench
@@ -44,6 +45,11 @@ def reltol(deck):
     return float(option[1]) if option else None
 
 
+def max_step(deck):
+    directive = next(line for line in deck.splitlines() if line.startswith(".tran "))
+    return float(directive.split()[-1])
+
+
 def study_decks(design, monkeypatch):
     study = Study.model_validate({
         "id": "study", "bench": "b", "one_at_a_time": {}, "parameters": [{
@@ -64,6 +70,7 @@ def test_study_refines_the_emitted_tolerance(fuse, solver, first, finer, monkeyp
     decks = study_decks(circuit(fuse, **({"solver": solver} if solver else {})), monkeypatch)
     assert reltol(decks[0]) == first
     assert reltol(decks[1]) == pytest.approx(finer, rel=1e-12, abs=0)
+    assert [max_step(deck) for deck in decks] == [2e-6, 5e-7]
 
 
 @pytest.mark.parametrize(("analysis", "sweep"), [
@@ -78,7 +85,8 @@ def test_study_refines_tolerance_without_a_time_step(analysis, sweep, monkeypatc
     assert reltol(decks[1]) == pytest.approx(5e-6, rel=1e-12, abs=0)
 
 
-def observe_coupling(design, monkeypatch, *, supply=(3.3, 3.3, 3.3, 3.3, 3.3)):
+def observe_coupling(design, monkeypatch, *, corner="nominal", reltol_ratio=10,
+                     supply=(3.3, 3.3, 3.3, 3.3, 3.3)):
     def samples(compiled, bench, *, timeout_s):
         end = bench["duration_s"]
         times = [0.0, end / 4, end / 2, 3 * end / 4, end]
@@ -90,7 +98,7 @@ def observe_coupling(design, monkeypatch, *, supply=(3.3, 3.3, 3.3, 3.3, 3.3)):
     monkeypatch.setattr(ngspice, "run", samples)
     observations = []
     for variant in (NOMINAL, REFINED):
-        wired = BenchCircuit(design, coupling(), "nominal", variant)
+        wired = BenchCircuit(design, coupling(reltol_ratio=reltol_ratio), corner, variant)
         observations.append((wired, wired._observe(wired._driven_bench([], ()))))
     return observations
 
@@ -100,6 +108,41 @@ def test_firmware_refines_the_emitted_tolerance(fuse, solver, first, finer, monk
     (_, nominal), (_, refined) = observe_coupling(circuit(fuse, **({"solver": solver} if solver else {})), monkeypatch)
     assert reltol(nominal.solution.compiled["deck"]) == first
     assert reltol(refined.solution.compiled["deck"]) == pytest.approx(finer, rel=1e-12, abs=0)
+
+
+def test_finer_firmware_accepts_a_null_binding_digest(monkeypatch):
+    design = circuit(True)
+    design["simulation_spec"]["bindings"]["R1"]["digest"] = None
+    (_, nominal), (_, refined) = observe_coupling(design, monkeypatch)
+    assert reltol(nominal.solution.compiled["deck"]) == 1e-5
+    assert reltol(refined.solution.compiled["deck"]) == pytest.approx(1e-6, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize(("ratio", "finer"), [(4, 2.5e-6), (200, 1e-7)])
+def test_firmware_honors_the_declared_tolerance_ratio_until_the_floor(ratio, finer, monkeypatch):
+    (_, nominal), (_, refined) = observe_coupling(circuit(True), monkeypatch, reltol_ratio=ratio)
+    assert reltol(nominal.solution.compiled["deck"]) == 1e-5
+    assert reltol(refined.solution.compiled["deck"]) == pytest.approx(finer, rel=1e-12, abs=0)
+
+
+def test_firmware_refinement_resolves_the_named_corner(monkeypatch):
+    # The other corner cannot resolve. It is not part of either solve of "hot".
+    design = circuit(True, corners=[
+        {"id": "other", "parameters": {"R1": {"unrecognized": 1}}},
+        {"id": "hot", "parameters": {"R1": {"value": 20_000}}},
+    ])
+    (_, nominal), (_, refined) = observe_coupling(design, monkeypatch, corner="hot")
+    for observation, tolerance in ((nominal, 1e-5), (refined, 1e-6)):
+        compiled = observation.solution.compiled
+        assert compiled["models"]["R1"]["parameters"]["value"] == 20_000
+        assert reltol(compiled["deck"]) == pytest.approx(tolerance, rel=1e-12, abs=0)
+
+
+def test_finer_firmware_turns_a_binding_error_into_a_solver_failure():
+    design = circuit(True)
+    design["simulation_spec"]["bindings"]["R1"]["digest"] = "0" * 64
+    with pytest.raises(SolverFailure, match="model digest mismatch"):
+        BenchCircuit(design, coupling(), "nominal", REFINED)
 
 
 @pytest.mark.parametrize("fuse", [False, True], ids=["no-fuse", "fuse"])

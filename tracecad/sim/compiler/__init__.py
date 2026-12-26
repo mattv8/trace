@@ -11,7 +11,7 @@ from .guards import lower_guards
 from .pads import emit_pads
 from .passives import PASSIVES, bias_guard, check_series, emit_passive
 from .start import DeclaredStart
-from .stimuli import assumptions, coarse, emit, requested_reltol, tightened
+from .stimuli import assumptions, coarse, effective_reltol, emit, tightened
 
 
 @dataclass(frozen=True)
@@ -214,9 +214,8 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
 
 def refinement_baseline(design: dict, bench: dict, corner: dict) -> float:
     """Find the tolerance of the original solve without building a deck just to refine it."""
-    models = {part.ref: part.manifest for part in resolve_elements(design, corner)} if bench["analysis"] == "tran" else {}
-    lowered, _ = tightened(bench, models)
-    return requested_reltol(lowered)
+    parts = resolve_elements(design, corner) if bench["analysis"] == "tran" else []
+    return effective_reltol(bench, parts)
 
 
 def emit_part(assembly: Assembly, index: int, part: Element) -> list[str]:
@@ -248,7 +247,7 @@ def assemble(design: dict, bench: dict, corner: dict) -> Assembly:
         lines.append(f".temp {corner['temperature_c']:.17g}")
     try:
         bench, located = _attach(design, bench, nodes, wiring.pins)
-        bench, tolerances = tightened(bench, models)
+        bench, tolerances = tightened(bench, parts)
         stimuli, names, directive = emit(bench, corner, located)
         if not bench.get("digital"):
             _check_islands(parts, bench, located, faults, wiring.links, corner.get("load_scale"))

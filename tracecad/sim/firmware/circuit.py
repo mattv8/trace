@@ -139,26 +139,30 @@ class BenchCircuit:
             raise ValueError(f"HORIZON: a coupled bench lasts at most {MAX_HORIZON_S:g} s")
         if (bench.get("solver") or {}).get("record_from_s"):
             raise ValueError("RECORDING: a coupled bench is recorded from time zero")
-        corners = bench.get("corners") or [{"id": "nominal"}]
-        corner = next((item for item in corners if item["id"] == self._corner), None)
-        if corner is None:
+        if self._corner not in [corner["id"] for corner in bench.get("corners") or [{"id": "nominal"}]]:
             raise ValueError("UNKNOWN_CORNER: select a declared corner")
         bench = deepcopy(bench)
         voltage_reltol = requested_reltol(bench)
         if self._variant.refined:
-            bench["solver"] = self._finer(bench, corner)
+            bench["solver"] = self._finer()
             # A device's solver setting must not shrink the room a firmware input or supply needs at a level.
             voltage_reltol = max(voltage_reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
         return bench, voltage_reltol
 
-    def _finer(self, bench: dict, corner: dict) -> dict:
-        solver = {key: value for key, value in (bench.get("solver") or {}).items() if value is not None}
+    def _finer(self) -> dict:
+        design = {**self._design, "simulation_spec": self._spec}
+        try:
+            case = service.prepare(design, {"bench": self._coupling["bench"], "corner": self._corner})
+            reltol = refinement_baseline(case.design, case.bench, case.corner)
+        except ValueError as error:
+            raise SolverFailure(str(error)) from error
+        bench = case.bench
+        solver = dict(bench.get("solver", {}))
         largest = solver.get("max_step_s", bench["step_s"])
         solver["max_step_s"] = max(largest / self._coupling["step_ratio"],
                                    bench["duration_s"] / (_REFINED_SHARE * MAX_SAMPLES))
         if largest / solver["max_step_s"] < _SMALLEST_REFINEMENT:
             raise SolverFailure("REFINEMENT: the sample budget leaves no room for a finer solver step")
-        reltol = refinement_baseline(self._design, {**bench, "solver": solver}, corner)
         solver["reltol"] = max(reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
         return solver
 

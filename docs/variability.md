@@ -193,9 +193,10 @@ Then come the bounds and the methods:
 - **Finer solver settings** separate the circuit from its numerics. The worst cases
   of each bound and method are solved again with a tenth of the `reltol` used in the
   first solve, including any tightening a part required, down to a floor of `1e-7`.
-  A transient also uses a quarter of the maximum step. The report uses the largest
-  margin change it finds in those cases as an estimate for the bound. Other cases
-  can be further off ([how far to trust it](#how-far-to-trust-it)).
+  A transient also uses a quarter of the maximum step. At the floor only the
+  step can get smaller; an analysis without steps has no finer check there.
+  The report uses the largest margin change it finds in those cases as an estimate
+  for the bound. Other cases can be further off ([how far to trust it](#how-far-to-trust-it)).
 - **Margins by method** show the lowest margin among the cases that each one asked
   for. If `search` is much lower than `extremes`, inputs interact or the worst case
   lies between the bounds.
@@ -385,8 +386,9 @@ differed by up to 0.17 mV. These numbers describe this board. They are no bound 
 
 A study only refines its worst cases, so it can miss a dip in another case. A smaller `reltol`
 can improve agreement with a finer reference without removing a trapezoidal dip. For a voltage
-margin below 1 mV on this board, solve that case with a smaller `max_step_s` and a tighter `reltol`,
-then repeat with `method` set to `gear`. Two runs with the same method can show the same dip.
+margin below 1 mV on this board, solve that case with a smaller `max_step_s` and a `reltol` below
+the `1e-5` the board already gets, such as `1e-6`, then repeat with `method` set to `gear`.
+Two runs with the same method can show the same dip.
 
 | Checked | Against | Result |
 |---|---|---|
