@@ -399,7 +399,7 @@ an upper bound. What this means for the server:
 
 After a Lab run, `worker` calculates the currents and fields on the board, one
 calculation at a time for the whole site. A long one holds up those of other
-projects; the page says how many go first. Members of its project can stop it.
+projects; the page says how many go first. Owners and editors of its project can stop it.
 
 - **Time:** the limit of the project holds for each calculation. At the limit a
   calculation keeps the best result it has.

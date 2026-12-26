@@ -113,8 +113,8 @@ so you can close the page. A run of a local agent (`tracecad mcp`) or of the com
 ends with that program, and a restart of the server ends the runs of the server. They are
 then `interrupted` and do not start again by themselves.
 
-Members of a project see each other's runs and may stop them. Runs with imported private
-models appear neither on the page nor to hosted agents, and their results are not stored.
+Members of a project see each other's runs; owners and editors may stop them. Runs with
+imported private models appear neither on the page nor to hosted agents, and their results are not stored.
 
 ## Agent workflow
 
