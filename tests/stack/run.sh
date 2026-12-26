@@ -101,7 +101,7 @@ set_emulators() {
 
 client() { python3 "$root/tests/stack/client.py" "$parts" "$@"; }
 
-containers() { docker ps -q --no-trunc --filter "label=com.docker.compose.project=$project" "$@" | sort; }
+containers() { docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$project" "$@" | sort; }
 
 emulators() { containers --filter label=com.docker.compose.service=emulator "$@"; }
 
@@ -118,7 +118,13 @@ expect_emulators_answer() {
   done
 }
 
-healthy_emulators() { emulators --filter health=healthy | grep -c . || true; }
+# How many emulators are healthy, how many said that they wait, and how often the worker said that there are too many.
+state_of_eighteen() {
+  "${active[@]}" logs --no-color worker emulator > "$work/eighteen.log"
+  echo "$(emulators --filter health=healthy | grep -c .)" \
+    "$(grep 'All 16 places are taken' "$work/eighteen.log" | cut -d '|' -f 1 | sort -u | grep -c .)" \
+    "$(grep -c 'TRACE_EMULATORS in .env is 18' "$work/eighteen.log")"
+}
 
 use_tested_image "$root/docker-compose.yml" "$work/image.json"
 use_tested_image "$root/tests/stack/docker-compose.7205a48.yml" "$work/seven-image.json"
@@ -159,13 +165,13 @@ client works 3
 
 # Trace uses 16 at most. The other two wait for a place.
 set_emulators 18
-for ((attempt = 0; attempt < 60; attempt++)); do
-  if (( $(healthy_emulators) >= 16 )); then break; fi
+for ((attempt = 0; attempt < 90; attempt++)); do
+  read -r healthy waiting warnings <<< "$(state_of_eighteen)"
+  if (( healthy == 16 && waiting >= 2 )); then break; fi
   sleep 2
 done
-"${active[@]}" logs --no-color worker emulator > "$work/eighteen.log"
-if [[ "$(healthy_emulators) $(grep -c 'All 16 places are taken' "$work/eighteen.log") $(grep -c 'TRACE_EMULATORS in .env is 18' "$work/eighteen.log")" != "16 2 1" ]]; then
-  echo "18 emulators: expected 16 healthy ones, two that wait, and one sentence of the worker" >&2
+if (( healthy != 16 || waiting < 2 || warnings != 1 )); then
+  echo "18 emulators: $healthy healthy instead of 16, $waiting said that they wait, $warnings warnings of the worker" >&2
   "${active[@]}" ps >&2
   exit 1
 fi

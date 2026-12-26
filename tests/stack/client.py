@@ -16,9 +16,10 @@ URL = os.environ["TRACE_PUBLIC_URL"]
 PASSWORD = os.environ["STACK_PASSWORD"]
 PARTS = Path(sys.argv[1])
 SCENARIOS = json.loads(Path(__file__).with_name("scenarios.json").read_text())
-LONG_RUN_NS = 120_000_000_000  # Above 10 s a run is a long one. This one still works when the impedance request comes.
-SHORTEST_LONG_RUN_NS = 11_000_000_000
+ENDLESS_RUN_NS = 3600_000_000_000  # No machine gets to its end during this test.
+LONG_RUN_NS = 11_000_000_000  # Above 10 s a run is a long one.
 SHORT_RUN_NS = 1_000_000_000
+IMPEDANCE_WAITS_SECONDS = 5
 CLIENT = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
@@ -65,12 +66,13 @@ def design(name, component):
 
 def wait_for(path, predicate, timeout=150):
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         value = request(path)
         if predicate(value):
             return value
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Timed out after {timeout} s waiting for {path}. Its last answer: {json.dumps(value)[:4000]}")
         time.sleep(1)
-    raise RuntimeError(f"Timed out waiting for {path}")
 
 
 class SessionWatch:
@@ -299,14 +301,15 @@ def qualify(name):
 
 
 def leave_waiting(name, note):
-    """Two long runs of a member work at once. A third one waits, and its path goes into the file `note`."""
-    working = [start(name, LONG_RUN_NS) for _ in range(2)]
+    """A member may have two long runs at once. They work side by side, or in turn on a small machine, where the second one
+    begins after a minute. A third one waits, and its path goes into the file `note`."""
+    working = [start(name, ENDLESS_RUN_NS) for _ in range(2)]
     for path in working:
         wait_for(path, lambda value: value["run"]["started"])
-    waiting = start(name, SHORTEST_LONG_RUN_NS)
+    waiting = start(name, LONG_RUN_NS)
     wait_for(waiting, lambda value: value["run"]["waits_for"] == "member")
     note.write_text(json.dumps({"working": working, "waiting": waiting}))
-    print("Two long runs work and a third one waits: pass", flush=True)
+    print("Two long runs have begun and a third one waits: pass", flush=True)
 
 
 def scenario_of(name):
@@ -350,10 +353,12 @@ def switched_off(name, note, command):
 def take_turns(name, command):
     """One emulator: an impedance request waits for a long run, and the next long run for the impedance request."""
     check_places(name, 1)
-    first = start(name, LONG_RUN_NS)
+    first = start(name, ENDLESS_RUN_NS)
     wait_for(first, lambda value: value["run"]["reached"])
     asking = ImpedanceRequest(command)
     asked = asking.next("asked")["at"]
+    time.sleep(IMPEDANCE_WAITS_SECONDS)
+    request(first + "/stop", {})
     works = asking.next("works")["at"]
     second = start(name, LONG_RUN_NS)
     worked = asking.next("worked")["until"]
@@ -371,7 +376,7 @@ def take_turns(name, command):
         raise RuntimeError("the runs and the impedance request did not take turns")
     if answer["state"] != "ready" or not answer["ohm"]:
         raise RuntimeError(f"impedance: {answer}")
-    if [run["state"] for run in (first, second)] != ["done", "done"]:
+    if [run["state"] for run in (first, second)] != ["stopped", "done"]:
         raise RuntimeError(f"unexpected ends: {first}, {second}")
     print("One emulator: long runs and impedance take turns: pass", flush=True)
 
