@@ -1029,6 +1029,10 @@ def stop_container_processes(child=None) -> bool:
             os.kill(-1, signal.SIGKILL)
         except ProcessLookupError:
             return True
+        except PermissionError:
+            # Docker's startup process can still be unconfined.
+            # A refused signal does not mean the container is empty.
+            pass
         except OSError:
             return False
         _reap_children(child)
