@@ -17,7 +17,7 @@ SERIAL_PART_BYTES = 64 * 1024
 SHORT_PART_BYTES = 4 * 1024
 ROWS_PER_PART = 50  # Removing a part of the output takes as long as removing so many events.
 MAX_SERIAL_BYTES = 64 * 1024
-_LANES = {"gpio": "chip", "input": "lab", "feedback": "lab", "analog": "analog"}
+_LANES = ("gpio", "input", "feedback", "analog")  # A pin has one for each: the page draws them apart.
 TABLES = """
     CREATE TABLE IF NOT EXISTS serial_parts (
         run_id TEXT NOT NULL, start INTEGER NOT NULL, content BLOB NOT NULL, PRIMARY KEY(run_id, start));
@@ -42,7 +42,7 @@ class _Levels:
         if kind == "reset":
             self._last["reset"] = [seq, event]
         elif kind in _LANES:
-            self._last[f"{_LANES[kind]}:{event.get('gpio', event.get('pin'))}"] = [seq, event]
+            self._last[f"{kind}:{event.get('gpio', event.get('pin'))}"] = [seq, event]
 
     def events(self) -> list[dict]:
         return [event for _, event in sorted(self._last.values(), key=lambda known: known[0])]
@@ -134,11 +134,14 @@ def levels(db: sqlite3.Connection, run_id: str) -> dict[int, object]:
 
 def add_serial(db: sqlite3.Connection, run_id: str, data: bytes) -> None:
     """Add output behind the last part. A short last part grows, so that a talkative chip does not leave a row per word."""
-    start = serial_bytes(db, run_id)
-    short = db.execute("""SELECT start,content FROM serial_parts WHERE run_id=? AND length(content)<?
-                          ORDER BY start DESC LIMIT 1""", (run_id, SHORT_PART_BYTES)).fetchone()
-    if short is not None and short["start"] + len(short["content"]) == start:
-        start, data = short["start"], short["content"] + data
+    start = 0
+    last = db.execute("SELECT start,length(content) AS bytes FROM serial_parts WHERE run_id=? ORDER BY start DESC LIMIT 1",
+                      (run_id,)).fetchone()
+    if last is not None and last["bytes"] >= SHORT_PART_BYTES:
+        start = last["start"] + last["bytes"]
+    elif last is not None:
+        start = last["start"]
+        data = _serial(db, run_id, start, start + last["bytes"]) + data
         db.execute("DELETE FROM serial_parts WHERE run_id=? AND start=?", (run_id, start))
     db.executemany("INSERT INTO serial_parts VALUES (?,?,?)",
                    [(run_id, start + offset, data[offset:offset + SERIAL_PART_BYTES])

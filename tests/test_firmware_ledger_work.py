@@ -88,9 +88,9 @@ def test_exchange_writes_progress_and_brings_back_what_others_asked(ledger):
     assert (row(ledger, run_id)["waits_for"], row(ledger, run_id)["ahead"]) == (None, 0)
     ledger.raise_open(900)
     assert ledger.ask_to_stop(run_id, "bob") and ledger.ask_to_stop(run_id, "ann")
-    answer = ledger.exchange(run_id, seconds=3.5, reached_ns=7, needs_seconds=9, max_seconds=60)
+    answer = ledger.exchange(run_id, seconds=3.5, reached_ns=7, max_seconds=60)
     assert (answer["seconds"], answer["reached_ns"], answer["max_seconds"], answer["stop_by"]) == (3.5, 7, 900, "bob")
-    for wrong in ({"stop_by": None}, {"ending": "DONE"}, {"state": "done"}):
+    for wrong in ({"stop_by": None}, {"needs_seconds": 9}, {"ending": "DONE"}, {"state": "done"}):
         with pytest.raises(ValueError):
             ledger.exchange(run_id, **wrong)
     with pytest.raises(KeyError):
@@ -181,9 +181,46 @@ def test_a_worker_that_is_gone_leaves_interrupted_runs(ledger):
     kept, gone, stopped = begin(ledger), begin(ledger), begin(ledger)
     ledger.ask_to_stop(stopped, "ann")
     ledger.expire({kept})
-    assert [ledger.get(run_id)["status"] for run_id in (kept, gone, stopped)] == ["running", "error", "error"]
+    assert [ledger.get(run_id)["status"] for run_id in (kept, gone, stopped)] == ["running", "error", "unknown"]
     assert ledger.endings([kept, gone, stopped]) == {gone: "INTERRUPTED", stopped: "STOPPED"}
     assert ledger.get(gone)["checks"][0]["detail"] == "worker stopped before the run ended"
+
+
+@pytest.mark.parametrize("leave", [
+    lambda ledger, run_id: ledger.abandon(run_id), lambda ledger, _run_id: ledger.expire(set()),
+    lambda ledger, run_id: ledger.finish(run_id, "error", [{"status": "error", "detail": "worker recording failed"}], "engine")])
+@pytest.mark.parametrize("code", ["STOPPED", "LIMIT", "UNATTENDED", "STORAGE", "DISK", "MEMORY", "OUTPUT"])
+def test_an_end_that_was_decided_counts_also_when_the_worker_dies(ledger, leave, code):
+    run_id = begin(ledger, "experiment")
+    ledger.inject(run_id, 2, 1)
+    assert ledger.settle(run_id, code, 600.5) == code
+    leave(ledger, run_id)
+    run = ledger.get(run_id)
+    assert (run["status"], run["checks"]) == (
+        "unknown", [{"kind": "session", "status": "unknown", "detail": code.lower(), "elapsed_ms": 600_500}])
+    assert "1 input" in row(ledger, run_id)["reason"]
+    with ledger._read() as db:
+        assert db.execute("SELECT count(*) FROM commands").fetchone()[0] == 0
+
+
+def test_a_stop_that_the_worker_never_carried_out_ends_a_run_as_stopped(ledger):
+    run_id, evidence = begin(ledger), begin(ledger, "qualification")
+    for asked in (run_id, evidence):
+        ledger.ask_to_stop(asked, "ann")
+        ledger.abandon(asked)
+    assert [(ledger.get(asked)["status"], ledger.get(asked)["checks"][0]["detail"]) for asked in (run_id, evidence)] == [
+        ("unknown", "stopped"), ("error", "stopped before the run ended")]
+
+
+def test_a_crash_and_a_wrong_echo_stay_errors(ledger):
+    crashed, lost, echoed = begin(ledger), begin(ledger), begin(ledger, "experiment")
+    ledger.settle(crashed, "CRASHED", 1)
+    with pytest.raises(ValueError):
+        ledger.acknowledge(echoed, 2, 1)
+    ledger.settle(echoed, "LIMIT", 600)
+    ledger.expire(set())
+    assert [ledger.get(run_id)["status"] for run_id in (crashed, lost, echoed)] == ["error"] * 3
+    assert ledger.get(lost)["checks"][0]["detail"] == module.WORKER_GONE
 
 
 def test_a_queued_run_waits_as_long_as_a_worker_sees_it(ledger, monkeypatch):
@@ -250,6 +287,26 @@ def test_inputs_that_had_not_arrived_are_no_fault_of_a_run_that_was_ended(ledger
         assert ("2 inputs" in (row(ledger, run_id)["reason"] or "")) is (code == "LIMIT")
 
 
+@pytest.mark.parametrize("asked", [ASKED, None])
+def test_no_input_is_taken_once_the_emulator_has_ended(ledger, asked):
+    checked, unseen, ended = (begin(ledger, "experiment", asked) for _ in range(3))
+    ledger.inject(unseen, 2, 1)
+    ledger.finish(ended, "pass", [], "engine")
+    with pytest.raises(ValueError) as refused:
+        ledger.inject(ended, 2, 1)
+    for run_id in (checked, unseen):
+        ledger.end_inputs(run_id)
+        with pytest.raises(ValueError, match=f"^{refused.value}$"):
+            ledger.inject(run_id, 2, 0)
+    assert ledger.ask_to_stop(checked, "ann") is True
+    assert ledger.commands(unseen) == [{"gpio": 2, "level": 1}]
+    for run_id in (checked, unseen):
+        ledger.finish(run_id, "pass", [], "engine")
+    assert [ledger.get(run_id)["status"] for run_id in (checked, unseen)] == ["pass", "error"]
+    with pytest.raises(KeyError):
+        ledger.end_inputs("missing")
+
+
 def test_the_books_count_work_and_no_waiting(ledger):
     run_id = begin(ledger)
     ledger.settle(run_id, "DONE", 12.5)
@@ -312,9 +369,8 @@ def levels_at(events, at_ns):
     for number, event in enumerate(events):
         if event["at_ns"] >= at_ns:
             break
-        lane = {"gpio": "chip", "input": "lab", "feedback": "lab", "analog": "analog", "reset": "reset"}.get(event["kind"])
-        if lane:
-            last[lane, event.get("gpio", event.get("pin"))] = number
+        if event["kind"] in ("gpio", "input", "feedback", "analog", "reset"):
+            last[event["kind"], event.get("gpio", event.get("pin"))] = number
     return [events[number] for number in sorted(last.values())]
 
 
@@ -376,6 +432,30 @@ def test_places_that_no_record_has_are_refused(ledger):
                 ask(run_id, beyond)
 
 
+def test_input_and_feedback_on_one_pin_are_two_lanes(ledger):
+    run_id = begin(ledger)
+    pull, feedback = ({"at_ns": at_ns, "kind": kind, "gpio": 5, "level": 1} for at_ns, kind in ((0, "input"), (3, "feedback")))
+    ledger.record(run_id, [pull, feedback, *({"at_ns": 5, "kind": "uart"} for _ in range(4094))], b"")
+    assert ledger.seek(run_id, 5)["state"] == [pull, feedback] == ledger.marks(run_id, 0, 9)["marks"][0]["state"]
+    with ledger._read() as db:
+        assert [event for _, event in sorted(work.levels_of(work.row_of(db, run_id)).values())] == [pull, feedback]
+
+
+@pytest.mark.parametrize("kind", ["qualification", "start"])
+def test_a_record_out_of_the_order_of_time_is_read_from_the_start_only(ledger, kind):
+    run_id = begin(ledger, kind, {"max_seconds": None} if kind == "qualification" else None)
+    events = [{"at_ns": 6, "kind": "gpio", "gpio": 4, "level": 1}, {"at_ns": 4, "kind": "input", "gpio": 5, "level": 0}]
+    ledger.append(run_id, events)
+    for ask in (lambda: ledger.seek(run_id, 5), lambda: ledger.marks(run_id, 0, 5)):
+        with pytest.raises(Refusal, match='from the start with "after"') as refused:
+            ask()
+        assert refused.value.code == "not-in-order"
+    assert ledger.trace(run_id)["events"] == ledger.seek(run_id, 0)["events"] == events
+    ledger.exchange(run_id, seconds=1)  # A row that came later puts nothing in order.
+    with pytest.raises(Refusal):
+        ledger.seek(run_id, 5)
+
+
 def test_marks_are_whole_and_count_the_events_between_two_times(ledger):
     run_id, events = begin(ledger), long_record(14_000)
     store(ledger, run_id, events)
@@ -433,6 +513,21 @@ def test_short_output_does_not_leave_a_row_per_word(ledger):
     with ledger._read() as db:
         assert db.execute("SELECT count(*) FROM serial_parts").fetchone()[0] <= 2
     assert ledger.serial(run_id)["bytes"] == 5000
+
+
+def test_new_output_does_not_look_through_the_old(ledger):
+    run_id, steps = begin(ledger), []
+    for parts in (10, 1000):
+        ledger.record(run_id, [], b"x" * records.SERIAL_PART_BYTES)
+        with ledger._db() as db:
+            db.executemany("INSERT INTO serial_parts VALUES (?,?,?)", [
+                (run_id, records.serial_bytes(db, run_id) + part * 5000, b"x" * 5000) for part in range(parts)])
+            count = itertools.count()
+            db.set_progress_handler(lambda count=count: next(count) and None, 1)
+            records.add_serial(db, run_id, b"x" * 5000)
+            db.set_progress_handler(None, 1)
+        steps.append(next(count))
+    assert steps[1] < steps[0] * 1.5
 
 
 def test_only_a_running_run_takes_a_batch_and_batches_are_bounded(ledger):
@@ -558,9 +653,6 @@ def test_a_ledger_of_the_version_before_opens_with_the_same_evidence(tmp_path):
     assert ledger.usage("passed") == {"status": "pass", "started_at": 100, "finished_at": 102, "duration_ms": 2500}
     assert ledger.serial("passed") == {"text": "READY", "bytes": 70000, "truncated": True}
     assert ledger.serial("passed", 2) == {"data": base64.b64encode(b"ADY").decode(), "next": 5, "more": False, "bytes": 70000}
-    seen = ledger.seek("passed", 5)
-    assert [event["at_ns"] for event in seen["state"] + seen["events"]] == [3, 5]
-    assert ledger.marks("passed", 0, 9) == {"marks": [], "events": 2}
     followed = Reader(tmp_path).followed("recorded")
     assert (followed["work"], followed["events"], ledger.endings(["recorded"])) == (None, 0, {})
     assert ledger.snapshot(REVISION)["runs"] == [run]  # Nothing of the above has left a trace in the evidence.

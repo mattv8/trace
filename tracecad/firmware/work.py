@@ -19,17 +19,19 @@ STATES = {
     DONE: "done", STOPPED: "stopped", UNATTENDED: "stopped", LIMIT: "limit", "STORAGE": "memory", "DISK": "memory",
     "MEMORY": "memory", "OUTPUT": "memory", CRASHED: "failed", INTERRUPTED: "interrupted",
 }
+EARLY = frozenset(STATES) - {DONE, CRASHED, INTERRUPTED}  # Ends that somebody or a limit decided.
 OPEN_STATES = ("waiting", "running")
-PROGRESS = ("state", "waits_for", "ahead", "seconds", "reached_ns", "needs_seconds", "reason", "seen")
+PROGRESS = ("state", "waits_for", "ahead", "seconds", "reached_ns", "reason", "seen")
 OPEN_RUNS = "SELECT id FROM runs WHERE status IN ('queued','running')"
 REQUEST = ("member", "source", "max_seconds")
 TABLE = """
     CREATE TABLE IF NOT EXISTS work (
         run_id TEXT PRIMARY KEY, member TEXT, source TEXT, state TEXT NOT NULL DEFAULT 'waiting',
         waits_for TEXT, ahead INTEGER NOT NULL DEFAULT 0, seconds REAL NOT NULL DEFAULT 0,
-        reached_ns INTEGER, max_seconds REAL, needs_seconds REAL, stop_by TEXT,
+        reached_ns INTEGER, max_seconds REAL, stop_by TEXT,
         ending TEXT, reason TEXT, seen REAL, last_seq INTEGER NOT NULL DEFAULT 0,
-        levels TEXT NOT NULL DEFAULT '{}', left_bytes INTEGER NOT NULL DEFAULT 0);
+        levels TEXT NOT NULL DEFAULT '{}', left_bytes INTEGER NOT NULL DEFAULT 0,
+        takes_inputs INTEGER NOT NULL DEFAULT 1);
 """
 
 
@@ -45,7 +47,7 @@ def row_of(db: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
 def shown(row: sqlite3.Row | None) -> dict | None:
     if row is None:
         return None
-    return {name: value for name, value in dict(row).items() if name not in ("levels", "left_bytes")}
+    return {name: value for name, value in dict(row).items() if name not in ("levels", "left_bytes", "takes_inputs")}
 
 
 def insert(db: sqlite3.Connection, run_id: str, request: dict) -> None:
@@ -81,6 +83,12 @@ def mark_seen(db: sqlite3.Connection, run_ids: Iterable[str]) -> None:
         if db.execute("SELECT 1 FROM runs WHERE id=? AND status='queued'", (run_id,)).fetchone():
             ensure(db, run_id)
             db.execute("UPDATE work SET seen=? WHERE run_id=?", (now, run_id))
+
+
+def end_inputs(db: sqlite3.Connection, run_id: str) -> None:
+    """Its emulator has ended, so nobody can apply an input any more."""
+    ensure(db, run_id)
+    db.execute("UPDATE work SET takes_inputs=0 WHERE run_id=?", (run_id,))
 
 
 def settle(db: sqlite3.Connection, run_id: str, code: str, seconds: float | None = None) -> str | None:

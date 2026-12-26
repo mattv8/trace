@@ -408,7 +408,6 @@ class Recorder:
         self._end_ns = scenario.end_ns
         self._last_ns = 0
         self.reached_ns = 0  # Every event before this moment has been handed out.
-        self.has_more = False  # The last batch was full, so the next one is ready.
         self.serial_matches = SerialMatches(scenario.checks)
 
     @property
@@ -459,8 +458,7 @@ class Recorder:
             lab.fetch()
             tap_ns, lab_ns = tap.next_ns(clock_ns), lab.next_ns(clock_ns)
             next_ns = min(tap_ns, lab_ns, clock_ns)
-            self.has_more = next_ns < clock_ns and len(events) >= room
-            if next_ns == clock_ns or self.has_more:
+            if next_ns == clock_ns or len(events) >= room:
                 self.reached_ns = max(self.reached_ns, next_ns)
                 return events
             if tap_ns <= lab_ns:

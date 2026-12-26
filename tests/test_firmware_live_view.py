@@ -11,7 +11,7 @@ from test_firmware_live import BASE, NAME, live, register, stop
 
 from tracecad.api import create_app
 from tracecad.firmware.live import LiveStore
-from tracecad.firmware.service import Lab, ledger_for
+from tracecad.firmware.service import Lab, _iso, ledger_for
 
 live_setup = test_firmware_live.setup
 
@@ -197,6 +197,15 @@ def test_session_follows_the_clock_and_the_limit_of_the_run(running):
     ledger.ask_to_stop(run["id"], "ann")
     answer = client.get(path(run)).json()
     assert answer["phase"] == "stopping" and answer["session"]["stopping"] is True
+
+
+def test_a_view_that_was_stopped_while_it_waited_has_an_end(running):
+    _, _, client, run, ledger, _ = running
+    assert client.get(path(run)).json()["session"]["ended"] is None
+    stop(client, run["id"])
+    session = client.get(path(run)).json()["session"]
+    finished = ledger.run_times([run["id"]])[run["id"]]["finished"]
+    assert session["ended"] == _iso(finished) is not None and session["elapsed_ms"] is None
 
 
 def test_long_output_comes_in_pages(running):

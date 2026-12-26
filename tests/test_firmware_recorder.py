@@ -224,7 +224,6 @@ def test_batches_are_bounded_also_when_everything_happens_at_once(stage):
         assert len(batch[0]) <= MAX_BATCH_EVENTS
         seen += timed(batch[0])
         assert recorder.reached_ns == (9 if len(seen) <= size else 10)
-        assert recorder.has_more is (len(seen) <= size)
     assert len(seen) == size + 1
 
 

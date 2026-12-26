@@ -26,7 +26,7 @@ def _session_details(run: dict, session: dict | None) -> dict | None:
     if session is None:
         return None
     work = run["work"]
-    began, ended = session["began"], session["ended"]
+    began, ended = session["began"], session["ended"] or run["finished"]
     check = next((check for check in run["checks"] if check.get("kind") == "session"), {})
     if run["status"] not in ("queued", "running"):
         elapsed = check.get("elapsed_ms")

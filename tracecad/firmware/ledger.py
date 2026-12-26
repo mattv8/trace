@@ -42,6 +42,8 @@ LONG_SERIAL_BYTES = 4 * 1024 * 1024
 IS_RUBBISH = "run_id NOT IN (SELECT id FROM runs)"
 RUBBISH = f"SELECT run_id FROM work WHERE {IS_RUBBISH} LIMIT 1"
 MAX_MARKS = 2000
+EVIDENCE_STOPPED = "stopped before the run ended"
+NOT_IN_ORDER = 'Read this recording from the start with "after": its events are not stored in the order of time.'
 WORKER_GONE = "worker stopped before the run ended"
 UNTAKEN = "No worker took it for a day."
 
@@ -113,6 +115,25 @@ def _trace(db, run_id: str, after: int, limit: int) -> dict:
         raise ValueError("invalid trace cursor or limit")
     _known(db, run_id)
     return records.page(db, run_id, after, limit)
+
+
+def _check_order(db, run) -> None:
+    """Refuse a record that nobody can enter at a time. Older versions and evidence store the events of every look by their
+    source, and only `Ledger.record` counts events for a run that is no evidence."""
+    work = works.row_of(db, run["id"]) if works.is_kept(db) else None
+    if work is None or run["kind"] == "qualification" or (
+            not work["last_seq"] and records.page(db, run["id"], 0, 1)["events"]):
+        raise Refusal("not-in-order", NOT_IN_ORDER)
+
+
+def _early_result(run, work) -> tuple[str, list[dict]] | None:
+    """What a run says whose end was decided before it was done, whatever happened to its worker afterwards."""
+    if work is None or work["ending"] not in works.EARLY:
+        return None
+    if run["kind"] == "qualification":
+        return "error", [{"status": "error", "detail": EVIDENCE_STOPPED}]
+    has_begun = run["claimed"] is not None
+    return "unknown", [session_check(work["ending"].lower(), int(work["seconds"] * 1000) if has_begun else None)]
 
 
 def _serial_page(db, run_id: str, after: int, limit: int) -> dict:
@@ -499,10 +520,9 @@ class Ledger:
                 return False
             if run["status"] == "running":
                 return True
-            is_evidence = run["kind"] == "qualification"
-            check = {"status": "error", "detail": "stopped before the run ended"} if is_evidence else session_check("stopped")
             works.settle(db, run_id, works.STOPPED)
-            self._end(db, run, "error" if is_evidence else "unknown", [check], check["detail"])
+            status, checks = _early_result(run, works.row_of(db, run_id))
+            self._end(db, run, status, checks, checks[0]["detail"])
             return False
 
     def raise_open(self, seconds: float, run_id: str | None = None) -> None:
@@ -558,11 +578,15 @@ class Ledger:
             return _trace(db, run_id, after, limit)
 
     def seek(self, run_id: str, from_ns: int, limit: int = MAX_PAGE_EVENTS) -> dict:
-        """A page of `trace` that starts at this time. Its `state` has the last events of every pin before it."""
+        """A page of `trace` that starts at this time. Its `state` has the last events of every pin before it.
+
+        Every record can be read from time 0. Any other time takes a record in the order of time."""
         if not _is_count(from_ns, 0) or not _is_count(limit, 1, MAX_PAGE_EVENTS):
             raise ValueError("invalid trace cursor or limit")
         with self._read() as db:
-            _known(db, run_id)
+            run = _known(db, run_id)
+            if from_ns:
+                _check_order(db, run)
             return records.seek(db, run_id, from_ns, limit)
 
     def marks(self, run_id: str, from_ns: int, to_ns: int, most: int = MAX_MARKS) -> dict:
@@ -570,7 +594,7 @@ class Ledger:
         if not _is_count(from_ns, 0) or not _is_count(to_ns, from_ns) or not _is_count(most, 1, MAX_MARKS):
             raise ValueError("invalid times")
         with self._read() as db:
-            _known(db, run_id)
+            _check_order(db, _known(db, run_id))
             return records.marks(db, run_id, from_ns, to_ns, most)
 
     def serial(self, run_id: str, after: int | None = None, limit: int = 65536) -> dict:
@@ -588,27 +612,33 @@ class Ledger:
         if serial is not None and not isinstance(serial, bytes):
             raise ValueError("invalid serial")
         with self._db() as db:
-            run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
+            run = _known(db, run_id)
             if run["status"] != "running":
                 raise ValueError("run is not running")
             if status == "error":
                 works.lose_result(db, run_id, works.CRASHED)
-            work = works.row_of(db, run_id)
-            if work is not None and work["ending"] not in (None, works.DONE):
-                self._drop_commands(db, run_id)
-            if interactive(run["kind"]) and (
-                (run["kind"] == "experiment"
-                 and db.execute("SELECT 1 FROM commands WHERE run_id=? LIMIT 1", (run_id,)).fetchone())
-                or db.execute("SELECT 1 FROM command_faults WHERE run_id=?", (run_id,)).fetchone()
-            ):
-                status = "error"
-                checks = [{"status": "error", "detail": "Unobserved interactive commands"}]
-            if run["kind"] == "live":
-                db.execute("DELETE FROM commands WHERE run_id=?", (run_id,))
+                status, checks = _early_result(run, works.row_of(db, run_id)) or (status, checks)
+            status, checks = self._with_commands(db, run, status, checks)
             if serial is not None and status != "error":
                 db.execute("INSERT INTO serial VALUES (?, ?, ?)",
                            (run_id, serial[:MAX_SERIAL_BYTES], len(serial)))
             self._end(db, run, status, checks, engine)
+
+    def _with_commands(self, db, run, status: str, checks: list[dict]) -> tuple[str, list[dict]]:
+        """The result of a run once its inputs are counted: those that never arrived, and those that arrived wrong."""
+        run_id, work = run["id"], works.row_of(db, run["id"])
+        if work is not None and work["ending"] not in (None, works.DONE):
+            self._drop_commands(db, run_id)
+        if interactive(run["kind"]) and (
+            (run["kind"] == "experiment"
+             and db.execute("SELECT 1 FROM commands WHERE run_id=? LIMIT 1", (run_id,)).fetchone())
+            or db.execute("SELECT 1 FROM command_faults WHERE run_id=?", (run_id,)).fetchone()
+        ):
+            status = "error"
+            checks = [{"status": "error", "detail": "Unobserved interactive commands"}]
+        if run["kind"] == "live":
+            db.execute("DELETE FROM commands WHERE run_id=?", (run_id,))
+        return status, checks
 
     @staticmethod
     def _drop_commands(db, run_id: str) -> None:
@@ -635,7 +665,10 @@ class Ledger:
         if run is None:
             return
         works.lose_result(db, run_id, works.INTERRUPTED)
-        self._end(db, run, "error", [{"status": "error", "detail": detail}], detail, now)
+        status, checks = "error", [{"status": "error", "detail": detail}]
+        if early := _early_result(run, works.row_of(db, run_id)):
+            status, checks = self._with_commands(db, run, *early)
+        self._end(db, run, status, checks, detail, now)
 
     def abandon(self, run_id: str) -> None:
         with self._db() as db:
@@ -788,13 +821,21 @@ class Ledger:
             raise ValueError("invalid GPIO command")
         with self._db() as db:
             run = self._run(db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
-            if not interactive(run["kind"]) or run["status"] != "running":
+            work = works.row_of(db, run_id)
+            has_ended = run["status"] != "running" or work is not None and not work["takes_inputs"]
+            if not interactive(run["kind"]) or has_ended:
                 raise ValueError("run is not a running experiment")
             count = db.execute("SELECT count(*) FROM commands WHERE run_id=?", (run_id,)).fetchone()[0]
             if count >= MAX_COMMANDS:
                 raise ValueError("command capacity reached")
             db.execute("INSERT INTO commands (run_id,command) VALUES (?,?)",
                        (run_id, _json({"gpio": gpio, "level": level})))
+
+    def end_inputs(self, run_id: str) -> None:
+        """Take no new input for this run, as if it had ended. Those that were taken before still count."""
+        with self._db() as db:
+            _known(db, run_id)
+            works.end_inputs(db, run_id)
 
     def commands(self, run_id: str) -> list[dict]:
         with self._db() as db:
