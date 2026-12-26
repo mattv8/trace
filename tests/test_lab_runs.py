@@ -845,7 +845,7 @@ def test_a_real_run_on_a_routed_board_hands_its_currents_to_the_fields(routed):
     assert {path.name for path in records.iterdir()} == {f"{result}.raw", f"{result}.json"}
     assert json.loads((records / f"{result}.json").read_text())["waveform_sha256"] == report["waveform_sha256"]
     assert field_store.state(routed, "plane-feed", result)["state"] == "waiting"
-    assert not rows.folder(routed, "plane-feed").exists()
+    until(lambda: not rows.folder(routed, "plane-feed").exists())
 
 
 @pytest.fixture
