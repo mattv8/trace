@@ -389,7 +389,8 @@ an upper bound. What this means for the server:
   The currents for its fields move to `lab-fields`. A backup that is made meanwhile contains them and can be large.
 - **Updates:** a restart or update of `web` ends its running simulations. They are shown as
   interrupted and have to be started again. Open the list of runs, or wait, before you update.
-- **Reverse proxy:** no request for a simulation waits longer than 25 seconds, so the usual timeouts are enough.
+- **Reverse proxy:** a request for a simulation waits up to 25 seconds for its end, or a little longer
+  while the database is busy, so the usual timeouts are enough.
 - **Going back:** Trace 0.40.0 and older open a project with a testbench of more than
   100,000 samples or 5,000,000 steps, but can neither simulate nor change it until the
   bench is removed.

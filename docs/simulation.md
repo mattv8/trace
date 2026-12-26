@@ -86,9 +86,9 @@ simulation whose samples are being evaluated. At most 20 simulations of a projec
 wait for their first place.
 
 **Without a result:** a simulation that was stopped or reached its limit leaves
-nothing in the list of results. For 24 hours, the list of runs says why it ended. If
-the reason was the time limit, it also says how long the whole run would take, once
-enough of it is done to estimate that.
+nothing in the list of results. For 24 hours, the list of runs says why it ended, for at
+most 20 of them. If the reason was the time limit, it also says how long the whole run
+would take, once enough of it is done to estimate that.
 
 | | Page | Agent | Command line |
 |---|---|---|---|
