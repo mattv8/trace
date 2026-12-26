@@ -434,6 +434,23 @@ def test_waiting_runs_say_why_and_that_a_worker_has_seen_them(store):
         wait_for(lambda: len(machine.serving._entries) == 2)
 
 
+def test_nobody_writes_that_a_run_waits_once_it_works(store, monkeypatch):
+    exchange, late = Ledger.exchange, []
+
+    def slow(self, run_id, **progress):
+        if progress.get("state") == "waiting" and "seconds" not in progress:
+            time.sleep(0.2)
+            late.append(self.get(run_id)["status"])
+        return exchange(self, run_id, **progress)
+
+    monkeypatch.setattr(Ledger, "exchange", slow)
+    ledger = store.add("one")
+    runs = [request(store, ledger, "start", seconds=2) for _ in range(6)]
+    with Machine(store, 1, 8):
+        assert [ended(ledger, run)["work"]["ending"] for run in runs] == ["DONE"] * 6
+    assert set(late) == {"queued"}
+
+
 def test_every_waiting_run_is_seen_again_and_again(store, monkeypatch):
     monkeypatch.setattr(worker, "SEEN_SECONDS", 0.1)
     ledger = store.add("one")

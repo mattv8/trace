@@ -183,6 +183,7 @@ class _Entry:
         self.worker, self.name, self.id = worker, name, row["id"]
         self.job = _job_of(row)
         self.written: tuple | None = None
+        self.writing = threading.Lock()  # Held while the ledger is told why the run waits, so that it is not claimed meanwhile.
 
     @property
     def waits_for(self) -> WaitsFor | None:
@@ -314,11 +315,11 @@ class Serving:
         """Say why runs wait. The first row is written at every look: that shows a locked
         ledger before one of its runs gets an emulator."""
         for index, row in enumerate(rows):
-            entry = self._entries.get((name, row["id"]))
-            why = (entry.job.waits_for, entry.job.ahead) if entry else (WaitsFor.EMULATOR, 0)
-            if index == 0 or entry is None or why != entry.written:
-                ledger.exchange(row["id"], state="waiting", waits_for=why[0] or WaitsFor.EMULATOR, ahead=why[1])
-                if entry is not None:
+            entry = self._entries.get((name, row["id"])) or _Entry(self, name, row)
+            with entry.writing:
+                why = entry.job.waits_for, entry.job.ahead
+                if not entry.job.has_begun and (index == 0 or why != entry.written):
+                    ledger.exchange(row["id"], state="waiting", waits_for=why[0] or WaitsFor.EMULATOR, ahead=why[1])
                     entry.written = why
 
     def _mark_seen(self, name: str, ledger: Ledger, rows: list[dict]) -> None:
@@ -358,6 +359,8 @@ class Serving:
     def _serve(self, entry: _Entry) -> None:
         emulator = self.emulators[entry.job.place]
         try:
+            with entry.writing:
+                pass  # From now on nobody writes that it waits.
             if emulator.answers():
                 run_one(self.store, entry.name, self.origin, emulator.backend, entry, entry.id)
         except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
