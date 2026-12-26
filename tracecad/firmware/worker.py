@@ -20,7 +20,13 @@ from tracecad.firmware import execution, owners, presence
 from tracecad.firmware.emulator_service import BINARY, remove_entry
 from tracecad.firmware.execution import Interlock, Place
 from tracecad.firmware.ledger import QUEUED_LIMIT_SECONDS, Ledger
-from tracecad.firmware.runner import CLAIM_SECONDS, run_one, staging_guard, store_label
+from tracecad.firmware.runner import (
+    CLAIM_SECONDS,
+    ProjectLocked,
+    run_one,
+    staging_guard,
+    store_label,
+)
 from tracecad.firmware.scheduler import (
     SHORT_NS,
     Job,
@@ -225,12 +231,11 @@ class _Entry:
         with self.worker.lock:
             return self.worker.scheduler.may_work(self.job, time.monotonic(), can_pause=can_pause)
 
-    def waits_no_more(self) -> bool:
-        """Whether from now on nobody writes that the run waits. False if somebody still does: the ledger may be locked."""
+    def waits_no_more(self) -> None:
+        """From now on nobody writes that the run waits. Raises ProjectLocked if somebody still does."""
         if not self.writing.acquire(timeout=CLAIM_SECONDS):
-            return False
+            raise ProjectLocked
         self.writing.release()
-        return True
 
     def stands_still(self) -> None:
         with self.worker.lock:
@@ -352,6 +357,9 @@ class Serving:
             rows = [row for row in ledger.queued(self.origin) if self._may_begin(row)]
             self._write_waiting(name, ledger, rows)
             self._mark_seen(name, ledger, rows)
+            if rows:
+                with staging_guard(root, CLAIM_SECONDS):
+                    pass  # None of them could be claimed now, and each would keep an emulator from other projects.
             self._withdraw(name, {row["id"] for row in rows})
             self._enter(name, rows)
         except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
@@ -410,14 +418,26 @@ class Serving:
     def _serve(self, entry: _Entry) -> None:
         emulator = self.emulators[entry.job.place]
         try:
-            if emulator.answers() and entry.waits_no_more():
+            if emulator.answers():
+                entry.waits_no_more()
                 ledger = self._ledgers[_ledger_root(self.store, entry.name)]
                 run_one(self.store, entry.name, self.origin, emulator.backend, entry, entry.id, ledger)
+        except ProjectLocked:
+            logger.info("%s: locked, its runs wait", entry.name)
+            self._put_back(entry)
         except Exception as error:  # noqa: BLE001 - isolate projects without exposing diagnostics
             logger.warning("%s: %s", entry.name, type(error).__name__)
         finally:
             self.give_back(entry)
             self._runs.discard(threading.current_thread())
+
+    def _put_back(self, entry: _Entry) -> None:
+        """Nobody used its emulator, so the next one may have it at once. The project's other runs leave the queue, too, and
+        come back with this one, or they would overtake it."""
+        with self.lock:
+            self.emulators[entry.job.place].is_used = False
+            self._leave(entry)
+            self._withdraw(entry.name, set())
 
     def give_back(self, entry: _Entry) -> None:
         with self.lock:

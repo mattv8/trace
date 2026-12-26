@@ -114,6 +114,20 @@ def ended(ledger, run_id):
     return followed(ledger, run_id)
 
 
+def lose_first_claims(monkeypatch, *run_ids) -> list[str]:
+    """The ledger is locked when these runs are claimed for the first time. Returns those that this has happened to."""
+    claim, refused = Ledger.claim, []
+
+    def claim_late(self, origin, run_id=None, **options):
+        if run_id in run_ids and run_id not in refused:
+            refused.append(run_id)
+            raise sqlite3.OperationalError("database is locked")
+        return claim(self, origin, run_id, **options)
+
+    monkeypatch.setattr(Ledger, "claim", claim_late)
+    return refused
+
+
 def followed(ledger, run_id):
     return Reader(ledger.root).followed(run_id)
 
@@ -172,16 +186,22 @@ def test_six_kinds_of_runs_work_side_by_side(store):
         "{'allowance': False, 'realtime': False}"}
 
 
+@pytest.mark.parametrize("loses_claims", (False, True))
 @pytest.mark.parametrize("cores", (5, 6, 7))
-def test_never_more_works_beside_a_qualification_than_the_machine_has_room_for(store, cores):
+def test_never_more_works_beside_a_qualification_than_the_machine_has_room_for(store, monkeypatch, cores, loses_claims):
     ledger, other = store.add("one"), store.add("two")
     runs = [request(store, ledger, "start", seconds=30), request(store, ledger, "start", seconds=30, member="B"),
             request(store, ledger, "start", seconds=10, member="C")]
+    if loses_claims:
+        lose_first_claims(monkeypatch, *runs)
     with Machine(store, 7, cores) as machine:
         with machine.nobody_ends():
-            wait_for(lambda: machine.works(runs[2]), "the short run")
+            wait_for(lambda: all(ledger.get(run)["status"] == "running" for run in runs), "all runs")
             qualification = request(store, other, "qualification", seconds=20)
+            if loses_claims:
+                lose_first_claims(monkeypatch, qualification)
             wait_for(lambda: machine.works(qualification), "the qualification")
+            wait_for(lambda: machine.most.get("beside") == cores - 5, "those that have room beside it")
             if cores == 5:
                 waiting = wait_for(lambda: (work := followed(ledger, runs[2])["work"])["state"] == "waiting" and work)
                 assert waiting["waits_for"] == "qualification"
@@ -277,6 +297,37 @@ def test_a_project_that_gets_locked_when_its_run_may_begin_gives_the_processors_
         assert locked.get(blocked)["status"] == "queued"
         may_go_on.set()
         assert ended(locked, blocked)["work"]["ending"] == "DONE"
+
+
+@pytest.mark.parametrize(("count", "kind"), [(7, "qualification"), (1, "start")])
+@pytest.mark.parametrize("held", (locked_ledger, locked_staging))
+def test_a_locked_project_leaves_the_place_that_both_need_to_the_other(store, monkeypatch, held, count, kind):
+    monkeypatch.setattr(worker, "CONFIRM_SECONDS", 1000)  # Who gives an emulator back must not leave that to its next check.
+    locked, free = store.add("locked"), store.add("open")
+    first = request(store, locked, kind, seconds=5)
+    second = request(store, free, kind, seconds=5, member="B")
+    machine = Machine(store, count, 16)
+    for name in ("locked", "open"):
+        machine.serving._read_queue(name)
+    begin, begun = machine.serving._begin, []
+    machine.serving._begin = lambda entry: (begun.append(entry.id), begin(entry))
+    with held(locked, None), machine:
+        assert ended(free, second)["work"]["ending"] == "DONE"
+        time.sleep(3 * runner.CLAIM_SECONDS)
+        assert begun.count(first) <= 1  # It does not take the place again and again only to find the lock.
+        assert locked.get(first)["status"] == "queued"
+    with Machine(store, count, 16):
+        assert ended(locked, first)["work"]["ending"] == "DONE"
+
+
+def test_a_run_that_could_not_be_claimed_at_once_is_not_overtaken_by_its_own_project(store, monkeypatch):
+    monkeypatch.setattr(worker, "LOOK_SECONDS", 0.5)
+    ledger = store.add("one")
+    runs = [request(store, ledger, "start", seconds=60) for _ in range(3)]
+    refused = lose_first_claims(monkeypatch, runs[0])
+    with Machine(store, 7, 16) as machine, machine.nobody_ends():
+        wait_for(lambda: machine.works(runs[0]) and machine.works(runs[1]))
+        assert refused == [runs[0]] and ledger.get(runs[2])["status"] == "queued"
 
 
 def test_a_worker_with_one_emulator_shows_itself_while_a_run_uses_it(store):
@@ -513,9 +564,11 @@ def test_runs_of_a_worker_that_ends_are_interrupted_and_keep_their_record(store)
     assert not list(ledger.root.glob("trace-firmware-*"))
 
 
-def test_waiting_runs_say_why_and_that_a_worker_has_seen_them(store):
+@pytest.mark.parametrize("lost", [(), (0,), (1,), (0, 1)])
+def test_waiting_runs_say_why_and_that_a_worker_has_seen_them(store, monkeypatch, lost):
     ledger = store.add("one")
     runs = [request(store, ledger, "start", seconds=60) for _ in range(3)]
+    lose_first_claims(monkeypatch, *(runs[index] for index in lost))
     before = time.time()
     with Machine(store, 7, 16) as machine, machine.nobody_ends():
         wait_for(lambda: machine.works(runs[1]))

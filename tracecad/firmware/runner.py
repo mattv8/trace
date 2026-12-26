@@ -37,13 +37,17 @@ LOCK_RETRY_SECONDS = 0.01
 DISK_LOOK_SECONDS = 1.0  # While there is output but nothing to record.
 
 
+class ProjectLocked(Exception):
+    """Somebody else holds the project for longer than a run may wait with a place and processors. Nothing was claimed."""
+
+
 def store_label(root: Path) -> str:
     return hashlib.sha256(str(root.resolve()).encode()).hexdigest()
 
 
 @contextmanager
 def staging_guard(root: Path, timeout: float | None = None):
-    """Nobody else claims or clears away runs of this project. Raises TimeoutError if somebody still does after `timeout` seconds."""
+    """Nobody else claims or clears away runs of this project. Raises ProjectLocked if somebody still does after `timeout` seconds."""
     with (root / ".staging.lock").open("a+b") as lock:
         if timeout is None:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -62,7 +66,7 @@ def _lock_within(lock, timeout: float) -> None:
             return fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             if time.monotonic() >= until:
-                raise TimeoutError("staging is locked") from None
+                raise ProjectLocked from None
         time.sleep(LOCK_RETRY_SECONDS)
 
 
@@ -437,16 +441,23 @@ def _retained_bytes(ledger_of, name: str) -> int:
     return ledger_of(name).retained_bytes()
 
 
+def _claim(ledger: Ledger, origin: str, run_id: str | None) -> dict | None:
+    try:
+        return ledger.claim(origin, run_id, timeout=CLAIM_SECONDS)
+    except sqlite3.OperationalError as error:
+        raise ProjectLocked from error
+
+
 def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id: str | None = None,
             ledger: Ledger | None = None) -> bool:
     """Execute the oldest queued run of a project, or this one. False if it is not there any more.
 
-    Raises TimeoutError or sqlite3.OperationalError, with the run still queued, if the project is locked. To open a ledger
-    also waits for its lock, so the worker gives the one that it has."""
+    Raises ProjectLocked, with the run still queued. To open a ledger also waits for its lock, so the worker gives the one
+    that it has."""
     ledger = ledger or ledger_for(store, name)
     stack = ExitStack()
     with staging_guard(ledger.root, CLAIM_SECONDS):
-        claimed = ledger.claim(origin, run_id, timeout=CLAIM_SECONDS)
+        claimed = _claim(ledger, origin, run_id)
         if claimed is None:
             return False
         run = (_Evidence if claimed["kind"] == "qualification" else _UsersRun)(store, name, ledger, claimed)
