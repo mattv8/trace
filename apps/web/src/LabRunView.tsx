@@ -9,21 +9,26 @@ import type { PinLabel } from './labPins'
 import { LabSerial } from './LabSerial.tsx'
 import { readParts, type IoReading } from './labHumanIo'
 import { createPresser, type Presser } from './labPress'
+import type { LabFirmwareRun } from './lab'
 import { problemText } from './labProblems'
+import type { RunEnding } from './labRuns'
 import { axisEnd, lastEventTime, pressBlock, serialView } from './labRunView'
 import { useTheme } from './theme'
 import { useFirmwareRun } from './useFirmwareRun'
 import type { useLiveSession } from './useLiveSession'
 
 export type BoardState = { readings: IoReading[]; live: boolean; pressed: ReadonlySet<string>; blocked(part: HumanIoPart): string; onPress(part: HumanIoPart): void; onRelease(ref: string): void; restart?: { available: boolean; run(): void } }
-type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void }
+type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void
+  /** The run in the list of open runs, null once it has ended. */
+  open?: LabFirmwareRun | null
+  ending?: RunEnding }
 
-export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized }: Props) {
+export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending }: Props) {
   const followed = live.session?.runId === runId ? live.session : null
   const following = !!followed && followed.phase !== 'off'
   const loaded = useFirmwareRun({ api, name, runId: following ? '' : runId, canReadSerial: canWrite, visible, onUnauthorized })
   const data = following ? null : loaded.data?.run.id === runId ? loaded.data : null
-  const run = { ...listed, ...(data ? { status: data.run.status, checks: data.run.checks } : followed ? { status: followed.status, checks: followed.checks } : {}) }
+  const run = { ...listed, ...(data ? { status: data.run.status, checks: data.run.checks } : followed ? { status: followed.status, checks: followed.checks } : {}), work: data?.run.work ?? listed.work }
   const events = data?.events ?? followed?.events ?? []
   const [positionState, setPositionState] = useState<{ runId: string; value: number | null }>({ runId, value: null })
   const position = positionState.runId === runId ? positionState.value : null
@@ -95,7 +100,7 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   const boardState: BoardState = { readings, live: following, pressed, blocked, onPress, onRelease, restart }
   const serial = serialView({ session: followed, serial: data?.serial ?? null, status: run.status, loading: loaded.loading || (!!followed && !data && followed.phase === 'off') })
 
-  return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite}
+  return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} /> : null}
     serial={<LabSerial {...serial} allowed={canWrite} resolvedTheme={resolved} />}
     pins={<LabPins events={events} endNs={end} nowNs={moment} live={following} position={position} onPosition={value => setPositionState({ runId, value })} labels={sameRevision ? labels : {}} />}
