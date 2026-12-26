@@ -371,21 +371,24 @@ class Serving:
         return self.origin == "local" or row["kind"] == Kind.QUALIFICATION or owners.is_ready(self.store.root)
 
     def _write_waiting(self, name: str, ledger: Ledger, rows: list[dict]) -> None:
-        """Say why runs wait. The first row is written at every look: that shows a locked
-        ledger before one of its runs gets an emulator."""
-        for index, row in enumerate(rows):
+        """Say why runs wait."""
+        for row in rows:
             entry = self._entries.get((name, row["id"])) or _Entry(self, name, row)
             with entry.writing:
                 why = entry.job.waits_for, entry.job.ahead
-                if not entry.job.has_begun and (index == 0 or why != entry.written):
+                if not entry.job.has_begun and why != entry.written:
                     ledger.exchange(row["id"], state="waiting", waits_for=why[0] or WaitsFor.EMULATOR, ahead=why[1])
                     entry.written = why
 
     def _mark_seen(self, name: str, ledger: Ledger, rows: list[dict]) -> None:
-        """A run ends after a day in which no worker has seen it."""
+        """A run ends after a day in which no worker has seen it. The first one is marked at every look: that shows a locked
+        ledger before one of its runs gets an emulator."""
         now = time.monotonic()
-        if rows and now - self._marked_seen.get(name, float("-inf")) >= SEEN_SECONDS:
-            ledger.mark_seen([row["id"] for row in rows])
+        is_due = now - self._marked_seen.get(name, float("-inf")) >= SEEN_SECONDS
+        seen = [row["id"] for row in (rows if is_due else rows[:1])]
+        if seen:
+            ledger.mark_seen(seen)
+        if is_due and rows:
             self._marked_seen[name] = now
 
     def _enter(self, name: str, rows: list[dict]) -> None:
