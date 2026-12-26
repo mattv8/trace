@@ -34,7 +34,7 @@ beforeEach(() => {
 })
 afterEach(async () => { root.unmount(); await someTasks(); vi.unstubAllGlobals() })
 
-const section = (id: string) => place.all().find(node => node.handlers?.id === id)!
+const section = (id: string) => place.all().find(node => node.handlers?.id as unknown === id)!
 const textOf = (id: string) => section(id).text
 const isBusy = (id: string) => section(id).all().some(node => node.handlers?.['aria-busy'] as unknown === true)
 
@@ -48,7 +48,7 @@ async function show(api: Partial<ReturnType<typeof createApi>>, start: 'found' |
     }, [])
     const listed = start === 'ended' ? { ...run, kind: 'start' as const, status: 'unknown' } : run
     return <LabRunView api={api as ReturnType<typeof createApi>} name="p" revision="v" history={['v']} now={new Date()} current canWrite runId="r" listed={listed} capabilities={capabilities} labels={{}} live={live}
-      board={null} visible={() => true} onCreated={() => {}} onUnauthorized={() => {}} open={null} onRepeat={async () => {}}
+      board={null} visible={() => true} onCreated={() => {}} onUnauthorized={() => {}} open={null} onRepeat={async () => {}} repeatProblem=""
       ending={{ limitS: 600, canRun: true, isCurrentRevision: true, isStarting: false, onAgain: () => {} } as never} />
   }
   root.render(<Page />)
@@ -57,7 +57,8 @@ async function show(api: Partial<ReturnType<typeof createApi>>, start: 'found' |
 
 describe('a live view', () => {
   function waitingApi() {
-    const { promise: answered, resolve: answer } = Promise.withResolvers<FirmwareLiveAnswer>()
+    let answer!: (value: FirmwareLiveAnswer) => void
+    const answered = new Promise<FirmwareLiveAnswer>(resolve => { answer = resolve })
     let polls = 0
     const api = { firmwareLive: async () => run, firmwareLivePoll: () => polls++ ? new Promise<FirmwareLiveAnswer>(() => {}) : answered }
     return { api, answer: async (change: Partial<FirmwareLiveAnswer>) => { answer(answerOf(change)); await someTasks() } }
