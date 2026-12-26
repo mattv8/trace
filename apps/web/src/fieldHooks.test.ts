@@ -163,9 +163,12 @@ describe('the picture of new fields', () => {
 
   it('is not taken for prepared because the one of the fields before was', async () => {
     const [before, after] = [readUnranked(), readUnranked()]
-    const drawn: FieldData[] = []
+    const drawn: FieldData[] = [], firstPictures: unknown[] = []
+    let seen: FieldData | undefined
     const Reader = ({ data }: { data: FieldData }) => {
       const picture = useFieldPicture({ ...drop, shown: { data } }, 'V5')
+      if (seen !== data) firstPictures.push(picture)
+      seen = data
       if (picture && drawn.at(-1) !== data) drawn.push(data)
       return null
     }
@@ -176,5 +179,6 @@ describe('the picture of new fields', () => {
       await vi.waitFor(() => expect(drawn.length).toBeGreaterThan(wasDrawn), 5000)
     }
     expect(drawn).toEqual([before, after])
+    expect(firstPictures).toEqual([null, null])
   })
 })
