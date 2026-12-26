@@ -62,16 +62,20 @@ closed-python -I -S -c 'import ctypes, json, socket
 PR_GET_DUMPABLE = 3
 dumpable = ctypes.CDLL(None).prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)
 assert dumpable in (0, 2), dumpable'
-# A blank flash image: the ROM prints its banner, then stops at the invalid header, until the bound ends the run.
+# A blank flash image: the ROM prints its banner, then finds the invalid header. QEMU says that it is terminated only if it
+# still ran at that moment.
 flash="$(mktemp)"
 output="$(mktemp)"
 head -c 4194304 /dev/zero | tr '\000' '\377' > "$flash"
-status=0
-(sleep 8) | timeout -s TERM 6 qemu-system-xtensa -machine esp32 -drive "file=$flash,if=mtd,format=raw" \
-  -display none -monitor none -serial stdio -nic none > "$output" 2>&1 || status=$?
-if [ "$status" != 124 ] || ! grep -q '^ets Jul 29 2019' "$output" || ! grep -q '^invalid header: 0xffffffff' "$output"; then
-  echo "Blank flash image: expected status 124 and the ROM's banner and invalid header, got status $status and this output:" >&2
+timeout 60 qemu-system-xtensa -machine esp32 -drive "file=$flash,if=mtd,format=raw" \
+  -display none -monitor none -chardev "file,id=rom,path=$output,append=on" -serial chardev:rom -nic none >> "$output" 2>&1 &
+while [ -e "/proc/$!/exe" ] && ! grep -q '^invalid header: 0xffffffff' "$output"; do sleep 0.1; done
+kill "$!" 2>/dev/null || true
+wait "$!" || true
+if ! sed -n '/^ets Jul 29 2019/,$p' "$output" | sed -n '/^invalid header: 0xffffffff/,$p' | grep -q 'terminating on signal 15'; then
+  echo "Blank flash image: expected the ROM's banner, its invalid header and then the end by signal 15, got:" >&2
   cat "$output" >&2
+  rm -f "$flash" "$output"
   exit 1
 fi
 rm -f "$flash" "$output"
