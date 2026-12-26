@@ -1,8 +1,9 @@
 """TI LMR36510A as a parameter set of the shared converter models, with the source of every value.
 
 FACTS are datasheet limits. ASSUMPTIONS are values the datasheet does not state: each is derived
-from a published curve or equation, or chosen, and carries a range. None of them was read from
-TI's simulation model; docs/buck-model.md compares the two.
+from a published curve or equation, or chosen, and carries a range. TI's simulation model SNVMBX9
+Rev. A confirms the slope compensation and equals the upper ends of two ranges of the amplifier.
+docs/buck-model.md compares the two models.
 """
 
 from ..characterization.records import Assumption, Limit
@@ -13,6 +14,7 @@ from .buck_controller import Pins, number
 _DOC = "TI LMR36510 datasheet SNVSBD7B, https://www.ti.com/lit/ds/symlink/lmr36510.pdf"
 _FREQUENCY = Limit(340e3, 400e3, 460e3, "Hz", f"{_DOC} section 6.7, 400-kHz variant")
 _SLOPE_FACTOR = 0.625  # M of equation 5: the smallest inductance without subharmonic oscillation is M VOUT / fSW.
+_RAMP = 0.5 * _FREQUENCY.typ / _SLOPE_FACTOR  # Half the falling slope at that bound, 0.8 A per clock period.
 
 FACTS = {
     "switching_frequency": _FREQUENCY,
@@ -46,9 +48,11 @@ _TRANSIENTS = ("Least-squares fit of the loop to the 0.5 A to 1 A load transient
                "22 A/V from FB to inductor current above a zero at 8.8 kHz.")
 ASSUMPTIONS = {
     "slope_compensation": Assumption(
-        0.5 * _FREQUENCY.typ / _SLOPE_FACTOR, 0.5 * _FREQUENCY.typ / _SLOPE_FACTOR, _FREQUENCY.typ / _SLOPE_FACTOR, "A/s",
-        "Equation 5 bounds the inductance that avoids subharmonic oscillation. Half the falling slope at that "
-        "bound is the least ramp that does; the full falling slope is the upper end."),
+        0.8 * _RAMP, _RAMP, 1.2 * _RAMP, "A/s",
+        "Equation 5 gives the least inductance for avoiding subharmonic oscillation. Half the falling slope there is 0.8 A per "
+        "clock period, or 0.32 A/us at 400 kHz. TI's simulation model SNVMBX9 Rev. A has 0.79 A per period, whatever its "
+        "clock. The same is assumed for a part, so its slope in A/s grows with its clock. TI states no spread; 20 % is assumed, "
+        "the relative spread of ISC in section 6.5."),
     "current_gain": Assumption(1.0, 1.0, 1.0, "A/V", "Normalisation: only its product with the amplifier gain is observable."),
     "amplifier_gm": Assumption(20e-6, 22e-6, 34e-6, "A/V", _TRANSIENTS + " The product with 1 megohm is that gain."),
     "compensation_resistance": Assumption(1e6, 1e6, 1e6, "ohm", "Normalisation of the amplifier gain."),
@@ -77,16 +81,53 @@ CHARACTERIZATION = {
     "facts": {name: limit._asdict() for name, limit in (FACTS | RATINGS).items()},
     "assumptions": {name: assumption._asdict() for name, assumption in ASSUMPTIONS.items()},
 }
-LIMITATIONS = [
-    ("LMR36510A values are datasheet typicals. Compensation, slope compensation and loss terms are derived from "
-     "published curves, not disclosed by TI; vary them over the ranges in the characterization."),
-    ("Between about 1.05 and 1.7 times the output voltage at half load, figure 7-10 shows a lower switching "
-     "frequency than this model, which holds 400 kHz until the minimum off-time is reached."),
-    "PG, VCC and BOOT are not functional; the bootstrap and internal supply are assumed present.",
-]
-# Both shared forms open with what kind of model they are and that their defaults describe no product.
-AVERAGED_LIMITATIONS = [buck_average.LIMITATIONS[0], *LIMITATIONS, *buck_average.LIMITATIONS[2:]]
-SWITCHING_LIMITATIONS = [switching.LIMITATIONS[0], *LIMITATIONS, *switching.LIMITATIONS[2:]]
+_VALUES_NOTE = ("LMR36510A values are datasheet typicals. Compensation and loss terms are derived from published curves, not "
+                "disclosed by TI; vary them over the ranges in the characterization. The slope compensation is taken as 0.8 A "
+                "per clock period at any clock: if you change the switching frequency, change slope_compensation (A/s) in proportion.")
+_LIMIT_NOTE = ("During a pulse the peak limit falls by slope_compensation times the on-time, for at most one clock period, "
+               "and this model never gives that back. TI's simulation model SNVMBX9 Rev. A adds back what the ramp took off "
+               "in about 200 earlier pulses, averaged. Figure 7-6 shows a rise of similar duration on one part, so a part "
+               "may carry more than this model. With the lowest limits of section 6.5 and 0.8 A per period at 400 kHz, "
+               "the averaged form holds 3.3 V from 4.5 V within 1 % only up to about 0.92 A of load; equation 1, "
+               "for the low-side limit, gives 1.05 A.")
+_FREQUENCY_NOTE = ("Between about 1.05 and 1.7 times the output voltage at half load, figure 7-10 shows a lower switching "
+                   "frequency than this model, which holds 400 kHz until the minimum off-time is reached.")
+_PINS_NOTE = "PG, VCC and BOOT are not functional; the bootstrap and internal supply are assumed present."
+LIMITATIONS = [_VALUES_NOTE, _LIMIT_NOTE, _FREQUENCY_NOTE, _PINS_NOTE]
+
+
+def _form_limitations(shared: list[str], notes: list[str]) -> list[str]:
+    """Both shared forms open with what kind of model they are and that their defaults describe no product. These notes replace the second."""
+    return [shared[0], *notes, *shared[2:]]
+
+
+AVERAGED_LIMITATIONS = _form_limitations(buck_average.LIMITATIONS, LIMITATIONS)
+SWITCHING_LIMITATIONS = _form_limitations(switching.LIMITATIONS, LIMITATIONS)
+
+# What version 3 and the first switching form were released with. Their circuits equal those of the current versions.
+_WIDE_SLOPE = Assumption(
+    _RAMP, _RAMP, 2 * _RAMP, "A/s",
+    "Equation 5 bounds the inductance that avoids subharmonic oscillation. Half the falling slope at that "
+    "bound is the least ramp that does; the full falling slope is the upper end.")
+_WIDE_NOTE = ("LMR36510A values are datasheet typicals. Compensation, slope compensation and loss terms are derived from "
+              "published curves, not disclosed by TI; vary them over the ranges in the characterization.")
+
+
+def wide_slope_release(shared: list[str]) -> dict:
+    """The record of a release whose range of the slope compensation reached twice TI's value, and the later advice."""
+    return {
+        "characterization": CHARACTERIZATION | {
+            "assumptions": CHARACTERIZATION["assumptions"] | {"slope_compensation": _WIDE_SLOPE._asdict()}},
+        "limitations": _form_limitations(shared, [_WIDE_NOTE, _FREQUENCY_NOTE, _PINS_NOTE]),
+        "limitation_correction": {
+            "message": ("Correction to the range of the slope compensation: its upper end is 1.6 A per clock period at 400 kHz, "
+                        "twice the 0.80 A that follow from equation 5. TI's simulation model SNVMBX9 Rev. A has 0.79 A. "
+                        "TI states no tolerance. " + _LIMIT_NOTE),
+            "replacements": {_WIDE_NOTE: f"{_VALUES_NOTE} {_LIMIT_NOTE}"},
+        },
+    }
+
+
 TERMINALS = ("pgnd", "vin", "en", "pg", "fb", "vcc", "boot", "sw", "gnd")
 
 
@@ -113,8 +154,14 @@ class SwitchingLMR36510A:
     VERSIONS = {  # noqa: RUF012 - registry constant
         "1": {
             "digest": "edebb8d5d2a0dfc91bd330f0d4c7bc3c5e478995725a992110fa4e953b2d667c",
+            "effects": ["tran"],
+            **wide_slope_release(switching.LIMITATIONS),
+        },
+        "2": {
+            "digest": "92f865df5e5791e7c6c9661ad08a3ed44c56f4194f6ccb49af53b09150c9a612",
             "characterization": CHARACTERIZATION,
             "effects": ["tran"],
+            "named_in_results": True,
         },
     }
 

@@ -47,13 +47,14 @@ def test_stored_run_keeps_the_solved_models_when_the_default_changes(tmp_path, m
     revision = store.save(design, None)["revision"]
     releases = versions("lmr36510a")
     with monkeypatch.context() as old:
-        old.delitem(releases, "3")
+        for later in ("4", "3"):  # The last one is restored first, which keeps the order of the releases.
+            old.delitem(releases, later)
         old.delitem(releases["2"], "known_fault")
         report = run_report(store, name, revision, {})
         assert report["status"] == "simulated"
         assert report["models"] == service.compile_report(design, {})["models"]
         assert report["models"]["U1"] == releases["2"]["digest"]
-    assert service.compile_report(design, {})["models"]["U1"] == releases["3"]["digest"]
+    assert service.compile_report(design, {})["models"]["U1"] == releases["4"]["digest"]
     client = TestClient(create_app(store, "secret"), base_url="http://localhost")
     client.headers["Authorization"] = "Bearer secret"
     url = f"/api/projects/{name}/lab/results"
@@ -70,7 +71,7 @@ def test_archived_faults_use_the_pins_of_the_saved_revision_only_once(tmp_path):
     binding = design["simulation_spec"]["bindings"]["U1"]
     binding["digest"] = versions("lmr36510a")["2"]["digest"]
     old = store.save(design, None)["revision"]
-    binding["digest"] = versions("lmr36510a")["3"]["digest"]
+    binding["digest"] = versions("lmr36510a")["4"]["digest"]
     current = store.save(design, old)["revision"]
     report = {"status": "simulated", "settings": {"bench": "dc"}, "diagnostics": []}
     notice, = archived(store, name, old, report)

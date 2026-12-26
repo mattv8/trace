@@ -8,7 +8,7 @@ from tracecad.sim.devices import buck
 
 PINS = ("0", "vin", "enable", "0", "fb", "vcc", "boot", "sw", "0")
 INDUCTOR = Element("L1", "inductor", ("sw", "lx"), {"value": 22e-6}, {})
-VERSIONS = pytest.mark.parametrize("version", ["1", "2", "3"])
+VERSIONS = pytest.mark.parametrize("version", ["1", "2", "3", "4"])
 
 
 def simulate(tmp_path, version, source, load="33", duration="0.06", enable=None):
@@ -73,8 +73,9 @@ def test_assumed_loop_limits_the_current(tmp_path, version):
     assert 1 < at(samples, 0.025, 5) < 2.2
 
 
-def test_current_limit_ends_in_periodic_restarts(tmp_path):
-    samples = simulate(tmp_path, "3", "PWL(0 0 1u 12 0.03 12)", load="0.1", duration="0.15")
+@pytest.mark.parametrize("version", ["3", "4"])
+def test_current_limit_ends_in_periodic_restarts(tmp_path, version):
+    samples = simulate(tmp_path, version, "PWL(0 0 1u 12 0.03 12)", load="0.1", duration="0.15")
     limits = buck.DEFAULTS
     limited = [row[5] for row in samples if 0.006 < row[0] < 0.018]
     assert limits["valley_limit"] < min(limited) <= max(limited) < limits["peak_limit"]
@@ -91,16 +92,18 @@ def test_enable_shutdown(tmp_path, version):
     assert at(samples, 0.058) < 0.2
 
 
-def test_current_version_stops_switching_within_microseconds(tmp_path):
-    samples = simulate(tmp_path, "3", "12", load="6.6", duration="0.011",
+@pytest.mark.parametrize("version", ["3", "4"])
+def test_current_version_stops_switching_within_microseconds(tmp_path, version):
+    samples = simulate(tmp_path, version, "12", load="6.6", duration="0.011",
                        enable="PWL(0 0 0.001 0 0.00101 5 0.01 5 0.01001 0)")
     crossing = 0.01 + 1e-5 * (1 - buck.DEFAULTS["enable_falling"] / 5)
     assert at(samples, 0.0099, 5) == pytest.approx(0.5, rel=0.03)
     assert abs(at(samples, crossing + 2e-5, 5)) < 0.05
 
 
-def test_current_version_needs_one_inductor():
-    part = Element("U1", "lmr36510a", PINS, {}, {"version": "3"})
+@pytest.mark.parametrize("version", ["3", "4"])
+def test_current_version_needs_one_inductor(version):
+    part = Element("U1", "lmr36510a", PINS, {}, {"version": version})
     second = Element("L2", "inductor", ("sw", "0"), {"value": 1e-6}, {})
     for parts, corner in (([part], {}), ([part, INDUCTOR, second], {}), ([part, INDUCTOR], {"faults": {"L1": "open"}})):
         with pytest.raises(ValueError, match="INDUCTOR: U1"):
