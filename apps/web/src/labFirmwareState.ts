@@ -6,6 +6,7 @@ import { powerView, type PowerView } from './labPower'
 import { clock, isNew, sessionEnd } from './labRuns'
 import { elapsedNow, type LiveSession } from './liveSession'
 import type { PinLabel } from './labPins'
+import { longestChipTime } from './labRecord'
 import { awaitedByText } from './openRunTexts'
 
 export function devices(capabilities: FirmwareCapabilities): FirmwareCapabilities['mcus'] {
@@ -136,6 +137,13 @@ export function reuseNotice(answer: FirmwareReuse, from: string): string {
   return count === 1 ? `${base} 1 scenario no longer fits this design and was left out.`
     : count > 1 ? `${base} ${count} scenarios no longer fit this design and were left out.` : base
 }
+/** A run that was started here, and when that was known. */
+export type StartedRun = { run: FirmwareRun; at: number }
+/** The started runs that an answer cannot have yet, because it was asked for before. Any later answer knows better whether there is such a run. */
+export function notYetListed(started: ReadonlyMap<string, StartedRun>, { listed, askedAt }: { listed: FirmwareRun[]; askedAt: number }): Map<string, StartedRun> {
+  const names = new Set(listed.map(({ id }) => id))
+  return new Map([...started].filter(([id, { at }]) => at >= askedAt && !names.has(id)))
+}
 export function withRun(runs: FirmwareRun[], run: FirmwareRun): FirmwareRun[] {
   return runs.some(item => item.id === run.id) ? runs.map(item => item.id === run.id ? run : item) : [run, ...runs]
 }
@@ -177,7 +185,7 @@ type DevicePowerInput = {
 // A session belongs to the device with its ref, whatever its revision: one started before a design change must be possible to switch off.
 export function devicePower({ mcu, capabilities, session, listed, places, busy, canWrite, current, now }: DevicePowerInput): PowerView {
   const own = session?.ref === mcu.ref ? session : null
-  return powerView({
+  const view = powerView({
     phase: own?.phase ?? 'off',
     elapsedMs: own && elapsedNow(own, now),
     // The list hears of more time before the session does.
@@ -191,6 +199,8 @@ export function devicePower({ mcu, capabilities, session, listed, places, busy, 
     available: capabilities.available !== false,
     canWrite, current, busy,
   })
+  // A server that takes no chip time has a fixed limit for live views, too.
+  return longestChipTime(capabilities.limits) === null ? { ...view, allowS: null } : view
 }
 
 /** Such a device has nothing in this revision that the state of its session could depend on. */
@@ -217,10 +227,13 @@ export function newestEnded(ended: ReadonlyMap<string, FirmwareRun>, shown: stri
 /** The details that a new answer still leaves needed: not those it lists as ended, nor those that it would list if the server still had them. */
 export function endedBeyond(ended: ReadonlyMap<string, FirmwareRun>, { listed, revision }: { listed: FirmwareRun[]; revision: string }): ReadonlyMap<string, FirmwareRun> {
   const byId = new Map(listed.map(run => [run.id, run]))
-  const isEveryRunListed = listed.filter(run => run.revision === revision).length < RECENT_RUNS
+  const ofRevision = listed.filter(run => run.revision === revision)
+  // Open runs are listed however old they are, so only an ended one says how far back the list goes.
+  const oldest = ofRevision.length < RECENT_RUNS ? -Infinity : Math.min(...ofRevision.filter(run => !isActive(run)).map(({ seq }) => seq ?? Infinity))
+  const isCovered = (run: FirmwareRun) => run.revision === revision && (run.seq ?? 0) > oldest
   const isNeeded = (run: FirmwareRun) => {
     const other = byId.get(run.id)
-    return other ? isActive(other) : !(isEveryRunListed && run.revision === revision)
+    return other ? isActive(other) : !isCovered(run)
   }
   const needed = [...ended].filter(([, run]) => isNeeded(run))
   return needed.length === ended.size ? ended : new Map(needed)

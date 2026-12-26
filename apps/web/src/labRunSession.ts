@@ -100,6 +100,8 @@ const REPORT_PATIENCE_MS = 2000
 /** The server waits so long for the end of a run before it answers Stop. */
 const STOP_WAIT_MS = 3000
 const JUST_SHOWN_MS = 1000
+/** How often the page asks for ended runs of the chip that no list would name. */
+const RECHECK_MS = 30_000
 const MS_PER_S = 1000
 /** How long the first request waits for the report. A run that takes longer gets an entry. */
 const WAIT_S = 1
@@ -165,6 +167,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
   const settling = new Set<string>()
   /** The run of the chip on display, by the id of the firmware routes. */
   let shownFirmware = ''
+  let recheckedAt = -Infinity
   /** Runs of the chip that were started in this page. */
   const startedHere = new Set<string>()
   /** Presses whose request got no answer, by the id of the run. It may exist, so pressing again uses the same id. */
@@ -327,6 +330,24 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       if (isMissing(error)) replaceRuns(state.runs, { firmware: state.firmware.filter(run => run.id !== id) })
     } finally {
       settling.delete(id)
+    }
+  }
+  function forgetEnded(id: string) {
+    const endedFirmware = new Map(state.endedFirmware)
+    if (endedFirmware.delete(id)) change({ endedFirmware })
+  }
+  /** Of runs that no list would name only the server can say that it has them no more. */
+  async function recheckEnded(ids: string[]) {
+    if (!ids.length || performance.now() - recheckedAt < RECHECK_MS) return
+    recheckedAt = performance.now()
+    for (const id of ids) {
+      if (isClosed) return
+      try {
+        await within(ANSWER_TIMEOUT_MS, signal => api.firmwareRunStatus(project, id, signal))
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 401) return onError(error)
+        if (isMissing(error)) forgetEnded(id)
+      }
     }
   }
   function putFirmware(run: LabFirmwareRun, next: Partial<LabRunSessionState> = {}) {
@@ -748,6 +769,8 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     firmwareListed: (answer: { listed: FirmwareRun[]; revision: string }) => {
       const endedFirmware = endedBeyond(state.endedFirmware, answer)
       if (endedFirmware !== state.endedFirmware) change({ endedFirmware })
+      const named = new Set(answer.listed.map(({ id }) => id))
+      void recheckEnded([...endedFirmware.keys()].filter(id => !named.has(id)))
     },
     /** Points at an open run of the chip instead of starting the same again. */
     pointAt: (run: LabFirmwareRun) => {

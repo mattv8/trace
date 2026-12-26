@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { absentDevicePower, activeLive, devicePower, devices, endedBeyond, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, newestEnded, pinLabels, reuseNotice, runEndings, runTimes, scenarioRows, shownRun, withRun } from './labFirmwareState'
+import { absentDevicePower, activeLive, devicePower, devices, endedBeyond, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, newestEnded, notYetListed, pinLabels, reuseNotice, runEndings, runTimes, scenarioRows, shownRun, withRun } from './labFirmwareState'
 import type { FirmwareCapabilities, FirmwareRun, FirmwareReuse, HumanIoPart } from './firmwareLive'
 import { firmwareEntries } from './labOpenRuns'
 import { chipRun } from './labOpenRunsTestRuns'
@@ -117,6 +117,10 @@ describe('firmware state', () => {
   ] as [string[], FirmwareReuse['skipped'], string][])('describes reuse', (scenarios, skipped, result) => {
     expect(reuseNotice({ revision: 'r', ref: 'U1', target: 'x', image: 'i', scenarios, skipped }, '123456789abcdef')).toBe(result)
   })
+  it('adds a started run only to an answer that was asked for before', () => {
+    const started = new Map([['early', { run: run('early'), at: 10 }], ['late', { run: run('late'), at: 30 }], ['listed', { run: run('listed'), at: 30 }]])
+    expect([...notYetListed(started, { listed: [run('listed')], askedAt: 20 }).keys()]).toEqual(['late'])
+  })
   it('replaces runs in place or prepends new ones', () => {
     const one = run('one'), two = run('two'), updated = run('two', { status: 'running' })
     expect(withRun([one, two], updated)).toEqual([one, updated])
@@ -157,6 +161,13 @@ describe('device power', () => {
   it('has more time as soon as the list says so', () => {
     expect(devicePower({ ...input, session, listed: chipRun({ max_seconds: 1200 }) }).clock).toBe('0:14 of 20:00')
   })
+  it('has more time to offer only where the server can give it', () => {
+    const late = { ...session, elapsedMs: 55_000 }
+    const limits = { start_ns: 10e9, live_seconds: 60, serial_bytes: 65536 }
+    const allowed = (more: object) => devicePower({ ...input, session: late, capabilities: { ...caps, limits: { ...limits, ...more } } })
+    expect(allowed({ longest_ns: 2 ** 53 - 1 })).toMatchObject({ clock: '0:57 of 1:00', allowS: 120 })
+    expect(allowed({})).toMatchObject({ clock: '0:57 of 1:00', allowS: null })
+  })
   it('says what it waits for', () => {
     const waiting = { ...session, phase: 'waiting' as const }
     expect(devicePower({ ...input, session: waiting }).status).toBe('Waiting for a free emulator…')
@@ -196,6 +207,13 @@ describe('the details of ended runs', () => {
     expect([...endedBeyond(ended, { listed: many(99), revision: 'r' }).keys()]).toEqual(['older'])
     expect(endedBeyond(ended, { listed: many(100), revision: 'r' })).toBe(ended)
     expect([...endedBeyond(ended, { listed: [...many(99), run('x', { revision: 'older' })], revision: 'r' }).keys()]).toEqual(['older'])
+  })
+  it('go also when a hundred runs are listed, if the run would be among them', () => {
+    const listed = many(100).map((item, index) => ({ ...item, seq: index + 10 }))
+    const ended = kept(run('newest', { seq: 200 }), run('between', { seq: 50 }), run('before', { seq: 5 }), run('unknown'))
+    expect([...endedBeyond(ended, { listed, revision: 'r' }).keys()]).toEqual(['before', 'unknown'])
+    const openLong = [run('open', { seq: 1, status: 'running' }), ...listed.slice(1)]
+    expect([...endedBeyond(ended, { listed: openLong, revision: 'r' }).keys()]).toEqual(['before', 'unknown'])
   })
   it('are at most the newest twenty and the one on display', () => {
     const ended = kept(...many(23))

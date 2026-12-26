@@ -20,7 +20,7 @@ export type FirmwareQualification = {
 export type FirmwareEvent = { at_ns: number; kind: string; gpio?: number; pin?: number; mv?: number; level?: number | 'Z' | 'X'; detail?: string }
 export type FirmwareScenario = { id: string; end_ns: number; inputs: { at_ns: number; gpio: number; level: number }[]; feedback: { output: number; input: number; delay_ns: number; inverted: boolean }[]; pulls: Record<string, number> }
 export type FirmwareRunKind = 'qualification' | 'experiment' | 'start' | 'live'
-export type FirmwareRun = { id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; digest?: string; kind: FirmwareRunKind; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string; kind?: string; elapsed_ms?: number }[]; injectable?: number[]
+export type FirmwareRun = { /** Its place in the order in which the project's runs were made. */ seq?: number; id: string; revision: string; ref: string; target: string; image: string; scenario: FirmwareScenario; digest?: string; kind: FirmwareRunKind; origin: 'hosted' | 'local'; status: string; checks: { status: string; detail: string; kind?: string; elapsed_ms?: number }[]; injectable?: number[]
   /** Only in the answer for one run, null for a run from before the time limit. */
   work?: LabFirmwareRun | null }
 export type FirmwareUpload = { image: string; uploaded: string | null; from_revision: string | null }

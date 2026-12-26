@@ -4,7 +4,7 @@ import { ApiError, NetworkError, type createApi } from './api'
 import type { FirmwareCapabilities, FirmwareEndings, FirmwareHistory, FirmwareRun, FirmwareTimes } from './firmwareLive'
 import { isRequested, startFirmware, type StartRequest } from './firmwareStart'
 import type { UploadPayload } from './labUpload'
-import { isActive, reuseNotice, withRun } from './labFirmwareState'
+import { isActive, notYetListed, reuseNotice, withRun, type StartedRun } from './labFirmwareState'
 import { isFromThisPerson } from './labOpenRuns'
 import { problemText, START_UNKNOWN, type LabAction } from './labProblems'
 import { chipTimeRequest } from './labRecord'
@@ -14,7 +14,7 @@ export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; prob
 type Options = { api: ReturnType<typeof createApi>; name: string; revision: string; visible(): boolean; onUnauthorized(error: unknown): void }
 type Context = {
   api: Options['api']; name: string; revision: string; active: boolean
-  busy: Set<string>; pending: Map<string, FirmwareRun>; history: FirmwareHistory | null
+  busy: Set<string>; pending: Map<string, StartedRun>; history: FirmwareHistory | null
   /** Every run that an answer has named. */
   known: Set<string>
   closed: AbortController
@@ -57,12 +57,13 @@ export function useFirmwareLab(options: Options) {
   }
   async function refreshCapabilities(context: Context): Promise<void> {
     const request = ++context.capabilitiesRequest
+    const askedAt = performance.now()
     try {
       const answer = await fetchCapabilities(context)
       if (!valid(context) || request !== context.capabilitiesRequest) return
-      for (const run of answer.runs) context.pending.delete(run.id)
+      context.pending = notYetListed(context.pending, { listed: answer.runs, askedAt })
       let runs = answer.runs
-      for (const run of [...context.pending.values()].reverse()) runs = withRun(runs, run)
+      for (const { run } of [...context.pending.values()].reverse()) runs = withRun(runs, run)
       setCapabilities({ ...answer, runs })
       setLoadProblem('')
     } catch (error) {
@@ -85,7 +86,7 @@ export function useFirmwareLab(options: Options) {
   }
   function rememberIn(context: Context, run: FirmwareRun) {
     if (!valid(context) || run.revision !== context.revision) return
-    context.pending.set(run.id, run)
+    context.pending.set(run.id, { run, at: performance.now() })
     context.known.add(run.id)
     setCapabilities(previous => previous ? { ...previous, runs: withRun(previous.runs, run) } : previous)
     setStarted(previous => new Set([...previous, run.id]))

@@ -1107,6 +1107,21 @@ describe('runs of the emulated chip', () => {
     test.session.firmwareListed({ listed, revision: 'r1' })
     expect(test.state().endedFirmware.size).toBe(0)
   })
+  it('leaves the list when the server says that it has it no more, though no list would name it', async () => {
+    const test = setup({ showsResults: false })
+    await settle()
+    const older = (id: string) => ({ ...detailOf(ended({ id: `fw-${id}`, state: 'done', firmware: { run: id } }))!, revision: 'older' })
+    for (const id of ['gone', 'kept']) test.session.follow(older(id), { comesIntoView: false, takesFocus: false })
+    test.session.showsFirmware('gone')
+    const answered = async () => { test.session.firmwareListed({ listed: [], revision: 'r1' }); await settle(); return [...test.state().endedFirmware.keys()] }
+    test.api.firmwareRunStatus.mockImplementation(() => refused(500))
+    expect(await answered()).toEqual(['gone', 'kept'])
+    test.api.firmwareRunStatus.mockImplementation(async (_, id) => id === 'gone' ? missing() : older(id)).mockClear()
+    expect(await answered()).toEqual(['gone', 'kept'])
+    expect(test.api.firmwareRunStatus).not.toHaveBeenCalled()
+    await wait(30_000)
+    expect(await answered()).toEqual(['kept'])
+  })
   it('ends the same way when the list still names it, and says why', async () => {
     const test = setup({ showsResults: false })
     test.server.firmware = [chipRun(progress)]
