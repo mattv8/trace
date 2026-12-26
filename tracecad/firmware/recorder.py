@@ -1,28 +1,489 @@
-"""Reads what an emulator writes while it runs, for runs that are no evidence and have no fixed size."""
+"""Reads what an emulator writes while it runs, for runs that are no evidence and have no fixed size.
 
+`stream.py` does the same for evidence: it keeps everything, reads it again at every look and has fixed limits. This one
+reads every byte once and frees it. Both give the same events, and tests hold them equal.
+"""
+
+import os
+from array import array
+from collections import deque
 from collections.abc import Iterator
 
-from tracecad.firmware.models import Scenario
+from tracecad.esp32.tap import (
+    _DRIVES,
+    _FIELD_COUNTS,
+    _POWER_ON_MASK,
+    _PRO_CPU_BIT,
+    _PULLS,
+    _REGISTERS,
+    _SEQUENCE_PADS,
+    _TIMING,
+    ALL_PADS,
+    _cause,
+    _choice,
+    _gpio,
+    _number,
+    _scope,
+    _token,
+)
+from tracecad.firmware.adapter import lab_events
+from tracecad.firmware.models import LONGEST_NS, Check, Scenario, SerialCheck
+from tracecad.firmware.records import MAX_BATCH_EVENTS
+from tracecad.firmware.stream import _ICOUNT_ROUNDING_NS, _LEVEL
 
 Batch = tuple[list[dict], bytes]
+_CHUNK = 64 * 1024
+_MAX_SERIAL_BATCH = 1024 * 1024
+_MAX_LINE = 256
+_LAB_HEADER = "trace-lab 1"
+_TAP_HEADER = "trace-tap 1"
+_LEVELS = (0, 1, "Z", "X")
+
+
+class SerialMatches:
+    """Finds the texts of serial checks while the output passes. models.evaluate asks it as it asks the bytes."""
+
+    def __init__(self, checks: list):
+        texts = [check.contains or check.excludes for check in checks if isinstance(check, SerialCheck)]
+        self._found = {text.encode("ascii"): False for text in texts}
+        self._kept = max((len(text) for text in self._found), default=1) - 1
+        self._tail = b""
+        self._is_empty = True
+
+    def stored(self) -> dict:
+        """What another process needs to go on asking."""
+        return {"found": {text.decode("ascii"): is_found for text, is_found in self._found.items()},
+                "tail": self._tail.hex(), "is_empty": self._is_empty}
+
+    @classmethod
+    def restored(cls, stored: dict) -> "SerialMatches":
+        matches = cls([])
+        matches._found = {text.encode("ascii"): is_found for text, is_found in stored["found"].items()}
+        matches._tail, matches._is_empty = bytes.fromhex(stored["tail"]), stored["is_empty"]
+        return matches
+
+    def feed(self, data: bytes) -> None:
+        if not data:
+            return
+        self._is_empty = False
+        window = self._tail + data
+        for text, is_found in self._found.items():
+            self._found[text] = is_found or text in window
+        self._tail = window[-self._kept:] if self._kept else b""
+
+    def __contains__(self, text: bytes) -> bool:
+        return self._found[text]
+
+    def __bool__(self) -> bool:
+        return not self._is_empty
+
+    def endswith(self, text: bytes) -> bool:
+        return self._tail.endswith(text)
+
+
+class _Output:
+    """One file of the emulator, read once from its beginning to its end."""
+
+    def __init__(self, stage, name: str):
+        self.stage, self.name = stage, name
+        self.offset = 0
+        self._identity = None
+
+    def exists(self) -> bool:
+        return self._identity is not None
+
+    def read(self) -> bytes:
+        """The next piece, which nobody can read again. Empty at the end of what is there."""
+        try:
+            source = self.stage.open(self.name)
+        except FileNotFoundError:
+            if self.exists():
+                raise ValueError("trace file disappeared") from None
+            return b""
+        with source:
+            info = os.fstat(source.fileno())
+            identity = (info.st_dev, info.st_ino)
+            if self.exists() and self._identity != identity:
+                raise ValueError("trace file replaced")
+            self._identity = identity
+            if info.st_size < self.offset:
+                raise ValueError("trace file truncated")
+            source.seek(self.offset)
+            data = source.read(_CHUNK)
+        if data:
+            self.offset += len(data)
+            self.stage.forget(self.name, self.offset)
+        return data
+
+
+class _Lines:
+    """The complete lines of an output, decoded to `(at_ns, event)`, that nobody has taken yet."""
+
+    header: str
+
+    def __init__(self, stage, name: str, end_ns: int):
+        self.output = _Output(stage, name)
+        self.end_ns = end_ns
+        self.waiting: deque[tuple[int, object]] = deque()
+        self.last_ns = 0
+        self.is_read = False  # To its end, at the last look.
+        self._rest = b""
+        self._has_header = False
+
+    def read(self) -> None:
+        data = self.output.read()
+        self.is_read = not data
+        complete, newline, rest = (self._rest + data).rpartition(b"\n")
+        if len(rest) > _MAX_LINE:
+            raise ValueError("invalid trace line")
+        self._rest = rest
+        if not newline:
+            return
+        try:
+            lines = complete.decode("ascii").split("\n")
+        except UnicodeError as error:
+            raise ValueError("invalid trace encoding") from error
+        if not self._has_header:
+            if lines.pop(0) != self.header:
+                raise ValueError("invalid trace header")
+            self._has_header = True
+        if lines:
+            self._decode(lines)
+
+    def _decode(self, lines: list[str]) -> None:
+        raise NotImplementedError
+
+    def _advance(self, at_ns: int) -> None:
+        if at_ns < self.last_ns:
+            raise ValueError("timestamp lower than previous record")
+        if at_ns >= self.end_ns:
+            raise ValueError("trace event outside run")
+        self.last_ns = at_ns
+
+    def complete_until(self, clock_ns: int) -> int:
+        """Every event before this time is here."""
+        return clock_ns if self.is_read else min(clock_ns, self.last_ns)
+
+    def check_complete(self) -> None:
+        if not self._has_header or self._rest:
+            raise ValueError("incomplete trace")
+
+
+class _Tap(_Lines):
+    """The pins as the chip drives them, by the rules of tracecad.esp32.tap.decode, without its limits."""
+
+    header = _TAP_HEADER
+
+    def __init__(self, stage, end_ns: int, pins: set[int], outputs: set[int]):
+        super().__init__(stage, "tap.txt", end_ns)
+        self.pins, self.outputs = pins, outputs
+        self.restarted = False
+        self._initial: set[int] | None = set()  # The pads of the first block, until it is complete.
+        self._reset_pad_ns: int | None = None
+        self._reset_pads: set[int] = set()
+
+    def _decode(self, lines: list[str]) -> None:
+        for number, line in enumerate(lines, 1):
+            fields = line.split(" ")
+            kind = fields[0]
+            if kind == "F" or len(fields) != _FIELD_COUNTS.get(kind) or not all(fields):
+                raise ValueError("invalid tap record")
+            at_ns = _number(fields[1], number, limit=LONGEST_NS)
+            self._advance(at_ns)
+            if self._initial is not None and (kind != "P" or at_ns != 0):
+                self._begin(kind, at_ns, fields)
+                continue
+            if kind not in ("P", "R") or at_ns != self._reset_pad_ns:
+                self._reset_pad_ns = None
+            if kind == "P":
+                self._pin(at_ns, fields, number)
+            elif kind == "R":
+                self._reset(at_ns, fields, number)
+            elif kind == "U":
+                _token(fields[2], number)
+                _number(fields[3], number, base=16)
+                _number(fields[4], number, base=16)
+                self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "unknown", "detail": "unmodeled peripheral write"}))
+            else:
+                _gpio(fields[2], number)
+                if fields[3] not in _REGISTERS:
+                    raise ValueError("invalid register")
+
+    def _begin(self, kind: str, at_ns: int, fields: list[str]) -> None:
+        """The first record after the block of all pads is the power-on reset."""
+        if self._initial != set(range(ALL_PADS)):
+            raise ValueError("the initial block must give all pads")
+        if kind != "R" or at_ns != 0 or _number(fields[2], 1, base=16) != _POWER_ON_MASK:
+            raise ValueError("missing power-on reset")
+        _number(fields[3], 1)
+        _number(fields[4], 1)
+        self._initial = None
+        self._reset_pad_ns = 0
+
+    def _pin(self, at_ns: int, fields: list[str], number: int) -> None:
+        gpio = _gpio(fields[2], number)
+        drive = _choice(fields[3], _DRIVES, number, "drive")
+        pull = _choice(fields[4], _PULLS, number, "pull")
+        source = _token(fields[5], number)
+        timing = _choice(fields[6], _TIMING, number, "timing")
+        if source == "reset-pad" and (
+            gpio not in _SEQUENCE_PADS or (drive, pull, timing) != ("hiz", "none", "cpu")
+            or (self._initial is None and (at_ns != self._reset_pad_ns or gpio in self._reset_pads))
+        ):
+            raise ValueError("invalid reset-pad provenance")
+        if self._initial is not None:
+            if gpio in self._initial:
+                raise ValueError("repeated pad in the initial block")
+            self._initial.add(gpio)
+        elif at_ns == self._reset_pad_ns:
+            self._reset_pads.add(gpio)
+        if gpio not in self.pins:
+            return
+        self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "gpio", "gpio": gpio, "level": _LEVEL[fields[3]]}))
+        if gpio in self.outputs and drive == "hiz" and pull != "none":
+            # A disabled output with a pull is no evidence that the attached circuit is idle.
+            self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "unknown",
+                                         "detail": f"unmodeled pull on undriven output GPIO{gpio}"}))
+
+    def _reset(self, at_ns: int, fields: list[str], number: int) -> None:
+        mask = _number(fields[2], number, base=16)
+        cause, app_cause = (_number(field, number) for field in fields[3:])
+        if mask == _POWER_ON_MASK and at_ns == 0:
+            raise ValueError("power-on reset outside the start of the run")
+        self._reset_pad_ns = at_ns if mask == _POWER_ON_MASK or (mask == 0x7 and cause == app_cause) else None
+        self._reset_pads.clear()
+        self.restarted |= bool(mask & _PRO_CPU_BIT)
+        reported = cause if mask & _PRO_CPU_BIT else app_cause
+        self.waiting.append((at_ns, {"at_ns": at_ns, "kind": "reset", "detail": _cause(reported), "scope": _scope(mask)}))
+
+    def check_complete(self) -> None:
+        super().check_complete()
+        if self._initial is not None:
+            raise ValueError("missing power-on reset")
+
+
+class _Lab(_Lines):
+    """What was applied to the pins from outside. A feedback event keeps the output it follows."""
+
+    header = _LAB_HEADER
+
+    def __init__(self, stage, end_ns: int):
+        super().__init__(stage, "lab.events", end_ns)
+
+    def _decode(self, lines: list[str]) -> None:
+        events = lab_events("\n".join((_LAB_HEADER, *lines, "")), self.end_ns)
+        self._advance(events[0]["at_ns"])
+        self._advance(events[-1]["at_ns"])
+        for line, event in zip(lines, events, strict=True):
+            output = int(line.split(" ")[2]) if event["kind"] == "feedback" else None
+            self.waiting.append((event["at_ns"], (event, output)))
+
+
+class _Edges:
+    """What a feedback still has to apply: 9 bytes for each, as a long delay can hold back millions."""
+
+    def __init__(self, link, pulls: dict[str, int]):
+        self.link = link
+        self._floating = pulls.get(str(link.input), "Z")
+        self._times, self._levels = array("q"), bytearray()
+        self._first = 0
+        self._previous = None
+        self.has_source = False
+
+    def __len__(self) -> int:
+        return len(self._times) - self._first
+
+    def follow(self, event: dict, end_ns: int) -> None:
+        """A new level of the output."""
+        self.has_source = True
+        level = event["level"]
+        if level == self._previous:
+            return
+        self._previous = level
+        at_ns = event["at_ns"] + self.link.delay_ns
+        if at_ns >= end_ns:
+            return
+        if type(level) is int and self.link.inverted:
+            level = 1 - level
+        self._times.append(at_ns)
+        self._levels.append(_LEVELS.index(self._floating if level == "Z" else level))
+
+    def apply(self, event: dict) -> None:
+        if not len(self):
+            raise ValueError("missing or unexpected feedback application")
+        if event["at_ns"] < self._times[self._first] or event["level"] != _LEVELS[self._levels[self._first]]:
+            raise ValueError("invalid feedback application")
+        self._first += 1
+        if self._first == _CHUNK:
+            del self._times[:_CHUNK], self._levels[:_CHUNK]
+            self._first = 0
+
+    def next_ns(self) -> int | None:
+        return self._times[self._first] if len(self) else None
+
+
+class _Expected:
+    """Compares what was applied to the pins with what the scenario asks for, one event after the other."""
+
+    def __init__(self, scenario: Scenario):
+        self.end_ns = scenario.end_ns
+        self.inconclusive_feedback = False
+        self._pulls = deque(sorted((int(gpio), level) for gpio, level in scenario.pulls.items()))
+        self._inputs: dict[int, deque] = {}
+        for item in sorted(scenario.inputs, key=lambda item: item.at_ns):
+            self._inputs.setdefault(item.gpio, deque()).append(item)
+        self._analog = deque(sorted(scenario.analog or [], key=lambda item: (item.at_ns, item.gpio)))
+        self._feedback = {(link.output, link.input): _Edges(link, scenario.pulls) for link in scenario.feedback}
+        self._sources: dict[int, list[_Edges]] = {}
+        for (output, _), edges in self._feedback.items():
+            self._sources.setdefault(output, []).append(edges)
+
+    def drive(self, event: dict) -> None:
+        if event["kind"] == "gpio":
+            for edges in self._sources.get(event["gpio"], ()):
+                edges.follow(event, self.end_ns)
+
+    def apply(self, event: dict, output: int | None) -> None:
+        if self._pulls:
+            if (event["kind"], event["at_ns"], event.get("gpio"), event.get("level")) != ("input", 0, *self._pulls.popleft()):
+                raise ValueError("missing initial pull observation")
+        elif event["kind"] == "input":
+            self._apply_input(event)
+        elif event["kind"] == "analog":
+            item = self._analog.popleft() if self._analog else None
+            if item is None or (event["pin"], event["mv"]) != (item.gpio, item.mv) or event["at_ns"] < item.at_ns:
+                raise ValueError("missing or invalid analog input")
+        elif (output, event["gpio"]) not in self._feedback:
+            raise ValueError("unexpected feedback link")
+        else:
+            self._feedback[output, event["gpio"]].apply(event)
+
+    def _apply_input(self, event: dict) -> None:
+        """Inputs of pins without a script come from a person, and the caller knows them."""
+        scripted = self._inputs.get(event["gpio"])
+        if scripted is None:
+            return
+        if not scripted:
+            raise ValueError("unexpected scripted input")
+        item = scripted.popleft()
+        if event["at_ns"] < item.at_ns or event["level"] != item.level:
+            raise ValueError("missing or invalid scripted input")
+
+    def finish(self) -> None:
+        if self._pulls:
+            raise ValueError("missing initial pull observation")
+        if any(self._inputs.values()):
+            raise ValueError("missing or invalid scripted input")
+        if self._analog:
+            raise ValueError("missing or invalid analog input")
+        for edges in self._feedback.values():
+            if not edges.has_source:
+                raise ValueError("missing feedback source")
+            if len(edges):
+                if edges.next_ns() < self.end_ns - _ICOUNT_ROUNDING_NS:
+                    raise ValueError("missing or unexpected feedback application")
+                self.inconclusive_feedback = True
 
 
 class Recorder:
-    """Turns the files of a run into events in the order of time, and frees what it has read."""
+    """Turns the files of a run into events in the order of time, and frees what it has read.
+
+    The order is `(at_ns, chip before lab, order in the file)` and does not depend on when somebody looks: QEMU's clock is
+    read before the files, and only events before it are handed out.
+    """
 
     def __init__(self, stage, scenario: Scenario, pins: set[int]):
-        self.stage, self.scenario, self.pins = stage, scenario, pins
+        self.stage, self.pins = stage, pins
+        outputs = {check.gpio for check in scenario.checks if isinstance(check, Check)}
+        outputs |= {link.output for link in scenario.feedback}
+        self._tap = _Tap(stage, scenario.end_ns, pins, outputs)
+        self._lab = _Lab(stage, scenario.end_ns)
+        self._uart = _Output(stage, "uart.log")
+        self._expected = _Expected(scenario)
+        self._end_ns = scenario.end_ns
+        self._last_ns = 0
         self.reached_ns = 0  # Every event before this moment has been handed out.
-        self.restarted = False
-        self.inconclusive_feedback = False
-        self.serial_matches = None
+        self.has_more = False  # The last batch was full, so the next one is ready.
+        self.serial_matches = SerialMatches(scenario.checks)
+
+    @property
+    def restarted(self) -> bool:
+        return self._tap.restarted
+
+    @property
+    def inconclusive_feedback(self) -> bool:
+        return self._expected.inconclusive_feedback
 
     def poll(self) -> Batch:
-        """What is new, at most records.MAX_BATCH_EVENTS events. Nothing new: an empty list and no bytes."""
-        raise NotImplementedError
+        """What is new, at most MAX_BATCH_EVENTS events. Nothing new: an empty list and no bytes."""
+        return self._batch(self.stage.clock() or 0)
 
     def finish(self, partial: bool) -> Iterator[Batch]:
         """The last batches, once the emulator has ended. Raises ValueError if the record is not what the scenario asks for.
 
-        `partial` says that the run was ended early."""
-        raise NotImplementedError
+        `partial` says that the run was ended early: its record then ends at the last clock of the emulator."""
+        clock_ns = min(self.stage.clock() or 0, self._end_ns) if partial else self._end_ns
+        while any(batch := self._batch(clock_ns)):
+            yield batch
+        if partial:
+            return
+        if not self._uart.exists():
+            raise ValueError("missing trace file")
+        self._tap.check_complete()
+        self._lab.check_complete()
+        self._expected.finish()
+
+    def _batch(self, clock_ns: int) -> Batch:
+        events = self._events(clock_ns)
+        serial = self._read_serial()
+        if events:
+            self._last_ns = events[-1]["at_ns"]
+        if serial:
+            events.append({"at_ns": self._last_ns, "kind": "uart", "detail": f"{len(serial)} bytes (untimed)"})
+        return events, serial
+
+    def _events(self, clock_ns: int) -> list[dict]:
+        """Read on until a batch is full or everything is read. So a held emulator can always be drained, and one that
+        writes faster than the ledger stores fills its own volume, not this memory."""
+        events: list[dict] = []
+        self._tap.is_read = self._lab.is_read = False
+        room = MAX_BATCH_EVENTS - 1  # The last one is for the note about serial output.
+        while True:
+            until = min(self._tap.complete_until(clock_ns), self._lab.complete_until(clock_ns))
+            self._take(events, until, room)
+            if len(events) >= room:
+                break
+            behind = [lines for lines in (self._tap, self._lab) if not lines.is_read]
+            if not behind:
+                break
+            min(behind, key=lambda lines: lines.last_ns).read()
+        self.has_more = len(events) >= room
+        following = [lines.waiting[0][0] for lines in (self._tap, self._lab) if lines.waiting]
+        self.reached_ns = max(self.reached_ns, min([until, *following]))
+        return events
+
+    def _take(self, events: list[dict], until: int, room: int) -> None:
+        tap, lab = self._tap.waiting, self._lab.waiting
+        while len(events) < room:
+            tap_ns = tap[0][0] if tap else until
+            lab_ns = lab[0][0] if lab else until
+            if min(tap_ns, lab_ns) >= until:
+                return
+            if tap_ns <= lab_ns:
+                event = tap.popleft()[1]
+                self._expected.drive(event)
+            else:
+                event, output = lab.popleft()[1]
+                self._expected.apply(event, output)
+                if event.get("gpio", event.get("pin")) not in self.pins:
+                    continue
+            events.append(event)
+
+    def _read_serial(self) -> bytes:
+        pieces, size = [], 0
+        while size < _MAX_SERIAL_BATCH and (data := self._uart.read()):
+            pieces.append(data)
+            size += len(data)
+        serial = b"".join(pieces)
+        self.serial_matches.feed(serial)
+        return serial
