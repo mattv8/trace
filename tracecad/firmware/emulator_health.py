@@ -80,8 +80,8 @@ def _read_line(connection: socket.socket, deadline: float) -> bytes:
 
 
 def is_closed() -> bool:
-    """Whether the kernel keeps other processes of this user out of this one."""
-    return ctypes.CDLL(None).prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) == 0
+    """Whether the kernel keeps other processes of this user out of this one. Only Linux can say so."""
+    return sys.platform == "linux" and ctypes.CDLL(None).prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) == 0
 
 
 def main() -> None:

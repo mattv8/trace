@@ -30,8 +30,16 @@ IMAGE = os.environ.get("TRACE_EMULATOR_IMAGE")
 ON_LINUX = pytest.mark.skipif(confine._MACHINE is None, reason="only Linux has the filter")
 ON_X86 = pytest.mark.skipif(sys.platform != "linux" or platform.machine() != "x86_64", reason="only x86_64 has these calls")
 IN_IMAGE = pytest.mark.skipif(not IMAGE, reason="requires TRACE_EMULATOR_IMAGE")
-CALLS = sorted(confine._MACHINES["x86_64"].refused)
-X32_SOCKET = confine._FIRST_X32_CALL + 41
+# From the kernel's tables of system calls and linux/audit.h, not from the code under test.
+CALLS = {
+    "x86_64": {"socket": 41, "socketpair": 53, "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311,
+               "io_uring_setup": 425, "pidfd_getfd": 438},
+    "aarch64": {"socket": 198, "socketpair": 199, "ptrace": 117, "process_vm_readv": 270, "process_vm_writev": 271,
+                "io_uring_setup": 425, "pidfd_getfd": 438},
+}
+ARCHITECTURES = {"x86_64": 0xC000003E, "aarch64": 0xC00000B7, "i386": 0x40000003, "arm": 0x40000028}
+X32 = 0x40000000
+X32_SOCKET = X32 + 41
 NAME = "a" * 32
 ALLOWED, REFUSED, ENDED = 0x7FFF0000, 0x00050001, 0x80000000  # As in linux/seccomp.h; 1 is EPERM.
 
@@ -55,22 +63,20 @@ def verdict(machine: confine._Machine, architecture: int, call: int) -> int:
             position += step.if_true if holds else step.if_false
 
 
-@pytest.mark.parametrize("name", confine._MACHINES)
+@pytest.mark.parametrize("name", CALLS)
 def test_the_filter_of_each_machine(name):
     machine = confine._MACHINES[name]
-    refused = set(machine.refused.values())
-    assert sorted(machine.refused) == CALLS
+    refused = CALLS[name].values()
     for call in range(600):
-        assert verdict(machine, machine.architecture, call) == (REFUSED if call in refused else ALLOWED), call
-    others = [other for other in confine._MACHINES.values() if other is not machine]
-    for architecture in (0, 0x40000003, 0x40000028, *(other.architecture for other in others)):
+        assert verdict(machine, ARCHITECTURES[name], call) == (REFUSED if call in refused else ALLOWED), call
+    for architecture in {0, *ARCHITECTURES.values()} - {ARCHITECTURES[name]}:
         assert verdict(machine, architecture, 0) == ENDED
 
 
 def test_the_filter_refuses_every_x32_call():
     machine = confine._MACHINES["x86_64"]
-    for call in (confine._FIRST_X32_CALL, X32_SOCKET, confine._FIRST_X32_CALL + 512, 0xFFFFFFFF):
-        assert verdict(machine, machine.architecture, call) == REFUSED
+    for call in (X32, X32_SOCKET, X32 + 512, 0xFFFFFFFF):
+        assert verdict(machine, ARCHITECTURES["x86_64"], call) == REFUSED
 
 
 # No family, process, descriptor or address has this number, so none of the calls can do anything.
@@ -91,9 +97,9 @@ def answer_to(call: int, prepare=None) -> int:
 
 
 @ON_LINUX
-@pytest.mark.parametrize("name", CALLS)
+@pytest.mark.parametrize("name", CALLS["x86_64"])
 def test_the_filter_refuses_every_listed_call(name):
-    call = confine._MACHINE.refused[name]
+    call = CALLS[platform.machine()][name]
     assert answer_to(call, confine.confine) == errno.EPERM
     if answer_to(call) == errno.EPERM:
         pytest.skip(f"this system itself refuses {name}, so there is nothing to compare with")
@@ -254,6 +260,29 @@ def test_a_service_that_does_not_react_is_unhealthy_in_time(folders, serve, monk
     assert time.monotonic() - started >= 0.2
 
 
+def test_an_answer_in_small_pieces_does_not_extend_the_time(folders, monkeypatch):
+    """The whole answer would be right, but it takes ten times as long as the check may wait."""
+    monkeypatch.setattr(emulator_health, "ANSWER_SECONDS", 0.2)
+    (folders[1] / "seat").write_text(f"3 {NAME}")
+    answer = answer_of()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(folders[0] / "seat-3.sock"))
+        listener.listen()
+
+        def trickle():
+            connection, _ = listener.accept()
+            with connection, suppress(OSError):
+                for byte in answer:
+                    connection.sendall(bytes([byte]))
+                    time.sleep(2 / len(answer))
+
+        service = threading.Thread(target=trickle)
+        service.start()
+        with pytest.raises(TimeoutError):
+            emulator_health.check(*folders)
+        service.join()
+
+
 def test_a_seat_that_nobody_holds_is_unhealthy(folders, serve):
     with pytest.raises(FileNotFoundError):
         emulator_health.check(*folders)
@@ -307,13 +336,11 @@ def test_the_check_runs_alone_and_only_when_it_is_protected(folders, serve):
         return subprocess.run([sys.executable, "-I", "-S", *arguments], env=env, capture_output=True, text=True, timeout=30,
                               check=False)
 
-    if sys.platform != "linux":
-        assert run(script).returncode == 1
-        return
     unprotected = run(script)
-    assert unprotected.returncode == 1
-    assert "take over" in unprotected.stderr
+    assert (unprotected.returncode, unprotected.stderr) == (1, "unhealthy: other processes could take over this check\n")
     assert asked == []
+    if sys.platform != "linux":
+        return
     protected = run("-c", protect + run_it)
     assert (protected.returncode, protected.stderr) == (0, "")
 
