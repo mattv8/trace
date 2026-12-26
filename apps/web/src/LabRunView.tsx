@@ -20,15 +20,15 @@ import type { useLiveSession } from './useLiveSession'
 export type BoardState = { readings: IoReading[]; live: boolean; pressed: ReadonlySet<string>; blocked(part: HumanIoPart): string; onPress(part: HumanIoPart): void; onRelease(ref: string): void; restart?: { available: boolean; run(): void } }
 type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void
   /** The run in the list of open runs, null once it has ended. */
-  open?: LabFirmwareRun | null
-  ending?: RunEnding }
+  open: LabFirmwareRun | null
+  ending: RunEnding }
 
 export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending }: Props) {
   const followed = live.session?.runId === runId ? live.session : null
   const following = !!followed && followed.phase !== 'off'
   const loaded = useFirmwareRun({ api, name, runId: following ? '' : runId, canReadSerial: canWrite, visible, onUnauthorized })
   const data = following ? null : loaded.data?.run.id === runId ? loaded.data : null
-  const run = { ...listed, ...(data ? { status: data.run.status, checks: data.run.checks } : followed ? { status: followed.status, checks: followed.checks } : {}), work: data?.run.work ?? listed.work }
+  const run = { ...listed, ...(data ? data.run : followed ? { status: followed.status, checks: followed.checks } : {}), work: data?.run.work ?? listed.work }
   const events = data?.events ?? followed?.events ?? []
   const [positionState, setPositionState] = useState<{ runId: string; value: number | null }>({ runId, value: null })
   const position = positionState.runId === runId ? positionState.value : null
