@@ -311,10 +311,11 @@ It takes two events to be the same only when all of these hold:
 
 - **Same causes so far.** Both solves had the same outputs and told the firmware the same on and off times, up to that event.
 - **Same crossing.** A variant's settled crossing of an input or the enable lies within the window where it can fall, or it is placed.
-- **Confirmed by the corrected solve.** The nominal loop's corrected solve reproduces the crossing within `tolerance_s`.
-- **Within tolerance.** The variant moves the event by no more than the declared `tolerance_s`.
-- **Outputs by reaction.** An output is matched by its reaction, the last told input before it, and by the nearest
-  counterpart in the same state.
+- **Confirmed by the corrected solve.** The nominal loop is solved again with every output where the finer loop shows it.
+  That solve must show the crossing where its correction puts it, within `tolerance_s`.
+- **Within tolerance.** The event moves by no more than the declared `tolerance_s` between the two solves.
+- **Outputs by reaction.** An output is matched by its reaction, how many inputs of each channel the chip was told in its
+  boot before it, and by the nearest counterpart in the same state.
 - **Low-voltage periods by start.** A period below the supply range is matched by its starting crossing, in the same boot.
 - **Orders by placement.** An order counts as tried only if a loop credited with it places the two crossings. The placed
   times are the physical switch times. Gating after switch-off is allowed.
@@ -414,8 +415,9 @@ These are limits of the matching above that remain open.
   corrected-solve test.
 - Solves with moved pads compare edges by value and position.
 - A balanced replacement on a variant's input channel, after its first output difference, is not detected.
-- In a variant loop, a pad keeps the correction of the nominal loop's pad unless its reaction shows that they differ. A
-  reaction that cannot be mapped at all, for example because an input moved across the pad, is not such evidence.
+- In a variant loop, a pad keeps the correction of the nominal loop's pad unless the evidence shows that they differ: its
+  reaction differs, or, where the reaction cannot be mapped because an input moved across the pad, the counterpart is not
+  the nearest change of that pad in the same state in the same boot. A replacement that is also the nearest one passes.
 - The corrected solve keeps the nominal loop's supply current, which follows the told on and off times.
 - ESP32 outputs caused by timers are matched by the input they follow, not by a proven cause.
 - A pulse that really moves with its output is told apart from a replacement only by the corrected solve.
