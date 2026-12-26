@@ -54,6 +54,12 @@ export function countUntil(events: { at_ns: number }[], ns: number): number {
   return low
 }
 
+/** The events by their time. Evidence and old runs keep them as they were seen: first those of the chip, then those from outside. */
+export function inOrder(events: FirmwareEvent[]): FirmwareEvent[] {
+  const isSorted = events.every((event, index) => !index || events[index - 1].at_ns <= event.at_ns)
+  return isSorted ? events : [...events].sort((a, b) => a.at_ns - b.at_ns)
+}
+
 export function covers(stretch: Stretch, ns: number): boolean {
   return stretch.fromNs <= ns && (ns < stretch.knownNs || (!stretch.more && ns === stretch.knownNs))
 }
@@ -86,29 +92,47 @@ function knownUntil(page: FirmwareTrace, reachedNs: number): number {
 /** `reachedNs` is how far the record was complete before the request. */
 type LoadRange = { fromNs: number; toNs: number; reachedNs: number }
 
-/** All events from one time up to and including another, or up to the time the record has reached. */
-export async function loadStretch(source: RecordSource, { fromNs, toNs, reachedNs }: LoadRange, signal: AbortSignal): Promise<Stretch> {
+/** All events from one time up to and including another, or up to the time the record has reached. Null if there are more than `most`. */
+export async function loadStretch(source: RecordSource, { fromNs, toNs, reachedNs }: LoadRange, signal: AbortSignal, most = Infinity): Promise<Stretch | null> {
   const page = await source.from(fromNs, signal)
   const first: Stretch = { fromNs, knownNs: knownUntil(page, reachedNs), state: page.state ?? [], events: page.events, next: page.next, more: page.more }
-  return first.more && first.knownNs <= toNs ? extendStretch(source, first, { toNs, reachedNs }, signal) : first
+  return first.more && first.knownNs <= toNs ? extendStretch(source, first, { toNs, reachedNs }, signal, most) : first
 }
 
-export async function extendStretch(source: RecordSource, stretch: Stretch, { toNs, reachedNs }: Omit<LoadRange, 'fromNs'>, signal: AbortSignal): Promise<Stretch> {
+export async function extendStretch(source: RecordSource, stretch: Stretch, { toNs, reachedNs }: Omit<LoadRange, 'fromNs'>, signal: AbortSignal, most = Infinity): Promise<Stretch | null> {
   const pages = [stretch.events]
-  let { next } = stretch
+  let count = stretch.events.length
+  let last: FirmwareTrace | undefined
+  for await (const page of pagesUntil(source, stretch.next, toNs, signal)) {
+    pages.push(page.events)
+    count += page.events.length
+    if (count > most) return null
+    last = page
+  }
+  return last ? { ...stretch, events: pages.flat(), knownNs: knownUntil(last, reachedNs), next: last.next, more: last.more } : stretch
+}
+
+/** Pages behind a cursor, until every event at or before a time was read. */
+async function* pagesUntil(source: RecordSource, cursor: number, toNs: number, signal: AbortSignal): AsyncGenerator<FirmwareTrace> {
   let page: FirmwareTrace
   do {
-    page = await source.after(next, signal)
-    checkCursor(page, next)
-    next = page.next
-    pages.push(page.events)
+    page = await source.after(cursor, signal)
+    signal.throwIfAborted()
+    checkCursor(page, cursor)
+    cursor = page.next
+    yield page
   } while (page.more && lastEventTime(page.events) <= toNs)
-  return { ...stretch, events: pages.flat(), knownNs: knownUntil(page, reachedNs), next, more: page.more }
 }
 
+/** Many events may lie at the very time, so their pages are read to the end, but not kept. */
 async function closingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {
-  const { events, state } = await source.from(ns, signal)
-  return { seq: Infinity, at_ns: ns, state: lastEvents(events.slice(0, countUntil(events, ns)), state) }
+  const first = await source.from(ns, signal)
+  const until = (events: FirmwareEvent[]) => events.slice(0, countUntil(events, ns))
+  let state = lastEvents(until(first.events), first.state)
+  if (first.more && lastEventTime(first.events) <= ns) {
+    for await (const page of pagesUntil(source, first.next, ns, signal)) state = lastEvents(until(page.events), state)
+  }
+  return { seq: Infinity, at_ns: ns, state }
 }
 
 async function openingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {
@@ -123,7 +147,7 @@ export async function loadOverview(source: RecordSource, range: { fromNs: number
   return { ...range, marks: [first, ...marksInside(answer.marks, range), last], events: answer.events }
 }
 
-/** Reads on where an overview ended, for a run that goes on. */
+/** Reads on where an overview ended, for a run that goes on. Events may also have come at the time where it ended. */
 export async function extendOverview(source: RecordSource, overview: Overview, toNs: number, signal: AbortSignal): Promise<Overview> {
   const kept = overview.marks.slice(0, -1)
   const range = { fromNs: kept[kept.length - 1].at_ns, toNs }

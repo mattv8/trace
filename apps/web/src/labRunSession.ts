@@ -1,15 +1,17 @@
 import { ApiError, isUnreachable } from './api'
 import type { createApi } from './api'
+import type { FirmwareRun } from './firmwareLive'
 import { isFirmwareRun } from './lab'
 import type { LabAnyRun, LabFirmwareRun, LabReport, LabResultSummary, LabRun, LabRunDetail, LabRunList, LabSettings, LabStoredResult } from './lab'
 import { cacheReport, expectedSummary, firstResult, loadReport, matchRun, storedCopies } from './labCircuitState'
+import { isActive } from './labFirmwareState'
 import { clockSeconds, hasResult, isFromThisPerson, isOpen, newRunId, nextClock, nextEstimate, onArrival, runNews, runSubject, runTitle, sameRequest, stoppedClock } from './labOpenRuns'
 import type { Estimate, RunClock } from './labOpenRuns'
 import { readLabState, writeLabState } from './labPart'
 import { minutesText } from './openRunTexts'
 import { within } from './within'
 
-export type LabRunSessionApi = Pick<ReturnType<typeof createApi>, 'labRunStart' | 'labOpenRuns' | 'labOpenRun' | 'labRunStop' | 'labLimit' | 'labResults' | 'labResult'>
+export type LabRunSessionApi = Pick<ReturnType<typeof createApi>, 'labRunStart' | 'labOpenRuns' | 'labOpenRun' | 'labRunStop' | 'labLimit' | 'labResults' | 'labResult' | 'firmwareRunStatus'>
 
 type Request = { revision: string; settings: LabSettings }
 
@@ -29,8 +31,10 @@ export type LabRunSessionState = {
   revision: string
   /** What the server knows of runs that are open or left no result. */
   runs: LabRun[]
-  /** The same of runs of the emulated chip. An ended one stays until its row is there. */
+  /** The same of runs of the emulated chip. One that is over stays open until its detail is there. */
   firmware: LabFirmwareRun[]
+  /** The detail of runs of the chip that ended while the page was open, by the id of the firmware routes. */
+  endedFirmware: ReadonlyMap<string, FirmwareRun>
   /** So many emulators the server has, null until it is known. */
   places: number | null
   estimates: ReadonlyMap<string, Estimate>
@@ -83,8 +87,6 @@ type Options = {
   onError: (error: unknown) => void
   /** A result is shown because its run ended. */
   onShown: (report: LabReport, wasQuick: boolean) => void
-  /** A run of the chip has ended. Its entry goes when this has brought its row, or failed. */
-  onFirmwareEnded: () => Promise<void>
 }
 
 const ASK_AGAIN_MS = 1000
@@ -137,10 +139,10 @@ type Press = {
 }
 
 /** The runs of one project: what runs, what ended, which result is shown. Lives as long as the page shows the project. */
-export function createLabRunSession({ api, project, storageKey, onError, onShown, onFirmwareEnded }: Options) {
+export function createLabRunSession({ api, project, storageKey, onError, onShown }: Options) {
   const listeners = new Set<() => void>()
   let state: LabRunSessionState = {
-    ...nothingShown, revision: '', runs: [], firmware: [], places: null, estimates: new Map(), clocks: new Map(), stopping: new Set(), dismissed: readLabState(storageKey).dismissedRuns ?? [],
+    ...nothingShown, revision: '', runs: [], firmware: [], endedFirmware: new Map(), places: null, estimates: new Map(), clocks: new Map(), stopping: new Set(), dismissed: readLabState(storageKey).dismissedRuns ?? [],
     isOffline: false, limitS: null, starting: null, results: [], isListLoaded: false, listError: '', seen: new Set(readLabState(storageKey).seenResults), error: '',
     announcement: '', focusRequest: null, lastStarted: '', becameResult: new Map(), successors: new Map(),
   }
@@ -300,7 +302,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     const overBeforeAnswer = [...early.values()].filter(({ id }) => !named.has(id) && !isEarly(id))
     ;[...listed.filter(hasResult), ...over, ...overBeforeAnswer].forEach(run => void settle(run))
   }
-  /** What the list says of the runs of the chip. One that is over stays open until its row is there. */
+  /** What the list says of the runs of the chip. One that is over stays open until its detail is there. */
   function acceptFirmware(listed: LabFirmwareRun[], number: number): { runs: LabFirmwareRun[]; over: string[] } {
     const openBefore = state.firmware.filter(isOpen)
     const isOver = (run: LabFirmwareRun) => !isNewerThan(run.id, number) && !listed.some(other => other.id === run.id && isOpen(other))
@@ -313,22 +315,36 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     if (settling.has(id)) return
     settling.add(id)
     try {
-      const { run } = await fetchAnyRun(id)
-      if (!isFirmwareRun(run)) return
-      if (isOpen(run)) return putFirmware(run)
-      await onFirmwareEnded()
-      change(asResult(id, run.firmware.run))
-      putFirmware(run)
+      const detail = await within(ANSWER_TIMEOUT_MS, signal => api.firmwareRunStatus(project, id.slice(FIRMWARE_PREFIX.length), signal))
+      if (firmwareRunId(detail.id) !== id) throw new Error('Another run was returned.')
+      if (!isActive(detail)) endFirmware(id, detail)
+      else if (detail.work && isOpen(detail.work)) putFirmware(detail.work)
     } catch (error) {
-      // Without an answer the next list brings it up again.
-      if (!isUnreachable(error)) replaceRuns(state.runs, { firmware: state.firmware.filter(run => run.id !== id) })
+      if (error instanceof ApiError && error.status === 401) onError(error)
+      // After any other failure the next list brings it up again.
+      if (isMissing(error)) replaceRuns(state.runs, { firmware: state.firmware.filter(run => run.id !== id) })
     } finally {
       settling.delete(id)
     }
   }
-  function putFirmware(run: LabFirmwareRun) {
+  function putFirmware(run: LabFirmwareRun, next: Partial<LabRunSessionState> = {}) {
     heardAfter.set(run.id, runsAsked)
-    replaceRuns(state.runs, { firmware: [run, ...state.firmware.filter(({ id }) => id !== run.id)] })
+    replaceRuns(state.runs, { firmware: [run, ...state.firmware.filter(({ id }) => id !== run.id)], ...next })
+  }
+  /** The row takes the place of the entry in one step. */
+  function endFirmware(id: string, detail: FirmwareRun) {
+    const next = { endedFirmware: new Map(state.endedFirmware).set(detail.id, detail), ...asResult(id, detail.id) }
+    if (detail.work) putFirmware(detail.work, next)
+    else replaceRuns(state.runs, { firmware: state.firmware.filter(run => run.id !== id), ...next })
+  }
+  /** A run that the server has just accepted, until a list tells of it. */
+  function acceptedFirmware({ id, revision, ref, kind, scenario, status }: FirmwareRun): LabFirmwareRun {
+    return {
+      id: firmwareRunId(id), revision, source: 'page', mine: true, by: null, stopped_by: null, state: 'waiting', ahead: 0, waits_for: null,
+      created: new Date().toISOString(), started: null, ended: null, seconds: 0, max_seconds: kind === 'qualification' ? null : state.limitS, own_limit: false,
+      progress: null, reached: null, needs_seconds: null, reason: null,
+      firmware: { run: id, ref, kind, scenario: scenario.id, end_ns: scenario.end_ns, status, events: 0 },
+    }
   }
   function hearFirmware(run: LabFirmwareRun) {
     const known = findRun(run.id)
@@ -713,19 +729,16 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       change({ focusRequest: { id: same.id } })
       say(`${runTitle(same)} is already open below.`)
     }),
-    /** Takes up a run of the chip that was just started here, by the id of the firmware routes. `takesFocus` if its button has gone with the start. */
-    follow: async (firmwareId: string, { takesFocus }: { takesFocus: boolean } = { takesFocus: false }) => {
-      const id = firmwareRunId(firmwareId)
+    /** Takes up a run of the chip that was just started here. Its entry is there at once, whatever becomes of the requests after the start. */
+    follow: (run: FirmwareRun, { comesIntoView, takesFocus }: { comesIntoView: boolean; takesFocus: boolean }) => {
+      const id = firmwareRunId(run.id)
       startedHere.add(id)
-      try {
-        const { run } = await fetchAnyRun(id)
-        hearAny(run)
-        change({ lastStarted: id, ...(takesFocus ? { focusRequest: { id } } : {}) })
-      } catch (error) {
-        if (error instanceof ApiError && error.status === 401) onError(error)
-      }
+      if (!findRun(id)) putFirmware(acceptedFirmware(run))
+      change({ ...(comesIntoView ? { lastStarted: id } : {}), ...(takesFocus ? { focusRequest: { id } } : {}) })
       void askRuns().then(later)
     },
+    /** Asks for the runs now, because a start got no answer and may have been accepted. */
+    askNow: () => { void askRuns().then(later) },
     /** Points at an open run of the chip instead of starting the same again. */
     pointAt: (run: LabFirmwareRun) => {
       change({ focusRequest: { id: run.id } })

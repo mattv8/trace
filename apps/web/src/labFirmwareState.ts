@@ -88,17 +88,42 @@ function listedRun({ revision, source, firmware }: LabFirmwareRun, origin: Firmw
     scenario: { id: firmware.scenario, end_ns: firmware.end_ns, inputs: [], feedback: [], pulls: {} },
   }
 }
-/** The runs that can be shown, with what the list of open runs knows of them. */
-export function knownRuns(runs: FirmwareRun[], listed: LabFirmwareRun[], origin: FirmwareRun['origin']): FirmwareRun[] {
-  const byId = new Map(listed.map(run => [run.firmware.run, run]))
-  const known = new Set(runs.map(({ id }) => id))
-  return [
-    ...runs.map(run => { const work = byId.get(run.id); return work ? { ...run, work } : run }),
-    ...listed.filter(run => isOpen(run) && !known.has(run.firmware.run)).map(run => ({ ...listedRun(run, origin), work: run })),
-  ]
+type RunSources = {
+  /** What capabilities and history list: the newest runs, up to a number. */
+  stored: FirmwareRun[]
+  times: Record<string, FirmwareTimes>
+  /** What the list of open runs names, some ended ones too. */
+  listed: LabFirmwareRun[]
+  /** The details of those that ended while the page was open. */
+  ended: ReadonlyMap<string, FirmwareRun>
+  origin: FirmwareRun['origin']
 }
-export function endingOf(run: FirmwareRun, endings: FirmwareEndings): LabRunReasonCode | undefined {
-  return endings[run.id] ?? run.work?.reason?.code
+const timeOf = (iso: string | null | undefined): number => iso ? Date.parse(iso) : NaN
+/** The runs that can be shown, newest first. No run is left out only because so many others came after it, nor because a list has not caught up. */
+export function knownRuns({ stored, times, listed, ended, origin }: RunSources): FirmwareRun[] {
+  const byId = new Map(listed.map(run => [run.firmware.run, run]))
+  const known = stored.map(run => {
+    const work = byId.get(run.id)
+    return ended.get(run.id) ?? (work ? { ...run, status: work.firmware.status, work } : run)
+  })
+  const names = new Set(known.map(({ id }) => id))
+  const missing = [...ended.values(), ...listed.filter(({ firmware }) => !ended.has(firmware.run)).map(run => ({ ...listedRun(run, origin), work: run }))]
+    .filter(({ id }) => !names.has(id))
+  const createdAt = (run: FirmwareRun) => timeOf(run.work?.created ?? times[run.id]?.submitted)
+  for (const run of missing) {
+    const place = known.findIndex(other => createdAt(other) < createdAt(run))
+    known.splice(place < 0 ? known.length : place, 0, run)
+  }
+  return known
+}
+/** The times of runs, those from the run itself where a list has none yet. */
+export function runTimes(runs: FirmwareRun[], times: Record<string, FirmwareTimes>): Record<string, FirmwareTimes> {
+  const own = runs.flatMap(({ id, work }): [string, FirmwareTimes][] => work && !times[id]?.finished ? [[id, { submitted: work.created, started: work.started, finished: work.ended }]] : [])
+  return { ...times, ...Object.fromEntries(own) }
+}
+/** How runs ended that did not end by themselves, with what the runs themselves say where a list has not caught up. */
+export function runEndings(runs: FirmwareRun[], endings: FirmwareEndings): FirmwareEndings {
+  return { ...Object.fromEntries(runs.flatMap(({ id, work }) => work?.reason ? [[id, work.reason.code]] : [])), ...endings }
 }
 export function freshRunIds(runs: FirmwareRun[], times: Record<string, FirmwareTimes>, seen: string | undefined, started: ReadonlySet<string>): Set<string> {
   return new Set(runs.filter(run => isNew(times[run.id]?.finished, seen, started.has(run.id))).map(run => run.id))
@@ -114,10 +139,9 @@ export function reuseNotice(answer: FirmwareReuse, from: string): string {
 export function withRun(runs: FirmwareRun[], run: FirmwareRun): FirmwareRun[] {
   return runs.some(item => item.id === run.id) ? runs.map(item => item.id === run.id ? run : item) : [run, ...runs]
 }
-export function shownRun(chosen: string, { runs, older, entries }: { runs: FirmwareRun[]; older: FirmwareRun[]; entries: RunEntry[] }): FirmwareRun | undefined {
-  const all = [...runs, ...older]
-  const fallback = firstSelection(runs, entries)
-  return all.find(run => run.id === chosen) ?? all.find(run => run.id === fallback)
+export function shownRun(chosen: string, runs: FirmwareRun[], { entries, revision }: { entries: RunEntry[]; revision: string }): FirmwareRun | undefined {
+  const fallback = firstSelection(runs.filter(run => run.revision === revision), entries)
+  return runs.find(run => run.id === chosen) ?? runs.find(run => run.id === fallback)
 }
 const LIVE_WORDS: Record<LiveSession['phase'], { word: string; tone: string }> = {
   waiting: { word: 'Waiting', tone: 'neutral' }, starting: { word: 'Starting', tone: 'info' }, on: { word: 'On', tone: 'info' },

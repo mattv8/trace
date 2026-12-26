@@ -1,10 +1,10 @@
 import type { FirmwareEvent, FirmwareRun, FirmwareSerial, FirmwareSerialPage } from './firmwareLive'
 import { fromBase64 } from './labSerial'
-import { checkCursor, extendOverview, lastEventTime, loadOverview, MOST_EVENTS, type Overview, type RecordSource } from './pinRecord'
-import { appendSerial, EMPTY_TAIL, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
+import { checkCursor, extendOverview, inOrder, lastEventTime, loadOverview, MOST_EVENTS, type Overview, type RecordSource } from './pinRecord'
+import { EMPTY_TAIL, nextTail, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
 
-/** The pins of a run, up to the chip time that was reached: every event, or an overview if there are too many. */
-export type RunRecord = { reachedNs: number; events: FirmwareEvent[] } | { reachedNs: number; overview: Overview }
+/** The pins of a run, up to the chip time that was reached: every event, or an overview and the number of events if there are too many. */
+export type RunRecord = { reachedNs: number; events: FirmwareEvent[] } | { reachedNs: number; overview: Overview; count: number }
 /** The text as evidence and old runs keep it, or the newest part of all of it. */
 export type RunSerial = { stored: FirmwareSerial } | { tail: SerialTail; bytes: number }
 export type RunData = { run: FirmwareRun; record: RunRecord; serial: RunSerial | null; complete: boolean }
@@ -67,6 +67,7 @@ class PinLoader {
   private cursor = 0
   private events: FirmwareEvent[] = []
   private overview: Overview | null = null
+  private count = 0
 
   constructor(private readonly source: RecordSource, private readonly signal: AbortSignal) {}
 
@@ -75,10 +76,12 @@ class PinLoader {
     if (!this.overview && !isLong) await this.readEvents()
     if (this.signal.aborted) return null
     if (!this.overview && !isLong && this.events.length <= MOST_EVENTS) return { reachedNs: reachedNs(run, this.events), events: this.events }
-    const reached = reachedNs(run, this.events)
+    const count = Math.max(run.work?.firmware.events ?? 0, this.events.length)
+    const toNs = Math.max(reachedNs(run, this.events), this.overview?.toNs ?? 0)
     this.events = []
-    await this.readOverview(Math.max(reached, this.overview?.toNs ?? 0))
-    return this.signal.aborted || !this.overview ? null : { reachedNs: this.overview.toNs, overview: this.overview }
+    const overview = await this.readOverview({ toNs, hasChanged: count !== this.count || !isOpen(run) })
+    this.count = count
+    return this.signal.aborted ? null : { reachedNs: overview.toNs, overview, count }
   }
 
   private async readEvents(): Promise<void> {
@@ -94,12 +97,14 @@ class PinLoader {
       count += page.events.length
       if (page.events.length) pages.push(page.events)
     } while (more && count <= MOST_EVENTS)
-    if (pages.length) this.events = this.events.concat(...pages)
+    if (pages.length) this.events = inOrder(this.events.concat(...pages))
   }
 
-  private async readOverview(toNs: number): Promise<void> {
+  /** More events may come at a time that was reached already, so the time alone does not say whether anything is new. */
+  private async readOverview({ toNs, hasChanged }: { toNs: number; hasChanged: boolean }): Promise<Overview> {
     if (!this.overview) this.overview = await loadOverview(this.source, { fromNs: 0, toNs }, this.signal)
-    else if (toNs > this.overview.toNs) this.overview = await extendOverview(this.source, this.overview, toNs, this.signal)
+    else if (hasChanged || toNs > this.overview.toNs) this.overview = await extendOverview(this.source, this.overview, toNs, this.signal)
+    return this.overview
   }
 }
 
@@ -118,15 +123,8 @@ class SerialLoader {
     do {
       page = await this.serial.page(this.id, { after: this.tail.next, limit: SERIAL_PART_BYTES }, this.signal)
       if (this.signal.aborted) return null
-      this.keep(page)
+      this.tail = nextTail(this.tail, page)
     } while (this.tail.next < page.bytes && page.more)
     return { tail: this.tail, bytes: page.bytes }
-  }
-
-  /** Jumps to the newest part if more is missing than the page holds. */
-  private keep(page: FirmwareSerialPage): void {
-    const newest = page.bytes - SERIAL_PART_BYTES
-    if (page.next < newest) this.tail = { blocks: [], next: newest }
-    else this.tail = appendSerial(this.tail, this.tail.next, fromBase64(page.data))
   }
 }

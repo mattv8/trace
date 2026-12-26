@@ -63,6 +63,8 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-firmware-devices`, `#firmware-run-columns`,
   `#lab-diagnostics` (last block of the result header), `#lab-run-details` (phones only).
 - Record, one per device: `#lab-record-seconds-<ref>`, `#lab-record-note-<ref>` (also its error).
+- Long records: `#lab-pin-span` (the select "Show" of the pins), `#firmware-serial-pages` (the form below the serial
+  output) and `#firmware-serial-part` (its number).
 - Runs that are not a result yet, in the part of Lab that is open: `#lab-open-runs`, `#lab-open-runs-title`, `#lab-open-runs-more`,
   `#lab-result-list-title`, `#lab-run-announce`. Time limit: `#lab-limit`, `#lab-limit-change`, `#lab-limit-minutes`,
   `#lab-limit-save`, `#lab-limit-cancel`, `#lab-limit-note`, `#lab-limit-error`, `#lab-limit-form` (an empty form beside
@@ -371,13 +373,17 @@ button for its form.
   takes less than a second has no entry. A run that a person stopped takes two lines, with Run again as a link; every other
   end keeps its text and its button. From three ended ones on, Dismiss all stands beside the heading.
 - An open firmware run is an entry under "In progress" in the panel Runs, and a row there once it has ended, never both. The
-  entry goes only when its row has been read. Its name is a button that opens the record, which grows while the run works, so
+  entry is there with the answer to its start, and goes only when the page has the detail of the ended run, in one step
+  with its row. Neither depends on another list: a run stays findable behind any number of newer ones. Its name is a button that opens the record, which grows while the run works, so
   `[data-firmware-run]` stands on the name, on "Show record" or on the row, once per run. How it ended stands in
   `#firmware-run-summary` (`.lab-run-end`) with Run again. A live view is one line without a clock: the power bar has its
   clock, Power off and more time.
 - Firmware runs have two times in seconds. The clock follows "Emulating…", the other one always says "Chip time". Chip times
   are in seconds, computing times m:ss, limits in minutes. A run is emulated, never simulated or measured. A folded row has
   room only for the share in percent.
+- What was chosen or started last stays on display, in whichever order the answers come.
+- The pins of a record above 10,000 events are drawn from marks. Where changes are closer than 3px a lane has a filled band
+  (`.lab-pin-busy`) instead of lines. A level that nobody has seen is never drawn.
 - A run that waits says for what: a free emulator, its turn on the processors, or what must end first.
 - A run and its result are named by bench, corner and signal ("hot-plug, hot, sine 3.1 GHz"). Entries of the same name add the
   time of their start, also in the names of their buttons.

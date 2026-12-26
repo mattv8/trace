@@ -73,12 +73,11 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
   const focusAfterClose = useRef<{ opener: HTMLElement | null; heading: string } | null>(null)
   const firmware = firmwareState?.identity === identity ? firmwareState.load : null
   const whenShown = useRef<(report: LabReport, wasQuick: boolean) => void>(() => {})
-  const whenFirmwareEnded = useRef<() => Promise<void>>(async () => {})
   const reportError = useRef(onError)
   reportError.current = onError
   const session = useMemo(() => createLabRunSession({
     api, project: project.name, storageKey, onError: error => reportError.current(error),
-    onShown: (report, wasQuick) => whenShown.current(report, wasQuick), onFirmwareEnded: () => whenFirmwareEnded.current(),
+    onShown: (report, wasQuick) => whenShown.current(report, wasQuick),
   }), [api, project.name, storageKey])
   const latest = useSession(session)
   const runs = latest.revision === revision ? latest : { ...latest, ...nothingShown }
@@ -180,7 +179,7 @@ export function Lab({ project, api, onError, requestedRevision, canWrite = true,
       {(visited.firmware || part === 'firmware') && <LabFirmwarePart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}
         current={isCurrentLabRevision(revision, project.revision, project.history)} firmware={firmware} onRetryFirmware={() => setFirmwareRetry(value => value + 1)}
         openTrace={openTrace} openCount={traceOpens} onShowTrace={showTrace} onCloseTrace={closeTrace} storageKey={storageKey} onCount={setFirmwareCount}
-        session={session} runs={runs} whenEnded={whenFirmwareEnded} isOpenPart={part === 'firmware'} />}
+        session={session} runs={runs} isOpenPart={part === 'firmware'} />}
     </div>
     <div id="lab-circuit-part" hidden={part !== 'circuit'}>
       {(visited.circuit || part === 'circuit') && <LabCircuitPart project={project} api={api} onError={onError} revision={revision} canWrite={canWrite}

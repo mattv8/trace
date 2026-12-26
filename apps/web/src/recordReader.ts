@@ -1,13 +1,17 @@
-import { covers, extendStretch, loadOverview, loadStretch, MOST_EVENTS, type Overview, type RecordSource, type Stretch } from './pinRecord'
 import type { TimeRange } from './pinDrawing'
+import { covers, extendStretch, loadOverview, loadStretch, MOST_EVENTS, timeAfter, type Overview, type RecordSource, type Stretch } from './pinRecord'
 
 const MOST_PLACES = 24
 const MOST_PARTS = 8
 
-/** What the page shows of a long record. `reachedNs` is how far the record is complete. */
-export type RecordRequest = { part: TimeRange | null; placeNs: number | null; reachedNs: number }
-export type RecordPart = { range: TimeRange; stretch: Stretch } | { range: TimeRange; overview: Overview }
+/** What the page shows of a long record, how far the record is complete, and how many events it has. */
+export type RecordRequest = { part: TimeRange | null; placeNs: number | null; reachedNs: number; count: number }
+export type RecordPart = { range: TimeRange } & ({ stretch: Stretch } | { overview: Overview })
 type Lane = 'place' | 'part'
+/** `key` says what is loaded, whatever the record has reached meanwhile. */
+type Task = { key: string; load(): Promise<void> }
+/** What was loaded when the record had so many events and had reached this time. */
+type Dated<Piece> = { piece: Piece; reachedNs: number; count: number }
 
 function isSameRange(one: TimeRange, other: TimeRange): boolean {
   return one.fromNs === other.fromNs && one.toNs === other.toNs
@@ -18,97 +22,131 @@ function isSameRange(one: TimeRange, other: TimeRange): boolean {
  * a time, and what was asked for meanwhile is skipped unless it is still wanted: a slider moves faster than answers come.
  */
 export class RecordReader {
-  private places: Stretch[] = []
-  private parts: RecordPart[] = []
-  private wanted: RecordRequest = { part: null, placeNs: null, reachedNs: 0 }
+  private places: Dated<Stretch>[] = []
+  private parts: Dated<RecordPart>[] = []
+  private wanted: RecordRequest = { part: null, placeNs: null, reachedNs: 0, count: 0 }
   private readonly busy = new Set<Lane>()
+  private readonly failed = new Map<Lane, { key: string; error: unknown }>()
   private readonly abort = new AbortController()
-  problem: unknown = null
 
   constructor(private readonly source: RecordSource, private readonly onChange: () => void) {}
 
-  /** The piece that knows what holds at a time, if it is loaded. */
+  /** The piece that knows what holds at a time, if it is loaded, and if possible one that knows the next event too. */
   place(ns: number): Stretch | undefined {
-    return this.parts.flatMap(part => 'stretch' in part ? [part.stretch] : []).find(stretch => covers(stretch, ns))
-      ?? this.places.find(stretch => covers(stretch, ns))
+    const known = this.known(ns)
+    return (known.find(dated => this.knowsNext(dated, ns)) ?? known[0])?.piece
+  }
+
+  /** Whether the next event after a time is loaded, or known not to be there yet. */
+  isNextKnown(ns: number): boolean {
+    return this.known(ns).some(dated => this.knowsNext(dated, ns))
   }
 
   part(range: TimeRange): RecordPart | undefined {
-    return this.parts.find(part => isSameRange(part.range, range))
+    return this.datedPart(range)?.piece
+  }
+
+  /** Why what is wanted now could not be loaded. */
+  get problem(): unknown {
+    for (const [lane, { key, error }] of this.failed) if (this.next(lane)?.key === key) return error
+    return null
   }
 
   want(request: RecordRequest): void {
     this.wanted = request
-    this.problem = null
     void this.work('place')
     void this.work('part')
+  }
+
+  retry(): void {
+    this.failed.clear()
+    this.onChange()
+    this.want(this.wanted)
   }
 
   close(): void {
     this.abort.abort()
   }
 
+  private known(ns: number): Dated<Stretch>[] {
+    const ofParts = this.parts.flatMap(({ piece, ...date }) => 'stretch' in piece ? [{ ...date, piece: piece.stretch }] : [])
+    return [...ofParts, ...this.places].filter(({ piece }) => covers(piece, ns))
+  }
+
+  private knowsNext({ piece, count }: Dated<Stretch>, ns: number): boolean {
+    return timeAfter(piece, ns) !== undefined || count === this.wanted.count
+  }
+
+  private datedPart(range: TimeRange): Dated<RecordPart> | undefined {
+    return this.parts.find(({ piece }) => isSameRange(piece.range, range))
+  }
+
   private async work(lane: Lane): Promise<void> {
     if (this.busy.has(lane)) return
     this.busy.add(lane)
-    try {
-      for (let load = this.next(lane); load && !this.abort.signal.aborted; load = this.next(lane)) {
-        await load()
-        if (!this.abort.signal.aborted) this.onChange()
+    for (let task = this.next(lane); task && !this.abort.signal.aborted; task = this.next(lane)) {
+      const { key } = task
+      try {
+        await task.load()
+        this.failed.delete(lane)
+      } catch (error) {
+        this.failed.set(lane, { key, error })
       }
-    } catch (error) {
-      if (this.abort.signal.aborted) return
-      this.problem = error
+      if (this.abort.signal.aborted) break
       this.onChange()
-    } finally {
-      this.busy.delete(lane)
+      if (this.failed.has(lane) && this.next(lane)?.key === key) break
     }
+    this.busy.delete(lane)
   }
 
-  private next(lane: Lane): (() => Promise<void>) | null {
+  private next(lane: Lane): Task | null {
     return lane === 'place' ? this.nextPlace() : this.nextPart()
   }
 
-  private nextPlace(): (() => Promise<void>) | null {
+  private nextPlace(): Task | null {
     const { placeNs, reachedNs } = this.wanted
     if (placeNs === null || placeNs > reachedNs) return null
     const shown = this.place(placeNs)
-    if (!shown) return () => this.loadPlace(placeNs, reachedNs)
+    if (!shown || !this.isNextKnown(placeNs)) return this.placeTask(placeNs)
     const isLeaving = shown.more && placeNs > (shown.fromNs + shown.knownNs) / 2
-    return isLeaving && !this.place(shown.knownNs) ? () => this.loadPlace(shown.knownNs, reachedNs) : null
+    return isLeaving && !this.place(shown.knownNs) ? this.placeTask(shown.knownNs) : null
   }
 
-  private async loadPlace(ns: number, reachedNs: number): Promise<void> {
-    const stretch = await loadStretch(this.source, { fromNs: ns, toNs: ns, reachedNs }, this.abort.signal)
-    this.places = [stretch, ...this.places].slice(0, MOST_PLACES)
+  private placeTask(ns: number): Task {
+    return { key: `place ${ns}`, load: async () => {
+      const { reachedNs, count } = this.wanted
+      const piece = await loadStretch(this.source, { fromNs: ns, toNs: ns, reachedNs }, this.abort.signal)
+      if (piece) this.places = [{ piece, reachedNs, count }, ...this.places.filter(other => other.piece.fromNs !== ns)].slice(0, MOST_PLACES)
+    } }
   }
 
-  private nextPart(): (() => Promise<void>) | null {
+  private nextPart(): Task | null {
     const { part: range, reachedNs } = this.wanted
     if (!range || range.fromNs >= reachedNs) return null
-    const toNs = Math.min(range.toNs, reachedNs)
-    const loaded = this.part(range)
-    if (!loaded) return async () => this.keep(await this.loadPart(range, toNs, reachedNs))
-    if ('stretch' in loaded) {
-      if (loaded.stretch.knownNs >= toNs) return null
-      return async () => this.keep(await this.extendPart(loaded, toNs, reachedNs))
-    }
-    return loaded.overview.toNs >= toNs ? null : async () => this.keep(await this.loadPart(range, toNs, reachedNs))
+    const loaded = this.datedPart(range)
+    if (loaded && !this.canGrow(loaded)) return null
+    return { key: `part ${range.fromNs} ${range.toNs}`, load: async () => {
+      const { reachedNs: reached, count } = this.wanted
+      const piece = await this.loadPart(range, reached, loaded?.piece)
+      this.parts = [{ piece, reachedNs: reached, count }, ...this.parts.filter(other => !isSameRange(other.piece.range, range))].slice(0, MOST_PARTS)
+    } }
   }
 
-  private keep(part: RecordPart): void {
-    this.parts = [part, ...this.parts.filter(other => !isSameRange(other.range, part.range))].slice(0, MOST_PARTS)
+  /** Whether the record went on in a part since it was loaded. Events may still come at the time that was reached then. */
+  private canGrow({ piece, reachedNs, count }: Dated<RecordPart>): boolean {
+    const isComplete = 'stretch' in piece ? piece.stretch.more : reachedNs > piece.range.toNs
+    return !isComplete && (count !== this.wanted.count || (reachedNs < piece.range.toNs && reachedNs < this.wanted.reachedNs))
   }
 
-  private async loadPart(range: TimeRange, toNs: number, reachedNs: number): Promise<RecordPart> {
+  private async loadPart(range: TimeRange, reachedNs: number, loaded: RecordPart | undefined): Promise<RecordPart> {
     const { signal } = this.abort
-    const overview = await loadOverview(this.source, { fromNs: range.fromNs, toNs }, signal)
-    if (overview.events > MOST_EVENTS) return { range, overview }
-    return { range, stretch: await loadStretch(this.source, { fromNs: range.fromNs, toNs, reachedNs }, signal) }
-  }
-
-  private async extendPart({ range, stretch }: { range: TimeRange; stretch: Stretch }, toNs: number, reachedNs: number): Promise<RecordPart> {
-    if (stretch.events.length > MOST_EVENTS) return this.loadPart(range, toNs, reachedNs)
-    return { range, stretch: await extendStretch(this.source, stretch, { toNs, reachedNs }, this.abort.signal) }
+    const bounds = { fromNs: range.fromNs, toNs: Math.min(range.toNs, reachedNs), reachedNs }
+    if (loaded && 'stretch' in loaded) {
+      const longer = await extendStretch(this.source, loaded.stretch, bounds, signal, MOST_EVENTS)
+      if (longer) return { range, stretch: longer }
+    }
+    const overview = await loadOverview(this.source, bounds, signal)
+    const stretch = overview.events > MOST_EVENTS ? null : await loadStretch(this.source, bounds, signal, MOST_EVENTS)
+    return stretch ? { range, stretch } : { range, overview }
   }
 }

@@ -1,9 +1,8 @@
 import { ApiError } from './api'
 import type { FirmwareLiveAnswer, FirmwareMarks, FirmwareRun, SessionPhase } from './firmwareLive'
-import { fromBase64 } from './labSerial'
 import { appendLive, EMPTY_LIVE_RECORD, skipTo, type LiveRecord } from './liveRecord'
 import { lastEventTime } from './pinRecord'
-import { appendSerial, EMPTY_TAIL, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
+import { EMPTY_TAIL, nextTail, type SerialTail } from './serialTail'
 
 const PUBLISH_MS = 250
 /** After so many full answers in a row the page is too far behind to read everything, and goes on from the last mark. */
@@ -38,20 +37,13 @@ export function applyAnswer(session: LiveSession, answer: FirmwareLiveAnswer, no
     ...session,
     phase: answer.phase, status: answer.run.status, checks: answer.run.checks,
     record: appendLive(session.record, answer.events, reached),
-    serial: answer.serial_allowed && answer.serial ? nextSerial(session.serial, answer.serial) : session.serial,
+    serial: answer.serial_allowed && answer.serial ? nextTail(session.serial, answer.serial) : session.serial,
     eventsNext: answer.next, serialBytes: answer.serial?.bytes ?? session.serialBytes,
     elapsedMs: answer.session ? answer.session.elapsed_ms : session.elapsedMs,
     measuredAt: answer.session ? now : session.measuredAt,
     limitMs: answer.session?.limit_ms ?? session.limitMs,
     injectable: answer.injectable, lost: false,
   }
-}
-
-/** Jumps to the newest text if more is missing than the page holds. */
-function nextSerial(tail: SerialTail, answer: { data: string; next: number; bytes: number }): SerialTail {
-  const newest = answer.bytes - SERIAL_PART_BYTES
-  if (answer.next < newest) return { blocks: [], next: newest }
-  return appendSerial(tail, tail.next, fromBase64(answer.data))
 }
 
 /** Goes on from the last mark. The events left out are drawn as a band. */

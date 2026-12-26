@@ -876,6 +876,7 @@ class FirmwareFake:
 
     def end(self, run_id: str, state: str, code: str, text: str) -> None:
         self.change(run_id, state=state, ended="2100-01-01T00:03:00Z", reason={"code": code, "text": text})
+        self.open = [{**run, "firmware": {**run["firmware"], "status": "unknown"}} if run["id"] == run_id else run for run in self.open]
         for run in self.capabilities["runs"]:
             if f"fw-{run['id']}" == run_id:
                 run.update(status="unknown", checks=[{"kind": "session", "status": "unknown", "detail": state}])
@@ -964,7 +965,7 @@ class FirmwareFake:
             route.fulfill(json={"events": self.events, "next": len(self.events), "more": False})
         elif path.endswith("/serial"):
             route.fulfill(json={"text": self.text, "bytes": len(self.text.encode()), "truncated": False})
-        elif "/runs/smoke-live-" in path:
+        elif path == f"/runs/{self.run['id']}":
             route.fulfill(json=self.run)
         elif found := next((run for run in self.capabilities["runs"] if path == f"/runs/{run['id']}"), None):
             route.fulfill(json={**found, "work": next((run for run in self.open if run["id"] == f"fw-{found['id']}"), None)})
@@ -1082,6 +1083,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-firmware.png"))
     exercise_firmware_runs(page, fake, label)
     exercise_long_record(page, fake, label)
+    exercise_firmware_handoff(page, fake)
     page.unroute(f"{fake.base}/**", fake.handle)
     page.unroute(LAB_RUN_ROUTES, fake.runs_route)
     page.unroute(evidence_url, fake.evidence_route)
@@ -1089,6 +1091,65 @@ def exercise_firmware(page: Page, label: str) -> None:
 
 def expect_announced(page: Page, text: str) -> None:
     page.wait_for_function("text => window.smokeAnnounced.includes(text)", arg=text)
+
+
+def exercise_firmware_handoff(page: Page, fake: FirmwareFake) -> None:
+    """A run has its entry or its row all the time, whatever the lists do."""
+    fake.open, fake.capabilities["runs"] = [], []
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    seconds = page.locator("#lab-record-seconds-U1")
+    entry = page.locator("#lab-open-runs [data-lab-run]")
+    unanswered = []
+    page.route(LAB_RUN_ROUTES, lambda route: unanswered.append(route))
+    starts = len([path for path, _ in fake.bodies if path == "/start"])
+    seconds.fill("1000")
+    seconds.press("Enter")
+    expect(entry).to_contain_text("Waiting to start")
+    seconds.press("Enter")
+    expect(entry.locator(".lab-open-run-open")).to_be_focused()
+    assert len([path for path, _ in fake.bodies if path == "/start"]) == starts + 1
+    page.unroute(LAB_RUN_ROUTES)
+    page.route(LAB_RUN_ROUTES, fake.runs_route)
+    for route in unanswered:
+        route.fallback()
+    expect(entry).to_contain_text("Emulating…")
+
+    # A hundred newer runs have pushed it out of the other lists, and these do not answer when it ends.
+    run_id = (entry.get_attribute("data-lab-run") or "").removeprefix("fw-")
+    recording = fake.capabilities["runs"].pop()
+    fake.capabilities["runs"] = [{**recording, "id": f"smoke-newer-{index}", "status": "unknown", "kind": "experiment"} for index in range(100)]
+    row = page.locator(f'.lab-run-row[data-firmware-run="{run_id}"]')
+    expect(page.locator(".lab-run-row")).to_have_count(100)
+    ended = {**recording, "status": "unknown"}
+    page.route(f"{fake.base}/runs/{run_id}", lambda route: route.fulfill(json={**ended, "work": fake.open[0]}))
+    page.route(f"{fake.base}/capabilities**", lambda route: None)
+    entry.get_by_role("button", name="Stop Recorded start, 1000 s").press("Enter")
+    expect(row).to_contain_text("Stopped")
+    expect(entry).to_have_count(0)
+    toggle = page.locator("[data-run-list-toggle] button")
+    expect(toggle if toggle.is_visible() else row).to_be_focused()
+    expect(page.locator("#firmware-run-title")).to_have_text("Recorded start, 1000 s")
+    page.unroute(f"{fake.base}/capabilities**")
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    expect(row).to_contain_text("Stopped")
+    page.unroute(f"{fake.base}/runs/{run_id}")
+
+    # What was chosen after a start stays on display when the start is answered.
+    held = []
+    page.route(f"{fake.base}/start", lambda route: held.append(route))
+    seconds.fill("2000")
+    seconds.press("Enter")
+    if toggle.is_visible():
+        toggle.click()
+    row.click()
+    title = page.locator("#firmware-run-title")
+    expect(title).to_have_text("Recorded start, 1000 s")
+    held[0].fallback()
+    expect(entry).to_contain_text("Recorded start, 2000 s")
+    expect(title).to_have_text("Recorded start, 1000 s")
+    page.unroute(f"{fake.base}/start")
 
 
 def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:

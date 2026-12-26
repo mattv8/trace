@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { activeLive, devicePower, devices, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, pinLabels, reuseNotice, scenarioRows, shownRun, withRun } from './labFirmwareState'
+import { activeLive, devicePower, devices, endedRuns, firstSelection, freshRunIds, knownRuns, lastSessionText, liveBadge, pinLabels, reuseNotice, runEndings, runTimes, scenarioRows, shownRun, withRun } from './labFirmwareState'
 import type { FirmwareCapabilities, FirmwareRun, FirmwareReuse, HumanIoPart } from './firmwareLive'
 import { firmwareEntries } from './labOpenRuns'
 import { chipRun } from './labOpenRunsTestRuns'
@@ -52,11 +52,34 @@ describe('firmware state', () => {
     expect(endedRuns([run('one'), run('two'), run('three', { status: 'running' })], [open]).map(({ id }) => id)).toEqual(['two'])
     expect(endedRuns([run('one')], [{ ...open, state: 'done' }]).map(({ id }) => id)).toEqual(['one'])
   })
-  it('knows an open run that is too old for the other lists, and how a listed one ended', () => {
-    const stopped = chipRun({ id: 'fw-b', state: 'stopped', firmware: { run: 'b' } })
-    const [listed, ...left] = knownRuns([run('b')], [chipRun(), stopped, chipRun({ id: 'fw-c', state: 'limit', firmware: { run: 'c' } })], 'hosted')
-    expect(listed).toMatchObject({ id: 'b', image: 'image', work: stopped })
-    expect(left).toMatchObject([{ id: 'one', ref: 'U1', kind: 'start', scenario: { end_ns: 1200e9 }, status: 'running' }])
+  describe('the runs that can be shown', () => {
+    const at = (hour: number) => `2026-12-25T${hour}:00:00Z`
+    const chip = (id: string, hour: number, more: Parameters<typeof chipRun>[0] = {}) => chipRun({ id: `fw-${id}`, created: at(hour), ...more, firmware: { run: id, status: 'unknown', ...more.firmware } })
+    const stored = [run('new'), run('b')]
+    const times = { new: { submitted: at(20), started: null, finished: null }, b: { submitted: at(12), started: null, finished: null } }
+    const known = (more: Partial<Parameters<typeof knownRuns>[0]>) => knownRuns({ stored, times, listed: [], ended: new Map(), origin: 'hosted', ...more })
+    it('have what the list of open runs knows of them', () => {
+      const stopped = chip('b', 12, { state: 'stopped' })
+      expect(known({ stored: [run('b', { status: 'running' })], listed: [stopped] })).toMatchObject([{ id: 'b', image: 'image', status: 'unknown', work: stopped }])
+    })
+    it('are not lost behind a hundred newer ones, neither open nor ended', () => {
+      const listed = [chip('open', 11, { firmware: { status: 'running' } }), chip('limit', 10, { state: 'limit' }), chip('between', 15, { state: 'stopped' })]
+      expect(known({ listed }).map(({ id }) => id)).toEqual(['new', 'between', 'b', 'open', 'limit'])
+      expect(known({ listed })[3]).toMatchObject({ ref: 'U1', kind: 'start', scenario: { end_ns: 1200e9 }, status: 'running' })
+    })
+    it('keep the detail of one that ended here, whatever the lists say', () => {
+      const detail = run('gone', { work: chip('gone', 9, { state: 'done' }) }), updated = run('b', { status: 'unknown' })
+      const ended = new Map([['gone', detail], ['b', updated]])
+      const runs = known({ stored: [run('new'), run('b', { status: 'running' })], ended, listed: [chip('gone', 9)] })
+      expect(runs).toEqual([run('new'), updated, detail])
+    })
+    it('have times and endings of their own until a list has them', () => {
+      const ended = run('b', { work: chip('b', 12, { ended: at(13), reason: { code: 'LIMIT', text: '' } }) })
+      expect(runTimes([run('new'), ended], times)).toEqual({ ...times, b: { submitted: at(12), started: '2026-12-25T12:00:00Z', finished: at(13) } })
+      expect(runTimes([ended], { b: { submitted: null, started: null, finished: at(14) } }).b.finished).toBe(at(14))
+      expect(runEndings([run('new'), ended], {})).toEqual({ b: 'LIMIT' })
+      expect(runEndings([ended], { b: 'STOPPED' })).toEqual({ b: 'STOPPED' })
+    })
   })
   it('offers a scenario above the length of a qualification as an experiment, with the end of its last one', () => {
     const long = { ...scenario, id: 'long', end_ns: 1200e9 }
@@ -133,10 +156,10 @@ describe('device power', () => {
 describe('shown run', () => {
   it('keeps the choice, also an older run, and falls back when it is gone', () => {
     const newest = run('newest'), second = run('second'), older = run('older', { revision: 'older' })
-    const lists = { runs: [newest, second], older: [older], entries: [] }
-    expect(shownRun('second', lists)).toBe(second)
-    expect(shownRun('older', lists)).toBe(older)
-    expect(shownRun('gone', lists)).toBe(newest)
-    expect(shownRun('', { ...lists, runs: [] })).toBeUndefined()
+    const shown = (chosen: string, runs = [newest, second, older]) => shownRun(chosen, runs, { entries: [], revision: 'r' })
+    expect(shown('second')).toBe(second)
+    expect(shown('older')).toBe(older)
+    expect(shown('gone')).toBe(newest)
+    expect(shown('', [older])).toBeUndefined()
   })
 })

@@ -4,6 +4,7 @@ import type { FirmwareCapabilities, FirmwareEndings, FirmwareHistory, FirmwareRu
 import type { UploadPayload } from './labUpload'
 import { isActive, reuseNotice, withRun } from './labFirmwareState'
 import { problemText, type LabAction } from './labProblems'
+import { within } from './within'
 
 export type DeviceNote = { busy: '' | 'upload' | 'power' | 'run' | 'reuse'; problem: string; notice: string; uploadProblem: string; uploadOpen: boolean }
 type Options = { api: ReturnType<typeof createApi>; name: string; revision: string; visible(): boolean; onUnauthorized(error: unknown): void }
@@ -14,6 +15,7 @@ type Context = {
 }
 const EMPTY_NOTE: DeviceNote = { busy: '', problem: '', notice: '', uploadProblem: '', uploadOpen: false }
 const POLL_MS = 3000
+const ANSWER_TIMEOUT_MS = 10_000
 
 export function useFirmwareLab(options: Options) {
   const { api, name, revision } = options
@@ -41,7 +43,7 @@ export function useFirmwareLab(options: Options) {
   async function refreshCapabilities(context: Context): Promise<void> {
     const request = ++context.capabilitiesRequest
     try {
-      const answer = await context.api.firmwareCapabilities(context.name, context.revision)
+      const answer = await within(ANSWER_TIMEOUT_MS, signal => context.api.firmwareCapabilities(context.name, context.revision, signal))
       if (!valid(context) || request !== context.capabilitiesRequest) return
       if (answer.revision !== context.revision) throw new Error('Firmware data returned for a different revision.')
       for (const run of answer.runs) context.pending.delete(run.id)
@@ -59,7 +61,7 @@ export function useFirmwareLab(options: Options) {
   async function refreshHistory(context: Context): Promise<void> {
     const request = ++context.historyRequest
     try {
-      const answer = await context.api.firmwareHistory(context.name, context.revision)
+      const answer = await within(ANSWER_TIMEOUT_MS, signal => context.api.firmwareHistory(context.name, context.revision, signal))
       if (!valid(context) || request !== context.historyRequest || answer.revision !== context.revision) return
       context.history = answer
       setHistory(answer)
@@ -158,8 +160,6 @@ export function useFirmwareLab(options: Options) {
     endings: { ...(history?.endings ?? {}), ...(capabilities?.endings ?? {}) } as FirmwareEndings,
     loadProblem,
     retry: () => { const context = contextRef.current; if (context && valid(context)) { void refreshCapabilities(context); void refreshHistory(context) } },
-    /** Reads the ended runs again, those of older revisions too. Never fails: the page asks again by itself. */
-    refresh: async () => { const context = contextRef.current; if (context && valid(context)) await Promise.all([refreshCapabilities(context), refreshHistory(context)]) },
     isStarting: Object.values(notes).some(({ busy }) => busy === 'run'),
     note: (ref: string) => notes[ref] ?? EMPTY_NOTE,
     setNote: (ref: string, change: Partial<DeviceNote>) => { if (contextRef.current) updateNote(contextRef.current, ref, change) },
