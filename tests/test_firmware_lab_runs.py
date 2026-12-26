@@ -363,7 +363,7 @@ def test_an_agent_records_follows_and_reads(project, monkeypatch, hosted):
     server = create_server(project.store, hosted=hosted)
     started = call(server, "firmware_record", expected=project.revision, ref="U1", end_ns=1200 * SECOND)
     run, followed = started["id"], f"fw-{started['id']}"
-    assert followed in started["next_step"]
+    assert followed in started["next_step"] and "lab_limit gives it more time" in started["next_step"]
     assert [entry["id"] for entry in call(server, "lab_run_status")["firmware"]] == [followed]
     text = "Tür zu\n".encode() * 3
     project.work(run, events=pin_events(5), serial=text)
@@ -376,6 +376,13 @@ def test_an_agent_records_follows_and_reads(project, monkeypatch, hosted):
     project.end(run)
     done = call(server, "lab_run_status", run_id=followed, wait_s=0)
     assert done["run"]["state"] == "done" and done["answer"]["events"] == 5 and run in done["answer"]["next_step"]
+
+
+@pytest.mark.parametrize(("kind", "has_limit"), [("qualification", False), ("experiment", True)])
+def test_an_agent_is_told_of_more_time_only_where_there_is_a_limit(project, kind, has_limit):
+    started = call(create_server(project.store), "firmware_run", expected=project.revision, ref="U1", scenario_id="functional", kind=kind)
+    assert ("lab_limit" in started["next_step"]) == has_limit == (project.seen(started["id"])["max_seconds"] is not None)
+    assert f"fw-{started['id']}" in started["next_step"] and "lab_run_stop ends it" in started["next_step"]
 
 
 def printed(server, run: str, limit: int, after: int = 0) -> tuple[str, int]:

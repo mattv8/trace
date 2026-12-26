@@ -31,8 +31,9 @@ def _upload_slot():
 
 
 def _followed(run: dict) -> dict:
+    more_time = "" if run["kind"] == "qualification" else ", lab_limit gives it more time"
     return {**run, "next_step": f"Follow it with lab_run_status(name, '{runs.PREFIX}{run['id']}') until its state is no longer "
-                                "waiting or running. lab_run_stop ends it, lab_limit gives it more time."}
+                                f"waiting or running. lab_run_stop ends it{more_time}."}
 
 
 def _as_text(page: dict, *, is_last: bool) -> dict:
@@ -113,7 +114,7 @@ def register_tools(expose, store, *, hosted: bool) -> None:
 
     @expose
     def firmware_record(name: str, expected: str, ref: str, end_ns: ChipTimeNs = START_NS) -> dict:
-        """Run the assigned firmware from power-on for end_ns of the chip's own time (10 s by default, no upper bound) and
+        """Run the assigned firmware from power-on for end_ns of the chip's own time (10 s by default) and
         record its pins and its serial output. No scenario is needed, and it is no evidence. How long the emulator may
         compute is the time limit of the project (lab_limit). What it recorded stays, also if it is stopped."""
         return _followed(lab.start(name, expected, ref, end_ns))

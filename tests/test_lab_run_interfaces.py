@@ -344,7 +344,7 @@ def people(identity_db, tmp_path, monkeypatch):
         assert owner.post(f"/api/projects/{NAME}/members", json={"email": f"{role}@example.org", "role": role}).is_success
     clients["store"], clients["db"] = store, identity_db
     yield clients
-    until(lambda: not any(thread.name == "account-database" for thread in threading.enumerate()))  # The books are emptied next.
+    until(lambda: not any(thread.name == "lab-usage" for thread in threading.enumerate()))  # The books are emptied next.
 
 
 def usage_rows(db) -> list[dict]:
