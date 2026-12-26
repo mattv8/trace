@@ -36,9 +36,10 @@ MAX_SESSIONS = 50
 MAX_ENDED = 20  # In a list, of the runs that did not end by themselves.
 KEPT_SECONDS = 24 * 60 * 60
 PURGE_ROWS = 5000
-YIELD_SECONDS = 0.02  # Between two pieces. SQLite keeps no queue, so writers who wait need a gap.
+LEAST_GAP_SECONDS = 0.02
 LONG_SERIAL_BYTES = 4 * 1024 * 1024
-RUBBISH = "SELECT run_id FROM work WHERE run_id NOT IN (SELECT id FROM runs) LIMIT 1"
+IS_RUBBISH = "run_id NOT IN (SELECT id FROM runs)"
+RUBBISH = f"SELECT run_id FROM work WHERE {IS_RUBBISH} LIMIT 1"
 MAX_MARKS = 2000
 WORKER_GONE = "worker stopped before the run ended"
 UNTAKEN = "No worker took it for a day."
@@ -673,7 +674,9 @@ class Ledger:
         return pages * db.execute("PRAGMA page_size").fetchone()[0]
 
     def _retained_bytes(self, db) -> int:
-        size = self._database_bytes(db)
+        """What the owner of the project pays for. The rest of a removed record is on its way out and counts no more."""
+        left = db.execute(f"SELECT coalesce(sum(left_bytes),0) FROM work WHERE {IS_RUBBISH}").fetchone()[0]
+        size = self._database_bytes(db) - left
         images = self.root / "images"
         if images.is_dir():
             size += sum(path.stat().st_size for path in images.iterdir() if path.is_file() and not path.is_symlink())
@@ -686,62 +689,47 @@ class Ledger:
     @staticmethod
     def _delete_run(db, run_id: str) -> None:
         """Remove a run from all lists. A long record goes in pieces, by `purge`."""
-        for table in ("commands", "command_faults", "run_transitions", "serial", "runs"):
-            db.execute(f"DELETE FROM {table} WHERE {'id' if table == 'runs' else 'run_id'}=?", (run_id,))
-        work = works.row_of(db, run_id)
-        if work is None or not Ledger._is_long(db, work):
+        work, output = works.row_of(db, run_id), records.serial_bytes(db, run_id)
+        if work is not None and (work["last_seq"] > PURGE_ROWS or output > LONG_SERIAL_BYTES):
+            # Its rows take more room than their contents, so this promises too little rather than too much.
+            db.execute("UPDATE work SET left_bytes=?+(SELECT trace_bytes FROM runs WHERE id=run_id) WHERE run_id=?", (output, run_id))
+        else:
             for table in ("events", "serial_parts", "marks", "work"):
                 db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
-
-    @staticmethod
-    def _is_long(db, work) -> bool:
-        return work["last_seq"] > PURGE_ROWS or records.serial_bytes(db, work["run_id"]) > LONG_SERIAL_BYTES
+        for table in ("commands", "command_faults", "run_transitions", "serial"):
+            db.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
+        db.execute("DELETE FROM runs WHERE id=?", (run_id,))
 
     def purge(self, rows: int = PURGE_ROWS) -> bool:
         """Remove a piece of what removed runs left. Whether there is more."""
-        return self._purge(rows)[1]
-
-    def _purge(self, rows: int) -> tuple[int, bool]:
-        if not self._has_rubbish():
-            return 0, False
-        with self._db() as db:
-            row = db.execute(RUBBISH).fetchone()
-            if row is None:
-                return 0, False
-            before = self._database_bytes(db)
-            if records.remove_some(db, row["run_id"], rows):
-                db.execute("DELETE FROM work WHERE run_id=?", (row["run_id"],))
-            freed, has_more = before - self._database_bytes(db), db.execute(RUBBISH).fetchone() is not None
-        if has_more:
-            time.sleep(YIELD_SECONDS)
-        return freed, has_more
-
-    def _has_rubbish(self) -> bool:
         with self._read() as db:
-            return db.execute(RUBBISH).fetchone() is not None
+            if db.execute(RUBBISH).fetchone() is None:
+                return False
+        with self._db() as db:
+            began = time.monotonic()
+            has_more = self._purge(db, rows)
+        if has_more:  # SQLite keeps no queue. Writers who wait only get in if this leaves gaps.
+            time.sleep(max(LEAST_GAP_SECONDS, time.monotonic() - began))
+        return has_more
 
-    def _purge_all(self) -> int:
-        freed, has_more = 0, True
-        while has_more:
-            piece, has_more = self._purge(PURGE_ROWS)
-            freed += piece
-        return freed
+    def _purge(self, db, rows: int) -> bool:
+        if (row := db.execute(RUBBISH).fetchone()) is None:
+            return False
+        before = self._database_bytes(db)
+        if records.remove_some(db, row["run_id"], rows):
+            db.execute("DELETE FROM work WHERE run_id=?", (row["run_id"],))
+        else:
+            db.execute("UPDATE work SET left_bytes=max(0,left_bytes-?) WHERE run_id=?",
+                       (before - self._database_bytes(db), row["run_id"]))
+        return db.execute(RUBBISH).fetchone() is not None
 
     def reclaim(self, revision: str, needed: int) -> int:
         """Remove only reclaimable data, so image errors leave a safe partial result without evidence loss."""
         _hex(revision, 32)
-        if needed <= 0:
-            return 0
-        already = self._purge_all()
-        if already >= needed:
-            return already
-        freed, images = self._remove_for(revision, needed - already)
-        return already + freed + self._purge_all() + self._unlink(images)
-
-    def _remove_for(self, revision: str, needed: int) -> tuple[int, list[tuple[Path, int]]]:
-        """Remove enough old runs, and name the images to remove. Nothing at all if everything together is not enough."""
         with self._db() as db:
-            database_before = self._database_bytes(db)
+            if needed <= 0:
+                return 0
+            before = self._retained_bytes(db)
             images = self.root / "images"
             files = []
             if images.is_dir():
@@ -750,21 +738,15 @@ class Ledger:
                         stat = path.stat()
                         files.append((stat.st_mtime, path.name, stat.st_size, path))
             rows = db.execute(
-                "SELECT id,trace_bytes FROM runs WHERE kind IN ('experiment','start','live') "
-                "AND status NOT IN ('queued','running') ORDER BY coalesce(finished, claimed, 0), seq"
+                "SELECT id FROM runs WHERE kind IN ('experiment','start','live') AND status NOT IN ('queued','running') "
+                "ORDER BY coalesce(finished, claimed, 0), seq"
             ).fetchall()
 
-            runs = []
-            freed = left_for_purge = 0
+            freed = 0
             db.execute("SAVEPOINT reclaim")
             for row in rows:
-                runs.append(row["id"])
-                work = works.row_of(db, row["id"])
-                if work is not None and self._is_long(db, work):
-                    # Its rows take more room than their contents, so this promises too little rather than too much.
-                    left_for_purge += row["trace_bytes"] + records.serial_bytes(db, row["id"])
                 self._delete_run(db, row["id"])
-                freed = database_before - self._database_bytes(db) + left_for_purge
+                freed = before - self._retained_bytes(db)
                 if freed >= needed:
                     break
             protected = {row[0] for row in db.execute(
@@ -773,19 +755,15 @@ class Ledger:
                 "SELECT image FROM runs WHERE kind='qualification' AND revision=?", (revision, revision)
             )}
             selected = []
+            expected = freed
             for _, name, size, path in sorted(files):
-                if freed < needed and name not in protected:
+                if expected < needed and name not in protected:
                     selected.append((path, size))
-                    freed += size
-            if freed < needed:
+                    expected += size
+            if expected < needed:
                 db.execute("ROLLBACK TO reclaim")
-                runs, selected = [], []
+                freed, selected = 0, []
             db.execute("RELEASE reclaim")
-            return database_before - self._database_bytes(db), selected
-
-    @staticmethod
-    def _unlink(selected: list[tuple[Path, int]]) -> int:
-        freed = 0
         for path, size in selected:
             try:
                 path.unlink()

@@ -1,6 +1,7 @@
 """How far a firmware run is, what it may use and how it ended: one row per run, beside the evidence and never part of it.
 
-Every function works inside the transaction of its caller. A row without a run is what a removed run left behind.
+Every function works inside the transaction of its caller. A row without a run is what a removed run left behind;
+`left_bytes` is how much of its record is still there.
 """
 
 import json
@@ -26,7 +27,7 @@ TABLE = """
         waits_for TEXT, ahead INTEGER NOT NULL DEFAULT 0, seconds REAL NOT NULL DEFAULT 0,
         reached_ns INTEGER, max_seconds REAL, needs_seconds REAL, stop_by TEXT,
         ending TEXT, reason TEXT, seen REAL, last_seq INTEGER NOT NULL DEFAULT 0,
-        levels TEXT NOT NULL DEFAULT '{}');
+        levels TEXT NOT NULL DEFAULT '{}', left_bytes INTEGER NOT NULL DEFAULT 0);
 """
 
 
@@ -42,9 +43,7 @@ def row_of(db: sqlite3.Connection, run_id: str) -> sqlite3.Row | None:
 def shown(row: sqlite3.Row | None) -> dict | None:
     if row is None:
         return None
-    result = dict(row)
-    del result["levels"]
-    return result
+    return {name: value for name, value in dict(row).items() if name not in ("levels", "left_bytes")}
 
 
 def insert(db: sqlite3.Connection, run_id: str, request: dict) -> None:

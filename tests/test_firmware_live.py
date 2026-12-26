@@ -271,7 +271,8 @@ def test_hosted_live_permissions(identity_db, tmp_path, monkeypatch):
     ledger.finish(run["id"], "unknown", [], "")
     queued = live(owner, revision).json()
     target = {"expected": revision, "ref": "U1"}
-    assert owner.post(f"{BASE}/start", json=target).status_code == 200
+    for _ in range(3):
+        assert owner.post(f"{BASE}/start", json=target).status_code == 200
     assert owner.post(f"{BASE}/start", json=target).status_code == 409
     assert stop(owner, queued["id"]).json() == {"stopping": False}
     assert owner.post(f"{BASE}/start", json=target).status_code == 200

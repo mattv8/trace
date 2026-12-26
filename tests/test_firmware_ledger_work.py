@@ -430,8 +430,15 @@ def test_reclaim_counts_long_records_and_what_removed_runs_left(ledger):
     assert [run["id"] for run in ledger.recent(REVISION)] == [runs[2], runs[1]]
     with ledger._db() as db:
         ledger._delete_run(db, runs[1])
-    before = ledger.retained_bytes()
-    assert ledger.reclaim(REVISION, 1) == before - ledger.retained_bytes() > 0
+    # Nobody waits until the pieces are gone, and nobody pays for them meanwhile.
+    promised, room = ledger.retained_bytes(), ledger.path.stat().st_size
+    assert promised < before - freed
+    has_more = True
+    while has_more:
+        has_more = ledger.purge()
+        assert ledger.retained_bytes() <= promised
+    with ledger._read() as db:
+        assert ledger._database_bytes(db) == ledger.retained_bytes() < room // 2
     assert ledger.get(runs[2])
 
 
