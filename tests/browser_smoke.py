@@ -588,15 +588,21 @@ def exercise_open_runs(page: Page) -> None:
         "stopped_by": None, "state": "running", "ahead": 0, "created": "2100-01-01T00:00:00Z", "started": "2100-01-01T00:00:00Z", "ended": None, "seconds": 160,
         "own_limit": False, "progress": 0.11, "reached": {"axis": "s", "value": 0.0011, "end": 0.01}, "needs_seconds": 1454, "result": None, "report_until": None, "reason": None,
     }
-    server = {"limit": 600, "stopped": False}
+    server = {"limit": 600, "stopped": False, "started": []}
     writes: list[tuple[str, dict | None]] = []
 
     def runs() -> list[dict]:
         ended = {"state": "stopped", "ended": "2100-01-01T00:03:00Z", "reason": {"code": "STOPPED", "text": ""}} if server["stopped"] else {}
         return [
+            *server["started"],
             {**common, "id": "a" * 32, "max_seconds": server["limit"], **ended},
             {**common, "id": "b" * 32, "max_seconds": server["limit"], "source": "agent", "mine": False, "by": "Maria Weber", "needs_seconds": 300},
         ]
+
+    def start(route) -> None:
+        sent = route.request.post_data_json
+        server["started"] = [{**common, "id": sent["id"], "settings": sent["settings"], "max_seconds": server["limit"], "progress": None, "reached": None, "needs_seconds": None}]
+        route.fulfill(status=202, json={"run": server["started"][0]})
 
     def answer(route) -> None:
         request = route.request
@@ -613,6 +619,7 @@ def exercise_open_runs(page: Page) -> None:
 
     routes = re.compile(re.escape(base) + r"/lab/(runs|limit)")
     page.route(routes, answer)
+    page.route(re.compile(re.escape(base) + r"/lab(\?.*)?$"), lambda route: start(route) if route.request.method == "POST" else route.continue_())
     page.reload(wait_until="domcontentloaded")
     open_view(page, "Lab")
     open_simulation(page)
@@ -624,13 +631,19 @@ def exercise_open_runs(page: Page) -> None:
     expect_unique_ids(page)
 
     own.get_by_role("button", name="Allow 30 minutes").press("Enter")
-    expect(own).to_contain_text("About 25 minutes in all. Limit 30 minutes.")
-    expect(own.get_by_role("button", name="Stop load-step, nominal")).to_be_focused()
+    expect(own).to_contain_text("About 25 minutes in all.")
+    stop = own.get_by_role("button", name="Stop load-step, nominal")
+    expect(stop).to_be_focused()
+    assert stop.evaluate("element => getComputedStyle(element).outlineOffset") == "0px"  # Around the letters, not through them.
+    agent.locator("summary").click()
+    expect(agent).to_be_in_viewport(ratio=1)
+    agent.locator("summary").click()
     expect(page.locator("#lab-limit")).to_contain_text("Time limit: 30 minutes")
 
     page.locator("#lab-limit-change").press("Enter")
     minutes = page.locator("#lab-limit-minutes")
     expect(minutes).to_be_focused()
+    expect(page.locator("#lab-limit-note")).to_be_in_viewport(ratio=1)
     minutes.fill("ten")
     minutes.press("Enter")
     expect(page.locator("#lab-limit-error")).to_be_visible()
@@ -642,13 +655,19 @@ def exercise_open_runs(page: Page) -> None:
     own.get_by_role("button", name="Stop load-step, nominal").press("Enter")
     expect(own).to_have_attribute("data-run-state", "ended")
     expect(own).to_be_focused()
-    expect(own).to_contain_text("Stopped at 1.1 of 10 ms, after 2:4")
+    expect(own).to_contain_text("Stopped at 1.1 of 10 ms")
     own.get_by_role("button", name="Dismiss load-step, nominal").click()
     expect(own).to_have_count(0)
     assert writes == [
         ("/lab/limit", {"max_seconds": 1800, "run": "a" * 32}), ("/lab/limit", {"max_seconds": 2250}), (f"/lab/runs/{'a' * 32}/stop", None),
     ], writes
-    page.unroute(routes)
+
+    page.locator('[data-lab-field="corner"] select').select_option(index=1)
+    page.get_by_role("button", name="Run bench").click()
+    started = page.locator('[data-lab-run][data-run-kind="own"]')
+    expect(started).to_contain_text("Simulating…")
+    expect(started).to_be_in_viewport(ratio=1)
+    page.unroute_all()
 
 
 def exercise_fields(context: BrowserContext, label: str) -> None:

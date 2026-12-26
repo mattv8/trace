@@ -68,8 +68,9 @@ describe('entries', () => {
 })
 
 describe('the name of an entry', () => {
+  const spaces = (title: string) => title.replaceAll('\u00a0', ' ')
   const settings = { bench: 'hot-plug', corner: 'hot', gen_wave: 'sine', gen_frequency_hz: 1e9 }
-  const titles = (...runs: LabRun[]) => [...entryTitles(runEntries({ runs, results: [], dismissed: [], canRun: true }), (iso, { second }) => iso.slice(11, second ? 19 : 16)).values()]
+  const titles = (...runs: LabRun[]) => [...entryTitles(runEntries({ runs, results: [], dismissed: [], canRun: true }), (iso, { second }) => iso.slice(11, second ? 19 : 16)).values()].map(spaces)
   it('is the simulation alone while it is the only one of its name', () => {
     expect(titles(run('a', 2, { settings }), run('b', 1, { settings: { ...settings, gen_frequency_hz: 3.1e9 } }))).toEqual(['hot-plug, hot, sine 1 GHz', 'hot-plug, hot, sine 3.1 GHz'])
   })

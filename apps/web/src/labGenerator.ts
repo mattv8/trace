@@ -93,7 +93,7 @@ function si(value: number, unit: string): string {
 
 /** The signal of a run in a few words, such as "sine 3.1 GHz". Empty without a generator. */
 export function signalName(settings: LabSettings | null): string {
-  const named = (word: string, key: GeneratorNumber, unit: string) => settings![key] === undefined ? word : `${word} ${si(Number(settings![key]), unit)}`
+  const named = (word: string, key: GeneratorNumber, unit: string) => settings![key] === undefined ? word : `${word} ${formatSi(Number(settings![key]), unit)}`
   switch (settings?.gen_wave) {
     case undefined: case '': return ''
     case 'sine': case 'square': return named(settings.gen_wave, 'gen_frequency_hz', 'Hz')

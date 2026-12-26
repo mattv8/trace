@@ -40,7 +40,7 @@ describe('result title', () => {
     [{ gen_wave: 'dc', gen_level: 3.3 }, 'DC 3.3 V'], [{ gen_wave: 'dc', gen_level: 0.05, gen_output: 'current' }, 'DC 50 mA'], [{ gen_wave: 'dc', gen_level: 0 }, 'DC 0 V'],
     [{ gen_wave: 'points', gen_points_count: 2 }, 'own points'], [{ gen_wave: 'sine' }, 'sine'], [{ gen_wave: 'noise' }, 'with generator'],
   ])('names the signal %j', (signal, name) => {
-    expect(resultTitle({ settings: { ...bench, ...signal } as Record<string, string | number> })).toBe(`hot-plug, hot, ${name}`)
+    expect(resultTitle({ settings: { ...bench, ...signal } as Record<string, string | number> })).toBe(`hot-plug, hot, ${name.replace(/(\d) /, '$1\u00a0')}`)
   })
   it('names a fault replay by its case after the settings title', () => {
     expect(resultTitle({ settings: { scenario: 'door' }, fault_case: 'A7-dig' })).toBe('door, fault A7-dig')

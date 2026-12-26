@@ -9,6 +9,8 @@
 .lab-open-run { scroll-margin-block: var(--space-3); padding: 6px var(--run-inset) var(--space-2) calc(var(--space-3) + 2px); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .lab-open-run p { margin: 0; }
 .lab-open-run:not([data-run-kind='other']) { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: 'name action' 'line line' 'bar bar' 'note note' 'actions actions'; gap: var(--space-1) var(--space-3); }
+.lab-open-run[data-run-kind='ended'] { grid-template-areas: 'name action' 'note note' 'actions actions'; }
+.lab-open-run:has(> .lab-open-run-short) { grid-template-areas: 'name action' 'note note'; }
 .lab-open-run-name { grid-area: name; color: var(--color-text-strong); }
 .lab-open-run-name > .badge { display: flex; }
 .lab-open-run-action { grid-area: action; align-self: start; }
