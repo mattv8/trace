@@ -18,8 +18,8 @@ export interface AgentGuideProps {
 }
 
 function Command({ name, text }: { name: string; text: string }) {
-  const source = useRef<HTMLElement>(null)
-  return <div className="onboarding-command" data-step-command><code className="mono" tabIndex={0} role="group" aria-label={name} ref={source}>{text}</code><CopyButton target="step" name={name} text={text} source={source} /></div>
+  const source = useRef<HTMLPreElement>(null)
+  return <div className="onboarding-command" data-step-command><pre className="mono" tabIndex={0} role="group" aria-label={name} ref={source}>{text}</pre><CopyButton target="step" name={name} text={text} source={source} /></div>
 }
 
 function SignInSteps({ steps, clientLabel }: { steps: readonly SignInStep[]; clientLabel: string }) {
@@ -48,18 +48,6 @@ function Configuration({ guide, snippet }: { guide: HarnessGuide; snippet: strin
       <div className="onboarding-block-bar"><span className="muted">Optional setup alternative</span><CopyButton target="secondary" name={guide.secondaryLabel} text={guide.secondarySnippet} source={secondary} /></div>
       <pre id="onboarding-secondary-snippet" className="onboarding-snippet mono" tabIndex={0} role="region" aria-label={guide.secondaryLabel} ref={secondary}>{guide.secondarySnippet}</pre>
     </details>}
-  </>
-}
-
-function AccountSetup({ guide }: { guide: HarnessGuide }) {
-  const configuration = guide.primarySnippet && <>
-    <p className="onboarding-note">Create a personal token under Account in the menu, then use it in this configuration.</p>
-    <Configuration guide={guide} snippet={guide.primarySnippet} />
-  </>
-  if (!guide.signInSteps) return configuration
-  return <>
-    <SignInSteps steps={guide.signInSteps} clientLabel={guide.clientLabel} />
-    {configuration && <details id="onboarding-token-config"><summary>Use a personal token instead</summary>{configuration}</details>}
   </>
 }
 
@@ -100,7 +88,7 @@ export function AgentGuide({ clientId, info, infoStatus, signInAvailable, transp
     {waitingForInfo ? <div id="onboarding-loading" className="empty-state" data-inline><span className="spinner" aria-hidden="true" /><span>Loading connection details…</span></div>
       : accountsHttpOff ? <div id="onboarding-http-off" className="banner" data-tone="warning"><span>HTTP MCP is off on this server. Ask your administrator to turn it on.</span></div>
         : <>
-          {signInAvailable ? <AccountSetup guide={guide} /> : <ServerSetup guide={guide} info={info} onTransportChange={onTransportChange} />}
+          {signInAvailable ? <SignInSteps steps={guide.signInSteps ?? []} clientLabel={guide.clientLabel} /> : <ServerSetup guide={guide} info={info} onTransportChange={onTransportChange} />}
           <ConnectionCheck tools={signInAvailable ? undefined : info?.tools} />
         </>}
   </section>

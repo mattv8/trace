@@ -87,6 +87,22 @@ Once applied, older Trace images refuse to start against that database because
 they strictly validate migration versions and checksums. To roll back, restore
 the backup made before the upgrade with its matching image and Compose file.
 
+### Upgrade to a release without API tokens
+
+Clients using an API token stop working after this upgrade and must sign in
+again. Before upgrading, find tokens used in the last 30 days with:
+
+```sh
+docker compose exec -T db psql -U trace -d trace -c "
+  SELECT u.email, t.name, to_timestamp(t.last_used_at) AS last_used
+  FROM api_tokens t JOIN users u ON u.id = t.user_id
+  WHERE t.revoked_at IS NULL AND t.last_used_at > extract(epoch FROM now()) - 30 * 86400
+  ORDER BY t.last_used_at DESC"
+```
+
+There is no database migration for this change. An older release accepts
+unexpired tokens again, so revoke them under **Account** there if you go back.
+
 ### Upgrade to a release with firmware runs
 
 Firmware runs need the `emulator` services, which an image update alone does not
@@ -361,9 +377,10 @@ a fresh container. The restart policy starts it again, and `docker compose ps` s
 short uptimes for the emulators.
 
 To see whether runs are available, read `available` in the response of
-`GET /api/projects/{name}/firmware/capabilities`. It is `true` while the
-firmware worker can reach at least one emulator. `places` in
-`GET /api/projects/{name}/lab/runs` is the number of emulators that the worker serves.
+`GET /api/projects/{name}/firmware/capabilities` in a signed-in browser, or
+call `firmware_capabilities`. It is `true` while the firmware worker can reach
+at least one emulator. `places` in `GET /api/projects/{name}/lab/runs` is the
+number of emulators that the worker serves.
 
 How long a run may work is the [time limit of the project](firmware-lab.md#time-limit-progress-and-stop),
 10 minutes by default, without an upper bound. So a run can take hours, and the

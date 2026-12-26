@@ -10,16 +10,15 @@ You can reopen it from **Open menu → Connect AI harness…**.
 
 | Transport | Use when | Requirements |
 |---|---|---|
-| Hosted HTTP (`/mcp`) | Docker or a remote server | An invited account and either interactive OAuth or a personal token |
+| Hosted HTTP (`/mcp`) | Docker or a remote server | An invited account and a browser to sign in once |
 | Local stdio (`tracecad mcp`) | A local source checkout | No token; the `0700` store boundary of your OS user; an identical absolute `TRACE_HOME` in the MCP client, `tracecad worker`, and `tracecad serve` |
-| Hybrid local-to-remote (`remote_push`) | Local `stdio` that also pushes to a hosted Trace | `TRACE_REMOTE_URL` and `TRACE_REMOTE_TOKEN` |
 
 `/mcp` over HTTP always requires authentication, even on localhost.
 
 ## Configure your client
 
 Hosted examples use `https://your-host/mcp`. Replace it with your public
-address. These files hold placeholders only; the client expands the variable.
+address.
 
 ### Hosted HTTP (`/mcp`)
 
@@ -32,6 +31,12 @@ current project permissions.
 - **Claude Desktop:** Make Trace publicly reachable over HTTPS on port 443. Open
   **Customize → Connectors → Add custom connector**, paste the MCP URL,
   continue, select OAuth and Automatic registration (DCR), add it, and connect.
+  For a server that is not public, use `mcp-remote` with Node.js in
+  `claude_desktop_config.json`:
+
+  ```json
+  {"mcpServers": {"trace": {"command": "npx", "args": ["-y", "mcp-remote", "https://your-host/mcp"]}}}
+  ```
 - **Claude Code:** Run `claude mcp add --scope user --transport http trace "https://your-host/mcp"`,
   then open Claude Code, run `/mcp`, and select `trace` to authenticate.
 - **Cursor:** Use **Install in Cursor** in Trace's setup guide, then select
@@ -43,102 +48,41 @@ current project permissions.
   then run `/mcps` in OpenCode and select `trace` to authenticate.
 - **Codex:** Run `codex mcp add trace --url "https://your-host/mcp"`, then
   `codex mcp login trace`.
+- **Cline:** Select **MCP Servers** and open **Remote Servers**. Enter `trace`
+  as the Server Name, paste the MCP URL as the Server URL, choose Streamable
+  HTTP as the Transport Type, and choose **Add Server**. In the server list,
+  choose **Authenticate** on `trace`.
+- **Continue:** Install Node.js and add this to `~/.continue/config.yaml`.
+  Reload the Continue config; your browser opens to sign in.
 
-For each client, sign in to Trace when asked, then choose **Allow**.
+  ```yaml
+  mcpServers:
+    - name: trace
+      command: npx
+      args: ["-y", "mcp-remote", "https://your-host/mcp"]
+  ```
 
-#### Personal token configuration
+For each client, sign in to Trace when asked, then choose **Allow**. Trace shows
+`mcp-remote` as **MCP CLI Proxy**. A client has to sign in again after about 30
+days without use. Choosing **Disconnect** under **Account**, changing or
+resetting your password, or disabling your account disconnects it at once.
 
-For clients that require a fixed header, create a personal token under
-**Account**. The examples below show this alternative.
-Export `TRACE_MCP_TOKEN` in the environment that launches your client. Never
-commit a token to repository config files.
+On a machine without a browser, such as one reached over SSH, most clients print
+an address for signing in. Its `redirect_uri` names a port on localhost. Forward
+that port with `ssh -L PORT:localhost:PORT HOST`, then open the address in your
+own browser. Jobs that start from a clean machine each time, such as CI, cannot
+sign in.
 
-**OpenCode** (`~/.config/opencode/opencode.json` or `opencode.json`):
+#### Servers without accounts
 
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": { "servers": { "trace": { "type": "remote", "url": "https://your-host/mcp", "oauth": false, "headers": { "Authorization": "Bearer {env:TRACE_MCP_TOKEN}" } } } }
-}
-```
-
-CLI command:
-
-```sh
-opencode mcp add --global --url "https://your-host/mcp" --header "Authorization=Bearer {env:TRACE_MCP_TOKEN}" trace
-```
-
-**Claude Code** (`~/.claude.json` or `.mcp.json`):
-
-```json
-{
-  "mcpServers": { "trace": { "type": "http", "url": "https://your-host/mcp", "headers": { "Authorization": "Bearer ${TRACE_MCP_TOKEN}" } } }
-}
-```
-
-CLI command:
-
-```sh
-claude mcp add --scope user --transport http trace "https://your-host/mcp" --header 'Authorization: Bearer ${TRACE_MCP_TOKEN}'
-```
-
-**Codex** (`~/.codex/config.toml` or `.codex/config.toml`):
-
-```toml
-[mcp_servers.trace]
-url = "https://your-host/mcp"
-bearer_token_env_var = "TRACE_MCP_TOKEN"
-```
-
-**Cursor** (`~/.cursor/mcp.json` or `.cursor/mcp.json`):
-
-```json
-{
-  "mcpServers": { "trace": { "url": "https://your-host/mcp", "headers": { "Authorization": "Bearer ${env:TRACE_MCP_TOKEN}" } } }
-}
-```
-
-Export `TRACE_MCP_TOKEN` where Cursor launches; remote entries ignore `envFile`.
-
-**Claude Desktop** (`claude_desktop_config.json`) uses the `mcp-remote` bridge.
-Save `Authorization: Bearer <YOUR_TRACE_TOKEN>` in a `0600` file outside any
-repository, so the token never appears in process arguments.
-
-```json
-{
-  "mcpServers": { "trace": { "command": "npx", "args": ["-y", "mcp-remote", "https://your-host/mcp", "--header-file", "/ABSOLUTE/PRIVATE/PATH/trace-headers.txt"] } }
-}
-```
-
-The HTTPS org beta connector takes the same URL with **No sign-in** and the
-header `Authorization: Bearer <YOUR_TRACE_TOKEN>`.
-
-**Continue** (`~/.continue/config.yaml`). Add `TRACE_MCP_TOKEN=<YOUR_TRACE_TOKEN>`
-to `~/.continue/.env`, outside version control.
-
-```yaml
-mcpServers:
-  - name: trace
-    type: streamable-http
-    url: "https://your-host/mcp"
-    requestOptions:
-      headers:
-        Authorization: "Bearer ${{ secrets.TRACE_MCP_TOKEN }}"
-```
-
-**Cline** (Cline → MCP Servers → Configure MCP Servers). Cline does not expand
-environment variables in headers, so the token is written into the file. Keep
-`cline_mcp_settings.json` in local user storage outside Git.
-
-```json
-{
-  "mcpServers": { "trace": { "type": "streamableHttp", "url": "https://your-host/mcp", "headers": { "Authorization": "Bearer <YOUR_TRACE_TOKEN>" }, "disabled": false, "autoApprove": [] } }
-}
-```
+A server without accounts runs on your own machine and may use one shared server
+token, set with `TRACE_TOKEN` or `TRACE_TOKEN_FILE`. The client sends that token
+in a fixed header. **Connect AI harness…** on that server shows the configuration
+for each client. Never commit a token to repository config files.
 
 ### Local stdio (`tracecad mcp`)
 
-No bearer token is needed. Pin the same absolute `TRACE_HOME` in the client,
+No token is needed. Pin the same absolute `TRACE_HOME` in the client,
 `tracecad worker`, and `tracecad serve`. `TRACE_URL` is the workspace's browser
 origin, `http://127.0.0.1:8300` by default.
 
@@ -220,7 +164,7 @@ env = { TRACE_HOME = "/ABSOLUTE/PATH/TO/trace/.trace", TRACE_URL = "http://127.0
 | Symptom | Cause and fix |
 |---|---|
 | `401 Unauthorized` on `http://127.0.0.1:8300/mcp`, while the web UI loads without a token | Use local stdio, or configure authentication on the loopback server. |
-| `401 Unauthorized` on hosted `/mcp` | `TRACE_MCP_TOKEN` is missing from the client's process environment, or the config uses the wrong interpolation syntax for that client. |
+| `401 Unauthorized` on hosted `/mcp` | With accounts, remove any token or `Authorization` header from the client's configuration, sign in again and choose **Allow**. Without accounts, check that the client sends the server's token. |
 | `400 {"detail": "Invalid host"}` | The `Host` header does not match the hostname in `TRACE_PUBLIC_URL`. Check that URL and confirm the reverse proxy preserves `Host`. |
 | `403 {"detail": "Cross-origin request denied"}` | `TRACE_PUBLIC_URL` does not match the address you open, or the request sends an unexpected `Origin` header. |
 | `project_create` succeeds in the agent, but the browser shows no projects | The agent resolved a relative `.trace` from another working directory. Pin the same absolute `TRACE_HOME` in every process. |

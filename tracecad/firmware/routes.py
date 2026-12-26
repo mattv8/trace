@@ -121,6 +121,11 @@ class Declare(Payload):
     statements: dict[str, dict]
 
 
+OPERATIONS = {"register": Register, "build": Build, "scenario": ScenarioInput,
+              "run": Run, "start": Start, "live": Live, "stop": Stop, "reuse": Reuse,
+              "inject": Inject, "exception": ExceptionInput, "declare": Declare}
+
+
 def _reviewer(name: str, hosted_identity: bool):
     principal = current()
     if not hosted_identity or not principal or principal.source != "web" or not principal.session_id:
@@ -289,10 +294,7 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
     async def write(name: str, operation: str, request: Request):
         global _inflight_uploads
 
-        models = {"register": Register, "build": Build, "scenario": ScenarioInput,
-                  "run": Run, "start": Start, "live": Live, "stop": Stop, "reuse": Reuse,
-                  "inject": Inject, "exception": ExceptionInput, "declare": Declare}
-        model = models.get(operation)
+        model = OPERATIONS.get(operation)
         if model is None:
             raise HTTPException(404, "Not found")
         principal = _reviewer(name, hosted_identity) if operation == "exception" else None

@@ -62,7 +62,6 @@ def test_identity_outage_returns_service_unavailable(accounts, monkeypatch):
 
 def test_wrong_password_preserves_credentials(identity_db, accounts):
     owner, owner_id = accounts
-    token = owner.post("/api/auth/tokens", json={"name": "test"}).json()["token"]
     with connect(identity_db, write=True) as conn:
         conn.execute("INSERT INTO oauth_clients VALUES ('client', 'Client', '[]', %s)", (now(),))
         conn.execute(
@@ -77,7 +76,6 @@ def test_wrong_password_preserves_credentials(identity_db, accounts):
     assert owner.get("/api/auth/me").json()["user"]["id"] == owner_id
     assert owner.get("/api/auth/grants").json()[0]["id"] == "grant"
     bearer = TestClient(owner.app, base_url="https://localhost")
-    assert bearer.get("/api/projects", headers={"Authorization": f"Bearer {token}"}).status_code == 200
     request = Request({"type": "http", "method": "POST", "path": "/mcp",
                        "headers": [(b"authorization", b"Bearer oauth-token")], "scheme": "https",
                        "server": ("localhost", 443), "query_string": b""})
@@ -127,22 +125,6 @@ def test_archived_projects_restore_and_access(identity_db, accounts):
         assert row == {"state": "active", "archived_at": None}
         assert event["project_id"] == event["target_id"]
         assert event["target_type"] == "project" and event["source"] == "web"
-
-
-def test_personal_token_can_archive_list_and_unarchive(accounts):
-    owner, _ = accounts
-    token = owner.post("/api/auth/tokens", json={"name": "automation"}).json()["token"]
-    assert owner.post("/api/snapshots", json={"design": example("led-circuit"), "expected": None}).is_success
-    bearer = TestClient(owner.app, base_url="https://localhost",
-                        headers={**HEADERS, "Authorization": f"Bearer {token}"})
-    assert not bearer.cookies
-    assert bearer.post("/api/projects/led-circuit/archive").status_code == 200
-    response = bearer.get("/api/archived-projects")
-    assert response.status_code == 200
-    assert [row["name"] for row in response.json()] == ["led-circuit"]
-    response = bearer.post("/api/projects/led-circuit/unarchive")
-    assert response.status_code == 200 and response.json() == {}
-    assert bearer.get("/api/archived-projects").json() == []
 
 
 def test_audit_filters_paging_and_enrichment(identity_db, accounts):

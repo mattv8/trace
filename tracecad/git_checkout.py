@@ -153,7 +153,7 @@ def _snapshot(data: dict, project: str | None = None, revision: str | None = Non
         raise ValueError("invalid snapshot") from error
 
 
-def fetch(store, name: str, revision: str, url: str | None) -> dict:
+def fetch(store, name: str, revision: str, url: str | None, ticket: str | None = None) -> dict:
     if not SLUG.fullmatch(name) or not IDENTIFIER.fullmatch(revision):
         raise ValueError("invalid project or revision")
     if not url:
@@ -171,10 +171,13 @@ def fetch(store, name: str, revision: str, url: str | None) -> dict:
             or parsed.scheme not in {"https", "http"} or (parsed.scheme != "https" and not loopback)):
         raise ValueError("snapshot URL must use HTTPS or loopback HTTP")
     token = os.environ.get("TRACE_TOKEN")
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = ({"X-Trace-Ticket": ticket} if ticket else
+               {"Authorization": f"Bearer {token}"} if token else {})
     endpoint = f"{url.rstrip('/')}/api/projects/{quote(name)}/revisions/{quote(revision)}/snapshot"
     options = {"trust_env": False} if loopback else {}
     response = httpx.get(endpoint, headers=headers, follow_redirects=False, timeout=30, **options)
+    if response.status_code == 401 and "www-authenticate" not in response.headers:
+        raise ValueError("The ticket is missing or has expired; call project_git_snapshot again for a new --ticket.")
     response.raise_for_status()
     data = response.json()
     _validate_snapshot(data, name, revision)

@@ -3,5 +3,4 @@
 .account-password-form { display: grid; gap: var(--space-2); }
 .account-password-fields { align-items: flex-start; }
 .account-field-error { color: var(--color-error); }
-.account-token-title { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); }
 @media (max-width: 719px) { .account-columns { grid-template-columns: minmax(0, 1fr); } }

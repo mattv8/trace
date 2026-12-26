@@ -66,12 +66,15 @@ def test_authenticate_cookie_and_bearer(identity_db):
     cookie = [(b"cookie", b"trace_session=cookie")]
     bearer = [(b"authorization", b"Bearer bearer")]
     assert auth.authenticate(identity_db, request("/api/projects", cookie)).session_id == "s"
-    assert auth.authenticate(identity_db, request("/mcp", cookie)) is None
-    assert auth.authenticate(identity_db, request("/mcp", bearer)).source == "mcp"
+    assert auth.authenticate(identity_db, request("/mcp", bearer)) is None
     assert auth.authenticate(identity_db, request("/api/auth/me", bearer)) is None
     assert auth.authenticate(identity_db, request("/api/admin/users", bearer)) is None
     with db.connect(identity_db, write=True) as conn:
         conn.execute("UPDATE sessions SET last_seen_at=%s WHERE id='s'", (now - 7 * 86400,))
-        conn.execute("UPDATE api_tokens SET revoked_at=%s WHERE id='t'", (now,))
+    assert auth.authenticate(identity_db, request("/api/projects", cookie)) is None
+    with db.connect(identity_db, write=True) as conn:
+        auth.revoke_all(conn, user)
+        assert conn.execute("SELECT revoked_at FROM api_tokens WHERE id='t'").fetchone()["revoked_at"] is not None
+        assert conn.execute("SELECT revoked_at FROM sessions WHERE id='s'").fetchone()["revoked_at"] is not None
     assert auth.authenticate(identity_db, request("/api/projects", cookie)) is None
     assert auth.authenticate(identity_db, request("/mcp", bearer)) is None

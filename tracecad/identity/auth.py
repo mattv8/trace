@@ -123,6 +123,7 @@ def lock_session(conn, principal: Principal) -> None:
 
 def revoke_all(conn, user_id: str) -> None:
     timestamp = db.now()
+    # Older releases still accept API tokens, so revoke their rows too.
     for table in ("sessions", "api_tokens", "oauth_grants", "password_resets"):
         conn.execute(
             f"UPDATE {table} SET revoked_at=%s WHERE user_id=%s AND revoked_at IS NULL",
@@ -131,27 +132,7 @@ def revoke_all(conn, user_id: str) -> None:
 
 
 def authenticate(dsn: str, request: Request) -> Principal | None:
-    path = request.url.path
-    mcp = path == "/mcp" or path.startswith("/mcp/")
-    authorization = request.headers.get("authorization", "")
-    if authorization:
-        scheme, separator, token = authorization.partition(" ")
-        if not separator or scheme.casefold() != "bearer" or not token.strip():
-            return None
-        if path in ("/api/auth", "/api/admin") or path.startswith(("/api/auth/", "/api/admin/")):
-            return None
-        with db.connect(dsn, write=True) as conn:
-            row = conn.execute(
-                """UPDATE api_tokens AS t SET last_used_at=%s FROM users AS u
-                   WHERE t.user_id=u.id AND t.token_hash=%s AND t.revoked_at IS NULL
-                     AND (t.expires_at IS NULL OR t.expires_at>%s) AND u.status='active'
-                   RETURNING u.id, u.site_role, t.name AS client""",
-                (db.now(), digest(token.strip()), db.now()),
-            ).fetchone()
-        return Principal(dsn, row["id"], row["site_role"], "mcp" if mcp else "api",
-                         client=row["client"]) if row else None
-    if mcp:
-        return None
+    """Authenticate only browser sessions; MCP clients sign in through OAuth."""
     token = request.cookies.get("trace_session")
     if not token:
         return None

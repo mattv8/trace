@@ -331,8 +331,8 @@ and backup together for rollback.
 ## Work with a design
 
 Use `tracecad mcp` for a local stdio MCP server, or connect a compatible client
-to `https://your-host/mcp` using Streamable HTTP and OAuth or a personal bearer
-token. [Hosted accounts](docs/accounts.md) support invitations and optional
+to `https://your-host/mcp` using Streamable HTTP and OAuth.
+[Hosted accounts](docs/accounts.md) support invitations and optional
 administrator-approved GitHub sign-in. New projects
 are private until the owner shares them. Use `design_schema` before `project_create`.
 Edits require the current revision ID as `expected`; on conflict, inspect the

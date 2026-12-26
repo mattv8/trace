@@ -108,7 +108,7 @@ function shellQuote(value: string): string {
   return SHELL_SAFE.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`
 }
 
-function signInSteps(clientId: HarnessClientId, mcpUrl: string): readonly SignInStep[] | null {
+function signInSteps(clientId: HarnessClientId, mcpUrl: string): readonly SignInStep[] {
   const quotedUrl = shellQuote(mcpUrl)
   let steps: SignInStep[]
   switch (clientId) {
@@ -135,8 +135,11 @@ function signInSteps(clientId: HarnessClientId, mcpUrl: string): readonly SignIn
       steps = [{ text: 'Add Trace in a terminal.', snippet: `codex mcp add trace --url ${quotedUrl}` }, { text: 'Start authentication.', snippet: 'codex mcp login trace' }]
       break
     case 'cline':
+      steps = [{ text: 'In Cline, select the MCP Servers icon and open the Remote Servers tab.' }, { text: 'Enter trace as the Server Name, paste the MCP URL as the Server URL, choose Streamable HTTP as the Transport Type, and choose Add Server.', snippet: mcpUrl }, { text: 'In the server list, choose Authenticate on trace.' }]
+      break
     case 'continue':
-      return null
+      steps = [{ text: 'Add Trace to ~/.continue/config.yaml. Continue signs in through mcp-remote, a small bridge that runs with Node.js.', snippet: `mcpServers:\n  - name: trace\n    command: npx\n    args: ["-y", "mcp-remote", ${JSON.stringify(mcpUrl)}]` }, { text: 'Reload the Continue config. Your browser opens to sign in.' }]
+      break
   }
   return [...steps, { text: 'Sign in to Trace when asked, then choose Allow.' }]
 }

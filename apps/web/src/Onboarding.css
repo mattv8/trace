@@ -14,8 +14,8 @@
 #onboarding-sign-in-steps { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); margin: 0; padding-inline-start: var(--space-5); }
 #onboarding-sign-in-steps .btn { margin-top: var(--space-2); }
 .onboarding-command { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); padding: var(--space-1) var(--space-1) var(--space-1) var(--space-3); border-radius: var(--radius-control); background: var(--color-editor); }
-.onboarding-command code { flex: 1; min-width: 0; padding-block: var(--space-1); overflow-x: auto; white-space: nowrap; }
-#onboarding-sign-in-steps .onboarding-command .btn { flex: none; margin: 0; }
+.onboarding-command pre { flex: 1; min-width: 0; margin: 0; padding-block: var(--space-1); overflow-x: auto; white-space: pre; }
+#onboarding-sign-in-steps .onboarding-command .btn { flex: none; align-self: flex-start; margin: 0; }
 .onboarding-block-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin: var(--space-2) 0; }
 .onboarding-block-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .onboarding-snippet, .onboarding-prompt { margin: 0; max-width: 100%; min-width: 0; padding: var(--space-3); border-radius: var(--radius-control); background: var(--color-editor); }
@@ -44,6 +44,7 @@
   .onboarding-issue > span:nth-child(3) { grid-column: 1 / -1; }
 }
 @media (max-width: 480px) {
+  .onboarding-command pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   #onboarding-first-board { grid-template-columns: minmax(0, 1fr); }
   #onboarding-first-board img { max-width: 220px; margin-inline: auto; }
   .onboarding-first-board-text { padding: 0 var(--space-4) var(--space-4); }
