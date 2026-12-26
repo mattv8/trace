@@ -12,13 +12,16 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from tracecad.esp32.emulator import Launch, arguments
 from tracecad.firmware import emulator_service, kisi
+from tracecad.sim.allowance import Allowance
+from tracecad.sim.host import machine_cores, memory_bytes
 
 _WALL_SECONDS = 120
 _DOCKER_SECONDS = 10
@@ -33,6 +36,8 @@ _COMMAND = re.compile(rb"I (?:0|[1-9][0-9]?) [01]\n", re.ASCII)
 OUTPUTS = ("tap.txt", "lab.events", "uart.log")
 STOP = object()
 INPUTS = ("flash.bin", "efuse.bin", "lab.script")
+CLOCK = "lab.clock"
+_CLOCK_BYTES = 8
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -40,6 +45,47 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 class ContainerCleanupError(ValueError):
     pass
+
+
+LIVE, LONG, SHORT, QUALIFICATION, IMPEDANCE = "live", "long", "short", "qualification", "impedance"
+_USERS_RUNS = frozenset({LIVE, LONG, SHORT})
+_MOST_LOCAL_PLACES = 6
+
+
+@dataclass(frozen=True)
+class Place:
+    """One emulator: the folder that its service shares with this process, and the kinds of work that it serves."""
+
+    name: str  # Also of its lock files.
+    folder: Path
+    serves: frozenset[str]
+
+
+def places(folders: Sequence[Path]) -> tuple[Place, ...]:
+    """The emulators by their position, so that the worker and kisi's client agree without asking each other."""
+    return tuple(Place("service" if index == 0 else f"service-{index + 1}", Path(folder), serves)
+                 for index, (folder, serves) in enumerate(zip(folders, _served(len(folders)), strict=True)))
+
+
+def _served(count: int) -> list[frozenset[str]]:
+    checked, short = frozenset({QUALIFICATION, IMPEDANCE}), frozenset({SHORT})
+    if count == 1:
+        return [_USERS_RUNS | checked]
+    if count == 2:
+        return [_USERS_RUNS, checked]
+    own = [short, checked] if count < 6 else [short, frozenset({QUALIFICATION}), frozenset({IMPEDANCE})]
+    return [_USERS_RUNS] * (count - len(own)) + own
+
+
+def service_places() -> tuple[Place, ...]:
+    """The places that TRACE_EMULATOR_DIR names, separated by colons."""
+    named = os.environ.get("TRACE_EMULATOR_DIR") or emulator_service.VOLUME
+    return places([Path(folder) for folder in named.split(":") if folder])
+
+
+def local_places() -> tuple[Place, ...]:
+    """The runs that a local worker may have side by side in Docker: one for each GiB of memory."""
+    return places([Path()] * max(1, min(_MOST_LOCAL_PLACES, memory_bytes() >> 30)))
 
 
 def valid_command(command: object) -> bool:
@@ -62,6 +108,15 @@ def qemu_arguments(root: str, end_ns: int, *, realtime: bool = False, faults: st
     ]
 
 
+def user_arguments(root: str, end_ns: int, *, realtime: bool = False, clock: str | None = None) -> list[str]:
+    """QEMU arguments for a run of a user, which may last longer and shows its chip time in the file `clock`."""
+    if type(end_ns) is not int or not 1 <= end_ns <= emulator_service.LONGEST_NS:
+        raise ValueError("end_ns out of range")
+    qemu = qemu_arguments(root, 1, realtime=realtime)
+    qemu[qemu.index("-machine") + 1] = f"esp32,trace-end-ns={end_ns}"
+    return qemu + (["-global", f"driver=esp32.gpio,property=lab-clock,value={clock}"] if clock else [])
+
+
 def end_marker(end_ns: int) -> str:
     """The line QEMU prints when the virtual-time bound is reached; a run without it is not complete."""
     return f"trace-end-ns reached {end_ns}"
@@ -77,6 +132,24 @@ class RunFolder:
     def __init__(self, descriptor: int, path: Path):
         self.descriptor = descriptor
         self.path = path
+        self._clock_ns = None
+
+    def clock(self) -> int | None:
+        """The chip time of a user's run in nanoseconds, which never falls. None before the emulator shows it.
+
+        What happened before that time is already in the outputs.
+        """
+        try:
+            with self.open(CLOCK) as source:
+                data = source.read(_CLOCK_BYTES)
+        except FileNotFoundError:
+            data = b""
+        if len(data) == _CLOCK_BYTES:
+            self._clock_ns = max(self._clock_ns or 0, int.from_bytes(data, "little"))
+        return self._clock_ns
+
+    def forget(self, name: str, offset: int) -> None:
+        """Say that nobody needs the first `offset` bytes of an output again."""
 
     def create(self, name: str, data: bytes) -> None:
         with os.fdopen(os.open(name, _WRITE_FLAGS, 0o600, dir_fd=self.descriptor), "wb") as target:
@@ -313,8 +386,10 @@ class DockerBackend:
         yield marker
 
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, faults: str | None = None) -> str:
+                *, realtime: bool = False, faults: str | None = None, allowance: Allowance | None = None) -> str:
         """Run one QEMU process, with at most one scheduled fault, and return its immutable Docker image ID."""
+        if allowance is not None:
+            raise NotImplementedError
         _check_parameters(run_id, end_ns, pump)
         _validate_stage(stage)
         env = _environment()
@@ -436,11 +511,9 @@ def _remove(identity: str, env: dict[str, str]) -> str | None:
     return None
 
 
-SERVICE_LOCK = "service.lock"
-# Held by whoever uses the exchange volume and the service: a firmware run from its stage on, or one request for kisi.
-TURN_LOCK = "service.turn"
-UNCONFIRMED = "service.unconfirmed"
-# While this file exists, a run sent earlier may still be alive in the service: no connection is made for this long.
+# Each place has three files in the store, named after it. `.lock` is held by the worker that serves it. `.turn` is held by
+# whoever uses its volume and service: a firmware run from its stage on, or one request for kisi. While `.unconfirmed`
+# exists, a run sent earlier may still be alive in the service: no connection is made for this long.
 UNCONFIRMED_SECONDS = emulator_service.LONGEST_LIFE_SECONDS
 _DRAIN_SECONDS = emulator_service.STOP_SECONDS + 2
 _TERM_DRAIN_SECONDS = 5
@@ -599,14 +672,84 @@ def _try_lock(path: Path) -> int | None:
     return descriptor
 
 
+_INTERLOCKED = (QUALIFICATION, IMPEDANCE)
+_YIELD_SECONDS = 3
+_INTERLOCK, _WENT_LAST = "interlock.lock", "interlock.last"
+
+
+class Interlock:
+    """Qualification and impedance, begun by two processes: both at once, or with `exclusive` one after the other.
+
+    The kernel frees what a process held when it dies.
+    """
+
+    def __init__(self, store_root: Path, exclusive: bool):
+        self._store_root = Path(store_root)
+        self._exclusive = exclusive
+        self._yields_since: float | None = None
+
+    def enter(self, kind: str) -> int | None:
+        """The descriptor that holds the turn until it is closed. None while the other kind works, or is let in first.
+
+        Ask only when everything else is ready to begin: whoever went last lets the other begin for 3 s from then on.
+        """
+        with self._guarded() as directory:
+            if self._exclusive and (any(self._held(directory, other) for other in _INTERLOCKED if other != kind)
+                                    or self._yields(directory, kind)):
+                return None
+            turn = _try_lock(directory / f"{kind}.lock")
+            if turn is not None:
+                self._yields_since = None
+                (directory / _WENT_LAST).write_text(kind)
+            return turn
+
+    def works(self, kind: str) -> bool:
+        with self._guarded() as directory:
+            return self._held(directory, kind)
+
+    @contextmanager
+    def _guarded(self):
+        """Only one process at a time looks and takes. Nobody waits for anything while holding this."""
+        directory = _lock_directory(self._store_root)
+        guard = os.open(directory / _INTERLOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            yield directory
+        finally:
+            os.close(guard)
+
+    @staticmethod
+    def _held(directory: Path, kind: str) -> bool:
+        turn = _try_lock(directory / f"{kind}.lock")
+        if turn is None:
+            return True
+        os.close(turn)
+        return False
+
+    def _yields(self, directory: Path, kind: str) -> bool:
+        try:
+            went_last = (directory / _WENT_LAST).read_text()
+        except FileNotFoundError:
+            return False
+        if went_last != kind:
+            return False
+        now = time.monotonic()
+        if self._yields_since is None:
+            self._yields_since = now
+        return now - self._yields_since < _YIELD_SECONDS
+
+
 class ServiceBackend:
     """Runs each firmware process in the emulator service, over its control socket (trace.emulator/1)."""
 
-    def __init__(self, directory: Path, binary: Path, store_root: Path):
-        self.directory = Path(directory)
+    def __init__(self, place: Place, binary: Path, store_root: Path):
+        if not isinstance(place, Place):
+            place = places([place])[0]
+        self.place = place
+        self.directory = place.folder
         self.binary = Path(binary)
         self._store_root = Path(store_root)
-        self._unconfirmed = self._store_root / "firmware-workers" / UNCONFIRMED
+        self._unconfirmed = self._store_root / "firmware-workers" / f"{place.name}.unconfirmed"
         self._blocked_since = None
         self._lock = None
         # Whether the last answer of `ready` was given for a service that kisi had, and that restarts after it.
@@ -616,18 +759,18 @@ class ServiceBackend:
 
     @classmethod
     def from_environment(cls, store_root: Path) -> "ServiceBackend":
-        return cls(os.environ.get("TRACE_EMULATOR_DIR") or emulator_service.VOLUME, emulator_service.BINARY, store_root)
+        return cls(service_places()[0], emulator_service.BINARY, store_root)
 
     def _exclusive(self) -> bool:
         """Hold the store's service lock: one worker per volume. Tried without waiting until it is taken."""
         if self._lock is not None:
             return True
-        self._lock = _try_lock(_lock_directory(self._store_root) / SERVICE_LOCK)
+        self._lock = _try_lock(_lock_directory(self._store_root) / f"{self.place.name}.lock")
         return self._lock is not None
 
     def try_turn(self) -> int | None:
         """The descriptor that holds the volume and the service, or None while someone else has them."""
-        return _try_lock(_lock_directory(self._store_root) / TURN_LOCK)
+        return _try_lock(_lock_directory(self._store_root) / f"{self.place.name}.turn")
 
     def _lent(self) -> bool:
         """Whether kisi has the service now. This worker is not in a run when it asks, so nobody else can."""
@@ -812,8 +955,10 @@ class ServiceBackend:
             raise ValueError("emulator refused the run")
 
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False) -> str:
+                *, realtime: bool = False, allowance: Allowance | None = None) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
+        if allowance is not None:
+            raise NotImplementedError
         _check_parameters(run_id, end_ns, pump)
         if not isinstance(stage, _Staged):
             raise ValueError("invalid stage")  # noqa: TRY004 - public error contract
@@ -901,9 +1046,18 @@ class _UpToLineEnd:
 class KisiClient:
     """Sends one request at a time to kisi in the emulator service. Firmware runs that wait always go first."""
 
-    def __init__(self, directory: Path, store_root: Path):
-        self._service = ServiceBackend(directory, Path(emulator_service.BINARY), store_root)
+    def __init__(self, place: Place, store_root: Path, interlock: Interlock | None = None):
+        self._service = ServiceBackend(place, Path(emulator_service.BINARY), store_root)
         self._store_root = Path(store_root)
+        self._interlock = interlock or Interlock(store_root, exclusive=True)
+
+    @classmethod
+    def from_environment(cls, store_root: Path) -> "KisiClient":
+        from tracecad.firmware.scheduler import takes_turns_with_impedance
+
+        served = service_places()
+        place = next(place for place in served if IMPEDANCE in place.serves)
+        return cls(place, store_root, Interlock(store_root, takes_turns_with_impedance(served, machine_cores())))
 
     def run(self, mode: str, inputs: dict[str, bytes], patience_s: float) -> tuple[str, bytes]:
         """How the request ended and its results file. Raises ValueError with one sentence when it was refused.

@@ -743,7 +743,7 @@ def test_a_marker_that_cannot_be_checked_blocks_the_service(volume, stub, monkey
     real_lstat = os.lstat
 
     def lstat(path, *args, **kwargs):
-        if Path(path).name == execution.UNCONFIRMED:
+        if Path(path).name == "service.unconfirmed":
             raise PermissionError(path)
         return real_lstat(path, *args, **kwargs)
 

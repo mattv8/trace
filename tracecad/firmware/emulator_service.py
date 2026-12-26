@@ -49,6 +49,8 @@ LONGEST_LIFE_SECONDS = RUN_SECONDS + STOP_SECONDS + 10
 # Directory levels the iterative removal holds open at once; the volume's inode limit (64) is far below it.
 MAX_REMOVAL_DEPTH = 256
 END_NS_LIMIT = 60_000_000_000
+# The chip time of a user's run: the largest integer that JSON and a browser keep exactly, about 104 days.
+LONGEST_NS = 2**53 - 1
 _RUN = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _REQUEST_KEYS = {"schema", "run", "emulator", "chip", "params"}
 _KISI_KEYS = {"schema", "run", "kisi", "mode"}
