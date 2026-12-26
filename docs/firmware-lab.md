@@ -204,8 +204,8 @@ means the same everywhere: 60 seconds of chip time, 2 minutes of computing,
 ends with an error, which is no passing evidence. It shows no progress and gets
 no more time, but you can stop it. Then it has neither passed nor failed.
 
-If a qualification run needs more than its 2 minutes, the error says so. Run it
-again when the machine has less to do. If the machine cannot work out that much
+If a qualification run needs more than its 2 minutes, it ends with an error that
+gives its time and this limit. Run it again when the machine has less to do. If the machine cannot work out that much
 chip time in 2 minutes at all, the scenario does not qualify there: shorten it, or
 use a faster machine. While a qualification run works, all recordings and
 experiments of more than 10 seconds of chip time pause, and their time limit

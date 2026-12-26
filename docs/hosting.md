@@ -412,7 +412,8 @@ live views and impedance do not wait for a processor, except beside a qualificat
 - With fewer cores than the table names, a qualification run and an impedance calculation
   take turns, so one waits for the other. Each emulator above seven needs one core more.
 - Trace cannot keep other programs on the machine from working. If they slow a qualification
-  run down so much that it needs more than its 2 minutes, it ends with an error that says so.
+  run down so much that it needs more than its 2 minutes, it ends with an error that gives
+  its time and this limit.
 
 **What can wait for hours:**
 
