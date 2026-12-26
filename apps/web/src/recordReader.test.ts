@@ -117,14 +117,14 @@ describe('reading a long record', () => {
     expect(timeAfter(reader.place(2)!, 2)).toBe(6)
   })
 
-  it('takes in events that came at the time where a part had ended', async () => {
-    const change = (level: number) => ({ at_ns: 105 * S, kind: 'gpio', gpio: 5, level })
+  it.each([105, 200])('takes in events that came at %i s, the time that was reached when a part was loaded', async reached => {
+    const change = (level: number) => ({ at_ns: reached * S, kind: 'gpio', gpio: 5, level })
     const events = [change(0)]
     const reader = new RecordReader(recordServer(events), () => {})
-    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 105 * S, count: 1 })
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: reached * S, count: 1 })
     await vi.waitFor(() => expect(reader.part(range(100, 200))).toBeDefined())
     events.push(change(1))
-    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 105 * S, count: 2 })
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: reached * S, count: 2 })
     await vi.waitFor(() => expect(reader.part(range(100, 200))).toMatchObject({ stretch: { events } }))
   })
 
