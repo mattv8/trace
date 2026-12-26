@@ -56,6 +56,11 @@ node --version
 renode --version
 qemu-system-xtensa --version
 test -z "$(ldd /opt/qemu/bin/qemu-system-xtensa | grep 'not found' || true)"
+# The emulators' health check runs in a Python that its user cannot read, so the kernel lets no other process into it.
+test ! -r "$(command -v closed-python)"
+closed-python -I -S -c 'import ctypes, json, socket
+PR_GET_DUMPABLE = 3
+assert ctypes.CDLL(None).prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0'
 # A blank flash image: the ROM prints its banner, then stops at the invalid header, until the bound ends the run.
 flash="$(mktemp)"
 output="$(mktemp)"
