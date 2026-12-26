@@ -9,6 +9,7 @@ import anyio
 import pytest
 
 from tracecad.cli import example
+from tracecad.firmware.routes import OPERATIONS
 from tracecad.identity.scoped_store import ScopedStore
 from tracecad.identity.tool_policy import HOSTED_TOOLS
 from tracecad.mcp_server import create_server
@@ -17,8 +18,10 @@ from tracecad.store import Store
 TOOLS = {
     "firmware_capabilities", "firmware_register", "firmware_build", "firmware_scenario",
     "firmware_record", "firmware_run", "firmware_status", "firmware_trace", "firmware_serial", "firmware_results",
-    "firmware_qualification", "firmware_chips", "firmware_declare",
+    "firmware_qualification", "firmware_chips", "firmware_declare", "firmware_reuse",
 }
+PAGE_ONLY = {"live", "inject", "exception"}
+TOOLS_OF_OTHER_NAMES = {"start": "firmware_record", "stop": "lab_run_stop"}
 
 
 @pytest.mark.parametrize("name", ["firmware_register", "firmware_build"])
@@ -101,7 +104,40 @@ def test_firmware_capabilities_have_project_permissions():
         "firmware_scenario": "write", "firmware_record": "run", "firmware_run": "run", "firmware_status": "read",
         "firmware_trace": "read", "firmware_serial": "run", "firmware_results": "read",
         "firmware_qualification": "read", "firmware_chips": "read", "firmware_declare": "write",
+        "firmware_reuse": "write",
     }
+
+
+def test_every_firmware_operation_is_a_tool_or_belongs_to_the_page():
+    """Agents that find an operation over HTTP but no tool for it ask the user for a token."""
+    tools = {TOOLS_OF_OTHER_NAMES.get(operation, f"firmware_{operation}") for operation in OPERATIONS.keys() - PAGE_ONLY}
+    assert tools <= HOSTED_TOOLS.keys()
+
+
+def test_firmware_returns_to_a_changed_design_through_tools_alone(tmp_path):
+    server = create_server(Store(tmp_path), hosted=True)
+    name = "garage-controller"
+    old = call(server, "project_create", design=example(name))["revision"]
+    chip = {"name": name, "ref": "U1"}
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    image = call(server, "firmware_register", **chip, expected=old, flash_b64=flash)["image"]
+    call(server, "firmware_scenario", **chip, expected=old, scenario={"id": "functional", "end_ns": 100})
+    assert call(server, "firmware_capabilities", name=name)["reusable"] == {}
+
+    head = call(server, "project_record", name=name, expected=old, note="Rated for indoor use")["revision"]
+    changed = call(server, "firmware_capabilities", name=name)
+    assert changed["assignments"] == {}
+    source = changed["reusable"]["U1"]
+    assert (source["revision"], source["scenarios"]) == (old, ["functional"])
+
+    copied = call(server, "firmware_reuse", **chip, expected=head, from_revision=source["revision"])
+    assert (copied["image"], copied["scenarios"], copied["skipped"]) == (image, ["functional"], [])
+    current = call(server, "firmware_capabilities", name=name)
+    assert current["assignments"]["U1"]["image"] == image
+    assert current["reusable"] == {}
+    assert call(server, "firmware_capabilities", name=name, revision=old)["reusable"] == {}
+    with pytest.raises(Exception, match="already assigned"):
+        call(server, "firmware_reuse", **chip, expected=head, from_revision=old)
 
 
 def test_hosted_scoped_server_requires_principal(tmp_path):
@@ -110,6 +146,51 @@ def test_hosted_scoped_server_requires_principal(tmp_path):
         call(server, "firmware_status", name="demo", run_id="a" * 32)
     with pytest.raises(Exception, match="Sign in required"):
         call(server, "firmware_register", name="demo", expected="a" * 32, ref="U1", flash_b64="!")
+
+
+def test_hosted_firmware_reuse_respects_project_permissions(identity_db, tmp_path, monkeypatch):
+    from tracecad.firmware import presence
+    from tracecad.identity.context import Principal, bind
+    from tracecad.identity.db import connect, now, uid
+
+    monkeypatch.setattr(presence, "available", lambda *_args: True)
+    owner, editor, viewer = uid(), uid(), uid()
+    with connect(identity_db, write=True) as conn:
+        for user in (owner, editor, viewer):
+            email = f"{user}@example.test"
+            conn.execute(
+                """INSERT INTO users (id,email,email_normalized,display_name,password_hash,site_role,status,created_at,updated_at)
+                   VALUES (%s,%s,%s,%s,'x','member','active',%s,%s)""",
+                (user, email, email, email, now(), now()),
+            )
+    store = ScopedStore(Store(tmp_path))
+    server = create_server(store, hosted=True)
+    name, other = "garage-controller", "other-project"
+    design = example(name)
+    with bind(Principal(identity_db, owner, "member", "mcp")):
+        old = store.save(design, None)["revision"]
+        other_revision = store.save({**design, "name": other}, None)["revision"]
+    with connect(identity_db, write=True) as conn:
+        for project in conn.execute("SELECT id,slug FROM projects").fetchall():
+            for user, role in ((editor, "editor" if project["slug"] == name else "viewer"), (viewer, "viewer")):
+                conn.execute(
+                    """INSERT INTO project_members (project_id,user_id,role,granted_by,created_at,updated_at)
+                       VALUES (%s,%s,%s,%s,%s,%s)""",
+                    (project["id"], user, role, owner, now(), now()),
+                )
+    flash = base64.b64encode(b"x" * (4 * 1024 * 1024)).decode()
+    with bind(Principal(identity_db, owner, "member", "mcp")):
+        image = call(server, "firmware_register", name=name, expected=old, ref="U1", flash_b64=flash)["image"]
+        call(server, "firmware_register", name=other, expected=other_revision, ref="U1", flash_b64=flash)
+        head = store.save({**design, "width": design["width"] + 1}, old)["revision"]
+    with (bind(Principal(identity_db, viewer, "member", "mcp")),
+          pytest.raises(Exception, match="[Pp]ermission|[Ff]orbidden")):
+        call(server, "firmware_reuse", name=name, expected=head, ref="U1", from_revision=old)
+    with bind(Principal(identity_db, editor, "member", "mcp")):
+        with pytest.raises(Exception, match="[Nn]o firmware to reuse"):
+            call(server, "firmware_reuse", name=name, expected=head, ref="U1", from_revision=other_revision)
+        reused = call(server, "firmware_reuse", name=name, expected=head, ref="U1", from_revision=old)
+        assert reused["image"] == image
 
 
 def test_hosted_firmware_guard_and_service_run_off_event_loop_with_context(tmp_path, monkeypatch):
@@ -127,10 +208,11 @@ def test_hosted_firmware_guard_and_service_run_off_event_loop_with_context(tmp_p
     def capabilities(self, name, revision=None):
         observed.append(("service", threading.get_ident(), context.get()))
         entered.set()
-        return {"released": release.wait(2)}
+        return {"revision": "a" * 32, "released": release.wait(2)}
 
     monkeypatch.setattr(tool_policy, "authorize_call", authorize)
     monkeypatch.setattr(Lab, "capabilities", capabilities)
+    monkeypatch.setattr(Lab, "history", lambda *_: {"reusable": {}})
     server = create_server(ScopedStore(Store(tmp_path)), hosted=True)
 
     async def run():
@@ -180,7 +262,7 @@ def test_real_firmware_workflow_over_mcp(tmp_path):
             ]}
 
         def inspect(self, name, revision=None):
-            return {"revision": revision or self.revision, "design": self.design}
+            return {"revision": revision or self.revision, "design": self.design, "history": [self.revision]}
 
         def evidence_dir(self, name):
             return tmp_path / "firmware-evidence"

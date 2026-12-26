@@ -54,8 +54,11 @@ def register_tools(expose, store, *, hosted: bool) -> None:
 
     @expose
     def firmware_capabilities(name: str, revision: str | None = None) -> dict:
-        """Inspect MCU inventory, assignments, scenarios and recent runs for a project revision."""
-        return lab.capabilities(name, revision)
+        """Inspect MCU inventory, assignments, scenarios and recent runs for a project revision. For the current
+        revision, reusable lists each chip that lost its firmware to a change, with the older revision that has it:
+        copy it with firmware_reuse."""
+        found = lab.capabilities(name, revision)
+        return {**found, "reusable": lab.history(name, found["revision"])["reusable"]}
 
     @expose
     def firmware_chips(name: str, revision: str | None = None) -> dict:
@@ -70,14 +73,15 @@ def register_tools(expose, store, *, hosted: bool) -> None:
         """For chips this design loads no program into, pass {ref: {"reason": ..., "source": ...}}.
         The chip must already have its exact mpn; set it with schematic_apply.
         Open the datasheet first; component_lookup also asks suppliers.
-        This saves a new revision: pin and PCBWay reviews reopen, and firmware assignments and results do not carry over."""
+        This saves a new revision: pin and PCBWay reviews reopen, and firmware does not carry over: see firmware_reuse."""
         return lab.declare(name, expected, statements)
 
     @expose
     def firmware_register(name: str, expected: str, ref: str, flash_b64: str) -> dict:
         """Assign a base64 raw flash image of exactly the module's flash size; capabilities lists it.
 
-        Hosted MCP cannot take raw images of 8 or 16 MiB: use firmware_build or HTTP.
+        Hosted MCP refuses raw images of 8 or 16 MiB, so do not send one: use firmware_build, or ask the user to upload
+        the image on the Lab page. For firmware that an older revision has, use firmware_reuse.
         """
         with _upload_slot():
             return lab.register(name, expected, ref, flash_b64)
@@ -95,6 +99,16 @@ def register_tools(expose, store, *, hosted: bool) -> None:
         """
         with _upload_slot():
             return lab.build(name, expected, ref, bootloader_b64, partitions_b64, firmware_b64)
+
+    @expose
+    def firmware_reuse(name: str, expected: str, ref: str, from_revision: str) -> dict:
+        """Copy a chip's firmware, and the scenarios that still fit, from an older revision to the current one.
+
+        Every saved change to the design starts a revision without firmware, so copy it once, after your last change.
+        firmware_capabilities names the older revision under reusable. Scenarios that no longer fit are listed in
+        skipped. Runs are not copied: run the scenarios again.
+        """
+        return lab.reuse(name, expected, ref, from_revision)
 
     @expose
     def firmware_scenario(name: str, expected: str, ref: str, scenario: dict) -> dict:

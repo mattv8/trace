@@ -179,7 +179,10 @@ The **Lab** tab has two parts, **Firmware** and **Circuit**. This section covers
 - **After a design change**, runs of older revisions stay in the list and are
   marked. **Use firmware and N scenarios from** a revision copies that revision's
   firmware and the scenarios that still fit the current design. Scenarios that
-  no longer fit are left out. Runs are not copied: run them again.
+  no longer fit are left out. Agents can call
+  `firmware_reuse(name, expected, ref, from_revision)` instead.
+  `firmware_capabilities` lists older revisions under `reusable`. Runs are not
+  copied: run them again.
 - **What counts.** Only qualification runs of scenarios are evidence. Recorded
   starts, powered-on sessions and experiments never are. Their summaries say so.
 
@@ -286,7 +289,7 @@ are unknown. Its record is complete.
    call `firmware_register` with `flash_b64` containing an already assembled
    raw image of that size. Build the firmware for the module's flash size:
    the boot loader reads the size from its header. Hosted MCP has an 8 MiB
-   request limit, so send raw images larger than 4 MiB over HTTP instead.
+   request limit, so upload raw images larger than 4 MiB on the Lab page.
    Both take `name`, current `expected` revision, and MCU `ref`. No remote
    paths or shell commands are accepted.
 2. Call `firmware_scenario(name, expected, ref, scenario)` with the digital
@@ -570,8 +573,8 @@ HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON.
   `skipped`.
 
 A refusal or conflict answers with `detail` and a stable `code`, for example
-`no-firmware` or `already-on`. MCP has no tools for live sessions, reuse or
-history.
+`no-firmware` or `already-on`. MCP has no tools for live sessions or the list of
+older runs.
 
 Open runs are also in `GET /api/projects/{name}/lab/runs`, under `firmware`, with
 `places`, the number of emulators. There, and in `lab/runs/{id}`,

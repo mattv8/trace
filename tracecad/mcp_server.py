@@ -51,6 +51,7 @@ ONBOARDING_GUIDANCE = (
     "Call design_schema before project_create or full component replacement. "
     "Edits require the current head revision as expected; after saving, queue preview_generate or pcb_validate, "
     "poll job_status through completion, and call preview_open for the browser URL. "
+    "A new revision starts without firmware: after your last change, copy it with firmware_reuse. "
     "Use firmware_chips to see what is still open, and component_lookup to find documentation before declaring programmability. "
     "Try test firmware and deliberate failures in a project of their own, not in the user's. "
     "Before you work on a project, read project_notes. When you stop, when an approach fails, or when a choice needs its "
@@ -227,9 +228,9 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     def project_restore(name: str, revision: str, expected: str) -> dict:
-        """Make an earlier revision current again by saving it as a new head; no history is lost. Firmware assignments
-        and scenarios belong to their revision and do not carry over; a failed firmware run of the same circuit still
-        blocks."""
+        """Make an earlier revision current again by saving it as a new head; no history is lost. Firmware and its
+        scenarios belong to their revision and do not carry over: copy them with firmware_reuse. A failed firmware run
+        of the same circuit still blocks."""
         return store.restore(name, revision, expected)
 
     @expose
