@@ -1,0 +1,308 @@
+"""Compare two ngspice solver targets byte by byte across a fixed set of circuits."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tarfile
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TIMEOUT_SECONDS = 120
+ACCOUNTING_LINE = re.compile(
+    rb"^(?:"
+    rb"Total (?:analysis|elapsed|CPU) time[^\r\n]*|"
+    rb"(?:elapsed|CPU) time since last call[^\r\n]*|"
+    rb"Total DRAM available = [^\r\n]*|"
+    rb"DRAM currently available = [^\r\n]*|"
+    rb"Maximum ngspice program size = [^\r\n]*|"
+    rb"Current ngspice program size = [^\r\n]*|"
+    rb"Shared ngspice pages = [^\r\n]*|"
+    rb"Text \(code\) pages = [^\r\n]*|"
+    rb"Stack = [^\r\n]*|"
+    rb"Library pages = [^\r\n]*|"
+    rb"\d+ page faults, [^\r\n]*|"
+    rb"\s*Reference value :\s+[0-9.eE+-]+"
+    rb")\r?\n?$"
+)
+
+
+@dataclass(frozen=True)
+class CircuitCase:
+    name: str
+    deck: str
+    use_spinit: bool
+    literal_messages: bool
+    output_mode: str = "raw"
+    expected_returncode: int = 0
+
+
+@dataclass(frozen=True)
+class SolveOutput:
+    returncode: int
+    raw: bytes
+    messages: bytes
+
+
+def prepare_raw(raw: bytes, output_mode: str) -> bytes:
+    if output_mode == "wrdata":
+        return raw
+    if not raw:
+        return b""
+    lines = raw.splitlines(keepends=True)
+    date_indices = [idx for idx, line in enumerate(lines) if line.startswith(b"Date: ")]
+    if len(date_indices) != 1:
+        raise ValueError(f"Expected exactly one Date: header line in raw output, found {len(date_indices)}")
+    index = date_indices[0]
+    return b"".join(lines[:index] + lines[index + 1 :])
+
+
+def normalize_messages(messages: bytes, *, literal: bool) -> bytes:
+    if literal:
+        return messages
+    kept = [line for line in messages.splitlines(keepends=True) if not ACCOUNTING_LINE.match(line)]
+    return b"".join(kept).rstrip(b"\r\n") + b"\n"
+
+
+def run_local(executable: str, case: CircuitCase) -> SolveOutput:
+    output_name = "out.txt" if case.output_mode == "wrdata" else "result.raw"
+    flags = ["-b", "circuit.cir"] if case.output_mode == "wrdata" else ["-b", "-r", "result.raw", "circuit.cir"]
+    if not case.use_spinit:
+        flags.insert(0, "-n")
+    with tempfile.TemporaryDirectory(prefix="trace-ngspice-cmp-") as directory:
+        work = Path(directory)
+        (work / "circuit.cir").write_text(case.deck, encoding="ascii")
+        completed = subprocess.run(
+            [executable, *flags],
+            cwd=work,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=TIMEOUT_SECONDS,
+            check=False,
+            env={"PATH": os.defpath, "HOME": directory, "LC_ALL": "C"},
+        )
+        raw_path = work / output_name
+        raw = raw_path.read_bytes() if raw_path.is_file() else b""
+        return SolveOutput(completed.returncode, raw, completed.stdout)
+
+
+def run_docker(image: str, case: CircuitCase) -> SolveOutput:
+    spinit_flag = "" if case.use_spinit else "-n "
+    output_name = "out.txt" if case.output_mode == "wrdata" else "result.raw"
+    raw_flag = "" if case.output_mode == "wrdata" else "-r result.raw "
+    script = (
+        'set -eu; work="$(mktemp -d)"; trap \'rm -rf "$work"\' EXIT; cd "$work"; '
+        "cat > circuit.cir; : > " + output_name + "; status=0; "
+        f"env -i PATH=/usr/bin:/bin HOME=\"$work\" LC_ALL=C /opt/ngspice/bin/ngspice {spinit_flag}-b {raw_flag}circuit.cir > messages 2>&1 || status=$?; "
+        'printf "%s\\n" "$status" > exit_code; '
+        f"tar -cf - exit_code messages {output_name}"
+    )
+    container_name = f"trace-solver-cmp-{secrets.token_hex(6)}"
+    completed = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--name",
+            container_name,
+            "--network",
+            "none",
+            "--cpus",
+            "2",
+            "-i",
+            "--entrypoint",
+            "sh",
+            image,
+            "-c",
+            script,
+        ],
+        input=case.deck.encode("ascii"),
+        capture_output=True,
+        timeout=TIMEOUT_SECONDS,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace")
+        raise RuntimeError(f"Container run in {image} failed for {case.name}:\n{detail}")
+    with tarfile.open(fileobj=io.BytesIO(completed.stdout), mode="r:") as archive:
+        rc_file = archive.extractfile("exit_code")
+        msg_file = archive.extractfile("messages")
+        raw_file = archive.extractfile(output_name)
+        assert rc_file is not None and msg_file is not None and raw_file is not None
+        return SolveOutput(
+            int(rc_file.read().decode("ascii").strip()),
+            raw_file.read(),
+            msg_file.read(),
+        )
+
+
+def execute_target(target: str, case: CircuitCase) -> SolveOutput:
+    kind, _, value = target.partition(":")
+    if kind == "local" and value:
+        return run_local(value, case)
+    if kind == "docker" and value:
+        return run_docker(value, case)
+    raise ValueError(f"Invalid target {target!r}; expected local:<path> or docker:<image>")
+
+
+def fixed_synthetic_cases() -> list[CircuitCase]:
+    nonlinear_deck = (
+        "Trace fixed nonlinear and XSPICE parity circuit\n"
+        ".option noacct filetype=ascii method=trap reltol=1e-4\n"
+        "V1 in 0 PULSE(0 3.3 10n 5n 5n 200n 500n)\n"
+        "R1 in mid 220\n"
+        "D1 mid out DMOD\n"
+        "C1 out 0 1n\n"
+        "B1 f1 0 V=tanh(v(out)*1.7)+pow(abs(v(mid))+0.01,1.35)-exp(-v(in)*0.4)\n"
+        "B2 f2 0 V=v(out)>1.1 ? ln(v(out)+1.0)*sin(v(in)) : cos(v(mid))*0.25\n"
+        "A1 %v(out) %v(lim) lim1\n"
+        ".model DMOD D(IS=1.2e-14 N=1.07 CJO=12p)\n"
+        ".model lim1 limit(in_offset=0 gain=1.5 out_lower_limit=0.1 out_upper_limit=2.5 limit_range=0.1 fraction=FALSE)\n"
+        ".save v(in) v(mid) v(out) v(f1) v(f2) v(lim)\n"
+        ".tran 5n 1u\n"
+        ".end\n"
+    )
+    error_deck = (
+        "Trace fixed diagnostic parity circuit\n"
+        ".option noacct filetype=ascii\n"
+        "V1 a 0 5\n"
+        "V2 a 0 3\n"
+        ".op\n"
+        ".end\n"
+    )
+    return [
+        CircuitCase("synthetic-nonlinear-xspice", nonlinear_deck, use_spinit=True, literal_messages=True),
+        CircuitCase(
+            "synthetic-voltage-loop-error",
+            error_deck,
+            use_spinit=False,
+            literal_messages=True,
+            expected_returncode=1,
+        ),
+    ]
+
+
+def trace_compiled_cases() -> list[CircuitCase]:
+    sys.path[:0] = [str(REPO_ROOT), str(REPO_ROOT / "tests")]
+    from opener_cases import fixture
+
+    from tracecad import garage_transfer
+    from tracecad.sim import service
+
+    cases: list[CircuitCase] = []
+    amp_design = json.loads((REPO_ROOT / "examples/amplifier/design.json").read_text(encoding="utf-8"))
+    for corner in ("nominal", "saturation"):
+        _, _, compiled = service._compile(amp_design, {"bench": "operating-point", "corner": corner})
+        deck = compiled["deck"] + "\n.option filetype=ascii\n.save " + " ".join(compiled["vectors"]) + "\n.end\n"
+        cases.append(CircuitCase(f"amplifier-op-{corner}", deck, use_spinit=False, literal_messages=False))
+
+    transfer = garage_transfer.set_up({
+        "direction": "loss",
+        "input_v": 20,
+        "load_ma": 500,
+        "corner": "nominal",
+        "switchover": "typical",
+    })
+    transfer_deck = garage_transfer.deck(transfer)
+    cases.append(
+        CircuitCase(
+            "garage-transfer-loss-20v-500ma",
+            transfer_deck,
+            use_spinit=False,
+            literal_messages=False,
+            output_mode="wrdata",
+        )
+    )
+
+    for fixture_name, bench, corner in (
+        ("loader", "usb-handover", "nominal"),
+        ("stress", "tvs-disturbance", "nominal"),
+        ("stress", "accessory-insertion", "stiff-30v"),
+    ):
+        design = fixture(fixture_name)
+        _, _, compiled = service._compile(design, {"bench": bench, "corner": corner})
+        saved = [*compiled["vectors"], *dict.fromkeys(g["vector"] for g in compiled.get("guards", []))]
+        deck = compiled["deck"] + "\n.option filetype=ascii\n.save " + " ".join(saved) + "\n.end\n"
+        cases.append(CircuitCase(f"{fixture_name}-{bench}-{corner}", deck, use_spinit=False, literal_messages=False))
+    return cases
+
+
+def first_diff_offset(left: bytes, right: bytes) -> int:
+    limit = min(len(left), len(right))
+    for idx in range(limit):
+        if left[idx] != right[idx]:
+            return idx
+    return limit
+
+
+def compare_outputs(case: CircuitCase, left: SolveOutput, right: SolveOutput) -> None:
+    if left.returncode != right.returncode:
+        raise AssertionError(
+            f"{case.name}: exit code mismatch ({left.returncode} != {right.returncode})"
+        )
+    if left.returncode != case.expected_returncode:
+        raise AssertionError(
+            f"{case.name}: expected exit code {case.expected_returncode}, got {left.returncode}"
+        )
+    if case.expected_returncode == 0 and not left.raw:
+        raise AssertionError(f"{case.name}: expected non-empty raw output")
+    left_raw = prepare_raw(left.raw, case.output_mode)
+    right_raw = prepare_raw(right.raw, case.output_mode)
+    if left_raw != right_raw:
+        offset = first_diff_offset(left_raw, right_raw)
+        raise AssertionError(
+            f"{case.name}: raw output differs at byte {offset} "
+            f"(lengths {len(left_raw)} vs {len(right_raw)})"
+        )
+    left_msg = normalize_messages(left.messages, literal=case.literal_messages)
+    right_msg = normalize_messages(right.messages, literal=case.literal_messages)
+    if left_msg != right_msg:
+        offset = first_diff_offset(left_msg, right_msg)
+        raise AssertionError(
+            f"{case.name}: messages differ at byte {offset} "
+            f"(lengths {len(left_msg)} vs {len(right_msg)}):\n"
+            f"--- left ---\n{left_msg.decode('utf-8', 'replace')}\n"
+            f"--- right ---\n{right_msg.decode('utf-8', 'replace')}"
+        )
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--left", required=True, help="local:<path> or docker:<image>")
+    parser.add_argument("--right", required=True, help="local:<path> or docker:<image>")
+    parser.add_argument(
+        "--synthetic-only",
+        action="store_true",
+        help="Run only the built-in synthetic decks without importing tracecad",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    cases = fixed_synthetic_cases()
+    if not args.synthetic_only:
+        cases.extend(trace_compiled_cases())
+    for case in cases:
+        left_out = execute_target(args.left, case)
+        right_out = execute_target(args.right, case)
+        compare_outputs(case, left_out, right_out)
+        print(
+            f"ok {case.name}: exit={left_out.returncode} "
+            f"raw_bytes={len(prepare_raw(left_out.raw, case.output_mode))} "
+            f"msg_bytes={len(normalize_messages(left_out.messages, literal=case.literal_messages))}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

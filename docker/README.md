@@ -5,7 +5,8 @@ directory; the image contains no user firmware, credentials, or Docker client
 or socket. Native emulators execute trusted inputs only and are not a security
 sandbox. Run the worker and the emulator without networking and with resource limits.
 
-Tools on `PATH` include `tracecad`, `kicad-cli`, `ngspice`, `node`, `c++`,
+Tools on `PATH` include `tracecad`, `kicad-cli`, `ngspice`
+(`/opt/ngspice/bin/ngspice`), `node`, `c++`,
 `renode` (`/opt/renode/renode`), and the patched QEMU
 `/opt/qemu/bin/qemu-system-xtensa`. The patched QEMU provides the `esp32` and
 `esp32s3` machines; its ROM files are in `/opt/qemu/share/qemu`. It replaces
@@ -50,10 +51,20 @@ in `tools/esp32/qemu/source.lock`; the original fork is the fallback. The build
 stages are on the Debian bookworm base; the binary runs on the Ubuntu 24.04
 image, as the smoke test checks.
 
+ngspice 45.2 is built in the `solver-*` stages on the same pinned Debian
+bookworm snapshot from the official upstream archive, checked against the
+SHA-256 and output digests in `tools/ngspice/source.lock` (with any pinned
+patches in `tools/ngspice/patches`). `/opt/ngspice` carries the executable,
+XSPICE code models, `spinit` and pinned runtime libraries so CI and the Ubuntu
+24.04 release image run the same files; KiCad keeps Ubuntu's `libngspice0`
+package for itself.
+
 Renode 1.16.1 is pinned by SHA-256 to its upstream archives for both amd64 and
 arm64; its notices are in `/opt/renode/licenses`. The patched QEMU's GPL and LGPL
 texts are in `/opt/qemu-licenses`, next to `source.lock` and the `patches`
-directory that describe its source. kisi 0.3.5 is the unmodified `kisi.mjs`
+directory that describe its source. ngspice's licence texts, `source.lock`,
+`patches` and the Debian copyright notices of its bundled runtime libraries are
+in `/opt/ngspice-licenses`. kisi 0.3.5 is the unmodified `kisi.mjs`
 of its release, a separate program under GPL-3.0-only. It is fetched from a copy
 published in this repository's release `kisi-source-1`; kisi's own release is the
 fallback. Both are checked against the SHA-256 in the Dockerfile, which
@@ -76,15 +87,18 @@ docker run --rm --network none --entrypoint sh trace:local /app/docker/scripts/s
 
 The smoke test starts the patched emulator for a few seconds on a blank flash
 image. It checks the ROM banner and the invalid-header line that the ROM prints
-with no firmware, and that the bound ended the run. It also asks the installed
-kisi for the impedance of `examples/interconnect/plane-feed`. This is a presence
-and startup check, not a firmware or circuit validation.
+with no firmware, and that the bound ended the run. It also checks ngspice 45.2's
+pinned digests and library bindings, solves a small circuit, and asks the
+installed kisi for the impedance of `examples/interconnect/plane-feed`. This is
+a presence and startup check, not a firmware or circuit validation.
 
-To build only the emulator, with its device and unit tests:
+To build only the emulator (with its device and unit tests) or only the circuit
+solver:
 
 ```sh
 docker build -f docker/Dockerfile --target emulator -t trace-emulator:local .
 docker build -f docker/Dockerfile --target emulator-test -t trace-emulator:test .
+docker build -f docker/Dockerfile --target solver -t trace-solver:local .
 ```
 
 Without the image, for development, put the same `kisi.mjs` anywhere and set

@@ -7,35 +7,31 @@ the compiler, the closed loop of firmware and circuit, or a test that runs ngspi
 The guides describe how the simulation behaves; start with [how far to trust it](../docs/lab-fidelity.md). To make
 it faster, read [the hand-over on performance](simulation-performance.md).
 
-## Four solver builds, and none stands for the others
+## Solver builds, and none stands for the others
 
 | Where | ngspice | SHA-256 of the executable |
 |---|---|---|
-| CI: `ubuntu-latest`, Ubuntu 26.04 | 45.2, package variant `amd64v3` | `72827edc42bb…` |
-| Ubuntu 26.04 container or host | 45.2, package variant `amd64` | `25b6a73fafd9…` |
+| **CI and the published Trace image**, `/opt/ngspice` | **45.2**, baseline `x86-64` / `arm64` | pinned in `tools/ngspice/source.lock` (`21165a74cc4d…` on arm64) |
+| Ubuntu 26.04 package (`amd64v3` / `amd64`) | 45.2+ds-1 | `72827edc42bb…` / `25b6a73fafd9…` |
 | macOS with Homebrew, arm64 | 47 | differs with every bottle |
-| **The published Trace image**, Ubuntu 24.04 | **42** | `6b2ecd9b0869…` on arm64 |
+| Older Trace images (Ubuntu 24.04 package) | 42 | `6b2ecd9b0869…` on arm64 |
 
 - **The version does not identify a build.** One step-down converter deck passed on `amd64` and stopped with
   `Timestep too small` on `amd64v3`. Both were 45.2, and the input was the same to the byte.
 - **The processor matters as much as the version.** At one point about 78 converter tests stopped on x86-64 with
-  45.2 and with 47, and none on arm64 with either. A green run on a Mac says nothing about a numerical change. Run
-  it on `amd64v3` before you ask for a review.
-- **Nothing in CI simulates with the solver of the published image.** The smoke test only asks for its version.
-  Tried once by hand on `177cecc` with an arm64 image: all 108 transfer cases and all 53 packaged garage cases
-  gave the same verdicts as the newer solvers. Of about 7,970 other solver tests, six showed a real difference.
-  Events of 20 to 25 ns beside a supervisor or the supply switch went unnoticed (four tests), and two results
-  missed a tight tolerance.
+  45.2 and with 47, and none on arm64 with either. A green run on a Mac says nothing about a numerical change. Let
+  CI run it on x86-64 before you ask for a review.
+- **CI and the published image run the same `/opt/ngspice` tree.** `docker/Dockerfile` builds ngspice 45.2 on a
+  pinned Debian bookworm snapshot and bundles its XSPICE code models, `spinit` and runtime libraries (`libm.so.6`,
+  `libc.so.6`), verified by `tools/ngspice/check.sh`. `smoke.sh` solves a circuit in the image, and the `image` job
+  checks that the image and the CI runner produce identical raw bytes.
 
-To get CI's build, turn on the package variant in an x86-64 Ubuntu 26.04 and compare the digest:
+To get the pinned solver locally (and check its digests against `tools/ngspice/source.lock`):
 
 ```sh
-echo 'APT::Architecture-Variants "amd64v3";' | sudo tee /etc/apt/apt.conf.d/99variant
-sudo apt-get update && sudo apt-get install -y ngspice
-sha256sum /usr/bin/ngspice
+docker build -f docker/Dockerfile --target solver -t trace-solver:local .
+docker run --rm --network none --entrypoint sh trace-solver:local -c 'cat /opt/ngspice-licenses/source.lock | head -n 20 && sha256sum /opt/ngspice/bin/ngspice'
 ```
-
-With Colima on Apple Silicon, an emulated x86-64 container can download this package but not unpack it.
 
 ## A finished run is not a good run
 
