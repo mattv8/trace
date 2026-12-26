@@ -70,7 +70,7 @@ emulator runs or circuit solutions work side by side.
 | A check has no margin for times that are off by so much | The reason says what turns the check, or for which error it would still hold. Use a shorter `step_s` and a smaller `tolerance_s`, or give the check more room. |
 | An output changes so soon after an edge that it can come before what it answers | See [an answer that ends its own cause](#times-are-not-exact). |
 | Two changes or a pulse are known less well than they are long | Use a shorter `step_s` and a smaller `tolerance_s`. If the circuit really lets them come that close, move them apart. |
-| A net comes within the voltage allowance of a level or may show other edges | It nearly switches the input. Give the net more room, or request a smaller `reltol` if the solver is accurate enough to justify a smaller allowance. If the loop can do without the pin, list it under `ignored`. |
+| A net comes as close to a level as the solver can be off, or may show other edges | It nearly switches the input. Give the net more room, or a smaller `reltol` if the solver's error is what is missing. If the loop can do without the pin, list it under `ignored`. |
 | A net begins as close to a level and stays there | The same. Nobody can say on which side of the level it is, and no change shows it. |
 | Only one of the two solvers' loops changes an output or an input | Near the end of the run, let the bench run a little longer or shorter. Elsewhere the firmware decides on less time than the solver resolves: use a shorter `step_s`, or give it more time. |
 | `gpio18 unknown as high` changes what the chip sees at its inputs | A pad that nobody can state reaches the chip. Give the net a pull or a filter, so that it does not. |
@@ -113,7 +113,7 @@ error was 23.85 µs. The 5 µs tolerance does not tell you how accurately you kn
 | `prior_run_s` | How long the device has run before. Without it every run starts from a blank flash, and the first boot formats its storage. |
 | `fault` | One [scheduled fault](esp32-lab.md#fault-acceptance), such as `t=2000000000:stall=pro`. |
 | `image_sha256` | Pins the flash image. |
-| `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats and the divisors for the finer solver's maximum step and relative tolerance. `reltol_ratio` divides the tolerance actually used in the first solve, with a floor of `1e-7`. The sample budget can limit the step reduction. |
+| `repeats`, `step_ratio`, `reltol_ratio` | How often the loop repeats and the requested reductions in maximum step and relative tolerance. The sample budget can limit the step reduction. |
 | `budget` | What the loop may cost: `rounds`, `events` and `emulated_s` limit each loop, the time that it goes on after the bench included. `variants` limits the loops and solutions that settle other valid outcomes (1024), and `chips` is the size of the sample (8). `solvers` is how many circuit solutions or emulator runs may run at the same time (1); it changes no result, and `--solvers` sets it for one run. |
 
 ## Read the result
@@ -202,7 +202,7 @@ and `largest_gap_s` is the largest observed step across those observations. A co
 | `known_to_s` | Estimated error of an absolute time. Take the largest absolute shift of a matched input or pad change between the two loops, multiply by `effective_ratio` / (`effective_ratio` − 1), then add `tolerance_s`, `untold_s` and `finer_left_s`. This assumes the error shrinks in proportion to the step. Both loops can miss [accumulated error](#when-each-edge-causes-the-next). |
 | `untold_s` | What the firmware of the nominal loop was not told: moves that were left when it closed, and inputs that pass their undefined range quickly. |
 | `finer_left_s` | The moves that were left when the finer solver's own loop closed, by the same factor. Its pads follow the times that its firmware was told, so it can point beside the true time by that much. |
-| `smallest_turn_v` | The finer loop's voltage allowance for judging a turn and the room at a level. It is twice the sum of `reltol` times the largest absolute supply voltage and `vntol`. A declared bench uses its requested `reltol` divided by `reltol_ratio`, with a floor of `1e-7`; the built-in garage uses its deck's tolerance. A smaller reversal between guaranteed levels counts as part of one edge. |
+| `smallest_turn_v` | The error of the finer solver in volts, twice `reltol` times the supply plus `vntol`. If a net turns around between its guaranteed levels by less than this, it counts as one edge. |
 
 ## What `closed` covers
 
@@ -288,6 +288,14 @@ small, the result is inconclusive and names it.
 
 Two changes farther apart than twice the tolerance can still be closer than their estimated error. Trace does not try the
 opposite order in that gap, so the result is inconclusive.
+
+When the raw crossing sequences differ and the firmware histories cannot confirm which crossing is the same, Trace also checks
+these distances without the signed correction, using the largest observed timing shift in its error allowance. Matching by
+number can still miss an input crossing lost in one place and gained in another when the raw or reported sequences agree again.
+A variant that switches an output more often can borrow the correction of a different edge, and a below-range spell can borrow
+the correction of a spell in another boot. A hidden crossing can also change the identity of a pair so its variant never takes
+the requested order. A check can pass wrongly if it depends on that order or a borrowed correction moves it far enough from a
+limit: in constructed cases an output borrowed 6 µs and a below-range spell borrowed 600 µs.
 
 **The length of an emulated boot depends on nanoseconds of the enable.** In the finer loop, events after boot moved by
 57 µs in the pump example and 200 µs in the garage with contact feedback. Events that move together keep their distance

@@ -10,12 +10,14 @@ emulated boot takes up to 0.3 ms longer if the enable comes a few nanoseconds ea
 """
 
 from bisect import bisect_left, bisect_right
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from .chip import SUPPLY as _SUPPLY
 from .chip import ChipBoundary, ChipView, Seen, value_at
-from .history import Doubt
+from .history import Doubt, common_shifts
+from .loop import Closure
 from .variants import Change, Pair
 
 _ROUNDING_V = 1e-9
@@ -44,6 +46,33 @@ def shown_errors(view: ChipView, nominal: ChipView, finer: ChipView, ratio: floa
     return found
 
 
+def doubted_changes(own: Closure, nominal: Closure, finer: Closure, shown: Collection[Change]) -> set[Change]:
+    """On channels with different raw sequences, firmware must witness an ordinal match in all three loops."""
+    views = [loop.observation.view for loop in (own, nominal, finer)]
+    different = {channel for channel in views[0].switches if len({
+        tuple((number, value) for number, time_s, value in view.switches[channel] if time_s <= view.until_s)
+        for view in views}) > 1}
+    if not different:
+        return set()
+    told, usual, fine = (_witnesses(loop, different) for loop in (own, nominal, finer))
+    return {change for change, _ in views[0].changes if change.channel in different
+            and not (change in shown and change in told and told[change] == usual.get(change) == fine.get(change))}
+
+
+def _witnesses(loop: Closure, channels: set[str]) -> dict[Change, tuple[int, int, int]]:
+    """Raw zip position, sent event ordinal and value, when the exchange comes from that crossing."""
+    view, counts, exchanges = loop.observation.view, Counter(), {}
+    for exchange, shift in zip(view.exchanges, common_shifts(view.events, loop.inputs), strict=True):
+        channel = exchange.event.channel
+        counts[channel] += 1
+        if channel in channels and shift is not None and exchange.crossing is not None:
+            exchanges[channel, id(exchange.crossing), exchange.time_s, exchange.event.value] = counts[channel]
+    positions = {Change(channel, number): position for channel in channels
+                 for position, (number, _, _) in enumerate(view.switches[channel])}
+    return {change: (positions[change], ordinal, switch.value) for change, switch in view.changes if change in positions
+            and (ordinal := exchanges.get((change.channel, id(switch.crossing), switch.time_s, switch.value))) is not None}
+
+
 @dataclass(frozen=True)
 class Errors[Key: Hashable]:
     """How far the changes of one loop are off.
@@ -55,17 +84,25 @@ class Errors[Key: Hashable]:
     unseen_s: float
     unknown_s: float
     shown_s: Mapping[Key, float] = field(default_factory=dict)
+    extra_unknown_s: Mapping[Key, float] = field(default_factory=dict)
 
     def shown(self, change: Key) -> float:
         return self.shown_s.get(change, 0.0)
 
     def around(self, change: Key) -> float:
-        return self.unseen_s if change in self.shown_s else self.unknown_s
+        return self.extra_unknown_s.get(change, self.unseen_s if change in self.shown_s else self.unknown_s)
 
     @property
     def largest_s(self) -> float:
         """How far any change can be off."""
-        return max(self.unknown_s, self.unseen_s + max(map(abs, self.shown_s.values()), default=0.0))
+        return max(self.unknown_s, max(self.extra_unknown_s.values(), default=0.0),
+                   self.unseen_s + max(map(abs, self.shown_s.values()), default=0.0))
+
+
+def timing_doubts(view: ChipView, errors: Errors[Change]) -> Iterator[Doubt]:
+    yield from _orders(view, errors)
+    yield from _pulses(view, errors)
+    yield from _ends(view, errors)
 
 
 def too_small(boundary: ChipBoundary, view: ChipView, errors: Errors[Change], tolerance_s: float, acts_s: Sequence[float] | None) -> Iterator[Doubt]:
@@ -74,9 +111,7 @@ def too_small(boundary: ChipBoundary, view: ChipView, errors: Errors[Change], to
     `acts_s` are the times at which the chip acts on its circuit. They are left out if the circuit is also solved with moved
     outputs, because that shows what these do to its nets.
     """
-    yield from _orders(view, errors)
-    yield from _pulses(view, errors)
-    yield from _ends(view, errors)
+    yield from timing_doubts(view, errors)
     window_s = 0.0 if acts_s is None else 2 * errors.unseen_s
     for channel, level, margin, spells, both_tried in boundary.watched(view):
         advice = _INPUT_ADVICE.format(channel.upper()) if channel.startswith("gpio") else ""
