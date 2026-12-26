@@ -134,9 +134,8 @@ export class RecordReader {
 
   /** Whether the record went on in a part since it was loaded. Events may still come at the time that was reached then. */
   private canGrow({ piece, reachedNs, count }: Dated<RecordPart>): boolean {
-    const knownNs = 'stretch' in piece ? piece.stretch.knownNs : reachedNs
-    const isComplete = knownNs > piece.range.toNs
-    return !isComplete && (count !== this.wanted.count || (reachedNs < piece.range.toNs && reachedNs < this.wanted.reachedNs))
+    const { toNs } = piece.range
+    return reachedNs <= toNs && (count !== this.wanted.count || (reachedNs < toNs && reachedNs < this.wanted.reachedNs))
   }
 
   private async loadPart(range: TimeRange, reachedNs: number, loaded: RecordPart | undefined): Promise<RecordPart> {
