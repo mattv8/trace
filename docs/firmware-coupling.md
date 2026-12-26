@@ -490,7 +490,8 @@ Each boot leaves some relay pad states unknown. An earlier attempt had only six 
 ngspice 47 comparison used 4,096 variants with the same 10 µs tolerance.
 
 That comparison used the `lab-controller` application (`firmware.bin` SHA-256 prefix `ee54c72be241`,
-Trace fixture `130dc6c`, controller source `25a9146`). Its initial 4 MiB flash image was `4edace2cc8ba`;
+Trace fixture `130dc6c`) and the [pinned controller source](firmware-replay.md#build-the-guests).
+Its initial 4 MiB flash image was `4edace2cc8ba`;
 the flash after the 1.5 s prior run was `eb1ee4e0d09f`.
 The separate emulator tests used `native-rmt` (`e286ae185f92`, Trace fixture `6807ebf`) from the same controller
 source. With the recorded pad history, the built-in circuit generated identical decks at both steps on the run's

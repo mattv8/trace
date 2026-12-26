@@ -294,10 +294,15 @@ on one axis. Neither search had an unavailable case.
 
 | Solver and machine | Study | Cases | Lowest rail on the study grid | Lowest on the finer grid | Verdict |
 |---|---|---|---|---|---|
-| Release ngspice 45.2, Linux x86-64, `f57f34e` | `every-range` | 2,715; 343 fail | 2.907651 V (`search-0940`) | 2.907794 V | `FAIL` |
-| Release ngspice 45.2, same revision and machine | `rated-converter` | 2,771; all pass | 3.066316 V (`attribution-0294`) | 3.066352 V | `PASS` under the 1 A rule |
+| Release ngspice 45.2, Linux x86-64, before the merge at `08d9378` | `every-range` | 2,715; 343 fail | 2.907651 V (`search-0940`) | 2.907794 V | `FAIL` |
+| Release ngspice 45.2, same code and machine | `rated-converter` | 2,771; all pass | 3.066316 V (`attribution-0294`) | 3.066352 V | `PASS` under the 1 A rule |
 | Archived ngspice 47, macOS arm64, `0f8836b` | `every-range` | 2,807; 343 fail | 2.907649 V, with 28.5 µs below 3.0 V | 2.907850 V | `FAIL` |
 | Archived ngspice 47, macOS arm64, `0f8836b` | `rated-converter` | 2,896; all pass | 3.066293 V | 3.066340 V | `PASS` under the 1 A rule |
+
+The release studies used the combined code before it was merged as `08d9378`.
+The study inputs and the simulation code they use match that commit.
+The only imported simulation file that differs is `tracecad/sim/host.py`,
+which gained a helper the studies do not call.
 
 Both `every-range` rows count 343 failures because the searches took equally
 many steps around their worst points, but they visited different inputs after
