@@ -17,7 +17,13 @@ import pytest
 from tracecad.sim import models
 from tracecad.sim.contracts import SimulationSpec
 from tracecad.sim.devices import known_fault, versions
-from tracecad.sim.matrix import Unavailable, product_cases, run_matrix, solve_case
+from tracecad.sim.matrix import (
+    Unavailable,
+    evaluate_cases,
+    product_cases,
+    run_matrix,
+    solve_case,
+)
 from tracecad.sim.service import solve
 from tracecad.sim.study import designs, engine
 from tracecad.sim.study.command import main
@@ -420,7 +426,7 @@ def test_an_input_that_changes_a_millionth_still_counts():
 
 def test_a_study_stops_at_once_when_its_nominal_case_shows_nothing(monkeypatch):
     seen = []
-    monkeypatch.setattr(engine, "run_matrix", lambda cases, *args, **rules: seen.extend(cases) or run_matrix(cases, *args, **rules))
+    monkeypatch.setattr(engine, "evaluate_cases", lambda crew, cases: seen.extend(cases) or evaluate_cases(crew, cases))
     problem = bench_problem(divider({"extremes": {}, "search": {}}), "study")
     report = run_study(replace(problem, evaluate=nothing_to_see))
     assert [case.id for case in seen] == ["nominal-0001"] and report.status == "incomplete"
