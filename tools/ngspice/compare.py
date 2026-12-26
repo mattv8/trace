@@ -35,10 +35,11 @@ ACCOUNTING_LINE = re.compile(
     rb"Text \(code\) pages = [^\r\n]*|"
     rb"Stack = [^\r\n]*|"
     rb"Library pages = [^\r\n]*|"
-    rb"\d+ page faults, [^\r\n]*|"
-    rb"\s*Reference value :\s+[0-9.eE+-]+"
+    rb"\d+ page faults, [^\r\n]*"
     rb")\r?\n?$"
 )
+# ngspice prints this after every 0.25 s of processor time, so a faster program prints fewer of them.
+PROGRESS = re.compile(rb" Reference value : [ -]\d\.\d{5}e[+-]\d{2,3}\r")
 
 
 @dataclass(frozen=True)
@@ -97,7 +98,7 @@ def validate_wrdata(raw: bytes) -> None:
 def normalize_messages(messages: bytes, *, literal: bool) -> bytes:
     if literal:
         return messages
-    kept = [line for line in messages.splitlines(keepends=True) if not ACCOUNTING_LINE.match(line)]
+    kept = [line for line in PROGRESS.sub(b"", messages).splitlines(keepends=True) if not ACCOUNTING_LINE.match(line)]
     return b"".join(kept).rstrip(b"\r\n") + b"\n"
 
 

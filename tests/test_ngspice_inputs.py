@@ -353,8 +353,8 @@ def test_compare_detects_single_byte_differences_and_fails_closed_on_broken_outp
 
     raw_a = VALID_RAW_TEMPLATE.format(date="Fri Dec 25 10:00:00  2026", value="1.000000000000000e+00").encode("ascii")
     raw_b = VALID_RAW_TEMPLATE.format(date="Fri Dec 25 10:00:09  2026", value="1.000000000000000e+00").encode("ascii")
-    msg_a = b"Circuit: t\n Reference value :  2.50000e-01\r\nTotal analysis time (seconds) = 0.010 \nDRAM currently available = 1000.0 MB.\n"
-    msg_b = b"Circuit: t\n Reference value :  6.10000e-01\r\nTotal analysis time (seconds) = 0.025 \nDRAM currently available = 998.5 MB.\n"
+    msg_a = b"Circuit: t\n Reference value :  2.50000e-01\r\nNo. of Data Rows : 5\nTotal analysis time (seconds) = 0.010 \nDRAM currently available = 1000.0 MB.\n"
+    msg_b = b"Circuit: t\n Reference value :  6.10000e-01\r\nNo. of Data Rows : 5\nTotal analysis time (seconds) = 0.025 \nDRAM currently available = 998.5 MB.\n"
 
     compare.compare_outputs(
         compiled,
@@ -367,6 +367,20 @@ def test_compare_detects_single_byte_differences_and_fails_closed_on_broken_outp
             synthetic,
             compare.SolveOutput(0, raw_a, msg_a),
             compare.SolveOutput(0, raw_b, msg_b),
+        )
+
+    progress = b" Reference value :  6.10000e-01\r"
+    for faster_or_slower in (msg_b.replace(progress, b""), msg_b.replace(progress, progress * 3)):
+        compare.compare_outputs(
+            compiled,
+            compare.SolveOutput(0, raw_a, msg_a),
+            compare.SolveOutput(0, raw_b, faster_or_slower),
+        )
+    with pytest.raises(AssertionError, match="messages differ"):
+        compare.compare_outputs(
+            compiled,
+            compare.SolveOutput(0, raw_a, msg_a),
+            compare.SolveOutput(0, raw_b, msg_b.replace(progress + b"\n", b"")),
         )
 
     raw_changed = VALID_RAW_TEMPLATE.format(date="Fri Dec 25 10:00:09  2026", value="1.000000000000001e+00").encode("ascii")
