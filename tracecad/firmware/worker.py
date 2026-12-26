@@ -325,8 +325,7 @@ class Serving:
         """A run ends after a day in which no worker has seen it."""
         now = time.monotonic()
         if rows and now - self._marked_seen.get(name, float("-inf")) >= SEEN_SECONDS:
-            for row in rows:
-                ledger.exchange(row["id"])
+            ledger.mark_seen([row["id"] for row in rows])
             self._marked_seen[name] = now
 
     def _enter(self, name: str, rows: list[dict]) -> None:
