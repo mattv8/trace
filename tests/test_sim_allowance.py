@@ -828,3 +828,17 @@ def test_a_small_machine_runs_what_is_evaluated_in_place(tmp_path):
     with pytest.raises(Ended) as ended:
         service.run(filter_design(1_000_000), {}, small)
     assert (ended.value.code, ended.value.room_samples) == ("MEMORY", metered.APART_NUMBERS // 2)
+
+
+def test_control_groups_that_cannot_be_read_count_as_a_small_container_and_are_named_once(monkeypatch, caplog):
+    def unreadable(*_):
+        raise ValueError("no mount for cgroup membership")
+
+    monkeypatch.setattr(host.sys, "platform", "linux")
+    monkeypatch.setattr(host, "_host_memory_bytes", lambda: 8 * GIB)
+    monkeypatch.setattr(host, "_memory_limits", unreadable)
+    host._warn_once.cache_clear()
+    for _ in range(3):
+        assert host.container_memory_bytes() == host.memory_bytes() == 2 * GIB
+    [record] = caplog.records
+    assert "no mount for cgroup membership" in record.message
