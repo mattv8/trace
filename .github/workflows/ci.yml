@@ -384,17 +384,11 @@ jobs:
           echo 'POSTGRES_PASSWORD=ci-dummy-password' >> "$RUNNER_TEMP/trace.env"
           docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml config --quiet
           docker compose -f docker/docker-compose.dev.yml config --quiet
-          cat > "$RUNNER_TEMP/image.yml" <<'EOF'
-          services:
-            web:
-              image: ${STACK_IMAGE:?}
-            worker:
-              image: ${STACK_IMAGE:?}
-            emulator:
-              image: ${STACK_IMAGE:?}
-          EOF
-          STACK_IMAGE=trace:ci docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml -f "$RUNNER_TEMP/image.yml" config --format json |
-            jq -e '[.services.web.image, .services.worker.image, .services.emulator.image] | all(. == "trace:ci")'
+          # Every service but the database can run another image, as in release.yml and tests/stack/run.sh.
+          docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml config --format json |
+            jq '{services: (.services | del(.db) | map_values({image: "trace:ci"}))}' > "$RUNNER_TEMP/image.json"
+          docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml -f "$RUNNER_TEMP/image.json" config --format json |
+            jq -e '[.services | del(.db)[].image] | length > 2 and all(. == "trace:ci")'
       - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh
 
   # All 108 cases of docs/transfer-gate.md. Two workers leave each solver a physical core.

@@ -1216,7 +1216,9 @@ def test_the_service_answers_each_pause_only_when_the_emulator_stands_still(serv
 def receive_exactly(connection, size):
     data = b""
     while len(data) < size:
-        data += connection.recv(size - len(data))
+        chunk = connection.recv(size - len(data))
+        assert chunk, f"closed after {data!r}"
+        data += chunk
     return data
 
 
