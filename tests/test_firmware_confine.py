@@ -19,6 +19,7 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -343,6 +344,13 @@ def test_the_check_runs_alone_and_only_when_it_is_protected(folders, serve):
         return
     protected = run("-c", protect + run_it)
     assert (protected.returncode, protected.stderr) == (0, "")
+
+
+@pytest.mark.parametrize(("dumpable", "closed"), [(0, True), (2, True), (1, False), (-1, False)])
+def test_closed_is_what_the_kernel_keeps_other_processes_out_of(monkeypatch, dumpable, closed):
+    monkeypatch.setattr(emulator_health.sys, "platform", "linux")
+    monkeypatch.setattr(emulator_health.ctypes, "CDLL", lambda name: SimpleNamespace(prctl=lambda *arguments: dumpable))
+    assert emulator_health.is_closed() is closed
 
 
 def test_the_image_and_the_service_agree_with_the_check():

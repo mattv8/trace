@@ -60,7 +60,8 @@ test -z "$(ldd /opt/qemu/bin/qemu-system-xtensa | grep 'not found' || true)"
 test ! -r "$(command -v closed-python)"
 closed-python -I -S -c 'import ctypes, json, socket
 PR_GET_DUMPABLE = 3
-assert ctypes.CDLL(None).prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0'
+dumpable = ctypes.CDLL(None).prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)
+assert dumpable in (0, 2), dumpable'
 # A blank flash image: the ROM prints its banner, then stops at the invalid header, until the bound ends the run.
 flash="$(mktemp)"
 output="$(mktemp)"

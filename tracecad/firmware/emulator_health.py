@@ -20,6 +20,9 @@ ANSWER_SECONDS = 2
 _MAX_SEAT_BYTES = 64
 _MAX_ANSWER_BYTES = 4096
 _PR_GET_DUMPABLE = 3
+# Nobody may look into the process, or only root. An unreadable program gets the host's fs.suid_dumpable: Ubuntu's apport and
+# systemd-coredump set 2.
+_CLOSED = (0, 2)
 _SEAT = re.compile(rb"([1-9][0-9]?) ([0-9a-f]{32})")
 
 
@@ -81,7 +84,7 @@ def _read_line(connection: socket.socket, deadline: float) -> bytes:
 
 def is_closed() -> bool:
     """Whether the kernel keeps other processes of this user out of this one. Only Linux can say so."""
-    return sys.platform == "linux" and ctypes.CDLL(None).prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) == 0
+    return sys.platform == "linux" and ctypes.CDLL(None).prctl(_PR_GET_DUMPABLE, 0, 0, 0, 0) in _CLOSED
 
 
 def main() -> None:
