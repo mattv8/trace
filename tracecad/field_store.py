@@ -571,9 +571,10 @@ def keep_record(store, name: str, result: str, source: Path) -> None:
     with transaction(store, name) as db:
         if not has_record(store, name, result):
             _place_record(found, kept)
+        handed_over = time.time_ns()
         for path in kept:
             if path.is_file():
-                os.utime(path)
+                os.utime(path, ns=(handed_over, handed_over))
         _fit_records(store, name, db)
 
 
@@ -1065,7 +1066,7 @@ def _is_needed(row: sqlite3.Row | None, written_ns: int) -> bool:
     """Whether fields are or will be calculated from a record. One that is newer than the last request waits for the next."""
     if row is not None and row["state"] != "none":
         return row["state"] in OPEN
-    is_asked_for = row is not None and row["requested"] * 1e9 >= written_ns
+    is_asked_for = row is not None and row["requested"] >= written_ns / 10**9
     return not is_asked_for and time.time_ns() - written_ns < HANDOVER_SECONDS * 10**9
 
 
