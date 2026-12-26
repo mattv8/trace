@@ -344,6 +344,7 @@ def people(identity_db, tmp_path, monkeypatch):
         assert owner.post(f"/api/projects/{NAME}/members", json={"email": f"{role}@example.org", "role": role}).is_success
     clients["store"], clients["db"] = store, identity_db
     yield clients
+    until(lambda: not lab_runs.runs_of(store).is_working)
     until(lambda: not any(thread.name == "lab-usage" for thread in threading.enumerate()))  # The books are emptied next.
 
 
