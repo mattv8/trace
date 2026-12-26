@@ -97,15 +97,18 @@ def solver_lanes() -> int:
 def container_memory_bytes() -> int | None:
     """The smallest memory limit of the control groups around this process, or None without one.
 
-    Where the groups cannot be read there may be a limit, so the usual one of our containers is assumed.
+    Where a group cannot be read, it may have a limit, so the usual one of our containers is assumed for it.
     """
     if sys.platform != "linux":
         return None
+    smallest = None
     try:
-        return min((limit for limit, _ in _memory_limits()), default=None)
+        for limit, _ in _memory_limits():
+            smallest = limit if smallest is None else min(smallest, limit)
     except (OSError, ValueError) as error:
-        _warn_once(f"Assuming a memory limit of {_ASSUMED_MEMORY_BYTES >> 20} MiB: cannot determine it: {error}")
-        return _ASSUMED_MEMORY_BYTES
+        smallest = min(smallest or _ASSUMED_MEMORY_BYTES, _ASSUMED_MEMORY_BYTES)
+        _warn_once(f"Assuming a memory limit of {smallest >> 20} MiB: cannot read all control groups: {error}")
+    return smallest
 
 
 def memory_bytes() -> int:

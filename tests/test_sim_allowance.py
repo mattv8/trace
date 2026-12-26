@@ -842,3 +842,19 @@ def test_control_groups_that_cannot_be_read_count_as_a_small_container_and_are_n
         assert host.container_memory_bytes() == host.memory_bytes() == 2 * GIB
     [record] = caplog.records
     assert "no mount for cgroup membership" in record.message
+
+
+@pytest.mark.parametrize("own_limit, expected", [("536870912", GIB // 2), ("4294967296", 2 * GIB), ("max", 2 * GIB)])
+def test_a_limit_that_was_read_counts_although_a_group_above_cannot_be_read(tmp_path, monkeypatch, own_limit, expected):
+    above, own = tmp_path, tmp_path / "own"
+
+    def control(path):
+        if path.parent == above:
+            raise PermissionError("denied")
+        return own_limit
+
+    monkeypatch.setattr(host.sys, "platform", "linux")
+    monkeypatch.setattr(host, "_host_memory_bytes", lambda: 8 * GIB)
+    monkeypatch.setattr(host, "_cgroup_chains", lambda _: [host._CgroupChain("v2", (above, own))])
+    monkeypatch.setattr(host, "_control", control)
+    assert host.container_memory_bytes() == host.memory_bytes() == expected
