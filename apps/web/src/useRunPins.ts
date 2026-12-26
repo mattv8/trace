@@ -15,7 +15,7 @@ type Options = {
   /** The loaded record, or the live session until it is loaded. */
   record: RunRecord | null
   /** Whether the record could not be loaded at all. */
-  hasFailed?: boolean
+  hasFailed: boolean
   session: LiveSession | null
   /** The chosen place, null for the newest, and the length of the part to show, 0 for everything. */
   position: number | null
@@ -57,7 +57,7 @@ function pictureOf(overview: Overview, part: RecordPart | undefined): PinPicture
   return { marks, events: [], knownNs: toNs }
 }
 
-export function useRunPins({ api, name, run, record, hasFailed = false, session, position, partNs }: Options): RunPins {
+export function useRunPins({ api, name, run, record, hasFailed, session, position, partNs }: Options): RunPins {
   const recordState = recordStateOf({ run, record, hasFailed, session })
   const mode: PinMode = session && session.phase !== 'off' ? 'live' : isOpen(run) ? 'open' : 'ended'
   const reached = record?.reachedNs ?? session?.record.reachedNs ?? reachedNs(run, [])
