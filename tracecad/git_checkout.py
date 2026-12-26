@@ -176,7 +176,7 @@ def fetch(store, name: str, revision: str, url: str | None, ticket: str | None =
     endpoint = f"{url.rstrip('/')}/api/projects/{quote(name)}/revisions/{quote(revision)}/snapshot"
     options = {"trust_env": False} if loopback else {}
     response = httpx.get(endpoint, headers=headers, follow_redirects=False, timeout=30, **options)
-    if response.status_code == 401 and ticket:
+    if response.status_code == 401 and "www-authenticate" not in response.headers:
         raise ValueError("The ticket is missing or has expired; call project_git_snapshot again for a new --ticket.")
     response.raise_for_status()
     data = response.json()

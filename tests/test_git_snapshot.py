@@ -173,10 +173,10 @@ def test_hosted_snapshot_respects_project_read_access(identity_db, tmp_path, mon
         )
     with pytest.raises(Exception, match="snapshot-test"):
         anyio.run(call, stranger)
-    with bind(Principal(db=identity_db, user_id=viewer, site_role="member", source="api")):
+    with bind(Principal(db=identity_db, user_id=viewer, site_role="member", source="web")):
         assert snapshot(store, "snapshot-test", revision)["manifest"]["project"] == "snapshot-test"
     with (
-        bind(Principal(db=identity_db, user_id=stranger, site_role="member", source="api")),
+        bind(Principal(db=identity_db, user_id=stranger, site_role="member", source="web")),
         pytest.raises(FileNotFoundError),
     ):
         snapshot(store, "snapshot-test", revision)

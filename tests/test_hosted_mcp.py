@@ -63,10 +63,12 @@ def test_real_hosted_mcp(tmp_path, monkeypatch):
 
 
 def test_real_note_requests_use_channel_and_token_identity(identity_db, tmp_path, monkeypatch):
+    from mcp_sign_in import access_token
+
     from tracecad.identity.auth import bootstrap
 
     monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
-    bootstrap(identity_db, "owner@example.com", "secure password", "Owner")
+    user_id = bootstrap(identity_db, "owner@example.com", "secure password", "Owner")
     app = create_app(Store(tmp_path), None, identity_db=identity_db)
     with TestClient(app, base_url="http://localhost") as browser:
         headers = {"X-Trace-Request": "1"}
@@ -74,18 +76,13 @@ def test_real_note_requests_use_channel_and_token_identity(identity_db, tmp_path
                             headers=headers).status_code == 200
         assert browser.post("/api/snapshots", json={"design": example("led-circuit"), "expected": None},
                             headers=headers).status_code == 200
-        token = browser.post("/api/auth/tokens", json={"name": "Agent App"}, headers=headers).json()["token"]
+        token = access_token(identity_db, user_id)
         base = "/api/projects/led-circuit/notes"
         person = browser.post(base, json={"text": "person"}, headers=headers).json()
         assert person["author"]["kind"] == "person"
         assert person["author"]["client"] is None
         agent = TestClient(app, base_url="http://localhost", headers={"Authorization": f"Bearer {token}"})
-        note = agent.post(base, json={"text": "HTTP agent"}).json()
-        assert note["author"]["kind"] == "agent"
-        assert note["author"]["client"] == "Agent App"
-        forbidden = agent.post(base + "/" + person["id"], json={"text": "no", "version": 1})
-        assert forbidden.status_code == 403
-        assert forbidden.json() == {"detail": "Forbidden"}
+        assert agent.post(base, json={"text": "HTTP agent"}).status_code == 401
         response = agent.post("/mcp", headers={"Accept": "application/json, text/event-stream"}, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "project_note", "arguments": {"name": "led-circuit", "text": "MCP agent"}},

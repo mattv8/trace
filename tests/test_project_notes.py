@@ -517,8 +517,6 @@ def test_authentication_records_agent_client(identity_db, monkeypatch):
     with connect(identity_db, write=True) as conn:
         conn.execute("INSERT INTO sessions VALUES (%s,%s,%s,%s,%s,%s,NULL)",
                      ("session", user, auth.digest("cookie"), timestamp, timestamp, timestamp + 100))
-        conn.execute("INSERT INTO api_tokens VALUES (%s,%s,%s,%s,%s,%s,NULL,NULL,NULL)",
-                     ("token", user, "Token Name", "prefix", auth.digest("bearer"), timestamp))
         conn.execute("INSERT INTO oauth_clients VALUES (%s,%s,%s,%s)", ("client", "App Name", "[]", timestamp))
         conn.execute("INSERT INTO oauth_grants VALUES (%s,%s,%s,%s,%s,%s,NULL)",
                      ("grant", user, "client", "https://trace.example/mcp", "", timestamp))
@@ -529,5 +527,4 @@ def test_authentication_records_agent_client(identity_db, monkeypatch):
         return Request({"type": "http", "method": "GET", "path": path, "headers": headers})
 
     assert auth.authenticate(identity_db, request("/api/projects", [(b"cookie", b"trace_session=cookie")])).client is None
-    assert auth.authenticate(identity_db, request("/api/projects", [(b"authorization", b"Bearer bearer")])).client == "Token Name"
     assert oauth.authenticate(identity_db, request("/mcp", [(b"authorization", b"Bearer oauth")])).client == "App Name"

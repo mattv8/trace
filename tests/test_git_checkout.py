@@ -181,6 +181,19 @@ def test_ticket_unauthorized_suggests_new_ticket(monkeypatch):
             fetch(None, "demo", "a" * 32, "https://trace.example", "expired")
 
 
+@pytest.mark.parametrize("token", [None, "former-api-token"])
+def test_server_with_accounts_suggests_ticket_when_none_was_sent(monkeypatch, token):
+    from tracecad.git_checkout import fetch
+
+    monkeypatch.delenv("TRACE_TOKEN", raising=False)
+    if token:
+        monkeypatch.setenv("TRACE_TOKEN", token)
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(401))) as client:
+        monkeypatch.setattr(httpx, "get", client.get)
+        with pytest.raises(ValueError, match="project_git_snapshot.*--ticket"):
+            fetch(None, "demo", "a" * 32, "https://trace.example")
+
+
 def test_hosted_snapshot_rejects_wrong_pin(monkeypatch):
     from tracecad.git_checkout import fetch
 

@@ -531,7 +531,9 @@ there is no worker enrollment or attestation. Origin and engine are provenance,
 not proof of a particular machine. Protect the store and the worker's Docker
 access accordingly. Project permissions still apply to API and MCP operations.
 
-HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON.
+HTTP uses `/api/projects/{name}/firmware`. Requests and answers are JSON. These
+routes serve the page: on servers with accounts they need its browser session.
+Agents use the MCP tools instead.
 
 - GET `capabilities` and `qualification` accept optional `revision`.
   Qualification also returns `can_review`.

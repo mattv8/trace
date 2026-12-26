@@ -95,6 +95,7 @@ that revision. It is valid for 10 minutes, even if you disconnect the agent in
 the meantime, and ends when Trace restarts; call the tool again for a new one.
 Agents do not need a key. Update `tracecad` if it does not recognise `--ticket`.
 
-Without `--ticket`, the command sends `TRACE_TOKEN` if set. Never place the token
-in `trace.json` or the repository. HTTP is accepted only for loopback. Without
-`--url`, the CLI reads the local store at `TRACE_HOME`.
+Without `--ticket`, the command sends `TRACE_TOKEN` if set; only a server without
+accounts accepts it. Never place the token in `trace.json` or the repository.
+HTTP is accepted only for loopback. Without `--url`, the CLI reads the local
+store at `TRACE_HOME`.

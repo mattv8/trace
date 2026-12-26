@@ -316,6 +316,29 @@ def test_consent_requires_live_session_and_rejects_disabled_user(client, identit
     assert _sql(identity_db, "SELECT id FROM oauth_grants") == []
 
 
+def test_consent_rechecks_session_revoked_after_lookup(client, identity_db, monkeypatch):
+    client_id = _register(client)
+    user_id = _create_user(identity_db)
+    session = _sign_in(identity_db, user_id)
+    _, challenge = _pkce()
+    page = client.get("/authorize", params=_authorize_query(client_id, challenge), headers=session)
+    token = _consent_token(page.text)
+    original = oauth._session_principal
+
+    def revoke_after_lookup(db, request):
+        principal = original(db, request)
+        assert principal is not None
+        with connect(db, write=True) as conn:
+            auth.revoke_all(conn, user_id)
+        return principal
+
+    monkeypatch.setattr(oauth, "_session_principal", revoke_after_lookup)
+    response = client.post("/authorize", data={"consent": token, "decision": "allow"}, headers=session)
+    assert response.status_code == 401
+    assert _sql(identity_db, "SELECT id FROM oauth_grants") == []
+    assert _sql(identity_db, "SELECT id FROM oauth_authorization_codes") == []
+
+
 def test_code_replay_revokes_issued_grant(client, identity_db):
     client_id = _register(client)
     user_id = _create_user(identity_db)

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 MAX_BODY_BYTES = 65536
 MAX_LAB_RUN_BYTES = 256 * 1024  # 4096 generator points of full precision take about 200 kB.
 MAX_SNAPSHOT_BYTES = 1024 * 1024
+ACCOUNT_SIGN_IN_REQUIRED = "Sign in to Trace in the browser. Agents use the MCP tools instead, which need no key."
 SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 JOB_ID = re.compile(r"^[0-9a-f]{32}$")
 MEDIA_TYPES = {
@@ -139,7 +140,9 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
             has_cookies = "trace_session" in request.cookies
             if (authorization and has_cookies) or (is_mcp and has_cookies):
                 return JSONResponse({"detail": "Mixed credentials denied"}, status_code=403)
-            if (is_api and request.method not in {"GET", "HEAD", "OPTIONS"} and not authorization
+            if is_api and authorization:
+                return JSONResponse({"detail": ACCOUNT_SIGN_IN_REQUIRED}, status_code=401)
+            if (is_api and request.method not in {"GET", "HEAD", "OPTIONS"}
                     and request.headers.get("x-trace-request") != "1"):
                 return JSONResponse({"detail": "Request verification required"}, status_code=403)
             anonymous = (
@@ -148,17 +151,18 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
                                          "/api/auth/forgot-password", "/api/auth/github/start"}
                     and request.method == "POST")
             )
-            if authorization and (request.url.path.startswith("/api/auth/") or request.url.path.startswith("/api/admin/")):
-                return JSONResponse({"detail": "Unauthorized"}, status_code=401)
             try:
-                principal = await run_in_threadpool(auth.authenticate, identity_db, request)
-                if principal is None and is_mcp:
+                if is_mcp:
                     principal = await run_in_threadpool(oauth.authenticate, identity_db, request)
-                if principal is None and is_api and snapshot_tickets.HEADER in request.headers:
+                elif snapshot_tickets.HEADER in request.headers:
                     principal = await run_in_threadpool(snapshot_tickets.authenticate, identity_db, request)
+                else:
+                    principal = await run_in_threadpool(auth.authenticate, identity_db, request)
                 if principal is None and not anonymous:
-                    headers = {"WWW-Authenticate": oauth.challenge(request) if is_mcp else "Bearer"}
-                    return JSONResponse({"detail": "Unauthorized"}, status_code=401, headers=headers)
+                    if is_mcp:
+                        return JSONResponse({"detail": "Unauthorized"}, status_code=401,
+                                            headers={"WWW-Authenticate": oauth.challenge(request)})
+                    return JSONResponse({"detail": ACCOUNT_SIGN_IN_REQUIRED}, status_code=401)
                 with bind(principal):
                     response = await call_next(request)
                     response.headers["Cache-Control"] = "no-store"
