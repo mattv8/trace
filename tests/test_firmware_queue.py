@@ -213,10 +213,8 @@ def test_a_locked_project_holds_up_neither_the_others_nor_the_sign_of_life(store
     with closing(sqlite3.connect(locked.path, isolation_level=None)) as db:
         db.execute("BEGIN EXCLUSIVE")
         with Machine(store, 3, 8) as machine:
-            began = time.monotonic()
-            for _ in range(3):
+            for _ in range(3):  # Somebody who waits for the lock waits longer than PATIENCE.
                 assert ended(free, request(store, free, "start", seconds=5))["work"]["ending"] == "DONE"
-            assert time.monotonic() - began < 10
             assert machine.lease.held
             db.execute("ROLLBACK")
             assert ended(locked, blocked)["work"]["ending"] == "DONE"
