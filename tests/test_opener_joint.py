@@ -163,6 +163,16 @@ def test_typical_board_changes_to_usb_within_its_limits(design):
 
 
 @pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+def test_search_0023_finishes_and_meets_its_checks(design):
+    """ARM64 passes either way; native ngspice 45.2 x86-64 stopped before the ramp reference fix."""
+    inputs = json.loads(Path(__file__).with_name("joint_search_0023.json").read_text())
+    solution = service.solve(case_with(design, **inputs), {}, timeout_s=60)
+    assert solution.wave["x"][-1] == pytest.approx(solution.bench["duration_s"])
+    checks = {check["name"]: check["status"] for check in solution.checks()}
+    assert checks == {"rail-lowest": "pass", "rail-highest": "pass", "usb-carries-load": "pass"}
+
+
+@pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
 @pytest.mark.parametrize("row", [0, 7, 20, 41])
 def test_corners_of_the_study_can_be_solved(design, row):
     space = Space(study_of(design))

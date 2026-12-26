@@ -150,6 +150,16 @@ New `tps2116` bindings use version 3. A saved design keeps the version whose dig
 without a digest follows the current version. Versions 1 and 2 have no gap between the inputs and
 therefore no droop. A run with one of them carries a `KNOWN_FAULT` note.
 
+Before the 26 December 2026 correction, a cold start of `tps2116` version 3 could leave ngspice on
+x86-64 taking tiny steps until the run reached its time limit without a result. `power_mux` used the
+same calculation when the wait before the output begins to rise is at least as long as the rise from
+zero to full voltage. The fix applies to both models, including saved designs that use version 3.
+The declared timing stays the same, but the solver takes different steps. In a replay of 5,849 garage
+study cases, the lowest rail moved by a median of 0.1 µV and at most 0.36 mV among the 5,838 cases with
+a result before the fix ([what that means for a close limit](variability.md#how-far-to-trust-it)).
+The circuit text changes in affected designs, so any [qualification approval](simulation.md#qualification)
+for the old text must be given again.
+
 ## How far to trust it
 
 | Compared with | Result |
