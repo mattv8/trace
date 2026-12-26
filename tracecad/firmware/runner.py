@@ -35,6 +35,7 @@ EVENT_BYTES = 100
 CLAIM_SECONDS = 0.5  # For each of the two locks. Whoever waits for them holds a place and processors.
 LOCK_RETRY_SECONDS = 0.01
 DISK_LOOK_SECONDS = 1.0  # While there is output but nothing to record.
+LAST_READING_SECONDS = 10.0  # Of a container that could not be removed and may go on writing.
 
 
 class ProjectLocked(Exception):
@@ -159,7 +160,7 @@ class _Run:
         self.id = run["id"]
         self.engine = ""
         self.phase = "validation"
-        self.cleanup_error: execution.ContainerCleanupError | None = None  # Of a run whose end was decided before.
+        self.cleanup_error: execution.ContainerCleanupError | None = None  # Its container may still be there.
 
     def prepare(self) -> None:
         run = self.run
@@ -295,8 +296,6 @@ class _UsersRun(_Run):
                     self._explain(error)
                     raise
                 # Its end was decided before, so a clean-up that failed after it is not what ended it.
-                if isinstance(error, execution.ContainerCleanupError):
-                    self.cleanup_error = error
         self.phase = "recording"
         self.upkeep.write_progress()
         if self.upkeep.ending == work.DONE:
@@ -322,6 +321,12 @@ class _UsersRun(_Run):
                 self.upkeep.settle(end.code)
                 self._read_rest(partial=True)
                 return None
+            except execution.ContainerCleanupError as error:
+                self.cleanup_error = error
+                if self.upkeep.ending is None:
+                    raise
+                self._read_rest(partial=True, seconds=LAST_READING_SECONDS)
+                return None
         turnstile.give_back()
         self._end_inputs()
         self.phase = "evaluation"
@@ -344,15 +349,15 @@ class _UsersRun(_Run):
     def _end_inputs(self) -> None:
         """Nobody can apply an input any more, while the emulator is cleared away and the checks wait for others. Called
         again, it does what failed before."""
+        self._has_ended = True  # First, so that the pump takes no command that nobody can apply.
+        if self._takes_inputs:
+            try:
+                self.ledger.end_inputs(self.id)
+                self._takes_inputs = False
+            except (sqlite3.Error, OSError, KeyError) as error:
+                logger.warning("Firmware run %s: %s", self.id, type(error).__name__)
         with self._reading:
-            self._has_ended = True
-        if not self._takes_inputs:
-            return
-        try:
-            self.ledger.end_inputs(self.id)
-            self._takes_inputs = False
-        except (sqlite3.Error, OSError, KeyError) as error:
-            logger.warning("Firmware run %s: %s", self.id, type(error).__name__)
+            pass  # What the pump is still reading belongs to the record.
 
     def _pump(self) -> list[bytes]:
         time.sleep(max(0.0, self._last_pump + PUMP_SECONDS - time.monotonic()))
@@ -417,13 +422,14 @@ class _UsersRun(_Run):
                   *(item.gpio for item in scenario.analog or [])]
         return {pins[str(gpio)] for gpio in driven}
 
-    def _read_rest(self, *, partial: bool) -> None:
+    def _read_rest(self, *, partial: bool, seconds: float = float("inf")) -> None:
+        until = time.monotonic() + seconds
         self.phase = "stream"
         if self._failure is not None:
             raise self._failure
         rest = self.recorder.finish(partial=partial)
         has_more = True
-        while has_more:
+        while has_more and time.monotonic() < until:
             with self._noting_failure():
                 has_more = (batch := next(rest, None)) is not None
                 if has_more:
@@ -458,6 +464,24 @@ def _claim(ledger: Ledger, origin: str, run_id: str | None) -> dict | None:
         raise ProjectLocked from error
 
 
+def _serve(run: _Run, backend, marker: RunFolder, turnstile: Turnstile) -> None:
+    """Bring a claimed run to its end. Raises ContainerCleanupError last if its container may still be there, whatever else
+    failed: whoever removes it also ends a run whose end the ledger did not take."""
+    try:
+        run.serve(backend, marker, turnstile)
+    except Exception as error:  # noqa: BLE001 - whatever happens, a claimed run has to end
+        if isinstance(error, execution.ContainerCleanupError):
+            run.cleanup_error = error
+        try:
+            run.fail()  # Diagnostics of foreign firmware stay out of the record.
+        except Exception as failure:
+            if run.cleanup_error is None:
+                raise
+            logger.warning("Firmware run %s: %s", run.id, type(failure).__name__)
+    if run.cleanup_error is not None:
+        raise run.cleanup_error
+
+
 def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id: str | None = None,
             ledger: Ledger | None = None) -> bool:
     """Execute the oldest queued run of a project, or this one. False if it is not there any more.
@@ -478,12 +502,5 @@ def run_one(store, name: str, origin: str, backend, turnstile: Turnstile, run_id
             run.fail()
             return True
     with suppress(execution.ContainerCleanupError), stack:  # It keeps the marker, for whoever cleans up later.
-        try:
-            run.serve(backend, marker, turnstile)
-        except Exception as error:
-            run.fail()  # Diagnostics of foreign firmware stay out of the record.
-            if isinstance(error, execution.ContainerCleanupError):
-                raise
-        if run.cleanup_error is not None:
-            raise run.cleanup_error
+        _serve(run, backend, marker, turnstile)
     return True

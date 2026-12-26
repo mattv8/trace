@@ -576,6 +576,42 @@ def test_an_input_while_the_emulator_is_cleared_away_is_refused_and_changes_no_r
     assert order == ["inputs", "clean-up"] and not asked
 
 
+def test_the_end_of_the_inputs_does_not_wait_for_a_pump_that_is_reading(tmp_path, monkeypatch):
+    store, ledger, item = prepared_runner(tmp_path, "experiment")
+    monkeypatch.setattr(checking, "check", lambda *_: {"status": "pass", "checks": []})
+    commands, end_inputs = Ledger.commands, Ledger.end_inputs
+    pumping, may_go_on, closed = threading.Event(), threading.Event(), threading.Event()
+
+    def held(self, run_id):
+        pumping.set()
+        assert may_go_on.wait(10)
+        return commands(self, run_id)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.accepted()
+        write_trace(root)
+        pump_thread = threading.Thread(target=pump, daemon=True)
+        pump_thread.start()
+        assert pumping.wait(10)
+        end = threading.Thread(target=allowance.emulator_ended, daemon=True)
+        end.start()
+        try:
+            assert closed.wait(5)
+            with pytest.raises(ValueError, match="experiment"):
+                ledger.inject(item["id"], 32, 1)
+            assert end.is_alive()  # What the pump still reads belongs to the record.
+        finally:
+            may_go_on.set()
+        end.join()
+        pump_thread.join()
+        return "engine"
+
+    monkeypatch.setattr(Ledger, "commands", held)
+    monkeypatch.setattr(Ledger, "end_inputs", lambda self, run_id: (end_inputs(self, run_id), closed.set()))
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert ledger.get(item["id"])["status"] == "pass"
+
+
 @pytest.mark.parametrize(("says_its_end", "failures"), [(True, 1), (True, 2), (False, 1)])
 def test_inputs_are_ended_before_the_checks_although_that_failed_before(tmp_path, monkeypatch, says_its_end, failures):
     store, ledger, item = prepared_runner(tmp_path, "experiment")
@@ -790,6 +826,91 @@ def test_a_stop_whose_container_could_not_be_removed_keeps_result_and_marker(tmp
     worker._reap_project("test", ledger.root, backend.reap)
     assert backend.reaped == [run] and not marker.exists()
     assert Reader(ledger.root).followed(run) == result
+
+
+@pytest.mark.parametrize("decided", [True, False])
+def test_the_marker_of_a_container_that_is_still_there_outlives_a_ledger_that_fails(tmp_path, monkeypatch, caplog, decided):
+    store, ledger, run = prepared(tmp_path, "start")
+    finish = Ledger.finish
+
+    def fail(*_args, **_kwargs):
+        raise sqlite3.OperationalError("private")
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, lab="")
+        allowance.accepted("engine")
+        if decided:
+            ledger.ask_to_stop(run, "B")
+            assert allowance.settle("STOPPED") == "STOPPED"
+        monkeypatch.setattr(Ledger, "finish", fail)
+        raise execution.ContainerCleanupError("private")
+
+    backend = FakeBackend(execute)
+    assert run_one(store, "test", "local", backend)
+    monkeypatch.setattr(Ledger, "finish", finish)
+    marker = ledger.root / ("trace-firmware-" + run)
+    assert marker.exists() and ledger.get(run)["status"] == "running"
+    assert "OperationalError" in caplog.text and "private" not in caplog.text
+    worker._reap_project("test", ledger.root, backend.reap)
+    assert backend.reaped == [run] and not marker.exists()
+    assert ending(ledger, run) == ("STOPPED" if decided else "INTERRUPTED")
+
+
+def test_a_qualification_whose_container_could_not_be_removed_keeps_its_marker(tmp_path):
+    store, ledger, item = prepared_runner(tmp_path, "qualification")
+
+    def fail(*_):
+        raise execution.ContainerCleanupError("private")
+
+    assert run_one(store, "test", "local", FakeBackend(fail))
+    assert ledger.get(item["id"])["status"] == "error"
+    assert (ledger.root / ("trace-firmware-" + item["id"])).exists()
+
+
+def test_a_failed_clean_up_loses_nothing_that_the_chip_has_seen(tmp_path):
+    store, ledger, run = prepared(tmp_path)
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root)
+        allowance.accepted("engine")
+        ledger.inject(run, 32, 0)
+        assert pump() == [b"I 32 0\n"]
+        with (root.path / "lab.events").open("a") as output:
+            output.write("I 60 32 0\n")
+        write_clock(root, 70)
+        ledger.ask_to_stop(run, "B")
+        assert allowance.settle("STOPPED") == "STOPPED"
+        raise execution.ContainerCleanupError("private")
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, "stopped")
+    assert {"at_ns": 60, "kind": "input", "gpio": 32, "level": 0} in ledger.trace(run)["events"]
+    assert Reader(ledger.root).followed(run)["work"]["reason"] is None
+    assert (ledger.root / ("trace-firmware-" + run)).exists()
+
+
+def test_a_container_that_goes_on_writing_does_not_hold_its_stopped_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "LAST_READING_SECONDS", 0.2)
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def endless(_recorder, partial):
+        while True:
+            yield [], b"."
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, lab="")
+        allowance.accepted("engine")
+        ledger.ask_to_stop(run, "B")
+        assert allowance.settle("STOPPED") == "STOPPED"
+        monkeypatch.setattr(runner.Recorder, "finish", endless)
+        raise execution.ContainerCleanupError("private")
+
+    result = []
+    thread = threading.Thread(target=lambda: result.append(run_one(store, "test", "local", FakeBackend(execute))), daemon=True)
+    thread.start()
+    thread.join(10)
+    assert result == [True]
+    check(ledger, run, "stopped")
 
 
 def test_recordings_are_paced_and_qualifications_are_not(tmp_path, monkeypatch):
