@@ -64,7 +64,7 @@ def validate_lock_pair(source_spec: dict, digests_spec: dict) -> None:
             assert set(digests) == DIGEST_FIELDS, (kind, arch)
             for value in digests.values():
                 assert HEX_SHA256.fullmatch(value), (kind, arch, value)
-                assert value != "0" * 64, (kind, arch)
+                assert len(set(value)) > 1, f"{kind}.{arch} still has a placeholder digest"
 
     if not source_spec["patches"]:
         assert digests_spec["installed"] == digests_spec["official"]
@@ -92,8 +92,8 @@ def test_source_and_digests_locks_are_separated_and_enforce_patch_digest_rules()
 
     patched_source = {**source_spec, "patches": [{"file": "0001-speed.patch", "sha256": "a" * 64}]}
     stale_digests = json.loads(json.dumps(digests_spec))
-    stale_digests["installed"]["amd64"]["ngspice_sha256"] = "b" * 64
-    stale_digests["installed"]["amd64"]["tree_sha256"] = "c" * 64
+    stale_digests["installed"]["amd64"]["ngspice_sha256"] = "ab" * 32
+    stale_digests["installed"]["amd64"]["tree_sha256"] = "cd" * 32
     stale_digests["installed"]["arm64"] = dict(stale_digests["official"]["arm64"])
     with pytest.raises(AssertionError, match=r"installed\.arm64\.ngspice_sha256"):
         validate_lock_pair(patched_source, stale_digests)
