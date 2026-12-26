@@ -40,7 +40,6 @@ LOOK_SECONDS = 1.0  # Between two looks at the queue of a project.
 LATE_SECONDS = 0.5  # A project whose look takes longer may be locked, and gets no emulator meanwhile.
 SEARCH_SECONDS = 0.5  # Between two questions to an emulator that does not answer yet.
 CONFIRM_SECONDS = 10.0
-PURGE_PAUSE_SECONDS = 0.05
 CLOSING_SECONDS = 8.0
 LOOKING_THREADS = 16
 RECONCILING_THREADS = 4
@@ -97,7 +96,7 @@ def _reap_project(name: str, root: Path, reap: Callable[[str], bool]) -> set[str
         ledger.expire(live)
         ledger.expire_queued(QUEUED_LIMIT_SECONDS)
     while ledger.purge():
-        time.sleep(PURGE_PAUSE_SECONDS)
+        pass
     return present
 
 
