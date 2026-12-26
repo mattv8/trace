@@ -201,6 +201,7 @@ class _Guest:
     seat: int | None = None
     free_since: float = 0.0
     path: Path | None = None  # Of the socket that was made for it.
+    listener: socket.socket | None = None  # That socket, until the emulator says that it has it.
 
 
 class Reception(threading.Thread):
@@ -307,6 +308,7 @@ class Reception(threading.Thread):
             guest.host = _host_that_asks(message)
             self._offer(guest)
         elif message == {"taken": guest.seat}:
+            guest.listener.close()  # Before anybody can call: from now on only the emulator has it.
             published = self._folder / seat_socket(guest.seat)
             os.rename(guest.path, published)
             guest.path, guest.until = published, None
@@ -324,16 +326,15 @@ class Reception(threading.Thread):
             return
         self._made += 1
         name = f".seat-{seat}.{self._made}"
-        listener = self._listen(name, _BACKLOG)
+        # Stays open here until the answer: macOS spoils a listening socket on its way that nobody else has open.
+        guest.listener = self._listen(name, _BACKLOG)
         guest.seat, guest.free_since, guest.path = seat, self._seating.take(seat), self._folder / name
         guest.until = time.monotonic() + ANSWER_SECONDS
         line = encode({"seat": seat})
         try:
-            sent = socket.send_fds(guest.connection, [line], [listener.fileno()])
+            sent = socket.send_fds(guest.connection, [line], [guest.listener.fileno()])
         except OSError:
             sent = 0
-        finally:
-            listener.close()
         if sent != len(line):
             self._dismiss(guest)
 
@@ -342,6 +343,7 @@ class Reception(threading.Thread):
         del self._guests[guest.connection]
         self._selector.unregister(guest.connection)
         if guest.seat is not None:
+            guest.listener.close()
             guest.path.unlink(missing_ok=True)
             self._seating.put_back(guest.seat, time.monotonic() if guest.until is None else guest.free_since)
         guest.connection.close()

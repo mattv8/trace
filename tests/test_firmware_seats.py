@@ -5,6 +5,7 @@ import errno
 import heapq
 import os
 import random
+import select
 import shutil
 import signal
 import socket
@@ -353,6 +354,51 @@ def test_a_seat_is_published_only_after_the_acknowledgement(shared, reception):
     guest.say({"taken": 1})
     wait_until(lambda: "seat-1.sock" in names_in(shared))
     assert (shared / "seat-1.sock").stat().st_mode & 0o777 == 0o600
+    guest.leave()
+
+
+def wake_the_clean_up_of_the_kernel():
+    """Closes a socket with a file in it that nobody has received."""
+    here, there = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    with open(os.devnull) as file:
+        socket.send_fds(here, [b"x"], [file.fileno()])
+    here.close()
+    there.close()
+    time.sleep(0.05)  # It works beside this process.
+
+
+def test_a_seat_that_is_received_late_works(shared, reception):
+    """The clean-up of macOS spoils a listening socket on its way when nobody else has it open."""
+    reception()
+    guest = Guest(shared)
+    guest.say({"schema": SCHEMA, "seat": True, "host": guest.host})
+    assert select.select([guest.connection], [], [], 10)[0]
+    time.sleep(0.05)  # Whatever the reception does after sending is done.
+    wake_the_clean_up_of_the_kernel()
+    message, (descriptor,) = seats.take_message(guest.connection, patience(10), seats._belonging_to_offer)
+    guest.listener = socket.socket(fileno=descriptor)
+    guest.say({"taken": message["seat"]})
+    wait_until(lambda: "seat-1.sock" in names_in(shared))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as caller:
+        caller.connect(str(shared / "seat-1.sock"))
+        caller.sendall(b"hello\n")
+        connection, _ = guest.listener.accept()
+        with connection:
+            connection.settimeout(0.3)
+            assert connection.recv(99) == b"hello\n"
+            with pytest.raises(TimeoutError):  # The caller is still there.
+                connection.recv(99)
+    guest.leave()
+
+
+def test_a_published_seat_belongs_to_the_emulator_alone(shared, reception):
+    reception()
+    guest = Guest(shared)
+    guest.sit()
+    wait_until(lambda: "seat-1.sock" in names_in(shared))
+    guest.listener.close()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as caller, pytest.raises(ConnectionRefusedError):
+        caller.connect(str(shared / "seat-1.sock"))
     guest.leave()
 
 
