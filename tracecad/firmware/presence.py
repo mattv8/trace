@@ -7,24 +7,26 @@ from contextlib import suppress
 from pathlib import Path
 
 _DIRECTORY = "firmware-workers"
-_ORIGINS = ("local", "hosted")
+# What a worker shows itself as. A server only finds workers that follow the same rules for its runs.
+_SHOWN_AS = {"local": "local", "hosted": "hosted-2"}
+_MOST_DIGITS = 9
 _FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
-def _origin(origin: str) -> str:
-    if origin not in _ORIGINS:
+def _shown_as(origin: str) -> str:
+    if origin not in _SHOWN_AS:
         raise ValueError("invalid origin")
-    return origin
+    return _SHOWN_AS[origin]
 
 
-def _locks(directory: Path, origin: str):
-    """Lock files of one origin, as readers scan them."""
+def _locks(directory: Path, shown_as: str):
+    """Lock files of one kind of worker, as readers scan them."""
     try:
         names = sorted(os.listdir(directory))
     except FileNotFoundError:
         return
     for name in names:
-        if name.startswith(origin + ".") and name.endswith(".lock"):
+        if name.startswith(shown_as + ".") and name.endswith(".lock"):
             yield directory / name
 
 
@@ -50,8 +52,13 @@ def _same_file(path: Path, descriptor: int) -> bool:
 
 def available(root: Path, origin: str) -> bool:
     """Return True while a live worker of this origin holds its lock; never waits."""
+    return places(root, origin) > 0
+
+
+def places(root: Path, origin: str) -> int:
+    """How many emulators the live worker of this origin serves, 0 without one; never waits."""
     directory = Path(root) / _DIRECTORY
-    for path in _locks(directory, _origin(origin)):
+    for path in _locks(directory, _shown_as(origin)):
         try:
             descriptor = os.open(path, _FLAGS)
         except FileNotFoundError:
@@ -59,18 +66,19 @@ def available(root: Path, origin: str) -> bool:
         try:
             fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
-            return True
+            return int(os.read(descriptor, _MOST_DIGITS) or 1)
         finally:
             os.close(descriptor)
-    return False
+    return 0
 
 
 class Lease:
     """The lock of one worker process, held while the worker is ready and released when it is not."""
 
-    def __init__(self, root: Path, origin: str):
+    def __init__(self, root: Path, origin: str, places: int = 1):
+        self._places = places
         self._directory = Path(root) / _DIRECTORY
-        self._origin = _origin(origin)
+        self._shown_as = _shown_as(origin)
         self._descriptor = None
         self._path = None
 
@@ -83,32 +91,44 @@ class Lease:
         if self.held:
             return
         self._directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        while True:
+        while not self.held:
             temporary = self._directory / f".{uuid.uuid4().hex}.tmp"
             descriptor = os.open(temporary, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                os.close(descriptor)
-                continue
-            if _same_file(temporary, descriptor):
-                break
-            os.close(descriptor)
-        path = self._directory / f"{self._origin}.{uuid.uuid4().hex}.lock"
+                self._publish(temporary, descriptor)
+            finally:
+                if not self.held:
+                    os.close(descriptor)
+                    with suppress(OSError):
+                        os.unlink(temporary)
+
+    def _publish(self, temporary: Path, descriptor: int) -> None:
+        """Somebody who removes stale files may have taken this one just before it was locked. Then nothing is held."""
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if not _same_file(temporary, descriptor):
+            return
+        os.write(descriptor, str(self._places).encode("ascii"))
+        path = self._directory / f"{self._shown_as}.{uuid.uuid4().hex}.lock"
         os.rename(temporary, path)
         self._descriptor, self._path = descriptor, path
 
     def release(self) -> None:
         if not self.held:
             return
-        with suppress(FileNotFoundError):
-            os.unlink(self._path)
-        os.close(self._descriptor)
+        descriptor, path = self._descriptor, self._path
         self._descriptor = self._path = None
+        try:
+            with suppress(FileNotFoundError):
+                os.unlink(path)
+        finally:
+            os.close(descriptor)
 
     def remove_stale(self) -> None:
         """Remove lock files of this origin, and leftovers of locks being created, that no live worker holds."""
-        candidates = [*_locks(self._directory, self._origin), *_pending(self._directory)]
+        candidates = [*_locks(self._directory, self._shown_as), *_pending(self._directory)]
         for path in candidates:
             if path == self._path:
                 continue

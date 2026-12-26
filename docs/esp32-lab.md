@@ -11,7 +11,7 @@ This guide covers the ESP32 firmware path: running a firmware build in an offlin
 - A project in the store with one supported ESP32 whose GPIO 25, 27 and 32 are connected. The garage example is one; [Getting a first result](#getting-a-first-result) shows how to make it.
 - For a networked run: a production build of the firmware, a network suite, and the simulator images. See [networked runs](#networked-runs).
 
-Firmware runs only from the local command line. The HTTP interface and the MCP interface never run firmware.
+The commands in this guide run only on the local command line, and their limits are fixed. To run firmware from the page, by an agent or with `tracecad firmware`, for as long as you allow, see [Firmware Lab](firmware-lab.md).
 
 ## Getting a first result
 
@@ -186,7 +186,7 @@ The command exits with:
 
 ### Run length
 
-The emulator accepts a virtual-time bound from 1 ns to 900 s. The pulse command uses 12 seconds. Each launch also has a wall-clock limit of 300 seconds. Neither value has a command option.
+For the commands in this guide the emulator accepts a virtual-time bound from 1 ns to 900 s. The pulse command uses 12 seconds. Each launch also has a wall-clock limit of 300 seconds. Neither value has a command option.
 
 ### What "unobserved" means
 

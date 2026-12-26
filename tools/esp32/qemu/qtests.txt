@@ -3,6 +3,7 @@ esp32-intmatrix-test
 trace-esp32-gpio-test
 trace-esp32-flash-read-test
 esp32-trace-end-test
+esp32-lab-clock-test
 trace-esp32-tap-test
 trace-esp32-rmt-test
 trace-esp32-clock-test

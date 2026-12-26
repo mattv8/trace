@@ -343,7 +343,7 @@ jobs:
             if [ "${#parent_list[@]}" -ne 3 ]; then
               echo "changed=true" >> "$GITHUB_OUTPUT"
             else
-              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/test_sim_private.py tests/coupling_fixtures.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
+              changes=$(git diff --name-only HEAD^1 HEAD -- .github/workflows/ci.yml docker docker-compose.yml .env.example tools/esp32/qemu tools/ngspice tracecad examples firmware/rmt_host firmware/esp32_guest tests/stack tests/test_coupling_native.py tests/coupling_fixtures.py tests/test_sim_private.py tools/renode tools/mcu apps/web pyproject.toml uv.lock LICENSE .dockerignore)
               if [ -n "$changes" ]; then
                 echo "changed=true" >> "$GITHUB_OUTPUT"
               else
@@ -503,6 +503,18 @@ jobs:
           wait "$pid1" || status=$?
           wait "$pid2" || status=$?
           exit "$status"
+      - name: Run a private model in the release image
+        if: steps.changes.outputs.changed == 'true'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          TRACE_NGSPICE_IMAGE=$(docker image inspect --format '{{.Id}}' trace:ci)
+          export TRACE_NGSPICE_IMAGE
+          uv run --frozen pytest -q -rs -p no:cacheprovider tests/test_sim_private.py | tee "$RUNNER_TEMP/private-model.log"
+          if grep -q '^SKIPPED' "$RUNNER_TEMP/private-model.log"; then
+            echo "::error::A test of the private model was skipped."
+            exit 1
+          fi
       - name: Report unchanged image inputs
         if: steps.changes.outputs.changed == 'false'
         run: echo "Image inputs unchanged; build not needed."
@@ -520,17 +532,11 @@ jobs:
           echo 'POSTGRES_PASSWORD=ci-dummy-password' >> "$RUNNER_TEMP/trace.env"
           docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml config --quiet
           docker compose -f docker/docker-compose.dev.yml config --quiet
-          cat > "$RUNNER_TEMP/image.yml" <<'EOF'
-          services:
-            web:
-              image: ${STACK_IMAGE:?}
-            worker:
-              image: ${STACK_IMAGE:?}
-            emulator:
-              image: ${STACK_IMAGE:?}
-          EOF
-          STACK_IMAGE=trace:ci docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml -f "$RUNNER_TEMP/image.yml" config --format json |
-            jq -e '[.services.web.image, .services.worker.image, .services.emulator.image] | all(. == "trace:ci")'
+          # Every service but the database can run another image, as in release.yml and tests/stack/run.sh.
+          docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml config --format json |
+            jq '{services: (.services | del(.db) | map_values({image: "trace:ci"}))}' > "$RUNNER_TEMP/image.json"
+          docker compose --env-file "$RUNNER_TEMP/trace.env" -f docker-compose.yml -f "$RUNNER_TEMP/image.json" config --format json |
+            jq -e '[.services | del(.db)[].image] | length > 2 and all(. == "trace:ci")'
       - run: shellcheck tests/check_readme_sync.sh docker/scripts/smoke.sh .github/scripts/*.sh tests/stack/*.sh tools/ngspice/*.sh
 
   # All 108 cases of docs/transfer-gate.md. Two workers leave each solver a physical core.

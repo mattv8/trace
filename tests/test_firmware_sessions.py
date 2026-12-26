@@ -25,7 +25,7 @@ def test_sessions_do_not_advance_evidence_transition_order(tmp_path):
             ledger.claim("local")
             ledger.finish(live["id"], "unknown", [], "")
             cancelled = session(ledger, "live")
-            ledger.cancel_queued(cancelled["id"], [])
+            ledger.ask_to_stop(cancelled["id"], "ann")
             abandoned = session(ledger, "start")
             ledger.claim("local")
             ledger.abandon(abandoned["id"])

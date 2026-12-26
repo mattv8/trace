@@ -76,6 +76,13 @@ def cpu_lanes() -> int:
         return 1
 
 
+def machine_cores() -> int:
+    """Physical or performance CPU cores that this process may use, whatever processor quota its container has."""
+    if sys.platform == "darwin":
+        return _darwin_performance_cores()
+    return _linux_physical_cores(_online_cpus(_allowed_cpus(), _SYS_CPU), _SYS_CPU)
+
+
 def solver_lanes() -> int:
     """Shared ceiling from CPU and configured memory. Occupied lanes still count toward it."""
     lanes = cpu_lanes()

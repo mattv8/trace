@@ -16,7 +16,7 @@ from tracecad.store import Store
 
 TOOLS = {
     "firmware_capabilities", "firmware_register", "firmware_build", "firmware_scenario",
-    "firmware_run", "firmware_status", "firmware_trace", "firmware_serial", "firmware_results",
+    "firmware_record", "firmware_run", "firmware_status", "firmware_trace", "firmware_serial", "firmware_results",
     "firmware_qualification", "firmware_chips", "firmware_declare",
 }
 
@@ -98,7 +98,7 @@ def test_non_programmable_schema_edit_restore_and_capabilities(tmp_path):
 def test_firmware_capabilities_have_project_permissions():
     assert {name: HOSTED_TOOLS[name] for name in TOOLS} == {
         "firmware_capabilities": "read", "firmware_register": "write", "firmware_build": "write",
-        "firmware_scenario": "write", "firmware_run": "run", "firmware_status": "read",
+        "firmware_scenario": "write", "firmware_record": "run", "firmware_run": "run", "firmware_status": "read",
         "firmware_trace": "read", "firmware_serial": "run", "firmware_results": "read",
         "firmware_qualification": "read", "firmware_chips": "read", "firmware_declare": "write",
     }
@@ -170,6 +170,7 @@ def test_real_firmware_workflow_over_mcp(tmp_path):
     from tracecad.firmware.service import ledger_for
 
     class ProjectStore:
+        root = tmp_path
         revision = "a" * 32
 
         def __init__(self):

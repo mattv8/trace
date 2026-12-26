@@ -62,10 +62,14 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `#lab-firmware-instrument`, `#lab-firmware-idle`, `#lab-circuit-sidebar`, `#lab-result-header`,
   `#lab-firmware-devices`, `#firmware-run-columns`,
   `#lab-diagnostics` (last block of the result header), `#lab-run-details` (phones only).
-- Simulations that are not a result yet: `#lab-open-runs`, `#lab-open-runs-title`, `#lab-open-runs-more`,
+- Record, one per device: `#lab-record-seconds-<ref>`, `#lab-record-note-<ref>` (also its error).
+- Long records: `#lab-pin-span` (the select "Show" of the pins), `#firmware-serial-pages` (the form below the serial
+  output) and `#firmware-serial-part` (its number).
+- Runs that are not a result yet, in the part of Lab that is open: `#lab-open-runs`, `#lab-open-runs-title`, `#lab-open-runs-more`,
   `#lab-result-list-title`, `#lab-run-announce`. Time limit: `#lab-limit`, `#lab-limit-change`, `#lab-limit-minutes`,
   `#lab-limit-save`, `#lab-limit-cancel`, `#lab-limit-note`, `#lab-limit-error`, `#lab-limit-form` (an empty form beside
-  `#lab-settings`, so that Enter in the input starts no simulation).
+  `#lab-settings`, so that Enter in the input starts no simulation). `Lab` keeps one session for both parts. A part mounts
+  the list and the limit only while it is open, so these ids exist once.
 - Files hooks: `#package-overview`, `#package-path`, `[data-path-step]`, `[data-path-state]`,
   `#job-history`, `#job-files`, `#job-files-filter`, `#job-files-fallback`, `#job-files-pending`,
   `[data-file-group]`, `[data-files-layout]`, `[data-info-tip]` (each (i) popover). `[data-job-id]` on each file button
@@ -87,9 +91,9 @@ vendor's assets or branding, except the monochrome agent icons with their notice
   `[data-project-owner]`, `[data-project-access]`, `[data-run-id]` (each Inspect run row),
   `[data-revision]` (each Inspect revision row) and others the browser tests name.
 - Lab data hooks: `[data-mcu-ref]`, `[data-power-for]`, `[data-power-button]`, `[data-power-status]`,
-  `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
+  `[data-power-allow]`, `[data-record-for]`, `[data-record-button]`, `[data-run-list-toggle]`, `[data-firmware-gpio]`, `[data-serial-layer]`,
   `[data-firmware-run]`, `[data-firmware-workbench]`, `[data-firmware-devices]`, `[data-lab-result]`,
-  `[data-lab-run]` with `[data-run-kind]` (own, other, ended) and `[data-run-state]` (each open or ended simulation),
+  `[data-lab-run]` with `[data-run-kind]` (own, other, ended, live) and `[data-run-state]` (each open or ended simulation, each open firmware run),
   `[data-run-action]` (stop, raise, again, dismiss, show), `[data-io-ref]`, `[data-io-mark]`, `[data-upload-for]`.
 - Field ids. Strip: `#field-strip`, `#field-name`, `#field-legend`, `#field-play`, `#field-time`,
   `#field-peak`, `#field-status`, `#field-show`, `#field-show-lab`, `#field-announce`. View drawer:
@@ -368,6 +372,22 @@ button for its form.
   one folded row, at most three are in view. Order: own that work, own that wait, own that ended, those of others. A run that
   takes less than a second has no entry. A run that a person stopped takes two lines, with Run again as a link; every other
   end keeps its text and its button. From three ended ones on, Dismiss all stands beside the heading.
+- An open firmware run is an entry under "In progress" in the panel Runs, and a row there once it has ended, never both. The
+  entry is there with the answer to its start, and goes only when the page has the detail of the ended run, in one step
+  with its row. Neither depends on another list: a run stays findable behind any number of newer ones. Its name is a button that opens the record, which grows while the run works, so
+  `[data-firmware-run]` stands on the name, on "Show record" or on the row, once per run. How it ended stands in
+  `#firmware-run-summary` (`.lab-run-end`) with Run again. A live view is one line without a clock: the power bar has its
+  clock, Power off and more time. If the shown revision does not have its device, and so no bar, Power off stands in the line.
+- Firmware runs have two times in seconds. The clock follows "Emulating…", the other one always says "Chip time". Chip times
+  are in seconds, computing times m:ss, limits in minutes. A run is emulated, never simulated or measured. A folded row has
+  room only for the share in percent.
+- What was chosen or started last stays on display, in whichever order the answers come.
+- A start whose answer is lost, or takes over 20 s, is never sent again by itself. The device stays busy and says "The server gave no answer. Checking whether the run started…" until the run is found or the server has twice known of none. A refusal can be repeated at once.
+- A refusal stands at the button that was pressed, with `role="alert"`: below Record in place of its note, below the power bar, below Run again, in the device card for its scenarios. The field beside Record is not `aria-invalid` for it. At Record, Run again and Power on it scrolls into view when it comes, without the focus.
+- Ended firmware runs stand in the order of their end, whose age they show; the top one of this revision opens by default, never one of an older revision. Beside an open run nothing says that there are no runs. The head of a record names its time: Ended, Started or Added.
+- The pins of a record above 10,000 events are drawn from marks. Where changes are closer than 3px a lane has a filled band
+  (`.lab-pin-busy`) instead of lines. A level that nobody has seen is never drawn.
+- A run that waits says for what: a free emulator, its turn on the processors, or what must end first.
 - A run and its result are named by bench, corner and signal ("hot-plug, hot, sine 3.1 GHz"). Entries of the same name add the
   time of their start, also in the names of their buttons.
 - Below 720px the entry of a run that was just started scrolls into view, without the focus, unless the person has scrolled.
@@ -380,7 +400,7 @@ button for its form.
   "about". The limit stands in an entry until there is an estimate, and after that only if it is not the project's.
 - The time limit is always in minutes. `#lab-run-announce` speaks for own runs only, once each, and always
   names the run. Clock, reached value and
-  percent are never announced. After Stop the focus is on the entry, never on Run again.
+  percent are never announced. After Stop the focus is on the entry, or on the row of a firmware run, never on Run again.
 - The line of the fields stays one line, as high with a button as without. Below 480px of its own width it leaves out
   `.field-status-extra`. Fields that the limit cut short have a warning dot in front.
 - Everything on display (picture, legend, Places, readings, probes, impedance, validity) belongs to one finished calculation:

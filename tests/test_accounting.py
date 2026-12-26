@@ -300,7 +300,8 @@ def test_firmware_user_limit_reconciles_completed_runs(firmware_projects, accoun
             lab.register(name, revision, "U1", flash)
             lab.scenario(name, revision, "U1", {"id": "functional", "end_ns": 100})
         first = lab.run("project", revision, "U1", "functional")
-        lab.run("second", revision, "U1", "functional")
+        for _ in range(3):
+            lab.run("second", revision, "U1", "functional")
         with pytest.raises(RuntimeError, match="too many pending firmware runs"):
             lab.run("second", revision, "U1", "functional")
         ledger = ledger_for(firmware_projects, "project")
@@ -308,8 +309,8 @@ def test_firmware_user_limit_reconciles_completed_runs(firmware_projects, accoun
         ledger.finish(first["id"], "unknown", [], "test")
         lab.run("second", revision, "U1", "functional")
     with connect(account.db) as conn:
-        assert conn.execute("SELECT count(*) AS n FROM job_usage WHERE job_kind LIKE 'firmware:%%'").fetchone()["n"] == 3
-        assert conn.execute("SELECT count(*) AS n FROM audit_events WHERE action='firmware.run'").fetchone()["n"] == 3
+        assert conn.execute("SELECT count(*) AS n FROM job_usage WHERE job_kind LIKE 'firmware:%%'").fetchone()["n"] == 5
+        assert conn.execute("SELECT count(*) AS n FROM audit_events WHERE action='firmware.run'").fetchone()["n"] == 5
         assert conn.execute("SELECT status FROM job_usage WHERE job_id=%s", (first["id"],)).fetchone()["status"] == "ready"
 
 
@@ -368,7 +369,8 @@ def test_firmware_pending_limit_is_atomic_and_per_user(firmware_projects, accoun
         for name in ("project", "second"):
             lab.register(name, revision, "U1", flash)
             lab.scenario(name, revision, "U1", {"id": "functional", "end_ns": 100})
-        lab.run("project", revision, "U1", "functional")
+        for _ in range(3):
+            lab.run("project", revision, "U1", "functional")
     barrier = threading.Barrier(2)
     outcomes = []
 
@@ -870,7 +872,7 @@ def test_firmware_admission_waits_for_transfer_and_rejects_stale_owner(firmware_
     monkeypatch.setattr(projects, "connect", transfer_connect)
     monkeypatch.setattr(projects.notifications, "queue_project_transferred", lambda *args, **kwargs: "skipped")
     app = FastAPI()
-    projects.install(app)
+    projects.install(app, firmware_projects)
 
     def admission():
         try:

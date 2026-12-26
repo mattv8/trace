@@ -2,6 +2,7 @@
 tests/lab_run_texts.json holds both to them."""
 
 import math
+from datetime import UTC, datetime
 from typing import Protocol
 
 MINUTE, HOUR, DAY = 60, 3600, 86400
@@ -37,6 +38,10 @@ def _up(value: float, step: float) -> float:
 
 def _amount(value: float, unit: str) -> str:
     return f"{value:g} {unit}{'' if value == 1 else 's'}"
+
+
+def iso_text(moment: float | None) -> str | None:
+    return moment and datetime.fromtimestamp(moment, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
 def clock_text(seconds: float) -> str:
@@ -86,21 +91,26 @@ def _down(value: float, decimals: int) -> str:
     return f"{math.floor(value * 10**decimals * (1 + 1e-9)) / 10**decimals:.{decimals}f}"
 
 
+def part_text(value: float, end: float, unit: str) -> str:
+    """'4.0 of 10 ms', always to a hundredth of the end."""
+    decimals = max(0, -math.floor(math.log10(end / 100) + 1e-9))
+    whole = f"{end:.{decimals}f}"
+    return f"{_down(value, decimals)} of {whole.rstrip('0').rstrip('.') if decimals else whole} {unit}"
+
+
 def reached_text(reached: Place) -> str:
-    """'4.0 of 10 ms', always to a hundredth of the end. A sweep need not start at zero, so it says its share."""
+    """How far a run is on its axis. A sweep need not start at zero, so it says its share."""
     if reached.axis != "s":
         return f"{_down(100 * reached.share, 0)} %"
     scale, unit = next(((scale, unit) for scale, unit in PREFIXES if reached.end >= scale * (1 - 1e-9)), PREFIXES[-1])
-    end = reached.end / scale
-    decimals = max(0, -math.floor(math.log10(end / 100) + 1e-9))
-    return f"{_down(reached.value / scale, decimals)} of {round(end, decimals):g} {unit}"
+    return part_text(reached.value / scale, reached.end / scale, unit)
 
 
 def _millions(samples: int) -> str:
     return f"{samples / 1e6:.1f} million" if samples >= 1e6 else f"{samples:,}"
 
 
-def _limit_text(at: str, needed: int | None, max_seconds: float) -> str:
+def limit_text(at: str, needed: int | None, max_seconds: float) -> str:
     whole = "How long the whole run takes is unknown." if needed is None else f"The whole run needs {about_text(needed)}."
     return f"The {limit_name(max_seconds)} ended it{at}. {whole}"
 
@@ -125,7 +135,7 @@ def ended_text(code: str, reached: Place | None, seconds: float, max_seconds: fl
         case "STOPPED":
             return f"Stopped{at}{',' if at else ''} after {clock_text(seconds)}. There is no result."
         case "LIMIT":
-            return _limit_text(at, needs_seconds(reached, seconds), max_seconds)
+            return limit_text(at, needs_seconds(reached, seconds), max_seconds)
         case "DISK":
             return f"The disk of the server is nearly full, so it was ended{at}."
         case "MEMORY" if needed_samples is not None and room_samples is not None:

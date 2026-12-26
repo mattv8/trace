@@ -322,6 +322,17 @@ def test_quota_of_one_point_five_processors_and_mount_matching(tmp_path: Path, m
     assert host.solver_lanes() == 1
 
 
+def test_cores_of_the_machine_count_without_the_quota_of_the_container(tmp_path, monkeypatch):
+    paths = _fake_linux(tmp_path, monkeypatch, set(range(8)))
+    _write_siblings(paths.sys_cpu, {cpu: f"{cpu % 4},{cpu % 4 + 4}" for cpu in range(8)})
+    (paths.cgroup_root / "cpu.max").write_text("200000 100000")
+    assert host.cpu_lanes() == 2
+    assert host.machine_cores() == 4
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(host, "_darwin_performance_cores", lambda: 12)
+    assert host.machine_cores() == 12
+
+
 def test_memory_of_512_mb_one_core_unreadable_files_and_py312_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

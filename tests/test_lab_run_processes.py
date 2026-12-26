@@ -168,11 +168,14 @@ def test_a_lock_file_has_its_name_only_once_it_is_locked(tmp_path, monkeypatch):
     owner = rows.Owner(store)
     assert seen == [(False, False)]
     assert rows.is_alive(store, owner.id)
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], close_fds=False)
-    owner._lock.close()
-    assert not rows.is_alive(store, owner.id), "no child holds it"
-    child.kill()
-    child.wait()
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], close_fds=False)
+    try:
+        owner._lock.close()
+        # The child lives on without the lock. Popen can return a moment before the child has closed its copy.
+        until(lambda: not rows.is_alive(store, owner.id))
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_the_server_says_that_it_restarted(store, program):

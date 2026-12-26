@@ -97,12 +97,19 @@ services:
     command: ["tracecad", "worker"]
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      TRACE_EMULATOR_DIR: /run/trace-emulator
+      # One folder for each emulator below, in their order.
+      TRACE_EMULATOR_DIR: /run/trace-emulator:/run/trace-emulator-2:/run/trace-emulator-3:/run/trace-emulator-4:/run/trace-emulator-5:/run/trace-emulator-6:/run/trace-emulator-7
     # Workers execute project tools without network access.
     network_mode: none
     volumes:
       - trace-data:/data
       - firmware-runs:/run/trace-emulator
+      - firmware-runs-2:/run/trace-emulator-2
+      - firmware-runs-3:/run/trace-emulator-3
+      - firmware-runs-4:/run/trace-emulator-4
+      - firmware-runs-5:/run/trace-emulator-5
+      - firmware-runs-6:/run/trace-emulator-6
+      - firmware-runs-7:/run/trace-emulator-7
     read_only: true
     tmpfs:
       - /tmp:size=1g
@@ -119,11 +126,13 @@ services:
       retries: 12
       start_period: 5s
 
-  emulator:
+  # Each emulator has one run at a time, so this many work side by side. For one more, add a block here, a volume below,
+  # and its folder and mount to `worker`.
+  emulator: &emulator
     image: hub.docker.visnovsky.us/library/trace:latest
     # The service ends after each run on purpose, so every run gets a fresh container.
     restart: unless-stopped
-    # Runs firmware in the patched emulator. No network, no project data, one run at a time.
+    # Runs firmware in the patched emulator. No network, no project data.
     command: ["python", "-m", "tracecad.firmware.emulator_service"]
     network_mode: none
     environment:
@@ -139,24 +148,48 @@ services:
     mem_limit: 512m
     cpus: 2
     pids_limit: 128
-    ulimits:
-      fsize: 16777216
+    stop_grace_period: 15s
     healthcheck:
       test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
-      interval: 5s
+      interval: 30s
       timeout: 5s
-      retries: 12
-      start_period: 5s
+      retries: 3
+      start_period: 30s
+
+  emulator-2:
+    <<: *emulator
+    volumes: [firmware-runs-2:/run/trace-emulator]
+  emulator-3:
+    <<: *emulator
+    volumes: [firmware-runs-3:/run/trace-emulator]
+  emulator-4:
+    <<: *emulator
+    volumes: [firmware-runs-4:/run/trace-emulator]
+  emulator-5:
+    <<: *emulator
+    volumes: [firmware-runs-5:/run/trace-emulator]
+  emulator-6:
+    <<: *emulator
+    volumes: [firmware-runs-6:/run/trace-emulator]
+  emulator-7:
+    <<: *emulator
+    volumes: [firmware-runs-7:/run/trace-emulator]
 
 volumes:
   trace-data:
   identity-data:
-  firmware-runs:
+  firmware-runs: &firmware-runs
     driver: local
     driver_opts:
       type: tmpfs
       device: tmpfs
       o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
+  firmware-runs-2: *firmware-runs
+  firmware-runs-3: *firmware-runs
+  firmware-runs-4: *firmware-runs
+  firmware-runs-5: *firmware-runs
+  firmware-runs-6: *firmware-runs
+  firmware-runs-7: *firmware-runs
 
 networks:
   trace:

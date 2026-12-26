@@ -89,12 +89,22 @@ the backup made before the upgrade with its matching image and Compose file.
 
 ### Upgrade to a release with firmware runs
 
-Firmware runs need the `emulator` service, which an image update alone does not
+Firmware runs need the `emulator` services, which an image update alone does not
 add. Replace `docker-compose.yml` with the file from the release you install,
-keep `.env`, then pull and start as above. Use the matching release image.
-An older image has no emulator service, so `docker compose up -d --wait` fails
-with the new file. The old file with the new image keeps working; firmware runs
-are refused until you replace it.
+keep `.env`, then pull and start as above. Always use the image and the file of the
+same release, also when you go back to a backup. Images before v0.19.0 have no
+emulator service, so `docker compose up -d --wait` fails with the new file. If the
+Compose file of a release has a single `emulator` and no `emulator-2`, its worker knows
+one emulator only, so its image refuses firmware runs with the new file. An old file
+without `emulator` keeps working with the new image; firmware runs are refused until you
+replace it. An old file with a single `emulator`
+also keeps working, but [everything waits for a long run](#firmware-runs) until you
+[add emulators](#add-emulators).
+
+Stored runs and results stay. Runs that wait during the update start after it. A run
+that works while `worker` is replaced ends as interrupted and keeps what it recorded.
+Reload pages that were open during the update. An old page can miss the last part of
+what a powered-on device printed, although the record has it.
 
 Package checks also change: packages made before this version must be made
 again, and an ordinary IC needs a classification before a package is accepted.
@@ -189,25 +199,25 @@ file, set `TRACE_IMAGE` in the restored `.env` to the reference in
 
 Otherwise use a `compose.override.yml` beside the restored `docker-compose.yml`;
 Compose loads it automatically. If that file already exists, don't run this
-command: set `image` for the three services in it instead, replacing any
+command: set `image` for every service but the database in it instead, replacing any
 existing `image` lines. With `backup` set to the backup directory, run:
 
 ```sh
 image=$(cat "$backup/image-digest.txt") &&
-cat > compose.override.yml <<EOF
-services:
-  web:
-    image: $image
-  worker:
-    image: $image
-  emulator:
-    image: $image
-EOF
+services=$(docker compose config --services | grep -vxE 'db|identity-db') &&
+{
+  echo "services:"
+  echo "$services" | while read -r service; do
+    printf '  %s:\n    image: %s\n' "$service" "$image"
+  done
+} > compose.override.yml
 ```
+
+It names `web`, `worker` and every `emulator` service of the restored file.
 
 **Before returning to the latest release, undo this**, or the site silently stays
 on the restored image. Delete the override only if you created it for the
-restore; if it holds other settings, remove just the three `image` lines. If you
+restore; if it holds other settings, remove just the `image` lines. If you
 set `TRACE_IMAGE`, remove it from `.env`. Then follow [Update](#update).
 
 ### Rehearse a restore
@@ -242,7 +252,7 @@ docker compose -p rehearsal up -d --wait
 
 Check sign-in, membership, the current revision and an artifact, then delete
 the rehearsal and its volumes with `docker compose -p rehearsal down -v`. The
-`emulator` service has no data of its own; a firmware run in the rehearsal is
+`emulator` services have no data of their own; a firmware run in the rehearsal is
 optional.
 
 ### Restore the live site
@@ -260,8 +270,8 @@ docker compose config --format json | jq -r '.volumes[].name'
 
 [Select the backup image](#select-the-backup-image-for-a-restore) before any
 `up` or `run`. The printed volumes are `trace-data` and `identity-data`, which
-hold the data the backup restores, and `firmware-runs`, the emulator's shared
-folder. `firmware-runs` holds nothing to keep. Remove `trace-data` and
+hold the data the backup restores, and `firmware-runs`, `firmware-runs-2` and so on,
+the folders that `worker` shares with the emulators. These hold nothing to keep. Remove `trace-data` and
 `identity-data` with `docker volume rm` (with the project prefix Compose prints),
 then load the backup:
 
@@ -341,16 +351,205 @@ and history. Treat local CLI and stdio access to the volume as privileged.
 
 ## Firmware runs
 
-Firmware Lab runs firmware in the `emulator` service, which is separate from
-`web` and `worker`. It runs the patched QEMU for one firmware at a time. It has
-no network, no Docker socket and no project data: it mounts only the
-`firmware-runs` volume, which it shares with `worker`. The service exits after
-each run on purpose, so every run gets a fresh container. The restart policy
-starts it again, and `docker compose ps` shows short uptimes for `emulator`.
+Firmware Lab runs firmware in the `emulator` services, which are separate from
+`web` and `worker`. Each one runs the patched QEMU for one firmware at a time, so as
+many runs work side by side as there are emulators. The supplied Compose file has
+seven. An emulator has no network, no Docker socket and no project data: it mounts
+only a volume of its own, `firmware-runs`, `firmware-runs-2` and so on, which it
+shares with `worker`. The service exits after each run on purpose, so every run gets
+a fresh container. The restart policy starts it again, and `docker compose ps` shows
+short uptimes for the emulators.
 
 To see whether runs are available, read `available` in the response of
 `GET /api/projects/{name}/firmware/capabilities`. It is `true` while the
-firmware worker can reach the emulator.
+firmware worker can reach at least one emulator. `places` in
+`GET /api/projects/{name}/lab/runs` is the number of emulators that the worker serves.
+
+How long a run may work is the [time limit of the project](firmware-lab.md#time-limit-progress-and-stop),
+10 minutes by default, without an upper bound. So a run can take hours, and the
+number of emulators decides what has to wait for it.
+
+### What works at the same time
+
+Trace shares out the emulators by their number:
+
+| Emulators | For long runs and live views | For short runs | For qualification runs and impedance |
+|---|---|---|---|
+| 1 | one for everything, one after the other | | |
+| 2 | the first | the same one | the second, in turn |
+| 3 to 5 | all but two | one | one, in turn |
+| 6 and more | all but three | one | one each |
+
+A short run is a recording or an experiment of at most 10 seconds of chip time. A live
+view is a device that is on. Impedance is the calculation for the nets of a board, which
+also runs in an emulator service.
+
+This is what starts at once beside long runs, also when those belong to other members.
+"At once" means a few seconds, or up to 12 more if the emulator has just ended a very
+short run.
+
+| Emulators | Long runs at the same time, and of one member | A short run | A live view | Impedance | A qualification run |
+|---|---|---|---|---|---|
+| 7 | 3, and 2 | yes | yes, also beside two long runs of one's own | yes, from 11 processor cores on | yes, from 11 processor cores on |
+| 6 | 2, and 1 | yes | yes, also beside a long run of one's own | yes, from 10 processor cores on | yes, from 10 processor cores on |
+| 5 | 2, and 1 | yes | yes, also beside a long run of one's own | after a qualification run | after an impedance calculation |
+| 4 | 1 | yes | yes, for a member without a long run | after a qualification run | after an impedance calculation |
+| 3 | 1 | yes | **when the long run ends** | after a qualification run | after an impedance calculation |
+| 2 | 1 | **when the long run ends** | **when the long run ends** | after a qualification run | after an impedance calculation |
+| 1 | 1 | **when the long run ends** | **when the long run ends** | **when the long run ends** | **when the long run ends** |
+
+Each further emulator allows one more long run. From four emulators on, long runs always
+leave one emulator for a live view, and one member never holds all those for long runs and
+live views. A second short run waits for the first. From five emulators on it may use a free
+one for long runs, if nobody waits for that and its member could still have a live view
+beside it. An impedance calculation gives up after 5 minutes of waiting and says
+so, which happens only with a single emulator or if its emulator does not run.
+
+**Processors.** Long runs share the processors that the rest leaves free, and take turns
+if there are too few. A run that gives way is paused and keeps its emulator. Short runs,
+live views and impedance do not wait for a processor, except beside a qualification run:
+
+- A qualification run has a fixed limit of 2 minutes, so Trace keeps the machine free for it.
+  While it works, all long runs pause, on any machine, and their time limit stands still. It
+  begins once they stand still, and lasts 130 seconds at most.
+- On a machine with N physical processor cores, at most N - 5 live views, short runs and
+  impedance calculations work beside it, and none with five cores or fewer. Short runs above
+  that number pause meanwhile.
+- A live view cannot pause. The qualification run waits while more of them are on than may
+  work beside it, and a new live view may have to wait for its end.
+- With fewer cores than the table names, a qualification run and an impedance calculation
+  take turns, so one waits for the other. Each emulator above seven needs one core more.
+- Trace cannot keep other programs on the machine from working. If they slow a qualification
+  run down so much that it needs more than its 2 minutes, it ends with an error that gives
+  its time and this limit.
+
+**What can wait for hours:**
+
+- A long run, while as many long runs as the table allows are working. Trace does not end
+  one to make room.
+- A live view, when other live views and long runs hold all the emulators for them.
+- A short run, when the run before it has little chip time but computes for very long. The
+  time limit of its project ends that at the latest.
+- A qualification run, on a small machine, while too many live views are on.
+
+The list of runs says what a run waits for, and owners and editors of its project can stop
+any run.
+
+### Add emulators
+
+Replace `docker-compose.yml` with the file from the newest release, as in
+[Update](#update). If you keep a file of your own, add these lines from it. They are for
+an image of the same release, and they give you seven emulators.
+
+1. In `worker`, under `environment`, replace `TRACE_EMULATOR_DIR`:
+
+   ```yaml
+         # One folder for each emulator below, in their order.
+         TRACE_EMULATOR_DIR: /run/trace-emulator:/run/trace-emulator-2:/run/trace-emulator-3:/run/trace-emulator-4:/run/trace-emulator-5:/run/trace-emulator-6:/run/trace-emulator-7
+   ```
+
+2. In `worker`, under `volumes`, replace the line of `firmware-runs`:
+
+   ```yaml
+         - firmware-runs:/run/trace-emulator
+         - firmware-runs-2:/run/trace-emulator-2
+         - firmware-runs-3:/run/trace-emulator-3
+         - firmware-runs-4:/run/trace-emulator-4
+         - firmware-runs-5:/run/trace-emulator-5
+         - firmware-runs-6:/run/trace-emulator-6
+         - firmware-runs-7:/run/trace-emulator-7
+   ```
+
+3. Under `services`, replace the whole `emulator` block. The new one has no
+   `ulimits`, because these would end every run at 16 MiB of output:
+
+   ```yaml
+     # Each emulator has one run at a time, so this many work side by side. For one more, add a block here, a volume below,
+     # and its folder and mount to `worker`.
+     emulator: &emulator
+       image: hub.docker.visnovsky.us/library/trace:latest
+       # The service ends after each run on purpose, so every run gets a fresh container.
+       restart: unless-stopped
+       # Runs firmware in the patched emulator. No network, no project data.
+       command: ["python", "-m", "tracecad.firmware.emulator_service"]
+       network_mode: none
+       environment:
+         TRACE_EMULATOR_DIR: /run/trace-emulator
+       volumes:
+         - firmware-runs:/run/trace-emulator
+       read_only: true
+       tmpfs:
+         - /tmp:size=16m,noexec,nosuid
+       cap_drop: [ALL]
+       security_opt:
+         - no-new-privileges:true
+       mem_limit: 512m
+       cpus: 2
+       pids_limit: 128
+       stop_grace_period: 15s
+       healthcheck:
+         test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
+         interval: 30s
+         timeout: 5s
+         retries: 3
+         start_period: 30s
+
+     emulator-2:
+       <<: *emulator
+       volumes: [firmware-runs-2:/run/trace-emulator]
+     emulator-3:
+       <<: *emulator
+       volumes: [firmware-runs-3:/run/trace-emulator]
+     emulator-4:
+       <<: *emulator
+       volumes: [firmware-runs-4:/run/trace-emulator]
+     emulator-5:
+       <<: *emulator
+       volumes: [firmware-runs-5:/run/trace-emulator]
+     emulator-6:
+       <<: *emulator
+       volumes: [firmware-runs-6:/run/trace-emulator]
+     emulator-7:
+       <<: *emulator
+       volumes: [firmware-runs-7:/run/trace-emulator]
+   ```
+
+4. Under `volumes` at the end of the file, replace `firmware-runs`:
+
+   ```yaml
+     firmware-runs: &firmware-runs
+       driver: local
+       driver_opts:
+         type: tmpfs
+         device: tmpfs
+         o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
+     firmware-runs-2: *firmware-runs
+     firmware-runs-3: *firmware-runs
+     firmware-runs-4: *firmware-runs
+     firmware-runs-5: *firmware-runs
+     firmware-runs-6: *firmware-runs
+     firmware-runs-7: *firmware-runs
+   ```
+
+5. Start it. This replaces `worker`, so a run that works ends as interrupted:
+
+   ```sh
+   docker compose up -d --wait --wait-timeout 180
+   ```
+
+`docker compose ps` then lists `emulator` to `emulator-7` as healthy, and `places` in
+`GET /api/projects/{name}/lab/runs` is 7.
+
+For an eighth, continue all four lists with `-8`: a folder at the end of
+`TRACE_EMULATOR_DIR`, a mount in `worker`, a block `emulator-8` with its own volume, and
+that volume. For fewer, remove the last ones from all four lists. The folders have to stand
+in the order of the emulators.
+
+Seven idle emulators need 11 to 16 MiB of memory each and together 2 to 3 % of one
+processor core (measured on a server with 10 cores). One that works may use two
+processors and 512 MiB of memory. A run that needs more memory ends alone; the others go on.
+
+### Storage, proxies and restarts
 
 Firmware build and register requests allow up to 22,416,048 bytes (about
 22 MB). A reverse proxy in front of Trace may need a larger body limit.
@@ -358,9 +557,11 @@ Stored serial output can contain anything the firmware prints, including
 credentials; protect the project store and its backups accordingly. Live
 serial output is stored in the project folder in the same way.
 
-A powered-on device is a live session on the same `emulator` service, which
-runs one firmware at a time. While a device is on, other runs wait for up to a
-minute. The live view asks for updates with requests that wait up to 10
+The records of long runs count towards the 512 MiB of [firmware storage](firmware-lab.md#hosted-limits)
+of the project's owner, and a run ends when these are full. Once its emulator has written more than 5 MiB, a run also ends
+when less than 1 GiB is free on the disk. Its record stays in both cases.
+
+The live view of a powered-on device asks for updates with requests that wait up to 10
 seconds, so a reverse proxy must allow longer than that. The usual 60-second
 read timeout (nginx's default) is enough.
 
@@ -373,19 +574,24 @@ store, so they include the live serial output and the simulation results.
 Project notes are stored in the project folder, in `notes`: up to 500 notes per
 project, each of at most 8,000 characters. The backups include them.
 
-Without the emulator, a run is refused with "Firmware runs are not available on
-this server." Everything else keeps working. A queued run that no worker takes
-ends as an error after 24 hours.
+Without an emulator, a run is refused with "Firmware runs are not available on
+this server." Everything else keeps working. A run that waits ends as an error once no
+worker has seen it for 24 hours.
 
-If the worker is killed during a run, that run ends as an error and new runs pause
-for about two and a half minutes: the worker first makes sure that nothing of the
-interrupted run is left. A normal stop or restart does not cause this pause.
+A restart of `web` ends no firmware run. A restart or update of `worker` ends those that
+work. They are shown as interrupted and keep what they recorded; runs that wait start
+afterwards. Look at the open runs, or wait, before you update.
+
+If the worker is killed during a run, the next one does not use the emulator of that
+run for about two and a half minutes: it first makes sure that nothing of the interrupted run is
+left. The other emulators go on at once. With a single one, new runs wait that long. A normal
+stop or restart does not cause this pause.
 
 ## Long simulations
 
-How long a simulation or field calculation may take is a
+How long a simulation, a field calculation or a [firmware run](#firmware-runs) may take is a
 [setting of each project](simulation.md#long-simulations), 10 minutes by default, without
-an upper bound. What this means for the server:
+an upper bound. What this means for `web` and its simulations:
 
 - **Side by side:** `web` runs as many simulations at once as its processors and memory
   allow, two with the supplied limits. The others wait. Long ones take turns.

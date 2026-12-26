@@ -23,6 +23,40 @@ def test_held_lock_is_available_and_release_is_immediate(tmp_path):
     assert not list((tmp_path / "firmware-workers").iterdir())
 
 
+def test_a_worker_says_how_many_emulators_it_serves_as_long_as_it_lives(tmp_path):
+    lease = presence.Lease(tmp_path, "hosted", places=12)
+    assert presence.places(tmp_path, "hosted") == 0
+    lease.hold()
+    assert presence.places(tmp_path, "hosted") == 12
+    lease.release()
+    assert presence.places(tmp_path, "hosted") == 0
+
+
+@pytest.mark.parametrize("step", ["write", "rename"])
+def test_a_full_disk_leaves_neither_a_file_nor_an_open_lock(tmp_path, monkeypatch, step):
+    lease = presence.Lease(tmp_path, "hosted")
+    before = len(os.listdir("/dev/fd"))
+    with monkeypatch.context() as patch:
+        patch.setattr(presence.os, step, lambda *_: (_ for _ in ()).throw(OSError(28, "full")))
+        for _ in range(3):
+            with pytest.raises(OSError, match="full"):
+                lease.hold()
+    assert not lease.held
+    assert not list((tmp_path / "firmware-workers").iterdir())
+    assert len(os.listdir("/dev/fd")) == before
+    lease.hold()
+    assert presence.available(tmp_path, "hosted")
+
+
+def test_a_lock_is_free_even_if_its_file_cannot_be_removed(tmp_path, monkeypatch):
+    lease = presence.Lease(tmp_path, "hosted")
+    lease.hold()
+    monkeypatch.setattr(presence.os, "unlink", lambda *_: (_ for _ in ()).throw(PermissionError("private")))
+    with pytest.raises(PermissionError):
+        lease.release()
+    assert not lease.held and not presence.available(tmp_path, "hosted")
+
+
 def test_lock_is_released_when_the_holder_process_dies(tmp_path):
     code = (
         "import sys, time\n"
@@ -45,11 +79,11 @@ def test_lock_is_released_when_the_holder_process_dies(tmp_path):
 def test_stale_locks_are_removed_by_the_next_worker_only(tmp_path):
     directory = tmp_path / "firmware-workers"
     directory.mkdir()
-    stale = directory / ("hosted." + "a" * 32 + ".lock")
+    stale = directory / ("hosted-2." + "a" * 32 + ".lock")
     stale.write_text("")
     live = presence.Lease(tmp_path, "hosted")
     live.hold()
-    other = directory / ("hosted." + "b" * 32 + ".lock")
+    other = directory / ("hosted-2." + "b" * 32 + ".lock")
     other.write_text("")
     presence.Lease(tmp_path, "hosted").remove_stale()
     assert not stale.exists() and not other.exists()
@@ -76,7 +110,7 @@ def test_a_lock_is_never_visible_under_a_scanned_name_before_it_is_locked(tmp_pa
     monkeypatch.setattr(presence.fcntl, "flock", checking)
     presence.Lease(tmp_path, "hosted").hold()
     assert seen
-    assert all(not any(name.startswith("hosted.") for name in names) for names in seen)
+    assert all(not any(name.startswith("hosted") for name in names) for names in seen)
 
 
 def test_remove_stale_leaves_a_lock_that_is_being_taken_and_removes_it_later(tmp_path):
