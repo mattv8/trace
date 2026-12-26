@@ -34,7 +34,7 @@ const SHORTEST_LIVE_AXIS_NS = 1_000_000_000
 const NO_MARKS: FirmwareMark[] = []
 
 function recordStateOf({ run, record, hasFailed, session }: Pick<Options, 'run' | 'record' | 'hasFailed' | 'session'>): RecordState {
-  const isKnown = record || session || run.status === 'queued'
+  const isKnown = record || (session ? session.isRecordKnown : run.status === 'queued')
   return isKnown ? 'known' : hasFailed ? 'failed' : 'loading'
 }
 

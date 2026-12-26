@@ -3,7 +3,7 @@ import { abortableWait } from './abortableWait'
 import { ApiError } from './api'
 import type { createApi } from './api'
 import type { FirmwareRun } from './firmwareLive'
-import { follow, goneSession, newSession } from './liveSession'
+import { follow, foundSession, goneSession, newSession } from './liveSession'
 import type { LiveSession } from './liveSession'
 
 type Options = { api: ReturnType<typeof createApi>; name: string; onUnauthorized(error: unknown): void }
@@ -45,17 +45,16 @@ export function useLiveSession({ api, name, onUnauthorized }: Options): {
     setSession(value)
     notify()
   }
-  function startFollowing(run: { id: string; ref: string; revision: string }) {
+  function startFollowing(start: LiveSession) {
     cancel()
     const version = generation.current
     const abort = new AbortController()
     controller.current = abort
-    const start = newSession(run)
     publish(start)
     void follow({
       session: start, signal: abort.signal,
-      poll: (cursor, signal) => api.firmwareLivePoll(name, run.id, cursor, signal),
-      marks: (fromNs, signal) => api.firmwareMarks(name, run.id, { fromNs, toNs: Number.MAX_SAFE_INTEGER }, signal),
+      poll: (cursor, signal) => api.firmwareLivePoll(name, start.runId, cursor, signal),
+      marks: (fromNs, signal) => api.firmwareMarks(name, start.runId, { fromNs, toNs: Number.MAX_SAFE_INTEGER }, signal),
       onChange: value => { if (valid(version)) publish(value) },
       wait: abortableWait, now: Date.now,
     }).then(result => {
@@ -93,7 +92,7 @@ export function useLiveSession({ api, name, onUnauthorized }: Options): {
     try {
       const run = await api.firmwareLive(name, { expected: revision, ref })
       if (!valid(version)) return null
-      startFollowing(run)
+      startFollowing(newSession(run))
       version = generation.current
       return run
     } catch (error) {
@@ -141,7 +140,7 @@ export function useLiveSession({ api, name, onUnauthorized }: Options): {
       if (!valid(version)) return null
       const run = await api.firmwareLive(name, { expected: previous.revision, ref: previous.ref })
       if (!valid(version)) return null
-      startFollowing(run)
+      startFollowing(newSession(run))
       version = generation.current
       return run
     } catch (error) {
@@ -153,7 +152,7 @@ export function useLiveSession({ api, name, onUnauthorized }: Options): {
   }
   function resume(run: { id: string; ref: string; revision: string }) {
     if (!mounted.current || action.current || (controller.current && current.current?.runId === run.id)) return
-    startFollowing(run)
+    startFollowing(foundSession(run))
   }
   useEffect(() => {
     mounted.current = true

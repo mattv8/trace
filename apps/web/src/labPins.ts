@@ -4,6 +4,7 @@ import { laneKey } from './pinRecord'
 
 /** Whether anything is known of what a run recorded. */
 export type RecordState = 'loading' | 'failed' | 'known'
+export const RECORD_WORDS = { loading: 'Loading the record…', failed: 'The record could not be loaded.' }
 
 export type PinEvent = FirmwareEvent & { pin?: number; mv?: number }
 export type PinLevel = 0 | 1 | 'Z' | 'X'

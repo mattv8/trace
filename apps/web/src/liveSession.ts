@@ -10,6 +10,8 @@ const ANSWERS_BEFORE_CATCHING_UP = 8
 
 export type LiveSession = {
   runId: string; ref: string; revision: string
+  /** False for a session that was found again, until its first answer says what it recorded so far. */
+  isRecordKnown: boolean
   phase: SessionPhase; status: string; checks: FirmwareRun['checks']
   record: LiveRecord; serial: SerialTail
   eventsNext: number; serialBytes: number
@@ -17,12 +19,18 @@ export type LiveSession = {
   injectable: number[]; lost: boolean
 }
 
+/** A session that was just started here, so nothing is recorded yet. */
 export function newSession(run: { id: string; ref: string; revision: string }): LiveSession {
   return {
-    runId: run.id, ref: run.ref, revision: run.revision, phase: 'waiting', status: 'queued', checks: [],
+    runId: run.id, ref: run.ref, revision: run.revision, isRecordKnown: true, phase: 'waiting', status: 'queued', checks: [],
     record: EMPTY_LIVE_RECORD, serial: EMPTY_TAIL, eventsNext: 0, serialBytes: 0,
     elapsedMs: null, measuredAt: 0, limitMs: 0, injectable: [], lost: false,
   }
+}
+
+/** A session that was started earlier or by somebody else. */
+export function foundSession(run: { id: string; ref: string; revision: string }): LiveSession {
+  return { ...newSession(run), isRecordKnown: false }
 }
 
 export function goneSession(session: LiveSession): LiveSession {
@@ -34,7 +42,7 @@ export function applyAnswer(session: LiveSession, answer: FirmwareLiveAnswer, no
   if (answer.next < session.eventsNext || (answer.serial && answer.serial.next < session.serial.next)) throw new Error('Invalid session cursor.')
   const reached = answer.more ? lastEventTime(answer.events) : answer.session?.reached_ns ?? 0
   return {
-    ...session,
+    ...session, isRecordKnown: true,
     phase: answer.phase, status: answer.run.status, checks: answer.run.checks,
     record: appendLive(session.record, answer.events, reached),
     serial: answer.serial_allowed && answer.serial ? nextTail(session.serial, answer.serial) : session.serial,

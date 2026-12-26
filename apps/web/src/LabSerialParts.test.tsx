@@ -2,6 +2,7 @@ import { flushSync } from 'react-dom'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LabSerial, type SerialPages } from './LabSerial.tsx'
+import { createTestPage } from './reactTestPage'
 
 const terminal = vi.hoisted(() => ({ place: '', text: '' }))
 /** Like the real one: writes later, ends at the newest line, and tells when it has written. */
@@ -22,50 +23,17 @@ class FakeTerminal {
   }
 }
 vi.mock('@xterm/xterm', () => ({ Terminal: FakeTerminal }))
-vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} } }))
+vi.mock('@xterm/addon-fit', () => ({ FitAddon: class { fit() {} proposeDimensions() {} } }))
 vi.mock('@xterm/xterm/css/xterm.css', () => ({}))
 
-type Handlers = Record<string, (event?: unknown) => void> & { children?: unknown }
-/** As much of a page as React needs to put this component into it. */
-class FakeNode {
-  childNodes: FakeNode[] = []
-  parentNode: FakeNode | null = null
-  style: Record<string, string> = {}
-  namespaceURI = 'http://www.w3.org/1999/xhtml'
-  ownerDocument: unknown
-  tagName: string
-  constructor(readonly nodeType: number, readonly nodeName: string, public data = '') { this.tagName = nodeName; this.ownerDocument = page }
-  appendChild(child: FakeNode) { child.remove(); child.parentNode = this; this.childNodes.push(child); return child }
-  insertBefore(child: FakeNode, before: FakeNode) { child.remove(); child.parentNode = this; this.childNodes.splice(this.childNodes.indexOf(before), 0, child); return child }
-  removeChild(child: FakeNode) { this.childNodes = this.childNodes.filter(other => other !== child); child.parentNode = null; return child }
-  remove() { this.parentNode?.removeChild(this) }
-  set textContent(text: string) { this.childNodes = []; if (text) this.appendChild(new FakeNode(3, '#text', text)) }
-  set nodeValue(text: string) { this.data = text }
-  setAttribute() {}
-  removeAttribute() {}
-  addEventListener() {}
-  all(): FakeNode[] { return [this, ...this.childNodes.flatMap(child => child.all())] }
-  get text(): string { return this.data + this.childNodes.map(child => child.text).join('') }
-  get handlers(): Handlers { return (this as unknown as Record<string, Handlers>)[Object.keys(this).find(key => key.startsWith('__reactProps$'))!] }
-}
-const page: Record<string, unknown> = {
-  nodeType: 9, activeElement: null, addEventListener: () => {},
-  createElement: (name: string) => new FakeNode(1, name.toUpperCase()), createTextNode: (text: string) => new FakeNode(3, '#text', text),
-}
-
-const someTasks = () => new Promise(done => { setTimeout(done, 40) })
+const { globals, place, someTasks, press, type } = createTestPage()
 let root: Root
-let place: FakeNode
 let asked: number[]
 
 beforeEach(() => {
-  vi.stubGlobal('window', { document: page, HTMLIFrameElement: class {}, setTimeout, clearTimeout })
-  vi.stubGlobal('document', page)
-  vi.stubGlobal('getComputedStyle', () => ({ color: 'rgb(1, 2, 3)', getPropertyValue: () => 'mono' }))
-  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  for (const [name, value] of Object.entries(globals)) vi.stubGlobal(name, value)
   Object.assign(terminal, { place: '', text: '' })
   asked = []
-  place = new FakeNode(1, 'DIV')
   root = createRoot(place as unknown as Element)
 })
 afterEach(async () => { root.unmount(); await someTasks(); vi.unstubAllGlobals() })
@@ -73,13 +41,6 @@ afterEach(async () => { root.unmount(); await someTasks(); vi.unstubAllGlobals()
 async function show(part: number, { text = `text of part ${part}`, allowed = true, ...pages }: Partial<SerialPages> & { text?: string; allowed?: boolean } = {}) {
   const shown: SerialPages = { part, count: 5, wanted: null, hasProblem: false, onPart: next => asked.push(next), ...pages }
   root.render(<LabSerial text={text} live={false} caption="" allowed={allowed} resolvedTheme="light" pages={shown} />)
-  await someTasks()
-}
-const press = (name: string) => place.all().find(node => node.nodeName === 'BUTTON' && node.text === name)!.handlers.onClick()
-async function type(value: string) {
-  place.all().find(node => node.nodeName === 'INPUT')!.handlers.onChange({ target: { value } })
-  await someTasks()
-  place.all().find(node => node.nodeName === 'FORM')!.handlers.onSubmit({ preventDefault: () => {} })
   await someTasks()
 }
 

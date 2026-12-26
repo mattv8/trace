@@ -1,5 +1,6 @@
 import type { FirmwareRun, FirmwareSerial, SessionPhase } from './firmwareLive'
 import type { LiveSession } from './liveSession'
+import { RECORD_WORDS } from './labPins'
 import { formatBytes, serialNote } from './labSerial'
 import { isOpen, type RunSerial } from './runData'
 import { heldBytes, partCount, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
@@ -16,8 +17,8 @@ const COMPLETE = 'Complete text, not on the time axis'
 const AS_PRINTED = 'As the firmware prints it'
 const NO_TEXT = { text: '', live: false, caption: COMPLETE, note: '' }
 
-export type SerialText = { text?: string; tail?: SerialTail; live: boolean; caption: string; note: string }
-type SerialInput = { session: LiveSession | null; serial: RunSerial | null; run: Pick<FirmwareRun, 'kind' | 'status'>; loading: boolean }
+export type SerialText = { text?: string; tail?: SerialTail; live: boolean; caption: string; note: string; isLoading?: boolean }
+type SerialInput = { session: LiveSession | null; serial: RunSerial | null; run: Pick<FirmwareRun, 'kind' | 'status'>; loading: boolean; /** Whether the run could not be loaded. */ hasFailed: boolean }
 
 function growingText(tail: SerialTail, bytes: number): SerialText {
   const isCut = (tail.blocks[0]?.from ?? 0) > 0
@@ -32,12 +33,15 @@ function storedText({ text, bytes, truncated }: FirmwareSerial): SerialText {
 }
 
 /** The text of a run, but for the parts of one that is too long to show at once. */
-export function serialView({ session, serial, run, loading }: SerialInput): SerialText {
-  if (session && session.phase !== 'off') return growingText(session.serial, session.serialBytes)
+export function serialView({ session, serial, run, loading, hasFailed }: SerialInput): SerialText {
+  const known = session?.isRecordKnown ? session : null
+  if (known && known.phase !== 'off') return growingText(known.serial, known.serialBytes)
   if (serial && 'stored' in serial) return storedText(serial.stored)
   if (serial) return isOpen(run) ? growingText(serial.tail, serial.bytes)
     : { tail: serial.tail, live: false, caption: COMPLETE, note: serialNote(heldBytes(serial.tail), serial.bytes, false, false) }
-  if (loading) return session ? { tail: session.serial, live: false, caption: COMPLETE, note: '' } : NO_TEXT
+  if (known && (loading || hasFailed)) return { tail: known.serial, live: false, caption: COMPLETE, note: '' }
+  if (hasFailed) return { ...NO_TEXT, caption: RECORD_WORDS.failed }
+  if (session ? !known : loading && run.status !== 'queued') return { ...NO_TEXT, caption: RECORD_WORDS.loading, isLoading: true }
   if (!isOpen(run)) return { ...NO_TEXT, note: serialNote(0, 0, false, false) }
   return run.kind === 'qualification'
     ? { ...NO_TEXT, note: 'Serial output appears when the run has finished.' }

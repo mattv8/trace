@@ -109,7 +109,7 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   } : undefined
   const boardState: BoardState = { readings, live: following, pressed, blocked, onPress, onRelease, restart }
   const choose = (change: Partial<typeof chosen>) => setChosen({ runId, position, partNs, ...change })
-  const serial = serialView({ session: followed, serial: data?.serial ?? null, run, loading: loaded.loading || (!!followed && !data && followed.phase === 'off') })
+  const serial = serialView({ session: followed, serial: data?.serial ?? null, run, loading: loaded.loading || (!!followed && !data && followed.phase === 'off'), hasFailed: !!loaded.problem })
 
   return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} /> : null}

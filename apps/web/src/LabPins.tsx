@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { FirmwareMark } from './firmwareLive'
-import { buildLanes, laneWord, levelAt, levelWord, partLengths, partWord, seconds, ticks, voltageAt, LIVE_WINDOW_NS, type PinEvent, type PinLabel, type PinLevel, type PinMode, type PinPicture, type RecordState } from './labPins'
+import { buildLanes, laneWord, levelAt, levelWord, partLengths, partWord, seconds, ticks, voltageAt, LIVE_WINDOW_NS, RECORD_WORDS, type PinEvent, type PinLabel, type PinLevel, type PinMode, type PinPicture, type RecordState } from './labPins'
 import { digitalPath, drawEvents, drawMarks, eventsAtMarks, laneX, NARROWEST_CHANGE_PX, voltagePath, type LaneDrawing, type TimeRange } from './pinDrawing'
 import { countUntil, eventsAt, timeAfter, timeBefore, type Stretch } from './pinRecord'
 import './LabPins.css'
@@ -74,8 +74,7 @@ function useLaneWidth() {
 }
 
 function wordsWithoutLanes({ recordState, mode }: Pick<Props, 'recordState' | 'mode'>): string {
-  if (recordState === 'loading') return 'Loading the record…'
-  if (recordState === 'failed') return 'The record could not be loaded.'
+  if (recordState !== 'known') return RECORD_WORDS[recordState]
   return mode === 'ended' ? 'No pin changes recorded.' : 'Nothing is recorded yet.'
 }
 
