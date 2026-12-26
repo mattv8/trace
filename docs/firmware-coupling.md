@@ -222,7 +222,7 @@ Trace settles what is uncertain in the ways that this table lists, and requires 
 | Where an input or the enable switches | The earliest and the latest valid point. Every direction of every input varies on its own. |
 | What the chip finds at an input that lies between its two switching points when it starts | Low and high, for every input and every start on its own. Nothing of what the input was before counts, because it was off. |
 | How soon the chip notices a low enable | At once, and after `minimum_low_s`. |
-| Which of two changes comes first, if they are closer than twice the tolerance | Either one. At a start, the chip finds the new value or sees it change just after. At a switch-off, it misses the change or has had twice the tolerance to answer it. A settled pair keeps its order while the loop closes, even if a third change comes near. If the closed loop still has all three close together, the result is inconclusive. |
+| Which of two changes comes first, if they are closer than twice the tolerance | Either one, and an order counts as tried only if a loop credited with it places both crossings. At a start, the chip finds the new value or sees it change just after. At a switch-off, it misses the change or has had twice the tolerance to answer it. A settled pair keeps its order while the loop closes, even if a third change comes near. If the closed loop still has all three close together, the result is inconclusive. |
 | A pad the emulator cannot state | Low, released and high, as near as the emulator's record allows, for every time at which this happens on its own. Neither the chip's inputs nor a check may notice the difference. |
 | Every output while the chip runs below its range | All low, and all high, in the nominal loop. This is a sensitivity test and proves nothing about what the chip does then. |
 | Chips between the extremes | A sample of `budget.chips` chips, each with its own switching points, its own time to notice a low enable and its own levels on unknown pads. |
@@ -231,7 +231,7 @@ Trace settles what is uncertain in the ways that this table lists, and requires 
 
 The first five settle each other in all combinations: a loop that opens something new is followed by loops that settle
 that, too, with everything else as it is there. At the end Trace compares what the loops left open with what was settled,
-and the loops on which the verdict rests with those that were judged. A rest makes the result inconclusive. Each loop is
+and the loops on which the verdict rests with those that were judged. A rest makes the result inconclusive. Which changes count as the same in two loops is set out in [which events are the same](#which-events-are-the-same). Each loop is
 judged like the first one, by its circuit, its checks, its doubts and its resets.
 
 What has no such list of outcomes makes the result inconclusive at once: more than two changes at nearly the same time,
@@ -259,7 +259,7 @@ To the unseen part comes what the firmware of a loop was not told:
 
 Trace solves the circuit again with moved outputs, and every check has to keep its status:
 
-1. At the corrected times. Every change moves by its own error, as the finer loop shows it. If another loop has a change that the
+1. At the corrected times. Every matched change moves by its own error, as the finer loop shows it. If another loop has a change that the
    nominal one or the finer one does not have, it can be off by `known_to_s`, either way.
 2. Around these times, with several changes moved at once by the unseen part: all earlier, all later, all pulses longer, all
    shorter, and the same with every other pulse against the rest and with each output against all others. Two changes that
@@ -278,7 +278,7 @@ proof. A check that only fails if several pulses change at the same time can be 
 shortest pulse. No metric of a bench asks for that, only an adapter with checks of its own can.
 
 If only one of the two solvers' own loops has a change, and `known_to_s` can bring that into the run, the result is inconclusive:
-the checks were never asked about a run with this change and without it.
+the checks were never asked about a run with this change and without it. Trace names such a change as a one-sided change in the reasons.
 
 The chip has to see the same edges, too. So with each moved circuit its inputs, its enable and its supply must leave their
 guaranteed levels as often as before. And in every loop Trace compares the distances at the corrected times with the unseen
@@ -288,14 +288,6 @@ small, the result is inconclusive and names it.
 
 Two changes farther apart than twice the tolerance can still be closer than their estimated error. Trace does not try the
 opposite order in that gap, so the result is inconclusive.
-
-When the raw crossing sequences differ and the firmware histories cannot confirm which crossing is the same, Trace also checks
-these distances without the signed correction, using the largest observed timing shift in its error allowance. Matching by
-number can still miss an input crossing lost in one place and gained in another when the raw or reported sequences agree again.
-A variant that switches an output more often can borrow the correction of a different edge, and a below-range spell can borrow
-the correction of a spell in another boot. A hidden crossing can also change the identity of a pair so its variant never takes
-the requested order. A check can pass wrongly if it depends on that order or a borrowed correction moves it far enough from a
-limit: in constructed cases an output borrowed 6 µs and a below-range spell borrowed 600 µs.
 
 **The length of an emulated boot depends on nanoseconds of the enable.** In the finer loop, events after boot moved by
 57 µs in the pump example and 200 µs in the garage with contact feedback. Events that move together keep their distance
@@ -311,6 +303,34 @@ that is as exact.
 An event that no output of the chip causes, such as a comparator that flips on a source, does not move: it is as exact as in
 a bench without firmware. If it flips at 200.0 µs and really would at 200.9 µs, a limit at 200.5 µs passes unless the finer
 solver shows the difference, so look at `switching_s` and use a shorter step for such a check.
+
+### Which events are the same
+
+Trace compares the events of one solve with those of another: the nominal loop, the finer loop, and each variant.
+It takes two events to be the same only when all of these hold:
+
+- **Same causes so far.** Both solves had the same outputs and told the firmware the same on and off times, up to that event.
+- **Same crossing.** A variant's settled crossing of an input or the enable lies within the window where it can fall, or it is placed.
+- **Confirmed by the corrected solve.** The nominal loop's corrected solve reproduces the crossing within `tolerance_s`.
+- **Within tolerance.** The variant moves the event by no more than the declared `tolerance_s`.
+- **Outputs by reaction.** An output is matched by its reaction, the last told input before it, and by the nearest
+  counterpart in the same state.
+- **Low-voltage periods by start.** A period below the supply range is matched by its starting crossing, in the same boot.
+- **Orders by placement.** An order counts as tried only if a loop credited with it places the two crossings. The placed
+  times are the physical switch times. Gating after switch-off is allowed.
+
+Where one of these fails, Trace adds a reason, and the corner ends without a verdict. The reasons are:
+
+- **one-sided change:** a change that only one loop has, and that can enter the run;
+- **distance without the correction:** a distance checked without the correction it would borrow, using the largest
+  observed timing shift instead;
+- **pad correction not attributed:** a pad correction that cannot be attributed to a change at that time on its GPIO;
+- **low-voltage period without a counterpart:** a period below the supply range with no match in the same boot;
+- **order nobody tried:** an order that no loop placed.
+
+These reasons add to the earlier reading. The earlier reading and its reasons are unchanged.
+
+All of this is simulation and emulation. It is not a measurement on hardware.
 
 ### When each edge causes the next
 
@@ -385,6 +405,22 @@ these cases, **not** 5 µs absolute timing accuracy.
   that the finer loop misses. `known_to_s` can underestimate it.
 - errors in the times at which the chip's own supply current (`supply.current`) switches on and off.
 - anything that no check of the bench asks for. Only without checks must every event stay the same.
+
+### What stays open
+
+These are limits of the matching above that remain open.
+
+- A change that jumps twice, so that its three times lie on one line through the three output positions, passes the
+  corrected-solve test.
+- Solves with moved pads compare edges by value and position.
+- A balanced replacement on a variant's input channel, after its first output difference, is not detected.
+- In a variant loop, a pad keeps the correction of the nominal loop's pad unless its reaction shows that they differ. A
+  reaction that cannot be mapped at all, for example because an input moved across the pad, is not such evidence.
+- The corrected solve keeps the nominal loop's supply current, which follows the told on and off times.
+- ESP32 outputs caused by timers are matched by the input they follow, not by a proven cause.
+- A pulse that really moves with its output is told apart from a replacement only by the corrected solve.
+- The order of three close changes near a reset is unchanged. The low corner in
+  [Losing power during a door command](#losing-power-during-a-door-command) has no verdict for that reason.
 
 ### What a verdict assumes
 
