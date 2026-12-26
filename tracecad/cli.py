@@ -240,6 +240,20 @@ def _lab(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace
         raise SystemExit(1)
 
 
+def _firmware(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace) -> None:
+    from .firmware.command import run
+    from .lab_runs.answers import Unavailable
+
+    try:
+        status = run(store, args)
+    except Unavailable as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(1) from None
+    except (ValueError, RuntimeError, FileNotFoundError) as error:
+        parser.error(str(error))
+    raise SystemExit(status)
+
+
 def _lab_runs(store: Store, args: argparse.Namespace) -> dict:
     import asyncio
 
@@ -409,10 +423,29 @@ def main() -> None:
     bench.add_argument("--max-seconds", type=float, metavar="N", help="Time limit of this run; needs --settings. "
                                                                       "Without it the project's limit holds, 600 by default")
     manage = bench.add_mutually_exclusive_group()
-    manage.add_argument("--runs", action="store_true", help="List waiting and running simulations, and those that ended without a result")
-    manage.add_argument("--stop", metavar="RUN", help="Stop a simulation, also one of the page or of an agent")
-    manage.add_argument("--limit", type=float, metavar="N", help="Set how many seconds each simulation and each field "
-                                                                 "calculation of the project may take, at least 10")
+    manage.add_argument("--runs", action="store_true", help="List waiting and running simulations and firmware runs, and those that ended early")
+    manage.add_argument("--stop", metavar="RUN", help="Stop a simulation or a firmware run (fw-...), also one of the page or of an agent")
+    manage.add_argument("--limit", type=float, metavar="N", help="Set how many seconds each simulation, field calculation "
+                                                                 "and firmware run of the project may take, at least 10")
+    firmware = commands.add_parser("firmware", help="Run firmware on the emulated chip, follow a run and read its record")
+    firmware.add_argument("name")
+    actions = firmware.add_subparsers(dest="action", required=True)
+    record = actions.add_parser("record", help="Run the assigned firmware from power-on and record its pins and serial output")
+    record.add_argument("ref", help="The module, such as U1")
+    record.add_argument("--chip-seconds", type=float, metavar="N", help="How long to run, in seconds of the chip's own time; 10 by default")
+    scenario = actions.add_parser("run", help="Run a saved scenario as a qualification")
+    scenario.add_argument("ref", help="The module, such as U1")
+    scenario.add_argument("scenario")
+    scenario.add_argument("--experiment", action="store_true",
+                          help="Run it as an experiment: no evidence, and it may last longer than 60 s of chip time")
+    status = actions.add_parser("status", help="Say how far a run is, or how it ended")
+    status.add_argument("run")
+    status.add_argument("--wait", action="store_true", help="Wait for its end")
+    trace = actions.add_parser("trace", help="Print the recorded pin events, one JSON object per line")
+    trace.add_argument("run")
+    trace.add_argument("--from", type=float, default=0, metavar="S", dest="from_seconds", help="Begin at this chip time, in seconds")
+    serial = actions.add_parser("serial", help="Print what the firmware wrote to its serial port")
+    serial.add_argument("run")
     fields = commands.add_parser("fields", help="Rank currents, losses and fields on the copper for a stored Lab result")
     fields.add_argument("name")
     fields.add_argument("--result", metavar="ID", help="Defaults to the newest result")
@@ -527,6 +560,8 @@ def main() -> None:
                 adopt(db, store, args.project, args.email)
         case "lab":
             _lab(parser, store, args)
+        case "firmware":
+            _firmware(parser, store, args)
         case "fields":
             _fields(parser, store, args)
         case "couple" | "study":

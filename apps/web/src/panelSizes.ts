@@ -5,6 +5,8 @@ const EVENTS_MIN_PX = 140;
 const EVENTS_MAX_PX = 480;
 const EVENTS_DEFAULT_PX = 220;
 const BOARD_MIN_CANVAS_PX = 160;
+/** An entry of an open run fits below the heading and the time limit. */
+const FIRMWARE_RUNS_MIN_PX = 240;
 
 export type ResizeUnit = 'pixels' | 'percent';
 export interface SplitBounds {
@@ -161,7 +163,7 @@ export function notesComposerBounds({ panelHeight, toolbarHeight, viewportWidth 
 
 export function labFirmwareRunsBounds({ containerWidth, budgetHeight }: { containerWidth: number; budgetHeight: number }): SplitBounds {
   const min = 160;
-  const rawMax = budgetHeight - GUTTER_PX - 160;
+  const rawMax = budgetHeight - GUTTER_PX - FIRMWARE_RUNS_MIN_PX;
   return pixelBounds({ available: containerWidth >= 960 && budgetHeight > 0, min, rawMax, defaultValue: clampSize(Math.round(budgetHeight * 0.5), min, Math.max(min, rawMax)), spanPx: budgetHeight });
 }
 

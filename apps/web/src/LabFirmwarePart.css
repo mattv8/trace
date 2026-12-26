@@ -18,8 +18,8 @@
   .lab-firmware-bench { position: sticky; top: 0; max-height: 100cqh; overflow-y: auto; align-content: start; }
   .lab-firmware-workbench[data-resizable='true'] { grid-template-columns: var(--lab-bench-size) var(--gap-panel) minmax(0, 1fr); column-gap: 0; }
   .lab-firmware-workbench[data-resizable='true'] > #lab-firmware-bench-resize { display: flex; }
-  .lab-firmware-bench[data-runs-resizable='true'] { display: grid; grid-template-rows: minmax(0, auto) var(--gap-panel) minmax(160px, 1fr); row-gap: 0; overflow: hidden; max-height: 100cqh; }
-  .lab-firmware-bench[data-runs-resized='true'] { height: 100cqh; grid-template-rows: minmax(0, var(--lab-devices-height)) var(--gap-panel) minmax(160px, 1fr); }
+  .lab-firmware-bench[data-runs-resizable='true'] { display: grid; grid-template-rows: minmax(0, auto) var(--gap-panel) minmax(240px, 1fr); row-gap: 0; overflow: hidden; max-height: 100cqh; }
+  .lab-firmware-bench[data-runs-resized='true'] { height: 100cqh; grid-template-rows: minmax(0, var(--lab-devices-height)) var(--gap-panel) minmax(240px, 1fr); }
   .lab-firmware-bench[data-runs-resizable='true'] > #lab-firmware-runs-resize { display: flex; }
   .lab-firmware-bench[data-runs-resizable='true'] > .lab-firmware-devices { min-height: 0; overflow-y: auto; }
   .lab-firmware-bench[data-runs-resized='true'] > .lab-firmware-devices { display: flex; flex-direction: column; }

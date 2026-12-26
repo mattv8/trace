@@ -11,7 +11,7 @@ from test_firmware_live import BASE, NAME, live, register, stop
 
 from tracecad.api import create_app
 from tracecad.firmware.live import LiveStore
-from tracecad.firmware.service import Lab, ledger_for
+from tracecad.firmware.service import Lab, _iso, ledger_for
 
 live_setup = test_firmware_live.setup
 
@@ -41,7 +41,7 @@ def test_live_phases_and_cursors(running, caplog):
     assert on["phase"] == "on"
     assert on["injectable"] == Lab(store, "local").status(NAME, run["id"])["injectable"]
     ledger.append(run["id"], [{"at_ns": i, "kind": "gpio", "gpio": 32, "level": "Z"} for i in range(600)])
-    state.append(run["id"], b"private serial")
+    ledger.record(run["id"], [], b"private serial")
     first = client.get(url).json()
     assert len(first["events"]) == 512 and first["more"]
     assert base64.b64decode(first["serial"]["data"]) == b"private serial"
@@ -75,11 +75,11 @@ def test_wait_returns_when_changed(running, change):
         if change == "event":
             ledger.append(run["id"], [{"at_ns": 1, "kind": "gpio", "gpio": 32, "level": 1}])
         elif change == "serial":
-            state.append(run["id"], b"secret")
+            ledger.record(run["id"], [], b"secret")
         elif change == "begin":
             state.begin(run["id"])
         elif change == "stop":
-            state.request_stop(run["id"])
+            ledger.ask_to_stop(run["id"], "ann")
         else:
             ledger.finish(run["id"], "unknown", [], "")
     timer = threading.Timer(0.3, update)
@@ -182,3 +182,66 @@ def test_cached_pins(running, monkeypatch):
     for _ in range(10):
         assert client.get(path(run)).status_code == 200
     assert len(calls) <= 1
+
+
+def test_session_follows_the_clock_and_the_limit_of_the_run(running):
+    _, _, client, run, ledger, state = running
+    ledger.claim("local")
+    waiting = client.get(path(run)).json()["session"]
+    assert (waiting["elapsed_ms"], waiting["limit_ms"], waiting["reached_ns"]) == (None, 600_000, None)
+    state.begin(run["id"])
+    ledger.exchange(run["id"], seconds=61.5, reached_ns=60_000_000_000)
+    ledger.raise_open(1200)
+    session = client.get(path(run)).json()["session"]
+    assert (session["elapsed_ms"], session["limit_ms"], session["reached_ns"]) == (61_500, 1_200_000, 60_000_000_000)
+    ledger.ask_to_stop(run["id"], "ann")
+    answer = client.get(path(run)).json()
+    assert answer["phase"] == "stopping" and answer["session"]["stopping"] is True
+
+
+@pytest.mark.parametrize("seconds", [1e308, 1e300, 1e13])
+def test_a_limit_beyond_all_clocks_is_shown_as_the_longest_one(running, seconds):
+    _, _, client, run, ledger, _ = running
+    response = client.post(f"/api/projects/{NAME}/lab/limit", json={"max_seconds": seconds})
+    assert response.status_code == 200, response.text
+    response = client.get(path(run))
+    assert response.status_code == 200
+    assert response.json()["session"]["limit_ms"] == 2**53 - 1
+    assert ledger.exchange(run["id"])["max_seconds"] == seconds
+
+
+def test_a_view_that_was_stopped_while_it_waited_has_an_end(running):
+    _, _, client, run, ledger, _ = running
+    assert client.get(path(run)).json()["session"]["ended"] is None
+    stop(client, run["id"])
+    session = client.get(path(run)).json()["session"]
+    finished = ledger.run_times([run["id"]])[run["id"]]["finished"]
+    assert session["ended"] == _iso(finished) is not None and session["elapsed_ms"] is None
+
+
+def test_long_output_comes_in_pages(running):
+    _, _, client, run, ledger, _ = running
+    ledger.claim("local")
+    sent = bytes(range(256)) * 700
+    ledger.record(run["id"], [], sent)
+    found, after, more = b"", 0, True
+    while more:
+        serial = client.get(path(run), params={"serial_after": after}).json()["serial"]
+        found += base64.b64decode(serial["data"])
+        after, more = serial["next"], serial["more"]
+        assert serial["bytes"] == len(sent) and serial["truncated"] is False
+    assert found == sent
+
+
+def test_a_session_of_an_older_version_keeps_its_output_and_its_limit(running):
+    _, _, client, run, ledger, state = running
+    ledger.claim("local")
+    ledger.finish(run["id"], "unknown", [{"kind": "session", "status": "unknown", "detail": "pin-limit", "elapsed_ms": 9}], "")
+    with sqlite3.connect(state.path) as db:
+        db.execute("UPDATE sessions SET serial=?, truncated=1", (b"kept",))
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("DROP TABLE work")
+    answer = client.get(path(run)).json()
+    assert base64.b64decode(answer["serial"]["data"]) == b"kept" and answer["serial"]["truncated"]
+    session = answer["session"]
+    assert (session["elapsed_ms"], session["limit_ms"], session["reason"], session["reached_ns"]) == (9, 60_000, "pin-limit", None)

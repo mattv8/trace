@@ -436,10 +436,11 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     async def lab_run_status(name: str, run_id: str | None = None, wait_s: float = 20, report: bool = False) -> dict[str, object]:
-        """Follow a simulation that takes longer than one call. Answers when its state changes, or after wait_s seconds
+        """Follow a simulation or a firmware run (an id that begins with fw-). Answers when its state changes, or after wait_s seconds
         (at most 25). Its time limit counts only while it works. Once it is done, answer holds what the tool that started
-        it would have returned; for lab_run that is a summary, or with report=true the full report with traces. Without
-        run_id: the open runs of the project, those that ended without a result in the last 24 hours, and the time limit."""
+        it would have returned; for lab_run that is a summary, or with report=true the full report with traces. A firmware run is done when it
+        ended by itself, whatever its checks say; answer has them, also after a stop. Without run_id: the open runs of the
+        project, those that ended early in the last 24 hours, and the time limit; firmware runs are listed as firmware."""
         if run_id is None:
             return await answers.look(answers.listing, store, name, with_private=not hosted)
         until = answers.deadline(wait_s)
@@ -457,15 +458,16 @@ def create_server(store: Store, *, hosted: bool = False, lookup=None) -> FastMCP
 
     @expose
     async def lab_run_stop(name: str, run_id: str) -> dict[str, object]:
-        """Stop a waiting or running simulation. It keeps nothing. One whose result is already being stored ends as done."""
+        """Stop a waiting or running simulation or firmware run. A simulation keeps nothing, and one whose result is already
+        being stored ends as done. A firmware run keeps what it recorded."""
         await answers.look(shown_row, name, run_id)
         row = await answers.stop(store, name, run_id)
         return {"run": await answers.look(answers.described, row)}
 
     @expose
     def lab_limit(name: str, max_seconds: Seconds, run_id: str | None = None) -> dict[str, float]:
-        """Set how many seconds each simulation and each field calculation of the project may take: at least 10, 600 by
-        default, no upper bound. What runs now and follows this number gets more time at once, never less. With run_id
+        """Set how many seconds each simulation, each field calculation and each firmware run of the project may take, except
+        a qualification of firmware, which keeps its 2 minutes: at least 10, 600 by default, no upper bound. What runs now and follows this number gets more time at once, never less. With run_id
         that run gets at least so much, and the project's number is only raised. lab_run_status names the present number."""
         if run_id is not None:
             shown_row(name, run_id)

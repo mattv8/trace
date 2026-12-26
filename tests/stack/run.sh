@@ -24,12 +24,9 @@ cleanup() {
   fi
   if [[ -n "$project" ]]; then
     if (( status != 0 )); then
-      "${active[@]}" logs --no-color db web worker >&2 || true
-      if [[ -f "$work/emulator.log" ]]; then
-        cat "$work/emulator.log" >&2 || true
-      else
-        "${compose[@]}" logs --no-color emulator >&2 || true
-      fi
+      # The logs of installations that a later step has replaced, then those of the present one with all its emulators.
+      cat "$work"/replaced-*.log >&2 2>/dev/null || true
+      "${active[@]}" logs --no-color >&2 || true
     fi
     "${active[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
     "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -65,20 +62,35 @@ PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); p
 TRACE_PUBLIC_URL="http://localhost:$PORT"
 TRACE_BIND_IP=127.0.0.1
 project="trace-stack-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
-cat > "$work/image.yml" <<'YAML'
-services:
-  web:
-    image: ${STACK_IMAGE:?}
-  worker:
-    image: ${STACK_IMAGE:?}
-  emulator:
-    image: ${STACK_IMAGE:?}
-YAML
-compose=(docker compose --env-file "$work/empty.env" --project-name "$project" --project-directory "$root" -f "$root/docker-compose.yml" -f "$work/image.yml")
+base=(docker compose --env-file "$work/empty.env" --project-name "$project" --project-directory "$root")
+compose=("${base[@]}" -f "$root/docker-compose.yml")
 active=("${compose[@]}")
 
-"${compose[@]}" config --format json |
-  jq -e --arg image "$STACK_IMAGE" '[.services.web.image, .services.worker.image, .services.emulator.image] | all(. == $image)' >/dev/null
+# Every service of a Compose file but the database runs the image under test.
+use_tested_image() {
+  local file=$1 override=$2
+  "${base[@]}" -f "$file" config --format json |
+    jq --arg image "$STACK_IMAGE" '{services: (.services | del(.db) | map_values({image: $image}))}' > "$override"
+  if ! "${base[@]}" -f "$file" -f "$override" config --format json |
+    jq -e --arg image "$STACK_IMAGE" '[.services | del(.db)[].image] | length > 2 and all(. == $image)' >/dev/null; then
+    echo "A service of $file does not run $STACK_IMAGE" >&2
+    return 1
+  fi
+}
+
+# Go on with another installation over the same data. The logs of the worker and the emulators would go with them.
+replace_with() {
+  local step=$1
+  shift
+  "${active[@]}" logs --no-color > "$work/replaced-$step.log" 2>&1
+  active=("$@")
+  "${active[@]}" up -d --wait --wait-timeout 180 --pull never --remove-orphans
+}
+
+use_tested_image "$root/docker-compose.yml" "$work/image.json"
+use_tested_image "$root/tests/stack/docker-compose.7dd3f5a.yml" "$work/one-image.json"
+compose+=(-f "$work/image.json")
+active=("${compose[@]}")
 
 if ! docker image inspect postgres:16 >/dev/null 2>&1; then
   for attempt in 1 2 3; do
@@ -93,22 +105,16 @@ printf '%s\n%s\n' "$STACK_PASSWORD" "$STACK_PASSWORD" |
   "${compose[@]}" exec -T web tracecad accounts bootstrap stack@example.test >"$work/bootstrap.log" 2>&1
 python3 "$root/tests/stack/client.py" "$parts" run
 
-"${compose[@]}" config --format json > "$work/compose.json"
-"${compose[@]}" logs --no-color emulator > "$work/emulator.log"
-python3 - "$work/compose.json" "$work/old.json" <<'PY'
-import json
-import sys
+# Who updates the image alone keeps the Compose file of 7dd3f5a, with one emulator for everything.
+replace_with new "${base[@]}" -f "$root/tests/stack/docker-compose.7dd3f5a.yml" -f "$work/one-image.json"
+python3 "$root/tests/stack/client.py" "$parts" one "${active[@]}" exec -T worker python -u -
 
-with open(sys.argv[1]) as source:
-    config = json.load(source)
-config["services"].pop("emulator")
-config["volumes"].pop("firmware-runs")
-worker = config["services"]["worker"]
-worker["environment"].pop("TRACE_EMULATOR_DIR")
-worker["volumes"] = [volume for volume in worker["volumes"] if volume["source"] != "firmware-runs"]
-with open(sys.argv[2], "w") as target:
-    json.dump(config, target)
-PY
-active=(docker compose --env-file "$work/empty.env" --project-name "$project" --project-directory "$root" -f "$work/old.json")
-"${active[@]}" up -d --wait --wait-timeout 180 --pull never --remove-orphans
+# A Compose file from before the emulator had a service of its own.
+"${compose[@]}" config --format json | jq '
+  .services |= with_entries(select(.key | startswith("emulator") | not))
+  | .volumes |= with_entries(select(.key | startswith("firmware-runs") | not))
+  | .services.worker.environment |= del(.TRACE_EMULATOR_DIR)
+  | .services.worker.volumes |= map(select(.source | startswith("firmware-runs") | not))
+' > "$work/old.json"
+replace_with one "${base[@]}" -f "$work/old.json"
 python3 "$root/tests/stack/client.py" "$parts" old

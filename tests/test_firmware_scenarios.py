@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from tracecad.firmware.adapter import lab_script
-from tracecad.firmware.models import Scenario, evaluate, validate_scenario
+from tracecad.firmware.models import LONGEST_NS, Scenario, evaluate, validate_scenario
 from tracecad.firmware.qualification import digest
 
 
@@ -36,7 +36,7 @@ def test_plain_json_dump_preserves_old_scenario_and_serial_roundtrip():
 
 def test_strict_bounds_and_extra_fields():
     for changes in (
-        {"end_ns": 60_000_000_001},
+        {"end_ns": LONGEST_NS + 1},
         {"end_ns": True},
         {"inputs": [{"at_ns": 100, "gpio": 1, "level": 1}]},
         {"inputs": [{"at_ns": 0, "gpio": 1, "level": 1}] * 129},

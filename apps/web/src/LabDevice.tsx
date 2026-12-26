@@ -3,7 +3,8 @@ import { CopyButton } from './CopyButton'
 import { LabUpload } from './LabUpload.tsx'
 import { MetaRow } from './MetaRow'
 import type { FirmwareUpload } from './firmwareLive'
-import { relativeTime, runBadge } from './labRuns'
+import type { ScenarioRow } from './labFirmwareState'
+import { chipSecondsText, endedBadge, relativeTime } from './labRuns'
 import { formatBytes, type UploadPayload } from './labUpload'
 import './LabDevice.css'
 
@@ -12,7 +13,7 @@ export type LabDeviceProps = {
   flashBytes: number
   assignment?: { target: string; image: string }
   upload?: FirmwareUpload
-  scenarios: { id: string; run?: { kind: string; status: string } }[]
+  scenarios: ScenarioRow[]
   reusable?: { revision: string; image: string; uploaded: string | null; scenarios: string[] }
   unavailable: string
   canWrite: boolean
@@ -26,7 +27,7 @@ export type LabDeviceProps = {
   uploadOpen: boolean
   onUploadOpen(open: boolean): void
   onUpload(payload: UploadPayload): void
-  onRun(scenarioId: string): void
+  onRun(scenario: ScenarioRow): void
   onReuse(): void
 }
 
@@ -66,12 +67,13 @@ export function LabDevice(props: LabDeviceProps) {
       <h3 className="section-title">Scenarios</h3>
       {scenarios.length > 0 && runReason && <p id={reasonId} className="muted">{runReason}</p>}
       {scenarios.length ? scenarios.map(scenario => {
-        const badge = scenario.run && runBadge(scenario.run)
+        const badge = scenario.run && endedBadge(scenario.run, scenario.code)
         const disabled = !canWrite || !current || !!unavailable || !assignment || !!mcu.issues.length || !!busy || scenario.run?.status === 'queued' || scenario.run?.status === 'running'
         return <div className="record-row lab-device-scenario" data-firmware-scenario={scenario.id} key={scenario.id}>
           <span className="mono">{scenario.id}</span>
+          {scenario.isTooLong && <span className="muted">{chipSecondsText(scenario.endNs)}, too long to qualify</span>}
           {badge && <span className="badge" data-status={badge.tone}>{badge.word}</span>}
-          <button type="button" className="btn" data-variant="link" aria-disabled={disabled} aria-describedby={runReason ? reasonId : undefined} aria-label={`Run ${scenario.id}`} onClick={() => { if (!disabled) onRun(scenario.id) }}>Run</button>
+          <button type="button" className="btn" data-variant="link" aria-disabled={disabled} aria-describedby={runReason ? reasonId : undefined} aria-label={`Run ${scenario.id}${scenario.isTooLong ? ' as an experiment' : ''}`} onClick={() => { if (!disabled) onRun(scenario) }}>{scenario.isTooLong ? 'Run as experiment' : 'Run'}</button>
         </div>
       }) : <div className="lab-device-empty"><p>No scenarios yet. Ask an agent to write one.</p><span ref={promptRef} className="sr-only">{prompt}</span><CopyButton target="scenario-prompt" name="scenario prompt" text={prompt} source={promptRef} idleLabel="Copy prompt" /></div>}
     </section>

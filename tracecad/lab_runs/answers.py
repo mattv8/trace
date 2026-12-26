@@ -7,16 +7,15 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
-from datetime import UTC, datetime
 
 from anyio import CapacityLimiter, to_thread
 
 from .. import lab_results
+from ..firmware import runs as firmware_runs
 from ..identity.context import current
 from ..identity.db import connect
-from . import DEFAULT_SECONDS, ending, limit, runs_of, set_limit, texts
+from . import DEFAULT_SECONDS, NOBODY, ending, limit, runs_of, set_limit, texts
 from .run import OPEN_STATES, Order, Run
-from .running import NOBODY
 
 MAX_WAIT_SECONDS = 23.0  # For a change. With the looks into the store around it an answer takes 25 s at most: some clients give up at 30 s.
 LOOK_SECONDS, LAST_LOOK_SECONDS = 6.0, 1.0  # A busy database holds one look for 5 s. The last one has a known state to fall back on.
@@ -134,12 +133,19 @@ async def stop(store, name: str, run_id: str) -> dict:
     row = await look(found, store, name, run_id)
     if row["state"] in OPEN_STATES:
         member = current()
-        await look(runs_of(store).stop, name, run_id, member.user_id if member else NOBODY)
+        by = member.user_id if member else NOBODY
+        if firmware_runs.plain_id(run_id):
+            await look(firmware_runs.ask_to_stop, store, name, run_id, by)
+        else:
+            await look(runs_of(store).stop, name, run_id, by)
         row = await _follow(store, row, name, until, lambda row: row["state"] not in OPEN_STATES)
     return row
 
 
 def found(store, name: str, run_id: str) -> dict:
+    """The row of a run. That of a firmware run has other columns, but the same `id`, `state`, `private`, `member` and `stop_by`."""
+    if firmware_runs.plain_id(run_id):
+        return firmware_runs.found(store, name, run_id)
     row = runs_of(store).find(name, run_id)
     if row is None:
         raise FileNotFoundError(run_id)
@@ -147,10 +153,6 @@ def found(store, name: str, run_id: str) -> dict:
 
 
 # Answers
-
-def _iso(moment: float | None) -> str | None:
-    return moment and datetime.fromtimestamp(moment, UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
 
 def _names(rows: list[dict]) -> dict[str, str]:
     """The names of the other members in these rows."""
@@ -165,13 +167,15 @@ def _names(rows: list[dict]) -> dict[str, str]:
 
 def _described(row: dict, names: dict[str, str]) -> dict:
     member = current()
+    people = {"mine": member is None or row["member"] == member.user_id, "by": names.get(row["member"]), "stopped_by": names.get(row["stop_by"])}
+    if "firmware" in row:
+        return firmware_runs.described(row, **people)
     return {**{key: row[key] for key in ("id", "revision")}, "settings": json.loads(row["settings"]),
             **{key: row[key] for key in ("profile", "source")},
-            "mine": member is None or row["member"] == member.user_id, "by": names.get(row["member"]), "stopped_by": names.get(row["stop_by"]),
-            "state": row["state"], "ahead": row["ahead"], **{key: _iso(row[key]) for key in ("created", "started", "ended")},
+            **people, "state": row["state"], "ahead": row["ahead"], **{key: texts.iso_text(row[key]) for key in ("created", "started", "ended")},
             "seconds": row["seconds"], "max_seconds": row["max_seconds"], "own_limit": bool(row["own_limit"]), "progress": row["progress"],
             "reached": row["reached"] and json.loads(row["reached"]), "needs_seconds": row["needs_seconds"], "result": row["result"],
-            "report_until": _iso(row["report_until"]), "reason": row["reason"] and json.loads(row["reason"])}
+            "report_until": texts.iso_text(row["report_until"]), "reason": row["reason"] and json.loads(row["reason"])}
 
 
 def described(row: dict) -> dict:
@@ -181,9 +185,11 @@ def described(row: dict) -> dict:
 
 def listing(store, name: str, *, with_private: bool) -> dict:
     rows = [row for row in runs_of(store).listed(name) if with_private or not row["private"]]
-    names = _names(rows)
+    firmware = firmware_runs.listed(store, name)
+    names = _names(rows + firmware)
     listed = [_described(row, names) for row in rows]
     return {"runs": [{**run, "settings": lab_results.listed_settings(run["settings"])} for run in listed],
+            "firmware": [_described(row, names) for row in firmware], "places": firmware_runs.places(store),
             "max_seconds": limit(store, name), "default_seconds": DEFAULT_SECONDS}
 
 
@@ -205,15 +211,20 @@ def report_of(store, name: str, row: dict) -> dict | None:
 # For agents
 
 def for_agents(run: dict) -> dict:
-    """The run, and after a time limit the call that starts it again with a sensible one."""
-    if not run["reason"] or run["reason"]["code"] != "LIMIT":
+    """The run, and after a time limit what gives it a sensible one. The fixed minute of older versions was none of these."""
+    if not run["reason"] or run["reason"]["code"] != "LIMIT" or run["max_seconds"] is None:
         return run
     again = texts.next_limit(run["needs_seconds"], run["max_seconds"])
-    return {**run, "reason": {**run["reason"], "text": f"{run['reason']['text']} Start it again with max_seconds={again:.0f}."}}
+    advice = (f"Raise the limit with lab_limit(max_seconds={again:.0f}), then start it again." if "firmware" in run
+              else f"Start it again with max_seconds={again:.0f}.")
+    return {**run, "reason": {**run["reason"], "text": f"{run['reason']['text']} {advice}"}}
 
 
 def answer(store, name: str, row: dict, *, hosted: bool, with_report: bool = False) -> dict | None:
-    """What the tool that started a run returns once it is done. None if there is nothing."""
+    """What the tool that started a run returns once it is done. None if there is nothing. A firmware run keeps a record
+    however it ended."""
+    if "firmware" in row:
+        return firmware_runs.answer(row)
     if row["state"] != "done":
         return None
     try:

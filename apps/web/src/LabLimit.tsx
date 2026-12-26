@@ -5,7 +5,7 @@ import { limitMinutes, minutesText, parseMinutes } from './openRunTexts'
 
 const FORM_ID = 'lab-limit-form'
 
-/** Stands beside the form of Run bench, which has the input inside it, so that Enter saves and starts nothing. */
+/** Stands beside the form of Run bench, which has the input inside it, so that Enter saves and starts nothing. Once in the part of Lab that is open. */
 export const LabLimitForm = () => <form id={FORM_ID} noValidate hidden />
 
 type Props = {
@@ -18,7 +18,7 @@ type Props = {
   onSave: (seconds: number) => Promise<boolean>
 }
 
-/** The time limit of the project, below Run bench. */
+/** The time limit of the project, below Run bench and above the runs of the chip. */
 export function LabLimit({ limitS, canChange, isChanging, onChanging, onSave }: Props) {
   const changeButton = useRef<HTMLButtonElement>(null)
   const wasChanging = useRef(false)
@@ -79,6 +79,6 @@ function LimitInput({ limitS, onClose, onSave }: { limitS: number; onClose: () =
     </span>
     {isWrong
       ? <p id="lab-limit-error" role="alert" className="lab-field-error">Enter a number of minutes, at least 0.2.</p>
-      : <p id="lab-limit-note" className="muted">For each simulation and each field calculation in this project. What runs now gets more time at once, never less.</p>}
+      : <p id="lab-limit-note" className="muted">For each simulation, field calculation and firmware run in this project. What runs now gets more time at once, never less. Qualification runs keep their own 2 minutes.</p>}
   </div>
 }
