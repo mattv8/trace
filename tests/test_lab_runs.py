@@ -23,6 +23,7 @@ from lab_run_fakes import (
     saved_project,
     until,
 )
+from lab_submit import run_report
 
 from tracecad import cli, engine, field_store, lab, lab_results, lab_runs
 from tracecad.lab_runs import answers, ending, rows, running, texts, turns
@@ -410,9 +411,9 @@ def test_a_built_in_circuit_stops_at_once_and_what_it_finds_is_dropped(store):
 
 
 def test_wrong_settings_of_a_built_in_circuit_name_the_field(store):
-    run_lab_order = lab.order(store, NAME, lab.Run(revision=store.revision, settings={"voltage": 99}))
+    order = lab.order(store, NAME, lab.Run(revision=store.revision, settings={"voltage": 99}))
     runs = runs_with(store)
-    run = runs.start(run_lab_order)
+    run = runs.start(order)
     run.finished.result(5)
     assert text_of(runs, run) == ("failed", "INVALID", "voltage: Input should be less than or equal to 12")
 
@@ -837,7 +838,7 @@ def routed(tmp_path, monkeypatch):
 def test_a_real_run_on_a_routed_board_hands_its_currents_to_the_fields(routed):
     settings = {"bench": "load-step"}
     expected = lab._analyze(routed.inspect("plane-feed")["design"], settings)
-    report = lab.run_lab(routed, "plane-feed", lab.Run(revision=routed.revision, settings=settings))
+    report = run_report(routed, "plane-feed", routed.revision, settings)
     assert json.dumps(report, sort_keys=True) == json.dumps({**expected, "revision": routed.revision}, sort_keys=True)
     result = lab_results.list_results(routed, "plane-feed")[0]["id"]
     records = field_store.folder(routed, "plane-feed") / "records"

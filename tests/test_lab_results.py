@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from lab_submit import submit
+from lab_submit import run_report, submit
 
 from tracecad import cli, lab, lab_results
 from tracecad.api import create_app
@@ -47,7 +47,7 @@ def test_stored_run_keeps_the_solved_models_when_the_default_changes(tmp_path, m
     with monkeypatch.context() as old:
         old.delitem(releases, "3")
         old.delitem(releases["2"], "known_fault")
-        report = lab.run_lab(store, name, lab.Run(revision=revision, settings={}))
+        report = run_report(store, name, revision, {})
         assert report["status"] == "simulated"
         assert report["models"] == service.compile_report(design, {})["models"]
         assert report["models"]["U1"] == releases["2"]["digest"]
@@ -148,7 +148,7 @@ def test_result_routes_and_simulation(tmp_path):
     url = "/api/projects/led-circuit/lab/results"
     assert client.get(url).json() == {"results": []}
     assert not (store.evidence_dir("led-circuit").parent / "lab-results").exists()
-    result = lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={}))
+    result = run_report(store, "led-circuit", revision, {})
     summary = client.get(url).json()["results"][0]
     assert summary["source"] == "agent"
     assert client.get(f"{url}/{summary['id']}").json()["report"] == result
@@ -192,14 +192,13 @@ def test_a_result_is_kept_while_another_process_holds_the_database(tmp_path):
 def test_storage_failure_does_not_change_report(tmp_path, monkeypatch, caplog):
     store = Store(tmp_path)
     revision = store.save(example("led-circuit"), None)["revision"]
-    request = lab.Run(revision=revision, settings={})
-    expected = lab.run_lab(store, "led-circuit", request)
+    expected = run_report(store, "led-circuit", revision, {})
 
     def fail(*args, **kwargs):
         raise OSError("sensitive path")
 
     monkeypatch.setattr(lab_results, "remember", fail)
-    assert lab.run_lab(store, "led-circuit", request) == expected
+    assert run_report(store, "led-circuit", revision, {}) == expected
     assert [record.getMessage() for record in caplog.records] == ["Lab result storage: OSError"]
 
 
@@ -215,7 +214,7 @@ def test_private_design_is_not_stored(tmp_path, monkeypatch, caplog):
 
     monkeypatch.setattr(store, "inspect", private)
     monkeypatch.setattr(lab, "_analyze", lambda *args: {"status": "partial"})
-    assert lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={})) == {
+    assert run_report(store, "led-circuit", revision, {}) == {
         "status": "partial", "revision": revision
     }
     assert not (store.evidence_dir("led-circuit").parent / "lab-results").exists()
@@ -245,7 +244,7 @@ def test_list_does_not_decompress_and_read_selects_one(tmp_path, monkeypatch):
 def test_summary_matches_led_report(tmp_path):
     store = Store(tmp_path)
     revision = store.save(example("led-circuit"), None)["revision"]
-    report = lab.run_lab(store, "led-circuit", lab.Run(revision=revision, settings={}))
+    report = run_report(store, "led-circuit", revision, {})
     summary = lab_results.list_results(store, "led-circuit")[0]
     assert set(summary) == {"id", "revision", "created", "source", "status", "engine", "axis", "settings",
                             "waveform_sha256", "checks", "check_status", "traces", "points", "run_seconds"}
@@ -293,22 +292,20 @@ def test_run_returns_analyzed_report_with_or_without_storage(tmp_path, monkeypat
     store = Store(tmp_path)
     revision = store.save(design, None)["revision"]
     expected = {**lab._analyze(design, settings), "revision": revision}
-    request = lab.Run(revision=revision, settings=settings)
-    assert lab.run_lab(store, name, request) == expected
+    assert run_report(store, name, revision, settings) == expected
 
     def fail(*args, **kwargs):
         raise OSError("storage unavailable")
 
     monkeypatch.setattr(lab_results, "remember", fail)
-    assert lab.run_lab(store, name, request) == expected
+    assert run_report(store, name, revision, settings) == expected
 
 
 def test_sources_through_public_entry_points(tmp_path, monkeypatch, capsys):
     store = Store(tmp_path)
     revision = store.save(example("led-circuit"), None)["revision"]
-    request = lab.Run(revision=revision, settings={})
     name = "led-circuit"
-    lab.run_lab(store, name, request)
+    run_report(store, name, revision, {})
     assert lab_results.list_results(store, name)[0]["source"] == "agent"
 
     client = TestClient(create_app(store, "secret"), base_url="http://localhost")

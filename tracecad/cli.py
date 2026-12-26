@@ -226,7 +226,7 @@ def _lab(parser: argparse.ArgumentParser, store: Store, args: argparse.Namespace
         elif args.settings is None:
             result = inspect_lab(store, args.name, args.revision)
         else:
-            result = _run_lab(store, args)
+            result = _simulate(store, args)
     except Unavailable as error:
         print(error, file=sys.stderr)
         raise SystemExit(1) from None
@@ -251,7 +251,7 @@ def _lab_runs(store: Store, args: argparse.Namespace) -> dict:
     return {"run": answers.described(asyncio.run(answers.stop(store, args.name, args.stop)))}
 
 
-def _run_lab(store: Store, args: argparse.Namespace) -> dict:
+def _simulate(store: Store, args: argparse.Namespace) -> dict:
     """Run and wait for the end. Without a report: the reason on error output, and exit 1."""
     from . import lab, lab_runs
     from .lab_runs import answers
@@ -278,7 +278,9 @@ def _run_lab(store: Store, args: argparse.Namespace) -> dict:
         print(answers.for_agents(answers.described(runs.row(run)))["reason"]["text"], file=sys.stderr)
         runs.release()
         raise SystemExit(1)
-    return lab.report_of(run)
+    if run.error is not None:
+        raise run.error
+    return run.report
 
 
 def _end_built_in(runs) -> None:
