@@ -225,12 +225,14 @@ def test_a_locked_project_holds_up_neither_the_others_nor_the_sign_of_life(store
 def test_a_run_whose_project_gets_locked_leaves_the_only_emulator_to_others(store):
     locked, free = store.add("locked"), store.add("open")
     with Machine(store, 1, 8) as machine:
-        works = request(store, free, "start", seconds=9)
-        wait_for(lambda: machine.works(works))
-        blocked = request(store, locked, "start", seconds=5)
-        wait_for(lambda: (entry := machine.serving._entries.get(("locked", blocked))) and entry.written)
-        with closing(sqlite3.connect(locked.path, isolation_level=None)) as db:
+        with machine.nobody_ends():
+            works = request(store, free, "start", seconds=9)
+            wait_for(lambda: machine.works(works))
+            blocked = request(store, locked, "start", seconds=5)
+            wait_for(lambda: (entry := machine.serving._entries.get(("locked", blocked))) and entry.written)
+            db = sqlite3.connect(locked.path, isolation_level=None)
             db.execute("BEGIN IMMEDIATE")  # Others may still read.
+        with closing(db):
             later = request(store, free, "start", seconds=5)
             assert ended(free, later)["work"]["ending"] == "DONE"
             db.execute("ROLLBACK")
@@ -262,7 +264,7 @@ def test_a_dead_emulator_gets_no_run_and_the_others_go_on(store, monkeypatch):
 def test_an_emulator_that_dies_ends_its_run_and_no_other(store):
     ledger = store.add("one")
     long, live = request(store, ledger, "start", seconds=50), request(store, ledger, "live", member="B")
-    with Machine(store, 7, 16) as machine:
+    with Machine(store, 7, 16) as machine, machine.nobody_ends():
         wait_for(lambda: machine.works(long) and machine.works(live))
         next(emulator for emulator in machine.emulators.values() if long in emulator.runs).is_dead.set()
         row = ended(ledger, long)
@@ -276,7 +278,7 @@ def test_an_emulator_that_dies_ends_its_run_and_no_other(store):
 def test_stop_ends_a_run_that_works(store, kind):
     ledger = store.add("one")
     run = request(store, ledger, kind, seconds=50)
-    with Machine(store, 7, 16) as machine:
+    with Machine(store, 7, 16) as machine, machine.nobody_ends():
         wait_for(lambda: machine.works(run))
         assert ledger.ask_to_stop(run, "B")
         row = ended(ledger, run)
@@ -345,6 +347,8 @@ def test_a_queued_run_of_an_older_version_waits_for_the_lists_and_then_has_a_bud
         assert ended(ledger, evidence)["work"]["ending"] == "DONE"
         time.sleep(0.3)
         assert ledger.get(old)["status"] == "queued"
+        for emulator in machine.emulators.values():
+            emulator.may_end.clear()
         owners.write(tmp_path, "owner", ["one"])
         owners.write_ready(tmp_path)
         wait_for(lambda: machine.works(old))
@@ -385,7 +389,7 @@ def test_the_last_list_counts_while_no_list_names_the_project(tmp_path, monkeypa
     owners.write(tmp_path, "owner", ["one"])
     owners.write_ready(tmp_path)
     run = request(store, ledger, "live")
-    with Machine(store, 7, 16) as machine:
+    with Machine(store, 7, 16) as machine, machine.nobody_ends():
         wait_for(lambda: machine.works(run))
         time.sleep(0.3)
         owners.write(tmp_path, "owner", [])
@@ -409,7 +413,7 @@ def test_a_full_disk_ends_a_large_record_before_it_is_written(store, monkeypatch
 def test_runs_of_a_worker_that_ends_are_interrupted_and_keep_their_record(store):
     ledger = store.add("one")
     runs = [request(store, ledger, kind, seconds=50, member=who) for who, kind in zip("ABC", ("start", "live", "qualification"), strict=True)]
-    with Machine(store, 7, 16) as machine:
+    with Machine(store, 7, 16) as machine, machine.nobody_ends():
         wait_for(lambda: all(machine.works(run) and followed(ledger, run)["events"] for run in runs))
         machine.close()
         rows = [followed(ledger, run) for run in runs]
@@ -424,7 +428,7 @@ def test_waiting_runs_say_why_and_that_a_worker_has_seen_them(store):
     ledger = store.add("one")
     runs = [request(store, ledger, "start", seconds=60) for _ in range(3)]
     before = time.time()
-    with Machine(store, 7, 16) as machine:
+    with Machine(store, 7, 16) as machine, machine.nobody_ends():
         wait_for(lambda: machine.works(runs[1]))
         row = wait_for(lambda: (row := followed(ledger, runs[2]))["work"]["waits_for"] == "member" and row)
         assert row["status"] == "queued" and row["work"]["state"] == "waiting" and row["work"]["seen"] >= before
