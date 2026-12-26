@@ -454,21 +454,22 @@ uses release ngspice 45.2, a budget of 4,096 variants and the real
 [request-pin controller](../firmware/esp32_guest/lab_controller/README.md) in the emulator.
 It covers neither the production image nor a physical board.
 
-| Corner | Verdict | What the run showed |
-|---|---|---|
-| Nominal | {{SUPPLY_CUT_NOMINAL_VERDICT}} | {{SUPPLY_CUT_NOMINAL_EVIDENCE}} |
-| Low | `inconclusive`; {{SUPPLY_CUT_LOW_CHECKS}} | Three transitions fall within one order window. {{SUPPLY_CUT_LOW_EVIDENCE}} |
-| High | {{SUPPLY_CUT_HIGH_VERDICT}} | {{SUPPLY_CUT_HIGH_EVIDENCE}} |
+| Corner | Timing code used | Verdict | Report SHA-256 prefix |
+|---|---|---|---|
+| Nominal | `a326964`, with the finer-loop and replay-order fixes only | `closed`; all three checks passed in 1,607 variants and 1,657 solver runs | `d8027477` |
+| Low | `a326964`, with the finer-loop and replay-order fixes only | `inconclusive`; all three checks were `unknown` because three transitions fall within one order window | `90a4650b` |
+| High | `d8578db`, with both timing fixes | `closed`; all three checks passed in 1,033 variants | `4bcb0b27` |
 
-In the earlier ngspice 45.2 replay, Trace left the nominal checks unknown because the detector and
-reset were 20.6 µs apart and the estimated uncertainty was 21.1 µs. Trace only tries both orders
+Before the timing fixes, the earlier ngspice 45.2 replay was `inconclusive` at nominal. Trace
+left the checks unknown because the detector and reset were 20.6 µs apart and the estimated
+uncertainty was 21.1 µs. Trace only tries both orders
 within 20 µs for this bench. The remaining shift in the finer loop was 281 ns; at the achieved
-step ratio of 2 it added 1.124 µs to the two-event allowance. One more round in the follow-up at
-`d4e5074` cleared that particular doubt.
+step ratio of 2 it added 1.124 µs to the two-event allowance. One more round with the fix
+cleared that particular doubt.
 
 At low, a third nearby transition used to make Trace lose the selected detector/reset order during
 replay. Keeping that order does not settle the third transition. In the focused low-corner replay
-with the finer output times at `d4e5074`, the detector fell 17.1 µs before switch-off and again
+with the finer output times at `a326964`, the detector fell 17.1 µs before switch-off and again
 19.9 µs after. Each time was known to 10 µs, so both falls could reach the running chip.
 
 **Earlier comparison with ngspice 47.** The nominal corner closed. The interruption cut the

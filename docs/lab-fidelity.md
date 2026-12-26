@@ -197,16 +197,24 @@ the same history. A verdict is `closed` only if the checks agree on replay, with
 alternatives tested. These include both input thresholds, both orders of close events and each possible logic
 level of a pad whose state is unknown.
 
-| Release ngspice 45.2, Linux x86-64 | Verdict |
-|---|---|
-| Packaged garage board, nominal, `200 → 100 µs`, corrected ramp | `closed`; all four checks passed in 2,497 solves, including 2,434 margin solves. Relative to the old ramp, only the press length changed: it rose by 9.9 ps in a 249.430 ms press. |
-| Oscillator, four corners and two feeds | {{OSCILLATOR_AND_FEEDS_RESULTS}} |
-| Pump, five corners | {{PUMP_RESULTS}} |
-| Garage contact feedback, three corners; stalled core; native controller | {{GARAGE_REPLAY_RESULTS}} |
-| Garage supply cut during a door command, three corners | [Results by corner](firmware-coupling.md#losing-power-during-a-door-command) |
-| Brown-out, both cases | {{BROWNOUT_RESULTS}} |
+These fixtures used release ngspice 45.2 on Linux x86-64, on the combined code before it was
+merged as `08d9378` (v0.45.0), without the two later [coupled timing corrections](firmware-coupling.md#times-are-not-exact).
 
-Across the 21 firmware fixtures: {{FIRMWARE_VERDICT_COUNTS_AND_SOLVER_STOPS}}.
+| Firmware fixtures | Verdict |
+|---|---|
+| Oscillator, four corners and two feeds | All six `closed`; all 18 checks passed. |
+| Pump, five corners | `nominal` and `unplugged` `closed`; `unplugged` had its intended failing check. `cold` and `weak` were `inconclusive`. `weak-early-reset` stopped. |
+| Garage contact feedback, three corners; stalled core; native controller | All five `closed`; all 15 checks passed. |
+| Garage supply cut during a door command, three corners | High `closed`; nominal and low `inconclusive`. See the [later results by corner](firmware-coupling.md#losing-power-during-a-door-command). |
+| Brown-out, both cases | Both `inconclusive`; three checks `unknown` across their three corners. |
+
+Twenty of the 21 fixtures completed: 14 `closed` and six `inconclusive`. In `pump-weak-early-reset`,
+one solve reached the 120 s limit while the test server was short of memory. The partial report
+says `inconclusive` and gives no verdict on the board.
+
+A separate release-solver run of the nominal packaged garage board with the corrected ramp
+closed at `200 → 100 µs`, with all four checks passing in 2,497 solves, including 2,434 margin solves.
+Relative to the old ramp, only the press length changed: it rose by 9.9 ps in a 249.430 ms press.
 
 Earlier firmware comparisons:
 

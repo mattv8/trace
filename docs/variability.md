@@ -294,7 +294,7 @@ on one axis. Neither search had an unavailable case.
 
 | Solver and machine | Study | Cases | Lowest rail on the study grid | Lowest on the finer grid | Verdict |
 |---|---|---|---|---|---|
-| Release ngspice 45.2, Linux x86-64, before the merge at `08d9378` | `every-range` | 2,715; 343 fail | 2.907651 V (`search-0940`) | 2.907794 V | `FAIL` |
+| Release ngspice 45.2, Linux x86-64, before the merge at `08d9378` (v0.45.0) | `every-range` | 2,715; 343 fail | 2.907651 V (`search-0940`) | 2.907794 V | `FAIL` |
 | Release ngspice 45.2, same code and machine | `rated-converter` | 2,771; all pass | 3.066316 V (`attribution-0294`) | 3.066352 V | `PASS` under the 1 A rule |
 | Archived ngspice 47, macOS arm64, `0f8836b` | `every-range` | 2,807; 343 fail | 2.907649 V, with 28.5 µs below 3.0 V | 2.907850 V | `FAIL` |
 | Archived ngspice 47, macOS arm64, `0f8836b` | `rated-converter` | 2,896; all pass | 3.066293 V | 3.066340 V | `PASS` under the 1 A rule |
