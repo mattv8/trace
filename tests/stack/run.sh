@@ -23,6 +23,8 @@ cleanup() {
     cat "$work/bootstrap.log" >&2 || true
   fi
   if [[ -n "$project" ]]; then
+    # Compose reads this file for every command, also with a number that it refuses.
+    : > "$work/stack.env"
     if (( status != 0 )); then
       # The logs of installations that a later step has replaced, then those of the present one with all its emulators.
       cat "$work"/replaced-*.log >&2 2>/dev/null || true
@@ -30,6 +32,8 @@ cleanup() {
     fi
     "${active[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
     "${compose[@]}" down --volumes --remove-orphans >/dev/null 2>&1 || true
+    # Those of the other Compose files.
+    docker volume ls -q --filter "label=com.docker.compose.project=$project" | xargs docker volume rm >/dev/null 2>&1 || true
     for kind in container volume network; do
       args=(-q)
       if [[ "$kind" == container ]]; then args+=(-a); fi
@@ -47,8 +51,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
-touch "$work/empty.env"
-unset PORT LOG_LEVEL TRACE_PUBLIC_URL TRACE_BIND_IP
+touch "$work/stack.env"
+unset TRACE_EMULATORS PORT LOG_LEVEL TRACE_PUBLIC_URL TRACE_BIND_IP
 unset TRACE_SMTP_HOST TRACE_SMTP_PORT TRACE_SMTP_SECURITY TRACE_SMTP_FROM TRACE_SMTP_DOMAIN
 unset TRACE_SMTP_AUTHENTICATION TRACE_SMTP_USERNAME TRACE_SMTP_PASSWORD_FILE
 unset TRACE_DIGIKEY_CLIENT_ID TRACE_DIGIKEY_CLIENT_SECRET TRACE_DIGIKEY_ACCOUNT_ID TRACE_MOUSER_API_KEY
@@ -62,7 +66,7 @@ PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); p
 TRACE_PUBLIC_URL="http://localhost:$PORT"
 TRACE_BIND_IP=127.0.0.1
 project="trace-stack-$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
-base=(docker compose --env-file "$work/empty.env" --project-name "$project" --project-directory "$root")
+base=(docker compose --env-file "$work/stack.env" --project-name "$project" --project-directory "$root")
 compose=("${base[@]}" -f "$root/docker-compose.yml")
 active=("${compose[@]}")
 
@@ -78,16 +82,31 @@ use_tested_image() {
   fi
 }
 
-# Go on with another installation over the same data. The logs of the worker and the emulators would go with them.
+# Replacing the worker and the emulators removes their logs too.
+keep_logs() { "${active[@]}" logs --no-color > "$work/replaced-$1.log" 2>&1; }
+
+# Go on with another installation over the same data.
 replace_with() {
-  local step=$1
+  keep_logs "$1"
   shift
-  "${active[@]}" logs --no-color > "$work/replaced-$step.log" 2>&1
   active=("$@")
   "${active[@]}" up -d --wait --wait-timeout 180 --pull never --remove-orphans
 }
 
+set_emulators() {
+  keep_logs "before-$1"
+  echo "TRACE_EMULATORS=$1" > "$work/stack.env"
+  "${active[@]}" up -d --pull never
+}
+
+client() { python3 "$root/tests/stack/client.py" "$parts" "$@"; }
+
+containers() { docker ps -q --no-trunc --filter "label=com.docker.compose.project=$project" "$@" | sort; }
+
+healthy_emulators() { containers --filter label=com.docker.compose.service=emulator --filter health=healthy | grep -c . || true; }
+
 use_tested_image "$root/docker-compose.yml" "$work/image.json"
+use_tested_image "$root/tests/stack/docker-compose.7205a48.yml" "$work/seven-image.json"
 use_tested_image "$root/tests/stack/docker-compose.7dd3f5a.yml" "$work/one-image.json"
 compose+=(-f "$work/image.json")
 active=("${compose[@]}")
@@ -103,18 +122,51 @@ fi
 "${compose[@]}" up -d --wait --wait-timeout 180 --pull never
 printf '%s\n%s\n' "$STACK_PASSWORD" "$STACK_PASSWORD" |
   "${compose[@]}" exec -T web tracecad accounts bootstrap stack@example.test >"$work/bootstrap.log" 2>&1
-python3 "$root/tests/stack/client.py" "$parts" run
+client run
 
-# Who updates the image alone keeps the Compose file of 7dd3f5a, with one emulator for everything.
-replace_with new "${base[@]}" -f "$root/tests/stack/docker-compose.7dd3f5a.yml" -f "$work/one-image.json"
-python3 "$root/tests/stack/client.py" "$parts" one "${active[@]}" exec -T worker python -u -
+# The number of emulators comes from .env alone. A run that waits stays while there are none.
+client wait "$work/runs.json"
+set_emulators 0
+client off "$work/runs.json" "${active[@]}" exec -T worker python -u -
+set_emulators 3
+client go-on "$work/runs.json"
+client works 3
+
+before=$(containers --filter label=com.docker.compose.service=worker)
+echo "TRACE_EMULATORS=abc" > "$work/stack.env"
+if "${active[@]}" up -d --pull never; then
+  echo "Docker Compose accepted TRACE_EMULATORS=abc" >&2
+  exit 1
+fi
+echo "TRACE_EMULATORS=3" > "$work/stack.env"
+test "$before" = "$(containers --filter label=com.docker.compose.service=worker)"
+client works 3
+
+# Trace uses 16 at most. The other two wait for a place.
+set_emulators 18
+for ((attempt = 0; attempt < 60; attempt++)); do
+  if (( $(healthy_emulators) >= 16 )); then break; fi
+  sleep 2
+done
+"${active[@]}" logs --no-color worker emulator > "$work/eighteen.log"
+if [[ "$(healthy_emulators) $(grep -c 'All 16 places are taken' "$work/eighteen.log") $(grep -c 'TRACE_EMULATORS in .env is 18' "$work/eighteen.log")" != "16 2 1" ]]; then
+  echo "18 emulators: expected 16 healthy ones, two that wait, and one sentence of the worker" >&2
+  "${active[@]}" ps >&2
+  exit 1
+fi
+client works 16
+
+# Who updates the image alone keeps the Compose file with seven blocks, or the one with a single emulator for everything.
+replace_with new "${base[@]}" -f "$root/tests/stack/docker-compose.7205a48.yml" -f "$work/seven-image.json"
+client works 7
+replace_with seven "${base[@]}" -f "$root/tests/stack/docker-compose.7dd3f5a.yml" -f "$work/one-image.json"
+client one "${active[@]}" exec -T worker python -u -
 
 # A Compose file from before the emulator had a service of its own.
 "${compose[@]}" config --format json | jq '
   .services |= with_entries(select(.key | startswith("emulator") | not))
-  | .volumes |= with_entries(select(.key | startswith("firmware-runs") | not))
-  | .services.worker.environment |= del(.TRACE_EMULATOR_DIR)
-  | .services.worker.volumes |= map(select(.source | startswith("firmware-runs") | not))
+  | del(.volumes.emulators, .services.worker.environment.TRACE_EMULATOR_DIR, .services.worker.environment.TRACE_EMULATORS)
+  | .services.worker.volumes |= map(select(.source != "emulators"))
 ' > "$work/old.json"
 replace_with one "${base[@]}" -f "$work/old.json"
-python3 "$root/tests/stack/client.py" "$parts" old
+client old

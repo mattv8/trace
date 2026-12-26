@@ -8,6 +8,7 @@ from pathlib import Path
 
 from tracecad import impedance
 from tracecad.firmware.execution import IMPEDANCE, Interlock
+from tracecad.firmware.kisi import Unavailable
 
 EXAMPLE = Path("/app/examples/interconnect/plane-feed")
 NET = "V5"
@@ -39,6 +40,8 @@ say("asked")
 try:
     answer = impedance.calculate(EXAMPLE / "board.kicad_pcb", json.loads((EXAMPLE / "stack.json").read_text()), [NET],
                                  precise=True)["nets"][NET]
+except Unavailable as error:
+    answer = {"state": "unavailable", "reason": str(error), "segments": []}
 finally:
     answered.set()
     watcher.join()

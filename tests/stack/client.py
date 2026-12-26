@@ -17,6 +17,8 @@ PASSWORD = os.environ["STACK_PASSWORD"]
 PARTS = Path(sys.argv[1])
 SCENARIOS = json.loads(Path(__file__).with_name("scenarios.json").read_text())
 LONG_RUN_NS = 120_000_000_000  # Above 10 s a run is a long one. This one still works when the impedance request comes.
+SHORTEST_LONG_RUN_NS = 11_000_000_000
+SHORT_RUN_NS = 1_000_000_000
 CLIENT = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
 
@@ -247,26 +249,99 @@ def seconds(moment):
     return datetime.fromisoformat(moment).timestamp()
 
 
+def check_places(name, count):
+    wait_for(f"/api/projects/{name}/firmware/capabilities", lambda value: value["available"] == (count > 0))
+    wait_for(f"/api/projects/{name}/lab/runs", lambda value: value["places"] == count)
+
+
+def check_stored():
+    """What the first installation proved is still read from its stored runs."""
+    for row in SCENARIOS:
+        if row["status"] == "pass":
+            status = request(f"/api/projects/{row['project']}/firmware/qualification")["status"]
+            if status != "pass":
+                raise RuntimeError(f"{row['project']}: the stored qualification became {status}")
+    print("Stored runs: pass", flush=True)
+
+
+def start(name, end_ns):
+    """Start a recording and return its path among the runs of the project."""
+    revision = request(f"/api/projects/{name}")["revision"]
+    run = request(f"/api/projects/{name}/firmware/start", {"expected": revision, "ref": "U1", "end_ns": end_ns})
+    return f"/api/projects/{name}/lab/runs/fw-{run['id']}"
+
+
+def at_end(path):
+    return wait_for(path, lambda value: value["run"]["ended"], timeout=300)["run"]
+
+
+def check_done(path):
+    run = at_end(path)
+    if run["state"] != "done":
+        raise RuntimeError(f"unexpected end: {run}")
+
+
+def works_with(name, count):
+    check_places(name, count)
+    check_stored()
+    check_done(start(name, SHORT_RUN_NS))
+    print(f"{count} emulators: a run works: pass", flush=True)
+
+
+def leave_waiting(name, note):
+    """Two long runs of a member work at once. A third one waits, and its path goes into the file `note`."""
+    working = [start(name, LONG_RUN_NS) for _ in range(2)]
+    for path in working:
+        wait_for(path, lambda value: value["run"]["started"])
+    waiting = start(name, SHORTEST_LONG_RUN_NS)
+    wait_for(waiting, lambda value: value["run"]["waits_for"] == "member")
+    note.write_text(json.dumps({"working": working, "waiting": waiting}))
+    print("Two long runs work and a third one waits: pass", flush=True)
+
+
+def refuses(name):
+    row = next(scenario for scenario in SCENARIOS if scenario["project"] == name)
+    base = f"/api/projects/{name}/firmware"
+    revision = request(f"/api/projects/{name}")["revision"]
+    result = request(base + "/run", {
+        "expected": revision, "ref": row.get("component", {}).get("ref", "U1"),
+        "scenario_id": row["scenario"]["id"],
+    }, 503)
+    if result != {"detail": "Firmware runs are not available on this server."}:
+        raise RuntimeError(f"Unexpected refusal: {result}")
+
+
+def switched_off(name, note, command):
+    """TRACE_EMULATORS=0: no runs and no impedance, the working runs have ended, and the waiting one still waits."""
+    check_places(name, 0)
+    check_stored()
+    refuses(name)
+    asking = ImpedanceRequest(command)
+    asking.next("asked")
+    answer = asking.next("answer")
+    if answer["state"] != "unavailable" or "TRACE_EMULATORS is 0" not in answer["reason"]:
+        raise RuntimeError(f"impedance: {answer}")
+    runs = json.loads(note.read_text())
+    for path in runs["working"]:
+        reason = at_end(path)["reason"]
+        # Compose stops the worker and the emulators side by side. If an emulator goes first, its run counts as crashed.
+        if reason is None or reason["code"] not in ("INTERRUPTED", "CRASHED"):
+            raise RuntimeError(f"{path}: expected the end of its emulator, got {reason}")
+    waiting = request(runs["waiting"])["run"]
+    if waiting["state"] != "waiting":
+        raise RuntimeError(f"the waiting run did not stay: {waiting}")
+    print("No emulators: runs and impedance are off, and the waiting run stays: pass", flush=True)
+
+
 def take_turns(name, command):
     """One emulator: an impedance request waits for a long run, and the next long run for the impedance request."""
-    lab = f"/api/projects/{name}/lab/runs"
-    base = f"/api/projects/{name}/firmware"
-    target = {"expected": request(f"/api/projects/{name}")["revision"], "ref": "U1", "end_ns": LONG_RUN_NS}
-    wait_for(base + "/capabilities", lambda value: value["available"])
-    wait_for(lab, lambda value: value["places"] == 1)
-
-    def start():
-        return f"{lab}/fw-{request(base + '/start', target)['id']}"
-
-    def at_end(run):
-        return wait_for(run, lambda value: value["run"]["ended"], timeout=300)["run"]
-
-    first = start()
+    check_places(name, 1)
+    first = start(name, LONG_RUN_NS)
     wait_for(first, lambda value: value["run"]["reached"])
     asking = ImpedanceRequest(command)
     asked = asking.next("asked")["at"]
     works = asking.next("works")["at"]
-    second = start()
+    second = start(name, LONG_RUN_NS)
     worked = asking.next("worked")["until"]
     answer = asking.next("answer")
     first, second = at_end(first), at_end(second)
@@ -288,23 +363,28 @@ def take_turns(name, command):
 
 
 request("/api/auth/login", {"email": "stack@example.test", "password": PASSWORD})
-if sys.argv[2] == "run":
+mode, details = sys.argv[2], sys.argv[3:]
+PROJECT = SCENARIOS[0]["project"]
+if mode == "run":
     for scenario in SCENARIOS:
         run_scenario(scenario)
-    run_sessions(SCENARIOS[0]["project"])
-elif sys.argv[2] == "one":
-    take_turns(SCENARIOS[0]["project"], sys.argv[3:])
-elif sys.argv[2] == "old":
-    row = next(scenario for scenario in SCENARIOS if scenario.get("old_compose"))
-    base = f"/api/projects/{row['project']}/firmware"
-    revision = request(f"/api/projects/{row['project']}")["revision"]
-    wait_for(base + "/capabilities", lambda value: not value["available"])
-    result = request(base + "/run", {
-        "expected": revision, "ref": row.get("component", {}).get("ref", "U1"),
-        "scenario_id": row["scenario"]["id"],
-    }, 503)
-    if result != {"detail": "Firmware runs are not available on this server."}:
-        raise RuntimeError(f"Unexpected refusal: {result}")
+    run_sessions(PROJECT)
+elif mode == "works":
+    works_with(PROJECT, int(details[0]))
+elif mode == "wait":
+    leave_waiting(PROJECT, Path(details[0]))
+elif mode == "off":
+    switched_off(PROJECT, Path(details[0]), details[1:])
+elif mode == "go-on":
+    check_done(json.loads(Path(details[0]).read_text())["waiting"])
+    print("The run that waited has worked: pass", flush=True)
+elif mode == "one":
+    check_stored()
+    take_turns(PROJECT, details)
+elif mode == "old":
+    check_places(PROJECT, 0)
+    check_stored()
+    refuses(PROJECT)
     print("Old Compose: run refused with HTTP 503", flush=True)
 else:
-    raise ValueError("Expected mode: run, one or old")
+    raise ValueError("Expected mode: run, works, wait, off, go-on, one or old")
