@@ -7,19 +7,6 @@
     ],
     "sha256": "ba8345f4c3774714c10f33d7da850d361cec7d14b3a295d0dc9fd96f7423812d",
     "source_date_epoch": 1757030400,
-    "patches": [
-      {
-        "file": "0001-asrc-skip-redundant-conv-eval.patch",
-        "sha256": "b58210f3d7e2cb094ef8a9bb06be3808bab98ed5fb2d9a74df86daaf8ba2fb66"
-      },
-      {
-        "file": "0002-ptree-reuse-shared-nodes-per-ifeval.patch",
-        "sha256": "034e8b37331e1650ca2be4d5db8a810275695ac44ffbcd915afb04b6953f0a4d"
-      },
-      {
-        "file": "0003-ptree-merge-equal-nodes.patch",
-        "sha256": "fa0e8bae6f630616b144f639847be1f48d3fd16480653bd9ea345586d6faa1d0"
-      }
-    ]
+    "patches": []
   }
 }
