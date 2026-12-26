@@ -140,7 +140,7 @@ class PinLoader {
   }
 }
 
-/** Reads what is new of the text at every call. */
+/** Reads what is new of the text at every call, as far as it went when the call began: it may grow faster than it is read. */
 class SerialLoader {
   private tail: SerialTail = EMPTY_TAIL
 
@@ -151,12 +151,20 @@ class SerialLoader {
       return isOpen(run) || run.status === 'error' ? null : { stored: await this.serial.stored(this.id) }
     }
     if (run.status === 'queued') return null
-    let page: FirmwareSerialPage
-    do {
-      page = await this.serial.page(this.id, { after: this.tail.next, limit: SERIAL_PART_BYTES }, this.signal)
-      if (this.signal.aborted) return null
-      this.tail = nextTail(this.tail, page)
-    } while (this.tail.next < page.bytes && page.more)
+    let cursor = this.tail.next
+    let page = await this.readPage()
+    const { bytes } = page
+    while (this.tail.next < bytes && this.tail.next > cursor) {
+      cursor = this.tail.next
+      page = await this.readPage()
+    }
+    if (this.signal.aborted) return null
     return { tail: this.tail, bytes: page.bytes }
+  }
+
+  private async readPage(): Promise<FirmwareSerialPage> {
+    const page = await this.serial.page(this.id, { after: this.tail.next, limit: SERIAL_PART_BYTES }, this.signal)
+    if (!this.signal.aborted) this.tail = nextTail(this.tail, page)
+    return page
   }
 }

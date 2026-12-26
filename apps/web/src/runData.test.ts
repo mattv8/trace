@@ -257,3 +257,33 @@ it('follows the text while the run works, and jumps to the newest part of a long
   const shown = changes.map(({ serial: output }) => output && 'tail' in output ? [heldBytes(output.tail), output.bytes] : null)
   expect(shown).toEqual([[10, 10], [SERIAL_PART_BYTES, 4 * SERIAL_PART_BYTES], [SERIAL_PART_BYTES, 4 * SERIAL_PART_BYTES]])
 })
+
+it('shows a run although its text grows faster than it is read', async () => {
+  let bytes = 100
+  let pages = 0
+  const { options, changes } = setup({
+    status: async () => ({ ...run(changes.length ? 'unknown' : 'running'), work: work('running', 1) }),
+    serial: { ...serial, page: async (_, { after }) => {
+      if (++pages > 50) throw new Error('Reads without an end.')
+      const next = Math.min(after + 60, bytes)
+      const page: FirmwareSerialPage = { data: btoa('x'.repeat(next - after)), next, bytes, more: next < bytes }
+      bytes += 100
+      return page
+    } },
+  })
+  await loadRun(options)
+  expect(changes).toHaveLength(2)
+})
+
+it('ends with the text that there is if no more of it comes', async () => {
+  let pages = 0
+  const { options, changes } = setup({
+    status: async () => ({ ...run(), work: work('done', 1) }),
+    serial: { ...serial, page: async () => {
+      if (++pages > 5) throw new Error('Reads without an end.')
+      return { data: pages === 1 ? btoa('text') : '', next: 4, bytes: 9, more: true }
+    } },
+  })
+  await loadRun(options)
+  expect(changes.map(data => data.complete)).toEqual([true])
+})
