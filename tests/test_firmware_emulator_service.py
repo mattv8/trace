@@ -1,5 +1,6 @@
 """The emulator service and the worker's service back end, with real processes and a stand-in QEMU."""
 
+import errno
 import json
 import os
 import shutil
@@ -1386,20 +1387,40 @@ def test_an_answer_that_is_not_whole_gives_no_reason(tmp_path, answer):
         assert execution._attended_run(near, list, bytearray(), attendance) == answer
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="holes in files are punched on Linux only")
-def test_forgotten_bytes_give_their_room_back_and_later_ones_stay(volume, stub):
-    page = os.sysconf("SC_PAGE_SIZE")
-    with backend_for(volume, stub("complete")).stage(RUN, folder(volume)) as staged:
-        staged.create("uart.log", b"a" * 8 * page + b"later")
-        for offset in range(100, 8 * page + 1, page // 3):
-            staged.forget("uart.log", offset)
-        staged.forget("uart.log", 8 * page)
-        info = staged.stat("uart.log")
-        assert info.st_size == 8 * page + 5
-        assert info.st_blocks * 512 <= page
-        with staged.open("uart.log") as source:
-            source.seek(8 * page)
-            assert source.read() == b"later"
+@pytest.fixture(params=["service", "local"])
+def run_folder(request, tmp_path, volume, stub):
+    """The folder of a run on the volume of a service, and that of a local container."""
+    if request.param == "local":
+        yield folder(tmp_path)
+    else:
+        with backend_for(volume, stub("complete")).stage(RUN, folder(volume)) as staged:
+            yield staged
+
+
+def test_forgotten_bytes_give_their_room_back_and_later_ones_stay(run_folder):
+    staged, page = run_folder, os.sysconf("SC_PAGE_SIZE")
+    staged.create("uart.log", b"a" * 8 * page + b"later")
+    for offset in range(100, 8 * page + 1, page // 3):
+        staged.forget("uart.log", offset)
+    staged.forget("uart.log", 8 * page)
+    info = staged.stat("uart.log")
+    assert info.st_size == 8 * page + 5
+    assert info.st_blocks * 512 <= page
+    with staged.open("uart.log") as source:
+        source.seek(8 * page)
+        assert source.read() == b"later"
+
+
+def test_forgotten_bytes_stay_where_a_file_system_cannot_free_them(tmp_path, monkeypatch):
+    def refuse(_descriptor, _length):
+        raise OSError(errno.ENOTSUP, "not supported")
+
+    monkeypatch.setattr(execution, "_punch_hole", refuse)
+    stage = folder(tmp_path)
+    stage.create("uart.log", b"a" * 100_000)
+    stage.forget("uart.log", 100_000)
+    with stage.open("uart.log") as source:
+        assert source.read() == b"a" * 100_000
 
 
 def test_forgetting_follows_no_link(volume, stub, tmp_path):

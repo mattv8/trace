@@ -1,12 +1,14 @@
 """Firmware QEMU back ends: a Docker container for source checkouts, the emulator service in the stack."""
 
 import ctypes
+import errno
 import fcntl
 import os
 import queue
 import re
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -44,6 +46,8 @@ INPUTS = ("flash.bin", "efuse.bin", "lab.script")
 CLOCK = "lab.clock"
 _PAUSES = "lab.pauses"  # How many pauses the guard of a local container has confirmed.
 _FALLOC_KEEP_SIZE, _FALLOC_PUNCH_HOLE = 1, 2
+_F_PUNCHHOLE = 99  # Of macOS, in sys/fcntl.h. The module fcntl does not name it.
+_NO_HOLES = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.ENOTTY}
 _CLOCK_BYTES = 8
 _PAUSES_BYTES = 20
 _NEVER = "0001-01-01T00:00:00Z"  # When a container started that did not, in the words of Docker.
@@ -161,6 +165,20 @@ def container_name(run_id: str) -> str:
     return "trace-run-" + run_id[:12]
 
 
+def _punch_hole(descriptor: int, length: int) -> None:
+    """Free the first bytes of a file on Linux and macOS, as far as they fill whole blocks."""
+    if sys.platform == "darwin":
+        block = os.fstatvfs(descriptor).f_frsize
+        if length >= block:
+            fcntl.fcntl(descriptor, _F_PUNCHHOLE, struct.pack("=IIqq", 0, 0, 0, length // block * block))
+    elif sys.platform == "linux":
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
+        if libc.fallocate(descriptor, _FALLOC_KEEP_SIZE | _FALLOC_PUNCH_HOLE, 0, length):
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code))
+
+
 class RunFolder:
     """Descriptor of one run folder. Files are reached by name relative to it, never by a path."""
 
@@ -194,7 +212,21 @@ class RunFolder:
             return b""
 
     def forget(self, name: str, offset: int) -> None:
-        """Say that nobody needs the first `offset` bytes of an output again."""
+        """Give back the room of the first `offset` bytes of an output, which nobody needs again, while QEMU goes on writing.
+
+        The file keeps its size and gets a hole. From the start each time, because a block is only freed when one call
+        covers it. Where the file system has no holes, the bytes stay.
+        """
+        if offset <= 0:
+            return
+        descriptor = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.descriptor)
+        try:
+            _punch_hole(descriptor, offset)
+        except OSError as error:
+            if error.errno not in _NO_HOLES:
+                raise
+        finally:
+            os.close(descriptor)
 
     def create(self, name: str, data: bytes) -> None:
         with os.fdopen(os.open(name, _WRITE_FLAGS, 0o600, dir_fd=self.descriptor), "wb") as target:
@@ -821,36 +853,12 @@ def _private_directory(path: Path):
         os.close(descriptor)
 
 
-def _punch_hole(descriptor: int, length: int) -> None:
-    """Free the first bytes of a file. Only Linux can, and only there does the service have a volume of its own."""
-    if sys.platform != "linux":
-        return
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.fallocate.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64)
-    if libc.fallocate(descriptor, _FALLOC_KEEP_SIZE | _FALLOC_PUNCH_HOLE, 0, length):
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code))
-
-
 class _Staged(RunFolder):
     """A run folder on the shared volume: staged under a temporary name, published before the run starts."""
 
     def __init__(self, descriptor: int, path: Path, root: int, staging: str, final: str):
         super().__init__(descriptor, path)
         self.root, self.staging, self.final = root, staging, final
-
-    def forget(self, name: str, offset: int) -> None:
-        """Give the volume the room back while QEMU goes on writing: the file keeps its size and gets a hole.
-
-        From the start each time, because a page is only freed when one call covers it.
-        """
-        if offset <= 0:
-            return
-        descriptor = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=self.descriptor)
-        try:
-            _punch_hole(descriptor, offset)
-        finally:
-            os.close(descriptor)
 
     def publish(self) -> None:
         os.rename(self.staging, self.final, src_dir_fd=self.root, dst_dir_fd=self.root)
