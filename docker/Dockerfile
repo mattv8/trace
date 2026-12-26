@@ -97,12 +97,13 @@ RUN set -eu; \
       > /etc/apt/sources.list; \
     rm -f /etc/apt/sources.list.d/*; \
     printf 'Package: *\nPin: release n=bookworm\nPin-Priority: 1001\n\nPackage: *\nPin: release n=bookworm-security\nPin-Priority: 1001\n' > /etc/apt/preferences; \
+    packages="libc6 libedit2 libgcc-s1 libgomp1 libstdc++6 libtinfo6 libbsd0 libmd0"; \
     apt-get -o Acquire::Retries=5 update; \
-    apt-get -o Acquire::Retries=5 install -y --allow-downgrades --no-install-recommends \
-      libc6 libedit2 libgcc-s1 libgomp1 libstdc++6 libtinfo6 libbsd0 libmd0; \
+    apt-get -o Acquire::Retries=5 install -y --allow-downgrades --no-install-recommends $packages; \
     mkdir -p /opt/ngspice/lib /opt/ngspice-licenses/debian-copyright; \
-    dpkg-query -W -f='${Package} ${Version}\n' > /opt/ngspice-licenses/packages.txt; \
-    for pkg in libc6 libedit2 libgcc-s1 libgomp1 libstdc++6 libtinfo6 libbsd0 libmd0; do \
+    dpkg-query -W -f='${Package} ${Version}\n' $packages > /opt/ngspice-licenses/packages.txt; \
+    cp /usr/share/common-licenses/GPL-2 /usr/share/common-licenses/GPL-3 /usr/share/common-licenses/LGPL-2.1 /opt/ngspice-licenses/; \
+    for pkg in $packages; do \
       cp "/usr/share/doc/$pkg/copyright" "/opt/ngspice-licenses/debian-copyright/$pkg.copyright"; \
     done; \
     case "$(uname -m)" in \
@@ -162,7 +163,6 @@ COPY tools/ngspice/apply-patches.py /apply-patches.py
 WORKDIR /ngspice-build
 RUN --network=none python3 /apply-patches.py /source.lock /patches /ngspice-source \
     && cp -a /patches /opt/ngspice-licenses/patches \
-    && rm -f /opt/ngspice-licenses/patches/.gitkeep \
     && sh /build.sh
 
 FROM solver-build AS solver-checked

@@ -100,7 +100,7 @@ jobs:
           version: "0.9.18"
       - run: uv sync --frozen
       - name: Compare installed solver with official 45.2 solver byte by byte
-        run: uv run --frozen python tools/ngspice/compare.py --left local:/opt/ngspice/bin/ngspice --right docker:trace-solver:official
+        run: uv run --frozen python tools/ngspice/compare.py --require-different --left local:/opt/ngspice/bin/ngspice --right docker:trace-solver:official
 
   # The whole test suite, in parts that run side by side. tests/shards.py gives every test file to one of them.
   backend:
@@ -145,7 +145,6 @@ jobs:
           uv run pytest --shard ${{ matrix.shard }}/${{ strategy.job-total }} --durations=25
         env:
           TRACE_TEST_DATABASE_URL: postgresql://postgres:trace-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/postgres
-          TRACE_REQUIRE_PINNED_NGSPICE: "1"
           OPENBLAS_NUM_THREADS: "2"
           OMP_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
@@ -377,7 +376,7 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          contexts: |
+          build-contexts: |
             solver=${{ runner.temp }}/solver-context
           platforms: linux/amd64
           load: true

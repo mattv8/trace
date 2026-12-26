@@ -67,8 +67,9 @@ Renode 1.16.1 is pinned by SHA-256 to its upstream archives for both amd64 and
 arm64; its notices are in `/opt/renode/licenses`. The patched QEMU's GPL and LGPL
 texts are in `/opt/qemu-licenses`, next to `source.lock` and the `patches`
 directory that describe its source. ngspice's licence texts, `source.lock`,
-`digests.lock`, the applied `patches` and the Debian copyright notices of its bundled
-runtime libraries are in `/opt/ngspice-licenses`. kisi 0.3.5 is the unmodified `kisi.mjs`
+`digests.lock`, the applied `patches`, the Debian copyright notices of its bundled
+runtime libraries and the GPL and LGPL texts that they refer to are in
+`/opt/ngspice-licenses`. kisi 0.3.5 is the unmodified `kisi.mjs`
 of its release, a separate program under GPL-3.0-only. It is fetched from a copy
 published in this repository's release `kisi-source-1`; kisi's own release is the
 fallback. Both are checked against the SHA-256 in the Dockerfile, which

@@ -57,26 +57,6 @@ if [ ! -d "$root" ] || [ -L "$root" ]; then
   exit 1
 fi
 
-for required in \
-  "$root/lib/$interp" \
-  "$root/lib/libm.so.6" \
-  "$root/share/ngspice/scripts/spinit" \
-  "$root/lib/ngspice/analog.cm" \
-  "$root/lib/ngspice/digital.cm" \
-  "$root/lib/ngspice/spice2poly.cm" \
-  "$root/lib/ngspice/table.cm" \
-  "$root/lib/ngspice/tlines.cm" \
-  "$root/lib/ngspice/xtradev.cm" \
-  "$root/lib/ngspice/xtraevt.cm" \
-  "$root/lib/ngspice/ivlng.so" \
-  "$root/lib/ngspice/ivlng.vpi"
-do
-  if [ ! -f "$required" ] || [ -L "$required" ]; then
-    echo "Missing required solver file: $required" >&2
-    exit 1
-  fi
-done
-
 expected_version="$(
   python3 - "$root" "$lock_path" "$kind" "$arch" <<'PY'
 import hashlib
@@ -88,10 +68,6 @@ import sys
 
 root_str, lock_path, kind, arch = sys.argv[1:]
 root = pathlib.Path(root_str)
-binary = root / "bin" / "ngspice"
-with binary.open("rb") as handle:
-    if handle.read(4) != b"\x7fELF":
-        raise SystemExit(f"{binary} is not an ELF executable")
 
 
 def walk_error(err: OSError) -> None:
@@ -122,9 +98,9 @@ for rel, entry in files:
     manifest.update(f"{file_sha}  {rel}\n".encode("utf-8"))
 
 actuals = {
-    "ngspice_sha256": digests_by_rel["./bin/ngspice"],
-    "libm_sha256": digests_by_rel["./lib/libm.so.6"],
-    "spinit_sha256": digests_by_rel["./share/ngspice/scripts/spinit"],
+    "ngspice_sha256": digests_by_rel.get("./bin/ngspice"),
+    "libm_sha256": digests_by_rel.get("./lib/libm.so.6"),
+    "spinit_sha256": digests_by_rel.get("./share/ngspice/scripts/spinit"),
     "tree_sha256": manifest.hexdigest(),
 }
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import math
@@ -22,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from tracecad.sim.backends import ngspice as ngspice_backend
 
+SOLVER_IN_IMAGE = "/opt/ngspice/bin/ngspice"
 TIMEOUT_SECONDS = 120
 ACCOUNTING_LINE = re.compile(
     rb"^(?:"
@@ -40,6 +42,8 @@ ACCOUNTING_LINE = re.compile(
 )
 # ngspice prints this after every 0.25 s of processor time, so a faster program prints fewer of them.
 PROGRESS = re.compile(rb" Reference value : [ -]\d\.\d{5}e[+-]\d{2,3}\r")
+# The first line of each point in an AC plot: its number and the complex frequency.
+AC_FREQUENCY = re.compile(rb"^(\d+\t+[^,\s]+),[^,\s]+$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -60,6 +64,18 @@ class SolveOutput:
     messages: bytes
 
 
+def without_unset_frequency_part(raw: bytes) -> bytes:
+    """Leave out the imaginary part of the frequency, which ngspice writes without ever setting it."""
+    header, separator, values = raw.partition(b"\nValues:\n")
+    if b"\nPlotname: AC Analysis\n" not in header:
+        return raw
+    points = int(re.search(rb"\nNo\. Points: *(\d+)", header)[1])
+    values, replaced = AC_FREQUENCY.subn(rb"\1", values)
+    if replaced != points:
+        raise ValueError(f"Expected {points} complex frequencies in the AC plot, found {replaced}")
+    return header + separator + values
+
+
 def prepare_raw(raw: bytes, output_mode: str) -> bytes:
     if output_mode == "wrdata":
         return raw
@@ -70,7 +86,7 @@ def prepare_raw(raw: bytes, output_mode: str) -> bytes:
     if len(date_indices) != 1:
         raise ValueError(f"Expected exactly one Date: header line in raw output, found {len(date_indices)}")
     index = date_indices[0]
-    return b"".join(lines[:index] + lines[index + 1 :])
+    return without_unset_frequency_part(b"".join(lines[:index] + lines[index + 1 :]))
 
 
 def validate_wrdata(raw: bytes) -> None:
@@ -130,7 +146,7 @@ def run_docker(image: str, case: CircuitCase) -> SolveOutput:
     output_name = "out.txt" if case.output_mode == "wrdata" else "result.raw"
     raw_flag = "" if case.output_mode == "wrdata" else "-r result.raw "
     script = (
-        'set -eu; [ "$(command -v ngspice || true)" = "/opt/ngspice/bin/ngspice" ]; '
+        'set -eu; [ "$(command -v ngspice || true)" = "' + SOLVER_IN_IMAGE + '" ]; '
         'work="$(mktemp -d)"; trap \'rm -rf "$work"\' EXIT; cd "$work"; '
         "cat > circuit.cir; : > " + output_name + "; status=0; "
         f'env -i PATH="$PATH" HOME="$work" LC_ALL=C ngspice {spinit_flag}-b {raw_flag}circuit.cir > messages 2>&1 || status=$?; '
@@ -138,29 +154,17 @@ def run_docker(image: str, case: CircuitCase) -> SolveOutput:
         f"tar -cf - exit_code messages {output_name}"
     )
     container_name = f"trace-solver-cmp-{secrets.token_hex(6)}"
-    completed = subprocess.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--name",
-            container_name,
-            "--network",
-            "none",
-            "--cpus",
-            "2",
-            "-i",
-            "--entrypoint",
-            "sh",
-            image,
-            "-c",
-            script,
-        ],
-        input=case.deck.encode("ascii"),
-        capture_output=True,
-        timeout=TIMEOUT_SECONDS,
-        check=False,
-    )
+    command = [
+        "docker", "run", "--rm", "--name", container_name, "--network", "none", "--cpus", "2",
+        "-i", "--entrypoint", "sh", image, "-c", script,
+    ]
+    try:
+        completed = subprocess.run(
+            command, input=case.deck.encode("ascii"), capture_output=True, timeout=TIMEOUT_SECONDS, check=False
+        )
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "--force", container_name], capture_output=True, check=False)
+        raise
     if completed.returncode != 0:
         detail = completed.stderr.decode("utf-8", "replace")
         raise RuntimeError(f"Container run in {image} failed for {case.name}:\n{detail}")
@@ -184,6 +188,14 @@ def execute_target(target: str, case: CircuitCase) -> SolveOutput:
     if kind == "docker" and value:
         return run_docker(value, case)
     raise ValueError(f"Invalid target {target!r}; expected local:<path> or docker:<image>")
+
+
+def program_sha256(target: str) -> str:
+    kind, _, value = target.partition(":")
+    if kind == "local":
+        return hashlib.sha256(Path(value).read_bytes()).hexdigest()
+    command = ["docker", "run", "--rm", "--network", "none", "--entrypoint", "sha256sum", value, SOLVER_IN_IMAGE]
+    return subprocess.run(command, capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=True).stdout.split()[0]
 
 
 def fixed_synthetic_cases() -> list[CircuitCase]:
@@ -211,6 +223,42 @@ def fixed_synthetic_cases() -> list[CircuitCase]:
         ".op\n"
         ".end\n"
     )
+    derivative_deck = (
+        "Trace fixed derivative parity circuit\n"
+        ".option noacct filetype=ascii method=gear reltol=1e-4\n"
+        "V1 in 0 SIN(0 2 1meg)\n"
+        "R1 in out 1k\n"
+        "C1 out 0 100p\n"
+        "B1 slope 0 V=1e-7*ddt(v(out))+1e-7*ddt(v(out))*v(in)\n"
+        "B2 power 0 V=ddt(v(out)*v(out))*1e-7+abs(ddt(v(in)))*1e-8\n"
+        "R2 slope 0 1k\n"
+        "R3 power 0 1k\n"
+        ".save v(in) v(out) v(slope) v(power)\n"
+        ".tran 5n 2u\n"
+        ".end\n"
+    )
+    overflow_deck = (
+        "Trace fixed failing formula parity circuit\n"
+        ".option noacct filetype=ascii\n"
+        "V1 in 0 PULSE(1 2 10n 5n 5n 200n 500n)\n"
+        "B1 out 0 V=(v(in)*1e200)*(v(in)*1e200)+(v(in)*1e200)*(v(in)*1e200)\n"
+        "R1 out 0 1k\n"
+        ".save v(in) v(out)\n"
+        ".tran 5n 100n\n"
+        ".end\n"
+    )
+    small_signal_deck = (
+        "Trace fixed small-signal parity circuit\n"
+        ".option noacct filetype=ascii\n"
+        "V1 in 0 DC 1 AC 1\n"
+        "R1 in mid 1k\n"
+        "C1 mid 0 1n\n"
+        "B1 out 0 V=tanh(v(mid)*1.7)+tanh(v(mid)*1.7)*v(in)\n"
+        "R2 out 0 1k\n"
+        ".save v(in) v(mid) v(out)\n"
+        ".ac dec 5 1k 10meg\n"
+        ".end\n"
+    )
     return [
         CircuitCase("synthetic-nonlinear-xspice", nonlinear_deck, use_spinit=True, literal_messages=True),
         CircuitCase(
@@ -221,6 +269,16 @@ def fixed_synthetic_cases() -> list[CircuitCase]:
             expected_returncode=1,
             expected_diagnostic=b"singular matrix",
         ),
+        CircuitCase("synthetic-derivative", derivative_deck, use_spinit=False, literal_messages=True),
+        CircuitCase(
+            "synthetic-formula-out-of-range",
+            overflow_deck,
+            use_spinit=False,
+            literal_messages=True,
+            expected_returncode=1,
+            expected_diagnostic=b"out of range for *",
+        ),
+        CircuitCase("synthetic-small-signal", small_signal_deck, use_spinit=False, literal_messages=True),
     ]
 
 
@@ -345,20 +403,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--left", required=True, help="local:<path> or docker:<image>")
     parser.add_argument("--right", required=True, help="local:<path> or docker:<image>")
-    parser.add_argument(
-        "--synthetic-only",
-        action="store_true",
-        help="Run only the built-in synthetic decks without importing tracecad fixtures",
-    )
+    parser.add_argument("--require-different", action="store_true", help="Fail if both targets are the same program")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    cases = fixed_synthetic_cases()
-    if not args.synthetic_only:
-        cases.extend(trace_compiled_cases())
-    for case in cases:
+    left_sha, right_sha = program_sha256(args.left), program_sha256(args.right)
+    print(f"left  {left_sha} {args.left}\nright {right_sha} {args.right}")
+    if args.require_different and left_sha == right_sha:
+        raise ValueError("Both targets are the same program")
+    for case in [*fixed_synthetic_cases(), *trace_compiled_cases()]:
         left_out = execute_target(args.left, case)
         right_out = execute_target(args.right, case)
         compare_outputs(case, left_out, right_out)

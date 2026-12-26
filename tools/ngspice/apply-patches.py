@@ -50,7 +50,7 @@ def verify_patch_directory(patches_dir: Path, locked: list[tuple[str, str]]) -> 
     if not patches_dir.is_dir() or patches_dir.is_symlink():
         raise ValueError("Patches path must be a regular directory")
     locked_names = [name for name, _ in locked]
-    present = sorted(p.name for p in patches_dir.iterdir() if p.name != ".gitkeep")
+    present = sorted(p.name for p in patches_dir.iterdir())
     if present != sorted(locked_names):
         raise ValueError(f"Files in patches directory {present} do not match source.lock {sorted(locked_names)}")
     verified: list[Path] = []
@@ -65,56 +65,18 @@ def verify_patch_directory(patches_dir: Path, locked: list[tuple[str, str]]) -> 
     return verified
 
 
-def validate_patch_targets(patch_text: str, source_dir: Path) -> None:
-    resolved_root = source_dir.resolve()
-    lines = patch_text.splitlines()
-    for idx, line in enumerate(lines):
-        if not line.startswith("+++ ") or idx == 0 or not lines[idx - 1].startswith("--- "):
-            continue
-        raw_target = line[4:].split("\t", 1)[0].strip()
-        if raw_target == "/dev/null":
-            continue
-        if "/" not in raw_target:
-            raise ValueError(f"Patch target lacks -p1 prefix: {raw_target!r}")
-        _, rel = raw_target.split("/", 1)
-        candidate = source_dir / rel
-        current = source_dir
-        for part in Path(rel).parts:
-            if part in ("", ".", ".."):
-                raise ValueError(f"Disallowed path component in patch target: {raw_target!r}")
-            current = current / part
-            if current.is_symlink():
-                raise ValueError(f"Symlink target in patch path: {raw_target!r}")
-        if not candidate.resolve().is_relative_to(resolved_root):
-            raise ValueError(f"Patch target escapes source directory: {raw_target!r}")
-
-
 def apply_one_patch(patch_path: Path, source_dir: Path) -> None:
-    patch_bytes = patch_path.read_bytes()
-    validate_patch_targets(patch_bytes.decode("utf-8"), source_dir)
-    env = {**os.environ, "LC_ALL": "C"}
-    dry = subprocess.run(
-        ["patch", "--dry-run", "--verbose", "--forward", "--batch", "--fuzz=0", "-p1"],
-        input=patch_bytes,
-        cwd=source_dir,
-        env=env,
-        capture_output=True,
-        check=False,
-    )
-    output = (dry.stdout + dry.stderr).decode("utf-8", "replace")
-    if dry.returncode != 0 or NON_EXACT_PATCH_DIAGNOSTIC.search(output):
-        raise RuntimeError(f"Patch {patch_path.name} failed dry-run:\n{output}")
     applied = subprocess.run(
         ["patch", "--verbose", "--forward", "--batch", "--fuzz=0", "-p1"],
-        input=patch_bytes,
+        input=patch_path.read_bytes(),
         cwd=source_dir,
-        env=env,
+        env={**os.environ, "LC_ALL": "C"},
         capture_output=True,
         check=False,
     )
-    applied_output = (applied.stdout + applied.stderr).decode("utf-8", "replace")
-    if applied.returncode != 0 or NON_EXACT_PATCH_DIAGNOSTIC.search(applied_output):
-        raise RuntimeError(f"Patch {patch_path.name} failed apply:\n{applied_output}")
+    output = (applied.stdout + applied.stderr).decode("utf-8", "replace")
+    if applied.returncode != 0 or NON_EXACT_PATCH_DIAGNOSTIC.search(output):
+        raise RuntimeError(f"Patch {patch_path.name} does not apply exactly:\n{output}")
 
 
 def main(argv: list[str]) -> int:

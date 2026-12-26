@@ -33,16 +33,28 @@ it faster, read [the hand-over on performance](simulation-performance.md).
   in the last digit even though all files are the same.
 - **The three patches only avoid calculating the same formula again.** The convergence test no longer evaluates a
   behavioural source a second time at the same point, and equal parts of a formula are calculated once. Results must
-  stay the same to the byte. CI's `solver-compare` job solves eight circuits with the official and the patched
-  program and compares exit code, messages and raw output. Three things are left out, because they follow the clock:
-  the `Date:` line, the lines about time and memory, and the progress value that ngspice prints after every 0.25 s
-  of processor time.
+  stay the same to the byte. CI's `solver-compare` job solves eleven circuits with the official and the patched
+  program and compares exit code, messages and raw output. It leaves out what the official program does not repeat
+  itself: the `Date:` line, the lines about time and memory, the progress value that ngspice prints after every
+  0.25 s of processor time, and the imaginary part of the frequency in an AC plot, which ngspice never sets.
+- **Very long formulas are the only known exception.** While it reads a sum of 80,000 terms, the patched program needs
+  52 instead of 38 MiB (measured on arm64). On x86-64 with a stack of 8 MiB it solves sums of 87,319 to 104,782
+  terms, which crash the official program.
 
 To get the pinned solver locally (and check its digests against `tools/ngspice/digests.lock`):
 
 ```sh
 docker build -f docker/Dockerfile --target solver -t trace-solver:local .
 docker run --rm --network none --entrypoint sh trace-solver:local -c 'cat /opt/ngspice-licenses/digests.lock && sha256sum /opt/ngspice/bin/ngspice'
+```
+
+To run Trace's tests with it on Linux, install it as CI does. **`install-ci.sh` uses `sudo` and deletes an existing
+`/opt/ngspice` and `/opt/ngspice-licenses`.**
+
+```sh
+docker run --rm --network none --entrypoint tar trace-solver:local -C / -cf - opt/ngspice opt/ngspice-licenses > ngspice.tar
+sh tools/ngspice/install-ci.sh ngspice.tar
+PATH="/opt/ngspice/bin:$PATH" uv run pytest
 ```
 
 To change a patch, edit it in `tools/ngspice/patches/` and put its new SHA-256 into `source.lock`. It has to apply
@@ -52,7 +64,7 @@ programs:
 
 ```sh
 docker build -f docker/Dockerfile --target solver-official -t trace-solver:official .
-uv run python tools/ngspice/compare.py --left docker:trace-solver:local --right docker:trace-solver:official
+uv run python tools/ngspice/compare.py --require-different --left docker:trace-solver:local --right docker:trace-solver:official
 ```
 
 ## A finished run is not a good run
