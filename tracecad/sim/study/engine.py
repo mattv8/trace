@@ -7,8 +7,9 @@ from itertools import count, pairwise
 from math import inf
 from statistics import fmean
 
-from ..matrix import Case, CaseResult, Outcome, run_matrix
+from ..matrix import Case, CaseResult, Outcome, matrix_crew, run_matrix
 from ..study_contracts import Plan, Search
+from ..supervision import Crew
 from . import planned
 from .report import (
     Design,
@@ -120,12 +121,15 @@ class _Exploration:
         # The lowest margin that the finished descents have reached, and whether a neighbour of it has none.
         self._settled: dict[Objective, tuple[float, bool]] = {}
         self._runs: Counter[str] = Counter()
+        self._crew: Crew | None = None
 
     def run(self) -> StudyReport:
-        self._run_positions("nominal", [self._space.nominal])
-        [nominal] = self._records.values()
-        ran = self._explore() if nominal.observed else {}  # What stops the nominal case mostly stops every other one.
-        refined = self._refine(ran) if self._problem.refinable else None
+        execution = self._execution
+        with matrix_crew(self._problem.evaluate, workers=execution.workers, timeout_s=execution.timeout_s) as self._crew:
+            self._run_positions("nominal", [self._space.nominal])
+            [nominal] = self._records.values()
+            ran = self._explore() if nominal.observed else {}  # What stops the nominal case mostly stops every other one.
+            refined = self._refine(ran) if self._problem.refinable else None
         evidence = Evidence(self._problem.objectives, self._problem.unbounded, tuple(self._records.values()), refined,
                             {method: len(self._cases[method]) for method in ran})
         verdict = judge(evidence)
@@ -195,7 +199,8 @@ class _Exploration:
         if not cases:
             return ()
         execution = self._execution
-        return run_matrix(cases, self._problem.evaluate, workers=execution.workers, timeout_s=execution.timeout_s).results
+        return run_matrix(cases, self._problem.evaluate, workers=execution.workers,
+                          timeout_s=execution.timeout_s, crew=self._crew).results
 
     def _key(self, position: Position) -> Inputs:
         return tuple(self._space.vector(position).values())

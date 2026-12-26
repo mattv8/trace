@@ -24,12 +24,13 @@ from functools import partial
 from numbers import Real
 from pathlib import Path
 from typing import Literal, NamedTuple, get_args
+from weakref import WeakKeyDictionary
 
 from pydantic import BaseModel, TypeAdapter
 
 from . import service
 from .host import MAX_WORKERS, pool_capacity, worker_request
-from .supervision import Ending, supervise
+from .supervision import Crew, Ending, supervise
 
 AxisValue = str | int | float
 Status = Literal["pass", "fail", "unavailable", "timeout", "error"]
@@ -42,6 +43,7 @@ SCHEMA = "trace-case-matrix/2"
 _PACKAGE = Path(__file__).resolve().parents[1]
 _ID_TEXT = re.compile(r"[A-Za-z0-9_.+-]+")
 _REASON_LENGTH = 500
+_CREW_IDENTITIES: WeakKeyDictionary[Crew, dict[str, str]] = WeakKeyDictionary()
 
 
 class Unavailable(RuntimeError):
@@ -265,11 +267,18 @@ def product_cases(axes: Mapping[str, Sequence[AxisValue]]) -> tuple[Case, ...]:
     return _distinct(Case(",".join(f"{name}={value}" for name, value in point.items()), point) for point in points)
 
 
+def matrix_crew(evaluate: Evaluate, *, workers: int, timeout_s: float) -> Crew:
+    """Open a crew of workers that several `run_matrix` calls on `evaluate` can share."""
+    _check_execution(workers, timeout_s)
+    return Crew(partial(_judge, evaluate), workers, timeout_s)
+
+
 def run_matrix(cases: Sequence[Case], evaluate: Evaluate, *, workers: int, timeout_s: float,
                worst_is: WorstIs | None = None, identity: Mapping[str, str] | None = None,
                uniform: Sequence[str] = ("solver",), shard: Shard | None = None,
                on_result: Callable[[CaseResult], None] | None = None,
-               recorded: Sequence[str] = (), expected: Expected | None = None) -> MatrixReport:
+               recorded: Sequence[str] = (), expected: Expected | None = None,
+               crew: Crew | None = None) -> MatrixReport:
     """Evaluate the declared cases, or one shard of them, in at most `workers` processes.
 
     The workers import `evaluate`, so it must be a module-level function or a
@@ -280,16 +289,18 @@ def run_matrix(cases: Sequence[Case], evaluate: Evaluate, *, workers: int, timeo
     `evaluate` must not keep state between them. See `MatrixReport` for the rules
     and `matrix_identity` for what the report identifies.
     """
-    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
-        raise ValueError(f"workers must be a whole number from 1 to {MAX_WORKERS}")
-    if not (math.isfinite(timeout_s) and timeout_s > 0):
-        raise ValueError("the case limit must be a positive time")
-    report = MatrixReport(tuple(cases), (), dict(worst_is or {}), matrix_identity(evaluate, identity), tuple(uniform), shard,
+    _check_execution(workers, timeout_s)
+    work = partial(_judge, evaluate)
+    if crew is not None and (not _same_call(crew.work, work) or (crew.workers, crew.timeout_s) != (workers, timeout_s)):
+        raise ValueError("the crew belongs to another evaluator, worker count or case limit")
+    determined = _matrix_identity(evaluate, identity, crew)
+    report = MatrixReport(tuple(cases), (), dict(worst_is or {}), determined, tuple(uniform), shard,
                           tuple(recorded), dict(expected or {}))
     if not report.covered:
         raise ValueError(f"shard {shard} of {len(report.declared)} cases is empty")
     results = []
-    with closing(supervise(partial(_judge, evaluate), report.covered, workers, timeout_s)) as endings:
+    endings = supervise(work, report.covered, workers, timeout_s) if crew is None else crew.run(report.covered)
+    with closing(endings):
         for ending in endings:
             results.append(_result(ending))
             if on_result:
@@ -463,6 +474,30 @@ def _fact(text: str) -> tuple[str, str]:
     if not (name and separator and value):
         raise ValueError(f"expected NAME=VALUE, not {text!r}")
     return name, value
+
+
+def _check_execution(workers: int, timeout_s: float) -> None:
+    if type(workers) is not int or not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"workers must be a whole number from 1 to {MAX_WORKERS}")
+    if type(timeout_s) is bool or not (math.isfinite(timeout_s) and timeout_s > 0):
+        raise ValueError("the case limit must be a positive time")
+
+
+def _same_call(first: object, second: object) -> bool:
+    if first == second:
+        return True
+    if isinstance(first, partial) and isinstance(second, partial):
+        return (first.func == second.func and len(first.args) == len(second.args)
+                and all(map(_same_call, first.args, second.args)) and first.keywords == second.keywords)
+    return False
+
+
+def _matrix_identity(evaluate: Evaluate, facts: Mapping[str, str] | None, crew: Crew | None) -> dict[str, str]:
+    if crew is None or facts is not None:
+        return matrix_identity(evaluate, facts)
+    if crew not in _CREW_IDENTITIES:
+        _CREW_IDENTITIES[crew] = matrix_identity(evaluate)
+    return dict(_CREW_IDENTITIES[crew])
 
 
 def _is_axis_value(value: object) -> bool:

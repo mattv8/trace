@@ -1,0 +1,493 @@
+"""A worker crew stays alive across batches of one study and leaves nothing behind."""
+
+import gc
+import json
+import multiprocessing
+import os
+import resource
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import tracemalloc
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+
+import pytest
+
+from tracecad.sim.matrix import Case, matrix_crew, product_cases, run_matrix, solve_case
+from tracecad.sim.study.engine import Execution, Problem, run_study
+from tracecad.sim.study.verdict import Objective
+from tracecad.sim.study_contracts import Plan
+from tracecad.sim.supervision import Crew, supervise
+
+requires_ngspice = pytest.mark.skipif(not shutil.which("ngspice"), reason="requires ngspice")
+ROOT = Path(__file__).resolve().parents[1]
+WAIT_LIMIT_S = 60.0
+PROVENANCE = {"solver": "probe-1"}
+
+
+def ended(pid: int, limit_s: float = WAIT_LIMIT_S) -> bool:
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def stopped_or_ended(pid: int, limit_s: float = WAIT_LIMIT_S) -> bool:
+    """True once `pid` is gone or waiting as a zombie to be reaped by its parent."""
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        state = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        if not state or state.startswith("Z"):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def gone(path: Path, limit_s: float = WAIT_LIMIT_S) -> bool:
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        if not path.exists():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def read_when_written(note: Path, limit_s: float = WAIT_LIMIT_S) -> dict:
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        if note.exists() and (text := note.read_text()):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                pass
+        time.sleep(0.02)
+    raise AssertionError(f"{note} was never written")
+
+
+def worker_facts(item: dict) -> dict:
+    if note := item.get("note"):
+        Path(note).write_text(json.dumps({"worker": os.getpid(), "scratch": tempfile.gettempdir()}))
+    if wait_for := item.get("wait_for"):
+        peer = Path(wait_for)
+        deadline = time.monotonic() + WAIT_LIMIT_S / 2
+        while not peer.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    return {"item": item["x"], "worker": os.getpid(), "scratch": tempfile.gettempdir()}
+
+
+def evaluate_probe(case: Case):
+    mode = case.axes.get("mode", "ok")
+    if note := case.axes.get("note"):
+        Path(note).write_text(json.dumps({"worker": os.getpid(), "scratch": tempfile.gettempdir()}))
+    if mode == "killed":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "hang":
+        time.sleep(WAIT_LIMIT_S)
+    if sleep_s := case.axes.get("sleep_s"):
+        time.sleep(float(sleep_s))
+    value = float(case.axes.get("x", 1.0))
+    return {"out": value, "worker": float(os.getpid())}, (), {
+        **PROVENANCE, "compiled_sha256": f"{case.id}:{value}",
+    }
+
+
+def endless_or_quick(case: Case):
+    if warm_note := case.axes.get("warm_note"):
+        Path(warm_note).write_text(json.dumps({"worker": os.getpid(), "scratch": tempfile.gettempdir()}))
+    if wait_for := case.axes.get("wait_for"):
+        peer = Path(wait_for)
+        deadline = time.monotonic() + WAIT_LIMIT_S / 2
+        while not peer.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    if "note" not in case.axes:
+        if sleep_s := case.axes.get("sleep_s"):
+            time.sleep(float(sleep_s))
+        value = float(case.axes.get("x", 1.0))
+        return {"out": value, "worker": float(os.getpid())}, (), PROVENANCE
+    folder = Path(tempfile.mkdtemp())
+    deck = folder / "endless.cir"
+    deck.write_text("endless\nV1 a 0 sin(0 1 1k)\nR1 a b 1k\nC1 b 0 1u\n.print tran v(b)\n.tran 1u 1000 999 1u\n.end\n")
+    solver = subprocess.Popen(
+        [shutil.which("ngspice"), "-b", str(deck)],
+        cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    Path(case.axes["note"]).write_text(json.dumps({
+        "solver": solver.pid, "worker": os.getpid(),
+        "solver_scratch": str(folder), "worker_scratch": tempfile.gettempdir(),
+    }))
+    solver.wait()
+    return {"out": 0.0, "worker": float(os.getpid())}, (), PROVENANCE
+
+
+def _open_descriptor_count() -> int:
+    for folder in ("/proc/self/fd", "/dev/fd"):
+        if os.path.isdir(folder):
+            try:
+                # Subtract the directory stream opened by listdir itself.
+                return max(0, len(os.listdir(folder)) - 1)
+            except OSError:
+                pass
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    upper = min(soft if soft > 0 else 4096, 4096)
+    count = 0
+    for fd in range(upper):
+        try:
+            os.fstat(fd)
+        except OSError:
+            continue
+        count += 1
+    return count
+
+
+_WARMED_TRACING = False
+
+
+def solve_divider_and_measure_worker(case: Case):
+    global _WARMED_TRACING
+    if not _WARMED_TRACING:
+        tracemalloc.start()
+        _WARMED_TRACING = True
+    ratio = float(case.axes["top_ohm"])
+    design = {
+        "components": [
+            {"ref": "R1", "value": f"{ratio}ohm", "pins": {"1": "IN", "2": "OUT"}},
+            {"ref": "R2", "value": "1000ohm", "pins": {"1": "OUT", "2": "GND"}},
+        ],
+        "simulation_spec": {
+            "version": 1,
+            "ground": "GND",
+            "requirements": {"divider": "Output stays near half the input"},
+            "bindings": {
+                "R1": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+                "R2": {"model": "resistor", "pin_map": {"p": "1", "n": "2"}},
+            },
+            "testbenches": [{
+                "id": "dc-point",
+                "analysis": "op",
+                "sources": [{"id": "vin", "net": "IN", "kind": "dc", "value": 5.0}],
+                "probes": [{"id": "vout", "kind": "voltage", "net": "OUT"}],
+                "assertions": [{"id": "out", "requirement": "divider", "probe": "vout", "metric": "last", "minimum": 1.0}],
+            }],
+        },
+    }
+    metrics, findings, provenance = solve_case(design, {"bench": "dc-point"})
+    gc.collect()
+    current_bytes, _ = tracemalloc.get_traced_memory()
+    rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    return (
+        {
+            **metrics,
+            "worker": float(os.getpid()),
+            "open_fds": float(_open_descriptor_count()),
+            "heap_bytes": float(current_bytes),
+            "max_rss": rss,
+        },
+        findings,
+        provenance,
+    )
+
+
+class NotTransferable(str):
+    def __reduce_ex__(self, _protocol):
+        raise TypeError("cannot send this item")
+
+
+@pytest.fixture(autouse=True)
+def reap_stray_children():
+    before = set(multiprocessing.active_children())
+    yield
+    for child in set(multiprocessing.active_children()) - before:
+        with pytest.MonkeyPatch.context():
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                child.kill()
+            child.join(timeout=5)
+
+
+def test_crew_starts_workers_on_demand_reuses_them_and_ends_them_on_close(tmp_path):
+    before_children = {child.pid for child in multiprocessing.active_children()}
+    crew = Crew(worker_facts, workers=3, timeout_s=WAIT_LIMIT_S)
+    try:
+        assert {child.pid for child in multiprocessing.active_children()} == before_children
+        assert list(crew.run(())) == []
+        assert {child.pid for child in multiprocessing.active_children()} == before_children
+
+        [first] = list(crew.run([{"x": 1}]))
+        assert len({child.pid for child in multiprocessing.active_children()} - before_children) == 1
+        [second] = list(crew.run([{"x": 2}]))
+        assert first.reply["worker"] == second.reply["worker"]
+
+        note_a, note_b = tmp_path / "a.json", tmp_path / "b.json"
+        pair = list(crew.run([
+            {"x": 3, "note": str(note_a), "wait_for": str(note_b)},
+            {"x": 4, "note": str(note_b), "wait_for": str(note_a)},
+        ]))
+        workers = {ending.reply["worker"] for ending in pair}
+        scratches = [Path(ending.reply["scratch"]) for ending in pair]
+        assert len(workers) == 2 and first.reply["worker"] in workers
+        assert all(path.is_dir() for path in scratches)
+    finally:
+        crew.close()
+
+    assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
+    assert all(ended(pid) for pid in workers)
+    assert all(gone(path) for path in scratches)
+    with pytest.raises(RuntimeError, match="closed"):
+        list(crew.run([{"x": 5}]))
+
+
+def test_study_keeps_one_crew_across_all_stages_and_closes_it():
+    before_children = {child.pid for child in multiprocessing.active_children()}
+    plan = Plan.model_validate({
+        "parameters": [
+            {"id": "x", "low": -1.0, "nominal": 0.0, "high": 1.0, "unit": "V", "provenance": "assumption", "source": "test"},
+            {"id": "y", "low": -1.0, "nominal": 0.0, "high": 1.0, "unit": "V", "provenance": "assumption", "source": "test"},
+        ],
+        "one_at_a_time": {},
+        "extremes": {},
+        "search": {"max_runs": 12, "starts": 1},
+    })
+    problem = Problem("crew-reuse", plan, (Objective("out", "minimum", -5.0),), evaluate_probe, refinable=True)
+    report = run_study(problem, Execution(workers=2, timeout_s=WAIT_LIMIT_S))
+    assert report.status == "pass"
+    stages = {record.stage for record in report.records}
+    assert {"nominal", "one-at-a-time", "extremes", "search", "attribution", "refinement"} <= stages
+    pids = {int(record.result.metrics["worker"]) for record in report.records}
+    assert 1 <= len(pids) <= 2
+    assert os.getpid() not in pids
+    assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
+    assert all(ended(pid) for pid in pids)
+
+
+def bound_probe(_extra: object, case: Case):
+    return evaluate_probe(case)
+
+
+def test_study_still_refuses_an_evaluator_that_matrix_identity_cannot_identify():
+    plan = Plan.model_validate({
+        "parameters": [{"id": "x", "low": 0.0, "nominal": 1.0, "high": 2.0, "unit": "V", "provenance": "assumption", "source": "test"}],
+        "one_at_a_time": {},
+    })
+    captured = 1.0
+    closure = Problem("closure", plan, (Objective("out", "minimum", 0.0),), lambda case: ({"out": captured}, (), PROVENANCE))
+    with pytest.raises(ValueError, match="function"):
+        run_study(closure, Execution(workers=1, timeout_s=WAIT_LIMIT_S))
+
+    unidentified_tuple = Problem("tuple-bound", plan, (Objective("out", "minimum", 0.0),), partial(bound_probe, (1, 2)))
+    with pytest.raises(ValueError, match="bound"):
+        run_study(unidentified_tuple, Execution(workers=1, timeout_s=WAIT_LIMIT_S))
+
+
+def test_dead_idle_worker_is_replaced_while_worker_dying_during_case_fails_it(tmp_path):
+    note = tmp_path / "first.json"
+    with matrix_crew(evaluate_probe, workers=1, timeout_s=WAIT_LIMIT_S) as crew:
+        first = run_matrix([Case("first", {"x": 2.0, "note": str(note)})], evaluate_probe,
+                           workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
+        assert first.passed
+        recorded = json.loads(note.read_text())
+        first_pid, first_scratch = recorded["worker"], Path(recorded["scratch"])
+        os.kill(first_pid, signal.SIGKILL)
+        assert stopped_or_ended(first_pid)
+
+        second = run_matrix([Case("second", {"x": 3.0})], evaluate_probe,
+                            workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
+        assert second.passed, second.problems
+        second_pid = int(second.results[0].metrics["worker"])
+        assert second_pid != first_pid
+        assert ended(first_pid) and gone(first_scratch)
+
+        crashed = run_matrix([Case("crash", {"mode": "killed"})], evaluate_probe,
+                             workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
+        assert crashed.results[0].status == "error"
+        assert "SIGKILL" in crashed.results[0].findings[0]
+
+        fourth = run_matrix([Case("fourth", {"x": 4.0})], evaluate_probe,
+                            workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
+        assert fourth.passed
+        fourth_pid = int(fourth.results[0].metrics["worker"])
+        assert fourth_pid != second_pid
+    assert ended(fourth_pid)
+
+
+@pytest.mark.parametrize("when", ["idle", "mid-batch"])
+def test_killed_coordinator_leaves_no_idle_or_busy_worker_solver_or_scratch(tmp_path, when):
+    if when == "mid-batch" and not shutil.which("ngspice"):
+        pytest.skip("requires ngspice")
+    note_a, note_b = tmp_path / "a.json", tmp_path / "b.json"
+    ready, busy_note = tmp_path / "ready.json", tmp_path / "busy.json"
+    script = tmp_path / "coordinator.py"
+    script.write_text(
+        "import json, time\n"
+        "from pathlib import Path\n"
+        "from tracecad.sim.matrix import Case, matrix_crew, run_matrix\n"
+        "from test_sim_supervision import endless_or_quick, worker_facts\n"
+        "from tracecad.sim.supervision import Crew\n"
+        "if __name__ == '__main__':\n"
+        f"    when = {when!r}\n"
+        "    if when == 'idle':\n"
+        f"        with Crew(worker_facts, workers=2, timeout_s={WAIT_LIMIT_S}) as crew:\n"
+        f"            list(crew.run([{{'x': 1, 'note': {str(note_a)!r}, 'wait_for': {str(note_b)!r}}},\n"
+        f"                           {{'x': 2, 'note': {str(note_b)!r}, 'wait_for': {str(note_a)!r}}}]))\n"
+        f"            Path({str(ready)!r}).write_text(json.dumps({{'state': 'idle'}}))\n"
+        "            time.sleep(300)\n"
+        "    else:\n"
+        f"        with matrix_crew(endless_or_quick, workers=2, timeout_s={WAIT_LIMIT_S}) as crew:\n"
+        f"            run_matrix([Case('w1', {{'warm_note': {str(note_a)!r}, 'wait_for': {str(note_b)!r}}}),\n"
+        f"                        Case('w2', {{'warm_note': {str(note_b)!r}, 'wait_for': {str(note_a)!r}}})],\n"
+        f"                       endless_or_quick, workers=2, timeout_s={WAIT_LIMIT_S}, crew=crew)\n"
+        f"            Path({str(ready)!r}).write_text(json.dumps({{'workers_warmed': True}}))\n"
+        f"            run_matrix([Case('endless', {{'note': {str(busy_note)!r}}})],\n"
+        f"                       endless_or_quick, workers=2, timeout_s={WAIT_LIMIT_S}, crew=crew)\n"
+    )
+    env = {**os.environ, "PYTHONPATH": f"{ROOT}:{ROOT / 'tests'}"}
+    coordinator = subprocess.Popen([sys.executable, str(script)], env=env)
+    try:
+        read_when_written(ready)
+        first, second = read_when_written(note_a), read_when_written(note_b)
+        if when == "idle":
+            pids = [first["worker"], second["worker"]]
+            scratches = [Path(first["scratch"]), Path(second["scratch"])]
+        else:
+            started = read_when_written(busy_note)
+            pids = [first["worker"], second["worker"], started["worker"], started["solver"]]
+            scratches = [
+                Path(first["scratch"]), Path(second["scratch"]),
+                Path(started["solver_scratch"]), Path(started["worker_scratch"]),
+            ]
+    finally:
+        coordinator.kill()
+        coordinator.wait(timeout=WAIT_LIMIT_S)
+
+    assert all(ended(pid) for pid in pids)
+    assert all(gone(path) for path in scratches)
+
+
+@requires_ngspice
+def test_abandoned_batch_ends_busy_worker_and_carries_no_case_into_next_batch(tmp_path):
+    busy_note = tmp_path / "busy.json"
+    quick_workers = []
+
+    def abort_after_quick(result):
+        quick_workers.append(int(result.metrics["worker"]))
+        read_when_written(busy_note)
+        raise RuntimeError("abandon batch")
+
+    with matrix_crew(endless_or_quick, workers=2, timeout_s=WAIT_LIMIT_S) as crew:
+        with pytest.raises(RuntimeError, match="abandon batch"):
+            run_matrix(
+                [Case("old-endless", {"note": str(busy_note)}), Case("quick", {"x": 7.0})],
+                endless_or_quick, workers=2, timeout_s=WAIT_LIMIT_S, on_result=abort_after_quick, crew=crew,
+            )
+        busy = json.loads(busy_note.read_text())
+        assert busy["worker"] not in {child.pid for child in multiprocessing.active_children()}
+        assert ended(busy["solver"]) and ended(busy["worker"])
+        assert gone(Path(busy["solver_scratch"])) and gone(Path(busy["worker_scratch"]))
+
+        next_report = run_matrix([Case("fresh", {"x": 9.0})], endless_or_quick,
+                                 workers=2, timeout_s=WAIT_LIMIT_S, crew=crew)
+        assert next_report.passed
+        assert next_report.results[0].case.id == "fresh"
+        assert next_report.results[0].metrics["out"] == 9.0
+        assert int(next_report.results[0].metrics["worker"]) == quick_workers[0]
+    assert ended(quick_workers[0])
+
+
+@requires_ngspice
+def test_timed_out_case_ends_only_its_own_worker_and_keeps_siblings(tmp_path):
+    busy_note = tmp_path / "timed_out.json"
+    with matrix_crew(endless_or_quick, workers=2, timeout_s=1.5) as crew:
+        first = run_matrix(
+            [Case("overrun", {"note": str(busy_note)}), Case("in-time", {"x": 5.0, "sleep_s": 0.2})],
+            endless_or_quick, workers=2, timeout_s=1.5, crew=crew,
+        )
+        by_id = {result.case.id: result for result in first.results}
+        assert by_id["overrun"].status == "timeout"
+        assert by_id["in-time"].status == "pass"
+        survivor_pid = int(by_id["in-time"].metrics["worker"])
+        overrun = json.loads(busy_note.read_text())
+        assert overrun["worker"] != survivor_pid
+        assert ended(overrun["solver"]) and ended(overrun["worker"])
+        assert gone(Path(overrun["solver_scratch"])) and gone(Path(overrun["worker_scratch"]))
+
+        second = run_matrix([Case("next", {"x": 11.0})], endless_or_quick,
+                            workers=2, timeout_s=1.5, crew=crew)
+        assert second.passed
+        assert int(second.results[0].metrics["worker"]) == survivor_pid
+    assert ended(survivor_pid)
+
+
+def test_unpicklable_item_leaves_no_worker_or_scratch_in_retained_traceback(tmp_path):
+    before_children = {child.pid for child in multiprocessing.active_children()}
+    before_scratches = set(Path(tempfile.gettempdir()).glob("trace-matrix-*"))
+    with pytest.raises(TypeError, match="cannot send this item") as fresh_error:
+        list(supervise(worker_facts, [{"x": NotTransferable("x")}], 1, WAIT_LIMIT_S))
+    assert fresh_error.value.__traceback__ is not None
+    assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
+    assert not (set(Path(tempfile.gettempdir()).glob("trace-matrix-*")) - before_scratches)
+
+    note = tmp_path / "warm.json"
+    with Crew(worker_facts, workers=1, timeout_s=WAIT_LIMIT_S) as crew:
+        [warm] = list(crew.run([{"x": 1, "note": str(note)}]))
+        warm_pid, warm_scratch = warm.reply["worker"], Path(warm.reply["scratch"])
+        with pytest.raises(TypeError, match="cannot send this item") as warm_error, closing(
+            crew.run([{"x": NotTransferable("x")}])
+        ) as endings:
+            list(endings)
+        assert warm_error.value.__traceback__ is not None
+        assert ended(warm_pid)
+        assert gone(warm_scratch)
+        assert not ({child.pid for child in multiprocessing.active_children()} - before_children)
+
+
+def test_mismatched_crew_is_refused_by_run_matrix():
+    cases = product_cases({"x": [1, 2]})
+    with matrix_crew(evaluate_probe, workers=2, timeout_s=WAIT_LIMIT_S) as crew:
+        with pytest.raises(ValueError, match="crew"):
+            run_matrix(cases, endless_or_quick, workers=2, timeout_s=WAIT_LIMIT_S, crew=crew)
+        with pytest.raises(ValueError, match="crew"):
+            run_matrix(cases, evaluate_probe, workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
+        with pytest.raises(ValueError, match="crew"):
+            run_matrix(cases, evaluate_probe, workers=2, timeout_s=10.0, crew=crew)
+
+
+@requires_ngspice
+def test_worker_open_files_and_memory_do_not_grow_over_200_cases():
+    with matrix_crew(solve_divider_and_measure_worker, workers=1, timeout_s=WAIT_LIMIT_S) as crew:
+        results = []
+        for batch in range(20):
+            cases = [
+                Case(f"b{batch:02d}-c{index:02d}", {"top_ohm": 900.0 + batch * 10.0 + index})
+                for index in range(10)
+            ]
+            report = run_matrix(cases, solve_divider_and_measure_worker,
+                                workers=1, timeout_s=WAIT_LIMIT_S, crew=crew)
+            assert report.passed, report.problems
+            results.extend(report.results)
+
+    assert len(results) == 200
+    assert len({int(result.metrics["worker"]) for result in results}) == 1
+    warm = results[19].metrics
+    last = results[-1].metrics
+    assert last["open_fds"] <= warm["open_fds"]
+    # Live Python allocations after GC and resident memory stay bounded across 180 further ngspice solves.
+    assert last["heap_bytes"] - warm["heap_bytes"] < 256 * 1024
+    # ru_maxrss is bytes on macOS and KiB on Linux; allow at most 8 MiB of allocator fragmentation after 20 solves.
+    rss_unit = 1 if sys.platform == "darwin" else 1024
+    assert (last["max_rss"] - warm["max_rss"]) * rss_unit < 8 * 1024 * 1024
