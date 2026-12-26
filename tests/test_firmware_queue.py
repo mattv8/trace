@@ -174,8 +174,10 @@ def test_six_kinds_of_runs_work_side_by_side(store):
             request(store, ledger, "start", seconds=9), request(store, ledger, "live"), request(store, other, "live", member="B")]
     with Machine(store, 7, 16) as machine:
         with machine.nobody_ends():
+            wait_for(lambda: all(machine.works(run) for run in runs), "all runs")
             qualification = request(store, other, "qualification", member="B", seconds=5)
-            wait_for(lambda: all(machine.works(run) for run in [*runs, qualification]), "all runs")
+            wait_for(lambda: all(machine.works(run) for run in [*runs[2:], qualification]), "all but the long runs")
+            assert not any(machine.works(run) for run in runs[:2])
         assert machine.lease.held and presence.places(store.root, "hosted") == 7
         assert ended(other, qualification)["work"]["ending"] == "DONE"
         for live, home in ((runs[3], ledger), (runs[4], other)):
@@ -201,13 +203,14 @@ def test_never_more_works_beside_a_qualification_than_the_machine_has_room_for(s
             if loses_claims:
                 lose_first_claims(monkeypatch, qualification)
             wait_for(lambda: machine.works(qualification), "the qualification")
-            wait_for(lambda: machine.most.get("beside") == cores - 5, "those that have room beside it")
+            assert not any(machine.works(run) for run in runs[:2])
+            wait_for(lambda: machine.most.get("beside") == min(1, cores - 5), "those that have room beside it")
             if cores == 5:
                 waiting = wait_for(lambda: (work := followed(ledger, runs[2])["work"])["state"] == "waiting" and work)
                 assert waiting["waits_for"] == "qualification"
         assert ended(other, qualification)["work"]["ending"] == "DONE"
         assert [ended(ledger, run)["work"]["ending"] for run in runs] == ["DONE"] * 3
-    assert machine.most["beside"] == cores - 5
+    assert machine.most["beside"] == min(1, cores - 5)
 
 
 def test_a_qualification_waits_until_the_emulator_says_that_it_paused(store):
@@ -564,9 +567,12 @@ def test_a_full_disk_ends_a_large_record_before_it_is_written(store, monkeypatch
 
 def test_runs_of_a_worker_that_ends_are_interrupted_and_keep_their_record(store):
     ledger = store.add("one")
-    runs = [request(store, ledger, kind, seconds=50, member=who) for who, kind in zip("ABC", ("start", "live", "qualification"), strict=True)]
+    runs = []
     with Machine(store, 7, 16) as machine, machine.nobody_ends():
-        wait_for(lambda: all(machine.works(run) and followed(ledger, run)["events"] for run in runs))
+        for who, kind in zip("ABC", ("start", "live", "qualification"), strict=True):
+            run = request(store, ledger, kind, seconds=50, member=who)
+            wait_for(lambda run=run: followed(ledger, run)["events"])
+            runs.append(run)
         machine.close()
         rows = [followed(ledger, run) for run in runs]
     for row in rows:

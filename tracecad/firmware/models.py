@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from tracecad.firmware.refusals import Refusal
 
 QUALIFICATION_NS = 60_000_000_000
+QUALIFICATION_SECONDS = 120  # On the clock of the wall. Part of released evidence, so it is no setting.
 LONGEST_NS = 2**53 - 1  # The largest whole number that the page and JSON keep exactly.
 GPIO = Annotated[int, Field(strict=True, ge=0, le=39)]
 Level = Annotated[int, Field(strict=True, ge=0, le=1)]

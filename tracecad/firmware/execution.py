@@ -23,10 +23,11 @@ from typing import BinaryIO, Protocol
 
 from tracecad.esp32.emulator import Launch, arguments
 from tracecad.firmware import emulator_service, kisi
+from tracecad.firmware.models import QUALIFICATION_SECONDS
 from tracecad.sim.allowance import TICK_S, Allowance, Course, Ended, Reached
 from tracecad.sim.host import machine_cores, memory_bytes
 
-_WALL_SECONDS = 120
+_WALL_SECONDS = QUALIFICATION_SECONDS
 _DOCKER_SECONDS = 10
 OUTPUT_LIMIT = 16 * 1024 * 1024
 _DIAGNOSTIC_LIMIT = 1024 * 1024

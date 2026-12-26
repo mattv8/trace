@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import sqlite3
 import sys
 import threading
 from pathlib import Path
@@ -59,6 +60,32 @@ def test_every_ending_has_a_text_and_a_state():
         for kind in ("start", "live", "qualification", "experiment"):
             for has_begun in (True, False):
                 assert runs.ended_text(runs.End(code, kind, has_begun, 10.0, runs.ChipTime(1, 10), 600.0)).endswith(".")
+
+
+@pytest.mark.parametrize(("kind", "seconds", "detail", "is_out_of_time"), [
+    ("qualification", 122, "worker execution failed", True),
+    ("qualification", 120, "worker execution failed", True),
+    ("qualification", 20, "worker execution failed", False),
+    ("qualification", 122, "worker evaluation failed", False),
+    ("qualification", 9000, "worker stopped before the run ended", False),  # As older versions left it.
+    ("start", 122, "worker execution failed", False)])
+def test_a_qualification_that_reached_its_fixed_time_says_so(project, kind, seconds, detail, is_out_of_time):
+    ledger = project.ledger
+    if kind == "start":
+        run = project.post("start", end_ns=1200 * SECOND)["id"]
+    else:
+        run = ledger.enqueue(project.revision, "b" * 64, "U1", "functional", kind, "local")["id"]
+    ledger.claim("local", run)
+    checks = [{"status": "error", "detail": detail}]
+    ledger.finish(run, "error", checks, "")
+    with sqlite3.connect(ledger.path) as db:
+        db.execute("UPDATE runs SET finished=claimed+? WHERE id=?", (seconds, run))
+    text = ("It needed more than the 2 minutes that a qualification run may take. "
+            "Start it again when less is running, or use less chip time.") if is_out_of_time else (
+        "The emulator stopped with an error. Start it again to retry.")
+    row = runs.found(project.store, NAME, runs.PREFIX + run)
+    assert runs.described(row, mine=True)["reason"] == {"code": "CRASHED", "text": text}
+    assert (row["state"], ledger.get(run)["status"], ledger.get(run)["checks"]) == ("failed", "error", checks)
 
 
 # What a run says of itself

@@ -2,7 +2,8 @@
 
 A run waits in the queue until an emulator that serves its kind is free. It then has its place, and works when a
 processor is free for it: live views and qualifications always, short runs unless a qualification needs the machine,
-long runs by the turns of Lab simulations.
+long runs by the turns of Lab simulations. While a qualification has its place no long run works, however many processors
+there are: its time is fixed, and nobody knows what else the machine does or how its clock falls under load.
 """
 
 from collections import Counter
@@ -52,7 +53,7 @@ class Interlock(Protocol):
 
 
 def beside_a_qualification(cores: int) -> int:
-    """How many other emulators may work while a qualification does."""
+    """How many live views, short runs and impedance calculations may work while a qualification does. Long runs never do."""
     return max(0, cores - CORES_OF_A_QUALIFICATION)
 
 
@@ -216,10 +217,10 @@ class Scheduler:
     # Processors
 
     def _divide_processors(self, now: float) -> None:
-        shorts = len(self._on(Kind.SHORT))
         if self._on(Kind.QUALIFICATION):
-            for_long_runs = max(0, self._processors_beside() - shorts)
+            for_long_runs = 0
         else:
+            shorts = len(self._on(Kind.SHORT))
             for_long_runs = max(1, self._cores - CORES_OF_TRACE - self._fixed_load() - shorts)
         self._turns.set_places(for_long_runs, now)
         self._turns.fill(now)
@@ -235,8 +236,12 @@ class Scheduler:
         return True
 
     def _has_room(self) -> bool:
-        """Beside a qualification a run begins or goes on only when those that make room for it stand still."""
+        """Beside a qualification a live view or a short run begins or goes on only when those that make room for it stand
+        still. A long run has no turn then."""
         return not self._on(Kind.QUALIFICATION) or self._others_at_work() < self._beside
+
+    def _qualification_may_begin(self) -> bool:
+        return not any(job.at_work for job in self._on(Kind.LONG)) and self._others_at_work() <= self._beside
 
     def _others_at_work(self) -> int:
         return sum(job.at_work and job.kind is not Kind.QUALIFICATION for job in self._placed) + self._impedance_works
@@ -247,7 +252,7 @@ class Scheduler:
             if job.has_begun:
                 continue
             if job.kind is Kind.QUALIFICATION:
-                may_begin = self._others_at_work() <= self._beside
+                may_begin = self._qualification_may_begin()
                 job.waits_for = None if may_begin else WaitsFor.EMULATOR
             else:
                 may_begin = self._is_meant_to_work(job) and self._has_room()

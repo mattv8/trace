@@ -138,6 +138,7 @@ class Machine:
         if "qualification" in kinds:
             assert len(kinds) - 1 <= beside_a_qualification(self.cores), kinds
             assert kinds.count("qualification") == 1
+            assert "long" not in kinds
             assert not (self.interlock.exclusive and IMPEDANCE in kinds)
             self.most_beside = max(self.most_beside, len(kinds) - 1)
         on_places = [run.job.place for run in self._open() if run.job.place is not None]
@@ -251,16 +252,70 @@ def test_long_and_short_runs_stand_still_for_a_qualification_and_go_on_after_it(
     runs = [Run("A", "long", 0), Run("B", "long", 0), Run("C", "short", 0), Run("D", "qualification", 90, 60)]
     machine = Machine(7, cores, runs).play(120)
     assert begins_at_once(runs[3])
-    may_work = min(3, beside_a_qualification(cores))
-    assert sum(run.works for run in runs[:3]) == may_work
+    may_work = min(1, beside_a_qualification(cores))
+    assert [run.works for run in runs[:3]] == [False, False, may_work == 1]
     assert machine.most_beside == may_work
-    assert runs[2].works == (may_work >= 1)
     if not runs[2].works:
         assert runs[2].job.waits_for is WaitsFor.QUALIFICATION
-    assert all(run.works or run.job.waits_for is WaitsFor.TURN for run in runs[:2])
+    assert {run.job.waits_for for run in runs[:2]} == {WaitsFor.TURN}
     machine.play(155)
     assert runs[2].works and any(run.works for run in runs[:2])
     assert runs[3].pauses == 0
+
+
+@pytest.mark.parametrize("cores", (6, 10, 12, 16, 32))
+def test_no_long_run_works_beside_a_qualification_however_large_the_machine_is(cores):
+    longs = [Run("A", "long", 0), Run("A", "long", 0), Run("B", "long", 0)]
+    live, short = Run("C", "live", 0), Run("D", "short", 0)
+    first, second = Run("E", "qualification", 90, 60), Run("F", "qualification", 91, 60)
+    machine = Machine(8, cores, [*longs, live, short, first, second])
+    working_before = min(3, cores - 4)
+
+    def play_until(condition):
+        while not condition():
+            assert machine.now < 400
+            machine.play(machine.now + 0.25)
+
+    machine.play(89)
+    assert sum(run.works for run in longs) == working_before
+    for qualification in (first, second):
+        play_until(lambda run=qualification: run.began is not None)
+        machine.play(machine.now + 30)
+        assert not any(run.works for run in longs)
+        assert {run.job.waits_for for run in longs} == {WaitsFor.TURN}
+        assert live.works and not live.pauses
+        assert short.works == (cores > 6)
+        play_until(lambda run=qualification: run.ended is not None)
+        machine.play(machine.now + 0.5)
+        assert sum(run.works for run in longs) >= 1
+        if qualification is first:
+            assert second.began is None
+    assert begins_at_once(first)
+    if cores > 6:
+        assert not short.pauses
+
+
+@pytest.mark.parametrize("cores", (6, 10, 12, 16, 32))
+def test_a_qualification_begins_only_when_every_long_run_has_confirmed_its_pause(cores):
+    machine = Machine(7, cores, [])
+    scheduler, ready = machine.scheduler, set(machine.places)
+    longs = [Job("A", Kind.LONG, 0), Job("A", Kind.LONG, 0), Job("B", Kind.LONG, 0)]
+    qualification, late = Job("C", Kind.QUALIFICATION, 1), Job("D", Kind.LONG, 3)
+    for run in longs:
+        scheduler.enter(run)
+    assert set(scheduler.update(ready, 0)) == set(longs)
+    scheduler.enter(qualification)
+    for confirmed in longs:
+        assert scheduler.update(ready, 1) == []
+        assert not any(scheduler.may_work(run, 1) for run in longs)
+        scheduler.stands_still(confirmed)
+    assert scheduler.update(ready, 2) == [qualification]
+    scheduler.leave(longs.pop())
+    scheduler.enter(late)
+    assert scheduler.update(ready, 3) == [] and late.place is not None and late.waits_for is WaitsFor.TURN
+    scheduler.leave(qualification)
+    assert scheduler.update(ready, 4) == [late]
+    assert all(scheduler.may_work(run, 4) for run in longs)
 
 
 def test_a_qualification_begins_only_when_the_pause_of_others_is_confirmed():
@@ -340,10 +395,13 @@ def test_long_runs_take_turns_when_processors_are_short():
     assert max(run.work for run in runs) - min(run.work for run in runs) <= 65
 
 
-def test_long_runs_never_pause_when_the_machine_has_processors_for_all():
-    runs = play(7, 11, *(Run(who, "long", 0) for who in "ABC"), Run("D", "live", 0), Run("E", "short", 0),
-                Run("k", IMPEDANCE, 5, 60), Run("F", "qualification", 5, 100), until=300)
-    assert all(begins_at_once(run) and not run.pauses for run in runs)
+def test_only_long_runs_pause_and_only_for_the_qualification_when_the_machine_has_processors_for_all():
+    longs = [Run(who, "long", 0) for who in "ABC"]
+    others = [Run("D", "live", 0), Run("E", "short", 0), Run("k", IMPEDANCE, 5, 60)]
+    qualification = Run("F", "qualification", 5, 100)
+    play(7, 11, *longs, *others, qualification, until=300)
+    assert all(begins_at_once(run) for run in [*longs, *others, qualification])
+    assert [run.pauses for run in [*longs, *others, qualification]] == [1, 1, 1, 0, 0, 0, 0]
 
 
 @pytest.mark.parametrize("cores", (2, 4, 6, 8, 10, 11, 16))
