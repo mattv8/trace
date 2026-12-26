@@ -26,7 +26,7 @@ type Props = { api: ReturnType<typeof createApi>; name: string; revision: string
   open: LabFirmwareRun | null
   ending: RunEnding
   /** Starts an experiment from this run, and shows it or says why it could not start. */
-  onRepeat?(run: FirmwareRun): Promise<void> }
+  onRepeat(run: FirmwareRun): Promise<void> }
 
 export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending, onRepeat }: Props) {
   const followed = live.session?.runId === runId ? live.session : null
@@ -72,26 +72,28 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
     return () => { presser.current = null; instance.releaseAll(); instance.dispose() }
   }, [api, name, runId, followed?.runId, followed?.revision, followed?.phase])
 
-  async function perform(kind: 'start' | 'inject', gpio?: number, level?: 0 | 1) {
+  async function perform(request: () => Promise<string>) {
     if (actionState.busy) return
     setAction({ runId, busy: true, notice: '', problem: '' })
     try {
-      if (kind === 'start' && onRepeat) await onRepeat(run)
-      else if (kind === 'start') {
-        const created = await api.firmwareExperiment(name, { expected: run.revision, ref: run.ref, scenario_id: run.scenario.id, kind: 'experiment', source_run: run.id })
-        if (active()) context.current.onCreated(created)
-      } else if (gpio !== undefined && level !== undefined) {
-        await api.firmwareInject(name, { expected: run.revision, run_id: run.id, gpio, level })
-        if (active()) setAction({ runId, busy: true, notice: `GPIO ${gpio} ${level ? 'high' : 'low'} queued.`, problem: '' })
-      }
+      const notice = await request()
+      if (active()) setAction({ runId, busy: false, notice, problem: '' })
     } catch (error) {
-      if (active()) {
-        if (error instanceof ApiError && error.status === 401) context.current.onUnauthorized(error)
-        else setAction({ runId, busy: true, notice: '', problem: problemText(error, kind === 'start' ? 'run' : 'press') })
-      }
-    } finally {
-      if (active()) setAction(previous => previous.runId === runId ? { ...previous, busy: false } : previous)
+      if (!active()) return
+      const isSignedOut = error instanceof ApiError && error.status === 401
+      if (isSignedOut) context.current.onUnauthorized(error)
+      setAction({ runId, busy: false, notice: '', problem: isSignedOut ? '' : problemText(error, 'press') })
     }
+  }
+
+  async function repeat(): Promise<string> {
+    await onRepeat(run)
+    return ''
+  }
+
+  async function inject(gpio: number, level: 0 | 1): Promise<string> {
+    await api.firmwareInject(name, { expected: run.revision, run_id: run.id, gpio, level })
+    return `GPIO ${gpio} ${level ? 'high' : 'low'} queued.`
   }
 
   const sameRevision = run.revision === revision
@@ -113,6 +115,6 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
       ? <LabSerial text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} />
       : <LabSerial {...serial} allowed={canWrite} resolvedTheme={resolved} />}
     pins={<LabPins key={runId} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} />}
-    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem} onStart={() => void perform('start')} onInject={(gpio, level) => void perform('inject', gpio, level)} />}
+    experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem} onStart={() => void perform(repeat)} onInject={(gpio, level) => void perform(() => inject(gpio, level))} />}
   />
 }
