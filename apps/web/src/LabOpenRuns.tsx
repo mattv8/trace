@@ -76,7 +76,6 @@ function RunName({ run, title, revision }: Pick<EntryProps, 'run' | 'title' | 'r
 }
 
 function OwnRun(props: EntryProps) {
-  const { run } = props
   const lines = linesOf(props)
   return <>
     <RunName {...props} />

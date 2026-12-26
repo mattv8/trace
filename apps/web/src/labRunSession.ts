@@ -287,6 +287,12 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     if (press?.starting && press.starting === state.starting) change({ starting: null })
     return press
   }
+  /** The run of a press is over already. Its limit still holds for what comes after it. Gives the ended run that it repeated. */
+  function finishPress(id: string): string | null {
+    const { again, limitS } = forgetPress(id)?.accepted ?? plainRun
+    if (limitS !== null) void raise(null, limitS)
+    return again
+  }
   /** The first sign that the server has taken a press and that its run goes on. */
   function takePress(id: string) {
     const press = forgetPress(id)
@@ -349,7 +355,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     const [results, inTime] = await Promise.all([fetchResults(), report && Promise.race([report, pause(REPORT_PATIENCE_MS)])])
     if (arrived.has(runId)) return
     arrived.add(runId)
-    const again = forgetPress(runId)?.accepted.again
+    const again = finishPress(runId)
     if (again) dismiss(again)
     const sent = sentBy.get(runId) ?? null
     const gone = { runs: without(runId), ...asResult(runId, result) }
@@ -414,7 +420,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     return askResults()
   }
   async function reportArrived(runId: string, { revision, settings }: Request, report: LabReport) {
-    const again = forgetPress(runId)?.accepted.again
+    const again = finishPress(runId)
     if (report.revision !== revision) throw new Error('Lab result returned for a different revision.')
     if (arrived.has(runId)) return
     arrived.add(runId)
@@ -556,7 +562,7 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
       return false
     }
     arrived.add(id)
-    const again = forgetPress(id)?.accepted.again
+    const again = finishPress(id)
     if (again) dismiss(again)
     acceptResults(results, number, asResult(id, found.id))
     const decision = decide(id, request.revision)
@@ -571,13 +577,14 @@ export function createLabRunSession({ api, project, storageKey, onError, onShown
     limitHeardAfter = runsAsked
     change({ limitS })
   }
-  async function raise(id: string, seconds: number) {
+  /** Raises the limit of the project, and with it that of a run that is still open. */
+  async function raise(id: string | null, seconds: number) {
     try {
-      const { max_seconds: limitS } = await within(ANSWER_TIMEOUT_MS, signal => api.labLimit(project, { max_seconds: seconds, run: id }, signal))
+      const { max_seconds: limitS } = await within(ANSWER_TIMEOUT_MS, signal => api.labLimit(project, { max_seconds: seconds, ...(id === null ? { raise_only: true } : { run: id }) }, signal))
       hearLimit(limitS)
       const run = state.runs.find(known => known.id === id)
       if (run && run.max_seconds !== null) hearRun({ ...run, max_seconds: Math.max(run.max_seconds, seconds) })
-      say(`The time limit is now ${minutesText(seconds)}.`)
+      say(`The time limit is now ${minutesText(id === null ? limitS : seconds)}.`)
       void askRuns()
     } catch (error) {
       fail(error)

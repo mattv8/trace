@@ -846,6 +846,32 @@ describe('Run again', () => {
     expect(test.state().successors.get(stopped.id)).toBe(id)
     expect(test.state().becameResult.get(id)).toBe('new')
   })
+  it('raises the limit also when it ends within a second', async () => {
+    const test = await openedWithEnded()
+    test.api.labRunStart.mockResolvedValue({ report: report() })
+    await test.session.again(stopped.id, 1800)
+    await settle()
+    expect(test.api.labLimit.mock.calls.map(([, body]) => body)).toEqual([{ max_seconds: 1800, raise_only: true }])
+    expect(test.state()).toMatchObject({ limitS: 1800, dismissed: [stopped.id] })
+  })
+  it('raises the limit also when its first answer names a result already', async () => {
+    const test = await openedWithEnded()
+    test.api.labRunStart.mockImplementationOnce(async (_, { id, ...sent }) => {
+      test.server.results = [row('new'), old()]
+      return { run: openRun({ id, ...sent, state: 'done', result: 'new' }) }
+    })
+    await test.session.again(stopped.id, 1800)
+    await settle()
+    expect(test.api.labLimit).toHaveBeenCalledOnce()
+    expect(test.state().limitS).toBe(1800)
+  })
+  it('raises nothing when the server refuses the start', async () => {
+    const test = await openedWithEnded()
+    test.api.labRunStart.mockImplementation(() => refused())
+    await test.session.again(stopped.id, 1800)
+    await settle()
+    expect(test.api.labLimit).not.toHaveBeenCalled()
+  })
   it('gets its time also when only the list tells of the run', async () => {
     const test = await openedWithEnded()
     test.api.labRunStart.mockImplementationOnce((_, { id, ...sent }) => { test.server.runs = [openRun({ id, ...sent }), stopped]; return never() })

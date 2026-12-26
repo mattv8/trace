@@ -38,7 +38,7 @@
   .btn[data-variant='secondary'] { background: var(--color-widget); border: 1px solid var(--color-border-strong); }
   .btn[data-variant='secondary']:hover:not(:disabled, [aria-disabled='true']), .btn[data-variant='ghost']:hover:not(:disabled, [aria-disabled='true']) { background: var(--color-hover); }
   .btn[data-variant='ghost'] { background: transparent; }
-  .btn[data-variant='link'] { height: auto; padding: 0; color: var(--color-link); }
+  .btn[data-variant='link'] { height: auto; padding: 0; color: var(--color-link); scroll-margin: var(--space-1); }
   .btn[data-variant='link']:hover:not(:disabled, [aria-disabled='true']) { text-decoration: underline; }
 
   .icon-btn { display: inline-grid; place-items: center; height: var(--h-control); min-width: var(--h-control); width: auto; padding: 0 var(--space-1); border-radius: var(--radius-control); color: var(--color-text-secondary); }
