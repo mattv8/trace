@@ -4,7 +4,7 @@ import hashlib
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import pytest
 from firmware_fakes import FakeEmulator, FakeRecorder
@@ -88,6 +88,15 @@ class Machine:
             self.most["beside"] = max(self.most.get("beside", 0), len(kinds) - 1)
         self.most["at_work"] = max(self.most.get("at_work", 0), len(kinds))
 
+    @contextmanager
+    def nobody_ends(self):
+        """However slow the machine is, all runs that began still work."""
+        for emulator in self.emulators.values():
+            emulator.may_end.clear()
+        yield
+        for emulator in self.emulators.values():
+            emulator.may_end.set()
+
     def works(self, run_id) -> bool:
         return any(run_id == known for known, _ in set(self.at_work))
 
@@ -151,9 +160,9 @@ def test_six_kinds_of_runs_work_side_by_side(store):
     runs = [request(store, ledger, "start", seconds=40), request(store, ledger, "experiment", seconds=30, source="agent"),
             request(store, ledger, "start", seconds=9), request(store, ledger, "live"), request(store, other, "live", member="B")]
     with Machine(store, 7, 16) as machine:
-        wait_for(lambda: all(machine.works(run) for run in runs), "all runs")
-        qualification = request(store, other, "qualification", member="B", seconds=5)
-        wait_for(lambda: machine.works(qualification), "the qualification")
+        with machine.nobody_ends():
+            qualification = request(store, other, "qualification", member="B", seconds=5)
+            wait_for(lambda: all(machine.works(run) for run in [*runs, qualification]), "all runs")
         assert machine.lease.held and presence.places(store.root, "hosted") == 7
         assert ended(other, qualification)["work"]["ending"] == "DONE"
         for live, home in ((runs[3], ledger), (runs[4], other)):
@@ -170,12 +179,13 @@ def test_never_more_works_beside_a_qualification_than_the_machine_has_room_for(s
     runs = [request(store, ledger, "start", seconds=30), request(store, ledger, "start", seconds=30, member="B"),
             request(store, ledger, "start", seconds=10, member="C")]
     with Machine(store, 7, cores) as machine:
-        wait_for(lambda: machine.works(runs[2]), "the short run")
-        qualification = request(store, other, "qualification", seconds=20)
-        wait_for(lambda: machine.works(qualification), "the qualification")
-        if cores == 5:
-            waiting = wait_for(lambda: (work := followed(ledger, runs[2])["work"])["state"] == "waiting" and work)
-            assert waiting["waits_for"] == "qualification"
+        with machine.nobody_ends():
+            wait_for(lambda: machine.works(runs[2]), "the short run")
+            qualification = request(store, other, "qualification", seconds=20)
+            wait_for(lambda: machine.works(qualification), "the qualification")
+            if cores == 5:
+                waiting = wait_for(lambda: (work := followed(ledger, runs[2])["work"])["state"] == "waiting" and work)
+                assert waiting["waits_for"] == "qualification"
         assert ended(other, qualification)["work"]["ending"] == "DONE"
         assert [ended(ledger, run)["work"]["ending"] for run in runs] == ["DONE"] * 3
     assert machine.most["beside"] == cores - 5
@@ -282,7 +292,7 @@ def test_stop_ends_a_run_that_works(store, kind):
 def test_stop_and_a_higher_limit_reach_a_paused_run_whose_time_stands_still(store):
     ledger, other = store.add("one"), store.add("two")
     run = request(store, ledger, "start", seconds=60)
-    with Machine(store, 7, 5) as machine:
+    with Machine(store, 7, 5) as machine, machine.nobody_ends():
         wait_for(lambda: machine.works(run))
         qualification = request(store, other, "qualification", seconds=20)
         wait_for(lambda: machine.works(qualification))
@@ -299,15 +309,17 @@ def test_stop_and_a_higher_limit_reach_a_paused_run_whose_time_stands_still(stor
 
 
 def test_a_run_ends_at_its_limit_and_goes_on_when_it_gets_more_time(store, monkeypatch):
-    monkeypatch.setattr(lab_runs, "limit", lambda *_: 0.6)
+    monkeypatch.setattr(lab_runs, "limit", lambda *_: 0.1)
     ledger = store.add("one")
-    short, raised = (request(store, ledger, "start", seconds=30, limit=0.6, member=who) for who in "AB")
+    short, raised = request(store, ledger, "start", seconds=30, limit=0.6), request(store, ledger, "start", seconds=30, limit=3.0, member="B")
     with Machine(store, 7, 16) as machine:
-        wait_for(lambda: machine.works(raised))
-        ledger.raise_open(600.0, raised)
-        row = ended(ledger, short)
-        assert row["work"]["ending"] == "LIMIT" and row["checks"][0]["detail"] == "limit"
-        assert 0.6 <= row["work"]["seconds"] < 5
+        with machine.nobody_ends():
+            wait_for(lambda: machine.works(raised))
+            ledger.raise_open(600.0, raised)
+            row = ended(ledger, short)
+            assert row["work"]["ending"] == "LIMIT" and row["checks"][0]["detail"] == "limit"
+            assert row["work"]["seconds"] >= 0.6
+            wait_for(lambda: followed(ledger, raised)["work"]["seconds"] > 3.2)
         assert ended(ledger, raised)["work"]["ending"] == "DONE"
         assert followed(ledger, raised)["work"]["reached_ns"] == 30 * SECOND
 

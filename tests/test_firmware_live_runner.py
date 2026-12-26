@@ -323,6 +323,37 @@ def test_an_old_image_says_what_to_do(tmp_path):
     assert work["reason"] == "This emulator image is older than Trace. Build it again."
 
 
+def test_time_goes_on_until_a_pause_is_confirmed(tmp_path):
+    store, _, _ = prepared(tmp_path, "start")
+    turnstile = Alone()
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        trace(root, lab="")
+        allowance.accepted()
+        turnstile.waits_for = "turn"
+        assert not allowance.tick(None, can_pause=True)
+        asked = allowance.seconds()
+        time.sleep(0.05)
+        assert not allowance.tick(None, can_pause=True)
+        assert allowance.seconds() >= asked + 0.05
+        allowance.stands_still()
+        assert turnstile.has_stood_still
+        confirmed = allowance.seconds()
+        time.sleep(0.05)
+        assert not allowance.tick(None, can_pause=True)
+        assert allowance.seconds() == confirmed
+        turnstile.waits_for = None
+        assert allowance.tick(None, can_pause=True)
+        time.sleep(0.05)
+        assert allowance.seconds() >= confirmed + 0.05
+        return "engine"
+
+    backend = FakeBackend(execute)
+    assert run_one(store, "test", "local", backend, turnstile)
+    ledger = ledger_for(store, "test")
+    assert ledger.recent(store.revision)[0]["status"] == "unknown"
+
+
 def test_commands_wait_in_the_ledger_while_the_run_stands_still(tmp_path):
     store, ledger, run = prepared(tmp_path)
     turnstile = Alone()

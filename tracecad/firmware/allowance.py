@@ -122,24 +122,28 @@ class RunAllowance(Upkeep):
     def __init__(self, ledger: Ledger, run: dict, turnstile: Turnstile, saved_limit: Callable[[], float]):
         super().__init__(ledger, run, turnstile, saved_limit())
         self._saved_limit = saved_limit
+        self.works = False  # It is accepted and may work.
         self._is_accepted = False
         self._has_ended = False
         self._clock: tuple[float, float | None] = 0.0, None  # Seconds before, and since when it works. Two threads read it.
 
     def accepted(self) -> None:
         """An emulator has taken the run."""
-        self._is_accepted = True
+        self._is_accepted = self.works = True
         self._run_clock(True)
 
     def tick(self, _reached: Reached | None, can_pause: bool) -> bool:
         """Whether the emulator may work. Raises Ended once the end of the run is decided."""
         self.look()
         may_work = self._turnstile.may_work(can_pause)
-        self._run_clock(may_work and self._is_accepted)
+        self.works = may_work and self._is_accepted
+        if self.works:
+            self._run_clock(True)
         return may_work
 
     def stands_still(self) -> None:
-        """The emulator has confirmed the pause that the last tick asked for."""
+        """The emulator has confirmed the pause that the last tick asked for. Until then its time goes on."""
+        self._run_clock(False)
         self._turnstile.stands_still()
 
     def emulator_ended(self) -> None:
@@ -153,15 +157,11 @@ class RunAllowance(Upkeep):
             raise Ended(self.ending)
 
     def _run_clock(self, runs: bool) -> None:
-        if runs != self.works:
+        if runs != (self._clock[1] is not None):
             self._clock = self.seconds(), time.monotonic() if runs else None
 
     def _stop_clock(self) -> None:
         self._run_clock(False)
-
-    @property
-    def works(self) -> bool:
-        return self._clock[1] is not None
 
     def seconds(self) -> float:
         before, since = self._clock
@@ -173,7 +173,7 @@ class RunAllowance(Upkeep):
                 "seconds": self.seconds(), "reached_ns": self.reached_ns}
 
     def _pause_seconds(self) -> float:
-        if not self.works or self.ending is not None:
+        if self._clock[1] is None or self.ending is not None:
             return EXCHANGE_SECONDS
         return max(LEAST_PAUSE_SECONDS, min(EXCHANGE_SECONDS, self._max_seconds - self.seconds()))
 

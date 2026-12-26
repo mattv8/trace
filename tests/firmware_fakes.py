@@ -121,8 +121,9 @@ class FakeEmulator(FakeBackend):
         self._ready_at = 0.0
         self.runs = []
         self.is_dead = threading.Event()
-        self.confirms_pauses = threading.Event()
+        self.confirms_pauses, self.may_end = threading.Event(), threading.Event()
         self.confirms_pauses.set()
+        self.may_end.set()
 
     def ready(self) -> bool:
         return not self.is_dead.is_set() and time.monotonic() >= self._ready_at
@@ -149,7 +150,7 @@ class FakeEmulator(FakeBackend):
             now = time.monotonic()
             if works:
                 self._at_work.add(name)
-                chip_ns = min(end_ns, chip_ns + int((now - last) / self._pace * 1e9))
+                chip_ns = min(end_ns if self.may_end.is_set() else end_ns - 1, chip_ns + int((now - last) / self._pace * 1e9))
                 output.write(json.dumps({"at_ns": max(0, chip_ns - 1), "kind": "gpio", "gpio": 32, "level": 1}) + "\n")
                 output.flush()
             else:
