@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import field_calculation
@@ -23,6 +23,7 @@ from test_field_jobs import (  # noqa: F401
     hosted,
     is_running,
     kicad,
+    kisi,
     project,
     report,
     run,
@@ -169,12 +170,22 @@ def test_handing_over_a_record_can_be_repeated(project, run, tmp_path):
     assert field_store.has_record(project, NAME, result), "a record is worth more than the reason why there is none"
 
 
+def test_a_record_does_not_bring_back_a_project_that_is_gone(project, run, tmp_path):
+    result = run()
+    left = field_calculation.left_record(tmp_path / "left")
+    folder = field_store.folder(project, NAME).parent
+    folder.rename(tmp_path / "gone")
+    with pytest.raises(FileNotFoundError):
+        field_store.keep_record(project, NAME, result, left)
+    assert not folder.exists()
+
+
 def test_a_long_record_is_thinned_once_and_the_result_says_so(project, run, lane, runs, tmp_path):
     result = run()
     leave_record(project, result, tmp_path / "left", rows=1_000_000)
     assert lane.run_once()
     notes = state_of(project, result)["summary"]["limits"]["notes"]
-    assert any("within 0.05 %" in note for note in notes)
+    assert any("within 0.05 %" in note and "or within 1 µA or 1 µV" in note for note in notes)
     raw, proof = field_store.record_paths(project, NAME, result)
     entry = json.loads(proof.read_text())
     assert raw.read_text() == "fewer currents" and entry["sha256"] == field_jobs._sha256(raw)
@@ -184,6 +195,25 @@ def test_a_long_record_is_thinned_once_and_the_result_says_so(project, run, lane
     assert lane.run_once()
     assert state_of(project, result)["summary"]["limits"]["notes"] == notes
     assert (raw.stat().st_mtime_ns, runs()) == (written, 0)
+
+
+def test_a_record_that_is_thinned_again_says_what_both_times_cost(project, run, lane, tmp_path, monkeypatch):
+    monkeypatch.setattr(field_jobs, "memory_limit", lambda: 1400 * field_jobs.MIB)
+    result = run()
+    leave_record(project, result, tmp_path / "left", rows=1_000_000, share=0.002, rounding=1e-6)
+    assert lane.run_once()
+    entry = json.loads(field_store.record_paths(project, NAME, result)[1].read_text())
+    assert (entry["share"], entry["rounding"]) == (0.0025, 2e-6)
+    note, = (note for note in state_of(project, result)["summary"]["limits"]["notes"] if "straight line" in note)
+    assert "within 0.25 %" in note and "within 2 µA or 2 µV" in note
+
+
+def test_a_record_with_a_value_that_is_no_number_gives_no_fields(project, run, lane, runs, tmp_path, monkeypatch):
+    monkeypatch.setenv("FIELD_CALCULATION", "no number")
+    result = run()
+    leave_record(project, result, tmp_path / "left", rows=1_000_000)
+    assert lane.run_once()
+    assert runs() == 1, "the run is made again, as for any record that cannot be read"
 
 
 def test_too_many_samples_are_refused_with_what_to_do(project, run, lane, tmp_path, monkeypatch):
@@ -253,6 +283,40 @@ def test_old_records_make_room_and_those_of_long_runs_go_last(project, run, lane
     monkeypatch.setattr(lab_results, "MAX_RESULTS", 1)
     lab_results.remember(project, NAME, project.revision, "agent", json.dumps(report(999)))
     assert left_records(project) == set(), "their results are gone"
+
+
+def test_a_record_that_was_just_handed_over_stays_until_its_fields_are_asked_for(project, run, lane, tmp_path, monkeypatch):
+    first, second = run(), run()
+    monkeypatch.setattr(field_store, "MAX_RECORD_BYTES", 1)
+    with field_store.transaction(project, NAME) as db:
+        db.execute("DELETE FROM fields")
+    leave_record(project, second, tmp_path / "left")
+    left = field_calculation.left_record(tmp_path / "left")
+    for path in left.iterdir():
+        os.utime(path, (1, 1))  # Written long before the other one, and handed over late.
+    field_store.keep_record(project, NAME, first, left)
+    field_store.prune(project, NAME)
+    assert left_records(project) == {first, second}
+    field_store.start(project, NAME, first, {})
+    field_store.start(project, NAME, second, {})
+    assert left_records(project) == {first, second}
+    field_store.prune(project, NAME)
+    assert left_records(project) == {first, second}, "the last one handed over, and the one that waits"
+    assert lane.run_once()
+    assert left_records(project) == {first}
+
+
+def test_the_reason_for_no_record_stays_with_its_result(project, run, tmp_path, monkeypatch):
+    first, second = run(), run()
+    left = tmp_path / "left"
+    left.mkdir()
+    (left / "record.json").write_text(json.dumps({"missing": "no room"}))
+    field_store.keep_record(project, NAME, first, left)
+    os.utime(field_store.record_paths(project, NAME, first)[1], (1, 1))
+    monkeypatch.setattr(field_store, "MAX_RECORD_BYTES", 1)
+    leave_record(project, second, left)
+    field_store.prune(project, NAME)
+    assert field_store.missing_record(project, NAME, first) == "no room"
 
 
 # The time limit
@@ -449,6 +513,44 @@ def test_stop_ends_what_waits_and_changes_nothing_that_has_ended(project, run, l
         field_store.stop(project, NAME, "0" * 64, None)
 
 
+def test_stop_frees_the_lane_of_a_child_that_has_closed_its_output(project, run, lane, monkeypatch, tmp_path):
+    script, closed = tmp_path / "child.py", tmp_path / "closed"
+    script.write_text(f"import os, sys, time\nsys.stdin.read()\nos.close(1)\nopen({str(closed)!r}, 'w').close()\ntime.sleep(60)\n")
+    monkeypatch.setattr(field_jobs.FieldLane, "command", (sys.executable, str(script)))
+    monkeypatch.setattr(field_jobs, "EXIT_SECONDS", 60)
+    result = run()
+    thread = begin(lane)
+    wait_for(closed.exists)
+    time.sleep(2 * field_jobs.POLL_SECONDS)
+    started = time.monotonic()
+    field_store.stop(project, NAME, result, None)
+    thread.join(20)
+    assert time.monotonic() - started < 2 and not thread.is_alive()
+    assert state_of(project, result)["code"] == "STOPPED" and lane.child.poll() is not None
+
+
+@pytest.mark.parametrize("end", ["stopped", "given up"])
+def test_a_killed_worker_leaves_no_folder_for_ever(project, run, lane, end):
+    result = run()
+    if end == "given up":
+        field_store.update(project, NAME, field_store._row(project, NAME, result), attempts=field_jobs.MAX_ATTEMPTS - 1)
+    worker = subprocess.Popen([sys.executable, "-c", WORKER, str(project.root), CHILD[1]], env={**os.environ, "FIELD_CALCULATION": "hang"})
+    folders = field_store.folder(project, NAME)
+    try:
+        wait_for(lambda: state_of(project, result)["state"] == "calculating" and list(folders.glob(".work-*")))
+        assert not lane.run_once()
+        assert list(folders.glob(".work-*")), "a living calculation keeps its folder"
+    finally:
+        worker.kill()
+        worker.wait()
+    wait_for(lambda: not field_store.held(project, field_store.FIELD_LOCK))
+    if end == "stopped":
+        field_store.stop(project, NAME, result, None)
+    lane.run_once()
+    assert state_of(project, result)["code"] == {"stopped": "STOPPED", "given up": "STOPPED_TWICE"}[end]
+    assert not list(folders.glob(".work-*"))
+
+
 # Earlier fields
 
 
@@ -503,6 +605,112 @@ def test_the_fields_from_before_come_back_when_no_new_ones_come(project, run, la
     field_store.prune(project, NAME)
     assert shown(project, result) == before
     assert field_store.query(project, NAME, "SELECT * FROM earlier") == []
+
+
+def test_fields_that_end_while_others_are_asked_for_are_not_lost(project, run, lane, monkeypatch, tmp_path):
+    monkeypatch.setenv("FIELD_GATE", str(tmp_path / "gate"))
+    result = run()
+    thread = begin(lane)
+    wait_for(lambda: state_of(project, result)["state"] == "calculating")
+    transaction = field_store.transaction
+
+    @contextmanager
+    def after_the_others(*arguments):
+        """As if they were published in the last moment before this request can write."""
+        monkeypatch.setattr(field_store, "transaction", transaction)
+        (tmp_path / "gate").touch()
+        thread.join(30)
+        assert field_store._row(project, NAME, result)["state"] == "ready"
+        with transaction(*arguments) as db:
+            yield db
+
+    monkeypatch.setattr(field_store, "transaction", lambda *arguments: (
+        after_the_others if threading.current_thread() is threading.main_thread() else transaction)(*arguments))
+    assert field_store.start(project, NAME, result, {"mesh_mm": 0.4})["state"] == "waiting"
+    field_store.stop(project, NAME, result, None)
+    state = state_of(project, result)
+    assert (state["state"], state["options"]) == ("ready", {}) and field_store.data(project, NAME, result)
+
+
+def test_an_error_while_files_are_removed_costs_no_fields(project, run, lane, monkeypatch):
+    result = run()
+    assert lane.run_once()
+    field_store.start(project, NAME, result, {"mesh_mm": 0.4})
+
+    def fails(*_):
+        raise OSError("the disk")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(field_store, "prune", fails)
+        assert lane.run_once()
+    state = state_of(project, result)
+    assert (state["state"], state["code"], state["options"]) == ("ready", None, {"mesh_mm": 0.4})
+    field_store.prune(project, NAME)
+    assert field_store.data(project, NAME, result)
+
+
+def test_a_thinner_record_leaves_the_traces_of_the_earlier_fields(project, run, lane, monkeypatch, tmp_path):
+    result = run()
+    leave_record(project, result, tmp_path / "left")
+    assert lane.run_once()
+    before, name = shown(project, result), field_store._row(project, NAME, result)["traces"]
+    raw, proof = field_store.record_paths(project, NAME, result)
+    spare = field_calculation.left_record(tmp_path / "left", text="fewer currents")
+    for source, target in zip(("record.raw", "record.json"), (raw, proof), strict=True):
+        (spare / source).replace(target)
+    monkeypatch.setenv("FIELD_CALCULATION", "hang")
+    field_store.start(project, NAME, result, {"mesh_mm": 0.4})
+    thread = begin(lane)
+    wait_for(lambda: field_store._row(project, NAME, result)["traces"] != name)
+    assert field_store.traces(project, NAME, result)["traces"]
+    field_store.prune(project, NAME)
+    field_store.stop(project, NAME, result, None)
+    thread.join(30)
+    assert field_store._row(project, NAME, result)["traces"] == name
+    assert shown(project, result) == before
+
+
+def test_data_can_be_asked_for_by_the_state_that_named_it(project, run, lane):
+    result = run()
+    assert state_of(project, result)["data_id"] is None
+    assert lane.run_once()
+    first = state_of(project, result)["data_id"]
+    assert field_store.data(project, NAME, result, first) == field_store.data(project, NAME, result)
+    field_store.start(project, NAME, result, MOVED)
+    assert lane.run_once()
+    second = state_of(project, result)["data_id"]
+    assert first != second and field_store.data(project, NAME, result, second)
+    with pytest.raises(FileNotFoundError):
+        field_store.data(project, NAME, result, first)
+
+
+@pytest.mark.parametrize("read", [
+    lambda store, result: field_store.data(store, NAME, result), lambda store, result: field_store.trace(store, NAME, result, "i:J1.1"),
+    lambda store, result: field_store.traces(store, NAME, result)["traces"]])
+def test_a_file_that_is_replaced_while_it_is_opened_is_chosen_again(project, run, lane, monkeypatch, read):
+    result = run()
+    assert lane.run_once()
+    field_store.start(project, NAME, result, MOVED)
+    old = field_store._row(project, NAME, result), field_store.query(project, NAME, "SELECT * FROM earlier")[0]
+    assert lane.run_once()
+    real, stale = field_store._row, [{**old[0], **old[1], "state": "ready"}]
+    expected = read(project, result)
+    monkeypatch.setattr(field_store, "_row", lambda *arguments: stale.pop() if stale else real(*arguments))
+    assert read(project, result) == expected and not stale
+
+
+def test_impedance_reads_one_state_of_its_result(project, run, lane, monkeypatch):
+    result = run()
+    assert lane.run_once()
+    ready, real = field_store._row(project, NAME, result), field_store._row
+    field_store.start(project, NAME, result, MOVED)
+    assert field_jobs.ImpedanceLane(project, kisi).run_once()
+    for ask, expected in ((field_store.impedance, "ready"), (field_store.start_impedance, "waiting")):
+        rows = [ready]
+        with monkeypatch.context() as patch:
+            patch.setattr(field_store, "_standing", lambda _store, _name, _entry, row: (row["state"], None))
+            patch.setattr(field_store, "_row", lambda *arguments, rows=rows: rows.pop() if rows else real(*arguments))
+            assert ask(project, NAME, result, "V5")["state"] == expected
 
 
 def test_going_back_to_the_options_of_the_earlier_fields_calculates_nothing(project, run, lane):
@@ -689,7 +897,11 @@ def as_version_0_38(store, result) -> Path:
     row = field_store._row(store, NAME, result)
     folder = field_store.folder(store, NAME)
     field_store.data_path(store, NAME, row).rename(folder / f"{result}.trcf")
-    field_store.traces_path(store, NAME, row["traces"]).rename(folder / f"{result}.traces")
+    traces = field_store.traces_path(store, NAME, row)
+    old_key = field_store.traces_key(store, NAME, {**row, "record": None})
+    (folder / f"{result}.traces").write_bytes(traces.read_bytes().replace(field_store.traces_key(store, NAME, row).encode(), old_key.encode()))
+    if traces.name != f"{result}.traces":
+        traces.unlink()
     database = folder / "fields.sqlite3"
     database.unlink()
     with closing(sqlite3.connect(database)) as db, db:
@@ -740,7 +952,7 @@ def test_two_processes_that_open_an_old_database_at_once_change_it_once(project,
         assert [(process.communicate(timeout=60), process.returncode) for process in both] == [(("1 ready None\n", ""), 0)] * 2
         with closing(sqlite3.connect(database)) as db:
             columns = [row[1] for row in db.execute("PRAGMA table_info(fields)")]
-        assert columns == [*_COLUMNS, *field_store._ADDED]
+        assert columns == [*_COLUMNS, *field_store._ADDED["fields"]]
         with field_store.transaction(project, NAME) as db:
             row = field_store._row(project, NAME, result)
             db.execute("UPDATE fields SET traces = ? WHERE result = ?", (result, result))

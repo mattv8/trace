@@ -14,6 +14,7 @@ import numpy as np
 
 from tracecad import field_jobs, field_traces, lab_runs, worker
 from tracecad.sim.allowance import Ended, Reached
+from tracecad.sim.backends.thinning import TooManySamples
 
 STACK = {"layers": {"F.Cu": [0.0, 0.035], "B.Cu": [1.565, 0.035]}, "resistivity_ohm_m": 1.72e-8, "temperature_c": 20.0,
          "via_plating_mm": 0.025, "relative_uncertainty": 0.1, "assumed": True}
@@ -155,12 +156,14 @@ def read(design, settings, plot, proof):
     return small_record()
 
 
-def thin(plot, target, most_rows):
+def thin(plot, target, most_rows, before):
     if os.environ.get("FIELD_CALCULATION") == "too many samples":
-        raise ValueError("This run has too many samples for the fields. Record a shorter part of it.")
+        raise TooManySamples
+    if os.environ.get("FIELD_CALCULATION") == "no number":
+        raise ValueError("The record of all currents has a value that is no number.")
     stop_point("thinning")
     target.write_text("fewer currents")
-    return 0.0005, min(most_rows, 400_000)
+    return before.share + 0.0005, min(most_rows, 400_000)
 
 
 def fill_zones(source, target, seconds_left):

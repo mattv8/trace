@@ -16,6 +16,7 @@ import sqlite3
 import time
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
@@ -35,6 +36,7 @@ FILES = {".trcf", ".traces", ".kicad_pcb"}
 MAX_PRECISE = 8  # Waiting requests for one net's precise impedance, per project.
 ACTIVE = ("recording", "calculating")
 OPEN = ("waiting", *ACTIVE)
+HANDOVER_SECONDS = 600  # Until then a new record waits for the request that follows it, however many others come.
 SETTLED_NS = 2 * 10**9  # Older than any file system's clock tick, so a later change shows in the time of the file.
 FIELD_LOCK, IMPEDANCE_LOCK = "fields.lock", "impedance.lock"  # No project slug has a dot, so neither is a project's lock.
 ALL_NETS = "*"
@@ -197,8 +199,14 @@ def _without_limit(row: dict) -> dict:
 
 
 def traces_key(store, name: str, row: dict) -> str:
-    """What the traces depend on: the mesh and the stack change none of them."""
-    return _digest(row["result"], json.loads(row["options"]).get("placement"), _field_methods())
+    """What the traces depend on: the mesh and the stack change none of them. Two records of one run can differ in the
+    samples that were left out."""
+    key = _digest(row["result"], json.loads(row["options"]).get("placement"), _field_methods())
+    return key_with_record(key, row["record"]) if row["record"] else key
+
+
+def key_with_record(key: str, record_sha256: str) -> str:
+    return _digest(key, record_sha256)
 
 
 def impedance_key(revision: str, stack: dict) -> str:
@@ -211,7 +219,7 @@ def folder(store, name: str) -> Path:
 
 def _data_name(row: dict | sqlite3.Row) -> str:
     """Each calculation has a file of its own, so that a summary never meets the data of another one."""
-    return f"{row['data'] or row['result']}.trcf"
+    return f"{_data_id(row)}.trcf"
 
 
 def _traces_name(row: dict | sqlite3.Row) -> str:
@@ -222,8 +230,8 @@ def data_path(store, name: str, row: dict) -> Path:
     return folder(store, name) / _data_name(row)
 
 
-def traces_path(store, name: str, key: str) -> Path:
-    return folder(store, name) / f"{key}.traces"
+def traces_path(store, name: str, row: dict) -> Path:
+    return folder(store, name) / _traces_name(row)
 
 
 def board_path(store, name: str, revision: str) -> Path:
@@ -236,7 +244,7 @@ def record_paths(store, name: str, result: str) -> tuple[Path, Path]:
     return records / f"{result}.raw", records / f"{result}.json"
 
 
-SCHEMA = 1
+SCHEMA = 2
 _TABLES = (
     """CREATE TABLE IF NOT EXISTS fields (
         result TEXT PRIMARY KEY, revision TEXT, token TEXT, state TEXT, code TEXT, reason TEXT, options TEXT, key TEXT,
@@ -249,9 +257,13 @@ _TABLES = (
         result TEXT PRIMARY KEY, options TEXT, key TEXT, requested REAL, started REAL, finished REAL, summary TEXT, data TEXT,
         traces TEXT)""",
 )
-_EARLIER = ("options", "key", "requested", "started", "finished", "summary", "data", "traces")
-# Columns that version 0.38 did not have. `data` and `traces` name files; without them the files have the name of the result.
-_ADDED = {"limit_s": "REAL", "ended_by": "TEXT", "needs_seconds": "REAL", "data": "TEXT", "traces": "TEXT"}
+_EARLIER = ("options", "key", "requested", "started", "finished", "summary", "data", "traces", "record")
+# Columns that came later. `data` and `traces` name files; without them the files have the name of the result. `record` is
+# the digest of the record that the traces come from.
+_ADDED = {
+    "fields": {"limit_s": "REAL", "ended_by": "TEXT", "needs_seconds": "REAL", "data": "TEXT", "traces": "TEXT", "record": "TEXT"},
+    "earlier": {"record": "TEXT"},
+}
 
 
 def _is_current_schema(db: sqlite3.Connection) -> bool:
@@ -264,10 +276,11 @@ def _prepare(db: sqlite3.Connection) -> None:
         return
     for table in _TABLES:
         db.execute(table)
-    known = {column["name"] for column in db.execute("PRAGMA table_info(fields)")}
-    for column, kind in _ADDED.items():
-        if column not in known:
-            db.execute(f"ALTER TABLE fields ADD COLUMN {column} {kind}")
+    for table, added in _ADDED.items():
+        known = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
+        for column, kind in added.items():
+            if column not in known:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     db.execute(f"PRAGMA user_version = {SCHEMA}")
 
 
@@ -288,9 +301,9 @@ def _writing(directory: Path):
 
 @contextmanager
 def transaction(store, name: str):
-    """One writer at a time over the rows and the files they stand for."""
+    """One writer at a time over the rows and the files they stand for. FileNotFoundError if the project is gone."""
     directory = folder(store, name)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory.mkdir(mode=0o700, exist_ok=True)
     with _writing(directory) as db:
         yield db
 
@@ -399,7 +412,7 @@ def _settled(store, name: str, row: dict | None, options: dict | None) -> bool:
     if row["state"] in ACTIVE:
         return held(store, FIELD_LOCK)
     if row["state"] == "ready":
-        files = (data_path(store, name, row), _present_traces(store, name, row)[0], board_path(store, name, row["revision"]))
+        files = (data_path(store, name, row), traces_path(store, name, row), board_path(store, name, row["revision"]))
         return _is_current(store, name, row) and all(path.is_file() for path in files) and not _gains_time(store, name, row, options)
     return row["state"] == "waiting" or (options is None and _is_current(store, name, row))
 
@@ -435,31 +448,36 @@ def time_limit(store, name: str, row: dict) -> float:
 
 def _request(store, name: str, entry: dict, options: dict | None) -> None:
     result = entry["id"]
-    row = _row(store, name, result)
-    if _settled(store, name, row, options):
-        if options is not None and row["state"] in OPEN:
-            update(store, name, row, options=_as_text(options))  # Only its own time limit can be another one.
-        return
     chosen = remembered(store, name, entry["revision"]) if options is None else options
-    has_fields = row is not None and _standing(store, name, entry, row)[0] == "ready"
-    earlier = query(store, name, "SELECT * FROM earlier WHERE result = ?", (result,))
-    is_known = bool(row and earlier) and _settled(store, name, {**row, **earlier[0], "state": "ready"}, chosen)
+    if _row(store, name, result) is not None:
+        _field_methods()  # The solver can take seconds to say its version. Asked first, nobody waits for it in the transaction.
     with transaction(store, name) as db:
+        row = _first(db, "SELECT * FROM fields WHERE result = ?", result)
+        if _settled(store, name, row, options):
+            if options is not None and row["state"] in OPEN:
+                _set(db, result, {"options": _as_text(options)})  # Only its own time limit can be another one.
+            return
+        earlier = _first(db, "SELECT * FROM earlier WHERE result = ?", result)
         if options is not None:
             _forget_missing_record(store, name, result)
-        if is_known:
+        if row and earlier and _settled(store, name, {**row, **earlier, "state": "ready"}, chosen):
             _give_up(db, row, "none", None)
             return
         for waiting in db.execute("SELECT * FROM fields WHERE state = 'waiting' AND result != ?", (result,)).fetchall():
             if _gives_way(store, name, waiting["result"], result):
                 _give_up(db, waiting, "none", REPLACED)
-        if has_fields:
+        if row and _standing(store, name, entry, row)[0] == "ready":
             columns = ", ".join(_EARLIER)
             db.execute(f"""INSERT OR REPLACE INTO earlier (result, {columns}) SELECT result, {columns} FROM fields
                            WHERE result = ? AND state = 'ready'""", (result,))
-        db.execute("""INSERT OR REPLACE INTO fields (result, revision, token, state, options, progress, requested, attempts, traces)
-                      VALUES (?, ?, ?, 'waiting', ?, 0, ?, 0, ?)""",
-                   (result, entry["revision"], uuid.uuid4().hex, _as_text(chosen), time.time(), row and row["traces"]))
+        db.execute("""INSERT OR REPLACE INTO fields (result, revision, token, state, options, progress, requested, attempts, traces, record)
+                      VALUES (?, ?, ?, 'waiting', ?, 0, ?, 0, ?, ?)""",
+                   (result, entry["revision"], uuid.uuid4().hex, _as_text(chosen), time.time(), row and row["traces"], row and row["record"]))
+
+
+def _first(db: sqlite3.Connection, statement: str, result: str) -> dict | None:
+    row = db.execute(statement, (result,)).fetchone()
+    return dict(row) if row else None
 
 
 def _gives_way(store, name: str, waiting: str, newer: str) -> bool:
@@ -487,7 +505,7 @@ def _give_up(db: sqlite3.Connection, row: dict | sqlite3.Row, state_name: str, r
     came. The new token ends the work of a calculation that still runs."""
     values = {"token": uuid.uuid4().hex, "state": state_name, "code": reason and reason.code, "reason": reason and reason.text,
               "finished": time.time(), "ended_by": ended_by, "needs_seconds": needs_seconds}
-    earlier = db.execute("SELECT * FROM earlier WHERE result = ?", (row["result"],)).fetchone()
+    earlier = _first(db, "SELECT * FROM earlier WHERE result = ?", row["result"])
     if earlier is not None:
         values |= {"state": "ready", "progress": 1, "attempts": 0, **{column: earlier[column] for column in _EARLIER}}
         db.execute("DELETE FROM earlier WHERE result = ?", (row["result"],))
@@ -525,7 +543,9 @@ def follow(store, name: str, result: str, design: dict) -> None:
 
 
 def keep_record(store, name: str, result: str, source: Path) -> None:
-    """Take `record.raw` and `record.json` that a Lab run left in this folder. Repeating it takes what is still there."""
+    """Take `record.raw` and `record.json` that a Lab run left in this folder. Repeating it takes what is still there.
+
+    From now on it is as new as any, whenever the run wrote it."""
     found = source / "record.raw", source / "record.json"
     if not any(path.is_file() for path in found):
         return
@@ -533,6 +553,9 @@ def keep_record(store, name: str, result: str, source: Path) -> None:
     with transaction(store, name) as db:
         if not has_record(store, name, result):
             _place_record(found, kept)
+        for path in kept:
+            if path.is_file():
+                os.utime(path)
         _fit_records(store, name, db)
 
 
@@ -580,7 +603,7 @@ def stop(store, name: str, result: str, by: str | None) -> dict:
     lab_results.get_summary(store, name, result)
     if (row := _row(store, name, result)) and row["state"] in OPEN:
         with transaction(store, name) as db:
-            row = db.execute("SELECT * FROM fields WHERE result = ?", (result,)).fetchone()
+            row = _first(db, "SELECT * FROM fields WHERE result = ?", result)
             if row is not None and row["state"] in OPEN:
                 _give_up(db, row, "none", STOPPED)
                 _LOG.info("Field calculation stopped: project=%s result=%s by=%s", name, result[:12], by or "-")
@@ -649,7 +672,7 @@ def newest(store, name: str) -> str:
 def _answer(state_name: str, reason: Reason | None = None, **more) -> dict:
     return {"state": state_name, "code": reason and reason.code, "reason": reason and reason.text, "ended_by": None,
             "needs_seconds": None, "elapsed_s": None, "limit_s": None, "ahead": None, "progress": 0.0, "options": {},
-            "summary": None, **more}
+            "summary": None, "data_id": None, **more}
 
 
 def _standing(store, name: str, entry: dict, row: dict | None) -> tuple[str, Reason | None]:
@@ -668,8 +691,10 @@ def _standing(store, name: str, entry: dict, row: dict | None) -> tuple[str, Rea
 
 
 def state(store, name: str, result: str) -> dict:
-    entry = lab_results.get_summary(store, name, result)
-    row = _row(store, name, result)
+    return _state_of(store, name, lab_results.get_summary(store, name, result), _row(store, name, result))
+
+
+def _state_of(store, name: str, entry: dict, row: dict | None) -> dict:
     standing, reason = _standing(store, name, entry, row)
     project = {"project_limit_s": lab_runs.limit(store, name)}
     if row is None:
@@ -681,7 +706,8 @@ def state(store, name: str, result: str) -> dict:
     summary = json.loads(row["summary"]) if row["summary"] else None
     return _answer(standing, reason, options=options, progress=row["progress"], elapsed_s=elapsed, summary=summary,
                    ended_by=row["ended_by"], needs_seconds=row["needs_seconds"], limit_s=_shown_limit(store, name, row, summary),
-                   ahead=_ahead(store, row) if standing == "waiting" else None, **project)
+                   ahead=_ahead(store, row) if standing == "waiting" else None,
+                   data_id=_data_id(row) if standing == "ready" else None, **project)
 
 
 def _shown_limit(store, name: str, row: dict, summary: dict | None) -> float | None:
@@ -714,40 +740,51 @@ def _without_states(name: str, results: list[dict], error: Exception) -> list[di
     return [{**entry, "fields": "none"} for entry in results]
 
 
-def data(store, name: str, result: str) -> bytes:
-    entry, row = lab_results.get_summary(store, name, result), _row(store, name, result)
-    if _standing(store, name, entry, row)[0] != "ready":
-        raise FileNotFoundError("no field data")
-    return data_path(store, name, row).read_bytes()
+def _reading[Found](read: Callable[[], Found]) -> Found:
+    """What `read` finds. Between choosing a file and opening it, a newer calculation can take its place, so it looks twice."""
+    try:
+        return read()
+    except FileNotFoundError:
+        return read()
 
 
-def _present_traces(store, name: str, row: dict) -> tuple[Path, str]:
-    """The trace file of a request, and the key it must carry to belong to it and to the present method."""
-    key = traces_key(store, name, row)
-    path = traces_path(store, name, key)
-    return path if path.is_file() else folder(store, name) / _traces_name(row), key
+def data(store, name: str, result: str, data_id: str | None = None) -> bytes:
+    """The fields of a result. With `data_id`, only those of the state that named it."""
+    entry = lab_results.get_summary(store, name, result)
+
+    def read() -> bytes:
+        row = _row(store, name, result)
+        if _standing(store, name, entry, row)[0] != "ready" or data_id not in (None, _data_id(row)):
+            raise FileNotFoundError("no field data")
+        return data_path(store, name, row).read_bytes()
+
+    return _reading(read)
+
+
+def _data_id(row: dict | sqlite3.Row) -> str:
+    return row["data"] or row["result"]
 
 
 def _current_traces(store, name: str, result: str) -> tuple[Path, str]:
-    lab_results.get_summary(store, name, result)
+    """The trace file of a result, and the key it must carry to belong to its request and to the present method."""
     row = _row(store, name, result)
     if row is None:
         raise FileNotFoundError(result)
-    return _present_traces(store, name, row)
+    return traces_path(store, name, row), traces_key(store, name, row)
 
 
 def traces(store, name: str, result: str) -> dict:
     lab_results.get_summary(store, name, result)
     try:
-        listing = field_traces.listing(*_current_traces(store, name, result))
+        listing = _reading(lambda: field_traces.listing(*_current_traces(store, name, result)))
     except FileNotFoundError:
         listing = {"traces": [], "moments": []}
     return {"reason": None, **listing}
 
 
 def trace(store, name: str, result: str, trace_id: str) -> bytes:
-    path, key = _current_traces(store, name, result)
-    return field_traces.read(path, key, trace_id)
+    lab_results.get_summary(store, name, result)
+    return _reading(lambda: field_traces.read(*_current_traces(store, name, result), trace_id))
 
 
 def used_stack(row: dict) -> dict:
@@ -769,13 +806,14 @@ def _known_net(store, name: str, revision: str, net: str) -> None:
 def impedance(store, name: str, result: str, net: str) -> dict:
     """kisi's values for one net: the precise ones when there are any, otherwise the quick ones."""
     empty = {"net": net, "precise": False, "segments": [], "pairs": [], "crosstalk": [], "vias": [], "elapsed_s": None}
-    _known_net(store, name, lab_results.get_summary(store, name, result)["revision"], net)
-    current = state(store, name, result)
+    entry, row = lab_results.get_summary(store, name, result), _row(store, name, result)
+    _known_net(store, name, entry["revision"], net)
+    current = _state_of(store, name, entry, row)
     if current["state"] != "ready":
         waits = current["state"] in OPEN
         return {**empty, "state": "waiting" if waits else "unavailable",
                 "reason": "Impedance follows the field calculation of this result, which is not ready."}
-    _, rows = _impedance_rows(store, name, _row(store, name, result), net)
+    _, rows = _impedance_rows(store, name, row, net)
     quick, precise = rows.get(ALL_NETS), rows.get(net)
     asked = precise or quick
     if asked is None:
@@ -800,10 +838,10 @@ def _ask_impedance(db, row: dict, key: str, net: str) -> None:
 
 def start_impedance(store, name: str, result: str, net: str) -> dict:
     """Ask for the precise values of one net."""
-    _known_net(store, name, lab_results.get_summary(store, name, result)["revision"], net)
-    if state(store, name, result)["state"] != "ready":
+    entry, row = lab_results.get_summary(store, name, result), _row(store, name, result)
+    _known_net(store, name, entry["revision"], net)
+    if _standing(store, name, entry, row)[0] != "ready":
         raise FieldsNotReady
-    row = _row(store, name, result)
     key, rows = _impedance_rows(store, name, row, net)
     with transaction(store, name) as db:
         waiting = db.execute("SELECT count(*) FROM impedance WHERE state = 'waiting' AND net != ?", (ALL_NETS,)).fetchone()[0]
@@ -824,7 +862,7 @@ def publish(store, name: str, row: dict, work: Path, summary: dict) -> bool:
                                      "summary": done["summary"], "data": done["data"]})
             db.execute("DELETE FROM earlier WHERE result = ?", (row["result"],))
             _ask_impedance(db, done, impedance_key(row["revision"], used_stack(done)), ALL_NETS)
-    prune(store, name)
+    _tidy(store, name)
     return wanted
 
 
@@ -843,6 +881,15 @@ def adopt(store, name: str, row: dict, source: Path, target: Path) -> None:
             os.replace(source, target)
 
 
+def adopt_traces(store, name: str, row: dict, source: Path, record_sha256: str) -> None:
+    """Keep the traces of a request, beside those of the fields before it."""
+    key = key_with_record(traces_key(store, name, {**row, "record": None}), record_sha256)
+    with transaction(store, name) as db:
+        if _is_present(db, row):
+            os.replace(source, folder(store, name) / f"{key}.traces")
+            _set(db, row["result"], {"traces": key, "record": record_sha256})
+
+
 def update(store, name: str, row: dict, **values) -> bool:
     """Change the row of one request; False when a newer request or a deletion ended it."""
     columns = ", ".join(f"{column} = ?" for column in values)
@@ -857,7 +904,15 @@ def end(store, name: str, row: dict, state_name: str, reason: Reason, *, ended_b
     with transaction(store, name) as db:
         if _is_present(db, row):
             _give_up(db, row, state_name, reason, ended_by=ended_by, needs_seconds=needs_seconds)
-    prune(store, name)
+    _tidy(store, name)
+
+
+def _tidy(store, name: str) -> None:
+    """Prune after something that is true already. If that fails, the next time removes the rest."""
+    try:
+        prune(store, name)
+    except Exception as error:  # noqa: BLE001 - no error here may undo a published result
+        _LOG.warning("Field files of %s cannot be pruned: %s", name, type(error).__name__)
 
 
 def put_back(store, name: str, row: dict, attempts: int) -> bool:
@@ -901,23 +956,34 @@ def prune(store, name: str) -> None:
 
 def _fit_records(store, name: str, db: sqlite3.Connection) -> None:
     """Remove the records of deleted results, then the oldest until the rest fits, those of long runs last. The newest stays in
-    any case, and so do those whose fields wait or are being calculated."""
+    any case, and so do those whose fields wait, are being calculated, or will be asked for in a moment. What says why there is
+    no record takes no room and stays as long as its result."""
     files: dict[str, list[Path]] = {}
     for path in sorted((folder(store, name) / "records").glob("*")):  # The proof before the record, so it is gone first.
         files.setdefault(path.stem, []).append(path)
     kept = lab_results.ids(store, name)
     for result in files.keys() - kept:
         _remove(files.pop(result))
+    files = {result: paths for result, paths in files.items() if any(path.suffix == ".raw" for path in paths)}
     sizes = {result: sum(path.stat().st_size for path in paths) for result, paths in files.items()}
     if (total := sum(sizes.values())) <= MAX_RECORD_BYTES:
         return
     written = {result: max(path.stat().st_mtime_ns for path in paths) for result, paths in files.items()}
-    needed = {row["result"] for row in db.execute(f"SELECT result FROM fields WHERE state IN {OPEN}")} | {max(written, key=written.get)}
+    rows = {row["result"]: row for row in db.execute("SELECT result, state, requested FROM fields")}
+    needed = {max(written, key=written.get), *(result for result in files if _is_needed(rows.get(result), written[result]))}
     for result in sorted(files.keys() - needed, key=lambda item: (_is_long(lab_results.get_summary(store, name, item)), written[item])):
         if total <= MAX_RECORD_BYTES:
             return
         _remove(files[result])
         total -= sizes[result]
+
+
+def _is_needed(row: sqlite3.Row | None, written_ns: int) -> bool:
+    """Whether fields are or will be calculated from a record. One that is newer than the last request waits for the next."""
+    if row is not None and row["state"] != "none":
+        return row["state"] in OPEN
+    is_asked_for = row is not None and row["requested"] * 1e9 >= written_ns
+    return not is_asked_for and time.time_ns() - written_ns < HANDOVER_SECONDS * 10**9
 
 
 def _remove(paths: list[Path]) -> None:

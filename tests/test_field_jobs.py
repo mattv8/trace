@@ -823,7 +823,8 @@ def test_the_filled_board_of_a_finished_job_is_used(project, run, monkeypatch):
 def test_a_field_problem_never_changes_a_lab_answer(project, run, monkeypatch, caplog):
     monkeypatch.setattr(field_store, "follow", lambda *_: (_ for _ in ()).throw(OSError("secret path")))
     run()
-    assert [record.getMessage() for record in caplog.records] == ["Lab field request: OSError"]
+    message, = (record.getMessage() for record in caplog.records)
+    assert "field request" in message and message.endswith("OSError") and "secret path" not in message
 
 
 def test_traces_keep_full_resolution_and_a_large_one_is_fast(tmp_path):
@@ -1185,7 +1186,7 @@ def test_missing_data_is_calculated_again(project, run):
     assert field_store.state(project, NAME, result)["state"] == "ready"
     assert field_store.start(project, NAME, result, {})["state"] == "waiting", "impedance needs the board"
     assert lane.run_once()
-    field_store.traces_path(project, NAME, field_store._row(project, NAME, result)["traces"]).unlink()
+    field_store.traces_path(project, NAME, field_store._row(project, NAME, result)).unlink()
     assert field_store.start(project, NAME, result, {})["state"] == "waiting", "the scope needs the traces"
     assert lane.run_once()
     assert field_store.traces(project, NAME, result)["traces"]
@@ -1282,7 +1283,7 @@ def test_routes_with_a_token(project, run):
     assert field_jobs.FieldLane(project).run_once()
     state = client.get(url(result)).json()
     assert set(state) == {"state", "code", "reason", "ended_by", "needs_seconds", "elapsed_s", "limit_s", "project_limit_s", "ahead",
-                          "progress", "options", "summary"}
+                          "progress", "options", "summary", "data_id"}
     data = client.get(url(result, "/fields/data"))
     assert data.headers["content-type"] == "application/octet-stream" and data.content.startswith(b"TRCF")
     listed = client.get(url(result, "/traces")).json()

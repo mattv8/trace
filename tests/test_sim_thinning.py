@@ -89,6 +89,33 @@ def test_a_plot_that_does_not_fit_with_one_percent_is_refused(tmp_path, run):
     assert not (tmp_path / "thin.raw").exists()
 
 
+def test_a_plot_with_a_value_that_is_no_number_is_refused(tmp_path, run):
+    """Also one in a sample that would be left out, or the rest would look sound."""
+    for value in (np.nan, np.inf):
+        table = table_of(run)
+        table[70_500, 2] = value
+        with pytest.raises(ValueError, match=r"^The record of all currents has a value that is no number\.$"):
+            records.thin(write_plot(tmp_path / "bad.raw", table, ["time", "a", "b", "c", "d", "e"]), tmp_path / "thin.raw", 140_000)
+        assert not (tmp_path / "thin.raw").exists()
+
+
+def test_thinning_again_counts_what_was_lost_before(tmp_path, run, monkeypatch):
+    monkeypatch.setattr(thinning, "ALWAYS_KEPT", 1000)
+    once, twice = tmp_path / "once.raw", tmp_path / "twice.raw"
+    share = records.thin(run, once, 140_000)
+    rows = len(table_of(once))
+    before = thinning.Loss(share, thinning.ROUNDING)
+    both = records.thin(once, twice, rows * 9 // 10, before)
+    full, kept = table_of(run), table_of(twice)
+    assert share + 0.0005 <= both <= 0.01 and len(kept) <= rows * 9 // 10
+    peaks = np.max(np.abs(full[1:, 1:]), axis=0)
+    assert np.all(missed(full, kept) <= np.maximum(both * peaks, 2e-6) * (1 + 1e-9))
+    left_of_it = thinning.Loss(both, 2e-6).tolerance(peaks) - before.tolerance(peaks)
+    assert np.all(missed(table_of(once), kept) <= left_of_it * (1 + 1e-9)), "what the first time cost is taken off"
+    with pytest.raises(thinning.TooManySamples):
+        records.thin(once, tmp_path / "third.raw", rows - 1, thinning.Loss(0.01, thinning.ROUNDING))
+
+
 def test_the_size_of_the_pieces_does_not_change_the_landmarks(run, monkeypatch):
     source = recording.Plot.open(run)
     at_once = thinning.Landmarks.of(source)

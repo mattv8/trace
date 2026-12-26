@@ -67,10 +67,14 @@ class Plot:
         """Some rows of every column by its name, and of the axis as `axis`. An operating point has none: its first vector stands there."""
         for table in self.tables():
             columns = np.ascontiguousarray(table.T)
-            # The solver does not always set the imaginary part of a frequency.
-            if not (np.all(np.isfinite(columns[0].real)) and np.all(np.isfinite(columns[1:]))):
-                raise ValueError("The record of all currents has a value that is no number.")
+            refuse_no_number(columns[0], columns[1:])
             yield {**dict(zip(self.names, columns, strict=True)), "axis": columns[0]}
+
+
+def refuse_no_number(axis: np.ndarray, values: np.ndarray) -> None:
+    # The solver does not always set the imaginary part of a frequency.
+    if not (np.all(np.isfinite(axis.real)) and np.all(np.isfinite(values))):
+        raise ValueError("The record of all currents has a value that is no number.")
 
 
 def _asked_for(name: str) -> str:

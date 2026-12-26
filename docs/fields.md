@@ -57,7 +57,8 @@ go last. The newest always stay, and so does what a waiting or running calculati
 free when they are written.
 
 **Long runs.** Up to 100,000 samples, all are used. Of a longer run, those are left out that a straight line between their neighbours replaces
-within 0.05 % of the largest value of each voltage and current. If the memory needs it, this grows to at most 1 %. The result names the share.
+within 0.05 % of the largest value of each voltage and current, or within 1 µV or 1 µA. If the memory needs it, the share grows to at most 1 %. The result
+names both.
 
 **Memory and processors.** In a container the calculation may use its memory less 648 MiB for KiCad: 1,400 MiB of 2 GiB. Without a container it is
 a quarter of the machine's memory, at least 3 GiB. It uses as many processors as it may, at most 8.

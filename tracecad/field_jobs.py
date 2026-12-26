@@ -70,6 +70,7 @@ MAX_ATTEMPTS = 2
 MAX_IMPEDANCE_BYTES = 4 * 1024 * 1024
 POLL_SECONDS = 0.25
 IDLE_SECONDS = 1.0
+TIDY_SECONDS = 60.0
 EXIT_SECONDS = 5.0  # For a child that has closed its output.
 # The calculation has threads of its own. Those of the libraries would come on top, and round differently for each number.
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
@@ -227,6 +228,7 @@ class FieldLane:
         self.stopping = threading.Event()
         self.child: subprocess.Popen | None = None
         self._requests = field_store.open_fields(Path(store.root))
+        self._tidy_at = 0.0
 
     def work(self) -> None:
         while not self.stopping.is_set():
@@ -242,10 +244,14 @@ class FieldLane:
         self.stopping.set()
 
     def run_once(self) -> bool:
-        if self._next() is None or Jobs(self.store).is_pending():
+        has_turn = self._next() is not None and not Jobs(self.store).is_pending()
+        if not has_turn and time.monotonic() < self._tidy_at:
             return False
         with _exclusive(self.store, FIELD_LOCK) as lock:
-            if lock is None or (chosen := self._next()) is None:
+            if lock is None:
+                return False
+            self._remove_abandoned_work()
+            if not has_turn or (chosen := self._next()) is None:
                 return False
             self._run(*chosen, lock, waits_for_kicad=True)
             return True
@@ -255,9 +261,16 @@ class FieldLane:
         with _exclusive(self.store, FIELD_LOCK) as lock:
             if lock is None:
                 return
+            self._remove_abandoned_work()
             for row in field_store.query(self.store, name, "SELECT * FROM fields WHERE result = ?", (result,)):
                 if row["state"] == "waiting" or row["state"] in ACTIVE:
                     self._run(name, row, lock, waits_for_kicad=False)
+
+    def _remove_abandoned_work(self) -> None:
+        """With the lock in hand no calculation is alive, so every folder that is there was left behind."""
+        for abandoned in (Path(self.store.root) / "projects").glob("*/lab-fields/.work-*"):
+            shutil.rmtree(abandoned, ignore_errors=True)
+        self._tidy_at = time.monotonic() + TIDY_SECONDS
 
     def _next(self) -> tuple[str, dict] | None:
         return self._requests.oldest()
@@ -271,18 +284,14 @@ class FieldLane:
             self._end(name, row, "failed", STOPPED_TWICE)
             return
         row = {**row, "attempts": row["attempts"] + 1, "limit_s": None}
-        directory = field_store.folder(self.store, name)
-        for abandoned in directory.glob(".work-*"):
-            shutil.rmtree(abandoned, ignore_errors=True)
         try:
             begun = {"state": "calculating" if field_store.has_record(self.store, name, row["result"]) else "recording",
-                     "key": field_store.fields_key(self.store, name, row), "traces": field_store.traces_key(self.store, name, row),
-                     "limit_s": field_store.limit_now(self.store, name, row)}
+                     "key": field_store.fields_key(self.store, name, row), "limit_s": field_store.limit_now(self.store, name, row)}
             if not field_store.update(self.store, name, row, **begun, code=None, reason=None, progress=0, started=time.time(),
                                       finished=None, attempts=row["attempts"]):
                 return
             row |= begun
-            with tempfile.TemporaryDirectory(prefix=".work-", dir=directory, ignore_cleanup_errors=True) as work:
+            with tempfile.TemporaryDirectory(prefix=".work-", dir=field_store.folder(self.store, name), ignore_cleanup_errors=True) as work:
                 self._calculate(name, row, Path(work), lock, waits_for_kicad)
         except Superseded:
             logger.info("Field calculation replaced: project=%s result=%s", name, row["result"][:12])
@@ -301,7 +310,7 @@ class FieldLane:
         filled = kept if kept.is_file() else Jobs(self.store).filled_board(name, revision)
         return {"root": str(self.store.root), "name": name, "row": {key: row[key] for key in ("result", "token", "limit_s")},
                 "result": row["result"], "revision": revision, "settings": summary["settings"], "options": options,
-                "waveform_sha256": summary["waveform_sha256"], "traces_key": row["traces"], "work": str(work),
+                "waveform_sha256": summary["waveform_sha256"], "traces_key": field_store.traces_key(self.store, name, {**row, "record": None}), "work": str(work),
                 "worker": os.getpid(), "threads": min(host.cpu_lanes(), MOST_THREADS), "memory_bytes": memory_limit(),
                 "source": str(self.store.source(name, revision)), "filled": str(filled) if filled else None}
 
@@ -376,15 +385,14 @@ class FieldLane:
             except queue.Empty:
                 event = {"event": "alive"}
             if event is None:
-                return self._died(child)
+                return self._died(name, row)
             if event["event"] != "alive":
                 work.go_on()
             match event["event"]:
                 case "recording" | "calculating":
                     state, progress = event["event"], 0.0
                 case "traced":
-                    field_store.adopt(self.store, name, row, Path(request["work"]) / "traces",
-                                      field_store.traces_path(self.store, name, request["traces_key"]))
+                    field_store.adopt_traces(self.store, name, row, Path(request["work"]) / "traces", event["record"])
                     is_filling = request["filled"] is None
                 case "filled":
                     is_filling = False
@@ -407,11 +415,18 @@ class FieldLane:
             if is_filling and waits_for_kicad and events.empty() and Jobs(self.store).is_pending():
                 return None
 
-    @staticmethod
-    def _died(child: subprocess.Popen) -> dict:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            if child.wait(EXIT_SECONDS) == -signal.SIGKILL:
-                return _event("killed", OUT_OF_MEMORY)
+    def _died(self, name: str, row: dict) -> dict | None:
+        """How a child ended that says nothing more. It may still be alive, so Stop counts here as well."""
+        deadline = time.monotonic() + EXIT_SECONDS
+        while time.monotonic() < deadline:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                if self.child.wait(POLL_SECONDS) == -signal.SIGKILL:
+                    return _event("killed", OUT_OF_MEMORY)
+                break
+            if self.stopping.is_set():
+                return None
+            if not field_store.is_wanted(self.store, name, row):
+                raise Superseded
         return _event("failed", CRASHED)
 
 
@@ -524,11 +539,12 @@ def _engine() -> Engine:
     from .fields import calculate
     from .sim import record, service
     from .sim.backends.recording import Plot
+    from .sim.backends.thinning import Loss
     from .sim.placement import place
     from .worker import fill_zones
 
-    def thin(plot: Path, target: Path, most_rows: int) -> tuple[float, int]:
-        share = record.thin(plot, target, most_rows)
+    def thin(plot: Path, target: Path, most_rows: int, before: Loss) -> tuple[float, int]:
+        share = record.thin(plot, target, most_rows, before)
         return share, Plot.open(target).rows
 
     return Engine(service.run, record.read, thin, record.bytes_per_row, record.traces, record.moments, place, Options.from_json,
@@ -615,8 +631,8 @@ class Currents:
     def _is_ours(self, digests: dict) -> bool:
         return all(digests.get(key) == value for key, value in self._stored.items())
 
-    def record(self) -> "tuple[Record, float]":
-        """The record, and the share of each quantity that was given up to make it fit."""
+    def record(self) -> "tuple[Record, dict]":
+        """The record and its proof, which says what was given up to make it fit."""
         try:
             return self._read()
         except NoRecord as found:
@@ -629,7 +645,7 @@ class Currents:
         except NoRecord as error:
             raise Refused(Code.NOT_REPRODUCED, str(error)) from error
 
-    def _read(self) -> "tuple[Record, float]":
+    def _read(self) -> "tuple[Record, dict]":
         name, result = self.request["name"], self.request["result"]
         if text := field_store.missing_record(self.store, name, result):
             raise Refused(Code.NOT_RECORDED, text)
@@ -639,7 +655,7 @@ class Currents:
             if not self._is_ours(proof) or proof["sha256"] != _sha256(raw):
                 raise NoRecord("The record belongs to another run or is damaged.")
             proof = self._fitting(raw, proof)
-            return self.engine.read(self.design, self.request["settings"], raw, proof), proof["share"] or 0.0
+            return self.engine.read(self.design, self.request["settings"], raw, proof), proof
         except Refused:
             raise
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -647,15 +663,20 @@ class Currents:
 
     def _fitting(self, raw: Path, proof: dict) -> dict:
         """The proof of a record that fits into the memory. A longer one is replaced by the samples that count."""
+        from .sim.backends.thinning import ROUNDING, Loss, TooManySamples
+
         most_rows = rows_for(self.engine.bytes_per_row(self.design, self.request["settings"]), self.request["memory_bytes"])
         is_thinned = proof["share"] is not None
         if proof["rows"] <= (most_rows if is_thinned else LEAST_ROWS):
             return proof
         work = Path(self.request["work"])
         thinned = work / "thinned.raw", work / "thinned.json"
-        with _refusing(Code.TOO_MANY_SAMPLES):
-            share, rows = self.engine.thin(raw, thinned[0], most_rows)
-        proof |= {"sha256": _sha256(thinned[0]), "rows": rows, "share": share + (proof["share"] or 0.0)}
+        before = Loss(proof["share"] or 0.0, proof.get("rounding", 0.0))
+        try:
+            share, rows = self.engine.thin(raw, thinned[0], most_rows, before)
+        except TooManySamples as error:
+            raise Refused(Code.TOO_MANY_SAMPLES, str(error)) from error
+        proof |= {"sha256": _sha256(thinned[0]), "rows": rows, "share": share, "rounding": before.rounding + ROUNDING}
         thinned[1].write_text(json.dumps(proof))
         self._keep(thinned)
         return proof
@@ -703,14 +724,15 @@ def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> Non
     clock = Clock(lambda: field_store.time_limit(store, name, request["row"]), request["row"]["limit_s"])
     currents = Currents(request, design, clock, emit, engine)
     store = currents.store
-    record, given_up = currents.record()
+    record, proof = currents.record()
     options = dict(request["options"])
     with _refusing(Code.NOT_CALCULABLE):
         placed, ignored = _place(engine, design, settings, options.pop("placement", {}))
     record = record.moved(placed)
-    field_traces.write(work / "traces", request["traces_key"], record, engine.traces(design, settings, record),
+    traces_key = field_store.key_with_record(request["traces_key"], proof["sha256"])
+    field_traces.write(work / "traces", traces_key, record, engine.traces(design, settings, record),
                        engine.moments(design, settings, record))
-    emit("traced")
+    emit("traced", record=proof["sha256"])
     emit("progress", value=0.1)
     board = work / "board.kicad_pcb"
     if request["filled"]:
@@ -730,15 +752,17 @@ def run_request(request: dict, emit: Callable[..., None], engine: Engine) -> Non
     with _refusing(Code.NOT_CALCULABLE):
         found = engine.calculate(design, board, record, placed, engine.options(options), progress, room)
     found.write(work / "data.trcf", result=request["result"], revision=request["revision"])
-    notes = [_thinned(given_up), *ignored] if given_up else ignored
+    notes = [_thinned(proof), *ignored] if proof["share"] else ignored
     limits = found.summary.get("limits", {})
     summary = {**found.summary, "limit_s": clock.limit, "limits": {**limits, "notes": [*limits.get("notes", []), *notes]}}
     (work / "summary.json").write_text(json.dumps(summary, allow_nan=False))
     emit("done")
 
 
-def _thinned(share: float) -> str:
-    return f"Samples that a straight line replaces within {100 * share:.2g} % of the largest value of each quantity were left out."
+def _thinned(proof: dict) -> str:
+    micro = f"{1e6 * proof['rounding']:.2g}"
+    return (f"Samples that a straight line replaces within {100 * proof['share']:.2g} % of the largest value of each quantity, "
+            f"or within {micro} µA or {micro} µV, were left out.")
 
 
 def _place(engine: Engine, design: dict, settings: dict, wanted: dict) -> tuple[tuple, list[str]]:
