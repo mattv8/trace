@@ -285,9 +285,14 @@ guaranteed levels as often as before. And in every loop Trace compares the dista
 part: between two changes whose order it did not try, and between the two ends of a pulse. In volts it compares how close a net
 comes to a level that it does not pass, or hardly passes, and how close it lies to one from the start. If one of these is too
 small, the result is inconclusive and names it.
+
 When the raw crossing sequences differ and the firmware histories cannot confirm which crossing is the same, Trace also checks
-these distances without the signed correction, using the largest observed timing shift in its error allowance. This cannot
-detect a lost crossing and an extra crossing that cancel out in either the raw sequence or the events that the firmware was told.
+these distances without the signed correction, using the largest observed timing shift in its error allowance. Matching by
+number can still miss an input crossing lost in one place and gained in another when the raw or reported sequences agree again.
+A variant that switches an output more often can borrow the correction of a different edge, and a below-range spell can borrow
+the correction of a spell in another boot. A hidden crossing can also change the identity of a pair so its variant never takes
+the requested order. A check can pass wrongly if it depends on that order or a borrowed correction moves it far enough from a
+limit: in constructed cases an output borrowed 6 µs and a below-range spell borrowed 600 µs.
 
 **The length of an emulated boot depends on nanoseconds of the enable.** In the finer loop, events after boot moved by
 57 µs in the pump example and 200 µs in the garage with contact feedback. Events that move together keep their distance
