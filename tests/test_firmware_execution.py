@@ -1,8 +1,10 @@
+import errno
 import os
 import signal
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -441,8 +443,20 @@ def test_a_users_container_has_the_same_sandbox_without_a_file_limit(tmp_path):
 class Goes:
     directory, memory_bytes = Path(), 0
 
+    def __init__(self):
+        self.told = []
+
     def tick(self, reached, can_pause):
         return True
+
+    def accepted(self):
+        self.told.append("accepted")
+
+    def stands_still(self):
+        self.told.append("stands still")
+
+    def emulator_ended(self):
+        self.told.append("ended")
 
 
 @pytest.mark.parametrize(("status", "said", "error", "words"), [
@@ -469,12 +483,14 @@ def test_how_a_users_container_ended(tmp_path, monkeypatch, status, said, error,
     removed = []
     monkeypatch.setattr(execution.subprocess, "run", _docker([], removed))
     monkeypatch.setattr(execution.subprocess, "Popen", Users)
+    allowance = Goes()
     if error is None:
-        assert backend().execute(RUN, workdir(tmp_path), 100, list, allowance=Goes()) == IMAGE_ID
+        assert backend().execute(RUN, workdir(tmp_path), 100, list, allowance=allowance) == IMAGE_ID
     else:
         with pytest.raises(error, match=words):
-            backend().execute(RUN, workdir(tmp_path), 100, list, allowance=Goes())
+            backend().execute(RUN, workdir(tmp_path), 100, list, allowance=allowance)
     assert removed == [CONTAINER]
+    assert allowance.told == ["accepted", "ended"]
 
 
 def test_a_scheduled_fault_is_for_evidence(tmp_path):
@@ -542,6 +558,46 @@ def test_the_guard_pauses_goes_on_and_shows_the_clock(guarded):
     wait_until(lambda: count_steps(guarded) > paused + 5)
     say(guarded, b"K\n")
     wait_until(lambda: int.from_bytes((guarded.work / "lab.clock").read_bytes(), "little") > paused)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the guard looks into /proc")
+def test_the_guard_says_that_a_pause_holds_and_numbers_it(guarded):
+    stage = folder(guarded.work)
+    say(guarded, b"K\n")
+    assert stage.confirmed_pauses() == 0
+    for number in (1, 2):
+        say(guarded, b"P\n")
+        wait_until(partial(confirms, guarded, stage, number))
+        paused = count_steps(guarded)
+        time.sleep(0.1)
+        assert count_steps(guarded) == paused
+        say(guarded, b"C\n")
+        wait_until(partial(has_more_steps, guarded, paused))
+
+
+def confirms(process, stage, number):
+    say(process, b"K\n")
+    return stage.confirmed_pauses() == number
+
+
+def has_more_steps(process, count):
+    return count_steps(process) > count
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the guard looks into /proc")
+def test_the_guard_confirms_no_pause_of_an_emulator_that_works(tmp_path):
+    """The signal to stop is taken out of the guard, so the emulator goes on."""
+    text = execution._GUARD.read_text().replace("/tmp/", f"{tmp_path}/").replace("/work/", f"{tmp_path}/")
+    text = text.replace("kill -STOP", "kill -0")
+    process = subprocess.Popen(["sh", "-c", text, "guard", "sleep", "60"], stdin=subprocess.PIPE)
+    try:
+        for line in (b"P\n", b"K\n", b"K\n"):
+            say(process, line)
+            time.sleep(0.1)
+        assert folder(tmp_path).confirmed_pauses() == 0
+    finally:
+        process.stdin.close()
+        process.wait(timeout=5)
 
 
 def test_the_guard_hands_on_inputs_and_the_exit_status(guarded):
@@ -698,3 +754,41 @@ def test_who_went_last_lets_the_other_begin_for_three_seconds(tmp_path, monkeypa
     turn = worker.enter("qualification")
     assert turn is not None
     os.close(turn)
+
+
+@pytest.fixture
+def one_failure(monkeypatch):
+    """The next call of a function fails as on a full disk. Later ones work again."""
+    def fail_once(owner, name):
+        original, failed = getattr(owner, name), []
+
+        def call(*args, **kwargs):
+            if not failed:
+                failed.append(True)
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, call)
+
+    return fail_once
+
+
+@pytest.mark.parametrize("kind", ["qualification", "impedance"])
+def test_a_full_disk_for_a_moment_takes_no_turn_for_ever(tmp_path, one_failure, kind):
+    lock = Interlock(tmp_path, exclusive=True)
+    one_failure(Path, "write_text")
+    with pytest.raises(OSError, match="No space"):
+        lock.enter(kind)
+    assert not lock.works(kind)
+    turn = lock.enter(kind)
+    assert turn is not None
+    os.close(turn)
+
+
+def test_a_lock_that_fails_leaves_no_descriptor(tmp_path, one_failure, monkeypatch):
+    closed, close = [], os.close
+    monkeypatch.setattr(execution.os, "close", lambda descriptor: closed.append(descriptor) or close(descriptor))
+    one_failure(execution.fcntl, "flock")
+    with pytest.raises(OSError, match="No space"):
+        execution._try_lock(tmp_path / "x.lock")
+    assert len(closed) == 1

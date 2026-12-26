@@ -897,10 +897,20 @@ class Allowance:
     def __init__(self, rule=lambda _reached: True):
         self.rule = rule
         self.told = []
+        self.said = []  # What the back end says beside the looks, and how many looks came before it.
 
     def tick(self, reached, can_pause):
         self.told.append((time.monotonic(), reached, can_pause))
         return self.rule(reached)
+
+    def accepted(self):
+        self.said.append(("accepted", len(self.told)))
+
+    def stands_still(self):
+        self.said.append(("stands still", len(self.told)))
+
+    def emulator_ended(self):
+        self.said.append(("ended", len(self.told)))
 
 
 @pytest.fixture
@@ -970,6 +980,90 @@ def test_a_paused_run_stands_still_and_goes_on_where_it_was(users_run):
     still = {count for at, count in seen if 0.5 <= at - seen[0][0] < 1.9}
     assert len(still) == 1
     assert done == 100
+
+
+@pytest.mark.parametrize("realtime", [False, True])
+def test_the_acceptance_is_said_also_for_a_run_that_never_shows_a_clock(users_run, realtime):
+    allowance = Allowance()
+    users_run("complete", allowance, realtime=realtime)
+    assert allowance.said[0] == ("accepted", 1)
+    assert [what for what, _ in allowance.said] == ["accepted", "ended"]
+    assert all(place is None for _, place, _ in allowance.told)
+
+
+def test_a_run_that_is_refused_was_never_accepted(volume, stub, monkeypatch):
+    monkeypatch.setattr(execution, "_BUSY_SECONDS", 0)
+    serve_refusals(volume)
+    allowance, backend = Allowance(), backend_for(volume, stub("complete"))
+    with pytest.raises(ValueError, match="refused"), backend.stage(RUN, folder(volume)) as staged:
+        backend.execute(RUN, staged, LONG_NS, list, allowance=allowance)
+    assert allowance.said == []
+
+
+def serve_refusals(volume):
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    listener.bind(str(volume / protocol.SOCKET))
+    listener.listen()
+
+    def refuse():
+        with listener, listener.accept()[0] as connection:
+            connection.recv(protocol.MAX_LINE)
+            connection.sendall(b'{"refused":"busy"}\n')
+
+    threading.Thread(target=refuse, daemon=True).start()
+
+
+def test_the_time_of_a_run_ends_before_its_container_is_cleaned(users_run, monkeypatch):
+    allowance, drained = Allowance(), []
+    drain = execution._drain
+    monkeypatch.setattr(execution, "_drain", lambda *args: drained.append(allowance.said[-1][0]) or drain(*args))
+    users_run("complete", allowance)
+    assert drained == ["ended"]
+
+
+def test_a_pause_is_confirmed_once_and_each_one_anew(users_run):
+    """Two pauses. Each is confirmed after the answer False, and before the next True."""
+    answers = []
+
+    def rule(_reached):
+        done = staged_steps(users_run)
+        paused = (20 <= done < 60 and len(answers) - answers.count(True) < 6) or (
+            done >= 60 and len(answers) - answers.count(True) < 12)
+        answers.append(not paused)
+        return not paused
+
+    allowance = Allowance(rule)
+    _, done = users_run("steps", allowance)
+    confirmed = [looks for what, looks in allowance.said if what == "stands still"]
+    assert done == 100
+    assert len(confirmed) == 2
+    assert all(answers[looks - 1] is False for looks in confirmed)
+    assert True in answers[confirmed[0]:confirmed[1]]
+
+
+def attendance_on(tmp_path, answers):
+    """An attendance whose allowance gives `answers`, and the lines that it writes."""
+    allowance, lines = Allowance(lambda _reached: answers.pop(0) if answers else True), []
+    attendance = execution._Attendance(folder(tmp_path), 100, allowance, realtime=False)
+    return attendance, allowance, lambda line: lines.append(bytes(line)) or len(line)
+
+
+def test_a_late_confirmation_of_an_earlier_pause_is_not_handed_on(tmp_path, monkeypatch):
+    monkeypatch.setattr(execution, "TICK_S", 0)
+    attendance, allowance, write = attendance_on(tmp_path, [False, True, False, False, False, False, False])
+    # Asked at the looks 1 and 3 to 6: the answer to the first pause comes once the second one has begun.
+    ended = iter([None] * 7 + ["over"])
+    confirmed = iter([0, 1, 1, 1, 2])
+    assert attendance.follow(write, list, lambda: next(ended), lambda: next(confirmed)) == "over"
+    assert [(what, looks) for what, looks in allowance.said if what == "stands still"] == [("stands still", 6)]
+
+
+def test_a_pause_without_a_confirmation_is_not_said_to_hold(tmp_path, monkeypatch):
+    monkeypatch.setattr(execution, "TICK_S", 0)
+    attendance, allowance, write = attendance_on(tmp_path, [False] * 5)
+    ended = iter([None] * 5 + ["over"])
+    attendance.follow(write, list, lambda: next(ended), lambda: 0)
+    assert [what for what, _ in allowance.said] == ["accepted", "ended"]
 
 
 def staged_steps(users_run):
@@ -1104,6 +1198,28 @@ def test_a_users_run_has_no_wall_clock_in_the_service(volume, stub):
         assert protocol.decode(protocol.read_line(connection, 20)) == {"exit": 0, "ended": "complete"}
 
 
+def test_the_service_answers_each_pause_only_when_the_emulator_stands_still(service, volume, stub):
+    service("steps")
+    staged = stage_inputs(volume)
+    with connect(volume) as connection:
+        connection.sendall(protocol.encode(users_request()))
+        protocol.read_line(connection, 10)
+        connection.sendall(b"P\nC\nP\n")
+        assert receive_exactly(connection, 4) == b"S\nS\n"
+        done = (staged / "uart.log").read_text() if (staged / "uart.log").exists() else ""
+        time.sleep(0.3)
+        assert done == ((staged / "uart.log").read_text() if (staged / "uart.log").exists() else "")
+        connection.sendall(b"C\n")
+        assert protocol.decode(protocol.read_line(connection, 20)) == {"exit": 0, "ended": "complete"}
+
+
+def receive_exactly(connection, size):
+    data = b""
+    while len(data) < size:
+        data += connection.recv(size - len(data))
+    return data
+
+
 def test_an_unknown_line_ends_a_users_run(service, volume):
     service("hang")
     stage_inputs(volume)
@@ -1112,6 +1228,60 @@ def test_an_unknown_line_ends_a_users_run(service, volume):
         protocol.read_line(connection, 10)
         connection.sendall(b"K\nP \n")
         assert protocol.decode(protocol.read_line(connection, 10)) == {"refused": "invalid"}
+
+
+def test_a_worker_that_never_ends_its_line_is_silent(monkeypatch):
+    now = [10.0]
+    monkeypatch.setattr(protocol, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    run = protocol._UserRun(SimpleNamespace(), Path("/"))
+    near, far = socket.socketpair()
+    with near, far:
+        near.setblocking(False)
+        far.sendall(b"I 5")
+        now[0] = 69.9
+        assert run.listen(near) is None
+        far.sendall(b" ")
+        now[0] = 70.1
+        assert run.listen(near) == "silence"
+
+
+@pytest.fixture
+def stopping(monkeypatch):
+    """A user's run on a volume with room, and what the kernel says about its process when it is asked."""
+    monkeypatch.setattr(protocol.os, "statvfs", lambda _path: SimpleNamespace(f_bavail=64, f_frsize=2**20))
+    kernel = SimpleNamespace(answer=(0, 0))
+    monkeypatch.setattr(protocol.os, "waitpid", lambda _pid, _flags: kernel.answer)
+    near, far = socket.socketpair()
+    with near, far:
+        near.setblocking(False)
+        far.setblocking(False)
+        process = SimpleNamespace(pid=7, returncode=None, send_signal=lambda _signal: None)
+        yield SimpleNamespace(kernel=kernel, process=process, near=near, far=far,
+                              run=protocol._UserRun(process, Path("/")))
+
+
+def test_a_signal_that_was_sent_confirms_nothing(stopping):
+    stopping.far.send(b"P\n")
+    assert stopping.run.listen(stopping.near) is None
+    stopping.run.stand_or_go()
+    stopping.run.confirm(stopping.near)
+    with pytest.raises(BlockingIOError):
+        stopping.far.recv(10)
+    stopping.kernel.answer = (7, signal.SIGSTOP << 8 | 0x7F)
+    stopping.run.confirm(stopping.near)
+    stopping.run.confirm(stopping.near)
+    assert stopping.far.recv(10) == b"S\n"
+
+
+def test_an_emulator_that_ended_instead_of_stopping_keeps_its_exit_code(stopping):
+    stopping.far.send(b"P\n")
+    stopping.run.listen(stopping.near)
+    stopping.run.stand_or_go()
+    stopping.kernel.answer = (7, 3 << 8)
+    stopping.run.confirm(stopping.near)
+    assert stopping.process.returncode == 3
+    with pytest.raises(BlockingIOError):
+        stopping.far.recv(10)
 
 
 @pytest.fixture
@@ -1168,6 +1338,37 @@ def test_the_clock_is_eight_bytes_and_never_falls(tmp_path):
     assert stage.clock() == 7
     clock.write_bytes(protocol.LONGEST_NS.to_bytes(8, "little"))
     assert stage.clock() == protocol.LONGEST_NS
+
+
+@pytest.mark.parametrize("data", [(101).to_bytes(8, "little"), (50).to_bytes(9, "little"), b"\xff" * 8, b"1234567"])
+def test_a_clock_that_cannot_be_is_no_new_reading(tmp_path, data):
+    stage = folder(tmp_path)
+    stage.end_ns = 100
+    clock = tmp_path / execution.CLOCK
+    clock.write_bytes((40).to_bytes(8, "little"))
+    assert stage.clock() == 40
+    clock.write_bytes(data)
+    assert stage.clock() == 40
+    clock.write_bytes((100).to_bytes(8, "little"))
+    assert stage.clock() == 100
+
+
+def test_a_run_bounds_its_clock_by_its_own_end(users_run):
+    users_run("steps", Allowance())
+    assert users_run.staged.end_ns == LONG_NS
+
+
+@pytest.mark.parametrize("answer", [
+    {"ended": "memory"}, {"exit": 0, "ended": "memory"}, {"exit": 1, "ended": "memory"},
+    {"exit": None, "ended": "memory", "more": 1}, {"exit": "1", "ended": "output-limit"},
+    {"exit": 0, "ended": "old-image"}, {"exit": True, "ended": "old-image"}, {"ended": ["memory"], "exit": None},
+])
+def test_an_answer_that_is_not_whole_gives_no_reason(tmp_path, answer):
+    near, far = socket.socketpair()
+    with near, far:
+        far.sendall(protocol.encode(answer))
+        attendance = execution._Attendance(folder(tmp_path), 100, Allowance(), realtime=False)
+        assert execution._attended_run(near, list, bytearray(), attendance) == answer
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="holes in files are punched on Linux only")

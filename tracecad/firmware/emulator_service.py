@@ -55,6 +55,8 @@ SILENCE_SECONDS = 60
 # It stands still while its volume has less room than the first, and goes on from the second.
 HOLD_BELOW_BYTES, GO_ON_FROM_BYTES = 16 * 1024 * 1024, 32 * 1024 * 1024
 PAUSE, CONTINUE, ALIVE = b"P\n", b"C\n", b"K\n"
+# The answer to each PAUSE, once the kernel has said that no thread of the emulator works any more.
+STANDS_STILL = b"S\n"
 OLD_IMAGE, OLD_IMAGE_WORD = "old-image", b"lab-clock"
 # Directory levels the iterative removal holds open at once; the volume's inode limit (64) is far below it.
 MAX_REMOVAL_DEPTH = 256
@@ -481,29 +483,34 @@ class _UserRun:
         self._incoming = bytearray()
         self._heard = time.monotonic()
         self._paused = self._held = self._stands = False
+        self._has_stopped = False  # As far as the kernel has said since the last signal.
+        self._unanswered_pauses = 0
 
     def listen(self, connection: socket.socket) -> str | None:
         """Take the lines that have come. Says how that ends the run, if it does: "closed", "invalid" or "silence"."""
         try:
             chunk = connection.recv(MAX_LINE)
         except BlockingIOError:
-            return "silence" if time.monotonic() - self._heard >= SILENCE_SECONDS else None
+            chunk = None
         except OSError:
             return "closed"
-        if not chunk:
+        if chunk == b"":
             return "closed"
-        self._incoming += chunk
+        self._incoming += chunk or b""
         while (end := self._incoming.find(b"\n")) >= 0:
             if not self._obey(bytes(self._incoming[:end + 1])):
                 return "invalid"
             del self._incoming[:end + 1]
             self._heard = time.monotonic()
-        return "invalid" if max(len(self._incoming), len(self.outgoing)) > MAX_LINE else None
+        if max(len(self._incoming), len(self.outgoing)) > MAX_LINE:
+            return "invalid"
+        return "silence" if time.monotonic() - self._heard >= SILENCE_SECONDS else None
 
     def _obey(self, line: bytes) -> bool:
         """Whether the line is one that a worker may send."""
         if line in (PAUSE, CONTINUE):
             self._paused = line == PAUSE
+            self._unanswered_pauses += self._paused
         elif _execution().valid_command(line):
             self.outgoing.extend(line)
         elif line != ALIVE:
@@ -519,6 +526,30 @@ class _UserRun:
         if stands != self._stands:
             self._process.send_signal(signal.SIGSTOP if stands else signal.SIGCONT)
             self._stands = stands
+            self._has_stopped = False
+
+    def confirm(self, connection: socket.socket) -> None:
+        """Answer the pauses once QEMU stands still for them. The signal alone proves nothing: a thread may still work."""
+        if not self._unanswered_pauses:
+            return
+        self._has_stopped = self._has_stopped or _is_stopped(self._process)
+        with suppress(OSError):  # No room now: again at the next look. A closed connection is seen by `listen`.
+            while self._has_stopped and self._unanswered_pauses:
+                connection.send(STANDS_STILL)
+                self._unanswered_pauses -= 1
+
+
+def _is_stopped(process: subprocess.Popen) -> bool:
+    """Whether the kernel reports a child as stopped, which it does when the last of its threads has stopped."""
+    if process.returncode is not None:
+        return False
+    pid, status = os.waitpid(process.pid, os.WNOHANG | os.WUNTRACED)
+    if pid == 0:
+        return False
+    if os.WIFSTOPPED(status):
+        return True
+    process.returncode = os.waitstatus_to_exitcode(status)
+    return False
 
 
 class Service:
@@ -777,6 +808,7 @@ class Service:
                 if os.fstat(stderr.fileno()).st_size > MAX_STDERR:
                     ended = ended or "exited"
                 run.stand_or_go()
+                run.confirm(connection)
                 self._flush(process, run.outgoing)
         finally:
             self._end_run(process, selector, pending)

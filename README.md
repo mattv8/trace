@@ -360,7 +360,9 @@ device and shows its serial output, pins and lamps; see [Firmware Lab](docs/firm
 
 A simulation may take as long as you allow, 10 minutes by default. It waits for its turn,
 shows how far it is, can be stopped, and goes on when you close the page; see
-[long simulations](docs/simulation.md#long-simulations).
+[long simulations](docs/simulation.md#long-simulations). The same holds for
+[firmware runs](docs/firmware-lab.md#time-limit-progress-and-stop), except
+qualifications, which keep their fixed 2 minutes.
 
 Each Lab run of a general circuit on a routed board also starts a calculation of
 the voltages, currents and [fields on its copper](docs/fields.md). It runs in the

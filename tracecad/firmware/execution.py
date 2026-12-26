@@ -17,7 +17,7 @@ from collections.abc import Callable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 from tracecad.esp32.emulator import Launch, arguments
 from tracecad.firmware import emulator_service, kisi
@@ -42,8 +42,10 @@ OUTPUTS = ("tap.txt", "lab.events", "uart.log")
 STOP = object()
 INPUTS = ("flash.bin", "efuse.bin", "lab.script")
 CLOCK = "lab.clock"
+_PAUSES = "lab.pauses"  # How many pauses the guard of a local container has confirmed.
 _FALLOC_KEEP_SIZE, _FALLOC_PUNCH_HOLE = 1, 2
 _CLOCK_BYTES = 8
+_PAUSES_BYTES = 20
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -58,6 +60,22 @@ class OldImage(ValueError):
 
     def __init__(self):
         super().__init__("This emulator image is older than Trace. Build it again.")
+
+
+class EmulatorAllowance(Allowance, Protocol):
+    """What a user's run may use. All of it is called by the thread that ticks.
+
+    A tick before `accepted` only asks whether the run is to end: it has no emulator yet.
+    """
+
+    def accepted(self) -> None:
+        """The emulator has taken the run. Called once."""
+
+    def stands_still(self) -> None:
+        """No thread of the emulator works any more, for the pause of the last tick. Called once for each pause that holds."""
+
+    def emulator_ended(self) -> None:
+        """The emulator has ended by itself and is cleaned up now. Called at most once."""
 
 
 LIVE, LONG, SHORT, QUALIFICATION, IMPEDANCE = "live", "long", "short", "qualification", "impedance"
@@ -145,21 +163,31 @@ class RunFolder:
     def __init__(self, descriptor: int, path: Path):
         self.descriptor = descriptor
         self.path = path
+        self.end_ns = emulator_service.LONGEST_NS  # Of the run. No clock shows more.
         self._clock_ns = None
 
     def clock(self) -> int | None:
         """The chip time of a user's run in nanoseconds, which never falls. None before the emulator shows it.
 
-        What happened before that time is already in the outputs.
+        What happened before that time is already in the outputs. A file that shows no possible time is no new reading.
         """
-        try:
-            with self.open(CLOCK) as source:
-                data = source.read(_CLOCK_BYTES)
-        except FileNotFoundError:
-            data = b""
-        if len(data) == _CLOCK_BYTES:
-            self._clock_ns = max(self._clock_ns or 0, int.from_bytes(data, "little"))
+        data = self._start_of(CLOCK, _CLOCK_BYTES + 1)
+        at_ns = int.from_bytes(data, "little")
+        if len(data) == _CLOCK_BYTES and at_ns <= self.end_ns:
+            self._clock_ns = max(self._clock_ns or 0, at_ns)
         return self._clock_ns
+
+    def confirmed_pauses(self) -> int:
+        """How many pauses the guard of a local container has seen to hold."""
+        said = self._start_of(_PAUSES, _PAUSES_BYTES).strip()
+        return int(said) if said.isdigit() else 0
+
+    def _start_of(self, name: str, size: int) -> bytes:
+        try:
+            with self.open(name) as source:
+                return source.read(size)
+        except FileNotFoundError:
+            return b""
 
     def forget(self, name: str, offset: int) -> None:
         """Say that nobody needs the first `offset` bytes of an output again."""
@@ -351,15 +379,21 @@ class _Control:
 class _Attendance:
     """Stays with a user's run from its acceptance to its end: hands on its turns and commands, and says how far it is."""
 
-    def __init__(self, stage: RunFolder, end_ns: int, allowance: Allowance, *, realtime: bool):
+    def __init__(self, stage: RunFolder, end_ns: int, allowance: EmulatorAllowance, *, realtime: bool):
         self.course = Course(allowance)
+        self._allowance = allowance
         self._stage, self._end_ns = stage, end_ns
+        stage.end_ns = end_ns
         # The clock of a sleeping chip follows real time and would jump after a pause.
         self._can_pause = not realtime
         self._works = True
+        self._pauses = 0
+        self._awaits_standstill = False
 
-    def follow(self, write: Callable[[bytes], int], pump: Callable[[], list[bytes]], ended: Callable[[], object | None]):
+    def follow(self, write: Callable[[bytes], int], pump: Callable[[], list[bytes]], ended: Callable[[], object | None],
+               confirmed_pauses: Callable[[], int]):
         """Return what `ended` says once it is not None. The allowance and the pump may raise Ended before that."""
+        self._allowance.accepted()
         control, commands = _Control(write), _Commands(pump)
         next_tick = time.monotonic()
         try:
@@ -367,8 +401,13 @@ class _Attendance:
                 if time.monotonic() >= next_tick:
                     self._tick(control)
                     next_tick = time.monotonic() + TICK_S
+                # Each pause has one answer, so a late one of an earlier pause does not count for this one.
+                if self._awaits_standstill and confirmed_pauses() == self._pauses:
+                    self._awaits_standstill = False
+                    self._allowance.stands_still()
                 self._hand_on(commands.take(), control)
                 time.sleep(_LOOK_SECONDS)
+            self._allowance.emulator_ended()
             self._look()
             return answer
         finally:
@@ -385,7 +424,8 @@ class _Attendance:
         works = self.course.tick(can_pause=self._can_pause)
         if works != self._works:
             control.send(emulator_service.CONTINUE if works else emulator_service.PAUSE)
-            self._works = works
+            self._works, self._awaits_standstill = works, not works
+            self._pauses += not works
 
     @staticmethod
     def _hand_on(commands, control: _Control) -> None:
@@ -475,7 +515,7 @@ def _user_command(root: Path, image: str, end_ns: int, run_id: str, store_label:
     ]
 
 
-def _longest(allowance: Allowance | None) -> int:
+def _longest(allowance: EmulatorAllowance | None) -> int:
     return emulator_service.END_NS_LIMIT if allowance is None else emulator_service.LONGEST_NS
 
 
@@ -490,14 +530,14 @@ def _evidence_status(process, stage: RunFolder, diagnostics, pump, end_ns: int):
     return status
 
 
-def _user_status(process, diagnostics, pump, end_ns: int, attendance: _Attendance) -> int:
+def _user_status(process, stage: RunFolder, diagnostics, pump, end_ns: int, attendance: _Attendance) -> int:
     os.set_blocking(process.stdin.fileno(), False)
 
     def ended() -> int | None:
         _check_diagnostics(diagnostics)
         return process.poll()
 
-    status = attendance.follow(lambda lines: os.write(process.stdin.fileno(), lines), pump, ended)
+    status = attendance.follow(lambda lines: os.write(process.stdin.fileno(), lines), pump, ended, stage.confirmed_pauses)
     _check_diagnostics(diagnostics)
     if status == _KILLED:
         raise attendance.course.ended("MEMORY")
@@ -548,7 +588,7 @@ class DockerBackend:
         yield marker
 
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, faults: str | None = None, allowance: Allowance | None = None) -> str:
+                *, realtime: bool = False, faults: str | None = None, allowance: EmulatorAllowance | None = None) -> str:
         """Run one QEMU process, with at most one scheduled fault, and return its immutable Docker image ID."""
         if allowance is not None and faults is not None:
             raise ValueError("scheduled faults are for evidence")
@@ -574,7 +614,7 @@ class DockerBackend:
                         status = _evidence_status(process, stage, diagnostics, pump, end_ns)
                     else:
                         attendance = _Attendance(stage, end_ns, allowance, realtime=realtime)
-                        status = _user_status(process, diagnostics, pump, end_ns, attendance)
+                        status = _user_status(process, stage, diagnostics, pump, end_ns, attendance)
                     if not all(_is_regular(stage, name) for name in OUTPUTS):
                         raise ValueError("missing QEMU output")
                 finally:
@@ -805,32 +845,69 @@ def _first_line(connection: socket.socket, buffer: bytearray) -> bytes:
     return _take_line(buffer)
 
 
-def _final_answer(connection: socket.socket, buffer: bytearray) -> dict | None:
-    """The service's one answer after acceptance, or None while it has not come."""
+def _receive_line(connection: socket.socket, buffer: bytearray) -> None:
+    """Receive once more unless `buffer` already holds a whole line."""
     if b"\n" not in buffer:
         received = _receive(connection)
         if received is not None:
             buffer.extend(received)
-        if b"\n" not in buffer:
-            if len(buffer) > emulator_service.MAX_LINE:
-                raise ValueError("emulator line too long")
-            return None
+
+
+def _final_answer(connection: socket.socket, buffer: bytearray) -> dict | None:
+    """The service's one answer after acceptance, or None while it has not come."""
+    _receive_line(connection, buffer)
+    return _only_answer(buffer)
+
+
+def _only_answer(buffer: bytearray) -> dict | None:
+    if b"\n" not in buffer:
+        if len(buffer) > emulator_service.MAX_LINE:
+            raise ValueError("emulator line too long")
+        return None
     line = _take_line(buffer)
     if buffer:
         raise ValueError("data after emulator answer")
     return emulator_service.decode(line)
 
 
+class _UserAnswers:
+    """What the service says during a user's run: a line for each pause that holds, and at last its one answer."""
+
+    def __init__(self, connection: socket.socket, buffer: bytearray):
+        self._connection, self._buffer = connection, buffer
+        self._confirmed_pauses = 0
+
+    def confirmed_pauses(self) -> int:
+        return self._confirmed_pauses
+
+    def final(self) -> dict | None:
+        _receive_line(self._connection, self._buffer)
+        while self._buffer.startswith(emulator_service.STANDS_STILL):
+            del self._buffer[:len(emulator_service.STANDS_STILL)]
+            self._confirmed_pauses += 1
+        return _only_answer(self._buffer)
+
+
 def _attended_run(connection: socket.socket, pump: Callable[[], list[bytes]], buffer: bytearray,
                   attendance: _Attendance) -> dict:
     connection.setblocking(False)
-    answer = attendance.follow(connection.send, pump, lambda: _final_answer(connection, buffer))
-    ended = answer.get("ended")
-    if type(ended) is str and ended in _ENDED_BY:
-        raise attendance.course.ended(_ENDED_BY[ended])
-    if ended == emulator_service.OLD_IMAGE:
+    answers = _UserAnswers(connection, buffer)
+    answer = attendance.follow(connection.send, pump, answers.final, answers.confirmed_pauses)
+    reason = _reason(answer)
+    if reason in _ENDED_BY:
+        raise attendance.course.ended(_ENDED_BY[reason])
+    if reason == emulator_service.OLD_IMAGE:
         raise OldImage
     return answer
+
+
+def _reason(answer: dict) -> str | None:
+    """Why QEMU failed, if the whole answer fits that. SIGKILL and other signals leave no exit code."""
+    if set(answer) != {"exit", "ended"} or type(answer["ended"]) is not str:
+        return None
+    code, reason = answer["exit"], answer["ended"]
+    has_failed = code is None or (type(code) is int and code != 0 and reason != "memory")
+    return reason if has_failed else None
 
 
 def _service_run(connection: socket.socket, stage: RunFolder, pump: Callable[[], list[bytes]],
@@ -876,6 +953,9 @@ def _try_lock(path: Path) -> int | None:
     except BlockingIOError:
         os.close(descriptor)
         return None
+    except BaseException:
+        os.close(descriptor)
+        raise
     return descriptor
 
 
@@ -906,8 +986,12 @@ class Interlock:
                 return None
             turn = _try_lock(directory / f"{kind}.lock")
             if turn is not None:
+                try:
+                    (directory / _WENT_LAST).write_text(kind)
+                except BaseException:
+                    os.close(turn)
+                    raise
                 self._yields_since = None
-                (directory / _WENT_LAST).write_text(kind)
             return turn
 
     def works(self, kind: str) -> bool:
@@ -1137,8 +1221,8 @@ class ServiceBackend:
                    "chip": emulator_service.CHIP, "params": params}
         deadline = time.monotonic() + _BUSY_SECONDS
         while True:
-            connection = self._connect(_CONNECT_SECONDS)
             self._mark()
+            connection = self._connect(_CONNECT_SECONDS)
             buffer = bytearray()
             state.connection, state.sent = connection, True
             connection.sendall(emulator_service.encode(request))
@@ -1155,7 +1239,7 @@ class ServiceBackend:
             raise ValueError("emulator refused the run")
 
     def execute(self, run_id: str, stage: RunFolder, end_ns: int, pump: Callable[[], list[bytes]],
-                *, realtime: bool = False, allowance: Allowance | None = None) -> str:
+                *, realtime: bool = False, allowance: EmulatorAllowance | None = None) -> str:
         """Run one QEMU process in the service; return its binary's identity when the run is complete."""
         _check_parameters(run_id, end_ns, pump, _longest(allowance))
         if not isinstance(stage, _Staged):
@@ -1308,19 +1392,31 @@ class KisiClient:
         """Take the service when it is idle, and the turn beside qualification runs."""
         deadline = time.monotonic() + patience_s
         while True:
-            # The service must answer before the turn is taken: a firmware worker counts a taken turn as a kisi that works.
-            if self._service.idle():
-                turn = self._service.try_turn()
-                if turn is not None:
-                    # Asked again under the lock: a run may have come and gone meanwhile.
-                    if not self._service._blocked() and self._service.idle():
-                        interlocked = self._interlock.enter(IMPEDANCE)
-                        if interlocked is not None:
-                            return turn, interlocked
-                    os.close(turn)
+            try:
+                turns = self._try_turns()
+            except OSError as error:
+                raise ValueError("The store could not take the turn of kisi") from error
+            if turns is not None:
+                return turns
             if time.monotonic() >= deadline:
                 raise Busy(f"The emulator service had no time for kisi within {patience_s:.0f} s; firmware runs go first")
             time.sleep(_BUSY_RETRY_SECONDS)
+
+    def _try_turns(self) -> tuple[int, int] | None:
+        """Both turns or none, also when something fails on the way."""
+        # The service must answer before the turn is taken: a firmware worker counts a taken turn as a kisi that works.
+        turn = self._service.try_turn() if self._service.idle() else None
+        if turn is None:
+            return None
+        interlocked = None
+        try:
+            # Asked again under the lock: a run may have come and gone meanwhile.
+            if not self._service._blocked() and self._service.idle():
+                interlocked = self._interlock.enter(IMPEDANCE)
+            return None if interlocked is None else (turn, interlocked)
+        finally:
+            if interlocked is None:
+                os.close(turn)
 
     def _exchange(self, run_id: str, mode: str) -> str:
         try:
@@ -1344,8 +1440,10 @@ class KisiClient:
         finally:
             if not _drain(connection, _DRAIN_SECONDS):
                 # kisi may still run in there; the next firmware run waits for the service's longest life.
-                self._service._mark()
-                connection.close()
+                try:
+                    self._service._mark()
+                finally:
+                    connection.close()
 
 
 _REFUSALS = {

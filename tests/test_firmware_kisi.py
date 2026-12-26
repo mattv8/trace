@@ -1,6 +1,7 @@
 """Bounded requests for kisi: the runner, the emulator service and the worker's client, with real processes and a stand-in
 kisi. Firmware runs keep their behaviour beside them."""
 
+import errno
 import json
 import os
 import shutil
@@ -495,6 +496,26 @@ def test_kisi_waits_until_a_qualification_ends(service, volume, stub):
     os.close(works)
     assert client(volume).run(kisi.QUICK, INPUTS, 5)[0] in ("complete", "exited")
     assert not interlock.works("impedance")
+
+
+def test_a_full_disk_for_a_moment_gives_kisis_place_back(service, volume, stub, monkeypatch):
+    service()
+    asked = client(volume)
+    enter, failed = asked._interlock.enter, []
+
+    def fails_once(kind):
+        if not failed:
+            failed.append(kind)
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return enter(kind)
+
+    monkeypatch.setattr(asked._interlock, "enter", fails_once)
+    with pytest.raises(ValueError, match="could not take"):
+        asked.run(kisi.QUICK, INPUTS, 5)
+    turn = asked._service.try_turn()
+    assert turn is not None
+    os.close(turn)
+    assert asked.run(kisi.QUICK, INPUTS, 5)[0] in ("complete", "exited")
 
 
 def test_a_qualification_finds_kisi_at_work(service, volume, stub):
