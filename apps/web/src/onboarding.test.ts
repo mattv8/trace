@@ -57,10 +57,9 @@ test('sign-in guides exist only for supported HTTP clients and contain no creden
   expect(harnessClients(true)).toEqual(HARNESS_CLIENTS)
   for (const { id } of HARNESS_CLIENTS) {
     const guide = buildHarnessGuide({ clientId: id, transport: 'http', mcpUrl: 'https://example.test/mcp' })
-    const supported = !['cline', 'continue'].includes(id)
-    expect(guide.signInSteps !== null).toBe(supported)
+    expect(guide.signInSteps).not.toBeNull()
     expect(JSON.stringify(guide.signInSteps)).not.toMatch(/authorization|bearer|token/i)
-    if (supported) expect(guide.signInSteps!.at(-1)!.text).toMatch(/sign in.*allow/i)
+    expect(guide.signInSteps!.at(-1)!.text).toMatch(/sign in.*allow/i)
     expect(buildHarnessGuide({ clientId: id, transport: 'stdio', mcpUrl: 'https://example.test/mcp' }).signInSteps).toBeNull()
   }
   expect(buildHarnessGuide({ clientId: 'chatgpt', transport: 'http', mcpUrl: 'https://example.test/mcp' }).primarySnippet).toBeUndefined()
@@ -103,4 +102,10 @@ test('prompts preserve read-only and verification boundaries', () => {
   for (const prompt of [verify, starter]) {
     expect(prompt).not.toMatch(/theme|verified design|production-ready/i)
   }
+})
+
+test('Continue uses the exact multiline bridge configuration with a JSON-quoted URL', () => {
+  const url = 'https://example.test/mcp?name="trace"'
+  const steps = buildHarnessGuide({ clientId: 'continue', transport: 'http', mcpUrl: url }).signInSteps!
+  expect(steps[0].snippet).toBe(`mcpServers:\n  - name: trace\n    command: npx\n    args: ["-y", "mcp-remote", ${JSON.stringify(url)}]`)
 })

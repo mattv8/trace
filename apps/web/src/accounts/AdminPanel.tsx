@@ -136,7 +136,7 @@ function Members({ currentUserId }: { currentUserId?: string }) {
         <div className="record-actions">
           {user.status === 'active' ? <>
             <button type="button" className="btn" data-variant="secondary" aria-label={`Create reset link for ${user.email}`} disabled={usersAction.busy} onClick={event => void issueReset(user, event.currentTarget)}>Reset link</button>
-            {user.id !== currentUserId && <ConfirmAction label="Disable" confirmLabel="Confirm disable" subject={user.email} consequence={`Signs ${user.email} out everywhere and revokes their tokens and MCP clients.`} disabled={usersAction.busy} onConfirm={() => void setStatus(user, 'disabled')} />}
+            {user.id !== currentUserId && <ConfirmAction label="Disable" confirmLabel="Confirm disable" subject={user.email} consequence={`Signs ${user.email} out everywhere and disconnects their MCP clients.`} disabled={usersAction.busy} onConfirm={() => void setStatus(user, 'disabled')} />}
           </> : <button type="button" className="btn" data-variant="secondary" aria-label={`Enable ${user.email}`} disabled={usersAction.busy} onClick={() => void setStatus(user, 'active')}>Enable</button>}
         </div>
       </div>)}</div>}
