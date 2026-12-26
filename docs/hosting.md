@@ -56,6 +56,11 @@ For the first upgrade from the old `identity-db` service, follow
 [the transition](#upgrade-the-database-service) **before replacing either
 file**. Do not start both layouts together.
 
+If `grep TRACE_EMULATORS docker-compose.yml` prints nothing, your file is older than
+the setting for the number of emulators. The first time you replace such a file, follow
+[its own steps](#upgrade-a-compose-file-without-trace_emulators), because old emulator
+containers have to go.
+
 For subsequent updates, [back up both volumes](#back-up-and-restore-both-volumes)
 before changing the Compose file or `.env`: a pull can bring in an account
 migration. Replace `docker-compose.yml` with the file from the newest release
@@ -103,27 +108,59 @@ docker compose exec -T db psql -U trace -d trace -c "
 There is no database migration for this change. An older release accepts
 unexpired tokens again, so revoke them under **Account** there if you go back.
 
-### Upgrade to a release with firmware runs
+<a id="upgrade-to-a-release-with-firmware-runs"></a>
 
-Firmware runs need the `emulator` services, which an image update alone does not
-add. Replace `docker-compose.yml` with the file from the release you install,
-keep `.env`, then pull and start as above. Always use the image and the file of the
-same release, also when you go back to a backup. Images before v0.19.0 have no
-emulator service, so `docker compose up -d --wait` fails with the new file. If the
-Compose file of a release has a single `emulator` and no `emulator-2`, its worker knows
-one emulator only, so its image refuses firmware runs with the new file. An old file
-without `emulator` keeps working with the new image; firmware runs are refused until you
-replace it. An old file with a single `emulator`
-also keeps working, but [everything waits for a long run](#firmware-runs) until you
-[add emulators](#add-emulators).
+### Upgrade a Compose file without `TRACE_EMULATORS`
 
-Stored runs and results stay. Runs that wait during the update start after it. A run
-that works while `worker` is replaced ends as interrupted and keeps what it recorded.
-Reload pages that were open during the update. An old page can miss the last part of
+An older file keeps working with a new image, so you can replace it when it suits you.
+Until then, `TRACE_EMULATORS` in `.env` has no effect:
+
+| Your file | With a new image |
+|---|---|
+| Has `emulator` to `emulator-7` (from v0.44.0 on) | Seven emulators, as before |
+| Has a single `emulator` (v0.19.0 to v0.43.0) | One emulator, so [everything waits for a long run](#what-works-at-the-same-time), and a run ends at 16 MiB of output |
+| Has no `emulator` (before v0.19.0) | Firmware runs are refused |
+
+The steps are the same for all three:
+
+1. Wait until no firmware run works, because the upgrade ends it. Then
+   [back up both volumes](#back-up-and-restore-both-volumes). This stops `web` and
+   `worker`, and keeps the old file and the name of the old image.
+2. Replace `docker-compose.yml` with the file of the release that you install, from
+   `https://raw.githubusercontent.com/mattv8/trace/<tag>/docker-compose.yml`. Keep `.env`
+   and the name of the directory, and carry over your own changes to the file.
+3. Pull and start:
+
+   ```sh
+   docker compose pull
+   docker compose up -d --remove-orphans
+   ```
+
+   `--remove-orphans` removes `emulator-2` to `emulator-7`, which would otherwise go on
+   running with the old image. It also removes any other container of this Compose project
+   that is not in your Compose files.
+4. Check that `docker compose ps` lists seven `emulator` containers as healthy, and run
+   the checks in [Update](#update).
+
+Projects, accounts and results stay, and runs that wait start afterwards. The old volumes
+`firmware-runs`, `firmware-runs-2` and so on hold nothing and can stay.
+
+**In Dockge**, do step 1 in a terminal in the directory of the stack. Then select **Edit**,
+replace the Compose file, leave `.env` and the name of the stack as they are, and select
+**Save**. Select **Update** to pull the image, then **Edit** and **Deploy**. Dockge adds
+`--remove-orphans` by itself. The second **Edit** is needed because **Update** only pulls
+while `web` and `worker` are stopped.
+
+**To go back**, [restore the backup](#restore-the-live-site) with its image and Compose
+file. The image and the file have to be of the same release: with the new file, an image
+from before `TRACE_EMULATORS` gets no healthy emulator and refuses firmware runs.
+
+Reload pages that were open during the upgrade. An old page can miss the last part of
 what a powered-on device printed, although the record has it.
 
-Package checks also change: packages made before this version must be made
-again, and an ordinary IC needs a classification before a package is accepted.
+If your old file had no `emulator`, package checks change too: packages made before the
+upgrade must be made again, and an ordinary IC needs a classification before a package is
+accepted.
 See [declaring MCUs](firmware-lab.md#declare-and-inspect-mcus) and
 [exceptions and manufacturing](firmware-lab.md#exceptions-and-manufacturing).
 
@@ -229,7 +266,7 @@ services=$(docker compose config --services | grep -vxE 'db|identity-db') &&
 } > compose.override.yml
 ```
 
-It names `web`, `worker` and every `emulator` service of the restored file.
+It names `web`, `worker` and every service of the restored file that starts with `emulator`.
 
 **Before returning to the latest release, undo this**, or the site silently stays
 on the restored image. Delete the override only if you created it for the
@@ -268,7 +305,7 @@ docker compose -p rehearsal up -d --wait
 
 Check sign-in, membership, the current revision and an artifact, then delete
 the rehearsal and its volumes with `docker compose -p rehearsal down -v`. The
-`emulator` services have no data of their own; a firmware run in the rehearsal is
+emulators have no data of their own; a firmware run in the rehearsal is
 optional.
 
 ### Restore the live site
@@ -286,8 +323,9 @@ docker compose config --format json | jq -r '.volumes[].name'
 
 [Select the backup image](#select-the-backup-image-for-a-restore) before any
 `up` or `run`. The printed volumes are `trace-data` and `identity-data`, which
-hold the data the backup restores, and `firmware-runs`, `firmware-runs-2` and so on,
-the folders that `worker` shares with the emulators. These hold nothing to keep. Remove `trace-data` and
+hold the data the backup restores, and what `worker` shares with the emulators:
+`emulators`, or `firmware-runs`, `firmware-runs-2` and so on in an older file. These hold
+nothing to keep. Remove `trace-data` and
 `identity-data` with `docker volume rm` (with the project prefix Compose prints),
 then load the backup:
 
@@ -367,14 +405,17 @@ and history. Treat local CLI and stdio access to the volume as privileged.
 
 ## Firmware runs
 
-Firmware Lab runs firmware in the `emulator` services, which are separate from
+Firmware Lab runs firmware in the `emulator` containers, which are separate from
 `web` and `worker`. Each one runs the patched QEMU for one firmware at a time, so as
-many runs work side by side as there are emulators. The supplied Compose file has
-seven. An emulator has no network, no Docker socket and no project data: it mounts
-only a volume of its own, `firmware-runs`, `firmware-runs-2` and so on, which it
-shares with `worker`. The service exits after each run on purpose, so every run gets
-a fresh container. The restart policy starts it again, and `docker compose ps` shows
-short uptimes for the emulators.
+many runs work side by side as there are emulators: seven, unless you
+[change the number](#add-emulators).
+
+An emulator has no network, no Docker socket and no project data. The files of a run stay
+in the memory of its own container, where other emulators can't reach them. All emulators
+share the small volume `emulators` with `worker`. It holds only the sockets for talking to
+`worker`, and the emulators can't change it. The service exits after each run on purpose,
+so every run gets a fresh container. The restart policy starts it again, and
+`docker compose ps` shows short uptimes for the emulators.
 
 To see whether runs are available, read `available` in the response of
 `GET /api/projects/{name}/firmware/capabilities` in a signed-in browser, or
@@ -452,119 +493,86 @@ live views and impedance do not wait for a processor, except beside a qualificat
 The list of runs says what a run waits for, and owners and editors of its project can stop
 any run.
 
-### Add emulators
+<a id="add-emulators"></a>
 
-Replace `docker-compose.yml` with the file from the newest release, as in
-[Update](#update). If you keep a file of your own, add these lines from it. They are for
-an image of the same release, and they give you seven emulators.
+### Change the number of emulators
 
-1. In `worker`, under `environment`, replace `TRACE_EMULATOR_DIR`:
+The number is one line in `.env`. If `grep TRACE_EMULATORS docker-compose.yml` prints
+nothing, [replace your older Compose file](#upgrade-a-compose-file-without-trace_emulators)
+first.
 
-   ```yaml
-         # One folder for each emulator below, in their order.
-         TRACE_EMULATOR_DIR: /run/trace-emulator:/run/trace-emulator-2:/run/trace-emulator-3:/run/trace-emulator-4:/run/trace-emulator-5:/run/trace-emulator-6:/run/trace-emulator-7
-   ```
-
-2. In `worker`, under `volumes`, replace the line of `firmware-runs`:
-
-   ```yaml
-         - firmware-runs:/run/trace-emulator
-         - firmware-runs-2:/run/trace-emulator-2
-         - firmware-runs-3:/run/trace-emulator-3
-         - firmware-runs-4:/run/trace-emulator-4
-         - firmware-runs-5:/run/trace-emulator-5
-         - firmware-runs-6:/run/trace-emulator-6
-         - firmware-runs-7:/run/trace-emulator-7
-   ```
-
-3. Under `services`, replace the whole `emulator` block. The new one has no
-   `ulimits`, because these would end every run at 16 MiB of output:
-
-   ```yaml
-     # Each emulator has one run at a time, so this many work side by side. For one more, add a block here, a volume below,
-     # and its folder and mount to `worker`.
-     emulator: &emulator
-       image: hub.docker.visnovsky.us/library/trace:latest
-       # The service ends after each run on purpose, so every run gets a fresh container.
-       restart: unless-stopped
-       # Runs firmware in the patched emulator. No network, no project data.
-       command: ["python", "-m", "tracecad.firmware.emulator_service"]
-       network_mode: none
-       environment:
-         TRACE_EMULATOR_DIR: /run/trace-emulator
-       volumes:
-         - firmware-runs:/run/trace-emulator
-       read_only: true
-       tmpfs:
-         - /tmp:size=16m,noexec,nosuid
-       cap_drop: [ALL]
-       security_opt:
-         - no-new-privileges:true
-       mem_limit: 512m
-       cpus: 2
-       pids_limit: 128
-       stop_grace_period: 15s
-       healthcheck:
-         test: ["CMD", "python", "-m", "tracecad.firmware.emulator_service", "--check"]
-         interval: 30s
-         timeout: 5s
-         retries: 3
-         start_period: 30s
-
-     emulator-2:
-       <<: *emulator
-       volumes: [firmware-runs-2:/run/trace-emulator]
-     emulator-3:
-       <<: *emulator
-       volumes: [firmware-runs-3:/run/trace-emulator]
-     emulator-4:
-       <<: *emulator
-       volumes: [firmware-runs-4:/run/trace-emulator]
-     emulator-5:
-       <<: *emulator
-       volumes: [firmware-runs-5:/run/trace-emulator]
-     emulator-6:
-       <<: *emulator
-       volumes: [firmware-runs-6:/run/trace-emulator]
-     emulator-7:
-       <<: *emulator
-       volumes: [firmware-runs-7:/run/trace-emulator]
-   ```
-
-4. Under `volumes` at the end of the file, replace `firmware-runs`:
-
-   ```yaml
-     firmware-runs: &firmware-runs
-       driver: local
-       driver_opts:
-         type: tmpfs
-         device: tmpfs
-         o: "size=64m,nr_inodes=64,mode=0700,uid=10001,gid=10001,nosuid,nodev,noexec"
-     firmware-runs-2: *firmware-runs
-     firmware-runs-3: *firmware-runs
-     firmware-runs-4: *firmware-runs
-     firmware-runs-5: *firmware-runs
-     firmware-runs-6: *firmware-runs
-     firmware-runs-7: *firmware-runs
-   ```
-
-5. Start it. This replaces `worker`, so a run that works ends as interrupted:
+1. Wait until no firmware run works; the Lab tab of each project lists its open runs. The
+   change replaces `worker` and all emulators, so a run that works ends as interrupted. It
+   keeps what it recorded, but can't be continued.
+   Runs that wait start afterwards, and `web` stays up.
+2. Set the number in `.env`, for example:
 
    ```sh
-   docker compose up -d --wait --wait-timeout 180
+   TRACE_EMULATORS=5
    ```
 
-`docker compose ps` then lists `emulator` to `emulator-7` as healthy, and `places` in
-`GET /api/projects/{name}/lab/runs` is 7.
+3. Apply it (in Dockge, edit `.env` there and select **Deploy**):
 
-For an eighth, continue all four lists with `-8`: a folder at the end of
-`TRACE_EMULATOR_DIR`, a mount in `worker`, a block `emulator-8` with its own volume, and
-that volume. For fewer, remove the last ones from all four lists. The folders have to stand
-in the order of the emulators.
+   ```sh
+   docker compose up -d
+   ```
 
-Seven idle emulators need 11 to 16 MiB of memory each and together 2 to 3 % of one
-processor core (measured on a server with 10 cores). One that works may use two
-processors and 512 MiB of memory. A run that needs more memory ends alone; the others go on.
+`docker compose ps` then lists that many `emulator` containers as healthy, and `places` in
+`GET /api/projects/{name}/lab/runs` shows the number.
+
+| `TRACE_EMULATORS` | What you get |
+|---|---|
+| Missing or empty | 7 emulators |
+| 1 to 16 | That many |
+| 0 | None. Firmware runs and impedance are off, everything else works |
+| More than 16 | Trace uses 16. The other containers wait without work and are unhealthy, so `docker compose up --wait` fails |
+| Not a whole number, such as `abc` or `2.5` | An error from Compose, which changes nothing |
+
+**More** emulators let more long runs work side by side, one for each, as far as the
+processors allow. With **fewer**, more has to wait: the [table above](#what-works-at-the-same-time)
+says what starts at once with each number.
+
+An idle emulator needs 11 to 16 MiB of memory. One that works may use 512 MiB and two
+processors, so seven busy ones can take 3.5 GiB. A run that needs more memory ends alone;
+the others go on.
+
+### ARM computers
+
+The published image is built for linux/amd64, and an ARM computer has to emulate it. The
+current Compose file runs no firmware there: the emulators need a Linux function (seccomp)
+to stay apart from each other, and it is missing under this emulation. You notice it by two
+signs:
+
+- `docker compose ps` shows the `emulator` containers as not healthy, and
+  `docker compose logs emulator` gives the reason. `docker compose up --wait` fails.
+- Trace says "Firmware runs are not available on this server."
+
+There are two ways to run firmware on such a computer:
+
+- **Build Trace there.** In a checkout of the release's tag, run:
+
+  ```sh
+  docker build -f docker/Dockerfile -t trace:local .
+  ```
+
+  Then put this into `compose.override.yml` beside your `docker-compose.yml`, and run
+  `docker compose up -d`:
+
+  ```yaml
+  services:
+    web:
+      image: trace:local
+    worker:
+      image: trace:local
+    emulator:
+      image: trace:local
+  ```
+
+  For an update, build the image of the new release in the same way instead of pulling.
+- **Keep the Compose file of v0.44.0**, from
+  `https://raw.githubusercontent.com/mattv8/trace/v0.44.0/docker-compose.yml`. It works with
+  newer published images too, but slowly: one second of chip time took 56 seconds in a test.
+  It has seven emulators, and `TRACE_EMULATORS` has no effect.
 
 ### Storage, proxies and restarts
 
