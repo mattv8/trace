@@ -8,21 +8,21 @@
 .lab-serial-head .section-title { margin: 0; }
 
 .lab-serial-terminal {
+  position: relative;
   box-sizing: border-box;
   min-width: 0;
   width: 100%;
   height: 320px;
-  padding: var(--space-2) var(--space-3);
   overflow: hidden;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-control);
   background: var(--term-background);
 }
 
+/* Out of the flow, so that a long text does not make its box taller. */
 .lab-serial-layer {
-  width: 100%;
-  height: 100%;
-  min-width: 0;
+  position: absolute;
+  inset: var(--space-2) var(--space-3);
 }
 
 .lab-serial-fallback {

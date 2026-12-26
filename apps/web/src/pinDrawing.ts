@@ -11,7 +11,6 @@ export type LaneDrawing = { lines: LaneLine[]; busy: TimeRange[] }
 const LANE_UNITS = 1000
 /** Changes closer than this many pixels are drawn as a band. */
 export const NARROWEST_CHANGE_PX = 3
-const FEWEST_CHANGES_IN_BAND = 3
 
 function lineStyle(event: PinEvent): LineStyle {
   return event.level === 'Z' ? 'undriven' : event.level === 0 || event.level === 1 || event.mv !== undefined ? 'solid' : 'unknown'
@@ -30,7 +29,7 @@ function lines(events: PinEvent[], untilNs: number): LaneLine[] {
   return result
 }
 
-/** Draws every change of one lane, which are in order, up to a time. */
+/** Draws every change of one lane, which are in order, up to a time. Close changes that take less than a band's width stay lines. */
 export function drawEvents(events: PinEvent[], untilNs: number, narrowestNs: number): LaneDrawing {
   const drawing: LaneDrawing = { lines: [], busy: [] }
   let lineStart = 0
@@ -38,8 +37,7 @@ export function drawEvents(events: PinEvent[], untilNs: number, narrowestNs: num
   while (index < events.length) {
     let last = index
     while (last + 1 < events.length && events[last + 1].at_ns - events[last].at_ns < narrowestNs) last++
-    const isBand = last - index + 1 >= FEWEST_CHANGES_IN_BAND && events[last].at_ns - events[index].at_ns >= narrowestNs
-    if (isBand) {
+    if (events[last].at_ns - events[index].at_ns >= narrowestNs) {
       drawing.lines.push(...lines(events.slice(lineStart, index), events[index].at_ns))
       drawing.busy.push({ fromNs: events[index].at_ns, toNs: events[last].at_ns })
       lineStart = last

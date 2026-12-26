@@ -41,6 +41,7 @@ describe('the record of a device that is on', () => {
     const record = skipTo(before, marks)
     expect(record.reachedNs).toBe(marks[marks.length - 1].at_ns)
     expect(record.marks.slice(0, before.marks.length)).toEqual(before.marks)
+    expect(record.marks[before.marks.length].at_ns).toBe(before.chunks.at(-1)?.at(-1)?.at_ns)
     expect(record.marks.map(mark => mark.at_ns)).toEqual([...record.marks].map(mark => mark.at_ns).sort((a, b) => a - b))
     expect(liveStretch(record).events).toEqual([])
   })

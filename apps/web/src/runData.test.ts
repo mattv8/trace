@@ -72,6 +72,12 @@ it('does not request serial for error runs or without permission', async () => {
   expect(calls).toBe(0)
 })
 
+it('reads the serial output of a qualification from what evidence keeps', async () => {
+  const { options, changes } = setup({ status: async () => ({ ...run(), kind: 'qualification', work: work('done', 1) }) })
+  await loadRun(options)
+  expect(changes[0].serial).toEqual({ stored })
+})
+
 it('waits while hidden without making requests', async () => {
   let visibleCalls = 0
   let statuses = 0

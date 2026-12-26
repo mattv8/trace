@@ -7,6 +7,7 @@ Run: uv run --with playwright==1.66.0 python tests/browser_smoke.py
 """
 
 import base64
+import bisect
 import os
 import re
 import time
@@ -748,6 +749,50 @@ def exercise_late_response(page: Page) -> None:
     expect(check).to_contain_text("2200")
 
 
+class LongRecord:
+    """A recording of 1200 s in the answers of the server: a lamp that changes every 60 ms, a relay that changes once, and more text than fits a page."""
+    END_NS = 1200 * 10**9
+    STEP_NS = 60 * 10**6
+    RELAY_NS = 600 * 10**9
+    EVENTS_PER_PAGE = 512
+    EVENTS_PER_MARK = 4096
+
+    def __init__(self) -> None:
+        relay = [{"at_ns": at_ns, "kind": "gpio", "gpio": 25, "level": level} for at_ns, level in ((0, 0), (self.RELAY_NS, 1))]
+        lamp = [{"at_ns": at_ns, "kind": "gpio", "gpio": 27, "level": index % 2}
+                for index, at_ns in enumerate(range(0, self.END_NS, self.STEP_NS))]
+        self.events = sorted(relay + lamp, key=lambda event: event["at_ns"])
+        self.times = [event["at_ns"] for event in self.events]
+        self.text = b"".join(b"%06d s  status ok\n" % index for index in range(36_000))
+        self.is_down = False
+
+    def state(self, count: int) -> list[dict]:
+        return list({event["gpio"]: event for event in self.events[:count]}.values())
+
+    def trace(self, query: dict) -> dict:
+        is_seek = "from_ns" in query
+        start = bisect.bisect_left(self.times, int(query["from_ns"][0])) if is_seek else int(query["after"][0])
+        end = min(len(self.events), start + self.EVENTS_PER_PAGE)
+        return {"events": self.events[start:end], "next": end, "more": end < len(self.events), **({"state": self.state(start)} if is_seek else {})}
+
+    def marks(self, query: dict) -> dict:
+        from_ns, to_ns = int(query["from_ns"][0]), int(query["to_ns"][0])
+        marks = [{"seq": seq, "at_ns": self.times[seq - 1], "state": self.state(seq)}
+                 for seq in range(self.EVENTS_PER_MARK, len(self.events) + 1, self.EVENTS_PER_MARK)]
+        return {"marks": [mark for mark in marks if from_ns <= mark["at_ns"] <= to_ns],
+                "events": bisect.bisect_right(self.times, to_ns) - bisect.bisect_left(self.times, from_ns)}
+
+    def serial(self, query: dict) -> dict:
+        after = int(query["after"][0])
+        data = self.text[after:after + int(query["limit"][0])]
+        return {"data": base64.b64encode(data).decode(), "next": after + len(data),
+                "more": after + len(data) < len(self.text), "bytes": len(self.text)}
+
+    def answer(self, part: str, query: dict) -> dict | None:
+        """None while a part of the record cannot be read."""
+        return None if self.is_down else {"trace": self.trace, "marks": self.marks, "serial": self.serial}[part](query)
+
+
 class FirmwareFake:
     def __init__(self, page: Page) -> None:
         self.base = "http://127.0.0.1:18300/api/projects/garage-controller/firmware"
@@ -764,6 +809,7 @@ class FirmwareFake:
         self.events = [{"at_ns": 100000000, "kind": "gpio", "gpio": 25, "level": 1},
                        {"at_ns": 200000000, "kind": "input", "gpio": 0, "level": 1}]
         self.text = 'serial marker <img src=x onerror="alert(1)"> \x1b]8;;https://example.com\x07link\x1b]8;;\x07'
+        self.long = LongRecord()
         self.polls = 0
         self.session_polls = 0
         self.stopped = False
@@ -841,6 +887,19 @@ class FirmwareFake:
         self.open = [self.listed(run), *self.open]
         return run
 
+    def keep_long(self) -> dict:
+        """The recording that has ended, in the list and as its own answer."""
+        run = {**self.run, "id": "smoke-long", "kind": "start", "status": "unknown", "checks": [],
+               "scenario": {**self.run["scenario"], "id": "power-on", "end_ns": LongRecord.END_NS}}
+        self.capabilities["runs"] = [run, *self.capabilities["runs"]]
+        work = self.listed(run, state="done", progress=1, reached={"axis": "s", "value": 1200, "end": 1200})
+        work["firmware"]["events"] = len(self.long.events)
+        return {**run, "work": work}
+
+    def handle_long(self, route, part: str, query: dict) -> None:
+        answer = self.long_run if not part else self.long.answer(part, query)
+        route.fulfill(json=answer) if answer else route.fulfill(status=503, json={"detail": "Not now"})
+
     def handle(self, route) -> None:
         request = route.request
         path = urlsplit(request.url).path.removeprefix(urlsplit(self.base).path)
@@ -899,6 +958,8 @@ class FirmwareFake:
                            "bytes": len(data) if phase in ("on", "off") else 0, "truncated": False},
                 "serial_allowed": True, "injectable": [0] if phase == "on" else [],
             })
+        elif path.startswith("/runs/smoke-long"):
+            self.handle_long(route, path.removeprefix("/runs/smoke-long").strip("/"), parse_qs(urlsplit(request.url).query))
         elif path.endswith("/trace"):
             route.fulfill(json={"events": self.events, "next": len(self.events), "more": False})
         elif path.endswith("/serial"):
@@ -1020,6 +1081,7 @@ def exercise_firmware(page: Page, label: str) -> None:
     assert page.locator("#lab-panel").evaluate("el => el.scrollWidth <= el.clientWidth")
     page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-firmware.png"))
     exercise_firmware_runs(page, fake, label)
+    exercise_long_record(page, fake, label)
     page.unroute(f"{fake.base}/**", fake.handle)
     page.unroute(LAB_RUN_ROUTES, fake.runs_route)
     page.unroute(evidence_url, fake.evidence_route)
@@ -1113,6 +1175,67 @@ def exercise_firmware_runs(page: Page, fake: FirmwareFake, label: str) -> None:
     expect(entry).to_have_count(1)
     expect(name).to_be_focused()
     assert [body["end_ns"] for path, body in fake.bodies if path == "/start"] == [1200 * 10**9] * 2
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+
+def exercise_long_record(page: Page, fake: FirmwareFake, label: str) -> None:
+    """A record with too many events and too much text to load at once, by keyboard."""
+    fake.long_run = fake.keep_long()
+    page.reload(wait_until="domcontentloaded")
+    open_view(page, "Lab")
+    toggle = page.locator("[data-run-list-toggle] button")
+    if toggle.is_visible():
+        toggle.click()
+    page.locator('.lab-run-row[data-firmware-run="smoke-long"]').click()
+    pins = page.locator("#firmware-gpio-lanes")
+    lamp = pins.locator('[data-firmware-gpio="27-gpio"]')
+    relay = pins.locator('[data-firmware-gpio="25-gpio"]')
+    slider = pins.get_by_role("slider", name="Replay time")
+    part = pins.get_by_role("combobox", name="Show")
+    expect(slider).to_have_attribute("aria-valuetext", "1200.00 s of 1200.00 s")
+    expect(relay.locator(".lab-pin-value")).to_have_text("Closed")
+    expect(lamp.locator(".lab-pin-busy")).to_have_count(1)
+    expect(pins).to_contain_text("Filled: changes too fast to draw at this width. Choose a shorter part under Show.")
+    slider.press("Home")
+    expect(slider).to_have_attribute("aria-valuetext", "0.00 s of 1200.00 s")
+    expect(relay.locator(".lab-pin-value")).to_have_text("Open")
+    for _ in range(5):
+        slider.press("PageUp")
+    expect(slider).to_have_attribute("aria-valuetext", "600.00 s of 1200.00 s")
+    expect(relay.locator(".lab-pin-value")).to_have_text("Closed")
+    slider.press("ArrowLeft")
+    expect(relay.locator(".lab-pin-value")).to_have_text("Open")
+
+    fake.long.is_down = True
+    part.select_option("10 s")
+    expect(pins.get_by_role("alert")).to_contain_text("This part of the record could not be loaded.")
+    fake.long.is_down = False
+    pins.get_by_role("button", name="Retry").press("Enter")
+    expect(pins.get_by_role("alert")).to_have_count(0)
+    part.select_option("1 s")
+    expect(pins.locator(".lab-pin-ticks:visible")).to_contain_text("588 s")
+    expect(lamp.locator("path").first).to_be_visible()
+    expect(pins.locator(".lab-pin-busy")).to_have_count(0)
+    pins.get_by_role("button", name="Next event").press("Enter")
+    expect(slider).to_have_attribute("aria-valuetext", "588.06 s of 1200.00 s")
+    slider.press("End")
+    expect(pins.locator(".lab-pin-ticks:visible")).to_contain_text("1200 s")
+    page.screenshot(path=str(SCREENSHOTS / f"smoke-{label}-firmware-long.png"))
+
+    serial = page.locator("#firmware-serial")
+    number = page.locator("#firmware-serial-part")
+    expect(number).to_have_value("3")
+    expect(serial).to_contain_text("035999 s  status ok")
+    expect(serial.get_by_role("button", name="Later")).to_have_attribute("aria-disabled", "true")
+    number.fill("1")
+    number.press("Enter")
+    expect(serial).to_contain_text("000000 s  status ok")
+    number.fill("99")
+    number.press("Enter")
+    expect(number).to_have_value("3")
+    serial.get_by_role("button", name="Earlier").press("Enter")
+    expect(number).to_have_value("2")
+    expect_unique_ids(page)
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 
 

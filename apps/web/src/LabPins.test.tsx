@@ -66,6 +66,11 @@ describe('LabPins', () => {
     expect(html).not.toContain('H 1000')
     expect(html).toContain('The run goes on. Empty: not reached yet.')
   })
+  it('draws nothing beyond the piece of the record that is loaded', () => {
+    const html = renderToStaticMarkup(<LabPins {...props} {...ofEvents(events, 3 * S)} isRevealed={false} mode="open" />)
+    expect(html).toContain('H 333.3333333333333 V 4')
+    expect(html).not.toContain('H 1000')
+  })
   it('says nothing about a place that is not loaded', () => {
     const html = renderToStaticMarkup(<LabPins {...props} around={null} isLoading />)
     expect(html).toContain('aria-busy="true"')
