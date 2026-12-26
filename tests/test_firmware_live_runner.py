@@ -267,6 +267,75 @@ def test_time_counts_from_the_moment_an_emulator_has_accepted_the_run(tmp_path, 
     assert 50 <= check(ledger, run, "memory")["elapsed_ms"]
 
 
+@pytest.mark.parametrize("starts", [False, True])
+def test_the_limit_is_decided_only_once_it_is_known_that_a_local_emulator_started(tmp_path, monkeypatch, starts):
+    monkeypatch.setattr(runner.lab_runs, "limit", lambda *_: 0.1)
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.launched()
+        time.sleep(0.3)
+        assert allowance.seconds() >= 0.3
+        assert allowance.ending is None
+        with pytest.raises(Ended, match="LIMIT"):
+            allowance.tick(None, can_pause=True)
+        assert allowance.ending is None
+        if not starts:
+            raise ValueError("the container did not start")
+        raise Ended("LIMIT")
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    assert (ending(ledger, run), ledger.get(run)["status"]) == (("LIMIT", "unknown") if starts else ("CRASHED", "error"))
+
+
+def test_a_local_emulator_that_shows_its_start_ends_at_the_limit_like_any_other(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.lab_runs, "limit", lambda *_: 0.2)
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.launched()
+        assert allowance.tick(None, can_pause=True)
+        time.sleep(0.05)
+        assert not allowance.works  # No command goes to a container that may not exist.
+        allowance.accepted()
+        assert allowance.works and allowance.seconds() >= 0.05
+        until_ended(allowance)
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, "limit")
+
+
+def test_a_paused_run_whose_start_shows_late_stays_paused(tmp_path):
+    store, ledger, run = prepared(tmp_path, "start")
+    turnstile = Alone()
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.launched()
+        turnstile.waits_for = "turn"
+        assert not allowance.tick(None, can_pause=True)
+        allowance.stands_still()
+        before = allowance.seconds()
+        allowance.accepted()
+        time.sleep(0.05)
+        assert not allowance.works and allowance.seconds() == before
+        raise Ended("MEMORY")
+
+    assert run_one(store, "test", "local", FakeBackend(execute), turnstile)
+    check(ledger, run, "memory")
+
+
+def test_stop_ends_a_run_whose_local_emulator_has_not_started(tmp_path):
+    store, ledger, run = prepared(tmp_path, "start")
+
+    def execute(root, image, end_ns, pump, *_, allowance):
+        allowance.launched()
+        ledger.ask_to_stop(run, "ann")
+        until_ended(allowance)
+
+    assert run_one(store, "test", "local", FakeBackend(execute))
+    check(ledger, run, "stopped")
+
+
 @pytest.mark.parametrize("code", ["MEMORY", "OUTPUT"])
 def test_what_the_back_end_ends_is_kept_too(tmp_path, code):
     store, ledger, run = prepared(tmp_path)

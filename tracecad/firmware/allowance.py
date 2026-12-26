@@ -123,23 +123,39 @@ class RunAllowance(Upkeep):
         super().__init__(ledger, run, turnstile, saved_limit())
         self._saved_limit = saved_limit
         self.works = False  # It is accepted and may work.
+        self._may_work = True  # As the last tick said.
         self._is_accepted = False
+        self._awaits_start = False
+        self._is_overdue = False
         self._has_ended = False
         self._clock: tuple[float, float | None] = 0.0, None  # Seconds before, and since when it works. Two threads read it.
 
-    def accepted(self) -> None:
-        """An emulator has taken the run."""
-        self._is_accepted = self.works = True
+    def launched(self) -> None:
+        """A local emulator was asked for. Its time counts, but until `accepted` nobody knows whether it starts at all."""
+        self._awaits_start = True
         self._run_clock(True)
 
+    def accepted(self) -> None:
+        """An emulator has taken the run."""
+        self._awaits_start = False
+        self._is_accepted = True
+        self._let_work()
+
     def tick(self, _reached: Reached | None, can_pause: bool) -> bool:
-        """Whether the emulator may work. Raises Ended once the end of the run is decided."""
+        """Whether the emulator may work. Raises Ended once the end of the run is decided.
+
+        LIMIT is not decided yet if the emulator may never have started: the back end finds that out."""
         self.look()
-        may_work = self._turnstile.may_work(can_pause)
-        self.works = may_work and self._is_accepted
-        if self.works:
+        if self._is_overdue and self._awaits_start:
+            raise Ended(work.LIMIT)
+        self._may_work = self._turnstile.may_work(can_pause)
+        self._let_work()
+        return self._may_work
+
+    def _let_work(self) -> None:
+        self.works = self._may_work and self._is_accepted
+        if self._may_work and (self._is_accepted or self._awaits_start):
             self._run_clock(True)
-        return may_work
 
     def stands_still(self) -> None:
         """The emulator has confirmed the pause that the last tick asked for. Until then its time goes on."""
@@ -185,7 +201,8 @@ class RunAllowance(Upkeep):
             return code
         if self._live is not None and self._is_unattended():
             return work.UNATTENDED
-        return work.LIMIT if self.seconds() >= self._max_seconds and not self._gets_saved_limit() else None
+        self._is_overdue = self.seconds() >= self._max_seconds and not self._gets_saved_limit()
+        return work.LIMIT if self._is_overdue and not self._awaits_start else None
 
     def _gets_saved_limit(self) -> bool:
         """The project's number may be higher than what reached this run: its server died, or the run was just admitted."""
