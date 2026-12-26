@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from .. import service
 from ..compiler import refinement_baseline
-from ..compiler.stimuli import effective_reltol
+from ..compiler.stimuli import requested_reltol
 from ..contracts import FINEST_RELTOL, MAX_SAMPLES, excess
 from .chip import ChipBoundary, Waveforms, value_at
 from .coupling_contracts import MAX_HORIZON_S
@@ -114,7 +114,7 @@ class BenchCircuit:
         if self._spec.get("firmware"):
             raise ValueError("REPLAY: a recorded firmware cannot drive the bench of an emulated chip")
         self._design = design
-        self._bench = self._prepared()
+        self._bench, self._voltage_reltol = self._prepared()
         self.horizon_s = self._bench["duration_s"]
         self._bench["duration_s"] = loop_ends_s(coupling["tolerance_s"], self.horizon_s)
         if too_much := excess(self._bench):
@@ -131,7 +131,7 @@ class BenchCircuit:
     def max_step_s(self) -> float:
         return self._largest_step_s
 
-    def _prepared(self) -> dict:
+    def _prepared(self) -> tuple[dict, float]:
         bench = next((item for item in self._spec["testbenches"] if item["id"] == self._coupling["bench"]), None)
         if bench is None or bench["analysis"] != "tran":
             raise ValueError("UNKNOWN_BENCH: a coupling needs a declared transient bench")
@@ -143,7 +143,13 @@ class BenchCircuit:
         corner = next((item for item in corners if item["id"] == self._corner), None)
         if corner is None:
             raise ValueError("UNKNOWN_CORNER: select a declared corner")
-        return {**deepcopy(bench), "solver": self._finer(bench, corner)} if self._variant.refined else deepcopy(bench)
+        bench = deepcopy(bench)
+        voltage_reltol = requested_reltol(bench)
+        if self._variant.refined:
+            bench["solver"] = self._finer(bench, corner)
+            # A device's solver setting must not shrink the room a firmware input or supply needs at a level.
+            voltage_reltol = max(voltage_reltol / self._coupling["reltol_ratio"], FINEST_RELTOL)
+        return bench, voltage_reltol
 
     def _finer(self, bench: dict, corner: dict) -> dict:
         solver = {key: value for key, value in (bench.get("solver") or {}).items() if value is not None}
@@ -234,11 +240,10 @@ class BenchCircuit:
             raise SolverFailure(str(error)) from error
         traces = {trace["name"]: trace["values"] for trace in solution.wave["traces"]}
         solver = solution.bench.get("solver", {})
-        reltol = effective_reltol(solution.bench, solution.compiled["models"])
         waves = Waveforms(solution.wave["x"], traces[_SUPPLY], traces.get(_ENABLE), {
             pin["gpio"]: traces[f"chip-{gpio_channel(pin['gpio'])}"]
             for pin in self._coupling["pins"] if "input" in pin},
-            error_v(reltol, solver.get("vntol_v", _USUAL_VNTOL), traces[_SUPPLY]))
+            error_v(self._voltage_reltol, solver.get("vntol_v", _USUAL_VNTOL), traces[_SUPPLY]))
         view = self._boundary.observe(waves)
         ended = self._ended(solution)
         return Observation(view.events, view, ended, waves.times, end_s=ended.wave["x"][-1])

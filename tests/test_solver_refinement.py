@@ -8,6 +8,7 @@ from coupling_fixtures import coupling, rc_design
 from tracecad.sim import models, service
 from tracecad.sim.backends import ngspice
 from tracecad.sim.firmware.circuit import BenchCircuit
+from tracecad.sim.firmware.distances import Errors, too_small
 from tracecad.sim.firmware.variants import NOMINAL, REFINED
 from tracecad.sim.matrix import Case
 from tracecad.sim.study import testbench
@@ -77,12 +78,12 @@ def test_study_refines_tolerance_without_a_time_step(analysis, sweep, monkeypatc
     assert reltol(decks[1]) == pytest.approx(5e-6, rel=1e-12, abs=0)
 
 
-def observe_coupling(design, monkeypatch, *, sense=(0, 0, 0, 0, 0)):
+def observe_coupling(design, monkeypatch, *, supply=(3.3, 3.3, 3.3, 3.3, 3.3)):
     def samples(compiled, bench, *, timeout_s):
         end = bench["duration_s"]
         times = [0.0, end / 4, end / 2, 3 * end / 4, end]
         return {"x": times, "traces": [
-            {"name": probe["id"], "values": [3.3] * len(times) if probe["id"] == "chip-supply" else list(sense)}
+            {"name": probe["id"], "values": list(supply) if probe["id"] == "chip-supply" else [0.0] * len(times)}
             for probe in bench["probes"]
         ]}
 
@@ -90,21 +91,26 @@ def observe_coupling(design, monkeypatch, *, sense=(0, 0, 0, 0, 0)):
     observations = []
     for variant in (NOMINAL, REFINED):
         wired = BenchCircuit(design, coupling(), "nominal", variant)
-        observations.append(wired._observe(wired._driven_bench([], ())))
+        observations.append((wired, wired._observe(wired._driven_bench([], ()))))
     return observations
 
 
 @pytest.mark.parametrize(("fuse", "solver", "first", "finer"), TRANSIENT_CASES)
 def test_firmware_refines_the_emitted_tolerance(fuse, solver, first, finer, monkeypatch):
-    nominal, refined = observe_coupling(circuit(fuse, **({"solver": solver} if solver else {})), monkeypatch)
+    (_, nominal), (_, refined) = observe_coupling(circuit(fuse, **({"solver": solver} if solver else {})), monkeypatch)
     assert reltol(nominal.solution.compiled["deck"]) == first
     assert reltol(refined.solution.compiled["deck"]) == pytest.approx(finer, rel=1e-12, abs=0)
 
 
-def test_finer_firmware_observation_flags_a_small_turnaround(monkeypatch):
-    # A 20 µV reversal in the undefined band is below the first allowance (68 µV) but above the finer one (8.6 µV).
-    nominal, refined = observe_coupling(circuit(True), monkeypatch, sense=(0, 1.6, 1.59998, 3.3, 3.3))
-    assert not any("turns around" in doubt.text for doubt in nominal.view.doubts)
-    assert any("turns around" in doubt.text for doubt in refined.view.doubts)
-    assert nominal.view.waves.error_v == pytest.approx(68e-6, rel=1e-12, abs=0)
-    assert refined.view.waves.error_v == pytest.approx(8.6e-6, rel=1e-12, abs=0)
+@pytest.mark.parametrize("fuse", [False, True], ids=["no-fuse", "fuse"])
+def test_firmware_voltage_allowance_uses_the_requested_tolerance(fuse, monkeypatch):
+    (_, nominal), (_, refined) = observe_coupling(circuit(fuse), monkeypatch)
+    assert nominal.view.waves.error_v == pytest.approx(6602e-6, rel=1e-12, abs=0)
+    assert refined.view.waves.error_v == pytest.approx(662e-6, rel=1e-12, abs=0)
+
+
+def test_fuse_does_not_remove_doubt_about_a_rail_close_to_its_operating_limit(monkeypatch):
+    # The rail stays above 3 V but comes within 1 mV of it while the chip is running.
+    (wired, nominal), _ = observe_coupling(circuit(True), monkeypatch, supply=(3.3, 3.3, 3.001, 3.3, 3.3))
+    doubts = too_small(wired._boundary, nominal.view, Errors(1e-6, 1e-6), 1e-6, None)
+    assert any("lowest operating voltage" in doubt.text for doubt in doubts)

@@ -165,10 +165,16 @@ def assumptions(bench, corner):
     return notes
 
 
+def requested_reltol(bench: dict) -> float:
+    """The bench's own relative tolerance before any device tightens it."""
+    value = (bench.get("solver") or {}).get("reltol")
+    return _DEFAULT_RELTOL if value is None else value
+
+
 def tightened(bench: dict, models: dict[str, dict]) -> tuple[dict, list[str]]:
     """The bench with the solver tolerance that its heat states need, and a note if that differs from what it asked."""
     solver = bench.get("solver", {})
-    method, asked = solver.get("method", "trap"), solver.get("reltol", _DEFAULT_RELTOL)
+    method, asked = solver.get("method", "trap"), requested_reltol(bench)
     needs = {ref: DEVICES[model["kind"]].RELTOL[method] for ref, model in models.items()
              if "states" in model and hasattr(DEVICES.get(model["kind"]), "RELTOL")}
     if bench["analysis"] != "tran" or not needs or asked <= min(needs.values()):
@@ -176,12 +182,6 @@ def tightened(bench: dict, models: dict[str, dict]) -> tuple[dict, list[str]]:
     reltol = min(needs.values())
     return {**bench, "solver": {**solver, "reltol": reltol}}, [
         f"Solver tolerance: {reltol:g} instead of {asked:g}, which the heat of {', '.join(needs)} needs."]
-
-
-def effective_reltol(bench: dict, models: dict[str, dict]) -> float:
-    """The relative tolerance in force, including overrides and the solver's default."""
-    lowered, _ = tightened(bench, models)
-    return lowered.get("solver", {}).get("reltol", _DEFAULT_RELTOL)
 
 
 def coarse(bench: dict, decides: dict[str, float]) -> list[str]:

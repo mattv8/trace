@@ -11,7 +11,7 @@ from .guards import lower_guards
 from .pads import emit_pads
 from .passives import PASSIVES, bias_guard, check_series, emit_passive
 from .start import DeclaredStart
-from .stimuli import assumptions, coarse, effective_reltol, emit, tightened
+from .stimuli import assumptions, coarse, emit, requested_reltol, tightened
 
 
 @dataclass(frozen=True)
@@ -215,7 +215,8 @@ def compile_circuit(design: dict, bench: dict, corner: dict) -> dict:
 def refinement_baseline(design: dict, bench: dict, corner: dict) -> float:
     """Find the tolerance of the original solve without building a deck just to refine it."""
     models = {part.ref: part.manifest for part in resolve_elements(design, corner)} if bench["analysis"] == "tran" else {}
-    return effective_reltol(bench, models)
+    lowered, _ = tightened(bench, models)
+    return requested_reltol(lowered)
 
 
 def emit_part(assembly: Assembly, index: int, part: Element) -> list[str]:
