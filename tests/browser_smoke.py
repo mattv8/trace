@@ -741,11 +741,15 @@ def exercise_late_response(page: Page) -> None:
     scenario.select_option("lock")
     run.click()
     check = page.locator('[data-check-name="Command pulse width"]')
-    expect(check).to_contain_text("2200")
+    expect(check).to_contain_text("2200", timeout=RUN_TIMEOUT_MS)
+    newest_result = page.locator("#lab-result-list [data-lab-result]").first
+    expect(newest_result).to_contain_text("lock")
     delayed = pending.pop()
     with page.expect_response(lambda res: starts_simulation(res.request)):
         delayed.fulfill(response=delayed.fetch())
-    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    # The answer can come before the run has ended. Its result would be shown when it joins the list.
+    expect(newest_result).to_contain_text("door", timeout=RUN_TIMEOUT_MS)
+    expect_run_ends(page)
     expect(check).to_contain_text("2200")
 
 
