@@ -69,8 +69,15 @@ single case. If all cases took the same time, 18 workers could save no more than
 `undervoltage-cutoff` and 11 for `hold-up`. The search chooses its next cases from the results of the last ones, so
 running some in advance must not change which cases the report holds. Nobody has tried it.
 
-What a batch no longer costs is the start of its workers. One `Crew` (`sim/supervision.py`) belongs to one `run_study`
-call and ends with it.
+The workers stay from one batch to the next. One `Crew` (`sim/supervision.py`) belongs to one `run_study` call and ends
+with it. Against new workers for each batch, on macOS, medians of three runs that alternated:
+
+| Study | Workers | Worker starts | Processor time | Duration |
+|---|---:|---:|---:|---:|
+| `hold-up` | 1 | 23 → 1 | 24.0 → 20.9 s | 34.8 → 31.7 s |
+| `hold-up` | 4 | 88 → 4 | 33.3 → 22.6 s | 12.4 → 9.0 s |
+| `undervoltage-cutoff` | 4 | 141 → 4 | 31.6 → 15.9 s | 11.7 → 7.0 s |
+| `input-filter` | 1 | 252 → 1 | 57.1 → 27.6 s | 71.2 → 43.2 s |
 
 - **Keep it that small.** No queue, no registry, no watcher thread, no reuse between studies. With one shared count of
   processes, file handles and memory, idle workers of one pool starved the next, in the same process or in another
@@ -81,6 +88,9 @@ call and ends with it.
   until the study ends.
 - **A worker keeps the code that it imported at its start.** One that starts later, as a replacement or for a larger
   batch, takes what is on the disk then. Do not edit the code while a study runs: its report does not show it.
+- **Compile both sides before you compare anything that starts Python often,** with `python -m compileall` for Trace and
+  its packages. Without compiled files each worker start costs about 0.12 s more. The release image has none, and its
+  user cannot write them.
 - **A worker that is killed while it is idle is replaced.** If the next case is handed out within milliseconds of the
   kill, the worker can still look alive, and that case ends as an error.
 
