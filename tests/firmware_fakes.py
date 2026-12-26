@@ -162,4 +162,6 @@ class FakeEmulator(FakeBackend):
             if pump() is STOP:
                 return "engine"
             time.sleep(0.01)
+        if allowance:
+            allowance.emulator_ended()
         return "engine"

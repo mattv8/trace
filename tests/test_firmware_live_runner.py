@@ -190,8 +190,9 @@ def test_stop_ends_the_checks_which_run_without_an_emulator(tmp_path, monkeypatc
     check(ledger, run, "stopped")
 
 
-def test_the_time_limit_ends_no_run_whose_emulator_has_ended(tmp_path, monkeypatch):
+def test_neither_time_nor_storage_ends_a_run_whose_emulator_has_ended(tmp_path, monkeypatch):
     store, ledger, run = prepared(tmp_path, "start")
+    ended = []
     ledger.exchange(run, max_seconds=0.2)
     monkeypatch.setattr(allowances.RunAllowance, "_gets_saved_limit", lambda self: False)
 
@@ -201,10 +202,12 @@ def test_the_time_limit_ends_no_run_whose_emulator_has_ended(tmp_path, monkeypat
         assert allowance.tick(None, can_pause=True)
         time.sleep(0.1)
         allowance.emulator_ended()
+        ended.append(allowance)
         time.sleep(0.2)
         return "engine"
 
     def slow(_root, _run_id, scenario, _recorder, tick):
+        ended[0].end("STORAGE")
         until = time.monotonic() + 0.3
         while time.monotonic() < until:
             tick()

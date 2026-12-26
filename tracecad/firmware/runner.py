@@ -282,7 +282,6 @@ class _UsersRun(_Run):
             self.recorder = Recorder(folder, self.scenario, self.pins)
             try:
                 self._emulate(backend, folder)
-                self.upkeep.emulator_ended()
                 self._read_rest(partial=False)
             except Ended as end:
                 self.upkeep.settle(end.code)

@@ -423,7 +423,7 @@ def test_waiting_runs_say_why_and_that_a_worker_has_seen_them(store):
 def test_every_waiting_run_is_seen_again_and_again(store, monkeypatch):
     monkeypatch.setattr(worker, "SEEN_SECONDS", 0.1)
     ledger = store.add("one")
-    runs = [request(store, ledger, "start", seconds=60) for _ in range(4)]
+    runs = [request(store, ledger, "start", seconds=600) for _ in range(4)]
     with Machine(store, 7, 16):
         for run in runs[2:]:
             seen = wait_for(lambda run=run: (work := followed(ledger, run)["work"])["waits_for"] and work["seen"])
