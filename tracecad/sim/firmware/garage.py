@@ -24,6 +24,7 @@ from tracecad.lab_garage_parts import PARTS
 from tracecad.lab_rmt import PINS
 
 from ..compiler.pads import emit_pads
+from ..contracts import FINEST_RELTOL
 from .chip import ChipBoundary, Waveforms, value_at
 from .circuit import error_v, pad_corners, until
 from .corner import Setup, limits
@@ -283,7 +284,7 @@ class GarageCircuit:
         """The lab's deck with this loop's largest step and, for a finer solver, its relative tolerance."""
         deck = lab_garage._deck(self._fixture.settings, self._parameters, stimulus, self._end_s, pads)
         ratio = self._coupling["reltol_ratio"] if self._variant.refined else 1
-        for pattern, value in ((_TRANSIENT, lambda _: self._largest_step_s), (_RELTOL, lambda own: own / ratio)):
+        for pattern, value in ((_TRANSIENT, lambda _: self._largest_step_s), (_RELTOL, lambda own: max(own / ratio, FINEST_RELTOL))):
             deck, count = pattern.subn(lambda match, value=value: f"{match[1]}{value(float(match[2])):.9g}{match[3]}", deck)
             if count != 1:
                 raise ValueError("The garage deck has no solver settings to change")

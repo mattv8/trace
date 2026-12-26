@@ -3,7 +3,6 @@
 import math
 import re
 
-from ..connectivity import Element
 from ..devices import DEVICES
 
 # The least voltage that breaks down an air gap of any width: Paschen minimum, NASA-HDBK-4007A table 1.
@@ -166,17 +165,23 @@ def assumptions(bench, corner):
     return notes
 
 
-def tightened(bench: dict, parts: list[Element]) -> tuple[dict, list[str]]:
+def tightened(bench: dict, models: dict[str, dict]) -> tuple[dict, list[str]]:
     """The bench with the solver tolerance that its heat states need, and a note if that differs from what it asked."""
     solver = bench.get("solver", {})
     method, asked = solver.get("method", "trap"), solver.get("reltol", _DEFAULT_RELTOL)
-    needs = {part.ref: DEVICES[part.kind].RELTOL[method] for part in parts
-             if "states" in part.manifest and hasattr(DEVICES.get(part.kind), "RELTOL")}
+    needs = {ref: DEVICES[model["kind"]].RELTOL[method] for ref, model in models.items()
+             if "states" in model and hasattr(DEVICES.get(model["kind"]), "RELTOL")}
     if bench["analysis"] != "tran" or not needs or asked <= min(needs.values()):
         return bench, []
     reltol = min(needs.values())
     return {**bench, "solver": {**solver, "reltol": reltol}}, [
         f"Solver tolerance: {reltol:g} instead of {asked:g}, which the heat of {', '.join(needs)} needs."]
+
+
+def effective_reltol(bench: dict, models: dict[str, dict]) -> float:
+    """The relative tolerance in force, including overrides and the solver's default."""
+    lowered, _ = tightened(bench, models)
+    return lowered.get("solver", {}).get("reltol", _DEFAULT_RELTOL)
 
 
 def coarse(bench: dict, decides: dict[str, float]) -> list[str]:
