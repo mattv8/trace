@@ -493,19 +493,34 @@ describe('summary', () => {
     expect(spaced(pictureSummary(shown, null))).toBe('Voltage drop over the whole run, highest 200 mV at J2.1.')
   })
 
-  it('names the pad whose value also stands on copper beside it', () => {
-    const at = (last: number) => {
+  describe('of copper without a pad in reach', () => {
+    /** An inner piece of V5 between two corners, whose highest value is at the lower right one. */
+    function summaryWith([left, top, right, bottom]: number[], { last = 1, isJoined = false, elsewhere = 0 } = {}) {
       const shown = picture('voltage-drop', {}, board((header, file) => {
         delete header.nets.LOST
-        // An inner track without a pad comes first and has the highest value.
-        const inner = { ...header.copper[0], id: 'inner', layer: 'In1.Cu', positions: file.add('f4', [4, 2], [3, 1, 6, 1, 6, 2, 3, 2]), potential: file.add('f4', [2, 4], [1, 1, 1, 1, 0, -last, -last, 0]) }
+        const inner = {
+          ...header.copper[0], id: 'inner', layer: 'In1.Cu', positions: file.add('f4', [4, 2], [left, top, right, top, right, bottom, left, bottom]),
+          potential: file.add('f4', [2, 4], [1, 1, 1, 1, -elsewhere, -elsewhere, -last, -elsewhere]),
+        }
         header.copper = [inner, header.copper[0]]
+        header.pads.push({ ref: 'U1', pad: '3', net: 'V5', at_mm: [6, 2], layers: ['F.Cu'], voltage: null, current: null })
+        if (isJoined) header.vias = [{ net: 'V5', at_mm: [6, 2], drill_mm: 0.3, from: 'F.Cu', to: 'In1.Cu', current: file.add('f4', [2], [0, 0]) }]
       }))
       showMoment(shown, { value: 1 * MICRO, phaseDeg: 0 })
       return spaced(pictureSummary(shown, { value: 1 * MICRO, phaseDeg: 0 }))
     }
-    expect(at(1.0001)).toBe('Voltage drop at 1 µs, highest 200 mV at J2.1.')
-    expect(at(1.1)).toBe('Voltage drop at 1 µs, highest 220 mV at 6, 1 mm on In1.Cu.')
+    it('gives the position, also when a pad elsewhere has the same value', () => {
+      expect(summaryWith([3, 1, 6, 2], { last: 1.0001 })).toBe('Voltage drop at 1 µs, highest 200 mV at 6, 2 mm on In1.Cu.')
+    })
+    it('names a pad on another layer only if a via joins it to that place', () => {
+      expect(summaryWith([3, 1, 6, 2], { last: 1.1 })).toContain('at 6, 2 mm on In1.Cu')
+      expect(summaryWith([3, 1, 6, 2], { last: 1.1, isJoined: true })).toBe('Voltage drop at 1 µs, highest 220 mV at U1.3.')
+    })
+    it('names the pad at whose corner the value is, but not one that another value lies between', () => {
+      const cornerOfJ2 = [9.15, -0.85, 10.85, 0.85]
+      expect(summaryWith(cornerOfJ2, { last: 1.1, elsewhere: 1.1 })).toBe('Voltage drop at 1 µs, highest 220 mV at J2.1.')
+      expect(summaryWith(cornerOfJ2, { last: 1.1, elsewhere: 0.5 })).toContain('at 10.9, 0.9 mm on In1.Cu')
+    })
   })
   it('names a place on a layer and the nets without a value', () => {
     const shown = picture('current-density')

@@ -145,6 +145,8 @@ const LEAST_IMPEDANCE_RATIO = 1.1
 /** Thermal gaps and drills can leave the middle of a pad or via without copper. */
 const PAD_REACH_MM = 3
 const PAD_NAME_REACH_MM = 1
+/** From the middle to the corner of the pads of a pin header with 2.54 mm pitch. */
+const PAD_CORNER_MM = 1.3
 const STEPS_ACROSS_TRACK = 5
 const COLOUR_STEPS = 256
 const SLICE_MS = 12
@@ -796,33 +798,31 @@ function momentText(data: FieldData, instant: FieldInstant | null): string {
   return ` at ${formatSi(instant.value, header.axis.unit)}${phase}`
 }
 
-function padNear({ data }: FieldPicture, { net, layer, geometry }: FieldSurface, point: number): FieldPad | undefined {
-  const at = pointPosition(geometry, point)
-  const reach = (pad: FieldPad) => distance(pad.at_mm, at)
-  return data.header.pads
-    .filter(entry => entry.net === net && layer !== null && onLayer(entry, layer) && reach(entry) <= PAD_NAME_REACH_MM)
-    .sort((a, b) => reach(a) - reach(b))[0]
+/** The layers with copper at a place: its own, and those that a via of the net joins to it there. */
+function layersAt({ data }: FieldPicture, { net, layer }: FieldSurface, at: Point): string[] {
+  if (layer === null) return []
+  const joined = data.vias.filter(via => via.net === net && distance(via.at_mm, at) <= PAD_NAME_REACH_MM).flatMap(via => [via.from, via.to])
+  return [layer, ...joined]
 }
 
-/** Copper beside a pad can show the same value as the pad, such as an inner layer that a via joins to it. */
-function padWithValue(picture: FieldPicture, { net }: FieldSurface, value: number): FieldPad | undefined {
-  const shown = rounded(value)
-  const isSame = (other: number) => Math.abs(other - value) <= Math.abs(value) / 100 && rounded(other) === shown
-  for (const surface of picture.surfaces) {
-    if (net === null || surface.net !== net) continue
-    for (let point = 0; point < surface.values.length; point++) {
-      const pad = isSame(surface.values[point]) && padNear(picture, surface, point)
-      if (pad) return pad
-    }
-  }
-  return undefined
+/** The copper of a pad reaches further than its hole: up to the corner of a large pad, with the same value all over. */
+function isOnPad({ geometry, values }: FieldSurface, point: number, pad: FieldPad): boolean {
+  if (!('form' in geometry) || distance(pad.at_mm, pointPosition(geometry, point)) > PAD_CORNER_MM) return false
+  const spot = spotAt(geometry, pad.at_mm)
+  if (!spot) return false
+  const value = spot.points.reduce((sum, corner, index) => sum + values[corner] * spot.weights[index], 0)
+  return rounded(value) === rounded(values[point])
 }
 
 function placeText(picture: FieldPicture, surface: FieldSurface, point: number): string {
-  const pad = padNear(picture, surface, point) ?? padWithValue(picture, surface, surface.values[point])
-  if (pad) return `at ${pad.ref}.${pad.pad}`
-  const { layer, geometry } = surface
+  const { net, layer, geometry } = surface
   const at = pointPosition(geometry, point)
+  const layers = layersAt(picture, surface, at)
+  const far = (pad: FieldPad) => distance(pad.at_mm, at)
+  const [pad] = picture.data.header.pads
+    .filter(entry => entry.net === net && layers.some(name => onLayer(entry, name)) && (far(entry) <= PAD_NAME_REACH_MM || isOnPad(surface, point, entry)))
+    .sort((a, b) => far(a) - far(b))
+  if (pad) return `at ${pad.ref}.${pad.pad}`
   return `at ${at.map(length => Number(length.toFixed(1))).join(', ')}\u00a0mm${layer === null ? '' : ` on ${layer}`}`
 }
 
