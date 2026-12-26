@@ -753,7 +753,10 @@ def test_a_local_worker_has_a_place_for_each_gibibyte(monkeypatch, gibibytes, co
     assert len(execution.local_places()) == count
 
 
-@pytest.mark.parametrize(("given", "count"), [("0", 0), ("1", 1), ("7", 7), ("16", 16), ("18", 16), ("99", 16), ("+5", 5)])
+@pytest.mark.parametrize(("given", "count"), [
+    ("0", 0), ("1", 1), ("7", 7), ("16", 16), ("18", 16), ("99", 16),
+    # Compose reads these as numbers, too, and gives them to the worker as they are.
+    ("+5", 5), ("0000000001", 1), ("010", 10), ("-0", 0), ("1000000000", 16), ("9223372036854775807", 16)])
 def test_the_number_of_emulators_comes_from_the_environment(monkeypatch, given, count):
     monkeypatch.setenv("TRACE_EMULATOR_DIR", "/run/all")
     monkeypatch.setenv("TRACE_EMULATORS", given)
@@ -764,7 +767,7 @@ def test_the_number_of_emulators_comes_from_the_environment(monkeypatch, given, 
     assert [(place.name, place.serves) for place in found] == [(place.name, place.serves) for place in alike]
 
 
-@pytest.mark.parametrize("given", ["", "-1", "abc", "2.5", "x7", "7 "])
+@pytest.mark.parametrize("given", ["", "-", "-1", "-01", "abc", "2.5", "x7", "7 ", "7\n", "0x10", "1_0", "1e1", "\u0663"])
 def test_what_is_no_number_of_emulators_is_refused_with_a_sentence(monkeypatch, given):
     monkeypatch.setenv("TRACE_EMULATORS", given)
     with pytest.raises(ValueError, match="must be a whole number from 0 to 16") as refused:

@@ -599,6 +599,23 @@ def test_a_file_cannot_claim_more_than_its_folder_holds(made):
     files.close()
 
 
+def test_a_reader_gives_no_byte_beyond_the_length_that_was_checked(made, monkeypatch):
+    """The file grows between the look at its length and the reading."""
+    files = seats.HandedOver(["a", "b"], made())
+    files.write("a", b"0123", patience(5))
+    reader, look, late = files.open("a"), os.fstat, [b"4567", b"89"]
+
+    def grows_after(descriptor):
+        info = look(descriptor)
+        if late:
+            os.pwrite(descriptor, late.pop(0), info.st_size)
+        return info
+
+    monkeypatch.setattr(seats.os, "fstat", grows_after)
+    assert [reader.read(100) for _ in range(4)] == [b"0123", b"4567", b"89", b""]
+    files.close()
+
+
 def test_a_reader_has_a_position_of_its_own_and_survives_a_cut(made):
     files = seats.HandedOver(["a", "b"], made())
     files.write("a", b"0123456789", patience(5))
@@ -934,6 +951,26 @@ def test_one_emulator_too_many_waits_says_so_once_and_steps_in(shared, reception
     wait_until(lambda: is_healthy(shared, second))
     second.kill()
     assert second.stderr.read().decode().count("The only place is taken. This emulator waits.") == 1
+
+
+def test_only_an_unexpected_answer_at_the_reception_is_logged_and_not_every_time(shared, monkeypatch, caplog):
+    """Nobody listens at first, which is normal. Then somebody sends a wrong line again and again."""
+    monkeypatch.setattr(seats, "SEARCH_SECONDS", 0.01)
+    tries = []
+
+    class Enough(Exception):
+        pass
+
+    def ask(*_args):
+        tries.append(1)
+        if len(tries) == 30:
+            raise Enough
+        raise (FileNotFoundError if len(tries) < 10 else ConnectionRefusedError if len(tries) < 20 else ProtocolError)("wrong line")
+
+    monkeypatch.setattr(seats, "_ask", ask)
+    with pytest.raises(Enough):
+        seats.claim(shared, shared, NAME)
+    assert caplog.messages == ["This emulator has no place yet and tries again: ProtocolError: wrong line"]
 
 
 def test_an_idle_emulator_asks_the_next_reception(shared, reception, emulator):

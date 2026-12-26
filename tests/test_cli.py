@@ -499,11 +499,12 @@ def worker_with(tmp_path, monkeypatch):
     return run
 
 
-@pytest.mark.parametrize(("count", "children"), [("0", 0), ("1", 1), ("16", 1), ("18", 1)])
+@pytest.mark.parametrize(("count", "children"), [("0", 0), ("-0", 0), ("0000000001", 1), ("16", 1), ("18", 1)])
 def test_the_firmware_worker_starts_when_there_are_emulators(worker_with, caplog, count, children):
     with caplog.at_level("INFO", "tracecad.cli"):
         assert len(worker_with(count)) == children
     assert caplog.messages == {
+        "-0": ["TRACE_EMULATORS in .env is 0. Firmware runs and impedance are switched off."],
         "0": ["TRACE_EMULATORS in .env is 0. Firmware runs and impedance are switched off."],
         "18": ["TRACE_EMULATORS in .env is 18. Trace uses 16, the most that it supports."]}.get(count, [])
 

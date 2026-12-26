@@ -34,6 +34,7 @@ RECEPTION = "reception.sock"
 SEAT_FILE = "seat"  # In the emulator's own folder: its seat and its name, for the health check.
 ANSWER_SECONDS = 5
 SEARCH_SECONDS = 0.25  # Between two questions of an emulator to a reception that is not there.
+COMPLAINT_SECONDS = 60  # Between two lines in the log of an emulator that gets no proper answer.
 FULL_SECONDS = 10  # Between two questions of an emulator for which there was no seat.
 LOST_SECONDS = 60  # After this time a seat does not wait for the emulator that had it.
 LOOK_SECONDS = 0.25
@@ -377,7 +378,7 @@ class _Full(Exception):
 
 def claim(folder: Path, files: Path, name: str) -> Claim:
     """Ask for a seat until there is one. `name` goes into the folder `files`, where the health check finds it."""
-    has_said = False
+    has_said, next_complaint = False, 0.0
     while True:
         try:
             return _ask(Path(folder), Path(files), name)
@@ -386,7 +387,12 @@ def claim(folder: Path, files: Path, name: str) -> Claim:
                 logger.warning("%s taken. This emulator waits.", full)
                 has_said = True
             time.sleep(FULL_SECONDS)
-        except (OSError, ProtocolError):
+        except (FileNotFoundError, ConnectionRefusedError):
+            time.sleep(SEARCH_SECONDS)  # There is no worker yet.
+        except (OSError, ProtocolError) as error:
+            if time.monotonic() >= next_complaint:
+                logger.warning("This emulator has no place yet and tries again: %s: %s", type(error).__name__, error)
+                next_complaint = time.monotonic() + COMPLAINT_SECONDS
             time.sleep(SEARCH_SECONDS)
 
 
@@ -505,11 +511,16 @@ class HandedOver:
             at += written
 
     def stat(self, name: str) -> os.stat_result | None:
-        """None while nobody has opened the file. Raises when it claims to be longer than its folder has room for."""
+        """None while nobody has opened the file. Raises as `look` does."""
+        info = self.look(name)
+        return info if was_opened(info) else None
+
+    def look(self, name: str) -> os.stat_result:
+        """The file as it is now. Raises when it claims to be longer than its folder has room for."""
         info = os.fstat(self._descriptors[name])
         if info.st_size - self._freed[name] > MOST_ROOM:
             raise ValueError(f"invalid {name}")
-        return info if was_opened(info) else None
+        return info
 
     def open(self, name: str) -> "Reader":
         if self.stat(name) is None:
@@ -543,8 +554,9 @@ class Reader(io.RawIOBase):
         return self._at
 
     def readinto(self, buffer) -> int:
-        self._files.stat(self._name)
-        count = os.preadv(self.fileno(), [buffer], self._at)
+        """What comes after the length that was looked at waits for the next reading."""
+        left = max(0, self._files.look(self._name).st_size - self._at)
+        count = os.preadv(self.fileno(), [memoryview(buffer)[:left]], self._at)
         self._at += count
         return count
 

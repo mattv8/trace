@@ -91,7 +91,7 @@ LIVE, LONG, SHORT, QUALIFICATION, IMPEDANCE = "live", "long", "short", "qualific
 _USERS_RUNS = frozenset({LIVE, LONG, SHORT})
 _MOST_LOCAL_PLACES = 6
 MOST_EMULATORS = 16  # The memory and the processes of the worker were measured for these.
-_COUNT = re.compile(r"\+?[0-9]{1,9}", re.ASCII)
+_COUNT = re.compile(r"[+-]?[0-9]+", re.ASCII)  # What Compose reads as a number. It starts that many emulators.
 
 
 @dataclass(frozen=True)
@@ -140,7 +140,7 @@ def emulator_count() -> int | None:
     given = os.environ.get("TRACE_EMULATORS")
     if given is None:
         return None
-    if not _COUNT.fullmatch(given):
+    if not _COUNT.fullmatch(given) or int(given) < 0:
         raise ValueError(f"TRACE_EMULATORS in .env is '{given}'. It must be a whole number from 0 to {MOST_EMULATORS}.")
     return int(given)
 
