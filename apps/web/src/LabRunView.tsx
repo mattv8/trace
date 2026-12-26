@@ -36,7 +36,7 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   const { position, partNs } = chosen.runId === runId ? chosen : { position: null, partNs: 0 }
   const { placeNs, ...pins } = useRunPins({ api, name, run, record: data?.record ?? null, session: followed, position, partNs })
   const partCount = serialParts(data?.serial ?? null, run)
-  const { text: partText, ...serialPart } = useSerialPart({ api, name, runId, count: partCount })
+  const serialPart = useSerialPart({ api, name, runId, count: partCount })
   const [view, setView] = useState<'tiles' | 'board'>('tiles')
   const [pressed, setPressed] = useState<ReadonlySet<string>>(new Set())
   const [pressProblem, setPressProblem] = useState('')
@@ -107,7 +107,7 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
   return <LabRunDetail run={run} times={times} now={now} revision={revision} history={history} problem={loaded.problem ? problemText(loaded.problem, 'run') : ''} onRetry={loaded.retry} serialReadable={canWrite} open={open} ending={ending}
     io={sameRevision ? <LabHumanIo {...boardState} board={board?.(boardState) ?? null} view={view} onView={setView} problem={pressProblem} /> : null}
     serial={partCount > 1
-      ? <LabSerial text={partText} live={false} caption="Not on the time axis" pages={{ ...serialPart, count: partCount }} allowed={canWrite} resolvedTheme={resolved} />
+      ? <LabSerial text={serialPart.text} live={false} caption="Not on the time axis" pages={serialPart.pages} allowed={canWrite} resolvedTheme={resolved} />
       : <LabSerial {...serial} allowed={canWrite} resolvedTheme={resolved} />}
     pins={<LabPins key={runId} {...pins} position={position} onPosition={value => choose({ position: value !== null && value < pins.reachedNs ? value : null })} partNs={partNs} onPart={value => choose({ partNs: value })} labels={sameRevision ? labels : {}} />}
     experiment={<LabExperiment run={run} pins={capabilities.mcus.find(mcu => mcu.ref === run.ref)?.pins ?? {}} current={current} canWrite={canWrite} unavailable={firmwareUnavailableReason(capabilities)} busy={actionState.busy} notice={actionState.notice} problem={actionState.problem} onStart={() => void perform('start')} onInject={(gpio, level) => void perform('inject', gpio, level)} />}

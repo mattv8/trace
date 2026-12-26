@@ -19,7 +19,8 @@ type SerialProps = {
   pages?: SerialPages
 }
 
-export type SerialPages = { part: number; count: number; isLoading: boolean; hasProblem: boolean; onPart(part: number): void }
+/** `wanted` is a part that is not shown yet, because it loads or could not be loaded. */
+export type SerialPages = { part: number; count: number; wanted: number | null; hasProblem: boolean; onPart(part: number): void }
 
 /** Enough for a part of the text in short lines. */
 const SCROLLBACK_LINES = 20_000
@@ -42,7 +43,10 @@ function readTheme(container: HTMLElement) {
 function writeTail(term: Terminal, { blocks, next }: SerialTail, written: number | undefined): number {
   const start = blocks[0]?.from ?? next
   const goesOn = written !== undefined && start <= written && written <= next
-  if (!goesOn) term.reset()
+  if (!goesOn) {
+    term.reset()
+    term.write(blocks[0]?.escape ?? '')
+  }
   for (const { from, bytes } of blocks) {
     const known = goesOn ? Math.max(0, written - from) : 0
     if (known < bytes.length) term.write(bytes.subarray(known))
@@ -50,7 +54,7 @@ function writeTail(term: Terminal, { blocks, next }: SerialTail, written: number
   return next
 }
 
-function SerialPager({ part, count, isLoading, hasProblem, onPart }: SerialPages) {
+function SerialPager({ part, count, wanted, hasProblem, onPart }: SerialPages) {
   const [typed, setTyped] = useState(String(part))
   useEffect(() => setTyped(String(part)), [part])
 
@@ -58,7 +62,7 @@ function SerialPager({ part, count, isLoading, hasProblem, onPart }: SerialPages
     event.preventDefault()
     const wanted = Math.round(Number(typed.trim().replace(',', '.')))
     const nearest = Number.isNaN(wanted) || !typed.trim() ? part : Math.max(1, Math.min(count, wanted))
-    setTyped(String(nearest))
+    setTyped(String(part))
     onPart(nearest)
   }
 
@@ -66,8 +70,8 @@ function SerialPager({ part, count, isLoading, hasProblem, onPart }: SerialPages
     <button type="button" className="btn" data-variant="secondary" aria-disabled={part <= 1 || undefined} onClick={() => { if (part > 1) onPart(part - 1) }}>Earlier</button>
     <button type="button" className="btn" data-variant="secondary" aria-disabled={part >= count || undefined} onClick={() => { if (part < count) onPart(part + 1) }}>Later</button>
     <label>Part <input id="firmware-serial-part" className="num" inputMode="numeric" autoComplete="off" value={typed} onChange={event => setTyped(event.target.value)} /> of {count}</label>
-    {isLoading && <span className="muted">Loading…</span>}
-    {hasProblem && <span role="alert">This part of the text could not be loaded. <button type="button" className="btn" data-variant="link" onClick={() => onPart(part)}>Retry</button></span>}
+    {wanted !== null && !hasProblem && <span className="muted">Loading part {wanted}…</span>}
+    {wanted !== null && hasProblem && <span role="alert">Part {wanted} could not be loaded. <button type="button" className="btn" data-variant="link" onClick={() => onPart(wanted)}>Retry</button></span>}
   </form>
 }
 
@@ -173,7 +177,7 @@ export function LabSerial({ text, tail, live, caption, note, allowed, resolvedTh
       {allowed && <CopyButton target="serial" name="serial output" text={plainBlocks.map(block => block.text).join('')} source={plain} idleLabel="Copy" />}
     </div>
     {!allowed ? <p className="muted">Only owners and editors can read serial output, because firmware can print passwords.</p> : <>
-      <div ref={container} className="lab-serial-terminal" role="log" aria-label="Serial output" aria-live="off" aria-busy={pages?.isLoading || undefined} tabIndex={0} onKeyDown={scrollTerminal}>
+      <div ref={container} className="lab-serial-terminal" role="log" aria-label="Serial output" aria-live="off" aria-busy={(pages?.wanted && !pages.hasProblem) || undefined} tabIndex={0} onKeyDown={scrollTerminal}>
         <pre ref={plain} className="sr-only">{shown}</pre>
         <div ref={layer} className="lab-serial-layer" data-serial-layer aria-hidden="true">
           {!loaded && <pre className="lab-serial-fallback mono">{shown}</pre>}

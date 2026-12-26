@@ -24,6 +24,8 @@ type Props = {
   isRevealed: boolean
   /** The piece of the record around the place, null until it is loaded. */
   around: Stretch | null
+  /** Whether it says for sure which event comes after the place. */
+  isNextKnown: boolean
   isLoading: boolean
   hasProblem: boolean
   onRetry(): void
@@ -76,7 +78,7 @@ export function LabPins(props: Props) {
   </section>
 }
 
-function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPart, range, picture, recordMarks, isRevealed, around, isLoading, hasProblem, onRetry, labels }: Props) {
+function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPart, range, picture, recordMarks, isRevealed, around, isNextKnown, isLoading, hasProblem, onRetry, labels }: Props) {
   const isLive = mode === 'live'
   const placeNs = Math.max(0, Math.min(position ?? reachedNs, reachedNs))
   const { section, width } = useLaneWidth()
@@ -114,7 +116,20 @@ function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPar
 
   function move(time: number) {
     setPlaying(false)
+    setSteppingOn(false)
     onPosition(time)
+  }
+
+  const [isSteppingOn, setSteppingOn] = useState(false)
+  useEffect(() => {
+    if (!isSteppingOn || !around || !isNextKnown) return
+    setSteppingOn(false)
+    onPosition(timeAfter(around, placeNs) ?? reachedNs)
+  }, [isSteppingOn, around, isNextKnown, placeNs, reachedNs])
+
+  function stepOn() {
+    setPlaying(false)
+    setSteppingOn(true)
   }
 
   function onSliderKey(event: KeyboardEvent<HTMLInputElement>) {
@@ -131,7 +146,7 @@ function PinLanes({ mode, axisNs, reachedNs, position, onPosition, partNs, onPar
         {reachedNs > LIVE_WINDOW_NS && <span className="muted">The last {seconds(LIVE_WINDOW_NS, 0)}. All of it opens when the device is off.</span>}</> : <>
         <button type="button" className="btn" data-variant="secondary" onClick={() => setPlaying(!playing)}>{playing ? 'Pause' : 'Play'}</button>
         <button type="button" className="btn" data-variant="secondary" aria-disabled={!around || undefined} onClick={() => { if (around) move(timeBefore(around, placeNs)) }}>Previous event</button>
-        <button type="button" className="btn" data-variant="secondary" aria-disabled={!around || undefined} onClick={() => { if (around) move(timeAfter(around, placeNs) ?? reachedNs) }}>Next event</button>
+        <button type="button" className="btn" data-variant="secondary" aria-disabled={!around || undefined} onClick={() => { if (around) stepOn() }}>Next event</button>
         <span className="num">{seconds(placeNs)} of {seconds(mode === 'open' ? reachedNs : axisNs)}{mode === 'open' && ' so far'}</span>
         {!!lengths.length && <label className="lab-pin-span">Show <select id="lab-pin-span" className="field-quiet" value={partNs} onChange={event => onPart(Number(event.target.value))}>
           <option value={0}>Whole record</option>

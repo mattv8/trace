@@ -2,7 +2,7 @@ import type { FirmwareRun, FirmwareSerial, SessionPhase } from './firmwareLive'
 import type { LiveSession } from './liveSession'
 import { formatBytes, serialNote } from './labSerial'
 import { isOpen, type RunSerial } from './runData'
-import { heldBytes, partCount, type SerialTail } from './serialTail'
+import { heldBytes, partCount, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
 
 export function pressBlock(input: { canWrite: boolean; current: boolean; phase: SessionPhase; injectable: number[]; gpio: number | null }): string {
   if (!input.canWrite) return 'Only owners and editors can press buttons.'
@@ -21,7 +21,7 @@ type SerialInput = { session: LiveSession | null; serial: RunSerial | null; run:
 
 function growingText(tail: SerialTail, bytes: number): SerialText {
   const isCut = (tail.blocks[0]?.from ?? 0) > 0
-  return { tail, live: true, caption: AS_PRINTED, note: isCut ? `Showing the last ${formatBytes(heldBytes(tail))} of ${formatBytes(bytes)}.` : serialNote(heldBytes(tail), bytes, false, true) }
+  return { tail, live: true, caption: AS_PRINTED, note: isCut ? `Showing the last ${formatBytes(Math.min(heldBytes(tail), SERIAL_PART_BYTES))} of ${formatBytes(bytes)}.` : serialNote(heldBytes(tail), bytes, false, true) }
 }
 
 function storedText({ text, bytes, truncated }: FirmwareSerial): SerialText {

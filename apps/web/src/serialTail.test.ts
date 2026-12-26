@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { appendSerial, blockText, EMPTY_TAIL, heldBytes, partCount, partStart, partText, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
+import { plainText } from './labSerial'
+import { appendSerial, blockText, EMPTY_TAIL, heldBytes, LEAD_BYTES, partCount, partRange, partText, SERIAL_PART_BYTES, type SerialTail } from './serialTail'
 
 const encode = (text: string) => new TextEncoder().encode(text)
 const text = (tail: SerialTail) => tail.blocks.map(blockText).join('')
@@ -39,17 +40,49 @@ describe('the newest text', () => {
   })
 
   it('starts anew behind a gap', () => {
-    const tail = appendSerial(appendSerial(EMPTY_TAIL, 0, encode('old')), 100, encode('new'))
-    expect([text(tail), tail.next, tail.blocks[0].from]).toEqual(['new', 103, 100])
+    const tail = appendSerial(appendSerial(EMPTY_TAIL, 0, encode('old')), 100, encode('cut\nnew'))
+    expect([text(tail), tail.next, tail.blocks[0].from]).toEqual(['new', 107, 104])
+  })
+
+  it('knows a control sequence that is cut between blocks, answers or at a jump', () => {
+    const cut = `${'x'.repeat(8190)}\x1b[31mB\x1b[0m`
+    expect(text(appendSerial(EMPTY_TAIL, 0, encode(cut)))).toBe(`${'x'.repeat(8190)}B`)
+    for (const [first, second] of [['a\x1b', '[31mb'], ['a\x1b[3', '1mb'], ['a\x1b]0;ti', 'tle\x07b'], ['a\x1b]0;title\x1b', '\\b']]) {
+      const start = appendSerial(EMPTY_TAIL, 0, encode(first))
+      expect(text(start)).toBe('a')
+      expect(text(appendSerial(start, start.next, encode(second)))).toBe('ab')
+    }
+    expect(text(appendSerial(EMPTY_TAIL, 5000, encode(`${'x'.repeat(LEAD_BYTES - 2)}\x1b[31mB`)))).toBe('B')
+  })
+
+  it('leaves out a control sequence that goes on over many blocks', () => {
+    const title = `a\x1b]0;${'t'.repeat(40_000)}`
+    expect(text(appendSerial(EMPTY_TAIL, 0, encode(title)))).toBe('a')
+    expect(text(appendSerial(EMPTY_TAIL, 0, encode(`${title}\x07b`)))).toBe('ab')
   })
 })
 
 describe('parts of a long text', () => {
+  const partsOf = (whole: string) => {
+    const bytes = encode(whole)
+    return Array.from({ length: partCount(bytes.length) }, (_, index) => {
+      const { after, limit } = partRange(index + 1)
+      return partText(index + 1, bytes.slice(after, after + limit))
+    })
+  }
+
+  it('leave out control sequences that are cut between them', () => {
+    const stride = partRange(2).after + LEAD_BYTES
+    for (let before = 0; before <= 5; before++) {
+      const parts = partsOf(`${'x'.repeat(stride - before)}\x1b[31mB\x1b[0m${'y'.repeat(9000)}`)
+      expect(parts.map(plainText).join('')).toBe(`${'x'.repeat(stride - before)}B${'y'.repeat(9000)}`)
+      expect(parts.join('')).toContain('\x1b[31mB')
+    }
+  })
+
   it('show every character once', () => {
-    const bytes = encode(`ab${'€'.repeat(200_000)}`)
-    const count = partCount(bytes.length)
-    const parts = Array.from({ length: count }, (_, index) => partText(index + 1, bytes.slice(partStart(index + 1), partStart(index + 1) + SERIAL_PART_BYTES)))
-    expect(count).toBe(3)
+    const parts = partsOf(`ab${'€'.repeat(200_000)}`)
+    expect(parts).toHaveLength(3)
     expect(parts.join('')).toBe(`ab${'€'.repeat(200_000)}`)
   })
 

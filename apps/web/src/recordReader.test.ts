@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { eventsAt, laneKey, lastEvents } from './pinRecord'
+import { eventsAt, laneKey, lastEvents, timeAfter } from './pinRecord'
 import { RecordReader } from './recordReader'
 import { busyRecord, recordServer } from './recordTestServer'
 
@@ -17,31 +17,31 @@ function setup(count = 60_000) {
 describe('reading a long record', () => {
   it('loads what holds at a place, and what comes next when the place is about to leave it', async () => {
     const { events, server, reader } = setup()
-    reader.want({ part: null, placeNs: 600 * S, reachedNs: END })
+    reader.want({ part: null, placeNs: 600 * S, reachedNs: END, count: 0 })
     await vi.waitFor(() => expect(reader.place(600 * S)).toBeDefined())
     const known = eventsAt(reader.place(600 * S)!, 600 * S)
     expect(new Map(known.map(event => [laneKey(event), event]))).toEqual(new Map(lastEvents(events.filter(event => event.at_ns <= 600 * S)).map(event => [laneKey(event), event])))
     expect(server.requests).toHaveLength(1)
     const { knownNs } = reader.place(600 * S)!
     expect(reader.place(knownNs)).toBeUndefined()
-    reader.want({ part: null, placeNs: knownNs - 1, reachedNs: END })
+    reader.want({ part: null, placeNs: knownNs - 1, reachedNs: END, count: 0 })
     await vi.waitFor(() => expect(reader.place(knownNs)).toBeDefined())
   })
 
   it('loads every event of a part, and marks of a part with too many', async () => {
     const { events, reader } = setup()
-    reader.want({ part: range(100, 200), placeNs: null, reachedNs: END })
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: END, count: 0 })
     await vi.waitFor(() => expect(reader.part(range(100, 200))).toBeDefined())
     const part = reader.part(range(100, 200))!
     expect('stretch' in part && part.stretch.events.filter(event => event.at_ns <= 200 * S)).toEqual(events.filter(event => event.at_ns >= 100 * S && event.at_ns <= 200 * S))
     expect(reader.place(150 * S)).toBe('stretch' in part && part.stretch)
-    reader.want({ part: range(0, 600), placeNs: null, reachedNs: END })
+    reader.want({ part: range(0, 600), placeNs: null, reachedNs: END, count: 0 })
     await vi.waitFor(() => expect(reader.part(range(0, 600))).toHaveProperty('overview'))
   })
 
   it('skips the places that a slider only passed', async () => {
     const { server, reader } = setup()
-    for (let place = 1; place <= 50; place++) reader.want({ part: null, placeNs: place * 10 * S, reachedNs: END })
+    for (let place = 1; place <= 50; place++) reader.want({ part: null, placeNs: place * 10 * S, reachedNs: END, count: 0 })
     await vi.waitFor(() => expect(reader.place(500 * S)).toBeDefined())
     expect(server.requests).toEqual([`from ${10 * S}`, `from ${500 * S}`])
   })
@@ -50,29 +50,87 @@ describe('reading a long record', () => {
     const all = busyRecord(12_000, END)
     const events = all.filter(event => event.at_ns < 105 * S)
     const reader = new RecordReader(recordServer(events), () => {})
-    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 105 * S })
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 105 * S, count: 1 })
     await vi.waitFor(() => expect(reader.part(range(100, 200))).toBeDefined())
     events.push(...all.filter(event => event.at_ns >= 105 * S && event.at_ns < 130 * S))
-    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 130 * S })
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 130 * S, count: 2 })
     await vi.waitFor(() => {
       const part = reader.part(range(100, 200))!
       expect('stretch' in part && [part.stretch.knownNs, part.stretch.events]).toEqual([130 * S, events.filter(event => event.at_ns >= 100 * S)])
     })
   })
 
-  it('keeps a failure until something else is wanted, and asks for nothing beyond the record', async () => {
+  it('turns to marks as soon as a part has too many events', async () => {
+    const all = busyRecord(1_200_000, END)
+    const events = all.filter(event => event.at_ns < 101 * S)
+    const server = recordServer(events)
+    const reader = new RecordReader(server, () => {})
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 101 * S, count: 1 })
+    await vi.waitFor(() => expect(reader.part(range(100, 200))).toHaveProperty('stretch'))
+    events.push(...all.filter(event => event.at_ns >= 101 * S && event.at_ns < 199 * S))
+    const before = server.requests.length
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 199 * S, count: 2 })
+    await vi.waitFor(() => expect(reader.part(range(100, 200))).toHaveProperty('overview'))
+    expect(server.requests.length - before).toBeLessThan(25)
+  })
+
+  it('goes on to what is wanted now when an older request fails, and does not name that failure', async () => {
+    const server = recordServer(busyRecord(20_000, END))
+    let fail!: (error: Error) => void
+    const from = vi.fn((ns: number, signal: AbortSignal) => ns === 5 * S ? new Promise<never>((_, reject) => { fail = reject }) : server.from(ns, signal))
+    const reader = new RecordReader({ ...server, from }, () => {})
+    reader.want({ part: null, placeNs: 5 * S, reachedNs: END, count: 0 })
+    reader.want({ part: null, placeNs: 900 * S, reachedNs: END, count: 0 })
+    fail(new Error('old'))
+    await vi.waitFor(() => expect(reader.place(900 * S)).toBeDefined())
+    expect(reader.problem).toBeNull()
+  })
+
+  it('names a failure of what is wanted now until it is tried again', async () => {
     const server = recordServer(busyRecord(20_000, END))
     let isDown = true
     const reader = new RecordReader({ ...server, from: (ns, signal) => isDown ? Promise.reject(new Error('down')) : server.from(ns, signal) }, () => {})
-    reader.want({ part: null, placeNs: S, reachedNs: END })
+    reader.want({ part: range(100, 200), placeNs: S, reachedNs: END, count: 0 })
     await vi.waitFor(() => expect(reader.problem).toEqual(new Error('down')))
     isDown = false
-    reader.want({ part: null, placeNs: S, reachedNs: END })
-    await vi.waitFor(() => expect(reader.place(S)).toBeDefined())
+    reader.retry()
     expect(reader.problem).toBeNull()
-    const asked = server.requests.length
-    reader.want({ part: range(1300, 1400), placeNs: 1300 * S, reachedNs: END })
-    await Promise.resolve()
-    expect(server.requests).toHaveLength(asked)
+    await vi.waitFor(() => { expect(reader.place(S)).toBeDefined(); expect(reader.part(range(100, 200))).toBeDefined() })
+    expect(reader.problem).toBeNull()
+  })
+
+  it('looks again for the next event when the record went on', async () => {
+    const change = (at_ns: number, level: number) => ({ at_ns, kind: 'gpio', gpio: 5, level })
+    const events = [change(1, 1)]
+    const server = recordServer(events)
+    const reader = new RecordReader(server, () => {})
+    const request = { part: null, placeNs: 2, reachedNs: 5, count: 1 }
+    reader.want(request)
+    await vi.waitFor(() => expect(reader.isNextKnown(2)).toBe(true))
+    reader.want({ ...request, reachedNs: 7 })
+    expect(server.requests).toHaveLength(1)
+    events.push(change(6, 0))
+    reader.want({ ...request, reachedNs: 10, count: 2 })
+    expect(reader.isNextKnown(2)).toBe(false)
+    expect(reader.place(2)).toBeDefined()
+    await vi.waitFor(() => expect(reader.isNextKnown(2)).toBe(true))
+    expect(timeAfter(reader.place(2)!, 2)).toBe(6)
+  })
+
+  it('takes in events that came at the time where a part had ended', async () => {
+    const change = (level: number) => ({ at_ns: 105 * S, kind: 'gpio', gpio: 5, level })
+    const events = [change(0)]
+    const reader = new RecordReader(recordServer(events), () => {})
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 105 * S, count: 1 })
+    await vi.waitFor(() => expect(reader.part(range(100, 200))).toBeDefined())
+    events.push(change(1))
+    reader.want({ part: range(100, 200), placeNs: null, reachedNs: 105 * S, count: 2 })
+    await vi.waitFor(() => expect(reader.part(range(100, 200))).toMatchObject({ stretch: { events } }))
+  })
+
+  it('asks for nothing beyond the record', () => {
+    const { server, reader } = setup()
+    reader.want({ part: range(1300, 1400), placeNs: 1300 * S, reachedNs: END, count: 0 })
+    expect(server.requests).toEqual([])
   })
 })

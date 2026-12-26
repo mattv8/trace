@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import { pressBlock, serialParts, serialView } from './labRunView'
 import { newSession } from './liveSession'
-import { appendSerial, EMPTY_TAIL, SERIAL_PART_BYTES } from './serialTail'
+import { appendSerial, EMPTY_TAIL, LEAD_BYTES, SERIAL_PART_BYTES } from './serialTail'
 
 test('press block reasons have the required precedence', () => {
   const base = { canWrite: true, current: true, phase: 'on' as const, injectable: [2], gpio: 2 }
@@ -28,7 +28,8 @@ test('shows the text of a device that is on, and keeps it until the stored one i
 })
 
 test('shows the last part of a text that grows', () => {
-  const long = appendSerial({ blocks: [], next: 3 * SERIAL_PART_BYTES }, 3 * SERIAL_PART_BYTES, new Uint8Array(SERIAL_PART_BYTES).fill(65))
+  const start = 3 * SERIAL_PART_BYTES - LEAD_BYTES
+  const long = appendSerial({ blocks: [], next: start }, start, new Uint8Array(LEAD_BYTES + SERIAL_PART_BYTES).fill(65))
   expect(serialView({ session: null, serial: { tail: long, bytes: 4 * SERIAL_PART_BYTES }, run: run('start', 'running'), loading: false }))
     .toEqual({ tail: long, live: true, caption: 'As the firmware prints it', note: 'Showing the last 256 KiB of 1.0 MiB.' })
 })

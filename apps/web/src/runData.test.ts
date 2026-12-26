@@ -3,7 +3,7 @@ import type { FirmwareRun, FirmwareSerialPage } from './firmwareLive'
 import type { LabFirmwareRun } from './lab'
 import { busyRecord, recordServer } from './recordTestServer'
 import { loadRun, reachedNs } from './runData'
-import { heldBytes, SERIAL_PART_BYTES } from './serialTail'
+import { heldBytes, LEAD_BYTES, SERIAL_PART_BYTES } from './serialTail'
 import type { RunData } from './runData'
 
 const run = (status = 'pass'): FirmwareRun => ({
@@ -156,6 +156,28 @@ it('turns to an overview when a run outgrows its events, and lets it grow', asyn
   expect(asked.length).toBeLessThan(20)
 })
 
+it('puts the events of an old run into the order of time', async () => {
+  const stored = [{ ...event(9), gpio: 5 }, { ...event(2), gpio: 4, kind: 'input' }]
+  const { options, changes } = setup({ source: source(async () => ({ events: stored, next: 2, more: false })) })
+  await loadRun(options)
+  expect(changes[0].record).toMatchObject({ events: [stored[1], stored[0]] })
+})
+
+it('shows the last level of a long run that ends without going on', async () => {
+  const events = [...busyRecord(20_000, S), { at_ns: S, kind: 'gpio', gpio: 25, level: 0 }]
+  let round = 0
+  const { options, changes } = setup({
+    source: recordServer(events), canReadSerial: false,
+    status: async () => {
+      if (++round === 2) events.push({ at_ns: S, kind: 'gpio', gpio: 25, level: 1 })
+      return { ...run(round === 1 ? 'running' : 'unknown'), work: work(round === 1 ? 'running' : 'stopped', 1, events.length) }
+    },
+  })
+  await loadRun(options)
+  const last = changes.map(({ record }) => 'overview' in record && record.overview.marks.at(-1)?.state.find(shown => shown.gpio === 25)?.level)
+  expect(last).toEqual([0, 1])
+})
+
 it('goes to the overview at once if the run says that it is long', async () => {
   const server = recordServer(busyRecord(20_000, S))
   const { options } = setup({ source: server, canReadSerial: false, status: async () => ({ ...run(), work: work('done', 1, 20_000) }) })
@@ -177,7 +199,8 @@ it('follows the text while the run works, and jumps to the newest part of a long
     status: async () => { if (++round === 2) bytes = 4 * SERIAL_PART_BYTES; return { ...run(round < 3 ? 'running' : 'unknown'), work: work('running', 1) } },
   })
   await loadRun(options)
-  expect(asked).toEqual([0, 10, 3 * SERIAL_PART_BYTES, 4 * SERIAL_PART_BYTES])
+  const newest = 3 * SERIAL_PART_BYTES - LEAD_BYTES
+  expect(asked).toEqual([0, 10, newest, newest + SERIAL_PART_BYTES, 4 * SERIAL_PART_BYTES])
   const shown = changes.map(({ serial: output }) => output && 'tail' in output ? [heldBytes(output.tail), output.bytes] : null)
   expect(shown).toEqual([[10, 10], [SERIAL_PART_BYTES, 4 * SERIAL_PART_BYTES], [SERIAL_PART_BYTES, 4 * SERIAL_PART_BYTES]])
 })

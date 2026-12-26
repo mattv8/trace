@@ -19,11 +19,11 @@ type Options = {
   position: number | null
   partNs: number
 }
-/** What the page shows of the pins of a run. `around` is null until the piece of the record at the place is loaded. */
+/** What the page shows of the pins of a run. `around` is null until the piece of the record at the place is loaded, and the next event may come later still. */
 export type RunPins = {
   mode: PinMode; axisNs: number; reachedNs: number; placeNs: number; range: TimeRange
   picture: PinPicture; recordMarks: FirmwareMark[]; isRevealed: boolean
-  around: Stretch | null; isLoading: boolean; hasProblem: boolean; onRetry(): void
+  around: Stretch | null; isNextKnown: boolean; isLoading: boolean; hasProblem: boolean; onRetry(): void
 }
 type Loaded = { picture: PinPicture; recordMarks: FirmwareMark[]; stretch: Stretch }
 
@@ -65,21 +65,23 @@ export function useRunPins({ api, name, run, record, session, position, partNs }
   useEffect(() => () => reader?.close(), [reader])
   const newest = useMemo(() => overview && endOf(overview), [overview])
   const isNewest = !!newest && covers(newest, placeNs)
-  const request = { part: isWhole ? null : range, placeNs: isNewest ? null : placeNs, reachedNs: reached }
-  useEffect(() => reader?.want(request), [reader, isWhole, range.fromNs, range.toNs, isNewest, placeNs, reached])
+  const count = record && 'overview' in record ? record.count : 0
+  const request = { part: isWhole ? null : range, placeNs: isNewest ? null : placeNs, reachedNs: reached, count }
+  useEffect(() => reader?.want(request), [reader, isWhole, range.fromNs, range.toNs, isNewest, placeNs, reached, count])
 
   const part = isWhole ? undefined : reader?.part(range)
   const pictured = useMemo(() => overview && pictureOf(overview, part), [overview, part])
   if (loaded) return {
     mode, axisNs, reachedNs: reached, placeNs, range, picture: loaded.picture, recordMarks: loaded.recordMarks,
-    isRevealed: mode !== 'live' && isWhole, around: covers(loaded.stretch, placeNs) ? loaded.stretch : null,
+    isRevealed: mode === 'ended' && isWhole, around: covers(loaded.stretch, placeNs) ? loaded.stretch : null, isNextKnown: true,
     isLoading: false, hasProblem: false, onRetry: showLoaded,
   }
   const around = isNewest ? newest : reader?.place(placeNs) ?? null
   const isPartMissing = !isWhole && !part && range.fromNs < reached
-  const hasProblem = !!reader?.problem && (!around || isPartMissing)
+  const isNextKnown = isNewest || !!reader?.isNextKnown(placeNs)
+  const hasProblem = !!reader?.problem && (!around || isPartMissing || !isNextKnown)
   return {
     mode, axisNs, reachedNs: reached, placeNs, range, picture: pictured!, recordMarks: overview!.marks, isRevealed: false,
-    around, isLoading: !hasProblem && (!around || isPartMissing), hasProblem, onRetry: () => reader?.want(request),
+    around, isNextKnown, isLoading: !hasProblem && (!around || isPartMissing), hasProblem, onRetry: () => reader?.retry(),
   }
 }

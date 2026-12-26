@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { ApiError } from './api'
 import type { FirmwareLiveAnswer, SessionPhase } from './firmwareLive'
 import { liveStretch } from './liveRecord'
-import { blockText, SERIAL_PART_BYTES } from './serialTail'
+import { blockText, LEAD_BYTES, SERIAL_PART_BYTES } from './serialTail'
 import { applyAnswer, elapsedNow, follow, goneSession, newSession, pauseAfter } from './liveSession'
 
 const run = { id: 'run', ref: 'U1', revision: 'rev' }
@@ -44,7 +44,7 @@ describe('session state', () => {
 
   it('jumps to the newest text when more is missing than the page holds', () => {
     const far = applyAnswer(initial(), answer({ serial: { data: 'aA==', next: 1, bytes: 1_000_000, truncated: false } }), 0)
-    expect(far.serial).toEqual({ blocks: [], next: 1_000_000 - SERIAL_PART_BYTES })
+    expect(far.serial).toEqual({ blocks: [], next: 1_000_000 - SERIAL_PART_BYTES - LEAD_BYTES })
   })
 
   it('does not append serial bytes when access is denied', () => {

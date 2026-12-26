@@ -16,6 +16,18 @@ export function plainText(text: string): string {
   return text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[^\r\n]?|[\x00-\x08\x0b-\x1f\x7f]/g, '')
 }
 
+const UNFINISHED_ESCAPE = /\x1b(?:\][^\x07\x1b]*\x1b?|\[[0-?]*[ -/]*)?$/
+const MOST_ESCAPE_CHARS = 1024
+
+/** Splits off a control sequence at the end that the next text finishes. Of an endless one only its kind is kept. */
+export function splitUnfinishedEscape(text: string): { whole: string; escape: string } {
+  const match = UNFINISHED_ESCAPE.exec(text)
+  if (!match) return { whole: text, escape: '' }
+  const [escape] = match
+  const kept = escape.length > MOST_ESCAPE_CHARS ? escape.slice(0, 2) + (escape.endsWith('\x1b') ? '\x1b' : '') : escape
+  return { whole: text.slice(0, match.index), escape: kept }
+}
+
 export function fromBase64(data: string): Uint8Array {
   return Uint8Array.from(atob(data), char => char.charCodeAt(0))
 }

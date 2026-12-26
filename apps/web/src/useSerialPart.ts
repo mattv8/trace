@@ -1,27 +1,35 @@
 import { useEffect, useState } from 'react'
 import type { createApi } from './api'
 import { fromBase64 } from './labSerial'
-import { partStart, partText, SERIAL_PART_BYTES } from './serialTail'
+import type { SerialPages } from './LabSerial.tsx'
+import { partRange, partText } from './serialTail'
 
 type Options = { api: ReturnType<typeof createApi>; name: string; runId: string; count: number }
-type State = { key: string; text: string; problem: boolean }
+type Loaded = { runId: string; count: number; part: number; text: string }
+type Request = { runId: string; part: number; attempt: number }
+
+/** The number always names the text that is shown. Another part takes its place once it is loaded. */
+export function shownPart({ loaded, wanted, runId, count }: { loaded: Loaded | null; wanted: number; runId: string; count: number }): { part: number; text: string; wanted: number | null } {
+  const shown = loaded?.runId === runId && loaded.count === count ? loaded : null
+  return { part: shown?.part ?? wanted, text: shown?.text ?? '', wanted: shown?.part === wanted ? null : wanted }
+}
 
 /** The part of a long text to read, the last one until another is chosen. Nothing is loaded for a text of one part. */
-export function useSerialPart({ api, name, runId, count }: Options): { part: number; text: string; isLoading: boolean; hasProblem: boolean; onPart(part: number): void } {
-  const [chosen, setChosen] = useState({ runId, part: 0, attempt: 0 })
-  const part = chosen.runId === runId && chosen.part ? Math.min(chosen.part, count) : count
-  const key = JSON.stringify([runId, part, count, chosen.attempt])
-  const [state, setState] = useState<State>({ key: '', text: '', problem: false })
+export function useSerialPart({ api, name, runId, count }: Options): { text: string; pages: SerialPages } {
+  const [request, setRequest] = useState<Request>({ runId, part: 0, attempt: 0 })
+  const [loaded, setLoaded] = useState<Loaded | null>(null)
+  const [failed, setFailed] = useState<Request | null>(null)
+  const wanted = request.runId === runId && request.part ? Math.min(request.part, count) : count
 
   useEffect(() => {
     if (count <= 1) return
     const abort = new AbortController()
-    api.firmwareSerialPage(name, runId, { after: partStart(part), limit: SERIAL_PART_BYTES }, abort.signal)
-      .then(page => { if (!abort.signal.aborted) setState({ key, text: partText(part, fromBase64(page.data)), problem: false }) })
-      .catch(() => { if (!abort.signal.aborted) setState(previous => ({ ...previous, key, problem: true })) })
+    api.firmwareSerialPage(name, runId, partRange(wanted), abort.signal)
+      .then(page => { if (!abort.signal.aborted) setLoaded({ runId, count, part: wanted, text: partText(wanted, fromBase64(page.data)) }) })
+      .catch(() => { if (!abort.signal.aborted) setFailed(request) })
     return () => abort.abort()
-  }, [api, name, key])
+  }, [api, name, runId, wanted, count, request])
 
-  const isLoading = count > 1 && state.key !== key
-  return { part, text: state.text, isLoading, hasProblem: !isLoading && state.problem, onPart: next => setChosen(previous => ({ runId, part: next, attempt: previous.attempt + 1 })) }
+  const { text, ...shown } = shownPart({ loaded, wanted, runId, count })
+  return { text, pages: { ...shown, count, hasProblem: failed === request, onPart: part => setRequest(({ attempt }) => ({ runId, part, attempt: attempt + 1 })) } }
 }

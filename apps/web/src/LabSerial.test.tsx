@@ -24,10 +24,21 @@ it('renders escaped plain text while the terminal loads', () => {
 it('renders a text that grows, and the parts of a long one', () => {
   const tail = appendSerial(EMPTY_TAIL, 0, new TextEncoder().encode('\x1b[31mready\x1b[0m'))
   expect(renderToStaticMarkup(createElement(LabSerial, { allowed: true, live: true, caption: 'As printed', resolvedTheme: 'light', tail }))).toContain('<pre class="sr-only">ready</pre>')
-  const pages = { part: 48, count: 48, isLoading: false, hasProblem: false, onPart: () => {} }
+  const pages = { part: 48, count: 48, wanted: null, hasProblem: false, onPart: () => {} }
   const html = renderToStaticMarkup(createElement(LabSerial, { allowed: true, live: false, caption: 'Not on the time axis', resolvedTheme: 'light', text: 'end', pages }))
   expect(html).toContain('id="firmware-serial-pages"')
   expect(html).toMatch(/<label>Part <input id="firmware-serial-part"[^>]*value="48"[^>]*\/> of 48<\/label>/)
   expect(html).toMatch(/<button[^>]*aria-disabled="true"[^>]*>Later/)
   expect(html).not.toMatch(/<button[^>]*aria-disabled="true"[^>]*>Earlier/)
+})
+
+it('keeps the number of the part that is shown while another one loads or fails', () => {
+  const props = { allowed: true, live: false, caption: 'Not on the time axis', resolvedTheme: 'light' as const, text: 'second' }
+  const pages = { part: 2, count: 3, wanted: 1, hasProblem: false, onPart: () => {} }
+  const loading = renderToStaticMarkup(createElement(LabSerial, { ...props, pages }))
+  expect(loading).toMatch(/id="firmware-serial-part"[^>]*value="2"/)
+  expect(loading).toContain('Loading part 1…')
+  const failed = renderToStaticMarkup(createElement(LabSerial, { ...props, pages: { ...pages, hasProblem: true } }))
+  expect(failed).toMatch(/id="firmware-serial-part"[^>]*value="2"/)
+  expect(failed).toContain('Part 1 could not be loaded.')
 })
