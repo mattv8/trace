@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
 
 FIRMWARE_BUDGET_BYTES = 512 * 1024 * 1024
@@ -40,6 +41,18 @@ def listed(root: Path) -> set[str]:
     return {path.stem for path in _folder(root).glob("*.json")}
 
 
+def expect_lists(root: Path) -> None:
+    """At the start of a server: what the last one wrote may be out of date, so no run begins by it until `write_ready`."""
+    (_folder(root) / _READY).unlink(missing_ok=True)
+    with suppress(OSError):  # A full disk must not keep the server from starting.
+        _folder(root).mkdir(mode=0o700, parents=True, exist_ok=True)
+
+
+def has_server(root: Path) -> bool:
+    """Whether a web server with accounts or a token uses this store. Its worker takes hosted runs."""
+    return _folder(root).is_dir()
+
+
 def write_ready(root: Path) -> None:
     """Say that every owner has a list. From now on a project without one has no owner."""
     _publish(root, _READY, "")
@@ -62,7 +75,8 @@ def projects_with(root: Path, name: str) -> tuple[str, ...] | None:
     newest, projects = -1, None
     for path in _folder(root).glob("*.json"):
         try:
-            written, names = path.stat().st_mtime_ns, json.loads(path.read_text())
+            with path.open() as source:  # The file may be replaced meanwhile. Time and names are of the same one.
+                written, names = os.fstat(source.fileno()).st_mtime_ns, json.load(source)
         except (OSError, ValueError):
             continue
         if name in names and written > newest:

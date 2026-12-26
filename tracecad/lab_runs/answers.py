@@ -211,8 +211,8 @@ def report_of(store, name: str, row: dict) -> dict | None:
 # For agents
 
 def for_agents(run: dict) -> dict:
-    """The run, and after a time limit what gives it a sensible one."""
-    if not run["reason"] or run["reason"]["code"] != "LIMIT":
+    """The run, and after a time limit what gives it a sensible one. The fixed minute of older versions was none of these."""
+    if not run["reason"] or run["reason"]["code"] != "LIMIT" or run["max_seconds"] is None:
         return run
     again = texts.next_limit(run["needs_seconds"], run["max_seconds"])
     advice = (f"Raise the limit with lab_limit(max_seconds={again:.0f}), then start it again." if "firmware" in run

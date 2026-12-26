@@ -30,6 +30,10 @@ FULL = {"STORAGE": "The firmware storage of the project's owner is full",
         "DISK": "The disk of the server is nearly full",
         "MEMORY": "The emulator needed more memory than its container has",
         "OUTPUT": OUTPUT}
+# Older versions said how a live view ended only in the check that they stored.
+OLD_ENDINGS = {"stopped": "STOPPED", "limit": "LIMIT", "unattended": "UNATTENDED", "pin-limit": "OUTPUT", "output-limit": "OUTPUT"}
+OLD_TEXTS = {"pin-limit": "Switched off: the firmware did more than the Lab can record.",
+             "output-limit": "Switched off: the firmware printed more than 1 MiB."}
 WAITS_FOR = {"live": "a live view is switched off", "qualification": "a qualification run ends",
              "impedance": "an impedance calculation ends"}
 
@@ -155,21 +159,35 @@ def _root(store, name: str) -> Path:
     return store.evidence_dir(name).parent / "firmware-lab"
 
 
+def _old_session(followed: dict) -> dict:
+    """The check that says how a live view of an older version ended, or an empty one."""
+    if followed["kind"] != "live" or followed["work"] or followed["status"] in PENDING:
+        return {}
+    return next((check for check in followed["checks"] if check.get("kind") == "session"), {})
+
+
+def _ending(followed: dict) -> str | None:
+    """The code of its end. None while it is open, or if an older version let it end by itself."""
+    work = followed["work"] or {}
+    return (work.get("ending") or OLD_ENDINGS.get(_old_session(followed).get("detail"))
+            or (CRASHED if followed["status"] == "error" else None))
+
+
 def _state(followed: dict) -> str:
     work = followed["work"] or {}
     if followed["status"] == "queued":
         return "waiting"
     if followed["status"] == "running":
         return "waiting" if work.get("state") == "waiting" else "running"
-    if work.get("ending"):
-        return STATES[work["ending"]]
-    return "failed" if followed["status"] == "error" else "done"
+    return STATES[_ending(followed) or DONE]
 
 
 def _seconds(followed: dict) -> float:
     """A qualification has a clock on the wall and none in the ledger."""
     if followed["work"] and followed["kind"] != "qualification":
         return followed["work"]["seconds"] or 0.0
+    if (elapsed_ms := _old_session(followed).get("elapsed_ms")) is not None:
+        return elapsed_ms / 1000
     if followed["claimed"] is None:
         return 0.0
     return max(0.0, (followed["finished"] or time.time()) - followed["claimed"])
@@ -210,10 +228,13 @@ def listed(store, name: str) -> list[dict]:
 
 def _reason(followed: dict, reached: ChipTime | None) -> dict | None:
     work = followed["work"] or {}
-    code = work.get("ending") or (CRASHED if followed["status"] == "error" else None)
+    code, old = _ending(followed), _old_session(followed)
     if code in (None, DONE):
         return None
-    end = End(code, followed["kind"], followed["claimed"] is not None, _seconds(followed), reached,
+    if old.get("detail") in OLD_TEXTS:
+        return {"code": code, "text": OLD_TEXTS[old["detail"]]}
+    has_begun = "elapsed_ms" in old if old else followed["claimed"] is not None
+    end = End(code, followed["kind"], has_begun, _seconds(followed), reached,
               work.get("max_seconds"), work.get("reason"))
     return {"code": code, "text": ended_text(end)}
 

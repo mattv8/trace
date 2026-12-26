@@ -536,6 +536,9 @@ class Lab:
         row = runs.found(self.store, name, runs.PREFIX + run_id)
         return {**run, "work": answers.described(row) if row["firmware"]["work"] else None}
 
+    def is_open(self, name: str, run_id: str) -> bool:
+        return ledger_for(self.store, name).get(run_id)["status"] in runs.PENDING
+
     def trace(self, name: str, run_id: str, after: int = 0, limit: int = 512, from_ns: int | None = None) -> dict:
         ledger = ledger_for(self.store, name)
         return ledger.trace(run_id, after, limit) if from_ns is None else ledger.seek(run_id, from_ns, limit)

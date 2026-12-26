@@ -10,11 +10,14 @@ from pathlib import Path
 import pytest
 from firmware_lab_fakes import LONG, NAME, SECOND, local_project, pin_events
 from lab_run_fakes import until
+from mcp.server.fastmcp.exceptions import ToolError
 
 from tracecad import cli, lab_runs
-from tracecad.firmware import presence, runs
+from tracecad.firmware import owners, presence, runs
 from tracecad.firmware.ledger import Reader
+from tracecad.firmware.live import session_check
 from tracecad.firmware.models import LONGEST_NS
+from tracecad.firmware.service import Lab
 from tracecad.lab_runs import answers
 from tracecad.mcp_server import create_server
 
@@ -126,6 +129,42 @@ def test_a_run_of_an_older_version_is_followed_too(project):
     seen = project.seen(run)
     assert (seen["state"], seen["max_seconds"], seen["source"]) == ("waiting", None, "page")
     assert project.client.get(f"{project.firmware}/runs/{run}").json()["work"] is None
+
+
+@pytest.mark.parametrize(("detail", "elapsed_ms", "state", "code", "text"), [
+    ("stopped", 12_400, "stopped", "STOPPED", "Switched off after 0:12."),
+    ("stopped", None, "stopped", "STOPPED", "Switched off before it started."),
+    ("unattended", 31_000, "stopped", "UNATTENDED", runs.UNATTENDED),
+    ("limit", 60_000, "limit", "LIMIT", "Switched off after 1:00 by the time limit. Its record is kept."),
+    ("pin-limit", 5_000, "memory", "OUTPUT", "Switched off: the firmware did more than the Lab can record."),
+    ("output-limit", 5_000, "memory", "OUTPUT", "Switched off: the firmware printed more than 1 MiB."),
+])
+def test_a_live_view_of_an_older_version_says_how_it_ended(project, main, detail, elapsed_ms, state, code, text):
+    run, checks = project.post("live")["id"], [session_check(detail, elapsed_ms)]
+    project.ledger.claim("local", run)
+    project.ledger.finish(run, "unknown", checks, "emulator:test")
+    with project.ledger._db() as db:
+        db.execute("DELETE FROM work")
+        before = tuple(db.execute("SELECT * FROM runs").fetchone())
+    seen = project.seen(run)
+    assert (seen["state"], seen["reason"]) == (state, {"code": code, "text": text})
+    if elapsed_ms is not None:
+        assert seen["seconds"] == elapsed_ms / 1000
+    exit_code, _, errors = main("firmware", NAME, "status", run)
+    assert exit_code == 1 and text in errors
+    answer = call(create_server(project.store), "lab_run_status", run_id=f"fw-{run}")
+    assert (answer["run"]["state"], answer["answer"]["checks"]) == (state, checks)
+    with project.ledger._db() as db:
+        assert tuple(db.execute("SELECT * FROM runs").fetchone()) == before
+
+
+def test_an_unknown_check_of_an_older_recording_is_no_early_end(project):
+    run = project.post("start")["id"]
+    project.ledger.claim("local", run)
+    project.ledger.finish(run, "unknown", [session_check("stopped", 5)], "emulator:test")
+    with project.ledger._db() as db:
+        db.execute("DELETE FROM work")
+    assert (project.seen(run)["state"], project.seen(run)["reason"]) == ("done", None)
 
 
 def test_a_circuit_run_with_the_same_digits_stays_apart(project):
@@ -305,7 +344,8 @@ def test_a_long_record_is_read_in_pages_while_it_grows(project):
     part = get("serial?after=299990&limit=262144")
     assert (base64.b64decode(part["data"]), part["next"], part["more"], part["bytes"]) == (b"0123456789", 300_000, False, 300_000)
     for wrong in ("trace?from_ns=-1", f"trace?from_ns={LONGEST_NS + 1}", "marks?from_ns=x", "marks?from_ns=5&to_ns=4", "serial?after=0&limit=0",
-                  "serial?after=0&limit=262145", "serial?after=300001"):
+                  "serial?after=0&limit=262145", "serial?after=300001", f"serial?after={LONGEST_NS}", f"serial?after={2**63 - 1}",
+                  f"trace?after={2**63 - 1}"):
         assert project.client.get(f"{base}/{wrong}").status_code == 400, wrong
 
 
@@ -332,17 +372,86 @@ def test_an_agent_records_follows_and_reads(project, monkeypatch, hosted):
     assert call(server, "lab_limit", max_seconds=1800, run_id=followed) == {"max_seconds": 1800.0}
     assert call(server, "firmware_status", run_id=followed)["work"]["max_seconds"] == 1800.0
     assert call(server, "firmware_trace", run_id=run, from_ns=100_000_000)["events"] == pin_events(5)[2:]
-    pieces, after = [], 0
-    while True:
-        page = call(server, "firmware_serial", run_id=followed, after=after, limit=2)
-        pieces.append(page["text"])
-        after = page["next"]
-        if not page["more"]:
-            break
-    assert "".join(pieces) == text.decode(), "no character is cut in two"
+    assert printed(server, followed, 4)[0] == text.decode()
     project.end(run)
     done = call(server, "lab_run_status", run_id=followed, wait_s=0)
     assert done["run"]["state"] == "done" and done["answer"]["events"] == 5 and run in done["answer"]["next_step"]
+
+
+def printed(server, run: str, limit: int, after: int = 0) -> tuple[str, int]:
+    """Everything from there on, as an agent reads it, and where to go on."""
+    text = ""
+    while True:
+        page = call(server, "firmware_serial", run_id=run, after=after, limit=limit)
+        assert page["next"] > after or not page["more"]
+        text, after = text + page["text"], page["next"]
+        if not page["more"]:
+            return text, after
+
+
+@pytest.mark.parametrize("limit", [4, 5, 7, 65536])
+def test_no_character_is_lost_in_small_pages_or_at_the_growing_end(project, limit):
+    server, text = create_server(project.store), "a🙂é€🙂\n"
+    data = text.encode()
+    run = project.post("start")["id"]
+    project.work(run)
+    read, after = "", 0
+    for byte in data:
+        project.ledger.record(run, [], bytes([byte]))
+        piece, after = printed(server, run, limit, after)
+        read += piece
+    assert (read, after) == (text, len(data))
+    project.ledger.record(run, [], "🙂".encode()[:3])
+    assert printed(server, run, limit, after) == ("", after), "its last byte may still come"
+    project.end(run)
+    assert printed(server, run, limit, after) == ("\N{REPLACEMENT CHARACTER}", after + 3)
+    assert printed(server, run, limit) == (text + "\N{REPLACEMENT CHARACTER}", after + 3)
+
+
+def test_an_end_between_two_reads_loses_no_character(project, monkeypatch):
+    """The run is open when an agent asks, and prints the rest of a character and ends before the page is read."""
+    server, run = create_server(project.store), project.post("start")["id"]
+    project.work(run, serial="🙂".encode()[:2])
+    is_open = Lab.is_open
+
+    def ends_right_after(lab, name, run_id):
+        was_open = is_open(lab, name, run_id)
+        if was_open:
+            project.ledger.record(run, [], "🙂".encode()[2:3])
+            project.end(run)
+        return was_open
+
+    monkeypatch.setattr(Lab, "is_open", ends_right_after)
+    assert call(server, "firmware_serial", run_id=run, after=0)["next"] == 0
+    assert call(server, "firmware_serial", run_id=run, after=0)["next"] == 3
+
+
+@pytest.mark.parametrize(("tool", "argument", "least", "most"), [
+    ("firmware_record", "end_ns", 1, LONGEST_NS), ("firmware_trace", "after", 0, LONGEST_NS), ("firmware_trace", "limit", 1, 512),
+    ("firmware_trace", "from_ns", 0, LONGEST_NS), ("firmware_serial", "after", 0, LONGEST_NS), ("firmware_serial", "limit", 4, 262144)])
+def test_whole_numbers_of_agents_are_as_strict_as_those_of_the_page(project, tool, argument, least, most):
+    server, run = create_server(project.store), project.post("start")["id"]
+    others = {"expected": project.revision, "ref": "U1"} if tool == "firmware_record" else {"run_id": run}
+    for wrong in (True, False, least - 1, most + 1, 2**63 - 1, 10.0, 4.5, "10"):
+        with pytest.raises(ToolError, match=argument):
+            call(server, tool, **others, **{argument: wrong})
+    assert len(project.listed()) == 1
+    for right in (least, most):
+        if argument != "after" or right == least:
+            call(server, tool, **others, **{argument: right})
+
+
+@pytest.mark.parametrize("prefix", ["", "fw-"])
+def test_an_agent_repeats_a_run_by_either_id(project, prefix):
+    server = create_server(project.store)
+    asked = {"expected": project.revision, "ref": "U1", "kind": "experiment"}
+    first = call(server, "firmware_run", scenario_id="functional", **asked)["id"]
+    again = call(server, "firmware_run", scenario_id="functional", source_run=prefix + first, **asked)["id"]
+    assert again != first and len(project.listed()) == 2
+    with pytest.raises(ToolError, match="run not found"):
+        call(server, "firmware_run", scenario_id="functional", source_run=prefix + UNKNOWN, **asked)
+    with pytest.raises(ToolError, match="run not found"):
+        call(server, "firmware_run", scenario_id="functional", source_run="", **asked)
 
 
 def test_an_agent_whose_run_met_the_limit_is_told_what_to_do(project):
@@ -410,6 +519,23 @@ def test_the_command_line_records_and_reads(project, main):
     assert main("firmware", NAME, "serial", run["id"])[:2] == (0, b"ready \xff\n" * 40_000)
 
 
+def test_the_command_line_starts_what_the_worker_of_the_store_takes(project, main, monkeypatch):
+    """A server's worker that does not answer for a moment changes nothing about whose store this is."""
+    monkeypatch.setattr("tracecad.firmware.command._follow", lambda *_: 0)
+    assert main("firmware", NAME, "record", "U1")[0] == 0
+    owners.expect_lists(project.store.root)
+    code, output, errors = main("firmware", NAME, "record", "U1")
+    assert (code, output) == (2, b"") and "does not answer. Nothing was started." in errors
+    assert len(project.listed()) == 1
+    lease = presence.Lease(project.store.root, "hosted")
+    lease.hold()
+    try:
+        assert main("firmware", NAME, "record", "U1")[0] == 0
+    finally:
+        lease.release()
+    assert {project.ledger.get(run["firmware"]["run"])["origin"] for run in project.listed()} == {"local", "hosted"}
+
+
 def test_the_command_line_follows_raises_and_stops(project, main):
     run = project.post("start", end_ns=1200 * SECOND)["id"]
     project.work(run)
@@ -452,8 +578,10 @@ def test_leaving_the_command_line_leaves_the_run(project, main, monkeypatch):
 
 
 @pytest.mark.parametrize("arguments", [("record", "U1", "--chip-seconds", "0"), ("record", "U1", "--chip-seconds", "nan"),
-                                       ("record", "U1", "--chip-seconds", "1e9"), ("record", "U9"), ("run", "U1", "long-soak"),
-                                       ("status", f"fw-{UNKNOWN}"), ("trace", UNKNOWN), ("serial", "x"), ("trace", UNKNOWN, "--from", "-1")])
+                                       ("record", "U1", "--chip-seconds", "1e9"), ("record", "U1", "--chip-seconds", "1e300"),
+                                       ("record", "U1", "--chip-seconds", "inf"), ("record", "U9"), ("run", "U1", "long-soak"),
+                                       ("status", f"fw-{UNKNOWN}"), ("trace", UNKNOWN), ("serial", "x"), ("trace", UNKNOWN, "--from", "-1"),
+                                       ("trace", UNKNOWN, "--from", "1e300")])
 def test_the_command_line_names_what_is_wrong(project, main, arguments):
     code, output, errors = main("firmware", NAME, *arguments)
     assert (code, output) == (2, b"")

@@ -242,7 +242,7 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
     def trace(name: str, run_id: str, after: str = "0", limit: str = "512", from_ns: str | None = None):
         start = None if from_ns is None else _cursor(from_ns, 0, LONGEST_NS)
         with _missing_run():
-            return lab.trace(name, run_id, _cursor(after, 0, 2**63 - 1), _cursor(limit, 1, 512), start)
+            return lab.trace(name, run_id, _cursor(after, 0, LONGEST_NS), _cursor(limit, 1, 512), start)
 
     @app.get(base + "/runs/{run_id}/marks")
     def marks(name: str, run_id: str, from_ns: str = "0", to_ns: str = str(LONGEST_NS)):
@@ -282,7 +282,7 @@ def install(app, store, origin: str, hosted_identity: bool, *, lookup=None) -> N
 
     @app.get(base + "/runs/{run_id}/serial")
     def serial(name: str, run_id: str, after: str | None = None, limit: str = str(MAX_SERIAL_BYTES)):
-        start = None if after is None else _cursor(after, 0, 2**63 - 1)
+        start = None if after is None else _cursor(after, 0, LONGEST_NS)
         with _missing_run():
             return lab.serial(name, run_id, start, _cursor(limit, 1, MAX_SERIAL_PAGE_BYTES))
 

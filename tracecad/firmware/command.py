@@ -3,25 +3,26 @@
 import argparse
 import base64
 import json
-import math
 import sys
 import time
 
 from ..lab_runs import answers
 from ..lab_runs.run import OPEN_STATES
-from . import presence, runs
+from . import owners, presence, runs
 from .models import LONGEST_NS
-from .service import START_NS, Lab
+from .service import START_NS, FirmwareUnavailable, Lab
 
 LOOK_SECONDS = 1.0
 SERIAL_PAGE_BYTES = 256 * 1024
 INTERRUPTED_BY_USER = 130
 NO_WORKER = "No firmware worker is running for this store, so the run waits. docs/firmware-lab.md says how to start one."
+NO_SERVER_WORKER = "The firmware worker of this server does not answer. Nothing was started. Try again once it is running."
 
 
 def _chip_time(seconds: float, option: str, least_ns: int) -> int:
     """Seconds of chip time as nanoseconds."""
-    nanoseconds = round(seconds * runs.NANOSECONDS) if math.isfinite(seconds) else -1
+    is_possible = 0 <= seconds <= LONGEST_NS / runs.NANOSECONDS  # Not so for nan.
+    nanoseconds = round(seconds * runs.NANOSECONDS) if is_possible else -1
     if not least_ns <= nanoseconds <= LONGEST_NS:
         raise ValueError(f"{option}: must be between {least_ns / runs.NANOSECONDS:g} and {LONGEST_NS // runs.NANOSECONDS} seconds")
     return nanoseconds
@@ -32,6 +33,8 @@ def run(store, options: argparse.Namespace) -> int:
     store.inspect(options.name)
     try:
         return _ACTIONS[options.action](store, options)
+    except FirmwareUnavailable:
+        raise RuntimeError(NO_SERVER_WORKER) from None
     except KeyError as error:
         if error.args != ("run not found",):
             raise
@@ -39,8 +42,8 @@ def run(store, options: argparse.Namespace) -> int:
 
 
 def _lab(store) -> Lab:
-    """A store that a server uses has a worker for hosted runs, and that one takes these too."""
-    return Lab(store, "hosted" if presence.available(store.root, "hosted") else "local", "cli")
+    """The worker of a server takes hosted runs only, so in its store these are hosted too, whether it answers now or not."""
+    return Lab(store, "hosted" if owners.has_server(store.root) else "local", "cli")
 
 
 def _record(store, options: argparse.Namespace) -> int:

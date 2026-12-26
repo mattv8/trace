@@ -98,7 +98,7 @@ class Runs:
 
     def settle_at_start(self) -> None:
         """End what killed servers left, in the projects and then in the books. Neither may keep the server from starting."""
-        self.in_background(self._settle_last_server)
+        self._in_background(self._settle_last_server)
 
     def _settle_last_server(self) -> None:
         self.owner  # noqa: B018 - its first use settles the runs
@@ -134,7 +134,7 @@ class Runs:
 
     def _close_settled(self, row: dict, succeeded: bool) -> None:
         if self.identity_db is not None:
-            self.in_background(partial(close_settled_usage, self.identity_db, row["usage"], row["seconds"], succeeded=succeeded))
+            self._in_background(partial(close_settled_usage, self.identity_db, row["usage"], row["seconds"], succeeded=succeeded))
 
     # Starting
 
@@ -511,10 +511,10 @@ class Runs:
 
     def _close_usage(self, run: Run, *, succeeded: bool) -> None:
         if run.usage is not None:
-            self.in_background(partial(close_usage, run.usage, run.clock.seconds(), succeeded=succeeded))
+            self._in_background(partial(close_usage, run.usage, run.clock.seconds(), succeeded=succeeded))
 
     @staticmethod
-    def in_background(close: Callable[[], None]) -> None:
+    def _in_background(close: Callable[[], None]) -> None:
         """The account database may be away for a while. Nobody waits for it."""
 
         def insist() -> None:
@@ -523,11 +523,11 @@ class Runs:
                     close()
                     return
                 except Exception as error:  # noqa: BLE001 - usage cannot change simulation outcomes
-                    _LOG.warning("Account database: %s", type(error).__name__)
+                    _LOG.warning("Lab usage: %s", type(error).__name__)
                 if pause is not None:
                     time.sleep(pause)
 
-        threading.Thread(target=insist, name="account-database", daemon=True).start()
+        threading.Thread(target=insist, name="lab-usage", daemon=True).start()
 
     # Asking and changing
 

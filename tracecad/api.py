@@ -81,7 +81,8 @@ def create_app(store: "Store", token: str | None, *, identity_db: str | None = N
     @asynccontextmanager
     async def lifespan(app):
         if identity_db is not None:
-            own_runs.in_background(partial(accounting.write_all_owner_lists, identity_db, raw_store))
+            await run_in_threadpool(owners.expect_lists, raw_store.root)
+            accounting.insist_in_background(partial(accounting.write_all_owner_lists, identity_db, raw_store))
         elif token is not None:
             await run_in_threadpool(owners.write_no_accounts, raw_store.root)
         if own_runs is not None:

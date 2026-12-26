@@ -2,13 +2,16 @@
 
 import fcntl
 import json
+import logging
 import os
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import chain, repeat
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -25,6 +28,7 @@ from .policy import project_access
 OFFLINE_KINDS = ("preview", "checks", "manufacturing")
 MONTH_SECONDS = 30 * 24 * 60 * 60
 MAX_PENDING_RUNS = 4  # Of a member: a long one, one of an agent, a live view and a short one.
+LISTS_AGAIN_SECONDS = (1, 5, 30, 60)
 RUN_RESERVE_BYTES = 5 * 1024 * 1024
 AUDIT_CATEGORIES = {
     "sign-ins": ["login", "logout", "logout-all", "session.revoke", "password.change",
@@ -39,6 +43,7 @@ AUDIT_CATEGORIES = {
                  "project.access.update", "project.member.leave", "project.owner.transfer", "project.note.remove"],
     "jobs": ["job.submit", "simulation.start", "simulation.finish", "firmware.run"],
 }
+_LOG = logging.getLogger(__name__)
 
 
 def _files_size(root: Path) -> tuple[int, int]:
@@ -180,6 +185,33 @@ def write_all_owner_lists(dsn: str, store) -> None:
         known = {row["owner_id"] for row in conn.execute("SELECT DISTINCT owner_id FROM projects")}
     write_owner_lists(dsn, store.root, sorted(known | owners.listed(store.root)))
     owners.write_ready(store.root)
+
+
+def _has_written(write: Callable[[], None]) -> bool:
+    try:
+        write()
+    except Exception as error:  # noqa: BLE001 - the database or the disk may be away for a while
+        _LOG.warning("Lists of owners not written: %s", type(error).__name__)
+        return False
+    return True
+
+
+def insist(write: Callable[[], None]) -> None:
+    """Try again until the lists stand. Each attempt asks the database anew, so a late one writes nothing old."""
+    for pause in chain(LISTS_AGAIN_SECONDS, repeat(LISTS_AGAIN_SECONDS[-1])):
+        if _has_written(write):
+            return
+        time.sleep(pause)
+
+
+def insist_in_background(write: Callable[[], None]) -> None:
+    threading.Thread(target=insist, args=(write,), name="owner-lists", daemon=True).start()
+
+
+def write_now_or_insist(write: Callable[[], None]) -> None:
+    """Whoever asks gets an answer after the first attempt."""
+    if not _has_written(write):
+        insist_in_background(write)
 
 
 class _FirmwareAccount:

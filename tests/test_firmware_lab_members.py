@@ -2,6 +2,7 @@
 
 import json
 import threading
+import time
 
 import psycopg
 import pytest
@@ -136,6 +137,57 @@ def test_a_server_that_starts_writes_the_lists_of_all_owners(team):
     assert (team.list_of("owner"), team.list_of("stranger")) == (sorted([NAME, "hidden-board"]), [])
 
 
+def test_a_server_that_starts_does_not_trust_the_lists_of_the_last_one(team, monkeypatch):
+    """However long the database is away: `ready` comes back after all lists, not before."""
+    root, is_away = team.store.root, threading.Event()
+    write_owner_lists = accounting.write_owner_lists
+
+    def write(*asked):
+        if is_away.is_set():
+            raise psycopg.OperationalError("away")
+        write_owner_lists(*asked)
+
+    monkeypatch.setattr(accounting, "write_owner_lists", write)
+    monkeypatch.setattr(accounting, "LISTS_AGAIN_SECONDS", (0.05,))
+    owners.write(root, team.id_of("stranger"), [NAME])
+    owners.write_ready(root)
+    is_away.set()
+    with TestClient(team.app, base_url="http://localhost") as client:
+        assert client.get("/api/health/ready").status_code == 200
+        time.sleep(0.5)
+        assert not owners.is_ready(root) and owners.has_server(root)
+        is_away.clear()
+        until(lambda: owners.is_ready(root))
+    assert (team.list_of("owner"), team.list_of("stranger")) == (sorted([NAME, "hidden-board"]), [])
+
+
+def test_a_list_and_its_time_are_of_the_same_file(tmp_path, monkeypatch):
+    """The server replaces the old list between the look at its time and the look at its names."""
+    import os
+    from pathlib import Path
+
+    owners.write(tmp_path, "a", ["board", "old"])
+    owners.write(tmp_path, "b", ["board", "new"])
+    first, second = (owners._folder(tmp_path) / f"{owner}.json" for owner in "ab")
+    os.utime(first, (2, 2))
+    os.utime(second, (1, 1))
+    replacement = first.with_suffix(".next")
+    replacement.write_text('["old"]')
+
+    def replacing(look):
+        def looks(*asked, **options):
+            found = look(*asked, **options)
+            if found.st_mtime == 2 and replacement.exists():
+                replacement.replace(first)
+            return found
+        return looks
+
+    monkeypatch.setattr(Path, "stat", replacing(Path.stat))
+    monkeypatch.setattr(owners.os, "fstat", replacing(os.fstat))
+    assert owners.projects_with(tmp_path, "board") == ("board", "old")
+    assert owners.projects_with(tmp_path, "board") == ("board", "new")
+
+
 def test_a_server_without_accounts_says_so(tmp_path):
     store = Store(tmp_path)
     owners.write(store.root, "a" * 32, [NAME])
@@ -204,21 +256,51 @@ def test_a_change_of_owner_that_fails_leaves_the_lists(team, monkeypatch):
     assert (team.list_of("owner"), team.list_of("editor")) == (before, None)
 
 
-def test_a_change_of_owner_counts_even_if_the_lists_cannot_be_written(team, monkeypatch):
+class FullDisk:
+    """Refuses to write lists as often as it is told."""
+
+    def __init__(self, monkeypatch, refusals: int):
+        self.refusals, self._write = refusals, owners.write
+        monkeypatch.setattr(owners, "write", self.write)
+        monkeypatch.setattr(accounting, "LISTS_AGAIN_SECONDS", (0.05,))
+
+    def write(self, *asked):
+        if self.refusals:
+            self.refusals -= 1
+            raise OSError("No space left on device")
+        self._write(*asked)
+
+
+def test_the_lists_after_a_change_of_owner_are_tried_until_they_stand(team, monkeypatch):
+    """Without another admission and without a new start of the server. The change itself counts at once."""
     team.project.prepare()
-
-    def full(*_args):
-        raise OSError("No space left on device")
-
-    monkeypatch.setattr(owners, "write", full)
+    disk = FullDisk(monkeypatch, 5)
     assert team.hand_over().status_code == 200
-    monkeypatch.undo()
-    accounting.write_all_owner_lists(team.db, team.store)
-    assert (team.list_of("owner"), team.list_of("editor")) == (["hidden-board"], [NAME])
+    until(lambda: team.list_of("owner") == ["hidden-board"])
+    assert team.list_of("editor") == [NAME] and disk.refusals == 0
+
+
+def test_a_late_list_says_what_is_true_when_it_is_written(team, monkeypatch):
+    team.project.prepare()
+    disk = FullDisk(monkeypatch, 10**9)
+    assert team.hand_over().status_code == 200
+    assert team["editor"].post(f"/api/projects/{NAME}/transfer", json={"user_id": team.id_of("owner")}).status_code == 200
+    disk.refusals = 0
+    until(lambda: team.list_of("editor") == [])
+    time.sleep(0.3)
+    assert (team.list_of("owner"), team.list_of("editor")) == (sorted([NAME, "hidden-board"]), [])
 
 
 def test_an_adopted_project_is_in_the_list_of_its_new_owner(team):
     team.store.save({**design_with_firmware(), "name": "found"}, None)
+    project_identity.adopt(team.db, team.store, "found", "editor@example.org")
+    assert team.list_of("editor") == ["found"]
+
+
+def test_adopting_waits_until_the_list_stands(team, monkeypatch):
+    """The command ends afterwards, so nothing could go on in its background."""
+    team.store.save({**design_with_firmware(), "name": "found"}, None)
+    FullDisk(monkeypatch, 3)
     project_identity.adopt(team.db, team.store, "found", "editor@example.org")
     assert team.list_of("editor") == ["found"]
 
