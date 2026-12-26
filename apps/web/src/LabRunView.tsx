@@ -24,9 +24,11 @@ export type BoardState = { readings: IoReading[]; live: boolean; pressed: Readon
 type Props = { api: ReturnType<typeof createApi>; name: string; revision: string; history: string[]; now: Date; current: boolean; canWrite: boolean; runId: string; listed: FirmwareRun; times?: FirmwareTimes; capabilities: FirmwareCapabilities; labels: Record<string, PinLabel>; live: ReturnType<typeof useLiveSession>; board: ((state: BoardState) => ReactNode) | null; visible(): boolean; onCreated(run: FirmwareRun): void; onUnauthorized(error: unknown): void
   /** The run in the list of open runs, null once it has ended. */
   open: LabFirmwareRun | null
-  ending: RunEnding }
+  ending: RunEnding
+  /** Starts an experiment from this run, and shows it or says why it could not start. */
+  onRepeat?(run: FirmwareRun): Promise<void> }
 
-export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending }: Props) {
+export function LabRunView({ api, name, revision, history, now, current, canWrite, runId, listed, times, capabilities, labels, live, board, visible, onCreated, onUnauthorized, open, ending, onRepeat }: Props) {
   const followed = live.session?.runId === runId ? live.session : null
   const following = !!followed && followed.phase !== 'off'
   const loaded = useFirmwareRun({ api, name, runId: following ? '' : runId, canReadSerial: canWrite, visible, onUnauthorized })
@@ -74,7 +76,8 @@ export function LabRunView({ api, name, revision, history, now, current, canWrit
     if (actionState.busy) return
     setAction({ runId, busy: true, notice: '', problem: '' })
     try {
-      if (kind === 'start') {
+      if (kind === 'start' && onRepeat) await onRepeat(run)
+      else if (kind === 'start') {
         const created = await api.firmwareExperiment(name, { expected: run.revision, ref: run.ref, scenario_id: run.scenario.id, kind: 'experiment', source_run: run.id })
         if (active()) context.current.onCreated(created)
       } else if (gpio !== undefined && level !== undefined) {
