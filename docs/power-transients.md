@@ -118,8 +118,8 @@ and open once. Probe the state you want to assert:
 
 The solver can be wrong by 0.5 % of the melting heat. The element therefore opens at 1.005, and a run is refused
 if it ends with `melting` at 0.995 or more and the fuse not completely open. Such a run does not decide whether the
-fuse holds: let it run longer, or change the surge. For this accuracy Trace sets `reltol` to 1e-5, with `gear` to
-1e-6, in every transient with a heating fuse or suppressor. The report says so.
+fuse holds: let it run longer, or change the surge. For this accuracy Trace caps `reltol` at `1e-5` (`1e-6` with
+`gear`) in a transient with a heating fuse or suppressor. The report notes when Trace tightens a looser request.
 
 - **Must open:** `last` of `opened` at least 0.99.
 - **Must hold:** `max` of `melting` below the limit for the number of events.

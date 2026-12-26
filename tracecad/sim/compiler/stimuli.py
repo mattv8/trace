@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections.abc import Iterator
 
 from ..connectivity import Element
 from ..devices import DEVICES
@@ -166,17 +167,34 @@ def assumptions(bench, corner):
     return notes
 
 
+def requested_reltol(bench: dict) -> float:
+    """The bench's own relative tolerance before any device tightens it."""
+    value = (bench.get("solver") or {}).get("reltol")
+    return _DEFAULT_RELTOL if value is None else value
+
+
+def _heated(parts: list[Element]) -> Iterator[Element]:
+    return (part for part in parts if "states" in part.manifest and hasattr(DEVICES.get(part.kind), "RELTOL"))
+
+
+def effective_reltol(bench: dict, parts: list[Element]) -> float:
+    """The requested relative tolerance capped by the heat states of a transient."""
+    asked = requested_reltol(bench)
+    if bench["analysis"] != "tran":
+        return asked
+    method = (bench.get("solver") or {}).get("method") or "trap"
+    limits = (DEVICES[part.kind].RELTOL[method] for part in _heated(parts))
+    return min(asked, min(limits, default=asked))
+
+
 def tightened(bench: dict, parts: list[Element]) -> tuple[dict, list[str]]:
     """The bench with the solver tolerance that its heat states need, and a note if that differs from what it asked."""
-    solver = bench.get("solver", {})
-    method, asked = solver.get("method", "trap"), solver.get("reltol", _DEFAULT_RELTOL)
-    needs = {part.ref: DEVICES[part.kind].RELTOL[method] for part in parts
-             if "states" in part.manifest and hasattr(DEVICES.get(part.kind), "RELTOL")}
-    if bench["analysis"] != "tran" or not needs or asked <= min(needs.values()):
+    asked, reltol = requested_reltol(bench), effective_reltol(bench, parts)
+    if asked == reltol:
         return bench, []
-    reltol = min(needs.values())
-    return {**bench, "solver": {**solver, "reltol": reltol}}, [
-        f"Solver tolerance: {reltol:g} instead of {asked:g}, which the heat of {', '.join(needs)} needs."]
+    needs = ", ".join(part.ref for part in _heated(parts))
+    return {**bench, "solver": {**bench.get("solver", {}), "reltol": reltol}}, [
+        f"Solver tolerance: {reltol:g} instead of {asked:g}, which the heat of {needs} needs."]
 
 
 def coarse(bench: dict, decides: dict[str, float]) -> list[str]:

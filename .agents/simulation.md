@@ -7,35 +7,65 @@ the compiler, the closed loop of firmware and circuit, or a test that runs ngspi
 The guides describe how the simulation behaves; start with [how far to trust it](../docs/lab-fidelity.md). To make
 it faster, read [the hand-over on performance](simulation-performance.md).
 
-## Four solver builds, and none stands for the others
+## Solver builds, and none stands for the others
 
 | Where | ngspice | SHA-256 of the executable |
 |---|---|---|
-| CI: `ubuntu-latest`, Ubuntu 26.04 | 45.2, package variant `amd64v3` | `72827edc42bb…` |
-| Ubuntu 26.04 container or host | 45.2, package variant `amd64` | `25b6a73fafd9…` |
+| **CI and the published Trace image**, `/opt/ngspice` | **45.2 with three patches of Trace**, baseline `x86-64` / `arm64` | `0911dd3a1e8b…` on x86-64, `55545bd8fb83…` on arm64 (`installed` in `tools/ngspice/digests.lock`) |
+| The same build without the patches, only for comparison | 45.2 | `60f16ee0b46d…` / `21165a74cc4d…` (`official` in the same file) |
+| Ubuntu 26.04 package (`amd64v3` / `amd64`) | 45.2+ds-1 | `72827edc42bb…` / `25b6a73fafd9…` |
 | macOS with Homebrew, arm64 | 47 | differs with every bottle |
-| **The published Trace image**, Ubuntu 24.04 | **42** | `6b2ecd9b0869…` on arm64 |
+| Older Trace images (Ubuntu 24.04 package) | 42 | `6b2ecd9b0869…` on arm64 |
 
 - **The version does not identify a build.** One step-down converter deck passed on `amd64` and stopped with
   `Timestep too small` on `amd64v3`. Both were 45.2, and the input was the same to the byte.
+- **The patched solver also calls itself 45.2.** `ngspice --version` cannot tell it from the official program. Only
+  the SHA-256 of the executable does. Reports of studies and gates record it (`solver_build` in `sim/matrix.py`); a
+  single Lab run and a qualification run record only the version.
 - **The processor matters as much as the version.** At one point about 78 converter tests stopped on x86-64 with
-  45.2 and with 47, and none on arm64 with either. A green run on a Mac says nothing about a numerical change. Run
-  it on `amd64v3` before you ask for a review.
-- **Nothing in CI simulates with the solver of the published image.** The smoke test only asks for its version.
-  Tried once by hand on `177cecc` with an arm64 image: all 108 transfer cases and all 53 packaged garage cases
-  gave the same verdicts as the newer solvers. Of about 7,970 other solver tests, six showed a real difference.
-  Events of 20 to 25 ns beside a supervisor or the supply switch went unnoticed (four tests), and two results
-  missed a tight tolerance.
+  45.2 and with 47, and none on arm64 with either. A green run on a Mac says nothing about a numerical change. Let
+  CI run it on x86-64 before you ask for a review.
+- **CI and the published image run the same `/opt/ngspice` tree.** `docker/Dockerfile` builds ngspice 45.2 on a
+  pinned Debian bookworm snapshot and bundles its XSPICE code models, `spinit` and runtime libraries (`libm.so.6`,
+  `libc.so.6`), verified by `tools/ngspice/check.sh`. `smoke.sh` solves a circuit in the image, and the `image` job
+  checks that the image and the CI runner produce identical raw bytes. On x86-64, glibc's `libm.so.6` chooses its
+  math routines at run time by processor (with or without FMA), so two different x86-64 processors can still differ
+  in the last digit even though all files are the same.
+- **The three patches only avoid calculating the same formula again.** The convergence test no longer evaluates a
+  behavioural source a second time at the same point, and equal parts of a formula are calculated once. Results must
+  stay the same to the byte. CI's `solver-compare` job solves eleven circuits with the official and the patched
+  program and compares exit code, messages and raw output. It leaves out what the official program does not repeat
+  itself: the `Date:` line, the lines about time and memory, the progress value that ngspice prints after every
+  0.25 s of processor time, and the imaginary part of the frequency in an AC plot, which ngspice never sets.
+- **Very long formulas are the only known exception.** While it reads a sum of 80,000 terms, the patched program needs
+  52 instead of 38 MiB (measured on arm64). On x86-64 with a stack of 8 MiB it solves sums of 87,319 to 104,782
+  terms, which crash the official program.
 
-To get CI's build, turn on the package variant in an x86-64 Ubuntu 26.04 and compare the digest:
+To get the pinned solver locally (and check its digests against `tools/ngspice/digests.lock`):
 
 ```sh
-echo 'APT::Architecture-Variants "amd64v3";' | sudo tee /etc/apt/apt.conf.d/99variant
-sudo apt-get update && sudo apt-get install -y ngspice
-sha256sum /usr/bin/ngspice
+docker build -f docker/Dockerfile --target solver -t trace-solver:local .
+docker run --rm --network none --entrypoint sh trace-solver:local -c 'cat /opt/ngspice-licenses/digests.lock && sha256sum /opt/ngspice/bin/ngspice'
 ```
 
-With Colima on Apple Silicon, an emulated x86-64 container can download this package but not unpack it.
+To run Trace's tests with it on Linux, install it as CI does. **`install-ci.sh` uses `sudo` and deletes an existing
+`/opt/ngspice` and `/opt/ngspice-licenses`.**
+
+```sh
+docker run --rm --network none --entrypoint tar trace-solver:local -C / -cf - opt/ngspice opt/ngspice-licenses > ngspice.tar
+sh tools/ngspice/install-ci.sh ngspice.tar
+PATH="/opt/ngspice/bin:$PATH" uv run pytest
+```
+
+To change a patch, edit it in `tools/ngspice/patches/` and put its new SHA-256 into `source.lock`. It has to apply
+without offset or fuzz. The build then stops and prints the new digests. An x86-64 digest comes from the `solver` job
+in CI, an arm64 digest from a local build. Pin both under `installed`; `official` must not change. Then compare the two
+programs:
+
+```sh
+docker build -f docker/Dockerfile --target solver-official -t trace-solver:official .
+uv run python tools/ngspice/compare.py --require-different --left docker:trace-solver:local --right docker:trace-solver:official
+```
 
 ## A finished run is not a good run
 
@@ -113,7 +143,7 @@ or a constructed case broke all but the last. [The guide](../docs/firmware-coupl
 5,000,000 steps. Gates, studies, qualification and closed loops use this path and no other. With an allowance, as the
 Lab uses it, the run ends when it is done or by the exception `Ended`. Both give the same report to the byte, and
 `tests/test_sim_allowance.py` holds that for each analysis. After a change to either path, compare all example and
-garage benches, on 47 and on the published image's 42.
+garage benches, on 47 and with the published image's solver (`/opt/ngspice`).
 
 - **ngspice exits with 0 after a failed write.** A full disk or a closed pipe looks like a good run with fewer
   samples. Into a pipe it appends its row count behind the last row, and only that proves the end.

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from lab_run_fakes import until
 from lab_submit import run_report, submit
 
 from tracecad import cli, lab, lab_results
@@ -339,6 +340,7 @@ def test_total_storage_limit_evicts_oldest(tmp_path, monkeypatch):
 
 def test_results_access_and_get_does_not_create_store(identity_db, tmp_path, monkeypatch):
     from tracecad.identity.auth import bootstrap
+    from tracecad.identity.db import connect
 
     monkeypatch.setenv("TRACE_PUBLIC_URL", "http://localhost")
     password = "synthetic test passphrase"
@@ -379,6 +381,8 @@ def test_results_access_and_get_does_not_create_store(identity_db, tmp_path, mon
     assert result.json()["report"] == response.json()
     assert clients["stranger"].get(url).status_code == 404
     assert clients["stranger"].get(f"{url}/{result_id}").status_code == 404
+    with connect(identity_db) as conn:
+        until(lambda: conn.execute("SELECT finished_at FROM job_usage WHERE job_kind = 'simulation:lab'").fetchone()["finished_at"])
 
 
 def test_4096_points_pass_over_http_and_stay_out_of_lists_and_descriptions(tmp_path, monkeypatch):

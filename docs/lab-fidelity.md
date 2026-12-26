@@ -46,7 +46,7 @@ These results are as real as the passing ones. Read them before you rely on a gr
   goes on until the firmware's start-up code resets the peripheral. With a faster start that reset cuts the
   pulse, and the case fails. [The table](../tools/esp32/qemu/README.md#patch-0024-rmt-transmissions-follow-the-apb-clock)
   shows both. Only a measurement can tell which start a board has.
-- **The declared `100 → 53.3 µs` packaged garage pair stays unverified, though `200 → 100 µs` closed once.**
+- **The declared `100 → 53.3 µs` packaged garage pair stays unverified, though `200 → 100 µs` closed twice.**
   On `0f8836b` under the 20 s solver limit, the declared 100 µs step failed on the first solve (`5344b5`,
   ngspice 45.2). In a `200 → 100 µs` attempt on ngspice 47 (`6f4cd2`) both 200 µs nominal loops closed and
   agreed (one 249.430 ms press and 0.400 µA in both idle contacts; 0.395 µs max fixed-output shift at
@@ -54,7 +54,8 @@ These results are as real as the passing ones. Read them before you rely on a gr
   `inconclusive`, all four checks `unknown`). `5f2db63` raised the per-solve limit from 20 s to 120 s for
   coupled runs only; the checks, the 16 MiB raw limit and the 100,000-point limit are unchanged. One nominal
   `200 → 100 µs` run on `5f2db63` (ngspice 47) closed with all four checks passing and a 4.43 ms
-  `press-length` margin (249.430 ms against 245 to 255 ms). The declared `100 → 53.3 µs` pair was not
+  `press-length` margin (249.430 ms against 245 to 255 ms). The same run on `e83fb3b` with the image's patched
+  ngspice 45.2 on x86-64 closed too, with the same checks and margin. The declared `100 → 53.3 µs` pair was not
   repeated under the 120 s limit: scaling linearly from the measured 10.42 MiB (38,795 points) at 100 µs
   estimates about 19.5 MiB at 53.3 µs, above the unchanged 16 MiB limit.
 - **Three of the five pump corners are inconclusive.** `nominal` closed, and `unplugged` closed with its
@@ -193,7 +194,7 @@ level of a pad whose state is unknown.
 |---|---|
 | Oscillator example, four corners, plus ideal and extracted feeds | All six `closed` on native Linux ngspice 45.2. All 18 frequency and voltage swing checks passed |
 | Pump example, all five corners | At `2228888`: `nominal` `closed`; `unplugged` `closed` with a failing check, as intended; `cold` and `weak-early-reset` `inconclusive`; `weak` unfinished at a 2 h host cap. On `0f8836b` (unchanged pump circuit, 4 h cap, ngspice 45.2): `weak` finished `inconclusive`, with `unbroken` and `lowest` failing and `stopped` `unknown` |
-| Packaged garage circuit with real firmware, nominal corner | On `0f8836b` (20 s limit): `failed` on the first 100 µs solve (`5344b5`, ngspice 45.2) and `inconclusive` in the 100 µs finer loop from 200 µs (`6f4cd2`, ngspice 47, all four checks `unknown`). On `5f2db63` (120 s coupled-solve limit; checks, 16 MiB and 100,000 points unchanged): one `200 → 100 µs` run on ngspice 47 `closed` with all four checks passing (4.43 ms `press-length` margin). The declared `100 → 53.3 µs` pair was not repeated (estimated ~19.5 MiB at 53.3 µs from 10.42 MiB at 100 µs) |
+| Packaged garage circuit with real firmware, nominal corner | On `0f8836b` (20 s limit): `failed` on the first 100 µs solve (`5344b5`, ngspice 45.2) and `inconclusive` in the 100 µs finer loop from 200 µs (`6f4cd2`, ngspice 47, all four checks `unknown`). On `5f2db63` (120 s coupled-solve limit; checks, 16 MiB and 100,000 points unchanged): one `200 → 100 µs` run on ngspice 47 `closed` with all four checks passing (4.43 ms `press-length` margin). On `e83fb3b` with the image's patched ngspice 45.2 (x86-64) the same run also `closed`, with all four checks passing and the same 4.43 ms margin. The declared `100 → 53.3 µs` pair was not repeated (estimated ~19.5 MiB at 53.3 µs from 10.42 MiB at 100 µs) |
 | Garage circuit with feedback from its door contact, three corners, and with a stalled processor core | `closed` |
 | Built-in garage circuit that loses its supply | Historical nominal loss during a command `closed` at the larger budget. [Two other scenarios remain inconclusive](#what-does-not-pass) |
 

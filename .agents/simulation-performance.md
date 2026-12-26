@@ -36,50 +36,69 @@ Gains marked *estimated* follow from the measurements above and were not tried.
 
 | # | Idea | Helps | Gain | Risk |
 |---|---|---|---|---|
-| 1 | [Move Python work out of the threads](#1-move-python-work-out-of-the-threads) | `pump` | 1.3x to 2x at 4 to 8 slots, estimated | medium |
-| 2 | [Keep the workers of a study](#2-keep-the-workers-of-a-study) | studies | 42 to 74 % less processor time on a small study, measured | medium |
+| 1 | [Move Python work out of the threads](#1-move-python-work-out-of-the-threads) | `pump` | 1.25× at 4 slots, 1.44× at 8, measured | more memory |
+| 2 | [Shorten the waits between batches](#2-shorten-the-waits-between-batches) | studies with many workers | unknown | high |
 | 3 | [Give large boards more cores](#3-give-large-boards-more-cores) | packaged board | 2 h to about 1 h at 16 slots, estimated | none, no code |
 | 4 | [Cheaper formulas in the part models](#4-cheaper-formulas-in-the-part-models) | every garage run | 16 % once, measured; more is unknown | high |
 | 5 | [Start the emulator after its boot](#5-start-the-emulator-after-its-boot) | `oscillator` | large, unknown | high |
 
 ### 1. Move Python work out of the threads
 
-The solves of a corner run in threads. The solver is a process of its own, but reading its output, looking for
-threshold crossings and checking the samples hold the interpreter lock.
+One persistent `Crew` per declared bench corner runs the margin moves that use native ngspice. Workers read
+the output, find threshold crossings and judge checks before returning the observation without samples. The
+coordinator commits moves in the original order. Loops that need their samples, the repeats and the final
+fresh solve keep running where they did before. Imported models stay in threads for solver-container cleanup.
 
-| Per `pump` solve, 5 MiB of text | Seconds |
-|---|---:|
-| `ChipBoundary.observe`, crossings of supply and pins | 0.18 |
-| `_parse_raw` | 0.08 |
-| Building and checking the deck | 0.03 |
-| Everything else | 0.07 |
+- **Measured:** `pump/unplugged` took 160.35 → 128.76 s at 4 slots and 149.26 → 103.61 s at 8 (M5 Max,
+  ngspice 47). At 1 slot it took 330.02 → 317.02 s. Both sides started together on the same Mac for each pair;
+  the slower side was the only one of the pair running at the end. Reports are byte-identical at 1, 2, 4 and
+  8 slots. A four-slot Linux job with ngspice 45.2 ran old, new, new, old; all four reports matched.
+- **What waits now:** at 4/8 slots the branch spends 33.56/30.36 s in the emulator, 24.44/26.04 s in solves
+  that return samples and 67.52/43.59 s in the moved phase, including 61.60/36.44 s of coordinator wait.
+  At 8 slots, the emulator and solves that need samples together take over half the wall time. The `oscillator`
+  gains little: the emulator takes 70% at one slot and 81% at four.
+- **Memory:** the 8-slot Mac process tree peaked at about 633 MiB before and 1,282 MiB with workers, separate
+  from QEMU. A repeat measured 596 → 1,212 MiB and a largest worker of 115 MiB. Replaying 16 pump moves
+  with 8 workers in the 2 GiB Trace container peaked at 580 MiB, with no memory-limit events.
+- **Failure:** a worker killed during an assigned move, missing the 60 s start acknowledgement, or exceeding
+  the case deadline ends the run with an error naming the corner and move. The deadline allows ten ngspice calls
+  at 120 s each and the same time again for reading and checks. A worker found dead before assignment is replaced.
 
-- **The opening:** 87 % of all solves in `pump`, corner `weak`, and 97 % in the packaged board are margin moves,
-  `Loops.solve_moved`. They return a closure without samples. A worker process would send back kilobytes instead
-  of megabytes. Loops from which others start need their samples and can stay in threads.
-- **Traps:** a worker must die with its parent, so build on `sim/supervision.py`. Threads and `fork` do not mix on
-  macOS. The cached solver version belongs to one process ID. Budget 120 to 200 MB per worker: as Python numbers,
-  4 MiB of text take many times that.
-- **Expected:** `nominal` 10 to 12 instead of 15.7 minutes at 4 slots, `weak` about 1 h instead of 2 h 5 min at 8.
+On this Mac with ngspice 47, `pump/nominal` ends inconclusive on both revisions, with equal reports, before
+any margin move. Three packaged-board moves took 46.56 → 46.82 s including process startup and teardown,
+with the same decks and waveforms.
 
-### 2. Keep the workers of a study
+### 2. Shorten the waits between batches
 
-`run_matrix` ends its workers after every batch, and an adaptive study has 19 to 177 batches. In the
-`input-filter` example 162 batches hold a single case: 0.18 s to start an interpreter for 0.1 s of work.
+A study asks for its cases in batches and waits for the end of each. Of the 252 batches of `input-filter`, 235 hold a
+single case. If all cases took the same time, 18 workers could save no more than a factor of 2.4 there, 10 for
+`undervoltage-cutoff` and 11 for `hold-up`. The search chooses its next cases from the results of the last ones, so
+running some in advance must not change which cases the report holds. Nobody has tried it.
 
-- **Measured in a prototype:** 233 worker starts became 3 for the three examples, and their scheduling fell from
-  55.4 to 5.0 s of processor time. The `divider` test study needed 42 % less processor time on macOS and 74 % less
-  in a Linux container. Reports were identical at 1, 4 and 18 workers.
-- **Why it is not in the code:** it was bundled with one queue for all solvers of a host. That bundle failed five
-  reviews, never because of the reuse. Each time the shared counting of processes, file handles and memory broke
-  something: idle workers of one pool starved the next, in the same process or in another one, until its queue
-  timed out.
-- **Do the reuse alone.** One pool belongs to one `run_study` call and ends in its `finally`. No queue, no
-  registry, no watcher thread, no reuse between studies.
-- **Fix this on the way:** `supervise()` assigns an item before it registers the worker in `busy`. If the item
-  cannot be pickled, the process and its folder live on until the exception is released.
-- **Limit:** the barriers between batches stay. At 18 workers they allow 2.6x for `input-filter` and 11x for
-  `hold-up`.
+The workers stay from one batch to the next. One `Crew` (`sim/supervision.py`) belongs to one `run_study` call and ends
+with it. Against new workers for each batch, on macOS, medians of three runs that alternated:
+
+| Study | Workers | Worker starts | Processor time | Duration |
+|---|---:|---:|---:|---:|
+| `hold-up` | 1 | 23 → 1 | 24.0 → 20.9 s | 34.8 → 31.7 s |
+| `hold-up` | 4 | 88 → 4 | 33.3 → 22.6 s | 12.4 → 9.0 s |
+| `undervoltage-cutoff` | 4 | 141 → 4 | 31.6 → 15.9 s | 11.7 → 7.0 s |
+| `input-filter` | 1 | 252 → 1 | 57.1 → 27.6 s | 71.2 → 43.2 s |
+
+- **Keep it that small.** No queue, no registry, no watcher thread, no reuse between studies. With one shared count of
+  processes, file handles and memory, idle workers of one pool starved the next, in the same process or in another
+  one, until its queue timed out.
+- **An idle worker keeps its memory,** about 100 MB after garage cases, until the study ends. Over 200 cases neither that
+  nor its open files grew.
+- **An evaluator must not keep state between batches.** What it leaves behind, such as a file or a child process, stays
+  until the study ends.
+- **A worker keeps the code that it imported at its start.** One that starts later, as a replacement or for a larger
+  batch, takes what is on the disk then. Do not edit the code while a study runs: its report does not show it.
+- **Compile both sides before you compare anything that starts Python often,** with `python -m compileall` for Trace and
+  its packages. Without compiled files each worker start costs about 0.12 s more. The release image has none, and its
+  user cannot write them.
+- **A worker that is killed while it is idle is replaced.** If the next case is handed out within milliseconds of the
+  kill, the worker can still look alive, and that case ends as an error.
 
 ### 3. Give large boards more cores
 
@@ -119,9 +138,8 @@ running QEMU with `fork`; it has several threads.
 
 ### Smaller things
 
-- `matrix_identity` reads and hashes the whole package for every batch, 15 ms each. That was three quarters of the
-  coordinating process's own time in a study. One hash per study is enough if a changed file is still noticed at
-  its end.
+- `matrix_identity` reads and hashes the whole package, 15 ms. A study does that once, only to refuse an evaluator that
+  cannot be identified. Its report does not hold the digest, so nothing there names the code that ran.
 - In the built-in Lab circuit, the `low` corner of the 500 mA sweep takes 2.75 times as long as any other of the
   81 solves. Its converter chatters at its lock-out between 4.2 and 4.8 V. Hysteresis would cure that, but it
   would also change saved results.
@@ -140,7 +158,7 @@ running QEMU with `fork`; it has several threads.
 | Longer steps, fewer saved vectors | Steps change the results. Dropping vectors saved nothing measurable |
 | A cache of waveforms | 14 of 985 decks repeat. Margin moves never do. The one small cache that pays is in `sim/firmware/garage.py` |
 | Shifting known samples in time | Not exact: steps, stops and feedback depend on absolute time |
-| One queue for all solvers of a host | Failed five reviews, see [idea 2](#2-keep-the-workers-of-a-study). macOS and the Linux VM of Docker Desktop do not see each other's file locks, so it could not cover both |
+| One queue for all solvers of a host | Failed five reviews, see [idea 2](#2-shorten-the-waits-between-batches). macOS and the Linux VM of Docker Desktop do not see each other's file locks, so it could not cover both |
 
 Two caches are forbidden, however well they would work. The repeats of a loop and the fresh solve at the end of a
 verification must run again. They are the evidence that the result repeats.
@@ -179,7 +197,7 @@ verification must run again. They are the evidence that the result repeats.
    813 s at 4 slots. #52 runs whole sibling loops in the workers again: 700 s, same report. `pump`, corner
    `unplugged`, took 181 s before #52 and 167 s after it.
 4. All 108 transfer cases, with one worker and with many: `python -m tracecad.garage_transfer --workers N`.
-5. Kill the coordinator of a study or gate with `SIGKILL`. After five seconds no worker, solver or scratch folder
-   is left. Coupled runs have no such guard today: a killed one can leave a solver until its CPU limit, and an
-   emulator container for up to 130 s.
-6. Run the tests with [CI's solver build](simulation.md#four-solver-builds-and-none-stands-for-the-others).
+5. Kill the coordinator while a study, gate or native moved solve is running. Check that its workers, solvers and
+   scratch folders go away. Other stages of a coupled run have their own limits; a killed coordinator can leave an
+   emulator container running for up to 130 s.
+6. Run the tests with [CI's solver build](simulation.md#solver-builds-and-none-stands-for-the-others).

@@ -940,9 +940,12 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
     repo_root = Path(__file__).resolve().parents[1]
     caller_tmp = tmp_path / "caller_tmp"
     caller_tmp.mkdir()
+    wait_limit_s = 30.0
     caller_code = (
         "import tracecad.lab_garage as garage\n"
         f"garage.shutil.which = lambda name: {str(fake_ngspice)!r} if name == 'ngspice' else None\n"
+        "_run = garage.subprocess.run\n"
+        f"garage.subprocess.run = lambda *a, **kw: _run(*a, **{{**kw, 'timeout': {wait_limit_s}}})\n"
         "garage.solve('tran 0.01 1 0 0.1 uic', 1.0, timeout=1.0)\n"
     )
     caller = subprocess.Popen(
@@ -954,7 +957,7 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
     )
     solver_pid = None
     try:
-        appear_deadline = time.monotonic() + 10.0
+        appear_deadline = time.monotonic() + wait_limit_s
         while not pid_file.exists():
             assert caller.poll() is None, "caller exited before solver wrote its PID"
             assert time.monotonic() < appear_deadline, "timed out waiting for solver PID file"
@@ -962,18 +965,21 @@ def test_sigkilled_caller_leaves_no_unbounded_ngspice_orphan(tmp_path):
         solver_pid = int(pid_file.read_text(encoding="ascii").strip())
         assert solver_pid != caller.pid
         os.kill(caller.pid, signal.SIGKILL)
-        caller.wait(timeout=5.0)
+        caller.wait(timeout=wait_limit_s)
         assert caller.returncode == -signal.SIGKILL
 
-        # The kernel counts processor time, 1 s here. A busy machine takes far longer to give that much.
-        orphan_deadline = time.monotonic() + 60.0
+        # RLIMIT_CPU counts processor time; VM stalls and piped crash handlers (apport waits up to 30 s on its lock) add wall time.
+        orphan_limit_s = 60.0
+        kill_started = time.monotonic()
+        orphan_deadline = kill_started + orphan_limit_s
         while _process_alive(solver_pid) and time.monotonic() < orphan_deadline:
             time.sleep(0.02)
-        assert not _process_alive(solver_pid), f"orphaned solver PID {solver_pid} has no limit"
+        elapsed = time.monotonic() - kill_started
+        assert not _process_alive(solver_pid), f"orphaned solver PID {solver_pid} survived {elapsed:.2f}s"
     finally:
         if caller.poll() is None:
             caller.kill()
-            caller.wait(timeout=5.0)
+            caller.wait(timeout=wait_limit_s)
         if solver_pid is not None and _process_alive(solver_pid):
             try:
                 os.kill(solver_pid, signal.SIGKILL)

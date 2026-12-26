@@ -17,12 +17,12 @@ import signal
 import tempfile
 import threading
 import time
-from collections import deque
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from itertools import islice
 from multiprocessing.connection import Connection, wait
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 _START_LIMIT_S = 60.0
 _GUARD_PERIOD_S = 0.05
@@ -41,33 +41,86 @@ class Ending:
     reason: str = ""
 
 
+class Crew:
+    """Workers for one `work`, started when an item needs one and kept from one batch to the next."""
+
+    def __init__(self, work: Callable[[Any], Any], workers: int, timeout_s: float):
+        self._work, self._workers, self._timeout_s = work, workers, timeout_s
+        # An interrupt can come between any two steps, so a worker joins its next list before it leaves the last one.
+        self._busy: list[_Worker] = []
+        self._idle: list[_Worker] = []
+        self._running = self._closed = False
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def run(self, items: Iterable[Any]) -> Iterator[Ending]:
+        """Yield the endings of one batch as they arrive; closing the iterator ends the workers that are still busy."""
+        if self._closed or self._running:
+            raise RuntimeError("the crew is closed" if self._closed else "the crew is already running a batch")
+        waiting = iter(items)
+        try:
+            self._running = True
+            while True:
+                for item in islice(waiting, self._workers - len(self._busy)):
+                    self._engage().assign(item)
+                if not self._busy:
+                    break
+                wait([worker.link for worker in self._busy],
+                     max(0.0, min(worker.deadline for worker in self._busy) - time.monotonic()))
+                for worker in tuple(self._busy):
+                    ending = worker.advance()
+                    if ending is None:
+                        continue
+                    if ending.failure:
+                        worker.end()
+                    else:
+                        self._idle.append(worker)
+                    self._busy.remove(worker)
+                    yield ending
+                    if self._closed:
+                        raise RuntimeError("the crew is closed")
+        finally:
+            _end_all(self._busy)
+            self._running = False
+
+    def close(self) -> None:
+        """End every worker and remove its temporary files."""
+        self._closed = True
+        _end_all(self._busy)
+        _end_all(self._idle)
+
+    def _engage(self) -> "_Worker":
+        """Make a living idle worker busy, or else a fresh one."""
+        while self._idle:
+            worker = self._idle[-1]
+            if worker.is_idle():
+                self._busy.append(worker)
+                self._idle.pop()
+                return worker
+            worker.end()
+            self._idle.pop()
+        self._busy.append(_Worker(self._work, self._timeout_s))
+        return self._busy[-1]
+
+
+def _end_all(workers: "list[_Worker]") -> None:
+    while workers:
+        workers[-1].end()
+        workers.pop()
+
+
 def supervise(work: Callable[[Any], Any], items: Sequence[Any], workers: int, timeout_s: float) -> Iterator[Ending]:
     """Yield the endings as they arrive; closing the iterator ends every worker.
 
     The workers import `work`, which must not return None. `timeout_s` bounds the work on one
     item, without the start of its worker.
     """
-    waiting, busy, idle = deque(items), [], []
-    try:
-        while waiting or busy:
-            while waiting and len(busy) < workers:
-                worker = idle.pop() if idle else _Worker(work, timeout_s)
-                worker.assign(waiting.popleft())
-                busy.append(worker)
-            wait([worker.link for worker in busy], max(0.0, min(worker.deadline for worker in busy) - time.monotonic()))
-            for worker in tuple(busy):
-                ending = worker.advance()
-                if ending is None:
-                    continue
-                if ending.failure:
-                    worker.end()
-                else:
-                    idle.append(worker)
-                busy.remove(worker)
-                yield ending
-    finally:
-        for worker in (*busy, *idle):
-            worker.end()
+    with Crew(work, workers, timeout_s) as crew:
+        yield from crew.run(items)
 
 
 class _Worker:
@@ -81,9 +134,17 @@ class _Worker:
         self._timeout_s = timeout_s
         self._scratch = tempfile.TemporaryDirectory(prefix="trace-matrix-", ignore_cleanup_errors=True)
         self._process = context.Process(target=_serve, args=(work, link, lifeline, self._scratch.name, timeout_s), daemon=True)
-        self._process.start()
-        link.close()
-        lifeline.close()
+        try:
+            self._process.start()
+            link.close()
+            lifeline.close()
+        except BaseException:
+            self.end()
+            raise
+
+    def is_idle(self) -> bool:
+        """Whether the worker still lives and has nothing to say. The end of its process closes the link."""
+        return self._process.is_alive() and not self.link.poll()
 
     def assign(self, item: Any) -> None:
         self._item, self._assigned = item, time.monotonic()
@@ -100,12 +161,13 @@ class _Worker:
         return self._failed("no answer from its worker")
 
     def end(self) -> None:
-        """Kill everything that the worker started and remove what it left."""
-        try:
-            os.killpg(self._process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            self._process.kill()  # It has not made its own group yet, or nothing of the group is left.
-        self._process.join()
+        """Kill everything that the worker started and remove what it left. Calling it again does no harm."""
+        if self._process.pid is not None:  # Its start can fail.
+            try:
+                os.killpg(self._process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                self._process.kill()  # It has not made its own group yet, or nothing of the group is left.
+            self._process.join()
         self.link.close()
         self._lifeline.close()
         self._scratch.cleanup()

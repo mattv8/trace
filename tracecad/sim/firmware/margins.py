@@ -23,11 +23,13 @@ from bisect import bisect_left
 from collections import defaultdict, deque
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import closing
 from dataclasses import dataclass, replace
 from itertools import batched
 
+from ..supervision import Crew, Ending
 from .chip import ChipBoundary, Kind, Step, moved
-from .corner import AT_A_TIME, Comparison, Loops, checks, other_edges
+from .corner import AT_A_TIME, Comparison, Loops, _MovedSolve, checks, other_edges
 from .distances import Errors, shown_errors, too_small, whole_error
 from .history import (
     ENABLE,
@@ -376,6 +378,9 @@ class Margins:
         if self._loops.reasons or not items:
             return
         staged_items, unique_tasks = self._stage(items, base)
+        if (crew := self._loops.moved_crew) is not None:
+            self._run_in_processes(staged_items, unique_tasks, crew)
+            return
         width = min(self._loops.coupling["budget"]["solvers"], len(unique_tasks))
         if width < 2:
             self._commit_all(staged_items, self._run_chunk_inline)
@@ -533,6 +538,44 @@ class Margins:
         failed = next((task.error for task in tasks if task.error is not None), None)
         if failed is not None:
             raise failed
+
+    def _run_in_processes(self, staged: Sequence[_StagedItem], tasks: Sequence[_MoveTask], crew: Crew) -> None:
+        def orders() -> Iterator[tuple[int, _MovedSolve]]:
+            for index, task in enumerate(tasks):
+                try:
+                    order = self._loops.move_order(task.item, task.variant)
+                except Exception as error:  # noqa: BLE001 - re-raised at chunk commit in index order
+                    task.error, task.done = error, True
+                else:
+                    yield index, order
+
+        def receive(ending: Ending) -> None:
+            index, _ = ending.item
+            task = tasks[index]
+            if ending.failure:
+                raise RuntimeError(f"corner {self._loops.corner}, move {index + 1} ({task.variant.name}): "
+                                   f"moved solve worker {ending.failure}: {ending.reason}")
+            if isinstance(ending.reply, ValueError):
+                task.error = ending.reply
+            else:
+                observation, task.receipt = ending.reply
+                task.closure = replace(task.item.closure, observation=observation)
+            task.done = True
+
+        pending = orders()
+        with closing(crew.run(pending)) as endings:
+            def commit_chunk(chunk: Sequence[_MoveTask]) -> None:
+                while any(not task.done for task in chunk):
+                    ending = next(endings, None)
+                    if ending is None:
+                        break  # The last orders may have failed during preparation.
+                    receive(ending)
+                self._finish_chunk(chunk)
+
+            self._commit_all(staged, commit_chunk)
+            pending.close()
+            for ending in endings:
+                receive(ending)
 
     def _run_windowed(self, staged_items: Sequence[_StagedItem], unique_tasks: Sequence[_MoveTask],
                       pool: ThreadPoolExecutor, width: int) -> None:

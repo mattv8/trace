@@ -230,7 +230,7 @@ def test_decks_handles_contended_concurrent_reads_and_writes(monkeypatch):
     identity = ("solver", 7)
     workers = 8
     ops_per_worker = 150
-    barrier = Barrier(workers, timeout=5.0)
+    barrier = Barrier(workers, timeout=30.0)
 
     def expected_vector(slot: int) -> list[float]:
         return [-0.0, 0.0, float(slot), float(slot) + 0.25, -float(slot) - 0.5]

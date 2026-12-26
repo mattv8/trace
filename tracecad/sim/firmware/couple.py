@@ -8,7 +8,15 @@ it takes from the declaration without any proof stands beside the verdict, under
 from collections.abc import Callable, Sequence
 
 from .circuit import BenchCircuit, select
-from .corner import Comparison, IncompleteObservation, Loops, Setup, checks, digest
+from .corner import (
+    BenchSetup,
+    Comparison,
+    IncompleteObservation,
+    Loops,
+    Setup,
+    checks,
+    digest,
+)
 from .coupling_contracts import Coupling
 from .history import NS, Event
 from .loop import Closure, Guest
@@ -143,7 +151,11 @@ def corner_names(design: dict, coupling: dict) -> list[str]:
 
 
 def couple(design: dict, guest: Guest, *, coupling_id: str | None = None, corners: Sequence[str] | None = None) -> dict:
-    """Run one declared coupling of a design at the named corners of its bench, or at all of them."""
+    """Run one declared coupling at the named bench corners, or at all of them.
+
+    From Python, call this from a script file guarded by `if __name__ == "__main__"` so
+    the native solver's workers can start. Benches using imported models stay in threads.
+    """
     coupling = Coupling.model_validate(select(design, coupling_id)).model_dump(exclude_none=True)
     names = corners or corner_names(design, coupling)
     horizons = {BenchCircuit(design, coupling, name).horizon_s for name in names}
@@ -151,7 +163,7 @@ def couple(design: dict, guest: Guest, *, coupling_id: str | None = None, corner
     def circuit_for(corner: str) -> Callable[[Variant], BenchCircuit]:
         return lambda variant: BenchCircuit(design, coupling, corner, variant)
 
-    return couple_corners({name: Setup(coupling, guest, circuit_for(name)) for name in names}, horizons.pop())
+    return couple_corners({name: BenchSetup(coupling, guest, circuit_for(name), name) for name in names}, horizons.pop())
 
 
 if __name__ == "__main__":

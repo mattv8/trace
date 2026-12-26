@@ -1079,9 +1079,13 @@ def test_cli_preserves_ambient_gate_environment(
     })
     problem = Problem("probe", plan, (Objective("x", "minimum", 0.0),), _ambient_env_probe)
     sizes.clear()
+    monkeypatch.setattr(
+        matrix, "Crew",
+        lambda work, workers, timeout_s: sizes.append(workers) or supervision.Crew(work, workers, timeout_s),
+    )
     monkeypatch.setattr(host, "solver_lanes", lambda: 128)
     assert study_command.execute(problem, study_options) == 0
-    assert sizes and set(sizes) == {64}
+    assert sizes == [64]
     assert {key: os.environ.get(key, "unset") for key in settings} == settings
 
     # execute() also accepts a caller-built Namespace. Only None means auto.
