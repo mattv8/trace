@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { eventsAt, laneKey, lastEvents, timeAfter } from './pinRecord'
+import { eventsAt, laneKey, lastEvents, timeAfter, timeBefore } from './pinRecord'
 import { RecordReader } from './recordReader'
 import { busyRecord, recordServer } from './recordTestServer'
 
@@ -171,6 +171,21 @@ describe('reading a long record', () => {
     events.push(...all.filter(event => event.at_ns >= 150 * S && event.at_ns < 300 * S))
     reader.want({ part: range(100, 200), placeNs: null, reachedNs: 300 * S, count: 2 })
     await vi.waitFor(() => expect(known()).toBeGreaterThan(200 * S))
+  })
+
+  it('keeps little of a place where very many events came at once, and knows what is before, at and after it', async () => {
+    const change = (at_ns: number, index: number) => ({ at_ns, kind: 'gpio', gpio: index % 5, level: index % 2 })
+    const ties = Array.from({ length: 30_000 }, (_, index) => change(50 * S, index))
+    const events = [change(20 * S, 7), ...ties, change(70 * S, 0)]
+    const reader = new RecordReader(recordServer(events), () => {})
+    reader.want({ part: null, placeNs: 50 * S, reachedNs: END, count: events.length })
+    await vi.waitFor(() => expect(reader.place(50 * S)).toBeDefined())
+    const place = reader.place(50 * S)!
+    expect(place.events.length).toBeLessThan(1000)
+    expect(eventsAt(place, 50 * S)).toEqual(expect.arrayContaining(ties.slice(-5)))
+    expect(eventsAt(place, 50 * S)).toHaveLength(5)
+    expect(timeBefore(place, 50 * S)).toBe(20 * S)
+    expect(timeAfter(place, 50 * S)).toBe(70 * S)
   })
 
   it('forgets a failure as soon as something else is wanted', async () => {

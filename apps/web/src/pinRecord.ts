@@ -93,13 +93,13 @@ function knownUntil(page: FirmwareTrace, reachedNs: number): number {
 type LoadRange = { fromNs: number; toNs: number; reachedNs: number }
 
 /** All events from one time up to and including another, or up to the time the record has reached. Null if there are more than `most`. */
-export async function loadStretch(source: RecordSource, { fromNs, toNs, reachedNs }: LoadRange, signal: AbortSignal, most = Infinity): Promise<Stretch | null> {
+export async function loadStretch(source: RecordSource, { fromNs, toNs, reachedNs }: LoadRange, signal: AbortSignal, most: number): Promise<Stretch | null> {
   const page = await source.from(fromNs, signal)
   const first: Stretch = { fromNs, knownNs: knownUntil(page, reachedNs), state: page.state ?? [], events: page.events, next: page.next, more: page.more }
   return first.more && first.knownNs <= toNs ? extendStretch(source, first, { toNs, reachedNs }, signal, most) : first
 }
 
-export async function extendStretch(source: RecordSource, stretch: Stretch, { toNs, reachedNs }: Omit<LoadRange, 'fromNs'>, signal: AbortSignal, most = Infinity): Promise<Stretch | null> {
+export async function extendStretch(source: RecordSource, stretch: Stretch, { toNs, reachedNs }: Omit<LoadRange, 'fromNs'>, signal: AbortSignal, most: number): Promise<Stretch | null> {
   const pages = [stretch.events]
   let count = stretch.events.length
   let last: FirmwareTrace | undefined
@@ -110,6 +110,21 @@ export async function extendStretch(source: RecordSource, stretch: Stretch, { to
     last = page
   }
   return last ? { ...stretch, events: pages.flat(), knownNs: knownUntil(last, reachedNs), next: last.next, more: last.more } : stretch
+}
+
+/** What holds at a time and what comes next. Of the events at the very time, which may be very many, only the last of every lane are kept. */
+export async function loadPlace(source: RecordSource, ns: number, reachedNs: number, signal: AbortSignal): Promise<Stretch> {
+  const first = await source.from(ns, signal)
+  let { events } = first
+  let last = first
+  if (first.more && lastEventTime(events) <= ns) {
+    for await (const page of pagesUntil(source, first.next, ns, signal)) {
+      const count = countUntil(page.events, ns)
+      events = [...lastEvents(page.events.slice(0, count), events), ...page.events.slice(count)]
+      last = page
+    }
+  }
+  return { fromNs: ns, knownNs: knownUntil(last, reachedNs), state: first.state ?? [], events, next: last.next, more: last.more }
 }
 
 /** Pages behind a cursor, until every event at or before a time was read. */
@@ -124,15 +139,8 @@ async function* pagesUntil(source: RecordSource, cursor: number, toNs: number, s
   } while (page.more && lastEventTime(page.events) <= toNs)
 }
 
-/** Many events may lie at the very time, so their pages are read to the end, but not kept. */
 async function closingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {
-  const first = await source.from(ns, signal)
-  const until = (events: FirmwareEvent[]) => events.slice(0, countUntil(events, ns))
-  let state = lastEvents(until(first.events), first.state)
-  if (first.more && lastEventTime(first.events) <= ns) {
-    for await (const page of pagesUntil(source, first.next, ns, signal)) state = lastEvents(until(page.events), state)
-  }
-  return { seq: Infinity, at_ns: ns, state }
+  return { seq: Infinity, at_ns: ns, state: eventsAt(await loadPlace(source, ns, ns, signal), ns) }
 }
 
 async function openingMark(source: RecordSource, ns: number, signal: AbortSignal): Promise<FirmwareMark> {

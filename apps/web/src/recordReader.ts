@@ -1,5 +1,5 @@
 import type { TimeRange } from './pinDrawing'
-import { covers, extendStretch, loadOverview, loadStretch, MOST_EVENTS, timeAfter, type Overview, type RecordSource, type Stretch } from './pinRecord'
+import { covers, extendStretch, loadOverview, loadPlace, loadStretch, MOST_EVENTS, timeAfter, type Overview, type RecordSource, type Stretch } from './pinRecord'
 
 const MOST_PLACES = 24
 const MOST_PARTS = 8
@@ -115,8 +115,8 @@ export class RecordReader {
   private placeTask(ns: number): Task {
     return { key: `place ${ns}`, load: async () => {
       const { reachedNs, count } = this.wanted
-      const piece = await loadStretch(this.source, { fromNs: ns, toNs: ns, reachedNs }, this.abort.signal)
-      if (piece) this.places = [{ piece, reachedNs, count }, ...this.places.filter(other => other.piece.fromNs !== ns)].slice(0, MOST_PLACES)
+      const piece = await loadPlace(this.source, ns, reachedNs, this.abort.signal)
+      this.places = [{ piece, reachedNs, count }, ...this.places.filter(other => other.piece.fromNs !== ns)].slice(0, MOST_PLACES)
     } }
   }
 

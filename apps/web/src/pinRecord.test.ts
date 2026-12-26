@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { FirmwareEvent } from './firmwareLive'
-import { covers, eventsAt, extendOverview, extendStretch, inOrder, laneKey, lastEvents, loadOverview, loadStretch, timeAfter, timeBefore, type Stretch } from './pinRecord'
+import { covers, eventsAt, extendOverview, extendStretch, inOrder, laneKey, lastEvents, loadOverview, loadPlace, loadStretch, MOST_EVENTS, timeAfter, timeBefore, type Stretch } from './pinRecord'
 import { busyRecord, recordServer } from './recordTestServer'
 
 const S = 1_000_000_000
@@ -13,17 +13,17 @@ describe('a stretch of the record', () => {
     const server = recordServer(events)
     for (let index = 0; index <= 200; index++) {
       const placeNs = Math.floor(index * 6.0001 * S) % (1200 * S)
-      const stretch = await loadStretch(server, { fromNs: placeNs, toNs: placeNs, reachedNs: 1200 * S }, signal) as Stretch
+      const stretch = await loadPlace(server, placeNs, 1200 * S, signal)
       expect(covers(stretch, placeNs)).toBe(true)
       const byLane = (list: FirmwareEvent[]) => new Map(list.map(event => [laneKey(event), event]))
       expect(byLane(eventsAt(stretch, placeNs))).toEqual(byLane(lastEvents(events.filter(event => event.at_ns <= placeNs))))
     }
   })
 
-  it('reads on until every event at the place is known', async () => {
+  it('reads on past every event at the place, and keeps the last of them', async () => {
     const events = [gpio(1, 0), ...Array.from({ length: 1500 }, (_, index) => gpio(7, index % 2)), gpio(9, 1)]
-    const stretch = await loadStretch(recordServer(events), { fromNs: 7, toNs: 7, reachedNs: 10 }, signal) as Stretch
-    expect(stretch.events.filter(event => event.at_ns === 7)).toHaveLength(1500)
+    const stretch = await loadPlace(recordServer(events), 7, 10, signal)
+    expect(stretch.events.filter(event => event.at_ns === 7)).toEqual([events[1500]])
     expect(eventsAt(stretch, 7)).toEqual([events[1500]])
   })
 
@@ -36,9 +36,9 @@ describe('a stretch of the record', () => {
   it('goes on where it ended when the run went on', async () => {
     const events = [gpio(1, 0), gpio(5, 1)]
     const server = recordServer(events)
-    const stretch = await loadStretch(server, { fromNs: 0, toNs: 9, reachedNs: 6 }, signal) as Stretch
+    const stretch = await loadStretch(server, { fromNs: 0, toNs: 9, reachedNs: 6 }, signal, MOST_EVENTS) as Stretch
     events.push(gpio(8, 0))
-    const longer = await extendStretch(server, stretch, { toNs: 9, reachedNs: 9 }, signal) as Stretch
+    const longer = await extendStretch(server, stretch, { toNs: 9, reachedNs: 9 }, signal, MOST_EVENTS) as Stretch
     expect(longer.events).toEqual(events)
     expect(longer.knownNs).toBe(9)
     expect(server.requests).toEqual(['from 0', 'after 2'])
@@ -55,7 +55,7 @@ describe('a stretch of the record', () => {
     const abort = new AbortController()
     const server = recordServer(busyRecord(50_000, 1200 * S))
     const after = async (cursor: number) => { abort.abort(); return server.after(cursor, signal) }
-    await expect(loadStretch({ ...server, after }, { fromNs: 0, toNs: 1200 * S, reachedNs: 1200 * S }, abort.signal)).rejects.toThrow()
+    await expect(loadStretch({ ...server, after }, { fromNs: 0, toNs: 1200 * S, reachedNs: 1200 * S }, abort.signal, Infinity)).rejects.toThrow()
     expect(server.requests).toEqual(['from 0', 'after 512'])
   })
 
