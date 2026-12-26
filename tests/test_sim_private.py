@@ -2,6 +2,7 @@
 
 import json
 import os
+from types import SimpleNamespace
 
 import pytest
 
@@ -99,7 +100,7 @@ def test_private_model_mismatch_blocks_execution(private_circuit, monkeypatch, m
     assert_private_definition_absent(manifest, info, result)
 
 
-def test_private_model_runs_only_in_opted_in_isolated_image(private_circuit):
+def test_private_model_runs_only_in_opted_in_isolated_image(private_circuit, tmp_path):
     if not os.environ.get("TRACE_NGSPICE_IMAGE"):
         pytest.skip("set TRACE_NGSPICE_IMAGE to a local Docker image ID to opt in")
     design, manifest = private_circuit
@@ -111,3 +112,7 @@ def test_private_model_runs_only_in_opted_in_isolated_image(private_circuit):
     assert "D1" in result["coverage"]["unverified"]
     assert_private_definition_absent(manifest, service.inspect_design(design),
                                      service.compile_report(design, {"bench": "bias"}), result)
+    folder = tmp_path / "run"
+    folder.mkdir()
+    allowance = SimpleNamespace(directory=folder, memory_bytes=1 << 30, tick=lambda reached, can_pause: True)
+    assert service.run(design, {"bench": "bias"}, allowance) == result
