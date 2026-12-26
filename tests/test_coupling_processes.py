@@ -362,8 +362,10 @@ def test_later_moves_use_their_own_history_in_a_persistent_worker(replace_dead_w
 def test_interrupted_moved_solve_leaves_no_process_or_scratch(stop, tmp_path):
     ledger = tmp_path / "solves"
     code = (
+        "import signal\n"
         "from pathlib import Path\n"
         "from test_coupling_processes import _HangingBench, _report\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
         f"_report(_HangingBench, 1, Path({str(ledger)!r}))\n"
     )
     env = {**os.environ, "PYTHONPATH": f"{ROOT}:{ROOT / 'tests'}"}

@@ -36,7 +36,7 @@ Gains marked *estimated* follow from the measurements above and were not tried.
 
 | # | Idea | Helps | Gain | Risk |
 |---|---|---|---|---|
-| 1 | [Move Python work out of the threads](#1-move-python-work-out-of-the-threads) | `pump` | 1.3x to 2x at 4 to 8 slots, estimated | medium |
+| 1 | [Move Python work out of the threads](#1-move-python-work-out-of-the-threads) | `pump` | 1.25× at 4 slots, 1.44× at 8, measured | more memory |
 | 2 | [Shorten the waits between batches](#2-shorten-the-waits-between-batches) | studies with many workers | unknown | high |
 | 3 | [Give large boards more cores](#3-give-large-boards-more-cores) | packaged board | 2 h to about 1 h at 16 slots, estimated | none, no code |
 | 4 | [Cheaper formulas in the part models](#4-cheaper-formulas-in-the-part-models) | every garage run | 16 % once, measured; more is unknown | high |
@@ -44,23 +44,29 @@ Gains marked *estimated* follow from the measurements above and were not tried.
 
 ### 1. Move Python work out of the threads
 
-The solves of a corner run in threads. The solver is a process of its own, but reading its output, looking for
-threshold crossings and checking the samples hold the interpreter lock.
+One persistent `Crew` per declared bench corner runs the margin moves that use native ngspice. Workers read
+the output, find threshold crossings and judge checks before returning the observation without samples. The
+coordinator commits moves in the original order. Loops that need their samples, the repeats and the final
+fresh solve keep running where they did before. Imported models stay in threads for solver-container cleanup.
 
-| Per `pump` solve, 5 MiB of text | Seconds |
-|---|---:|
-| `ChipBoundary.observe`, crossings of supply and pins | 0.18 |
-| `_parse_raw` | 0.08 |
-| Building and checking the deck | 0.03 |
-| Everything else | 0.07 |
+- **Measured:** `pump/unplugged` took 160.35 → 128.76 s at 4 slots and 149.26 → 103.61 s at 8 (M5 Max,
+  ngspice 47). At 1 slot it took 330.02 → 317.02 s. Both sides started together on the same Mac for each pair;
+  the slower side was the only one of the pair running at the end. Reports are byte-identical at 1, 2, 4 and
+  8 slots. A four-slot Linux job with ngspice 45.2 ran old, new, new, old; all four reports matched.
+- **What waits now:** at 4/8 slots the branch spends 33.56/30.36 s in the emulator, 24.44/26.04 s in solves
+  that return samples and 67.52/43.59 s in the moved phase, including 61.60/36.44 s of coordinator wait.
+  At 8 slots, the emulator and solves that need samples together take over half the wall time. The `oscillator`
+  gains little: the emulator takes 70% at one slot and 81% at four.
+- **Memory:** the 8-slot Mac process tree peaked at about 633 MiB before and 1,282 MiB with workers, separate
+  from QEMU. A repeat measured 596 → 1,212 MiB and a largest worker of 115 MiB. Replaying 16 pump moves
+  with 8 workers in the 2 GiB Trace container peaked at 580 MiB, with no memory-limit events.
+- **Failure:** a worker killed during an assigned move, missing the 60 s start acknowledgement, or exceeding
+  the case deadline ends the run with an error naming the corner and move. The deadline allows ten ngspice calls
+  at 120 s each and the same time again for reading and checks. A worker found dead before assignment is replaced.
 
-- **The opening:** 87 % of all solves in `pump`, corner `weak`, and 97 % in the packaged board are margin moves,
-  `Loops.solve_moved`. They return a closure without samples. A worker process would send back kilobytes instead
-  of megabytes. Loops from which others start need their samples and can stay in threads.
-- **Traps:** a worker must die with its parent, so build on `sim/supervision.py`. Threads and `fork` do not mix on
-  macOS. The cached solver version belongs to one process ID. Budget 120 to 200 MB per worker: as Python numbers,
-  4 MiB of text take many times that.
-- **Expected:** `nominal` 10 to 12 instead of 15.7 minutes at 4 slots, `weak` about 1 h instead of 2 h 5 min at 8.
+On this Mac with ngspice 47, `pump/nominal` ends inconclusive on both revisions, with equal reports, before
+any margin move. Three packaged-board moves took 59.53 → 59.73 s including process startup and teardown,
+with the same decks and waveforms.
 
 ### 2. Shorten the waits between batches
 
@@ -181,7 +187,7 @@ verification must run again. They are the evidence that the result repeats.
    813 s at 4 slots. #52 runs whole sibling loops in the workers again: 700 s, same report. `pump`, corner
    `unplugged`, took 181 s before #52 and 167 s after it.
 4. All 108 transfer cases, with one worker and with many: `python -m tracecad.garage_transfer --workers N`.
-5. Kill the coordinator of a study or gate with `SIGKILL`. After five seconds no worker, solver or scratch folder
-   is left. Coupled runs have no such guard today: a killed one can leave a solver until its CPU limit, and an
-   emulator container for up to 130 s.
+5. Kill the coordinator while a study, gate or native moved solve is running. Check that its workers, solvers and
+   scratch folders go away. Other stages of a coupled run have their own limits; a killed coordinator can leave an
+   emulator container running for up to 130 s.
 6. Run the tests with [CI's solver build](simulation.md#four-solver-builds-and-none-stands-for-the-others).
