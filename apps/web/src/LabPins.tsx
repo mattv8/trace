@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { FirmwareMark } from './firmwareLive'
-import { buildLanes, laneWord, levelAt, levelWord, partLengths, partWord, seconds, ticks, voltageAt, LIVE_WINDOW_NS, type PinEvent, type PinLabel, type PinLevel, type PinMode, type PinPicture } from './labPins'
+import { buildLanes, laneWord, levelAt, levelWord, partLengths, partWord, seconds, ticks, voltageAt, LIVE_WINDOW_NS, type PinEvent, type PinLabel, type PinLevel, type PinMode, type PinPicture, type RecordState } from './labPins'
 import { digitalPath, drawEvents, drawMarks, eventsAtMarks, laneX, NARROWEST_CHANGE_PX, voltagePath, type LaneDrawing, type TimeRange } from './pinDrawing'
 import { countUntil, eventsAt, timeAfter, timeBefore, type Stretch } from './pinRecord'
 import './LabPins.css'
 
 type Props = {
+  recordState: RecordState
   mode: PinMode
   /** The end of the time axis, and how far the record goes on it. */
   axisNs: number
@@ -72,11 +73,18 @@ function useLaneWidth() {
   return { section, width }
 }
 
+function wordsWithoutLanes({ recordState, mode }: Pick<Props, 'recordState' | 'mode'>): string {
+  if (recordState === 'loading') return 'Loading the record…'
+  if (recordState === 'failed') return 'The record could not be loaded.'
+  return mode === 'ended' ? 'No pin changes recorded.' : 'Nothing is recorded yet.'
+}
+
 export function LabPins(props: Props) {
-  if (props.reachedNs || props.picture.events.length) return <PinLanes {...props} />
-  return <section id="firmware-gpio-lanes" className="panel" aria-labelledby="firmware-pins-title">
+  const { recordState, reachedNs, picture, isLoading } = props
+  if (recordState === 'known' && (reachedNs || picture.events.length)) return <PinLanes {...props} />
+  return <section id="firmware-gpio-lanes" className="panel" aria-labelledby="firmware-pins-title" aria-busy={isLoading || undefined}>
     <h3 id="firmware-pins-title" className="section-title">Pins</h3>
-    <p className="empty-state" data-inline>{props.mode === 'ended' ? 'No pin changes recorded.' : 'Nothing is recorded yet.'}</p>
+    <p className="empty-state" data-inline>{wordsWithoutLanes(props)}</p>
   </section>
 }
 

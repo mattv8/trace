@@ -2,6 +2,9 @@ import { groupVisibleEvents, type FirmwareEvent, type FirmwareMark } from './fir
 import type { TimeRange } from './pinDrawing'
 import { laneKey } from './pinRecord'
 
+/** Whether anything is known of what a run recorded. */
+export type RecordState = 'loading' | 'failed' | 'known'
+
 export type PinEvent = FirmwareEvent & { pin?: number; mv?: number }
 export type PinLevel = 0 | 1 | 'Z' | 'X'
 export type PinLabel = { name: string; kind?: 'led' | 'relay' | 'button'; active?: 0 | 1 }

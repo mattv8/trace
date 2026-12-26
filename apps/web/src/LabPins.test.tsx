@@ -12,7 +12,7 @@ function ofEvents(events: PinEvent[], reachedNs = 9 * S) {
   return { picture: { marks: [], events, knownNs: reachedNs }, around: { fromNs: 0, knownNs: Infinity, state: [], events, next: 0, more: false } }
 }
 const props = {
-  ...ofEvents(events), mode: 'ended' as const, axisNs: 9 * S, reachedNs: 9 * S, range: { fromNs: 0, toNs: 9 * S }, position: null, partNs: 0,
+  recordState: 'known' as const, ...ofEvents(events), mode: 'ended' as const, axisNs: 9 * S, reachedNs: 9 * S, range: { fromNs: 0, toNs: 9 * S }, position: null, partNs: 0,
   recordMarks: [], isRevealed: true, isNextKnown: true, isLoading: false, hasProblem: false, isPartCut: false,
   onPosition: () => {}, onPart: () => {}, onRetry: () => {}, labels: { '25': { name: 'Lamp' } },
 }

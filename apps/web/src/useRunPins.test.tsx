@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from './api'
 import type { FirmwareRun } from './firmwareLive'
 import { LabPins } from './LabPins.tsx'
+import { newSession, type LiveSession } from './liveSession'
 import { loadOverview, type RecordSource } from './pinRecord'
 import { busyRecord, recordServer } from './recordTestServer'
 import type { RunRecord } from './runData'
@@ -18,7 +19,7 @@ function runOf(status: string, end_ns: number): FirmwareRun {
 }
 
 function Pins({ status, reachedNs }: { status: string; reachedNs: number }) {
-  const { placeNs: _place, ...pins } = useRunPins({ api, name: 'p', run: runOf(status, 10 * S), record: { reachedNs, events }, session: null, position: 2 * S, partNs: 0 })
+  const { placeNs: _place, ...pins } = useRunPins({ api, name: 'p', run: runOf(status, 10 * S), record: { reachedNs, events }, hasFailed: false, session: null, position: 2 * S, partNs: 0 })
   return <LabPins {...pins} position={2 * S} onPosition={() => {}} partNs={0} onPart={() => {}} labels={{}} />
 }
 
@@ -30,6 +31,46 @@ it('draws an open run up to the chip time it reached, wherever the place is', ()
 
 it('draws an ended run up to the place, as ever', () => {
   expect(renderToStaticMarkup(<Pins status="unknown" reachedNs={10 * S} />)).toContain('d="M 0 28 H 200 V 28"')
+})
+
+describe('a record of which nothing is loaded', () => {
+  function shown({ status = 'unknown', hasFailed = false, session = null, events: loaded }: { status?: string; hasFailed?: boolean; session?: LiveSession | null; events?: typeof events }) {
+    const result = { html: '', around: false, isLoading: false }
+    const Opened = () => {
+      const { placeNs: _place, ...pins } = useRunPins({ api, name: 'p', run: runOf(status, 10 * S), record: loaded ? { reachedNs: loaded.length ? 10 * S : 0, events: loaded } : null, hasFailed, session, position: null, partNs: 0 })
+      Object.assign(result, { around: !!pins.around, isLoading: pins.isLoading })
+      return <LabPins {...pins} position={null} onPosition={() => {}} partNs={0} onPart={() => {}} labels={{}} />
+    }
+    result.html = renderToStaticMarkup(<Opened />)
+    return result
+  }
+
+  it.each(['running', 'unknown', 'pass'])('says that it loads the record of a run that is %s, and nothing about its pins', status => {
+    const { html, around, isLoading } = shown({ status })
+    expect(html).toContain('Loading the record…')
+    expect(html).toContain('aria-busy="true"')
+    expect(html).not.toContain('No pin changes')
+    expect(html).not.toContain('<button')
+    expect({ around, isLoading }).toEqual({ around: false, isLoading: true })
+  })
+
+  it('says that there are no changes once that is known', () => {
+    const { html, around, isLoading } = shown({ events: [] })
+    expect(html).toContain('No pin changes recorded.')
+    expect(html).not.toContain('aria-busy')
+    expect({ around, isLoading }).toEqual({ around: true, isLoading: false })
+    expect(shown({ status: 'running', events: [] }).html).toContain('Nothing is recorded yet.')
+    expect(shown({ status: 'queued' }).html).toContain('Nothing is recorded yet.')
+    expect(shown({ status: 'running', session: newSession({ id: 'r', ref: 'U1', revision: 'v' }) }).html).toContain('Nothing is recorded yet.')
+  })
+
+  it('does not go on loading once that failed, and claims nothing about the pins', () => {
+    const { html, around, isLoading } = shown({ hasFailed: true })
+    expect(html).toContain('The record could not be loaded.')
+    expect(html).not.toContain('aria-busy')
+    expect(html).not.toContain('No pin changes')
+    expect({ around, isLoading }).toEqual({ around: true, isLoading: false })
+  })
 })
 
 describe('a part of a long record', () => {
@@ -65,7 +106,7 @@ describe('a part of a long record', () => {
     let pins!: RunPins
     let position = 0
     let partNs = 0
-    const Reader = ({ run, record }: { run: FirmwareRun; record: RunRecord }) => { pins = useRunPins({ api: growing, name: 'p', run, record, session: null, position, partNs }); return null }
+    const Reader = ({ run, record }: { run: FirmwareRun; record: RunRecord }) => { pins = useRunPins({ api: growing, name: 'p', run, record, hasFailed: false, session: null, position, partNs }); return null }
     const html = () => renderToStaticMarkup(<LabPins {...pins} position={position} onPosition={() => {}} partNs={partNs} onPart={() => {}} labels={{}} />)
 
     async function show({ reachedNs, status = 'running', ...chosen }: Shown): Promise<string> {

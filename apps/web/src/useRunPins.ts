@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useReducer } from 'react'
 import type { createApi } from './api'
 import type { FirmwareMark, FirmwareRun } from './firmwareLive'
-import { shownRange, type PinMode, type PinPicture } from './labPins'
+import { shownRange, type PinMode, type PinPicture, type RecordState } from './labPins'
 import { livePicture, liveStretch } from './liveRecord'
 import type { LiveSession } from './liveSession'
 import type { TimeRange } from './pinDrawing'
@@ -14,6 +14,8 @@ type Options = {
   api: ReturnType<typeof createApi>; name: string; run: FirmwareRun
   /** The loaded record, or the live session until it is loaded. */
   record: RunRecord | null
+  /** Whether the record could not be loaded at all. */
+  hasFailed?: boolean
   session: LiveSession | null
   /** The chosen place, null for the newest, and the length of the part to show, 0 for everything. */
   position: number | null
@@ -21,6 +23,7 @@ type Options = {
 }
 /** What the page shows of the pins of a run. `around` is null until the piece of the record at the place is loaded, and the next event may come later still. */
 export type RunPins = {
+  recordState: RecordState
   mode: PinMode; axisNs: number; reachedNs: number; placeNs: number; range: TimeRange
   picture: PinPicture; recordMarks: FirmwareMark[]; isRevealed: boolean
   around: Stretch | null; isNextKnown: boolean; isLoading: boolean; hasProblem: boolean; isPartCut: boolean; onRetry(): void
@@ -29,6 +32,11 @@ type Loaded = { picture: PinPicture; recordMarks: FirmwareMark[]; stretch: Stret
 
 const SHORTEST_LIVE_AXIS_NS = 1_000_000_000
 const NO_MARKS: FirmwareMark[] = []
+
+function recordStateOf({ run, record, hasFailed, session }: Pick<Options, 'run' | 'record' | 'hasFailed' | 'session'>): RecordState {
+  const isKnown = record || session || run.status === 'queued'
+  return isKnown ? 'known' : hasFailed ? 'failed' : 'loading'
+}
 
 function loadedAtOnce(record: RunRecord | null, session: LiveSession | null): Loaded | null {
   if (!record && session) {
@@ -49,7 +57,8 @@ function pictureOf(overview: Overview, part: RecordPart | undefined): PinPicture
   return { marks, events: [], knownNs: toNs }
 }
 
-export function useRunPins({ api, name, run, record, session, position, partNs }: Options): RunPins {
+export function useRunPins({ api, name, run, record, hasFailed = false, session, position, partNs }: Options): RunPins {
+  const recordState = recordStateOf({ run, record, hasFailed, session })
   const mode: PinMode = session && session.phase !== 'off' ? 'live' : isOpen(run) ? 'open' : 'ended'
   const reached = record?.reachedNs ?? session?.record.reachedNs ?? reachedNs(run, [])
   const axisNs = run.kind === 'live' ? Math.max(SHORTEST_LIVE_AXIS_NS, reached) : mode === 'open' ? run.scenario.end_ns : reached
@@ -72,9 +81,9 @@ export function useRunPins({ api, name, run, record, session, position, partNs }
   const part = isWhole ? undefined : reader?.part(range)
   const pictured = useMemo(() => overview && pictureOf(overview, part), [overview, part])
   if (loaded) return {
-    mode, axisNs, reachedNs: reached, placeNs, range, picture: loaded.picture, recordMarks: loaded.recordMarks,
-    isRevealed: mode === 'ended' && isWhole, around: covers(loaded.stretch, placeNs) ? loaded.stretch : null, isNextKnown: true,
-    isLoading: false, hasProblem: false, isPartCut: false, onRetry: showLoaded,
+    recordState, mode, axisNs, reachedNs: reached, placeNs, range, picture: loaded.picture, recordMarks: loaded.recordMarks,
+    isRevealed: mode === 'ended' && isWhole, around: recordState !== 'loading' && covers(loaded.stretch, placeNs) ? loaded.stretch : null, isNextKnown: true,
+    isLoading: recordState === 'loading', hasProblem: false, isPartCut: false, onRetry: showLoaded,
   }
   const around = isNewest ? newest : reader?.place(placeNs) ?? null
   const isPartMissing = !isWhole && !part && range.fromNs < reached
@@ -83,7 +92,7 @@ export function useRunPins({ api, name, run, record, session, position, partNs }
   const hasPartProblem = !!reader?.partProblem(range)
   const hasProblem = (isPlaceMissing && !!reader?.placeProblem(placeNs)) || (isPartMissing && hasPartProblem)
   return {
-    mode, axisNs, reachedNs: reached, placeNs, range, picture: pictured!, recordMarks: overview!.marks, isRevealed: false,
+    recordState, mode, axisNs, reachedNs: reached, placeNs, range, picture: pictured!, recordMarks: overview!.marks, isRevealed: false,
     around, isNextKnown, isLoading: !hasProblem && (!around || isPartMissing), hasProblem, isPartCut: !!part && hasPartProblem, onRetry: () => reader?.retry(),
   }
 }
